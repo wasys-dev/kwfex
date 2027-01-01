@@ -125,7 +125,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_AUTO_CONTRAST_32     = 80, /* auto_contrast_stretch_32_bsc: 2-pass v128 u8x16 min/max + Q16 auto-contrast stretch BGRA32, preserves alpha */
   KWFEX_DIBDRV_OP_EXT_OPACITY_MASK_32      = 81, /* opacity_mask_blt_32_bsc: v128 4-px 8bpp opacity mask * src_a SRC_OVER compositor, 3-buffer preflight */
   KWFEX_DIBDRV_OP_EXT_BCS_ADJUST_32        = 82, /* bcs_adjust_32_bsc: v128 4-px brightness/contrast/saturation Q8 BGRA32, aux[0..2]=bright,con_q8,sat_q8 */
-  KWFEX_DIBDRV_OP_EXT_TILE_BRUSH_32        = 83  /* tile_brush_blt_32_bsc: v128 4-px tw*th (1..64) tiled bitmap brush, aux[0..2]=org_x,org_y,mode(0..2) */
+  KWFEX_DIBDRV_OP_EXT_TILE_BRUSH_32        = 83, /* tile_brush_blt_32_bsc: v128 4-px tw*th (1..64) tiled bitmap brush, aux[0..2]=org_x,org_y,mode(0..2) */
+  KWFEX_DIBDRV_OP_EXT_VIGNETTE_32          = 84, /* vignette_radial_32_bsc: v128 4-px elliptical radial vignette toward tint_bgr, aux[0..5]=cx,cy,r0_sq,r1_sq,rxi,ryi */
+  KWFEX_DIBDRV_OP_EXT_RGB_CURVES_3LUT_32   = 85  /* rgb_curves_3lut_32_bsc: 3x256B BGR curves LUT (aux_va=768B) with Q8 strength blend, aux[0]=strength_q8 */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */

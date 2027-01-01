@@ -2749,6 +2749,85 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 75u && req.num_rects == 1u) {
+    /* Exact radial elliptical vignette oracle
+     * (matching vignette_radial_32_bsc / op 84):
+     *   src_buf holds src32, dst.red_mask=tint_bgr,
+     *   dst.green_mask=(cx,cy) packed int16, dst.blue_mask=r0_sq,
+     *   src.red_mask=r1_sq, src.green_mask=rx_inv_q16, src.blue_mask=ry_inv_q16. */
+    const int w = req.dst.width, h = req.dst.height;
+    const uint32_t tint = req.dst.red_mask;
+    const int32_t cx = (int32_t)(int16_t)(req.dst.green_mask & 0xffffu);
+    const int32_t cy = (int32_t)(int16_t)((req.dst.green_mask >> 16) & 0xffffu);
+    const int32_t r0_sq = (int32_t)req.dst.blue_mask;
+    const int32_t r1_sq = (int32_t)req.src.red_mask;
+    const uint32_t rxi = req.src.green_mask;
+    const uint32_t ryi = req.src.blue_mask;
+    const int32_t span = r1_sq - r0_sq;
+    if (w <= 0 || h <= 0 || span <= 0) {
+      rc = 1u;
+    } else {
+      const uint32_t inv_span_q16 = (256u * 65536u + (uint32_t)(span >> 1)) / (uint32_t)span;
+      const int32_t tb = (int32_t)(tint & 0xffu);
+      const int32_t tg = (int32_t)((tint >> 8) & 0xffu);
+      const int32_t tr = (int32_t)((tint >> 16) & 0xffu);
+      for (int y = 0; y < h; ++y) {
+        const int64_t dy = (int64_t)y - (int64_t)cy;
+        const uint64_t dy_t = (uint64_t)(dy * dy) * (uint64_t)ryi;
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          const int64_t dx = (int64_t)x - (int64_t)cx;
+          const uint64_t d2 = ((uint64_t)(dx * dx) * (uint64_t)rxi + dy_t) >> 16;
+          const int32_t num = (d2 <= (uint64_t)r0_sq) ? 0 : (d2 >= (uint64_t)r1_sq ? span : (int32_t)(d2 - (uint64_t)r0_sq));
+          int32_t t_q8 = (int32_t)(((uint64_t)num * (uint64_t)inv_span_q16 + 32768u) >> 16);
+          if (t_q8 > 256) t_q8 = 256;
+          const uint32_t p = s32[x];
+          const int32_t b = (int32_t)(p & 0xffu);
+          const int32_t g = (int32_t)((p >> 8) & 0xffu);
+          const int32_t r = (int32_t)((p >> 16) & 0xffu);
+          int32_t ob = b + (((tb - b) * t_q8) >> 8);
+          int32_t og = g + (((tg - g) * t_q8) >> 8);
+          int32_t or_ = r + (((tr - r) * t_q8) >> 8);
+          if (ob < 0) ob = 0; else if (ob > 255) ob = 255;
+          if (og < 0) og = 0; else if (og > 255) og = 255;
+          if (or_ < 0) or_ = 0; else if (or_ > 255) or_ = 255;
+          d32[x] = (p & 0xff000000u) | (uint32_t)ob | ((uint32_t)og << 8) | ((uint32_t)or_ << 16);
+        }
+      }
+    }
+  }
+  else if (req.variant == 76u && req.num_rects == 1u) {
+    /* Exact 3x256B BGR Curves LUT with Q8 strength blend oracle
+     * (matching rgb_curves_3lut_32_bsc / op 85):
+     *   src_buf holds lut[768] (B,G,R) || src32[...], dst.red_mask=strength_q8. */
+    const int w = req.dst.width, h = req.dst.height;
+    const int32_t strength = (int32_t)req.dst.red_mask;
+    if (w <= 0 || h <= 0 || strength < 0 || strength > 256) {
+      rc = 1u;
+    } else {
+      const uint8_t *lut_b = src_buf;
+      const uint8_t *lut_g = src_buf + 256;
+      const uint8_t *lut_r = src_buf + 512;
+      for (int y = 0; y < h; ++y) {
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t p = s32[x];
+          const int32_t b = (int32_t)(p & 0xffu);
+          const int32_t g = (int32_t)((p >> 8) & 0xffu);
+          const int32_t r = (int32_t)((p >> 16) & 0xffu);
+          const int32_t lb = (int32_t)lut_b[b];
+          const int32_t lg = (int32_t)lut_g[g];
+          const int32_t lr = (int32_t)lut_r[r];
+          const int32_t ob = b + (((lb - b) * strength) >> 8);
+          const int32_t og = g + (((lg - g) * strength) >> 8);
+          const int32_t or_ = r + (((lr - r) * strength) >> 8);
+          d32[x] = (p & 0xff000000u) | (uint32_t)ob | ((uint32_t)og << 8) | ((uint32_t)or_ << 16);
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;

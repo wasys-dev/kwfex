@@ -8517,6 +8517,245 @@ static int32_t tile_brush_blt_32_bsc(
 }
 
 __attribute__((noinline))
+static uint32_t vignette_px_scalar(
+    uint32_t p, int32_t dx, uint64_t dy_t, uint32_t rxi,
+    int32_t r0_sq, int32_t r1_sq, int32_t span, uint32_t inv_span_q16,
+    int32_t tb, int32_t tg, int32_t tr) {
+  const int64_t dx64 = (int64_t)dx;
+  const uint64_t d2 = ((uint64_t)(dx64 * dx64) * (uint64_t)rxi + dy_t) >> 16;
+  const int32_t num = (d2 <= (uint64_t)r0_sq) ? 0 : (d2 >= (uint64_t)r1_sq ? span : (int32_t)(d2 - (uint64_t)r0_sq));
+  int32_t t_q8 = (int32_t)(((uint64_t)num * (uint64_t)inv_span_q16 + 32768u) >> 16);
+  if (t_q8 > 256) t_q8 = 256;
+  const int32_t b = (int32_t)(p & 0xffu);
+  const int32_t g = (int32_t)((p >> 8) & 0xffu);
+  const int32_t r = (int32_t)((p >> 16) & 0xffu);
+  volatile int32_t ob = b + (((tb - b) * t_q8) >> 8);
+  volatile int32_t og = g + (((tg - g) * t_q8) >> 8);
+  volatile int32_t or_ = r + (((tr - r) * t_q8) >> 8);
+  if (ob < 0) ob = 0; else if (ob > 255) ob = 255;
+  if (og < 0) og = 0; else if (og > 255) og = 255;
+  if (or_ < 0) or_ = 0; else if (or_ > 255) or_ = 255;
+  return (p & 0xff000000u) | (uint32_t)ob | ((uint32_t)og << 8) | ((uint32_t)or_ << 16);
+}
+
+/* Direct2D CLSID_D2D1Vignette / game post-process elliptical radial vignette:
+ * Linear ramp from r0_sq..r1_sq blending RGB toward tint_bgr, preserves alpha.
+ * Pure 4-px v128 u64x2.extmul SIMD, alias-safe in-place, ZERO .rodata/extract/replace_lane. */
+__attribute__((noinline))
+static int32_t vignette_radial_32_bsc(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src_va, int32_t s_stride,
+    int32_t w, int32_t h, uint32_t tint_bgr,
+    int32_t cx, int32_t cy, int32_t r0_sq, int32_t r1_sq,
+    int32_t rx_inv_q16, int32_t ry_inv_q16,
+    gva_batch_span_cache_t *bsc) {
+  if (w <= 0 || h <= 0 || w > 8192 || h > 8192 ||
+      (d_stride & 3) != 0 || (s_stride & 3) != 0 ||
+      cx < -8192 || cx > 8192 || cy < -8192 || cy > 8192 ||
+      r0_sq < 0 || r0_sq >= r1_sq || r1_sq > 0x01000000 ||
+      rx_inv_q16 <= 0 || rx_inv_q16 > 65536 ||
+      ry_inv_q16 <= 0 || ry_inv_q16 > 65536) return 2;
+  const int32_t rb = w * 4;
+  const int32_t same = (dst_va == src_va && d_stride == s_stride);
+  int32_t prc = batch_preflight_w(bsc, dst_va, rb, h, d_stride);
+  if (prc < 0) return prc;
+  if (!same) {
+    prc = batch_preflight_r(bsc, src_va, rb, h, s_stride);
+    if (prc < 0) return prc;
+    if (bgra_ranges_overlap(dst_va, d_stride, rb, h, src_va, s_stride, rb, h)) return 1;
+  }
+
+  const int32_t span = r1_sq - r0_sq;
+  const uint32_t inv_span_q16 = (256u * 65536u + (uint32_t)(span >> 1)) / (uint32_t)span;
+  const uint32_t rxi = (uint32_t)rx_inv_q16;
+  const uint32_t ryi = (uint32_t)ry_inv_q16;
+  const int32_t tb = (int32_t)(tint_bgr & 0xffu);
+  const int32_t tg = (int32_t)((tint_bgr >> 8) & 0xffu);
+  const int32_t tr = (int32_t)((tint_bgr >> 16) & 0xffu);
+
+  const v128_t v_0 = wasm_i32x4_splat(0);
+  const v128_t v_4 = wasm_i32x4_splat(4);
+  const v128_t v_255 = wasm_i32x4_splat(255);
+  const v128_t v_256 = wasm_i32x4_splat(256);
+  const v128_t v_amask = wasm_i32x4_splat((int32_t)0xff000000u);
+  const v128_t v_0123 = wasm_i32x4_make(0, 1, 2, 3);
+  const v128_t v_r0 = wasm_i32x4_splat(r0_sq);
+  const v128_t v_span = wasm_i32x4_splat(span);
+  const v128_t v_rxi = wasm_i32x4_splat((int32_t)rxi);
+  const v128_t v_ispan = wasm_i32x4_splat((int32_t)inv_span_q16);
+  const v128_t v_32768 = wasm_i64x2_splat(32768);
+  const v128_t v_tb = wasm_i32x4_splat(tb);
+  const v128_t v_tg = wasm_i32x4_splat(tg);
+  const v128_t v_tr = wasm_i32x4_splat(tr);
+
+  gva_span_cache_t d_sc, s_sc;
+  gva_sc_init_bsc(&d_sc, dst_va, rb, h, d_stride, bsc);
+  gva_sc_init_bsc(&s_sc, src_va, rb, h, s_stride, bsc);
+
+  for (int32_t y = 0; y < h; ++y) {
+    const int64_t dy64 = (int64_t)y - (int64_t)cy;
+    const uint64_t dy_t = (uint64_t)(dy64 * dy64) * (uint64_t)ryi;
+    const v128_t v_dyt = wasm_i64x2_splat((int64_t)dy_t);
+    uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t x = 0;
+    int32_t rem = w;
+    while (rem > 0) {
+      uint64_t d_off = 0, s_off = 0;
+      int32_t n = 0;
+      if (same) {
+        n = gva_sc_write(&d_sc, d_va, rem * 4, &d_off);
+        s_off = d_off;
+      } else {
+        uint64_t aoffs[2];
+        n = gva_sc_rw(&d_sc, &s_sc, d_va, s_va, rem * 4, aoffs);
+        d_off = aoffs[0]; s_off = aoffs[1];
+      }
+      if (n < 0) return n;
+      const int32_t px = n >> 2;
+      if (px <= 0) return 1;
+      int32_t k = 0;
+      v128_t v_dx = wasm_i32x4_add(wasm_i32x4_splat(x - cx), v_0123);
+      for (; k + 4 <= px; k += 4) {
+        const uint64_t off = (uint64_t)(k * 4);
+        const v128_t dx2 = wasm_i32x4_mul(v_dx, v_dx);
+        const v128_t d2_lo = wasm_u64x2_shr(wasm_i64x2_add(wasm_u64x2_extmul_low_u32x4(dx2, v_rxi), v_dyt), 16);
+        const v128_t d2_hi = wasm_u64x2_shr(wasm_i64x2_add(wasm_u64x2_extmul_high_u32x4(dx2, v_rxi), v_dyt), 16);
+        const v128_t d2 = wasm_i32x4_shuffle(d2_lo, d2_hi, 0, 2, 4, 6);
+        const v128_t num = wasm_i32x4_min(wasm_i32x4_max(wasm_i32x4_sub(d2, v_r0), v_0), v_span);
+        const v128_t t_lo = wasm_u64x2_shr(wasm_i64x2_add(wasm_u64x2_extmul_low_u32x4(num, v_ispan), v_32768), 16);
+        const v128_t t_hi = wasm_u64x2_shr(wasm_i64x2_add(wasm_u64x2_extmul_high_u32x4(num, v_ispan), v_32768), 16);
+        const v128_t tq8 = wasm_i32x4_min(wasm_i32x4_shuffle(t_lo, t_hi, 0, 2, 4, 6), v_256);
+        const v128_t sv = back_load_v128(s_off + off);
+        const v128_t b = wasm_v128_and(sv, v_255);
+        const v128_t g = wasm_v128_and(wasm_u32x4_shr(sv, 8), v_255);
+        const v128_t r = wasm_v128_and(wasm_u32x4_shr(sv, 16), v_255);
+        const v128_t ob = wasm_i32x4_min(wasm_i32x4_max(wasm_i32x4_add(b, wasm_i32x4_shr(wasm_i32x4_mul(wasm_i32x4_sub(v_tb, b), tq8), 8)), v_0), v_255);
+        const v128_t og = wasm_i32x4_min(wasm_i32x4_max(wasm_i32x4_add(g, wasm_i32x4_shr(wasm_i32x4_mul(wasm_i32x4_sub(v_tg, g), tq8), 8)), v_0), v_255);
+        const v128_t or_ = wasm_i32x4_min(wasm_i32x4_max(wasm_i32x4_add(r, wasm_i32x4_shr(wasm_i32x4_mul(wasm_i32x4_sub(v_tr, r), tq8), 8)), v_0), v_255);
+        back_store_v128(d_off + off, wasm_v128_or(wasm_v128_and(sv, v_amask),
+            wasm_v128_or(ob, wasm_v128_or(wasm_i32x4_shl(og, 8), wasm_i32x4_shl(or_, 16)))));
+        v_dx = wasm_i32x4_add(v_dx, v_4);
+      }
+      #pragma clang loop vectorize(disable) unroll(disable)
+      for (; k < px; ++k) {
+        const uint64_t off = (uint64_t)(k * 4);
+        back_store_u32(d_off + off, vignette_px_scalar(
+            back_load_u32(s_off + off), x + k - cx, dy_t, rxi, r0_sq, r1_sq, span, inv_span_q16, tb, tg, tr));
+      }
+      x += px;
+      d_va += (uint64_t)(uint32_t)(px * 4);
+      s_va += (uint64_t)(uint32_t)(px * 4);
+      rem -= px;
+    }
+  }
+  return 0;
+}
+
+__attribute__((noinline))
+static uint32_t rgb_curves_px_scalar(
+    uint32_t p, const uint8_t *lut_b, const uint8_t *lut_g, const uint8_t *lut_r, int32_t strength) {
+  const int32_t b = (int32_t)(p & 0xffu);
+  const int32_t g = (int32_t)((p >> 8) & 0xffu);
+  const int32_t r = (int32_t)((p >> 16) & 0xffu);
+  const int32_t lb = (int32_t)lut_b[b];
+  const int32_t lg = (int32_t)lut_g[g];
+  const int32_t lr = (int32_t)lut_r[r];
+  volatile uint32_t ob = (uint32_t)(b + (((lb - b) * strength) >> 8));
+  volatile uint32_t og = (uint32_t)(g + (((lg - g) * strength) >> 8));
+  volatile uint32_t or_ = (uint32_t)(r + (((lr - r) * strength) >> 8));
+  return (p & 0xff000000u) | ob | (og << 8) | (or_ << 16);
+}
+
+/* Direct2D CLSID_D2D1TableTransfer / Photoshop 3x256B BGR Curves LUT (aux_va=768B)
+ * with Q8 curve strength blend (0..256), preserves alpha, alias-safe in-place,
+ * straddle-safe LUT staging, ZERO .rodata/extract/replace_lane. */
+__attribute__((noinline))
+static int32_t rgb_curves_3lut_32_bsc(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src_va, int32_t s_stride,
+    uint64_t lut_va,
+    int32_t w, int32_t h, int32_t strength_q8,
+    gva_batch_span_cache_t *bsc) {
+  if (w <= 0 || h <= 0 || (int64_t)w > (INT32_MAX / 4) ||
+      (d_stride & 3) != 0 || (s_stride & 3) != 0 ||
+      strength_q8 < 0 || strength_q8 > 256) return 2;
+  const int32_t rb = w * 4;
+  const int32_t same = (dst_va == src_va && d_stride == s_stride);
+  int32_t prc = batch_preflight_w(bsc, dst_va, rb, h, d_stride);
+  if (prc < 0) return prc;
+  if (!same) {
+    prc = batch_preflight_r(bsc, src_va, rb, h, s_stride);
+    if (prc < 0) return prc;
+    if (bgra_ranges_overlap(dst_va, d_stride, rb, h, src_va, s_stride, rb, h)) return 1;
+  }
+  prc = gva_preflight_read_span(lut_va, UINT64_C(768));
+  if (prc < 0) return prc;
+  if (bgra_ranges_overlap(dst_va, d_stride, rb, h, lut_va, 768, 768, 1)) return 1;
+
+  _Alignas(16) uint8_t lut_bgr[768];
+  {
+    gva_span_cache_t l_sc;
+    gva_sc_init_bsc(&l_sc, lut_va, 768, 1, 768, bsc);
+    uint64_t cur_va = lut_va;
+    int32_t rem = 768;
+    int32_t dst_i = 0;
+    while (rem > 0) {
+      uint64_t l_off = 0;
+      const int32_t n = gva_sc_read(&l_sc, cur_va, rem, &l_off);
+      if (n <= 0) return n < 0 ? n : 1;
+      #pragma clang loop vectorize(disable) unroll(disable)
+      for (int32_t i = 0; i < n; ++i) {
+        lut_bgr[dst_i + i] = (uint8_t)back_load_u8(l_off + (uint64_t)i);
+      }
+      dst_i += n;
+      cur_va += (uint64_t)(uint32_t)n;
+      rem -= n;
+    }
+  }
+  const uint8_t *lut_b = lut_bgr;
+  const uint8_t *lut_g = lut_bgr + 256;
+  const uint8_t *lut_r = lut_bgr + 512;
+
+  const int32_t is_contig = (d_stride == rb && s_stride == rb && (int64_t)rb * (int64_t)h <= INT32_MAX);
+  const int32_t rows = is_contig ? 1 : h;
+  const int32_t row_px = is_contig ? (w * h) : w;
+  gva_span_cache_t d_sc, s_sc;
+  gva_sc_init_bsc(&d_sc, dst_va, row_px * 4, rows, d_stride, bsc);
+  gva_sc_init_bsc(&s_sc, src_va, row_px * 4, rows, s_stride, bsc);
+
+  for (int32_t y = 0; y < rows; ++y) {
+    uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem = row_px;
+    while (rem > 0) {
+      uint64_t d_off = 0, s_off = 0;
+      int32_t n = 0;
+      if (same) {
+        n = gva_sc_write(&d_sc, d_va, rem * 4, &d_off);
+        s_off = d_off;
+      } else {
+        uint64_t aoffs[2];
+        n = gva_sc_rw(&d_sc, &s_sc, d_va, s_va, rem * 4, aoffs);
+        d_off = aoffs[0]; s_off = aoffs[1];
+      }
+      if (n < 0) return n;
+      const int32_t px = n >> 2;
+      if (px <= 0) return 1;
+      #pragma clang loop vectorize(disable) unroll(disable)
+      for (int32_t k = 0; k < px; ++k) {
+        const uint64_t off = (uint64_t)(k * 4);
+        back_store_u32(d_off + off, rgb_curves_px_scalar(back_load_u32(s_off + off), lut_b, lut_g, lut_r, strength_q8));
+      }
+      d_va += (uint64_t)(uint32_t)(px * 4);
+      s_va += (uint64_t)(uint32_t)(px * 4);
+      rem -= px;
+    }
+  }
+  return 0;
+}
+
+__attribute__((noinline))
 static uint32_t amt_blend_px_scalar(uint32_t dp, uint32_t m, uint32_t color_argb) {
   const uint32_t ca = color_argb >> 24;
   const uint32_t a = div255_floor_u32(m * ca);
@@ -15491,6 +15730,10 @@ static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128], gva_batch_span_cac
       return bcs_adjust_32_bsc(dst, d_str, src, s_str, w, h, a0, a1, a2, bsc);
     case KWFEX_DIBDRV_OP_EXT_TILE_BRUSH_32:
       return tile_brush_blt_32_bsc(dst, d_str, src, s_str, w, h, sw, sh, a0, a1, a2, bsc);
+    case KWFEX_DIBDRV_OP_EXT_VIGNETTE_32:
+      return vignette_radial_32_bsc(dst, d_str, src, s_str, w, h, ca, a0, a1, a2, a3, a4, a5, bsc);
+    case KWFEX_DIBDRV_OP_EXT_RGB_CURVES_3LUT_32:
+      return rgb_curves_3lut_32_bsc(dst, d_str, src, s_str, auxva, w, h, a0, bsc);
     default:
       return KWFEX_Z3E_RC_REJECT_FALLBK;
   }
