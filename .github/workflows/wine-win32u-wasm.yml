@@ -672,6 +672,7 @@ jobs:
             "$RUNNER_TEMP/w64_audit/driver_adapter.o" "$RUNNER_TEMP/libwine_dibdrv_w64.a" \
             -o "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm"
           node --check "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs"
+          node --check "$SRC/dibdrv-lib/kdf1_linux_reader.mjs"
           ! grep -qE 'from "node:|require\(|spawnSync|child_process' "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs"
           # Fetch & SHA-256 verify C1 #116 (b34cfce7) LLVM auto-FastMem M1 vtable artifact (18390495011)
           # to compose 100% compiled upstream Wine C: dib_driver 6/6 TUs -> KPF1 192B -> C1 i16x8 primitives.c!
@@ -733,7 +734,7 @@ jobs:
              "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" \
              "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" \
              "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h" \
-             "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs" \
+             "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs" "$SRC/dibdrv-lib/kdf1_linux_reader.mjs" \
              "$SRC/dibdrv-lib/test_dibdrv_full_prims_parity.mjs" "$SRC/dibdrv-lib/test_dibdrv_full_prims_fastmem.mjs" \
              "$SRC/dibdrv-lib/test_dibdrv_full_prims_wasm64.mjs" "$SRC/dibdrv-lib/bench_dibdrv_private_mem.mjs" \
              "$SRC/dibdrv-lib/dibdrv_driver_wasm64_adapter.c" "$SRC/dibdrv-lib/test_dibdrv_driver_wasm64.mjs" \
@@ -773,7 +774,7 @@ jobs:
           cp "$SRC/dibdrv-lib/kwfex_dibdrv_12cb_contract_v1.json" "$DRV_BUNDLE/"
           cp "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h" "$DRV_BUNDLE/"
           cp "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" "$DRV_BUNDLE/"
-          cp "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs" "$DRV_BUNDLE/"
+          cp "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs" "$SRC/dibdrv-lib/kdf1_linux_reader.mjs" "$DRV_BUNDLE/"
           cp "$OUT/dibdrv-driver-wasm64.json" "$DRV_BUNDLE/"
           cp "$OUT/dibdrv-driver-import-classification.json" "$DRV_BUNDLE/"
           (cd "$DRV_BUNDLE" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)

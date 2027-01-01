@@ -20,6 +20,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createKdf1DriverBridge, KDF1_GUEST_READ_FAULT } from "./kdf1_driver_host_bridge.mjs";
+import { createKdf1LinuxReader } from "./kdf1_linux_reader.mjs";
 
 const [wasmPath, primsWasmPath, zcUp64Path, contractPath, nativeOraclePath, reportOut, c1WasmPath, c1ProvPath] = process.argv.slice(2);
 if (!reportOut) {
@@ -707,6 +708,140 @@ let hybridProof;
   assert.equal(sha256(rBytes(LOW_DST_VA, HLEN + 4)), sha256(overlapExpected), "mapped zero GuestVA parity");
   assert.deepEqual(guestReads.at(-1), { va: 0n, len: 128 });
   checks += 6;
+
+  /* Contract fixtures for the Linux checked-copy ABI, not a live kernel.
+   * The request spans nonadjacent backing pages. Only its 128 metadata bytes
+   * may enter the private stage; the driver still uses GuestVAs for pixels. */
+  for (const pointerBits of [32, 64]) {
+    const kernelMemory = pointerBits === 64
+      ? new WebAssembly.Memory({ initial: 1n, maximum: 2n, address: "i64" })
+      : new WebAssembly.Memory({ initial: 1, maximum: 2 });
+    const cpu = pointerBits === 64 ? 0x80n : 0x80;
+    const stage = pointerBits === 64 ? 0x1000n : 0x1000;
+    const stageIndex = Number(stage);
+    const physical = new Map([[GUEST_KDF_VA & ~MASK, 0x2000]]);
+    new Uint8Array(kernelMemory.buffer, 0x2ff0, 16).set(guestWire.subarray(0, 16));
+    let last = 0, required = 0, faultVa = 0n, access = 0, copies = 0;
+    let forced = null, growNext = false, trapNext = false, otherReader;
+    let expectedGuestVa = GUEST_KDF_VA;
+    const kernel = {
+      kwfex_gva_last_status_v1: () => last,
+      kwfex_gva_required_page_fault_v1: () => required,
+      kwfex_gva_last_fault_addr_v1: () => BigInt.asIntN(64, faultVa),
+      kwfex_gva_last_fault_access_v1: () => access,
+      kwfex_gva_copy_from_v1(actualCpu, va, len, actualStage) {
+        assert.equal(actualCpu, cpu, "host CPU pointer width");
+        assert.equal(actualStage, stage, "host stage pointer width");
+        assert.equal(va, expectedGuestVa, "GuestVA stays i64 on both profiles");
+        assert.equal(len, 128, "only KDF1 metadata is copied");
+        assert.equal(last, 0, "caller must reset sticky status");
+        ++copies;
+        assert.throws(() => otherReader.readSpan(va, len), /KDF1_LINUX_READER_BUSY/,
+          "the same kernel cannot be reentered through another reader");
+        if (growNext) {
+          growNext = false;
+          kernelMemory.grow(pointerBits === 64 ? 1n : 1);
+        }
+        if (trapNext) {
+          trapNext = false;
+          throw new Error("FIXTURE_KERNEL_TRAP");
+        }
+        if (forced) {
+          ({ status: last, required, faultVa, access } = forced);
+          forced = null;
+          return last;
+        }
+        for (let i = 0; i < len; ++i) {
+          const cur = va + BigInt(i);
+          if (!physical.has(cur & ~MASK)) {
+            last = 1; required = 1; faultVa = cur; access = 0;
+            return last;
+          }
+        }
+        const bytes = new Uint8Array(kernelMemory.buffer);
+        for (let i = 0; i < len; ++i) {
+          const cur = va + BigInt(i);
+          bytes[stageIndex + i] = bytes[physical.get(cur & ~MASK) + Number(cur & MASK)];
+        }
+        return 0;
+      },
+    };
+    const binding = { kernel, memory: kernelMemory, cpu, stage, stageCapacity: 128, pointerBits };
+    const reader = createKdf1LinuxReader(binding);
+    otherReader = createKdf1LinuxReader(binding);
+    const resetByCaller = () => { last = 0; required = 0; };
+    const assertStageCleared = () => assert.ok(
+      new Uint8Array(kernelMemory.buffer, stageIndex, 128).every((v) => v === 0),
+      "private metadata stage is cleared",
+    );
+    assert.throws(() => createKdf1LinuxReader({ ...binding, stageCapacity: 127 }), /KDF1_LINUX_STAGE_CAPACITY/);
+    assert.throws(() => createKdf1LinuxReader({ ...binding, stageCapacity: 65536 }), /KDF1_LINUX_STAGE_RANGE/);
+    assert.throws(() => reader.readSpan(GUEST_KDF_VA, 127), /KDF1_LINUX_LENGTH/);
+    new Uint8Array(kernelMemory.buffer, stageIndex, 128).fill(0x5a);
+    wBytes(LOW_DST_VA, overlapInit);
+    const beforeLinux = bridge.getStats();
+    assert.deepEqual(bridge.dispatchGuestVa(GUEST_KDF_VA, reader), {
+      status: KDF1_GUEST_READ_FAULT,
+      requestFault: { va: GUEST_KDF_SECOND, access: "read", phase: "request_read", kind: "page_fault", mmStatus: 1 },
+    });
+    assert.equal(bridge.getStats().dispatches, beforeLinux.dispatches);
+    assert.equal(bridge.getStats().kpf1Commits, beforeLinux.kpf1Commits);
+    assert.equal(sha256(rBytes(LOW_DST_VA, HLEN + 4)), sha256(overlapInit));
+    assertStageCleared();
+    assert.throws(() => reader.readSpan(GUEST_KDF_VA, 128), /KDF1_LINUX_RESET_REQUIRED/);
+    assert.equal(copies, 1, "stale fault status cannot be attributed to a new read");
+
+    physical.set(GUEST_KDF_SECOND, 0x4000);
+    new Uint8Array(kernelMemory.buffer, 0x4000, 112).set(guestWire.subarray(16));
+    resetByCaller();
+    growNext = true;
+    assert.deepEqual(bridge.dispatchGuestVa(GUEST_KDF_VA, reader), { status: 0, requestFault: null },
+      "retry snapshots the checked noncontiguous request after memory growth");
+    assert.equal(sha256(rBytes(LOW_DST_VA, HLEN + 4)), sha256(overlapExpected));
+    assertStageCleared();
+    const afterLinux = bridge.getStats();
+    forced = { status: 5, required: 0, faultVa: GUEST_KDF_SECOND, access: 0 };
+    assert.throws(() => bridge.dispatchGuestVa(GUEST_KDF_VA, reader),
+      (err) => err.message === "KDF1_LINUX_READ_ERROR" && err.mmStatus === 5 &&
+        err.retryable === false && err.faultVa === null,
+      "unsupported context must not reuse an old fault address");
+    assertStageCleared();
+    resetByCaller();
+    forced = { status: 2, required: 1, faultVa: GUEST_KDF_SECOND, access: 1 };
+    assert.throws(() => bridge.dispatchGuestVa(GUEST_KDF_VA, reader),
+      (err) => err.message === "KDF1_LINUX_READ_ERROR" && err.retryable === false &&
+        err.faultVa === GUEST_KDF_SECOND && err.faultAccess === 1,
+      "a non-read fault is not a retryable request read");
+    assertStageCleared();
+    resetByCaller();
+    forced = { status: 2, required: 1, faultVa: GUEST_KDF_VA + 128n, access: 0 };
+    assert.throws(() => bridge.dispatchGuestVa(GUEST_KDF_VA, reader), /KDF1_LINUX_READ_ERROR/,
+      "a fault outside the request cannot be attributed to it");
+    assertStageCleared();
+    resetByCaller();
+    trapNext = true;
+    assert.throws(() => reader.readSpan(GUEST_KDF_VA, 128), /FIXTURE_KERNEL_TRAP/);
+    assertStageCleared();
+    const snapshot = reader.readSpan(GUEST_KDF_VA, 128);
+    assert.equal(snapshot.status, 0);
+    assert.deepEqual(snapshot.bytes, guestWire, "a snapshot survives stage clearing");
+    assertStageCleared();
+    // A UP32 host pointer does not truncate a 64-bit guest address.
+    expectedGuestVa = 0x12340000bff0n;
+    physical.set(expectedGuestVa & ~MASK, 0x2000);
+    const highFault = reader.readSpan(expectedGuestVa, 128);
+    assert.deepEqual(highFault, {
+      status: 1, faultVa: expectedGuestVa + 16n, faultKind: "page_fault",
+    });
+    assertStageCleared();
+    physical.set(expectedGuestVa + 16n, 0x4000);
+    resetByCaller();
+    assert.deepEqual(reader.readSpan(expectedGuestVa, 128).bytes, guestWire);
+    assertStageCleared();
+    assert.equal(bridge.getStats().dispatches, afterLinux.dispatches);
+    assert.equal(bridge.getStats().kpf1Commits, afterLinux.kpf1Commits);
+    checks++;
+  }
   const bStats = bridge.getStats();
   const bMeta = bridge.getMeta();
   assert.equal(bMeta.driverProvenance, "compiled_upstream_wine11_dibdrv_6_tus");
@@ -714,7 +849,7 @@ let hybridProof;
   assert.equal(bMeta.pixelProviderProvenance, "h3_mem1_bridge_arithmetic");
   assert.equal(bStats.pixelProviderMode, "h3_mem1_bridge_arithmetic");
   assert.equal(bStats.pixelProviderProvenance, "h3_mem1_bridge_arithmetic");
-  assert.equal(bStats.dispatches, 20);
+  assert.equal(bStats.dispatches, 22);
   assert.equal(bStats.stagingBytes, 0);
   assert.equal(bStats.trapHits, 0);
   assert.equal(bStats.mem0PointerEscapes, 0);
