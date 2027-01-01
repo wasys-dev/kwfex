@@ -1924,10 +1924,10 @@ function verifyC1M1Vtable(scalar, simd) {
   }
 
   const artifactBytes = {
-    "wine-m1-vtable-scalar-up64.wasm": scalar.d64.wasm,
-    "wine-m1-vtable-scalar-up32.wasm": scalar.d32.wasm,
-    "wine-m1-vtable-auto-simd-up64.wasm": simd.d64.wasm,
-    "wine-m1-vtable-auto-simd-up32.wasm": simd.d32.wasm,
+    "wine-m1-vtable-scalar-up64.wasm": scalar.d64,
+    "wine-m1-vtable-scalar-up32.wasm": scalar.d32,
+    "wine-m1-vtable-auto-simd-up64.wasm": simd.d64,
+    "wine-m1-vtable-auto-simd-up32.wasm": simd.d32,
   };
   const outputSha256 = {};
   for (const [file, bytes] of Object.entries(artifactBytes)) {
