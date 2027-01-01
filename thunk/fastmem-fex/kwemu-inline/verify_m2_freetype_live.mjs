@@ -85,7 +85,10 @@ assert.equal(guest.font, oracle.family_name);
 assert.equal(guest.num_glyphs, oracle.num_glyphs);
 assert.equal(guest.glyph, 'A');
 assert.equal(guest.mem0_pointer_escape, false);
-assert.equal(guest.bitmap_meta_projected, true);
+assert.equal(guest.guest_slot_repair, false,
+  'glyph=A guest repaired producer-published slot fields');
+assert.equal(guest.transparent_object_sharing, true,
+  'glyph=A did not directly share producer-published Linux-MM objects');
 assert.match(guest.face_va, /^0x[0-9a-f]+$/);
 assert.match(guest.slot_va, /^0x[0-9a-f]+$/);
 
@@ -131,6 +134,9 @@ assert.deepEqual(guestMulti.map((item) => item.code), nativeMulti.map((item) => 
   'live Linux guest did not publish the complete ordered 0x21..0x60 glyph range');
 assert.equal(guestMulti[0].code, 0x21);
 assert.equal(guestMulti.at(-1).code, 0x60);
+assert.ok(guestMulti.every((item) => item.guest_slot_repair === false &&
+  item.transparent_object_sharing === true),
+  'multi-glyph consumer repaired or failed to share producer-published slots');
 
 const nativeCanonical = [];
 const guestCanonical = [];
@@ -184,6 +190,8 @@ const multiPass = parseMarker('KWFEX_M2_FREETYPE_MULTI_PASS ')[0];
 assert.equal(multiPass.first_code, 0x21);
 assert.equal(multiPass.last_code, 0x60);
 assert.equal(multiPass.glyph_count, 64);
+assert.equal(multiPass.guest_slot_repair, false);
+assert.equal(multiPass.transparent_object_sharing, true);
 assert.equal(multiPass.combined_sha256, expectedCombinedSha256,
   'guest aggregate metrics+bitmap SHA-256 differs from native FreeType');
 assert.equal(multiPass.combined_sha256, observedCombinedSha256,
@@ -192,6 +200,10 @@ assert.ok(BigInt(multiPass.elapsed_ns) > 0n);
 
 const cowChild = parseMarker('KWFEX_M2_FREETYPE_COW_CHILD ')[0];
 assert.equal(cowChild.code, 66);
+assert.equal(cowChild.guest_slot_repair, false,
+  'fork child repaired producer-published slot fields');
+assert.equal(cowChild.transparent_object_sharing, true,
+  'fork child did not directly share producer-published Linux-MM objects');
 assert.equal(cowChild.transparent_restart, true);
 assert.equal(cowChild.cow_fault_during_guest_write, true,
   'the child did not fault while the FreeType thunk wrote its COW mapping');
@@ -208,6 +220,10 @@ assert.equal(cowChild.bitmap_sha256,
   'fork child glyph B bitmap differs from native FreeType');
 assert.equal(guestLog.split(/\r?\n/).filter((line) =>
   line.includes('KWFEX_M2_FREETYPE_COW_PASS child_code=66 ')).length, 1);
+const cowPassLine = guestLog.split(/\r?\n/).find((line) =>
+  line.includes('KWFEX_M2_FREETYPE_COW_PASS child_code=66 '));
+assert.match(cowPassLine, /guest_slot_repair=false transparent_object_sharing=true/,
+  'fork COW proof repaired instead of sharing producer-published objects');
 
 const protect = guestLog.split(/\r?\n/).filter((line) =>
   line.includes('KWFEX_M2_FREETYPE_PROTECT_PASS '));
@@ -270,7 +286,7 @@ assert.equal(summary.pageSliceFailures, 0);
 assert.equal(summary.kernelResolverFaults, 2,
   'RO and code-page preflight rejects must be the only resolver failures');
 assert.equal(summary.moduleSha256,
-  '5dc78ff3238084a65dcf12b90752c124ac5bb9ab322e689192ff2e6ad7b1f91a',
+  '16a6f53e66002590cab4c700ca086cf3a94d4543058966ec4102aae41396b53b',
   'live FreeType module differs from the pinned Z3 LP64 artifact');
 assert.ok(BigInt(summary.pageSliceReadCalls) > 0n);
 assert.ok(BigInt(summary.pageSliceWriteCalls) > 0n);
@@ -281,10 +297,10 @@ assert.equal(Number(summaryLine.match(/codeFlagDirectWriteViolations=(\d+)/)?.[1
 const report = {
   schema: 'kwfex-c2-m2-freetype-live-linux/v2',
   source: {
-    z3Head: '907d8cddd7c3fc594e63922b7457feecca211f2c',
-    z3Run: '53086766764',
-    z3ArtifactId: '18380098894',
-    z3ArtifactSha256: 'bfc9a6da591819cde3b6a89cc13aa27b72b5f7905d528ff33cd45b01ad427cf8',
+    z3Head: '92c701795e53493a25d651415268e039df71109a',
+    z3Run: '53097612222',
+    z3ArtifactId: '18385121467',
+    z3ArtifactSha256: '42b39455623fe7b484695d3310f1f69c9aa1658ff3e07f08b52e85d9e22aa98a',
     moduleSha256: summary.moduleSha256,
     freetypeVersion: oracle.freetype_version,
     fairStockX86FreetypeBaseline: 'pending_x86_ft_static',
@@ -303,18 +319,20 @@ const report = {
     perGlyphTiming,
   },
   forkCow: { child: cowChild, parentUnchanged: true },
+  guestSlotRepair: false,
+  transparentObjectSharing: true,
   protections: { readOnlyRejected: true, codePageRejected: true,
     bytesMutated: 0, codeMarkerRetained: true },
   hostSummary: summary,
 };
 writeFileSync(tracePath, `${JSON.stringify(report, null, 2)}\n`);
 process.stdout.write(
-  `KWFEX_M2_FREETYPE_MULTI_COMPARE profile=up64 codes=0x21-0x60 glyphs=64 combined_sha256=${observedCombinedSha256} resident_creates=${summary.residentInstanceCreates} resident_reuses=${summary.residentInstanceReuses} page_slice_read_calls=${summary.pageSliceReadCalls} page_slice_write_calls=${summary.pageSliceWriteCalls} elapsed_ns=${multiPass.elapsed_ns} fairStockX86FreetypeBaseline=pending_x86_ft_static liveLinuxIntegration=true\n`);
+  `KWFEX_M2_FREETYPE_MULTI_COMPARE profile=up64 codes=0x21-0x60 glyphs=64 combined_sha256=${observedCombinedSha256} guest_slot_repair=false transparent_object_sharing=true resident_creates=${summary.residentInstanceCreates} resident_reuses=${summary.residentInstanceReuses} page_slice_read_calls=${summary.pageSliceReadCalls} page_slice_write_calls=${summary.pageSliceWriteCalls} elapsed_ns=${multiPass.elapsed_ns} fairStockX86FreetypeBaseline=pending_x86_ft_static liveLinuxIntegration=true\n`);
 process.stdout.write(
-  'KWFEX_M2_FREETYPE_COW_VERIFY_PASS child_glyph=B cow_fault_during_guest_write=1 cow_fault_resumed=1 parent_face_slot_bitmap_unchanged=1 liveLinuxIntegration=true\n');
+  'KWFEX_M2_FREETYPE_COW_VERIFY_PASS child_glyph=B cow_fault_during_guest_write=1 cow_fault_resumed=1 parent_face_slot_bitmap_unchanged=1 guest_slot_repair=false transparent_object_sharing=true liveLinuxIntegration=true\n');
 process.stdout.write(
   'KWFEX_M2_FREETYPE_PROTECT_VERIFY_PASS read_only_rejected=1 ro_mutated=0 code_flag_rejected=1 code_mutated=0 code_marker_retained=1 codeFlagDirectWriteViolations=0 liveLinuxIntegration=true\n');
 process.stdout.write(
-  `KWFEX_M2_FREETYPE_LIVE_COMPARE profile=up64 font="${guest.font}" num_glyphs=${guest.num_glyphs} glyph=A metrics=matched bitmap_bytes=${guest.bitmap_bytes} bitmap_sha256=${guest.bitmap_sha256} mem0_pointer_escape=0 code_flag_direct_write_violations=0 resident_creates=1 page_slice_read_calls=${summary.pageSliceReadCalls} page_slice_write_calls=${summary.pageSliceWriteCalls} liveLinuxIntegration=true\n`);
+  `KWFEX_M2_FREETYPE_LIVE_COMPARE profile=up64 font="${guest.font}" num_glyphs=${guest.num_glyphs} glyph=A metrics=matched bitmap_bytes=${guest.bitmap_bytes} bitmap_sha256=${guest.bitmap_sha256} guest_slot_repair=false transparent_object_sharing=true mem0_pointer_escape=0 code_flag_direct_write_violations=0 resident_creates=1 page_slice_read_calls=${summary.pageSliceReadCalls} page_slice_write_calls=${summary.pageSliceWriteCalls} liveLinuxIntegration=true\n`);
 process.stdout.write(
-  'KWFEX_M2_FREETYPE_LIVE_VERIFY_PASS profile=up64 direct_guest_struct_dereference=true native_parity=exact clean_halt=1 liveLinuxIntegration=true\n');
+  'KWFEX_M2_FREETYPE_LIVE_VERIFY_PASS profile=up64 direct_guest_struct_dereference=true guest_slot_repair=false transparent_object_sharing=true native_parity=exact clean_halt=1 liveLinuxIntegration=true\n');

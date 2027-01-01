@@ -199,7 +199,8 @@ static int append_i64_le(uint8_t *out, size_t cap, size_t *used, int64_t value)
 }
 
 static int append_glyph_record(uint8_t *out, size_t cap, size_t *used,
-			       uint32_t code, const FT_GlyphSlot slot,
+			       uint32_t code,
+			       const struct FT_GlyphSlotRec_ *slot,
 			       const uint8_t *bitmap, uint32_t bitmap_bytes)
 {
 	const int64_t metrics[] = {
@@ -227,10 +228,11 @@ static int append_glyph_record(uint8_t *out, size_t cap, size_t *used,
 	return 0;
 }
 
-static int project_bitmap(uint64_t arena_va, uint32_t arena_cap,
-			  uint64_t face_va, uint64_t slot_va,
-			  const struct m2_bitmap_meta_v1 *meta,
-			  FT_Face *face_out, FT_GlyphSlot *slot_out)
+static int validate_published_slot(uint64_t arena_va, uint32_t arena_cap,
+				   uint64_t face_va, uint64_t slot_va,
+				   const struct m2_bitmap_meta_v1 *meta,
+				   const struct FT_FaceRec_ **face_out,
+				   const struct FT_GlyphSlotRec_ **slot_out)
 {
 	if (meta->byte_len > 0 &&
 	    !contains_range(arena_va, arena_cap,
@@ -242,9 +244,11 @@ static int project_bitmap(uint64_t arena_va, uint32_t arena_cap,
 	    !contains_range(arena_va, arena_cap,
 			    (const void *)(uintptr_t)slot_va, sizeof(FT_GlyphSlotRec)))
 		return -1;
-	FT_Face face = (FT_Face)(uintptr_t)face_va;
-	FT_GlyphSlot slot = (FT_GlyphSlot)(uintptr_t)slot_va;
-	if (face->glyph != slot || face->num_glyphs != 6253 ||
+	const struct FT_FaceRec_ *face =
+		(const struct FT_FaceRec_ *)(uintptr_t)face_va;
+	const struct FT_GlyphSlotRec_ *slot = face->glyph;
+	if (slot != (const struct FT_GlyphSlotRec_ *)(uintptr_t)slot_va ||
+	    face->num_glyphs != 6253 ||
 	    face->family_name == NULL || face->style_name == NULL ||
 	    !contains_range(arena_va, arena_cap, face->family_name, 1) ||
 	    !contains_range(arena_va, arena_cap, face->style_name, 1) ||
@@ -264,17 +268,15 @@ static int project_bitmap(uint64_t arena_va, uint32_t arena_cap,
 	     !contains_range(arena_va, arena_cap, slot->outline.contours,
 			     (uint64_t)slot->outline.n_contours * sizeof(short))))
 		return -1;
-	slot->bitmap.width = meta->width;
-	slot->bitmap.rows = meta->rows;
-	slot->bitmap.pitch = meta->pitch;
-	slot->bitmap.buffer = (unsigned char *)(uintptr_t)meta->buffer_va;
-	slot->bitmap.num_grays = 256;
-	slot->bitmap.pixel_mode = (unsigned char)meta->pixel_mode;
-	slot->bitmap.palette_mode = 0;
-	slot->bitmap.palette = NULL;
-	slot->bitmap_left = meta->bitmap_left;
-	slot->bitmap_top = meta->bitmap_top;
-	if ((uint64_t)(uintptr_t)slot->bitmap.buffer != meta->buffer_va)
+	if (slot->bitmap.width != meta->width ||
+	    slot->bitmap.rows != meta->rows ||
+	    slot->bitmap.pitch != meta->pitch ||
+	    (uint64_t)(uintptr_t)slot->bitmap.buffer != meta->buffer_va ||
+	    slot->bitmap.num_grays != 256 ||
+	    slot->bitmap.pixel_mode != (unsigned char)meta->pixel_mode ||
+	    slot->bitmap.palette_mode != 0 || slot->bitmap.palette != NULL ||
+	    slot->bitmap_left != meta->bitmap_left ||
+	    slot->bitmap_top != meta->bitmap_top)
 		return -1;
 	*face_out = face;
 	*slot_out = slot;
@@ -419,15 +421,17 @@ int main(void)
 			    (const void *)(uintptr_t)slot_va, sizeof(FT_GlyphSlotRec)))
 		return stop_with_error("published_struct_range", face_va, arena_va,
 				       font, arena);
-	FT_Face face = (FT_Face)(uintptr_t)face_va;
-	FT_GlyphSlot slot = (FT_GlyphSlot)(uintptr_t)slot_va;
+	const struct FT_FaceRec_ *face =
+		(const struct FT_FaceRec_ *)(uintptr_t)face_va;
+	const struct FT_GlyphSlotRec_ *slot = face->glyph;
 	if (!contains_range(arena_va, M2_FREETYPE_ARENA_BYTES,
 			    face->family_name, 1) ||
 	    !contains_range(arena_va, M2_FREETYPE_ARENA_BYTES,
 			    face->style_name, 1))
 		return stop_with_error("face_string_pointer_range", face_va,
 				       arena_va, font, arena);
-	if (face->glyph != slot || face->num_glyphs != 6253 ||
+	if (slot != (const struct FT_GlyphSlotRec_ *)(uintptr_t)slot_va ||
+	    face->num_glyphs != 6253 ||
 	    face->family_name == NULL || strcmp(face->family_name, "DejaVu Sans") != 0)
 		return stop_with_error("direct_face_dereference", face->num_glyphs,
 				       6253, font, arena);
@@ -468,23 +472,10 @@ int main(void)
 			    bitmap_meta.byte_len))
 		return stop_with_error("render_bitmap_publish", status, 0, font, arena);
 
-	/* The bridge publishes bitmap metadata alongside its LP64 face/slot objects.
-	 * Project that returned metadata into the x86 FT_Bitmap fields, then have
-	 * guest x86 dereference the actual FT_GlyphSlotRec/FT_Bitmap layout. */
-	slot->bitmap.width = bitmap_meta.width;
-	slot->bitmap.rows = bitmap_meta.rows;
-	slot->bitmap.pitch = bitmap_meta.pitch;
-	slot->bitmap.buffer = (unsigned char *)(uintptr_t)bitmap_meta.buffer_va;
-	slot->bitmap.num_grays = 256;
-	slot->bitmap.pixel_mode = (unsigned char)bitmap_meta.pixel_mode;
-	slot->bitmap.palette_mode = 0;
-	slot->bitmap.palette = NULL;
-	slot->bitmap_left = bitmap_meta.bitmap_left;
-	slot->bitmap_top = bitmap_meta.bitmap_top;
-	if (slot->bitmap.width != bitmap_meta.width ||
-	    slot->bitmap.rows != bitmap_meta.rows ||
-	    slot->bitmap.pitch != bitmap_meta.pitch ||
-	    (uint64_t)(uintptr_t)slot->bitmap.buffer != bitmap_meta.buffer_va)
+	/* The producer publishes the complete LP64 FT_GlyphSlotRec and FT_Bitmap.
+	 * This x86 guest only validates and reads those Linux-MM objects. */
+	if (validate_published_slot(arena_va, M2_FREETYPE_ARENA_BYTES, face_va,
+				    slot_va, &bitmap_meta, &face, &slot) != 0)
 		return stop_with_error("direct_bitmap_dereference", slot->bitmap.width,
 				       bitmap_meta.width, font, arena);
 	char bitmap_sha256[65];
@@ -497,7 +488,7 @@ int main(void)
 		return stop_with_error("done_face", status, 0, font, arena);
 
 	fprintf(stderr,
-		"KWFEX_M2_FREETYPE_GUEST_PASS {\"profile\":\"up64\",\"version\":\"2.13.3\",\"font\":\"%s\",\"num_glyphs\":%ld,\"glyph\":\"A\",\"metrics\":{\"width\":%lld,\"height\":%lld,\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},\"advance_x\":%lld,\"advance_y\":%lld,\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,\"bitmap_bytes\":%u,\"bitmap_sha256\":\"%s\",\"face_va\":\"0x%llx\",\"slot_va\":\"0x%llx\",\"bitmap_meta_projected\":true,\"mem0_pointer_escape\":false}\n",
+		"KWFEX_M2_FREETYPE_GUEST_PASS {\"profile\":\"up64\",\"version\":\"2.13.3\",\"font\":\"%s\",\"num_glyphs\":%ld,\"glyph\":\"A\",\"metrics\":{\"width\":%lld,\"height\":%lld,\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},\"advance_x\":%lld,\"advance_y\":%lld,\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,\"bitmap_bytes\":%u,\"bitmap_sha256\":\"%s\",\"face_va\":\"0x%llx\",\"slot_va\":\"0x%llx\",\"guest_slot_repair\":false,\"transparent_object_sharing\":true,\"mem0_pointer_escape\":false}\n",
 		face->family_name, face->num_glyphs,
 		(long long)slot->metrics.width, (long long)slot->metrics.height,
 		(long long)slot->metrics.horiBearingX, (long long)slot->metrics.horiBearingY,
@@ -566,9 +557,11 @@ int main(void)
 			return stop_with_error("multi_struct_range", face_va, arena_va,
 					       font, arena);
 		}
-		FT_Face multi_face = (FT_Face)(uintptr_t)face_va;
-		FT_GlyphSlot multi_slot = (FT_GlyphSlot)(uintptr_t)slot_va;
-		if (multi_face->glyph != multi_slot || multi_face->num_glyphs != 6253 ||
+		const struct FT_FaceRec_ *multi_face =
+			(const struct FT_FaceRec_ *)(uintptr_t)face_va;
+		const struct FT_GlyphSlotRec_ *multi_slot = multi_face->glyph;
+		if (multi_slot != (const struct FT_GlyphSlotRec_ *)(uintptr_t)slot_va ||
+		    multi_face->num_glyphs != 6253 ||
 		    multi_face->family_name == NULL ||
 		    strcmp(multi_face->family_name, "DejaVu Sans") != 0 ||
 		    multi_face->available_sizes || multi_face->charmaps ||
@@ -589,10 +582,11 @@ int main(void)
 		status_out = UINT32_MAX;
 		status = m2_transport(&request, 0);
 		if (status != 0 || status_out != 0 ||
-		    project_bitmap(arena_va, M2_FREETYPE_ARENA_BYTES, face_va,
-				   slot_va, &multi_meta, &multi_face, &multi_slot) != 0) {
+		    validate_published_slot(arena_va, M2_FREETYPE_ARENA_BYTES, face_va,
+					    slot_va, &multi_meta, &multi_face,
+					    &multi_slot) != 0) {
 			free(multi_payload);
-			return stop_with_error("multi_render_project", status, code,
+			return stop_with_error("multi_render_validate", status, code,
 					       font, arena);
 		}
 		const uint32_t bitmap_bytes = multi_meta.byte_len;
@@ -608,7 +602,7 @@ int main(void)
 		const uint64_t glyph_elapsed_ns = monotonic_ns() - glyph_started_ns;
 		multi_elapsed_ns += glyph_elapsed_ns;
 		fprintf(stderr,
-			"KWFEX_M2_FREETYPE_MULTI_GLYPH {\"code\":%u,\"metrics\":{\"width\":%lld,\"height\":%lld,\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},\"advance_x\":%lld,\"advance_y\":%lld,\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,\"bitmap_bytes\":%u,\"bitmap_sha256\":\"%s\",\"bitmap_hex\":\"",
+		"KWFEX_M2_FREETYPE_MULTI_GLYPH {\"code\":%u,\"metrics\":{\"width\":%lld,\"height\":%lld,\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},\"advance_x\":%lld,\"advance_y\":%lld,\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,\"bitmap_bytes\":%u,\"bitmap_sha256\":\"%s\",\"guest_slot_repair\":false,\"transparent_object_sharing\":true,\"bitmap_hex\":\"",
 			code,
 			(long long)multi_slot->metrics.width,
 			(long long)multi_slot->metrics.height,
@@ -632,7 +626,7 @@ int main(void)
 	char multi_sha256[65];
 	digest_hex(multi_payload, multi_used, multi_sha256);
 	fprintf(stderr,
-		"KWFEX_M2_FREETYPE_MULTI_PASS {\"profile\":\"up64\",\"first_code\":33,\"last_code\":96,\"glyph_count\":64,\"canonical_bytes\":%zu,\"combined_sha256\":\"%s\",\"elapsed_ns\":%llu,\"residentInstanceCreatesExpected\":1,\"residentInstanceReusesMinimum\":64}\n",
+		"KWFEX_M2_FREETYPE_MULTI_PASS {\"profile\":\"up64\",\"first_code\":33,\"last_code\":96,\"glyph_count\":64,\"canonical_bytes\":%zu,\"combined_sha256\":\"%s\",\"elapsed_ns\":%llu,\"residentInstanceCreatesExpected\":1,\"residentInstanceReusesMinimum\":64,\"guest_slot_repair\":false,\"transparent_object_sharing\":true}\n",
 		multi_used, multi_sha256, (unsigned long long)multi_elapsed_ns);
 	fflush(stderr);
 
@@ -640,8 +634,13 @@ int main(void)
 	 * child does not pre-touch the arena: its first thunk writes must take the
 	 * Linux COW path. The parent's face, slot, and bitmap snapshots must remain
 	 * byte-for-byte unchanged after the child renders a different glyph. */
-	FT_Face parent_face = (FT_Face)(uintptr_t)face_va;
-	FT_GlyphSlot parent_slot = (FT_GlyphSlot)(uintptr_t)slot_va;
+	const struct FT_FaceRec_ *parent_face =
+		(const struct FT_FaceRec_ *)(uintptr_t)face_va;
+	const struct FT_GlyphSlotRec_ *parent_slot = parent_face->glyph;
+	if (parent_slot != (const struct FT_GlyphSlotRec_ *)(uintptr_t)slot_va) {
+		free(multi_payload);
+		return stop_with_error("cow_parent_slot", face_va, slot_va, font, arena);
+	}
 	const uint32_t parent_bitmap_bytes =
 		(uint32_t)parent_slot->bitmap.rows *
 		(uint32_t)(parent_slot->bitmap.pitch < 0
@@ -693,16 +692,17 @@ int main(void)
 		if (getrusage(RUSAGE_SELF, &after_faults) != 0 ||
 		    after_faults.ru_minflt <= before_faults.ru_minflt)
 			_exit(65);
-		FT_Face child_face = NULL;
-		FT_GlyphSlot child_slot = NULL;
-		if (project_bitmap(face_va, child_cap, child_face_va, child_slot_va,
-				   &child_meta, &child_face, &child_slot) != 0)
+		const struct FT_FaceRec_ *child_face = NULL;
+		const struct FT_GlyphSlotRec_ *child_slot = NULL;
+		if (validate_published_slot(face_va, child_cap, child_face_va,
+					    child_slot_va, &child_meta,
+					    &child_face, &child_slot) != 0)
 			_exit(66);
 		char child_sha256[65];
 		digest_hex(child_slot->bitmap.buffer, child_meta.byte_len,
 			   child_sha256);
 		fprintf(stderr,
-			"KWFEX_M2_FREETYPE_COW_CHILD {\"code\":66,\"metrics\":{\"width\":%lld,\"height\":%lld,\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},\"advance_x\":%lld,\"advance_y\":%lld,\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,\"bitmap_bytes\":%u,\"bitmap_sha256\":\"%s\",\"cow_minor_fault_delta\":%ld,\"cow_fault_during_guest_write\":true,\"transparent_restart\":true}\n",
+		"KWFEX_M2_FREETYPE_COW_CHILD {\"code\":66,\"metrics\":{\"width\":%lld,\"height\":%lld,\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},\"advance_x\":%lld,\"advance_y\":%lld,\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,\"bitmap_bytes\":%u,\"bitmap_sha256\":\"%s\",\"guest_slot_repair\":false,\"transparent_object_sharing\":true,\"cow_minor_fault_delta\":%ld,\"cow_fault_during_guest_write\":true,\"transparent_restart\":true}\n",
 			(long long)child_slot->metrics.width,
 			(long long)child_slot->metrics.height,
 			(long long)child_slot->metrics.horiBearingX,
@@ -753,7 +753,7 @@ int main(void)
 				       font, arena);
 	}
 	fprintf(stderr,
-		"KWFEX_M2_FREETYPE_COW_PASS child_code=66 parent_face_slot_bitmap_unchanged=1 linux_cow_store_resumed=1 cow_fault_during_guest_write=1 liveLinuxIntegration=true\n");
+		"KWFEX_M2_FREETYPE_COW_PASS child_code=66 parent_face_slot_bitmap_unchanged=1 linux_cow_store_resumed=1 cow_fault_during_guest_write=1 guest_slot_repair=false transparent_object_sharing=true liveLinuxIntegration=true\n");
 	status_out = UINT32_MAX;
 	request.op = M2_FT_DONE_FACE;
 	status = m2_transport(&request, 0);
