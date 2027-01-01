@@ -227,6 +227,104 @@ done:
 	return r.error ? 1 : 0;
 }
 
+/* This consumer runs after the benchmark. It uses only the public FreeType
+ * interface and copies each rendered glyph before the next load changes it. */
+int m2_ft_text(FT_Face face)
+{
+	enum { WIDTH = 640, HEIGHT = 96, BASELINE = 64, ORIGIN = 8 };
+	static const FT_ULong codes[] = {
+		'H', 'e', 'l', 'l', 'o', ' ', 'c', 'a', 'f', 0x00e9,
+		' ', 0x03a9, 0x0416, ' ', 0x10ffff, '!'
+	};
+	_Static_assert(sizeof(codes) / sizeof(codes[0]) == 16, "text has 16 code points");
+	uint8_t *canvas = NULL;
+	int64_t pen = ORIGIN * 64;
+	unsigned blanks = 0, missing = 0;
+	size_t ink = 0;
+	int rc = 1;
+
+	if (!face || !face->size || face->size->metrics.x_ppem != PIXEL_SIZE ||
+	    face->size->metrics.y_ppem != PIXEL_SIZE)
+		goto done;
+	canvas = calloc(WIDTH * HEIGHT, 1);
+	if (!canvas)
+		goto done;
+
+	for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); ++i) {
+		const FT_ULong code = codes[i];
+		if (FT_Load_Char(face, code, LOAD_FLAGS))
+			goto done;
+		const FT_GlyphSlot slot = face->glyph;
+		if (!slot || slot->face != face || slot->format != FT_GLYPH_FORMAT_BITMAP ||
+		    slot->advance.x <= 0 || slot->advance.y != 0 ||
+		    slot->advance.x > WIDTH * 64 - pen)
+			goto done;
+		const FT_Bitmap *bmp = &slot->bitmap;
+		if (code == ' ') {
+			/* Spaces must advance the pen without contributing any ink. */
+			if (!slot->glyph_index || bmp->width || bmp->rows)
+				goto done;
+			++blanks;
+		} else {
+			/* DejaVu Sans maps U+10FFFF to glyph zero (.notdef). */
+			if ((code == 0x10ffff) != (slot->glyph_index == 0))
+				goto done;
+			if (code == 0x10ffff)
+				++missing;
+			if (bmp->pixel_mode != FT_PIXEL_MODE_GRAY || bmp->num_grays != 256 ||
+			    !bmp->buffer || !bmp->width || !bmp->rows ||
+			    bmp->pitch <= 0 || (unsigned)bmp->pitch < bmp->width)
+				goto done;
+			const int64_t x = pen / 64 + slot->bitmap_left;
+			const int64_t y = BASELINE - (int64_t)slot->bitmap_top;
+			if (x < 0 || y < 0 || x > WIDTH || y > HEIGHT ||
+			    bmp->width > (uint64_t)(WIDTH - x) ||
+			    bmp->rows > (uint64_t)(HEIGHT - y))
+				goto done;
+			int has_ink = 0;
+			for (unsigned row = 0; row < bmp->rows; ++row) {
+				const uint8_t *src = bmp->buffer + (size_t)row * (unsigned)bmp->pitch;
+				uint8_t *dst = canvas + (size_t)(y + row) * WIDTH + (size_t)x;
+				for (unsigned col = 0; col < bmp->width; ++col) {
+					if (src[col]) has_ink = 1;
+					if (src[col] > dst[col]) dst[col] = src[col];
+				}
+			}
+			if (!has_ink)
+				goto done;
+		}
+		pen += slot->advance.x;
+	}
+	if (blanks != 3 || missing != 1)
+		goto done;
+	for (size_t i = 0; i < WIDTH * HEIGHT; ++i)
+		ink += canvas[i] != 0;
+	if (!ink)
+		goto done;
+	{
+		uint8_t digest[32];
+		char hex_digest[65];
+		static const char hex[] = "0123456789abcdef";
+		kwfex_sha256(canvas, WIDTH * HEIGHT, digest);
+		for (unsigned i = 0; i < sizeof(digest); ++i) {
+			hex_digest[i * 2u] = hex[digest[i] >> 4];
+			hex_digest[i * 2u + 1u] = hex[digest[i] & 15u];
+		}
+		hex_digest[64] = '\0';
+		printf("KWFEX_M2_FREETYPE_TEXT {\"glyphs\":16,\"ink_pixels\":%zu,"
+		       "\"advance_26_6\":%lld,\"sha256\":\"%s\","
+		       "\"missing_glyphs\":%u,\"blanks\":%u}\n",
+		       ink, (long long)(pen - ORIGIN * 64), hex_digest, missing, blanks);
+		fflush(stdout);
+	}
+	rc = 0;
+done:
+	free(canvas);
+	if (rc)
+		fprintf(stderr, "KWFEX_M2_FREETYPE_TEXT_ERROR\n");
+	return rc;
+}
+
 #ifdef M2_FT_BENCH_STOCK
 /* Linux initramfs entry for a statically linked stock x86 FreeType build.
  * The same m2_ft_bench object is linked with the thunk in the other guest. */
@@ -254,6 +352,8 @@ int main(void)
 	    FT_Set_Pixel_Sizes(face, 0, PIXEL_SIZE))
 		goto cleanup;
 	rc = m2_ft_bench(face);
+	if (!rc)
+		rc = m2_ft_text(face);
 
 cleanup:
 	if (file)

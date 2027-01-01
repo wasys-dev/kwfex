@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 const reference = JSON.parse(readFileSync('results/m2-freetype-live.json', 'utf8'));
 assert(reference.cleanHalt);
 const rows = [];
+let stockText;
 for (const stem of ['stock', 'live', 'single', 'single-ba', 'live-ba', 'stock-ba']) {
   const arm = stem.split('-')[0];
   const log = readFileSync('results/bench-ft-' + stem + '.log', 'utf8');
@@ -23,11 +24,20 @@ for (const stem of ['stock', 'live', 'single', 'single-ba', 'live-ba', 'stock-ba
   assert.equal(r.combined_sha256, reference.multiGlyph.combinedSha256);
   assert.equal(r.elapsed_ns.length, 5);
   assert(r.elapsed_ns.every(v => Number.isSafeInteger(v) && v > 0));
+  const text = json(/KWFEX_M2_FREETYPE_TEXT (\{.*\})/g);
+  assert.deepEqual([text.glyphs, text.missing_glyphs, text.blanks], [16, 1, 3]);
+  assert(text.ink_pixels > 0 && text.advance_26_6 > 0);
+  assert.match(text.sha256, /^[a-f0-9]{64}$/);
+  if (stem === 'stock') stockText = text;
+  assert.deepEqual(text, stockText, stem + ': rendered line differs from x86');
   if (arm === 'stock') {
+    assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_TEXT_THUNK_PASS/);
     assert.match(log, /KWFEX_M2_FREETYPE_BENCH_STOCK_PASS/);
     assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_(?:HOST_SUMMARY|BENCH_THUNK_PASS)/);
   } else {
     const single = arm === 'single';
+    assert(log.includes('KWFEX_M2_FREETYPE_TEXT_THUNK_PASS calls=16 op5=16 op4=' +
+      (single ? 0 : 16) + ' total_calls=464'));
     const t = json(/KWFEX_M2_FREETYPE_BENCH_THUNK_PASS (\{.*\})/g);
     assert.deepEqual([t.mode, t.primary_calls, t.primary_op5, t.primary_op4, t.secondary_calls],
       [single ? 'single_publish' : 'publish_render', 448, 448, single ? 0 : 448, 0]);
@@ -42,5 +52,5 @@ for (const stem of ['stock', 'live', 'single', 'single-ba', 'live-ba', 'stock-ba
 }
 const [a,b,c,d,e,f] = rows.map(r => r.medianNs);
 console.log(JSON.stringify({ scope: 'UP64 FT_Load_Char 64 glyphs after warmup, 5 rounds per VM, no per-call logging',
-  sha256: reference.multiGlyph.combinedSha256, halts: 6, rows,
+  sha256: reference.multiGlyph.combinedSha256, halts: 6, text: stockText, rows,
   stockOverSingle: [a/c, f/d], liveOverSingle: [b/c, e/d], stockOverLive: [a/b, f/e] }));

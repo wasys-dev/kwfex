@@ -13,6 +13,10 @@ extern "C" {
  * success and emits one KWFEX_M2_FREETYPE_BENCH JSON line. */
 int m2_ft_bench(FT_Face face);
 
+/* Independent text layout and grayscale composition, outside benchmark timing.
+ * The caller supplies a live 32-pixel face. */
+int m2_ft_text(FT_Face face);
+
 #ifdef __cplusplus
 }
 #endif
