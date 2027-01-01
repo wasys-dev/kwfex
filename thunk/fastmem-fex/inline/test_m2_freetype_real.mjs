@@ -86,7 +86,9 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
 
   for (const va of [VA_ARGS, VA_RET, VA_GEN, VA_CFACE, VA_OUT, VA_STR]) mapFn(va, 4096);
   mapFn(VA_FONT, Math.ceil(fontBytes.length / 4096) * 4096);
-  mapFn(VA_ARENA, ARENA_CAP);
+  /* The capacity exceeds the mapped output. NEW_MEMORY_FACE must not
+   * preflight (or fault in) the unused arena pages. */
+  mapFn(VA_ARENA, 4096);
   writeFn(VA_FONT, fontBytes);
 
   ok(ex.m2r_init_library(VA_OUT) === 0, `${label} init_library ok`);
@@ -117,6 +119,24 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
   writeFn(VA_GEN, genB);
   ok(ex.m2r_new_memory_face(VA_ARGS, 43n, VA_ARENA, ARENA_CAP, VA_OUT, VA_OUT + 8n) === -1,
     `${label} stale epoch=-1`);
+  if (dummyWritesFn) {
+    /* Face header fits at the end of page 0; only the name is on the
+     * protected page. No header, handle, or arena allocation may escape. */
+    const cross = 0x80_a550_0000n;
+    mapFn(cross, 4096, { write: true });
+    mapFn(cross + 4096n, 4096, { write: false });
+    const sentinel = Buffer.alloc(4096, 0x5a);
+    writeFn(cross, sentinel);
+    const outBefore = Buffer.from(readFn(VA_OUT, 16));
+    const usedBefore = ex.m2r_lmm_arena_used();
+    const allocsBefore = ex.m2r_lmm_alloc_count();
+    ok(ex.m2r_new_memory_face(VA_ARGS, 42n, cross + 4064n, 8192, VA_OUT, VA_OUT + 8n) === -5,
+      `${label} new face name on COW page rejected`);
+    ok(Buffer.from(readFn(cross, 4096)).equals(sentinel) &&
+       Buffer.from(readFn(VA_OUT, 16)).equals(outBefore) &&
+       ex.m2r_lmm_arena_used() === usedBefore && ex.m2r_lmm_alloc_count() === allocsBefore,
+      `${label} new face fault leaves outputs and arena cursor unchanged`);
+  }
   const nrc = ex.m2r_new_memory_face(VA_ARGS, 42n, VA_ARENA, ARENA_CAP, VA_OUT, VA_OUT + 8n);
   ok(nrc === 0, `${label} FT_New_Memory_Face ok (rc=${nrc})`);
 
@@ -124,6 +144,13 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
   const faceH = outB.readBigUInt64LE(0);
   const faceVa = outB.readBigUInt64LE(8);
   ok(faceH > 0xffffffffn && inArena(faceVa), `${label} face handle opaque & faceVa in Linux-MM arena`);
+  /* Glyph publication must also succeed while the rest of the arena is
+   * unmapped. The exact output for this glyph fits in the first page. */
+  ok(ex.m2r_load_char_publish(faceH, oracle.pixel_size, 65, VA_ARENA, ARENA_CAP, VA_OUT + 16n) === 0,
+    `${label} load into sparse arena ok`);
+  ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_ARENA, ARENA_CAP, VA_OUT + 176n) === 0,
+    `${label} render into sparse arena ok`);
+  mapFn(VA_ARENA + 4096n, ARENA_CAP - 4096);
 
   const faceB = Buffer.from(readFn(faceVa, 24));
   const numGlyphs = Number(faceB.readBigUInt64LE(0));
@@ -232,17 +259,24 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
     mapFn(VA_2P, 4096, { write: true, code: false });
     mapFn(VA_2P + 4096n, 4096, { write: false, code: false });
     writeFn(VA_2P, sentinel);
-    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_2P, 8192, VA_OUT + 176n) === -5,
+    /* Start 32 bytes before the boundary so the actual bitmap and slot
+     * writes cross it. Unused capacity must no longer cause a fault. */
+    const crossArena = VA_2P + 4064n;
+    const crossCap = 8192 - 4064;
+    const usedBefore = ex.m2r_lmm_arena_used(), allocsBefore = ex.m2r_lmm_alloc_count();
+    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, crossArena, crossCap, VA_OUT + 176n) === -5,
       `${label} 2-page render_glyph page1 COW_RO=-5`);
-    ok(ex.m2r_load_char_publish(faceH, oracle.pixel_size, 65, VA_2P, 8192, VA_OUT + 16n) === -5,
+    ok(ex.m2r_load_char_publish(faceH, oracle.pixel_size, 65, crossArena, crossCap, VA_OUT + 16n) === -5,
       `${label} 2-page load_char page1 COW_RO=-5`);
     ok(ex.m2r_bench_render_batch(faceH, 32, 32, 64, VA_2P, 8192) === -5,
       `${label} 2-page batch64 page1 COW_RO=-5`);
     ok(Buffer.from(readFn(VA_2P, 4096)).equals(sentinel),
       `${label} 2-page page0 ZERO bytes mutated before COW restart`);
+    ok(ex.m2r_lmm_arena_used() === usedBefore && ex.m2r_lmm_alloc_count() === allocsBefore,
+      `${label} fault leaves arena cursor and allocation count unchanged`);
     /* Simulate Linux MM resolving COW on page 1 -> retry succeeds cleanly! */
     mapFn(VA_2P + 4096n, 4096, { write: true, code: false });
-    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_2P, 8192, VA_OUT + 176n) === 0,
+    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, crossArena, crossCap, VA_OUT + 176n) === 0,
       `${label} 2-page render_glyph retry after COW ok`);
     const retryBytes = ex.m2r_bench_render_batch(faceH, 32, 32, 64, VA_2P, 8192);
     ok(retryBytes > 0, `${label} 2-page batch64 retry after COW ok (${retryBytes}B)`);
@@ -250,7 +284,7 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
     mapFn(VA_2PC, 4096, { write: true, code: false });
     mapFn(VA_2PC + 4096n, 4096, { write: true, code: true });
     writeFn(VA_2PC, sentinel);
-    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_2PC, 8192, VA_OUT + 176n) === -6,
+    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_2PC + 4064n, crossCap, VA_OUT + 176n) === -6,
       `${label} 2-page render_glyph page1 CODE_FLAG=-6`);
     ok(Buffer.from(readFn(VA_2PC, 4096)).equals(sentinel),
       `${label} 2-page code_flag page0 ZERO bytes mutated`);
@@ -521,6 +555,7 @@ if (w64Path) {
     const end = start + BigInt(n);
     let p = start & ~PAGE_MASK;
     while (p < end) {
+      if (!lmm.has(p)) return -1;
       if (roPages.has(p)) return -5;
       p += 4096n;
     }
@@ -546,6 +581,7 @@ if (w64Path) {
   };
   let w64Inst;
   let w64Reads = 0, w64Writes = 0;
+  let watchedFontBase = 0n, watchedFontBytes = 0;
   const stubImp = {
     kwfex_guestva_raw: {
       preflight_read_span: () => 0,
@@ -568,6 +604,8 @@ if (w64Path) {
           nextPva += 4096n;
           pages++;
         }
+        if (watchedFontBase && cur >= watchedFontBase &&
+            cur < watchedFontBase + BigInt(fontBytes.length)) watchedFontBytes += span;
         new DataView(w64Inst.exports.memory.buffer).setBigUint64(Number(outOffPtr), off0, true);
         return span;
       },
@@ -600,7 +638,7 @@ if (w64Path) {
   const VA_C = 0x80_a700_0000n, VA_CF = 0x80_a710_0000n, VA_CA = 0x80_a720_0000n;
   for (const va of [VA_C, VA_C + 4096n]) ensurePage(va);
   mapRange(VA_CF, Math.ceil(fontBytes.length / 4096) * 4096);
-  mapRange(VA_CA, 65536);
+  mapRange(VA_CA, 4096);
   writeFn(VA_CF, fontBytes);
   w64Reads = 0; w64Writes = 0;
   ok(w64Ex.m2r_init_library(VA_C) === 0, "wasm64 slice-count init ok");
@@ -610,8 +648,17 @@ if (w64Path) {
   writeFn(VA_C + 96n, Buffer.alloc(16));
   const a2 = Buffer.alloc(32); a2.writeBigUInt64LE(libH2, 0); a2.writeBigUInt64LE(VA_C + 64n, 8); a2.writeBigUInt64LE(VA_C + 96n, 16); a2.writeBigUInt64LE(VA_C + 128n, 24);
   writeFn(VA_C + 160n, a2);
+  watchedFontBase = VA_CF;
+  roPages.add(VA_CA);
+  ok(w64Ex.m2r_new_memory_face(VA_C + 160n, 1n, VA_CA, 65536, VA_C, VA_C + 8n) === -5,
+    "wasm64 blocked face output rejected");
+  ok(watchedFontBytes === 0, "wasm64 blocked face output checked before font copy");
+  roPages.delete(VA_CA);
   const r0 = w64Reads;
   ok(w64Ex.m2r_new_memory_face(VA_C + 160n, 1n, VA_CA, 65536, VA_C, VA_C + 8n) === 0, "wasm64 slice-count face ok");
+  ok(watchedFontBytes === fontBytes.length, "wasm64 font copied exactly once");
+  watchedFontBase = 0n;
+  mapRange(VA_CA + 4096n, 65536 - 4096);
   const coldFaceReads = w64Reads - r0;
   const fH2 = Buffer.from(readFn(VA_C, 8)).readBigUInt64LE(0);
   const r1 = w64Reads, w1 = w64Writes;
