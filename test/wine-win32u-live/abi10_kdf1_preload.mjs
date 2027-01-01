@@ -24,7 +24,7 @@ if (timingOnly) {
 
 // The control and candidate share the same KPF1 host and Wine probe. The
 // timing checks prohibit the KPF1 host's optional exit snapshot.
-const { setProbeStartListener, startSolidProbe } = await import("./abi10_vtable_m1_preload.mjs");
+const { setProbeStartListener, startSolidProbe, takeStagedCounts } = await import("./abi10_vtable_m1_preload.mjs");
 
 const primitives = globalThis.__kwfexFastmemHost;
 const c1Bytes = readFileSync(process.env.KDF1_C1_WASM);
@@ -86,6 +86,7 @@ globalThis.__kwfexFastmemHost = {
     setAutoSplitOnFirstBlend(start) {
       if (start) {
         commits = primitiveCalls = 0;
+        takeStagedCounts();
         captureBase = driver.captureCount();
         linkedBase = driver.linkedCount();
         reusedBase = driver.reusedCount();
@@ -95,7 +96,8 @@ globalThis.__kwfexFastmemHost = {
       const capturedCalls = driver.captureCount() - captureBase;
       const linkedCalls = driver.linkedCount() - linkedBase;
       const reusedCalls = driver.reusedCount() - reusedBase;
-      writeFileSync(path, JSON.stringify({ label, commits, primitiveCalls, capturedCalls, linkedCalls, reusedCalls }));
+      writeFileSync(path, JSON.stringify({ label, commits, primitiveCalls, capturedCalls, linkedCalls, reusedCalls,
+        ...takeStagedCounts() }));
       reusedBase += reusedCalls;
       linkedBase += linkedCalls;
       captureBase += capturedCalls;

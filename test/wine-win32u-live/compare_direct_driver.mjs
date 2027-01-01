@@ -82,8 +82,8 @@ const halt = arm => {
   return e;
 };
 const halts = { v_stock: halt("v_stock") }, evidence = {}, timings = {}, atlasTimings = {};
-for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "reuse_a", "selective_a", "selective_b",
-  "reuse_b", "linked_b", "capture_b", "direct_b", "kdf1_b", "kpf1_b"]) {
+for (const arm of ["kpf1_a", "staged_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "reuse_a", "selective_a", "selective_b",
+  "reuse_b", "linked_b", "capture_b", "direct_b", "kdf1_b", "staged_b", "kpf1_b"]) {
   halts[arm] = halt(arm);
   assert.doesNotMatch(text(arm + ".log"), /KDF1_LIVE_(COMMIT|PF|ERROR)|KDF1 dispatch failed|KPF1 timing dispatch failed/);
   const stats = JSON.parse(text(arm + "-stats.json"));
@@ -94,6 +94,14 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "reu
   const isLinked = arm.startsWith("linked_");
   const isReuse = arm.startsWith("reuse_");
   const isSelective = arm.startsWith("selective_");
+  const isStaged = arm.startsWith("staged_");
+  assert(Number.isSafeInteger(stats.stagedSingle) && Number.isSafeInteger(stats.stagedPair) &&
+    stats.stagedSingle >= 0 && stats.stagedPair >= 0, arm + " staged counters");
+  if (isStaged) {
+    // These count successful C1 commits using validated rectangle snapshots.
+    assert(stats.stagedSingle >= 1094 && stats.stagedPair >= 136 &&
+      stats.stagedSingle + stats.stagedPair <= stats.primitiveCalls, arm + " staged coverage");
+  } else assert.deepEqual([stats.stagedSingle, stats.stagedPair], [0, 0], arm + " unexpected staged route");
   const isCapture = isLinked || isReuse || arm.startsWith("capture_");
   assert(Number.isSafeInteger(stats.linkedCalls) && (isSelective ? stats.linkedCalls === 142 : (isLinked || isReuse)
     ? stats.linkedCalls >= 1094 && stats.capturedCalls - stats.linkedCalls >= 136
@@ -116,7 +124,7 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "reu
     (isSelective ? stats.capturedCalls === 142 : isCapture ? stats.capturedCalls >= 1230 : stats.capturedCalls === 0),
     arm + " Wasm capture coverage " + stats.capturedCalls);
   console.error("WINE_DRIVER_ROUTE", arm, JSON.stringify({
-    kdf1: stats.commits, primitive: stats.primitiveCalls, accepted,
+    kdf1: stats.commits, primitive: stats.primitiveCalls, stagedSingle: stats.stagedSingle, stagedPair: stats.stagedPair, accepted,
     direct: stderr.match(/Z2_DRIVER_DIRECT_COUNTERS .*/g) ?? [],
   }));
   if (isSelective) {
@@ -127,7 +135,7 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "reu
   } else if (!isDirect) {
     // The 14 rows account for 1088 submissions. The 4 shifted operations
     // and both 69-call atlas rows must stay in Wasm even on the controls.
-    if (arm.startsWith("kpf1_")) assert(stats.commits === 0 && stats.primitiveCalls >= 1230, arm + " primitive coverage");
+    if (arm.startsWith("kpf1_") || isStaged) assert(stats.commits === 0 && stats.primitiveCalls >= 1230, arm + " primitive coverage");
     else assert(stats.commits >= 1088 && stats.primitiveCalls >= 142, arm + " replay coverage");
     assert(Math.max(...accepted) >= 1230, arm + " guest coverage");
     assert.doesNotMatch(stderr, /Z2_DRIVER_DIRECT_COUNTERS/);
@@ -137,6 +145,7 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "reu
   }
   evidence[arm] = { kdf1Commits: stats.commits, m1PrimitiveCalls: stats.primitiveCalls, totalCommits: stats.commits + stats.primitiveCalls,
     linkedCalls: stats.linkedCalls, reusedCalls: stats.reusedCalls, capturedCalls: stats.capturedCalls,
+    stagedSingle: stats.stagedSingle, stagedPair: stats.stagedPair,
     sourceOffsetCalls: offsets[0] ?? 0, blendOffsetCalls: blends[0] ?? 0,
     independentSourceCalls: geometry[0] ?? 0, m1GuestAccepted: accepted,
     direct: isDirect ? directCounters(arm, stderr, isSelective) : null };
@@ -161,6 +170,8 @@ const rows = keys.map(key => {
     linkedOverReuseAB: ms.linked_a / ms.reuse_a, linkedOverReuseBA: ms.linked_b / ms.reuse_b,
     primitiveOverReuseAB: ms.kpf1_a / ms.reuse_a, primitiveOverReuseBA: ms.kpf1_b / ms.reuse_b,
     stockOverReuseAB: stockMs / ms.reuse_a, stockOverReuseBA: stockMs / ms.reuse_b,
+    primitiveOverStagedAB: ms.kpf1_a / ms.staged_a, primitiveOverStagedBA: ms.kpf1_b / ms.staged_b,
+    stockOverStagedAB: stockMs / ms.staged_a, stockOverStagedBA: stockMs / ms.staged_b,
     primitiveOverSelectiveAB: ms.kpf1_a / ms.selective_a, primitiveOverSelectiveBA: ms.kpf1_b / ms.selective_b,
     linkedOverSelectiveAB: ms.linked_a / ms.selective_a, linkedOverSelectiveBA: ms.linked_b / ms.selective_b,
     directSlowerAB: speedupAB < 1, directSlowerBA: speedupBA < 1 };
@@ -177,6 +188,8 @@ const atlasRows = atlasOps.map(op => {
     linkedOverReuseAB: ms.linked_a / ms.reuse_a, linkedOverReuseBA: ms.linked_b / ms.reuse_b,
     primitiveOverReuseAB: ms.kpf1_a / ms.reuse_a, primitiveOverReuseBA: ms.kpf1_b / ms.reuse_b,
     stockOverReuseAB: stockMs / ms.reuse_a, stockOverReuseBA: stockMs / ms.reuse_b,
+    primitiveOverStagedAB: ms.kpf1_a / ms.staged_a, primitiveOverStagedBA: ms.kpf1_b / ms.staged_b,
+    stockOverStagedAB: stockMs / ms.staged_a, stockOverStagedBA: stockMs / ms.staged_b,
     primitiveOverSelectiveAB: ms.kpf1_a / ms.selective_a, primitiveOverSelectiveBA: ms.kpf1_b / ms.selective_b,
     linkedOverSelectiveAB: ms.linked_a / ms.selective_a, linkedOverSelectiveBA: ms.linked_b / ms.selective_b,
     stockOverPrimitiveAB: stockMs / ms.kpf1_a, stockOverPrimitiveBA: stockMs / ms.kpf1_b,
@@ -185,5 +198,16 @@ const atlasRows = atlasOps.map(op => {
     stockOverLinkedAB: stockMs / ms.linked_a, stockOverLinkedBA: stockMs / ms.linked_b,
     stockOverSelectiveAB: stockMs / ms.selective_a, stockOverSelectiveBA: stockMs / ms.selective_b };
 });
-console.log(JSON.stringify({ scope: "Wine PE route QPC, four batches of 16 after four warmups; speedup = replay / direct. Counters prove routing, not speed.",
-  halts, evidence, rows, atlasRows }));
+const range = values => ({ min: Math.min(...values), max: Math.max(...values), slower: values.filter(v => v < 1).length });
+const stagedSummary = {
+  cases: Object.fromEntries(["AB", "BA"].map(order => [order, {
+    primitiveOverStaged: range(rows.map(r => r["primitiveOverStaged" + order])),
+    stockOverStaged: range(rows.map(r => r["stockOverStaged" + order])),
+  }])),
+  atlas: atlasRows.map(r => ({ op: r.op, primitiveOverStagedAB: r.primitiveOverStagedAB,
+    primitiveOverStagedBA: r.primitiveOverStagedBA, stockOverStagedAB: r.stockOverStagedAB,
+    stockOverStagedBA: r.stockOverStagedBA })),
+};
+console.error("WINE_DRIVER_STAGED_SUMMARY", JSON.stringify(stagedSummary));
+console.log(JSON.stringify({ scope: "Wine PE route QPC, four batches of 16 after four warmups; ratios are baseline / candidate. Counters prove routing, not speed.",
+  halts, evidence, rows, atlasRows, stagedSummary }));

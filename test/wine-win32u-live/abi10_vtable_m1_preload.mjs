@@ -64,6 +64,19 @@ const disp = createMultiOpResidentDispatcher({
   requireWriteProbe: isUpstreamC1,
 });
 
+// KPF1 already checks and copies the rectangle list into the kernel stage.
+// In the paired experiment, consume that snapshot before the next kernel
+// call. The C1 entry still preflights every guest pixel read and write.
+const stageRects = process.env.KPF1_STAGE_RECTS === "1";
+if (stageRects && (!isUpstreamC1 || !disp.supportsLocalRects))
+  throw new Error("KPF1 staged rectangles require the C1 local rectangle entry");
+let stagedSingle = 0, stagedPair = 0;
+export function takeStagedCounts() {
+  const counts = { stagedSingle, stagedPair };
+  stagedSingle = stagedPair = 0;
+  return counts;
+}
+
 const trace = {
   pixelStagingBytes: 0,
   metadataCopyBytes: 0,
@@ -518,8 +531,10 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     // It performs whole-request atomic multi-rect preflight inside Wasm before the
     // first pixel store, returning -5/-6/-1 (fault) or 1 (pre-accept unsupported).
     if (req.numRects > 1) trace.multiRectCalls++;
+    const stagedRects = stageRects && req.rectsVa !== 0n && (req.numRects === 1 || req.numRects === 2)
+      ? rdv : undefined;
     const r = isUpstreamC1
-      ? disp.dispatchC1Kpf1({ kernel, memory, cpu, reqBytes: cachedC1ReqCopy }, copyMeasure)
+      ? disp.dispatchC1Kpf1({ kernel, memory, cpu, reqBytes: cachedC1ReqCopy, stagedRects }, copyMeasure)
       : disp.dispatchOp({ kernel, memory, cpu, opId: 38, args: [u64(a1)] }, copyMeasure);
     if (r.requiredPageFault) {
       trace.pageFaultUnwinds++;
@@ -607,6 +622,10 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       finalStatus = r.status;
     } else if (r.status === KWFEX_WINE_BLEND_OK) {
       finalStatus = KWFEX_WINE_BLEND_OK;
+      if (stagedRects) {
+        if (req.numRects === 1) stagedSingle++;
+        else stagedPair++;
+      }
       if (req.op === KWFEX_DIB_OP_SOLID_RECTS) trace.slotCommits.solid_rects++;
       else if (req.op === KWFEX_DIB_OP_COPY_RECT) {
         const isOverlap = (req.flags & KWFEX_DIB_FLAG_OVERLAP) !== 0 || req.dst.bitsVa === req.src.bitsVa;

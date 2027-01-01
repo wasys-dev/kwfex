@@ -351,15 +351,41 @@ export function createMultiOpResidentDispatcher({
   let cachedPrivU8 = null;
   let cachedPrivDv = null;
 
-  function dispatchC1Kpf1({ kernel, memory, cpu, reqBytes, localRects, bindLinkedPixel,
+  function dispatchC1Kpf1({ kernel, memory, cpu, reqBytes, localRects, stagedRects, bindLinkedPixel,
     reqPtr = 4096n, statusPtr = 4304n }, copyBucket = null) {
     assert.equal(inFlight, false, "reentrant multi-op dispatch forbidden");
     inFlight = true;
     try {
       let localArgs = null;
+      let stagedCount = 0;
+      let r0l = 0, r0t = 0, r0r = 0, r0b = 0, r1l = 0, r1t = 0, r1r = 0, r1b = 0;
       if (bindLinkedPixel !== undefined && (typeof bindLinkedPixel !== "function" || !supportsLocalRects ||
-          reqBytes !== undefined || localRects !== undefined || reqPtr !== 4096n || statusPtr !== 4304n)) {
+          reqBytes !== undefined || localRects !== undefined || stagedRects !== undefined ||
+          reqPtr !== 4096n || statusPtr !== 4304n)) {
         throw new TypeError("C1_LINK_CONTRACT");
+      }
+      if (stagedRects !== undefined) {
+        if (!supportsLocalRects) throw new Error("C1_LOCAL_RECTS_UNSUPPORTED");
+        if (localRects !== undefined || !(reqBytes instanceof Uint8Array) || reqBytes.byteLength !== 192 ||
+            !(stagedRects instanceof DataView) || (stagedRects.byteLength !== 16 && stagedRects.byteLength !== 32)) {
+          throw new TypeError("C1_STAGED_RECTS_CONTRACT");
+        }
+        stagedCount = stagedRects.byteLength / 16;
+        const headerCount = (reqBytes[16] | reqBytes[17] << 8 | reqBytes[18] << 16 | reqBytes[19] << 24) >>> 0;
+        const rectsPtr = reqBytes[32] | reqBytes[33] | reqBytes[34] | reqBytes[35] |
+          reqBytes[36] | reqBytes[37] | reqBytes[38] | reqBytes[39];
+        if (headerCount !== stagedCount || rectsPtr === 0) throw new TypeError("C1_STAGED_RECTS_HEADER");
+        // Snapshot the checked guest copy before entering the kernel or Wasm.
+        r0l = stagedRects.getInt32(0, true);
+        r0t = stagedRects.getInt32(4, true);
+        r0r = stagedRects.getInt32(8, true);
+        r0b = stagedRects.getInt32(12, true);
+        if (stagedCount === 2) {
+          r1l = stagedRects.getInt32(16, true);
+          r1t = stagedRects.getInt32(20, true);
+          r1r = stagedRects.getInt32(24, true);
+          r1b = stagedRects.getInt32(28, true);
+        }
       }
       if (localRects !== undefined) {
         if (!supportsLocalRects) throw new Error("C1_LOCAL_RECTS_UNSUPPORTED");
@@ -408,8 +434,9 @@ export function createMultiOpResidentDispatcher({
       getInstance(currentActive);
       const ex = cachedExports;
       const fn = bindLinkedPixel ? bindLinkedPixel(ex) :
-        localArgs ? ex.kwfex_wine_dib_prim_local_v1 : cachedResolved[39];
-      if (localArgs && typeof fn !== "function") throw new Error("C1_LOCAL_RECTS_EXPORT_MISSING");
+        (localArgs || stagedCount) ? ex.kwfex_wine_dib_prim_local_v1 : cachedResolved[39];
+      if ((localArgs || stagedCount) && typeof fn !== "function") throw new Error("C1_LOCAL_RECTS_EXPORT_MISSING");
+      if (stagedCount && !(ex.memory instanceof WebAssembly.Memory)) throw new Error("C1_STAGED_RECTS_MEMORY_MISSING");
       if (!fn || !(ex.memory instanceof WebAssembly.Memory)) {
         finishCopyDispatch(copyBucket, kernel, probeStart, false, false);
         return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, requiredPageFault: false, returned: -1 };
@@ -424,6 +451,12 @@ export function createMultiOpResidentDispatcher({
       const reqOff = Number(reqPtr);
       const statusOff = Number(statusPtr);
       if (!bindLinkedPixel) cachedPrivU8.set(reqBytes, reqOff);
+      if (stagedCount) {
+        // Validate the copied header too; only the private copy loses the guest pointer.
+        if (cachedPrivDv.getUint32(reqOff + 16, true) !== stagedCount ||
+            cachedPrivDv.getBigUint64(reqOff + 32, true) === 0n) throw new TypeError("C1_STAGED_RECTS_HEADER");
+        cachedPrivDv.setBigUint64(reqOff + 32, 0n, true);
+      }
       cachedPrivDv.setInt32(statusOff, 0x7fffffff, true);
       if (cachedHasResetFault) ex.kwfex_guestva_reset_fault();
       if (cachedHasResetStats) ex.kwfex_inline_reset_stats();
@@ -436,7 +469,8 @@ export function createMultiOpResidentDispatcher({
           if (bind !== null) ex.kwfex_inline_bind_tlb(bind.rBase, bind.wBase, 1);
           else ex.kwfex_inline_bind_tlb(0n, 0n, 0);
         }
-        returned = localArgs ? fn(reqPtr, statusPtr, ...localArgs) | 0 : fn(reqPtr, statusPtr) | 0;
+        returned = stagedCount ? fn(reqPtr, statusPtr, r0l, r0t, r0r, r0b, r1l, r1t, r1r, r1b) | 0 :
+          localArgs ? fn(reqPtr, statusPtr, ...localArgs) | 0 : fn(reqPtr, statusPtr) | 0;
       } finally {
         if (cachedCanBind) ex.kwfex_inline_unbind_tlb();
         st.wasmMs += performance.now() - t0;
@@ -454,7 +488,7 @@ export function createMultiOpResidentDispatcher({
         return { status: KWFEX_WINE_BLEND_ERR_GUEST_FAULT, requiredPageFault: true, returned };
       }
       let guardReason = null;
-      if (!bindLinkedPixel && !localArgs && (status === 1 || status === 2) && typeof ex.kwfex_c1_m1_dispatch_guard_v1 === "function") {
+      if (!bindLinkedPixel && !localArgs && !stagedCount && (status === 1 || status === 2) && typeof ex.kwfex_c1_m1_dispatch_guard_v1 === "function") {
         guardReason = ex.kwfex_c1_m1_dispatch_guard_v1(reqPtr) | 0;
       }
       if (status === KWFEX_WINE_BLEND_OK) st.commits++;
