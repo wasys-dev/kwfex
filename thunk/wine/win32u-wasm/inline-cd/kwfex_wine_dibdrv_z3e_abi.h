@@ -95,7 +95,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_CONVOLVE_3X3_32    = 50, /* convolve_3x3_sharpen_edge_32_bsc: v128 3x3 kernel, aux[0]=mode(0=sharpen,1=emboss,2=sobel), 3-row ring */
   KWFEX_DIBDRV_OP_EXT_COLOR_KEY_ALPHA_32 = 51, /* color_key_alpha_blend_32_bsc: v128 color-key + alpha blend, color_or_alpha=key, reserved0=ca, aux[0]=use_sa(0|1) */
   KWFEX_DIBDRV_OP_EXT_LUT_GAMMA_32       = 52, /* lut_gamma_curves_32_bsc: 3x256B R/G/B LUT (mask_va), aux[0]=alpha_mode(0=src,1=dst,2=0xff), alias-safe in-place */
-  KWFEX_DIBDRV_OP_EXT_RADIAL_GRAD_32     = 53  /* radial_gradient_32_bsc: v128 f32x4 2-stop radial gradient, ca=inner, res0=outer, aux[0..2]=cx,cy,radius */
+  KWFEX_DIBDRV_OP_EXT_RADIAL_GRAD_32     = 53, /* radial_gradient_32_bsc: v128 f32x4 2-stop radial gradient, ca=inner, res0=outer, aux[0..2]=cx,cy,radius */
+  KWFEX_DIBDRV_OP_EXT_CONVERT_32_TO_555  = 54, /* convert_32_to_16_555_bsc: v128 8-px XRGB8888->RGB555 (0RRRRRGGGGGBBBBB), 1:2 dual-cursor */
+  KWFEX_DIBDRV_OP_EXT_PORTER_DUFF_32     = 55  /* porter_duff_modes_32_bsc: v128 premul BGRA8888 Porter-Duff, aux[0]=0:SRC_IN,1:DST_IN,2:SRC_OUT,3:DST_OUT,4:SRC_ATOP,5:XOR */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */

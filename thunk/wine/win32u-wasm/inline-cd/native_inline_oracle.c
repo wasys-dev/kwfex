@@ -1586,6 +1586,62 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 45u && req.num_rects == 1u) {
+    /* Exact 32bpp XRGB8888 -> 16bpp RGB555 (0RRRRRGGGGGBBBBB) oracle
+     * (matching convert_32_to_16_555_bsc / op 54). */
+    const int w = req.dst.width, h = req.dst.height;
+    if (w <= 0 || h <= 0) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        uint16_t *d16 = (uint16_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t p = s32[x];
+          d16[x] = (uint16_t)(((p >> 9) & 0x7c00u) | ((p >> 6) & 0x03e0u) | ((p >> 3) & 0x001fu));
+        }
+      }
+    }
+  }
+  else if (req.variant == 46u && req.num_rects == 1u) {
+    /* Exact premultiplied BGRA8888 Porter-Duff oracle (matching porter_duff_modes_32_bsc / op 55):
+     *   sca=mode (0:SRC_IN, 1:DST_IN, 2:SRC_OUT, 3:DST_OUT, 4:SRC_ATOP, 5:XOR). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int mode = (int)req.source_constant_alpha;
+    if (w <= 0 || h <= 0 || mode < 0 || mode > 5) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t sp = s32[x];
+          const uint32_t dp = d32[x];
+          const uint32_t sa = (sp >> 24) & 0xffu;
+          const uint32_t da = (dp >> 24) & 0xffu;
+          uint32_t fs = 0u, fd = 0u;
+          if (mode == 0) { fs = da; }
+          else if (mode == 1) { fd = sa; }
+          else if (mode == 2) { fs = 255u - da; }
+          else if (mode == 3) { fd = 255u - sa; }
+          else if (mode == 4) { fs = da; fd = 255u - sa; }
+          else { fs = 255u - da; fd = 255u - sa; }
+          uint32_t out = 0u;
+          for (int c = 0; c < 4; ++c) {
+            const int sh = c * 8;
+            uint32_t sum = ((sp >> sh) & 0xffu) * fs + ((dp >> sh) & 0xffu) * fd;
+            if (sum > 65535u) { sum = 65535u; }
+            uint32_t t = sum + 127u;
+            if (t > 65535u) { t = 65535u; }
+            uint32_t v = ((t + 1u) + (t >> 8)) >> 8;
+            if (v > 255u) { v = 255u; }
+            out |= (v << sh);
+          }
+          d32[x] = out;
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
