@@ -21,9 +21,9 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createKdf1DriverBridge } from "./kdf1_driver_host_bridge.mjs";
 
-const [wasmPath, primsWasmPath, zcUp64Path, contractPath, nativeOraclePath, reportOut] = process.argv.slice(2);
+const [wasmPath, primsWasmPath, zcUp64Path, contractPath, nativeOraclePath, reportOut, c1WasmPath, c1ProvPath] = process.argv.slice(2);
 if (!reportOut) {
-  throw new Error("usage: test_dibdrv_driver_wasm64.mjs <driver_wasm64.wasm> <full_prims_wasm64.wasm> <zc_up64_c2.wasm> <12cb_contract.json> <dibdrv_oracle_gcc> <report.json>");
+  throw new Error("usage: test_dibdrv_driver_wasm64.mjs <driver_wasm64.wasm> <full_prims_wasm64.wasm> <zc_up64_c2.wasm> <12cb_contract.json> <dibdrv_oracle_gcc> <report.json> [c1_auto_simd_up64.wasm] [c1_provenance.json]");
 }
 
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
@@ -612,7 +612,193 @@ let hybridProof;
   wasmPlugBridge.destroy();
   checks += 5;
 
-  hybridProof = { physdevInMem0: true, physdevMem0Addr: `0x${pdevAddr.toString(16)}`, zeroMem0PointerEscape: true, kpf1Bytes: 192, kdf1Bytes: 128, kdf1OpsVerified: kdfOpResults, kdf1BridgeStats: bStats, overlapBitBltDirs: ["down_right", "up_left"], stretchBltScaleBehavior: "dibdrv_PutImage_returns_ERROR_TRANSFORM_NOT_SUPPORTED_per_upstream_bitblt_c_1007", clipped3RectKpf1: true, fragmentedPfn: true, stagingBuffers: 0, scene7opLmmCommits: lmmCommits, scene7opLmmShaExact: true, mem0DstZeroed: true, faultGuards: ["COW_RO=-5", "code_flag=-6"], driverLogicProvenance: "compiled_upstream_wine_11_0_dibdrv_6_tus", mem1PixelArithmeticProvenance: "h3_mem1_bridge_arithmetic" };
+  /* END-TO-END 100% COMPILED UPSTREAM WINE C COMPOSITION (#8136):
+   * compiled upstream Wine 11.0 dib_driver (6/6 TUs) -> KPF1 192B -> C1 LLVM auto-FastMem
+   * wine-m1-vtable-auto-simd-up64.wasm (i16x8, pixel_math_changes=0) -> fragmented mem1 PFNs! */
+  let c1E2e = null;
+  if (c1WasmPath && c1ProvPath) {
+    const c1Bytes = readFileSync(c1WasmPath);
+    const c1WasmSha = sha256(c1Bytes);
+    const c1ProvRaw = JSON.parse(readFileSync(c1ProvPath, "utf8"));
+    const c1ProvLabel = `c1_llvm_auto_fastmem:wasm=${c1WasmSha}:export=kwfex_wine_dib_prim_dispatch_v1`;
+    const c1Mod = new WebAssembly.Module(c1Bytes);
+    const c1FnImps = WebAssembly.Module.imports(c1Mod).filter((i) => i.kind === "function");
+    assert.equal(c1FnImps.length, 12, `C1 auto-SIMD Wasm must have exact 12 imports, got ${c1FnImps.length}`);
+    let c1Status = 0, c1LoadCalls = 0, c1StoreCalls = 0;
+    const readMem1Num = (va, n) => {
+      const a = BigInt.asUintN(64, BigInt(va));
+      const p = pages.get(a & ~MASK);
+      if (!p) { c1Status = 1; return 0n; }
+      fillTlb(a & ~MASK, false); c1Status = 0;
+      const u8 = new Uint8Array(mem.buffer);
+      let out = 0n;
+      for (let i = 0; i < n; i++) {
+        const cur = a + BigInt(i);
+        const cp = pages.get(cur & ~MASK);
+        if (!cp) { c1Status = 1; return 0n; }
+        out |= BigInt(u8[Number(cp.off + (cur & MASK))]) << BigInt(i * 8);
+      }
+      return out;
+    };
+    const writeMem1Num = (va, n, val) => {
+      const a = BigInt.asUintN(64, BigInt(va));
+      const p = pages.get(a & ~MASK);
+      if (!p) { c1Status = 1; return 1; }
+      if (p.cowRo) { c1Status = 5; return 5; }
+      if (p.codeMarked) { c1Status = 6; return 6; }
+      const u8 = new Uint8Array(mem.buffer), v = BigInt.asUintN(64, BigInt(val));
+      for (let i = 0; i < n; i++) {
+        const cur = a + BigInt(i);
+        const cp = pages.get(cur & ~MASK);
+        if (!cp) { c1Status = 1; return 1; }
+        if (cp.cowRo) { c1Status = 5; return 5; }
+        if (cp.codeMarked) { c1Status = 6; return 6; }
+        u8[Number(cp.off + (cur & MASK))] = Number((v >> BigInt(i * 8)) & 0xffn);
+      }
+      fillTlb(a & ~MASK, true); c1Status = 0; return 0;
+    };
+    const c1Ex = new WebAssembly.Instance(c1Mod, {
+      kwfex_guestva_backing: { mem },
+      kwfex_guestva: {
+        tlb_r_base: () => tlbR,
+        tlb_w_base: () => tlbW,
+        tlb_valid: () => 1,
+        last_status: () => c1Status,
+        load_u8:  (va) => { c1LoadCalls++; return Number(readMem1Num(va, 1)); },
+        load_u16: (va) => { c1LoadCalls++; return Number(readMem1Num(va, 2)); },
+        load_u32: (va) => { c1LoadCalls++; return Number(readMem1Num(va, 4)); },
+        load_u64: (va) => { c1LoadCalls++; return readMem1Num(va, 8); },
+        store_u8:  (va, v) => { c1StoreCalls++; return writeMem1Num(va, 1, v); },
+        store_u16: (va, v) => { c1StoreCalls++; return writeMem1Num(va, 2, v); },
+        store_u32: (va, v) => { c1StoreCalls++; return writeMem1Num(va, 4, v); },
+        store_u64: (va, v) => { c1StoreCalls++; return writeMem1Num(va, 8, v); },
+      },
+    }).exports;
+    assert.equal(typeof c1Ex.kwfex_wine_dib_prim_dispatch_v1, "function", "C1 missing kwfex_wine_dib_prim_dispatch_v1");
+    const c1ReqPtr = 4096n, c1StatusPtr = 4304n;
+    const c1DispatchKpf1 = (rqBytes, rcsBytes, n) => {
+      const rq = Buffer.from(rqBytes);
+      if (n > 0) {
+        wBytes(RECTS_VA, rcsBytes);
+        rq.writeBigUInt64LE(RECTS_VA, 32);
+      }
+      rq.copy(Buffer.from(c1Ex.memory.buffer), Number(c1ReqPtr));
+      new DataView(c1Ex.memory.buffer).setInt32(Number(c1StatusPtr), 0x7fffffff, true);
+      const ret = c1Ex.kwfex_wine_dib_prim_dispatch_v1(c1ReqPtr, c1StatusPtr) | 0;
+      const st = new DataView(c1Ex.memory.buffer).getInt32(Number(c1StatusPtr), true);
+      return ret === 0 ? 0 : (st !== 0 ? st : ret);
+    };
+    const c1Bridge = createKdf1DriverBridge({
+      driverWasmBytes: wasmBytes,
+      kpf1Dispatcher: {
+        mode: "c1_llvm_auto_fastmem",
+        provenance: c1ProvLabel,
+        dispatch: c1DispatchKpf1,
+      },
+    });
+    const c1DstPtr0 = c1Bridge.getMeta().mem0DstPtr;
+    const c1OpsOk = [];
+    for (const [opName, op, l, t, r, b, rop, penCr, brCr, ca, af] of [
+      ["PATBLT",     1,  4,  4, 60, 52, 0x00f00021, 0,          0x00563412, 0,   0],
+      ["ALPHABLEND", 2,  8,  8, 56, 48, 0,          0,          0,          191, 1],
+      ["STRETCHBLT", 3, 12,  8, 52, 44, 0x00cc0020, 0,          0,          0,   0],
+      ["BITBLT",     4,  4, 12, 48, 56, 0x00cc0020, 0,          0,          0,   0],
+      ["RECTANGLE",  5,  6,  6, 54, 46, 0,          0x00332211, 0x00ccbbaa, 0,   0],
+      ["LINETO",     6,  4,  4, 58, 58, 0,          0x001122ee, 0,          0,   0],
+    ]) {
+      zeroBuf.copy(Buffer.from(c1Bridge.getExports().memory.buffer), c1DstPtr0);
+      wBytes(DST_VA, kdfInit); wBytes(SRC_VA, kdfSrc);
+      const rc = c1Bridge.dispatch({ op: opName, dstVa: DST_VA, srcVa: SRC_VA, w: HW, h: HH, stride: HST, l, t, r, b, rop, penColorref: penCr, brushColorref: brCr, constAlpha: ca, alphaFmt: af });
+      assert.equal(rc, 0, `C1 E2E KDF1 ${opName} failed rc=${rc}`);
+      const gotC1 = rBytes(DST_VA, HLEN);
+      assert.equal(sha256(Buffer.from(c1Bridge.getExports().memory.buffer, c1DstPtr0, HLEN)), sha256(zeroBuf), `C1 E2E ${opName} mem0 dst untouched`);
+      /* Bit-exact SHA-256 parity vs standalone mem0 compiled upstream Wine dib_driver */
+      kdfInit.copy(memView(), dstPtr); kdfSrc.copy(memView(), srcPtr);
+      let refRc = 0;
+      if (op === 1) refRc = ex.kwfex_drv_patblt(HW, HH, HST, l, t, r, b, rop, brCr);
+      else if (op === 2) refRc = ex.kwfex_drv_alpha_blend(HW, HH, HST, l, t, r, b, ca, af);
+      else if (op === 3 || op === 4) refRc = ex.kwfex_drv_bitblt(HW, HH, HST, l, t, r, b, rop);
+      else if (op === 5) refRc = ex.kwfex_drv_rectangle(HW, HH, HST, l, t, r, b, penCr, brCr);
+      else if (op === 6) refRc = ex.kwfex_drv_line_to(HW, HH, HST, l, t, r, b, penCr);
+      assert.equal(refRc, 0);
+      assert.equal(sha256(gotC1), sha256(memView().subarray(dstPtr, dstPtr + HLEN)), `C1 E2E ${opName} SHA-256 parity`);
+      c1OpsOk.push(opName);
+      checks++;
+    }
+    /* Multi-rect clipped 3-rect KPF1 fill through C1 verbatim Wine primitives.c */
+    wBytes(DST_VA, kdfInit);
+    const c1ClipReq = new Uint8Array(clipReq);
+    new DataView(c1ClipReq.buffer).setUint32(92, 32, true); /* C1 guard requires dst.bit_count === 32 */
+    const c1ClipRc = c1DispatchKpf1(c1ClipReq, clipRects, 3);
+    assert.equal(c1ClipRc, 0, `C1 clipped 3-rect fill failed rc=${c1ClipRc}`);
+    const c1ClipOut = rBytes(DST_VA, HLEN);
+    assert.equal(c1ClipOut.readUInt32LE(3 * HST + 3 * 4), 0x00abcdef);
+    assert.equal(c1ClipOut.readUInt32LE(6 * HST + 22 * 4), 0x00abcdef);
+    assert.equal(c1ClipOut.readUInt32LE(24 * HST + 44 * 4), 0x00abcdef);
+    assert.equal(c1ClipOut.readUInt32LE(0), kdfInit.readUInt32LE(0));
+    checks++;
+    /* Self-overlapping BitBlt (down_right & up_left) via C1 KPF1 directly! */
+    const c1OvDirs = [];
+    for (const [dir, dx, dy, sx, sy, bw, bh] of [
+      ["down_right", 4, 4, 0, 0, 48, 32],
+      ["up_left",    0, 0, 4, 4, 48, 32],
+    ]) {
+      wBytes(DST_VA, kdfInit);
+      const ovRc = new Uint8Array(16), ovRdv = new DataView(ovRc.buffer);
+      ovRdv.setInt32(0, dx, true); ovRdv.setInt32(4, dy, true);
+      ovRdv.setInt32(8, dx + bw, true); ovRdv.setInt32(12, dy + bh, true);
+      const ovReq = new Uint8Array(192), ovQdv = new DataView(ovReq.buffer);
+      ovQdv.setUint32(0, 0x4b504631, true); ovQdv.setUint32(4, 1, true); ovQdv.setUint32(8, 2, true);
+      ovQdv.setUint32(16, 1, true); ovQdv.setInt32(20, sx - dx, true); ovQdv.setInt32(24, sy - dy, true);
+      ovQdv.setInt32(28, 13, true); ovQdv.setUint32(52, 2, true); /* C1_M1_FLAG_OVERLAP */
+      ovQdv.setBigUint64(64, DST_VA, true); ovQdv.setInt32(80, HW, true); ovQdv.setInt32(84, HH, true);
+      ovQdv.setInt32(88, HST, true); ovQdv.setUint32(92, 32, true);
+      ovQdv.setBigUint64(128, DST_VA, true); ovQdv.setInt32(144, HW, true); ovQdv.setInt32(148, HH, true);
+      ovQdv.setInt32(152, HST, true); ovQdv.setUint32(156, 32, true);
+      assert.equal(c1DispatchKpf1(ovReq, ovRc, 1), 0, `C1 overlap BitBlt ${dir}`);
+      assert.equal(sha256(rBytes(DST_VA, HLEN)), sha256(selfCopyRef(kdfInit, HST, dx, dy, sx, sy, bw, bh)), `C1 overlap BitBlt ${dir} parity`);
+      c1OvDirs.push(dir);
+      checks++;
+    }
+    /* COW_RO (-5) & code_flag (-6) zero-mutation abort on C1 verbatim Wine primitives.c */
+    const c1FaultRcs = {};
+    for (const [fName, mode] of [["cow_ro", { cowRo: true }], ["code_flag", { codeMarked: true }]]) {
+      wBytes(DST_VA, zeroBuf); setMode(lastP, 4096, mode); c1StoreCalls = 0;
+      const frc = c1Bridge.dispatch({ op: "PATBLT", dstVa: DST_VA, w: HW, h: HH, stride: HST, l: 0, t: 0, r: HW, b: HH, rop: 0x00f00021, brushColorref: 0x00112233 });
+      assert.ok(frc < 0, `C1 ${fName} must abort < 0, got ${frc}`);
+      assert.equal(c1StoreCalls, 0, `C1 ${fName} storeCalls must be 0`);
+      assert.equal(sha256(rBytes(DST_VA, HLEN)), sha256(zeroBuf), `C1 ${fName} zero mutation`);
+      c1FaultRcs[fName] = frc;
+      setMode(lastP, 4096, {});
+      checks++;
+    }
+    const c1Stats = c1Bridge.getStats();
+    assert.equal(c1Stats.driverProvenance, "compiled_upstream_wine11_dibdrv_6_tus");
+    assert.equal(c1Stats.pixelProviderMode, "c1_llvm_auto_fastmem");
+    assert.equal(c1Stats.pixelProviderProvenance, c1ProvLabel);
+    assert.equal(c1Stats.stagingBytes, 0);
+    assert.equal(c1Stats.trapHits, 0);
+    assert.equal(c1Stats.mem0PointerEscapes, 0);
+    c1Bridge.destroy();
+    c1E2e = {
+      evidenceLabel: "v8_mock_tlb_only",
+      liveLinuxIntegration: false,
+      driverProvenance: "compiled_upstream_wine11_dibdrv_6_tus",
+      pixelProviderMode: "c1_llvm_auto_fastmem",
+      pixelProviderProvenance: c1ProvLabel,
+      c1WasmSha256: c1WasmSha,
+      c1Imports: c1FnImps.length,
+      c1ProvenanceJson: c1ProvRaw,
+      opsVerified: c1OpsOk,
+      clipped3RectVerified: true,
+      overlapBitBltDirs: c1OvDirs,
+      faultAbortRcs: c1FaultRcs,
+      bridgeStats: c1Stats,
+      c1LoadCalls,
+    };
+  }
+
+  hybridProof = { physdevInMem0: true, physdevMem0Addr: `0x${pdevAddr.toString(16)}`, zeroMem0PointerEscape: true, kpf1Bytes: 192, kdf1Bytes: 128, kdf1OpsVerified: kdfOpResults, kdf1BridgeStats: bStats, c1AutoFastmemE2e: c1E2e, overlapBitBltDirs: ["down_right", "up_left"], stretchBltScaleBehavior: "dibdrv_PutImage_returns_ERROR_TRANSFORM_NOT_SUPPORTED_per_upstream_bitblt_c_1007", clipped3RectKpf1: true, fragmentedPfn: true, stagingBuffers: 0, scene7opLmmCommits: lmmCommits, scene7opLmmShaExact: true, mem0DstZeroed: true, faultGuards: ["COW_RO=-5", "code_flag=-6"], driverLogicProvenance: "compiled_upstream_wine_11_0_dibdrv_6_tus", mem1PixelArithmeticProvenance: "h3_mem1_bridge_arithmetic" };
 }
 
 /* 6. Compact 64x64 dispatch-overhead benchmark: `dib_driver` vs `primitive_funcs` (`wasm64` LP64) */
@@ -686,4 +872,4 @@ const report = {
   importedWin32uCallbacks: importedWin32u,
 };
 writeFileSync(reportOut, JSON.stringify(report, null, 2) + "\n");
-console.log(`H3_DIBDRV_DRIVER_WASM64=PASS checks=${checks} win32u_imports=${importedWin32u.length} gdi_dc_funcs=${driverSize} physdev=${physdevSize} wasm_bytes=${wasmBytes.length} scene_7op=PASS hybrid_kpf1=PASS drv_logic=upstream_wine_6tu mem1_arith=h3_mem1_bridge_arithmetic prim64=[${primUs.solid_64},${primUs.copy_64},${primUs.blend_64}]us drv64=[${drvUs.patblt_64},${drvUs.bitblt_64},${drvUs.alphablend_64}]us`);
+console.log(`H3_DIBDRV_DRIVER_WASM64=PASS checks=${checks} win32u_imports=${importedWin32u.length} gdi_dc_funcs=${driverSize} physdev=${physdevSize} wasm_bytes=${wasmBytes.length} scene_7op=PASS hybrid_kpf1=PASS c1_e2e=${hybridProof.c1AutoFastmemE2e ? "PASS" : "SKIP"} drv_logic=upstream_wine_6tu mem1_ctrl=h3_mem1_bridge_arithmetic prim64=[${primUs.solid_64},${primUs.copy_64},${primUs.blend_64}]us drv64=[${drvUs.patblt_64},${drvUs.bitblt_64},${drvUs.alphablend_64}]us`);
