@@ -1,0 +1,181 @@
+# SPDX-License-Identifier: MIT
+# Coarse-grained wasm64 pipelines (KTX1 FreeType text-run + KAD1 libpng/zlib asset decode).
+# Builds real unmodified upstream FreeType 2.13.3 (FTL), zlib 1.3.1 (zlib), and
+# libpng 1.6.44 (libpng) with ZERO GPL and ZERO env.* imports.
+name: Coarse-grained wasm64 pipelines (KTX1 + KAD1)
+
+on:
+  pull_request:
+    paths:
+      - 'thunk/coarse-pipelines/**'
+      - '.github/workflows/agy-coarse-pipeline-thunk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  coarse-pipelines:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Install toolchain & DejaVuSans.ttf
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -q --no-install-recommends clang lld llvm wabt fonts-dejavu-core
+
+      - name: Build KTX1 (FreeType 2.13.3) & KAD1 (libpng 1.6.44 + zlib 1.3.1) + native oracles
+        run: |
+          set -euo pipefail
+          mkdir -p out/ft-src out/ft_native_cfg/freetype/config out/ft_w64 out/zlib-src out/zlib_w64 out/png-src out/png_shim out/png_w64
+          FONT_TTF="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+          test -f "$FONT_TTF"
+
+          # --- Fetch & verify upstream FreeType 2.13.3 ---
+          FT_TAR="out/ft-src/freetype-2.13.3.tar.gz"
+          curl -fsSL --retry 3 "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.gz" -o "$FT_TAR" \
+            || curl -fsSL --retry 3 "https://downloads.sourceforge.net/freetype/freetype-2.13.3.tar.gz" -o "$FT_TAR"
+          echo "5c3a8e78f7b24c20b25b54ee575d6daa40007a5f4eea2845861c3409b3021747  $FT_TAR" | sha256sum -c -
+          tar -xzf "$FT_TAR" -C out/ft-src
+          FT_ROOT="out/ft-src/freetype-2.13.3"
+          FT_CFG="thunk/coarse-pipelines/common/ft_real_config"
+          cp "$FT_CFG/freetype/config/ftmodule.h" out/ft_native_cfg/freetype/config/ftmodule.h
+          cp "$FT_CFG/freetype/config/ftoption.h" out/ft_native_cfg/freetype/config/ftoption.h
+
+          # 1a. KTX1 native x86-64 oracle
+          clang -std=c99 -O2 -DFT2_BUILD_LIBRARY \
+            -I out/ft_native_cfg -I "$FT_ROOT/include" \
+            thunk/coarse-pipelines/ktx1_text_run/ktx1_native_oracle.c \
+            "$FT_ROOT/src/base/ftsystem.c" "$FT_ROOT/src/base/ftinit.c" "$FT_ROOT/src/base/ftbase.c" \
+            "$FT_ROOT/src/sfnt/sfnt.c" "$FT_ROOT/src/truetype/truetype.c" \
+            "$FT_ROOT/src/smooth/smooth.c" "$FT_ROOT/src/raster/raster.c" \
+            -o out/ktx1_native_oracle
+          ./out/ktx1_native_oracle "$FONT_TTF" out/ktx1_oracle_64.bgra out/ktx1_oracle_meta.json
+
+          # 1b. KTX1 freestanding wasm64 LP64 module
+          FT_W64_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DFT2_BUILD_LIBRARY -I "$FT_CFG" -I "$FT_ROOT/include")
+          clang "${FT_W64_FLAGS[@]}" -Wall -Wextra -Werror -c "$FT_CFG/ft_freestanding_libc.c" -o out/ft_w64/ft_libc.o
+          for src in src/base/ftinit.c src/base/ftbase.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c src/raster/raster.c; do
+            clang "${FT_W64_FLAGS[@]}" -Wno-unused-function -Wno-unused-parameter -c "$FT_ROOT/$src" -o "out/ft_w64/$(basename "$src" .c).o"
+          done
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I "$FT_CFG" -isystem "$FT_ROOT/include" \
+            -I thunk/coarse-pipelines/common -I thunk/coarse-pipelines/ktx1_text_run \
+            -c thunk/coarse-pipelines/ktx1_text_run/ktx1_text_run_wasm.cpp -o out/ft_w64/ktx1_text_run_wasm.o
+          wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=131072 \
+            --export=ktx1_ptr_size --export=ktx1_long_size \
+            --export=ktx1_cache_hits --export=ktx1_cache_misses \
+            --export=ktx1_priv_allocs --export=ktx1_priv_frees \
+            --export=ktx1_reset_cache --export=ktx1_init --export=ktx1_load_font_mem \
+            --export=ktx1_done_face --export=ktx1_render_text_run --export=ktx1_render_single_glyph_fine \
+            out/ft_w64/*.o -o out/ktx1_text_run_w64.wasm
+
+          # --- Fetch & verify upstream zlib 1.3.1 + libpng 1.6.44 ---
+          Z_TAR="out/zlib-src/zlib-1.3.1.tar.gz"
+          curl -fsSL --retry 4 --retry-delay 2 "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz" -o "$Z_TAR" \
+            || curl -fsSL --retry 4 --retry-delay 2 "https://zlib.net/fossils/zlib-1.3.1.tar.gz" -o "$Z_TAR"
+          echo "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23  $Z_TAR" | sha256sum -c -
+          tar -xzf "$Z_TAR" -C out/zlib-src
+          Z_ROOT="out/zlib-src/zlib-1.3.1"
+          Z_SRCS=(adler32.c crc32.c deflate.c inflate.c inffast.c inftrees.c trees.c zutil.c)
+
+          PNG_TAR="out/png-src/libpng-1.6.44.tar.gz"
+          curl -fsSL --retry 4 --retry-delay 2 "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.44/libpng-1.6.44.tar.gz" -o "$PNG_TAR" \
+            || curl -fsSL --retry 4 --retry-delay 2 "https://github.com/pnggroup/libpng/releases/download/v1.6.44/libpng-1.6.44.tar.gz" -o "$PNG_TAR"
+          echo "8c25a7792099a0089fa1cc76c94260d0bb3f1ec52b93671b572f8bb61577b732  $PNG_TAR" | sha256sum -c -
+          tar -xzf "$PNG_TAR" -C out/png-src
+          PNG_ROOT="out/png-src/libpng-1.6.44"
+          cp "$PNG_ROOT/scripts/pnglibconf.h.prebuilt" out/png_shim/pnglibconf.h
+          cat >> out/png_shim/pnglibconf.h << 'EOF'
+          #undef PNG_STDIO_SUPPORTED
+          #undef PNG_CONSOLE_IO_SUPPORTED
+          #undef PNG_FLOATING_POINT_SUPPORTED
+          #undef PNG_FLOATING_ARITHMETIC_SUPPORTED
+          #undef PNG_TIME_RFC1123_SUPPORTED
+          #undef PNG_CONVERT_tIME_SUPPORTED
+          #undef PNG_SETJMP_SUPPORTED
+          #undef PNG_ERROR_TEXT_SUPPORTED
+          #undef PNG_WARNINGS_SUPPORTED
+          #undef PNG_SIMPLIFIED_READ_SUPPORTED
+          #undef PNG_SIMPLIFIED_WRITE_SUPPORTED
+          #undef PNG_READ_GAMMA_SUPPORTED
+          #undef PNG_READ_BACKGROUND_SUPPORTED
+          #undef PNG_READ_ALPHA_MODE_SUPPORTED
+          #undef PNG_READ_gAMA_SUPPORTED
+          #undef PNG_WRITE_gAMA_SUPPORTED
+          EOF
+          PNG_SRCS=(png.c pngerror.c pngget.c pngmem.c pngpread.c pngread.c pngrio.c pngrtran.c pngrutil.c pngset.c pngtrans.c pngwio.c pngwrite.c pngwtran.c pngwutil.c)
+
+          # 2a. KAD1 native x86-64 oracle
+          clang -std=c99 -O2 -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -DZ_SOLO \
+            -I out/png_shim -I "$Z_ROOT" -I "$PNG_ROOT" \
+            thunk/coarse-pipelines/kad1_asset_decode/kad1_native_oracle.c \
+            "${PNG_SRCS[@]/#/$PNG_ROOT/}" "${Z_SRCS[@]/#/$Z_ROOT/}" \
+            -o out/kad1_native_oracle
+          ./out/kad1_native_oracle out/kad1_128.png out/kad1_128.zlib out/kad1_oracle_ov.bgra out/kad1_oracle_bl.bgra
+
+          # 2b. KAD1 freestanding wasm64 LP64 module (libpng 1.6.44 + zlib 1.3.1 in ONE module!)
+          Z_SHIM="thunk/coarse-pipelines/common/zlib_real_shim"
+          P_SHIM="thunk/coarse-pipelines/common/png_real_shim"
+          Z_W64_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DZ_SOLO -DSTDC -I "$Z_SHIM" -I "$Z_ROOT")
+          clang "${Z_W64_FLAGS[@]}" -Wall -Wextra -Werror -c "$Z_SHIM/zlib_real_libc.c" -o out/zlib_w64/z_libc.o
+          for s in "${Z_SRCS[@]}"; do
+            clang "${Z_W64_FLAGS[@]}" -Wno-unused-parameter -c "$Z_ROOT/$s" -o "out/zlib_w64/${s%.c}.o"
+          done
+          P_W64_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -I out/png_shim -I "$P_SHIM" -I "$Z_SHIM" -I "$Z_ROOT" -I "$PNG_ROOT")
+          clang "${P_W64_FLAGS[@]}" -Wall -Wextra -Werror -c "$P_SHIM/png_real_libc.c" -o out/png_w64/p_libc.o
+          for s in "${PNG_SRCS[@]}"; do
+            clang "${P_W64_FLAGS[@]}" -Wno-unused-parameter -Wno-unused-function -c "$PNG_ROOT/$s" -o "out/png_w64/${s%.c}.o"
+          done
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 \
+            -I out/png_shim -I "$P_SHIM" -I "$Z_SHIM" \
+            -isystem "$Z_ROOT" -isystem "$PNG_ROOT" \
+            -I thunk/coarse-pipelines/common -I thunk/coarse-pipelines/kad1_asset_decode \
+            -c thunk/coarse-pipelines/kad1_asset_decode/kad1_asset_decode_wasm.cpp -o out/png_w64/kad1_asset_decode_wasm.o
+          wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=131072 \
+            --export=kad1_ptr_size --export=kad1_long_size \
+            --export=kad1_shared_allocs --export=kad1_shared_frees \
+            --export=kad1_decode_asset_to_dib \
+            out/png_w64/*.o out/zlib_w64/*.o -o out/kad1_asset_decode_w64.wasm
+
+          ls -lh out/ktx1_text_run_w64.wasm out/kad1_asset_decode_w64.wasm
+
+          # --- Run parity, COW/RO/code_flag zero-mutation, LRU cache, & fine-vs-coarse A/B ---
+          node --check thunk/coarse-pipelines/test_coarse_pipelines.mjs
+          node thunk/coarse-pipelines/test_coarse_pipelines.mjs \
+            --ktx-w64 out/ktx1_text_run_w64.wasm \
+            --font "$FONT_TTF" \
+            --ktx-oracle-bgra out/ktx1_oracle_64.bgra \
+            --ktx-oracle-meta out/ktx1_oracle_meta.json \
+            --kad-w64 out/kad1_asset_decode_w64.wasm \
+            --kad-png out/kad1_128.png \
+            --kad-zlib out/kad1_128.zlib \
+            --kad-oracle-ov out/kad1_oracle_ov.bgra \
+            --kad-oracle-bl out/kad1_oracle_bl.bgra \
+            --report out/coarse-pipelines-report.json | tee out/coarse-pipelines-summary.txt
+          cat out/coarse-pipelines-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coarse pipeline wasm64 bundles & report
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-coarse-pipelines-${{ github.sha }}
+          path: |
+            out/ktx1_text_run_w64.wasm
+            out/kad1_asset_decode_w64.wasm
+            out/coarse-pipelines-report.json
+            out/coarse-pipelines-summary.txt
+          if-no-files-found: error

@@ -1,0 +1,67 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * KTX1 — Coarse-Grained Batched Text-Run Rasterize + DIB Composite Contract v1.
+ * Fixed-layout LP64 wire structs (_Static_assert verified) shared across
+ * x86-64 guest callers, host dispatcher, native oracle, and wasm64 pipeline.
+ */
+#ifndef KWFEX_KTX1_CONTRACT_V1_H
+#define KWFEX_KTX1_CONTRACT_V1_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define KTX1_MAGIC         0x3158544bu /* "KTX1" LE */
+#define KTX1_VERSION       1u
+#define KTX1_MAX_ITEMS     512u
+#define KTX1_MAX_FONT_SIZE (1024u * 1024u)
+#define KTX1_MAX_DIB_W     2048u
+#define KTX1_MAX_DIB_H     2048u
+#define KTX1_MAX_DIB_BYTES (4u * 1024u * 1024u)
+
+#define KTX1_FMT_BGRA 0u
+#define KTX1_FMT_RGBA 1u
+
+struct __attribute__((packed)) ktx1_glyph_item_v1 {
+  uint32_t codepoint; /* @0  Unicode codepoint */
+  int32_t  pen_x;     /* @4  Baseline pen X in pixels */
+  int32_t  pen_y;     /* @8  Baseline pen Y in pixels */
+  uint32_t flags;     /* @12 Reserved (0) */
+};
+
+struct __attribute__((packed)) ktx1_text_run_req_v1 {
+  uint32_t magic;            /* @0  KTX1_MAGIC */
+  uint32_t version;          /* @4  KTX1_VERSION */
+  uint32_t item_count;       /* @8  1..KTX1_MAX_ITEMS */
+  uint32_t pixel_size;       /* @12 FreeType pixel height (1..128) */
+  uint64_t face_handle;      /* @16 Opaque handle from ktx1_load_font_mem */
+  uint64_t items_va;         /* @24 GuestVA -> ktx1_glyph_item_v1[item_count] */
+  uint32_t fg_argb;          /* @32 0xAARRGGBB foreground color */
+  uint32_t dst_fmt;          /* @36 KTX1_FMT_BGRA or KTX1_FMT_RGBA */
+  int32_t  clip_x0;          /* @40 Inclusive clip left */
+  int32_t  clip_y0;          /* @44 Inclusive clip top */
+  int32_t  clip_x1;          /* @48 Exclusive clip right */
+  int32_t  clip_y1;          /* @52 Exclusive clip bottom */
+  uint64_t dst_dib_va;       /* @56 GuestVA -> destination 32bpp DIB */
+  uint32_t dst_width;        /* @64 DIB width in pixels */
+  uint32_t dst_height;       /* @68 DIB height in pixels */
+  uint32_t dst_stride;       /* @72 DIB row stride in bytes (>= dst_width * 4) */
+  uint32_t reserved0;        /* @76 */
+  uint32_t out_glyphs_drawn; /* @80 Output: glyphs composited */
+  uint32_t out_cache_hits;   /* @84 Output: resident LRU cache hits this run */
+  uint32_t out_cache_misses; /* @88 Output: resident LRU cache misses this run */
+  uint32_t out_pixels_hit;   /* @92 Output: non-zero coverage pixels blended */
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(ktx1_glyph_item_v1) == 16u, "ktx1_glyph_item_v1 == 16");
+static_assert(sizeof(ktx1_text_run_req_v1) == 96u, "ktx1_text_run_req_v1 == 96");
+static_assert(offsetof(ktx1_text_run_req_v1, dst_dib_va) == 56u, "dst_dib_va @ 56");
+static_assert(offsetof(ktx1_text_run_req_v1, out_glyphs_drawn) == 80u, "out_glyphs_drawn @ 80");
+#else
+_Static_assert(sizeof(struct ktx1_glyph_item_v1) == 16u, "ktx1_glyph_item_v1 == 16");
+_Static_assert(sizeof(struct ktx1_text_run_req_v1) == 96u, "ktx1_text_run_req_v1 == 96");
+_Static_assert(offsetof(struct ktx1_text_run_req_v1, dst_dib_va) == 56u, "dst_dib_va @ 56");
+_Static_assert(offsetof(struct ktx1_text_run_req_v1, out_glyphs_drawn) == 80u, "out_glyphs_drawn @ 80");
+#endif
+
+#endif /* KWFEX_KTX1_CONTRACT_V1_H */
