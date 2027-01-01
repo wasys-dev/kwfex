@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  'bcba2f816aca9fa73c71bc9b243d64ec7917ee286370f41cfdb95aa47f9352a1';
+  '1c339140e7d53540474fa37313b6c42a4a51b6be0e0b779ea039dbe04d47f196';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',
@@ -445,6 +445,8 @@ const m2FreeTypeCounters = {
   libraryCreates: 0,
   libraryReleases: 0,
   faceOpenErrors: 0,
+  indexedFaceOpens: 0,
+  indexedFaceErrors: 0,
   privateGrowthPages: 0,
   unloadedViews: 0,
   renderedChars: 0,
@@ -1285,7 +1287,7 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
     'M2 FreeType module pointer size is not LP64');
   assert.equal(body.exports.m2r_long_size(), 8,
     'M2 FreeType module long size is not LP64');
-  for (const name of ['m2r_init_library', 'm2r_new_memory_face',
+  for (const name of ['m2r_init_library', 'm2r_new_memory_face', 'm2r_new_memory_face_indexed',
     'm2r_load_char_publish',
     'm2r_publish_full_x86_slot', 'm2r_render_glyph_publish',
     'm2r_done_face', 'm2r_set_pixel_sizes', 'm2r_set_char_size', 'm2r_set_transform', 'm2r_get_char_index',
@@ -1344,7 +1346,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
         p.args === active.m2PackedArgsVa && p.request.equals(request),
         'Linux resumed a different FreeType request after a fault');
     }
-    const newFace = parsed.ok && parsed.op === 2;
+    const indexedFace = parsed.ok && parsed.op === 31;
+    const newFace = indexedFace || (parsed.ok && parsed.op === 2);
     if (newFace) {
       const base = requestView.getBigUint64(48, true);
       const size = requestView.getBigUint64(56, true);
@@ -1491,7 +1494,10 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       m2FreeTypeCounters.resumedAttempts += pendingFtRestart.attempts;
       pendingFtRestart = undefined;
     }
-    if (status === 0 && openError) m2FreeTypeCounters.faceOpenErrors++;
+    if (status === 0 && openError) {
+      m2FreeTypeCounters.faceOpenErrors++;
+      if (indexedFace) m2FreeTypeCounters.indexedFaceErrors++;
+    }
     if (status === 0 && newFace && !openError) {
       const slots = active.m2FaceOutputs;
       assert.ok(slots.every((slot) => slot.mask === 255),
@@ -1502,6 +1508,7 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       'M2 FreeType published an invalid face or handle');
       assert.ok(!m2FreeTypeFaces.has(handle), 'M2 FreeType reused a live face handle');
       m2FreeTypeFaces.set(handle, face);
+      if (indexedFace) m2FreeTypeCounters.indexedFaceOpens++;
     }
     if (status === 0 && doneHandle !== null) m2FreeTypeFaces.delete(doneHandle);
     if (status === 0 && parsed.ok && parsed.op === 1) m2FreeTypeCounters.libraryCreates++;

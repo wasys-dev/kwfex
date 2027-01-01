@@ -104,6 +104,7 @@ enum {
 	M2_FT_SET_LIBRARY_PROPERTY = 28,
 	M2_FT_GET_TT_VERSION = 29,
 	M2_FT_WINFNT_HEADER = 30,
+	M2_FT_NEW_MEMORY_FACE_INDEXED = 31,
 #endif
 };
 
@@ -2173,8 +2174,17 @@ FT_Error FT_New_Memory_Face(FT_Library library, const FT_Byte *font,
 	struct m2_x86_library *lib = find_library(library);
 	if (!lib)
 		return FT_Err_Invalid_Library_Handle;
-	if (!font || font_size <= 0 || (FT_ULong)font_size > 1048576u || face_index != 0)
+	if (!font || font_size <= 0 || (FT_ULong)font_size > 1048576u)
 		return FT_Err_Invalid_Argument;
+#ifdef M2_FT_FILE_CLIENT
+	/* The transport supports collection indices, not named instances or
+	 * FreeType's negative face-index metadata queries. */
+	if (face_index < 0 || face_index > 0xffffL)
+		return FT_Err_Invalid_Argument;
+#else
+	if (face_index != 0)
+		return FT_Err_Invalid_Argument;
+#endif
 	struct m2_x86_owned_face *owned = calloc(1, sizeof(*owned));
 	if (!owned)
 		return FT_Err_Out_Of_Memory;
@@ -2191,6 +2201,12 @@ FT_Error FT_New_Memory_Face(FT_Library library, const FT_Byte *font,
 	ctx->arena_va = (uint64_t)(uintptr_t)owned->arena;
 	ctx->status_out = &owned->status;
 	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_NEW_MEMORY_FACE, &owned->status);
+#ifdef M2_FT_FILE_CLIENT
+	if (face_index) {
+		request.op = M2_FT_NEW_MEMORY_FACE_INDEXED;
+		request.char_code = (uint32_t)face_index;
+	}
+#endif
 	request.arena_va = ctx->arena_va;
 	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
 	request.font_va = (uint64_t)(uintptr_t)font;
@@ -2237,7 +2253,7 @@ FT_Error FT_New_Memory_Face(FT_Library library, const FT_Byte *font,
 	FT_Face published = (FT_Face)(uintptr_t)face_va;
 	FT_GlyphSlot slot = (FT_GlyphSlot)(uintptr_t)slot_va;
 	if (published->glyph != slot || published->num_glyphs <= 0 ||
-	    published->num_faces <= 0 || published->face_index != 0 ||
+	    published->num_faces <= face_index || published->face_index != face_index ||
 	    published->num_charmaps < 0 || published->num_charmaps > (FT_Int)M2_FREETYPE_MAX_CHARMAPS ||
 	    (published->num_charmaps && !published->charmaps) ||
 	    (!published->num_charmaps && (published->charmaps || published->charmap)) ||

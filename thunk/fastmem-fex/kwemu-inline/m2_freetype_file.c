@@ -47,7 +47,7 @@ FT_Error FT_New_Face(FT_Library library, const char *path, FT_Long face_index,
 	*face = NULL;
 	if (!library)
 		return FT_Err_Invalid_Library_Handle;
-	if (!path || !*path || face_index != 0)
+	if (!path || !*path || face_index < 0 || face_index > 0xffffL)
 		return FT_Err_Invalid_Argument;
 
 	int fd;
