@@ -152,6 +152,8 @@ const report = {
   workloads: {},
 };
 
+const parityFailures = [];
+
 for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
   const bEntry = baseRaw.workloads[wKey];
   if (!bEntry) {
@@ -188,7 +190,10 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
       parityOk = parityOk && (bEntry.guest_result.checksum_state === cEntry.guest_result.checksum_state);
     }
     if (!parityOk) {
-      throw new Error(`parity mismatch on ${wKey}: base=${JSON.stringify({ fb: bEntry.guest_result.final_fb_sha256, pay: bEntry.guest_result.payload_sha256, cs: bEntry.guest_result.checksum_state })} cand=${JSON.stringify({ fb: cEntry.guest_result.final_fb_sha256, pay: cEntry.guest_result.payload_sha256, cs: cEntry.guest_result.checksum_state })}`);
+      parityFailures.push(
+        `vtable parity mismatch on ${wKey}: base=${JSON.stringify({ fb: bEntry.guest_result.final_fb_sha256, pay: bEntry.guest_result.payload_sha256, asset: bEntry.guest_result.asset_sha256, cs: bEntry.guest_result.checksum_state })} ` +
+        `cand=${JSON.stringify({ fb: cEntry.guest_result.final_fb_sha256, pay: cEntry.guest_result.payload_sha256, asset: cEntry.guest_result.asset_sha256, cs: cEntry.guest_result.checksum_state })}`,
+      );
     }
     wholeAppSpeedup = cBuckets.steady_workload_ms > 0
       ? round4(bBuckets.steady_workload_ms / cBuckets.steady_workload_ms)
@@ -246,19 +251,22 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
       coarseParity = fbExact && assetExact;
       coarseParityNote = coarseParity ? "exact" : "MISMATCH";
       if (!coarseParity) {
-        throw new Error(`coarse parity mismatch on asset_pack_app: fbExact=${fbExact} assetExact=${assetExact}`);
+        parityFailures.push(`coarse parity mismatch on asset_pack_app: fbExact=${fbExact} assetExact=${assetExact}`);
       }
     } else if (wKey === "game2d_loop_app") {
       const csExact = bEntry.guest_result.checksum_state === kEntry.guest_result.checksum_state;
       if (!csExact) {
-        throw new Error(`coarse checksum_state mismatch on game2d_loop_app`);
+        parityFailures.push(`coarse checksum_state mismatch on game2d_loop_app`);
       }
       coarseParity = fbExact;
-      coarseParityNote = fbExact ? "exact" : (mode.includes("kbt1") ? "straight_alpha_kbt1_v1" : "MISMATCH");
+      coarseParityNote = fbExact ? "exact" : (mode.includes("kbt1") ? "premul_alpha_kbt1_v1_diff" : "MISMATCH");
     } else {
       const payExact = bEntry.guest_result.payload_sha256 === kEntry.guest_result.payload_sha256;
       coarseParity = fbExact && payExact;
-      coarseParityNote = coarseParity ? "exact" : (mode.includes("ktx1") ? "freetype_ktx1_metrics" : "MISMATCH");
+      coarseParityNote = coarseParity ? "exact" : (mode.includes("ktx1") ? "freetype_ktx1_metrics" : (payExact ? "fb_mismatch" : "MISMATCH"));
+      if (!payExact) {
+        parityFailures.push(`coarse payload_sha256 mismatch on desktop_doc_app: base=${bEntry.guest_result.payload_sha256} coarse=${kEntry.guest_result.payload_sha256}`);
+      }
     }
     coarseSpeedup = kBuckets.steady_workload_ms > 0
       ? round4(bBuckets.steady_workload_ms / kBuckets.steady_workload_ms)
@@ -332,4 +340,8 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
 }
 
 writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
-console.log(`\nREAL_APP_PROFILE_REPORT=PASS path=${reportPath} baseline=${baselineArm} candidate=${candidateArm ?? "none"}`);
+if (parityFailures.length > 0) {
+  for (const msg of parityFailures) console.error(`PARITY_ERROR: ${msg}`);
+  throw new Error(`${parityFailures.length} parity failure(s) — see PARITY_ERROR lines above`);
+}
+console.log(`\nREAL_APP_PROFILE_REPORT=PASS path=${reportPath} baseline=${baselineArm} candidate=${candidateArm ?? "none"} coarse=${coarseArm ?? "none"}`);

@@ -112,8 +112,8 @@ jobs:
     timeout-minutes: 45
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53216476493'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-d1f02a8f55297665e365e49c4c2e8fda75a59d59
+      COARSE_RUN_ID: '53217431340'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-7c1e3e7d1122b4ac3b38977b840ca520e5bf8d8a
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -182,15 +182,15 @@ jobs:
         id: vt-cache
         with:
           path: out/win32u-vtable-m1
-          key: agy-real-app-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-u2404
+          key: agy-real-app-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-u2404
 
-      - name: Compile M1 vtable win32u.so overlay if cache miss
+      - name: Compile M1 vtable win32u.so overlay (with FreeType+Fontconfig parity) if cache miss
         if: steps.vt-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
-            flex bison gcc make pkg-config git
+            flex bison gcc make pkg-config git libfreetype-dev libfontconfig-dev
           mkdir -p /tmp/wine-vt-src /tmp/wine-vt-build out/win32u-vtable-m1
           git -C /tmp/wine-vt-src init -q
           git -C /tmp/wine-vt-src fetch -q --depth=1 https://github.com/wine-mirror/wine.git "$WINE_PIN"
@@ -204,13 +204,14 @@ jobs:
             --without-sane --without-gphoto --without-usb --without-opencl --without-v4l2 \
             --without-netapi --without-pcap --without-krb5 --without-ldap --without-ffmpeg \
             --without-gstreamer --without-oss --without-udev --without-sdl --without-wayland \
-            --without-pcsclite --without-fontconfig --without-freetype \
+            --without-pcsclite \
             >/tmp/wine-vt-cfg.log 2>&1 || { tail -n 80 /tmp/wine-vt-cfg.log; exit 1; }
           make -j"$(nproc)" dlls/win32u/x86_64-unix/win32u.so >/tmp/wine-vt-make.log 2>&1 || \
             make -j"$(nproc)" dlls/win32u/win32u.so >/tmp/wine-vt-make.log 2>&1 || \
             { tail -n 100 /tmp/wine-vt-make.log; exit 1; }
           BUILT_SO="$(find /tmp/wine-vt-build/dlls/win32u -name win32u.so | head -n 1)"
           test -n "$BUILT_SO"
+          grep -qE "HAVE_FREETYPE|SONAME_LIBFREETYPE" /tmp/wine-vt-build/include/config.h || { echo "ERROR: FreeType missing in win32u build"; tail -n 40 /tmp/wine-vt-cfg.log; exit 1; }
           cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
           sha256sum "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
 
@@ -281,7 +282,8 @@ jobs:
             --kad1-wasm "$PWD/$KAD1_WASM" \
             --kbt1-wasm "$PWD/$KBT1_WASM" \
             --coarse-batch \
-            --coarse-decode
+            --coarse-decode \
+            --coarse-zlib
 
           node test/real-app-profile/profile_breakdown.mjs \
             --dir "$PWD/out/real-app-profile" \
