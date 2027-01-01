@@ -134,8 +134,8 @@ function triggerCowFaultForRects(kernel, cpu, req, rdv) {
         const probeVa = p === (dstVa >> 12n) ? dstVa : (p << 12n);
         if ((kernel.kwfex_gva_check_write_v1(cpu, probeVa, 1) >>> 0) !== 0) return;
       }
-      if (req.op !== 3 && req.op !== 7 && req.op !== 12 && req.op !== 13 && req.op !== 14 && req.op !== 15 && req.src.bitsVa !== 0n) {
-        if (req.op === 10 && req.srcWOverride > 0 && req.srcHOverride > 0) {
+      if (req.op !== 3 && req.op !== 7 && req.op !== 12 && req.op !== 13 && req.op !== 14 && req.op !== 15 && req.op !== 17 && req.src.bitsVa !== 0n) {
+        if ((req.op === 10 || req.op === 16) && req.srcWOverride > 0 && req.srcHOverride > 0) {
           if (y === 0) {
             const srcRowBytes = BigInt(req.srcWOverride * 4);
             for (let sy = 0; sy < req.srcHOverride; sy++) {
@@ -320,6 +320,20 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       } else if (req.op === 15) {
         // AlphaBlend 32->24bpp -> kwfex_z3e_dibdrv_dispatch_batch_v2 op 31 (opId=31)
         opId = 31;
+        args = [u64(req.src.bitsVa), 1, 0n];
+      } else if (req.op === 16) {
+        // Scaled AlphaBlend 32 BGRX/RGB -> kwfex_z3e_blend_stretch_32 (opId=32)
+        opId = 32;
+        args = [
+          dVa, req.dst.stride | 0, sVa, req.src.stride | 0,
+          w | 0, h | 0, req.srcWOverride | 0, req.srcHOverride | 0,
+          req.dst.redShift | 0, req.dst.greenShift | 0, req.dst.blueShift | 0,
+          req.dst.redLen | 0, req.dst.greenLen | 0, req.dst.blueLen | 0,
+          req.sourceConstantAlpha & 0xff, req.alphaFormat & 0xff,
+        ];
+      } else if (req.op === 17) {
+        // PatBlt PATINVERT -> kwfex_z3e_dibdrv_dispatch_batch_v2 op 40 mode=1 (opId=33)
+        opId = 33;
         args = [u64(req.src.bitsVa), 1, 0n];
       } else {
         trace.totalDispatchMs += performance.now() - t0;

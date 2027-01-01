@@ -416,6 +416,28 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
     emit_result_bytes("blend_24", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), p24, n24);
     if (ok != ITERS) return 45;
+
+    /* 18. Scaled AlphaBlend BI_RGB src -> BI_BITFIELDS 32-bpp BGRX dst (blend_stretch_32) */
+    seed_patterns(bdpx, bspx, W, H);
+    for (int y = 0; y < H / 2; ++y)
+        for (int x = 0; x < W / 2; ++x)
+            hpx[(size_t)y * (size_t)(W / 2) + (size_t)x] = spx[(size_t)(y * 2) * (size_t)W + (size_t)(x * 2)];
+    for (int i = 0; i < WARMUP; ++i) if (!AlphaBlend(bf_dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, bf)) return 46;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (AlphaBlend(bf_dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, bf)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result("blend_stretch_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), bdpx);
+    if (ok != ITERS) return 47;
+
+    /* 19. PatBlt PATINVERT (patblt_patinvert_32 -> batch_v2 op 40 mode=1 v128.xor) */
+    seed_patterns(dpx, spx, W, H);
+    for (int i = 0; i < WARMUP; ++i) if (!PatBlt(dst_dc, 0, 0, W, H, PATINVERT)) return 48;
+    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
+    for (int i = 0; i < ITERS; ++i) if (PatBlt(dst_dc, 0, 0, W, H, PATINVERT)) ok++;
+    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
+    emit_result("patblt_patinvert_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    if (ok != ITERS) return 49;
+
     SelectObject(d24_dc, o24);
     DeleteObject(b24);
     DeleteDC(d24_dc);
@@ -457,7 +479,7 @@ int main(int argc, char **argv) {
     if (rc != 0) return rc;
     rc = run_size(256, 256, 4, 64);
     if (rc != 0) return rc;
-    printf("Z2_MULTIOP_PROBE_PASS cases=34 iters=64\n");
+    printf("Z2_MULTIOP_PROBE_PASS cases=38 iters=64\n");
     fflush(stdout);
     return 0;
 }

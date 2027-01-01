@@ -466,7 +466,7 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
 +        }
 +        if (kwfex_bs_on && kwfex_bs_dispatch &&
 +            !pdev->clip &&
-+            pdev->dib.funcs == &funcs_8888 && pdev->dib.bit_count == 32 &&
++            (pdev->dib.funcs == &funcs_8888 || pdev->dib.funcs == &funcs_32) && pdev->dib.bit_count == 32 &&
 +            pdev->dib.bits.ptr && bits->ptr &&
 +            info->bmiHeader.biCompression == BI_RGB &&
 +            dst->width > 0 && dst->height > 0 && src->width > 0 && src->height > 0 &&
@@ -494,7 +494,9 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
 +                    struct { uint64_t bits_va; int32_t w, h, stride; uint32_t bpp, comp, rm, gm, bm; uint8_t rs, gs, bs, rl, gl, bl; uint16_t res; } dst, src;
 +                } req = {0};
 +                uint32_t status = 1;
-+                req.magic = 0x4d424c4eu; req.version = 1u; req.op = 10u; req.num_rects = 1u;
++                req.magic = 0x4d424c4eu; req.version = 1u;
++                req.op = (pdev->dib.funcs == &funcs_32) ? 16u : 10u;
++                req.num_rects = 1u;
 +                req.rects_va = (uint64_t)(uintptr_t)&dst->visrect;
 +                req.offset_x = src->visrect.left - dst->visrect.left;
 +                req.offset_y = src->visrect.top  - dst->visrect.top;
@@ -506,12 +508,14 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
 +                req.dst.bits_va = (uint64_t)(uintptr_t)pdev->dib.bits.ptr;
 +                req.dst.w = pdev->dib.width; req.dst.h = pdev->dib.height; req.dst.stride = pdev->dib.stride;
 +                req.dst.bpp = 32u; req.dst.comp = (uint32_t)pdev->dib.compression;
++                req.dst.rs = (uint8_t)pdev->dib.red_shift; req.dst.gs = (uint8_t)pdev->dib.green_shift; req.dst.bs = (uint8_t)pdev->dib.blue_shift;
++                req.dst.rl = (uint8_t)pdev->dib.red_len; req.dst.gl = (uint8_t)pdev->dib.green_len; req.dst.bl = (uint8_t)pdev->dib.blue_len;
 +                req.src.bits_va = (uint64_t)(uintptr_t)src_dib.bits.ptr;
 +                req.src.w = src_dib.width; req.src.h = src_dib.height; req.src.stride = src_dib.stride;
 +                req.src.bpp = 32u; req.src.comp = (uint32_t)src_dib.compression;
 +                if (kwfex_bs_dispatch( &req, &status ) == 0 && status == 0)
 +                {
-+                    if (kwfex_bs_trace) fprintf( stderr, "Z2_WINE_MULTIOP_HIT op=10 %dx%d->%dx%d\n", src->width, src->height, dst->width, dst->height );
++                    if (kwfex_bs_trace) fprintf( stderr, "Z2_WINE_MULTIOP_HIT op=%u %dx%d->%dx%d\n", req.op, src->width, src->height, dst->width, dst->height );
 +                    return ERROR_SUCCESS;
 +                }
 +                if (status != 1u) return ERROR_INVALID_PARAMETER;
@@ -738,8 +742,9 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    }
 +    if (kwfex_solid_on && kwfex_multi_dispatch && dib->bit_count == 32 && num > 0 && num <= 256)
 +    {
-+        if (and == 0xffffffffu && xor == 0xffffffffu && num <= 16 && dib->funcs == &funcs_8888)
++        if (and == 0xffffffffu && num <= 16 && dib->funcs == &funcs_8888)
 +        {
++            int is_dstinvert = (xor == 0xffffffffu);
 +            struct {
 +                uint32_t magic, version, op_id, flags;
 +                uint64_t dst_va, src_va, mask_va, rects_va;
@@ -765,9 +770,9 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +            desc.rects_va = (uint64_t)(uintptr_t)rc;
 +            desc.dst_stride = dib->stride;
 +            desc.rect_count = (uint32_t)num;
-+            desc.color_or_alpha = 0xffffffffu;
-+            desc.aux[0] = 0; /* DSTINVERT */
-+            req.magic = 0x4d424c4eu; req.version = 1u; req.op = 12u; req.num_rects = (uint32_t)num;
++            desc.color_or_alpha = is_dstinvert ? 0xffffffffu : xor;
++            desc.aux[0] = is_dstinvert ? 0 : 1; /* 0=DSTINVERT, 1=PATINVERT */
++            req.magic = 0x4d424c4eu; req.version = 1u; req.op = is_dstinvert ? 12u : 17u; req.num_rects = (uint32_t)num;
 +            req.rects_va = (uint64_t)(uintptr_t)rc;
 +            req.rop_and = and; req.rop_xor = xor;
 +            req.dst.bits_va = (uint64_t)(uintptr_t)dib->bits.ptr;
