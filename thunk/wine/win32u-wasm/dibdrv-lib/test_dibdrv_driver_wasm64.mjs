@@ -86,6 +86,8 @@ const driverPtr = BigInt(ex.kwfex_drv_driver_ptr());
 const driverSize = ex.kwfex_drv_driver_size() >>> 0;
 const physdevSize = ex.kwfex_drv_physdev_size() >>> 0;
 assert.ok(driverPtr > 0n && driverSize > 0 && physdevSize > 0);
+assert.equal(importedWin32u.length, 12, `expected exact 12 irreducible Win32u callbacks, got ${importedWin32u.length}: ${importedWin32u.join(",")}`);
+assert.equal(ex.kwfex_drv_test_mit_helpers(), 0, "M1.9 pure-MIT helper self-check failed");
 
 const W = 32, H = 24, ST = W * 4, LEN = ST * H;
 const L = 3, T = 2, R = 29, B = 22;

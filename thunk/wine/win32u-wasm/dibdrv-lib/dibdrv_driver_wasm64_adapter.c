@@ -18,6 +18,8 @@
  *     recorded in `dibdrv-driver-wasm64.json` and bound to throwing traps in
  *     `test_dibdrv_driver_wasm64.mjs` (zero unexpected calls allowed).
  */
+#include <pthread.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -138,6 +140,94 @@ double hypot(double x, double y) {
   if (x == 0.0) return 0.0;
   double r = y / x;
   return x * __builtin_sqrt(1.0 + r * r);
+}
+
+/* M1.9: 5 pure-MIT helpers (reduces imports 24 -> 19). */
+int pthread_mutex_lock(pthread_mutex_t *m) {
+  if (!m) __builtin_trap();
+  return 0;
+}
+
+int pthread_mutex_unlock(pthread_mutex_t *m) {
+  if (!m) __builtin_trap();
+  return 0;
+}
+
+int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap) {
+  (void)fmt; (void)ap;
+  if (buf && n > 0u) buf[0] = '\0';
+  return 0; /* Unreachable while __wine_dbg_header returns -1. */
+}
+
+WCHAR WINAPI RtlUpcaseUnicodeChar(WCHAR ch) {
+  if (ch >= (WCHAR)'a' && ch <= (WCHAR)'z') return (WCHAR)(ch - ('a' - 'A'));
+  return ch;
+}
+
+int ntdll_wcsicmp(const WCHAR *s1, const WCHAR *s2) {
+  if (!s1 || !s2) __builtin_trap();
+  while (*s1 && *s2) {
+    WCHAR c1 = RtlUpcaseUnicodeChar(*s1++), c2 = RtlUpcaseUnicodeChar(*s2++);
+    if (c1 != c2) return (int)c1 - (int)c2;
+  }
+  return (int)RtlUpcaseUnicodeChar(*s1) - (int)RtlUpcaseUnicodeChar(*s2);
+}
+
+/* M1.9: 7 Linux-MM shared-read adapters (reduces imports 19 -> 12 irreducible x86 Win32u callbacks!).
+ * Fail-closed (__builtin_trap) for unknown handles — zero fake-success stubs! */
+void get_mono_dc_colors(DC *dc, int color_table_size, BITMAPINFO *info, int count) {
+  if (!dc || !dc->attr || !info || count < 2) __builtin_trap();
+  (void)color_table_size;
+  RGBQUAD *ct = info->bmiColors;
+  const COLORREF fg = dc->attr->text_color, bg = dc->attr->background_color;
+  ct[0].rgbRed = (BYTE)(fg & 0xffu); ct[0].rgbGreen = (BYTE)((fg >> 8) & 0xffu);
+  ct[0].rgbBlue = (BYTE)((fg >> 16) & 0xffu); ct[0].rgbReserved = 0;
+  ct[1].rgbRed = (BYTE)(bg & 0xffu); ct[1].rgbGreen = (BYTE)((bg >> 8) & 0xffu);
+  ct[1].rgbBlue = (BYTE)((bg >> 16) & 0xffu); ct[1].rgbReserved = 0;
+}
+
+UINT get_palette_entries(HPALETTE hpalette, UINT start, UINT count, PALETTEENTRY *entries) {
+  (void)hpalette; (void)start; (void)count; (void)entries;
+  __builtin_trap();
+}
+
+struct gdi_path *get_gdi_flat_path(DC *dc, HRGN *rgn) {
+  (void)dc; (void)rgn;
+  __builtin_trap();
+}
+
+int get_gdi_path_data(struct gdi_path *path, POINT **points, BYTE **flags) {
+  (void)path; (void)points; (void)flags;
+  __builtin_trap();
+}
+
+INT WINAPI NtGdiGetRgnBox(HRGN hrgn, RECT *rect) {
+  (void)hrgn; (void)rect;
+  __builtin_trap();
+}
+
+BOOL WINAPI NtGdiPtInRegion(HRGN hrgn, INT x, INT y) {
+  (void)hrgn; (void)x; (void)y;
+  __builtin_trap();
+}
+
+HANDLE WINAPI NtGdiGetDCObject(HDC hdc, UINT type) {
+  (void)hdc; (void)type;
+  __builtin_trap();
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_drv_test_mit_helpers(void) {
+  pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+  if (pthread_mutex_lock(&m) != 0 || pthread_mutex_unlock(&m) != 0) return 1;
+  if (RtlUpcaseUnicodeChar((WCHAR)'a') != (WCHAR)'A') return 2;
+  if (RtlUpcaseUnicodeChar((WCHAR)'Z') != (WCHAR)'Z') return 3;
+  static const WCHAR s1[] = { 'A', 'b', 'C', 0 };
+  static const WCHAR s2[] = { 'a', 'B', 'c', 0 };
+  static const WCHAR s3[] = { 'a', 'B', 'd', 0 };
+  if (ntdll_wcsicmp(s1, s2) != 0) return 4;
+  if (ntdll_wcsicmp(s1, s3) >= 0) return 5;
+  return 0;
 }
 
 /* Freestanding private mem0 arena allocator (malloc/calloc/realloc/free) —

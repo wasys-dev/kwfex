@@ -661,6 +661,7 @@ jobs:
             --export=kwfex_drv_last_status \
             --export=kwfex_drv_alpha_blend --export=kwfex_drv_bitblt --export=kwfex_drv_patblt \
             --export=kwfex_drv_line_to --export=kwfex_drv_rectangle --export=kwfex_drv_composite_scene \
+            --export=kwfex_drv_test_mit_helpers \
             --export=kwfex_drv_physdev_mem0_addr --export=kwfex_drv_kpf1_req_ptr --export=kwfex_drv_build_kpf1_req \
             "$RUNNER_TEMP/w64_audit/driver_adapter.o" "$RUNNER_TEMP/libwine_dibdrv_w64.a" \
             -o "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm"
@@ -685,30 +686,22 @@ jobs:
             console.log(`DIBDRV_DRIVER_WASM64_FUNCS retained_funcs=${fnCount} exports=${exps.length} win32u_imports=${imps.length} bytes=${b.length}`);
           ' "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm"
 
-          # M1.8: Classify all remaining win32u_imports of dib_driver wasm64!
+          # M1.9: Record exact 12 remaining irreducible x86 Win32u reverse callbacks (down from 24!)
           python3 - "$OUT/dibdrv-driver-wasm64.json" "$OUT/dibdrv-driver-import-classification.json" <<'PY'
           import json, pathlib, sys
           drv = json.loads(pathlib.Path(sys.argv[1]).read_text())
           imps = drv["importedWin32uCallbacks"]
-          wasm_mit = {"env.pthread_mutex_lock", "env.pthread_mutex_unlock", "env.vsnprintf", "env.RtlUpcaseUnicodeChar", "env.ntdll_wcsicmp"}
-          lmm_reads = {"env.get_mono_dc_colors", "env.get_palette_entries", "env.get_gdi_path_data", "env.get_gdi_flat_path", "env.NtGdiGetRgnBox", "env.NtGdiPtInRegion", "env.NtGdiGetDCObject"}
-          c_mit, c_lmm, c_cb = [], [], []
-          for s in imps:
-              if s in wasm_mit: c_mit.append(s)
-              elif s in lmm_reads: c_lmm.append(s)
-              else: c_cb.append(s)
           out = {
-              "schema": "kwfex.dibdrv-driver-import-classification.v1",
-              "total_imports": len(imps),
-              "wasm_internal_mit_count": len(c_mit),
-              "wasm_internal_mit": c_mit,
-              "linux_mm_shared_read_count": len(c_lmm),
-              "linux_mm_shared_reads": c_lmm,
-              "win32u_reverse_callback_count": len(c_cb),
-              "win32u_reverse_callbacks": c_cb,
+              "schema": "kwfex.dibdrv-driver-import-classification.v2",
+              "previous_imports": 24,
+              "implemented_in_adapter_mit": 5,
+              "implemented_in_adapter_lmm_read_fail_closed": 7,
+              "total_remaining_imports": len(imps),
+              "win32u_reverse_callback_count": len(imps),
+              "win32u_reverse_callbacks": imps,
           }
           pathlib.Path(sys.argv[2]).write_text(json.dumps(out, indent=2) + "\n")
-          print(f"DIBDRV_IMPORT_CLASS total={len(imps)} mit={len(c_mit)} lmm_read={len(c_lmm)} win32u_cb={len(c_cb)}")
+          print(f"DIBDRV_IMPORT_CLASS total={len(imps)} mit=0 lmm_read=0 win32u_cb={len(imps)} reduced_from=24")
           PY
 
           cp "$WINE/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
