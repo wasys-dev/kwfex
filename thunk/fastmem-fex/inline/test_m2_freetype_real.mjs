@@ -415,6 +415,8 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
    * second live face has its own handle, arena cursor and publication state. */
   const VA_SECOND = 0x80_a560_0000n;
   mapFn(VA_SECOND, 4096);
+  // The family-name call reused VA_ARGS for a different signature.
+  writeFn(VA_ARGS, argsB);
   const checkGlyph = oracle.glyphs.find(g => g.bitmap);
   const verifyFirstFace = (step) => {
     ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, checkGlyph.code, VA_ARENA, ARENA_CAP, VA_OUT + 176n) === 0,
@@ -428,14 +430,14 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
   // face before a second successful open could restore a shared buffer.
   writeFn(VA_FONT, Buffer.alloc(fontBytes.length));
   const usedBeforeSecond = ex.m2r_lmm_arena_used();
-  ok(ex.m2r_new_memory_face(VA_ARGS, 42n, VA_SECOND, 65536, VA_OUT + 256n, VA_OUT + 264n) < 0,
-    `${label} malformed second face rejected`);
+  const malformed = ex.m2r_new_memory_face(VA_ARGS, 42n, VA_SECOND, 65536, VA_OUT + 256n, VA_OUT + 264n);
+  ok(malformed < -30, `${label} FreeType rejected malformed second face (rc=${malformed})`);
   ok(ex.m2r_lmm_arena_used() === usedBeforeSecond, `${label} failed open preserves arena`);
   verifyFirstFace("failed second open");
   const firstCursor = ex.m2r_lmm_arena_used();
   writeFn(VA_FONT, fontBytes);
-  ok(ex.m2r_new_memory_face(VA_ARGS, 42n, VA_SECOND, 65536, VA_OUT + 256n, VA_OUT + 264n) === 0,
-    `${label} second face open`);
+  const secondOpen = ex.m2r_new_memory_face(VA_ARGS, 42n, VA_SECOND, 65536, VA_OUT + 256n, VA_OUT + 264n);
+  ok(secondOpen === 0, `${label} second face open (rc=${secondOpen})`);
   const secondH = Buffer.from(readFn(VA_OUT + 256n, 8)).readBigUInt64LE(0);
   ok(secondH !== faceH, `${label} distinct live face handles`);
   ok(ex.m2r_load_char_publish(secondH, oracle.pixel_size, 65, VA_SECOND, 65536, VA_OUT + 272n) === 0,
@@ -616,10 +618,14 @@ if (w64Path) {
   };
   let w64Inst;
   let w64Reads = 0, w64Writes = 0;
-  let watchedFontBase = 0n, watchedFontBytes = 0;
+  let watchedFontBase = 0n, watchedFontBytes = 0, watchedFontPreflights = 0;
+  let watchedDescriptorBase = 0n, watchedDescriptorReads = 0;
   const stubImp = {
     kwfex_guestva_raw: {
-      preflight_read_span: () => 0,
+      preflight_read_span: (va) => {
+        if (watchedFontBase && BigInt.asUintN(64, BigInt(va)) === watchedFontBase) watchedFontPreflights++;
+        return 0;
+      },
       preflight_write_span: (va, len) => checkSpanWritable(va, len),
       page_slice_read_span: (va, maxB, outOffPtr) => {
         w64Reads++;
@@ -641,6 +647,7 @@ if (w64Path) {
         }
         if (watchedFontBase && cur >= watchedFontBase &&
             cur < watchedFontBase + BigInt(fontBytes.length)) watchedFontBytes += span;
+        if (watchedDescriptorBase && cur === watchedDescriptorBase) watchedDescriptorReads++;
         new DataView(w64Inst.exports.memory.buffer).setBigUint64(Number(outOffPtr), off0, true);
         return span;
       },
@@ -684,15 +691,21 @@ if (w64Path) {
   const a2 = Buffer.alloc(32); a2.writeBigUInt64LE(libH2, 0); a2.writeBigUInt64LE(VA_C + 64n, 8); a2.writeBigUInt64LE(VA_C + 96n, 16); a2.writeBigUInt64LE(VA_C + 128n, 24);
   writeFn(VA_C + 160n, a2);
   watchedFontBase = VA_CF;
+  watchedDescriptorBase = VA_C + 64n;
   roPages.add(VA_CA);
   ok(w64Ex.m2r_new_memory_face(VA_C + 160n, 1n, VA_CA, 65536, VA_C, VA_C + 8n) === -5,
     "wasm64 blocked face output rejected");
-  ok(watchedFontBytes === 0, "wasm64 blocked face output checked before font copy");
+  ok(watchedFontBytes === 0 && watchedFontPreflights === 0 && watchedDescriptorReads === 1,
+    "wasm64 blocked face output checked before font authorization or copy");
+  watchedDescriptorReads = 0;
   roPages.delete(VA_CA);
   const r0 = w64Reads;
   ok(w64Ex.m2r_new_memory_face(VA_C + 160n, 1n, VA_CA, 65536, VA_C, VA_C + 8n) === 0, "wasm64 slice-count face ok");
   ok(watchedFontBytes === fontBytes.length, "wasm64 font copied exactly once");
+  ok(watchedFontPreflights === 1 && watchedDescriptorReads === 1,
+    "wasm64 retained span authorized once and descriptor read once");
   watchedFontBase = 0n;
+  watchedDescriptorBase = 0n;
   mapRange(VA_CA + 4096n, 65536 - 4096);
   const coldFaceReads = w64Reads - r0;
   const fH2 = Buffer.from(readFn(VA_C, 8)).readBigUInt64LE(0);

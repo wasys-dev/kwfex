@@ -369,17 +369,17 @@ extern "C" int32_t m2r_new_memory_face(
   ensure_init();
   kwfex_tg_args_FT_New_Memory_Face_lp64 args;
   kwfex_ft_face_min_lp64 caller_face;
-  /* Generated validator prologue from gen_freetype_core.hpp! */
-  int32_t rc = kwfex_tg_validate_FT_New_Memory_Face(
-      packed_args_va, &args, &g_ft_handles, live_epoch, &caller_face, nullptr);
+  kwfex_tg_retained_buf_lp64 rb;
+  /* Capture and validate metadata once. Authorize the retained span only
+   * after the fixed outputs, so an output fault never stages the font. */
+  int32_t rc = kwfex_tg_validate_FT_New_Memory_Face_stage_retained(
+      packed_args_va, &args, &g_ft_handles, live_epoch, &rb, &caller_face, nullptr);
   if (rc != 0) return rc;
 
   FT_Library lib = static_cast<FT_Library>(
       kwfex_tg_handle_resolve(&g_ft_handles, args.lib_handle, 1u));
   if (!lib) return -KWFEX_GVA_ST_PROT;
 
-  kwfex_tg_retained_buf_lp64 rb;
-  if ((rc = kwfex_tg_read_struct_checked(args.retained_font.data, &rb, sizeof(rb))) != 0) return rc;
   if (rb.size == 0u || rb.size > KWFEX_FT_MAX_FONT_BYTES) return -KWFEX_GVA_ST_OVERFLOW;
 
   uint32_t face_index = 0u;

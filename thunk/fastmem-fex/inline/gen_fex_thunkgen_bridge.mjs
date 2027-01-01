@@ -125,14 +125,23 @@ for (const fn of m.functions) {
     }
   }
 
-  /* Emit validated prologue helper ready to be called by thunkgen custom_host_impl */
-  lines.push(`static inline int32_t kwfex_tg_validate_${fnName}(`);
+  /* The ordinary entry point eagerly authorizes retained spans. Also emit a
+   * separate metadata-only entry point for callers that must authorize
+   * outputs first. It captures each descriptor once, with all other checks
+   * intact. Do not stage functions that publish strings during validation. */
+  const retained = fn.params.filter((p) => p.kind === "retained_buf");
+  const canStage = retained.length > 0 && !fn.params.some((p) => p.kind === "rodata_cstr_out");
+  const emitValidator = (staged) => {
+  lines.push(`static inline int32_t kwfex_tg_validate_${fnName}${staged ? "_stage_retained" : ""}(`);
   lines.push(`    uint64_t packed_args_va,`);
   lines.push(`    ${argsStruct} *out_args,`);
   const needsHandles = fn.params.some((p) => p.kind === "private_handle");
   const needsEpoch = fn.params.some((p) => p.kind === "retained_buf");
   if (needsHandles) lines.push(`    const kwfex_tg_handle_table_t *handles,`);
   if (needsEpoch) lines.push(`    uint64_t live_epoch,`);
+  if (staged) {
+    for (const p of retained) lines.push(`    kwfex_tg_retained_buf_lp64 *out_retained_${p.name},`);
+  }
   for (const p of fn.params) {
     if (p.kind === "shared_struct") lines.push(`    ${p.struct_type} *out_${p.name},`);
   }
@@ -156,9 +165,15 @@ for (const fn of m.functions) {
       lines.push(`  }`);
     } else if (p.kind === "retained_buf") {
       lines.push(`  {`);
-      lines.push(`    kwfex_tg_retained_buf_lp64 rb;`);
-      lines.push(`    if ((rc = kwfex_tg_read_struct_checked(out_args->${p.name}.data, &rb, static_cast<int32_t>(sizeof(rb)))) != 0) return rc;`);
-      lines.push(`    if ((rc = kwfex_tg_validate_retained_buf(&rb, live_epoch)) != 0) return rc;`);
+      if (staged) {
+        lines.push(`    if (!out_retained_${p.name}) return -KWFEX_GVA_ST_OVERFLOW;`);
+        lines.push(`    if ((rc = kwfex_tg_read_struct_checked(out_args->${p.name}.data, out_retained_${p.name}, static_cast<int32_t>(sizeof(*out_retained_${p.name})))) != 0) return rc;`);
+        lines.push(`    if ((rc = kwfex_tg_check_retained_buf(out_retained_${p.name}, live_epoch)) != 0) return rc;`);
+      } else {
+        lines.push(`    kwfex_tg_retained_buf_lp64 rb;`);
+        lines.push(`    if ((rc = kwfex_tg_read_struct_checked(out_args->${p.name}.data, &rb, static_cast<int32_t>(sizeof(rb)))) != 0) return rc;`);
+        lines.push(`    if ((rc = kwfex_tg_validate_retained_buf(&rb, live_epoch)) != 0) return rc;`);
+      }
       lines.push(`  }`);
     } else if (p.kind === "rodata_cstr_out") {
       lines.push(`  if (rodata_str_opt) {`);
@@ -188,6 +203,9 @@ for (const fn of m.functions) {
   lines.push("  return KWFEX_GVA_ST_OK;");
   lines.push("}");
   lines.push("");
+  };
+  emitValidator(false);
+  if (canStage) emitValidator(true);
 }
 
 lines.push(`#endif /* ${guard} */`);

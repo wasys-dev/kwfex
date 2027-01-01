@@ -323,9 +323,18 @@ static_assert(sizeof(kwfex_tg_retained_buf_lp64) == 24u, "retained_buf LP64 == 2
 static_assert(offsetof(kwfex_tg_retained_buf_lp64, size) == 8u, "size @ 8");
 static_assert(offsetof(kwfex_tg_retained_buf_lp64, epoch) == 16u, "epoch @ 16");
 
-static inline int32_t kwfex_tg_validate_retained_buf(
+/* Metadata validation is separate so a caller can authorize its outputs
+ * before touching a potentially large retained input span. */
+static inline int32_t kwfex_tg_check_retained_buf(
     const kwfex_tg_retained_buf_lp64 *ref, uint64_t live_epoch) {
   if (!ref || ref->epoch != live_epoch || ref->size == 0u) return -KWFEX_GVA_ST_UNMAPPED;
+  return KWFEX_GVA_ST_OK;
+}
+
+static inline int32_t kwfex_tg_validate_retained_buf(
+    const kwfex_tg_retained_buf_lp64 *ref, uint64_t live_epoch) {
+  const int32_t rc = kwfex_tg_check_retained_buf(ref, live_epoch);
+  if (rc != 0) return rc;
   return kwfex_raw_preflight_read_span(ref->base.data, ref->size);
 }
 
