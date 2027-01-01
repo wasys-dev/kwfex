@@ -131,6 +131,9 @@ try {
       "export KWFEX_WINE_DIB_VTABLE_THUNK=1",
       "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/z2-vt/provider.so",
     );
+    // Only the upstream C1 path receives both source and destination strides.
+    if (process.env.KWFEX_WINE_VTABLE_ARM === "upstream_c1" && process.env.KDF1_SOURCE_OFFSET === "1")
+      envHeader.push("export KWFEX_WINE_KPF1_TWO_STRIDES=1");
   }
   const initCmd = [
     ...envHeader,

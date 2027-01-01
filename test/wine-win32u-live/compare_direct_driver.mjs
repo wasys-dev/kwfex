@@ -121,9 +121,11 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "sel
     assert(stats.commits === 142 && stats.primitiveCalls >= 1088 && Math.max(...accepted) >= 1088,
       arm + " selective route coverage");
   } else if (!isDirect) {
-    if (arm.startsWith("kpf1_")) assert(stats.commits === 0 && stats.primitiveCalls >= 1088, arm + " primitive coverage");
-    else assert(stats.commits >= 1088, arm + " replay coverage");
-    assert(Math.max(...accepted) >= 1088, arm + " guest coverage");
+    // The 14 rows account for 1088 submissions. The 4 shifted operations
+    // and both 69-call atlas rows must stay in Wasm even on the controls.
+    if (arm.startsWith("kpf1_")) assert(stats.commits === 0 && stats.primitiveCalls >= 1230, arm + " primitive coverage");
+    else assert(stats.commits >= 1088 && stats.primitiveCalls >= 142, arm + " replay coverage");
+    assert(Math.max(...accepted) >= 1230, arm + " guest coverage");
     assert.doesNotMatch(stderr, /Z2_DRIVER_DIRECT_COUNTERS/);
   } else {
     // PatBlt enters KDF1 through the M1 provider; the copy and blend operations use the direct layer.
