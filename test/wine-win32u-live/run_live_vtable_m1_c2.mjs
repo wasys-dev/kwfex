@@ -27,6 +27,11 @@ const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
 const pePath = resolve(opt("--vtable-pe"));
 const cowProbePath = opt("--cow-probe") ? resolve(opt("--cow-probe")) : null;
 const timeoutSecs = Number(opt("--timeout", "360"));
+const repeatArg = opt("--repeat-pe", "1");
+const repeatPe = Number(repeatArg);
+if (!/^[1-9]\d*$/.test(repeatArg ?? "") || !Number.isSafeInteger(repeatPe)) {
+  throw new Error("--repeat-pe must be a positive integer");
+}
 
 mkdirSync(outDir, { recursive: true });
 mkdirSync(workDir, { recursive: true });
@@ -144,9 +149,6 @@ try {
   }
   console.log(`Z2_VTABLE_M1_STARTUP_INIT=PASS arm=${arm} ms=${ir.ms}`);
 
-  if (arm !== "v_stock") {
-    globalThis.__kwfexFastmemHost?.setAutoSplitOnFirstBlend?.(true);
-  }
   const probeCmd = [
     ...envHeader,
     "wine /mnt/z2/gdi_vtable_m1_probe.exe",
@@ -154,19 +156,54 @@ try {
     "wineserver -k || true",
     "exit $rc",
   ];
-  const mr = await runCmd(probeCmd.join("\n"), { user: "user", timeout: timeoutSecs });
-  if (arm !== "v_stock") {
-    globalThis.__kwfexFastmemHost?.setAutoSplitOnFirstBlend?.(false);
+  const host = globalThis.__kwfexFastmemHost;
+  if (repeatPe > 1 && arm !== "v_stock" && (!host?.snapshotAndReset || !host?.setAutoSplitOnFirstBlend)) {
+    throw new Error("PE repeats require the trace host");
   }
-  writeFileSync(join(outDir, `${arm}-stdout.txt`), mr.out);
-  writeFileSync(join(outDir, `${arm}-stderr.txt`), mr.err);
-  if (mr.code !== 0 || !mr.out.includes("Z2_VTABLE_M1_PROBE_PASS cases=14")) {
-    throw new Error(`gdi_vtable_m1_probe failed for ${arm}: code=${mr.code}\n${mr.out}\n${mr.err}`);
+  let firstHashes, firstSlots;
+  for (let round = 1; round <= repeatPe; ++round) {
+    const name = round === 1 ? arm : `${arm}-repeat-${round}`;
+    if (arm !== "v_stock") host?.setAutoSplitOnFirstBlend?.(true);
+    let mr;
+    try {
+      mr = await runCmd(probeCmd.join("\n"), { user: "user", timeout: timeoutSecs });
+    } finally {
+      if (arm !== "v_stock") host?.setAutoSplitOnFirstBlend?.(false);
+    }
+    writeFileSync(join(outDir, `${name}-stdout.txt`), mr.out);
+    writeFileSync(join(outDir, `${name}-stderr.txt`), mr.err);
+    if (round > 1 && arm !== "v_stock") host.snapshotAndReset(`${name}_probe`, join(outDir, `${name}-stats.json`));
+    if (mr.code !== 0 || !mr.out.includes("Z2_VTABLE_M1_PROBE_PASS cases=14")) {
+      throw new Error(`gdi_vtable_m1_probe failed for ${name}: code=${mr.code}\n${mr.out}\n${mr.err}`);
+    }
+    if (round === 1 && arm !== "v_stock") host?.snapshotAndReset?.(`${arm}_probe`, join(outDir, `${arm}-stats.json`));
+    if (repeatPe > 1) {
+      const records = [...mr.out.matchAll(/^Z2_VTABLE_M1_RESULT (\{.*\})$/gm)].map((m) => JSON.parse(m[1]));
+      const hashes = Object.fromEntries(records.map((r) => [`${r.op}/${r.w}x${r.h}`, r.dst_sha256]));
+      if (records.length !== 14 || Object.keys(hashes).length !== 14 ||
+          records.some((r) => !/^[0-9a-f]{64}$/.test(r.dst_sha256 ?? "")) ||
+          (round > 1 && Object.keys(hashes).some((key) => hashes[key] !== firstHashes[key]))) {
+        throw new Error(`PE repeat pixel parity mismatch for ${name}`);
+      }
+      if (round === 1) firstHashes = hashes;
+      if (arm !== "v_stock") {
+        const stats = JSON.parse(readFileSync(join(outDir, `${name}-stats.json`), "utf8"));
+        const counters = (mr.err.match(/Z2_VTABLE_M1_GUEST_COUNTERS .*/g) ?? [])
+          .map((line) => line.match(/^Z2_VTABLE_M1_GUEST_COUNTERS accepted=(\d+) stock_x86=0 pre_accept_fb=0 post_accept_err=0\r?$/));
+        if (!counters.length || counters.some((c) => !c) || stats.liveWineModeDAccepted !== true ||
+            stats.x86FallbackCalls !== 0 || stats.preAcceptUnsupportedCalls !== 0 || stats.postAcceptFaultCalls !== 0) {
+          throw new Error(`PE repeat fallback or counter mismatch for ${name}`);
+        }
+        const accepted = Math.max(...counters.map((c) => Number(c[1])));
+        if (accepted < 1088 || (round > 1 && JSON.stringify(stats.slotCommits) !== JSON.stringify(firstSlots))) {
+          throw new Error(`PE repeat accepted or slot count mismatch for ${name}`);
+        }
+        if (round === 1) firstSlots = stats.slotCommits;
+      }
+    }
+    console.log(round === 1 ? `Z2_VTABLE_M1_WINE_RUN=PASS arm=${arm} ms=${mr.ms}`
+      : `Z2_VTABLE_M1_WINE_RUN=PASS arm=${arm} round=${round} ms=${mr.ms}`);
   }
-  if (arm !== "v_stock") {
-    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_probe`, join(outDir, `${arm}-stats.json`));
-  }
-  console.log(`Z2_VTABLE_M1_WINE_RUN=PASS arm=${arm} ms=${mr.ms}`);
 
   if (cowProbePath && arm !== "v_stock") {
     const vtArm = process.env.KWFEX_WINE_VTABLE_ARM || "manual_v128";
