@@ -23,6 +23,7 @@ enum {
     LEFT = 4, TOP = 12, RIGHT = 48, BOTTOM = 56,
     SRCCOPY_ROP = 0x00cc0020,
     BLEND_ALPHA = 128, BLEND_DST_SEED = 0x123456, BLEND_SRC_SEED = 0xabcdef,
+    CONST_DST_SEED = 0x223344, CONST_SRC_SEED = 0x556677,
     WITNESS_OFFSET = SURFACE_PAD + TOP * STRIDE + LEFT * 4,
 };
 
@@ -144,6 +145,10 @@ static unsigned char blend_initial_byte(size_t i, uint32_t seed)
         if (i >= WITNESS_OFFSET && i < WITNESS_OFFSET + 3) {
             static const unsigned char src_rgb[3] = {32, 128, 224};
             static const unsigned char dst_rgb[3] = {128, 64, 32};
+            static const unsigned char const_src_rgb[3] = {1, 128, 224};
+            static const unsigned char const_dst_rgb[3] = {2, 64, 32};
+            if (seed == CONST_SRC_SEED) return const_src_rgb[pixel_byte];
+            if (seed == CONST_DST_SEED) return const_dst_rgb[pixel_byte];
             return (seed == BLEND_SRC_SEED ? src_rgb : dst_rgb)[pixel_byte];
         }
     }
@@ -170,8 +175,16 @@ static int check_blend_region(const unsigned char *p, uint32_t seed, int blended
         if (blended && i >= SURFACE_PAD && i < SURFACE_PAD + STRIDE * HEIGHT) {
             size_t offset = i - SURFACE_PAD;
             size_t y = offset / STRIDE, x_byte = offset % STRIDE;
-            if (y >= TOP && y < BOTTOM && x_byte >= LEFT * 4 && x_byte < RIGHT * 4)
-                expected = blend_channel(expected, blend_initial_byte(i, BLEND_SRC_SEED));
+            if (y >= TOP && y < BOTTOM && x_byte >= LEFT * 4 && x_byte < RIGHT * 4) {
+                if (seed == CONST_DST_SEED) {
+                    unsigned src = blend_initial_byte(i, CONST_SRC_SEED);
+                    /* No source alpha: round the weighted sum once. */
+                    expected = (unsigned char)((src * BLEND_ALPHA +
+                        (unsigned)expected * (255 - BLEND_ALPHA) + 127) / 255);
+                } else {
+                    expected = blend_channel(expected, blend_initial_byte(i, BLEND_SRC_SEED));
+                }
+            }
         }
         if (p[i] != expected) {
             fprintf(stderr, "KDF1_LIVE_BLEND_PIXEL_FAIL phase=%s offset=%zu got=%u expected=%u\n",
@@ -275,6 +288,53 @@ static int exercise_late_blend(unsigned char *scratch)
     return 0;
 }
 
+/* Separate final request for the alphaFormat=0 path. The first blue channel
+ * distinguishes rounding the sum (1) from rounding each product (2). */
+static int exercise_const_blend(unsigned char *scratch)
+{
+    unsigned char *dst = guarded_pages(SURFACE_PAGES, 0);
+    unsigned char *src = guarded_pages(SURFACE_PAGES, 0);
+    unsigned char *request_pages = guarded_pages(2, 0);
+    if (!dst || !src || !request_pages) return 30;
+    fill_blend_region(dst, CONST_DST_SEED);
+    fill_blend_region(src, CONST_SRC_SEED);
+
+    kwfex_dibdrv_drv_req_v1 wire = {0};
+    wire.magic = KWFEX_DIBDRV_DRV_MAGIC;
+    wire.version = KWFEX_DIBDRV_DRV_VERSION;
+    wire.op = KWFEX_KDF_OP_ALPHABLEND;
+    wire.dst_va = (uintptr_t)(dst + SURFACE_PAD);
+    wire.src_va = (uintptr_t)(src + SURFACE_PAD);
+    wire.w = WIDTH; wire.h = HEIGHT; wire.stride = STRIDE;
+    wire.l = LEFT; wire.t = TOP; wire.r = RIGHT; wire.b = BOTTOM;
+    wire.const_alpha = BLEND_ALPHA; wire.alpha_fmt = 0;
+    unsigned char *req_bytes = request_pages + PAGE_BYTES - sizeof(wire) / 2;
+    memcpy(req_bytes, &wire, sizeof(wire));
+    memcpy(blend_request_image, request_pages, sizeof(blend_request_image));
+    if (mprotect(src, SURFACE_PAGES * PAGE_BYTES, PROT_READ) != 0 ||
+        mprotect(request_pages, 2 * PAGE_BYTES, PROT_READ) != 0) {
+        perror("KDF1_LIVE_CONST_readonly");
+        return 31;
+    }
+    const kwfex_dibdrv_drv_req_v1 *req = (const void *)req_bytes;
+    memset(scratch, 0, PAGE_BYTES);
+    int32_t rc = submit_kdf1(req, scratch);
+    if (rc != 0) {
+        fprintf(stderr, "KDF1_LIVE_CONST_DISPATCH_FAIL status=%d\n", rc);
+        return 32;
+    }
+    static const unsigned char once[4] = {0x01, 0x60, 0x80, 0xff};
+    if (memcmp(dst + WITNESS_OFFSET, once, sizeof(once)) != 0 ||
+        memcmp(request_pages, blend_request_image, sizeof(blend_request_image)) != 0 ||
+        !check_blend_region(dst, CONST_DST_SEED, 1, "constant-alpha") ||
+        !check_blend_region(src, CONST_SRC_SEED, 0, "constant-alpha-source")) {
+        fprintf(stderr, "KDF1_LIVE_CONST_VERIFY_FAIL\n");
+        return 33;
+    }
+    printf("KDF1_LIVE_BLEND_CONST_PASS requestVa=0x%llx\n", (unsigned long long)(uintptr_t)req);
+    return 0;
+}
+
 int main(void)
 {
     if (sysconf(_SC_PAGESIZE) != PAGE_BYTES) {
@@ -336,6 +396,8 @@ int main(void)
         !check_region(src, 0, 0x271828u, "parent-source")) return 18;
     int blend_status = exercise_late_blend(scratch);
     if (blend_status != 0) return blend_status;
+    int const_status = exercise_const_blend(scratch);
+    if (const_status != 0) return const_status;
     puts("KDF1_LIVE_GUEST_PASS");
     if (fflush(stdout) != 0) { perror("KDF1_LIVE_flush"); return 19; }
     if (reboot(RB_POWER_OFF) != 0) { perror("KDF1_LIVE_reboot"); return 20; }

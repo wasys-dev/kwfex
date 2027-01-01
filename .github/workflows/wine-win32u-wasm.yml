@@ -2885,6 +2885,7 @@ jobs:
               --initrd "$PWD/inputs/init.cpio" --distro none --timeout 210 \
               --append 'console=hvc0 rdinit=/init' </dev/null 2>&1 | tee evidence/kdf1.log
           grep -F 'KDF1_LIVE_GUEST_PASS' evidence/kdf1.log
+          grep -F 'KDF1_LIVE_BLEND_CONST_PASS' evidence/kdf1.log
           grep -F 'kernel exited: halt (code 0)' evidence/kdf1.log
           python3 - <<'PY'
           import json
@@ -2912,12 +2913,14 @@ jobs:
                   if len(commits) == 3 and item["phase"] == "pixel" and item["access"] == "write":
                       assert item["requestVa"] == commits[2]["requestVa"]
                       blend_writes.append(int(item["faultVa"], 16))
-          assert len(commits) == 4 and commits[0] == commits[1] and writes
+          assert len(commits) == 5 and commits[0] == commits[1] and writes
+          routes = [(c["driverOp"], c["pixelOps"], c["constAlpha"], c["alphaFormat"]) for c in commits]
+          assert routes == [(4, [2], None, None)] * 2 + [(2, [3], 128, 1)] * 2 + [(2, [3], 128, 0)], routes
           assert commits[2] == commits[3] and blend and blend_writes
           assert int(commits[2]["requestVa"], 16) == blend["requestVa"]
           assert blend["dstStart"] < blend["firstUnprivatizedPage"] < blend["dstEnd"]
           assert all(blend["firstUnprivatizedPage"] <= va < blend["dstEnd"] for va in blend_writes)
-          print("KDF1_LIVE_LINUX_PASS commits=4 pixel_write_faults=%d blend_late_faults=%d halt=1" % (len(writes), len(blend_writes)))
+          print("KDF1_LIVE_LINUX_PASS commits=5 alpha_formats=0,1 pixel_write_faults=%d blend_late_faults=%d halt=1" % (len(writes), len(blend_writes)))
           PY
       - uses: actions/upload-artifact@v4
         if: always()

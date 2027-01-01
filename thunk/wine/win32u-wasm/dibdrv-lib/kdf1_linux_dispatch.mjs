@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Synchronous KDF1 dispatch for Linux ABI 10 / UP64. The caller owns the
 // dedicated 4096-byte guest scratch at a2 and the dispatcher implementation.
-import { createKdf1DriverBridge } from "./kdf1_driver_host_bridge.mjs";
+import { createKdf1DriverBridge, KDF1_OPS } from "./kdf1_driver_host_bridge.mjs";
 import { createKdf1LinuxReader } from "./kdf1_linux_reader.mjs";
 
 const MAGIC = 0x4b444631n;
@@ -113,7 +113,7 @@ function decodePlan(plan, ctx) {
     }
     rects.push({ l, t, r, b });
   }
-  return { ...plan, dst, src, dx, dy, rects, dv };
+  return { ...plan, op, dst, src, dx, dy, rects, dv };
 }
 
 // Probe each page with the existing checked MM interface. Read probes discard
@@ -172,7 +172,7 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
       (onEvent != null && typeof onEvent !== "function")) {
     throw new TypeError("KDF1_LIVE_DEPENDENCY_REQUIRED");
   }
-  const log = onEvent ?? (() => {});
+  const log = onEvent ?? null;
   const c1 = createMultiOpResidentDispatcher({
     moduleBytes: c1Bytes, profile: "up64", preferSimd: true, requireWriteProbe: true,
   });
@@ -199,14 +199,14 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
   function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     void op; void a3; void a4; void a5; void resultVa;
     if (wireU64(a0) !== MAGIC) {
-      log("KDF1_LIVE_ERROR", { reason: "magic" });
+      if (log) log("KDF1_LIVE_ERROR", { reason: "magic" });
       return INVALID;
     }
     if (active) throw new Error("KDF1_LIVE_REENTRANT");
     const request = wireU64(a1), scratch = wireU64(a2);
     if (!scratch || scratch + BigInt(SCRATCH_BYTES) > U64_LIMIT ||
         request + 128n > U64_LIMIT || intersects(request, 128n, scratch, BigInt(SCRATCH_BYTES))) {
-      log("KDF1_LIVE_ERROR", { reason: "scratch_or_request_range" });
+      if (log) log("KDF1_LIVE_ERROR", { reason: "scratch_or_request_range" });
       return INVALID;
     }
     const ctx = { kernel, memory, cpu, scratch, plans: [], completed: 0, pixelStarted: false };
@@ -219,7 +219,7 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
         kernel, memory, cpu, stage: kernel.kwfex_gva_external_stage_v1(),
         stageCapacity: SCRATCH_BYTES, pointerBits,
       });
-      const result = bridge.dispatchGuestVa(request, reader);
+      const result = bridge.dispatchGuestVa(request, reader, !!log);
       if (result.requestFault) throw kernelFault(ctx, "request", 0);
       if (result.status !== 0) throw new Error(`KDF1_LIVE_DRIVER_STATUS:${result.status}`);
 
@@ -243,15 +243,21 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
         ctx.completed++;
         ctx.pixelStarted = false;
       }
-      log("KDF1_LIVE_COMMIT", {
-        requestVa: `0x${request.toString(16)}`, batches: ctx.completed,
-        scratchVa: `0x${scratch.toString(16)}`,
-        pixelProvider: "c1_llvm_auto_fastmem", c1Sha256: c1Sha,
-      });
+      if (log) {
+        const { driverOp, constAlpha, alphaFormat } = result.requestInfo;
+        const blend = driverOp === KDF1_OPS.ALPHABLEND;
+        log("KDF1_LIVE_COMMIT", {
+          requestVa: `0x${request.toString(16)}`, batches: ctx.completed,
+          scratchVa: `0x${scratch.toString(16)}`,
+          pixelProvider: "c1_llvm_auto_fastmem", c1Sha256: c1Sha,
+          driverOp, pixelOps: plans.map((plan) => plan.op),
+          constAlpha: blend ? constAlpha : null, alphaFormat: blend ? alphaFormat : null,
+        });
+      }
       return 0n;
     } catch (err) {
       if (err instanceof GuestFault) {
-        log("KDF1_LIVE_PF", {
+        if (log) log("KDF1_LIVE_PF", {
           requestVa: `0x${request.toString(16)}`,
           phase: err.phase, faultVa: `0x${err.va.toString(16)}`,
           access: err.access === 0 ? "read" : "write", mmStatus: err.status,
@@ -259,10 +265,10 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
         // A fault after a completed batch cannot safely restart the whole KDF1
         // operation. Escape the Wasm call instead of returning to the kernel.
         if (ctx.completed === 0) return FAULT;
-        log("KDF1_LIVE_ERROR", { reason: "fault_after_commit", completed: ctx.completed });
+        if (log) log("KDF1_LIVE_ERROR", { reason: "fault_after_commit", completed: ctx.completed });
         throw err;
       }
-      log("KDF1_LIVE_ERROR", { reason: String(err), completed: ctx.completed });
+      if (log) log("KDF1_LIVE_ERROR", { reason: String(err), completed: ctx.completed });
       // A failed C1 call may have stored pixels. Never allow a retry or fallback.
       if (ctx.pixelStarted || ctx.completed !== 0) throw err;
       return INTERNAL;

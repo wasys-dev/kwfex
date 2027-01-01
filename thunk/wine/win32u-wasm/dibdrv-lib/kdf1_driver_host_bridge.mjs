@@ -309,7 +309,7 @@ export function createKdf1DriverBridge({
   const driverSize = ex.kwfex_drv_driver_size() >>> 0;
   const physdevSize = ex.kwfex_drv_physdev_size() >>> 0;
 
-  const runDispatch = (prepare) => {
+  const runDispatch = (prepare, requestInfo = null) => {
     if (destroyed) throw new Error("KDF1_BRIDGE_DESTROYED");
     if (dispatching) throw new Error("KDF1_BRIDGE_BUSY");
     dispatching = true;
@@ -326,6 +326,13 @@ export function createKdf1DriverBridge({
           op < 1 || op > 6 || dv.getUint32(12, true) !== 0) return recordStatus(2);
       for (let i = 74; i < KDF1_BYTES; i++) {
         if (target[i] !== 0) return recordStatus(2);
+      }
+      // Optional evidence uses the validated private snapshot, never a second
+      // read of guest memory. No metadata object is created for ordinary calls.
+      if (requestInfo) {
+        requestInfo.driverOp = op;
+        requestInfo.constAlpha = dv.getUint8(72);
+        requestInfo.alphaFormat = dv.getUint8(73);
       }
       // Bind only the exact validated wire values. No view of Wasm memory is
       // used after the call, since a provider may grow it during a callback.
@@ -349,8 +356,9 @@ export function createKdf1DriverBridge({
     dispatchPacked(bytes) {
       return runDispatch(() => packedKdf1(bytes));
     },
-    dispatchGuestVa(va, mm) {
+    dispatchGuestVa(va, mm, includeRequestInfo = false) {
       let requestFault = null;
+      const requestInfo = includeRequestInfo === true ? {} : null;
       const status = runDispatch(() => {
         if (typeof va !== "bigint" || va < 0n || va > 0xffffffffffffffffn - BigInt(KDF1_BYTES - 1)) {
           throw new RangeError("KDF1_GUEST_REQUEST_RANGE");
@@ -382,8 +390,9 @@ export function createKdf1DriverBridge({
         // Use the same packed validation and binding path. No guest-memory
         // view survives the synchronous copy into the driver's request slot.
         return packedKdf1(result.bytes);
-      });
-      return { status, requestFault };
+      }, requestInfo);
+      return requestInfo ? { status, requestFault, requestInfo: status === 0 ? requestInfo : null }
+        : { status, requestFault };
     },
     getStats() {
       return {
