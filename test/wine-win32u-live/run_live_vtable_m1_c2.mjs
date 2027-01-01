@@ -160,7 +160,7 @@ try {
   }
   writeFileSync(join(outDir, `${arm}-stdout.txt`), mr.out);
   writeFileSync(join(outDir, `${arm}-stderr.txt`), mr.err);
-  if (mr.code !== 0 || !mr.out.includes("Z2_VTABLE_M1_PROBE_PASS cases=12")) {
+  if (mr.code !== 0 || !mr.out.includes("Z2_VTABLE_M1_PROBE_PASS cases=14")) {
     throw new Error(`gdi_vtable_m1_probe failed for ${arm}: code=${mr.code}\n${mr.out}\n${mr.err}`);
   }
   if (arm !== "v_stock") {

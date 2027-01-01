@@ -49,8 +49,13 @@ const trace = {
   pageFaultUnwinds: 0,
   sameRipRestarts: 0,
   x86FallbackCalls: 0,
+  preAcceptUnsupportedCalls: 0,
+  postAcceptFaultCalls: 0,
+  multiRectPreflightFaults: 0,
+  multiRectCalls: 0,
   totalDispatchMs: 0,
   pendingFaultKeys: new Set(),
+  faultTrace: [],
   autoSplitOnFirstBlend: false,
   processInitSnapshot: null,
   zeroAllocReads: 0,
@@ -60,6 +65,87 @@ const trace = {
   slotCommits: { solid_rects: 0, copy_rect_disjoint: 0, copy_rect_overlap: 0, blend_rects: 0 },
   copyRectSizes: {},
 };
+
+let cachedTlbBuf = null;
+let cachedTlbU64 = null;
+
+function readCurPgdRip(kernel) {
+  const pgdFn = kernel.kwfex_gva_cur_pgd_v1 ?? kernel.kwfex_wine_gva_cur_pgd_v1;
+  const ripFn = kernel.kwfex_gva_cur_rip_v1 ?? kernel.kwfex_wine_gva_cur_rip_v1;
+  return {
+    pgd: typeof pgdFn === "function" ? `0x${u64(pgdFn()).toString(16)}` : null,
+    rip: typeof ripFn === "function" ? `0x${u64(ripFn()).toString(16)}` : null,
+  };
+}
+
+function preflightAllRects(kernel, memory, cpu, req, rdv) {
+  // Whole-request atomic preflight across ALL rects BEFORE mutating a single pixel:
+  // eliminates M1-RESTART-0101-1203 multi-rect non-idempotent AlphaBlend double-blend
+  // when rect[0] is writable and rect[k>0] hits a forked COW-RO page!
+  let tbl = null;
+  let rBaseU64 = 0;
+  let wBaseU64 = 0;
+  if (
+    typeof kernel.kwfex_inline_binding_allowed_v1 === "function" &&
+    (kernel.kwfex_inline_binding_allowed_v1(cpu) >>> 0) === 1
+  ) {
+    const rBase = u64(kernel.kwfex_inline_tlb_read_base_v1(cpu));
+    const wBase = u64(kernel.kwfex_inline_tlb_write_base_v1(cpu));
+    const buf = memory.buffer;
+    const tlbBytes = 16384n * 16n;
+    const bufBytes = BigInt(buf.byteLength);
+    if (
+      rBase !== 0n && wBase !== 0n && rBase !== wBase &&
+      (rBase & 7n) === 0n && (wBase & 7n) === 0n &&
+      rBase + tlbBytes <= bufBytes && wBase + tlbBytes <= bufBytes
+    ) {
+      if (cachedTlbBuf !== buf) {
+        cachedTlbBuf = buf;
+        cachedTlbU64 = new BigUint64Array(buf);
+      }
+      tbl = cachedTlbU64;
+      rBaseU64 = Number(rBase >> 3n);
+      wBaseU64 = Number(wBase >> 3n);
+    }
+  }
+  let lastDstPage = -1n;
+  let lastSrcPage = -1n;
+  for (let i = 0; i < req.numRects; i++) {
+    const l = rdv.getInt32(i * 16 + 0, true);
+    const t = rdv.getInt32(i * 16 + 4, true);
+    const ri = rdv.getInt32(i * 16 + 8, true);
+    const b = rdv.getInt32(i * 16 + 12, true);
+    const w = ri - l;
+    const h = b - t;
+    if (w <= 0 || h <= 0) continue;
+    const rowBytes = BigInt(w * 4);
+    for (let y = 0; y < h; y++) {
+      const dstVa = rowStartVa(req.dst, l, t + y);
+      for (let p = dstVa >> 12n; p <= (dstVa + rowBytes - 1n) >> 12n; p++) {
+        if (p === lastDstPage) continue;
+        lastDstPage = p;
+        // Exact unmasked 64-bit equality rejects INVALID_TAG & CODE_FLAG (1n << 63n).
+        if (tbl !== null && tbl[wBaseU64 + Number(p & 0x3fffn) * 2] === p) continue;
+        const probeVa = p === (dstVa >> 12n) ? dstVa : (p << 12n);
+        const st = kernel.kwfex_gva_check_write_v1(cpu, probeVa, 1) >>> 0;
+        if (st !== 0) return { ok: false, faultRect: i, faultVa: `0x${probeVa.toString(16)}`, faultAccess: "write", status: st };
+      }
+      if (req.op !== KWFEX_DIB_OP_SOLID_RECTS && req.src.bitsVa !== 0n) {
+        const srcVa = rowStartVa(req.src, l + req.offsetX, t + y + req.offsetY);
+        for (let p = srcVa >> 12n; p <= (srcVa + rowBytes - 1n) >> 12n; p++) {
+          if (p === lastSrcPage) continue;
+          lastSrcPage = p;
+          if (tbl !== null && tbl[rBaseU64 + Number(p & 0x3fffn) * 2] === p) continue;
+          const probeVa = p === (srcVa >> 12n) ? srcVa : (p << 12n);
+          kernel.kwfex_gva_load_u8_v1(cpu, probeVa);
+          const st = kernel.kwfex_gva_last_status_v1() >>> 0;
+          if (st !== 0) return { ok: false, faultRect: i, faultVa: `0x${probeVa.toString(16)}`, faultAccess: "read", status: st };
+        }
+      }
+    }
+  }
+  return { ok: true };
+}
 
 let cachedStageKernel = null;
 let cachedStageBuf = null;
@@ -182,6 +268,11 @@ function resetCountersOnly(curMetaBytes) {
   trace.metadataCopyBytes = curMetaBytes;
   trace.pageFaultUnwinds = 0;
   trace.sameRipRestarts = 0;
+  trace.preAcceptUnsupportedCalls = 0;
+  trace.postAcceptFaultCalls = 0;
+  trace.multiRectPreflightFaults = 0;
+  trace.multiRectCalls = 0;
+  trace.faultTrace = [];
   trace.totalDispatchMs = 0;
   trace.zeroAllocReads = curMetaBytes > 0 ? 2 : 0;
   trace.pendingFaultFastSkips = 0;
@@ -194,6 +285,7 @@ function resetCountersOnly(curMetaBytes) {
 function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   void op; void a2; void a3; void a4; void a5; void resultVa;
   if (u64(a0) !== KWFEX_WINE_C2_VTABLE_MAGIC_A0) {
+    trace.preAcceptUnsupportedCalls++;
     return BigInt(KWFEX_WINE_BLEND_ERR_INVALID_ARG);
   }
   const t0 = performance.now();
@@ -204,6 +296,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   }
   const req = decodePrimReq(reqRes.dv);
   if (req.magic !== KWFEX_DIBDRV_PRIM_MAGIC || req.version !== KWFEX_DIBDRV_PRIM_VERSION || req.numRects > KWFEX_DIBDRV_PRIM_MAX_RECTS) {
+    trace.preAcceptUnsupportedCalls++;
     return BigInt(KWFEX_WINE_BLEND_ERR_INVALID_ARG);
   }
   const rectsRes = readGuestView(kernel, memory, cpu, req.rectsVa, req.numRects * 16);
@@ -271,6 +364,36 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     finalStatus = r.status;
     if (finalStatus === KWFEX_WINE_BLEND_OK) trace.slotCommits.solid_rects++;
   } else if (req.op === KWFEX_DIB_OP_COPY_RECT || req.op === KWFEX_DIB_OP_BLEND_RECTS) {
+    if (req.numRects > 1) {
+      trace.multiRectCalls++;
+      // Atomic whole-request preflight across ALL rects before mutating ANY pixel!
+      const pf = preflightAllRects(kernel, memory, cpu, req, rdv);
+      if (!pf.ok) {
+        if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+          trace.pageFaultUnwinds++;
+          trace.multiRectPreflightFaults++;
+          trace.pendingFaultKeys.add(getFaultKey());
+          if (trace.faultTrace.length < 32) {
+            const pr = readCurPgdRip(kernel);
+            trace.faultTrace.push({
+              event: "multi_rect_preflight_fault",
+              cpuPtr: `0x${u64(cpu).toString(16)}`,
+              reqVa: `0x${u64(a1).toString(16)}`,
+              op: req.op,
+              numRects: req.numRects,
+              faultRect: pf.faultRect,
+              faultVa: pf.faultVa,
+              faultAccess: pf.faultAccess,
+              ...pr,
+            });
+          }
+        } else {
+          trace.postAcceptFaultCalls++;
+        }
+        trace.totalDispatchMs += performance.now() - t0;
+        return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
+      }
+    }
     for (let i = 0; i < req.numRects; i++) {
       const l = rdv.getInt32(i * 16 + 0, true);
       const t = rdv.getInt32(i * 16 + 4, true);
@@ -322,12 +445,24 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       }
     }
   } else {
+    trace.preAcceptUnsupportedCalls++;
     trace.totalDispatchMs += performance.now() - t0;
     return BigInt(KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED);
   }
 
   if (finalStatus === KWFEX_WINE_BLEND_OK && isRestart) {
     trace.sameRipRestarts++;
+    if (trace.faultTrace.length < 32) {
+      const pr = readCurPgdRip(kernel);
+      trace.faultTrace.push({
+        event: "same_rip_restart_commit",
+        cpuPtr: `0x${u64(cpu).toString(16)}`,
+        reqVa: `0x${u64(a1).toString(16)}`,
+        op: req.op,
+        numRects: req.numRects,
+        ...pr,
+      });
+    }
     trace.pendingFaultKeys.delete(getFaultKey());
   }
   trace.totalDispatchMs += performance.now() - t0;
@@ -361,7 +496,12 @@ function buildReport(label) {
     },
     pageFaultUnwinds: trace.pageFaultUnwinds,
     sameRipRestarts: trace.sameRipRestarts,
+    multiRectPreflightFaults: trace.multiRectPreflightFaults,
+    multiRectCalls: trace.multiRectCalls,
+    preAcceptUnsupportedCalls: trace.preAcceptUnsupportedCalls,
+    postAcceptFaultCalls: trace.postAcceptFaultCalls,
     x86FallbackCalls: trace.x86FallbackCalls,
+    faultTrace: trace.faultTrace,
     totalDispatchMs: Number(trace.totalDispatchMs.toFixed(4)),
     processInitStats: trace.processInitSnapshot,
   };

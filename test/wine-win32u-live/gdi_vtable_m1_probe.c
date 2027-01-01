@@ -208,6 +208,23 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     emit_4x16("vtable_blend_rects_8888_af200", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, dpx);
     if (ok != ITERS) return 21;
 
+    /* 7. Real Wine clipped 2-rect AlphaBlend (r0 on page 0, r1 on a later page):
+     * exercises Wine region clipping -> funcs_8888.blend_rects(num_rects=2) ->
+     * host atomic whole-request preflightAllRects() (M1-RESTART-0101-1203). */
+    HRGN rgn0 = CreateRectRgn(0, 0, W, 16);
+    HRGN rgn1 = CreateRectRgn(0, 32, W, 48);
+    if (!rgn0 || !rgn1) return 22;
+    CombineRgn(rgn0, rgn0, rgn1, RGN_OR);
+    DeleteObject(rgn1);
+    SelectClipRgn(dst_dc, rgn0);
+    seed_patterns(dpx, spx, W, H);
+    for (int i = 0; i < WARMUP; ++i) if (!AlphaBlend(dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf220)) return 23;
+    TIME_4X16(AlphaBlend(dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf220));
+    SelectClipRgn(dst_dc, NULL);
+    DeleteObject(rgn0);
+    emit_4x16("vtable_blend_rects_8888_clipped_2rect", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, dpx);
+    if (ok != ITERS) return 24;
+
     SelectObject(dst_dc, ob);
     DeleteObject(brush);
     SelectObject(dst_dc, od); SelectObject(src_dc, os);
@@ -232,7 +249,7 @@ int main(int argc, char **argv) {
     if (rc != 0) return rc;
     rc = run_size(256, 256, 4, 64);
     if (rc != 0) return rc;
-    printf("Z2_VTABLE_M1_PROBE_PASS cases=12 iters=64\n");
+    printf("Z2_VTABLE_M1_PROBE_PASS cases=14 iters=64\n");
     fflush(stdout);
     return 0;
 }

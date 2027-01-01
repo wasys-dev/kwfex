@@ -1,24 +1,28 @@
 --- a/dlls/win32u/dibdrv/primitives.c
 +++ b/dlls/win32u/dibdrv/primitives.c
-@@ -23,6 +23,10 @@
+@@ -23,6 +23,11 @@
  #endif
  
  #include <assert.h>
 +#include <dlfcn.h>
 +#include <stdint.h>
++#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,13 +8040,208 @@
+@@ -8036,13 +8041,240 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
 +/* Milestone M1 opt-in 3-slot `funcs_8888` vtable hook (Wine 11.0 db11d0fe).
 + * Wire layout mirrors H3 #111 `kwfex_dibdrv_prim_contract_v1.h` ("KPF1" 192 B,
 + * pure MIT, gnu99 aligned(16), zero raw pointers). Enabled only when
-+ * KWFEX_WINE_DIB_VTABLE_THUNK=1 and KWFEX_WINE_DIB_BLEND_PROVIDER is set. */
++ * KWFEX_WINE_DIB_VTABLE_THUNK=1 and KWFEX_WINE_DIB_BLEND_PROVIDER is set.
++ * M1-RESTART-0101-1203: separates pre-accept unsupported (st==1||st==2) from
++ * post-accept faults (st<0, NEVER silently recomputed on stock x86!), and
++ * instruments EVERY real stock x86 call through the 3 vtable slots. */
 +typedef struct kwfex_vt_surface_va_v1 {
 +    uint64_t bits_va;
 +    uint64_t color_table_va;
@@ -67,7 +71,24 @@
 +typedef int (*kwfex_vt_dispatch_fn)(const void *req_ptr, int32_t *status_out);
 +static kwfex_vt_dispatch_fn kwfex_vt_fn = NULL;
 +static int kwfex_vt_state = 0; /* 0=uninit, 1=ready, -1=disabled */
++static uint64_t kwfex_vt_accepted_calls = 0;
++static uint64_t kwfex_vt_stock_x86_calls = 0;
++static uint64_t kwfex_vt_pre_accept_fb = 0;
++static uint64_t kwfex_vt_post_accept_err = 0;
 +static __thread int kwfex_vt_busy = 0;
++
++static void __attribute__((destructor)) kwfex_vt_dump_counters(void)
++{
++    if (__atomic_load_n(&kwfex_vt_state, __ATOMIC_ACQUIRE) == 1)
++    {
++        fprintf(stderr, "Z2_VTABLE_M1_GUEST_COUNTERS accepted=%llu stock_x86=%llu pre_accept_fb=%llu post_accept_err=%llu\n",
++                (unsigned long long)kwfex_vt_accepted_calls,
++                (unsigned long long)kwfex_vt_stock_x86_calls,
++                (unsigned long long)kwfex_vt_pre_accept_fb,
++                (unsigned long long)kwfex_vt_post_accept_err);
++        fflush(stderr);
++    }
++}
 +
 +static kwfex_vt_dispatch_fn kwfex_vt_get_fn(void)
 +{
@@ -117,14 +138,36 @@
 +    s->fmt_id = 0;
 +}
 +
++/* Returns 1 if handled/do-not-fallback, 0 ONLY for pre-accept unsupported (0 bytes mutated). */
++static int kwfex_vt_call_checked(kwfex_vt_dispatch_fn fn, const kwfex_vt_prim_req_v1 *req)
++{
++    int32_t st = 1;
++    int rc;
++    kwfex_vt_busy = 1;
++    rc = fn(req, &st);
++    kwfex_vt_busy = 0;
++    if (rc == 0 && st == 0)
++    {
++        __atomic_add_fetch(&kwfex_vt_accepted_calls, 1, __ATOMIC_RELAXED);
++        return 1;
++    }
++    if (st == 1 || st == 2)
++    {
++        __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
++        return 0;
++    }
++    /* Post-accept fault/error: NEVER silently recompute non-idempotent ops on stock x86! */
++    __atomic_add_fetch(&kwfex_vt_post_accept_err, 1, __ATOMIC_RELAXED);
++    fprintf(stderr, "Z2_VTABLE_M1_POST_ACCEPT_FAULT op=%u st=%d rc=%d\n", req->op, st, rc);
++    return 1;
++}
++
 +static void kwfex_vtable_solid_rects_32(const dib_info *dib, int num, const RECT *rc, DWORD and, DWORD xor)
 +{
 +    kwfex_vt_dispatch_fn fn;
 +    if (!kwfex_vt_busy && dib && dib->bits.ptr && dib->bit_count == 32 && num > 0 && num <= 256 && (fn = kwfex_vt_get_fn()))
 +    {
 +        kwfex_vt_prim_req_v1 req;
-+        int32_t st = -1;
-+        int ok;
 +        memset(&req, 0, sizeof(req));
 +        req.magic = 0x4b504631u;
 +        req.version = 1u;
@@ -135,11 +178,9 @@
 +        req.and_mask = (uint32_t)and;
 +        req.xor_mask = (uint32_t)xor;
 +        kwfex_vt_fill_surface(&req.dst, dib);
-+        kwfex_vt_busy = 1;
-+        ok = (fn(&req, &st) == 0 && st == 0);
-+        kwfex_vt_busy = 0;
-+        if (ok) return;
++        if (kwfex_vt_call_checked(fn, &req)) return;
 +    }
++    __atomic_add_fetch(&kwfex_vt_stock_x86_calls, 1, __ATOMIC_RELAXED);
 +    solid_rects_32(dib, num, rc, and, xor);
 +}
 +
@@ -152,8 +193,6 @@
 +        dst->stride != 0 && src->stride != 0 && !IsRectEmpty(rc) && (fn = kwfex_vt_get_fn()))
 +    {
 +        kwfex_vt_prim_req_v1 req;
-+        int32_t st = -1;
-+        int ok;
 +        memset(&req, 0, sizeof(req));
 +        req.magic = 0x4b504631u;
 +        req.version = 1u;
@@ -167,11 +206,9 @@
 +        req.flags = (overlap || dst->bits.ptr == src->bits.ptr) ? 2u : 0u;
 +        kwfex_vt_fill_surface(&req.dst, dst);
 +        kwfex_vt_fill_surface(&req.src, src);
-+        kwfex_vt_busy = 1;
-+        ok = (fn(&req, &st) == 0 && st == 0);
-+        kwfex_vt_busy = 0;
-+        if (ok) return;
++        if (kwfex_vt_call_checked(fn, &req)) return;
 +    }
++    __atomic_add_fetch(&kwfex_vt_stock_x86_calls, 1, __ATOMIC_RELAXED);
 +    copy_rect_32(dst, rc, src, origin, rop2, overlap);
 +}
 +
@@ -185,8 +222,6 @@
 +        num > 0 && num <= 256 && (fn = kwfex_vt_get_fn()))
 +    {
 +        kwfex_vt_prim_req_v1 req;
-+        int32_t st = -1;
-+        int ok;
 +        memset(&req, 0, sizeof(req));
 +        req.magic = 0x4b504631u;
 +        req.version = 1u;
@@ -202,11 +237,9 @@
 +        req.alpha_fmt = blend.AlphaFormat;
 +        kwfex_vt_fill_surface(&req.dst, dst);
 +        kwfex_vt_fill_surface(&req.src, src);
-+        kwfex_vt_busy = 1;
-+        ok = (fn(&req, &st) == 0 && st == 0);
-+        kwfex_vt_busy = 0;
-+        if (ok) return;
++        if (kwfex_vt_call_checked(fn, &req)) return;
 +    }
++    __atomic_add_fetch(&kwfex_vt_stock_x86_calls, 1, __ATOMIC_RELAXED);
 +    blend_rects_8888(dst, num, rc, src, offset, blend);
 +}
 +

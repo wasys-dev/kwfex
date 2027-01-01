@@ -39,6 +39,12 @@ struct c2_vtable_args40 {
 _Static_assert(sizeof(struct c2_call_envelope_v) == 32, "envelope must be 32 bytes");
 _Static_assert(sizeof(struct c2_vtable_args40) == 40, "args40 must be 40 bytes");
 
+static uint64_t g_last_restart_rip = 0;
+
+uint64_t kwfex_wine_vtable_get_last_rip(void) {
+    return g_last_restart_rip;
+}
+
 int32_t kwfex_wine_dib_prim_submit_v1(const kwfex_dibdrv_prim_req_v1 *req) {
     if (!req || req->magic != KWFEX_DIBDRV_PRIM_MAGIC || req->version != KWFEX_DIBDRV_PRIM_VERSION) {
         return KWFEX_DIB_ST_EINVAL;
@@ -60,6 +66,10 @@ int32_t kwfex_wine_dib_prim_submit_v1(const kwfex_dibdrv_prim_req_v1 *req) {
     env.args_bytes = (uint32_t)sizeof(args);
     env.args_va = (uint64_t)(uintptr_t)&args;
     env.result_va = (uint64_t)(uintptr_t)&status_out;
+
+    uint64_t call_rip = 0;
+    __asm__ volatile("leaq 1f(%%rip), %0\n1:" : "=r"(call_rip));
+    g_last_restart_rip = call_rip;
 
     register uint64_t rax __asm__("rax") = C2_CPUID_LEAF_RAX;
     register uint64_t rbx __asm__("rbx") = C2_OP_ENVELOPE;

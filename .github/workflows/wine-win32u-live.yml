@@ -1843,7 +1843,7 @@ jobs:
             const parse = (a) => [...fs.readFileSync(`out/evidence-vtable-m1/${a}-stdout.txt`, "utf8").matchAll(/^Z2_VTABLE_M1_RESULT (\{.*\})$/gm)].map((m) => JSON.parse(m[1]));
             const base = parse("v_stock");
             const cand = parse("v_m1_vtable");
-            if (base.length !== 12 || cand.length !== 12) throw new Error(`expected 12 M1 vtable results, got base=${base.length} cand=${cand.length}`);
+            if (base.length !== 14 || cand.length !== 14) throw new Error(`expected 14 M1 vtable results, got base=${base.length} cand=${cand.length}`);
             const rows = [];
             for (const b of base) {
               const c = cand.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
@@ -1857,8 +1857,11 @@ jobs:
             const cow = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_vtable-cow-stats.json", "utf8"));
             if (pe.liveWineModeDAccepted !== true || pe.pageSliceStatsStatus !== "observed") throw new Error(`WINE-METRICS fail: ${JSON.stringify(pe)}`);
             const sc = pe.slotCommits;
-            if (sc.solid_rects !== 136 || sc.copy_rect_disjoint !== 136 || sc.copy_rect_overlap !== 272 || sc.blend_rects !== 408) {
+            if (sc.solid_rects !== 136 || sc.copy_rect_disjoint !== 136 || sc.copy_rect_overlap !== 272 || sc.blend_rects !== 680) {
               throw new Error(`exact M1 vtable slotCommits mismatch: ${JSON.stringify(sc)} procInit=${JSON.stringify(pe.processInitStats?.slotCommits)}`);
+            }
+            if ((pe.multiRectCalls ?? 0) < 136) {
+              throw new Error(`expected real Wine clipped 2-rect AlphaBlend multiRectCalls>=136, got ${pe.multiRectCalls}`);
             }
             const ps = pe.copyRectSizes ?? {};
             if (Object.keys(ps).length !== 2 || ps["64x64"] !== 68 || ps["256x256"] !== 68) {
@@ -1872,12 +1875,23 @@ jobs:
             if (totalLayoutChecks < 1 || totalLayoutChecks > 4 || totalLayoutCached < 900) {
               throw new Error(`M1 vtable layout cache mismatch: checks=${totalLayoutChecks} cached=${totalLayoutCached}`);
             }
-            if (cow.pageFaultUnwinds < 3 || cow.sameRipRestarts < 3 || cow.x86FallbackCalls !== 0) {
-              throw new Error(`M1 vtable 3-slot fork-COW mismatch: ${JSON.stringify(cow)}`);
+            if (cow.pageFaultUnwinds < 4 || cow.sameRipRestarts < 4 || (cow.multiRectPreflightFaults ?? 0) < 1 || (cow.preAcceptUnsupportedCalls ?? 0) !== 0 || (cow.postAcceptFaultCalls ?? 0) !== 0 || cow.x86FallbackCalls !== 0) {
+              throw new Error(`M1 vtable 3-slot + multi-rect fork-COW mismatch: ${JSON.stringify(cow)}`);
             }
-            const summary = { schema: "z2.abi10.live_wine_vtable_m1.summary.v1", contract: "kwfex_dibdrv_prim_contract_v1 (KPF1 192B)", m1LiveRoute: "multi_mem_c2_mem1_page_slice", c2KernelArtifact: 18316168022, h3Artifact: 18370094464, cases: 12, rows, slotCommits: sc, copyRectSizes: ps, hostOverhead: { totalLayoutChecks, totalLayoutCached, probe: pe.hostOverhead }, startupStats: startup, peStats: pe, cowStats: cow };
+            const mrFault = (cow.faultTrace ?? []).find((e) => e.event === "multi_rect_preflight_fault");
+            const mrCommit = (cow.faultTrace ?? []).find((e) => e.event === "same_rip_restart_commit" && mrFault && e.cpuPtr === mrFault.cpuPtr && e.reqVa === mrFault.reqVa && e.op === mrFault.op);
+            if (!mrFault || !mrCommit) {
+              throw new Error(`M1-RESTART-0101-1203 missing correlated (cpuPtr,reqVa,op) multi-rect restart trace: ${JSON.stringify(cow.faultTrace)}`);
+            }
+            console.log(`Z2_VTABLE_M1_MULTI_RECT_COW=PASS faultRect=${mrFault.faultRect} faultVa=${mrFault.faultVa} cpuPtr=${mrFault.cpuPtr} reqVa=${mrFault.reqVa} multi_pf=${cow.multiRectPreflightFaults} pre_accept_fb=${cow.preAcceptUnsupportedCalls} post_accept_err=${cow.postAcceptFaultCalls} pgd_export=${mrFault.pgd ?? "unavailable_in_c2_18316168022"}`);
+            const guestCounters = (fs.readFileSync("out/evidence-vtable-m1/v_m1_vtable-stderr.txt", "utf8").match(/Z2_VTABLE_M1_GUEST_COUNTERS .*/g) ?? []);
+            console.log(`Z2_VTABLE_M1_GUEST_COUNTERS_LINES=${JSON.stringify(guestCounters)}`);
+            if (guestCounters.some((l) => !l.includes("post_accept_err=0"))) {
+              throw new Error(`unexpected post_accept_err in guest counters: ${JSON.stringify(guestCounters)}`);
+            }
+            const summary = { schema: "z2.abi10.live_wine_vtable_m1.summary.v2", policy: "M1-RESTART-0101-1203", contract: "kwfex_dibdrv_prim_contract_v1 (KPF1 192B)", m1LiveRoute: "multi_mem_c2_mem1_page_slice", c2KernelArtifact: 18316168022, h3Artifact: 18370094464, cases: 14, rows, slotCommits: sc, multiRectCalls: pe.multiRectCalls, guestCounters, copyRectSizes: ps, hostOverhead: { totalLayoutChecks, totalLayoutCached, probe: pe.hostOverhead }, startupStats: startup, peStats: pe, cowStats: cow };
             fs.writeFileSync("out/evidence-vtable-m1/live-wine-vtable-m1-summary.json", JSON.stringify(summary, null, 2) + "\n");
-            console.log(`Z2_LIVE_WINE_VTABLE_M1=PASS cases=12/12 solid=${sc.solid_rects} copy_disjoint=${sc.copy_rect_disjoint} copy_overlap=${sc.copy_rect_overlap} blend=${sc.blend_rects} layout_checks=${totalLayoutChecks} layout_cached=${totalLayoutCached} pixel_staging_bytes=0 metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} vm_halts=2/2`);
+            console.log(`Z2_LIVE_WINE_VTABLE_M1=PASS cases=14/14 solid=${sc.solid_rects} copy_disjoint=${sc.copy_rect_disjoint} copy_overlap=${sc.copy_rect_overlap} blend=${sc.blend_rects} multi_rect_calls=${pe.multiRectCalls} layout_checks=${totalLayoutChecks} layout_cached=${totalLayoutCached} pixel_staging_bytes=0 metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} multi_pf=${cow.multiRectPreflightFaults} pre_accept_fb=${cow.preAcceptUnsupportedCalls} post_accept_err=${cow.postAcceptFaultCalls} vm_halts=2/2`);
           ' | tee out/evidence-vtable-m1/summary-banner.txt
 
       - name: Upload live M1 vtable hook evidence
