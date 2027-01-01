@@ -689,8 +689,9 @@ int32_t kwfex_drv_composite_scene_lmm(uint64_t dst_va, uint64_t src_va, uint8_t 
 
   init_dib32_pdev(&g_dst_dc, &g_dst_attr, &g_dst_pdev, (uint8_t *)(uintptr_t)dst_va, W, H, ST);
   init_dib32_pdev(&g_src_dc, &g_src_attr, &g_src_pdev, (uint8_t *)(uintptr_t)src_va, W, H, ST);
+  /* Override ONLY dst vtable: Wine bitblt.c:836 set_color_info() checks `src->funcs == &funcs_8888`
+   * to keep BI_RGB instead of BI_BITFIELDS (required by AC_SRC_ALPHA in dibdrv_BlendImage!). */
   g_dst_pdev.dib.funcs = &g_lmm_funcs_8888;
-  g_src_pdev.dib.funcs = &g_lmm_funcs_8888;
   g_dst_attr.map_mode = MM_TEXT;
   g_dst_attr.rop_mode = R2_COPYPEN;
   g_dst_attr.graphics_mode = GM_COMPATIBLE;
