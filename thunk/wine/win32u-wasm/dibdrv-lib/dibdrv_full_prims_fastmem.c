@@ -139,7 +139,62 @@ int32_t kwfex_dib_zc_solid_8888(
   return 0;
 }
 
-/* Zero-copy mem1 copy_rect (no g_fp_src/dst staging copy, atomic preflight, overlap reject). */
+static int32_t zc_copy_directional(
+    uint64_t dst_va_row0, int32_t d_stride,
+    uint64_t src_va_row0, int32_t s_stride,
+    int32_t rb, int32_t h, int32_t bpp, int32_t va_overlap) {
+  if (va_overlap && dst_va_row0 == src_va_row0 && d_stride == s_stride) return 0;
+  const int32_t rev_y = (va_overlap && ((d_stride > 0) ? (dst_va_row0 > src_va_row0) : (dst_va_row0 < src_va_row0)));
+  for (int32_t yi = 0; yi < h; ++yi) {
+    const int32_t y = rev_y ? (h - 1 - yi) : yi;
+    const uint64_t d_row = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    const uint64_t s_row = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    const int32_t rev_x = (va_overlap && (d_row > s_row));
+    if (!rev_x) {
+      uint64_t d_va = d_row, s_va = s_row;
+      int32_t rem = rb;
+      while (rem > 0) {
+        uint64_t d_off = 0u, s_off = 0u;
+        const int32_t dn = gva_ps_write_span(d_va, rem, &d_off);
+        if (dn < bpp) return (dn < 0) ? dn : 1;
+        const int32_t sn = gva_ps_read_span(s_va, rem, &s_off);
+        if (sn < bpp) return (sn < 0) ? sn : 1;
+        const int32_t chunk = ((dn < sn) ? dn : sn) & ~(bpp - 1);
+        if (chunk < bpp) return 1;
+        if (!va_overlap && d_off + (uint64_t)(uint32_t)chunk > s_off && s_off + (uint64_t)(uint32_t)chunk > d_off) {
+          return 1; /* Cross-VA shared-PFN alias guard. */
+        }
+        back_copy_b2b(d_off, s_off, chunk);
+        d_va += (uint64_t)(uint32_t)chunk;
+        s_va += (uint64_t)(uint32_t)chunk;
+        rem -= chunk;
+      }
+    } else {
+      int32_t rem = rb;
+      while (rem > 0) {
+        const int32_t d_in_pg = (int32_t)((d_row + (uint64_t)(uint32_t)(rem - 1)) & UINT64_C(4095)) + 1;
+        const int32_t s_in_pg = (int32_t)((s_row + (uint64_t)(uint32_t)(rem - 1)) & UINT64_C(4095)) + 1;
+        int32_t want = rem;
+        if (d_in_pg < want) want = d_in_pg;
+        if (s_in_pg < want) want = s_in_pg;
+        want &= ~(bpp - 1);
+        if (want < bpp) return 1;
+        const uint64_t d_cva = d_row + (uint64_t)(uint32_t)(rem - want);
+        const uint64_t s_cva = s_row + (uint64_t)(uint32_t)(rem - want);
+        uint64_t d_off = 0u, s_off = 0u;
+        const int32_t dn = gva_ps_write_span(d_cva, want, &d_off);
+        if (dn < want) return (dn < 0) ? dn : 1;
+        const int32_t sn = gva_ps_read_span(s_cva, want, &s_off);
+        if (sn < want) return (sn < 0) ? sn : 1;
+        back_copy_b2b(d_off, s_off, want);
+        rem -= want;
+      }
+    }
+  }
+  return 0;
+}
+
+/* Zero-copy mem1 copy_rect (disjoint + directional self-overlap; cross-VA alias reject). */
 __attribute__((visibility("default")))
 int32_t kwfex_dib_zc_copy_8888(
     uint64_t dst_va_row0, int32_t d_stride,
@@ -156,29 +211,9 @@ int32_t kwfex_dib_zc_copy_8888(
   if (prc < 0) return prc;
   prc = gva_preflight_read_span(s_min, s_span);
   if (prc < 0) return prc;
-  if (zc_ranges_overlap(d_min, d_span, s_min, s_span)) return 1;
-
-  for (int32_t y = 0; y < h; ++y) {
-    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
-    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
-    int32_t rem = rb;
-    while (rem > 0) {
-      uint64_t d_off = 0u, s_off = 0u;
-      const int32_t dn = gva_ps_write_span(d_va, rem, &d_off);
-      if (dn < 4) return (dn < 0) ? dn : 1;
-      const int32_t sn = gva_ps_read_span(s_va, rem, &s_off);
-      if (sn < 4) return (sn < 0) ? sn : 1;
-      const int32_t chunk = ((dn < sn) ? dn : sn) & ~3;
-      if (chunk < 4) return 1;
-      /* Physical backing-offset alias overlap guard. */
-      if (d_off + (uint64_t)(uint32_t)chunk > s_off && s_off + (uint64_t)(uint32_t)chunk > d_off) return 1;
-      back_copy_b2b(d_off, s_off, chunk);
-      d_va += (uint64_t)(uint32_t)chunk;
-      s_va += (uint64_t)(uint32_t)chunk;
-      rem -= chunk;
-    }
-  }
-  return 0;
+  const int32_t va_ov = zc_ranges_overlap(d_min, d_span, s_min, s_span);
+  if (va_ov && (d_stride != s_stride || ((dst_va_row0 ^ src_va_row0) & 3u) != 0u)) return 1;
+  return zc_copy_directional(dst_va_row0, d_stride, src_va_row0, s_stride, rb, h, 4, va_ov);
 }
 
 __attribute__((visibility("default")))
@@ -337,7 +372,7 @@ int32_t kwfex_dib_zc_solid_16(
   return 0;
 }
 
-/* Zero-copy mem1 16-bpp copy_rect (atomic preflight, VA + physical-offset alias reject). */
+/* Zero-copy mem1 16-bpp copy_rect (disjoint + directional self-overlap; cross-VA alias reject). */
 __attribute__((visibility("default")))
 int32_t kwfex_dib_zc_copy_16(
     uint64_t dst_va_row0, int32_t d_stride,
@@ -355,28 +390,9 @@ int32_t kwfex_dib_zc_copy_16(
   if (prc < 0) return prc;
   prc = gva_preflight_read_span(s_min, s_span);
   if (prc < 0) return prc;
-  if (zc_ranges_overlap(d_min, d_span, s_min, s_span)) return 1;
-
-  for (int32_t y = 0; y < h; ++y) {
-    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
-    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
-    int32_t rem = rb;
-    while (rem > 0) {
-      uint64_t d_off = 0u, s_off = 0u;
-      const int32_t dn = gva_ps_write_span(d_va, rem, &d_off);
-      if (dn < 2) return (dn < 0) ? dn : 1;
-      const int32_t sn = gva_ps_read_span(s_va, rem, &s_off);
-      if (sn < 2) return (sn < 0) ? sn : 1;
-      const int32_t chunk = ((dn < sn) ? dn : sn) & ~1;
-      if (chunk < 2) return 1;
-      if (d_off + (uint64_t)(uint32_t)chunk > s_off && s_off + (uint64_t)(uint32_t)chunk > d_off) return 1;
-      back_copy_b2b(d_off, s_off, chunk);
-      d_va += (uint64_t)(uint32_t)chunk;
-      s_va += (uint64_t)(uint32_t)chunk;
-      rem -= chunk;
-    }
-  }
-  return 0;
+  const int32_t va_ov = zc_ranges_overlap(d_min, d_span, s_min, s_span);
+  if (va_ov && d_stride != s_stride) return 1;
+  return zc_copy_directional(dst_va_row0, d_stride, src_va_row0, s_stride, rb, h, 2, va_ov);
 }
 
 #ifndef KWFEX_SINGLE_MEM_DIRECT
@@ -760,14 +776,24 @@ int32_t kwfex_dib_zc_dispatch_req(uint64_t req_va) {
     }
   }
   if (op != KWFEX_DIB_OP_SOLID_RECTS) {
-    /* Cross-rect VA overlap + physical-offset alias dry-run BEFORE any write! */
+    /* Cross-rect VA overlap + physical-offset alias dry-run BEFORE any write!
+     * Allow true same-VA self-overlap on single-rect COPY_RECT (M1.8 directional memmove). */
+    const int32_t allow_self_copy = (op == KWFEX_DIB_OP_COPY_RECT && num_rects == 1u && d_st == s_st &&
+                                     ((d_vas[0] ^ s_vas[0]) & (uint64_t)(d_bpp - 1)) == 0u);
     for (uint32_t i = 0u; i < num_rects; ++i) {
       for (uint32_t j = 0u; j < num_rects; ++j) {
+        if (allow_self_copy && i == 0u && j == 0u) continue;
         if (zc_ranges_overlap(d_mins[i], d_spans[i], s_mins[j], s_spans[j])) return KWFEX_DIB_ST_FALLBACK;
       }
-      const int32_t arc = zc_dryrun_phys_alias(
-          d_vas[i], d_st, d_bpp, s_vas[i], s_st, s_bpp, rcs[i][2] - rcs[i][0], rcs[i][3] - rcs[i][1]);
-      if (arc != 0) return arc;
+      if (!allow_self_copy) {
+        const int32_t arc = zc_dryrun_phys_alias(
+            d_vas[i], d_st, d_bpp, s_vas[i], s_st, s_bpp, rcs[i][2] - rcs[i][0], rcs[i][3] - rcs[i][1]);
+        if (arc != 0) return arc;
+      } else if (!zc_ranges_overlap(d_mins[0], d_spans[0], s_mins[0], s_spans[0])) {
+        const int32_t arc = zc_dryrun_phys_alias(
+            d_vas[0], d_st, d_bpp, s_vas[0], s_st, s_bpp, rcs[0][2] - rcs[0][0], rcs[0][3] - rcs[0][1]);
+        if (arc != 0) return arc;
+      }
     }
   }
 

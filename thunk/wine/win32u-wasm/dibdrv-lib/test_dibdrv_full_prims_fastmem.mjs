@@ -192,16 +192,46 @@ function runVariant(wasmPath, isMem64, label) {
   assert.equal(sha256(host.readBytes(FRAG_D, LEN)), srcSha, `${label} copy_8888 frag`);
   checks++;
 
-  /* 3. Overlap + cross-VA shared-PFN alias reject (rc=1, bytes_mutated=0, dummy_writes=0) */
+  /* 3. M1.8: Directional self-overlapping copy_rect (shift right/left/down/up/diag,
+   *    contiguous & fragmented PFNs!) + cross-VA shared-PFN alias reject (rc=1, zero mutation) */
   const ovBuf = new Uint8Array(LEN); fillPattern(ovBuf, 0xfeedface);
   const ovSha = sha256(ovBuf);
+  const selfCopyRef = (buf, st, bpp, dx, dy, sx, sy, w, h) => {
+    const out = new Uint8Array(buf);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        for (let b = 0; b < bpp; b++) {
+          out[(dy + y) * st + (dx + x) * bpp + b] = buf[(sy + y) * st + (sx + x) * bpp + b];
+        }
+      }
+    }
+    return out;
+  };
+  for (const [dirName, dx, dy, sx, sy, w, h] of [
+    ["right",     4, 0, 0, 0, 56, 32],
+    ["left",      0, 0, 4, 0, 56, 32],
+    ["down",      0, 4, 0, 0, 64, 32],
+    ["up",        0, 0, 0, 4, 64, 32],
+    ["down_right",3, 3, 0, 0, 56, 32],
+    ["up_left",   0, 0, 3, 3, 56, 32],
+  ]) {
+    const refSha = sha256(selfCopyRef(ovBuf, 256, 4, dx, dy, sx, sy, w, h));
+    for (const baseVa of [DST_VA, FRAG_D]) {
+      host.writeBytes(baseVa, ovBuf);
+      const dva = baseVa + BigInt(dy * 256 + dx * 4);
+      const sva = baseVa + BigInt(sy * 256 + sx * 4);
+      assert.equal(ex.kwfex_dib_zc_copy_8888(dva, 256, sva, 256, w, h), 0, `${label} self_copy ${dirName}`);
+      assert.equal(sha256(host.readBytes(baseVa, LEN)), refSha, `${label} self_copy ${dirName} parity`);
+      checks++;
+    }
+  }
+  /* Cross-VA shared-PFN distinct-VA alias MUST still reject cleanly (rc=1, storeCalls=0)! */
   host.writeBytes(DST_VA, ovBuf);
   host.storeCalls = 0;
-  assert.equal(ex.kwfex_dib_zc_copy_8888(DST_VA, 256, DST_VA + 64n, 256, 64, 16), 1);
   assert.equal(ex.kwfex_dib_zc_copy_8888(DST_VA, 256, ALIAS_VA, 256, 64, 16), 1);
   assert.equal(host.storeCalls, 0);
   assert.equal(sha256(host.readBytes(DST_VA, LEN)), ovSha);
-  checks += 2;
+  checks++;
 
   /* 4. Fault isolation: COW_RO=-5, code_flag=-6, unmapped=-1 (bytes_mutated=0, dummy_writes=0) */
   const lastPage = DST_VA + BigInt(LEN - 4096);
@@ -479,7 +509,18 @@ function runVariant(wasmPath, isMem64, label) {
   assert.equal(sha256(host.readBytes(DST_VA, LEN)), ovSha);
   host.writeBytes(REQ_VA, mkMultiReq(3, 257, RECTS_VA));
   assert.equal(ex.kwfex_dib_zc_dispatch_req(REQ_VA), 1, `${label} multirect >256 fallback`);
-  checks += 3;
+  /* Also verify KPF1 num_rects=1 self-overlapping COPY_RECT (down-right shift via offset_x/y)! */
+  const rc1ov = new Uint8Array(16), rc1dv = new DataView(rc1ov.buffer);
+  rc1dv.setInt32(0, 4, true); rc1dv.setInt32(4, 4, true); rc1dv.setInt32(8, 56, true); rc1dv.setInt32(12, 36, true);
+  host.writeBytes(RECTS_VA, rc1ov);
+  host.writeBytes(DST_VA, ovBuf);
+  const kpfOvReq = mkMultiReq(2, 1, RECTS_VA, 0, 0, DST_VA, DST_VA);
+  new DataView(kpfOvReq.buffer).setInt32(20, -4, true); /* src x = dst x - 4 */
+  new DataView(kpfOvReq.buffer).setInt32(24, -4, true); /* src y = dst y - 4 */
+  host.writeBytes(REQ_VA, kpfOvReq);
+  assert.equal(ex.kwfex_dib_zc_dispatch_req(REQ_VA), 0, `${label} kpf1 self_copy overlap`);
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), sha256(selfCopyRef(ovBuf, 256, 4, 4, 4, 0, 0, 52, 32)));
+  checks += 4;
 
   return { variant: label, imports: fnImps.length, stagingBuffers: 0, checks };
 }

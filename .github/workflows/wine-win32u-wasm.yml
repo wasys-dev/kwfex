@@ -685,6 +685,32 @@ jobs:
             console.log(`DIBDRV_DRIVER_WASM64_FUNCS retained_funcs=${fnCount} exports=${exps.length} win32u_imports=${imps.length} bytes=${b.length}`);
           ' "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm"
 
+          # M1.8: Classify all remaining win32u_imports of dib_driver wasm64!
+          python3 - "$OUT/dibdrv-driver-wasm64.json" "$OUT/dibdrv-driver-import-classification.json" <<'PY'
+          import json, pathlib, sys
+          drv = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          imps = drv["importedWin32uCallbacks"]
+          wasm_mit = {"env.pthread_mutex_lock", "env.pthread_mutex_unlock", "env.vsnprintf", "env.RtlUpcaseUnicodeChar", "env.ntdll_wcsicmp"}
+          lmm_reads = {"env.get_mono_dc_colors", "env.get_palette_entries", "env.get_gdi_path_data", "env.get_gdi_flat_path", "env.NtGdiGetRgnBox", "env.NtGdiPtInRegion", "env.NtGdiGetDCObject"}
+          c_mit, c_lmm, c_cb = [], [], []
+          for s in imps:
+              if s in wasm_mit: c_mit.append(s)
+              elif s in lmm_reads: c_lmm.append(s)
+              else: c_cb.append(s)
+          out = {
+              "schema": "kwfex.dibdrv-driver-import-classification.v1",
+              "total_imports": len(imps),
+              "wasm_internal_mit_count": len(c_mit),
+              "wasm_internal_mit": c_mit,
+              "linux_mm_shared_read_count": len(c_lmm),
+              "linux_mm_shared_reads": c_lmm,
+              "win32u_reverse_callback_count": len(c_cb),
+              "win32u_reverse_callbacks": c_cb,
+          }
+          pathlib.Path(sys.argv[2]).write_text(json.dumps(out, indent=2) + "\n")
+          print(f"DIBDRV_IMPORT_CLASS total={len(imps)} mit={len(c_mit)} lmm_read={len(c_lmm)} win32u_cb={len(c_cb)}")
+          PY
+
           cp "$WINE/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
           cp "$SRC/dibdrv-lib/build_dibdrv_lib.sh" "$SRC/dibdrv-lib/dibdrv_wasm_adapter.c" \
              "$SRC/dibdrv-lib/dibdrv_full_prims_adapter.c" "$SRC/dibdrv-lib/dibdrv_full_prims_fastmem.c" \
@@ -1030,8 +1056,8 @@ jobs:
           import json, pathlib, re, sys
           d = pathlib.Path(sys.argv[1])
           hdr = pathlib.Path(sys.argv[2]).read_text()
-          m_pf = re.search(r"sizeof\(primitive_funcs\)\s*==\s*(\d+)", hdr)
-          m_di = re.search(r"sizeof\(dib_info\)\s*==\s*(\d+)", hdr)
+          m_pf = re.search(r"EXP_SIZEOF_PRIMITIVE_FUNCS\s+(\d+)", hdr)
+          m_di = re.search(r"EXP_SIZEOF_DIB_INFO\s+(\d+)", hdr)
           pf_sz = int(m_pf.group(1)) if m_pf else -1
           di_sz = int(m_di.group(1)) if m_di else -1
           compiled, blocked = [], []
@@ -1058,7 +1084,8 @@ jobs:
               "dib_driver_symbol_count": len(dib_driver_syms),
           }
           pathlib.Path(sys.argv[3]).write_text(json.dumps(audit, indent=2) + "\n")
-          print(f"GE_WASM64_DIBDRV_TU_AUDIT compiled_tus={len(compiled)} blocked_tus={len(blocked)} dib_driver_syms={len(dib_driver_syms)} lp64_pf={pf_sz} lp64_dib={di_sz}")
+          b0 = f" blocker={blocked[0]['file']}:{blocked[0]['first_error']}" if blocked else ""
+          print(f"GE_WASM64_DIBDRV_TU_AUDIT compiled_tus={len(compiled)} blocked_tus={len(blocked)} dib_driver_syms={len(dib_driver_syms)} lp64_pf={pf_sz} lp64_dib={di_sz}{b0}")
           PY
 
           cp "$WINE/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
