@@ -181,7 +181,7 @@ function readHostActions(run, profile) {
       (BigInt(codeAction.codeTagAfter) & ((1n << 63n) - 1n)) ===
         (BigInt(codeAction.destinationVa) >> 12n),
     `${run.path}: post-write code marker attestation is inconsistent`);
-  assert.equal(inline.marker.code_reexecuted, '1',
+  assert.equal(run.marker.code_reexecuted, '1',
     `${run.path}: modified instruction did not execute after the checked write`);
   for (const index of [0, 2, 4]) {
     const warmup = actions[index];
