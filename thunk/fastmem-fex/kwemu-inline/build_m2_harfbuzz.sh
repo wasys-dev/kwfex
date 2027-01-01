@@ -25,7 +25,7 @@ for compiler in gcc g++; do
     *) echo "x86-64 Linux $compiler required" >&2; exit 2 ;;
   esac
 done
-[[ ! -e $out/hb-client ]] || { echo "output already exists: $out/hb-client" >&2; exit 2; }
+[[ ! -e $out/hb-client && ! -e $out/hb-font-client ]] || { echo "output already exists: $out" >&2; exit 2; }
 
 # Release archive from upstream; SHA-256 also published by Buildroot:
 # https://lists.buildroot.org/pipermail/buildroot/2026-January/795632.html
@@ -54,10 +54,13 @@ grep -Fxq '#include "hb-ft.cc"' "$src/harfbuzz.cc" || {
   echo "HarfBuzz amalgamation does not include hb-ft.cc" >&2; exit 1;
 }
 
-g++ -O2 -std=c++11 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections \
+# Both clients rasterize via FreeType. Keep HarfBuzz's optional draw and
+# color-paint callbacks out of the font table, consistently across all TUs.
+features=(-DHB_NO_DRAW -DHB_NO_PAINT)
+g++ "${features[@]}" -O2 -std=c++11 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections \
   -UHAVE_CONFIG_H -UHAVE_FREETYPE -I "$ft/include" -I "$src" \
   -c "$src/harfbuzz.cc" -o "$work/harfbuzz.o"
-g++ -O2 -std=c++11 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections \
+g++ "${features[@]}" -O2 -std=c++11 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections \
   -UHAVE_CONFIG_H -DHAVE_FREETYPE -I "$ft/include" -I "$src" \
   -c "$src/hb-ft.cc" -o "$work/hb-ft.o"
 # Retain the real adapter sections reachable from the one API the client uses.
@@ -76,7 +79,7 @@ if [[ $adapter_sections == *'.init_array'* || $adapter_sections == *'.ctors'* ]]
   echo 'hb-ft-face.o retains static initialization; checking all final FreeType imports' >&2
 fi
 ar rcs "$work/libharfbuzz.a" "$work/harfbuzz.o" "$work/hb-ft-face.o"
-gcc -O2 -Wall -Wextra -Werror -fno-pie -I "$ft/include" -I "$src" -Dmain=file_client_main \
+gcc "${features[@]}" -O2 -Wall -Wextra -Werror -fno-pie -I "$ft/include" -I "$src" -Dmain=file_client_main \
   -c "$here/m2_freetype_hb_client.c" -o "$work/client.o"
 gcc -O2 -Wall -Wextra -Werror -fno-pie \
   -c "$here/m2_freetype_file_init.c" -o "$work/init.o"
@@ -144,5 +147,27 @@ while IFS= read -r dep; do
     *) echo "unexpected runtime dependency: $dep" >&2; exit 1 ;;
   esac
 done <<< "$deps"
-install -m 0755 "$work/hb-client" "$out/hb-client"
+# Use a separate adapter root for the full hb-ft font functions. Keep the
+# original face-only ELF and its exact import gate independent of this path.
+ld -r --gc-sections -u hb_ft_font_create_referenced -u hb_ft_font_get_ft_face \
+  -u hb_ft_font_set_load_flags -u hb_ft_font_get_load_flags \
+  "$work/hb-ft.o" -o "$work/hb-ft-font.o"
+gcc "${features[@]}" -O2 -Wall -Wextra -Werror -fno-pie -I "$ft/include" -I "$src" \
+  -Dmain=file_client_main -c "$here/m2_freetype_hb_font_client.c" -o "$work/font-client.o"
+g++ -no-pie -static-libstdc++ -static-libgcc "$work/init.o" "$work/font-client.o" \
+  "$work/hb-ft-font.o" "$work/harfbuzz.o" -L "$dso/stock" -l:libfreetype.so.6 -lm \
+  -Wl,--gc-sections,-z,defs,-rpath,/lib -o "$work/hb-font-client"
+check_elf "$work/hb-font-client" 'EXEC ('
+nm -D --undefined-only "$work/hb-font-client" | \
+  awk '$NF ~ /^FT_/ {sub(/@.*/, "", $NF); print $NF}' | sort -u > "$work/font-imports"
+comm -23 "$work/font-imports" "$work/stream-exports" > "$work/font-missing"
+if [[ -s $work/font-missing ]]; then
+  echo 'Missing hb-ft font imports in the stream DSO:' >&2
+  cat "$work/font-missing" >&2
+  exit 1
+fi
+for sym in FT_Get_Advance FT_Get_Glyph_Name FT_Get_Name_Index FT_Face_GetCharVariantIndex; do
+  grep -Fxq "$sym" "$work/font-imports" || { echo "hb-ft font missing $sym" >&2; exit 1; }
+done
+install -m 0755 "$work/hb-client" "$work/hb-font-client" "$out/"
 echo "M2_HARFBUZZ_BUILD=PASS version=$version sha256=$sha client=$out/hb-client"

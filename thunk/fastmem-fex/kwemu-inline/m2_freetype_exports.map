@@ -42,6 +42,9 @@
     FT_Render_Glyph;
     FT_Get_Advance;
     FT_Get_Advances;
+    FT_Get_Glyph_Name;
+    FT_Get_Name_Index;
+    FT_Face_GetCharVariantIndex;
     FT_Get_Kerning;
   local:
     *;

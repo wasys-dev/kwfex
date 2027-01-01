@@ -124,6 +124,9 @@ enum {
 	M2_FT_WINFNT_HEADER = 30,
 	M2_FT_NEW_MEMORY_FACE_INDEXED = 31,
 	M2_FT_GET_ADVANCES = 32,
+	M2_FT_GET_GLYPH_NAME = 33,
+	M2_FT_GET_NAME_INDEX = 34,
+	M2_FT_GET_CHAR_VARIANT_INDEX = 35,
 #endif
 };
 
@@ -295,17 +298,24 @@ static uint32_t m2_transport(struct m2_freetype_req_v1 *request,
 	if (request->op == M2_FT_GET_ADVANCES &&
 	    (!request->pixel_size || request->pixel_size > M2_FT_MAX_ADVANCES))
 		return UINT32_MAX;
+	if (request->op == M2_FT_GET_NAME_INDEX &&
+	    (!request->font_va || !request->font_size || request->font_size > 256u))
+		return UINT32_MAX;
 	if (request->op == M2_FT_LOAD_SFNT_TABLE || request->op == M2_FT_SFNT_TABLE_INFO ||
 	    request->op == M2_FT_SFNT_NAME || request->op == M2_FT_SFNT_TABLES ||
 	    request->op == M2_FT_OUTLINE_BITMAP || request->op == M2_FT_LIBRARY_INFO ||
 	    request->op == M2_FT_GET_TT_VERSION || request->op == M2_FT_WINFNT_HEADER ||
-	    request->op == M2_FT_GET_ADVANCES) {
+	    request->op == M2_FT_GET_ADVANCES || request->op == M2_FT_GET_GLYPH_NAME ||
+	    request->op == M2_FT_GET_NAME_INDEX || request->op == M2_FT_GET_CHAR_VARIANT_INDEX) {
 		const uintptr_t out = (uintptr_t)request->out_handle_va;
 		const uint64_t size = request->op == M2_FT_OUTLINE_BITMAP ? request->arena_cap :
 			request->op == M2_FT_LIBRARY_INFO ? 16u :
 			request->op == M2_FT_GET_TT_VERSION ? sizeof(uint32_t) :
 			request->op == M2_FT_WINFNT_HEADER ? sizeof(FT_WinFNT_HeaderRec) :
 			request->op == M2_FT_GET_ADVANCES ? (uint64_t)request->pixel_size * sizeof(FT_Fixed) :
+			request->op == M2_FT_GET_GLYPH_NAME ? 256u :
+			(request->op == M2_FT_GET_NAME_INDEX || request->op == M2_FT_GET_CHAR_VARIANT_INDEX) ?
+				sizeof(uint32_t) :
 			request->op == M2_FT_SFNT_TABLES ? 1808u :
 			request->op == M2_FT_SFNT_NAME ?
 			(request->pixel_size ? 16u : 16u + 65535u) :
@@ -316,6 +326,21 @@ static uint32_t m2_transport(struct m2_freetype_req_v1 *request,
 		    sfnt_spans_overlap(out, size, (uintptr_t)&args, sizeof(args)) ||
 		    sfnt_spans_overlap(out, size, (uintptr_t)request->status_out, sizeof(uint32_t)))
 			return UINT32_MAX;
+		if (request->op == M2_FT_GET_GLYPH_NAME || request->op == M2_FT_GET_NAME_INDEX ||
+		    request->op == M2_FT_GET_CHAR_VARIANT_INDEX) {
+			if (!out || out % _Alignof(uint32_t))
+				return UINT32_MAX;
+			if (request->op == M2_FT_GET_NAME_INDEX) {
+				const uintptr_t in = (uintptr_t)request->font_va;
+				const uint64_t n = request->font_size;
+				if (sfnt_spans_overlap(in, n, out, size) ||
+				    sfnt_spans_overlap(in, n, (uintptr_t)request, sizeof(*request)) ||
+				    sfnt_spans_overlap(in, n, (uintptr_t)&envelope, sizeof(envelope)) ||
+				    sfnt_spans_overlap(in, n, (uintptr_t)&args, sizeof(args)) ||
+				    sfnt_spans_overlap(in, n, (uintptr_t)request->status_out, sizeof(uint32_t)))
+					return UINT32_MAX;
+			}
+		}
 	}
 #endif
 	register uint64_t a __asm__("rax") = KWFEX_FT_CPUID_LEAF;
@@ -2562,6 +2587,7 @@ void FT_Set_Transform(FT_Face face, FT_Matrix *matrix, FT_Vector *delta)
 #include "m2_freetype_properties.inc"
 #include "m2_freetype_winfnt.inc"
 #include "m2_freetype_advances.inc"
+#include "m2_freetype_glyph_names.inc"
 #endif
 
 FT_Error FT_Init_FreeType(FT_Library *library)

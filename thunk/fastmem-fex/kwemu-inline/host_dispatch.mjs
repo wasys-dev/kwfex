@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  '1a2fd638639dab087f16e9756332df2641d9f7fee3a8141deac6377be7595070';
+  'bcfc3be145fb3e42930cab1f6f96cb798f110efdae4d713021dfe3c1b3cb138c';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',
@@ -446,6 +446,9 @@ const m2FreeTypeCounters = {
   advanceQueries: 0,
   advanceValues: 0,
   advanceErrors: 0,
+  glyphNameQueries: 0,
+  nameIndexQueries: 0,
+  charVariantQueries: 0,
   charIndexQueries: 0,
   indexedLoads: 0,
   kerningQueries: 0,
@@ -1399,6 +1402,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
         va: requestView.getBigUint64(offset, true), bytes: new Uint8Array(8), mask: 0,
       }));
     }
+    if (parsed.ok && parsed.op === 34 && parsed.fontSize > 0n && parsed.fontSize <= 1048576n)
+      active.m2InputSpans = { glyphName: m2Span(parsed.fontVa, parsed.fontSize) };
     const doneHandle = parsed.ok && parsed.op === 6 ? requestView.getBigUint64(40, true) : null;
     const doneFace = doneHandle === null ? null : m2FreeTypeFaces.get(doneHandle);
     if (doneHandle !== null)
@@ -1450,16 +1455,22 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const beforeInfoQuery = info ? entry.body.exports.m2r_glyph_call_count(15) : null;
     const libraryCall = parsed.ok && parsed.op >= 28 && parsed.op <= 30;
     const beforeHeader = parsed.ok && parsed.op === 30 ? entry.body.exports.m2r_glyph_call_count(16) : null;
-    // Older pinned modules do not export op 32. Require it only when a
-    // validated request actually asks for advances.
+    const nameQuery = parsed.ok && parsed.op >= 33 && parsed.op <= 35;
+    // Older pinned modules do not export these operations. Require each
+    // export only when a validated request actually uses it.
     if (advanceQuery)
       assert.equal(typeof entry.body.exports.m2r_get_advances, 'function',
         'M2 FreeType module lacks m2r_get_advances');
+    if (nameQuery) {
+      const name = ['m2r_get_glyph_name', 'm2r_get_name_index', 'm2r_get_char_variant'][parsed.op - 33];
+      assert.equal(typeof entry.body.exports[name], 'function', `M2 FreeType module lacks ${name}`);
+    }
     const beforeAdvances = advanceQuery ? entry.body.exports.m2r_glyph_call_count(17) : null;
+    const beforeNameQuery = nameQuery ? entry.body.exports.m2r_glyph_call_count(parsed.op - 15) : null;
     // Rendering and property updates have side effects. Fault in the completion
     // word first, so a retry never composites the same outline twice.
     const lifecycle = ftScoped && parsed.ok && [1, 6, 11].includes(parsed.op);
-    const statusCheck = (bitmap || libraryCall || advanceQuery || newFace || lifecycle) && statusOut !== 0n
+    const statusCheck = (bitmap || libraryCall || advanceQuery || nameQuery || newFace || lifecycle) && statusOut !== 0n
       ? m2CheckWriteSpan(statusOut, 4) : 0;
     const result = statusCheck !== 0 ? { accepted: false, status: statusCheck } :
       entry.dispatcher.dispatch(request, { packedArgsVa: address(packedArgsVaValue) });
@@ -1472,6 +1483,7 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     if (active.m2RawError !== 0)
       status = active.m2RawError;
     const advanceResult = advanceQuery && result.accepted && active.m2RawError === 0 ? status : null;
+    const nameResult = nameQuery && result.accepted && active.m2RawError === 0 ? status : null;
     if (active.m2PendingWrite !== null)
       throw new Error('M2 FreeType export returned with an unconsumed write span');
     assert.equal(active.m2PendingRead, null,
@@ -1515,18 +1527,19 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const openError = newFace && result.accepted && active.m2RawError === 0 &&
       status < -30 && status >= -285;
     if (openError) assert.equal(rawWriteByteDelta, 0, 'failed face open published guest data');
-    const libraryError = openError || (advanceResult !== null && advanceResult > 0) ||
+    const returnedFtError = openError || (advanceResult !== null && advanceResult > 0) ||
+      (nameResult !== null && nameResult > 0) ||
       ((libraryCall || beforeSfnt !== null) && result.accepted && active.m2RawError === 0 && status > 0);
     if (parsed.ok && statusOut !== 0n && statusCheck === 0) {
       const statusWrite = kernelExport('kwfex_gva_store_u32_v1',
         [cpu, statusOut, status >>> 0]) | 0;
       if (statusWrite !== 0) {
-        if (status === 0 || libraryError) {
+        if (status === 0 || returnedFtError) {
           m2RecordFault('status-write', statusOut, 4);
           m2FreeTypeCounters.kernelResolverFaults++;
         }
         status = statusWrite;
-      } else if (libraryError) {
+      } else if (returnedFtError) {
         status = 0;
       }
     }
@@ -1640,7 +1653,7 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       assert.equal(rawWriteByteDelta, 16);
       m2FreeTypeCounters.sfntInfoCalls++;
     }
-    if (beforeSfnt !== null && status === 0 && libraryError) {
+    if (beforeSfnt !== null && status === 0 && returnedFtError) {
       assert.equal(entry.body.exports.m2r_glyph_call_count(10), beforeSfnt);
       assert.equal(rawWriteByteDelta, 0, 'failed SFNT request modified guest output');
       m2FreeTypeCounters.sfntErrors++;
@@ -1679,8 +1692,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     }
     if (libraryCall && result.accepted && status === 0) {
       const bytes = parsed.op === 30 ? 208 : parsed.op === 29 ? 4 : 0;
-      assert.equal(rawWriteByteDelta, libraryError ? 0 : bytes, 'wrong FreeType library output size');
-      if (libraryError) m2FreeTypeCounters.libraryErrors++;
+      assert.equal(rawWriteByteDelta, returnedFtError ? 0 : bytes, 'wrong FreeType library output size');
+      if (returnedFtError) m2FreeTypeCounters.libraryErrors++;
       if (parsed.op === 30) {
         assert.equal(entry.body.exports.m2r_glyph_call_count(16) - beforeHeader, 1);
         m2FreeTypeCounters.winFntQueries++;
@@ -1697,6 +1710,17 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       else if (advanceResult === 0 && status === 0) {
         m2FreeTypeCounters.advanceQueries++;
         m2FreeTypeCounters.advanceValues += parsed.pixelSize;
+      }
+    }
+    if (nameResult !== null && nameResult >= 0) {
+      assert.equal(entry.body.exports.m2r_glyph_call_count(parsed.op - 15) - beforeNameQuery, 1,
+        'FreeType name or variant query must call its native API exactly once');
+      assert.equal(rawWriteByteDelta, nameResult === 0 ? (parsed.op === 33 ? 256 : 4) : 0,
+        'wrong or partial FreeType name or variant output');
+      if (nameResult === 0 && status === 0) {
+        if (parsed.op === 33) m2FreeTypeCounters.glyphNameQueries++;
+        else if (parsed.op === 34) m2FreeTypeCounters.nameIndexQueries++;
+        else m2FreeTypeCounters.charVariantQueries++;
       }
     }
     m2FreeTypeCounters.dispatches++;
