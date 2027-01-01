@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 const reference = JSON.parse(readFileSync('results/m2-freetype-live.json', 'utf8'));
 assert(reference.cleanHalt);
 const rows = [];
-let stockText, stockResize, stockIndex;
+let stockText, stockResize, stockIndex, stockKern;
 for (const stem of ['stock', 'live', 'single', 'single-ba', 'live-ba', 'stock-ba']) {
   const arm = stem.split('-')[0];
   const log = readFileSync('results/bench-ft-' + stem + '.log', 'utf8');
@@ -42,7 +42,14 @@ for (const stem of ['stock', 'live', 'single', 'single-ba', 'live-ba', 'stock-ba
   assert.match(index.sha256, /^[a-f0-9]{64}$/);
   if (stem === 'stock') stockIndex = index;
   assert.deepEqual(index, stockIndex, stem + ': character mapping or indexed glyph differs from x86');
+  const kern = json(/KWFEX_M2_FREETYPE_KERN (\{.*\})/g);
+  assert.deepEqual([kern.calls, kern.vectors.length], [9, 9]);
+  assert(kern.vectors.every(v => v.length === 2 && Number.isSafeInteger(v[0]) && v[1] === 0));
+  assert(kern.vectors.some(([x]) => x < 0));
+  if (stem === 'stock') stockKern = kern;
+  assert.deepEqual(kern, stockKern, stem + ': signed kerning vectors differ from x86');
   if (arm === 'stock') {
+    assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_KERN_THUNK_PASS/);
     assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_INDEX_THUNK_PASS/);
     assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_RESIZE_THUNK_PASS/);
     assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_TEXT_THUNK_PASS/);
@@ -61,7 +68,8 @@ for (const stem of ['stock', 'live', 'single', 'single-ba', 'live-ba', 'stock-ba
     const host = json(/KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=[a-f0-9]{64} (\{.*\}) codeFlagDirectWriteViolations=0\b/g);
     assert.equal(host.residentInstanceCreates, 1);
     assert.equal(host.sizeUpdates, 3);
-    assert.deepEqual([host.charIndexQueries, host.indexedLoads], [6, 6]);
+    assert.deepEqual([host.charIndexQueries, host.indexedLoads, host.kerningQueries], [10, 6, 9]);
+    assert.equal([...log.matchAll(/KWFEX_M2_FREETYPE_KERN_THUNK_PASS op8=4 op10=9 errors=0\b/g)].length, 1);
     assert.equal([...log.matchAll(/KWFEX_M2_FREETYPE_INDEX_THUNK_PASS op8=6 op9=6 errors=0\b/g)].length, 1);
     assert(host.completed >= t.primary_op4 + t.primary_op5);
     assert.equal(host.completed + host.rejected, host.dispatches);
@@ -71,5 +79,5 @@ for (const stem of ['stock', 'live', 'single', 'single-ba', 'live-ba', 'stock-ba
 }
 const [a,b,c,d,e,f] = rows.map(r => r.medianNs);
 console.log(JSON.stringify({ scope: 'UP64 FT_Load_Char 64 glyphs after warmup, 5 rounds per VM, no per-call logging',
-  sha256: reference.multiGlyph.combinedSha256, halts: 6, text: stockText, resize: stockResize, index: stockIndex, rows,
+  sha256: reference.multiGlyph.combinedSha256, halts: 6, text: stockText, resize: stockResize, index: stockIndex, kerning: stockKern, rows,
   stockOverSingle: [a/c, f/d], liveOverSingle: [b/c, e/d], stockOverLive: [a/b, f/e] }));

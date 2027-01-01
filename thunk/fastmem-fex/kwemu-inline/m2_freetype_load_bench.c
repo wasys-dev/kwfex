@@ -506,6 +506,94 @@ fail:
 	return 1;
 }
 
+/* Public queries must leave the active size and the previously loaded glyph
+ * untouched. Compare scalar fields and the bitmap address without reading
+ * bitmap storage after a query. */
+struct query_state {
+	FT_Size size;
+	FT_GlyphSlot slot;
+	uintptr_t bitmap_address;
+	int64_t slot_fields[18], bitmap_fields[6], size_fields[8];
+};
+
+static void size_scalars(FT_Size size, int64_t out[8])
+{
+	const FT_Size_Metrics *m = &size->metrics;
+	const int64_t values[] = {m->x_ppem, m->y_ppem, m->x_scale, m->y_scale,
+		m->ascender, m->descender, m->height, m->max_advance};
+	memcpy(out, values, sizeof(values));
+}
+
+static void capture_query_state(FT_Face face, struct query_state *state)
+{
+	state->size = face->size;
+	state->slot = face->glyph;
+	state->bitmap_address = (uintptr_t)face->glyph->bitmap.buffer;
+	slot_scalars(face->glyph, state->slot_fields);
+	bitmap_scalars(face->glyph, state->bitmap_fields);
+	size_scalars(face->size, state->size_fields);
+}
+
+static int query_state_unchanged(FT_Face face, const struct query_state *before)
+{
+	struct query_state after;
+	if (!face || face->size != before->size || face->glyph != before->slot ||
+	    !face->size || !face->glyph || face->size->face != face || face->glyph->face != face)
+		return 0;
+	capture_query_state(face, &after);
+	return after.bitmap_address == before->bitmap_address &&
+	       !memcmp(after.slot_fields, before->slot_fields, sizeof(after.slot_fields)) &&
+	       !memcmp(after.bitmap_fields, before->bitmap_fields, sizeof(after.bitmap_fields)) &&
+	       !memcmp(after.size_fields, before->size_fields, sizeof(after.size_fields));
+}
+
+int m2_ft_kerning(FT_Face face)
+{
+	static const FT_ULong codes[] = {'A', 'V', 'T', 'o'};
+	static const FT_UInt modes[] = {FT_KERNING_DEFAULT, FT_KERNING_UNFITTED, FT_KERNING_UNSCALED};
+	FT_UInt indices[4];
+	FT_Vector vectors[9];
+	struct query_state before;
+	unsigned calls = 0, step = 0;
+	int negative = 0;
+	const char *stage = "face";
+	if (!face || !face->size || !face->glyph || face->size->face != face || face->glyph->face != face ||
+	    face->size->metrics.x_ppem != PIXEL_SIZE || face->size->metrics.y_ppem != PIXEL_SIZE)
+		goto fail;
+	capture_query_state(face, &before);
+	stage = "lookup";
+	for (step = 0; step < sizeof(codes) / sizeof(codes[0]); ++step) {
+		indices[step] = FT_Get_Char_Index(face, codes[step]);
+		if (!indices[step] || !query_state_unchanged(face, &before))
+			goto fail;
+	}
+	const FT_UInt left[] = {indices[0], indices[2], indices[0]};
+	const FT_UInt right[] = {indices[1], indices[3], indices[0]};
+	stage = "kerning";
+	for (unsigned mode = 0; mode < sizeof(modes) / sizeof(modes[0]); ++mode) {
+		for (unsigned pair = 0; pair < sizeof(left) / sizeof(left[0]); ++pair) {
+			step = calls;
+			if (FT_Get_Kerning(face, left[pair], right[pair], modes[mode], &vectors[calls]) ||
+			    vectors[calls].y != 0 || !query_state_unchanged(face, &before))
+				goto fail;
+			negative |= vectors[calls].x < 0;
+			++calls;
+		}
+	}
+	stage = "witness";
+	if (calls != 9 || !negative)
+		goto fail;
+	printf("KWFEX_M2_FREETYPE_KERN {\"calls\":%u,\"vectors\":[", calls);
+	for (unsigned i = 0; i < calls; ++i)
+		printf("%s[%lld,%lld]", i ? "," : "", (long long)vectors[i].x, (long long)vectors[i].y);
+	puts("]}");
+	fflush(stdout);
+	return 0;
+fail:
+	fprintf(stderr, "KWFEX_M2_FREETYPE_KERN_ERROR stage=%s step=%u\n", stage, step);
+	return 1;
+}
+
 #ifdef M2_FT_BENCH_STOCK
 /* Linux initramfs entry for a statically linked stock x86 FreeType build.
  * The same m2_ft_bench object is linked with the thunk in the other guest. */
@@ -539,6 +627,8 @@ int main(void)
 		rc = m2_ft_resize(face);
 	if (!rc)
 		rc = m2_ft_indexed(face);
+	if (!rc)
+		rc = m2_ft_kerning(face);
 
 cleanup:
 	if (file)

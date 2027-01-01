@@ -4,7 +4,8 @@
 #include <stdint.h>
 
 _Static_assert(sizeof(void *) == 8 && sizeof(FT_Long) == 8 &&
-	       sizeof(FT_Int32) == 4, "the published FreeType ABI is LP64");
+	       sizeof(FT_Int32) == 4 && sizeof(FT_Vector) == 16,
+	       "the published FreeType ABI is LP64");
 
 /* The caller serializes binding changes and loads. No public FreeType record
  * contains adapter state; unknown faces are rejected before dereferencing. */
@@ -23,10 +24,11 @@ FT_Error m2_x86_ft_bind(struct m2_x86_ft_binding *binding, FT_Face face,
 			void *context, m2_x86_ft_load_render_fn load_render,
 			m2_x86_ft_set_size_fn set_size,
 			m2_x86_ft_get_char_index_fn get_char_index,
-			m2_x86_ft_load_glyph_fn load_glyph)
+			m2_x86_ft_load_glyph_fn load_glyph,
+			m2_x86_ft_kerning_fn kerning)
 {
 	if (!binding || !face || !context || !load_render || !set_size ||
-	    !get_char_index || !load_glyph)
+	    !get_char_index || !load_glyph || !kerning)
 		return FT_Err_Invalid_Argument;
 	for (struct m2_x86_ft_binding *it = bindings; it; it = it->next)
 		if (it == binding || it->face == face)
@@ -41,6 +43,7 @@ FT_Error m2_x86_ft_bind(struct m2_x86_ft_binding *binding, FT_Face face,
 	binding->set_size = set_size;
 	binding->get_char_index = get_char_index;
 	binding->load_glyph = load_glyph;
+	binding->kerning = kerning;
 	binding->pixel_size = M2_X86_FT_PPEM;
 	binding->next = bindings;
 	bindings = binding;
@@ -145,5 +148,63 @@ FT_Error FT_Load_Glyph(FT_Face face, FT_UInt glyph_index, FT_Int32 load_flags)
 	    binding->slot->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY ||
 	    binding->slot->bitmap.num_grays != 256)
 		return FT_Err_Cannot_Render_Glyph;
+	return 0;
+}
+
+static int overlaps(const void *a, uint64_t a_size, const void *b, uint64_t b_size)
+{
+	if (!a || !b || !a_size || !b_size)
+		return 0;
+	const uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+	return x <= y ? y - x < a_size : x - y < b_size;
+}
+
+/* A caller's result must not overwrite a published face or glyph, including
+ * the arrays addressed by its slot. */
+static int overlaps_public_view(const FT_Vector *result)
+{
+	for (const struct m2_x86_ft_binding *it = bindings; it; it = it->next) {
+		const FT_GlyphSlot slot = it->slot;
+		const int64_t pitch = slot->bitmap.pitch;
+		const uint64_t stride = (uint64_t)(pitch < 0 ? -pitch : pitch);
+		const uint64_t points = slot->outline.n_points > 0 ? slot->outline.n_points : 0;
+		const uint64_t contours = slot->outline.n_contours > 0 ? slot->outline.n_contours : 0;
+		if (overlaps(result, sizeof(*result), it->face, sizeof(*it->face)) ||
+		    overlaps(result, sizeof(*result), slot, sizeof(*slot)) ||
+		    overlaps(result, sizeof(*result), it->size, sizeof(*it->size)) ||
+		    overlaps(result, sizeof(*result), slot->bitmap.buffer,
+			     (uint64_t)slot->bitmap.rows * stride) ||
+		    overlaps(result, sizeof(*result), slot->outline.points, points * sizeof(FT_Vector)) ||
+		    overlaps(result, sizeof(*result), slot->outline.tags, points) ||
+		    overlaps(result, sizeof(*result), slot->outline.contours, contours * sizeof(short)))
+			return 1;
+	}
+	return 0;
+}
+
+/* Kerning queries never load a glyph. Publish the caller's vector only after
+ * a successful request and a second check of the registered view. */
+FT_Error FT_Get_Kerning(FT_Face face, FT_UInt left, FT_UInt right,
+			FT_UInt mode, FT_Vector *kerning)
+{
+	struct m2_x86_ft_binding *binding = bindings;
+	while (binding && binding->face != face)
+		binding = binding->next;
+	if (!binding || !valid_view(face, binding->slot, binding->size, binding->pixel_size))
+		return FT_Err_Invalid_Face_Handle;
+	if (!kerning || overlaps_public_view(kerning) ||
+	    (mode != FT_KERNING_DEFAULT && mode != FT_KERNING_UNFITTED &&
+			 mode != FT_KERNING_UNSCALED))
+		return FT_Err_Invalid_Argument;
+	if (face->num_glyphs <= 0 || (FT_ULong)left >= (FT_ULong)face->num_glyphs ||
+	    (FT_ULong)right >= (FT_ULong)face->num_glyphs)
+		return FT_Err_Invalid_Glyph_Index;
+	FT_Vector result = {0, 0};
+	FT_Error error = binding->kerning(binding->context, face, left, right, mode, &result);
+	if (error)
+		return error;
+	if (!valid_view(face, binding->slot, binding->size, binding->pixel_size))
+		return FT_Err_Invalid_Face_Handle;
+	*kerning = result;
 	return 0;
 }

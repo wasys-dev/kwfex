@@ -23,6 +23,9 @@ int m2_ft_resize(FT_Face face);
 /* Resolve and load six glyph indices on the same live 32-pixel face. */
 int m2_ft_indexed(FT_Face face);
 
+/* Query kerning in all three modes without changing the live glyph or size. */
+int m2_ft_kerning(FT_Face face);
+
 #ifdef __cplusplus
 }
 #endif

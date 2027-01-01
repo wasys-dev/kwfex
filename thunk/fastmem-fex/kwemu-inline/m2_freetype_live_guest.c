@@ -71,6 +71,7 @@ enum {
 	M2_FT_SET_PIXEL_SIZES = 7,
 	M2_FT_GET_CHAR_INDEX = 8,
 	M2_FT_LOAD_GLYPH_PUBLISH = 9,
+	M2_FT_GET_KERNING = 10,
 };
 
 struct __attribute__((packed)) m2_freetype_req_v1 {
@@ -444,11 +445,84 @@ struct m2_x86_transport {
 	uint32_t index_errors;
 	uint32_t glyph_calls;
 	uint32_t successful_glyph_calls;
+	uint32_t kerning_calls;
+	uint32_t kerning_errors;
 	uint32_t successful_calls;
 	FT_UInt pixel_size;
 	const char *last_stage;
 	uint32_t last_status;
 };
+
+/* Hash the pointed-to glyph data as well as checking the public records.
+ * Kerning and character lookup must leave the current glyph untouched. */
+static int glyph_data_digest(const struct m2_x86_transport *ctx,
+			     const FT_GlyphSlotRec *slot, uint8_t digest[4][32])
+{
+	const int64_t pitch = slot->bitmap.pitch;
+	const uint64_t stride = (uint64_t)(pitch < 0 ? -pitch : pitch);
+	if (slot->outline.n_points < 0 || slot->outline.n_contours < 0)
+		return -1;
+	const void *data[] = {slot->bitmap.buffer, slot->outline.points,
+			      slot->outline.tags, slot->outline.contours};
+	const uint64_t lengths[] = {
+		(uint64_t)slot->bitmap.rows * stride,
+		(uint64_t)slot->outline.n_points * sizeof(FT_Vector),
+		(uint64_t)slot->outline.n_points,
+		(uint64_t)slot->outline.n_contours * sizeof(short),
+	};
+	memset(digest, 0, 4u * 32u);
+	for (unsigned i = 0; i < 4; ++i) {
+		if (!lengths[i])
+			continue;
+		if (!contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, data[i], lengths[i]))
+			return -1;
+		kwfex_sha256(data[i], (size_t)lengths[i], digest[i]);
+	}
+	return 0;
+}
+
+static FT_Error m2_x86_transport_kerning(void *opaque, FT_Face face,
+					 FT_UInt left, FT_UInt right,
+					 FT_UInt mode, FT_Vector *kerning)
+{
+	struct m2_x86_transport *ctx = opaque;
+	if (!kerning || face != ctx->face || face->glyph != ctx->slot ||
+	    face->size != ctx->size || !valid_published_size(ctx->arena_va,
+						    M2_FREETYPE_ARENA_BYTES, face) ||
+	    ctx->size->metrics.x_ppem != ctx->pixel_size ||
+	    ctx->size->metrics.y_ppem != ctx->pixel_size || face->num_glyphs <= 0 ||
+	    left >= (FT_ULong)face->num_glyphs || right >= (FT_ULong)face->num_glyphs ||
+	    mode > 2u) {
+		++ctx->kerning_errors;
+		return FT_Err_Invalid_Argument;
+	}
+	FT_Vector result = {INT64_MIN, INT64_MIN};
+	struct m2_freetype_req_v1 request = {0};
+	request.magic = ctx->base.magic;
+	request.version = ctx->base.version;
+	request.epoch = ctx->base.epoch;
+	request.op = M2_FT_GET_KERNING;
+	request.char_code = left;
+	request.pixel_size = right;
+	request.reserved0 = mode;
+	request.face_handle = ctx->handle;
+	request.arena_va = ctx->arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	request.out_handle_va = (uint64_t)(uintptr_t)&result;
+	request.status_out = (uint64_t)(uintptr_t)ctx->status_out;
+	*ctx->status_out = UINT32_MAX;
+	ctx->last_stage = "get_kerning";
+	++ctx->kerning_calls;
+	uint32_t status = m2_transport(&request, 0);
+	ctx->last_status = status ? status : *ctx->status_out;
+	if (ctx->last_status || result.x == INT64_MIN || result.y == INT64_MIN) {
+		++ctx->kerning_errors;
+		return FT_Err_Invalid_Argument;
+	}
+	*kerning = result;
+	ctx->last_stage = "complete_kerning";
+	return 0;
+}
 
 static FT_Error m2_x86_transport_get_char_index(void *opaque, FT_Face face,
 					       FT_ULong char_code, FT_UInt *index_out)
@@ -1145,7 +1219,8 @@ int main(void)
 	FT_Face secondary_public = (FT_Face)(uintptr_t)second_probe.face_va;
 	if (m2_x86_ft_bind(&primary_binding, primary_public, &primary_transport,
 			   m2_x86_transport_load_render, m2_x86_transport_set_size,
-			   m2_x86_transport_get_char_index, m2_x86_transport_load_glyph) != 0)
+			   m2_x86_transport_get_char_index, m2_x86_transport_load_glyph,
+			   m2_x86_transport_kerning) != 0)
 		return stop_with_error("thunk_bind_primary", 0, 1, font, arena);
 	/* A real, live but unregistered face must be rejected without transport. */
 	const FT_Error unknown_face_error = m2_freetype_x86_consumer_load_char(
@@ -1159,16 +1234,27 @@ int main(void)
 	const FT_Error bad_index = FT_Load_Glyph(primary_public,
 		(FT_UInt)primary_public->num_glyphs, M2_X86_FT_LOAD_FLAGS);
 	const FT_Error bad_glyph_flags = FT_Load_Glyph(primary_public, 0, FT_LOAD_RENDER);
+	FT_Vector kerning_probe = {123, -456};
+	const FT_Error bad_kern_face = FT_Get_Kerning(NULL, 0, 0, FT_KERNING_DEFAULT, &kerning_probe);
+	const FT_Error bad_kern_mode = FT_Get_Kerning(primary_public, 0, 0, 3, &kerning_probe);
+	const FT_Error bad_kern_index = FT_Get_Kerning(primary_public, 0,
+		(FT_UInt)primary_public->num_glyphs, FT_KERNING_DEFAULT, &kerning_probe);
+	const FT_Error aliased_kern = FT_Get_Kerning(primary_public, 0, 0,
+		FT_KERNING_DEFAULT, &primary_public->glyph->advance);
 	if (unknown_face_error != FT_Err_Invalid_Face_Handle ||
 	    flags_error != FT_Err_Invalid_Argument || primary_transport.publish_calls ||
 	    unknown_size != FT_Err_Invalid_Face_Handle || zero_size != FT_Err_Invalid_Argument ||
 	    unequal_size != FT_Err_Invalid_Argument || oversized != FT_Err_Invalid_Argument ||
 	    bad_index != FT_Err_Invalid_Glyph_Index || bad_glyph_flags != FT_Err_Invalid_Argument ||
+	    bad_kern_face != FT_Err_Invalid_Face_Handle || bad_kern_mode != FT_Err_Invalid_Argument ||
+	    bad_kern_index != FT_Err_Invalid_Glyph_Index || aliased_kern != FT_Err_Invalid_Argument ||
+	    kerning_probe.x != 123 || kerning_probe.y != -456 ||
 	    primary_transport.render_calls || primary_transport.size_calls ||
-	    primary_transport.index_calls || primary_transport.glyph_calls ||
+	    primary_transport.index_calls || primary_transport.glyph_calls || primary_transport.kerning_calls ||
 	    m2_x86_ft_bind(&secondary_binding, secondary_public, &secondary_transport,
 			   m2_x86_transport_load_render, m2_x86_transport_set_size,
-			   m2_x86_transport_get_char_index, m2_x86_transport_load_glyph) != 0)
+			   m2_x86_transport_get_char_index, m2_x86_transport_load_glyph,
+			   m2_x86_transport_kerning) != 0)
 		return stop_with_error("thunk_registration_checks", unknown_face_error,
 				       FT_Err_Invalid_Face_Handle, font, arena);
 
@@ -1310,6 +1396,53 @@ int main(void)
 			secondary_transport.pixel_size == M2_X86_FT_PPEM;
 	}
 
+	/* Indexed and kerning each have their own accounting. The kerning
+	 * phase may look up glyphs but must not load or change the slot. */
+	const uint32_t indexed_primary_op8 = primary_transport.index_calls;
+	const uint32_t indexed_primary_op9 = primary_transport.glyph_calls;
+	const uint32_t indexed_primary_errors = primary_transport.index_errors;
+	int kerning_result = -1, kerning_counts_valid = 0, kerning_view_valid = 0;
+	if (!indexed_result && indexed_view_valid && indexed_counts_valid) {
+		FT_FaceRec face_before;
+		FT_GlyphSlotRec slot_before;
+		FT_SizeRec size_before;
+		uint8_t data_before[4][32], data_after[4][32];
+		memcpy(&face_before, primary_face, sizeof(face_before));
+		memcpy(&slot_before, primary_slot, sizeof(slot_before));
+		memcpy(&size_before, cached_size, sizeof(size_before));
+		if (!glyph_data_digest(&primary_transport, &slot_before, data_before)) {
+			kerning_result = m2_ft_kerning(primary_public);
+			kerning_view_valid = !kerning_result &&
+				!memcmp(&face_before, primary_face, sizeof(face_before)) &&
+				!memcmp(&slot_before, primary_slot, sizeof(slot_before)) &&
+				!memcmp(&size_before, cached_size, sizeof(size_before)) &&
+				!glyph_data_digest(&primary_transport, &slot_before, data_after) &&
+				!memcmp(data_before, data_after, sizeof(data_before)) &&
+				!memcmp(&second_face_copy, second_full_face, sizeof(second_face_copy)) &&
+				!memcmp(&second_slot_copy, second_full_slot, sizeof(second_slot_copy)) &&
+				!memcmp(&second_size_copy, second_size, sizeof(second_size_copy));
+			char second_after[65];
+			digest_hex((const uint8_t *)(uintptr_t)second_probe.bitmap_va,
+				   second_probe.bitmap_bytes, second_after);
+			kerning_view_valid = kerning_view_valid &&
+				!strcmp(second_after, second_probe.bitmap_sha256);
+			kerning_counts_valid =
+				primary_transport.index_calls - indexed_primary_op8 == 4u &&
+				primary_transport.index_errors == indexed_primary_errors &&
+				primary_transport.kerning_calls == 9u && primary_transport.kerning_errors == 0 &&
+				primary_transport.glyph_calls == indexed_primary_op9 &&
+				primary_transport.successful_glyph_calls == 6u &&
+				primary_transport.size_calls == resize_primary_set &&
+				primary_transport.publish_calls == resize_primary_op5 &&
+				primary_transport.render_calls == resize_primary_op4 &&
+				primary_transport.successful_calls == text_primary_calls + 3u &&
+				secondary_transport.index_calls == 0 && secondary_transport.index_errors == 0 &&
+				secondary_transport.kerning_calls == 0 && secondary_transport.kerning_errors == 0 &&
+				secondary_transport.glyph_calls == 0 && secondary_transport.publish_calls == 0 &&
+				secondary_transport.render_calls == 0 && secondary_transport.size_calls == 0;
+		}
+	}
+
 	/* Close both registered faces even when the benchmark failed. */
 	const FT_Error primary_unbind = m2_x86_ft_unbind(&primary_binding);
 	const FT_Error secondary_unbind = m2_x86_ft_unbind(&secondary_binding);
@@ -1332,19 +1465,23 @@ int main(void)
 	if (bench_result || !bench_view_valid || !bench_counts_valid || text_result ||
 	    !text_view_valid || !text_counts_valid || resize_result ||
 	    !resize_view_valid || !resize_counts_valid || indexed_result ||
-	    !indexed_view_valid || !indexed_counts_valid || primary_unbind ||
+	    !indexed_view_valid || !indexed_counts_valid || kerning_result ||
+	    !kerning_view_valid || !kerning_counts_valid || primary_unbind ||
 	    secondary_unbind || primary_close || primary_close_status || secondary_close ||
 	    secondary_close_status || second_unmap || primary_unmap) {
 		fprintf(stderr, "KWFEX_M2_FREETYPE_FAIL check=bench_cleanup result=%d view=%d "
-			"counts=%d text=%d/%d/%d resize=%d/%d/%d indexed=%d/%d/%d "
-			"calls=%u op5=%u op4=%u set=%u op8=%u op9=%u index_errors=%u stage=%s status=%u "
+			"counts=%d text=%d/%d/%d resize=%d/%d/%d indexed=%d/%d/%d kerning=%d/%d/%d "
+			"calls=%u op5=%u op4=%u set=%u op8=%u op9=%u index_errors=%u "
+			"op10=%u kerning_errors=%u stage=%s status=%u "
 			"unbind=%d,%d close=%u/%u,%u/%u unmap=%d,%d\n",
 			bench_result, bench_view_valid, bench_counts_valid, text_result,
 			text_view_valid, text_counts_valid, resize_result, resize_view_valid, resize_counts_valid,
 			indexed_result, indexed_view_valid, indexed_counts_valid,
+			kerning_result, kerning_view_valid, kerning_counts_valid,
 			primary_transport.successful_calls, primary_transport.publish_calls,
 			primary_transport.render_calls, primary_transport.size_calls,
 			primary_transport.index_calls, primary_transport.glyph_calls, primary_transport.index_errors,
+			primary_transport.kerning_calls, primary_transport.kerning_errors,
 			primary_transport.last_stage ? primary_transport.last_stage : "entry",
 			primary_transport.last_status, primary_unbind, secondary_unbind,
 			primary_close, primary_close_status, secondary_close, secondary_close_status,
@@ -1368,7 +1505,10 @@ int main(void)
 	fprintf(stderr, "KWFEX_M2_FREETYPE_RESIZE_THUNK_PASS set=%u op5=%u op4=%u\n",
 		resize_primary_set, resize_primary_op5 - text_primary_op5, resize_primary_op4 - text_primary_op4);
 	fprintf(stderr, "KWFEX_M2_FREETYPE_INDEX_THUNK_PASS op8=%u op9=%u errors=%u\n",
-		primary_transport.index_calls, primary_transport.glyph_calls, primary_transport.index_errors);
+		indexed_primary_op8, indexed_primary_op9, indexed_primary_errors);
+	fprintf(stderr, "KWFEX_M2_FREETYPE_KERN_THUNK_PASS op8=%u op10=%u errors=%u\n",
+		primary_transport.index_calls - indexed_primary_op8, primary_transport.kerning_calls,
+		primary_transport.index_errors - indexed_primary_errors + primary_transport.kerning_errors);
 	fflush(stderr);
 	sync();
 	if (reboot(RB_POWER_OFF) != 0) {
