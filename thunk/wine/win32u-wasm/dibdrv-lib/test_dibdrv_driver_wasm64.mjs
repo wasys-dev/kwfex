@@ -20,9 +20,9 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 
-const [wasmPath, nativeOraclePath, reportOut] = process.argv.slice(2);
+const [wasmPath, primsWasmPath, zcUp64Path, nativeOraclePath, reportOut] = process.argv.slice(2);
 if (!reportOut) {
-  throw new Error("usage: test_dibdrv_driver_wasm64.mjs <driver_wasm64.wasm> <dibdrv_oracle_gcc> <report.json>");
+  throw new Error("usage: test_dibdrv_driver_wasm64.mjs <driver_wasm64.wasm> <full_prims_wasm64.wasm> <zc_up64_c2.wasm> <dibdrv_oracle_gcc> <report.json>");
 }
 
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
@@ -137,10 +137,187 @@ assert.equal(ex.kwfex_drv_patblt(W, H, ST, L, T, R, B, 0x00550009, 0), 0);
 assert.equal(sha256(memView().subarray(dstPtr, dstPtr + LEN)), sha256(dstInit));
 checks++;
 
+/* 4. Vector GDI (`graphics.c` + `objects.c`): `dibdrv_SelectPen` + `dibdrv_LineTo` + `dibdrv_Rectangle` */
+{
+  const readPx = (x, y) => memView().readUInt32LE(dstPtr + y * ST + x * 4);
+  /* LineTo: horizontal, vertical, and diagonal (COLORREF BGR 0x001122ee -> 0x00ee2211) */
+  dstInit.copy(memView(), dstPtr);
+  assert.equal(ex.kwfex_drv_line_to(W, H, ST, 2, 3, 20, 3, 0x001122ee), 0);
+  for (let x = 2; x < 20; x++) assert.equal(readPx(x, 3), 0x00ee2211, `LineTo horiz x=${x}`);
+  assert.equal(readPx(20, 3), dstInit.readUInt32LE(3 * ST + 20 * 4), "LineTo last-pixel-excluded");
+  assert.equal(ex.kwfex_drv_line_to(W, H, ST, 5, 4, 5, 18, 0x00aa5500), 0);
+  for (let y = 4; y < 18; y++) assert.equal(readPx(5, y), 0x000055aa, `LineTo vert y=${y}`);
+  assert.equal(ex.kwfex_drv_line_to(W, H, ST, 6, 6, 16, 16, 0x00334455), 0);
+  for (let d = 0; d < 10; d++) assert.equal(readPx(6 + d, 6 + d), 0x00554433, `LineTo diag d=${d}`);
+  checks += 3;
+
+  /* Rectangle: 1px pen border (0x00112233) + brush interior (0x00aabbcc) verified vs native oracle op=2 */
+  const penCref = 0x00332211, brCref = 0x00ccbbaa;
+  const penPx = 0x00112233, brPx = 0x00aabbcc;
+  const rl = 4, rt = 3, rr = 26, rb = 19;
+  const expFill = callOracle([u32le(2), i32le(W), i32le(H), i32le(ST), u32le(1), u32le(0), u32le(brPx), u32le(0), u32le(LEN), encodeRect(rl + 1, rt + 1, rr - 1, rb - 1), dstInit]);
+  dstInit.copy(memView(), dstPtr);
+  assert.equal(ex.kwfex_drv_rectangle(W, H, ST, rl, rt, rr, rb, penCref, brCref), 0);
+  for (let x = rl; x < rr; x++) {
+    assert.equal(readPx(x, rt), penPx, `Rect top x=${x}`);
+    assert.equal(readPx(x, rb - 1), penPx, `Rect bot x=${x}`);
+  }
+  for (let y = rt; y < rb; y++) {
+    assert.equal(readPx(rl, y), penPx, `Rect left y=${y}`);
+    assert.equal(readPx(rr - 1, y), penPx, `Rect right y=${y}`);
+  }
+  for (let y = rt + 1; y < rb - 1; y++) {
+    for (let x = rl + 1; x < rr - 1; x++) {
+      assert.equal(readPx(x, y), expFill.readUInt32LE(y * ST + x * 4), `Rect interior (${x},${y})`);
+    }
+  }
+  assert.equal(readPx(rl - 1, rt - 1), dstInit.readUInt32LE((rt - 1) * ST + (rl - 1) * 4), "Rect outside untouched");
+  checks += 2;
+}
+
 assert.equal(trapHits.length, 0, `Unexpected Win32u callbacks fired: ${trapHits.join(",")}`);
 
+/* 5. End-to-end Hybrid-MM split: opaque `mem0` physdev -> pure GuestVA 192B "KPF1" -> `zc_up64_c2` Linux-MM `mem1` fragmented PFNs! */
+let hybridProof;
+{
+  const pdevAddr = BigInt(ex.kwfex_drv_physdev_mem0_addr());
+  const mem0Bytes = BigInt(ex.memory.buffer.byteLength);
+  assert.ok(pdevAddr > 0n && pdevAddr < mem0Bytes, "physdev must reside inside private mem0");
+
+  const PAGE = 4096n, MASK = 4095n, DTLB_N = 16384, DTLB_M = 16383n;
+  const INV = 0xffffffffffffffffn, CODE = 0x8000000000000000n;
+  const DST_VA = 0x00007ffff0000000n, SRC_VA = 0x0000555500400000n, REQ_VA = 0x0000555501400000n;
+  const mem = new WebAssembly.Memory({ initial: 1024n, maximum: 32768n, address: "i64", shared: false });
+  const tlbR = 64n, tlbW = tlbR + BigInt(DTLB_N * 16);
+  let nextHost = tlbW + BigInt(DTLB_N * 16), storeCalls = 0;
+  const pages = new Map();
+  const dvInit = new DataView(mem.buffer);
+  for (let i = 0; i < DTLB_N; i++) {
+    dvInit.setBigUint64(Number(tlbR) + i * 16, INV, true);
+    dvInit.setBigUint64(Number(tlbW) + i * 16, INV, true);
+  }
+  const fillTlb = (b, wr) => {
+    const p = pages.get(b);
+    if (!p || (wr && p.cowRo)) return;
+    const vpn = b >> 12n, s = Number(vpn & DTLB_M), dv = new DataView(mem.buffer);
+    dv.setBigUint64(Number(wr ? tlbW : tlbR) + s * 16, (wr && p.codeMarked) ? (vpn | CODE) : vpn, true);
+    dv.setBigUint64(Number(wr ? tlbW : tlbR) + s * 16 + 8, (p.off - b) & 0xffffffffffffffffn, true);
+  };
+  const mapFrag = (va, len) => {
+    const ps = [];
+    for (let p = va & ~MASK; p <= ((va + BigInt(len) - 1n) & ~MASK); p += PAGE) ps.push(p);
+    for (let i = ps.length - 1; i >= 0; i--) {
+      pages.set(ps[i], { off: nextHost, cowRo: false, codeMarked: false });
+      nextHost += PAGE * 2n; fillTlb(ps[i], false); fillTlb(ps[i], true);
+    }
+  };
+  const setMode = (va, len, mode) => {
+    const dv = new DataView(mem.buffer);
+    for (let p = va & ~MASK; p <= ((va + BigInt(len) - 1n) & ~MASK); p += PAGE) {
+      const e = pages.get(p); e.cowRo = !!mode.cowRo; e.codeMarked = !!mode.codeMarked;
+      fillTlb(p, false);
+      if (e.cowRo) dv.setBigUint64(Number(tlbW) + Number((p >> 12n) & DTLB_M) * 16, INV, true);
+      else fillTlb(p, true);
+    }
+  };
+  const wBytes = (va, buf) => {
+    const u8 = new Uint8Array(mem.buffer);
+    for (let i = 0; i < buf.length; i++) { const c = va + BigInt(i); u8[Number(pages.get(c & ~MASK).off + (c & MASK))] = buf[i]; }
+  };
+  const rBytes = (va, len) => {
+    const u8 = new Uint8Array(mem.buffer), out = Buffer.alloc(len);
+    for (let i = 0; i < len; i++) { const c = va + BigInt(i); out[i] = u8[Number(pages.get(c & ~MASK).off + (c & MASK))]; }
+    return out;
+  };
+  const zcMod = new WebAssembly.Module(readFileSync(zcUp64Path));
+  const zc = new WebAssembly.Instance(zcMod, {
+    kwfex_guestva_backing: { mem },
+    kwfex_guestva: {
+      tlb_r_base: () => tlbR, tlb_w_base: () => tlbW, tlb_valid: () => 1,
+      load_u8: () => 0, load_u16: () => 0, load_u32: () => 0, load_u64: () => 0n,
+      store_u8: () => { storeCalls++; return 1; }, store_u16: () => { storeCalls++; return 1; },
+      store_u32: () => { storeCalls++; return 1; }, store_u64: () => { storeCalls++; return 1; },
+      last_status: () => 0,
+      check_write: (va) => {
+        const b = BigInt.asUintN(64, BigInt(va)) & ~MASK, p = pages.get(b);
+        if (!p) return 1; if (p.cowRo) return 5; if (p.codeMarked) return 6;
+        fillTlb(b, true); return 0;
+      },
+    },
+  }).exports;
+  assert.equal(zc.kwfex_dib_zc_has_staging_buffers(), 0);
+
+  const HW = 64, HH = 64, HST = 256, HLEN = HST * HH;
+  const hDst = makePattern(HLEN, 0xaa11), hSrc = makePattern(HLEN, 0xbb22);
+  mapFrag(DST_VA, HLEN); mapFrag(SRC_VA, HLEN); mapFrag(REQ_VA, 4096);
+  const reqPtr = Number(ex.kwfex_drv_kpf1_req_ptr());
+
+  /* Driver builds pure GuestVA 192B KPF1 req (verify ZERO mem0 pointer escape in bits_va!) */
+  assert.equal(ex.kwfex_drv_build_kpf1_req(3, HW, HH, HST, DST_VA, SRC_VA, 191, 1, 0, 0), 192);
+  const reqBuf = Buffer.from(memView().subarray(reqPtr, reqPtr + 192));
+  assert.equal(reqBuf.readBigUInt64LE(64), DST_VA);
+  assert.equal(reqBuf.readBigUInt64LE(128), SRC_VA);
+  assert.ok(reqBuf.readBigUInt64LE(64) >= mem0Bytes && reqBuf.readBigUInt64LE(128) >= mem0Bytes, "zero mem0 pointer escape");
+
+  const expBlend = callOracle([u32le(1), encodeBlendReq(HW, HH, HST, 191, 1), u32le(HLEN), u32le(HLEN), u32le(0), u32le(0), encodeRect(0, 0, HW, HH), hSrc, hDst]);
+  wBytes(DST_VA, hDst); wBytes(SRC_VA, hSrc); wBytes(REQ_VA, reqBuf);
+  assert.equal(zc.kwfex_dib_zc_dispatch_req(REQ_VA), 0);
+  assert.equal(sha256(rBytes(DST_VA, HLEN)), sha256(expBlend));
+  checks++;
+
+  /* Fault guards (COW_RO=-5, code_flag=-6, zero mutation, storeCalls=0) */
+  const lastP = DST_VA + BigInt(HLEN - 4096);
+  for (const [m, expRc] of [[{ cowRo: true }, -5], [{ codeMarked: true }, -6]]) {
+    wBytes(DST_VA, hDst); setMode(lastP, 4096, m); storeCalls = 0;
+    assert.equal(zc.kwfex_dib_zc_dispatch_req(REQ_VA), expRc);
+    assert.equal(storeCalls, 0);
+    assert.equal(sha256(rBytes(DST_VA, HLEN)), sha256(hDst));
+    setMode(lastP, 4096, {});
+    checks++;
+  }
+  hybridProof = { physdevInMem0: true, physdevMem0Addr: `0x${pdevAddr.toString(16)}`, zeroMem0PointerEscape: true, kpf1Bytes: 192, fragmentedPfn: true, stagingBuffers: 0, faultGuards: ["COW_RO=-5", "code_flag=-6"] };
+}
+
+/* 6. Compact 64x64 dispatch-overhead benchmark: `dib_driver` vs `primitive_funcs` (`wasm64` LP64) */
+const primsEx = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(primsWasmPath)), {}).exports;
+const pDst = Number(primsEx.kwfex_dib_dst_ptr()), pSrc = Number(primsEx.kwfex_dib_src_ptr());
+const pRc = Number(primsEx.kwfex_dib_rects_ptr()), pReq = Number(primsEx.kwfex_dib_req_ptr());
+const pMem = () => Buffer.from(primsEx.memory.buffer);
+const bench = (fn, warm = 20, reps = 9, iters = 20) => {
+  for (let i = 0; i < warm; i++) fn();
+  const s = [];
+  for (let r = 0; r < reps; r++) {
+    const t0 = performance.now();
+    for (let i = 0; i < iters; i++) fn();
+    s.push(((performance.now() - t0) * 1000) / iters);
+  }
+  s.sort((a, b) => a - b);
+  return Number(s[Math.floor(s.length / 2)].toFixed(2));
+};
+const BW = 64, BH = 64, BST = 256;
+encodeRect(0, 0, BW, BH).copy(pMem(), pRc);
+encodeBlendReq(BW, BH, BST, 191, 1).copy(pMem(), pReq);
+const bSrc = makePattern(BST * BH, 0x777), bDst = makePattern(BST * BH, 0x888);
+bSrc.copy(pMem(), pSrc); bDst.copy(pMem(), pDst);
+bSrc.copy(memView(), srcPtr); bDst.copy(memView(), dstPtr);
+const primUs = {
+  solid_64: bench(() => primsEx.kwfex_dib_fp_solid_rects(0, 0, BW, BH, BST, 1, 0, 0x00123456)),
+  copy_64:  bench(() => primsEx.kwfex_dib_fp_copy_rect(0, 0, BW, BH, BST, 0, BW, BH, BST, 0, 0, BW, BH, 0, 0, 13)),
+  blend_64: bench(() => primsEx.kwfex_dib_fp_blend_rects(0, 0, 0)),
+};
+const drvUs = {
+  patblt_64:     bench(() => ex.kwfex_drv_patblt(BW, BH, BST, 0, 0, BW, BH, 0x00f00021, 0x00563412)),
+  bitblt_64:     bench(() => ex.kwfex_drv_bitblt(BW, BH, BST, 0, 0, BW, BH, 0x00cc0020)),
+  alphablend_64: bench(() => ex.kwfex_drv_alpha_blend(BW, BH, BST, 0, 0, BW, BH, 191, 1)),
+};
+const overhead = {
+  solid_vs_patblt_us: Number((drvUs.patblt_64 - primUs.solid_64).toFixed(2)),
+  copy_vs_bitblt_us: Number((drvUs.bitblt_64 - primUs.copy_64).toFixed(2)),
+  blend_vs_alphablend_us: Number((drvUs.alphablend_64 - primUs.blend_64).toFixed(2)),
+};
+
 const report = {
-  schema: "kwfex.dibdrv-driver-wasm64.v1",
+  schema: "kwfex.dibdrv-driver-wasm64.v2",
   evidenceLabel: "v8_wasm64_lp64_standalone",
   liveLinuxIntegration: false,
   abi: "LP64 (-D_WIN64, sizeof(void*)==sizeof(long)==8)",
@@ -150,8 +327,10 @@ const report = {
   dibdrvPhysdevBytes: physdevSize,
   checks,
   trapHits: 0,
+  hybridMm: hybridProof,
+  bench64x64Us: { primitiveFuncs: primUs, dibDriver: drvUs, overhead },
   importedWin32uCount: importedWin32u.length,
   importedWin32uCallbacks: importedWin32u,
 };
 writeFileSync(reportOut, JSON.stringify(report, null, 2) + "\n");
-console.log(`H3_DIBDRV_DRIVER_WASM64=PASS checks=${checks} win32u_imports=${importedWin32u.length} gdi_dc_funcs=${driverSize} physdev=${physdevSize} wasm_bytes=${wasmBytes.length}`);
+console.log(`H3_DIBDRV_DRIVER_WASM64=PASS checks=${checks} win32u_imports=${importedWin32u.length} gdi_dc_funcs=${driverSize} physdev=${physdevSize} wasm_bytes=${wasmBytes.length} hybrid_kpf1=PASS prim64=[${primUs.solid_64},${primUs.copy_64},${primUs.blend_64}]us drv64=[${drvUs.patblt_64},${drvUs.bitblt_64},${drvUs.alphablend_64}]us`);

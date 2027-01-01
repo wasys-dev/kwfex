@@ -650,7 +650,7 @@ jobs:
             "$RUNNER_TEMP/w64_audit/graphics.o" \
             "$RUNNER_TEMP/w64_audit/objects.o" \
             "$RUNNER_TEMP/w64_audit/dib.o"
-          clang-22 "${W64_AUDIT_FLAGS[@]}" -I"$SRC" \
+          clang-22 "${W64_AUDIT_FLAGS[@]}" -I"$SRC" -I"$SRC/dibdrv-lib" \
             -c "$SRC/dibdrv-lib/dibdrv_driver_wasm64_adapter.c" \
             -o "$RUNNER_TEMP/w64_audit/driver_adapter.o"
           wasm-ld-22 -mwasm64 --no-entry --gc-sections --allow-undefined --export-memory \
@@ -660,11 +660,15 @@ jobs:
             --export=kwfex_drv_physdev_size --export=kwfex_drv_call_count \
             --export=kwfex_drv_last_status \
             --export=kwfex_drv_alpha_blend --export=kwfex_drv_bitblt --export=kwfex_drv_patblt \
+            --export=kwfex_drv_line_to --export=kwfex_drv_rectangle \
+            --export=kwfex_drv_physdev_mem0_addr --export=kwfex_drv_kpf1_req_ptr --export=kwfex_drv_build_kpf1_req \
             "$RUNNER_TEMP/w64_audit/driver_adapter.o" "$RUNNER_TEMP/libwine_dibdrv_w64.a" \
             -o "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm"
           node --check "$SRC/dibdrv-lib/test_dibdrv_driver_wasm64.mjs"
           node "$SRC/dibdrv-lib/test_dibdrv_driver_wasm64.mjs" \
             "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm" \
+            "$OUT/kwfex_wine_dibdrv_full_prims_wasm64.wasm" \
+            "$OUT/kwfex_dibdrv_zc_up64_c2.wasm" \
             "$RUNNER_TEMP/dibdrv_oracle_gcc" \
             "$OUT/dibdrv-driver-wasm64.json"
           # Count retained functions inside driver wasm64 via Node WebAssembly.Module metadata

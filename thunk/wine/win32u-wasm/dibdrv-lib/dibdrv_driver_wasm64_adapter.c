@@ -27,10 +27,12 @@
 
 #include "ntgdi_private.h"
 #include "dibdrv.h"
+#include "kwfex_dibdrv_prim_contract_v1.h"
 
 #define DRV_BUF_BYTES (64u * 64u * 4u)
 static _Alignas(16) uint8_t g_drv_dst[DRV_BUF_BYTES];
 static _Alignas(16) uint8_t g_drv_src[DRV_BUF_BYTES];
+static _Alignas(16) uint8_t g_drv_kpf1_req[sizeof(kwfex_dibdrv_prim_req_v1)];
 static uint32_t g_drv_calls = 0u;
 static int32_t  g_drv_status = 0;
 
@@ -41,7 +43,9 @@ static DC_ATTR        g_src_attr;
 static dibdrv_physdev g_dst_pdev;
 static dibdrv_physdev g_src_pdev;
 static LOGBRUSH       g_solid_logbrush;
+static LOGPEN         g_solid_logpen;
 #define SOLID_BRUSH_HANDLE ((HBRUSH)(uintptr_t)0x00001001u)
+#define SOLID_PEN_HANDLE   ((HPEN)(uintptr_t)0x00001002u)
 
 /* Mirror Wine 11.0 nulldrv_AlphaBlend -> dibdrv_GetImage + dibdrv_BlendImage. */
 static BOOL shim_nulldrv_AlphaBlend(
@@ -79,13 +83,24 @@ const struct gdi_dc_funcs null_driver = {
   .pStretchBlt = shim_nulldrv_StretchBlt,
 };
 
-/* Minimal explicit Win32u callbacks for solid brush selection & freestanding libc. */
+/* Minimal explicit Win32u callbacks for solid brush/pen selection & identity LP->DP. */
 INT NtGdiExtGetObjectW(HGDIOBJ handle, INT count, LPVOID buffer) {
   if (handle == SOLID_BRUSH_HANDLE && buffer && count >= (INT)sizeof(LOGBRUSH)) {
     memcpy(buffer, &g_solid_logbrush, sizeof(LOGBRUSH));
     return (INT)sizeof(LOGBRUSH);
   }
+  if (handle == SOLID_PEN_HANDLE && buffer && count >= (INT)sizeof(LOGPEN)) {
+    memcpy(buffer, &g_solid_logpen, sizeof(LOGPEN));
+    return (INT)sizeof(LOGPEN);
+  }
   __builtin_trap();
+}
+
+void lp_to_dp(DC *dc, POINT *points, INT count) {
+  (void)points; (void)count;
+  if (!dc || !dc->attr || (dc->attr->map_mode != 0 && dc->attr->map_mode != MM_TEXT)) {
+    __builtin_trap();
+  }
 }
 
 HGDIOBJ GetStockObject(INT obj) {
@@ -255,4 +270,94 @@ int32_t kwfex_drv_patblt(
   BOOL ok = dibdrv_PatBlt(&g_dst_pdev.dev, &dc, rop);
   g_drv_status = ok ? 0 : 1;
   return g_drv_status;
+}
+
+/* Real unmodified Wine 11.0 `dibdrv_SelectPen` + `dibdrv_LineTo` (vector graphics.c)! */
+__attribute__((visibility("default")))
+int32_t kwfex_drv_line_to(
+    int32_t w, int32_t h, int32_t stride,
+    int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t pen_colorref) {
+  if (w <= 0 || h <= 0 || stride <= 0 || (uint64_t)stride * (uint64_t)h > DRV_BUF_BYTES) return 2;
+  init_dib32_pdev(&g_dst_dc, &g_dst_attr, &g_dst_pdev, g_drv_dst, w, h, stride);
+  g_dst_attr.map_mode = MM_TEXT;
+  g_dst_attr.rop_mode = R2_COPYPEN;
+  g_dst_attr.cur_pos.x = x0;
+  g_dst_attr.cur_pos.y = y0;
+  g_solid_logpen.lopnStyle = PS_SOLID;
+  g_solid_logpen.lopnWidth.x = 1;
+  g_solid_logpen.lopnWidth.y = 0;
+  g_solid_logpen.lopnColor = pen_colorref;
+  dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
+  g_drv_calls++;
+  BOOL ok = dibdrv_LineTo(&g_dst_pdev.dev, x1, y1);
+  g_drv_status = ok ? 0 : 1;
+  return g_drv_status;
+}
+
+/* Real unmodified Wine 11.0 `dibdrv_SelectPen` + `dibdrv_SelectBrush` + `dibdrv_Rectangle`! */
+__attribute__((visibility("default")))
+int32_t kwfex_drv_rectangle(
+    int32_t w, int32_t h, int32_t stride,
+    int32_t l, int32_t t, int32_t r, int32_t b,
+    uint32_t pen_colorref, uint32_t brush_colorref) {
+  if (w <= 0 || h <= 0 || stride <= 0 || (uint64_t)stride * (uint64_t)h > DRV_BUF_BYTES) return 2;
+  init_dib32_pdev(&g_dst_dc, &g_dst_attr, &g_dst_pdev, g_drv_dst, w, h, stride);
+  g_dst_attr.map_mode = MM_TEXT;
+  g_dst_attr.rop_mode = R2_COPYPEN;
+  g_dst_attr.graphics_mode = GM_COMPATIBLE;
+  g_dst_attr.arc_direction = AD_COUNTERCLOCKWISE;
+  g_solid_logpen.lopnStyle = PS_SOLID;
+  g_solid_logpen.lopnWidth.x = 1;
+  g_solid_logpen.lopnWidth.y = 0;
+  g_solid_logpen.lopnColor = pen_colorref;
+  g_solid_logbrush.lbStyle = BS_SOLID;
+  g_solid_logbrush.lbColor = brush_colorref;
+  g_solid_logbrush.lbHatch = 0;
+  dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
+  dibdrv_SelectBrush(&g_dst_pdev.dev, SOLID_BRUSH_HANDLE, NULL);
+  g_drv_calls++;
+  BOOL ok = dibdrv_Rectangle(&g_dst_pdev.dev, l, t, r, b);
+  g_drv_status = ok ? 0 : 1;
+  return g_drv_status;
+}
+
+/* Hybrid-MM proof: expose private mem0 physdev address + emit pure GuestVA 192B KPF1 req (ZERO mem0 escapes!). */
+__attribute__((visibility("default")))
+uint64_t kwfex_drv_physdev_mem0_addr(void) {
+  return (uint64_t)(uintptr_t)&g_dst_pdev;
+}
+
+__attribute__((visibility("default")))
+uint8_t *kwfex_drv_kpf1_req_ptr(void) {
+  return g_drv_kpf1_req;
+}
+
+__attribute__((visibility("default")))
+uint32_t kwfex_drv_build_kpf1_req(
+    uint32_t op, int32_t w, int32_t h, int32_t stride,
+    uint64_t dst_va, uint64_t src_va,
+    uint8_t const_alpha, uint8_t alpha_fmt, uint32_t and_mask, uint32_t xor_mask) {
+  kwfex_dibdrv_prim_req_v1 *q = (kwfex_dibdrv_prim_req_v1 *)g_drv_kpf1_req;
+  memset(q, 0, sizeof(*q));
+  q->magic = KWFEX_DIBDRV_PRIM_MAGIC;
+  q->version = KWFEX_DIBDRV_PRIM_VERSION;
+  q->op = op;
+  q->fmt_id = KWFEX_DIB_FMT_8888;
+  q->and_mask = and_mask;
+  q->xor_mask = xor_mask;
+  q->const_alpha = const_alpha;
+  q->alpha_fmt = alpha_fmt;
+  q->dst.bits_va = dst_va;
+  q->dst.width = w;
+  q->dst.height = h;
+  q->dst.stride = stride;
+  q->dst.bit_count = 32u;
+  q->dst.fmt_id = KWFEX_DIB_FMT_8888;
+  q->src.bits_va = src_va;
+  q->src.width = w;
+  q->src.height = h;
+  q->src.stride = stride;
+  q->src.bit_count = 32u;
+  q->src.fmt_id = KWFEX_DIB_FMT_8888;
+  return (uint32_t)sizeof(*q);
 }
