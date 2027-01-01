@@ -846,7 +846,7 @@ jobs:
             --export=kwfex_c1_m1_solid_rects_8888 \
             --export=kwfex_c1_m1_copy_rect_8888 \
             --export=kwfex_c1_m1_blend_rects_8888 \
-            --export=kwfex_wine_dib_prim_dispatch_v1 \
+            --export=kwfex_wine_dib_prim_dispatch_v1 --export=kwfex_wine_dib_prim_local_v1 \
             --export=kwfex_c1_m1_dispatch_guard_v1 \
             "$RUNNER_TEMP/wine-auto-hoist-lowered.o" \
             "$RUNNER_TEMP/wine-preflight-fused.o" -o "$RUNNER_TEMP/wine-auto-hoist-placeholders.wasm"
@@ -884,7 +884,7 @@ jobs:
             --export=kwfex_c1_m1_solid_rects_8888 \
             --export=kwfex_c1_m1_copy_rect_8888 \
             --export=kwfex_c1_m1_blend_rects_8888 \
-            --export=kwfex_wine_dib_prim_dispatch_v1 \
+            --export=kwfex_wine_dib_prim_dispatch_v1 --export=kwfex_wine_dib_prim_local_v1 \
             --export=kwfex_c1_m1_dispatch_guard_v1 \
             "$RUNNER_TEMP/wine-auto-hoist-simd-lowered.o" \
             "$1" -o "$2"

@@ -178,7 +178,8 @@ enum { C1_M1_MAGIC = 0x4b504631u, C1_M1_VERSION = 1u,
 
 /* Read-only KPF1 guard classifier used by CI diagnostics. It mirrors the
  * dispatcher's unsupported-request branches without changing their status. */
-static int32_t c1_m1_dispatch_guard_reason(const void *request_ptr) {
+static int32_t c1_m1_dispatch_guard_reason(const void *request_ptr,
+                                           int local_rects) {
   if (!request_ptr) return 1;
   const c1_m1_request_v1 *request = (const c1_m1_request_v1 *)request_ptr;
   if (request->magic != C1_M1_MAGIC) return 10;
@@ -191,8 +192,15 @@ static int32_t c1_m1_dispatch_guard_reason(const void *request_ptr) {
   if (request->src.reserved != 0u) return 17;
   if ((request->flags & ~(C1_M1_FLAG_REQUIRE_FLAT | C1_M1_FLAG_OVERLAP)) != 0u)
     return 18;
-  if (request->num_rects > C1_M1_MAX_RECTS) return 20;
-  if (request->num_rects != 0u && !request->rects_va) return 21;
+  if (local_rects) {
+    /* The local entry accepts exactly one or two private rectangles and
+     * never follows a GuestVA rectangle pointer. */
+    if (request->num_rects != 1u && request->num_rects != 2u) return 20;
+    if (request->rects_va) return 21;
+  } else {
+    if (request->num_rects > C1_M1_MAX_RECTS) return 20;
+    if (request->num_rects != 0u && !request->rects_va) return 21;
+  }
   if (request->op == C1_M1_OP_SOLID) {
     if (request->dst.bit_count != 32u) return 31;
     return 0;
@@ -216,7 +224,7 @@ static int32_t c1_m1_dispatch_guard_reason(const void *request_ptr) {
 
 __attribute__((visibility("default")))
 int32_t kwfex_c1_m1_dispatch_guard_v1(const void *request_ptr) {
-  return c1_m1_dispatch_guard_reason(request_ptr);
+  return c1_m1_dispatch_guard_reason(request_ptr, 0);
 }
 
 static int add_signed_va(uint64_t base, int64_t delta, uint64_t *result) {
@@ -1001,27 +1009,11 @@ static void c1_m1_surface_to_dib(dib_info *out,
   out->reserved = 0u;
 }
 
-/* KPF1-compatible dispatch entry for Z2's M1 bridge. The request itself is
- * private Wasm data; rects_va and surface GuestVA fields remain typed AS1.
- * All rectangle records are copied from GuestVA before any destination write. */
-__attribute__((visibility("default")))
-int32_t kwfex_wine_dib_prim_dispatch_v1(const void *request_ptr,
-                                        int32_t *status_out) {
-  if (!request_ptr || !status_out) return -1;
-  int32_t guard_reason = c1_m1_dispatch_guard_reason(request_ptr);
-  if (guard_reason != 0) {
-    *status_out = guard_reason == 21 ? -1 : C1_M1_FALLBACK_UNSUPPORTED;
-    return -1;
-  }
-  const c1_m1_request_v1 *request = (const c1_m1_request_v1 *)request_ptr;
+/* Both entrypoints use the same execution and status handling after their
+ * respective rectangle source has been resolved. */
+static int32_t c1_m1_dispatch_rects(const c1_m1_request_v1 *request,
+                                     int32_t *status_out, const RECT *rects) {
   int32_t status = C1_M1_FALLBACK_UNSUPPORTED;
-  RECT rects[C1_M1_MAX_RECTS];
-  for (uint32_t i = 0; i < request->num_rects; ++i) {
-    rects[i].left = request->rects_va[i].left;
-    rects[i].top = request->rects_va[i].top;
-    rects[i].right = request->rects_va[i].right;
-    rects[i].bottom = request->rects_va[i].bottom;
-  }
   dib_info dst, src;
   c1_m1_surface_to_dib(&dst, &request->dst);
   c1_m1_surface_to_dib(&src, &request->src);
@@ -1064,4 +1056,48 @@ int32_t kwfex_wine_dib_prim_dispatch_v1(const void *request_ptr,
   }
   *status_out = status;
   return status == 0 ? 0 : -1;
+}
+
+/* KPF1-compatible dispatch entry for Z2's M1 bridge. The request itself is
+ * private Wasm data; rects_va and surface GuestVA fields remain typed AS1.
+ * All rectangle records are copied from GuestVA before any destination write. */
+__attribute__((visibility("default")))
+int32_t kwfex_wine_dib_prim_dispatch_v1(const void *request_ptr,
+                                        int32_t *status_out) {
+  if (!request_ptr || !status_out) return -1;
+  int32_t guard_reason = c1_m1_dispatch_guard_reason(request_ptr, 0);
+  if (guard_reason != 0) {
+    *status_out = guard_reason == 21 ? -1 : C1_M1_FALLBACK_UNSUPPORTED;
+    return -1;
+  }
+  const c1_m1_request_v1 *request = (const c1_m1_request_v1 *)request_ptr;
+  RECT rects[C1_M1_MAX_RECTS];
+  for (uint32_t i = 0; i < request->num_rects; ++i) {
+    rects[i].left = request->rects_va[i].left;
+    rects[i].top = request->rects_va[i].top;
+    rects[i].right = request->rects_va[i].right;
+    rects[i].bottom = request->rects_va[i].bottom;
+  }
+  return c1_m1_dispatch_rects(request, status_out, rects);
+}
+
+/* Trusted driver entry: the caller supplies one or two private RECTs in
+ * scalar arguments. rects_va must be zero; no guest rectangle memory is
+ * accessed. Surface accesses retain the normal preflight and MM checks. */
+__attribute__((visibility("default")))
+int32_t kwfex_wine_dib_prim_local_v1(
+    const void *request_ptr, int32_t *status_out,
+    int32_t l0, int32_t t0, int32_t r0, int32_t b0,
+    int32_t l1, int32_t t1, int32_t r1, int32_t b1) {
+  if (!request_ptr || !status_out) return -1;
+  int32_t guard_reason = c1_m1_dispatch_guard_reason(request_ptr, 1);
+  if (guard_reason != 0) {
+    *status_out = guard_reason == 21 ? -1 : C1_M1_FALLBACK_UNSUPPORTED;
+    return -1;
+  }
+  const c1_m1_request_v1 *request = (const c1_m1_request_v1 *)request_ptr;
+  RECT rects[2];
+  rects[0] = (RECT){ l0, t0, r0, b0 };
+  if (request->num_rects == 2u) rects[1] = (RECT){ l1, t1, r1, b1 };
+  return c1_m1_dispatch_rects(request, status_out, rects);
 }

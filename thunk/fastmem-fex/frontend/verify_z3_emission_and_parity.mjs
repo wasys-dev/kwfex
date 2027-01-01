@@ -697,7 +697,7 @@ function instantiate(bytes, host, forD) {
 // request has two rectangles; a later page fault must leave the first one
 // untouched. The success case also checks that preflight probes are reused.
 function verifyC1M1Multi(width, layout, baseline, multi) {
-  function run(wasm, op, scenario) {
+  function run(wasm, op, scenario, local = false) {
     const host = new GuestMemory(layout, null, { trapOnUnmapped: false });
     const imports = host.imports(true);
     let firstFault = null;
@@ -774,7 +774,13 @@ function verifyC1M1Multi(width, layout, baseline, multi) {
     const before = host.readGuest(dst, length);
     const stats = instance.exports.kwfex_inline_stats;
     const hits = Number(stats(INLINE_STATS_PAGE_SLICE_HITS));
-    const returned = instance.exports.kwfex_wine_dib_prim_dispatch_v1(4096n, 4304n);
+    if (local) {
+      ensure(rectCount === 2, "local fixture requires two rectangles");
+      request.setBigUint64(32, 0n, true);
+    }
+    const returned = local
+      ? instance.exports.kwfex_wine_dib_prim_local_v1(4096n, 4304n, ...coords)
+      : instance.exports.kwfex_wine_dib_prim_dispatch_v1(4096n, 4304n);
     const status = view.getInt32(4304, true);
     const sliceHits = Number(stats(INLINE_STATS_PAGE_SLICE_HITS)) - hits;
     const output = host.readGuest(dst, length);
@@ -795,6 +801,15 @@ function verifyC1M1Multi(width, layout, baseline, multi) {
     same(candidate.output, base.output, `M1 ${width} op=${op} ${scenario}: output differs`);
     assert.deepEqual(candidate.firstFault, base.firstFault,
                      `M1 ${width} op=${op} ${scenario}: first fault differs`);
+    if (!scenario.startsWith("gap-")) {
+      for (const module of [baseline, multi]) {
+        const local = run(module, op, scenario, true);
+        ensure(local.returned === base.returned && local.status === base.status,
+               `local rectangles ${width} op=${op} ${scenario}: status differs`);
+        same(local.output, base.output, "local rectangles: pixel mismatch");
+        assert.deepEqual(local.firstFault, base.firstFault, "local rectangles: fault order differs");
+      }
+    }
     if (scenario === "gap-cow" || scenario === "gap-src") {
       const expected = scenario === "gap-cow"
         ? { kind: "write", va: 0x99_0200_0000n + PAGE }
