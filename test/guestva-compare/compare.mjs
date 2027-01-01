@@ -3014,9 +3014,13 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 		const map = new Map();
 		for (const record of records) {
 			const key = record.op + "/" + record.w + "x" + record.h;
+			const validSamples = Array.isArray(record.samples) && record.samples.length === 4 &&
+				record.samples.every((sample) => Number.isFinite(sample) && sample > 0);
 			if (!expectedKeys.has(key) || map.has(key) || !shaPattern.test(record.dst_sha256 ?? "") ||
 				!Number.isFinite(record.qpc_ms) || record.qpc_ms <= 0 ||
-				!Number.isSafeInteger(record.samples) || record.samples <= 0 ||
+				record.warmup !== 4 || record.rounds !== 4 || record.round_iters !== 16 ||
+				record.iters !== 64 || record.ok_count !== 64 || !validSamples ||
+				!Number.isFinite(record.qpc_batch_median_ms) || record.qpc_batch_median_ms <= 0 ||
 				(record.qpc_batch_iqr_ms != null && (!Number.isFinite(record.qpc_batch_iqr_ms) || record.qpc_batch_iqr_ms < 0))) {
 				throw new Error("Z2 M1 " + arm + " has an invalid or duplicate QPC record: " + JSON.stringify(record));
 			}
@@ -3064,7 +3068,7 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 			summaryRow.h3_up_spd !== row.upstreamH3SpeedupVsStock.toFixed(2) + "x" ||
 			(summaryRow.iqr_b ?? null) !== (manual.qpc_batch_iqr_ms ?? null) ||
 			(summaryRow.h3_up_iqr_b ?? null) !== (upstream.qpc_batch_iqr_ms ?? null) ||
-			summaryRow.samples !== manual.samples || summaryRow.sha !== row.outputSha256.slice(0, 12)) {
+			JSON.stringify(summaryRow.samples) !== JSON.stringify(manual.samples) || summaryRow.sha !== row.outputSha256.slice(0, 12)) {
 			throw new Error("Z2 M1 summary/raw QPC row mismatch for " + row.op + "/" + row.size + ": " + JSON.stringify(summaryRow));
 		}
 	}
@@ -3144,6 +3148,9 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 		liveLinuxIntegration: true,
 		evidenceClass: "live_abi10_linux",
 		classification: "live_abi10_linux_three_arm_wine11_m1_vtable",
+		arithmeticProvenance: "h3_mem1_bridge_arithmetic",
+		upstreamWineArithmeticLiveStatus: "pending_c1_upstream_c1_arm",
+		provenanceDetail: "Wine primitive_funcs vtable dispatch uses the H3 KPF1 component linked from dibdrv_zc.o; its reported mem1 bridge path is KPF1 -> zc_dispatch_single -> kwfex_dib_zc_blend_8888 -> zc_blend_8888_px. This is not compiled upstream Wine primitives.c arithmetic.",
 		producerSchema: summary.schema,
 		policy: summary.policy,
 		contract: summary.contract,
@@ -3747,6 +3754,8 @@ function buildFiveWayAttributionMatrix(z2LiveWine, h3DibdrvStage, m1Live) {
 		h3DibdrvStage?.liveLinuxIntegration !== false || h3DibdrvStage.classification !== "v8_mock_tlb_only" ||
 		m1Live?.status !== "live_verified_m1" || m1Live.liveLinuxIntegration !== true ||
 		m1Live.evidenceClass !== "live_abi10_linux" || m1Live.caseCount !== 14 || m1Live.rows?.length !== 14 ||
+		m1Live.arithmeticProvenance !== "h3_mem1_bridge_arithmetic" ||
+		m1Live.upstreamWineArithmeticLiveStatus !== "pending_c1_upstream_c1_arm" ||
 		m1Live.vmHalts?.count !== 3 || m1Live.vmHalts?.expected !== 3) {
 		throw new Error("Five-way attribution requires validated live Wine, live M1 evidence, and separately tagged structural H3 stages");
 	}
@@ -3782,7 +3791,7 @@ function buildFiveWayAttributionMatrix(z2LiveWine, h3DibdrvStage, m1Live) {
 				{ runId: z2LiveWine.runId, jobId: z2LiveWine.jobId },
 			],
 			newerC1I16x8NarrowingRevisionsNotRepresented: ["bdde9f0b", "3e408b43", "d579c81f"],
-			note: "The listed fair Z2 live Wine runs embed earlier C1 artifact 18358149315; this separate M1 row uses the H3 KPF1 module, and newer C1 i16x8 narrowing revisions are not attributed to any listed timings.",
+			note: "The listed fair Z2 live Wine runs embed earlier C1 artifact 18358149315; newer C1 i16x8 narrowing revisions are not attributed to those timings. The separate M1 row proves Wine primitive_funcs vtable dispatch with H3 mem1 bridge arithmetic, not compiled upstream Wine primitives.c arithmetic; an upstream Wine arithmetic arm remains pending C1 wiring.",
 		},
 		liveComparisonsUseSameArtifactAndScenario: false,
 		withinEachLiveArtifactComparisonsUseMatchedScenario: true,
@@ -3833,10 +3842,13 @@ function buildFiveWayAttributionMatrix(z2LiveWine, h3DibdrvStage, m1Live) {
 			},
 			{
 				id: "upstream_dibdrv_component_wasm_fastmem",
-				label: "Compiled upstream Wine 11.0 primitives via M1 vtable + live FastMem",
+				label: "Wine primitive_funcs vtable + H3 mem1 bridge arithmetic + live FastMem",
 				liveLinuxIntegration: true,
 				evidenceClass: "live_abi10_linux",
-				implementationClass: "upstream_wine_11_primitives_h3_kpf1_via_m1_vtable",
+				implementationClass: "wine_primitive_funcs_vtable_h3_mem1_bridge_arithmetic",
+				arithmeticProvenance: m1Live.arithmeticProvenance,
+				upstreamWineArithmeticLiveStatus: m1Live.upstreamWineArithmeticLiveStatus,
+				arm: "v_m1_upstream_h3",
 				artifactId: m1Live.artifactId,
 				runId: m1Live.runId,
 				resultsByCase: m1Live.rows,
@@ -5371,6 +5383,8 @@ if (candidateContractSelfTest) {
 	}
 	const fiveWayM1Fixture = {
 		status: "live_verified_m1", liveLinuxIntegration: true, evidenceClass: "live_abi10_linux",
+		arithmeticProvenance: "h3_mem1_bridge_arithmetic",
+		upstreamWineArithmeticLiveStatus: "pending_c1_upstream_c1_arm",
 		artifactId: "m1-fiveway-test", runId: "m1-run-test", caseCount: 14,
 		rows: Array.from({ length: 14 }, (_, index) => ({ op: "fixture_op_" + index, size: index < 7 ? "64x64" : "256x256",
 			stockQpcMs: 10, manualVtableQpcMs: 8, manualVtableSpeedupVsStock: 1.25,
@@ -5400,6 +5414,9 @@ if (candidateContractSelfTest) {
 		fiveWayFixture.rows.slice(0, 3).some((row) => row.liveLinuxIntegration !== true || row.evidenceClass !== "live_abi10_linux") ||
 		fiveWayFixture.rows[3].liveLinuxIntegration !== false || fiveWayFixture.rows[3].evidenceClass !== "v8_mock_tlb_only" ||
 		fiveWayFixture.rows[4].liveLinuxIntegration !== true || fiveWayFixture.rows[4].evidenceClass !== "live_abi10_linux" ||
+		fiveWayFixture.rows[4].implementationClass !== "wine_primitive_funcs_vtable_h3_mem1_bridge_arithmetic" ||
+		fiveWayFixture.rows[4].arithmeticProvenance !== "h3_mem1_bridge_arithmetic" ||
+		fiveWayFixture.rows[4].upstreamWineArithmeticLiveStatus !== "pending_c1_upstream_c1_arm" ||
 		fiveWayFixture.rows[4].liveM1Status !== "live_verified_m1" || fiveWayFixture.rows[4].resultsByCase.length !== 14 ||
 		fiveWayFixture.rows[4].upstreamC1M1Status !== "pending_live_c1_wiring" ||
 		fiveWayFixture.rows[3].ratioVsLiveStock !== null) {
@@ -5754,7 +5771,7 @@ if (z2WineMultiOp) {
 	}
 }
 if (z2LiveVtableM1) {
-	console.log(`GUESTVA_Z2_LIVE_M1 status=${z2LiveVtableM1.status} liveLinuxIntegration=${z2LiveVtableM1.liveLinuxIntegration} artifact=${z2LiveVtableM1.artifactId} run=${z2LiveVtableM1.runId} cases=${z2LiveVtableM1.parityCases}/14 pixelStagingBytes=${z2LiveVtableM1.pixelStagingBytes} metadataCopyBytes=${z2LiveVtableM1.metadataCopyBytes} faultRect=${z2LiveVtableM1.faultHandling.manualV128.faultRect}/${z2LiveVtableM1.faultHandling.upstreamH3.faultRect} multiPf=${z2LiveVtableM1.faultHandling.manualV128.multiRectPreflightFaults}/${z2LiveVtableM1.faultHandling.upstreamH3.multiRectPreflightFaults} halts=${z2LiveVtableM1.vmHalts.count}/${z2LiveVtableM1.vmHalts.expected} upstreamC1=${z2LiveVtableM1.upstreamC1M1Status}`);
+	console.log(`GUESTVA_Z2_LIVE_M1 status=${z2LiveVtableM1.status} liveLinuxIntegration=${z2LiveVtableM1.liveLinuxIntegration} arithmeticProvenance=${z2LiveVtableM1.arithmeticProvenance} upstreamWineArithmeticLiveStatus=${z2LiveVtableM1.upstreamWineArithmeticLiveStatus} artifact=${z2LiveVtableM1.artifactId} run=${z2LiveVtableM1.runId} cases=${z2LiveVtableM1.parityCases}/14 pixelStagingBytes=${z2LiveVtableM1.pixelStagingBytes} metadataCopyBytes=${z2LiveVtableM1.metadataCopyBytes} faultRect=${z2LiveVtableM1.faultHandling.manualV128.faultRect}/${z2LiveVtableM1.faultHandling.upstreamH3.faultRect} multiPf=${z2LiveVtableM1.faultHandling.manualV128.multiRectPreflightFaults}/${z2LiveVtableM1.faultHandling.upstreamH3.multiRectPreflightFaults} halts=${z2LiveVtableM1.vmHalts.count}/${z2LiveVtableM1.vmHalts.expected} upstreamC1=${z2LiveVtableM1.upstreamC1M1Status}`);
 	for (const row of z2LiveVtableM1.rows) {
 		console.log(`GUESTVA_Z2_LIVE_M1_ROW op=${row.op} size=${row.size} stockQpcMs=${row.stockQpcMs} manualVtableQpcMs=${row.manualVtableQpcMs} stockOverManual=${row.manualVtableSpeedupVsStock}x upstreamH3QpcMs=${row.upstreamH3QpcMs} stockOverUpstreamH3=${row.upstreamH3SpeedupVsStock}x samples=${row.samples} outputSha256=${row.outputSha256}`);
 	}
