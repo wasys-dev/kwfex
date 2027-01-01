@@ -47,27 +47,38 @@ common=(-O2 -fPIC -shared -DFT2_BUILD_LIBRARY -I "$config" -I "$ft/include" \
 gcc "${common[@]}" \
   "$ft"/src/{base/{ftsystem,ftinit,ftbase,ftdebug,ftwinfnt},sfnt/sfnt,truetype/truetype,smooth/smooth,raster/raster}.c \
   -o "$out/stock/libfreetype.so.6" -lm
-# Compile only the upstream arithmetic, trigonometry, and outline units for the thunk.
 # Section GC and the export map retain the public math functions and their
 # dependencies, without bringing in font objects or rendering code.
-for unit in ftcalc fttrigon ftoutln; do
-  # The DSO supplies its own GVA-aware FT_Outline_Get_Bitmap. The private
-  # alias has no caller or export, so section GC discards the stock raster path.
-  extra=()
-  if [[ $unit == ftoutln ]]; then
-    extra=(-DFT_Outline_Get_Bitmap=m2_unused_outline_get_bitmap)
-  fi
-  gcc -O2 -fPIC -DFT2_BUILD_LIBRARY -ffunction-sections -fdata-sections \
-    "${extra[@]}" -I "$config" -I "$ft/include" -c "$ft/src/base/$unit.c" -o "$out/thunk/$unit.o"
-done
-gcc "${common[@]}" -Wall -Wextra -Werror -I "$mm" \
-  -ffunction-sections -fdata-sections -Wl,--gc-sections \
-  -DM2_FT_FILE_CLIENT=1 -DM2_FT_SINGLE_PUBLISH=1 -DM2_FT_DSO_UNLOAD=1 \
-  -Wl,-Bsymbolic-functions -Wl,--version-script="$here/m2_freetype_exports.map" \
-  "$here"/m2_freetype_{live_guest,file,x86_load}.c \
-  "$out/thunk/ftcalc.o" "$out/thunk/fttrigon.o" "$out/thunk/ftoutln.o" \
-  -o "$out/thunk/libfreetype.so.6" -lm
-rm -- "$out/thunk/ftcalc.o" "$out/thunk/fttrigon.o" "$out/thunk/ftoutln.o"
+build_thunk() {
+  local dir=$1 unit
+  shift
+  local -a flags=("$@") extra=()
+  mkdir -p "$dir"
+  for unit in ftcalc fttrigon ftoutln; do
+    # The DSO supplies its own GVA-aware FT_Outline_Get_Bitmap. The private
+    # alias has no caller or export, so section GC discards the stock raster path.
+    extra=()
+    if [[ $unit == ftoutln ]]; then
+      extra=(-DFT_Outline_Get_Bitmap=m2_unused_outline_get_bitmap)
+    fi
+    gcc -O2 -fPIC -DFT2_BUILD_LIBRARY -ffunction-sections -fdata-sections \
+      "${extra[@]}" "${flags[@]}" -I "$config" -I "$ft/include" -c "$ft/src/base/$unit.c" -o "$dir/$unit.o"
+  done
+  gcc "${common[@]}" -Wall -Wextra -Werror -I "$mm" \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    -DM2_FT_FILE_CLIENT=1 -DM2_FT_SINGLE_PUBLISH=1 -DM2_FT_DSO_UNLOAD=1 "${flags[@]}" \
+    -Wl,-Bsymbolic-functions -Wl,--version-script="$here/m2_freetype_exports.map" \
+    "$here"/m2_freetype_{live_guest,file,x86_load}.c \
+    "$dir/ftcalc.o" "$dir/fttrigon.o" "$dir/ftoutln.o" \
+    -o "$dir/libfreetype.so.6" -lm
+  rm -- "$dir/ftcalc.o" "$dir/fttrigon.o" "$dir/ftoutln.o"
+}
+build_thunk "$out/thunk"
+thunk_dirs=("$out/thunk")
+if [[ ${KWFEX_BUILD_INDEX_CACHE:-0} == 1 ]]; then
+  build_thunk "$out/paged" -DM2_FT_INDEX_CACHE=1
+  thunk_dirs+=("$out/paged")
+fi
 
 check_elf() {
   local file=$1 header
@@ -80,7 +91,9 @@ soname() { readelf -d "$1" | awk -F'[][]' '/\(SONAME\)/ {print $2}'; }
 needed() { readelf -d "$1" | awk -F'[][]' '/\(NEEDED\)/ {print $2}'; }
 exports() { nm -D --defined-only "$1" | awk '{print $3}' | sort -u; }
 
-for lib in "$out/stock/libfreetype.so.6" "$out/thunk/libfreetype.so.6"; do
+libs=("$out/stock/libfreetype.so.6")
+for dir in "${thunk_dirs[@]}"; do libs+=("$dir/libfreetype.so.6"); done
+for lib in "${libs[@]}"; do
   check_elf "$lib"
   [[ $(soname "$lib") == libfreetype.so.6 ]] || { echo "bad SONAME: $lib" >&2; exit 1; }
   dynamic=$(readelf -d "$lib")
@@ -106,15 +119,18 @@ for sym in "${api[@]}" FT_Outline_Check; do
   grep -Fxq "$sym" <<< "$stock_exports" || { echo "stock missing $sym" >&2; exit 1; }
 done
 expected=$(printf '%s\n' "${api[@]}" | sort -u)
-actual=$(exports "$out/thunk/libfreetype.so.6")
-symbols=$(nm --defined-only "$out/thunk/libfreetype.so.6" | awk '{print $3}')
-if grep -Exq 'm2_unused_outline_get_bitmap|FT_Outline_Render|FT_Render_Glyph_Internal|ft_smooth_render' <<< "$symbols"; then
-  echo "unexpected x86 raster path in the thunk DSO" >&2
-  exit 1
-fi
-[[ $actual == "$expected" ]] || { echo "thunk export mismatch" >&2; diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true; exit 1; }
-undefined=$(nm -D --undefined-only "$out/thunk/libfreetype.so.6")
-[[ ! $undefined =~ [[:space:]](FT_|m2_|kwfex_) ]] || { echo "thunk has unresolved project/FreeType symbols" >&2; exit 1; }
+for dir in "${thunk_dirs[@]}"; do
+  lib=$dir/libfreetype.so.6
+  actual=$(exports "$lib")
+  symbols=$(nm --defined-only "$lib" | awk '{print $3}')
+  if grep -Exq 'm2_unused_outline_get_bitmap|FT_Outline_Render|FT_Render_Glyph_Internal|ft_smooth_render' <<< "$symbols"; then
+    echo "unexpected x86 raster path in $lib" >&2
+    exit 1
+  fi
+  [[ $actual == "$expected" ]] || { echo "thunk export mismatch: $lib" >&2; diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true; exit 1; }
+  undefined=$(nm -D --undefined-only "$lib")
+  [[ ! $undefined =~ [[:space:]](FT_|m2_|kwfex_) ]] || { echo "unresolved project/FreeType symbols: $lib" >&2; exit 1; }
+done
 
 # Ask the compiler for its own x86-64 system libraries; never run ldd or a
 # produced binary. Copy the loader to the ELF interpreter's absolute path.
@@ -137,3 +153,6 @@ for name in ld-linux-x86-64.so.2 libc.so.6 libm.so.6; do
   fi
 done
 echo "M2_FT_DSO_BUILD=PASS out=$out stock=stock/libfreetype.so.6 thunk=thunk/libfreetype.so.6 runtime=runtime"
+if [[ ${KWFEX_BUILD_INDEX_CACHE:-0} == 1 ]]; then
+  echo "M2_FT_DSO_PAGED=PASS out=$out paged=paged/libfreetype.so.6"
+fi

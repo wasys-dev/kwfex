@@ -29,6 +29,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(M2_FT_INDEX_CACHE) && (!defined(M2_FT_FILE_CLIENT) || !defined(M2_FT_DSO_UNLOAD))
+#error "M2_FT_INDEX_CACHE requires the DSO file client"
+#endif
 #ifdef M2_FT_DSO_UNLOAD
 #include <sched.h>
 #include <stdatomic.h>
@@ -630,6 +633,11 @@ struct m2_charmap_page {
 	int first;
 	int terminal;
 	int valid;
+#ifdef M2_FT_INDEX_CACHE
+	/* Scan history only; glyph results live exclusively in pairs[]. */
+	uint32_t scan_last;
+	unsigned scan_run;
+#endif
 };
 
 struct m2_outline_receipt {
@@ -692,6 +700,11 @@ static int m2_ft_context_owned(const struct m2_x86_transport *ctx);
 
 #ifdef M2_FT_FILE_CLIENT
 static int valid_charmap_identity(const struct m2_x86_transport *ctx);
+#ifdef M2_FT_INDEX_CACHE
+static int m2_ft_index_page(struct m2_x86_transport *ctx, FT_Face face,
+			    uint32_t code, FT_UInt *index);
+static void m2_ft_index_record(struct m2_x86_transport *ctx, uint32_t code, FT_UInt index);
+#endif
 
 static void clear_outline_receipt(struct m2_x86_transport *ctx)
 {
@@ -897,18 +910,42 @@ static FT_Error m2_x86_transport_get_char_index(void *opaque, FT_Face face,
 #endif
 #ifdef M2_FT_FILE_CLIENT
 	if (ctx->public_library && !valid_charmap_identity(ctx)) {
+#ifdef M2_FT_INDEX_CACHE
+		ctx->charmap.scan_run = 0;
+#endif
 		++ctx->index_errors;
 		return FT_Err_Invalid_CharMap_Handle;
 	}
 #endif
-	if (!index_out || face != ctx->face || face->glyph != ctx->slot ||
+	if (!index_out || !face || face != ctx->face || face->glyph != ctx->slot ||
 	    face->size != ctx->size || !valid_published_size(ctx->arena_va,
 						    M2_FREETYPE_ARENA_BYTES, face) ||
 	    ctx->size->metrics.x_ppem != ctx->pixel_size ||
-	    ctx->size->metrics.y_ppem != ctx->pixel_size || char_code > UINT32_MAX) {
+	    ctx->size->metrics.y_ppem != ctx->pixel_size || char_code > UINT32_MAX ||
+	    face->num_glyphs <= 0) {
+#ifdef M2_FT_INDEX_CACHE
+		ctx->charmap.scan_run = 0;
+#endif
 		++ctx->index_errors;
 		return FT_Err_Invalid_Argument;
 	}
+#ifdef M2_FT_INDEX_CACHE
+	if (ctx->public_library) {
+		FT_UInt cached = 0;
+		const int found = m2_ft_index_page(ctx, face, (uint32_t)char_code, &cached);
+		if (found < 0) {
+			ctx->charmap.scan_run = 0;
+			++ctx->index_errors;
+			return FT_Err_Invalid_Character_Code;
+		}
+		if (found) {
+			m2_ft_index_record(ctx, (uint32_t)char_code, cached);
+			*index_out = cached;
+			ctx->last_stage = "complete_index";
+			return 0;
+		}
+	}
+#endif
 	/* Zero is a valid missing mapping. A separate 64-bit output and status
 	 * distinguish it from a failed request. */
 	uint64_t index = UINT64_MAX;
@@ -930,9 +967,16 @@ static FT_Error m2_x86_transport_get_char_index(void *opaque, FT_Face face,
 	ctx->last_status = status ? status : *ctx->status_out;
 	if (ctx->last_status || face->num_glyphs <= 0 ||
 	    index >= (uint64_t)face->num_glyphs || index > UINT32_MAX) {
+#ifdef M2_FT_INDEX_CACHE
+		ctx->charmap.scan_run = 0;
+#endif
 		++ctx->index_errors;
 		return FT_Err_Invalid_Character_Code;
 	}
+#ifdef M2_FT_INDEX_CACHE
+	if (ctx->public_library)
+		m2_ft_index_record(ctx, (uint32_t)char_code, (FT_UInt)index);
+#endif
 	*index_out = (FT_UInt)index;
 	ctx->last_stage = "complete_index";
 	return 0;
@@ -1462,6 +1506,94 @@ static int fetch_charmap_page(struct m2_x86_owned_face *owned, uint32_t after, i
 	return 1;
 }
 
+#ifdef M2_FT_INDEX_CACHE
+static int m2_ft_unicode_code(const struct m2_x86_transport *ctx, uint32_t code)
+{
+	const struct m2_charmap_page *page = &ctx->charmap;
+	const int map = charmap_index(page, page->map);
+	return map >= 0 && page->records[map].encoding == FT_ENCODING_UNICODE &&
+		code <= 0x10ffffu && !(code >= 0xd800u && code <= 0xdfffu);
+}
+
+/* A non-first page covers only (after, last]. A terminal page also
+ * proves absence above last. Gaps inside the covered range are missing
+ * glyphs, including a gap before the first returned pair. */
+static int m2_ft_page_lookup(const struct m2_x86_transport *ctx, uint32_t code,
+			     FT_UInt *index)
+{
+	const struct m2_charmap_page *page = &ctx->charmap;
+	if (!page->valid)
+		return 0;
+	if (page->count > M2_CHARMAP_PAGE_ENTRIES || (page->first && page->after))
+		return -1;
+	if (!page->first && code <= page->after)
+		return 0;
+	unsigned lo = 0, hi = page->count;
+	while (lo < hi) {
+		const unsigned mid = lo + (hi - lo) / 2;
+		if (page->pairs[mid].code < code)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo == page->count) {
+		if (!page->terminal)
+			return 0;
+		*index = 0;
+		return 1;
+	}
+	const uint32_t result = page->pairs[lo].code == code ? page->pairs[lo].index : 0;
+	if (ctx->num_glyphs <= 0 || result >= (FT_ULong)ctx->num_glyphs)
+		return -1;
+	*index = (FT_UInt)result;
+	return 1;
+}
+
+/* The previous mapped requests establish a sequential scan. A miss on the
+ * third consecutive code can fetch the next page. Sparse/unmapped requests
+ * break the scan; an attempted page fetch never falls back to a scalar call. */
+static int m2_ft_index_page(struct m2_x86_transport *ctx, FT_Face face,
+			    uint32_t code, FT_UInt *index)
+{
+	if (!m2_ft_unicode_code(ctx, code))
+		return 0;
+	/* The binding, process and active charmap were already checked by
+	 * the caller. Only a refill needs the owning face's status slot. */
+	int found = m2_ft_page_lookup(ctx, code, index);
+	if (found)
+		return found;
+	struct m2_charmap_page *page = &ctx->charmap;
+	if (code && page->scan_run >= 2 && page->scan_last != UINT32_MAX &&
+	    code == page->scan_last + 1u) {
+		struct m2_x86_owned_face *owned = find_file_client_face(face);
+		if (!owned || &owned->transport != ctx || owned->binding.context != ctx ||
+		    owned->binding.face != face)
+			return -1;
+		ctx->last_stage = "prefetch_char_index";
+		if (!fetch_charmap_page(owned, code - 1u, 0))
+			return -1;
+		found = m2_ft_page_lookup(ctx, code, index);
+		return found ? found : -1;
+	}
+	return 0;
+}
+
+static void m2_ft_index_record(struct m2_x86_transport *ctx, uint32_t code, FT_UInt index)
+{
+	struct m2_charmap_page *page = &ctx->charmap;
+	if (!code || !index || !m2_ft_unicode_code(ctx, code)) {
+		page->scan_run = 0;
+		return;
+	}
+	if (page->scan_run && page->scan_last != UINT32_MAX && code == page->scan_last + 1u) {
+		if (page->scan_run < 3)
+			++page->scan_run;
+	} else
+		page->scan_run = 1;
+	page->scan_last = code;
+}
+#endif
+
 static FT_ULong get_charmap_char(FT_Face face, FT_ULong after, int first, FT_UInt *index)
 {
 	if (!valid_char_index_output(index))
@@ -1558,6 +1690,10 @@ static FT_Error change_charmap(FT_Face face, FT_CharMap target, uint32_t encodin
 
 	page->map = selected;
 	page->valid = 0;
+#ifdef M2_FT_INDEX_CACHE
+	page->scan_run = 0;
+	page->scan_last = 0;
+#endif
 	/* Changing a charmap does not change the loaded glyph. Update only the
 	 * recorded pointer; all other bytes and outline arrays remain checked. */
 	if (ctx->outline.valid) {
