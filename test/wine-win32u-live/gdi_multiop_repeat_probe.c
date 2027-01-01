@@ -155,20 +155,71 @@ static void seed_patterns(uint32_t *dpx, uint32_t *spx, int W, int H) {
     }
 }
 
-static void emit_result_bytes(const char *op, int W, int H, int warmup, int iters, int ok, double qpc_ms, double gtc_ms, const void *dpx, size_t nbytes) {
+static void stats4(const double in[4], double *med, double *minv, double *maxv, double *iqr) {
+    double s[4] = { in[0], in[1], in[2], in[3] };
+    for (int i = 0; i < 4; ++i)
+        for (int j = i + 1; j < 4; ++j)
+            if (s[j] < s[i]) { double t = s[i]; s[i] = s[j]; s[j] = t; }
+    *minv = s[0];
+    *maxv = s[3];
+    *med = 0.5 * (s[1] + s[2]);
+    double q1 = 0.5 * (s[0] + s[1]);
+    double q3 = 0.5 * (s[2] + s[3]);
+    *iqr = q3 - q1;
+}
+
+static void emit_result_4x16_bytes(const char *op, int W, int H, int warmup, int rounds, int r_iters, int ok, const double raw[4], double gtc_ms, const void *dpx, size_t nbytes) {
+    double med = 0.0, minv = 0.0, maxv = 0.0, iqr = 0.0;
+    stats4(raw, &med, &minv, &maxv, &iqr);
     sha256_ctx sc;
     sha_init(&sc);
     sha_update(&sc, dpx, nbytes);
     char hex[65];
     sha_hex(&sc, hex);
-    printf("Z2_MULTIOP_RESULT {\"op\":\"%s\",\"w\":%d,\"h\":%d,\"warmup\":%d,\"iters\":%d,\"ok_count\":%d,\"qpc_ms\":%.4f,\"gtc_ms\":%.4f,\"dst_sha256\":\"%s\"}\n",
-           op, W, H, warmup, iters, ok, qpc_ms, gtc_ms, hex);
+    printf("Z2_MULTIOP_RESULT {\"op\":\"%s\",\"w\":%d,\"h\":%d,\"warmup\":%d,\"rounds\":%d,\"round_iters\":%d,\"iters\":%d,\"ok_count\":%d,\"qpc_ms\":%.4f,\"qpc_batch_median_ms\":%.4f,\"qpc_batch_min_ms\":%.4f,\"qpc_batch_max_ms\":%.4f,\"qpc_batch_iqr_ms\":%.4f,\"samples\":[%.4f,%.4f,%.4f,%.4f],\"gtc_ms\":%.4f,\"dst_sha256\":\"%s\"}\n",
+           op, W, H, warmup, rounds, r_iters, rounds * r_iters, ok,
+           med * (double)rounds, med, minv, maxv, iqr,
+           raw[0], raw[1], raw[2], raw[3], gtc_ms, hex);
     fflush(stdout);
 }
 
-static void emit_result(const char *op, int W, int H, int warmup, int iters, int ok, double qpc_ms, double gtc_ms, const uint32_t *dpx) {
-    emit_result_bytes(op, W, H, warmup, iters, ok, qpc_ms, gtc_ms, dpx, (size_t)W * (size_t)H * 4u);
+static void emit_result_4x16(const char *op, int W, int H, int warmup, int rounds, int r_iters, int ok, const double raw[4], double gtc_ms, const uint32_t *dpx) {
+    emit_result_4x16_bytes(op, W, H, warmup, rounds, r_iters, ok, raw, gtc_ms, dpx, (size_t)W * (size_t)H * 4u);
 }
+
+#define TIME_4X16(ok_expr) do { \
+    ok = 0; gtc_tot = 0.0; \
+    for (int _r = 0; _r < ROUNDS; ++_r) { \
+        GdiFlush(); \
+        g0 = GetTickCount64(); \
+        QueryPerformanceCounter(&t0); \
+        for (int _i = 0; _i < R_ITERS; ++_i) { if (ok_expr) ok++; } \
+        GdiFlush(); \
+        QueryPerformanceCounter(&t1); \
+        g1 = GetTickCount64(); \
+        samples[_r] = (double)(t1.QuadPart - t0.QuadPart) * ms_scale; \
+        gtc_tot += (double)(g1 - g0); \
+    } \
+} while (0)
+
+#define TIME_4X16_OVERLAP() do { \
+    ok = 0; gtc_tot = 0.0; \
+    for (int _r = 0; _r < ROUNDS; ++_r) { \
+        GdiFlush(); \
+        g0 = GetTickCount64(); \
+        QueryPerformanceCounter(&t0); \
+        for (int _i = 0; _i < R_ITERS; ++_i) { \
+            int _a = BitBlt(dst_dc, 4, 4, W - 4, H - 4, dst_dc, 0, 0, SRCCOPY); \
+            int _b = BitBlt(dst_dc, 0, 0, W - 4, H - 4, dst_dc, 4, 4, SRCCOPY); \
+            if (_a && _b) ok++; \
+        } \
+        GdiFlush(); \
+        QueryPerformanceCounter(&t1); \
+        g1 = GetTickCount64(); \
+        samples[_r] = (double)(t1.QuadPart - t0.QuadPart) * ms_scale; \
+        gtc_tot += (double)(g1 - g0); \
+    } \
+} while (0)
 
 static int run_size(int W, int H, int WARMUP, int ITERS) {
     HDC dst_dc = CreateCompatibleDC(NULL);
@@ -198,17 +249,20 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     QueryPerformanceFrequency(&freq);
     double ms_scale = (freq.QuadPart > 0) ? (1000.0 / (double)freq.QuadPart) : 0.0;
     ULONGLONG g0, g1;
+    double samples[4];
+    double gtc_tot;
+    const int ROUNDS = 4;
+    const int R_ITERS = ITERS / ROUNDS;
     int ok;
+    if (ROUNDS * R_ITERS != ITERS) return 1;
 
     BLENDFUNCTION bf = { AC_SRC_OVER, 0, 220, 0 };
 
     /* 1. AlphaBlend BI_RGB (blend_8888) */
     seed_patterns(dpx, spx, W, H);
     for (int i = 0; i < WARMUP; ++i) if (!AlphaBlend(dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) return 10;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (AlphaBlend(dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("blend_8888", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(AlphaBlend(dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf));
+    emit_result_4x16("blend_8888", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 11;
 
     /* 2. AlphaBlend BI_RGB src -> BI_BITFIELDS 32-bpp BGRX dst (blend_32).
@@ -217,28 +271,22 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
      * hits funcs_32 (op=2) directly with zero hidden copy_rect_32 format conversions! */
     seed_patterns(bdpx, bspx, W, H);
     for (int i = 0; i < WARMUP; ++i) if (!AlphaBlend(bf_dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) return 12;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (AlphaBlend(bf_dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("blend_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), bdpx);
+    TIME_4X16(AlphaBlend(bf_dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf));
+    emit_result_4x16("blend_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, bdpx);
     if (ok != ITERS) return 13;
 
     /* 3. PatBlt PATCOPY solid fill (solid_32) */
     seed_patterns(dpx, spx, W, H);
     for (int i = 0; i < WARMUP; ++i) if (!PatBlt(dst_dc, 0, 0, W, H, PATCOPY)) return 14;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (PatBlt(dst_dc, 0, 0, W, H, PATCOPY)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("solid_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(PatBlt(dst_dc, 0, 0, W, H, PATCOPY));
+    emit_result_4x16("solid_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 15;
 
     /* 4. BitBlt SRCCOPY disjoint (copy_rect_32) */
     seed_patterns(dpx, spx, W, H);
     for (int i = 0; i < WARMUP; ++i) if (!BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCCOPY)) return 16;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCCOPY)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("copy_rect_32_disjoint", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCCOPY));
+    emit_result_4x16("copy_rect_32_disjoint", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 17;
 
     /* 5. BitBlt SRCCOPY self-overlapping scroll (+4,+4 down-right AND -4,-4 up-left) */
@@ -247,23 +295,15 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
         if (!BitBlt(dst_dc, 4, 4, W - 4, H - 4, dst_dc, 0, 0, SRCCOPY)) return 18;
         if (!BitBlt(dst_dc, 0, 0, W - 4, H - 4, dst_dc, 4, 4, SRCCOPY)) return 18;
     }
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) {
-        int a = BitBlt(dst_dc, 4, 4, W - 4, H - 4, dst_dc, 0, 0, SRCCOPY);
-        int b = BitBlt(dst_dc, 0, 0, W - 4, H - 4, dst_dc, 4, 4, SRCCOPY);
-        if (a && b) ok++;
-    }
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("copy_rect_32_overlap", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16_OVERLAP();
+    emit_result_4x16("copy_rect_32_overlap", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 19;
 
     /* 6. BitBlt SRCINVERT XOR (rop_xor_32) */
     seed_patterns(dpx, spx, W, H);
     for (int i = 0; i < WARMUP; ++i) if (!BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCINVERT)) return 20;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCINVERT)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("rop_xor_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCINVERT));
+    emit_result_4x16("rop_xor_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 21;
 
     /* 7. StretchBlt 2x upscale (stretch_up_32) */
@@ -273,10 +313,8 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
             hpx[(size_t)y * (size_t)(W / 2) + (size_t)x] = spx[(size_t)(y * 2) * (size_t)W + (size_t)(x * 2)];
     SetStretchBltMode(dst_dc, COLORONCOLOR);
     for (int i = 0; i < WARMUP; ++i) if (!StretchBlt(dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, SRCCOPY)) return 22;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (StretchBlt(dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, SRCCOPY)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("stretch_up_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(StretchBlt(dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, SRCCOPY));
+    emit_result_4x16("stretch_up_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 23;
 
     /* 8. GradientFill GRADIENT_FILL_RECT_H (gradient_fill_h_32) */
@@ -287,19 +325,15 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     GRADIENT_RECT g_rect = { 0, 1 };
     seed_patterns(dpx, spx, W, H);
     for (int i = 0; i < WARMUP; ++i) if (!GradientFill(dst_dc, gv, 2, &g_rect, 1, GRADIENT_FILL_RECT_H)) return 24;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (GradientFill(dst_dc, gv, 2, &g_rect, 1, GRADIENT_FILL_RECT_H)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("gradient_fill_h_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(GradientFill(dst_dc, gv, 2, &g_rect, 1, GRADIENT_FILL_RECT_H));
+    emit_result_4x16("gradient_fill_h_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 25;
 
     /* 9. GradientFill GRADIENT_FILL_RECT_V (gradient_fill_v_32) */
     seed_patterns(dpx, spx, W, H);
     for (int i = 0; i < WARMUP; ++i) if (!GradientFill(dst_dc, gv, 2, &g_rect, 1, GRADIENT_FILL_RECT_V)) return 26;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (GradientFill(dst_dc, gv, 2, &g_rect, 1, GRADIENT_FILL_RECT_V)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("gradient_fill_v_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(GradientFill(dst_dc, gv, 2, &g_rect, 1, GRADIENT_FILL_RECT_V));
+    emit_result_4x16("gradient_fill_v_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 27;
 
     /* 10. AlphaBlend BI_RGB src -> 16-bpp RGB565 dst (blend_565) */
@@ -313,19 +347,15 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     HGDIOBJ o555 = SelectObject(d555_dc, b555);
     for (size_t i = 0; i < (size_t)W * (size_t)H; ++i) p565[i] = (uint16_t)(0x3184u ^ (uint16_t)(i * 17u));
     for (int i = 0; i < WARMUP; ++i) if (!AlphaBlend(d565_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) return 29;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (AlphaBlend(d565_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result_bytes("blend_565", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), p565, (size_t)W * (size_t)H * 2u);
+    TIME_4X16(AlphaBlend(d565_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf));
+    emit_result_4x16_bytes("blend_565", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, p565, (size_t)W * (size_t)H * 2u);
     if (ok != ITERS) return 30;
 
     /* 11. AlphaBlend BI_RGB src -> 16-bpp RGB555 dst (blend_555) */
     for (size_t i = 0; i < (size_t)W * (size_t)H; ++i) p555[i] = (uint16_t)(0x18c3u ^ (uint16_t)(i * 23u));
     for (int i = 0; i < WARMUP; ++i) if (!AlphaBlend(d555_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) return 31;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (AlphaBlend(d555_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result_bytes("blend_555", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), p555, (size_t)W * (size_t)H * 2u);
+    TIME_4X16(AlphaBlend(d555_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf));
+    emit_result_4x16_bytes("blend_555", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, p555, (size_t)W * (size_t)H * 2u);
     if (ok != ITERS) return 32;
 
     /* 12. Scaled AlphaBlend BI_RGB 2x upscale (blend_stretch_8888: 32x32->64x64, 128x128->256x256) */
@@ -334,10 +364,8 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
         for (int x = 0; x < W / 2; ++x)
             hpx[(size_t)y * (size_t)(W / 2) + (size_t)x] = spx[(size_t)(y * 2) * (size_t)W + (size_t)(x * 2)];
     for (int i = 0; i < WARMUP; ++i) if (!AlphaBlend(dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, bf)) return 33;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (AlphaBlend(dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, bf)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("blend_stretch_8888", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(AlphaBlend(dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, bf));
+    emit_result_4x16("blend_stretch_8888", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 34;
 
     /* 13. GdiTransparentBlt 32-bpp color-keyed blit (transparent_blt_32).
@@ -352,10 +380,8 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     }
     const UINT cr_key = RGB(0xff, 0x00, 0xff);
     for (int i = 0; i < WARMUP; ++i) if (!GdiTransparentBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, cr_key)) return 35;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (GdiTransparentBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, cr_key)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("transparent_blt_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(GdiTransparentBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, W, H, cr_key));
+    emit_result_4x16("transparent_blt_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 36;
 
     /* 14. GradientFill GRADIENT_FILL_TRIANGLE (gradient_triangle_32 -> batch_v2 op 28) */
@@ -367,19 +393,15 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     GRADIENT_TRIANGLE g_tri = { 0, 1, 2 };
     seed_patterns(dpx, spx, W, H);
     for (int i = 0; i < WARMUP; ++i) if (!GradientFill(dst_dc, gt, 3, &g_tri, 1, GRADIENT_FILL_TRIANGLE)) return 37;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (GradientFill(dst_dc, gt, 3, &g_tri, 1, GRADIENT_FILL_TRIANGLE)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("gradient_triangle_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(GradientFill(dst_dc, gt, 3, &g_tri, 1, GRADIENT_FILL_TRIANGLE));
+    emit_result_4x16("gradient_triangle_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 38;
 
     /* 15. PatBlt DSTINVERT (patblt_invert_32 -> batch_v2 op 40 mode=0 v128.xor) */
     seed_patterns(dpx, spx, W, H);
     for (int i = 0; i < WARMUP; ++i) if (!PatBlt(dst_dc, 0, 0, W, H, DSTINVERT)) return 39;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (PatBlt(dst_dc, 0, 0, W, H, DSTINVERT)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("patblt_invert_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(PatBlt(dst_dc, 0, 0, W, H, DSTINVERT));
+    emit_result_4x16("patblt_invert_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 40;
 
     /* 16. Scaled GdiTransparentBlt 32-bpp 2x upscale (transparent_stretch_32 -> batch_v2 op 27) */
@@ -395,10 +417,8 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
         }
     }
     for (int i = 0; i < WARMUP; ++i) if (!GdiTransparentBlt(dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, cr_key)) return 41;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (GdiTransparentBlt(dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, cr_key)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("transparent_stretch_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(GdiTransparentBlt(dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, cr_key));
+    emit_result_4x16("transparent_stretch_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 42;
 
     /* 17. AlphaBlend 32bpp BI_RGB src -> 24bpp BI_RGB dst (blend_24 -> batch_v2 op 31) */
@@ -411,10 +431,8 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     const size_t n24 = (size_t)W * (size_t)H * 3u;
     for (size_t i = 0; i < n24; ++i) p24[i] = (uint8_t)((i * 13u + 7u) & 0xffu);
     for (int i = 0; i < WARMUP; ++i) if (!AlphaBlend(d24_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) return 44;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (AlphaBlend(d24_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result_bytes("blend_24", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), p24, n24);
+    TIME_4X16(AlphaBlend(d24_dc, 0, 0, W, H, src_dc, 0, 0, W, H, bf));
+    emit_result_4x16_bytes("blend_24", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, p24, n24);
     if (ok != ITERS) return 45;
 
     /* 18. Scaled AlphaBlend BI_RGB src -> BI_BITFIELDS 32-bpp BGRX dst (blend_stretch_32) */
@@ -423,65 +441,51 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
         for (int x = 0; x < W / 2; ++x)
             hpx[(size_t)y * (size_t)(W / 2) + (size_t)x] = spx[(size_t)(y * 2) * (size_t)W + (size_t)(x * 2)];
     for (int i = 0; i < WARMUP; ++i) if (!AlphaBlend(bf_dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, bf)) return 46;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (AlphaBlend(bf_dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, bf)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("blend_stretch_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), bdpx);
+    TIME_4X16(AlphaBlend(bf_dst_dc, 0, 0, W, H, half_dc, 0, 0, W / 2, H / 2, bf));
+    emit_result_4x16("blend_stretch_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, bdpx);
     if (ok != ITERS) return 47;
 
     /* 19. PatBlt PATINVERT (patblt_patinvert_32 -> batch_v2 op 40 mode=1 v128.xor) */
     seed_patterns(dpx, spx, W, H);
     for (int i = 0; i < WARMUP; ++i) if (!PatBlt(dst_dc, 0, 0, W, H, PATINVERT)) return 48;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (PatBlt(dst_dc, 0, 0, W, H, PATINVERT)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("patblt_patinvert_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(PatBlt(dst_dc, 0, 0, W, H, PATINVERT));
+    emit_result_4x16("patblt_patinvert_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 49;
 
     /* 20. BitBlt SRCAND (rop_and_32 -> kwfex_z3e_rop_and_32) */
     seed_patterns(dpx, spx, W, H);
     for (int i = 0; i < WARMUP; ++i) if (!BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCAND)) return 50;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCAND)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("rop_and_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCAND));
+    emit_result_4x16("rop_and_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 51;
 
     /* 21. BitBlt SRCPAINT (rop_or_32 -> kwfex_z3e_rop_or_32) */
     seed_patterns(dpx, spx, W, H);
     for (int i = 0; i < WARMUP; ++i) if (!BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCPAINT)) return 52;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCPAINT)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("rop_or_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(BitBlt(dst_dc, 0, 0, W, H, src_dc, 0, 0, SRCPAINT));
+    emit_result_4x16("rop_or_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 53;
 
     /* 22. PatBlt BLACKNESS (patblt_blackness_32 -> batch_v2 op 40 mode=2 memory.fill 0x00) */
     seed_patterns(dpx, spx, W, H);
     for (int i = 0; i < WARMUP; ++i) if (!PatBlt(dst_dc, 0, 0, W, H, BLACKNESS)) return 54;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (PatBlt(dst_dc, 0, 0, W, H, BLACKNESS)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("patblt_blackness_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(PatBlt(dst_dc, 0, 0, W, H, BLACKNESS));
+    emit_result_4x16("patblt_blackness_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 55;
 
     /* 23. PatBlt WHITENESS (patblt_whiteness_32 -> batch_v2 op 40 mode=3 memory.fill 0xff) */
     seed_patterns(dpx, spx, W, H);
     for (int i = 0; i < WARMUP; ++i) if (!PatBlt(dst_dc, 0, 0, W, H, WHITENESS)) return 56;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (PatBlt(dst_dc, 0, 0, W, H, WHITENESS)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result("patblt_whiteness_32", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), dpx);
+    TIME_4X16(PatBlt(dst_dc, 0, 0, W, H, WHITENESS));
+    emit_result_4x16("patblt_whiteness_32", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, dpx);
     if (ok != ITERS) return 57;
 
     /* 24. PatBlt PATCOPY 16-bpp RGB565 (solid_16 -> kwfex_z3e_solid_16) */
     HGDIOBJ ob565 = SelectObject(d565_dc, brush);
     for (size_t i = 0; i < (size_t)W * (size_t)H; ++i) p565[i] = (uint16_t)(0x1234u ^ (uint16_t)(i * 11u));
     for (int i = 0; i < WARMUP; ++i) if (!PatBlt(d565_dc, 0, 0, W, H, PATCOPY)) return 58;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (PatBlt(d565_dc, 0, 0, W, H, PATCOPY)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result_bytes("solid_16_565", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), p565, (size_t)W * (size_t)H * 2u);
+    TIME_4X16(PatBlt(d565_dc, 0, 0, W, H, PATCOPY));
+    emit_result_4x16_bytes("solid_16_565", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, p565, (size_t)W * (size_t)H * 2u);
     if (ok != ITERS) return 59;
     SelectObject(d565_dc, ob565);
 
@@ -493,10 +497,8 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     HGDIOBJ os24 = SelectObject(s24_dc, sb24);
     for (size_t i = 0; i < n24; ++i) { p24[i] = (uint8_t)(i & 0xffu); sp24[i] = (uint8_t)((i * 7u + 31u) & 0xffu); }
     for (int i = 0; i < WARMUP; ++i) if (!BitBlt(d24_dc, 0, 0, W, H, s24_dc, 0, 0, SRCCOPY)) return 61;
-    GdiFlush(); ok = 0; g0 = GetTickCount64(); QueryPerformanceCounter(&t0);
-    for (int i = 0; i < ITERS; ++i) if (BitBlt(d24_dc, 0, 0, W, H, s24_dc, 0, 0, SRCCOPY)) ok++;
-    GdiFlush(); QueryPerformanceCounter(&t1); g1 = GetTickCount64();
-    emit_result_bytes("copy_rect_24_disjoint", W, H, WARMUP, ITERS, ok, (double)(t1.QuadPart - t0.QuadPart) * ms_scale, (double)(g1 - g0), p24, n24);
+    TIME_4X16(BitBlt(d24_dc, 0, 0, W, H, s24_dc, 0, 0, SRCCOPY));
+    emit_result_4x16_bytes("copy_rect_24_disjoint", W, H, WARMUP, ROUNDS, R_ITERS, ok, samples, gtc_tot, p24, n24);
     if (ok != ITERS) return 62;
     SelectObject(s24_dc, os24);
     DeleteObject(sb24);

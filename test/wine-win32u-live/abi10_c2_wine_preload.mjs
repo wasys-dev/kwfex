@@ -532,6 +532,38 @@ function decodeRects(bytes, count) {
   return out;
 }
 
+// Hoisted to module scope to avoid per-dispatch closure allocation.
+// Currently targets C1 #116's pinned exports (220/0, 255, 200); when C1 publishes
+// a runtime-alpha export, pass its exact name via KWFEX_WINE_C1_RT_ALPHA_EXPORT
+// (or wire its signature directly here once the ABI is finalized).
+const RUNTIME_ALPHA_EXPORT_8888 = process.env.KWFEX_WINE_C1_RT_ALPHA_EXPORT_8888 || "";
+const RUNTIME_ALPHA_EXPORT_32 = process.env.KWFEX_WINE_C1_RT_ALPHA_EXPORT_32 || "";
+
+function selectC1AtomicExport(req) {
+  if (req.blendOp !== 0 || req.blendFlags !== 0) return null;
+  const is32 = req.variant === 2;
+  const af = req.alphaFormat & 1;
+  if (af === 1) {
+    // Wine 11.0 db11d0fe primitives.c:4695: AC_SRC_ALPHA ignores src->compression.
+    if (req.sourceConstantAlpha === 255) {
+      return is32 ? "kwfex_c1_atomic_blend_32_src_alpha_255" : "kwfex_c1_atomic_blend_8888_src_alpha_255";
+    }
+    if (req.sourceConstantAlpha === 200) {
+      return is32 ? "kwfex_c1_atomic_blend_32_src_alpha_200" : "kwfex_c1_atomic_blend_8888_src_alpha_200";
+    }
+    const rtAf = is32 ? RUNTIME_ALPHA_EXPORT_32 : RUNTIME_ALPHA_EXPORT_8888;
+    return rtAf || null;
+  }
+  if (req.sourceConstantAlpha === 220 && req.src.compression === 0) {
+    return is32 ? "kwfex_c1_atomic_blend_32" : "kwfex_c1_atomic_blend_8888";
+  }
+  if (req.src.compression === 0) {
+    const rtConst = is32 ? RUNTIME_ALPHA_EXPORT_32 : RUNTIME_ALPHA_EXPORT_8888;
+    return rtConst || null;
+  }
+  return null;
+}
+
 function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   void op; void a3; void a4; void a5; void resultVa;
   if (u64(a0) !== KWFEX_WINE_C2_MAGIC_A0) {
@@ -555,26 +587,6 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   const rects = decodeRects(rectsRes.bytes, req.numRects);
   const faultKey = `${u64(a1).toString(16)}:${req.dst.bitsVa.toString(16)}:${req.src.bitsVa.toString(16)}`;
   const isRestart = trace.pendingFaultKeys.has(faultKey);
-
-function selectC1AtomicExport(req) {
-  if (req.blendOp !== 0 || req.blendFlags !== 0) return null;
-  const is32 = req.variant === 2;
-  const af = req.alphaFormat & 1;
-  if (af === 1) {
-    // Wine 11.0 db11d0fe primitives.c:4695: AC_SRC_ALPHA ignores src->compression.
-    if (req.sourceConstantAlpha === 255) {
-      return is32 ? "kwfex_c1_atomic_blend_32_src_alpha_255" : "kwfex_c1_atomic_blend_8888_src_alpha_255";
-    }
-    if (req.sourceConstantAlpha === 200) {
-      return is32 ? "kwfex_c1_atomic_blend_32_src_alpha_200" : "kwfex_c1_atomic_blend_8888_src_alpha_200";
-    }
-    return null;
-  }
-  if (req.sourceConstantAlpha === 220 && req.src.compression === 0) {
-    return is32 ? "kwfex_c1_atomic_blend_32" : "kwfex_c1_atomic_blend_8888";
-  }
-  return null;
-}
 
   // Arms `c`/`d0`: Phase-1 preflight (`d0` via H3 Wasm `kwfex_z3e_preflight_rect_rw`,
   // `c` via pure checked GuestVA `hostPreflightRects()`).

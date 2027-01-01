@@ -95,41 +95,65 @@ export function createMultiOpResidentDispatcher({
 
   let cachedInst = null;
   let cachedMemory = null;
+  let cachedExports = null;
+  let cachedLayoutKernel = null;
+  let cachedLayoutMemBuf = null;
+  let cachedLayoutByteLen = -1;
+  let cachedStatsLen = 0;
+  let cachedCanBind = false;
+  let cachedHasResetFault = false;
+  let cachedHasResetStats = false;
+  let cachedHasStats = false;
+  let cachedResolved = [];
   let currentActive = null;
   let inFlight = false;
   let residentCreates = 0;
   let residentReuses = 0;
+  let layoutChecksPerformed = 0;
+  let layoutChecksCached = 0;
+  let hostDispatchCalls = 0;
   let pageSliceStatsSupported = false;
   const perOp = {};
+  const perOpArr = [];
 
   function opStats(opId) {
-    const meta = MULTIOP_EXPORTS[opId];
-    const key = meta ? meta.name : `op_${opId}`;
-    if (!perOp[key]) {
-      perOp[key] = {
-        calls: 0,
-        commits: 0,
-        wasmMs: 0,
-        inlineReadHits: 0n,
-        inlineWriteHits: 0n,
-        pageSliceHits: 0n,
-        pageSliceMisses: 0n,
-        guestAccessImports: 0,
-      };
+    let st = perOpArr[opId];
+    if (!st) {
+      const meta = MULTIOP_EXPORTS[opId];
+      const key = meta ? meta.name : `op_${opId}`;
+      st = perOp[key];
+      if (!st) {
+        st = {
+          calls: 0,
+          commits: 0,
+          wasmMs: 0,
+          inlineReadHits: 0n,
+          inlineWriteHits: 0n,
+          pageSliceHits: 0n,
+          pageSliceMisses: 0n,
+          guestAccessImports: 0,
+        };
+        perOp[key] = st;
+      }
+      perOpArr[opId] = st;
     }
-    return perOp[key];
+    return st;
   }
 
-  function validateBinding(active) {
-    if ((active.kernel.kwfex_inline_binding_allowed_v1(active.cpu) >>> 0) !== 1) return false;
+  function checkBinding(active) {
+    if ((active.kernel.kwfex_inline_binding_allowed_v1(active.cpu) >>> 0) !== 1) return null;
     const rBase = u64(active.kernel.kwfex_inline_tlb_read_base_v1(active.cpu));
     const wBase = u64(active.kernel.kwfex_inline_tlb_write_base_v1(active.cpu));
     const byteLen = BigInt(active.memory.buffer.byteLength);
     const tlbBytes = DTLB_ENTRIES * 16n;
-    if (rBase === 0n || wBase === 0n || rBase === wBase || (rBase & 7n) !== 0n || (wBase & 7n) !== 0n) return false;
-    if (rBase + tlbBytes > byteLen || wBase + tlbBytes > byteLen) return false;
+    if (rBase === 0n || wBase === 0n || rBase === wBase || (rBase & 7n) !== 0n || (wBase & 7n) !== 0n) return null;
+    if (rBase + tlbBytes > byteLen || wBase + tlbBytes > byteLen) return null;
     const isShared = typeof SharedArrayBuffer !== "undefined" && active.memory.buffer instanceof SharedArrayBuffer;
-    return isShared === staticAttestation.backingShared;
+    return isShared === staticAttestation.backingShared ? { rBase, wBase } : null;
+  }
+
+  function validateBinding(active) {
+    return checkBinding(active) !== null;
   }
 
   function getInstance(active) {
@@ -164,10 +188,33 @@ export function createMultiOpResidentDispatcher({
     assert.equal(info(4), Number(DTLB_ENTRIES), "DTLB entries mismatch");
     cachedInst = inst;
     cachedMemory = active.memory;
+    cachedExports = inst.exports;
+    cachedLayoutKernel = null;
+    cachedLayoutMemBuf = null;
+    cachedLayoutByteLen = -1;
+    cachedCanBind =
+      typeof cachedExports.kwfex_inline_bind_tlb === "function" &&
+      typeof cachedExports.kwfex_inline_unbind_tlb === "function";
+    cachedHasResetFault = typeof cachedExports.kwfex_guestva_reset_fault === "function";
+    cachedHasResetStats = typeof cachedExports.kwfex_inline_reset_stats === "function";
+    cachedHasStats = typeof cachedExports.kwfex_inline_stats === "function";
+    cachedStatsLen = typeof cachedExports.kwfex_inline_layout_info === "function"
+      ? Number(cachedExports.kwfex_inline_layout_info(11) | 0)
+      : 0;
+    if (cachedStatsLen >= 10) pageSliceStatsSupported = true;
+    cachedResolved = [];
+    for (const [idStr, spec] of Object.entries(MULTIOP_EXPORTS)) {
+      const id = Number(idStr);
+      if (preferSimd && typeof cachedExports[spec.primary] === "function") cachedResolved[id] = cachedExports[spec.primary];
+      else if (spec.fallback && typeof cachedExports[spec.fallback] === "function") cachedResolved[id] = cachedExports[spec.fallback];
+      else if (typeof cachedExports[spec.primary] === "function") cachedResolved[id] = cachedExports[spec.primary];
+      else cachedResolved[id] = null;
+    }
     return inst;
   }
 
   function resolveExport(ex, opId) {
+    if (ex === cachedExports && cachedResolved[opId] !== undefined) return cachedResolved[opId];
     const spec = MULTIOP_EXPORTS[opId];
     if (!spec) return null;
     if (preferSimd && typeof ex[spec.primary] === "function") return ex[spec.primary];
@@ -180,51 +227,52 @@ export function createMultiOpResidentDispatcher({
     assert.equal(inFlight, false, "reentrant multi-op dispatch forbidden");
     inFlight = true;
     currentActive = { kernel, memory, cpu };
+    hostDispatchCalls++;
     const st = opStats(opId);
     st.calls++;
     try {
-      readC2Layout(kernel, memory, profile);
+      const curMemBuf = memory.buffer;
+      const curByteLen = curMemBuf.byteLength;
+      if (kernel !== cachedLayoutKernel || curMemBuf !== cachedLayoutMemBuf || curByteLen !== cachedLayoutByteLen) {
+        readC2Layout(kernel, memory, profile);
+        cachedLayoutKernel = kernel;
+        cachedLayoutMemBuf = curMemBuf;
+        cachedLayoutByteLen = curByteLen;
+        layoutChecksPerformed++;
+      } else {
+        layoutChecksCached++;
+      }
       kernel.kwfex_gva_reset_v1(cpu);
-      const inst = getInstance(currentActive);
-      const ex = inst.exports;
-      const fn = resolveExport(ex, opId);
+      getInstance(currentActive);
+      const ex = cachedExports;
+      const fn = cachedResolved[opId];
       if (!fn) {
         return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, requiredPageFault: false };
       }
-      if (typeof ex.kwfex_guestva_reset_fault === "function") ex.kwfex_guestva_reset_fault();
-      if (typeof ex.kwfex_inline_reset_stats === "function") ex.kwfex_inline_reset_stats();
+      if (cachedHasResetFault) ex.kwfex_guestva_reset_fault();
+      if (cachedHasResetStats) ex.kwfex_inline_reset_stats();
 
-      const canBind =
-        typeof ex.kwfex_inline_bind_tlb === "function" &&
-        typeof ex.kwfex_inline_unbind_tlb === "function";
       const t0 = performance.now();
       let rc;
       try {
-        if (canBind) {
-          if (validateBinding(currentActive)) {
-            ex.kwfex_inline_bind_tlb(
-              u64(kernel.kwfex_inline_tlb_read_base_v1(cpu)),
-              u64(kernel.kwfex_inline_tlb_write_base_v1(cpu)),
-              1,
-            );
+        if (cachedCanBind) {
+          const bind = checkBinding(currentActive);
+          if (bind !== null) {
+            ex.kwfex_inline_bind_tlb(bind.rBase, bind.wBase, 1);
           } else {
             ex.kwfex_inline_bind_tlb(0n, 0n, 0);
           }
         }
         rc = fn(...args) | 0;
       } finally {
-        if (canBind) ex.kwfex_inline_unbind_tlb();
+        if (cachedCanBind) ex.kwfex_inline_unbind_tlb();
         st.wasmMs += performance.now() - t0;
       }
 
-      if (typeof ex.kwfex_inline_stats === "function") {
+      if (cachedHasStats) {
         st.inlineReadHits += u64(ex.kwfex_inline_stats(0));
         st.inlineWriteHits += u64(ex.kwfex_inline_stats(1));
-        const statsLen = typeof ex.kwfex_inline_layout_info === "function"
-          ? Number(ex.kwfex_inline_layout_info(11) | 0)
-          : 0;
-        if (statsLen >= 10) {
-          pageSliceStatsSupported = true;
+        if (cachedStatsLen >= 10) {
           st.pageSliceHits += u64(ex.kwfex_inline_stats(8));
           st.pageSliceMisses += u64(ex.kwfex_inline_stats(9));
         } else {
@@ -273,6 +321,11 @@ export function createMultiOpResidentDispatcher({
       profile,
       residentInstanceCreates: residentCreates,
       residentInstanceReuses: residentReuses,
+      hostOverhead: {
+        hostDispatchCalls,
+        layoutChecksPerformed,
+        layoutChecksCached,
+      },
       pageSliceStatsStatus: pageSliceStatsSupported ? "observed" : "unsupported_in_pinned_module",
       liveWineModeDAccepted: totalInlineHits > 0n || totalPageSliceHits > 0n,
       perOp: ops,
@@ -282,7 +335,11 @@ export function createMultiOpResidentDispatcher({
   function resetStats() {
     residentCreates = 0;
     residentReuses = 0;
+    layoutChecksPerformed = 0;
+    layoutChecksCached = 0;
+    hostDispatchCalls = 0;
     for (const k of Object.keys(perOp)) delete perOp[k];
+    perOpArr.length = 0;
   }
 
   return { staticAttestation, dispatchOp, getStats, resetStats };

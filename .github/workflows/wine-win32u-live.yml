@@ -1574,8 +1574,20 @@ jobs:
               const c = cand.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
               if (!c || c.dst_sha256 !== b.dst_sha256) throw new Error(`MULTIOP PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
               const spd = c.qpc_ms > 0 ? (b.qpc_ms / c.qpc_ms).toFixed(2) : "n/a";
-              rows.push({ op: b.op, size: `${b.w}x${b.h}`, stock_ms: b.qpc_ms, multi_ms: c.qpc_ms, speedup: `${spd}x`, sha: b.dst_sha256.slice(0, 12) });
-              console.log(`Z2_MULTIOP_AB op=${b.op} size=${b.w}x${b.h} stock_ms=${b.qpc_ms} multi_ms=${c.qpc_ms} spd=${spd}x sha=${b.dst_sha256.slice(0,12)}`);
+              rows.push({
+                op: b.op,
+                size: `${b.w}x${b.h}`,
+                stock_ms: b.qpc_ms,
+                multi_ms: c.qpc_ms,
+                speedup: `${spd}x`,
+                stock_iqr_ms: b.qpc_batch_iqr_ms ?? null,
+                multi_iqr_ms: c.qpc_batch_iqr_ms ?? null,
+                stock_samples: b.samples ?? null,
+                multi_samples: c.samples ?? null,
+                sha: b.dst_sha256.slice(0, 12),
+              });
+              const iqrInfo = (typeof c.qpc_batch_iqr_ms === "number") ? ` iqr_b=${c.qpc_batch_iqr_ms}` : "";
+              console.log(`Z2_MULTIOP_AB op=${b.op} size=${b.w}x${b.h} stock_ms=${b.qpc_ms} multi_ms=${c.qpc_ms} spd=${spd}x${iqrInfo} sha=${b.dst_sha256.slice(0,12)}`);
             }
             const startup = JSON.parse(fs.readFileSync("out/evidence-multiop/multi_z3e_v128-startup-stats.json", "utf8"));
             const pe = JSON.parse(fs.readFileSync("out/evidence-multiop/multi_z3e_v128-stats.json", "utf8"));
@@ -1595,6 +1607,15 @@ jobs:
             console.log(`Z2_MULTIOP_PROCESS_INIT_COPY_RECT_SIZES=${JSON.stringify(procInit.copyRect32Sizes ?? {})}`);
             console.log(`Z2_MULTIOP_PROBE_PEROP=${JSON.stringify(pe.perOp)}`);
             console.log(`Z2_MULTIOP_PROBE_COPY_RECT_SIZES=${JSON.stringify(pe.copyRect32Sizes ?? {})}`);
+            const totalLayoutChecks = (startup.hostOverhead?.layoutChecksPerformed ?? 0) + (procInit.hostOverhead?.layoutChecksPerformed ?? 0) + (pe.hostOverhead?.layoutChecksPerformed ?? 0);
+            const totalLayoutCached = (startup.hostOverhead?.layoutChecksCached ?? 0) + (procInit.hostOverhead?.layoutChecksCached ?? 0) + (pe.hostOverhead?.layoutChecksCached ?? 0);
+            if (totalLayoutChecks !== 1 || totalLayoutCached < 3500) {
+              throw new Error(`host layout cache mismatch: checks=${totalLayoutChecks} cached=${totalLayoutCached}`);
+            }
+            if ((pe.hostOverhead?.zeroAllocReads ?? 0) < 7000 || (pe.hostOverhead?.stagePtrCached ?? 0) < 7000 || (pe.hostOverhead?.pendingFaultFastSkips ?? 0) < 3500) {
+              throw new Error(`host overhead fast-path counters too low: ${JSON.stringify(pe.hostOverhead)}`);
+            }
+            console.log(`Z2_MULTIOP_HOST_OVERHEAD=${JSON.stringify({ totalLayoutChecks, totalLayoutCached, startup: startup.hostOverhead, processInit: procInit.hostOverhead, probe: pe.hostOverhead })}`);
             // Exact copy_rect_32 decomposition (verified in Wine db11d0fe dlls/win32u/bitblt.c:321):
             //   - 136 from copy_rect_32_disjoint (68@64x64 + 68@256x256)
             //   - 136 from nulldrv_StretchBlt calling pPutImage -> dibdrv_PutImage -> copy_rect(R2_COPYPEN)
@@ -1642,7 +1663,7 @@ jobs:
             if (pe.copyAccounting.metadataCopyBytes <= 0 || cow.copyAccounting.metadataCopyBytes <= 0) throw new Error("PROTON-COUNTERS-1231-2037 missing measured copy bytes");
             if (pe.x86FallbackCalls !== 0 || cow.x86FallbackCalls !== 0) throw new Error("x86 fallback violation");
             if (cow.pageFaultUnwinds < 2 || cow.sameRipRestarts < 2) throw new Error(`expected multiop fork-COW restarts >= 2, got ${JSON.stringify(cow)}`);
-            const summary = { schema: "z2.abi10.live_wine_multiop.summary.v5", policy: "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918", c2KernelArtifact: 18316168022, h3Artifact: 18370094464, ops: 25, cases: 50, rows, startupPerOp: startup.perOp, processInitPerOp: procInit.perOp, probePerOp: pe.perOp, startupStats: startup, processInitStats: procInit, peStats: pe, cowStats: cow };
+            const summary = { schema: "z2.abi10.live_wine_multiop.summary.v6", policy: "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918", sampling: "4x16_steady_state_after_warmup4", c2KernelArtifact: 18316168022, h3Artifact: 18370094464, ops: 25, cases: 50, rows, hostOverhead: { totalLayoutChecks, totalLayoutCached, startup: startup.hostOverhead, processInit: procInit.hostOverhead, probe: pe.hostOverhead }, startupPerOp: startup.perOp, processInitPerOp: procInit.perOp, probePerOp: pe.perOp, startupStats: startup, processInitStats: procInit, peStats: pe, cowStats: cow };
             fs.writeFileSync("out/evidence-multiop/live-wine-multiop-summary.json", JSON.stringify(summary, null, 2) + "\n");
             console.log(`Z2_LIVE_WINE_MULTIOP_GDI=PASS cases=50/50 ops=25 startup_reuses=${startup.residentInstanceReuses} proc_init_reuses=${procInit.residentInstanceReuses} probe_reuses=${pe.residentInstanceReuses} res_creates=${totalCreates} res_reuses=${totalReuses} pixel_staging_bytes=${pe.copyAccounting.pixelStagingBytes} metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} vm_halts=2/2`);
           ' | tee out/evidence-multiop/summary-banner.txt
