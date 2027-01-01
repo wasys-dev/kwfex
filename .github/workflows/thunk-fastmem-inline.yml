@@ -683,6 +683,85 @@ jobs:
             --w64 out/m2_freetype_bidir_w64.wasm \
             --report out/m2-freetype-bidir-report.json | tee out/m2-freetype-bidir-summary.txt
           cat out/m2-freetype-bidir-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          # Real upstream FreeType 2.13.3 (FTL license, zero GPL) parity across
+          # native x86-64, wasm32 (4 variants, imports=12), and real wasm64 LP64!
+          sudo apt-get install -y -q --no-install-recommends fonts-dejavu-core
+          FONT_TTF="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+          FONT_SIZE=$(stat -c%s "$FONT_TTF")
+          echo "Using real TTF: $FONT_TTF ($FONT_SIZE bytes)"
+          test "$FONT_SIZE" -le 1048576
+          mkdir -p out/ft-src out/ft_native_cfg/freetype/config out/ft_w32 out/ft_w64
+          FT_TAR="out/ft-src/freetype-2.13.3.tar.gz"
+          curl -fsSL --retry 3 "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.gz" -o "$FT_TAR" \
+            || curl -fsSL --retry 3 "https://downloads.sourceforge.net/freetype/freetype-2.13.3.tar.gz" -o "$FT_TAR"
+          echo "5c3a8e78f7b24c20b25b54ee575d6daa40007a5f4eea2845861c3409b3021747  $FT_TAR" | sha256sum -c -
+          tar -xzf "$FT_TAR" -C out/ft-src
+          FT_ROOT="out/ft-src/freetype-2.13.3"
+          cp thunk/fastmem-fex/inline/examples/ft_real_config/freetype/config/ftmodule.h out/ft_native_cfg/freetype/config/ftmodule.h
+
+          # 1. Native x86-64 oracle using stock upstream ftoption.h/ftstdlib.h/ftsystem.c
+          clang -std=c99 -O2 -DFT2_BUILD_LIBRARY \
+            -I out/ft_native_cfg -I "$FT_ROOT/include" \
+            thunk/fastmem-fex/inline/examples/ft_real_native_oracle.c \
+            "$FT_ROOT/src/base/ftsystem.c" \
+            "$FT_ROOT/src/base/ftinit.c" \
+            "$FT_ROOT/src/base/ftbase.c" \
+            "$FT_ROOT/src/sfnt/sfnt.c" \
+            "$FT_ROOT/src/truetype/truetype.c" \
+            -o out/ft_real_native_oracle
+          ./out/ft_real_native_oracle "$FONT_TTF" 32 > out/ft_real_oracle.json
+          cat out/ft_real_oracle.json
+
+          # 2. Freestanding wasm32 build of real upstream FreeType 2.13.3
+          FT_W32_FLAGS=(--target=wasm32-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DFT2_BUILD_LIBRARY -I thunk/fastmem-fex/inline/examples/ft_real_config -I "$FT_ROOT/include")
+          clang "${FT_W32_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/ft_real_config/ft_freestanding_libc.c -o out/ft_w32/ft_libc.o
+          for src in src/base/ftinit.c src/base/ftbase.c src/sfnt/sfnt.c src/truetype/truetype.c; do
+            clang "${FT_W32_FLAGS[@]}" -Wno-unused-function -Wno-unused-parameter -c "$FT_ROOT/$src" -o "out/ft_w32/$(basename "$src" .c).o"
+          done
+          clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline/examples/ft_real_config -isystem "$FT_ROOT/include" \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/ft_real_bridge.cpp -o out/ft_w32/ft_real_bridge.o
+          wasm-ld --no-entry --import-undefined --export-memory -z stack-size=131072 \
+            --export=m2r_ptr_size --export=m2r_long_size \
+            --export=m2r_priv_alloc_count --export=m2r_priv_free_count \
+            --export=m2r_priv_bytes_live --export=m2r_lmm_arena_used \
+            --export=m2r_init_library --export=m2r_new_memory_face \
+            --export=m2r_load_char_publish --export=m2r_get_family_name_gen \
+            --export=m2r_done_face \
+            out/ft_w32/*.o -o out/m2_ft_real_w32.wasm
+
+          # 3. Freestanding wasm64 LP64 build of real upstream FreeType 2.13.3
+          FT_W64_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DFT2_BUILD_LIBRARY -I thunk/fastmem-fex/inline/examples/ft_real_config -I "$FT_ROOT/include")
+          clang "${FT_W64_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/ft_real_config/ft_freestanding_libc.c -o out/ft_w64/ft_libc.o
+          for src in src/base/ftinit.c src/base/ftbase.c src/sfnt/sfnt.c src/truetype/truetype.c; do
+            clang "${FT_W64_FLAGS[@]}" -Wno-unused-function -Wno-unused-parameter -c "$FT_ROOT/$src" -o "out/ft_w64/$(basename "$src" .c).o"
+          done
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline/examples/ft_real_config -isystem "$FT_ROOT/include" \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/ft_real_bridge.cpp -o out/ft_w64/ft_real_bridge.o
+          wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=131072 \
+            --export=m2r_ptr_size --export=m2r_long_size \
+            --export=m2r_priv_alloc_count --export=m2r_priv_free_count \
+            --export=m2r_priv_bytes_live --export=m2r_lmm_arena_used \
+            --export=m2r_init_library --export=m2r_new_memory_face \
+            --export=m2r_load_char_publish --export=m2r_get_family_name_gen \
+            --export=m2r_done_face \
+            out/ft_w64/*.o -o out/m2_ft_real_w64.wasm
+
+          ls -lh out/m2_ft_real_w32.wasm out/m2_ft_real_w64.wasm
+          node --check thunk/fastmem-fex/inline/test_m2_freetype_real.mjs
+          node thunk/fastmem-fex/inline/test_m2_freetype_real.mjs \
+            --w32 out/m2_ft_real_w32.wasm \
+            --w64 out/m2_ft_real_w64.wasm \
+            --font "$FONT_TTF" \
+            --oracle out/ft_real_oracle.json \
+            --report out/m2-freetype-real-report.json | tee out/m2-freetype-real-summary.txt
+          cat out/m2-freetype-real-summary.txt >> "$GITHUB_STEP_SUMMARY"
           node --check thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs
           node thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs \
             --input out/fex_thunkgen_bridge_consumer.wasm \

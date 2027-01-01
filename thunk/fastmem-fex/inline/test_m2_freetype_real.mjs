@@ -1,0 +1,389 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/*
+ * Z3_M2_FREETYPE_REAL_CHECK:
+ *   End-to-end parity & Hybrid-MM verification of REAL upstream FreeType 2.13.3
+ *   (FTL license, zero GPL) compiled under:
+ *     1. Native x86-64 (oracle JSON generated from DejaVuSans.ttf in CI)
+ *     2. wasm32 lowered through Z3 #115 emitGuestVAVariants across all 4 variants
+ *        (up64, up64_shared, up32, up32_shared, exact imports=12, dummy_writes=0)
+ *     3. REAL wasm64 LP64 executed inside Node 26 V8 (sizeof(void*)==8, long==8)
+ *
+ *   Verifies:
+ *     - Generated gen_freetype_core.hpp validator prologue executes (finalizer=-9,
+ *       stale epoch=-1, valid epoch=0).
+ *     - Real DejaVuSans.ttf is read from Linux-MM GuestVA via validated page-slices.
+ *     - Hooked FT_Memory executes real FreeType allocations (priv_allocs > 0).
+ *     - ZERO mem0 pointer escape: every pointer field published in Linux-MM
+ *       (FT_Face.family_name, FT_Face.glyph_slot, FT_GlyphSlot.outline,
+ *        FT_Outline.{points,tags,contours}) lies strictly inside [VA_ARENA, +CAP).
+ *     - BIT-EXACT parity against native x86-64 FreeType 2.13.3 on num_glyphs,
+ *       family_name, all 8 FT_Glyph_Metrics fields, advance.{x,y}, outline
+ *       n_contours/n_points/flags, and FNV-1a hashes of points[]/tags[]/contours[]
+ *       for ['A', 'g', 'W', '0', '@']!
+ *     - FT_Done_Face zeroes Linux-MM face header & post-free UAF returns -2.
+ *
+ * Strictly labeled: v8_mock_tlb_only (liveLinuxIntegration: false).
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import {
+  BACKING_RAW_MODULE,
+  DEFAULT_TLB_LAYOUT,
+  RAW_MEM_MODULE,
+  emitGuestVAVariants,
+} from "./guestva_inline_emitter.mjs";
+
+const args = process.argv.slice(2);
+const opt = (k) => { const i = args.indexOf(k); return i < 0 ? undefined : args[i + 1]; };
+const w32Path = opt("--w32");
+const w64Path = opt("--w64");
+const fontPath = opt("--font");
+const oraclePath = opt("--oracle");
+const reportOut = opt("--report");
+if (!w32Path || !fontPath || !oraclePath) {
+  console.error("usage: test_m2_freetype_real.mjs --w32 <w32.wasm> [--w64 <w64.wasm>] --font <font.ttf> --oracle <oracle.json> [--report <json>]");
+  process.exit(2);
+}
+
+const rawW32 = readFileSync(w32Path);
+const fontBytes = readFileSync(fontPath);
+const oracle = JSON.parse(readFileSync(oraclePath, "utf8"));
+const PAGE_MASK = 4095n;
+const DTLB_ENTRIES = 16384;
+const DTLB_MASK = BigInt(DTLB_ENTRIES - 1);
+const INVALID_TAG = 0xffffffffffffffffn;
+const ARENA_CAP = 65536;
+
+function fnv1a32(h, buf, start = 0, len = buf.length) {
+  let x = h >>> 0;
+  for (let i = start; i < start + len; i++) {
+    x ^= buf[i];
+    x = Math.imul(x, 16777619) >>> 0;
+  }
+  return x >>> 0;
+}
+
+function readCstr(readFn, va, maxLen = 128) {
+  const b = readFn(va, maxLen);
+  const z = b.indexOf(0);
+  return Buffer.from(z < 0 ? b : b.subarray(0, z)).toString("utf8");
+}
+
+function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
+  const inArena = (p) => p >= VA_ARENA && p < VA_ARENA + BigInt(ARENA_CAP);
+  const VA_ARGS  = 0x80_a000_0000n;
+  const VA_RET   = 0x80_a010_0000n;
+  const VA_FONT  = 0x80_a100_0000n;
+  const VA_GEN   = 0x80_a030_0000n;
+  const VA_CFACE = 0x80_a040_0000n;
+  const VA_ARENA = 0x80_a200_0000n;
+  const VA_OUT   = 0x80_a060_0000n;
+  const VA_STR   = 0x80_a070_0000n;
+
+  for (const va of [VA_ARGS, VA_RET, VA_GEN, VA_CFACE, VA_OUT, VA_STR]) mapFn(va, 4096);
+  mapFn(VA_FONT, Math.ceil(fontBytes.length / 4096) * 4096);
+  mapFn(VA_ARENA, ARENA_CAP);
+  writeFn(VA_FONT, fontBytes);
+
+  ok(ex.m2r_init_library(VA_OUT) === 0, `${label} init_library ok`);
+  const libH = Buffer.from(readFn(VA_OUT, 8)).readBigUInt64LE(0);
+  ok(libH > 0xffffffffn, `${label} opaque FT_Library handle`);
+
+  const retB = Buffer.alloc(24);
+  retB.writeBigUInt64LE(VA_FONT, 0);
+  retB.writeBigUInt64LE(BigInt(fontBytes.length), 8);
+  retB.writeBigUInt64LE(42n, 16);
+  writeFn(VA_RET, retB);
+
+  const genB = Buffer.alloc(16);
+  genB.writeBigUInt64LE(0n, 0);
+  genB.writeBigUInt64LE(0x401234n, 8);
+  writeFn(VA_GEN, genB);
+
+  const argsB = Buffer.alloc(32);
+  argsB.writeBigUInt64LE(libH, 0);
+  argsB.writeBigUInt64LE(VA_RET, 8);
+  argsB.writeBigUInt64LE(VA_GEN, 16);
+  argsB.writeBigUInt64LE(VA_CFACE, 24);
+  writeFn(VA_ARGS, argsB);
+
+  ok(ex.m2r_new_memory_face(VA_ARGS, 42n, VA_ARENA, ARENA_CAP, VA_OUT, VA_OUT + 8n) === -9,
+    `${label} non-null finalizer=-9`);
+  genB.writeBigUInt64LE(0n, 8);
+  writeFn(VA_GEN, genB);
+  ok(ex.m2r_new_memory_face(VA_ARGS, 43n, VA_ARENA, ARENA_CAP, VA_OUT, VA_OUT + 8n) === -1,
+    `${label} stale epoch=-1`);
+  const nrc = ex.m2r_new_memory_face(VA_ARGS, 42n, VA_ARENA, ARENA_CAP, VA_OUT, VA_OUT + 8n);
+  ok(nrc === 0, `${label} FT_New_Memory_Face ok (rc=${nrc})`);
+
+  const outB = Buffer.from(readFn(VA_OUT, 16));
+  const faceH = outB.readBigUInt64LE(0);
+  const faceVa = outB.readBigUInt64LE(8);
+  ok(faceH > 0xffffffffn && inArena(faceVa), `${label} face handle opaque & faceVa in Linux-MM arena`);
+
+  const faceB = Buffer.from(readFn(faceVa, 24));
+  const numGlyphs = Number(faceB.readBigUInt64LE(0));
+  const nameVa = faceB.readBigUInt64LE(16);
+  ok(inArena(nameVa), `${label} family_name GuestVA inside Linux-MM arena (zero mem0 escape)`);
+  const fam = readCstr(readFn, nameVa, 128);
+  ok(numGlyphs === oracle.num_glyphs, `${label} num_glyphs=${numGlyphs} == oracle ${oracle.num_glyphs}`);
+  ok(fam === oracle.family_name, `${label} family_name='${fam}' == oracle '${oracle.family_name}'`);
+
+  const fnB = Buffer.alloc(24);
+  fnB.writeBigUInt64LE(faceH, 0);
+  fnB.writeBigUInt64LE(VA_STR, 8);
+  fnB.writeUInt32LE(128, 16);
+  writeFn(VA_ARGS, fnB);
+  ok(ex.m2r_get_family_name_gen(faceH, VA_ARGS) === 0 &&
+     readCstr(readFn, VA_STR, 128) === oracle.family_name,
+    `${label} generated FT_Get_Family_Name matches oracle`);
+
+  for (const g of oracle.glyphs) {
+    const lrc = ex.m2r_load_char_publish(faceH, oracle.pixel_size, g.code, VA_ARENA, ARENA_CAP, VA_OUT + 16n);
+    ok(lrc === 0, `${label} load_char('${g.char}') ok (rc=${lrc})`);
+    const slotVa = Buffer.from(readFn(VA_OUT + 16n, 8)).readBigUInt64LE(0);
+    ok(inArena(slotVa), `${label} slotVa in Linux-MM arena`);
+    const slotB = Buffer.from(readFn(slotVa, 88));
+    const m = {
+      width: Number(slotB.readBigInt64LE(0)),
+      height: Number(slotB.readBigInt64LE(8)),
+      horiBearingX: Number(slotB.readBigInt64LE(16)),
+      horiBearingY: Number(slotB.readBigInt64LE(24)),
+      horiAdvance: Number(slotB.readBigInt64LE(32)),
+      vertBearingX: Number(slotB.readBigInt64LE(40)),
+      vertBearingY: Number(slotB.readBigInt64LE(48)),
+      vertAdvance: Number(slotB.readBigInt64LE(56)),
+    };
+    for (const k of Object.keys(g.metrics)) {
+      ok(m[k] === g.metrics[k], `${label} '${g.char}' metrics.${k}=${m[k]} == oracle ${g.metrics[k]}`);
+    }
+    ok(Number(slotB.readBigInt64LE(64)) === g.advance_x &&
+       Number(slotB.readBigInt64LE(72)) === g.advance_y,
+      `${label} '${g.char}' advance matches oracle`);
+    const olVa = slotB.readBigUInt64LE(80);
+    ok(inArena(olVa), `${label} '${g.char}' outlineVa in Linux-MM arena`);
+    const olB = Buffer.from(readFn(olVa, 32));
+    const nCnt = olB.readInt16LE(0);
+    const nPts = olB.readInt16LE(2);
+    const flags = olB.readInt32LE(4);
+    const ptsVa = olB.readBigUInt64LE(8);
+    const tagsVa = olB.readBigUInt64LE(16);
+    const cntsVa = olB.readBigUInt64LE(24);
+    ok(nCnt === g.outline.n_contours && nPts === g.outline.n_points && flags === g.outline.flags,
+      `${label} '${g.char}' outline header matches oracle`);
+    ok(inArena(ptsVa) && inArena(tagsVa) && inArena(cntsVa),
+      `${label} '${g.char}' outline arrays strictly inside Linux-MM arena (zero mem0 escape)`);
+    const ph = fnv1a32(2166136261, readFn(ptsVa, nPts * 16));
+    const th = fnv1a32(2166136261, readFn(tagsVa, nPts));
+    const ch = fnv1a32(2166136261, readFn(cntsVa, nCnt * 2));
+    ok(ph === g.outline.points_fnv32 && th === g.outline.tags_fnv32 && ch === g.outline.contours_fnv32,
+      `${label} '${g.char}' outline geometry FNV-1a exact parity (p=${ph}/${g.outline.points_fnv32} t=${th}/${g.outline.tags_fnv32} c=${ch}/${g.outline.contours_fnv32})`);
+  }
+
+  const privAllocs = ex.m2r_priv_alloc_count();
+  const lmmUsed = ex.m2r_lmm_arena_used();
+  ok(privAllocs > 0 && lmmUsed > 0, `${label} hooked FT_Memory allocs=${privAllocs} lmmUsed=${lmmUsed}`);
+
+  ok(ex.m2r_done_face(faceH) === 0, `${label} done_face ok`);
+  ok(readFn(faceVa, 24).every((v) => v === 0), `${label} Linux-MM face zeroed`);
+  ok(ex.m2r_load_char_publish(faceH, oracle.pixel_size, 65, VA_ARENA, ARENA_CAP, VA_OUT + 16n) === -2,
+    `${label} post-free UAF rejected=-2`);
+  if (dummyWritesFn) ok(dummyWritesFn() === 0, `${label} zero dummy writes`);
+  return { ok: true, privAllocs, lmmUsed };
+}
+
+class MockHost {
+  constructor(isMem64, shared, maxPages) {
+    const opts = isMem64
+      ? { initial: 64n, address: "i64", ...(maxPages ? { maximum: BigInt(maxPages) } : {}), ...(shared ? { shared: true } : {}) }
+      : { initial: 64, ...(maxPages ? { maximum: maxPages } : {}), ...(shared ? { shared: true } : {}) };
+    this.mem = new WebAssembly.Memory(opts);
+    this.tlbR = 64n;
+    this.tlbW = this.tlbR + BigInt(DTLB_ENTRIES * 16);
+    this.nextFrame = this.tlbW + BigInt(DTLB_ENTRIES * 16);
+    this.pages = new Map();
+    this.lastSt = 0;
+    this.dummyWrites = 0;
+    const dv = this.dv();
+    for (let i = 0; i < DTLB_ENTRIES; i++) {
+      dv.setBigUint64(Number(this.tlbR) + i * 16, INVALID_TAG, true);
+      dv.setBigUint64(Number(this.tlbW) + i * 16, INVALID_TAG, true);
+    }
+  }
+  bytes() { return new Uint8Array(this.mem.buffer); }
+  dv() { return new DataView(this.mem.buffer); }
+  mapRange(va, len) {
+    const base = va & ~PAGE_MASK;
+    const nPages = Math.ceil(len / 4096);
+    const startOff = this.nextFrame;
+    this.nextFrame += BigInt(nPages * 4096);
+    this.bytes().fill(0, Number(startOff), Number(startOff) + nPages * 4096);
+    const dv = this.dv();
+    for (let i = 0; i < nPages; i++) {
+      const pva = base + BigInt(i * 4096);
+      const off = startOff + BigInt(i * 4096);
+      this.pages.set(pva, { off, write: true });
+      const vpn = pva >> 12n;
+      const slot = Number(vpn & DTLB_MASK);
+      const add = (off - pva) & 0xffffffffffffffffn;
+      dv.setBigUint64(Number(this.tlbR) + slot * 16, vpn, true);
+      dv.setBigUint64(Number(this.tlbR) + slot * 16 + 8, add, true);
+      dv.setBigUint64(Number(this.tlbW) + slot * 16, vpn, true);
+      dv.setBigUint64(Number(this.tlbW) + slot * 16 + 8, add, true);
+    }
+  }
+  writeBytes(va, data) {
+    const b = this.bytes();
+    for (let i = 0; i < data.length; i++) {
+      const p = this.pages.get((va + BigInt(i)) & ~PAGE_MASK);
+      assert.ok(p, `writeBytes unmapped ${(va + BigInt(i)).toString(16)}`);
+      b[Number(p.off) + Number((va + BigInt(i)) & PAGE_MASK)] = data[i];
+    }
+  }
+  readBytes(va, len) {
+    const out = new Uint8Array(len);
+    const b = this.bytes();
+    for (let i = 0; i < len; i++) {
+      const p = this.pages.get((va + BigInt(i)) & ~PAGE_MASK);
+      assert.ok(p, `readBytes unmapped ${(va + BigInt(i)).toString(16)}`);
+      out[i] = b[Number(p.off) + Number((va + BigInt(i)) & PAGE_MASK)];
+    }
+    return out;
+  }
+  imports() {
+    const fail = (n) => () => { throw new Error(`unexpected slow import ${n}`); };
+    return {
+      kwfex_guestva_backing: { mem: this.mem },
+      kwfex_guestva: {
+        load_u8: (va) => {
+          const pva = BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK;
+          const p = this.pages.get(pva);
+          if (!p) { this.lastSt = 1; return 0; }
+          this.lastSt = 0;
+          return this.bytes()[Number(p.off) + Number(BigInt.asUintN(64, BigInt(va)) & PAGE_MASK)];
+        },
+        load_u16: fail("load_u16"), load_u32: fail("load_u32"), load_u64: fail("load_u64"),
+        store_u8: () => { this.dummyWrites++; throw new Error("dummy store_u8 forbidden!"); },
+        store_u16: fail("store_u16"), store_u32: fail("store_u32"), store_u64: fail("store_u64"),
+        last_status: () => this.lastSt,
+        tlb_r_base: () => this.tlbR,
+        tlb_w_base: () => this.tlbW,
+        tlb_valid: () => 1,
+      },
+    };
+  }
+}
+
+let checks = 0;
+const ok = (c, m) => { assert.ok(c, m); checks++; };
+const variants = [
+  ["up64", { ...DEFAULT_TLB_LAYOUT }, true, false, null],
+  ["up64_shared", { ...DEFAULT_TLB_LAYOUT, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 }, true, true, 128],
+  ["up32", { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32 }, false, false, null],
+  ["up32_shared", { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32, backing_shared: true, backing_min_pages: 64, backing_max_pages: 128 }, false, true, 128],
+];
+const summary = {};
+for (const [label, layout, isMem64, shared, maxPages] of variants) {
+  const { d } = emitGuestVAVariants(rawW32, {
+    tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16,
+  });
+  const mod = new WebAssembly.Module(d.wasm);
+  const fnImports = WebAssembly.Module.imports(mod).filter((i) => i.kind === "function");
+  ok(fnImports.length === 12, `${label} exact 12 imports (got ${fnImports.length})`);
+  ok(!WebAssembly.Module.imports(mod).some((i) => i.module === RAW_MEM_MODULE || i.module === BACKING_RAW_MODULE),
+    `${label} zero leaked raw imports`);
+  const h = new MockHost(isMem64, shared, maxPages);
+  const ex = new WebAssembly.Instance(mod, h.imports()).exports;
+  ok(ex.m2r_ptr_size() === 4 && ex.m2r_long_size() === 4, `${label} wasm32 ABI ptr=4 long=4`);
+  const res = verifyParity(label, ex, (v, n) => h.readBytes(v, n), (v, b) => h.writeBytes(v, b),
+    (v, n) => h.mapRange(v, n), () => h.dummyWrites);
+  summary[label] = { ...res, imports: fnImports.length, dummyWrites: h.dummyWrites };
+}
+
+let wasm64Exec = "skipped";
+if (w64Path) {
+  const rawW64 = readFileSync(w64Path);
+  const w64Mod = new WebAssembly.Module(rawW64);
+  const w64Imports = WebAssembly.Module.imports(w64Mod);
+  const lmm = new Map();
+  const backBuf = new Uint8Array(2 * 1024 * 1024);
+  let nextOff = 0n;
+  const ensurePage = (va) => {
+    const pva = BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK;
+    if (!lmm.has(pva)) { lmm.set(pva, nextOff); nextOff += 4096n; }
+    return lmm.get(pva);
+  };
+  const mapRange = (va, len) => {
+    const n = Math.ceil(len / 4096);
+    for (let i = 0; i < n; i++) ensurePage((va & ~PAGE_MASK) + BigInt(i * 4096));
+  };
+  const readFn = (va, len) => {
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      const cur = va + BigInt(i);
+      out[i] = backBuf[Number(ensurePage(cur & ~PAGE_MASK) + (cur & PAGE_MASK))];
+    }
+    return out;
+  };
+  const writeFn = (va, data) => {
+    for (let i = 0; i < data.length; i++) {
+      const cur = va + BigInt(i);
+      backBuf[Number(ensurePage(cur & ~PAGE_MASK) + (cur & PAGE_MASK))] = data[i];
+    }
+  };
+  let w64Inst;
+  const stubImp = {
+    kwfex_guestva_raw: {
+      preflight_read_span: () => 0,
+      preflight_write_span: () => 0,
+      page_slice_read_span: (va, maxB, outOffPtr) => {
+        const cur = BigInt.asUintN(64, BigInt(va));
+        const off = ensurePage(cur & ~PAGE_MASK) + (cur & PAGE_MASK);
+        new DataView(w64Inst.exports.memory.buffer).setBigUint64(Number(outOffPtr), off, true);
+        return Math.min(Number(maxB), 4096 - Number(cur & PAGE_MASK));
+      },
+      page_slice_write_span: (va, maxB, outOffPtr) => {
+        const cur = BigInt.asUintN(64, BigInt(va));
+        const off = ensurePage(cur & ~PAGE_MASK) + (cur & PAGE_MASK);
+        new DataView(w64Inst.exports.memory.buffer).setBigUint64(Number(outOffPtr), off, true);
+        return Math.min(Number(maxB), 4096 - Number(cur & PAGE_MASK));
+      },
+    },
+    kwfex_backing_raw: {
+      copy_b2p: (dst, srcOff, n) => {
+        new Uint8Array(w64Inst.exports.memory.buffer)
+          .set(backBuf.subarray(Number(srcOff), Number(srcOff) + Number(n)), Number(dst));
+      },
+      copy_p2b: (dstOff, src, n) => {
+        backBuf.set(new Uint8Array(w64Inst.exports.memory.buffer)
+          .subarray(Number(src), Number(src) + Number(n)), Number(dstOff));
+      },
+    },
+  };
+  w64Inst = new WebAssembly.Instance(w64Mod, stubImp);
+  const w64Ex = w64Inst.exports;
+  ok(w64Ex.m2r_ptr_size() === 8 && w64Ex.m2r_long_size() === 8,
+    `wasm64 LP64 runtime ptr=${w64Ex.m2r_ptr_size()} long=${w64Ex.m2r_long_size()}`);
+  verifyParity("wasm64", w64Ex, readFn, writeFn, mapRange, null);
+  wasm64Exec = `PASS(imports=${w64Imports.length},ptr=8,long=8,native_parity=exact)`;
+}
+
+const report = {
+  schema: "kwfex-z3-m2-freetype-real-report/v1",
+  evidenceLabel: "v8_mock_tlb_only",
+  liveLinuxIntegration: false,
+  freetypeVersion: oracle.freetype_version,
+  font: oracle.family_name,
+  numGlyphs: oracle.num_glyphs,
+  glyphsChecked: oracle.glyphs.map((g) => g.char),
+  checks,
+  variants: summary,
+  wasm64Exec,
+};
+if (reportOut) {
+  mkdirSync(dirname(reportOut), { recursive: true });
+  writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
+}
+console.log(`PASS [Z3_M2_FREETYPE_REAL_CHECK] ft=${oracle.freetype_version} font='${oracle.family_name}' num_glyphs=${oracle.num_glyphs} glyphs=${oracle.glyphs.map((g) => g.char).join("")} checks=${checks} variants=up64,up64_shared,up32,up32_shared imports=12 dummy_writes=0 native_x86_64_parity=exact zero_mem0_escape=true wasm64_exec=${wasm64Exec}`);
