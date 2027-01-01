@@ -1078,6 +1078,7 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
   assert.equal(body.exports.m2r_long_size(), 8,
     'M2 FreeType module long size is not LP64');
   for (const name of ['m2r_init_library', 'm2r_new_memory_face',
+    'm2r_load_char_publish',
     'm2r_publish_full_x86_slot', 'm2r_render_glyph_publish',
     'm2r_done_face'])
     assert.equal(typeof body.exports[name], 'function',

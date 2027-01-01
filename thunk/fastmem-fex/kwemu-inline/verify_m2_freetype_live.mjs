@@ -58,13 +58,13 @@ assert.equal(guest.bitmap_sha256, nativeBitmapSha256,
 const actionPrefix = 'KWFEX_M2_FREETYPE_HOST_ACTION profile=up64 ';
 const actions = guestLog.split(/\r?\n/).filter((line) => line.startsWith(actionPrefix))
   .map((line) => JSON.parse(line.slice(actionPrefix.length)));
-assert.equal(actions.length, 5, 'expected the five KFT1 lifecycle calls');
-assert.deepEqual(actions.map((item) => item.op), [1, 2, 5, 4, 6]);
+assert.equal(actions.length, 6, 'expected the six KFT1 lifecycle calls');
+assert.deepEqual(actions.map((item) => item.op), [1, 2, 3, 5, 4, 6]);
 assert.ok(actions.every((item) => item.accepted === true && item.status === 0),
   'a KFT1 FreeType lifecycle call failed');
 assert.ok(actions.every((item) => item.residentInstanceCreates === 1),
   'FreeType was not kept in one resident Wasm instance');
-assert.deepEqual(actions.map((item) => item.residentInstanceReuses), [0, 1, 2, 3, 4]);
+assert.deepEqual(actions.map((item) => item.residentInstanceReuses), [0, 1, 2, 3, 4, 5]);
 assert.ok(BigInt(actions.at(-1).pageSliceReadCalls) > 0n,
   'FreeType never read font/object bytes through checked GuestVA page spans');
 assert.ok(BigInt(actions.at(-1).pageSliceWriteCalls) > 0n,
@@ -82,12 +82,12 @@ assert.ok(summaryLine, 'M2 FreeType host summary is missing');
 const summaryPayload = summaryLine.slice(summaryPrefix.length);
 const summary = JSON.parse(summaryPayload.slice(summaryPayload.indexOf('{'),
   summaryPayload.lastIndexOf('}') + 1));
-assert.equal(summary.dispatches, 5);
-assert.equal(summary.completed, 5);
+assert.equal(summary.dispatches, 6);
+assert.equal(summary.completed, 6);
 assert.equal(summary.rejected, 0);
 assert.equal(summary.residentInstanceCreates, 1);
-assert.equal(summary.residentInstanceReuses, 4);
-assert.equal(summary.requestBytes, 5 * 128);
+assert.equal(summary.residentInstanceReuses, 5);
+assert.equal(summary.requestBytes, 6 * 128);
 assert.equal(summary.pageSliceFailures, 0);
 assert.equal(summary.kernelResolverFaults, 0);
 assert.ok(BigInt(summary.pageSliceReadCalls) > 0n);

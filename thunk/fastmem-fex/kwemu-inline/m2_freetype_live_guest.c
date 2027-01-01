@@ -27,6 +27,7 @@
 enum {
 	M2_FT_INIT_LIBRARY = 1,
 	M2_FT_NEW_MEMORY_FACE = 2,
+	M2_FT_LOAD_CHAR_PUBLISH = 3,
 	M2_FT_RENDER_GLYPH = 4,
 	M2_FT_PUBLISH_FULL_X86_SLOT = 5,
 	M2_FT_DONE_FACE = 6,
@@ -58,7 +59,7 @@ struct __attribute__((packed)) m2_freetype_req_v1 {
 struct __attribute__((packed)) m2_new_face_ret_v1 {
 	uint64_t font_va;
 	uint64_t font_size;
-	int64_t face_index;
+	int64_t epoch;
 };
 
 struct __attribute__((packed)) m2_new_face_generic_v1 {
@@ -89,6 +90,8 @@ _Static_assert(sizeof(struct m2_freetype_req_v1) == 128,
 	       "KFT1 request size");
 _Static_assert(sizeof(struct m2_new_face_args_v1) == 32,
 	       "FreeType packed new-face arguments");
+_Static_assert(offsetof(struct m2_new_face_ret_v1, epoch) == 16,
+	       "FreeType retained-font epoch @ 16");
 _Static_assert(sizeof(struct m2_bitmap_meta_v1) == 40,
 	       "FreeType rendered bitmap metadata");
 
@@ -232,7 +235,8 @@ int main(void)
 	struct m2_new_face_ret_v1 face_ret = {
 		.font_va = (uint64_t)(uintptr_t)font,
 		.font_size = font_size,
-		.face_index = 0,
+		/* The generated KFT1 validator matches this to request.epoch. */
+		.epoch = 1,
 	};
 	struct m2_new_face_generic_v1 generic = {0};
 	struct m2_new_face_args_v1 packed_args = {
@@ -250,6 +254,16 @@ int main(void)
 	status = m2_transport(&request, (uint64_t)(uintptr_t)&packed_args);
 	if (status != 0 || status_out != 0 || face_handle == 0 || face_va == 0)
 		return stop_with_error("new_memory_face", status, 0, font, arena);
+
+	request.op = M2_FT_LOAD_CHAR_PUBLISH;
+	request.face_handle = face_handle;
+	request.pixel_size = 32;
+	request.char_code = 'A';
+	request.out_slot_va_slot = (uint64_t)(uintptr_t)&slot_va;
+	status_out = UINT32_MAX;
+	status = m2_transport(&request, 0);
+	if (status != 0 || status_out != 0 || slot_va == 0)
+		return stop_with_error("load_char_publish", status, 0, font, arena);
 
 	request.op = M2_FT_PUBLISH_FULL_X86_SLOT;
 	request.face_handle = face_handle;
