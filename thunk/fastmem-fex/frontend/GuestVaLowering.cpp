@@ -3507,14 +3507,18 @@ void defineGuestWideCopyGuard(Module &M) {
   };
   CheckSliceSymbol("__kwfex_auto_page_slice_read_span", "page_slice_read_span");
   CheckSliceSymbol("__kwfex_auto_page_slice_write_span", "page_slice_write_span");
-  FunctionCallee Read = addWasmImport(M, "__kwfex_auto_page_slice_read_span",
-      "kwfex_guestva_raw", "page_slice_read_span", SliceTy);
-  FunctionCallee Write = addWasmImport(M, "__kwfex_auto_page_slice_write_span",
-      "kwfex_guestva_raw", "page_slice_write_span", SliceTy);
+  Function *Read = M.getFunction("__kwfex_auto_page_slice_read_span");
+  Function *Write = M.getFunction("__kwfex_auto_page_slice_write_span");
   F->setLinkage(GlobalValue::InternalLinkage);
   F->setDSOLocal(true);
   F->setAttributes(AttributeList());
   BasicBlock *Entry = BasicBlock::Create(C, "entry", F);
+  // Checked scalar builds do not provide the page-slice ABI. The guard
+  // must never add imports or grant a wide access in those builds.
+  if (!Read || !Write) {
+    IRBuilder<>(Entry).CreateRet(ConstantInt::get(I32, 0));
+    return;
+  }
   BasicBlock *ReadCheck = BasicBlock::Create(C, "read.check", F);
   BasicBlock *WriteCheck = BasicBlock::Create(C, "write.check", F);
   BasicBlock *ReadAgain = BasicBlock::Create(C, "read.again", F);
