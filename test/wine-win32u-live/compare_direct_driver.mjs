@@ -82,8 +82,8 @@ const halt = arm => {
   return e;
 };
 const halts = { v_stock: halt("v_stock") }, evidence = {}, timings = {}, atlasTimings = {};
-for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "selective_a", "selective_b",
-  "linked_b", "capture_b", "direct_b", "kdf1_b", "kpf1_b"]) {
+for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "reuse_a", "selective_a", "selective_b",
+  "reuse_b", "linked_b", "capture_b", "direct_b", "kdf1_b", "kpf1_b"]) {
   halts[arm] = halt(arm);
   assert.doesNotMatch(text(arm + ".log"), /KDF1_LIVE_(COMMIT|PF|ERROR)|KDF1 dispatch failed|KPF1 timing dispatch failed/);
   const stats = JSON.parse(text(arm + "-stats.json"));
@@ -92,11 +92,15 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "sel
   assert(stats.commits + stats.primitiveCalls >= 1088, arm + " total commits");
   const accepted = guestCounters(arm), stderr = text(arm + "-stderr.txt");
   const isLinked = arm.startsWith("linked_");
+  const isReuse = arm.startsWith("reuse_");
   const isSelective = arm.startsWith("selective_");
-  const isCapture = isLinked || arm.startsWith("capture_");
-  assert(Number.isSafeInteger(stats.linkedCalls) && (isSelective ? stats.linkedCalls === 142 : isLinked
+  const isCapture = isLinked || isReuse || arm.startsWith("capture_");
+  assert(Number.isSafeInteger(stats.linkedCalls) && (isSelective ? stats.linkedCalls === 142 : (isLinked || isReuse)
     ? stats.linkedCalls >= 1094 && stats.capturedCalls - stats.linkedCalls >= 136
     : stats.linkedCalls === 0), arm + " Wasm link coverage " + stats.linkedCalls);
+  assert(Number.isSafeInteger(stats.reusedCalls) &&
+    (isReuse ? stats.reusedCalls === stats.linkedCalls : stats.reusedCalls === 0),
+    arm + " Wasm reuse coverage " + stats.reusedCalls);
   const isDirect = isCapture || isSelective || arm.startsWith("direct_");
   // Offset and atlas cases run after all QPC samples.
   assert.equal((text(arm + "-stdout.txt").match(/^KDF1_SOURCE_OFFSET_PE_PASS count=2\r?$/gm) ?? []).length, 1, arm);
@@ -132,7 +136,8 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "sel
     assert(stats.commits >= 1230 && Math.max(...accepted) >= 136, arm + " remaining M1 coverage");
   }
   evidence[arm] = { kdf1Commits: stats.commits, m1PrimitiveCalls: stats.primitiveCalls, totalCommits: stats.commits + stats.primitiveCalls,
-    linkedCalls: stats.linkedCalls, capturedCalls: stats.capturedCalls, sourceOffsetCalls: offsets[0] ?? 0, blendOffsetCalls: blends[0] ?? 0,
+    linkedCalls: stats.linkedCalls, reusedCalls: stats.reusedCalls, capturedCalls: stats.capturedCalls,
+    sourceOffsetCalls: offsets[0] ?? 0, blendOffsetCalls: blends[0] ?? 0,
     independentSourceCalls: geometry[0] ?? 0, m1GuestAccepted: accepted,
     direct: isDirect ? directCounters(arm, stderr, isSelective) : null };
   timings[arm] = samples(arm);
@@ -146,12 +151,16 @@ const rows = keys.map(key => {
   const ms = Object.fromEntries(Object.entries(timings).map(([arm, map]) => [arm, map.get(key).qpc_ms]));
   const samplesMs = Object.fromEntries(Object.entries(timings).map(([arm, map]) => [arm, map.get(key).samples]));
   const speedupAB = ms.kdf1_a / ms.direct_a, speedupBA = ms.kdf1_b / ms.direct_b;
-  return { key, sha256: stock.get(key).dst_sha256, stockMs: stock.get(key).qpc_ms, ms, samplesMs, speedupAB, speedupBA,
+  const stockMs = stock.get(key).qpc_ms;
+  return { key, sha256: stock.get(key).dst_sha256, stockMs, stockSamplesMs: stock.get(key).samples, ms, samplesMs, speedupAB, speedupBA,
     primitiveOverDirectAB: ms.kpf1_a / ms.direct_a, primitiveOverDirectBA: ms.kpf1_b / ms.direct_b,
     directOverCaptureAB: ms.direct_a / ms.capture_a, directOverCaptureBA: ms.direct_b / ms.capture_b,
     primitiveOverCaptureAB: ms.kpf1_a / ms.capture_a, primitiveOverCaptureBA: ms.kpf1_b / ms.capture_b,
     captureOverLinkedAB: ms.capture_a / ms.linked_a, captureOverLinkedBA: ms.capture_b / ms.linked_b,
     primitiveOverLinkedAB: ms.kpf1_a / ms.linked_a, primitiveOverLinkedBA: ms.kpf1_b / ms.linked_b,
+    linkedOverReuseAB: ms.linked_a / ms.reuse_a, linkedOverReuseBA: ms.linked_b / ms.reuse_b,
+    primitiveOverReuseAB: ms.kpf1_a / ms.reuse_a, primitiveOverReuseBA: ms.kpf1_b / ms.reuse_b,
+    stockOverReuseAB: stockMs / ms.reuse_a, stockOverReuseBA: stockMs / ms.reuse_b,
     primitiveOverSelectiveAB: ms.kpf1_a / ms.selective_a, primitiveOverSelectiveBA: ms.kpf1_b / ms.selective_b,
     linkedOverSelectiveAB: ms.linked_a / ms.selective_a, linkedOverSelectiveBA: ms.linked_b / ms.selective_b,
     directSlowerAB: speedupAB < 1, directSlowerBA: speedupBA < 1 };
@@ -165,6 +174,9 @@ const atlasRows = atlasOps.map(op => {
     primitiveOverDirectAB: ms.kpf1_a / ms.direct_a, primitiveOverDirectBA: ms.kpf1_b / ms.direct_b,
     primitiveOverCaptureAB: ms.kpf1_a / ms.capture_a, primitiveOverCaptureBA: ms.kpf1_b / ms.capture_b,
     primitiveOverLinkedAB: ms.kpf1_a / ms.linked_a, primitiveOverLinkedBA: ms.kpf1_b / ms.linked_b,
+    linkedOverReuseAB: ms.linked_a / ms.reuse_a, linkedOverReuseBA: ms.linked_b / ms.reuse_b,
+    primitiveOverReuseAB: ms.kpf1_a / ms.reuse_a, primitiveOverReuseBA: ms.kpf1_b / ms.reuse_b,
+    stockOverReuseAB: stockMs / ms.reuse_a, stockOverReuseBA: stockMs / ms.reuse_b,
     primitiveOverSelectiveAB: ms.kpf1_a / ms.selective_a, primitiveOverSelectiveBA: ms.kpf1_b / ms.selective_b,
     linkedOverSelectiveAB: ms.linked_a / ms.selective_a, linkedOverSelectiveBA: ms.linked_b / ms.selective_b,
     stockOverPrimitiveAB: stockMs / ms.kpf1_a, stockOverPrimitiveBA: stockMs / ms.kpf1_b,

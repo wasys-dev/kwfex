@@ -31,10 +31,12 @@ const c1Bytes = readFileSync(process.env.KDF1_C1_WASM);
 let phase = "startup";
 let captureBase = 0;
 let linkedBase = 0;
+let reusedBase = 0;
 const capturePlans = timingOnly && process.env.KDF1_CAPTURE_PLANS === "1";
 const driver = createKdf1LinuxDispatch({
   capturePlans, localRects: capturePlans,
   linkSingle: timingOnly && process.env.KDF1_LINK_SINGLE === "1",
+  reuseSingle: timingOnly && process.env.KDF1_REUSE_SINGLE === "1",
   driverBytes: readFileSync(process.env.KDF1_DRIVER_WASM), c1Bytes,
   c1Sha: createHash("sha256").update(c1Bytes).digest("hex"),
   createMultiOpResidentDispatcher,
@@ -86,12 +88,15 @@ globalThis.__kwfexFastmemHost = {
         commits = primitiveCalls = 0;
         captureBase = driver.captureCount();
         linkedBase = driver.linkedCount();
+        reusedBase = driver.reusedCount();
       }
     },
     snapshotAndReset(label, path) {
       const capturedCalls = driver.captureCount() - captureBase;
       const linkedCalls = driver.linkedCount() - linkedBase;
-      writeFileSync(path, JSON.stringify({ label, commits, primitiveCalls, capturedCalls, linkedCalls }));
+      const reusedCalls = driver.reusedCount() - reusedBase;
+      writeFileSync(path, JSON.stringify({ label, commits, primitiveCalls, capturedCalls, linkedCalls, reusedCalls }));
+      reusedBase += reusedCalls;
       linkedBase += linkedCalls;
       captureBase += capturedCalls;
       commits = primitiveCalls = 0;
