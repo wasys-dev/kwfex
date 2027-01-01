@@ -19,13 +19,18 @@ for file in "$ft/include/ft2build.h" "$dso/stock/libfreetype.so.6" "$dso/stream/
             "$here/m2_freetype_hb_client.c" "$here/m2_freetype_file_init.c"; do
   [[ -f $file ]] || { echo "missing input: $file" >&2; exit 2; }
 done
-stream_window=0
+stream_variants=(stream)
 if [[ ${KWFEX_BUILD_FT_WINDOW:-0} == 1 && ${KWFEX_BUILD_FT_STREAM:-0} == 1 ]]; then
-  stream_window=1
-  [[ -f $dso/stream-window/libfreetype.so.6 ]] || {
-    echo "missing input: $dso/stream-window/libfreetype.so.6" >&2; exit 2;
-  }
+  stream_variants+=(stream-window)
+  if [[ ${KWFEX_BUILD_FT_COMBINED:-0} == 1 ]]; then
+    stream_variants+=(stream-combined stream-sparse)
+  fi
 fi
+for variant in "${stream_variants[@]}"; do
+  [[ -f $dso/$variant/libfreetype.so.6 ]] || {
+    echo "missing input: $dso/$variant/libfreetype.so.6" >&2; exit 2;
+  }
+done
 for compiler in gcc g++; do
   case "$("$compiler" -dumpmachine)" in
     x86_64*-linux*) ;;
@@ -125,19 +130,24 @@ nm -D --undefined-only "$work/hb-client" | \
   awk '$NF ~ /^FT_/ {sub(/@.*/, "", $NF); print $NF}' | sort -u > "$work/imported-ft"
 nm -D --defined-only "$dso/stream/libfreetype.so.6" | \
   awk '{sub(/@.*/, "", $NF); print $NF}' | sort -u > "$work/stream-exports"
-if (( stream_window )); then
-  check_elf "$dso/stream-window/libfreetype.so.6" 'DYN ('
-  soname=$(readelf -d "$dso/stream-window/libfreetype.so.6" | awk -F'[][]' '/\(SONAME\)/ {print $2}')
-  [[ $soname == libfreetype.so.6 ]] || { echo "unexpected stream-window FreeType SONAME: $soname" >&2; exit 1; }
-  nm -D --defined-only "$dso/stream-window/libfreetype.so.6" | \
-    awk '{sub(/@.*/, "", $NF); print $NF}' | sort -u > "$work/stream-window-exports"
-  comm -23 "$work/imported-ft" "$work/stream-window-exports" > "$work/missing-stream-window-exports"
-  if [[ -s $work/missing-stream-window-exports ]]; then
-    echo 'Missing HarfBuzz face imports in the stream-window DSO:' >&2
-    cat "$work/missing-stream-window-exports" >&2
+for variant in "${stream_variants[@]}"; do
+  [[ $variant != stream ]] || continue
+  lib=$dso/$variant/libfreetype.so.6
+  check_elf "$lib" 'DYN ('
+  soname=$(readelf -d "$lib" | awk -F'[][]' '/\(SONAME\)/ {print $2}')
+  [[ $soname == libfreetype.so.6 ]] || { echo "unexpected $variant FreeType SONAME: $soname" >&2; exit 1; }
+  nm -D --defined-only "$lib" | \
+    awk '{sub(/@.*/, "", $NF); print $NF}' | sort -u > "$work/$variant-exports"
+  if ! cmp -s "$work/stream-exports" "$work/$variant-exports"; then
+    echo "FreeType export mismatch: stream and $variant" >&2; exit 1
+  fi
+  comm -23 "$work/imported-ft" "$work/$variant-exports" > "$work/missing-$variant-exports"
+  if [[ -s $work/missing-$variant-exports ]]; then
+    echo "Missing HarfBuzz face imports in the $variant DSO:" >&2
+    cat "$work/missing-$variant-exports" >&2
     exit 1
   fi
-fi
+done
 # The client uses the face lifecycle and rendering APIs; the direct adapter
 # adds only the face reference and table access APIs. Unexpected imports can
 # retain an unwanted backend or static initializer, so audit those too.
@@ -205,14 +215,15 @@ if [[ -s $work/font-missing ]]; then
   cat "$work/font-missing" >&2
   exit 1
 fi
-if (( stream_window )); then
-  comm -23 "$work/font-imports" "$work/stream-window-exports" > "$work/font-window-missing"
-  if [[ -s $work/font-window-missing ]]; then
-    echo 'Missing hb-ft font imports in the stream-window DSO:' >&2
-    cat "$work/font-window-missing" >&2
+for variant in "${stream_variants[@]}"; do
+  [[ $variant != stream ]] || continue
+  comm -23 "$work/font-imports" "$work/$variant-exports" > "$work/font-$variant-missing"
+  if [[ -s $work/font-$variant-missing ]]; then
+    echo "Missing hb-ft font imports in the $variant DSO:" >&2
+    cat "$work/font-$variant-missing" >&2
     exit 1
   fi
-fi
+done
 for sym in FT_Get_Advance FT_Get_Glyph_Name FT_Get_Name_Index FT_Face_GetCharVariantIndex FT_Outline_Decompose; do
   grep -Fxq "$sym" "$work/font-imports" || { echo "hb-ft font missing $sym" >&2; exit 1; }
 done

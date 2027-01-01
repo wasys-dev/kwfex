@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-// Preserve both real boot orders when comparing the three providers.
-const arms = ['stock', 'thunk', 'window', 'window-ba', 'thunk-ba', 'stock-ba'];
+// Preserve both real boot orders when comparing the five providers.
+const arms = ['stock', 'thunk', 'window', 'combined', 'sparse', 'sparse-ba', 'combined-ba', 'window-ba', 'thunk-ba', 'stock-ba'];
 const measurements = {}, calls = {};
 let reference, provider;
 for (const arm of arms) {
@@ -21,8 +21,10 @@ for (const arm of arms) {
     [2, 2, 10, [2048, 2048], [4, 11]]);
   assert.deepEqual([r.nameRoundTrips, r.variationMissing, r.advanceChecks], [1, true, 4]);
   assert.deepEqual([r.shapePairs, r.shapeWarmups], [8, 1], arm + ': shape workload');
-  assert(Array.isArray(r.shapeNs) && r.shapeNs.length === 5 &&
-    r.shapeNs.every(n => Number.isSafeInteger(n) && n > 0), arm + ': shape samples');
+  for (const key of ['shapeNs', 'reusedFontNs']) {
+    assert(Array.isArray(r[key]) && r[key].length === 5 &&
+      r[key].every(n => Number.isSafeInteger(n) && n > 0), arm + ': ' + key + ' samples');
+  }
   assert(Number.isInteger(r.nameGlyph) && r.nameGlyph > 0);
   assert.equal(r.advances26_6.length, 4);
   assert(r.advances26_6.every(v => Number.isSafeInteger(v) && v > 0));
@@ -40,11 +42,12 @@ for (const arm of arms) {
   assert.equal(r.drawCounts[0], r.drawCounts[3], arm + ': closed contours');
   // Samples vary by boot. All other output, including the A/g outline draw
   // callbacks and the shape and pixel hashes, must match stock exactly.
-  const { shapeNs, ...identity } = r;
+  const { shapeNs, reusedFontNs, ...identity } = r;
   reference ??= identity;
   assert.deepEqual(identity, reference, arm + ': hb-ft result parity');
-  const medianNs = [...shapeNs].sort((a, b) => a - b)[2];
-  measurements[arm] = { shapeNs, medianNs };
+  const median = values => [...values].sort((a, b) => a - b)[2];
+  measurements[arm] = { shapeNs, reusedFontNs, shapeMedianNs: median(shapeNs),
+    reusedFontMedianNs: median(reusedFontNs) };
   if (kind === 'stock') {
     assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_HOST_SUMMARY/);
     continue;
@@ -62,30 +65,53 @@ for (const arm of arms) {
   assert.equal(h.slotRenders, r.rounds * (r.glyphCounts[0] + r.glyphCounts[1]));
   // Two rounds of A/g outline draws load four extra glyphs without rendering.
   assert(h.outlineGlyphs >= h.slotRenders + 4, arm + ': additional outline loads');
-  // The baseline must issue scalar advances for hb-ft, beyond the four
-  // explicit probes. The window must actually return multi-value requests.
+  // The baseline must issue scalar advances beyond the four explicit probes.
+  // The window returns multiple values; sparse caches exact scalar results.
   assert(Number.isSafeInteger(h.advanceQueries) && h.advanceQueries > 0);
   assert(Number.isSafeInteger(h.advanceValues));
-  if (kind === 'thunk') {
-    assert(h.advanceQueries > r.advanceChecks && h.advanceValues === h.advanceQueries,
-      arm + ': scalar advance baseline');
+  assert(Number.isSafeInteger(h.charIndexQueries) && h.charIndexQueries > 0,
+    arm + ': character index queries');
+  if (kind === 'thunk' || kind === 'sparse') {
+    assert.equal(h.advanceValues, h.advanceQueries, arm + ': scalar advances');
+    if (kind === 'thunk') assert(h.advanceQueries > r.advanceChecks, arm + ': scalar advance baseline');
   } else {
     assert(h.advanceValues > h.advanceQueries, arm + ': multi-value advances');
   }
   assert(h.glyphNameQueries > 0 && h.nameIndexQueries > 0 && h.charVariantQueries > 0);
   calls[arm] = { glyphNames: h.glyphNameQueries, nameIndices: h.nameIndexQueries,
-    variants: h.charVariantQueries, advanceQueries: h.advanceQueries, advanceValues: h.advanceValues,
+    variants: h.charVariantQueries, charIndexQueries: h.charIndexQueries,
+    advanceQueries: h.advanceQueries, advanceValues: h.advanceValues,
     rendered: h.slotRenders, outlineGlyphs: h.outlineGlyphs, resumedFaults: h.resumedAttempts };
 }
 
 const orders = {};
-for (const [order, suffix] of [['stock-thunk-window', ''], ['window-thunk-stock', '-ba']]) {
-  const stock = measurements['stock' + suffix].medianNs;
-  const thunk = measurements['thunk' + suffix].medianNs;
-  const window = measurements['window' + suffix].medianNs;
-  orders[order] = { medianNs: { stock, thunk, window },
-    ratios: { stockOverThunk: stock / thunk, stockOverWindow: stock / window,
-      thunkOverWindow: thunk / window } };
+for (const [order, suffix] of [['stock-thunk-window-combined-sparse', ''],
+  ['sparse-combined-window-thunk-stock', '-ba']]) {
+  const windowQueries = calls['window' + suffix].charIndexQueries;
+  const combinedQueries = calls['combined' + suffix].charIndexQueries;
+  assert(combinedQueries < windowQueries, order + ': combined must reduce character index queries');
+  const sparseCalls = calls['sparse' + suffix];
+  const thunkCalls = calls['thunk' + suffix];
+  assert.equal(sparseCalls.charIndexQueries, combinedQueries, order + ': same character index workload');
+  assert(sparseCalls.advanceQueries < thunkCalls.advanceQueries, order + ': sparse must reduce advance queries');
+  const phases = {};
+  for (const phase of ['shapeMedianNs', 'reusedFontMedianNs']) {
+    const stock = measurements['stock' + suffix][phase];
+    const thunk = measurements['thunk' + suffix][phase];
+    const window = measurements['window' + suffix][phase];
+    const combined = measurements['combined' + suffix][phase];
+    const sparse = measurements['sparse' + suffix][phase];
+    phases[phase] = { medianNs: { stock, thunk, window, combined, sparse },
+      ratios: { stockOverThunk: stock / thunk, stockOverWindow: stock / window,
+        stockOverCombined: stock / combined, stockOverSparse: stock / sparse,
+        thunkOverWindow: thunk / window, thunkOverCombined: thunk / combined,
+        thunkOverSparse: thunk / sparse, windowOverCombined: window / combined,
+        windowOverSparse: window / sparse, combinedOverSparse: combined / sparse } };
+  }
+  orders[order] = { phases, charIndexQueries: { window: windowQueries, combined: combinedQueries,
+    sparse: sparseCalls.charIndexQueries, saved: windowQueries - combinedQueries },
+    advanceQueries: { thunk: thunkCalls.advanceQueries, combined: calls['combined' + suffix].advanceQueries,
+      sparse: sparseCalls.advanceQueries } };
 }
-console.log(JSON.stringify({ scope: 'UP64 HarfBuzz hb-ft shaping only, 8 pairs per sample; drawing and rasterization excluded',
+console.log(JSON.stringify({ scope: 'UP64 HarfBuzz hb-ft shaping only, 8 pairs per sample; reused font reported separately; drawing and rasterization excluded',
   boots: arms.length, shapeWarmups: 1, result: reference, measurements, calls, orders }));

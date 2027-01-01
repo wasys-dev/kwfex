@@ -93,6 +93,14 @@ fi
 if [[ ${KWFEX_BUILD_FT_WINDOW:-0} == 1 && ${KWFEX_BUILD_FT_STREAM:-0} == 1 ]]; then
   build_thunk "$out/stream-window" -DM2_FT_STREAM=1 -DM2_FT_ADVANCE_WINDOW=1
   thunk_dirs+=("$out/stream-window")
+  if [[ ${KWFEX_BUILD_FT_COMBINED:-0} == 1 ]]; then
+    build_thunk "$out/stream-combined" -DM2_FT_STREAM=1 -DM2_FT_ADVANCE_WINDOW=1 \
+      -DM2_FT_INDEX_CACHE=1 -DM2_FT_INDEX_MEMO=1 -DM2_FT_INDEX_PROBE=1
+    thunk_dirs+=("$out/stream-combined")
+    build_thunk "$out/stream-sparse" -DM2_FT_STREAM=1 -DM2_FT_ADVANCE_SPARSE=1 \
+      -DM2_FT_INDEX_CACHE=1 -DM2_FT_INDEX_MEMO=1 -DM2_FT_INDEX_PROBE=1
+    thunk_dirs+=("$out/stream-sparse")
+  fi
 fi
 # Compare every enabled variant, including stream when index variants are off.
 for ((i = 0; i < ${#thunk_dirs[@]}; ++i)); do
@@ -193,4 +201,8 @@ if [[ ${KWFEX_BUILD_FT_STREAM:-0} == 1 ]]; then
 fi
 if [[ ${KWFEX_BUILD_FT_WINDOW:-0} == 1 && ${KWFEX_BUILD_FT_STREAM:-0} == 1 ]]; then
   echo "M2_FT_DSO_STREAM_WINDOW=PASS out=$out stream-window=stream-window/libfreetype.so.6"
+  if [[ ${KWFEX_BUILD_FT_COMBINED:-0} == 1 ]]; then
+    echo "M2_FT_DSO_STREAM_COMBINED=PASS out=$out stream-combined=stream-combined/libfreetype.so.6"
+    echo "M2_FT_DSO_STREAM_SPARSE=PASS out=$out stream-sparse=stream-sparse/libfreetype.so.6"
+  fi
 fi

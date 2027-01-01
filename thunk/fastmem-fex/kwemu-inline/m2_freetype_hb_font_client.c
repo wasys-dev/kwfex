@@ -172,25 +172,29 @@ static int shape_matches(hb_buffer_t *buf, const struct result *expected)
 	return hash == expected->shape_hash;
 }
 
-static int measure_shapes(FT_Face face, const struct result expected[2], uint64_t samples[SHAPE_ROUNDS])
+static int measure_shapes(FT_Face face, hb_font_t *reused_font, const struct result expected[2],
+			  uint64_t samples[SHAPE_ROUNDS])
 {
 	for (unsigned r = 0; r < SHAPE_WARMUPS + SHAPE_ROUNDS; ++r) {
 		hb_buffer_t *buffers[SHAPE_PAIRS][2] = {{NULL}};
 		uint64_t begin = 0, end = 0;
 		int ok = 0;
-		/* Fonts are created and destroyed inside the clock interval. Keep the
-		 * shaped buffers for validation and destruction after the clock stops. */
+		/* Keep shaped buffers for validation and destruction after the clock
+		 * stops. In the fresh-font case font lifetime is inside the interval. */
 		if (r >= SHAPE_WARMUPS && !monotonic_ns(&begin)) goto cleanup;
 		for (unsigned p = 0; p < SHAPE_PAIRS; ++p) {
-			hb_font_t *font = hb_ft_font_create_referenced(face);
-			if (font == hb_font_get_empty() || hb_ft_font_get_ft_face(font) != face) {
-				hb_font_destroy(font);
-				goto cleanup;
+			hb_font_t *font = reused_font;
+			if (!font) {
+				font = hb_ft_font_create_referenced(face);
+				if (font == hb_font_get_empty() || hb_ft_font_get_ft_face(font) != face) {
+					hb_font_destroy(font);
+					goto cleanup;
+				}
+				hb_ft_font_set_load_flags(font, load_flags);
 			}
-			hb_ft_font_set_load_flags(font, load_flags);
 			buffers[p][0] = shape_buffer(font, "office", 1);
 			if (buffers[p][0]) buffers[p][1] = shape_buffer(font, arabic, 0);
-			hb_font_destroy(font);
+			if (!reused_font) hb_font_destroy(font);
 			if (!buffers[p][0] || !buffers[p][1]) goto cleanup;
 		}
 		if (r >= SHAPE_WARMUPS) {
@@ -220,7 +224,7 @@ int main(void)
 	hb_font_t *font = NULL;
 	struct result first[2] = {{0}}, current[2];
 	hb_position_t advances[sizeof(codes) / sizeof(codes[0])];
-	uint64_t shape_ns[SHAPE_ROUNDS];
+	uint64_t shape_ns[SHAPE_ROUNDS], reused_font_ns[SHAPE_ROUNDS];
 	uint64_t draw_hash = 0;
 	unsigned moves = 0, lines = 0, quadratics = 0, closes = 0;
 	uint64_t advance_hash = UINT64_C(14695981039346656037);
@@ -271,7 +275,9 @@ int main(void)
 		else if (!same_result(&first[0], &current[0]) || !same_result(&first[1], &current[1])) goto done;
 	}
 	stage = "shape_timing";
-	if (!measure_shapes(borrowed, first, shape_ns)) goto done;
+	if (!measure_shapes(borrowed, NULL, first, shape_ns)) goto done;
+	stage = "shape_reused_timing";
+	if (!measure_shapes(borrowed, font, first, reused_font_ns)) goto done;
 	stage = "outline_callbacks";
 	if (!measure_outline_paths(font, &draw_hash, &moves, &lines, &quadratics, &closes))
 		goto done;
@@ -296,6 +302,9 @@ done:
 	       (int)advances[0], (int)advances[1], (int)advances[2], (int)advances[3], SHAPE_PAIRS, SHAPE_WARMUPS);
 	for (unsigned i = 0; i < SHAPE_ROUNDS; ++i)
 		printf("%s%" PRIu64, i ? "," : "", shape_ns[i]);
+	printf("],\"reusedFontNs\":[");
+	for (unsigned i = 0; i < SHAPE_ROUNDS; ++i)
+		printf("%s%" PRIu64, i ? "," : "", reused_font_ns[i]);
 	printf("],\"drawHash\":\"%016" PRIx64 "\",\"drawCounts\":[%u,%u,%u,%u]}\n",
 	       draw_hash, moves, lines, quadratics, closes);
 	return 0;
