@@ -2404,11 +2404,6 @@ function parseZ2TraceOnQuarantine(root) {
 	};
 }
 
-function z2InlineDExpectedBannerLineCount(summarySchema, thunkArms) {
-	const baseBannerLineCount = 34;
-	return baseBannerLineCount + (summarySchema === "z2.abi10.live_wine_inline_d.summary.v7" ? thunkArms.length : 0);
-}
-
 function parseZ2InlineDHostOverhead(lines, summarySchema, thunkArms) {
 	const prefix = "Z2_INLINE_D_HOST_OVERHEAD arm=";
 	const overheadLines = lines.filter((line) => line.startsWith(prefix));
@@ -2449,6 +2444,35 @@ function parseZ2InlineDHostOverhead(lines, summarySchema, thunkArms) {
 	};
 }
 
+function validateZ2LiveWineBannerGroups(lines, summarySchema, thunkArms) {
+	const markerPrefixes = {
+		halt: "Z2_VM_HALT ",
+		pe: "Z2_REAL_WINE_PE ",
+		repeat: "Z2_LIVE_WINE_REPEATED_AB ",
+		cow: "Z2_SEPARATE_FORK_COW_PROBE ",
+		parity: "Z2_LIVE_WINE_FAIR_8ARM_AB=",
+		eAutoPrimaryCow: "Z2_E_AUTO_PRIMARY_COW=",
+		eAutoSimdPrimaryCow: "Z2_E_AUTO_SIMD_PRIMARY_COW=",
+		eAutoSimdAcSrcAlphaCow: "Z2_E_AUTO_SIMD_AC_SRC_ALPHA_COW=",
+		hostOverhead: "Z2_INLINE_D_HOST_OVERHEAD arm=",
+	};
+	const markerCounts = Object.fromEntries(Object.entries(markerPrefixes).map(([marker, prefix]) =>
+		[marker, lines.filter((line) => line.startsWith(prefix)).length]));
+	const expectedMarkers = {
+		halt: 8, pe: 7, repeat: 8, cow: 7, parity: 1,
+		eAutoPrimaryCow: 1, eAutoSimdPrimaryCow: 1, eAutoSimdAcSrcAlphaCow: 1,
+		hostOverhead: summarySchema === "z2.abi10.live_wine_inline_d.summary.v7" ? thunkArms.length : 0,
+	};
+	const unclassifiedBannerLines = lines.filter((line) => !Object.values(markerPrefixes).some((prefix) => line.startsWith(prefix)));
+	const mismatchedGroups = Object.entries(expectedMarkers)
+		.filter(([marker, expected]) => markerCounts[marker] !== expected)
+		.map(([marker, expected]) => ({ marker, actual: markerCounts[marker], expected }));
+	if (mismatchedGroups.length || unclassifiedBannerLines.length) {
+		throw new Error(`Z2 live Wine banner marker groups differ: ${JSON.stringify({ mismatchedGroups, unclassifiedBannerLines })}`);
+	}
+	return { markerCounts, expectedMarkers };
+}
+
 function parseZ2LiveWine(root) {
 	const summaryPath = findUniqueArtifactFile(root, "live-wine-inline-d-summary.json", "Z2 fair TRACE=0");
 	const bannerPath = findUniqueArtifactFile(root, "summary-banner.txt", "Z2 fair TRACE=0");
@@ -2458,34 +2482,19 @@ function parseZ2LiveWine(root) {
 	const allArms = ["a_stock", "c", "d0", "z3e", "z3e_wp", "z3e_v128", "e_auto", "e_auto_simd"];
 	const thunkArms = allArms.filter((arm) => arm !== "a_stock");
 	const hostOverhead = parseZ2InlineDHostOverhead(lines, summary.schema, thunkArms);
-	const expectedBannerLineCount = z2InlineDExpectedBannerLineCount(summary.schema, thunkArms);
-	const markerCounts = {
-		halt: lines.filter((line) => line.startsWith("Z2_VM_HALT ")).length,
-		pe: lines.filter((line) => line.startsWith("Z2_REAL_WINE_PE ")).length,
-		repeat: lines.filter((line) => line.startsWith("Z2_LIVE_WINE_REPEATED_AB ")).length,
-		cow: lines.filter((line) => line.startsWith("Z2_SEPARATE_FORK_COW_PROBE ")).length,
-		parity: lines.filter((line) => line.startsWith("Z2_LIVE_WINE_FAIR_8ARM_AB=")).length,
-		eAutoPrimaryCow: lines.filter((line) => line.startsWith("Z2_E_AUTO_PRIMARY_COW=")).length,
-		eAutoSimdPrimaryCow: lines.filter((line) => line.startsWith("Z2_E_AUTO_SIMD_PRIMARY_COW=")).length,
-		eAutoSimdAcSrcAlphaCow: lines.filter((line) => line.startsWith("Z2_E_AUTO_SIMD_AC_SRC_ALPHA_COW=")).length,
-	};
-	const expectedMarkers = { halt: 8, pe: 7, repeat: 8, cow: 7, parity: 1, eAutoPrimaryCow: 1, eAutoSimdPrimaryCow: 1, eAutoSimdAcSrcAlphaCow: 1 };
+	const { markerCounts, expectedMarkers } = validateZ2LiveWineBannerGroups(lines, summary.schema, thunkArms);
 	if (summary.schema !== "z2.abi10.live_wine_inline_d.summary.v7" ||
 		summary.policy !== "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918" || summary.traceInTimedLoop !== false ||
 		summary.liveLinuxIntegration !== true || summary.liveWineModeDAccepted !== true ||
 		summary.c2KernelArtifact !== 18316168022 || summary.h3Artifact !== 18370094464 ||
 		summary.z3Artifact !== 18338241790 || summary.z3PageSliceStatsArtifact !== 18325563472 ||
-		summary.c1Artifact !== 18358149315 ||
-		Object.keys(markerCounts).length !== Object.keys(expectedMarkers).length ||
-		Object.entries(expectedMarkers).some(([marker, expected]) => markerCounts[marker] !== expected) || lines.length !== expectedBannerLineCount) {
+		summary.c1Artifact !== 18358149315) {
 		throw new Error(`Z2 fair TRACE=0 eight-arm summary/banner contract mismatch: ${JSON.stringify({
 			schema: summary.schema, policy: summary.policy, traceInTimedLoop: summary.traceInTimedLoop,
 			liveLinuxIntegration: summary.liveLinuxIntegration, liveWineModeDAccepted: summary.liveWineModeDAccepted,
 			c2KernelArtifact: summary.c2KernelArtifact, h3Artifact: summary.h3Artifact,
 			z3Artifact: summary.z3Artifact, z3PageSliceStatsArtifact: summary.z3PageSliceStatsArtifact,
 			c1Artifact: summary.c1Artifact,
-			bannerLineCount: lines.length, expectedBannerLineCount,
-			hostOverheadLines: lines.filter((line) => line.startsWith("Z2_INLINE_D_HOST_OVERHEAD arm=")).length,
 			markerCounts, expectedMarkers,
 		})}`);
 	}
@@ -3551,6 +3560,17 @@ function buildFiveWayAttributionMatrix(z2LiveWine, h3DibdrvStage) {
 		classification: "separate_live_abi10_linux_and_v8_mock_tlb_only_evidence",
 		z2RunId: z2LiveWine.runId,
 		z2ArtifactId: z2LiveWine.artifactId,
+		liveTimingC1Provenance: {
+			z2LiveWineRunId: z2LiveWine.runId,
+			z2LiveWineArtifactId: z2LiveWine.artifactId,
+			embeddedC1ArtifactId: z2LiveWine.c1Artifact,
+			relatedPinnedRuns: [
+				{ runId: "53087199762", jobId: "164390660645" },
+				{ runId: z2LiveWine.runId, jobId: z2LiveWine.jobId },
+			],
+			newerC1I16x8NarrowingRevisionsNotRepresented: ["bdde9f0b", "3e408b43", "d579c81f"],
+			note: "The listed Z2 live Wine runs embed earlier C1 artifact 18358149315; the listed newer C1 i16x8 narrowing revisions are not attributed to these measurements.",
+		},
 		liveComparisonsUseSameArtifactAndScenario: true,
 		crossScopeRatiosAllowed: false,
 		qpcSampling: z2LiveWine.qpcTiming.sampling,
@@ -4851,17 +4871,35 @@ if (candidateContractSelfTest) {
 			stagePtrCached: 272,
 		})}`);
 	const z2InlineDHostOverheadGood = parseZ2InlineDHostOverhead(
-		[...Array.from({ length: 34 }, (_, index) => `base-${index}`), ...z2InlineDHostOverheadLines],
+		z2InlineDHostOverheadLines,
 		"z2.abi10.live_wine_inline_d.summary.v7",
 		z2InlineDHostArms,
 	);
+	const z2InlineDMarkerLines = [
+		...Array.from({ length: 8 }, () => "Z2_VM_HALT "),
+		...Array.from({ length: 7 }, () => "Z2_REAL_WINE_PE "),
+		...Array.from({ length: 8 }, () => "Z2_LIVE_WINE_REPEATED_AB "),
+		...Array.from({ length: 7 }, () => "Z2_SEPARATE_FORK_COW_PROBE "),
+		"Z2_LIVE_WINE_FAIR_8ARM_AB=",
+		"Z2_E_AUTO_PRIMARY_COW=",
+		"Z2_E_AUTO_SIMD_PRIMARY_COW=",
+		"Z2_E_AUTO_SIMD_AC_SRC_ALPHA_COW=",
+		...z2InlineDHostOverheadLines,
+	];
+	const z2InlineDMarkerGroupsGood = validateZ2LiveWineBannerGroups(
+		z2InlineDMarkerLines, "z2.abi10.live_wine_inline_d.summary.v7", z2InlineDHostArms);
 	if (z2InlineDHostOverheadGood.status !== "observed" || Object.keys(z2InlineDHostOverheadGood.arms).length !== 7 ||
 		z2InlineDHostOverheadGood.arms.z3e.layoutChecksCached !== 138 ||
 		z2InlineDHostOverheadGood.arms.e_auto_simd.stagePtrCached !== 272 ||
-		z2InlineDExpectedBannerLineCount("z2.abi10.live_wine_inline_d.summary.v7", z2InlineDHostArms) !== 41 ||
-		z2InlineDExpectedBannerLineCount("z2.abi10.live_wine_inline_d.summary.v6", z2InlineDHostArms) !== 34) {
+		z2InlineDMarkerGroupsGood.markerCounts.hostOverhead !== z2InlineDHostArms.length ||
+		z2InlineDMarkerGroupsGood.markerCounts.eAutoSimdAcSrcAlphaCow !== 1) {
 		throw new Error("Z2 inline-D v7 positive host-overhead attribution fixture failed");
 	}
+	let rejectedUnknownZ2BannerMarker = false;
+	try {
+		validateZ2LiveWineBannerGroups([...z2InlineDMarkerLines, "Z2_UNRECOGNIZED=PASS"], "z2.abi10.live_wine_inline_d.summary.v7", z2InlineDHostArms);
+	} catch { rejectedUnknownZ2BannerMarker = true; }
+	if (!rejectedUnknownZ2BannerMarker) throw new Error("Z2 inline-D banner validator accepted an unclassified marker line");
 	let rejectedMissingHostOverheadArm = false;
 	try {
 		parseZ2InlineDHostOverhead(z2InlineDHostOverheadLines.slice(1), "z2.abi10.live_wine_inline_d.summary.v7", z2InlineDHostArms);
@@ -5101,6 +5139,8 @@ if (candidateContractSelfTest) {
 	}
 	const fiveWayFixture = buildFiveWayAttributionMatrix({
 		liveLinuxIntegration: true, liveWineModeD: true, runId: "z2-fiveway-test", artifactId: "z2-fiveway-artifact",
+		jobId: "z2-fiveway-job",
+		c1Artifact: "18358149315",
 		qpcTiming: {
 			traceInTimedLoop: false, speedupAllowed: true,
 			sampling: { design: "4x16_steady_state_after_warmup4", batchCount: 4, iterationsPerBatch: 16 },
@@ -5111,6 +5151,10 @@ if (candidateContractSelfTest) {
 		privateMemoryComponentWasm: { checks: 655 }, fastMemStructuralBaseline: { checks: 28 }, liveM1Status: "pending_live_m1",
 	});
 	if (fiveWayFixture.rows.length !== 5 || fiveWayFixture.crossScopeRatiosAllowed !== false ||
+		fiveWayFixture.liveTimingC1Provenance.embeddedC1ArtifactId !== "18358149315" ||
+		fiveWayFixture.liveTimingC1Provenance.relatedPinnedRuns[0].runId !== "53087199762" ||
+		fiveWayFixture.liveTimingC1Provenance.relatedPinnedRuns[0].jobId !== "164390660645" ||
+		fiveWayFixture.liveTimingC1Provenance.newerC1I16x8NarrowingRevisionsNotRepresented.join(",") !== "bdde9f0b,3e408b43,d579c81f" ||
 		fiveWayFixture.rows.slice(0, 3).some((row) => row.liveLinuxIntegration !== true || row.evidenceClass !== "live_abi10_linux") ||
 		fiveWayFixture.rows.slice(3).some((row) => row.liveLinuxIntegration !== false || row.evidenceClass !== "v8_mock_tlb_only") ||
 		fiveWayFixture.rows[4].liveM1Status !== "pending_live_m1" || fiveWayFixture.rows[3].ratioVsLiveStock !== null ||

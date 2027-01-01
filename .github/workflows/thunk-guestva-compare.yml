@@ -585,8 +585,12 @@ jobs:
             .matchedStageCostAblation.structuralAblation.rowCoalescing.misses == 0 and
             .matchedStageCostAblation.structuralAblation.rowCoalescing.exactSha256 == true and
             .matchedStageCostAblation.structuralAblation.rowCoalescing.warmZeroCCalls == true and
-            .matchedStageCostAblation.provenance.c1StructuralArtifactMatchesEmbeddedLiveModule == false and
+            .matchedStageCostAblation.provenance.c1StructuralArtifactMatchesEmbeddedLiveModule == true and
             .matchedStageCostAblation.provenance.h3StructuralArtifactMatchesEmbeddedLiveModule == false and
+            .fiveWayAttributionMatrix.liveTimingC1Provenance.z2LiveWineArtifactId == "18376820580" and
+            .fiveWayAttributionMatrix.liveTimingC1Provenance.embeddedC1ArtifactId == "18358149315" and
+            .fiveWayAttributionMatrix.liveTimingC1Provenance.relatedPinnedRuns == [{"runId":"53087199762","jobId":"164390660645"},{"runId":"53073871131","jobId":"164348003838"}] and
+            .fiveWayAttributionMatrix.liveTimingC1Provenance.newerC1I16x8NarrowingRevisionsNotRepresented == ["bdde9f0b", "3e408b43", "d579c81f"] and
             .matchedStageCostAblation.structuralAblation.rowCoalescing.liveLinuxIntegration == false and
             .matchedStageCostAblation.structuralAblation.packedChannelSimd.h3ManualSimd.liveLinuxIntegration == false
           ' "$RUNNER_TEMP/guestva-compare-report/report.json"
@@ -639,6 +643,7 @@ jobs:
             "",
             "## Five-way attribution (scope-separated)",
             "Ratios are only present for live ABI 10 Linux rows against same-run stock x86 Wine at the same image size. Structural `v8_mock_tlb_only` rows are not divided by live measurements.",
+            "C1 provenance: Z2 live Wine runs \(.fiveWayAttributionMatrix.liveTimingC1Provenance.relatedPinnedRuns | tojson) embed earlier C1 artifact \(.fiveWayAttributionMatrix.liveTimingC1Provenance.embeddedC1ArtifactId); newer C1 i16x8 narrowing revisions \(.fiveWayAttributionMatrix.liveTimingC1Provenance.newerC1I16x8NarrowingRevisionsNotRepresented | tojson) are not represented in these timings.",
             "| Evidence path | Evidence class | Live Linux | Detail | Live M1 status |",
             "| --- | --- | --- | --- | --- |",
             (.fiveWayAttributionMatrix.rows[] | "| \(.label) | \(.evidenceClass) | \(.liveLinuxIntegration) | \((.resultsBySize // .arms // .stage) | tojson) | \(.liveM1Status // \"not applicable\") |"),
