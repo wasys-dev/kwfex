@@ -59,6 +59,7 @@ export const KWFEX_FT_OP = Object.freeze({
   SET_LIBRARY_PROPERTY: 28,
   GET_TT_VERSION: 29,
   WINFNT_HEADER: 30,
+  NEW_MEMORY_FACE_INDEXED: 31,
 });
 
 export function parseKft1Request(buf) {
@@ -72,8 +73,12 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 30) {
+  if (op < 1 || op > 31) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
+  }
+  if (op === KWFEX_FT_OP.NEW_MEMORY_FACE_INDEXED &&
+      (dv.getUint32(16, true) < 1 || dv.getUint32(16, true) > 65535)) {
+    return { ok: false, preAccept: true, code: 1, reason: "invalid_collection_index" };
   }
   if (op === KWFEX_FT_OP.GET_KERNING && dv.getUint32(20, true) !== 0) {
     return { ok: false, preAccept: true, code: 1, reason: "reserved_kerning_flags" };
@@ -185,6 +190,10 @@ export function createFtLiveDispatch(exports) {
         case KWFEX_FT_OP.NEW_MEMORY_FACE:
           rc = exports.m2r_new_memory_face(
             packedArgsVa, p.epoch, p.arenaVa, p.arenaCap, p.outHandleVa, p.outFaceVaSlot);
+          break;
+        case KWFEX_FT_OP.NEW_MEMORY_FACE_INDEXED:
+          rc = exports.m2r_new_memory_face_indexed(
+            packedArgsVa, p.epoch, p.arenaVa, p.arenaCap, p.outHandleVa, p.outFaceVaSlot, p.charCode);
           break;
         case KWFEX_FT_OP.LOAD_CHAR_PUBLISH:
           rc = exports.m2r_load_char_publish(
@@ -445,6 +454,23 @@ if (process.argv.includes("--selftest")) {
   /* Check Wine's outline flag routing independently of the rasterizer. */
   const routes = [];
   const route = (name) => (...args) => { routes.push({ name, args }); return 0; };
+  const faceDisp = createFtLiveDispatch({ m2r_new_memory_face: route("face"), m2r_new_memory_face_indexed: route("indexed") });
+  const faceFields = { epoch: 7n, arenaVa: 12n, arenaCap: 65536, outHandleVa: 13n, outFaceVaSlot: 14n,
+    pixelSize: 0xffffffff, flags: 0xffffffff };
+  const faceArgs = [11n, 7n, 12n, 65536, 13n, 14n];
+  assert.equal(faceDisp.dispatch(makeReq({ ...faceFields, op: KWFEX_FT_OP.NEW_MEMORY_FACE, charCode: 0xffffffff }),
+    { packedArgsVa: 11n }).status, 0);
+  assert.deepEqual(routes.pop(), { name: "face", args: faceArgs }, "op2 ignores unrelated fields");
+  for (const index of [1, 65535]) {
+    assert.equal(faceDisp.dispatch(makeReq({ ...faceFields, op: KWFEX_FT_OP.NEW_MEMORY_FACE_INDEXED, charCode: index }),
+      { packedArgsVa: 11n }).status, 0);
+    assert.deepEqual(routes.pop(), { name: "indexed", args: [...faceArgs, index] });
+  }
+  for (const index of [0, 65536, 0xffffffff]) {
+    assert.equal(faceDisp.dispatch(makeReq({ ...faceFields, op: KWFEX_FT_OP.NEW_MEMORY_FACE_INDEXED, charCode: index })).accepted,
+      false, "reject invalid collection index before dispatch");
+  }
+  assert.equal(routes.length, 0);
   const outlineDisp = createFtLiveDispatch({
     m2r_publish_outline_char: route("char"), m2r_publish_outline_glyph: route("glyph"),
     m2r_publish_outline_char_flags: route("char_flags"), m2r_publish_outline_glyph_flags: route("glyph_flags"),

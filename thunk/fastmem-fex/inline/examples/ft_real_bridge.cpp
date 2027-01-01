@@ -348,7 +348,6 @@ static inline int32_t preflight_outputs(const ft_output_span_t *spans, size_t co
   }
   return 0;
 }
-#if defined(__wasm64__)
 /* All inputs have already been checked for end overflow. */
 static inline bool spans_overlap(uint64_t a, uint64_t a_len, uint64_t b, uint64_t b_len) {
   return a < b + b_len && b < a + a_len;
@@ -367,6 +366,7 @@ static inline bool full_outputs_disjoint(uint64_t arena, uint32_t cap, uint64_t 
   }
   return true;
 }
+#if defined(__wasm64__)
 /* Only the face back pointer and scalar metrics belong to the public size.
  * In particular, never copy FreeType's generic callbacks or internal state. */
 static inline int32_t write_pub_size(uint64_t size_va, uint64_t face_va, FT_Face face) {
@@ -1645,13 +1645,17 @@ extern "C" int32_t m2r_done_library(uint64_t lib_handle) {
   return kwfex_tg_handle_free(&g_ft_handles, lib_handle, 1u);
 }
 
-extern "C" int32_t m2r_new_memory_face(
+static int32_t new_memory_face_indexed(
     uint64_t packed_args_va, uint64_t live_epoch,
     uint64_t lmm_arena_va, uint32_t lmm_arena_cap,
-    uint64_t out_face_handle_va, uint64_t out_face_va_slot) {
+    uint64_t out_face_handle_va, uint64_t out_face_va_slot, uint32_t collection_index) {
   ft_face_call_guard guard;
   if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
   ensure_init();
+  /* Only the low 16-bit collection index is supported. Negative probes
+   * and the named-instance bits of FreeType's face_index are not accepted. */
+  if (collection_index > 0xffffu) return -KWFEX_GVA_ST_PROT;
+  const uint64_t generation = g_pending_generation;
   kwfex_tg_args_FT_New_Memory_Face_lp64 args;
   kwfex_ft_face_min_lp64 caller_face;
   kwfex_tg_retained_buf_lp64 rb;
@@ -1667,10 +1671,10 @@ extern "C" int32_t m2r_new_memory_face(
 
   if (rb.size == 0u || rb.size > KWFEX_FT_MAX_FONT_BYTES) return -KWFEX_GVA_ST_OVERFLOW;
 
-  uint32_t face_index = 0u;
-  while (face_index < KWFEX_FT_MAX_FACES && g_ft_faces[face_index].face) ++face_index;
-  if (face_index == KWFEX_FT_MAX_FACES) return -KWFEX_GVA_ST_OVERFLOW;
-  ft_priv_face_wrap_t *fw = &g_ft_faces[face_index];
+  uint32_t face_slot = 0u;
+  while (face_slot < KWFEX_FT_MAX_FACES && g_ft_faces[face_slot].face) ++face_slot;
+  if (face_slot == KWFEX_FT_MAX_FACES) return -KWFEX_GVA_ST_OVERFLOW;
+  ft_priv_face_wrap_t *fw = &g_ft_faces[face_slot];
   /* Check the known outputs before copying the font. The name always writes
    * at least its terminator; its exact length is known after opening the
    * face. In particular, never
@@ -1681,6 +1685,9 @@ extern "C" int32_t m2r_new_memory_face(
   const uint64_t face_va = lmm_reserve(&plan, sizeof(kwfex_ft_face_min_lp64));
   const uint64_t name_va = lmm_reserve(&plan, 128u);
   if (!face_va || !name_va) return -KWFEX_GVA_ST_OVERFLOW;
+  if (!out_face_handle_va || !out_face_va_slot ||
+      !full_outputs_disjoint(lmm_arena_va, lmm_arena_cap, out_face_handle_va, out_face_va_slot))
+    return -KWFEX_GVA_ST_PROT;
   const ft_output_span_t fixed_outputs[] = {
     {face_va, sizeof(kwfex_ft_face_min_lp64)},
     {name_va, 1u},
@@ -1689,6 +1696,7 @@ extern "C" int32_t m2r_new_memory_face(
   if ((rc = preflight_outputs(fixed_outputs, sizeof(fixed_outputs) / sizeof(fixed_outputs[0]))) != 0) return rc;
 
   if ((rc = kwfex_raw_preflight_read_span(rb.base.data, rb.size)) != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
   /* The private allocator splits and coalesces freed blocks. Each face owns
    * its snapshot even when two opens use the same mutable GuestVA. */
   uint8_t *font_buf = static_cast<uint8_t *>(kwfex_ft_priv_alloc(static_cast<size_t>(rb.size)));
@@ -1714,10 +1722,15 @@ extern "C" int32_t m2r_new_memory_face(
     }
   }
 
+  if (generation != g_pending_generation) {
+    kwfex_ft_priv_free(font_buf);
+    return -KWFEX_GVA_ST_PROT;
+  }
   FT_Face face = nullptr;
   const FT_Error ferr = FT_New_Memory_Face(
-      lib, font_buf, static_cast<FT_Long>(rb.size), 0, &face);
+      lib, font_buf, static_cast<FT_Long>(rb.size), static_cast<FT_Long>(collection_index), &face);
   if (ferr != 0 || !face) {
+    if (face) FT_Done_Face(face);
     kwfex_ft_priv_free(font_buf);
     return -30 - static_cast<int32_t>(ferr);
   }
@@ -1733,6 +1746,11 @@ extern "C" int32_t m2r_new_memory_face(
     FT_Done_Face(face);
     kwfex_ft_priv_free(font_buf);
     return rc;
+  }
+  if (generation != g_pending_generation) {
+    FT_Done_Face(face);
+    kwfex_ft_priv_free(font_buf);
+    return -KWFEX_GVA_ST_PROT;
   }
   /* No guest store or arena/handle allocation occurs until every output is
    * checked. Reserve the handle before writing so exhaustion is atomic too. */
@@ -1779,6 +1797,22 @@ extern "C" int32_t m2r_new_memory_face(
   fw->face_va = face_va;
   lmm_commit(&plan);
   return KWFEX_GVA_ST_OK;
+}
+
+extern "C" int32_t m2r_new_memory_face(
+    uint64_t packed_args_va, uint64_t live_epoch,
+    uint64_t lmm_arena_va, uint32_t lmm_arena_cap,
+    uint64_t out_face_handle_va, uint64_t out_face_va_slot) {
+  return new_memory_face_indexed(packed_args_va, live_epoch, lmm_arena_va, lmm_arena_cap,
+                                 out_face_handle_va, out_face_va_slot, 0u);
+}
+
+extern "C" int32_t m2r_new_memory_face_indexed(
+    uint64_t packed_args_va, uint64_t live_epoch,
+    uint64_t lmm_arena_va, uint32_t lmm_arena_cap,
+    uint64_t out_face_handle_va, uint64_t out_face_va_slot, uint32_t collection_index) {
+  return new_memory_face_indexed(packed_args_va, live_epoch, lmm_arena_va, lmm_arena_cap,
+                                 out_face_handle_va, out_face_va_slot, collection_index);
 }
 
 #if defined(__wasm64__)
