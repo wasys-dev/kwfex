@@ -46,6 +46,7 @@ export const KWFEX_FT_OP = Object.freeze({
   RENDER_CURRENT_SLOT: 19,
   CHARMAP_PAGE: 20,
   CHANGE_CHARMAP: 21,
+  LOAD_SFNT_TABLE: 22,
 });
 
 export function parseKft1Request(buf) {
@@ -59,7 +60,7 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 21) {
+  if (op < 1 || op > 22) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   if (op === KWFEX_FT_OP.GET_KERNING && dv.getUint32(20, true) !== 0) {
@@ -87,6 +88,9 @@ export function parseKft1Request(buf) {
       (dv.getUint32(20, true) !== 0 || dv.getUint32(12, true) > 1)) {
     return { ok: false, preAccept: true, code: 1, reason: "invalid_charmap_change" };
   }
+  if (op === KWFEX_FT_OP.LOAD_SFNT_TABLE && (dv.getUint32(12, true) !== 0 || dv.getUint32(20, true) !== 0)) {
+    return { ok: false, preAccept: true, code: 1, reason: "reserved_sfnt_fields" };
+  }
   return {
     ok: true,
     op,
@@ -98,6 +102,7 @@ export function parseKft1Request(buf) {
     faceHandle: dv.getBigUint64(40, true),
     fontVa: dv.getBigUint64(48, true),
     fontSize: dv.getBigUint64(56, true),
+    sfntOffset: op === KWFEX_FT_OP.LOAD_SFNT_TABLE ? dv.getBigInt64(48, true) : null,
     arenaVa: dv.getBigUint64(64, true),
     arenaCap: dv.getUint32(72, true),
     kerningMode: dv.getUint32(76, true),
@@ -230,6 +235,11 @@ export function createFtLiveDispatch(exports) {
           /* Mode 0 sets the face's charmap by index; mode 1 selects by
            * FT_Encoding. charCode carries the index or encoding. */
           rc = exports.m2r_change_charmap(p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap);
+          break;
+        case KWFEX_FT_OP.LOAD_SFNT_TABLE:
+          /* charCode is the SFNT tag. A zero length writes the table size
+           * as u64; otherwise outHandleVa receives the requested bytes. */
+          rc = exports.m2r_load_sfnt_table(p.faceHandle, p.charCode, p.sfntOffset, p.fontSize, p.outHandleVa);
           break;
       }
       if (rc < 0) stats.postAcceptFaults++;

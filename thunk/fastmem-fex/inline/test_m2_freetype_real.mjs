@@ -1944,6 +1944,79 @@ if (w64Path) {
        w64Writes === beforeBadChangeWrites && calls().every((n, i) => n === beforeBadChangeCalls[i]) &&
        Buffer.from(readFn(freshArena, 65536)).equals(beforeBadChange) && checkMaps(),
       "wasm64 invalid or protected charmap changes preserve the face and glyph");
+
+    /* Read the SFNT directory directly from the original font, independently
+     * of FreeType. Directory fields are big endian; the reply length is LE64. */
+    const tables = new Map(), tableCount = fontBytes.readUInt16BE(4);
+    ok(fontBytes.readUInt32BE(0) === 0x00010000 && 12 + tableCount * 16 <= fontBytes.length,
+      "wasm64 source font has a TrueType SFNT directory");
+    for (let i = 0; i < tableCount; i++) {
+      const at = 12 + i * 16, tag = fontBytes.readUInt32BE(at);
+      const offset = fontBytes.readUInt32BE(at + 8), length = fontBytes.readUInt32BE(at + 12);
+      ok(offset + length <= fontBytes.length, "wasm64 SFNT directory entry is in the source font");
+      tables.set(tag, { offset, length });
+    }
+    const headTag = 0x68656164, cmapTag = 0x636d6170;
+    const headTable = tables.get(headTag), cmapTable = tables.get(cmapTag);
+    ok(headTable && headTable.length > 0 && cmapTable && cmapTable.length >= 524 && !tables.has(0x78787878),
+      "wasm64 SFNT head, cmap and missing tag fixtures");
+    const sfntReq = (tag, offset, length, out, reserved12 = 0, flags = 0) => {
+      const req = Buffer.alloc(KWFEX_FT_REQ_BYTES);
+      req.writeUInt32LE(KWFEX_FT_REQ_MAGIC, 0); req.writeUInt32LE(KWFEX_FT_REQ_VER, 4);
+      req.writeUInt32LE(KWFEX_FT_OP.LOAD_SFNT_TABLE, 8); req.writeUInt32LE(reserved12, 12);
+      req.writeUInt32LE(tag, 16); req.writeUInt32LE(flags, 20); req.writeBigUInt64LE(freshH, 40);
+      req.writeBigInt64LE(offset, 48); req.writeBigUInt64LE(length, 56); req.writeBigUInt64LE(out, 80);
+      return req;
+    };
+    const sfntCalls = () => w64Ex.m2r_glyph_call_count(10);
+    const sfntOut = VA_C + 1201n, sfntCross = VA_C + 4096n - 173n;
+    const beforeSfnt = sfntCalls();
+    const readSfnt = (tag, offset, length, out) => {
+      const before = sfntCalls(), result = pageDispatch.dispatch(sfntReq(tag, offset, length, out));
+      ok(result.accepted && result.status === 0 && sfntCalls() === before + 1,
+        "wasm64 SFNT request succeeds and counts once");
+    };
+    const badSfntFlags = pageDispatch.dispatch(sfntReq(headTag, 0n, 0n, sfntOut, 1));
+    const badSfntFlags20 = pageDispatch.dispatch(sfntReq(headTag, 0n, 0n, sfntOut, 0, 1));
+    ok(!badSfntFlags.accepted && !badSfntFlags20.accepted && sfntCalls() === beforeSfnt,
+      "wasm64 SFNT rejects reserved fields before dispatch");
+    readSfnt(headTag, 0n, 0n, sfntOut);
+    ok(readWord(sfntOut) === BigInt(headTable.length), "wasm64 SFNT head length matches the directory");
+    readSfnt(headTag, 0n, BigInt(headTable.length), sfntOut);
+    ok(Buffer.from(readFn(sfntOut, headTable.length)).equals(fontBytes.subarray(headTable.offset, headTable.offset + headTable.length)),
+      "wasm64 unaligned SFNT head bytes match the font");
+    readSfnt(cmapTag, 0n, 0n, sfntOut);
+    ok(readWord(sfntOut) === BigInt(cmapTable.length), "wasm64 SFNT cmap length matches the directory");
+    readSfnt(cmapTag, 11n, 513n, sfntCross);
+    ok(Buffer.from(readFn(sfntCross, 513)).equals(fontBytes.subarray(cmapTable.offset + 11, cmapTable.offset + 524)),
+      "wasm64 SFNT cmap range crosses output pages exactly");
+    readSfnt(0, 0n, 0n, sfntOut);
+    ok(readWord(sfntOut) === BigInt(fontBytes.length), "wasm64 tag zero reports the full font length");
+    readSfnt(0, BigInt(fontBytes.length - 16), 16n, sfntOut);
+    ok(Buffer.from(readFn(sfntOut, 16)).equals(fontBytes.subarray(fontBytes.length - 16)) && sfntCalls() === beforeSfnt + 6,
+      "wasm64 tag zero reads bytes from the full font");
+    const sfntSentinel = Buffer.alloc(513, 0x5a);
+    writeFn(sfntCross, sfntSentinel);
+    const failedSfntCalls = sfntCalls(), failedSfntWrites = w64Writes;
+    const missing = pageDispatch.dispatch(sfntReq(0x78787878, 0n, 0n, sfntOut));
+    ok(missing.accepted && missing.status > 0, "wasm64 missing SFNT table returns a FreeType error");
+    for (const req of [sfntReq(cmapTag, -1n, 1n, sfntCross),
+                       sfntReq(cmapTag, 1n << 54n, 1n, sfntCross),
+                       sfntReq(cmapTag, 0n, 1n << 63n, sfntCross),
+                       sfntReq(cmapTag, BigInt(cmapTable.length), 1n, sfntCross),
+                       sfntReq(cmapTag, BigInt(cmapTable.length - 1), 2n, sfntCross),
+                       sfntReq(cmapTag, 0n, 1n, 0n), sfntReq(cmapTag, 0n, 1n, freshFace)]) {
+      const result = pageDispatch.dispatch(req);
+      ok(result.accepted && result.status !== 0, "wasm64 SFNT rejects an invalid range or destination");
+    }
+    roPages.add(VA_C + 4096n);
+    const protectedSfnt = pageDispatch.dispatch(sfntReq(cmapTag, 11n, 513n, sfntCross));
+    roPages.delete(VA_C + 4096n);
+    ok(protectedSfnt.accepted && protectedSfnt.status === -5 && w64Writes === failedSfntWrites &&
+       sfntCalls() === failedSfntCalls && Buffer.from(readFn(sfntCross, 513)).equals(sfntSentinel) &&
+       Buffer.from(readFn(freshArena, 65536)).equals(beforeBadChange) && checkMaps() &&
+       calls().every((n, i) => n === beforeBadChangeCalls[i]),
+      "wasm64 failed SFNT reads preserve outputs, face and pending glyph");
     const beforePostChangeRender = calls();
     ok(dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CURRENT_SLOT, nativeA.glyph_index)).status === 0 &&
        calls().every((n, i) => n - beforePostChangeRender[i] === [0, 0, 1, 0, 0, 0][i]),

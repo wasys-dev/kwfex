@@ -22,6 +22,7 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_ERRORS_H
+#include FT_TRUETYPE_TABLES_H
 #include FT_SYSTEM_H
 #include FT_MODULE_H
 
@@ -129,6 +130,7 @@ struct ft_char_size_request_t {
 struct ft_priv_face_wrap_t {
   FT_Face face;
   uint8_t *font_buf; /* FT_New_Memory_Face retains this private allocation. */
+  uint32_t font_bytes; /* Size of the retained font snapshot. */
   uint64_t lib_handle; /* The particular library handle that opened this face. */
   bool glyph_started;
   bool empty_view_published;
@@ -170,9 +172,9 @@ struct ft_face_call_guard {
 };
 static uint64_t g_pending_generation;
 /* Set_Pixel_Sizes, Load_Char, Render_Glyph, Get_Char_Index, Load_Glyph,
- * Get_Kerning, Set_Char_Size, Set_Transform, Charmap_Page, Change_Charmap.
+ * Get_Kerning, Set_Char_Size, Set_Transform, Charmap_Page, Change_Charmap, Sfnt_Table.
  * Keep the first three counters stable for existing consumers. */
-static uint32_t g_pub_ft_calls[10];
+static uint32_t g_pub_ft_calls[11];
 static inline void forget_size(ft_priv_face_wrap_t *fw) {
   fw->set_size_valid = false;
   fw->set_size_identity = nullptr;
@@ -245,7 +247,7 @@ static inline FT_Error pub_render(FT_GlyphSlot slot) {
   return FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
 }
 extern "C" uint32_t m2r_glyph_call_count(uint32_t kind) {
-  return kind < 10u ? g_pub_ft_calls[kind] : 0u;
+  return kind < 11u ? g_pub_ft_calls[kind] : 0u;
 }
 /* Call after restoring or rebuilding a forked instance, before dispatching
  * requests. Size identities are private to the old instance as well. A
@@ -1016,6 +1018,57 @@ extern "C" int32_t m2r_charmap_page(uint64_t face_handle, uint32_t after, uint32
   return generation == g_pending_generation ? 0 : -KWFEX_GVA_ST_PROT;
 }
 
+/* Query a table's full length, or copy a bounded slice into caller memory.
+ * Tag zero denotes the whole font. FreeType's table reader can read beyond a
+ * table into the next one, so validate against a separate length query. */
+extern "C" int32_t m2r_load_sfnt_table(
+    uint64_t face_handle, uint32_t tag, int64_t offset, uint64_t length, uint64_t out_va) {
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
+  ensure_init();
+  ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
+      kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
+  if (!fw || !fw->face || !fw->font_bytes || offset < 0) return -KWFEX_GVA_ST_PROT;
+  if (static_cast<uint64_t>(offset) > fw->font_bytes || length > fw->font_bytes)
+    return -KWFEX_GVA_ST_OVERFLOW;
+  const uint32_t output_bytes = length ? static_cast<uint32_t>(length) : 8u;
+  if (!result_outside_arenas(out_va, output_bytes)) return -KWFEX_GVA_ST_PROT;
+  const uint64_t generation = g_pending_generation;
+  int32_t rc = kwfex_raw_preflight_write_span(out_va, output_bytes);
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+
+  FT_ULong table_bytes = 0u;
+  FT_Error error = FT_Load_Sfnt_Table(fw->face, static_cast<FT_ULong>(tag), 0, nullptr, &table_bytes);
+  if (error) return static_cast<int32_t>(error);
+  const uint64_t table_size = static_cast<uint64_t>(table_bytes);
+  const uint64_t start = static_cast<uint64_t>(offset);
+  if (table_size > fw->font_bytes || (!tag && table_size != fw->font_bytes) ||
+      start > table_size || length > table_size - start) return -KWFEX_GVA_ST_OVERFLOW;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+
+  if (!length) {
+    /* The query result is a little-endian u64, even at an unaligned VA. */
+    rc = kwfex_tg_write_u64_checked(out_va, table_size);
+  } else {
+    uint8_t *buffer = static_cast<uint8_t *>(kwfex_ft_priv_alloc(static_cast<size_t>(length)));
+    if (!buffer) return -KWFEX_GVA_ST_OVERFLOW;
+    FT_ULong read_bytes = static_cast<FT_ULong>(length);
+    error = FT_Load_Sfnt_Table(fw->face, static_cast<FT_ULong>(tag), static_cast<FT_Long>(start), buffer, &read_bytes);
+    if (error || static_cast<uint64_t>(read_bytes) != length || generation != g_pending_generation) {
+      kwfex_ft_priv_free(buffer);
+      if (error) return static_cast<int32_t>(error);
+      return -KWFEX_GVA_ST_PROT;
+    }
+    rc = kwfex_tg_write_struct_checked(out_va, buffer, static_cast<int32_t>(length));
+    kwfex_ft_priv_free(buffer);
+  }
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  ++g_pub_ft_calls[10]; /* Count successful requests, not the internal query/read calls. */
+  return 0;
+}
+
 /* The inputs are glyph indices, and the current face size supplies scaling
  * for DEFAULT and UNFITTED. This query never changes the slot or its cache. */
 extern "C" int32_t m2r_get_kerning(
@@ -1236,6 +1289,7 @@ extern "C" int32_t m2r_new_memory_face(
   forget_size(fw);
   fw->pending.valid = false;
   fw->font_buf = font_buf;
+  fw->font_bytes = static_cast<uint32_t>(rb.size);
   fw->lib_handle = args.lib_handle;
   fw->glyph_started = false;
   fw->empty_view_published = false;
