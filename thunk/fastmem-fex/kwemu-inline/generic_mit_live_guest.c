@@ -23,6 +23,9 @@
 #define PAGE_BYTES UINT64_C(4096)
 #define SPAN_BYTES UINT64_C(65536)
 #define REGION_BYTES (UINT64_C(8) * 1024u * 1024u)
+/* Pinned kwemu ABI 10: slot = (VA >> 12) & (dtlb_n - 1). The host
+ * checks both page_shift and dtlb_entries against these values. */
+#define DTLB_ENTRIES 16384u
 #define KERNEL_U8 1u
 #define KERNEL_F32 2u
 #define KERNEL_U16 3u
@@ -41,6 +44,7 @@ void kwfex_mit_pcm_mix_u16(uint16_t *dst, uint16_t *source, uint32_t count);
 static sigjmp_buf g_fault_jump;
 static volatile sig_atomic_t g_fault_armed;
 static volatile sig_atomic_t g_fault_signal;
+static uint8_t g_reserved_tlb_slots[DTLB_ENTRIES];
 
 static void guest_fault_handler(int signal_number)
 {
@@ -82,6 +86,65 @@ static int ensure_procfs(void)
 		  NULL) != 0 && errno != EBUSY)
 		return -1;
 	return 0;
+}
+
+static int window_slots_available(const uint8_t *base)
+{
+	const uint64_t first = (uint64_t)(uintptr_t)base / PAGE_BYTES;
+	for (uint64_t i = 0; i < SPAN_BYTES / PAGE_BYTES; ++i)
+		if (g_reserved_tlb_slots[(first + i) & (DTLB_ENTRIES - 1u)])
+			return 0;
+	return 1;
+}
+
+static void reserve_window_slots(const uint8_t *base)
+{
+	const uint64_t first = (uint64_t)(uintptr_t)base / PAGE_BYTES;
+	for (uint64_t i = 0; i < SPAN_BYTES / PAGE_BYTES; ++i)
+		g_reserved_tlb_slots[(first + i) & (DTLB_ENTRIES - 1u)] = 1u;
+}
+
+/* Avoid direct-mapped TLB collisions with the actual stack, vDSO/vvar,
+ * executable data and other existing mappings. Read the live ranges before
+ * selecting either window; reserve the first window before selecting the next. */
+static int reserve_existing_tlb_slots(void)
+{
+	FILE *maps = fopen("/proc/self/maps", "r");
+	if (maps == NULL) return -1;
+	char line[1024];
+	while (fgets(line, sizeof(line), maps) != NULL) {
+		unsigned long long start, end;
+		if (sscanf(line, "%llx-%llx", &start, &end) != 2 || end <= start) {
+			fclose(maps);
+			return -1;
+		}
+		const uint64_t first = (uint64_t)start / PAGE_BYTES;
+		const uint64_t last = ((uint64_t)end - 1u) / PAGE_BYTES;
+		if (last - first >= DTLB_ENTRIES - 1u) {
+			memset(g_reserved_tlb_slots, 1, sizeof(g_reserved_tlb_slots));
+		} else {
+			for (uint64_t page = first; page <= last; ++page)
+				g_reserved_tlb_slots[page & (DTLB_ENTRIES - 1u)] = 1u;
+		}
+		/* Discard a long pathname's remainder before parsing the next range. */
+		if (strchr(line, '\n') == NULL) {
+			int ch;
+			while ((ch = fgetc(maps)) != '\n' && ch != EOF) {}
+		}
+	}
+	const int failed = ferror(maps);
+	if (fclose(maps) != 0 || failed) return -1;
+	return 0;
+}
+
+static void warm_window_pages(const uint8_t *source, const uint8_t *destination)
+{
+	const volatile uint8_t *src = source;
+	const volatile uint8_t *dst = destination;
+	for (size_t offset = 0; offset < (size_t)SPAN_BYTES; offset += (size_t)PAGE_BYTES) {
+		(void)src[offset];
+		(void)dst[offset];
+	}
 }
 
 static int find_contiguous_span(uint8_t **region_out, uint8_t **span_out,
@@ -133,9 +196,12 @@ static int find_contiguous_span(uint8_t **region_out, uint8_t **span_out,
 			}
 		}
 		if (contiguous) {
+			uint8_t *candidate = region + first * (size_t)PAGE_BYTES;
+			if (!window_slots_available(candidate)) continue;
 			*region_out = region;
-			*span_out = region + first * (size_t)PAGE_BYTES;
+			*span_out = candidate;
 			*pfn_out = pfn;
+			reserve_window_slots(candidate);
 			free(entries);
 			return 0;
 		}
@@ -273,6 +339,10 @@ int main(void)
 {
 	if (ensure_procfs() != 0 || install_fault_handlers() != 0)
 		return 40;
+	/* Resolve the clock path before recording the existing mappings. */
+	if (monotonic_ns() == 0) return 40;
+	if (reserve_existing_tlb_slots() != 0)
+		return 40;
 	uint8_t *source_region = NULL;
 	uint8_t *source = NULL;
 	uint64_t source_pfn = 0;
@@ -312,6 +382,7 @@ int main(void)
 			initialize_f32(source, destination);
 		else
 			initialize_u16(source, destination);
+		warm_window_pages(source, destination);
 		const uint64_t started = monotonic_ns();
 		native_kernel(ids[index], destination, source, 64u);
 		elapsed_ns += monotonic_ns() - started;
@@ -325,6 +396,7 @@ int main(void)
 			initialize_f32(source, destination);
 		else
 			initialize_u16(source, destination);
+		warm_window_pages(source, destination);
 		const uint64_t started = monotonic_ns();
 		const uint32_t status = transport_generic(source, destination,
 			counts[index], 64u, ids[index], 2u);
