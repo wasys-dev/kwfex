@@ -296,6 +296,13 @@ bool computeUnsignedUpperBound(Value *V, Instruction *At,
                  RHSMax.ule(LHSConstant->getValue())) {
         StructuralBound = LHSConstant->getValue();
         HaveStructuralBound = true;
+      } else if (HaveLHS && HaveRHS && BO->getOpcode() == Instruction::Or) {
+        const unsigned LBits = LHSMax.getActiveBits();
+        const unsigned RBits = RHSMax.getActiveBits();
+        const unsigned Bits = LBits > RBits ? LBits : RBits;
+        StructuralBound = Bits ? APInt::getLowBitsSet(Width, Bits)
+                               : APInt(Width, 0);
+        HaveStructuralBound = true;
       }
     }
   } else if (Width <= 16) {

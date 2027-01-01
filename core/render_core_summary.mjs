@@ -61,16 +61,17 @@ lines.push("");
 
 if (simd && Array.isArray(simd.modules)) {
   lines.push("### SIMD Hot-Loop Codegen Audit");
-  lines.push("| Module | Bytes | `v128.ld` | `v128.st` | `i16x8` | `i32x4` | `vec_calls` | `scalar_calls` | `lget` | `lset` | Total Ops | Top Vector Callees |");
-  lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|");
+  lines.push("| Module | Bytes | `v128.ld` | `v128.st` | `i16x8` | `i32x4` | `inner_vec_calls` | `outer_vec_calls` | `scalar_calls` | `lget` | `lset` | Total Ops | Top Inner-Vec Callees |");
+  lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|");
   for (const m of simd.modules) {
-    const vc = m.calls_in_vector_loops ?? 0;
+    const ivc = m.calls_in_innermost_vector_loops ?? 0;
+    const ovc = m.calls_in_outer_vector_loops ?? m.calls_in_vector_loops ?? 0;
     const sc = m.calls_in_scalar_or_preflight_loops ?? m.calls_in_loops ?? 0;
-    const topVec = Array.isArray(m.top_vector_loop_callees) && m.top_vector_loop_callees.length
-      ? m.top_vector_loop_callees.slice(0, 3).map((c) => `\`${c.name}:${c.count}\``).join(", ")
+    const topVec = Array.isArray(m.top_inner_vector_loop_callees) && m.top_inner_vector_loop_callees.length
+      ? m.top_inner_vector_loop_callees.slice(0, 3).map((c) => `\`${c.name}:${c.count}\``).join(", ")
       : "none";
     lines.push(
-      `| \`${m.module}\` | ${m.bytes} | ${m.v128_load} | ${m.v128_store} | ${m.i16x8_ops} | ${m.i32x4_ops} | ${vc} | ${sc} | ${m.local_get} | ${m.local_set} | ${m.total_ops} | ${topVec} |`
+      `| \`${m.module}\` | ${m.bytes} | ${m.v128_load} | ${m.v128_store} | ${m.i16x8_ops} | ${m.i32x4_ops} | ${ivc} | ${ovc} | ${sc} | ${m.local_get} | ${m.local_set} | ${m.total_ops} | ${topVec} |`
     );
   }
   lines.push("");
