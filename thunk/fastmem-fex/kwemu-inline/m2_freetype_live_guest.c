@@ -86,6 +86,7 @@ enum {
 	M2_FT_LOAD_OUTLINE_CHAR = 17,
 	M2_FT_LOAD_OUTLINE_GLYPH = 18,
 	M2_FT_RENDER_OUTLINE = 19,
+	M2_FT_CHARMAP_PAGE = 20,
 #endif
 };
 
@@ -480,6 +481,31 @@ struct m2_bitmap_storage {
 #endif
 
 #ifdef M2_FT_FILE_CLIENT
+enum { M2_CHARMAP_PAGE_ENTRIES = 64 };
+
+struct m2_charmap_pair {
+	uint32_t code;
+	uint32_t index;
+};
+
+_Static_assert(sizeof(struct m2_charmap_pair) * M2_CHARMAP_PAGE_ENTRIES == 512,
+	       "KFT1 charmap page layout");
+
+/* The active map is recorded when the face is published. A changed public
+ * pointer or record cannot select a different private FreeType charmap. */
+struct m2_charmap_page {
+	FT_CharMap map;
+	FT_CharMap *maps;
+	FT_Int num_maps;
+	FT_CharMapRec map_record;
+	struct m2_charmap_pair pairs[M2_CHARMAP_PAGE_ENTRIES];
+	uint32_t after;
+	unsigned count;
+	int first;
+	int terminal;
+	int valid;
+};
+
 struct m2_outline_receipt {
 	FT_FaceRec face;
 	FT_SizeRec size;
@@ -514,6 +540,7 @@ struct m2_x86_transport {
 #ifdef M2_FT_FILE_CLIENT
 	int transform_failed;
 	struct m2_outline_receipt outline;
+	struct m2_charmap_page charmap;
 #endif
 	struct m2_bitmap_meta_v1 meta;
 	uint32_t publish_calls;
@@ -1109,6 +1136,119 @@ static int valid_file_client_face(const struct m2_x86_owned_face *owned)
 		ctx->size->metrics.y_ppem == ctx->pixel_size;
 }
 
+/* The output parameter must not overwrite any live published object. */
+static int valid_char_index_output(const FT_UInt *index)
+{
+	if (!index)
+		return 1;
+	const uintptr_t address = (uintptr_t)index;
+	if (address % _Alignof(FT_UInt))
+		return 0;
+	for (struct m2_x86_library *lib = owned_libraries; lib; lib = lib->next) {
+		for (struct m2_x86_owned_face *it = lib->faces; it; it = it->next) {
+			const uintptr_t base = (uintptr_t)it->arena;
+			if (address >= base ? address - base < M2_FREETYPE_ARENA_BYTES :
+			    base - address < sizeof(*index))
+				return 0;
+		}
+	}
+	return 1;
+}
+
+/* A page covers First, or Next(after) for every after at or above its
+ * starting point. A full page has an unknown tail; a zero index ends it. */
+static int fetch_charmap_page(struct m2_x86_owned_face *owned, uint32_t after, int first)
+{
+	struct m2_x86_transport *ctx = &owned->transport;
+	struct m2_charmap_page *page = &ctx->charmap;
+	struct m2_charmap_pair pairs[M2_CHARMAP_PAGE_ENTRIES];
+	memset(pairs, 0xff, sizeof(pairs));
+	page->valid = 0;
+	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_CHARMAP_PAGE, &owned->status);
+	request.face_handle = ctx->handle;
+	request.pixel_size = first ? 1u : 0u;
+	request.char_code = after;
+	request.arena_va = ctx->arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	request.out_handle_va = (uint64_t)(uintptr_t)pairs;
+	if (lifecycle_call(&request, 0))
+		return 0;
+	unsigned count = 0;
+	uint32_t previous = after;
+	int terminal = 0;
+	for (unsigned i = 0; i < M2_CHARMAP_PAGE_ENTRIES; ++i) {
+		const uint32_t code = pairs[i].code, index = pairs[i].index;
+		if (!index) {
+			if (code)
+				return 0;
+			terminal = 1;
+			continue;
+		}
+		if (terminal || ((!first || i) && code <= previous) || ctx->num_glyphs <= 0 ||
+		    (FT_ULong)index >= (FT_ULong)ctx->num_glyphs)
+			return 0;
+		previous = code;
+		++count;
+	}
+	memcpy(page->pairs, pairs, sizeof(pairs));
+	page->after = after;
+	page->first = first;
+	page->count = count;
+	page->terminal = terminal;
+	page->valid = 1;
+	return 1;
+}
+
+static FT_ULong get_charmap_char(FT_Face face, FT_ULong after, int first, FT_UInt *index)
+{
+	if (!valid_char_index_output(index))
+		return 0;
+	if (index)
+		*index = 0;
+	struct m2_x86_owned_face *owned = find_file_client_face(face);
+	if (!owned || !valid_file_client_face(owned))
+		return 0;
+	struct m2_x86_transport *ctx = &owned->transport;
+	struct m2_charmap_page *page = &ctx->charmap;
+	if (face->num_glyphs != ctx->num_glyphs || face->charmap != page->map ||
+	    face->charmaps != page->maps || face->num_charmaps != page->num_maps ||
+	    !valid_published_charmaps(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face) ||
+	    (page->map && memcmp(page->map, &page->map_record, sizeof(page->map_record)))) {
+		page->valid = 0;
+		return 0;
+	}
+	if (!page->map || (!first && after >= UINT32_MAX))
+		return 0;
+	const uint32_t start = first ? 0u : (uint32_t)after;
+	int covered = page->valid && (first ? page->first : (page->first || start >= page->after));
+	for (;;) {
+		if (covered) {
+			for (unsigned i = 0; i < page->count; ++i) {
+				if (first || page->pairs[i].code > start) {
+					if (index)
+						*index = page->pairs[i].index;
+					return page->pairs[i].code;
+				}
+			}
+			if (page->terminal)
+				return 0;
+		}
+		if (!fetch_charmap_page(owned, start, first))
+			return 0;
+		covered = 1;
+	}
+}
+
+FT_ULong FT_Get_First_Char(FT_Face face, FT_UInt *agindex)
+{
+	return get_charmap_char(face, 0, 1, agindex);
+}
+
+FT_ULong FT_Get_Next_Char(FT_Face face, FT_ULong char_code, FT_UInt *agindex)
+{
+	return get_charmap_char(face, char_code, 0, agindex);
+}
+
 FT_Error FT_Render_Glyph(FT_GlyphSlot slot, FT_Render_Mode render_mode)
 {
 	struct m2_x86_owned_face *owned = find_file_client_slot(slot);
@@ -1438,6 +1578,11 @@ FT_Error FT_New_Memory_Face(FT_Library library, const FT_Byte *font,
 	ctx->style = published->style_name;
 	ctx->num_glyphs = published->num_glyphs;
 	ctx->public_library = (FT_Library)lib;
+	ctx->charmap.map = published->charmap;
+	ctx->charmap.maps = published->charmaps;
+	ctx->charmap.num_maps = published->num_charmaps;
+	if (published->charmap)
+		memcpy(&ctx->charmap.map_record, published->charmap, sizeof(ctx->charmap.map_record));
 	FT_Error error = m2_x86_ft_bind(&owned->binding, published, 0, ctx,
 		m2_x86_transport_load_render, m2_x86_transport_set_size,
 		m2_x86_transport_get_char_index, m2_x86_transport_load_glyph,

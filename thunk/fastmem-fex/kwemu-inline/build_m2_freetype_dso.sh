@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Usage: bash build_m2_freetype_dso.sh FT_ROOT CONFIG_ROOT MM_INCLUDE OUT_DIR
+# OUT_DIR must be empty. Link the same client against stock/libfreetype.so.6
+# with -L OUT_DIR/stock -l:libfreetype.so.6, then install either DSO under the
+# same guest library path. runtime/ contains only the glibc loader, libc, libm.
+set -euo pipefail
+export LC_ALL=C
+
+if [[ $# != 4 ]]; then
+  echo "usage: $0 FT_ROOT CONFIG_ROOT MM_INCLUDE OUT_DIR" >&2
+  exit 2
+fi
+ft=$(cd -- "$1" && pwd -P)
+config=$(cd -- "$2" && pwd -P)
+mm=$(cd -- "$3" && pwd -P)
+mkdir -p -- "$4"
+out=$(cd -- "$4" && pwd -P)
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+if [[ -n $(find "$out" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+  echo "output directory must be empty: $out" >&2
+  exit 2
+fi
+case "$(gcc -dumpmachine)" in
+  x86_64*-linux*) ;;
+  *) echo "an x86-64 Linux gcc is required" >&2; exit 2 ;;
+esac
+for v in 'MAJOR 2' 'MINOR 13' 'PATCH 3'; do
+  read -r part value <<< "$v"
+  if ! grep -Eq "^#define[[:space:]]+FREETYPE_${part}[[:space:]]+${value}[[:space:]]*$" "$ft/include/freetype/freetype.h"; then
+    echo "expected FreeType 2.13.3: $ft" >&2
+    exit 2
+  fi
+done
+for f in "$config/freetype/config/ftmodule.h" "$config/freetype/config/ftoption.h" \
+         "$mm/contract.h" "$mm/sha256.h" "$here/m2_freetype_exports.map"; do
+  [[ -f $f ]] || { echo "missing input: $f" >&2; exit 2; }
+done
+
+mkdir -p "$out/stock" "$out/thunk" "$out/runtime/lib64" "$out/runtime/lib/x86_64-linux-gnu"
+common=(-O2 -fPIC -shared -DFT2_BUILD_LIBRARY -I "$config" -I "$ft/include" \
+        -Wl,-soname,libfreetype.so.6,-z,defs)
+# Match the modules used by the existing stock CI arm. Do not restrict its
+# exports or link it into the thunk.
+gcc "${common[@]}" \
+  "$ft"/src/{base/{ftsystem,ftinit,ftbase,ftdebug},sfnt/sfnt,truetype/truetype,smooth/smooth}.c \
+  -o "$out/stock/libfreetype.so.6" -lm
+gcc "${common[@]}" -Wall -Wextra -Werror -I "$mm" \
+  -DM2_FT_FILE_CLIENT=1 -DM2_FT_SINGLE_PUBLISH=1 \
+  -Wl,-Bsymbolic-functions -Wl,--version-script="$here/m2_freetype_exports.map" \
+  "$here"/m2_freetype_{live_guest,file,x86_load}.c \
+  -o "$out/thunk/libfreetype.so.6" -lm
+
+check_elf() {
+  local file=$1 header
+  header=$(readelf -h "$file")
+  [[ $header == *'ELF64'* && $header == *'X86-64'* && $header == *'DYN ('* ]] || {
+    echo "not an x86-64 ELF shared object: $file" >&2; exit 1;
+  }
+}
+soname() { readelf -d "$1" | awk -F'[][]' '/\(SONAME\)/ {print $2}'; }
+needed() { readelf -d "$1" | awk -F'[][]' '/\(NEEDED\)/ {print $2}'; }
+exports() { nm -D --defined-only "$1" | awk '{print $3}' | sort -u; }
+
+for lib in "$out/stock/libfreetype.so.6" "$out/thunk/libfreetype.so.6"; do
+  check_elf "$lib"
+  [[ $(soname "$lib") == libfreetype.so.6 ]] || { echo "bad SONAME: $lib" >&2; exit 1; }
+  dynamic=$(readelf -d "$lib")
+  [[ $dynamic != *'(RPATH)'* && $dynamic != *'(RUNPATH)'* ]] || { echo "unexpected library search path: $lib" >&2; exit 1; }
+  deps=$(needed "$lib")
+  [[ $deps == *libc.so.6* ]] || { echo "missing libc dependency: $lib" >&2; exit 1; }
+  while IFS= read -r dep; do
+    case "$dep" in libc.so.6|libm.so.6) ;; *) echo "unexpected dependency $dep: $lib" >&2; exit 1 ;; esac
+  done <<< "$deps"
+done
+
+api=(FT_Init_FreeType FT_Done_FreeType FT_New_Face FT_New_Memory_Face FT_Done_Face \
+     FT_Set_Pixel_Sizes FT_Set_Char_Size FT_Set_Transform FT_Get_Char_Index \
+     FT_Get_First_Char FT_Get_Next_Char FT_Load_Char FT_Load_Glyph FT_Render_Glyph FT_Get_Kerning)
+stock_exports=$(exports "$out/stock/libfreetype.so.6")
+for sym in "${api[@]}" FT_Library_Version FT_Outline_Check; do
+  grep -Fxq "$sym" <<< "$stock_exports" || { echo "stock missing $sym" >&2; exit 1; }
+done
+expected=$(printf '%s\n' "${api[@]}" | sort -u)
+actual=$(exports "$out/thunk/libfreetype.so.6")
+[[ $actual == "$expected" ]] || { echo "thunk export mismatch" >&2; diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true; exit 1; }
+undefined=$(nm -D --undefined-only "$out/thunk/libfreetype.so.6")
+[[ ! $undefined =~ [[:space:]](FT_|m2_|kwfex_) ]] || { echo "thunk has unresolved project/FreeType symbols" >&2; exit 1; }
+
+# Ask the compiler for its own x86-64 system libraries; never run ldd or a
+# produced binary. Copy the loader to the ELF interpreter's absolute path.
+for name in ld-linux-x86-64.so.2 libc.so.6 libm.so.6; do
+  found=$(gcc -print-file-name="$name")
+  [[ $found == */* && -f $found ]] || { echo "gcc cannot locate $name" >&2; exit 1; }
+  found=$(realpath -e -- "$found")
+  check_elf "$found"
+  [[ $(soname "$found") == "$name" ]] || { echo "bad system SONAME: $found" >&2; exit 1; }
+  deps=$(needed "$found")
+  if [[ -n $deps ]]; then
+    while IFS= read -r dep; do
+      case "$dep" in libc.so.6|libm.so.6|ld-linux-x86-64.so.2) ;; *) echo "unexpected runtime dependency $dep: $found" >&2; exit 1 ;; esac
+    done <<< "$deps"
+  fi
+  if [[ $name == ld-linux-x86-64.so.2 ]]; then
+    install -m 0755 "$found" "$out/runtime/lib64/$name"
+  else
+    install -m 0644 "$found" "$out/runtime/lib/x86_64-linux-gnu/$name"
+  fi
+done
+echo "M2_FT_DSO_BUILD=PASS out=$out stock=stock/libfreetype.so.6 thunk=thunk/libfreetype.so.6 runtime=runtime"

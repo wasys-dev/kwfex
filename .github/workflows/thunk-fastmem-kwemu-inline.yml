@@ -42,11 +42,11 @@ jobs:
       C1_GENERIC_ARTIFACT_ID: '18358149315'
       C1_GENERIC_ARTIFACT_NAME: 'guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec'
       C1_GENERIC_ARTIFACT_DIGEST: 'sha256:990ac93e45f69bcc25bafbc326daf23deec96d41ee5d3c68dc86b009b736146b'
-      M2_RUN_PIN: '53156994973'
-      M2_HEAD_PIN: '37f022f46ee26e22638c430c75e6c69944cd7238'
-      M2_ARTIFACT_ID: '18409141816'
-      M2_ARTIFACT_NAME: 'kwfex-z3-m2-freetype-live-bundle-755f9b45a81a41c538887956428ef23d3a0e7e8d'
-      M2_ARTIFACT_DIGEST: 'sha256:9643d0486cafd1259a6cbe5aa3a277960d7536e08ddf81babb778da14563e162'
+      M2_RUN_PIN: '53158409947'
+      M2_HEAD_PIN: '0ba3cc3873fde443c494d8e6e4ddf2f80f363cf8'
+      M2_ARTIFACT_ID: '18409577092'
+      M2_ARTIFACT_NAME: 'kwfex-z3-m2-freetype-live-bundle-9987eba638bdabb9f54ff190934e2f061c163b26'
+      M2_ARTIFACT_DIGEST: 'sha256:97aba5fe5831ae52deba2ce919d4f29f6872e6d199d843eb2e6af2e6d59610a6'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -73,7 +73,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: wasys-dev/kwfex
-          ref: 37f022f46ee26e22638c430c75e6c69944cd7238
+          ref: 0ba3cc3873fde443c494d8e6e4ddf2f80f363cf8
           path: vendor/z3-m2-source
           sparse-checkout: thunk/fastmem-fex/inline
           persist-credentials: false
@@ -192,8 +192,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53156994973'
-          name: kwfex-z3-m2-freetype-live-bundle-755f9b45a81a41c538887956428ef23d3a0e7e8d
+          run-id: '53158409947'
+          name: kwfex-z3-m2-freetype-live-bundle-9987eba638bdabb9f54ff190934e2f061c163b26
           path: inputs/m2-freetype
       - name: Verify pinned kernels and transformed C/D modules
         timeout-minutes: 4
@@ -231,7 +231,7 @@ jobs:
           test -s inputs/m2-freetype/ft_live_c2_dispatch.mjs
           (cd inputs/m2-freetype && sha256sum -c SHA256SUMS)
           (cd inputs/m2-freetype && sha256sum -c <<'SUMS'
-          72a5e82b7bbf6e1d8749f94159c26057605a6519159384347ca2c072ad331f32  m2_ft_real_w64.wasm
+          ff373928ab8b42c0074db1952e08640ad086db8ee34e3fc625bac71cf352f390  m2_ft_real_w64.wasm
           SUMS
           )
           cp inputs/stock/kernel32.wasm results/stock-kernel32.wasm
@@ -634,6 +634,28 @@ jobs:
               mknod -m 666 dev/null c 1 3
               find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
             ' > "$RUNNER_TEMP/bench-ft-$image.cpio")
+          done
+          # One executable linked to stock FreeType. Only the SONAME provider
+          # changes between these two otherwise identical Linux images.
+          dso="$RUNNER_TEMP/ft-dso"
+          bash "$ft_dir/build_m2_freetype_dso.sh" "$ft_root" "$RUNNER_TEMP/m2-ft-config" \
+            vendor/pr96/thunk/fastmem-fex/mm "$dso"
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_cmap_client.c" -o "$RUNNER_TEMP/cmap_client.o"
+          "${cc[@]}" -no-pie "$RUNNER_TEMP"/{cmap_client,file_init}.o -L"$dso/stock" \
+            -l:libfreetype.so.6 -Wl,-rpath,/lib -o "$dso/runtime/init"
+          readelf -d "$dso/runtime/init" | grep -F 'Shared library: [libfreetype.so.6]'
+          readelf -l "$dso/runtime/init" | grep -F '/lib64/ld-linux-x86-64.so.2'
+          install -m644 "$font_ttf" "$dso/runtime/DejaVuSans.ttf"
+          mkdir -p "$dso/runtime/dev"
+          sha256sum "$dso"/{stock,thunk}/libfreetype.so.6 "$dso"/runtime/{init,lib64/*,lib/x86_64-linux-gnu/*} \
+            > results/ft-dso-inputs.txt
+          for arm in stock thunk; do
+            install -m755 "$dso/$arm/libfreetype.so.6" "$dso/runtime/lib/libfreetype.so.6"
+            (cd "$dso/runtime" && fakeroot bash -euo pipefail -c '
+              mknod -m 600 dev/console c 5 1
+              find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+            ' > "$RUNNER_TEMP/bench-ft-dso-$arm.cpio")
           done
           sha256sum "$RUNNER_TEMP"/bench-ft-*.cpio "$ft_dir"/m2_freetype_load_bench.{c,h} \
             "$RUNNER_TEMP"/{file_client.o,example_client.o,outline_client.o,ft-example1.c,libkwfex-freetype.a} > results/bench-ft-inputs.txt
@@ -1098,7 +1120,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -euo pipefail
-          for stem in stock live single single-ba live-ba stock-ba file-stock file-thunk example-stock example-thunk outline-stock outline-thunk; do
+          for stem in stock live single single-ba live-ba stock-ba file-stock file-thunk example-stock example-thunk outline-stock outline-thunk dso-stock dso-thunk; do
             image="${stem%-ba}"
             log="results/bench-ft-$stem.log"
             args=()
@@ -1113,12 +1135,13 @@ jobs:
               --kernel "$OUT/up/kernel64.wasm" --cpus 1 --initrd "$RUNNER_TEMP/bench-ft-$image.cpio" \
               --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
               </dev/null >"$log" 2>&1 || { tail -n 40 "$log"; exit 1; }
-            grep -E 'KWFEX_M2_FREETYPE_BENCH|KWFEX_FT_FILE_LINE|KWFEX_FT_EXAMPLE|KWFEX_FT_OUTLINE|KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES|kernel exited: halt' "$log"
+            grep -E 'KWFEX_M2_FREETYPE_BENCH|KWFEX_FT_FILE_LINE|KWFEX_FT_EXAMPLE|KWFEX_FT_OUTLINE|KWFEX_FT_DSO|KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES|kernel exited: halt' "$log"
           done
           node thunk/fastmem-fex/kwemu-inline/verify_m2_bench.mjs | tee results/bench-ft-report.json
           node thunk/fastmem-fex/kwemu-inline/verify_m2_file.mjs | tee results/bench-ft-file.json
           node thunk/fastmem-fex/kwemu-inline/verify_m2_example.mjs | tee results/bench-ft-example.json
           node thunk/fastmem-fex/kwemu-inline/verify_m2_outline.mjs | tee results/bench-ft-outline.json
+          node thunk/fastmem-fex/kwemu-inline/verify_m2_dso.mjs | tee results/bench-ft-dso.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
