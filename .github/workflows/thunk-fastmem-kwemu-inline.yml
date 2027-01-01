@@ -491,6 +491,7 @@ jobs:
             "$RUNNER_TEMP/real-lib-lto.o" \
             -o "$RUNNER_TEMP/real-lib-lto-raw.wasm"
       - name: Build pinned FreeType oracle and static ABI 10 guest
+        id: freetype_build
         timeout-minutes: 18
         run: |
           set -euo pipefail
@@ -944,6 +945,8 @@ jobs:
             thunk/fastmem-fex/kwemu-inline/verify_real_lib_lto.mjs \
             > results/all-kernel-module-sha256.txt
       - name: Boot live ABI 10 Linux FreeType LP64 guest against Linux MM
+        # Preserve independent Linux evidence even if the separate timing gate fails.
+        if: ${{ !cancelled() && steps.freetype_build.outcome == 'success' }}
         timeout-minutes: 12
         run: |
           set -euo pipefail
