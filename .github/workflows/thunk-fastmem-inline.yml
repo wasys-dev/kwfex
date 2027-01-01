@@ -494,6 +494,9 @@ jobs:
             --export=portable_riff_wav_pcm_guestva \
             --export=portable_xtea128_eax_guestva \
             --export=portable_barycentric_tri_f32x4_guestva \
+            --export=portable_zip_cdr_crc_guestva \
+            --export=portable_blowfish_cbc_hmac_guestva \
+            --export=portable_perlin2d_fbm_f32x4_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -1251,6 +1254,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/riff-xtea-bary-lto-report.json | tee out/riff-xtea-bary-lto-summary.txt
           cat out/riff-xtea-bary-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_zip_blowfish_perlin_lto.mjs
+          node thunk/fastmem-fex/inline/test_zip_blowfish_perlin_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/zip-blowfish-perlin-lto-report.json | tee out/zip-blowfish-perlin-lto-summary.txt
+          cat out/zip-blowfish-perlin-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
