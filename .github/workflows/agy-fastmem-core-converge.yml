@@ -27,12 +27,12 @@ jobs:
           node-version: "26"
           package-manager-cache: false
 
-      - name: Install clang-22 / lld-22 / llvm-22-dev / wabt / gcc / python3
+      - name: Install clang-22 / lld-22 / llvm-22-dev / wabt / gcc / python3 / fonts-dejavu-core
         timeout-minutes: 6
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc python3 >/dev/null
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc python3 fonts-dejavu-core >/dev/null
           curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
           echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
           sudo apt-get update
@@ -56,92 +56,49 @@ jobs:
           done
           echo "CORE_CONTRACTS_OK=3"
 
-      - name: Build GuestVaLowering.so + compile E2E kernel + lower + verify UP64 & UP32 (ZERO cross-PR artifacts)
-        timeout-minutes: 6
+      - name: Build & verify all 4 converged core layers (ZERO cross-PR artifacts)
+        timeout-minutes: 8
         run: |
           set -euo pipefail
           OUT="$RUNNER_TEMP/core_converge_out"
           mkdir -p "$OUT"
 
-          # 1. Build LLVM 22 GuestVA pass directly from source
-          chmod +x core/guestva-llvm/build_pass.sh
-          core/guestva-llvm/build_pass.sh "$OUT/libKwfexGuestVaFrontend.so"
-
-          # 2. Syntax-check pure JS core tools & enforce zero node:* deps on host_tlb_runtime.mjs
+          # Syntax-check pure JS core tools & enforce zero node:* deps on reusable ESM modules
           node --check core/guestva-llvm/build_raw_guestva_hoisted.mjs
           node --check core/fastmem-runtime/guestva_rewriter.mjs
           node --check core/fastmem-runtime/guestva_inline_emitter.mjs
           node --check core/fastmem-runtime/host_tlb_runtime.mjs
           node --check core/fastmem-runtime/test_core_e2e.mjs
-          ! grep -qE 'from "node:|require\(|spawnSync|child_process' core/fastmem-runtime/host_tlb_runtime.mjs
-          echo "HOST_TLB_RUNTIME_PURE_ESM_OK=1"
-
-          # 3. Compile ordinary addrspace(1) C kernel through freshly-built LLVM pass
-          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
-            -O1 -fno-vectorize -fno-slp-vectorize -fno-discard-value-names \
-            -Wall -Wextra -Werror -S -emit-llvm \
-            core/fastmem-runtime/e2e_kernel.c -o "$OUT/e2e.ll"
-          KWFEX_GUESTVA_REPORT="$OUT/e2e-llvm-provenance.json" \
-            opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
-            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice,kwfex-guestva-lower' \
-            -S "$OUT/e2e.ll" -o "$OUT/e2e-lowered.ll" 2>"$OUT/e2e-lowering.log"
-          cat "$OUT/e2e-lowering.log"
-          grep -Eq 'KWFEX_GUESTVA_LOWERED .*guest_pointer_bits=64' "$OUT/e2e-lowering.log"
-
-          clang-22 --target=wasm64-unknown-unknown -c "$OUT/e2e-lowered.ll" -o "$OUT/e2e.o"
-          wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
-            --export=kwfex_core_fill_u32 \
-            --export=kwfex_core_fill_ptr_u32 \
-            --export=kwfex_core_copy_xor_u32 \
-            --export=kwfex_core_atomic_fill_u32 \
-            "$OUT/e2e.o" -o "$OUT/e2e-placeholders.wasm"
-
-          # 4. Convert __kwfex_gva_raw_* imports -> multi-memory kwfex_guestva_raw.mem module
-          node core/guestva-llvm/build_raw_guestva_hoisted.mjs \
-            core/fastmem-runtime/guestva_rewriter.mjs \
-            "$OUT/e2e-placeholders.wasm" "$OUT/e2e-marked.wasm"
-
-          # 5. Lower through freshly-built FastMem emitter for BOTH UP64 & UP32
-          node core/fastmem-runtime/guestva_inline_emitter.mjs "$OUT/e2e-marked.wasm" \
-            --tlb-layout core/contracts/tlb_layout_v1.json \
-            --max-span-pages=16 --emit-page-slice --emit-write-probe-import --counters \
-            --backing-min-pages 46 --backing-max-pages 32768 \
-            --out-d "$OUT/e2e-up64.wasm" --report "$OUT/emit-report-up64.json"
-          node core/fastmem-runtime/guestva_inline_emitter.mjs "$OUT/e2e-marked.wasm" \
-            --tlb-layout core/contracts/tlb_layout_up32_v1.json \
-            --max-span-pages=16 --emit-page-slice --emit-write-probe-import --counters \
-            --backing-min-pages 46 --backing-max-pages 32768 \
-            --out-d "$OUT/e2e-up32.wasm" --report "$OUT/emit-report-up32.json"
-
-          # Validate with Node 26 WebAssembly.validate (supports memory64 + table64 + multi-memory;
-          # Ubuntu wabt rejects memory64 mem0 paired with wasm32 mem1 in UP32 hybrid modules).
-          node -e 'const fs=require("node:fs"); for (const p of process.argv.slice(1)) { const b=fs.readFileSync(p); if (!WebAssembly.validate(b)) throw new Error("validate failed: "+p); console.log("CORE_VALIDATE_OK", p, b.length); }' \
-            "$OUT/e2e-up64.wasm" "$OUT/e2e-up32.wasm"
-
-          # 6. Execute full parity + fragmented PFN + COW/RO/code-page zero-mutation test
-          node core/fastmem-runtime/test_core_e2e.mjs \
-            "$OUT/e2e-up64.wasm" "$OUT/e2e-up32.wasm" "$OUT/core-converge-e2e.json"
-
-          # 7. Increment 2: Build verbatim upstream Wine 11.0 primitives.c -> KPF1 192B wasm64
-          #    directly from source using core/guestva-llvm + core/fastmem-runtime (ZERO cross-PR artifacts!)
-          chmod +x core/wine-thunk/build_upstream_wine_kpf1_core.sh
           node --check core/wine-thunk/resident_thunk_dispatcher.mjs
           node --check core/wine-thunk/test_wine_kpf1_core.mjs
+          node --check core/freetype-thunk/test_freetype_core.mjs
+          ! grep -qE 'from "node:|require\(|spawnSync|child_process' core/fastmem-runtime/host_tlb_runtime.mjs
           ! grep -qE 'from "node:|require\(|spawnSync|child_process' core/wine-thunk/resident_thunk_dispatcher.mjs
-          echo "RESIDENT_THUNK_DISPATCHER_PURE_ESM_OK=1"
-          core/wine-thunk/build_upstream_wine_kpf1_core.sh "$OUT/wine_kpf1" "$OUT/libKwfexGuestVaFrontend.so"
-          node core/wine-thunk/test_wine_kpf1_core.mjs \
-            "$OUT/wine_kpf1/wine-kpf1-core-up64.wasm" \
-            "$OUT/wine_kpf1/wine-kpf1-core-provenance.json" \
-            "$OUT/wine-kpf1-core-test.json"
+          echo "CORE_PURE_ESM_OK=2"
 
-          (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+          chmod +x core/build_all_core.sh \
+                   core/guestva-llvm/build_pass.sh \
+                   core/wine-thunk/build_upstream_wine_kpf1_core.sh \
+                   core/freetype-thunk/build_freetype_core.sh
+          core/build_all_core.sh "$OUT"
 
-      - name: Upload converged core bundle
+      - name: Upload unified converged core bundle
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: agy-fastmem-core-converge-${{ github.sha }}
-          path: ${{ runner.temp }}/core_converge_out/
+          name: kwfex-agy-core-bundle-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/core_converge_out/core-manifest.json
+            ${{ runner.temp }}/core_converge_out/SHA256SUMS
+            ${{ runner.temp }}/core_converge_out/libKwfexGuestVaFrontend.so
+            ${{ runner.temp }}/core_converge_out/e2e-up64.wasm
+            ${{ runner.temp }}/core_converge_out/e2e-up32.wasm
+            ${{ runner.temp }}/core_converge_out/core-converge-e2e.json
+            ${{ runner.temp }}/core_converge_out/wine_kpf1/wine-kpf1-core-up64.wasm
+            ${{ runner.temp }}/core_converge_out/wine_kpf1/wine-kpf1-core-provenance.json
+            ${{ runner.temp }}/core_converge_out/wine-kpf1-core-test.json
+            ${{ runner.temp }}/core_converge_out/ft_core/ft_core_up64.wasm
+            ${{ runner.temp }}/core_converge_out/ft_core/ft-core-provenance.json
+            ${{ runner.temp }}/core_converge_out/ft-core-test.json
           retention-days: 14
           if-no-files-found: warn
