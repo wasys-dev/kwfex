@@ -322,7 +322,25 @@ static int32_t preflight_rect_plane(uint64_t first_row_va, int32_t stride,
 #if defined(KWFEX_UP_FAULT_UNWIND) && KWFEX_UP_FAULT_UNWIND
     // probe_region rejects an overflowing exclusive end, including on its
     // final span. The skip path also checks that end before using it.
-    if (forward_disjoint) last_page = (row_va + (row - 1u)) / C1_GUEST_PAGE_BYTES;
+    if (forward_disjoint) {
+      uint64_t row_end = row_va + row;  // exclusive, validated above
+      last_page = (row_end - 1u) / C1_GUEST_PAGE_BYTES;
+      if (y + 1u < rows) {
+        // Jump over only complete rows in the page just authorized. The next
+        // iteration still checks any row that reaches a new page, starting
+        // at its first unprobed byte. Do not include a row whose exclusive
+        // end would overflow even on the final address-space page.
+        uint32_t used = (uint32_t)(row_end & (C1_GUEST_PAGE_BYTES - 1u));
+        uint32_t room = used ? C1_GUEST_PAGE_BYTES - used : 0u;
+        if (UINT64_MAX - row_end < room) room = (uint32_t)(UINT64_MAX - row_end);
+        if (stride_magnitude <= room) {
+          uint32_t jump = room / (uint32_t)stride_magnitude;
+          uint64_t remaining = rows - 1u - y;
+          if (jump > remaining) jump = (uint32_t)remaining;
+          y += jump;
+        }
+      }
+    }
 #endif
   }
   return 0;
