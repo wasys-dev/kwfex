@@ -2526,6 +2526,85 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 69u && req.num_rects == 1u) {
+    /* Exact 3x3 Sobel edge magnitude oracle (matching sobel_edge_32_bsc / op 78):
+     *   offset_x=mode (0=RGB per-channel, 1=BT.601 luma), preserves source alpha. */
+    const int w = req.dst.width, h = req.dst.height;
+    const int mode = req.offset_x;
+    if (w <= 0 || h <= 0 || (mode != 0 && mode != 1)) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        const uint32_t *sm = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          int32_t grid[3][3][3];
+          for (int ky = -1; ky <= 1; ++ky) {
+            int sy = y + ky; if (sy < 0) { sy = 0; } if (sy >= h) { sy = h - 1; }
+            const uint32_t *sr = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)sy * req.src.stride);
+            for (int kx = -1; kx <= 1; ++kx) {
+              int sx = x + kx; if (sx < 0) { sx = 0; } if (sx >= w) { sx = w - 1; }
+              const uint32_t p = sr[sx];
+              int32_t b = (int32_t)(p & 0xffu), g = (int32_t)((p >> 8) & 0xffu), r = (int32_t)((p >> 16) & 0xffu);
+              if (mode) {
+                const int32_t l = (r * 77 + g * 150 + b * 29 + 128) >> 8;
+                b = l; g = l; r = l;
+              }
+              grid[ky + 1][kx + 1][0] = b;
+              grid[ky + 1][kx + 1][1] = g;
+              grid[ky + 1][kx + 1][2] = r;
+            }
+          }
+          uint32_t out = sm[x] & 0xff000000u;
+          for (int c = 0; c < 3; ++c) {
+            const int32_t gx = (grid[0][2][c] - grid[0][0][c]) + 2 * (grid[1][2][c] - grid[1][0][c]) + (grid[2][2][c] - grid[2][0][c]);
+            const int32_t gy = (grid[2][0][c] - grid[0][0][c]) + 2 * (grid[2][1][c] - grid[0][1][c]) + (grid[2][2][c] - grid[0][2][c]);
+            int32_t m = (gx < 0 ? -gx : gx) + (gy < 0 ? -gy : gy);
+            if (m > 255) { m = 255; }
+            out |= ((uint32_t)m << (c * 8));
+          }
+          d32[x] = out;
+        }
+      }
+    }
+  }
+  else if (req.variant == 70u && req.num_rects == 1u) {
+    /* Exact 32bpp BGRA -> 4bpp MSB-first 16-color RGBI DIB oracle
+     * (matching convert_32_to_4_pal16_bsc / op 79): offset_x=dither(0|1). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int dither = req.offset_x;
+    if (w <= 0 || h <= 0 || (dither != 0 && dither != 1)) {
+      rc = 1u;
+    } else {
+      const int d_rb = (w + 1) >> 1;
+      for (int y = 0; y < h; ++y) {
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint8_t *d8 = dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride;
+        for (int bx = 0; bx < d_rb; ++bx) {
+          uint8_t out_b = 0u;
+          for (int nib = 0; nib < 2; ++nib) {
+            const int x = bx * 2 + nib;
+            if (x >= w) { break; }
+            const uint32_t p = s32[x];
+            int32_t b = (int32_t)(p & 0xffu), g = (int32_t)((p >> 8) & 0xffu), r = (int32_t)((p >> 16) & 0xffu);
+            if (dither) {
+              const int32_t b2 = (((x ^ y) & 1) << 1) | (y & 1);
+              const int32_t off = (b2 * 2 - 3) * 16;
+              b += off; if (b < 0) { b = 0; } if (b > 255) { b = 255; }
+              g += off; if (g < 0) { g = 0; } if (g > 255) { g = 255; }
+              r += off; if (r < 0) { r = 0; } if (r > 255) { r = 255; }
+            }
+            int32_t maxc = r;
+            if (g > maxc) { maxc = g; }
+            if (b > maxc) { maxc = b; }
+            const uint8_t idx = (uint8_t)(((maxc >= 192) ? 8 : 0) | ((r >= 128) ? 4 : 0) | ((g >= 128) ? 2 : 0) | ((b >= 128) ? 1 : 0));
+            out_b |= nib ? idx : (uint8_t)(idx << 4);
+          }
+          d8[bx] = out_b;
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;

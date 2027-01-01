@@ -119,7 +119,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_BGRA32_TO_I420       = 74, /* convert_bgra32_to_i420_bsc: v128 BGRA32->3-plane I420 (dst=Y, mask=U, aux_va=V, m_str=uv_str), aux[0]=matrix(0:601,1:709) */
   KWFEX_DIBDRV_OP_EXT_BLEND_MODES_D2D_32   = 75, /* blend_modes_d2d_32_bsc: v128 4-px D2D blend modes 0..7 (ADD/MUL/SCREEN/DARK/LIGHT/DIFF/EXCL/SUB), preserves dst alpha */
   KWFEX_DIBDRV_OP_EXT_BGRA32_TO_YUY2       = 76, /* convert_bgra32_to_yuy2_bsc: v128 8-px BGRA32->packed YUY2 4:2:2, aux[0]=matrix(0:601,1:709) */
-  KWFEX_DIBDRV_OP_EXT_GAUSSIAN_5X5_32      = 77  /* gaussian_5x5_32_bsc: v128 5x5 binomial Gaussian [1,4,6,4,1]^2 / 256, 5-row ring reusing blur_stage_row_r2_sc */
+  KWFEX_DIBDRV_OP_EXT_GAUSSIAN_5X5_32      = 77, /* gaussian_5x5_32_bsc: v128 5x5 binomial Gaussian [1,4,6,4,1]^2 / 256, 5-row ring reusing blur_stage_row_r2_sc */
+  KWFEX_DIBDRV_OP_EXT_SOBEL_EDGE_32        = 78, /* sobel_edge_32_bsc: v128 3x3 Sobel |Gx|+|Gy| edge magnitude BGRA32, 3-row ring, aux[0]=mode(0=RGB,1=luma), preserves alpha */
+  KWFEX_DIBDRV_OP_EXT_CONVERT_32_TO_4_PAL16 = 79 /* convert_32_to_4_pal16_bsc: v128 32-px BGRA32->4bpp MSB-first 16-color RGBI DIB, aux[0]=dither(0=nearest,1=Bayer2x2) */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */
