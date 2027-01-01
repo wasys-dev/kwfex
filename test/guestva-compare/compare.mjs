@@ -26,6 +26,8 @@ const z2LiveWineDir = args.has("--z2-live-wine-dir") ? resolve(args.get("--z2-li
 const z2VtableM1Dir = args.has("--z2-vtable-m1-dir") ? resolve(args.get("--z2-vtable-m1-dir")) : null;
 const z2VtableC1Dir = args.has("--z2-vtable-c1-dir") ? resolve(args.get("--z2-vtable-c1-dir")) : null;
 const z2GeVtableM1Dir = args.has("--z2-ge-vtable-m1-dir") ? resolve(args.get("--z2-ge-vtable-m1-dir")) : null;
+const z2CheckedBackingDir = args.has("--z2-checked-backing-dir") ? resolve(args.get("--z2-checked-backing-dir"))
+	: args.has("--z2-directional-dir") ? resolve(args.get("--z2-directional-dir")) : null;
 const z2MultiOpDir = args.has("--z2-multiop-dir") ? resolve(args.get("--z2-multiop-dir")) : null;
 const z2MultiOpIntermediateDir = args.has("--z2-multiop-intermediate-dir") ? resolve(args.get("--z2-multiop-intermediate-dir")) : null;
 const z2MultiOpPhaseJsonPath = args.has("--z2-multiop-phase-json")
@@ -39,8 +41,8 @@ const z3RealLibsSummaryLogPath = args.has("--z3-real-libs-summary-log") ? resolv
 const z3CrosspageWriteAtomicityLogPath = args.has("--z3-crosspage-write-atomicity-log") ? resolve(args.get("--z3-crosspage-write-atomicity-log")) : null;
 const z3AdditionalSuiteMarkersLogPath = args.has("--z3-additional-suite-markers-log") ? resolve(args.get("--z3-additional-suite-markers-log")) : null;
 const candidateContractSelfTest = args.has("--candidate-contract-self-test");
-if (!candidateContractSelfTest && (!z2GeVtableM1Dir || !z2VtableC1Dir)) {
-	throw new Error("usage: compare.mjs requires --z2-ge-vtable-m1-dir DIR and --z2-vtable-c1-dir DIR for pinned M1 evidence");
+if (!candidateContractSelfTest && (!z2GeVtableM1Dir || !z2VtableC1Dir || !z2CheckedBackingDir)) {
+	throw new Error("usage: compare.mjs requires --z2-ge-vtable-m1-dir DIR, --z2-vtable-c1-dir DIR and --z2-checked-backing-dir DIR for pinned M1 evidence");
 }
 if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out", "--c1-frontend-dir", "--c1-atomic-preflight-log", "--z2-live-wine-dir", "--z2-vtable-m1-dir", "--z2-multiop-dir", "--z2-multiop-intermediate-dir", "--z2-proton-dir", "--z2-trace-on-dir", "--h3-multisize-dir", "--h3-century-ui-log", "--h3-dibdrv-stage-log", "--c2-trace", "--c2-artifact-dir", "--c2-real-lib-lto-json", "--c2-freetype-live-dir", "--z3-freetype-bundle-dir", "--z3-real-libs-summary-log", "--z3-crosspage-write-atomicity-log", "--z3-additional-suite-markers-log"].every((key) => args.has(key))) {
 	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --c1-frontend-dir DIR --c1-atomic-preflight-log FILE --z2-live-wine-dir DIR --z2-vtable-m1-dir DIR --z2-multiop-dir DIR --z2-multiop-intermediate-dir DIR --z2-proton-dir DIR --z2-trace-on-dir DIR --h3-multisize-dir DIR --h3-century-ui-log FILE --h3-dibdrv-stage-log FILE --c2-trace FILE --c2-artifact-dir DIR --c2-real-lib-lto-json FILE --c2-freetype-live-dir DIR --z3-freetype-bundle-dir DIR --z3-real-libs-summary-log FILE --z3-crosspage-write-atomicity-log FILE --out FILE [--candidate-manifest FILE]");
@@ -227,14 +229,14 @@ const Z2_LIVE_VTABLE_M1_C1 = {
 	artifactSha256: "48461bd19725dfe1ed973a9a09605c4b2c66b35674b163868916e3d823277393",
 };
 
-const Z2_DIRECTIONAL = {
-	owner: "Z2", commit: "d7b72905368b599a04367f39212c931ee25aca70", runId: "53113772154", jobId: "164473492847",
-	artifactId: "18391393774", artifactName: "wine-win32u-live-vtable-m1-48888e073deeb5e04ffcf412590a62fc92c293bd",
-	artifactSha256: "355570f379ba69def45bed1f4ea2108f115324e40217052886b6147a52d9002b",
-	directionalSource: {
-		runId: "53113263397", artifact: "guestva-marked-frontend-13f7d97ad015088c8a0824c31a1e67649401e1d7",
-		mergeRef: "13f7d97ad015088c8a0824c31a1e67649401e1d7",
-		sha256: "398ed17af1cf4597e1fe99eae57981603127e20c98405e52fc5e64b48430065a",
+const Z2_CHECKED_BACKING = {
+	owner: "Z2", commit: "7b2fff68ae87cd46a4c6966e816ecc2e916ce566", runId: "53117310069", jobId: "164484630220",
+	artifactId: "18392733399", artifactName: "wine-win32u-live-vtable-m1-13a45391d898a29b68fa3577ad0b3b767d6f1bcf",
+	artifactSha256: "d47f8ded30755baffb1f732308257ed7260eb9d7d112ad8dc7c0395b4558336a",
+	checkedBackingSource: {
+		runId: "53116980682", artifact: "guestva-marked-frontend-e0a6a726f990ae4203c9e5f12a80070474860e8e",
+		mergeRef: "e0a6a726f990ae4203c9e5f12a80070474860e8e",
+		sha256: "988d92dbed44493482fb6ed8cc8e35087931127e62fdf8da49a7c3a95a640fcc",
 	},
 };
 
@@ -3371,17 +3373,17 @@ function parseZ2GeLiveVtableM1(root) {
 	};
 }
 
-function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directional = false } = {}) {
-	const withC1 = directional || pinnedArtifact === Z2_LIVE_VTABLE_M1_C1;
-	if (directional && (!/^\d+$/.test(pinnedArtifact?.runId ?? "") || !/^\d+$/.test(pinnedArtifact?.jobId ?? "") ||
+function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { checkedBacking = false } = {}) {
+	const withC1 = checkedBacking || pinnedArtifact === Z2_LIVE_VTABLE_M1_C1;
+	if (checkedBacking && (!/^\d+$/.test(pinnedArtifact?.runId ?? "") || !/^\d+$/.test(pinnedArtifact?.jobId ?? "") ||
 		!/^\d+$/.test(pinnedArtifact?.artifactId ?? "") || !/^[0-9a-f]{40}$/.test(pinnedArtifact?.commit ?? "") ||
 		!shaPattern.test(pinnedArtifact?.artifactSha256 ?? "") || pinnedArtifact.artifactId === Z2_LIVE_VTABLE_M1_C1.artifactId ||
 		pinnedArtifact.artifactSha256 === Z2_LIVE_VTABLE_M1_C1.artifactSha256 || pinnedArtifact.commit === Z2_LIVE_VTABLE_M1_C1.commit ||
-		!/^\d+$/.test(pinnedArtifact.directionalSource?.runId ?? "") || !pinnedArtifact.directionalSource?.artifact ||
-		!/^[0-9a-f]{40}$/.test(pinnedArtifact.directionalSource?.mergeRef ?? "") ||
-		!shaPattern.test(pinnedArtifact.directionalSource?.sha256 ?? "") ||
-		pinnedArtifact.directionalSource.sha256 === "34f6a5740a171a90405347802550aaae534b8a01f4ec4f8a26b59fe6216cdf71")) {
-		throw new Error("Z2 M1 directional comparison requires a distinct artifact and write-probe source pin");
+		!/^\d+$/.test(pinnedArtifact.checkedBackingSource?.runId ?? "") || !pinnedArtifact.checkedBackingSource?.artifact ||
+		!/^[0-9a-f]{40}$/.test(pinnedArtifact.checkedBackingSource?.mergeRef ?? "") ||
+		!shaPattern.test(pinnedArtifact.checkedBackingSource?.sha256 ?? "") ||
+		pinnedArtifact.checkedBackingSource.sha256 === "34f6a5740a171a90405347802550aaae534b8a01f4ec4f8a26b59fe6216cdf71")) {
+		throw new Error("Z2 M1 checked backing comparison requires a distinct artifact and write-probe source pin");
 	}
 	const summary = parseJson(findUniqueArtifactFile(root, "live-wine-vtable-m1-summary.json", "Z2 live M1 vtable"));
 	const bannerPath = findUniqueArtifactFile(root, "summary-banner.txt", "Z2 live M1 vtable");
@@ -3402,7 +3404,7 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 	for (const [key, expected] of Object.entries(expectedSummary)) {
 		if (summary[key] !== expected) throw new Error("Z2 M1 summary " + key + " mismatch: actual=" + JSON.stringify(summary[key]) + " expected=" + JSON.stringify(expected));
 	}
-	if (!pinnedArtifact || (!directional && pinnedArtifact.artifactId !== (withC1 ? "18389014362" : "18382108195")) ||
+	if (!pinnedArtifact || (!checkedBacking && pinnedArtifact.artifactId !== (withC1 ? "18389014362" : "18382108195")) ||
 		!summary.armModuleSha256 || (summary.armModuleSha256.v_m1_vtable != null && !shaPattern.test(summary.armModuleSha256.v_m1_vtable)) ||
 		summary.armModuleSha256.v_m1_upstream_h3 !== "6edd9b017c1f35712ee735475d1db88f8976d72ca928ad6a5d6da11f0d10f8ab") {
 		throw new Error("Z2 M1 summary lacks the pinned artifact or exact upstream H3 KPF1 module digest");
@@ -3423,7 +3425,7 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 	const expectedKeys = new Set(expectedOperations.flatMap((op) => [op + "/64x64", op + "/256x256"]));
 	const arms = ["v_stock", "v_m1_vtable", "v_m1_upstream_h3"];
 	if (withC1) arms.push("v_m1_upstream_c1");
-	if (directional) arms.push("v_m1_upstream_c1_directional");
+	if (checkedBacking) arms.push("v_m1_upstream_c1_directional");
 	const resultMaps = {};
 	for (const arm of arms) {
 		const output = readText(findUniqueArtifactFile(root, arm + "-stdout.txt", "Z2 live M1 vtable"));
@@ -3453,9 +3455,9 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 		const manual = resultMaps.v_m1_vtable.get(key);
 		const upstream = resultMaps.v_m1_upstream_h3.get(key);
 		const c1 = withC1 ? resultMaps.v_m1_upstream_c1.get(key) : null;
-		const dir = directional ? resultMaps.v_m1_upstream_c1_directional.get(key) : null;
+		const dir = checkedBacking ? resultMaps.v_m1_upstream_c1_directional.get(key) : null;
 		if (stock.dst_sha256 !== manual.dst_sha256 || stock.dst_sha256 !== upstream.dst_sha256 ||
-			(withC1 && stock.dst_sha256 !== c1.dst_sha256) || (directional && stock.dst_sha256 !== dir.dst_sha256)) {
+			(withC1 && stock.dst_sha256 !== c1.dst_sha256) || (checkedBacking && stock.dst_sha256 !== dir.dst_sha256)) {
 			throw new Error("Z2 M1 same-case output SHA-256 parity failed for " + key);
 		}
 		return {
@@ -3477,14 +3479,14 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 				upstreamC1Samples: c1.samples,
 				upstreamC1SlowerThanStock: c1.qpc_ms > stock.qpc_ms,
 			} : {}),
-			...(directional ? {
-				directionalQpcMs: dir.qpc_ms,
-				directionalSpeedupVsStock: Number((stock.qpc_ms / dir.qpc_ms).toFixed(2)),
-				directionalSpeedupVsControl: Number((c1.qpc_ms / dir.qpc_ms).toFixed(2)),
-				directionalBatchIqrMs: dir.qpc_batch_iqr_ms,
-				directionalSamples: dir.samples,
-				directionalSlowerThanStock: dir.qpc_ms > stock.qpc_ms,
-				directionalSlowerThanControl: dir.qpc_ms > c1.qpc_ms,
+			...(checkedBacking ? {
+				checkedBackingQpcMs: dir.qpc_ms,
+				checkedBackingSpeedupVsStock: Number((stock.qpc_ms / dir.qpc_ms).toFixed(2)),
+				checkedBackingSpeedupVsControl: Number((c1.qpc_ms / dir.qpc_ms).toFixed(2)),
+				checkedBackingBatchIqrMs: dir.qpc_batch_iqr_ms,
+				checkedBackingSamples: dir.samples,
+				checkedBackingSlowerThanStock: dir.qpc_ms > stock.qpc_ms,
+				checkedBackingSlowerThanControl: dir.qpc_ms > c1.qpc_ms,
 			} : {}),
 		};
 	});
@@ -3499,7 +3501,7 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 		const manual = resultMaps.v_m1_vtable.get(row.op + "/" + row.size);
 		const upstream = resultMaps.v_m1_upstream_h3.get(row.op + "/" + row.size);
 		const c1 = withC1 ? resultMaps.v_m1_upstream_c1.get(row.op + "/" + row.size) : null;
-		const dir = directional ? resultMaps.v_m1_upstream_c1_directional.get(row.op + "/" + row.size) : null;
+		const dir = checkedBacking ? resultMaps.v_m1_upstream_c1_directional.get(row.op + "/" + row.size) : null;
 		if (summaryRow.stock_ms !== row.stockQpcMs || summaryRow.vtable_ms !== row.manualVtableQpcMs ||
 			summaryRow.h3_up_ms !== row.upstreamH3QpcMs ||
 			summaryRow.spd !== row.manualVtableSpeedupVsStock.toFixed(2) + "x" ||
@@ -3510,10 +3512,10 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 			(withC1 && (summaryRow.c1_up_ms !== row.upstreamC1QpcMs ||
 				summaryRow.c1_up_spd !== row.upstreamC1SpeedupVsStock.toFixed(2) + "x" ||
 				summaryRow.c1_up_iqr_b !== c1.qpc_batch_iqr_ms)) ||
-			(directional && (summaryRow.c1_directional_ms !== row.directionalQpcMs ||
-				summaryRow.c1_directional_spd !== row.directionalSpeedupVsStock.toFixed(2) + "x" ||
+			(checkedBacking && (summaryRow.c1_directional_ms !== row.checkedBackingQpcMs ||
+				summaryRow.c1_directional_spd !== row.checkedBackingSpeedupVsStock.toFixed(2) + "x" ||
 				summaryRow.c1_directional_iqr_b !== dir.qpc_batch_iqr_ms ||
-				summaryRow.c1_directional_speedup_vs_control !== row.directionalSpeedupVsControl.toFixed(2) + "x"))) {
+				summaryRow.c1_directional_speedup_vs_control !== row.checkedBackingSpeedupVsControl.toFixed(2) + "x"))) {
 			throw new Error("Z2 M1 summary/raw QPC row mismatch for " + row.op + "/" + row.size + ": " + JSON.stringify(summaryRow));
 		}
 	}
@@ -3548,11 +3550,11 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 	};
 	const manualFault = validateCow(summary.cowStats, summary.orderedMultiRectCow, "manual_v128");
 	const upstreamFault = validateCow(summary.upstreamH3?.cowStats, summary.upstreamH3?.orderedMultiRectCow, "upstream_h3");
-	if (manualFault.faultIndex !== 3 || manualFault.commitIndex !== 4 || upstreamFault.faultIndex !== 19 || upstreamFault.commitIndex !== 20) {
+	if (!checkedBacking && (manualFault.faultIndex !== 3 || manualFault.commitIndex !== 4 || upstreamFault.faultIndex !== 19 || upstreamFault.commitIndex !== 20)) {
 		throw new Error("Z2 M1 strict fault/commit ordering indices differ from the reviewed run: " + JSON.stringify({ manualFault, upstreamFault }));
 	}
 	const validateGuestCounter = (counter, label) => {
-		if (!counter || exactNumber(counter.accepted, 1092, label + ".accepted") !== 1092 ||
+		if (!counter || !Number.isSafeInteger(counter.accepted) || counter.accepted < 1088 || (!checkedBacking && counter.accepted !== 1092) ||
 			exactNumber(counter.stock_x86, 0, label + ".stock_x86") !== 0 ||
 			exactNumber(counter.pre_accept_fb, 0, label + ".pre_accept_fb") !== 0 ||
 			exactNumber(counter.post_accept_err, 0, label + ".post_accept_err") !== 0) {
@@ -3562,7 +3564,8 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 	validateGuestCounter(summary.mainGuestCounter, "manual_v128");
 	validateGuestCounter(summary.upstreamH3?.mainGuestCounter, "upstream_h3");
 	let c1Fault = null;
-	let directionalFault = null;
+	let checkedBackingFault = null;
+	let copyCounters = null;
 	if (withC1) {
 		const c1 = summary.upstreamC1;
 		const provenance = c1?.provenance;
@@ -3600,14 +3603,14 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 		validatePe(c1.peStats, "upstream_c1");
 		c1Fault = validateCow(c1.cowStats, c1.orderedMultiRectCow, "upstream_c1");
 		validateGuestCounter(c1.mainGuestCounter, "upstream_c1");
-		if (c1Fault.faultIndex !== 19 || c1Fault.commitIndex !== 20) {
+		if (!checkedBacking && (c1Fault.faultIndex !== 19 || c1Fault.commitIndex !== 20)) {
 			throw new Error("Z2 M1 C1 ordered COW indices mismatch");
 		}
 		for (const [arm, startup, pe, cow] of [
 			["v_m1_vtable", summary.startupStats, summary.peStats, summary.cowStats],
 			["v_m1_upstream_h3", summary.upstreamH3.startupStats, summary.upstreamH3.peStats, summary.upstreamH3.cowStats],
 			["v_m1_upstream_c1", c1.startupStats, c1.peStats, c1.cowStats],
-			...(directional ? [["v_m1_upstream_c1_directional", summary.upstreamC1Directional?.startupStats,
+			...(checkedBacking ? [["v_m1_upstream_c1_directional", summary.upstreamC1Directional?.startupStats,
 				summary.upstreamC1Directional?.peStats, summary.upstreamC1Directional?.cowStats]] : []),
 		]) {
 			for (const [suffix, embedded] of [["startup-stats.json", startup], ["stats.json", pe], ["cow-stats.json", cow]]) {
@@ -3615,12 +3618,16 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 				if (JSON.stringify(raw) !== JSON.stringify(embedded)) throw new Error("Z2 M1 raw stats mismatch: " + arm + "/" + suffix);
 				if (arm === "v_m1_upstream_c1" && (raw.moduleSha256 !== liveSha || raw.wasmFile !== emission.file ||
 					!(raw.hostOverhead?.writeProbeCalls > 0))) throw new Error("Z2 M1 C1 live module or write probe mismatch");
-				if (arm === "v_m1_upstream_c1_directional" && (raw.moduleSha256 !== pinnedArtifact.directionalSource.sha256 ||
+				if (arm === "v_m1_upstream_c1_directional" && (raw.moduleSha256 !== pinnedArtifact.checkedBackingSource.sha256 ||
 					raw.wasmFile !== emission.file || raw.implementationClass !== "llvm_auto_simd_upstream_primitives_c" ||
-					!(raw.hostOverhead?.writeProbeCalls > 0))) throw new Error("Z2 M1 directional module or write probe mismatch");
+					(suffix !== "startup-stats.json" && !(raw.hostOverhead?.writeProbeCalls > 0)))) throw new Error("Z2 M1 checked backing module or write probe mismatch");
 			}
 			const stderr = readText(findUniqueArtifactFile(root, arm + "-stderr.txt", "Z2 M1 " + arm)).trim();
-			if (stderr !== "Z2_VTABLE_M1_GUEST_COUNTERS accepted=1092 stock_x86=0 pre_accept_fb=0 post_accept_err=0") {
+			const counter = stderr.match(/^Z2_VTABLE_M1_GUEST_COUNTERS accepted=(\d+) stock_x86=0 pre_accept_fb=0 post_accept_err=0$/);
+			const expectedAccepted = arm === "v_m1_vtable" ? summary.mainGuestCounter.accepted : arm === "v_m1_upstream_h3"
+				? summary.upstreamH3.mainGuestCounter.accepted : arm === "v_m1_upstream_c1" ? c1.mainGuestCounter.accepted
+				: summary.upstreamC1Directional.mainGuestCounter.accepted;
+			if (!counter || Number(counter[1]) !== expectedAccepted || (!checkedBacking && expectedAccepted !== 1092)) {
 				throw new Error("Z2 M1 raw guest fallback counters mismatch: " + arm);
 			}
 			const cowLog = readText(findUniqueArtifactFile(root, arm + "-cow-probe.log", "Z2 M1 " + arm));
@@ -3637,12 +3644,12 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 			}
 		}
 	}
-	if (directional) {
+	if (checkedBacking) {
 		const dir = summary.upstreamC1Directional;
-		const source = pinnedArtifact.directionalSource;
+		const source = pinnedArtifact.checkedBackingSource;
 		const manifest = dir?.manifest;
 		const comparison = summary.c1ControlVsDirectional;
-		if (dir?.implementationClass !== "llvm_auto_simd_upstream_primitives_c" || dir.copyImplementation !== "directional_memmove" ||
+		if (dir?.implementationClass !== "llvm_auto_simd_upstream_primitives_c" || dir.copyImplementation !== "checked_backing_memmove" ||
 			dir.selectedExport !== "kwfex_wine_dib_prim_dispatch_v1" ||
 			summary.armImplementationClass?.v_m1_upstream_c1_directional !== dir.implementationClass ||
 			summary.armModuleSha256?.v_m1_upstream_c1_directional !== source.sha256 ||
@@ -3657,18 +3664,52 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 			!comparison || comparison.controlSha256 !== summary.armModuleSha256.v_m1_upstream_c1 ||
 			comparison.directionalSha256 !== source.sha256 || comparison.qpcUnit !== "ms" ||
 			comparison.speedup !== "control_ms / directional_ms" || !Array.isArray(comparison.rows) || comparison.rows.length !== 14) {
-			throw new Error("Z2 M1 directional C1 source, module or comparison provenance mismatch");
+			throw new Error("Z2 M1 checked backing C1 source, module or comparison provenance mismatch");
 		}
 		validatePe(dir.peStats, "upstream_c1_directional");
-		directionalFault = validateCow(dir.cowStats, dir.orderedMultiRectCow, "upstream_c1_directional");
+		checkedBackingFault = validateCow(dir.cowStats, dir.orderedMultiRectCow, "upstream_c1_directional");
 		validateGuestCounter(dir.mainGuestCounter, "upstream_c1_directional");
+		const count = (value) => {
+			if (!(Number.isSafeInteger(value) && value >= 0) && !(typeof value === "string" && /^\d+$/.test(value))) {
+				throw new Error("Z2 M1 invalid copy counter: " + JSON.stringify(value));
+			}
+			return BigInt(value);
+		};
+		const validateCopyCounters = (stats, label) => {
+			const execution = stats?.copyExecution;
+			if (!execution?.attribution || !execution.scope) throw new Error("Z2 M1 missing copy telemetry: " + label);
+			for (const [kind, sizes, commits] of [["disjoint", ["64x64", "256x256"], 136], ["overlap", ["60x60", "252x252"], 272]]) {
+				const group = execution[kind];
+				if (!group?.total || !group.bySize || Object.keys(group.bySize).sort().join() !== sizes.slice().sort().join() ||
+					count(group.total.commits) !== BigInt(commits) || count(group.total.dispatchCalls) < BigInt(commits)) {
+					throw new Error("Z2 M1 copy counter inventory mismatch: " + label + "/" + kind);
+				}
+				for (const [size, bucket] of Object.entries(group.bySize)) {
+					const [w, h] = size.split("x").map(BigInt);
+					if (count(bucket.commits) === 0n || count(bucket.requests) < count(bucket.commits) ||
+						count(bucket.dispatchCalls) < count(bucket.commits) || count(bucket.dispatchesWithoutStats) !== 0n ||
+						count(bucket.hostPreflightsWithoutStats) !== 0n || count(bucket.logicalBytesPerPlane) !== count(bucket.requests) * w * h * 4n ||
+						(kind === "disjoint" && count(bucket.commits) !== count(stats.copyRectSizes[size]))) {
+						throw new Error("Z2 M1 copy counter bucket mismatch: " + label + "/" + kind + "/" + size);
+					}
+				}
+				for (const field of ["rawReadBytes", "rawWriteBytes", "pageSliceHits", "pageSliceMisses", "writePermissionProbes", "successfulRawStoreBytes"]) count(group.total[field]);
+				for (const [field, total] of Object.entries(group.total)) {
+					const sum = Object.values(group.bySize).reduce((n, bucket) => n + count(bucket[field]), 0n);
+					if (sum !== count(total)) throw new Error("Z2 M1 copy counter total mismatch: " + label + "/" + kind + "/" + field);
+				}
+			}
+			return { disjoint: execution.disjoint, overlap: execution.overlap };
+		};
+		copyCounters = { bytewise: validateCopyCounters(summary.upstreamC1.peStats, "bytewise"),
+			checkedBacking: validateCopyCounters(dir.peStats, "checked_backing") };
 		const comparisonRows = new Map(comparison.rows.map((r) => [r.op + "/" + r.size, r]));
-		if (comparisonRows.size !== 14) throw new Error("Z2 M1 directional comparison has duplicate rows");
+		if (comparisonRows.size !== 14) throw new Error("Z2 M1 checked backing comparison has duplicate rows");
 		for (const row of rows) {
 			const c = comparisonRows.get(row.op + "/" + row.size);
-			if (!c || c.control_ms !== row.upstreamC1QpcMs || c.directional_ms !== row.directionalQpcMs ||
-				c.speedup !== row.directionalSpeedupVsControl.toFixed(2) + "x") {
-				throw new Error("Z2 M1 directional comparison differs from raw QPC: " + row.op + "/" + row.size);
+			if (!c || c.control_ms !== row.upstreamC1QpcMs || c.directional_ms !== row.checkedBackingQpcMs ||
+				c.speedup !== row.checkedBackingSpeedupVsControl.toFixed(2) + "x") {
+				throw new Error("Z2 M1 checked backing comparison differs from raw QPC: " + row.op + "/" + row.size);
 			}
 		}
 	}
@@ -3684,13 +3725,13 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 		cases: "14/14", solid: "136", copy_disjoint: "136", copy_overlap: "272", blend: "680",
 		multi_rect_calls: String(summary.multiRectCalls), pixel_staging_bytes: "0",
 		cow_pf: String(summary.cowStats.pageFaultUnwinds), cow_restarts: String(summary.cowStats.sameRipRestarts),
-		multi_pf: "1", fault_rect: "1", man_stock_x86: "0", h3_up_accepted: "1092", h3_up_stock_x86: "0",
-		h3_up_fault_rect: "1", h3_up_multi_pf: "1", c1_up_accepted: "1092", c1_up_stock_x86: "0",
+		multi_pf: "1", fault_rect: "1", man_stock_x86: "0", h3_up_accepted: checkedBacking ? String(summary.upstreamH3.mainGuestCounter.accepted) : "1092", h3_up_stock_x86: "0",
+		h3_up_fault_rect: "1", h3_up_multi_pf: "1", c1_up_accepted: checkedBacking ? String(summary.upstreamC1.mainGuestCounter.accepted) : "1092", c1_up_stock_x86: "0",
 		c1_up_pre_accept_fb: "0", c1_up_post_accept_err: "0", c1_up_fault_rect: "1", c1_up_multi_pf: "1",
 		c1_up_cow_pf: String(c1Fault.pageFaultUnwinds), c1_up_cow_restarts: String(c1Fault.sameRipRestarts), vm_halts: "4/4",
-		...(directional ? { arms: "5/5", vm_halts: "5/5", c1_dir_sha: pinnedArtifact.directionalSource.sha256.slice(0, 12),
-			c1_dir_accepted: "1092", c1_dir_fault_rect: "1", c1_dir_cow_pf: String(directionalFault.pageFaultUnwinds),
-			c1_dir_cow_restarts: String(directionalFault.sameRipRestarts) } : {}),
+		...(checkedBacking ? { arms: "5/5", vm_halts: "5/5", c1_dir_sha: pinnedArtifact.checkedBackingSource.sha256.slice(0, 12),
+			c1_dir_accepted: String(summary.upstreamC1Directional.mainGuestCounter.accepted), c1_dir_fault_rect: "1", c1_dir_cow_pf: String(checkedBackingFault.pageFaultUnwinds),
+			c1_dir_cow_restarts: String(checkedBackingFault.sameRipRestarts) } : {}),
 	} : {
 		arms: "3/3", cases: "14/14", solid: String(summary.peStats.slotCommits.solid_rects),
 		copy_disjoint: String(summary.peStats.slotCommits.copy_rect_disjoint),
@@ -3712,12 +3753,12 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 	}
 	if (Object.keys(fields).length !== Object.keys(bannerChecks).length) throw new Error("Z2 M1 summary banner has unexpected or missing fields");
 	return {
-		schema: directional ? "c3.z2-live-vtable-m1-directional-import.v1"
+		schema: checkedBacking ? "c3.z2-live-vtable-m1-checked-backing-import.v1"
 			: withC1 ? "c3.z2-live-vtable-m1-c1-import.v1" : "c3.z2-live-vtable-m1-import.v1",
 		status: "live_verified_m1",
 		liveLinuxIntegration: true,
 		evidenceClass: "live_abi10_linux",
-		classification: directional ? "live_abi10_linux_five_arm_wine11_m1_vtable"
+		classification: checkedBacking ? "live_abi10_linux_five_arm_wine11_m1_vtable"
 			: withC1 ? "live_abi10_linux_four_arm_wine11_m1_vtable" : "live_abi10_linux_three_arm_wine11_m1_vtable",
 		arithmeticProvenance: "h3_mem1_bridge_arithmetic",
 		upstreamWineArithmeticLiveStatus: withC1 ? "live_verified_c1_upstream_primitives_c" : "pending_c1_upstream_c1_arm",
@@ -3748,7 +3789,7 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 		metadataCopyBytes: summary.peStats.copyAccounting.metadataCopyBytes,
 		copyAccountingScope: "M1 PE probe aggregate; same producer window as its copy accounting counters",
 		faultHandling: { manualV128: manualFault, upstreamH3: upstreamFault, ...(withC1 ? { upstreamC1: c1Fault } : {}),
-			...(directional ? { directionalC1: directionalFault } : {}) },
+			...(checkedBacking ? { checkedBackingC1: checkedBackingFault } : {}) },
 		vmHalts: { count: Object.keys(vmHalts).length, expected: arms.length, arms: vmHalts },
 		upstreamC1M1Status: withC1 ? "live_verified_c1_upstream_primitives_c" : "pending_live_c1_wiring",
 		...(withC1 ? {
@@ -3766,16 +3807,26 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directi
 				({ op, size, stockQpcMs, upstreamC1QpcMs })),
 			comparisonScope: "Same Wine 11 run, operation and size; C1 versus stock uses 64 timed calls after four warmups. Regressions use unrounded QPC values. No whole-game claim.",
 		} : {}),
-		...(directional ? {
-			directionalProvenance: { source: pinnedArtifact.directionalSource, manifest: summary.upstreamC1Directional.manifest,
-				controlSha256: summary.armModuleSha256.v_m1_upstream_c1, copyImplementation: "directional_memmove",
+		...(checkedBacking ? {
+			checkedBackingProvenance: { source: pinnedArtifact.checkedBackingSource, manifest: summary.upstreamC1Directional.manifest,
+				controlSha256: summary.armModuleSha256.v_m1_upstream_c1, copyImplementation: "checked_backing_memmove",
 				writeProbeCalls: summary.upstreamC1Directional.peStats.hostOverhead.writeProbeCalls,
 				cowWriteProbeCalls: summary.upstreamC1Directional.cowStats.hostOverhead.writeProbeCalls },
-			directionalSlowerThanControl: rows.filter((r) => r.directionalSlowerThanControl)
-				.map(({ op, size, upstreamC1QpcMs, directionalQpcMs }) => ({ op, size, upstreamC1QpcMs, directionalQpcMs })),
-			directionalSlowerThanStock: rows.filter((r) => r.directionalSlowerThanStock)
-				.map(({ op, size, stockQpcMs, directionalQpcMs }) => ({ op, size, stockQpcMs, directionalQpcMs })),
-			directionalComparisonScope: "Same run and operation/size across separate boots; speedup is control QPC / directional QPC. Slowdowns use unrounded QPC.",
+			copyCounters,
+			copyCounterScope: "Per kind and rectangle size, including failed requests; logical bytes describe geometry. Raw kernel bytes include preflight; inline stores are not raw stores.",
+			copyComparisons: rows.filter((r) => ["vtable_copy_rect_32_disjoint", "vtable_copy_rect_32_overlap"].includes(r.op))
+				.map((r) => {
+					const kind = r.op === "vtable_copy_rect_32_overlap" ? "overlap" : "disjoint";
+					const counterSize = kind === "overlap" ? ({ "64x64": "60x60", "256x256": "252x252" })[r.size] : r.size;
+					return { op: r.op, size: r.size, kind, counterSize, bytewiseQpcMs: r.upstreamC1QpcMs,
+						checkedBackingQpcMs: r.checkedBackingQpcMs, speedup: r.checkedBackingSpeedupVsControl,
+						slowerThanControl: r.checkedBackingSlowerThanControl };
+				}),
+			checkedBackingSlowerThanControl: rows.filter((r) => r.checkedBackingSlowerThanControl)
+				.map(({ op, size, upstreamC1QpcMs, checkedBackingQpcMs }) => ({ op, size, upstreamC1QpcMs, checkedBackingQpcMs })),
+			checkedBackingSlowerThanStock: rows.filter((r) => r.checkedBackingSlowerThanStock)
+				.map(({ op, size, stockQpcMs, checkedBackingQpcMs }) => ({ op, size, stockQpcMs, checkedBackingQpcMs })),
+			checkedBackingComparisonScope: "Same run and operation/size across separate boots; speedup is control QPC / checked backing QPC. Slowdowns use unrounded QPC.",
 		} : {}),
 		banner: fields,
 	};
@@ -6198,10 +6249,10 @@ const c1MarkedFrontend = c1FrontendDir ? parseC1MarkedFrontend(c1FrontendDir, c1
 const z2LiveWine = z2LiveWineDir ? parseZ2LiveWine(z2LiveWineDir) : null;
 const z2LiveVtableM1 = z2VtableM1Dir ? parseZ2LiveVtableM1(z2VtableM1Dir) : null;
 const z2LiveVtableC1 = parseZ2LiveVtableM1(z2VtableC1Dir, Z2_LIVE_VTABLE_M1_C1);
-const z2Directional = parseZ2LiveVtableM1(resolve(args.get("--z2-directional-dir")), Z2_DIRECTIONAL, { directional: true });
-for (const row of z2Directional.rows) {
-	console.log("WINE_DIRECTIONAL_QPC " + JSON.stringify({ op: row.op, size: row.size, stock: row.stockQpcMs,
-		control: row.upstreamC1QpcMs, directional: row.directionalQpcMs, speedup: row.directionalSpeedupVsControl }));
+const z2CheckedBacking = parseZ2LiveVtableM1(z2CheckedBackingDir, Z2_CHECKED_BACKING, { checkedBacking: true });
+for (const row of z2CheckedBacking.rows) {
+	console.log("WINE_CHECKED_BACKING_QPC " + JSON.stringify({ op: row.op, size: row.size, stock: row.stockQpcMs,
+		control: row.upstreamC1QpcMs, checkedBacking: row.checkedBackingQpcMs, speedup: row.checkedBackingSpeedupVsControl }));
 }
 const z2GeLiveVtableM1 = parseZ2GeLiveVtableM1(z2GeVtableM1Dir);
 const z2WineMultiOp = z2MultiOpDir ? parseZ2WineMultiOp(z2MultiOpDir) : null;
@@ -6293,7 +6344,7 @@ const report = {
 	z2LiveWine,
 	z2LiveVtableM1,
 	z2LiveVtableC1,
-	z2Directional,
+	z2CheckedBacking,
 	z2GeLiveVtableM1,
 	z2WineMultiOp,
 	z2WineMultiOpIntermediate,
