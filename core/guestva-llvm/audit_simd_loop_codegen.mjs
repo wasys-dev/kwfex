@@ -18,11 +18,19 @@ import { pathToFileURL } from "node:url";
 const args = process.argv.slice(2);
 let outJson = null;
 let doBench = false;
+let assertInnerVecCallsZero = false;
+const minI16x8 = new Map();
 const wasmPaths = [];
 const emitMaps = new Map();
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--out") outJson = args[++i];
   else if (args[i] === "--bench") doBench = true;
+  else if (args[i] === "--assert-inner-vec-calls-zero") assertInnerVecCallsZero = true;
+  else if (args[i] === "--min-i16x8") {
+    const spec = args[++i];
+    const eq = spec.indexOf("=");
+    if (eq > 0) minI16x8.set(spec.slice(0, eq), Number(spec.slice(eq + 1)));
+  }
   else if (args[i] === "--map") {
     const spec = args[++i];
     const eq = spec.indexOf("=");
@@ -31,7 +39,7 @@ for (let i = 0; i < args.length; i++) {
   else wasmPaths.push(args[i]);
 }
 if (wasmPaths.length === 0 || !outJson) {
-  throw new Error("usage: audit_simd_loop_codegen.mjs [--bench] [--map mod=emit-report.json] <a.wasm> [b.wasm ...] --out <report.json>");
+  throw new Error("usage: audit_simd_loop_codegen.mjs [--bench] [--assert-inner-vec-calls-zero] [--min-i16x8 mod=N] [--map mod=emit-report.json] <a.wasm> [b.wasm ...] --out <report.json>");
 }
 
 function readUleb(b, pos) {
@@ -448,4 +456,24 @@ for (const r of results) {
 }
 if (microBench256) {
   console.log(`SIMD_BENCH_256 ${JSON.stringify(microBench256)}`);
+}
+if (assertInnerVecCallsZero) {
+  for (const r of results) {
+    if (r.calls_in_innermost_vector_loops !== 0) {
+      throw new Error(`SIMD_GATE_FAIL ${r.module}: inner_vec_calls=${r.calls_in_innermost_vector_loops} (expected 0)`);
+    }
+  }
+}
+for (const [mod, floor] of minI16x8.entries()) {
+  const r = results.find((x) => x.module === mod);
+  if (!r || r.i16x8_ops < floor) {
+    throw new Error(`SIMD_GATE_FAIL ${mod}: i16x8_ops=${r ? r.i16x8_ops : "missing"} < min ${floor}`);
+  }
+}
+if (assertInnerVecCallsZero || minI16x8.size > 0) {
+  const mins = [...minI16x8.entries()].map(([m, f]) => {
+    const r = results.find((x) => x.module === m);
+    return `${m}:i16x8=${r?.i16x8_ops}>=${f}`;
+  }).join(",");
+  console.log(`SIMD_GATES=PASS inner_vec_calls=0${mins ? " " + mins : ""}`);
 }

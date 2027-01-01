@@ -252,10 +252,27 @@ bool computeUnsignedUpperBound(Value *V, Instruction *At,
       StructuralBound = TrueMax.ugt(FalseMax) ? TrueMax : FalseMax;
       HaveStructuralBound = true;
     }
+  } else if (auto *CI = dyn_cast<CallInst>(V);
+             CI && CI->getCalledFunction() &&
+             CI->getCalledFunction()->getIntrinsicID() == Intrinsic::umin &&
+             CI->arg_size() == 2) {
+    APInt LHSMax(Width, 0), RHSMax(Width, 0);
+    if (computeUnsignedUpperBound(CI->getArgOperand(0), At, DL, LHSMax,
+                                  Depth + 1) &&
+        computeUnsignedUpperBound(CI->getArgOperand(1), At, DL, RHSMax,
+                                  Depth + 1)) {
+      StructuralBound = LHSMax.ult(RHSMax) ? LHSMax : RHSMax;
+      HaveStructuralBound = true;
+    }
   } else if (auto *BO = dyn_cast<BinaryOperator>(V)) {
     auto *RHSConstant = dyn_cast<ConstantInt>(BO->getOperand(1));
     if (BO->getOpcode() == Instruction::And && RHSConstant) {
       StructuralBound = RHSConstant->getValue();
+      APInt LHSMax(Width, 0);
+      if (computeUnsignedUpperBound(BO->getOperand(0), At, DL, LHSMax,
+                                    Depth + 1) &&
+          LHSMax.ult(StructuralBound))
+        StructuralBound = LHSMax;
       HaveStructuralBound = true;
     } else if (BO->getOpcode() == Instruction::LShr && RHSConstant &&
                RHSConstant->getZExtValue() < Width) {
@@ -264,6 +281,16 @@ bool computeUnsignedUpperBound(Value *V, Instruction *At,
                                     Depth + 1)) {
         StructuralBound = LHSMax.lshr(
             static_cast<unsigned>(RHSConstant->getZExtValue()));
+        HaveStructuralBound = true;
+      }
+    } else if (BO->getOpcode() == Instruction::Shl && RHSConstant &&
+               RHSConstant->getZExtValue() < Width) {
+      APInt LHSMax(Width, 0);
+      const unsigned Shift = static_cast<unsigned>(RHSConstant->getZExtValue());
+      if (computeUnsignedUpperBound(BO->getOperand(0), At, DL, LHSMax,
+                                    Depth + 1) &&
+          LHSMax.getActiveBits() + Shift <= Width) {
+        StructuralBound = LHSMax.shl(Shift);
         HaveStructuralBound = true;
       }
     } else {
@@ -296,7 +323,9 @@ bool computeUnsignedUpperBound(Value *V, Instruction *At,
                  RHSMax.ule(LHSConstant->getValue())) {
         StructuralBound = LHSConstant->getValue();
         HaveStructuralBound = true;
-      } else if (HaveLHS && HaveRHS && BO->getOpcode() == Instruction::Or) {
+      } else if (HaveLHS && HaveRHS &&
+                 (BO->getOpcode() == Instruction::Or ||
+                  BO->getOpcode() == Instruction::Xor)) {
         const unsigned LBits = LHSMax.getActiveBits();
         const unsigned RBits = RHSMax.getActiveBits();
         const unsigned Bits = LBits > RBits ? LBits : RBits;
@@ -444,8 +473,10 @@ public:
     uint64_t AddRewritten = 0;
     uint64_t SubRewritten = 0;
     uint64_t ShiftRewritten = 0;
+    uint64_t ShlRewritten = 0;
     uint64_t DivRewritten = 0;
     uint64_t AndRewritten = 0;
+    uint64_t OrRewritten = 0;
     uint64_t SelectRewritten = 0;
     uint64_t UMinRewritten = 0;
     const DataLayout &DL = M.getDataLayout();
@@ -460,8 +491,10 @@ public:
              BO->getOpcode() == Instruction::Sub ||
              BO->getOpcode() == Instruction::Mul ||
              BO->getOpcode() == Instruction::LShr ||
+             BO->getOpcode() == Instruction::Shl ||
              BO->getOpcode() == Instruction::UDiv ||
-             BO->getOpcode() == Instruction::And)) {
+             BO->getOpcode() == Instruction::And ||
+             BO->getOpcode() == Instruction::Or)) {
           Candidates.push_back(BO);
           continue;
         }
@@ -480,7 +513,7 @@ public:
       for (Instruction *I : Candidates) {
         if (!I->getParent()) continue;
 
-        enum class NarrowKind { Add, Sub, Mul, LShr, UDiv, And, Select, UMin };
+        enum class NarrowKind { Add, Sub, Mul, LShr, Shl, UDiv, And, Or, Select, UMin };
         NarrowKind Kind = NarrowKind::Add;
         Value *LHS = nullptr;
         Value *RHS = nullptr;
@@ -493,8 +526,10 @@ public:
           case Instruction::Sub: Kind = NarrowKind::Sub; break;
           case Instruction::Mul: Kind = NarrowKind::Mul; break;
           case Instruction::LShr: Kind = NarrowKind::LShr; break;
+          case Instruction::Shl: Kind = NarrowKind::Shl; break;
           case Instruction::UDiv: Kind = NarrowKind::UDiv; break;
           case Instruction::And: Kind = NarrowKind::And; break;
+          case Instruction::Or: Kind = NarrowKind::Or; break;
           default: llvm_unreachable("unexpected u16 chain binary operation");
           }
         } else if (auto *SI = dyn_cast<SelectInst>(I)) {
@@ -541,6 +576,11 @@ public:
         if (Kind == NarrowKind::LShr) {
           auto *Shift = dyn_cast<ConstantInt>(RHS);
           RangeProven = RangeProven && Shift && Shift->getZExtValue() < 16;
+        }
+        if (Kind == NarrowKind::Shl) {
+          auto *Shift = dyn_cast<ConstantInt>(RHS);
+          RangeProven = RangeProven && Shift && Shift->getZExtValue() < 16 &&
+                        LHSMax.getActiveBits() + Shift->getZExtValue() <= 16;
         }
         if (Kind == NarrowKind::UDiv) {
           auto *Divisor = dyn_cast<ConstantInt>(RHS);
@@ -600,6 +640,14 @@ public:
               "kwfex.u16chain.value");
           break;
         }
+        case NarrowKind::Shl: {
+          auto *Shift = cast<ConstantInt>(RHS);
+          OpName = "shl";
+          NarrowValue = B.CreateShl(
+              LHS16, ConstantInt::get(I16, Shift->getZExtValue()),
+              "kwfex.u16chain.value", /*HasNUW=*/true);
+          break;
+        }
         case NarrowKind::UDiv:
           OpName = "udiv";
           NarrowValue = B.CreateUDiv(
@@ -610,6 +658,12 @@ public:
           OpName = "and";
           NarrowValue = B.CreateAnd(
               LHS16, B.CreateTrunc(RHS, I16, "kwfex.u16chain.mask"),
+              "kwfex.u16chain.value");
+          break;
+        case NarrowKind::Or:
+          OpName = "or";
+          NarrowValue = B.CreateOr(
+              LHS16, B.CreateTrunc(RHS, I16, "kwfex.u16chain.rhs"),
               "kwfex.u16chain.value");
           break;
         case NarrowKind::Select:
@@ -639,8 +693,10 @@ public:
         case NarrowKind::Sub: ++SubRewritten; break;
         case NarrowKind::Mul: ++MulRewritten; break;
         case NarrowKind::LShr: ++ShiftRewritten; break;
+        case NarrowKind::Shl: ++ShlRewritten; break;
         case NarrowKind::UDiv: ++DivRewritten; break;
         case NarrowKind::And: ++AndRewritten; break;
+        case NarrowKind::Or: ++OrRewritten; break;
         case NarrowKind::Select: ++SelectRewritten; break;
         case NarrowKind::UMin: ++UMinRewritten; break;
         }
@@ -655,7 +711,8 @@ public:
     errs() << "KWFEX_NARROW_U16_CHAIN_SUMMARY rewritten=" << Rewritten
            << " mul=" << MulRewritten << " add=" << AddRewritten
            << " sub=" << SubRewritten << " lshr=" << ShiftRewritten
-           << " udiv=" << DivRewritten << " and=" << AndRewritten
+           << " shl=" << ShlRewritten << " udiv=" << DivRewritten
+           << " and=" << AndRewritten << " or=" << OrRewritten
            << " select=" << SelectRewritten << " umin=" << UMinRewritten
            << " range_rejected=" << RangeRejected << "\n";
     return Rewritten ? PreservedAnalyses::none() : PreservedAnalyses::all();
