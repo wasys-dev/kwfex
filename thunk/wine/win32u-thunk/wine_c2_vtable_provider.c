@@ -13,6 +13,7 @@
 
 #if defined(KWFEX_WINE_KDF1_PROVIDER) && KWFEX_WINE_KDF1_PROVIDER == 1
 #include "kwfex_dibdrv_driver_contract_v1.h"
+#include <stdlib.h>
 #include <string.h>
 #endif
 
@@ -33,12 +34,12 @@ struct c2_call_envelope_v {
 };
 
 struct c2_vtable_args40 {
-    uint64_t magic;    /* a0: KWFEX_WINE_C2_VTABLE_MAGIC_A0 */
-    uint64_t req_va;   /* a1: guest VA of 192-byte kwfex_dibdrv_prim_req_v1 */
-    uint64_t rects_va; /* a2: guest VA of RECT[num_rects] */
-    uint32_t num_rects;/* a3 */
-    uint32_t op;       /* a4: KWFEX_DIB_OP_* */
-    uint64_t flags;    /* a5: req->flags */
+    uint64_t magic;    /* a0: WVTBL888 or KDF1 tag */
+    uint64_t req_va;   /* a1: KPF1 request or contiguous KDF1 records */
+    uint64_t rects_va; /* a2: KPF1 RECTs or separate KDF1 RECT scratch */
+    uint32_t num_rects;/* a3: KPF1 count, or 0 (single KDF1) / KDF1 count */
+    uint32_t op;       /* a4: KPF1 op, or 0 for KDF1 */
+    uint64_t flags;    /* a5: KPF1 flags, or 0 for KDF1 */
 };
 
 _Static_assert(sizeof(struct c2_call_envelope_v) == 32, "envelope must be 32 bytes");
@@ -90,8 +91,8 @@ static int32_t c2_submit_args(const struct c2_vtable_args40 *args) {
 }
 
 #if defined(KWFEX_WINE_KDF1_PROVIDER) && KWFEX_WINE_KDF1_PROVIDER == 1
-/* The caller's KPF1 points at a single RECT. KDF1 reconstructs canonical
- * top-down 8888 surfaces; accept only the exact subset it can represent.
+/* KDF1 reconstructs canonical top-down 8888 surfaces; accept only the exact
+ * subset it can represent. Multiple records are supported only for blends.
  * The per-thread guest scratch is exclusively for up to 256 RECTs and is
  * alive throughout the synchronous CPUID and any Linux fault restart. */
 static __thread unsigned char g_kdf1_rect_scratch[4096] __attribute__((aligned(4096)));
@@ -110,7 +111,7 @@ static int kdf1_canonical_surface(const kwfex_dibdrv_surface_va_v1 *s)
 }
 
 static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
-                                  kwfex_dibdrv_drv_req_v1 *out)
+                                  uint32_t num_rects, kwfex_dibdrv_drv_req_v1 *out)
 {
     static const kwfex_dibdrv_surface_va_v1 empty_surface = {0};
     const kwfex_dibdrv_surface_va_v1 *dst = &req->dst, *src = &req->src;
@@ -125,7 +126,8 @@ static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
      * R2_COPYPEN is the copy_rect operation for SRCCOPY. AlphaBlend
      * requires AC_SRC_OVER, zero BlendFlags and either AlphaFormat 0 or 1. */
     if ((!solid && !copy && !blend) || req->fmt_id != KWFEX_DIB_FMT_8888 ||
-        req->reserved0 || req->num_rects != 1 || !req->rects_va ||
+        req->reserved0 || !num_rects || num_rects > KWFEX_DIBDRV_PRIM_MAX_RECTS ||
+        (num_rects != 1 && !blend) || !req->rects_va ||
         req->offset_x || req->offset_y ||
         req->and_mask || req->blend_op || req->blend_flags ||
         req->flags || req->epoch ||
@@ -148,10 +150,8 @@ static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
          !(dst->bits_va + bytes <= src->bits_va || src->bits_va + bytes <= dst->bits_va))))
         return 0;
 
-    /* Copy only RECT metadata; pixel addresses remain GuestVAs. */
-    memcpy(rect, (const void *)(uintptr_t)req->rects_va, sizeof(rect));
-    if (rect[0] < 0 || rect[1] < 0 || rect[2] <= rect[0] || rect[3] <= rect[1] ||
-        rect[2] > dst->width || rect[3] > dst->height)
+    uint64_t rects_va = req->rects_va;
+    if (rects_va > UINT64_MAX - (uint64_t)num_rects * sizeof(rect))
         return 0;
 
     memset(out, 0, sizeof(*out));
@@ -163,10 +163,6 @@ static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
     out->w = dst->width;
     out->h = dst->height;
     out->stride = dst->stride;
-    out->l = rect[0];
-    out->t = rect[1];
-    out->r = rect[2];
-    out->b = rect[3];
     if (solid)
     {
         /* Wine's 8888 pixel is 0x00RRGGBB; Win32 COLORREF is 0x00BBGGRR.
@@ -182,7 +178,56 @@ static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
         out->const_alpha = req->const_alpha;
         out->alpha_fmt = req->alpha_fmt;
     }
+
+    /* Snapshot and validate every RECT before submitting any of them. The
+     * records share the surface and blend fields but retain caller order. */
+    for (uint32_t i = 0; i < num_rects; ++i)
+    {
+        memcpy(rect, (const void *)(uintptr_t)(rects_va + (uint64_t)i * sizeof(rect)), sizeof(rect));
+        if (rect[0] < 0 || rect[1] < 0 || rect[2] <= rect[0] || rect[3] <= rect[1] ||
+            rect[2] > dst->width || rect[3] > dst->height)
+            return 0;
+        if (i) out[i] = out[0];
+        out[i].l = rect[0];
+        out[i].t = rect[1];
+        out[i].r = rect[2];
+        out[i].b = rect[3];
+    }
     return 1;
+}
+
+static int32_t kdf1_submit_records(const kwfex_dibdrv_drv_req_v1 *records, uint32_t num_rects)
+{
+    struct c2_vtable_args40 args;
+    /* Scratch is separate from the read-only records and survives a fault
+     * restart. The host reconstructs the RECTs from the records on entry. */
+    args.magic = KWFEX_DIBDRV_DRV_MAGIC;
+    args.req_va = (uint64_t)(uintptr_t)records;
+    args.rects_va = (uint64_t)(uintptr_t)g_kdf1_rect_scratch;
+    args.num_rects = num_rects == 1 ? 0 : num_rects;
+    args.op = 0;
+    args.flags = 0;
+    /* Once routed, no status may trigger the vtable's stock retry. Real
+     * page faults unwind in Linux before CPUID returns. */
+    return c2_submit_args(&args) == KWFEX_DIB_ST_OK ? KWFEX_DIB_ST_OK : KWFEX_DIB_ST_UNMAPPED;
+}
+
+/* Keep the common clipped pair off the heap and the single-RECT stack small.
+ * Each invocation owns its records until CPUID returns, including on restart. */
+static __attribute__((noinline)) int kdf1_submit_multiple(
+    const kwfex_dibdrv_prim_req_v1 *req, uint32_t num_rects, int32_t *status)
+{
+    kwfex_dibdrv_drv_req_v1 pair[2];
+    kwfex_dibdrv_drv_req_v1 *records = num_rects == 2 ? pair :
+        malloc((size_t)num_rects * sizeof(*records));
+    int submitted = 0;
+    if (records && kdf1_primitive_request(req, num_rects, records))
+    {
+        *status = kdf1_submit_records(records, num_rects);
+        submitted = 1;
+    }
+    if (records && records != pair) free(records);
+    return submitted;
 }
 #endif
 
@@ -195,20 +240,14 @@ int32_t kwfex_wine_dib_prim_submit_v1(const kwfex_dibdrv_prim_req_v1 *req) {
 #if defined(KWFEX_WINE_KDF1_PROVIDER) && KWFEX_WINE_KDF1_PROVIDER == 1
     {
         kwfex_dibdrv_drv_req_v1 wire;
-        if (kdf1_primitive_request(req, &wire)) {
-            int32_t status;
-            /* KDF1 uses the same 40-byte argument record: a0 = tag,
-             * a1 = request, a2 = dedicated scratch, a3..a5 = 0. */
-            args.magic = KWFEX_DIBDRV_DRV_MAGIC;
-            args.req_va = (uint64_t)(uintptr_t)&wire;
-            args.rects_va = (uint64_t)(uintptr_t)g_kdf1_rect_scratch;
-            args.num_rects = 0;
-            args.op = 0;
-            args.flags = 0;
-            status = c2_submit_args(&args);
-            /* Once routed, no status may trigger the vtable's stock retry.
-             * Real page faults unwind in Linux before CPUID returns. */
-            return status == KWFEX_DIB_ST_OK ? KWFEX_DIB_ST_OK : KWFEX_DIB_ST_UNMAPPED;
+        uint32_t num_rects = req->num_rects;
+        int32_t status;
+        if (num_rects == 1 && kdf1_primitive_request(req, 1, &wire))
+            return kdf1_submit_records(&wire, 1);
+        if (num_rects > 1 && num_rects <= KWFEX_DIBDRV_PRIM_MAX_RECTS &&
+            req->op == KWFEX_DIB_OP_BLEND_RECTS)
+        {
+            if (kdf1_submit_multiple(req, num_rects, &status)) return status;
         }
     }
 #endif

@@ -27,22 +27,23 @@ const driver = report("stats.json.driver.json");
 assert.equal(driver.label, "v_m1_kdf1_probe");
 assert.equal(driver.phase, "probe");
 const perCase = 2 * (4 + 64);
-assert.equal(driver.commits, 5 * perCase);
+assert.equal(driver.commits, 6 * perCase);
 assert.equal(stats.slotCommits.copy_rect_disjoint, 0);
 assert.equal(stats.slotCommits.copy_rect_overlap, 272);
 assert.equal(stats.slotCommits.solid_rects, 0);
-// Two clipped rectangles per remaining blend stay on KPF1.
-assert.equal(stats.slotCommits.blend_rects, 2 * perCase);
+// Each clipped pair must be one transactional driver call.
+assert.equal(stats.slotCommits.blend_rects, 0);
 assert.equal(stats.copyAccounting.pixelStagingBytes, 0);
 const log = text("kdf1.log");
 assert.doesNotMatch(log, /KDF1_LIVE_ERROR/);
 const commits = [...log.matchAll(/^KDF1_LIVE_COMMIT (\{.*\})$/gm)].map(m => JSON.parse(m[1]));
 const groups = new Map();
 for (const commit of commits) {
-  assert.equal(commit.batches, 1);
+  assert.equal(commit.batches, commit.requestCount);
   assert.equal(commit.pixelProvider, "c1_llvm_auto_fastmem");
   assert.equal(commit.c1Sha256, process.env.C1_UP_SHA);
   if (commit.probePhase !== "probe") continue;
+  assert.ok(commit.requestCount === 1 || (commit.driverOp === 2 && commit.requestCount === 2));
   let key;
   if (commit.driverOp === 1) {
     assert.deepEqual(commit.pixelOps, [1]);
@@ -54,12 +55,12 @@ for (const commit of commits) {
     key = "copy";
   } else {
     assert.equal(commit.driverOp, 2);
-    assert.deepEqual(commit.pixelOps, [3]);
-    key = "blend-" + commit.constAlpha + "-" + commit.alphaFormat;
+    assert.deepEqual(commit.pixelOps, commit.requestCount === 2 ? [3, 3] : [3]);
+    key = (commit.requestCount === 2 ? "clip-" : "blend-") + commit.constAlpha + "-" + commit.alphaFormat;
   }
   groups.set(key, (groups.get(key) ?? 0) + 1);
 }
-assert.deepEqual(groups, new Map(["solid", "copy", "blend-220-0", "blend-255-1", "blend-200-1"].map(key => [key, perCase])));
+assert.deepEqual(groups, new Map(["solid", "copy", "blend-220-0", "blend-255-1", "blend-200-1", "clip-220-0"].map(key => [key, perCase])));
 const counters = text("v_m1_kdf1-stderr.txt").match(/Z2_VTABLE_M1_GUEST_COUNTERS .*/g) ?? [];
 let accepted = 0;
 for (const line of counters) {
