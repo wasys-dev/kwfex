@@ -26,12 +26,18 @@ function checkTiming(r, label) {
     r.samples.every(v => Number.isFinite(v) && v > 0), label + " samples");
   const s = [...r.samples].sort((a, b) => a - b);
   assert(Number.isFinite(r.qpc_ms) && r.qpc_ms > 0 &&
-    Math.abs(2 * (s[1] + s[2]) - r.qpc_ms) <= 0.00031, label + " QPC");
+    Number.isFinite(r.qpc_batch_median_ms) && Number.isFinite(r.qpc_batch_iqr_ms) &&
+    Math.abs(2 * (s[1] + s[2]) - r.qpc_ms) <= 0.00031 &&
+    Math.abs((s[1] + s[2]) / 2 - r.qpc_batch_median_ms) <= 0.00011 &&
+    Math.abs((s[2] + s[3] - s[0] - s[1]) / 2 - r.qpc_batch_iqr_ms) <= 0.00016,
+    label + " QPC");
 }
 
 function samples(arm) {
   const out = text(arm + "-stdout.txt"), rows = new Map(), atlas = new Map();
-  assert.match(out, /^Z2_VTABLE_M1_PROBE_PASS cases=14 iters=64\r?$/m);
+  assert.equal(out.split(/\r?\n/).filter(l => l === "Z2_VTABLE_M1_PROBE_PASS cases=14 iters=64").length,
+    1, arm + " missing or repeated PE pass");
+  assert.doesNotMatch(out, /KDF1_(SOURCE_OFFSET|BLEND_OFFSET|GEOMETRY)_PE_FAIL/, arm + " PE mismatch");
   for (const line of out.split(/\r?\n/)) {
     if (line.startsWith("Z2_VTABLE_M1_RESULT")) {
       const m = /^Z2_VTABLE_M1_RESULT (\{.*\})$/.exec(line);
@@ -70,6 +76,58 @@ function guestCounters(arm, stderr) {
   return accepted;
 }
 
+function cowEvidence(arm, sha) {
+  const log = text(arm + "-cow-probe.log");
+  assert.match(log, /^code=0\r?\nZ2_LIVE_VTABLE_M1_COW_FORK_PASS=1 multi_rect_single_blend=1 parent_intact=1\r?$/m,
+    arm + " COW pixel and parent guards");
+  const transport = JSON.parse(text(arm + "-cow-stats.json"));
+  assert.equal(transport.label, arm + "_cow", arm + " COW transport label");
+  assert.equal(transport.commits, 0, arm + " COW unexpected KDF1 route");
+  const c = JSON.parse(text(arm + "-cow-stats.json.kpf1.json"));
+  assert.equal(c.label, transport.label, arm + " COW sidecar label");
+  assert.equal(c.moduleSha256, sha, arm + " COW module");
+  assert.deepEqual([c.liveWineModeDAccepted, c.x86FallbackCalls, c.preAcceptUnsupportedCalls,
+    c.postAcceptFaultCalls, c.multiRectPreflightFaults], [true, 0, 0, 0, 1], arm + " COW route");
+  assert(c.pageFaultUnwinds >= 4 && c.sameRipRestarts >= 4, arm + " COW restarts");
+  const events = c.faultTrace ?? [], f = events.findIndex(e => e.event === "multi_rect_preflight_fault");
+  const fault = events[f];
+  const commit = events.findIndex((e, i) => i > f && e.event === "same_rip_restart_commit" &&
+    e.cpuPtr === fault?.cpuPtr && e.reqVa === fault?.reqVa &&
+    e.op === fault?.op && e.numRects === fault?.numRects &&
+    e.rip === fault?.rip && e.pgd === fault?.pgd);
+  assert(f >= 0 && fault?.faultRect === 1 && fault.numRects === 2 && commit > f,
+    arm + " COW must commit once after the second rectangle faults");
+  return { pageFaultUnwinds: c.pageFaultUnwinds, sameRipRestarts: c.sameRipRestarts, faultIndex: f, commitIndex: commit };
+}
+
+function copySidecar(arm, kpf) {
+  const result = {};
+  const integer = (v, label) => {
+    assert(typeof v === "string" && /^(0|[1-9]\d*)$/.test(v), arm + " invalid " + label);
+    return BigInt(v);
+  };
+  for (const [kind, sizes] of [["overlap", [["60x60", 136], ["252x252", 136]]],
+    ["disjoint", [["64x64", 68], ["256x256", 68]]]]) {
+    result[kind] = {};
+    for (const [size, commits] of sizes) {
+      const c = kpf.copyExecution?.[kind]?.bySize?.[size], label = arm + " " + kind + "/" + size;
+      assert(c && Number.isSafeInteger(c.requests) && c.requests >= commits &&
+        c.commits === commits && c.dispatchCalls === c.requests &&
+        c.dispatchesWithoutStats === 0 && c.hostPreflightCalls === 0 &&
+        c.hostPreflightsWithoutStats === 0, label + " incomplete copy coverage");
+      const pixels = BigInt(size.split("x")[0]) ** 2n * 4n * BigInt(c.requests);
+      assert.equal(integer(c.logicalBytesPerPlane, label + " logical bytes"), pixels, label + " geometry");
+      assert.equal(integer(c.guestMetadataBytes, label + " metadata"), 208n * BigInt(c.requests), label + " metadata");
+      const hits = integer(c.pageSliceHits, label + " hits"), misses = integer(c.pageSliceMisses, label + " misses");
+      assert(hits > 0n, label + " no observed slice statistics");
+      result[kind][size] = { requests: c.requests, commits, hits: hits.toString(), misses: misses.toString(),
+        writePermissionProbes: integer(c.writePermissionProbes, label + " write probes").toString(),
+        rawReadCalls: integer(c.rawReadCalls, label + " raw reads").toString() };
+    }
+  }
+  return result;
+}
+
 const halts = {}, evidence = {}, results = {}, modules = {};
 for (const arm of ["v_stock", ...arms]) {
   halts[arm] = halt(arm);
@@ -80,8 +138,8 @@ for (const arm of ["v_stock", ...arms]) {
     continue;
   }
   const log = text(arm + ".log"), stderr = text(arm + "-stderr.txt");
-  assert.doesNotMatch(log, /KDF1_LIVE_(COMMIT|PF|ERROR)|KDF1 dispatch failed|KPF1 timing dispatch failed/);
-  assert.doesNotMatch(stderr, /Z2_DRIVER_DIRECT_COUNTERS|KDF1_(SOURCE_OFFSET|BLEND_OFFSET|GEOMETRY)_COUNT=/);
+  assert.doesNotMatch(log, /KDF1_LIVE_(COMMIT|PF|ERROR)|KDF1 dispatch failed|KPF1 timing dispatch failed|KDF1_(SOURCE_OFFSET|BLEND_OFFSET|GEOMETRY)_PE_FAIL|Z2_VTABLE_M1_(NEG1_REQ|C1_GUARD_FALLBACK)/);
+  assert.doesNotMatch(stderr, /Z2_DRIVER_DIRECT_COUNTERS|KDF1_(SOURCE_OFFSET|BLEND_OFFSET|GEOMETRY)_(COUNT=|PE_FAIL)|Z2_VTABLE_M1_(NEG1_REQ|C1_GUARD_FALLBACK)/);
   const lines = log.split(/\r?\n/).filter(l => l.startsWith("WINE_COPY_RUNS_MODULE"));
   assert.equal(lines.length, 1, arm + " module marker count");
   const m = /^WINE_COPY_RUNS_MODULE (\{.*\})$/.exec(lines[0]);
@@ -97,6 +155,9 @@ for (const arm of ["v_stock", ...arms]) {
   const kpf = JSON.parse(text(arm + "-stats.json.kpf1.json"));
   assert.equal(kpf.label, stats.label);
   assert.equal(kpf.moduleSha256, mod.sha256, arm + " loaded module differs from pinned bytes");
+  assert.equal(kpf.implementationClass, "llvm_auto_simd_upstream_primitives_c");
+  assert.equal(kpf.pageSliceStatsStatus, "observed", arm + " slice statistics unavailable");
+  assert.equal(kpf.copyAccounting?.pixelStagingBytes, 0, arm + " pixel staging");
   assert.equal(kpf.slotCommits.copy_rect_overlap >= 272, true, arm + " overlap coverage");
   assert.deepEqual([kpf.liveWineModeDAccepted, kpf.x86FallbackCalls,
     kpf.preAcceptUnsupportedCalls, kpf.postAcceptFaultCalls], [true, 0, 0, 0],
@@ -106,7 +167,7 @@ for (const arm of ["v_stock", ...arms]) {
   assert.deepEqual([stats.stagedSingle, stats.stagedPair, stats.linkedCalls, stats.reusedCalls, stats.capturedCalls],
     [0, 0, 0, 0, 0], arm + " unexpected alternate route");
   evidence[arm] = { primitiveCalls: stats.primitiveCalls, kdf1Commits: stats.commits,
-    accepted: guestCounters(arm, stderr), overlap: kpf.copyExecution.overlap };
+    accepted: guestCounters(arm, stderr), cow: cowEvidence(arm, mod.sha256), sidecar: copySidecar(arm, kpf) };
 }
 assert.equal(modules.kpf1_a.sha256, modules.kpf1_b.sha256, "baseline changed between runs");
 assert.equal(modules.copyruns_a.sha256, modules.copyruns_b.sha256, "candidate changed between runs");
@@ -130,10 +191,36 @@ function compare(get) {
 
 const rows = keys.map(key => ({ key, ...compare(r => r.rows.get(key)) }));
 const atlasRows = atlasOps.map(op => ({ op, ...compare(r => r.atlas.get(op)) }));
-const overlapRows = rows.filter(r => r.key.startsWith("vtable_copy_rect_32_overlap/"));
+function sliceComparison(size, baseline, candidate, requireReduction) {
+  const b = evidence[baseline].sidecar.overlap[size], c = evidence[candidate].sidecar.overlap[size];
+  assert.equal(b.requests, c.requests, size + " unmatched request coverage");
+  const bs = BigInt(b.hits) + BigInt(b.misses), cs = BigInt(c.hits) + BigInt(c.misses);
+  if (requireReduction) {
+    assert(BigInt(c.hits) < BigInt(b.hits) && cs < bs,
+      size + " " + baseline + "/" + candidate + " did not reduce slice lookups per request");
+  }
+  const perRequest = (v) => ({
+    hits: Number(v.hits) / v.requests, misses: Number(v.misses) / v.requests,
+    slices: Number(BigInt(v.hits) + BigInt(v.misses)) / v.requests,
+    writePermissionProbes: Number(v.writePermissionProbes) / v.requests,
+    rawReadCalls: Number(v.rawReadCalls) / v.requests,
+  });
+  return { baseline: perRequest(b), candidate: perRequest(c) };
+}
+const overlapRows = rows.filter(r => r.key.startsWith("vtable_copy_rect_32_overlap/")).map(r => {
+  // The PE labels the DIB size; the paired scrolls actually copy (W-4)x(H-4).
+  const small = r.key.endsWith("/64x64"), size = small ? "60x60" : "252x252";
+  return { ...r, actualRect: size, role: small ? "primary" : "external-size control",
+    sliceLookupsPerRequest: {
+      AB: sliceComparison(size, "kpf1_a", "copyruns_a", small),
+      BA: sliceComparison(size, "kpf1_b", "copyruns_b", small),
+    },
+    slowdowns: [r.baselineOverCopyRunsAB < 1 ? "AB" : null,
+      r.baselineOverCopyRunsBA < 1 ? "BA" : null].filter(Boolean) };
+});
 assert.equal(overlapRows.length, 2);
 console.error("WINE_COPY_RUNS_OVERLAP", JSON.stringify(overlapRows));
 console.log(JSON.stringify({
-  scope: "Wine PE KPF1 route; QPC milliseconds, four batches of 16 after four warmups. Ratios are baseline / candidate.",
+  scope: "Wine PE KPF1 route; QPC milliseconds, four batches of 16 after four paired scroll warmups. Ratios are baseline / candidate. Sidecars count combined Wasm preflight and pixel slice lookups per request, separately from QPC; they do not measure elapsed time or physical TLB misses.",
   halts, modules, evidence, rows, atlasRows, overlapRows,
 }));
