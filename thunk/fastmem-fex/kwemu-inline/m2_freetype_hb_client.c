@@ -266,7 +266,8 @@ struct stream_view {
 static int same_stream(FT_Face face, const struct stream_view *view)
 {
 	return face && face->stream == view->stream && face->stream &&
-	       face->stream->base == view->base && face->stream->size == view->size &&
+	       face->stream->size == view->size &&
+	       (view->read || face->stream->base == view->base) &&
 	       face->stream->read == view->read;
 }
 
@@ -323,7 +324,8 @@ int main(void)
 	stage = "direct_stream";
 	if (!ft_face->stream || !ft_face->stream->size || ft_face->stream->size > UINT_MAX ||
 	    (!ft_face->stream->read && !ft_face->stream->base)) goto done;
-	stream = (struct stream_view){ft_face->stream, ft_face->stream->base,
+	/* A callback stream's base is transient FreeType frame storage. */
+	stream = (struct stream_view){ft_face->stream, ft_face->stream->read ? NULL : ft_face->stream->base,
 				      ft_face->stream->size, ft_face->stream->read};
 	stage = "direct_face";
 	face = hb_ft_face_create_referenced(ft_face);

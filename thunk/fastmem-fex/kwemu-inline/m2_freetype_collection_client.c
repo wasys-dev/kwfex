@@ -71,7 +71,9 @@ static int capture_stream(FT_Face face, struct stream_view *view,
 	if (stream->size != length || (memory && stream->read) ||
 	    (!stream->read && (!stream->base || memcmp(stream->base, bytes, length)))) return 0;
 	view->stream = stream;
-	view->base = stream->base;
+	/* FT_Stream_EnterFrame/ExitFrame reuse base as temporary storage
+	 * on callback streams. Only memory streams own a stable byte view. */
+	view->base = stream->read ? NULL : stream->base;
 	view->size = stream->size;
 	view->read = stream->read;
 	return 1;
