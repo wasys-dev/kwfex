@@ -735,6 +735,7 @@ jobs:
             "$FT_ROOT/src/base/ftsystem.c" \
             "$FT_ROOT/src/base/ftinit.c" \
             "$FT_ROOT/src/base/ftbase.c" \
+            "$FT_ROOT/src/base/ftwinfnt.c" \
             "$FT_ROOT/src/sfnt/sfnt.c" \
             "$FT_ROOT/src/truetype/truetype.c" \
             "$FT_ROOT/src/smooth/smooth.c" \
@@ -745,7 +746,7 @@ jobs:
           # 2. Freestanding wasm32 build of real upstream FreeType 2.13.3
           FT_W32_FLAGS=(--target=wasm32-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DFT2_BUILD_LIBRARY -I thunk/fastmem-fex/inline/examples/ft_real_config -I "$FT_ROOT/include")
           clang "${FT_W32_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/ft_real_config/ft_freestanding_libc.c -o out/ft_w32/ft_libc.o
-          for src in src/base/ftinit.c src/base/ftbase.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c; do
+          for src in src/base/ftinit.c src/base/ftbase.c src/base/ftwinfnt.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c; do
             clang "${FT_W32_FLAGS[@]}" -Wno-unused-function -Wno-unused-parameter -c "$FT_ROOT/$src" -o "out/ft_w32/$(basename "$src" .c).o"
           done
           clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
@@ -760,7 +761,7 @@ jobs:
             --export=m2r_lmm_alloc_count --export=m2r_query_abi_lp64 \
             --export=m2r_glyph_call_count --export=m2r_invalidate_pending_glyphs \
             --export=m2r_publish_full_x86_slot --export=m2r_set_pixel_sizes --export=m2r_set_char_size --export=m2r_set_transform \
-            --export=m2r_get_char_index --export=m2r_charmap_page --export=m2r_change_charmap --export=m2r_load_sfnt_table --export=m2r_sfnt_table_info --export=m2r_sfnt_name --export=m2r_sfnt_tables --export=m2r_outline_bitmap --export=m2r_library_info --export=m2r_set_library_property --export=m2r_get_tt_version --export=m2r_publish_full_x86_glyph --export=m2r_get_kerning \
+            --export=m2r_get_char_index --export=m2r_charmap_page --export=m2r_change_charmap --export=m2r_load_sfnt_table --export=m2r_sfnt_table_info --export=m2r_sfnt_name --export=m2r_sfnt_tables --export=m2r_outline_bitmap --export=m2r_library_info --export=m2r_set_library_property --export=m2r_get_tt_version --export=m2r_winfnt_header --export=m2r_publish_full_x86_glyph --export=m2r_get_kerning \
             --export=m2r_init_library --export=m2r_new_memory_face \
             --export=m2r_load_char_publish --export=m2r_get_family_name_gen \
             --export=m2r_render_glyph_publish --export=m2r_bench_render_batch \
@@ -770,7 +771,7 @@ jobs:
           # 3. Freestanding wasm64 LP64 build of real upstream FreeType 2.13.3
           FT_W64_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DFT2_BUILD_LIBRARY -I thunk/fastmem-fex/inline/examples/ft_real_config -I "$FT_ROOT/include")
           clang "${FT_W64_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/ft_real_config/ft_freestanding_libc.c -o out/ft_w64/ft_libc.o
-          for src in src/base/ftinit.c src/base/ftbase.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c; do
+          for src in src/base/ftinit.c src/base/ftbase.c src/base/ftwinfnt.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c; do
             clang "${FT_W64_FLAGS[@]}" -Wno-unused-function -Wno-unused-parameter -c "$FT_ROOT/$src" -o "out/ft_w64/$(basename "$src" .c).o"
           done
           clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
@@ -785,7 +786,7 @@ jobs:
             --export=m2r_lmm_alloc_count --export=m2r_query_abi_lp64 \
             --export=m2r_glyph_call_count --export=m2r_invalidate_pending_glyphs \
             --export=m2r_publish_full_x86_slot --export=m2r_set_pixel_sizes --export=m2r_set_char_size --export=m2r_set_transform \
-            --export=m2r_get_char_index --export=m2r_charmap_page --export=m2r_change_charmap --export=m2r_load_sfnt_table --export=m2r_sfnt_table_info --export=m2r_sfnt_name --export=m2r_sfnt_tables --export=m2r_outline_bitmap --export=m2r_library_info --export=m2r_set_library_property --export=m2r_get_tt_version --export=m2r_publish_full_x86_glyph --export=m2r_get_kerning \
+            --export=m2r_get_char_index --export=m2r_charmap_page --export=m2r_change_charmap --export=m2r_load_sfnt_table --export=m2r_sfnt_table_info --export=m2r_sfnt_name --export=m2r_sfnt_tables --export=m2r_outline_bitmap --export=m2r_library_info --export=m2r_set_library_property --export=m2r_get_tt_version --export=m2r_winfnt_header --export=m2r_publish_full_x86_glyph --export=m2r_get_kerning \
             --export=m2r_init_library --export=m2r_new_memory_face \
             --export=m2r_load_char_publish --export=m2r_get_family_name_gen \
             --export=m2r_render_glyph_publish --export=m2r_bench_render_batch \
