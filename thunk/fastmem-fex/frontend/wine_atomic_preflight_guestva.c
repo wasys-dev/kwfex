@@ -133,7 +133,15 @@ _Static_assert(offsetof(c1_m1_surface_v1, bit_count) == 28u,
 _Static_assert(offsetof(c1_m1_surface_v1, fmt_id) == 58u,
                "KPF1 surface fmt_id offset");
 _Static_assert(sizeof(c1_m1_request_v1) == 192u, "KPF1 request layout");
+_Static_assert(offsetof(c1_m1_request_v1, op) == 8u, "KPF1 op offset");
+_Static_assert(offsetof(c1_m1_request_v1, num_rects) == 16u,
+               "KPF1 num_rects offset");
 _Static_assert(offsetof(c1_m1_request_v1, rects_va) == 32u, "KPF1 rects_va offset");
+_Static_assert(offsetof(c1_m1_request_v1, and_mask) == 40u,
+               "KPF1 and_mask offset");
+_Static_assert(offsetof(c1_m1_request_v1, xor_mask) == 44u,
+               "KPF1 xor_mask offset");
+_Static_assert(offsetof(c1_m1_request_v1, flags) == 52u, "KPF1 flags offset");
 _Static_assert(offsetof(c1_m1_request_v1, epoch) == 56u, "KPF1 epoch offset");
 _Static_assert(offsetof(c1_m1_request_v1, dst) == 64u, "KPF1 dst offset");
 _Static_assert(offsetof(c1_m1_request_v1, src) == 128u, "KPF1 src offset");

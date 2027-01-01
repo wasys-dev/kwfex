@@ -1804,12 +1804,12 @@ function verifyC1M1Vtable(scalar, simd) {
         mode.rawName, mode.rawArgs);
       const dispatched = dispatchRun(dWasm, layout, mode.alpha,
                                      mode.alphaFormat, { op: mode.op });
-      same(expected, dispatched.bytes,
-        `KPF1 ${variant} ${widthLabel} ${mode.name} dispatch parity`);
       ensure(dispatched.returned === 0 && dispatched.status === 0 &&
              dispatched.firstLoadDelta === 0 &&
              dispatched.firstStoreDelta === 0 && dispatched.bindCallDelta === 0,
-        `KPF1 ${variant} ${widthLabel} ${mode.name} dispatch returned=${dispatched.returned} status=${dispatched.status} callbacks=${dispatched.firstCalls}`);
+        `KPF1 ${variant} ${widthLabel} ${mode.name} dispatch rejected request: op=${mode.op} returned=${dispatched.returned} status=${dispatched.status} load_callbacks=${dispatched.firstLoadDelta} store_callbacks=${dispatched.firstStoreDelta} bind_calls=${dispatched.bindCallDelta}`);
+      same(expected, dispatched.bytes,
+        `KPF1 ${variant} ${widthLabel} ${mode.name} dispatch parity op=${mode.op} returned=${dispatched.returned} status=${dispatched.status} callbacks=${dispatched.firstCalls}`);
       successRows.push({ variant, width: widthLabel,
         slot: "kwfex_wine_dib_prim_dispatch_v1", mode: mode.name, rects: 2,
         sha256: sha256(dispatched.bytes), warm_0_c_calls: true });
@@ -1823,12 +1823,12 @@ function verifyC1M1Vtable(scalar, simd) {
         op: 2, fixtureMaker: (host, instance) =>
           makeKpf1CopyFixture(host, instance, shape),
       });
-      same(expected, dispatched.bytes,
-        `KPF1 ${variant} ${widthLabel} copy ${shape} dispatch parity`);
       ensure(dispatched.returned === 0 && dispatched.status === 0 &&
              dispatched.firstLoadDelta === 0 &&
              dispatched.firstStoreDelta === 0 && dispatched.bindCallDelta === 0,
-        `KPF1 ${variant} ${widthLabel} copy ${shape} returned=${dispatched.returned} status=${dispatched.status} callbacks=${dispatched.firstCalls}`);
+        `KPF1 ${variant} ${widthLabel} copy ${shape} dispatch rejected request: op=2 returned=${dispatched.returned} status=${dispatched.status} load_callbacks=${dispatched.firstLoadDelta} store_callbacks=${dispatched.firstStoreDelta} bind_calls=${dispatched.bindCallDelta}`);
+      same(expected, dispatched.bytes,
+        `KPF1 ${variant} ${widthLabel} copy ${shape} dispatch parity op=2 returned=${dispatched.returned} status=${dispatched.status} callbacks=${dispatched.firstCalls}`);
       successRows.push({ variant, width: widthLabel,
         slot: "kwfex_wine_dib_prim_dispatch_v1", mode: `copy-${shape}`,
         rects: 1, sha256: sha256(dispatched.bytes), warm_0_c_calls: true });
