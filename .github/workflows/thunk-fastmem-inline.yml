@@ -619,6 +619,23 @@ jobs:
             --report out/c1-coalesce-span-contract-report.json | tee out/c1-coalesce-span-contract-summary.txt
           cat out/c1-coalesce-span-contract-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
+          clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -msimd128 -mno-atomics \
+            -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline \
+            -c thunk/fastmem-fex/inline/examples/fex_thunkgen_bridge_consumer.cpp \
+            -o out/fex_thunkgen_bridge_consumer.o
+          wasm-ld --no-entry --import-undefined --export-memory \
+            --export=fex_tg_pattern_a_buf_xor_copy \
+            --export=fex_tg_pattern_b_shared_glyph_dib_op \
+            out/fex_thunkgen_bridge_consumer.o \
+            -o out/fex_thunkgen_bridge_consumer.wasm
+          node --check thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs
+          node thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs \
+            --input out/fex_thunkgen_bridge_consumer.wasm \
+            --report out/fex-thunkgen-guestva-bridge-report.json | tee out/fex-thunkgen-guestva-bridge-summary.txt
+          cat out/fex-thunkgen-guestva-bridge-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
           node --check thunk/fastmem-fex/inline/test_guestva_atomics.mjs
           node thunk/fastmem-fex/inline/test_guestva_atomics.mjs \
             --consumer-wasm out/portable_group_e_consumer.wasm \

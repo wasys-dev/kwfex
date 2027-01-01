@@ -515,16 +515,29 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
     `${label} copy_dispatch code_flag=-6`);
 
   /* --- 3. preflight_rect_coalesce_rw3 + xor3_1d --- */
+  /* Note: clearTlb() above evicted VA_A, so first 64x64 pass warms VA_A's 4 pages (misses=0),
+   * and the second warm 64x64 pass verifies hits=1, misses=0, gvaImports=0! */
   h.gvaImports = 0; ex.kwfex_inline_reset_stats();
   ok(ex.xor3_1d(VA_D, 256n, VA_S, 256n, VA_A, 256n, 256, 64) === 0 && sha256(h.readBytes(VA_D, 16384)) === xor64Hash,
-    `${label} xor3_1d 64x64 ok`);
-  ok(Number(ex.kwfex_inline_stats(PS_H)) === 1 && Number(ex.kwfex_inline_stats(PS_M)) === 0 && h.gvaImports === 0,
-    `${label} xor3_1d 64x64 hits=1 misses=0 imports=0`);
+    `${label} xor3_1d cold-aux 64x64 ok`);
+  let xh = Number(ex.kwfex_inline_stats(PS_H)), xm = Number(ex.kwfex_inline_stats(PS_M));
+  ok(xh === 1 && xm === 0 && h.gvaImports === 4,
+    `${label} xor3_1d cold-aux 64x64 got hits=${xh},misses=${xm},imports=${h.gvaImports}`);
+  h.gvaImports = 0; ex.kwfex_inline_reset_stats();
+  ok(ex.xor3_1d(VA_D, 256n, VA_S, 256n, VA_A, 256n, 256, 64) === 0 && sha256(h.readBytes(VA_D, 16384)) === xor64Hash,
+    `${label} xor3_1d warm 64x64 ok`);
+  xh = Number(ex.kwfex_inline_stats(PS_H)); xm = Number(ex.kwfex_inline_stats(PS_M));
+  ok(xh === 1 && xm === 0 && h.gvaImports === 0,
+    `${label} xor3_1d warm 64x64 got hits=${xh},misses=${xm},imports=${h.gvaImports}`);
+  /* First 256x256 pass warms VA_D/VA_S/VA_A remaining cold pages from clearTlb(); second is 100% warm! */
+  ok(ex.xor3_1d(VA_D, 1024n, VA_S, 1024n, VA_A, 1024n, 1024, 256) === 0 && sha256(h.readBytes(VA_D, 262144)) === xor256Hash,
+    `${label} xor3_1d cold-tail 256x256 ok`);
   h.gvaImports = 0; ex.kwfex_inline_reset_stats();
   ok(ex.xor3_1d(VA_D, 1024n, VA_S, 1024n, VA_A, 1024n, 1024, 256) === 0 && sha256(h.readBytes(VA_D, 262144)) === xor256Hash,
-    `${label} xor3_1d 256x256 ok`);
-  ok(Number(ex.kwfex_inline_stats(PS_H)) === 4 && Number(ex.kwfex_inline_stats(PS_M)) === 0 && h.gvaImports === 0,
-    `${label} xor3_1d 256x256 hits=4 misses=0 imports=0`);
+    `${label} xor3_1d warm 256x256 ok`);
+  xh = Number(ex.kwfex_inline_stats(PS_H)); xm = Number(ex.kwfex_inline_stats(PS_M));
+  ok(xh === 4 && xm === 0 && h.gvaImports === 0,
+    `${label} xor3_1d warm 256x256 got hits=${xh},misses=${xm},imports=${h.gvaImports}`);
   ok(ex.xor3_1d(VA_FD, 1024n, VA_FS, 1024n, VA_FA, 1024n, 1024, 256) === 0 && sha256(h.readBytes(VA_FD, 262144)) === xor256Hash,
     `${label} xor3_1d frag 256x256 ok`);
   /* RR aliasing allowed, RW/WA overlap rejected, interleaved PFNs exact */
