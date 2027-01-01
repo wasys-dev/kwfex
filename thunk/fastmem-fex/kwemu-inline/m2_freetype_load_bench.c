@@ -8,6 +8,7 @@
 #include "m2_freetype_load_bench.h"
 
 #include <stdint.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -594,6 +595,158 @@ fail:
 	return 1;
 }
 
+static int unloaded_slot(FT_Face face)
+{
+	int64_t fields[18], bitmap[6];
+	if (!face || !face->glyph || face->glyph->face != face || face->glyph->next ||
+	    face->glyph->bitmap.buffer || face->glyph->format != FT_GLYPH_FORMAT_NONE)
+		return 0;
+	slot_scalars(face->glyph, fields);
+	bitmap_scalars(face->glyph, bitmap);
+	for (unsigned i = 0; i < 18; ++i) if (fields[i]) return 0;
+	for (unsigned i = 0; i < 6; ++i) if (bitmap[i]) return 0;
+	return 1;
+}
+
+static int initial_face(FT_Face face, FT_Library library)
+{
+	int64_t metrics[8];
+	if (!face || face->face_index != 0 || face->num_faces < 1 || face->num_glyphs < 1 ||
+	    !FT_IS_SCALABLE(face) || !face->units_per_EM || !face->charmap || face->charmap->face != face ||
+	    !face->size || face->size->face != face || !unloaded_slot(face) || face->glyph->library != library)
+		return 0;
+	size_scalars(face->size, metrics);
+	for (unsigned i = 0; i < 8; ++i) if (metrics[i]) return 0;
+	return 1;
+}
+
+static int loaded_face(FT_Face face, FT_Size size, FT_GlyphSlot slot, FT_UInt ppem)
+{
+	return face && face->size == size && face->glyph == slot && face->charmap &&
+		face->charmap->face == face && size && slot &&
+		size->face == face && slot->face == face && size->metrics.x_ppem == ppem &&
+		size->metrics.y_ppem == ppem && slot->glyph_index && slot->advance.x > 0 &&
+		!slot->advance.y && slot->format == FT_GLYPH_FORMAT_BITMAP && slot->bitmap.width &&
+		slot->bitmap.rows && slot->bitmap.buffer && slot->bitmap.pitch > 0 &&
+		(unsigned)slot->bitmap.pitch >= slot->bitmap.width;
+}
+
+/* Normalize public scalar state and the rendered bitmap; never encode pointers. */
+static int append_face_image(uint8_t *dst, size_t *used, FT_Face face)
+{
+	const int64_t fields[] = {
+		face->face_index, face->num_faces, face->num_glyphs, face->face_flags, face->style_flags,
+		face->num_fixed_sizes, face->num_charmaps, face->units_per_EM, face->ascender,
+		face->descender, face->height, face->max_advance_width, face->max_advance_height,
+		face->underline_position, face->underline_thickness, face->bbox.xMin, face->bbox.yMin,
+		face->bbox.xMax, face->bbox.yMax, face->charmap->encoding, face->charmap->platform_id,
+		face->charmap->encoding_id
+	};
+	int64_t size_fields[8], slot_fields[18], bitmap_fields[6];
+	size_scalars(face->size, size_fields);
+	slot_scalars(face->glyph, slot_fields);
+	bitmap_scalars(face->glyph, bitmap_fields);
+	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i)
+		if (append_i64(dst, used, fields[i])) return -1;
+	for (unsigned i = 0; i < 8; ++i) if (append_i64(dst, used, size_fields[i])) return -1;
+	for (unsigned i = 0; i < 18; ++i) if (append_i64(dst, used, slot_fields[i])) return -1;
+	for (unsigned i = 0; i < 6; ++i) if (append_i64(dst, used, bitmap_fields[i])) return -1;
+	return append_glyph(dst, used, face, 'A');
+}
+
+static int first_image_unchanged(FT_Face face, FT_Size size, FT_GlyphSlot slot, uintptr_t bitmap,
+	const uint8_t *original, size_t length, uint8_t *scratch)
+{
+	size_t used = 0;
+	if (!loaded_face(face, size, slot, 24) || (uintptr_t)slot->bitmap.buffer != bitmap ||
+	    append_face_image(scratch, &used, face) || used != length)
+		return 0;
+	return !memcmp(original, scratch, length);
+}
+
+int m2_ft_lifecycle(const unsigned char *font, size_t bytes)
+{
+	FT_Library library = NULL;
+	FT_Face faces[2] = {NULL, NULL};
+	uint8_t *canonical = NULL, *scratch = NULL;
+	size_t used = 0, first_length = 0;
+	uintptr_t first_bitmap = 0;
+	char hex_digest[65];
+	const char *stage = "font";
+	unsigned step = 0;
+	int ok = 0;
+	if (!font || !bytes || bytes > (size_t)LONG_MAX) goto cleanup;
+	canonical = malloc(CANONICAL_CAP);
+	scratch = malloc(CANONICAL_CAP);
+	if (!canonical || !scratch) goto cleanup;
+	stage = "init";
+	if (FT_Init_FreeType(&library)) goto cleanup;
+	stage = "new_face";
+	for (step = 0; step < 2; ++step) {
+		if (FT_New_Memory_Face(library, font, (FT_Long)bytes, 0, &faces[step]) ||
+		    !initial_face(faces[step], library)) goto cleanup;
+	}
+	FT_Size sizes[2] = {faces[0]->size, faces[1]->size};
+	FT_GlyphSlot slots[2] = {faces[0]->glyph, faces[1]->glyph};
+	if (faces[0] == faces[1] || sizes[0] == sizes[1] || slots[0] == slots[1] ||
+	    !initial_face(faces[0], library)) goto cleanup;
+	for (step = 0; step < 2; ++step) {
+		const FT_UInt ppem = step == 0 ? 24 : 48;
+		stage = "set_size";
+		if (FT_Set_Pixel_Sizes(faces[step], 0, ppem) || faces[step]->size != sizes[step] ||
+		    faces[step]->glyph != slots[step] || sizes[step]->face != faces[step] ||
+		    sizes[step]->metrics.x_ppem != ppem || sizes[step]->metrics.y_ppem != ppem ||
+		    !unloaded_slot(faces[step])) goto cleanup;
+		if (step && !first_image_unchanged(faces[0], sizes[0], slots[0], first_bitmap, canonical, first_length, scratch))
+			goto cleanup;
+		stage = "load";
+		if (FT_Load_Char(faces[step], 'A', LOAD_FLAGS) || !loaded_face(faces[step], sizes[step], slots[step], ppem))
+			goto cleanup;
+		if (step && !first_image_unchanged(faces[0], sizes[0], slots[0], first_bitmap, canonical, first_length, scratch))
+			goto cleanup;
+		stage = "canonical";
+		if (append_face_image(canonical, &used, faces[step])) goto cleanup;
+		if (!step) {
+			first_length = used;
+			first_bitmap = (uintptr_t)slots[0]->bitmap.buffer;
+		}
+	}
+	{
+		uint8_t digest[32];
+		static const char hex[] = "0123456789abcdef";
+		kwfex_sha256(canonical, used, digest);
+		for (unsigned i = 0; i < sizeof(digest); ++i) {
+			hex_digest[i * 2u] = hex[digest[i] >> 4];
+			hex_digest[i * 2u + 1u] = hex[digest[i] & 15u];
+		}
+		hex_digest[64] = '\0';
+	}
+	stage = "done_second";
+	if (FT_Done_Face(faces[1])) { faces[1] = NULL; goto cleanup; }
+	faces[1] = NULL;
+	if (!first_image_unchanged(faces[0], sizes[0], slots[0], first_bitmap, canonical, first_length, scratch)) goto cleanup;
+	stage = "done_first";
+	if (FT_Done_Face(faces[0])) { faces[0] = NULL; goto cleanup; }
+	faces[0] = NULL;
+	stage = "done_library";
+	if (FT_Done_FreeType(library)) { library = NULL; goto cleanup; }
+	library = NULL;
+	ok = 1;
+cleanup:
+	if (faces[1]) FT_Done_Face(faces[1]);
+	if (faces[0]) FT_Done_Face(faces[0]);
+	if (library) FT_Done_FreeType(library);
+	free(scratch);
+	free(canonical);
+	if (!ok) {
+		fprintf(stderr, "KWFEX_M2_FREETYPE_LIFECYCLE_ERROR stage=%s step=%u\n", stage, step);
+		return 1;
+	}
+	printf("KWFEX_M2_FREETYPE_LIFECYCLE {\"faces\":2,\"sha256\":\"%s\"}\n", hex_digest);
+	fflush(stdout);
+	return 0;
+}
+
 #ifdef M2_FT_BENCH_STOCK
 /* Linux initramfs entry for a statically linked stock x86 FreeType build.
  * The same m2_ft_bench object is linked with the thunk in the other guest. */
@@ -629,6 +782,8 @@ int main(void)
 		rc = m2_ft_indexed(face);
 	if (!rc)
 		rc = m2_ft_kerning(face);
+	if (!rc)
+		rc = m2_ft_lifecycle(font, (size_t)length);
 
 cleanup:
 	if (file)

@@ -72,6 +72,8 @@ enum {
 	M2_FT_GET_CHAR_INDEX = 8,
 	M2_FT_LOAD_GLYPH_PUBLISH = 9,
 	M2_FT_GET_KERNING = 10,
+	M2_FT_DONE_LIBRARY = 11,
+	M2_FT_PUBLISH_NEW_FACE = 12,
 };
 
 struct __attribute__((packed)) m2_freetype_req_v1 {
@@ -282,6 +284,36 @@ static int valid_published_size(uint64_t arena_va, uint32_t arena_cap,
 		!size->generic.finalizer && !size->internal;
 }
 
+static int valid_published_string(uint64_t arena_va, uint32_t arena_cap,
+				  const char *string)
+{
+	if (!string)
+		return 1;
+	if (!contains_range(arena_va, arena_cap, string, 1))
+		return 0;
+	const uint64_t offset = (uint64_t)(uintptr_t)string - arena_va;
+	return memchr(string, 0, (size_t)(arena_cap - offset)) != NULL;
+}
+
+static int valid_published_charmaps(uint64_t arena_va, uint32_t arena_cap,
+				    const FT_FaceRec *face)
+{
+	if (!face->charmap && !face->charmaps)
+		return 1; /* Legacy views do not publish charmaps. */
+	if (face->num_charmaps <= 0 || !face->charmaps ||
+	    !contains_range(arena_va, arena_cap, face->charmaps,
+			    (uint64_t)face->num_charmaps * sizeof(*face->charmaps)))
+		return 0;
+	int active_found = !face->charmap;
+	for (int i = 0; i < face->num_charmaps; ++i) {
+		FT_CharMap map = face->charmaps[i];
+		if (!contains_range(arena_va, arena_cap, map, sizeof(*map)) || map->face != face)
+			return 0;
+		active_found |= map == face->charmap;
+	}
+	return active_found;
+}
+
 static int validate_published_slot_impl(uint64_t arena_va, uint32_t arena_cap,
 				   uint64_t face_va, uint64_t slot_va,
 				   const struct m2_bitmap_meta_v1 *meta,
@@ -303,14 +335,13 @@ static int validate_published_slot_impl(uint64_t arena_va, uint32_t arena_cap,
 		(const struct FT_FaceRec_ *)(uintptr_t)face_va;
 	const struct FT_GlyphSlotRec_ *slot = face->glyph;
 	if (slot != (const struct FT_GlyphSlotRec_ *)(uintptr_t)slot_va ||
-	    face->num_glyphs != 6253 ||
-	    face->family_name == NULL || face->style_name == NULL ||
-	    !contains_range(arena_va, arena_cap, face->family_name, sizeof("DejaVu Sans")) ||
-	    !contains_range(arena_va, arena_cap, face->style_name, 1) ||
-	    memcmp(face->family_name, "DejaVu Sans", sizeof("DejaVu Sans")) != 0 ||
-	    face->available_sizes || face->charmaps || face->generic.data ||
+	    face->num_glyphs <= 0 ||
+	    !valid_published_string(arena_va, arena_cap, face->family_name) ||
+	    !valid_published_string(arena_va, arena_cap, face->style_name) ||
+	    face->available_sizes || !valid_published_charmaps(arena_va, arena_cap, face) ||
+	    face->generic.data ||
 	    face->generic.finalizer || !valid_published_size(arena_va, arena_cap, face) ||
-	    face->charmap || face->driver ||
+	    face->driver ||
 	    face->memory || face->stream || face->extensions || face->internal ||
 	    slot->library || slot->face != face || (!allow_notdef && !slot->glyph_index) ||
 	    slot->format != FT_GLYPH_FORMAT_BITMAP ||
@@ -437,6 +468,9 @@ struct m2_x86_transport {
 	const FT_SizeRec *size;
 	const char *family;
 	const char *style;
+	FT_Long num_glyphs;
+	FT_Library public_library;
+	int strict_mapped;
 	struct m2_bitmap_meta_v1 meta;
 	uint32_t publish_calls;
 	uint32_t render_calls;
@@ -636,11 +670,12 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	    ctx->size->metrics.x_ppem != ctx->pixel_size ||
 	    ctx->size->metrics.y_ppem != ctx->pixel_size)
 		return FT_Err_Invalid_Face_Handle;
-	/* Unicode scalar values, including U+0000. Missing mappings legitimately
-	 * publish glyph index 0 (.notdef); surrogates are not scalar values. */
+	/* The legacy witness uses Unicode scalars. Standard faces may use other
+	 * charmaps, so forward their full 32-bit character codes unchanged. */
 	if (by_index && (face->num_glyphs <= 0 || value >= (FT_ULong)face->num_glyphs))
 		return FT_Err_Invalid_Glyph_Index;
-	if (!by_index && (value > 0x10ffffUL || (value >= 0xd800UL && value <= 0xdfffUL)))
+	if (!by_index && (value > UINT32_MAX ||
+	    (ctx->strict_mapped && (value > 0x10ffffUL || (value >= 0xd800UL && value <= 0xdfffUL)))))
 		return FT_Err_Invalid_Character_Code;
 
 	struct m2_freetype_req_v1 request = ctx->base;
@@ -675,15 +710,16 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 			    ctx->face, sizeof(*ctx->face)) ||
 	    !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES,
 			    ctx->slot, sizeof(*ctx->slot)) ||
-	    face->glyph != ctx->slot || face->num_glyphs != 6253 ||
+	    face->glyph != ctx->slot || face->num_glyphs <= 0 || face->num_glyphs != ctx->num_glyphs ||
 	    face->family_name != ctx->family || face->style_name != ctx->style ||
-	    !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES,
-			    face->family_name, sizeof("DejaVu Sans")) ||
-	    memcmp(face->family_name, "DejaVu Sans", sizeof("DejaVu Sans")) ||
-	    face->available_sizes || face->charmaps || face->generic.data ||
+	    !valid_published_string(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face->family_name) ||
+	    !valid_published_string(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face->style_name) ||
+	    face->available_sizes || !valid_published_charmaps(ctx->arena_va,
+							    M2_FREETYPE_ARENA_BYTES, face) ||
+	    face->generic.data ||
 	    face->generic.finalizer || face->size != ctx->size ||
 	    !valid_published_size(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face) ||
-	    face->charmap || face->driver || face->memory || face->stream ||
+	    face->driver || face->memory || face->stream ||
 	    face->extensions || face->internal || ctx->slot->library ||
 	    ctx->slot->face != face || ctx->slot->next || ctx->slot->generic.data ||
 	    ctx->slot->generic.finalizer || ctx->slot->subglyphs || ctx->slot->other ||
@@ -731,7 +767,7 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	const FT_FaceRec *published_face = NULL;
 	const FT_GlyphSlotRec *published_slot = NULL;
 	ctx->last_stage = "rendered_view";
-	const int allow_notdef = by_index || value < M2_FREETYPE_MULTI_FIRST ||
+	const int allow_notdef = by_index || !ctx->strict_mapped || value < M2_FREETYPE_MULTI_FIRST ||
 		value >= M2_FREETYPE_MULTI_FIRST + M2_FREETYPE_MULTI_COUNT;
 	if (validate_published_slot_impl(ctx->arena_va, M2_FREETYPE_ARENA_BYTES,
 					 face_va, slot_va, &ctx->meta, allow_notdef,
@@ -743,6 +779,10 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	    ctx->size->metrics.x_ppem != ctx->pixel_size ||
 	    ctx->size->metrics.y_ppem != ctx->pixel_size)
 		return FT_Err_Invalid_Slot_Handle;
+	/* The producer clears private pointers. Restore only the guest's
+	 * opaque library identity after validating the complete publication. */
+	if (ctx->public_library)
+		((FT_GlyphSlot)ctx->slot)->library = ctx->public_library;
 	ctx->last_stage = "complete";
 	if (by_index)
 		++ctx->successful_glyph_calls;
@@ -762,6 +802,242 @@ static FT_Error m2_x86_transport_load_glyph(void *opaque, FT_Face face,
 {
 	return m2_x86_transport_load_impl(opaque, face, index, 1);
 }
+
+#if M2_FT_BENCH_THUNK
+/* Standard lifecycle adapter. The public face lives in its own Linux arena;
+ * the library, handles and binding are private and never published. Calls
+ * and lifetime changes are serialized by the caller, as with the bindings. */
+struct m2_x86_owned_face {
+	struct m2_x86_transport transport;
+	struct m2_x86_ft_binding binding;
+	void *arena;
+	uint32_t status;
+	int bound;
+	struct m2_x86_owned_face *next;
+};
+
+struct m2_x86_library {
+	uint64_t handle;
+	struct m2_x86_owned_face *faces;
+	struct m2_x86_library *next;
+};
+
+static struct m2_x86_library *owned_libraries;
+
+static struct m2_x86_library *find_library(FT_Library library)
+{
+	for (struct m2_x86_library *it = owned_libraries; it; it = it->next)
+		if ((FT_Library)it == library)
+			return it;
+	return NULL;
+}
+
+static struct m2_freetype_req_v1 lifecycle_request(uint32_t op, uint32_t *status)
+{
+	struct m2_freetype_req_v1 request = {0};
+	request.magic = M2_FREETYPE_REQ_MAGIC;
+	request.version = M2_FREETYPE_REQ_VERSION;
+	request.epoch = 1;
+	request.op = op;
+	request.status_out = (uint64_t)(uintptr_t)status;
+	return request;
+}
+
+static int32_t lifecycle_call(struct m2_freetype_req_v1 *request, uint64_t args)
+{
+	uint32_t *status = (uint32_t *)(uintptr_t)request->status_out;
+	*status = UINT32_MAX;
+	const uint32_t rc = m2_transport(request, args);
+	return (int32_t)(rc ? rc : *status);
+}
+
+FT_Error FT_Init_FreeType(FT_Library *library)
+{
+	if (!library)
+		return FT_Err_Invalid_Argument;
+	*library = NULL;
+	struct m2_x86_library *lib = calloc(1, sizeof(*lib));
+	if (!lib)
+		return FT_Err_Out_Of_Memory;
+	uint32_t status;
+	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_INIT_LIBRARY, &status);
+	request.out_handle_va = (uint64_t)(uintptr_t)&lib->handle;
+	if (lifecycle_call(&request, 0) || !lib->handle) {
+		free(lib);
+		return FT_Err_Cannot_Open_Resource;
+	}
+	lib->next = owned_libraries;
+	owned_libraries = lib;
+	*library = (FT_Library)lib;
+	return 0;
+}
+
+/* Retain ownership on a failed close so Done_FreeType can retry. */
+static FT_Error close_owned_face(struct m2_x86_library *lib,
+				 struct m2_x86_owned_face *owned)
+{
+	struct m2_x86_owned_face **link = &lib->faces;
+	while (*link && *link != owned)
+		link = &(*link)->next;
+	if (!*link)
+		return FT_Err_Invalid_Face_Handle;
+	if (owned->transport.handle) {
+		struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_DONE_FACE, &owned->status);
+		request.face_handle = owned->transport.handle;
+		request.arena_va = owned->transport.arena_va;
+		request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+		if (lifecycle_call(&request, 0))
+			return FT_Err_Invalid_Face_Handle;
+		owned->transport.handle = 0;
+	}
+	FT_Error error = owned->bound ? m2_x86_ft_unbind(&owned->binding) : 0;
+	*link = owned->next;
+	if (munmap(owned->arena, M2_FREETYPE_ARENA_BYTES) && !error)
+		error = FT_Err_Invalid_Argument;
+	free(owned);
+	return error;
+}
+
+FT_Error FT_Done_Face(FT_Face face)
+{
+	for (struct m2_x86_library *lib = owned_libraries; lib; lib = lib->next)
+		for (struct m2_x86_owned_face *it = lib->faces; it; it = it->next)
+			if (it->bound && it->transport.face == face)
+				return close_owned_face(lib, it);
+	return FT_Err_Invalid_Face_Handle;
+}
+
+FT_Error FT_Done_FreeType(FT_Library library)
+{
+	struct m2_x86_library **link = &owned_libraries;
+	while (*link && (FT_Library)*link != library)
+		link = &(*link)->next;
+	if (!*link)
+		return FT_Err_Invalid_Library_Handle;
+	struct m2_x86_library *lib = *link;
+	while (lib->faces) {
+		FT_Error error = close_owned_face(lib, lib->faces);
+		if (error)
+			return error;
+	}
+	uint32_t status;
+	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_DONE_LIBRARY, &status);
+	request.lib_handle = lib->handle;
+	if (lifecycle_call(&request, 0))
+		return FT_Err_Invalid_Library_Handle;
+	*link = lib->next;
+	free(lib);
+	return 0;
+}
+
+FT_Error FT_New_Memory_Face(FT_Library library, const FT_Byte *font,
+			    FT_Long font_size, FT_Long face_index, FT_Face *face)
+{
+	if (!face)
+		return FT_Err_Invalid_Argument;
+	*face = NULL;
+	struct m2_x86_library *lib = find_library(library);
+	if (!lib)
+		return FT_Err_Invalid_Library_Handle;
+	if (!font || font_size <= 0 || (FT_ULong)font_size > 1048576u || face_index != 0)
+		return FT_Err_Invalid_Argument;
+	struct m2_x86_owned_face *owned = calloc(1, sizeof(*owned));
+	if (!owned)
+		return FT_Err_Out_Of_Memory;
+	owned->arena = mmap(NULL, M2_FREETYPE_ARENA_BYTES, PROT_READ | PROT_WRITE,
+			    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (owned->arena == MAP_FAILED) {
+		free(owned);
+		return FT_Err_Out_Of_Memory;
+	}
+	struct m2_x86_transport *ctx = &owned->transport;
+	ctx->arena_va = (uint64_t)(uintptr_t)owned->arena;
+	ctx->status_out = &owned->status;
+	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_NEW_MEMORY_FACE, &owned->status);
+	request.arena_va = ctx->arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	request.font_va = (uint64_t)(uintptr_t)font;
+	request.font_size = (uint64_t)font_size;
+	request.out_handle_va = (uint64_t)(uintptr_t)&ctx->handle;
+	uint64_t record_va = 0, face_va = 0, slot_va = 0;
+	request.out_face_va_slot = (uint64_t)(uintptr_t)&record_va;
+	struct m2_new_face_ret_v1 retained = {
+		.font_va = request.font_va, .font_size = request.font_size, .epoch = 1,
+	};
+	struct m2_new_face_generic_v1 generic = {0};
+	struct m2_face_min_v1 compact = {0};
+	struct m2_new_face_args_v1 args = {
+		.library_handle = lib->handle,
+		.ret_va = (uint64_t)(uintptr_t)&retained,
+		.generic_va = (uint64_t)(uintptr_t)&generic,
+		.face_out_va = (uint64_t)(uintptr_t)&compact,
+	};
+	const int32_t opened = lifecycle_call(&request, (uint64_t)(uintptr_t)&args);
+	/* Track even a partially returned handle until it has been closed. */
+	owned->next = lib->faces;
+	lib->faces = owned;
+	if (opened || !ctx->handle || !record_va) {
+		FT_Error error = FT_Err_Cannot_Open_Resource;
+		if (opened < -30 && opened >= -30 - 255)
+			error = (FT_Error)(-opened - 30);
+		(void)close_owned_face(lib, owned);
+		return error;
+	}
+	request = lifecycle_request(M2_FT_PUBLISH_NEW_FACE, &owned->status);
+	request.face_handle = ctx->handle;
+	request.arena_va = ctx->arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	request.out_face_va_slot = (uint64_t)(uintptr_t)&face_va;
+	request.out_slot_va_slot = (uint64_t)(uintptr_t)&slot_va;
+	if (lifecycle_call(&request, 0) ||
+	    !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES,
+			    (const void *)(uintptr_t)face_va, sizeof(FT_FaceRec)) ||
+	    !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES,
+			    (const void *)(uintptr_t)slot_va, sizeof(FT_GlyphSlotRec))) {
+		(void)close_owned_face(lib, owned);
+		return FT_Err_Invalid_Face_Handle;
+	}
+	FT_Face published = (FT_Face)(uintptr_t)face_va;
+	FT_GlyphSlot slot = (FT_GlyphSlot)(uintptr_t)slot_va;
+	if (published->glyph != slot || published->num_glyphs <= 0 ||
+	    published->num_faces <= 0 || published->face_index != 0 ||
+	    !valid_published_size(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, published) ||
+	    !valid_published_string(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, published->family_name) ||
+	    !valid_published_string(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, published->style_name) ||
+	    published->size->face != published || published->size->metrics.x_ppem ||
+	    published->size->metrics.y_ppem || slot->face != published ||
+	    slot->format != FT_GLYPH_FORMAT_NONE || slot->bitmap.buffer ||
+	    slot->bitmap.width || slot->bitmap.rows || slot->outline.n_points ||
+	    slot->outline.n_contours || slot->library || slot->internal ||
+	    slot->generic.data || slot->generic.finalizer || published->internal ||
+	    published->driver || published->memory || published->stream ||
+	    !valid_published_charmaps(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, published) ||
+	    published->generic.data || published->generic.finalizer) {
+		(void)close_owned_face(lib, owned);
+		return FT_Err_Invalid_Face_Handle;
+	}
+	ctx->base = lifecycle_request(0, &owned->status);
+	ctx->face = published;
+	ctx->slot = slot;
+	ctx->size = published->size;
+	ctx->family = published->family_name;
+	ctx->style = published->style_name;
+	ctx->num_glyphs = published->num_glyphs;
+	ctx->public_library = (FT_Library)lib;
+	FT_Error error = m2_x86_ft_bind(&owned->binding, published, 0, ctx,
+		m2_x86_transport_load_render, m2_x86_transport_set_size,
+		m2_x86_transport_get_char_index, m2_x86_transport_load_glyph,
+		m2_x86_transport_kerning);
+	if (error) {
+		(void)close_owned_face(lib, owned);
+		return error;
+	}
+	owned->bound = 1;
+	slot->library = ctx->public_library;
+	*face = published;
+	return 0;
+}
+#endif
 
 static int capture_live_glyph(uint64_t arena_va, uint32_t code,
 			      uint64_t face_va, uint64_t slot_va,
@@ -1006,9 +1282,10 @@ int main(void)
 	    face->family_name == NULL || strcmp(face->family_name, "DejaVu Sans") != 0)
 		return stop_with_error("direct_face_dereference", face->num_glyphs,
 				       6253, font, arena);
-	if (face->available_sizes || face->charmaps || face->generic.data ||
+	if (face->available_sizes || !valid_published_charmaps(arena_va,
+		    M2_FREETYPE_ARENA_BYTES, face) || face->generic.data ||
 	    face->generic.finalizer || !valid_published_size(arena_va,
-		    M2_FREETYPE_ARENA_BYTES, face) || face->charmap || face->driver ||
+		    M2_FREETYPE_ARENA_BYTES, face) || face->driver ||
 	    face->memory || face->stream || face->extensions || face->internal ||
 	    slot->library || slot->face != face || slot->next || slot->generic.data ||
 	    slot->generic.finalizer || slot->subglyphs || slot->other || slot->internal)
@@ -1205,6 +1482,8 @@ int main(void)
 		.base = request, .status_out = &status_out, .handle = face_handle,
 		.arena_va = arena_va, .face = primary_face, .slot = primary_slot,
 		.size = cached_size, .family = cached_family, .style = cached_style,
+		.num_glyphs = primary_face->num_glyphs,
+		.strict_mapped = 1,
 		.pixel_size = M2_X86_FT_PPEM,
 	};
 	struct m2_x86_transport secondary_transport = {
@@ -1212,12 +1491,14 @@ int main(void)
 		.arena_va = second_arena_va, .face = second_full_face,
 		.slot = second_full_slot, .size = second_size,
 		.family = second_full_face->family_name, .style = second_full_face->style_name,
+		.num_glyphs = second_full_face->num_glyphs,
+		.strict_mapped = 1,
 		.pixel_size = M2_X86_FT_PPEM,
 	};
 	struct m2_x86_ft_binding primary_binding = {0}, secondary_binding = {0};
 	FT_Face primary_public = (FT_Face)(uintptr_t)primary_probe.face_va;
 	FT_Face secondary_public = (FT_Face)(uintptr_t)second_probe.face_va;
-	if (m2_x86_ft_bind(&primary_binding, primary_public, &primary_transport,
+	if (m2_x86_ft_bind(&primary_binding, primary_public, M2_X86_FT_PPEM, &primary_transport,
 			   m2_x86_transport_load_render, m2_x86_transport_set_size,
 			   m2_x86_transport_get_char_index, m2_x86_transport_load_glyph,
 			   m2_x86_transport_kerning) != 0)
@@ -1251,7 +1532,7 @@ int main(void)
 	    kerning_probe.x != 123 || kerning_probe.y != -456 ||
 	    primary_transport.render_calls || primary_transport.size_calls ||
 	    primary_transport.index_calls || primary_transport.glyph_calls || primary_transport.kerning_calls ||
-	    m2_x86_ft_bind(&secondary_binding, secondary_public, &secondary_transport,
+	    m2_x86_ft_bind(&secondary_binding, secondary_public, M2_X86_FT_PPEM, &secondary_transport,
 			   m2_x86_transport_load_render, m2_x86_transport_set_size,
 			   m2_x86_transport_get_char_index, m2_x86_transport_load_glyph,
 			   m2_x86_transport_kerning) != 0)
@@ -1459,21 +1740,26 @@ int main(void)
 	status_out = UINT32_MAX;
 	const uint32_t secondary_close = m2_transport(&request, 0);
 	const uint32_t secondary_close_status = status_out;
+	int32_t library_close = -1;
+	if (!primary_close && !primary_close_status && !secondary_close && !secondary_close_status) {
+		struct m2_freetype_req_v1 close_library = lifecycle_request(M2_FT_DONE_LIBRARY, &status_out);
+		close_library.lib_handle = lib_handle;
+		library_close = lifecycle_call(&close_library, 0);
+	}
 	const int second_unmap = munmap(second_arena, M2_FREETYPE_ARENA_BYTES);
 	const int primary_unmap = munmap(arena, M2_FREETYPE_ARENA_BYTES);
-	free(font);
 	if (bench_result || !bench_view_valid || !bench_counts_valid || text_result ||
 	    !text_view_valid || !text_counts_valid || resize_result ||
 	    !resize_view_valid || !resize_counts_valid || indexed_result ||
 	    !indexed_view_valid || !indexed_counts_valid || kerning_result ||
 	    !kerning_view_valid || !kerning_counts_valid || primary_unbind ||
 	    secondary_unbind || primary_close || primary_close_status || secondary_close ||
-	    secondary_close_status || second_unmap || primary_unmap) {
+	    secondary_close_status || library_close || second_unmap || primary_unmap) {
 		fprintf(stderr, "KWFEX_M2_FREETYPE_FAIL check=bench_cleanup result=%d view=%d "
 			"counts=%d text=%d/%d/%d resize=%d/%d/%d indexed=%d/%d/%d kerning=%d/%d/%d "
 			"calls=%u op5=%u op4=%u set=%u op8=%u op9=%u index_errors=%u "
 			"op10=%u kerning_errors=%u stage=%s status=%u "
-			"unbind=%d,%d close=%u/%u,%u/%u unmap=%d,%d\n",
+			"unbind=%d,%d close=%u/%u,%u/%u library_close=%d unmap=%d,%d\n",
 			bench_result, bench_view_valid, bench_counts_valid, text_result,
 			text_view_valid, text_counts_valid, resize_result, resize_view_valid, resize_counts_valid,
 			indexed_result, indexed_view_valid, indexed_counts_valid,
@@ -1485,7 +1771,26 @@ int main(void)
 			primary_transport.last_stage ? primary_transport.last_stage : "entry",
 			primary_transport.last_status, primary_unbind, secondary_unbind,
 			primary_close, primary_close_status, secondary_close, secondary_close_status,
-			second_unmap, primary_unmap);
+			library_close, second_unmap, primary_unmap);
+		free(font);
+		return 50;
+	}
+	/* The dual-face witness deliberately zeroed its source. Restore the
+	 * original bytes for the independent standard lifecycle consumer. */
+	uint8_t *restored_font = NULL;
+	uint64_t restored_size = 0;
+	if (read_font(&restored_font, &restored_size) || restored_size != font_size) {
+		fprintf(stderr, "KWFEX_M2_FREETYPE_FAIL check=lifecycle_font\n");
+		free(restored_font);
+		free(font);
+		return 50;
+	}
+	memcpy(font, restored_font, (size_t)font_size);
+	free(restored_font);
+	const int lifecycle_result = m2_ft_lifecycle(font, (size_t)font_size);
+	free(font);
+	if (lifecycle_result) {
+		fprintf(stderr, "KWFEX_M2_FREETYPE_FAIL check=lifecycle result=%d\n", lifecycle_result);
 		return 50;
 	}
 	fprintf(stderr,

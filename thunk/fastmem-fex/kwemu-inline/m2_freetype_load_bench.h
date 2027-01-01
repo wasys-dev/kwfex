@@ -2,6 +2,7 @@
 #ifndef M2_FREETYPE_LOAD_BENCH_H
 #define M2_FREETYPE_LOAD_BENCH_H
 
+#include <stddef.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
@@ -25,6 +26,9 @@ int m2_ft_indexed(FT_Face face);
 
 /* Query kerning in all three modes without changing the live glyph or size. */
 int m2_ft_kerning(FT_Face face);
+
+/* Create and destroy independent FreeType library/face objects from font bytes. */
+int m2_ft_lifecycle(const unsigned char *font, size_t bytes);
 
 #ifdef __cplusplus
 }

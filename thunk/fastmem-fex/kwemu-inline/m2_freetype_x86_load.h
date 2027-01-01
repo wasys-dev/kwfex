@@ -42,7 +42,8 @@ struct m2_x86_ft_binding {
 extern "C" {
 #endif
 FT_Error m2_x86_ft_bind(struct m2_x86_ft_binding *binding, FT_Face face,
-			void *context, m2_x86_ft_load_render_fn load_render,
+			FT_UInt initial_pixel_size, void *context,
+			m2_x86_ft_load_render_fn load_render,
 			m2_x86_ft_set_size_fn set_size,
 			m2_x86_ft_get_char_index_fn get_char_index,
 			m2_x86_ft_load_glyph_fn load_glyph,

@@ -21,19 +21,20 @@ static int valid_view(FT_Face face, FT_GlyphSlot slot, FT_Size size,
 }
 
 FT_Error m2_x86_ft_bind(struct m2_x86_ft_binding *binding, FT_Face face,
-			void *context, m2_x86_ft_load_render_fn load_render,
+			FT_UInt initial_pixel_size, void *context,
+			m2_x86_ft_load_render_fn load_render,
 			m2_x86_ft_set_size_fn set_size,
 			m2_x86_ft_get_char_index_fn get_char_index,
 			m2_x86_ft_load_glyph_fn load_glyph,
 			m2_x86_ft_kerning_fn kerning)
 {
-	if (!binding || !face || !context || !load_render || !set_size ||
+	if (!binding || !face || initial_pixel_size > UINT16_MAX || !context || !load_render || !set_size ||
 	    !get_char_index || !load_glyph || !kerning)
 		return FT_Err_Invalid_Argument;
 	for (struct m2_x86_ft_binding *it = bindings; it; it = it->next)
 		if (it == binding || it->face == face)
 			return FT_Err_Invalid_Argument;
-	if (!valid_view(face, face->glyph, face->size, M2_X86_FT_PPEM))
+	if (!valid_view(face, face->glyph, face->size, initial_pixel_size))
 		return FT_Err_Invalid_Face_Handle;
 	binding->face = face;
 	binding->slot = face->glyph;
@@ -44,7 +45,7 @@ FT_Error m2_x86_ft_bind(struct m2_x86_ft_binding *binding, FT_Face face,
 	binding->get_char_index = get_char_index;
 	binding->load_glyph = load_glyph;
 	binding->kerning = kerning;
-	binding->pixel_size = M2_X86_FT_PPEM;
+	binding->pixel_size = initial_pixel_size;
 	binding->next = bindings;
 	bindings = binding;
 	return 0;
@@ -71,6 +72,8 @@ FT_Error FT_Load_Char(FT_Face face, FT_ULong char_code, FT_Int32 load_flags)
 		binding = binding->next;
 	if (!binding)
 		return FT_Err_Invalid_Face_Handle;
+	if (!binding->pixel_size)
+		return FT_Err_Invalid_Pixel_Size;
 	if (load_flags != M2_X86_FT_LOAD_FLAGS)
 		return FT_Err_Invalid_Argument;
 	if (char_code > UINT32_MAX)
@@ -136,6 +139,8 @@ FT_Error FT_Load_Glyph(FT_Face face, FT_UInt glyph_index, FT_Int32 load_flags)
 		binding = binding->next;
 	if (!binding || !valid_view(face, binding->slot, binding->size, binding->pixel_size))
 		return FT_Err_Invalid_Face_Handle;
+	if (!binding->pixel_size)
+		return FT_Err_Invalid_Pixel_Size;
 	if (load_flags != M2_X86_FT_LOAD_FLAGS)
 		return FT_Err_Invalid_Argument;
 	if (face->num_glyphs <= 0 || (FT_ULong)glyph_index >= (FT_ULong)face->num_glyphs)
@@ -196,6 +201,8 @@ FT_Error FT_Get_Kerning(FT_Face face, FT_UInt left, FT_UInt right,
 	    (mode != FT_KERNING_DEFAULT && mode != FT_KERNING_UNFITTED &&
 			 mode != FT_KERNING_UNSCALED))
 		return FT_Err_Invalid_Argument;
+	if (!binding->pixel_size && mode != FT_KERNING_UNSCALED)
+		return FT_Err_Invalid_Pixel_Size;
 	if (face->num_glyphs <= 0 || (FT_ULong)left >= (FT_ULong)face->num_glyphs ||
 	    (FT_ULong)right >= (FT_ULong)face->num_glyphs)
 		return FT_Err_Invalid_Glyph_Index;
