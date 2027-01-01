@@ -555,13 +555,13 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
   editedPoint.writeBigInt64LE(12345678n, 0);
   writeFn(points, editedPoint);
   ok(render() === 0, `${label} render private glyph after guest edit`);
-  delta(before, [1, 1, 1], "matching load/render");
+  delta(before, [0, 1, 1], "matching load/render");
   const rendered = Buffer.from(readFn(VA_OUT + 176n, 40));
   ok(Buffer.from(readFn(rendered.readBigUInt64LE(24), rendered.readUInt32LE(32)))
     .equals(Buffer.from(aGlyph.bitmap.hex, "hex")), `${label} guest outline edit cannot change native bitmap`);
   before = calls();
   ok(render() === 0, `${label} render again`);
-  delta(before, [1, 1, 1], "one use only");
+  delta(before, [0, 1, 1], "one use only");
   before = calls();
   ok(load() === 0 && ex.m2r_new_memory_face(VA_ARGS, 42n, VA_SECOND, 65536, VA_OUT + 256n, VA_OUT + 264n) === 0,
     `${label} second face for independent pending glyphs`);
@@ -569,35 +569,35 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
   ok(ex.m2r_load_char_publish(otherH, oracle.pixel_size, 103, VA_SECOND, 65536, VA_OUT + 272n) === 0 &&
      render() === 0 && ex.m2r_render_glyph_publish(otherH, oracle.pixel_size, 103, VA_SECOND, 65536, VA_OUT + 304n) === 0,
     `${label} independent faces render their own pending glyphs`);
-  delta(before, [2, 2, 2], "pending glyphs belong to each face");
+  delta(before, [1, 2, 2], "pending glyphs belong to each face");
   ok(ex.m2r_done_face(otherH) === 0, `${label} close independent pending face`);
-  for (const [px, code, arena] of [
-    [oracle.pixel_size, oracle.glyphs[1].code, VA_ARENA],
-    [oracle.alternate_pixel_size, 65, VA_ARENA],
-    [oracle.pixel_size, 65, VA_SECOND],
+  for (const [px, code, arena, sizeCalls] of [
+    [oracle.pixel_size, oracle.glyphs[1].code, VA_ARENA, 0],
+    [oracle.alternate_pixel_size, 65, VA_ARENA, 1],
+    [oracle.pixel_size, 65, VA_SECOND, 1],
   ]) {
     before = calls();
     ok(load() === 0 && render(px, code, arena) === 0, `${label} mismatched render`);
-    delta(before, [2, 2, 1], "mismatched key reloads");
+    delta(before, [sizeCalls, 2, 1], "mismatched key reloads");
   }
   before = calls();
   ok(load() === 0, `${label} load before failed publication`);
   ok(load(oracle.pixel_size, 65, 0n) < 0, `${label} failed load publication`);
   ok(render() === 0, `${label} render after failed publication`);
-  delta(before, [3, 3, 1], "failed load invalidates");
+  delta(before, [1, 3, 1], "failed load invalidates");
   before = calls();
   ok(load() === 0 && ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_ARENA, ARENA_CAP, 0n) < 0 && render() === 0,
     `${label} render after failed output`);
-  delta(before, [2, 2, 2], "failed render consumes pending glyph");
+  delta(before, [1, 2, 2], "failed render consumes pending glyph");
   before = calls();
   ok(load() === 0, `${label} load before fork reset`);
   ex.m2r_invalidate_pending_glyphs();
   ok(render() === 0, `${label} render after fork reset`);
-  delta(before, [2, 2, 1], "fork reset invalidates");
+  delta(before, [1, 2, 1], "fork reset invalidates");
   before = calls();
   ok(load() === 0 && ex.m2r_bench_render_batch(faceH, oracle.pixel_size, 103, 1, VA_BENCH, 16384) >= 0 && render() === 0,
     `${label} render after batch`);
-  delta(before, [2, 2, 1], "batch invalidates");
+  delta(before, [1, 2, 1], "batch invalidates");
   if (ex.m2r_ptr_size() === 8) {
     const full = (code = 65, faceOut = VA_OUT + 160n) =>
       ex.m2r_publish_full_x86_slot(faceH, oracle.pixel_size, code, VA_ARENA, ARENA_CAP, faceOut, VA_OUT + 168n);
@@ -611,24 +611,24 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
     const editedByte = readFn(fullBitmap, 1)[0] ^ 255;
     writeFn(fullBitmap, Uint8Array.of(editedByte));
     ok(render() === 0, `${label} render after full publication`);
-    delta(before, [1, 1, 1], "full then render reuses private bitmap");
+    delta(before, [0, 1, 1], "full then render reuses private bitmap");
     const meta = Buffer.from(readFn(VA_OUT + 176n, 40));
     ok(Buffer.from(readFn(meta.readBigUInt64LE(24), meta.readUInt32LE(32)))
       .equals(Buffer.from(aGlyph.bitmap.hex, "hex")), `${label} reused bitmap matches native after guest edit`);
     before = calls();
     ok(render() === 0, `${label} render full glyph again`);
-    delta(before, [1, 1, 1], "rendered reuse is one use only");
+    delta(before, [0, 1, 1], "rendered reuse is one use only");
     before = calls();
     ok(full(65, 0n) < 0 && render() === 0, `${label} render after failed full publication`);
-    delta(before, [2, 2, 2], "failed full publication cannot be reused");
+    delta(before, [1, 2, 2], "failed full publication cannot be reused");
     before = calls();
     ok(full() === 0, `${label} full before explicit pending clear`);
     ex.m2r_invalidate_pending_glyphs();
     ok(render() === 0, `${label} render after explicit pending clear`);
-    delta(before, [2, 2, 2], "explicit clear removes rendered pending glyph");
+    delta(before, [1, 2, 2], "explicit clear removes rendered pending glyph");
     before = calls();
     ok(load() === 0 && full(103) === 0 && render() === 0, `${label} render after different full publication`);
-    delta(before, [3, 3, 2], "rendered full publication invalidates");
+    delta(before, [0, 3, 2], "rendered full publication invalidates");
   }
 
   const doneRc = ex.m2r_done_face(faceH);
@@ -948,7 +948,7 @@ if (w64Path) {
       const before = [0, 1, 2].map(k => w64Ex.m2r_glyph_call_count(k));
       ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, g.code, VA_SEQ, SEQ_CAP,
         VA_C + 200n, VA_C + 208n) === 0, `wasm64 one-call full ${g.code}`);
-      ok(before.every((n, k) => w64Ex.m2r_glyph_call_count(k) - n === 1), `wasm64 one-call counts ${g.code}`);
+      ok(before.every((n, k) => w64Ex.m2r_glyph_call_count(k) - n === [0, 1, 1][k]), `wasm64 one-call counts ${g.code}`);
       ok(Buffer.from(readFn(VA_C + 200n, 8)).readBigUInt64LE(0) === seqFaceVa &&
          Buffer.from(readFn(VA_C + 208n, 8)).readBigUInt64LE(0) === seqSlotVa, "wasm64 stable full outputs");
       verifyFullScalars(readFn, oracle, seqFaceVa, seqSlotVa, g, `wasm64 one-call ${g.code}`);
@@ -981,6 +981,70 @@ if (w64Path) {
     const otherSize = verifyFullSize(readFn, oracle, otherFace, oracle.alternate_size_metrics, "wasm64 second size");
     ok(otherSize !== seqSizeVa && verifyFullSize(readFn, oracle, seqFaceVa, oracle.size_metrics, "wasm64 first size") === seqSizeVa,
       "wasm64 independent size records");
+    /* The same face must set its first requested size and each change, but
+     * never repeat FT_Set_Pixel_Sizes for an unchanged size. Every call still
+     * loads and renders, publishes, and authorizes its actual output spans. */
+    const otherSlot = Buffer.from(readFn(otherFace, abi.sizeof_FT_FaceRec)).readBigUInt64LE(abi.off_face_glyph);
+    const nativeA = oracleByCode.get(65);
+    const nativePixels = Buffer.from(nativeA.bitmap.hex, "hex");
+    const otherCalls = () => [0, 1, 2].map(k => w64Ex.m2r_glyph_call_count(k));
+    const publishOther = (px) => w64Ex.m2r_publish_full_x86_slot(otherH, px, 65, VA_OTHER, 65536,
+      VA_C + 336n, VA_C + 344n);
+    const checkOther = (px) => {
+      ok(Buffer.from(readFn(VA_C + 336n, 8)).readBigUInt64LE(0) === otherFace &&
+         Buffer.from(readFn(VA_C + 344n, 8)).readBigUInt64LE(0) === otherSlot &&
+         verifyFullSize(readFn, oracle, seqFaceVa, oracle.size_metrics, "wasm64 size sequence first face") === seqSizeVa,
+        "wasm64 size sequence keeps both faces independent");
+      if (px === oracle.pixel_size) {
+        ok(verifyFullSize(readFn, oracle, otherFace, oracle.size_metrics, "wasm64 size sequence 32") === otherSize,
+          "wasm64 size sequence preserves size address");
+        verifyFullScalars(readFn, oracle, otherFace, otherSlot, nativeA, "wasm64 size sequence 32");
+      } else {
+        const face = Buffer.from(readFn(otherFace, abi.sizeof_FT_FaceRec));
+        const size = Buffer.from(readFn(otherSize, abi.sizeof_FT_SizeRec));
+        const m = abi.off_size_metrics;
+        const scale = Math.round(px * 64 * 65536 / oracle.face_scalars.units_per_EM);
+        ok(face.readBigUInt64LE(abi.off_face_size) === otherSize &&
+           size.readBigUInt64LE(abi.off_size_face) === otherFace &&
+           ["generic_data", "generic_finalizer", "internal"].every(k => size.readBigUInt64LE(abi["off_size_" + k]) === 0n) &&
+           ["x_ppem", "y_ppem"].every(k => size.readUInt16LE(m + abi["off_size_" + k]) === px) &&
+           ["x_scale", "y_scale"].every(k => Number(size.readBigInt64LE(m + abi["off_size_" + k])) === scale),
+          "wasm64 size sequence publishes requested 24px scale");
+      }
+      const bmp = readSlotBmp(otherSlot);
+      const len = bmp.rows * Math.abs(bmp.pitch);
+      ok(bmp.rows > 0 && bmp.width > 0 && bmp.pitch >= bmp.width && len > 0 &&
+         bmp.buffer >= VA_OTHER && bmp.buffer + BigInt(len) <= VA_OTHER + 65536n &&
+         bmp.num_grays === nativeA.bitmap.num_grays && bmp.pixel_mode === nativeA.bitmap.pixel_mode &&
+         bmp.palette_mode === nativeA.bitmap.palette_mode && bmp.palette === 0n,
+        "wasm64 size sequence bitmap is a valid grayscale arena span");
+      const pixels = Buffer.from(readFn(bmp.buffer, len));
+      ok(pixels.some(b => b !== 0) && (px === oracle.pixel_size ? pixels.equals(nativePixels) : !pixels.equals(nativePixels)),
+        "wasm64 size sequence pixels match native at 32px and change at 24px");
+    };
+    for (const [px, sizeCalls] of [[32, 1], [32, 0], [24, 1], [32, 1]]) {
+      const before = otherCalls();
+      ok(publishOther(px) === 0 && otherCalls().every((n, i) => n - before[i] === [sizeCalls, 1, 1][i]),
+        `wasm64 size sequence ${px}px call counts`);
+      checkOther(px);
+    }
+    /* A size cache hit cannot bypass write authorization for the public size. */
+    const protectedSize = Buffer.from(readFn(otherSize, abi.sizeof_FT_SizeRec));
+    const protectedSlot = Buffer.from(readFn(otherSlot, abi.sizeof_FT_GlyphSlotRec));
+    const protectedUsed = w64Ex.m2r_lmm_arena_used(), protectedWrites = w64Writes;
+    let sizeBefore = otherCalls();
+    roPages.add(otherSize & ~PAGE_MASK);
+    ok(publishOther(32) === -5, "wasm64 size cache hit rejects protected size");
+    roPages.delete(otherSize & ~PAGE_MASK);
+    ok(otherCalls().every((n, i) => n - sizeBefore[i] === [0, 1, 1][i]) &&
+       w64Writes === protectedWrites && w64Ex.m2r_lmm_arena_used() === protectedUsed &&
+       Buffer.from(readFn(otherSize, abi.sizeof_FT_SizeRec)).equals(protectedSize) &&
+       Buffer.from(readFn(otherSlot, abi.sizeof_FT_GlyphSlotRec)).equals(protectedSlot),
+      "wasm64 protected size hit leaves published state unchanged");
+    sizeBefore = otherCalls();
+    ok(publishOther(32) === 0 && otherCalls().every((n, i) => n - sizeBefore[i] === 1),
+      "wasm64 failed publication forgets the size cache");
+    checkOther(32);
     ok(w64Ex.m2r_done_face(otherH) === 0, "wasm64 second size face close");
     /* Both update paths must recheck the size and publish the current scale.
      * A protected size must reject before touching the slot or cursor. */
@@ -1012,13 +1076,13 @@ if (w64Path) {
     ok(w64Ex.m2r_load_char_publish(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 216n) === 0 &&
        nestedRc === -2 && w64Ex.m2r_render_glyph_publish(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 240n) === 0,
       "wasm64 reentrant render rejected");
-    ok(pubCalls().every((n, i) => n - countBefore[i] === [1, 1, 1][i]), "wasm64 reentry does not change glyph");
+    ok(pubCalls().every((n, i) => n - countBefore[i] === [0, 1, 1][i]), "wasm64 reentry does not change glyph");
     countBefore = pubCalls();
     onWritePreflight = () => w64Ex.m2r_invalidate_pending_glyphs();
     ok(w64Ex.m2r_load_char_publish(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 216n) === 0 &&
        w64Ex.m2r_render_glyph_publish(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 240n) === 0,
       "wasm64 reset during publication");
-    ok(pubCalls().every((n, i) => n - countBefore[i] === [2, 2, 1][i]), "wasm64 reset prevents pending publication");
+    ok(pubCalls().every((n, i) => n - countBefore[i] === [1, 2, 1][i]), "wasm64 reset prevents pending publication");
     const faceBytes = () => Buffer.from(readFn(seqFaceVa, abi.sizeof_FT_FaceRec));
     const faceBefore = faceBytes();
     const famVa = faceBefore.readBigUInt64LE(abi.off_face_family_name);

@@ -118,6 +118,10 @@ struct ft_priv_face_wrap_t {
   FT_Face face;
   uint8_t *font_buf; /* FT_New_Memory_Face retains this private allocation. */
   uint64_t face_va;
+  /* Private FreeType identity only; never a guest address or permission. */
+  FT_Size set_size_identity;
+  uint32_t set_size_px;
+  bool set_size_valid;
   struct {
     uint64_t arena_va;
     uint32_t arena_cap, pixel_size, char_code;
@@ -139,10 +143,40 @@ struct ft_face_call_guard {
 };
 static uint64_t g_pending_generation;
 static uint32_t g_pub_ft_calls[3]; /* Set_Pixel_Sizes, Load_Char, Render_Glyph */
-static inline FT_Error pub_set_size(FT_Face face, uint32_t px) {
-  ++g_pub_ft_calls[0];
-  return FT_Set_Pixel_Sizes(face, 0u, px);
+static inline void forget_size(ft_priv_face_wrap_t *fw) {
+  fw->set_size_valid = false;
+  fw->set_size_identity = nullptr;
 }
+static inline bool size_matches(const ft_priv_face_wrap_t *fw, uint32_t px) {
+  if (!fw->set_size_valid || !fw->face || !px) return false;
+  const FT_Size size = fw->face->size;
+  return size && size == fw->set_size_identity && size->face == fw->face &&
+      fw->set_size_px == px && size->metrics.x_ppem == px && size->metrics.y_ppem == px;
+}
+static inline FT_Error pub_set_size(ft_priv_face_wrap_t *fw, uint32_t px) {
+  if (size_matches(fw, px)) return 0;
+  /* A failed or partial size change must never leave the old key valid. */
+  forget_size(fw);
+  ++g_pub_ft_calls[0];
+  const FT_Error error = FT_Set_Pixel_Sizes(fw->face, 0u, px);
+  const FT_Size size = fw->face->size;
+  if (!error && px && size && size->face == fw->face &&
+      size->metrics.x_ppem == px && size->metrics.y_ppem == px) {
+    fw->set_size_identity = size;
+    fw->set_size_px = px;
+    fw->set_size_valid = true;
+  }
+  return error;
+}
+/* A failed publication also forgets the size, even if FreeType had already
+ * accepted it. Host callbacks may independently invalidate it during a call. */
+struct ft_size_result_guard {
+  ft_priv_face_wrap_t *fw;
+  bool success;
+  explicit ft_size_result_guard(ft_priv_face_wrap_t *face) : fw(face), success(false) {}
+  ~ft_size_result_guard() { if (!success) forget_size(fw); }
+  void commit() { success = true; }
+};
 static inline FT_Error pub_load_char(FT_Face face, uint32_t code) {
   ++g_pub_ft_calls[1];
   return FT_Load_Char(face, static_cast<FT_ULong>(code), FT_LOAD_NO_BITMAP);
@@ -155,11 +189,15 @@ extern "C" uint32_t m2r_glyph_call_count(uint32_t kind) {
   return kind < 3u ? g_pub_ft_calls[kind] : 0u;
 }
 /* Call after restoring or rebuilding a forked instance, before dispatching
- * requests. A generation change also prevents an in-flight publication from
- * recreating a pending glyph after a host callback invalidated it. */
+ * requests. Size identities are private to the old instance as well. A
+ * generation change prevents an in-flight publication from recreating a
+ * pending glyph after a host callback invalidated it. */
 extern "C" void m2r_invalidate_pending_glyphs(void) {
   ++g_pending_generation;
-  for (uint32_t i = 0u; i < KWFEX_FT_MAX_FACES; ++i) g_ft_faces[i].pending.valid = false;
+  for (uint32_t i = 0u; i < KWFEX_FT_MAX_FACES; ++i) {
+    g_ft_faces[i].pending.valid = false;
+    forget_size(&g_ft_faces[i]);
+  }
 }
 static uint32_t g_lmm_alloc_count;
 static struct FT_MemoryRec_ g_ft_mem;     /* Heap 1: private mem0 (opaque internals) */
@@ -377,9 +415,10 @@ extern "C" int32_t m2r_publish_full_x86_slot(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
   fw->pending.valid = false;
+  ft_size_result_guard size_guard(fw);
   const uint64_t generation = g_pending_generation;
 
-  FT_Error ferr = pub_set_size(fw->face, pixel_size);
+  FT_Error ferr = pub_set_size(fw, pixel_size);
   if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
   ferr = pub_load_char(fw->face, char_code);
   if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
@@ -531,6 +570,7 @@ extern "C" int32_t m2r_publish_full_x86_slot(
     fw->pending.rendered = true;
     fw->pending.valid = true;
   }
+  size_guard.commit();
   return 0;
 #else
   (void)face_handle; (void)pixel_size; (void)char_code;
@@ -682,6 +722,7 @@ extern "C" int32_t m2r_new_memory_face(
   if ((rc = kwfex_tg_write_u64_checked(out_face_handle_va, fh)) != 0) return discard(rc);
   if ((rc = kwfex_tg_write_u64_checked(out_face_va_slot, face_va)) != 0) return discard(rc);
   fw->face = face;
+  forget_size(fw);
   fw->pending.valid = false;
   fw->font_buf = font_buf;
   fw->face_va = face_va;
@@ -773,9 +814,10 @@ extern "C" int32_t m2r_load_char_publish(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
   fw->pending.valid = false;
+  ft_size_result_guard size_guard(fw);
   const uint64_t generation = g_pending_generation;
 
-  FT_Error ferr = pub_set_size(fw->face, pixel_size);
+  FT_Error ferr = pub_set_size(fw, pixel_size);
   if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
   ferr = pub_load_char(fw->face, char_code);
   if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
@@ -897,6 +939,7 @@ extern "C" int32_t m2r_load_char_publish(
     fw->pending.rendered = false;
     fw->pending.valid = true;
   }
+  size_guard.commit();
   return 0;
 }
 
@@ -921,6 +964,7 @@ extern "C" int32_t m2r_done_face(uint64_t face_handle) {
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
   fw->pending.valid = false;
+  forget_size(fw);
   uint8_t zeros[sizeof(kwfex_ft_face_min_lp64)];
   volatile uint8_t *vz = zeros;
   for (uint32_t i = 0u; i < sizeof(zeros); ++i) vz[i] = 0u;
@@ -957,7 +1001,8 @@ extern "C" int32_t m2r_render_glyph_publish(
   ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
-  const bool reuse = fw->pending.valid && fw->pending.arena_va == lmm_arena_va &&
+  ft_size_result_guard size_guard(fw);
+  const bool reuse = size_matches(fw, pixel_size) && fw->pending.valid && fw->pending.arena_va == lmm_arena_va &&
       fw->pending.arena_cap == lmm_arena_cap && fw->pending.pixel_size == pixel_size &&
       fw->pending.char_code == char_code && fw->pending.flags == FT_LOAD_NO_BITMAP &&
       fw->face->glyph && fw->face->glyph->format ==
@@ -966,7 +1011,7 @@ extern "C" int32_t m2r_render_glyph_publish(
   fw->pending.valid = false; /* One use, including on render or output failure. */
   FT_Error ferr = 0;
   if (!reuse) {
-    ferr = pub_set_size(fw->face, pixel_size);
+    ferr = pub_set_size(fw, pixel_size);
     if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
     ferr = pub_load_char(fw->face, char_code);
     if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
@@ -1032,6 +1077,7 @@ extern "C" int32_t m2r_render_glyph_publish(
     plan.ctx->bitmaps[bi] = bitmap_buf;
     plan.ctx->next_bitmap = bi ^ 1u;
   }
+  size_guard.commit();
   return 0;
 }
 
@@ -1047,6 +1093,8 @@ extern "C" int32_t m2r_bench_render_batch(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
   fw->pending.valid = false;
+  /* This benchmark calls FreeType directly rather than using pub_set_size. */
+  forget_size(fw);
   FT_Error ferr = FT_Set_Pixel_Sizes(fw->face, 0u, pixel_size);
   if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
   /* Whole-batch atomic pre-write preflight BEFORE rendering/writing glyph 0! */
