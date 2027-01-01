@@ -684,12 +684,14 @@ jobs:
             --export=kwfex_drv_composite_scene_lmm --export=kwfex_drv_lmm_commits --export=kwfex_drv_lmm_fault --export=kwfex_drv_lmm_step \
             --export=kwfex_drv_test_mit_helpers \
             --export=kwfex_drv_kdf1_req_ptr --export=kwfex_drv_dispatch_kdf1_lmm \
-            --export=kwfex_drv_capture_input_ptr --export=kwfex_drv_capture_output_ptr --export=kwfex_drv_capture_kdf1 \
+            --export=kwfex_drv_capture_input_ptr --export=kwfex_drv_capture_output_ptr --export=kwfex_drv_capture_kdf1 --export=kwfex_drv_plan_single \
             --export=kwfex_drv_stretchblt_mem0 --export=kwfex_drv_bitblt_overlap_lmm \
             --export=kwfex_drv_physdev_mem0_addr --export=kwfex_drv_kpf1_req_ptr --export=kwfex_drv_build_kpf1_req \
             "$RUNNER_TEMP/w64_audit/driver_adapter.o" "$RUNNER_TEMP/libwine_dibdrv_w64.a" \
             -o "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm"
           node --check "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs"
+          node --check "$SRC/dibdrv-lib/kdf1_wasm_link.mjs"
+          node --input-type=module -e 'const link = await import(process.argv[1]); link.compileKdf1WasmLink();' "$PWD/$SRC/dibdrv-lib/kdf1_wasm_link.mjs"
           node --check "$SRC/dibdrv-lib/kdf1_linux_reader.mjs"
           node --check "$SRC/dibdrv-lib/kdf1_linux_dispatch.mjs"
           if grep -nE 'from "node:|require\(|process\.env|globalThis\.' "$SRC/dibdrv-lib/kdf1_linux_dispatch.mjs"; then
@@ -757,7 +759,7 @@ jobs:
              "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" \
              "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" \
              "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h" \
-             "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs" "$SRC/dibdrv-lib/kdf1_linux_reader.mjs" \
+             "$SRC/dibdrv-lib/kdf1_wasm_link.mjs" "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs" "$SRC/dibdrv-lib/kdf1_linux_reader.mjs" \
              "$SRC/dibdrv-lib/kdf1_linux_dispatch.mjs" \
              "$SRC/dibdrv-lib/test_dibdrv_full_prims_parity.mjs" "$SRC/dibdrv-lib/test_dibdrv_full_prims_fastmem.mjs" \
              "$SRC/dibdrv-lib/test_dibdrv_full_prims_wasm64.mjs" "$SRC/dibdrv-lib/bench_dibdrv_private_mem.mjs" \
@@ -798,7 +800,7 @@ jobs:
           cp "$SRC/dibdrv-lib/kwfex_dibdrv_12cb_contract_v1.json" "$DRV_BUNDLE/"
           cp "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h" "$DRV_BUNDLE/"
           cp "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" "$DRV_BUNDLE/"
-          cp "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs" "$SRC/dibdrv-lib/kdf1_linux_reader.mjs" "$DRV_BUNDLE/"
+          cp "$SRC/dibdrv-lib/kdf1_wasm_link.mjs" "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs" "$SRC/dibdrv-lib/kdf1_linux_reader.mjs" "$DRV_BUNDLE/"
           cp "$SRC/dibdrv-lib/kdf1_linux_dispatch.mjs" "$DRV_BUNDLE/"
           cp "$OUT/dibdrv-driver-wasm64.json" "$DRV_BUNDLE/"
           cp "$OUT/dibdrv-driver-import-classification.json" "$DRV_BUNDLE/"
@@ -2864,7 +2866,7 @@ jobs:
           download 18404200300 357d3b75aa786344b430d9b62e99f811634a2456ff896fcac54da417e38a95e1 \
             wine-m1-vtable-auto-simd-up64-wp-multi.wasm inputs/c1-multi.wasm
           echo '2aea3d355b5e133feb71d6b465e44a15c39c3a8da9be06290a0e2b303537861e  inputs/c1-multi.wasm' | sha256sum -c -
-          for file in kdf1_driver_host_bridge.mjs kdf1_linux_reader.mjs kdf1_linux_dispatch.mjs; do
+          for file in kdf1_wasm_link.mjs kdf1_driver_host_bridge.mjs kdf1_linux_reader.mjs kdf1_linux_dispatch.mjs; do
             cmp "inputs/driver/$file" "thunk/wine/win32u-wasm/dibdrv-lib/$file"
           done
       - name: Build x86-64 KDF1 caller and wire the ABI 10 host import

@@ -11,6 +11,7 @@
  * dispatch; their numeric values may also be offsets in private mem0.
  */
 
+import { createKdf1WasmLink } from "./kdf1_wasm_link.mjs";
 export const KDF1_MAGIC = 0x4b444631; // "KDF1" LE
 export const KDF1_VERSION = 1;
 export const KDF1_BYTES = 128;
@@ -311,6 +312,14 @@ export function createKdf1DriverBridge({
   let capturePointers = null;
   let binding = null;
   const preparedRecords = new WeakMap();
+  let linkedPixels = null, linkedEntry = null;
+  function bindLinkedPixel(pixelExports) {
+    if (linkedPixels !== pixelExports) {
+      linkedEntry = createKdf1WasmLink(ex, pixelExports);
+      linkedPixels = pixelExports;
+    }
+    return linkedEntry;
+  }
   let ex = null;
   let mem0Views = null;
 
@@ -596,6 +605,29 @@ export function createKdf1DriverBridge({
       return prepared;
     },
     capturePacked,
+    // Only the pinned Wasm planner may supply the private KPF1 header.
+    // The pixel dispatcher still owns TLB binding, fault reset and cleanup.
+    dispatchLinked(record, dispatchPixels) {
+      if (destroyed || dispatching || captureBroken) throw new Error("KDF1_LINK_UNAVAILABLE");
+      const entry = preparedRecords.get(record);
+      if (!captureOnly || !entry) throw new Error("KDF1_LINK_REQUIRES_SNAPSHOT");
+      dispatching = capturing = true;
+      let input;
+      try {
+        input = Number(ex.kwfex_drv_capture_input_ptr());
+        typedArraySet.call(currentMem0Views().bytes, entry.snapshot, input);
+        stats.dispatches++;
+        const result = dispatchPixels(bindLinkedPixel);
+        if (result.status === 0) stats.kpf1Commits++;
+        return result;
+      } catch (error) {
+        captureBroken = true;
+        throw error;
+      } finally {
+        if (input !== undefined) currentMem0Views().bytes.fill(0, input, input + KDF1_BYTES);
+        dispatching = capturing = false;
+      }
+    },
     dispatchGuestVa(va, mm, includeRequestInfo = false) {
       let requestFault = null;
       const requestInfo = includeRequestInfo === true ? {} : null;

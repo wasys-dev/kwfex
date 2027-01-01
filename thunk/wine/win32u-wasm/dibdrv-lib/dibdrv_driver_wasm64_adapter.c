@@ -1019,6 +1019,108 @@ int32_t kwfex_drv_capture_kdf1(uint32_t count) {
   return rc;
 }
 
+/* The direct Wasm route accepts only the canonical single-rectangle subset.
+ * Validate the entire wire record before publishing a captured plan. */
+static int drv_single_request_valid(const kwfex_dibdrv_drv_req_v1 *req,
+                                    int32_t *dx, int32_t *dy) {
+  *dx = *dy = 0;
+  if (!drv_capture_supported(req) || req->reserved0) return 0;
+  unsigned int first_reserved = 0;
+  if (req->flags == KWFEX_KDF_FLAG_SELF_COPY) {
+    first_reserved = 2;
+    memcpy(dx, &req->reserved[0], sizeof(*dx));
+    memcpy(dy, &req->reserved[1], sizeof(*dy));
+  }
+  for (unsigned int i = first_reserved; i < 13; ++i)
+    if (req->reserved[i]) return 0;
+
+  if (req->op == KWFEX_KDF_OP_PATBLT)
+    return !req->flags && !req->src_va && req->rop == UINT32_C(0x00f00021) &&
+           !req->pen_colorref && !(req->brush_colorref & UINT32_C(0xff000000)) &&
+           !req->const_alpha && !req->alpha_fmt;
+
+  if (req->pen_colorref || req->brush_colorref) return 0;
+  if (req->op == KWFEX_KDF_OP_ALPHABLEND) {
+    if (req->flags || req->rop || req->alpha_fmt > 1u) return 0;
+  } else {
+    if ((req->op != KWFEX_KDF_OP_BITBLT && req->op != KWFEX_KDF_OP_STRETCHBLT) ||
+        req->rop != UINT32_C(0x00cc0020) || req->const_alpha || req->alpha_fmt) return 0;
+  }
+
+  uint64_t span = (uint64_t)(uint32_t)req->stride * (uint32_t)req->h;
+  if (!req->src_va || req->src_va > UINT64_MAX - span) return 0;
+  if (req->flags == KWFEX_KDF_FLAG_SELF_COPY) {
+    return req->op == KWFEX_KDF_OP_BITBLT && req->src_va == req->dst_va &&
+           (int64_t)req->l + *dx >= 0 && (int64_t)req->t + *dy >= 0 &&
+           (int64_t)req->r + *dx <= req->w && (int64_t)req->b + *dy <= req->h;
+  }
+  if (req->flags) return 0;
+  /* A non-self plan must have disjoint surface ranges. */
+  return req->dst_va + span <= req->src_va || req->src_va + span <= req->dst_va;
+}
+
+static void drv_single_surface(kwfex_dibdrv_surface_va_v1 *surface, uint64_t va,
+                               const kwfex_dibdrv_drv_req_v1 *req) {
+  surface->bits_va = va;
+  surface->width = req->w;
+  surface->height = req->h;
+  surface->stride = req->stride;
+  surface->bit_count = 32u;
+  surface->fmt_id = KWFEX_DIB_FMT_8888;
+}
+
+/* Plan metadata only. The bridge owns the input slot and checks its separation
+ * from guest scratch. No pixel provider is called. On failure no output slot
+ * contains a valid plan. */
+__attribute__((visibility("default")))
+int32_t kwfex_drv_plan_single(void) {
+  if (g_capture_slot >= 0) return KWFEX_DIB_ST_EINVAL;
+  const kwfex_dibdrv_drv_req_v1 *req = &g_capture_inputs[0];
+  int32_t dx, dy;
+  int32_t rc = KWFEX_DIB_ST_EINVAL;
+  if (!drv_single_request_valid(req, &dx, &dy)) goto fail;
+  rc = kwfex_drv_capture_kdf1(1u);
+  if (rc != KWFEX_DIB_ST_OK) goto fail;
+
+  const drv_capture_record_v1 *out = &g_capture_outputs[0];
+  const RECT *rect = &out->rects[0];
+  const kwfex_dibdrv_prim_req_v1 *actual = &out->req;
+  kwfex_dibdrv_prim_req_v1 expected;
+  memset(&expected, 0, sizeof(expected));
+  expected.magic = KWFEX_DIBDRV_PRIM_MAGIC;
+  expected.version = KWFEX_DIBDRV_PRIM_VERSION;
+  expected.fmt_id = KWFEX_DIB_FMT_8888;
+  expected.num_rects = 1u;
+  drv_single_surface(&expected.dst, req->dst_va, req);
+  if (req->op == KWFEX_KDF_OP_PATBLT) {
+    expected.op = KWFEX_DIB_OP_SOLID_RECTS;
+    /* Use Wine's existing COLORREF conversion for the metadata comparison. */
+    expected.xor_mask = funcs_8888.colorref_to_pixel(&g_dst_pdev.dib, req->brush_colorref);
+  } else {
+    drv_single_surface(&expected.src, req->src_va, req);
+    if (req->op == KWFEX_KDF_OP_ALPHABLEND) {
+      expected.op = KWFEX_DIB_OP_BLEND_RECTS;
+      expected.const_alpha = req->const_alpha;
+      expected.alpha_fmt = req->alpha_fmt;
+    } else {
+      expected.op = KWFEX_DIB_OP_COPY_RECT;
+      expected.offset_x = dx;
+      expected.offset_y = dy;
+      expected.rop2 = R2_COPYPEN;
+    }
+  }
+  if (memcmp(actual, &expected, sizeof(expected)) != 0 || rect->left != req->l ||
+      rect->top != req->t || rect->right != req->r || rect->bottom != req->b) {
+    rc = KWFEX_DIB_ST_EINVAL;
+    goto fail;
+  }
+  return KWFEX_DIB_ST_OK;
+
+fail:
+  memset(g_capture_outputs, 0, sizeof(g_capture_outputs));
+  return rc;
+}
+
 /* Phase 2: Real unmodified Wine 11.0 `dibdrv_StretchBlt` with arbitrary src/dst rects
  * (covers scale-up & scale-down on standalone mem0 where pixel ops stay inside mem0). */
 __attribute__((visibility("default")))
