@@ -16,6 +16,7 @@ for (let i = 0; i < starts.length; i++) {
 
 const wineExports = [
   "kwfex_wine_blend_8888",
+  "kwfex_wine_blend_8888_runtime_alpha",
   "kwfex_wine_blend_32",
   "kwfex_wine_blend_555",
   "kwfex_wine_blend_565",
@@ -177,10 +178,16 @@ function loopFrameStats(body, vectorMemoryFunctions) {
     const vectorOps = matches(directBody,
       /\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.(?!(?:extract_lane(?:_[su])?|replace_lane)\b)[a-z0-9_.]+\b/g);
     const vectorMemoryOps = matches(directBody, /\bv128\.(?:load|store)[a-z0-9_.]*\b/g);
+    const directLines = directBody.split(/\r?\n/)
+      .map((line) => line.trim()).filter(Boolean);
     return {
+      start: frame.start,
+      end: frame.end,
       childCount: children.length,
       extractLane: matches(directBody, /\b[a-z0-9]+\.extract_lane(?:_[su])?\b/g),
       replaceLane: matches(directBody, /\b[a-z0-9]+\.replace_lane\b/g),
+      directLocalUpdates: matches(directBody, /\blocal\.(?:set|tee)\b/g),
+      directTail: directLines.slice(-6),
       vectorOps,
       isHotVectorLoop: vectorOps > 0 || vectorMemoryOps > 0 || callsVectorMemoryHelper,
     };
@@ -210,13 +217,25 @@ for (const name of exports) {
     matches(fn.body, /\bv128\.(?:load|store)[a-z0-9_.]*\b/g) > 0)
     .map((fn) => fn.name));
   const loopStats = reachable.flatMap((fn) =>
-    loopFrameStats(fn.body, vectorMemoryFunctions));
+    loopFrameStats(fn.body, vectorMemoryFunctions).map((loop) => ({
+      ...loop,
+      function: fn.name,
+    })));
   const loopExtractLane = loopStats.reduce((total, loop) =>
     total + loop.extractLane, 0);
   const loopReplaceLane = loopStats.reduce((total, loop) =>
     total + loop.replaceLane, 0);
   const innermostLoops = loopStats.filter((loop) => loop.childCount === 0);
-  const hotVectorLoops = loopStats.filter((loop) => loop.isHotVectorLoop);
+  // Reduction PHIs are seeded and folded in an enclosing page-chunk loop.
+  // Keep the scalar lane operations there separate from the innermost loop
+  // that carries the vectorized memory/arithmetic work.
+  const hotVectorLoops = innermostLoops.filter((loop) => loop.isHotVectorLoop);
+  const outerLoops = loopStats.filter((loop) => loop.childCount > 0);
+  const outerReductionLoops = outerLoops.filter((loop) =>
+    (loop.extractLane > 0 || loop.replaceLane > 0) &&
+    loopStats.some((candidate) => candidate.function === loop.function &&
+      candidate.childCount === 0 && candidate.isHotVectorLoop &&
+      candidate.start > loop.start && candidate.end < loop.end));
   const innermostLoopExtractLane = innermostLoops.reduce((total, loop) =>
     total + loop.extractLane, 0);
   const innermostLoopReplaceLane = innermostLoops.reduce((total, loop) =>
@@ -248,6 +267,22 @@ for (const name of exports) {
     hot_vector_loop_extract_lane: hotVectorLoopExtractLane,
     hot_vector_loop_replace_lane: hotVectorLoopReplaceLane,
     hot_vector_loop_count: hotVectorLoops.length,
+    outer_reduction_loop_count: outerReductionLoops.length,
+    outer_reduction_loop_extract_lane: outerReductionLoops.reduce((total, loop) =>
+      total + loop.extractLane, 0),
+    outer_reduction_loop_replace_lane: outerReductionLoops.reduce((total, loop) =>
+      total + loop.replaceLane, 0),
+    row_reset_wat: {
+      nested_outer_loop_count: outerLoops.length,
+      outer_local_updates: outerLoops.reduce((total, loop) =>
+        total + loop.directLocalUpdates, 0),
+      outer_loops_with_local_updates: outerLoops.filter((loop) =>
+        loop.directLocalUpdates > 0).length,
+      candidates: outerLoops.slice(0, 8).map((loop) => ({
+        local_updates: loop.directLocalUpdates,
+        direct_tail: loop.directTail,
+      })),
+    },
     loop_count: loopStats.length,
     memory_copies: count(/\bmemory\.copy\b/g),
     memory_fills: count(/\bmemory\.fill\b/g),
@@ -256,7 +291,14 @@ for (const name of exports) {
   const laneSourceText = laneSources.length
     ? laneSources.map((entry) => `${entry.function}:${entry.extract_lane}/${entry.replace_lane}`).join(",")
     : "none";
-  console.log(`${marker} fn=${name} impl=$${implementation} reachable=${reachable.length} v128_loads=${row.v128_loads} v128_stores=${row.v128_stores} simd_ops=${row.simd_ops} memory_copies=${row.memory_copies} memory_fills=${row.memory_fills} extract_lane=${row.extract_lane} replace_lane=${row.replace_lane} innermost_loop_extract_lane=${row.innermost_loop_extract_lane} innermost_loop_replace_lane=${row.innermost_loop_replace_lane} hot_vector_loop_count=${row.hot_vector_loop_count} hot_vector_loop_extract_lane=${row.hot_vector_loop_extract_lane} hot_vector_loop_replace_lane=${row.hot_vector_loop_replace_lane} lane_sources=${laneSourceText}`);
+  console.log(`${marker} fn=${name} impl=$${implementation} reachable=${reachable.length} v128_loads=${row.v128_loads} v128_stores=${row.v128_stores} simd_ops=${row.simd_ops} memory_copies=${row.memory_copies} memory_fills=${row.memory_fills} extract_lane=${row.extract_lane} replace_lane=${row.replace_lane} innermost_loop_extract_lane=${row.innermost_loop_extract_lane} innermost_loop_replace_lane=${row.innermost_loop_replace_lane} hot_vector_loop_count=${row.hot_vector_loop_count} hot_vector_loop_extract_lane=${row.hot_vector_loop_extract_lane} hot_vector_loop_replace_lane=${row.hot_vector_loop_replace_lane} outer_reduction_loop_count=${row.outer_reduction_loop_count} outer_reduction_loop_extract_lane=${row.outer_reduction_loop_extract_lane} outer_reduction_loop_replace_lane=${row.outer_reduction_loop_replace_lane} lane_sources=${laneSourceText}`);
+  if (isWineAudit && (name === "kwfex_wine_blend_8888" ||
+                      name === "kwfex_wine_blend_32")) {
+    assert(row.row_reset_wat.nested_outer_loop_count > 0 &&
+           row.row_reset_wat.outer_loops_with_local_updates > 0,
+      `${name} WAT lost nested row-loop/update structure`);
+    console.log(`WINE_ROW_RESET_WAT_INSPECTION fn=${name} nested_outer_loops=${row.row_reset_wat.nested_outer_loop_count} outer_loops_with_local_updates=${row.row_reset_wat.outer_loops_with_local_updates} outer_local_updates=${row.row_reset_wat.outer_local_updates} candidates=${JSON.stringify(row.row_reset_wat.candidates)}`);
+  }
   const isReduction = name === "kwfex_mit_sum_u32" ||
     name === "kwfex_mit_dot_f32";
   if (isReduction) {
@@ -267,11 +309,24 @@ for (const name of exports) {
            row.innermost_loop_replace_lane === 0 &&
            row.hot_vector_loop_extract_lane === 0 &&
            row.hot_vector_loop_replace_lane === 0 &&
+           row.outer_reduction_loop_count > 0 &&
+           row.outer_reduction_loop_extract_lane <= 4 &&
+           row.outer_reduction_loop_replace_lane <= 4 &&
+           row.outer_reduction_loop_extract_lane === row.extract_lane &&
+           row.outer_reduction_loop_replace_lane === row.replace_lane &&
            row.extract_lane <= 4 && row.replace_lane <= 4,
       `${name} must keep lane operations out of hot vector loops and bound scalar reduction lanes`);
   } else {
     assert(row.extract_lane === 0 && row.replace_lane === 0,
       `${name} contains scalarized SIMD lane operations`);
+    if (name === "kwfex_mit_axpy_f64") {
+      assert(row.innermost_loop_count > 0 && row.hot_vector_loop_count > 0 &&
+             row.innermost_loop_extract_lane === 0 &&
+             row.innermost_loop_replace_lane === 0 &&
+             row.hot_vector_loop_extract_lane === 0 &&
+             row.hot_vector_loop_replace_lane === 0,
+        `${name} must retain a lane-clean innermost f64x2 SIMD loop`);
+    }
   }
   if (name === "kwfex_guestva_portable_copy_u32") {
     assert(row.memory_copies > 0,
@@ -306,6 +361,7 @@ for (const name of exports) {
     assert(row.simd_ops > 0, `${name} implementation ${implementation} was not SIMD-vectorized`);
   }
   if (name.startsWith("kwfex_wine_blend_8888") ||
+      name === "kwfex_wine_blend_8888_runtime_alpha" ||
       name.startsWith("kwfex_wine_blend_32") ||
       name.startsWith("kwfex_wine_blend_555") ||
       name.startsWith("kwfex_wine_blend_565")) {

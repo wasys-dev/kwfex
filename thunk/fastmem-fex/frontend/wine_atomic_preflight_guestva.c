@@ -59,6 +59,9 @@ extern int32_t kwfex_raw_preflight_write_span(uint64_t va, uint64_t len);
 
 extern void kwfex_wine_blend_8888(const dib_info *, const RECT *,
                                   const dib_info *, const POINT *);
+extern void kwfex_wine_blend_8888_runtime_alpha(
+    const dib_info *, const RECT *, const dib_info *, const POINT *,
+    uint32_t source_alpha, uint32_t alpha_format);
 extern void kwfex_wine_blend_32(const dib_info *, const RECT *,
                                 const dib_info *, const POINT *);
 extern void kwfex_wine_blend_8888_src_alpha_255(const dib_info *, const RECT *,
@@ -295,6 +298,21 @@ int32_t kwfex_c1_atomic_blend_8888(const dib_info *dst, const RECT *rect,
   if (status < 0) return status;
   if (status == 0) return 0;
   kwfex_wine_blend_8888(dst, rect, src, offset);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_blend_8888_runtime_alpha(
+    const dib_info *dst, const RECT *rect, const dib_info *src,
+    const POINT *offset, uint32_t source_alpha, uint32_t alpha_format) {
+  int32_t row_bytes, height;
+  uint64_t dst_va, src_va;
+  int32_t status = blend_preflight(dst, rect, src, offset, &row_bytes,
+                                   &height, &dst_va, &src_va);
+  if (status < 0) return status;
+  if (status == 0) return 0;
+  kwfex_wine_blend_8888_runtime_alpha(dst, rect, src, offset,
+                                      source_alpha, alpha_format);
   return 0;
 }
 

@@ -552,6 +552,22 @@ jobs:
             .guestva_pointer_type_qualifications_only == true and
             .boundary_descriptor.size_bytes == 80 and
             .boundary_descriptor.guest_pointer_bits == 64 and
+            .abi_root_map.descriptor_argument.address_space == 0 and
+            .abi_root_map.address_magnitude_is_provenance == false and
+            ([.abi_root_map.guest_pointer_fields[] | select(
+                (.field == "dib_info.bits_va" and .offset == 0 and
+                 .bits == 64 and .target_address_space == 1) or
+                (.field == "dib_info.color_table_va" and .offset == 8 and
+                 .bits == 64 and .target_address_space == 1))] | length) == 2 and
+            ([.abi_root_map.pointer_producers[].function] |
+              index("get_pixel_ptr_32")) != null and
+            ([.abi_root_map.pointer_producers[].function] |
+              index("get_pixel_ptr_16")) != null and
+            ([.abi_root_map.pointer_load_paths[] |
+                select(.load_from_address_space == 0 and
+                       .result_address_space == 1)] | length) == 2 and
+            ([.abi_root_map.pointer_producers[] |
+                select(.result_address_space == 1)] | length) == 2 and
             (.upstream_functions | map(.symbol) | index("blend_rects_8888")) != null and
             (.upstream_functions | map(.symbol) | index("blend_rects_32")) != null and
             (.upstream_functions | map(.symbol) | index("blend_rects_555")) != null and
@@ -564,6 +580,7 @@ jobs:
             exit 1
           fi
           echo 'WINE_SOURCE_PROVENANCE=PASS pixel_math_changes=0 type_qualifications_only=true pointer_bits=64'
+          echo 'WINE_ABI_ROOT_PROVENANCE=PASS bits_va_offset=0 color_table_va_offset=8 pointer_load_paths=2 producers=get_pixel_ptr_16,get_pixel_ptr_32 result_address_space=1 private_descriptor=mem0 address_magnitude_is_provenance=false'
           if ! jq -e '
             .guest_pointer_bits == 64 and
             .totals.private_loads > 0 and
@@ -591,6 +608,7 @@ jobs:
             -o "$RUNNER_TEMP/wine-preflight-fused.o"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
+            --export=kwfex_wine_blend_8888_runtime_alpha \
             --export=kwfex_wine_blend_32 \
             --export=kwfex_wine_blend_555_src_alpha_255 \
             --export=kwfex_wine_blend_555_src_alpha_200 \
@@ -605,6 +623,7 @@ jobs:
             "$RUNNER_TEMP/wine-guestva-lowered.o" -o "$RUNNER_TEMP/wine-guestva-placeholders.wasm"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
+            --export=kwfex_wine_blend_8888_runtime_alpha \
             --export=kwfex_wine_blend_32 \
             --export=kwfex_wine_blend_555_src_alpha_255 \
             --export=kwfex_wine_blend_555_src_alpha_200 \
@@ -618,6 +637,7 @@ jobs:
             --export=kwfex_wine_copy_rect_32 --export=kwfex_wine_color_table_probe \
             --export=kwfex_c1_preflight_rect_rw --export=kwfex_c1_preflight_rect_write \
             --export=kwfex_c1_atomic_blend_8888 --export=kwfex_c1_atomic_blend_32 \
+            --export=kwfex_c1_atomic_blend_8888_runtime_alpha \
             --export=kwfex_c1_atomic_blend_555 --export=kwfex_c1_atomic_blend_565 \
             --export=kwfex_c1_atomic_blend_555_src_alpha_255 \
             --export=kwfex_c1_atomic_blend_555_src_alpha_200 \
@@ -632,6 +652,7 @@ jobs:
             "$RUNNER_TEMP/wine-preflight-fused.o" -o "$RUNNER_TEMP/wine-auto-hoist-placeholders.wasm"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
+            --export=kwfex_wine_blend_8888_runtime_alpha \
             --export=kwfex_wine_blend_32 \
             --export=kwfex_wine_blend_555_src_alpha_255 \
             --export=kwfex_wine_blend_555_src_alpha_200 \
@@ -645,6 +666,7 @@ jobs:
             --export=kwfex_wine_copy_rect_32 --export=kwfex_wine_color_table_probe \
             --export=kwfex_c1_preflight_rect_rw --export=kwfex_c1_preflight_rect_write \
             --export=kwfex_c1_atomic_blend_8888 --export=kwfex_c1_atomic_blend_32 \
+            --export=kwfex_c1_atomic_blend_8888_runtime_alpha \
             --export=kwfex_c1_atomic_blend_555 --export=kwfex_c1_atomic_blend_565 \
             --export=kwfex_c1_atomic_blend_555_src_alpha_255 \
             --export=kwfex_c1_atomic_blend_555_src_alpha_200 \
@@ -1047,7 +1069,11 @@ jobs:
                    .hot_vector_loop_count > 0 and
                    .hot_vector_loop_extract_lane == 0 and
                    .hot_vector_loop_replace_lane == 0 and .extract_lane <= 4 and
-                   .replace_lane <= 4) and
+                   .replace_lane <= 4 and .outer_reduction_loop_count > 0 and
+                   .outer_reduction_loop_extract_lane <= 4 and
+                   .outer_reduction_loop_replace_lane <= 4 and
+                   .outer_reduction_loop_extract_lane == .extract_lane and
+                   .outer_reduction_loop_replace_lane == .replace_lane) and
                  all(.rows[] | select(.export == "kwfex_mit_dot_f32");
                    .v128_loads >= 2 and .f32x4_ops > 0 and
                    .innermost_loop_count > 0 and
@@ -1056,9 +1082,18 @@ jobs:
                    .hot_vector_loop_count > 0 and
                    .hot_vector_loop_extract_lane == 0 and
                    .hot_vector_loop_replace_lane == 0 and .extract_lane <= 4 and
-                   .replace_lane <= 4) and
+                   .replace_lane <= 4 and .outer_reduction_loop_count > 0 and
+                   .outer_reduction_loop_extract_lane <= 4 and
+                   .outer_reduction_loop_replace_lane <= 4 and
+                   .outer_reduction_loop_extract_lane == .extract_lane and
+                   .outer_reduction_loop_replace_lane == .replace_lane) and
                  all(.rows[] | select(.export == "kwfex_mit_axpy_f64");
                    .v128_loads >= 2 and .v128_stores > 0 and .f64x2_ops > 0 and
+                   .innermost_loop_count > 0 and .hot_vector_loop_count > 0 and
+                   .innermost_loop_extract_lane == 0 and
+                   .innermost_loop_replace_lane == 0 and
+                   .hot_vector_loop_extract_lane == 0 and
+                   .hot_vector_loop_replace_lane == 0 and
                    .extract_lane == 0 and .replace_lane == 0)' \
             "$out/mit-reductions-function-simd-audit.json" >/dev/null
           test -s "$out/mit-reductions-z3-cross-check.json"
@@ -1099,12 +1134,15 @@ jobs:
             wasm2wat --enable-all --generate-names "$simd_wasm" -o "$simd_wat"
             node thunk/fastmem-fex/frontend/audit_wine_simd_functions.mjs \
               "$simd_wat" "$out/wine-simd-${width}-function-audit.json"
+            jq -r '.rows[] | select(.export == "kwfex_wine_blend_8888" or .export == "kwfex_wine_blend_32") | "WINE_ROW_RESET_WAT_INSPECTION fn=\(.export) nested_outer_loops=\(.row_reset_wat.nested_outer_loop_count) outer_loops_with_local_updates=\(.row_reset_wat.outer_loops_with_local_updates) outer_local_updates=\(.row_reset_wat.outer_local_updates) candidates=\(.row_reset_wat.candidates | tojson)"' \
+              "$out/wine-simd-${width}-function-audit.json"
             jq -e '
-              (.rows | length == 14) and
+              (.rows | length == 15) and
               all(.rows[];
                 .extract_lane == 0 and .replace_lane == 0 and .simd_ops > 0) and
               all(.rows[] | select(
                     .export == "kwfex_wine_blend_8888" or
+                    .export == "kwfex_wine_blend_8888_runtime_alpha" or
                     .export == "kwfex_wine_blend_32" or
                     .export == "kwfex_wine_blend_555" or
                     .export == "kwfex_wine_blend_565" or
@@ -1126,7 +1164,7 @@ jobs:
               jq . "$out/wine-simd-${width}-function-audit.json" >&2
               exit 1
             }
-            echo "WINE_AUTO_E_SIMD_FUNCTION_WAT_AUDIT=PASS width=$width functions=14 extract_lane=0 replace_lane=0"
+            echo "WINE_AUTO_E_SIMD_FUNCTION_WAT_AUDIT=PASS width=$width functions=15 extract_lane=0 replace_lane=0"
           done
           wasm2wat --enable-all --generate-names \
             "$out/portable-over-auto-simd-mode-d-up64.wasm" \

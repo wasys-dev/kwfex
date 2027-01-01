@@ -279,6 +279,17 @@ void kwfex_wine_blend_8888(const dib_info *dst, const RECT *rect,
   const BLENDFUNCTION blend = {0, 0, 220, 0};
   blend_rects_8888(dst, 1, rect, src, offset, blend);
 }
+/* Runtime BLENDFUNCTION boundary; the upstream Wine body remains unchanged. */
+__attribute__((noinline, visibility("default")))
+void kwfex_wine_blend_8888_runtime_alpha(const dib_info *dst, const RECT *rect,
+                                         const dib_info *src, const POINT *offset,
+                                         uint32_t source_alpha,
+                                         uint32_t alpha_format) {
+  const BLENDFUNCTION blend = {
+    0, 0, (BYTE)source_alpha, (BYTE)alpha_format
+  };
+  blend_rects_8888(dst, 1, rect, src, offset, blend);
+}
 __attribute__((visibility("default")))
 void kwfex_wine_blend_32(const dib_info *dst, const RECT *rect,
                          const dib_info *src, const POINT *offset) {
@@ -380,6 +391,45 @@ void kwfex_wine_copy_rect_32(const dib_info *dst, const RECT *rect,
             "signed_stride_offset": 28,
             "guest_va_fields": ["bits_va", "color_table_va"],
         },
+        "abi_root_map": {
+            "descriptor_argument": {
+                "type": "dib_info *",
+                "address_space": 0,
+                "size_bytes": 80,
+            },
+            "guest_pointer_fields": [
+                {"field": "dib_info.bits_va", "offset": 0, "bits": 64,
+                 "target_address_space": 1, "usage": "pixel plane root"},
+                {"field": "dib_info.color_table_va", "offset": 8, "bits": 64,
+                 "target_address_space": 1, "usage": "palette root"},
+            ],
+            "pointer_load_paths": [
+                {"aggregate": "dib_info", "field": "bits_va",
+                 "load_from_address_space": 0,
+                 "result_address_space": 1,
+                 "consumers": ["get_pixel_ptr_16", "get_pixel_ptr_32"],
+                 "offset_rule": "signed_stride_times_y_plus_pixel_width_times_x"},
+                {"aggregate": "dib_info", "field": "color_table_va",
+                 "load_from_address_space": 0,
+                 "result_address_space": 1,
+                 "consumer": "kwfex_wine_color_table_probe"},
+            ],
+            "pointer_producers": [
+                {"function": "get_pixel_ptr_32", "root_field": "dib_info.bits_va",
+                 "element_bytes": 4, "stride_field": "dib_info.stride",
+                 "result_address_space": 1},
+                {"function": "get_pixel_ptr_16", "root_field": "dib_info.bits_va",
+                 "element_bytes": 2, "stride_field": "dib_info.stride",
+                 "result_address_space": 1},
+            ],
+            "private_fields": [
+                "bit_count", "width", "height", "stride", "compression",
+                "red_mask", "green_mask", "blue_mask", "red_shift",
+                "green_shift", "blue_shift", "red_len", "green_len",
+                "blue_len", "access_perms", "reserved",
+            ],
+            "address_magnitude_is_provenance": False,
+        },
         "upstream_functions": upstream,
         "boundary_changes": [
             "typed address-space-1 pointer fields in the private 80-byte descriptor",
@@ -387,6 +437,7 @@ void kwfex_wine_copy_rect_32(const dib_info *dst, const RECT *rect,
             "AS1 pointer type qualification on existing source/destination cursor locals in selected Wine functions",
             "pinned ROPS_WITHOUT_COPY macro retained for the selected copy_rect_32 helpers",
             "GuestVA-aware boundary memmove implementation for copy_rect_32's native copy branch",
+            "runtime-alpha and fixed-mode wrappers around unchanged Wine bodies",
             "C wrappers and color-table pointer provenance probe",
         ],
         "guestva_pointer_type_qualifications_only": True,
