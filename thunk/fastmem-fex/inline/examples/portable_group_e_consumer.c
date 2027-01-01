@@ -27170,7 +27170,7 @@ int32_t portable_aes128_ocb3_guestva(
     for (int32_t i = 0; i < 16; i++) offset[i] ^= lt[i];
     for (int32_t i = 0; i < 16; i++) tmp[i] = (uint8_t)(z3_mp_in[bo + i] ^ offset[i]);
     if (mode == 0) aes128_encrypt_block(rk, sbox, tmp, blk);
-    else           aes128_decrypt_block(rk, inv_sbox, tmp, blk);
+    else           z3_aes128_decrypt_block(rk, inv_sbox, tmp, blk);
     for (int32_t i = 0; i < 16; i++) {
       z3_mp_out[bo + i] = (uint8_t)(blk[i] ^ offset[i]);
       csum[i] ^= (mode == 0) ? z3_mp_in[bo + i] : z3_mp_out[bo + i];
