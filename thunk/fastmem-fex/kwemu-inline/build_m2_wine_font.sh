@@ -39,6 +39,8 @@ printf '%s  %s\n' "$sha" "$work/freetype.c" | sha256sum --check --status || {
   echo "Wine freetype.c checksum mismatch" >&2; exit 1;
 }
 
+install -m644 "$work/freetype.c" "$out/wine-freetype-source.c"
+
 # Keep the original LGPL notice and unmodified function bodies. The output
 # is a generated build artifact, never a checked-in copy of Wine source.
 python3 - "$work/freetype.c" "$work/wine-freetype-functions.inc" "$commit" <<'PY'
