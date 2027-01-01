@@ -160,10 +160,10 @@ const cpBadMagic = Buffer.from("070702" + "0".repeat(104), "ascii");
 const cpBadHex = Buffer.from("070701" + "ZZZZZZZZ" + "0".repeat(96), "ascii");
 const cpTrunc = Buffer.from("070701" + "0".repeat(30), "ascii");
 
-/* 2. Serpent-128 NESSIE Set 1 Vector 0 (native LE byte order) + JS reference */
-const serKeyKat = hex("00000000000000000000000000000080");
+/* 2. Serpent-128 NESSIE Set 1 Vector 0 (exact LE byte order) + JS reference */
+const serKeyKat = hex("80000000000000000000000000000000");
 const serPtKat  = hex("00000000000000000000000000000000");
-const serCtKat  = hex("3ddabfc006daab06462af4ef81544e26");
+const serCtKat  = hex("264e5481eff42a4606abda06c0bfda3d");
 const SBOX = [
   [3,8,15,1,10,6,5,11,14,13,4,2,7,0,9,12],
   [15,12,2,7,9,0,5,10,1,11,14,8,6,13,3,4],
