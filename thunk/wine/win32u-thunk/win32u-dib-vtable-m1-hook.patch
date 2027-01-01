@@ -1,16 +1,17 @@
 --- a/dlls/win32u/dibdrv/primitives.c
 +++ b/dlls/win32u/dibdrv/primitives.c
-@@ -23,6 +23,9 @@
+@@ -23,6 +23,10 @@
  #endif
  
  #include <assert.h>
 +#include <dlfcn.h>
++#include <stdint.h>
 +#include <stdlib.h>
 +#include <string.h>
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,13 +8039,202 @@
+@@ -8036,13 +8040,208 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -71,17 +72,20 @@
 +static kwfex_vt_dispatch_fn kwfex_vt_get_fn(void)
 +{
 +    int st = __atomic_load_n(&kwfex_vt_state, __ATOMIC_ACQUIRE);
++    const char *en, *path;
++    void *h;
++    kwfex_vt_dispatch_fn fn;
 +    if (st == 1) return kwfex_vt_fn;
 +    if (st == -1) return NULL;
-+    const char *en = getenv("KWFEX_WINE_DIB_VTABLE_THUNK");
-+    const char *path = getenv("KWFEX_WINE_DIB_BLEND_PROVIDER");
++    en = getenv("KWFEX_WINE_DIB_VTABLE_THUNK");
++    path = getenv("KWFEX_WINE_DIB_BLEND_PROVIDER");
 +    if (!en || en[0] != '1' || en[1] != '\0' || !path || !path[0])
 +    {
 +        __atomic_store_n(&kwfex_vt_state, -1, __ATOMIC_RELEASE);
 +        return NULL;
 +    }
-+    void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
-+    kwfex_vt_dispatch_fn fn = h ? (kwfex_vt_dispatch_fn)dlsym(h, "kwfex_wine_dib_prim_dispatch_v1") : NULL;
++    h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
++    fn = h ? (kwfex_vt_dispatch_fn)dlsym(h, "kwfex_wine_dib_prim_dispatch_v1") : NULL;
 +    if (!fn)
 +    {
 +        __atomic_store_n(&kwfex_vt_state, -1, __ATOMIC_RELEASE);
@@ -120,6 +124,7 @@
 +    {
 +        kwfex_vt_prim_req_v1 req;
 +        int32_t st = -1;
++        int ok;
 +        memset(&req, 0, sizeof(req));
 +        req.magic = 0x4b504631u;
 +        req.version = 1u;
@@ -131,7 +136,7 @@
 +        req.xor_mask = (uint32_t)xor;
 +        kwfex_vt_fill_surface(&req.dst, dib);
 +        kwfex_vt_busy = 1;
-+        int ok = (fn(&req, &st) == 0 && st == 0);
++        ok = (fn(&req, &st) == 0 && st == 0);
 +        kwfex_vt_busy = 0;
 +        if (ok) return;
 +    }
@@ -148,6 +153,7 @@
 +    {
 +        kwfex_vt_prim_req_v1 req;
 +        int32_t st = -1;
++        int ok;
 +        memset(&req, 0, sizeof(req));
 +        req.magic = 0x4b504631u;
 +        req.version = 1u;
@@ -162,7 +168,7 @@
 +        kwfex_vt_fill_surface(&req.dst, dst);
 +        kwfex_vt_fill_surface(&req.src, src);
 +        kwfex_vt_busy = 1;
-+        int ok = (fn(&req, &st) == 0 && st == 0);
++        ok = (fn(&req, &st) == 0 && st == 0);
 +        kwfex_vt_busy = 0;
 +        if (ok) return;
 +    }
@@ -180,6 +186,7 @@
 +    {
 +        kwfex_vt_prim_req_v1 req;
 +        int32_t st = -1;
++        int ok;
 +        memset(&req, 0, sizeof(req));
 +        req.magic = 0x4b504631u;
 +        req.version = 1u;
@@ -196,7 +203,7 @@
 +        kwfex_vt_fill_surface(&req.dst, dst);
 +        kwfex_vt_fill_surface(&req.src, src);
 +        kwfex_vt_busy = 1;
-+        int ok = (fn(&req, &st) == 0 && st == 0);
++        ok = (fn(&req, &st) == 0 && st == 0);
 +        kwfex_vt_busy = 0;
 +        if (ok) return;
 +    }
