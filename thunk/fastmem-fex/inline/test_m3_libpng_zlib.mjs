@@ -271,6 +271,7 @@ if (w64Path) {
   const rawW64 = readFileSync(w64Path);
   const w64Mod = new WebAssembly.Module(rawW64);
   const w64Imports = WebAssembly.Module.imports(w64Mod);
+  console.log("W64_IMPORTS", w64Imports.map((i) => `${i.module}.${i.name}(${i.kind})`).join(", "));
   const backBuf = new Uint8Array(512 * 1024);
   const lmm = new Map();
   let nextOff = 0n;

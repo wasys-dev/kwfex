@@ -891,8 +891,9 @@ jobs:
           # Real unmodified upstream zlib 1.3.1 (-DZ_SOLO, zlib license, zero GPL)
           mkdir -p out/zlib-src out/zlib_w32 out/zlib_w64
           Z_TAR="out/zlib-src/zlib-1.3.1.tar.gz"
-          curl -fsSL --retry 3 "https://zlib.net/fossils/zlib-1.3.1.tar.gz" -o "$Z_TAR" \
-            || curl -fsSL --retry 3 "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz" -o "$Z_TAR"
+          rm -f "$Z_TAR"
+          curl -fsSL --retry 4 --retry-delay 2 "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz" -o "$Z_TAR" \
+            || curl -fsSL --retry 4 --retry-delay 2 "https://zlib.net/fossils/zlib-1.3.1.tar.gz" -o "$Z_TAR"
           echo "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23  $Z_TAR" | sha256sum -c -
           tar -xzf "$Z_TAR" -C out/zlib-src
           Z_ROOT="out/zlib-src/zlib-1.3.1"
@@ -945,8 +946,9 @@ jobs:
           # Real unmodified upstream libpng 1.6.44 linked directly against real zlib 1.3.1!
           mkdir -p out/png-src out/png_shim out/png_w32 out/png_w64
           PNG_TAR="out/png-src/libpng-1.6.44.tar.gz"
-          curl -fsSL --retry 3 "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.44/libpng-1.6.44.tar.gz" -o "$PNG_TAR" \
-            || curl -fsSL --retry 3 "https://github.com/pnggroup/libpng/releases/download/v1.6.44/libpng-1.6.44.tar.gz" -o "$PNG_TAR"
+          rm -f "$PNG_TAR"
+          curl -fsSL --retry 4 --retry-delay 2 "https://github.com/pnggroup/libpng/releases/download/v1.6.44/libpng-1.6.44.tar.gz" -o "$PNG_TAR" \
+            || curl -fsSL --retry 4 --retry-delay 2 "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.44/libpng-1.6.44.tar.gz" -o "$PNG_TAR"
           echo "8c25a7792099a0089fa1cc76c94260d0bb3f1ec52b93671b572f8bb61577b732  $PNG_TAR" | sha256sum -c -
           tar -xzf "$PNG_TAR" -C out/png-src
           PNG_ROOT="out/png-src/libpng-1.6.44"
