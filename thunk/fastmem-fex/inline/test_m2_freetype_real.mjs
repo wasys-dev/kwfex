@@ -1618,6 +1618,111 @@ if (w64Path) {
         `wasm64 render op ${op} matches the existing rendered A`);
       if (op === KWFEX_FT_OP.RENDER_CHAR) charPixels = pixels;
     }
+
+    /* Set the example's 50pt size at 100 DPI, then restore the pixel size.
+     * The wire widths are signed 26.6 values; DPI uses the two u32 words. */
+    const sizeReq = (width, height, hDpi, vDpi, flags = 0) => {
+      const req = renderReq(KWFEX_FT_OP.SET_CHAR_SIZE, vDpi, flags);
+      req.writeUInt32LE(hDpi, 12);
+      req.writeBigInt64LE(width, 48); req.writeBigInt64LE(height, 56);
+      return req;
+    };
+    const transformReq = (values, flags = 0) => {
+      const req = renderReq(KWFEX_FT_OP.SET_TRANSFORM, 0, flags);
+      [48, 56, 80, 88, 96, 104].forEach((off, i) => req.writeBigInt64LE(values[i], off));
+      return req;
+    };
+    const identity = [65536n, 0n, 0n, 65536n, 0n, 0n];
+    const rotate = [0n, -65536n, 65536n, 0n, -64n, 128n];
+    /* Check signed wire decoding independently of FreeType's size limits.
+     * Values above 2^53 must remain exact BigInts. */
+    let captured;
+    const wireOnly = createFtLiveDispatch({
+      m2r_set_char_size: (...args) => { captured = args; return 0; },
+      m2r_set_transform: (...args) => { captured = args; return 0; },
+    });
+    const large = 1n << 54n;
+    ok(wireOnly.dispatch(sizeReq(-large, large, 100, 0)).status === 0 && captured.length === 7 &&
+       captured.every((v, i) => v === [freshH, -large, large, 100, 0, freshArena, 65536][i]),
+      "wasm64 character size preserves signed i64 wire values");
+    const signedMatrix = [large, -large, -17n, 19n, -23n, 29n];
+    ok(wireOnly.dispatch(transformReq(signedMatrix)).status === 0 && captured.length === 7 &&
+       captured.every((v, i) => v === [freshH, ...signedMatrix][i]),
+      "wasm64 transform preserves all six signed i64 wire values");
+    const beforeSetterFlags = calls(), setterWrites = w64Writes;
+    const setterArena = Buffer.from(readFn(freshArena, 65536));
+    for (const req of [sizeReq(50n * 64n, 0n, 100, 0, 1), transformReq(rotate, 1)]) {
+      const result = dispatch.dispatch(req);
+      ok(!result.accepted && result.status === 1, "wasm64 setter rejects reserved flags");
+    }
+    ok(w64Writes === setterWrites && calls().every((n, i) => n === beforeSetterFlags[i]) &&
+       Buffer.from(readFn(freshArena, 65536)).equals(setterArena),
+      "wasm64 rejected setters leave the face unchanged");
+    const beforeCharSizeSlot = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec));
+    const beforeCharSizeCalls = calls(), charSizeCalls = w64Ex.m2r_glyph_call_count(6);
+    ok(dispatch.dispatch(sizeReq(50n * 64n, 0n, 100, 0)).status === 0 &&
+       w64Ex.m2r_glyph_call_count(6) === charSizeCalls + 1 &&
+       [1, 2, 4].every(i => calls()[i] === beforeCharSizeCalls[i]) &&
+       Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec)).equals(beforeCharSizeSlot),
+      "wasm64 character size updates without loading or rendering");
+    const charSize = Buffer.from(readFn(freshSize, abi.sizeof_FT_SizeRec));
+    const sm = abi.off_size_metrics;
+    ok(charSize.readUInt16LE(sm + abi.off_size_x_ppem) === 69 &&
+       charSize.readUInt16LE(sm + abi.off_size_y_ppem) === 69 &&
+       charSize.readBigInt64LE(sm + abi.off_size_x_scale) > size.readBigInt64LE(sm + abi.off_size_x_scale) &&
+       charSize.readBigInt64LE(sm + abi.off_size_y_scale) > size.readBigInt64LE(sm + abi.off_size_y_scale) && checkMaps(),
+      "wasm64 50pt at 100 DPI updates the existing size record");
+    const atCharSize = renderReq(KWFEX_FT_OP.RENDER_CHAR, 65);
+    atCharSize.writeUInt32LE(69, 12);
+    ok(dispatch.dispatch(atCharSize).status === 0 &&
+       Buffer.from(readFn(freshSize, abi.sizeof_FT_SizeRec)).equals(charSize),
+      "wasm64 rendering at the rounded ppem preserves the exact point size");
+    const larger = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec));
+    ok(larger.readUInt32LE(bm + abi.off_bitmap_width) > loaded.readUInt32LE(bm + abi.off_bitmap_width) &&
+       larger.readUInt32LE(bm + abi.off_bitmap_rows) > loaded.readUInt32LE(bm + abi.off_bitmap_rows),
+      "wasm64 point size affects the rendered glyph");
+    /* Even the same rounded ppem must switch from the fractional point
+     * size to the exact pixel size when op 7 is requested. */
+    const pixelReq = renderReq(KWFEX_FT_OP.SET_PIXEL_SIZES, 0);
+    pixelReq.writeUInt32LE(69, 12);
+    const pixelCalls = w64Ex.m2r_glyph_call_count(0);
+    ok(dispatch.dispatch(pixelReq).status === 0 && w64Ex.m2r_glyph_call_count(0) === pixelCalls + 1 &&
+       Buffer.from(readFn(freshSize, abi.sizeof_FT_SizeRec)).readBigInt64LE(sm + abi.off_size_x_scale) !==
+         charSize.readBigInt64LE(sm + abi.off_size_x_scale),
+      "wasm64 pixel size replaces the fractional point size at the same ppem");
+    ok(dispatch.dispatch(renderReq(KWFEX_FT_OP.SET_PIXEL_SIZES, 0)).status === 0 &&
+       verifyFullSize(readFn, oracle, freshFace, oracle.size_metrics, "wasm64 restored pixel size") === freshSize,
+      "wasm64 pixel size setter restores the original size");
+
+    const beforeTransformSlot = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec));
+    const beforeTransformCalls = calls(), transformCalls = w64Ex.m2r_glyph_call_count(7);
+    ok(dispatch.dispatch(transformReq(rotate)).status === 0 &&
+       w64Ex.m2r_glyph_call_count(7) === transformCalls + 1 &&
+       calls().every((n, i) => n === beforeTransformCalls[i]) &&
+       Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec)).equals(beforeTransformSlot),
+      "wasm64 transform changes future loads without changing the current glyph");
+    ok(dispatch.dispatch(renderReq(KWFEX_FT_OP.RENDER_CHAR, 65)).status === 0,
+      "wasm64 rotated glyph renders");
+    const rotated = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec));
+    const advance = abi.off_slot_advance, left = abi.off_slot_bitmap_left, top = abi.off_slot_bitmap_top;
+    ok(rotated.readBigInt64LE(advance) === 0n &&
+       rotated.readBigInt64LE(advance + 8) === loaded.readBigInt64LE(advance) &&
+       rotated.readUInt32LE(bm + abi.off_bitmap_width) === loaded.readUInt32LE(bm + abi.off_bitmap_rows) &&
+       rotated.readUInt32LE(bm + abi.off_bitmap_rows) === loaded.readUInt32LE(bm + abi.off_bitmap_width) &&
+       rotated.readInt32LE(left) === -loaded.readInt32LE(top) - 1 &&
+       rotated.readInt32LE(top) === loaded.readInt32LE(left) + loaded.readUInt32LE(bm + abi.off_bitmap_width) + 2 &&
+       checkMaps(), "wasm64 signed rotation and translation change the rendered glyph");
+    ok(dispatch.dispatch(transformReq(identity)).status === 0 &&
+       w64Ex.m2r_glyph_call_count(7) === transformCalls + 2 &&
+       dispatch.dispatch(renderReq(KWFEX_FT_OP.RENDER_GLYPH, nativeA.glyph_index)).status === 0,
+      "wasm64 identity transform restores rendering");
+    const restored = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec));
+    const restoredBitmap = restored.readBigUInt64LE(bm + abi.off_bitmap_buffer);
+    ok(restored.readBigInt64LE(advance) === loaded.readBigInt64LE(advance) &&
+       restored.readBigInt64LE(advance + 8) === loaded.readBigInt64LE(advance + 8) &&
+       restored.readInt32LE(left) === loaded.readInt32LE(left) && restored.readInt32LE(top) === loaded.readInt32LE(top) &&
+       Buffer.from(readFn(restoredBitmap, nativeA.bitmap.rows * Math.abs(nativeA.bitmap.pitch))).equals(charPixels) &&
+       checkMaps(), "wasm64 identity restores the original glyph and charmap graph");
     const beforeEmptyRetry = calls(), emptyRetryWrites = w64Writes;
     const loadedArena = Buffer.from(readFn(freshArena, 65536));
     ok(w64Ex.m2r_publish_new_x86_face(freshH, freshArena, 65536, VA_C + 768n, VA_C + 776n) < 0 &&

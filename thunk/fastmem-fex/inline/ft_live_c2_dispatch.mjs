@@ -39,6 +39,8 @@ export const KWFEX_FT_OP = Object.freeze({
   PUBLISH_NEW_X86_FACE: 12,
   RENDER_CHAR: 13,
   RENDER_GLYPH: 14,
+  SET_CHAR_SIZE: 15,
+  SET_TRANSFORM: 16,
 });
 
 export function parseKft1Request(buf) {
@@ -52,7 +54,7 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 14) {
+  if (op < 1 || op > 16) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   if (op === KWFEX_FT_OP.GET_KERNING && dv.getUint32(20, true) !== 0) {
@@ -61,6 +63,10 @@ export function parseKft1Request(buf) {
   if ((op === KWFEX_FT_OP.RENDER_CHAR || op === KWFEX_FT_OP.RENDER_GLYPH) &&
       dv.getUint32(20, true) !== 0) {
     return { ok: false, preAccept: true, code: 1, reason: "reserved_render_flags" };
+  }
+  if ((op === KWFEX_FT_OP.SET_CHAR_SIZE || op === KWFEX_FT_OP.SET_TRANSFORM) &&
+      dv.getUint32(20, true) !== 0) {
+    return { ok: false, preAccept: true, code: 1, reason: "reserved_setter_flags" };
   }
   return {
     ok: true,
@@ -80,6 +86,10 @@ export function parseKft1Request(buf) {
     outFaceVaSlot: dv.getBigUint64(88, true),
     outSlotVaSlot: dv.getBigUint64(96, true),
     outBmpMetaVa: dv.getBigUint64(104, true),
+    /* Setter operations reuse wire words as signed values, never addresses. */
+    charWidth: op === KWFEX_FT_OP.SET_CHAR_SIZE ? dv.getBigInt64(48, true) : null,
+    charHeight: op === KWFEX_FT_OP.SET_CHAR_SIZE ? dv.getBigInt64(56, true) : null,
+    transform: op === KWFEX_FT_OP.SET_TRANSFORM ? [48, 56, 80, 88, 96, 104].map(off => dv.getBigInt64(off, true)) : null,
   };
 }
 
@@ -166,6 +176,16 @@ export function createFtLiveDispatch(exports) {
           /* The same contract, with a glyph index in the charCode field. */
           rc = exports.m2r_publish_render_glyph(
             p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          break;
+        case KWFEX_FT_OP.SET_CHAR_SIZE:
+          /* Width/height are signed 26.6 points; pixelSize/charCode carry
+           * horizontal/vertical DPI. The arena identifies the live view. */
+          rc = exports.m2r_set_char_size(
+            p.faceHandle, p.charWidth, p.charHeight, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap);
+          break;
+        case KWFEX_FT_OP.SET_TRANSFORM:
+          /* These six words are signed matrix/delta values, not pointers. */
+          rc = exports.m2r_set_transform(p.faceHandle, ...p.transform);
           break;
       }
       if (rc < 0) stats.postAcceptFaults++;

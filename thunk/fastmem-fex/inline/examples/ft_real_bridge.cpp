@@ -118,6 +118,14 @@ struct ft_lmm_arena_ctx_t {
   uint32_t next_compact;
 };
 
+/* Keep the exact point and DPI request independently of the private size
+ * identity. A rounded ppem alone cannot reconstruct a fractional size. */
+struct ft_char_size_request_t {
+  int64_t width, height;
+  uint32_t hdpi, vdpi, ppem;
+  bool active;
+};
+
 struct ft_priv_face_wrap_t {
   FT_Face face;
   uint8_t *font_buf; /* FT_New_Memory_Face retains this private allocation. */
@@ -129,6 +137,7 @@ struct ft_priv_face_wrap_t {
   FT_Size set_size_identity;
   uint32_t set_size_px;
   bool set_size_valid;
+  ft_char_size_request_t char_size;
   struct {
     uint64_t arena_va;
     uint32_t arena_cap, pixel_size, char_code;
@@ -149,9 +158,10 @@ struct ft_face_call_guard {
   ~ft_face_call_guard() { if (acquired) g_face_call_busy = false; }
 };
 static uint64_t g_pending_generation;
-/* Set_Pixel_Sizes, Load_Char, Render_Glyph, Get_Char_Index, Load_Glyph, Get_Kerning.
+/* Set_Pixel_Sizes, Load_Char, Render_Glyph, Get_Char_Index, Load_Glyph,
+ * Get_Kerning, Set_Char_Size, Set_Transform.
  * Keep the first three counters stable for existing consumers. */
-static uint32_t g_pub_ft_calls[6];
+static uint32_t g_pub_ft_calls[8];
 static inline void forget_size(ft_priv_face_wrap_t *fw) {
   fw->set_size_valid = false;
   fw->set_size_identity = nullptr;
@@ -162,12 +172,22 @@ static inline bool size_matches(const ft_priv_face_wrap_t *fw, uint32_t px) {
   return size && size == fw->set_size_identity && size->face == fw->face &&
       fw->set_size_px == px && size->metrics.x_ppem == px && size->metrics.y_ppem == px;
 }
-static inline FT_Error pub_set_size(ft_priv_face_wrap_t *fw, uint32_t px) {
-  if (size_matches(fw, px)) return 0;
+static inline FT_Error pub_set_size(ft_priv_face_wrap_t *fw, uint32_t px, bool force_pixel = false) {
+  if (size_matches(fw, px) && (!force_pixel || !fw->char_size.active)) return 0;
   /* A failed or partial size change must never leave the old key valid. */
   forget_size(fw);
-  ++g_pub_ft_calls[0];
-  const FT_Error error = FT_Set_Pixel_Sizes(fw->face, 0u, px);
+  const bool restore_char = !force_pixel && fw->char_size.active && fw->char_size.ppem == px;
+  FT_Error error;
+  if (restore_char) {
+    ++g_pub_ft_calls[6];
+    const ft_char_size_request_t &r = fw->char_size;
+    error = FT_Set_Char_Size(fw->face, static_cast<FT_F26Dot6>(r.width),
+        static_cast<FT_F26Dot6>(r.height), r.hdpi, r.vdpi);
+  } else {
+    ++g_pub_ft_calls[0];
+    error = FT_Set_Pixel_Sizes(fw->face, 0u, px);
+    if (!error) fw->char_size = {};
+  }
   const FT_Size size = fw->face->size;
   if (!error && px && size && size->face == fw->face &&
       size->metrics.x_ppem == px && size->metrics.y_ppem == px) {
@@ -181,9 +201,16 @@ static inline FT_Error pub_set_size(ft_priv_face_wrap_t *fw, uint32_t px) {
  * accepted it. Host callbacks may independently invalidate it during a call. */
 struct ft_size_result_guard {
   ft_priv_face_wrap_t *fw;
+  ft_char_size_request_t previous_char_size;
   bool success;
-  explicit ft_size_result_guard(ft_priv_face_wrap_t *face) : fw(face), success(false) {}
-  ~ft_size_result_guard() { if (!success) forget_size(fw); }
+  explicit ft_size_result_guard(ft_priv_face_wrap_t *face)
+      : fw(face), previous_char_size(face->char_size), success(false) {}
+  ~ft_size_result_guard() {
+    if (!success) {
+      forget_size(fw);
+      fw->char_size = previous_char_size;
+    }
+  }
   void commit() { success = true; }
 };
 static inline FT_Error pub_load_char(
@@ -205,7 +232,7 @@ static inline FT_Error pub_render(FT_GlyphSlot slot) {
   return FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
 }
 extern "C" uint32_t m2r_glyph_call_count(uint32_t kind) {
-  return kind < 6u ? g_pub_ft_calls[kind] : 0u;
+  return kind < 8u ? g_pub_ft_calls[kind] : 0u;
 }
 /* Call after restoring or rebuilding a forked instance, before dispatching
  * requests. Size identities are private to the old instance as well. A
@@ -453,7 +480,13 @@ static int32_t publish_full_x86(
     return -50 - static_cast<int32_t>(FT_Err_Invalid_Glyph_Index);
 
   if (kind != FT_FULL_EMPTY) {
-    FT_Error ferr = pub_set_size(fw, pixel_size);
+    /* A point-sized face retains its fractional scale. The render-load
+     * request may name its rounded ppem (or zero for current size), but
+     * cannot silently replace it with a pixel size. Use op 7 to override. */
+    if (load_render && fw->char_size.active && pixel_size && pixel_size != fw->char_size.ppem)
+      return -KWFEX_GVA_ST_PROT;
+    const uint32_t load_px = load_render && fw->char_size.active ? fw->char_size.ppem : pixel_size;
+    FT_Error ferr = pub_set_size(fw, load_px);
     if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
     /* FT_LOAD_RENDER is the standard load flag. It deliberately permits
      * embedded bitmaps; do not add FT_LOAD_NO_BITMAP to this path. */
@@ -1000,6 +1033,7 @@ extern "C" int32_t m2r_new_memory_face(
   fw->lib_handle = args.lib_handle;
   fw->glyph_started = false;
   fw->empty_view_published = false;
+  fw->char_size = {};
   fw->face_va = face_va;
   lmm_commit(&plan);
   return KWFEX_GVA_ST_OK;
@@ -1107,7 +1141,7 @@ extern "C" int32_t m2r_set_pixel_sizes(
   int32_t rc = kwfex_raw_preflight_write_span(view->pub_size_va, sizeof(FT_SizeRec));
   if (rc != 0) return rc;
   if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
-  const FT_Error error = pub_set_size(fw, pixel_size);
+  const FT_Error error = pub_set_size(fw, pixel_size, true);
   if (error != 0) return -40 - static_cast<int32_t>(error);
   if (!size_matches(fw, pixel_size) || generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
   rc = write_pub_size(view->pub_size_va, view->pub_face_va, fw->face);
@@ -1117,6 +1151,100 @@ extern "C" int32_t m2r_set_pixel_sizes(
   return 0;
 #else
   (void)face_handle; (void)pixel_size; (void)arena_va; (void)arena_cap;
+  return -KWFEX_GVA_ST_UNMAPPED;
+#endif
+}
+
+/* Set a square point size on an existing full view. Preserve the original
+ * 26.6 values and DPI, including zero defaults, for later glyph loads. */
+extern "C" int32_t m2r_set_char_size(
+    uint64_t face_handle, int64_t width, int64_t height, uint32_t hdpi, uint32_t vdpi,
+    uint64_t arena_va, uint32_t arena_cap) {
+#if defined(__wasm64__)
+  static_assert(sizeof(FT_F26Dot6) == 8u && sizeof(FT_UInt) == 4u, "LP64 FreeType size ABI required");
+  ft_face_call_guard guard;
+  if (!guard.acquired) {
+    m2r_invalidate_pending_glyphs();
+    return -KWFEX_GVA_ST_PROT;
+  }
+  ensure_init();
+  ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
+      kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
+  if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
+  fw->pending.valid = false;
+  ft_size_result_guard size_guard(fw);
+  /* Mirror FreeType's zero defaults and minimum point size to check the
+   * supported square subset. Pass the original request to FreeType. */
+  if (width < 0 || height < 0 || width > INT32_MAX || height > INT32_MAX ||
+      hdpi > 65535u || vdpi > 65535u) return -KWFEX_GVA_ST_PROT;
+  int64_t w = width, h = height;
+  uint32_t xdpi = hdpi, ydpi = vdpi;
+  if (!w) w = h;
+  if (!h) h = w;
+  if (w < 64) w = 64;
+  if (h < 64) h = 64;
+  if (!xdpi) xdpi = ydpi;
+  if (!ydpi) ydpi = xdpi;
+  if (!xdpi) xdpi = ydpi = 72u;
+  if (w != h || xdpi != ydpi ||
+      (static_cast<uint64_t>(w) * xdpi + 36u) / 72u > UINT64_C(65535) * 64u)
+    return -KWFEX_GVA_ST_PROT;
+  const ft_lmm_arena_ctx_t *view = get_pub_view(fw, arena_va, arena_cap);
+  if (!view) return -KWFEX_GVA_ST_PROT;
+  const uint64_t generation = g_pending_generation;
+  int32_t rc = kwfex_raw_preflight_write_span(view->pub_size_va, sizeof(FT_SizeRec));
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  forget_size(fw);
+  ++g_pub_ft_calls[6];
+  const FT_Error error = FT_Set_Char_Size(fw->face, static_cast<FT_F26Dot6>(width),
+      static_cast<FT_F26Dot6>(height), static_cast<FT_UInt>(hdpi), static_cast<FT_UInt>(vdpi));
+  if (error) return -40 - static_cast<int32_t>(error);
+  const FT_Size size = fw->face->size;
+  if (!size || size->face != fw->face || !size->metrics.x_ppem ||
+      size->metrics.x_ppem != size->metrics.y_ppem ||
+      size->metrics.x_scale != size->metrics.y_scale || generation != g_pending_generation)
+    return -KWFEX_GVA_ST_PROT;
+  fw->char_size = {width, height, hdpi, vdpi, size->metrics.y_ppem, true};
+  fw->set_size_identity = size;
+  fw->set_size_px = size->metrics.y_ppem;
+  fw->set_size_valid = true;
+  rc = write_pub_size(view->pub_size_va, view->pub_face_va, fw->face);
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  size_guard.commit();
+  return 0;
+#else
+  (void)face_handle; (void)width; (void)height; (void)hdpi; (void)vdpi;
+  (void)arena_va; (void)arena_cap;
+  return -KWFEX_GVA_ST_UNMAPPED;
+#endif
+}
+
+/* FreeType copies the matrix and translation into its private face. The wire
+ * uses signed i64; accept signed 32-bit 16.16 coefficients and 26.6 offsets. */
+extern "C" int32_t m2r_set_transform(
+    uint64_t face_handle, int64_t xx, int64_t xy, int64_t yx, int64_t yy, int64_t dx, int64_t dy) {
+#if defined(__wasm64__)
+  static_assert(sizeof(FT_Fixed) == 8u && sizeof(FT_Pos) == 8u, "LP64 FreeType transform ABI required");
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
+  ensure_init();
+  ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
+      kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
+  if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
+  fw->pending.valid = false;
+  const int64_t values[] = {xx, xy, yx, yy, dx, dy};
+  for (unsigned i = 0u; i < sizeof(values) / sizeof(values[0]); ++i)
+    if (values[i] < INT32_MIN || values[i] > INT32_MAX) return -KWFEX_GVA_ST_PROT;
+  FT_Matrix matrix = {static_cast<FT_Fixed>(xx), static_cast<FT_Fixed>(xy),
+      static_cast<FT_Fixed>(yx), static_cast<FT_Fixed>(yy)};
+  FT_Vector delta = {static_cast<FT_Pos>(dx), static_cast<FT_Pos>(dy)};
+  ++g_pub_ft_calls[7];
+  FT_Set_Transform(fw->face, &matrix, &delta);
+  return 0;
+#else
+  (void)face_handle; (void)xx; (void)xy; (void)yx; (void)yy; (void)dx; (void)dy;
   return -KWFEX_GVA_ST_UNMAPPED;
 #endif
 }
@@ -1414,6 +1542,7 @@ extern "C" int32_t m2r_bench_render_batch(
   forget_size(fw);
   FT_Error ferr = FT_Set_Pixel_Sizes(fw->face, 0u, pixel_size);
   if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+  fw->char_size = {};
   /* Whole-batch atomic pre-write preflight BEFORE rendering/writing glyph 0! */
   int32_t pre_rc = kwfex_raw_preflight_write_span(scratch_va, scratch_cap);
   if (pre_rc != 0) return pre_rc;
