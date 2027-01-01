@@ -305,3 +305,72 @@ extern "C" int32_t kad1_decode_batch_v1(uint64_t batch_req_va, uint64_t status_o
   if (status_ok) kwfex_cf_write_all(status_out_va, &rc, 4u);
   return rc;
 }
+
+/* Raw guest-to-guest zlib 1.3.1 inflate + CRC-32 in ONE crossing (accelerates
+ * desktop_doc_app archive_inflate + hash_verify with zero env.* imports!). */
+extern "C" int32_t kad1_zlib_uncompress_v1(uint64_t req_va) {
+  int32_t rc = 0;
+  if ((rc = kwfex_cf_preflight_read_span(req_va, sizeof(kad1_zlib_req_v1))) != 0) return rc;
+  if ((rc = kwfex_cf_preflight_write_span(req_va + offsetof(kad1_zlib_req_v1, out_len), 12u)) != 0) return rc;
+
+  kad1_zlib_req_v1 req;
+  if ((rc = kwfex_cf_read_all(req_va, &req, sizeof(req))) != 0) return rc;
+  if (req.magic != KAD1_ZLIB_MAGIC || req.version != KAD1_VERSION) {
+    rc = -KWFEX_CF_ST_BAD_ARG;
+    kwfex_cf_write_all(req_va + offsetof(kad1_zlib_req_v1, status_out), &rc, 4u);
+    return rc;
+  }
+  if (req.src_len == 0u || req.src_len > KAD1_MAX_SRC_BYTES ||
+      req.dst_cap == 0u || req.dst_cap > KAD1_MAX_DIB_BYTES) {
+    rc = -KWFEX_CF_ST_OVERFLOW;
+    kwfex_cf_write_all(req_va + offsetof(kad1_zlib_req_v1, status_out), &rc, 4u);
+    return rc;
+  }
+  if (kwfex_cf_ranges_overlap(req.src_va, req.src_len, req.dst_va, req.dst_cap)) {
+    rc = -KWFEX_CF_ST_OVERLAP;
+    kwfex_cf_write_all(req_va + offsetof(kad1_zlib_req_v1, status_out), &rc, 4u);
+    return rc;
+  }
+  if ((rc = kwfex_cf_preflight_read_span(req.src_va, req.src_len)) != 0 ||
+      (rc = kwfex_cf_preflight_write_span(req.dst_va, req.dst_cap)) != 0) {
+    kwfex_cf_write_all(req_va + offsetof(kad1_zlib_req_v1, status_out), &rc, 4u);
+    return rc;
+  }
+  if ((rc = kwfex_cf_read_all(req.src_va, g_src_buf, req.src_len)) != 0) {
+    kwfex_cf_write_all(req_va + offsetof(kad1_zlib_req_v1, status_out), &rc, 4u);
+    return rc;
+  }
+
+  z_stream strm;
+  volatile uint8_t *vs = reinterpret_cast<volatile uint8_t *>(&strm);
+  for (size_t i = 0u; i < sizeof(strm); ++i) vs[i] = 0u;
+  strm.zalloc = kwfex_z_priv_alloc;
+  strm.zfree = kwfex_z_priv_free;
+  strm.opaque = nullptr;
+  strm.next_in = g_src_buf;
+  strm.avail_in = req.src_len;
+  strm.next_out = g_img_buf;
+  strm.avail_out = req.dst_cap;
+
+  if (inflateInit(&strm) != Z_OK) {
+    rc = -40;
+    kwfex_cf_write_all(req_va + offsetof(kad1_zlib_req_v1, status_out), &rc, 4u);
+    return rc;
+  }
+  const int zrc = inflate(&strm, Z_FINISH);
+  const uint32_t out_len = static_cast<uint32_t>(strm.total_out);
+  inflateEnd(&strm);
+  if (zrc != Z_STREAM_END) {
+    rc = -41;
+    kwfex_cf_write_all(req_va + offsetof(kad1_zlib_req_v1, status_out), &rc, 4u);
+    return rc;
+  }
+
+  const uint32_t out_crc = static_cast<uint32_t>(crc32(0UL, g_img_buf, out_len));
+  if ((rc = kwfex_cf_write_all(req.dst_va, g_img_buf, out_len)) != 0) {
+    kwfex_cf_write_all(req_va + offsetof(kad1_zlib_req_v1, status_out), &rc, 4u);
+    return rc;
+  }
+  const uint32_t out_meta[3] = { out_len, out_crc, 0u };
+  return kwfex_cf_write_all(req_va + offsetof(kad1_zlib_req_v1, out_len), out_meta, 12u);
+}

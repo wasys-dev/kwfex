@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
+import { inflateSync } from "node:zlib";
 import { Abi10CoarseDispatcher, KWFEX_COARSE_OP } from "./abi10/abi10_coarse_dispatcher.mjs";
 
 const args = process.argv.slice(2);
@@ -611,6 +612,52 @@ const kadBatchModeledCoarseMs = kadBatchMs + (1 * BOUNDARY_TAX_US) / 1000;
 
 console.log(`PASS [KAD1_COARSE_ASSET_DECODE] img=${K_W}x${K_H} png=${pngBytes.length}B zlib=${zlibBytes.length}B batch16_v8_fine_ms=${kadFine16Ms.toFixed(3)} batch16_v8_coarse_ms=${kadBatchMs.toFixed(3)} batch16_modeled_9.5us=${kadBatchModeledFineMs.toFixed(3)}->${kadBatchModeledCoarseMs.toFixed(3)} png_ov_sha=${kadOvSha.slice(0, 12)} png_bl_sha=${kadBlSha.slice(0, 12)} v8_png_ms=${pngMs.toFixed(3)} v8_zlib_ms=${zlibMs.toFixed(3)} shared_allocs=${kad.kad1_shared_allocs()} shared_frees=${kad.kad1_shared_frees()} cow_ro=-5 code_flag=-6 unmapped=-1 overlap=-7 checks=${checks} liveLinuxIntegration=false`);
 
+/* KAD1 raw guest->guest zlib 1.3.1 uncompress + CRC-32 ("KAZ1", 48B req) */
+function ieeeCrc32(u8) {
+  let c = 0xffffffff;
+  for (let i = 0; i < u8.length; i++) {
+    c ^= u8[i];
+    for (let b = 0; b < 8; b++) c = (c >>> 1) ^ ((c & 1) ? 0xedb88320 : 0);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+const expZlibOut = inflateSync(zlibBytes);
+const expZlibSha = sha256(expZlibOut);
+const expZlibCrc = ieeeCrc32(expZlibOut);
+const KZ_REQ = 0x80_2600_0000n;
+const KZ_DST = 0x80_2610_0000n;
+kadHost.mapRange(KZ_REQ, 4096);
+kadHost.mapRange(KZ_DST, expZlibOut.length);
+kadHost.writeBytes(KA_SRC, zlibBytes);
+const kzZero = new Uint8Array(expZlibOut.length);
+kadHost.writeBytes(KZ_DST, kzZero);
+const kzReq = Buffer.alloc(48);
+kzReq.writeUInt32LE(0x315a414b, 0); /* "KAZ1" */
+kzReq.writeUInt32LE(1, 4);
+kzReq.writeBigUInt64LE(KA_SRC, 8);
+kzReq.writeUInt32LE(zlibBytes.length, 16);
+kzReq.writeUInt32LE(expZlibOut.length, 20);
+kzReq.writeBigUInt64LE(KZ_DST, 24);
+kadHost.writeBytes(KZ_REQ, kzReq);
+
+const kzMidPage = (KZ_DST + BigInt(expZlibOut.length / 2)) & ~PAGE_MASK;
+kadHost.roPages.add(kzMidPage);
+ok(kad.kad1_zlib_uncompress_v1(KZ_REQ) === -5 &&
+   Buffer.from(kadHost.readBytes(KZ_DST, expZlibOut.length)).equals(kzZero),
+  "KAZ1 zlib COW-RO aborted with -5 & 0 bytes mutated");
+kadHost.roPages.delete(kzMidPage);
+kadHost.codePages.add(kzMidPage);
+ok(kad.kad1_zlib_uncompress_v1(KZ_REQ) === -6, "KAZ1 zlib CODE_PAGE aborted with -6");
+kadHost.codePages.delete(kzMidPage);
+
+ok(kad.kad1_zlib_uncompress_v1(KZ_REQ) === 0, "KAZ1 zlib uncompress ok");
+const kzMeta = Buffer.from(kadHost.readBytes(KZ_REQ + 32n, 12));
+ok(kzMeta.readUInt32LE(0) === expZlibOut.length, "KAZ1 zlib out_len exact");
+ok(kzMeta.readUInt32LE(4) === expZlibCrc, `KAZ1 zlib CRC-32 exact (0x${expZlibCrc.toString(16)})`);
+ok(kzMeta.readInt32LE(8) === 0, "KAZ1 zlib status_out=0");
+ok(sha256(kadHost.readBytes(KZ_DST, expZlibOut.length)) === expZlibSha, "KAZ1 zlib SHA-256 exact");
+console.log(`PASS [KAD1_ZLIB_UNCOMPRESS] in=${zlibBytes.length}B out=${expZlibOut.length}B crc32=0x${expZlibCrc.toString(16)} sha=${expZlibSha.slice(0, 12)} cow_ro=-5 code_flag=-6 liveLinuxIntegration=false`);
+
 /* ============================================================================
  * 3. KBT1 — Whole-Frame 2D Sprite/Tilemap Display-List Batch (SIMD128)
  * ============================================================================ */
@@ -745,6 +792,56 @@ const kbtModeledCoarseMs = kbtCoarseMs + (1 * BOUNDARY_TAX_US) / 1000;
 const kbtModeledSpeedup = kbtModeledFineMs / kbtModeledCoarseMs;
 
 console.log(`PASS [KBT1_COARSE_FRAME_BATCH] cmds=${cmdCount} crossings_coarse=1 crossings_fine=${cmdCount} fb=${KB_W}x${KB_H} sha=${kbtOracleSha.slice(0, 12)} slices_coarse=${kbtCoarseSlices.read}r/${kbtCoarseSlices.write}w slices_fine=${kbtFineSlices.read}r/${kbtFineSlices.write}w v8_scalar_ms=${kbtScalarMs.toFixed(3)} v8_simd_ms=${kbtCoarseMs.toFixed(3)} simd_vs_scalar=${kbtSimdSpeedup.toFixed(2)}x v8_fine_ms=${kbtFineMs.toFixed(3)} modeled_9.5us_fine_ms=${kbtModeledFineMs.toFixed(3)} modeled_9.5us_coarse_ms=${kbtModeledCoarseMs.toFixed(3)} modeled_speedup=${kbtModeledSpeedup.toFixed(1)}x cow_ro=-5 code_flag=-6 unmapped=-1 overlap=-7 liveLinuxIntegration=false`);
+
+/* KBT1_CMD_SCROLL_SELF (op=5): 4-direction directional self-overlapping pan/scroll! */
+function refScrollSelf(buf, w, h, srcX, srcY, dstX, dstY, rw, rh) {
+  const out = new Uint8Array(buf);
+  const dx = dstX - srcX, dy = dstY - srcY;
+  const xLo = Math.max(0, dstX, dx);
+  const yLo = Math.max(0, dstY, dy);
+  const xHi = Math.min(w, dstX + rw, w + dx);
+  const yHi = Math.min(h, dstY + rh, h + dy);
+  for (let y = yLo; y < yHi; y++) {
+    for (let x = xLo; x < xHi; x++) {
+      const di = (y * w + x) * 4;
+      const si = ((y - dy) * w + (x - dx)) * 4;
+      out[di + 0] = buf[si + 0]; out[di + 1] = buf[si + 1];
+      out[di + 2] = buf[si + 2]; out[di + 3] = buf[si + 3];
+    }
+  }
+  return out;
+}
+const scrollDirs = [
+  ["right", 16, 20, 48, 20, 200, 120],
+  ["left",  48, 20, 16, 20, 200, 120],
+  ["down",  24, 16, 24, 40, 200, 120],
+  ["up",    24, 40, 24, 16, 200, 120],
+];
+for (const [dir, sx, sy, dx, dy, rw, rh] of scrollDirs) {
+  const cmd = Buffer.alloc(64);
+  cmd.writeUInt32LE(5, 0); /* KBT1_CMD_SCROLL_SELF */
+  cmd.writeInt32LE(dx, 8);
+  cmd.writeInt32LE(dy, 12);
+  cmd.writeUInt32LE(rw, 16);
+  cmd.writeUInt32LE(rh, 20);
+  cmd.writeUInt32LE(sx, 44);
+  cmd.writeUInt32LE(sy, 48);
+  kbtHost.writeBytes(KB_CMDS, cmd);
+  kbtHost.writeBytes(KB_DIB, kbtOracleFrame);
+  kbtHost.writeBytes(KB_REQ, buildKbtReq(1, KB_CMDS));
+  if (dir === "right") {
+    kbtHost.roPages.add(kbMidPage);
+    ok(kbt.kbt1_exec_batch(KB_REQ) === -5 &&
+       Buffer.from(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES)).equals(kbtOracleFrame),
+      "KBT1 SCROLL_SELF COW-RO -5 zero mutation");
+    kbtHost.roPages.delete(kbMidPage);
+  }
+  ok(kbt.kbt1_exec_batch(KB_REQ) === 0, `KBT1 SCROLL_SELF ${dir} ok`);
+  const exp = refScrollSelf(kbtOracleFrame, KB_W, KB_H, sx, sy, dx, dy, rw, rh);
+  ok(sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES)) === sha256(exp),
+    `KBT1 SCROLL_SELF ${dir} bit-exact SHA-256 match`);
+}
+console.log(`PASS [KBT1_SCROLL_SELF_4DIR] dirs=right,left,down,up parity=exact cow_ro=-5 liveLinuxIntegration=false`);
 
 /* ============================================================================
  * 4. ABI 10 Resident Coarse Dispatcher Smoke Test (KTX1 + KAD1 + KBT1)

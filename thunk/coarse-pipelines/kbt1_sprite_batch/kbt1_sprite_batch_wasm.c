@@ -165,8 +165,8 @@ static void blend_row(
 }
 
 static int32_t validate_cmd(const struct kbt1_cmd_v1 *c, uint64_t dst_va, uint64_t dst_bytes) {
-  if (c->op < KBT1_CMD_SOLID_RECT || c->op > KBT1_CMD_BLIT_CONST_ALPHA) return -KWFEX_CF_ST_BAD_ARG;
-  if (c->op == KBT1_CMD_SOLID_RECT) return KWFEX_CF_ST_OK;
+  if (c->op < KBT1_CMD_SOLID_RECT || c->op > KBT1_CMD_SCROLL_SELF) return -KWFEX_CF_ST_BAD_ARG;
+  if (c->op == KBT1_CMD_SOLID_RECT || c->op == KBT1_CMD_SCROLL_SELF) return KWFEX_CF_ST_OK;
   if (c->src_fmt > KBT1_FMT_RGBA) return -KWFEX_CF_ST_BAD_ARG;
   if (c->src_atlas_w == 0u || c->src_atlas_h == 0u || c->src_stride < c->src_atlas_w * 4u) {
     return -KWFEX_CF_ST_BAD_ARG;
@@ -201,8 +201,70 @@ static int32_t get_atlas_row(const struct kbt1_cmd_v1 *c, uint32_t sy, const uin
 }
 
 static int32_t exec_cmd_into_buf(
-    const struct kbt1_cmd_v1 *c, uint8_t *dst_buf, uint32_t dst_stride, uint32_t dst_fmt,
+    const struct kbt1_cmd_v1 *c, uint8_t *dst_buf, uint32_t dst_w, uint32_t dst_h,
+    uint32_t dst_stride, uint32_t dst_fmt,
     int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1, uint32_t *out_px, int use_simd) {
+  if (c->op == KBT1_CMD_SCROLL_SELF) {
+    /* Directional memmove-safe self-overlapping pan/scroll in-place on dst_buf. */
+    const int32_t dx = c->dst_x - (int32_t)c->src_x;
+    const int32_t dy = c->dst_y - (int32_t)c->src_y;
+    int32_t x_lo = c->dst_x < cx0 ? cx0 : c->dst_x;
+    int32_t y_lo = c->dst_y < cy0 ? cy0 : c->dst_y;
+    int32_t x_hi = (c->dst_x + (int32_t)c->width) > cx1 ? cx1 : (c->dst_x + (int32_t)c->width);
+    int32_t y_hi = (c->dst_y + (int32_t)c->height) > cy1 ? cy1 : (c->dst_y + (int32_t)c->height);
+    /* Clamp source coordinates strictly inside [0, dst_w) x [0, dst_h). */
+    if (x_lo - dx < 0) x_lo = dx;
+    if (y_lo - dy < 0) y_lo = dy;
+    if (x_hi - dx > (int32_t)dst_w) x_hi = (int32_t)dst_w + dx;
+    if (y_hi - dy > (int32_t)dst_h) y_hi = (int32_t)dst_h + dy;
+    if (x_lo >= x_hi || y_lo >= y_hi) return KWFEX_CF_ST_OK;
+    const int32_t cw = x_hi - x_lo;
+    if (dy > 0) {
+      for (int32_t y = y_hi - 1; y >= y_lo; --y) {
+        uint8_t *drow = dst_buf + (uint32_t)y * dst_stride;
+        const uint8_t *srow = dst_buf + (uint32_t)(y - dy) * dst_stride;
+        for (int32_t x = x_lo; x < x_hi; ++x) {
+          const uint32_t di = (uint32_t)x * 4u, si = (uint32_t)(x - dx) * 4u;
+          drow[di + 0u] = srow[si + 0u]; drow[di + 1u] = srow[si + 1u];
+          drow[di + 2u] = srow[si + 2u]; drow[di + 3u] = srow[si + 3u];
+        }
+        *out_px += (uint32_t)cw;
+      }
+    } else if (dy < 0) {
+      for (int32_t y = y_lo; y < y_hi; ++y) {
+        uint8_t *drow = dst_buf + (uint32_t)y * dst_stride;
+        const uint8_t *srow = dst_buf + (uint32_t)(y - dy) * dst_stride;
+        for (int32_t x = x_lo; x < x_hi; ++x) {
+          const uint32_t di = (uint32_t)x * 4u, si = (uint32_t)(x - dx) * 4u;
+          drow[di + 0u] = srow[si + 0u]; drow[di + 1u] = srow[si + 1u];
+          drow[di + 2u] = srow[si + 2u]; drow[di + 3u] = srow[si + 3u];
+        }
+        *out_px += (uint32_t)cw;
+      }
+    } else if (dx > 0) {
+      for (int32_t y = y_lo; y < y_hi; ++y) {
+        uint8_t *row = dst_buf + (uint32_t)y * dst_stride;
+        for (int32_t x = x_hi - 1; x >= x_lo; --x) {
+          const uint32_t di = (uint32_t)x * 4u, si = (uint32_t)(x - dx) * 4u;
+          row[di + 0u] = row[si + 0u]; row[di + 1u] = row[si + 1u];
+          row[di + 2u] = row[si + 2u]; row[di + 3u] = row[si + 3u];
+        }
+        *out_px += (uint32_t)cw;
+      }
+    } else if (dx < 0) {
+      for (int32_t y = y_lo; y < y_hi; ++y) {
+        uint8_t *row = dst_buf + (uint32_t)y * dst_stride;
+        for (int32_t x = x_lo; x < x_hi; ++x) {
+          const uint32_t di = (uint32_t)x * 4u, si = (uint32_t)(x - dx) * 4u;
+          row[di + 0u] = row[si + 0u]; row[di + 1u] = row[si + 1u];
+          row[di + 2u] = row[si + 2u]; row[di + 3u] = row[si + 3u];
+        }
+        *out_px += (uint32_t)cw;
+      }
+    }
+    return KWFEX_CF_ST_OK;
+  }
+
   int32_t x_lo = c->dst_x < cx0 ? cx0 : c->dst_x;
   int32_t y_lo = c->dst_y < cy0 ? cy0 : c->dst_y;
   int32_t x_hi = (c->dst_x + (int32_t)c->width) > cx1 ? cx1 : (c->dst_x + (int32_t)c->width);
@@ -282,7 +344,8 @@ static int32_t exec_batch_impl(uint64_t req_va, int use_simd) {
 
   uint32_t px_drawn = 0u;
   for (uint32_t i = 0u; i < req.cmd_count; ++i) {
-    if ((rc = exec_cmd_into_buf(&g_cmds[i], g_dst_buf, req.dst_stride, req.dst_fmt,
+    if ((rc = exec_cmd_into_buf(&g_cmds[i], g_dst_buf, req.dst_width, req.dst_height,
+                                req.dst_stride, req.dst_fmt,
                                 cx0, cy0, cx1, cy1, &px_drawn, use_simd)) != 0) {
       return rc;
     }

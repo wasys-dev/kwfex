@@ -26,6 +26,7 @@ enum {
   KBT1_CMD_BLIT_OPAQUE      = 2u,
   KBT1_CMD_BLIT_ALPHA_OVER  = 3u,
   KBT1_CMD_BLIT_CONST_ALPHA = 4u,
+  KBT1_CMD_SCROLL_SELF      = 5u, /* Directional memmove-safe self-overlapping pan/scroll */
 };
 
 struct __attribute__((packed)) kbt1_cmd_v1 {
