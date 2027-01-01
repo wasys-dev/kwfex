@@ -230,6 +230,12 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   const uint32_t n_pts = ol->n_points > 0 ? static_cast<uint32_t>(ol->n_points) : 0u;
   const uint32_t n_cnt = ol->n_contours > 0 ? static_cast<uint32_t>(ol->n_contours) : 0u;
 
+  /* Whole-request atomic pre-write preflight BEFORE any lmm_alloc or guest store! */
+  int32_t rc = 0;
+  if ((rc = kwfex_raw_preflight_write_span(lmm_arena_va, lmm_arena_cap)) != 0) return rc;
+  if ((rc = kwfex_raw_preflight_write_span(out_face_va_slot, 8u)) != 0) return rc;
+  if ((rc = kwfex_raw_preflight_write_span(out_slot_va_slot, 8u)) != 0) return rc;
+
   const uint64_t pub_face_va = lmm_alloc(lmm_arena_va, lmm_arena_cap, sizeof(FT_FaceRec));
   const uint64_t pub_slot_va = lmm_alloc(lmm_arena_va, lmm_arena_cap, sizeof(FT_GlyphSlotRec));
   const uint64_t fam_va = lmm_alloc(lmm_arena_va, lmm_arena_cap, 128u);
@@ -241,7 +247,6 @@ extern "C" int32_t m2r_publish_full_x86_slot(
     return -KWFEX_GVA_ST_OVERFLOW;
   }
 
-  int32_t rc = 0;
   guest_layout<const char *> pub_fam, pub_sty;
   pub_fam.data = 0u; pub_sty.data = 0u;
   if ((rc = kwfex_tg_publish_cstr_checked(fam_va, 128u, fw->face->family_name ? fw->face->family_name : "", &pub_fam)) < 0) return rc;
@@ -332,7 +337,10 @@ extern "C" int32_t m2r_new_memory_face(
       lib, g_font_buf, static_cast<FT_Long>(rb.size), 0, &face);
   if (ferr != 0 || !face) return -30 - static_cast<int32_t>(ferr);
 
-  if ((rc = kwfex_raw_preflight_write_span(lmm_arena_va, lmm_arena_cap)) != 0) {
+  /* Whole-request atomic pre-write preflight BEFORE any lmm_alloc, handle alloc, or store! */
+  if ((rc = kwfex_raw_preflight_write_span(lmm_arena_va, lmm_arena_cap)) != 0 ||
+      (rc = kwfex_raw_preflight_write_span(out_face_handle_va, 8u)) != 0 ||
+      (rc = kwfex_raw_preflight_write_span(out_face_va_slot, 8u)) != 0) {
     FT_Done_Face(face);
     return rc;
   }
@@ -386,6 +394,12 @@ extern "C" int32_t m2r_load_char_publish(
   const uint32_t n_pts = ol->n_points > 0 ? static_cast<uint32_t>(ol->n_points) : 0u;
   const uint32_t n_cnt = ol->n_contours > 0 ? static_cast<uint32_t>(ol->n_contours) : 0u;
 
+  /* Whole-request atomic pre-write preflight BEFORE any lmm_alloc or guest store! */
+  int32_t rc = 0;
+  if ((rc = kwfex_raw_preflight_write_span(lmm_arena_va, lmm_arena_cap)) != 0) return rc;
+  if ((rc = kwfex_raw_preflight_write_span(fw->face_va + 8u, 8u)) != 0) return rc;
+  if ((rc = kwfex_raw_preflight_write_span(out_slot_va_slot, 8u)) != 0) return rc;
+
   const uint64_t slot_va = lmm_alloc(lmm_arena_va, lmm_arena_cap, sizeof(ft_real_slot_lp64));
   const uint64_t ol_va = lmm_alloc(lmm_arena_va, lmm_arena_cap, sizeof(ft_real_outline_lp64));
   const uint64_t pts_va = n_pts ? lmm_alloc(lmm_arena_va, lmm_arena_cap, n_pts * 16u) : 0u;
@@ -395,7 +409,6 @@ extern "C" int32_t m2r_load_char_publish(
     return -KWFEX_GVA_ST_OVERFLOW;
   }
 
-  int32_t rc = 0;
   for (uint32_t i = 0u; i < n_pts; ++i) {
     struct __attribute__((packed)) { int64_t x; int64_t y; } pt;
     pt.x = static_cast<int64_t>(ol->points[i].x);
@@ -546,6 +559,9 @@ extern "C" int32_t m2r_bench_render_batch(
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
   FT_Error ferr = FT_Set_Pixel_Sizes(fw->face, 0u, pixel_size);
   if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+  /* Whole-batch atomic pre-write preflight BEFORE rendering/writing glyph 0! */
+  int32_t pre_rc = kwfex_raw_preflight_write_span(scratch_va, scratch_cap);
+  if (pre_rc != 0) return pre_rc;
   int32_t total_bytes = 0;
   for (uint32_t i = 0u; i < count; ++i) {
     ferr = FT_Load_Char(fw->face, static_cast<FT_ULong>(start_code + i), FT_LOAD_NO_BITMAP);

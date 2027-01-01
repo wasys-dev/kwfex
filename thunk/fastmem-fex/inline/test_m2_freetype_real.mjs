@@ -221,6 +221,38 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
     ok(rcCode === -6, `${label} render_glyph code_flag=-6 (got ${rcCode})`);
     const rcUnm = ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_UNMAP, 4096, VA_OUT + 176n);
     ok(rcUnm === -1, `${label} render_glyph unmapped=-1 (got ${rcUnm})`);
+
+    /* Strict 2-page atomic COW-RO & CODE_FLAG restart proof (page 0 writable,
+     * page 1 COW-RO or CODE_FLAG -> ZERO bytes mutated in page 0 on fault,
+     * exact idempotent retry after resolving page 1!). */
+    const VA_2P = 0x80_a600_0000n;
+    const VA_2PC = 0x80_a620_0000n;
+    const sentinel = Buffer.alloc(4096, 0x5a);
+    mapFn(VA_2P, 4096, { write: true, code: false });
+    mapFn(VA_2P + 4096n, 4096, { write: false, code: false });
+    writeFn(VA_2P, sentinel);
+    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_2P, 8192, VA_OUT + 176n) === -5,
+      `${label} 2-page render_glyph page1 COW_RO=-5`);
+    ok(ex.m2r_load_char_publish(faceH, oracle.pixel_size, 65, VA_2P, 8192, VA_OUT + 16n) === -5,
+      `${label} 2-page load_char page1 COW_RO=-5`);
+    ok(ex.m2r_bench_render_batch(faceH, 32, 32, 64, VA_2P, 8192) === -5,
+      `${label} 2-page batch64 page1 COW_RO=-5`);
+    ok(Buffer.from(readFn(VA_2P, 4096)).equals(sentinel),
+      `${label} 2-page page0 ZERO bytes mutated before COW restart`);
+    /* Simulate Linux MM resolving COW on page 1 -> retry succeeds cleanly! */
+    mapFn(VA_2P + 4096n, 4096, { write: true, code: false });
+    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_2P, 8192, VA_OUT + 176n) === 0,
+      `${label} 2-page render_glyph retry after COW ok`);
+    const retryBytes = ex.m2r_bench_render_batch(faceH, 32, 32, 64, VA_2P, 8192);
+    ok(retryBytes > 0, `${label} 2-page batch64 retry after COW ok (${retryBytes}B)`);
+    /* 2-page CODE_FLAG on page 1 -> -6, page 0 untouched */
+    mapFn(VA_2PC, 4096, { write: true, code: false });
+    mapFn(VA_2PC + 4096n, 4096, { write: true, code: true });
+    writeFn(VA_2PC, sentinel);
+    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_2PC, 8192, VA_OUT + 176n) === -6,
+      `${label} 2-page render_glyph page1 CODE_FLAG=-6`);
+    ok(Buffer.from(readFn(VA_2PC, 4096)).equals(sentinel),
+      `${label} 2-page code_flag page0 ZERO bytes mutated`);
     ok(dummyWritesFn() === 0, `${label} fault guards zero dummy writes`);
   }
 
@@ -470,17 +502,20 @@ if (w64Path) {
     }
   };
   let w64Inst;
+  let w64Reads = 0, w64Writes = 0;
   const stubImp = {
     kwfex_guestva_raw: {
       preflight_read_span: () => 0,
       preflight_write_span: () => 0,
       page_slice_read_span: (va, maxB, outOffPtr) => {
+        w64Reads++;
         const cur = BigInt.asUintN(64, BigInt(va));
         const off = ensurePage(cur & ~PAGE_MASK) + (cur & PAGE_MASK);
         new DataView(w64Inst.exports.memory.buffer).setBigUint64(Number(outOffPtr), off, true);
         return Math.min(Number(maxB), 4096 - Number(cur & PAGE_MASK));
       },
       page_slice_write_span: (va, maxB, outOffPtr) => {
+        w64Writes++;
         const cur = BigInt.asUintN(64, BigInt(va));
         const off = ensurePage(cur & ~PAGE_MASK) + (cur & PAGE_MASK);
         new DataView(w64Inst.exports.memory.buffer).setBigUint64(Number(outOffPtr), off, true);
@@ -503,10 +538,36 @@ if (w64Path) {
   ok(w64Ex.m2r_ptr_size() === 8 && w64Ex.m2r_long_size() === 8,
     `wasm64 LP64 runtime ptr=${w64Ex.m2r_ptr_size()} long=${w64Ex.m2r_long_size()}`);
   const w64Res = verifyParity("wasm64", w64Ex, readFn, writeFn, mapRange, null);
+  /* Measure cold FT_New_Memory_Face vs warm 64-glyph batch page-slice counts! */
+  const VA_C = 0x80_a700_0000n, VA_CF = 0x80_a710_0000n, VA_CA = 0x80_a720_0000n;
+  for (const va of [VA_C, VA_C + 4096n]) ensurePage(va);
+  mapRange(VA_CF, Math.ceil(fontBytes.length / 4096) * 4096);
+  mapRange(VA_CA, 65536);
+  writeFn(VA_CF, fontBytes);
+  w64Reads = 0; w64Writes = 0;
+  ok(w64Ex.m2r_init_library(VA_C) === 0, "wasm64 slice-count init ok");
+  const libH2 = Buffer.from(readFn(VA_C, 8)).readBigUInt64LE(0);
+  const ret2 = Buffer.alloc(24); ret2.writeBigUInt64LE(VA_CF, 0); ret2.writeBigUInt64LE(BigInt(fontBytes.length), 8); ret2.writeBigUInt64LE(1n, 16);
+  writeFn(VA_C + 64n, ret2);
+  writeFn(VA_C + 96n, Buffer.alloc(16));
+  const a2 = Buffer.alloc(32); a2.writeBigUInt64LE(libH2, 0); a2.writeBigUInt64LE(VA_C + 64n, 8); a2.writeBigUInt64LE(VA_C + 96n, 16); a2.writeBigUInt64LE(VA_C + 128n, 24);
+  writeFn(VA_C + 160n, a2);
+  const r0 = w64Reads;
+  ok(w64Ex.m2r_new_memory_face(VA_C + 160n, 1n, VA_CA, 65536, VA_C, VA_C + 8n) === 0, "wasm64 slice-count face ok");
+  const coldFaceReads = w64Reads - r0;
+  const fH2 = Buffer.from(readFn(VA_C, 8)).readBigUInt64LE(0);
+  const r1 = w64Reads, w1 = w64Writes;
+  ok(w64Ex.m2r_bench_render_batch(fH2, 32, 32, 64, VA_CA, 16384) === w64Res.benchBytes, "wasm64 slice-count batch64 ok");
+  const warm64Reads = w64Reads - r1;
+  const warm64Writes = w64Writes - w1;
+  ok(coldFaceReads > 100 && warm64Reads === 0 && warm64Writes > 0,
+    `coldFaceReads=${coldFaceReads} warm64Reads=${warm64Reads} warm64Writes=${warm64Writes} (must NOT re-read 757KB font per glyph!)`);
+  ok(w64Ex.m2r_done_face(fH2) === 0, "wasm64 slice-count done_face ok");
+  console.log(`M2_FT_SLICE_COSTS cold_face_read_slices=${coldFaceReads} warm_batch64_read_slices=${warm64Reads} warm_batch64_write_slices=${warm64Writes} writes_per_glyph=${(warm64Writes / 64).toFixed(2)}`);
   ok(w64Res.benchBytes === summary.up64.benchBytes,
     `wasm64 benchBytes=${w64Res.benchBytes} == up64 ${summary.up64.benchBytes}`);
-  summary.wasm64_bench = { benchBytes: w64Res.benchBytes, benchMedianMs: w64Res.benchMedianMs, note: "raw_memory64_js_stub_fastmem" };
-  wasm64Exec = `PASS(imports=${w64Imports.length},ptr=8,long=8,native_parity=exact,full_x86_abi=exact,dual_heap=true,smooth_sha256=exact)`;
+  summary.wasm64_bench = { benchBytes: w64Res.benchBytes, benchMedianMs: w64Res.benchMedianMs, coldFaceReads, warm64Reads, warm64Writes, note: "raw_memory64_js_stub_fastmem" };
+  wasm64Exec = `PASS(imports=${w64Imports.length},ptr=8,long=8,native_parity=exact,full_x86_abi=exact,dual_heap=true,smooth_sha256=exact,warm64_reads=${warm64Reads})`;
 }
 
 const report = {
