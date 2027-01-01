@@ -1,0 +1,289 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/*
+ * ABI 10 CPUID Host Dispatch Adapter for Real FreeType 2.13.3 ("KFT1", 128B).
+ * Reusable by Z2/C2 live Linux runners to invoke Z3-lowered m2_ft_real_w32_up64.wasm
+ * (12 imports, mem1 page-slice) OR m2_ft_real_w64.wasm (LP64 memory64).
+ *
+ * Enforces M1-RESTART-0101-1203 invariants:
+ *   - Whole-request validation & magic/version/op check BEFORE any mutation.
+ *   - Strict separation between pre-accept unsupported (status 1/2, 0 bytes
+ *     mutated) and post-accept faults (status < 0, never silently recomputed).
+ *
+ * CLI --selftest verifies the compiled x86-64 guest probe ELF ABI JSON matches
+ * m2_ft_real_w64.wasm 27/27 AND executes a full KFT1 packet dispatch round-trip
+ * over a standalone mock backing (strictly labeled v8_mock_tlb_only,
+ * liveLinuxIntegration: false).
+ */
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+export const KWFEX_FT_REQ_MAGIC = 0x3154464b; /* "KFT1" LE */
+export const KWFEX_FT_REQ_VER = 1;
+export const KWFEX_FT_REQ_BYTES = 128;
+
+export const KWFEX_FT_OP = Object.freeze({
+  INIT_LIBRARY: 1,
+  NEW_MEMORY_FACE: 2,
+  LOAD_CHAR_PUBLISH: 3,
+  RENDER_GLYPH_PUBLISH: 4,
+  PUBLISH_FULL_X86_SLOT: 5,
+  DONE_FACE: 6,
+});
+
+export function parseKft1Request(buf) {
+  if (!buf || buf.length < KWFEX_FT_REQ_BYTES) {
+    return { ok: false, preAccept: true, code: 1, reason: "short_req" };
+  }
+  const dv = new DataView(buf.buffer, buf.byteOffset, KWFEX_FT_REQ_BYTES);
+  const magic = dv.getUint32(0, true);
+  const version = dv.getUint32(4, true);
+  if (magic !== KWFEX_FT_REQ_MAGIC || version !== KWFEX_FT_REQ_VER) {
+    return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
+  }
+  const op = dv.getUint32(8, true);
+  if (op < 1 || op > 6) {
+    return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
+  }
+  return {
+    ok: true,
+    op,
+    pixelSize: dv.getUint32(12, true),
+    charCode: dv.getUint32(16, true),
+    flags: dv.getUint32(20, true),
+    epoch: dv.getBigUint64(24, true),
+    libHandle: dv.getBigUint64(32, true),
+    faceHandle: dv.getBigUint64(40, true),
+    fontVa: dv.getBigUint64(48, true),
+    fontSize: dv.getBigUint64(56, true),
+    arenaVa: dv.getBigUint64(64, true),
+    arenaCap: dv.getUint32(72, true),
+    outHandleVa: dv.getBigUint64(80, true),
+    outFaceVaSlot: dv.getBigUint64(88, true),
+    outSlotVaSlot: dv.getBigUint64(96, true),
+    outBmpMetaVa: dv.getBigUint64(104, true),
+  };
+}
+
+export function createFtLiveDispatch(exports) {
+  const stats = {
+    dispatched: 0,
+    preAcceptUnsupported: 0,
+    postAcceptFaults: 0,
+  };
+  return {
+    stats,
+    dispatch(reqBuf, { packedArgsVa = 0n } = {}) {
+      const p = parseKft1Request(reqBuf);
+      if (!p.ok) {
+        stats.preAcceptUnsupported++;
+        return { accepted: false, status: p.code, reason: p.reason };
+      }
+      stats.dispatched++;
+      let rc = -1;
+      switch (p.op) {
+        case KWFEX_FT_OP.INIT_LIBRARY:
+          rc = exports.m2r_init_library(p.outHandleVa);
+          break;
+        case KWFEX_FT_OP.NEW_MEMORY_FACE:
+          rc = exports.m2r_new_memory_face(
+            packedArgsVa, p.epoch, p.arenaVa, p.arenaCap, p.outHandleVa, p.outFaceVaSlot);
+          break;
+        case KWFEX_FT_OP.LOAD_CHAR_PUBLISH:
+          rc = exports.m2r_load_char_publish(
+            p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outSlotVaSlot);
+          break;
+        case KWFEX_FT_OP.RENDER_GLYPH_PUBLISH:
+          rc = exports.m2r_render_glyph_publish(
+            p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outBmpMetaVa);
+          break;
+        case KWFEX_FT_OP.PUBLISH_FULL_X86_SLOT:
+          rc = exports.m2r_publish_full_x86_slot(
+            p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          break;
+        case KWFEX_FT_OP.DONE_FACE:
+          rc = exports.m2r_done_face(p.faceHandle);
+          break;
+      }
+      if (rc < 0) stats.postAcceptFaults++;
+      return { accepted: true, status: rc, op: p.op };
+    },
+  };
+}
+
+function makeReq(fields) {
+  const b = Buffer.alloc(KWFEX_FT_REQ_BYTES);
+  b.writeUInt32LE(fields.magic ?? KWFEX_FT_REQ_MAGIC, 0);
+  b.writeUInt32LE(fields.version ?? KWFEX_FT_REQ_VER, 4);
+  b.writeUInt32LE(fields.op ?? 0, 8);
+  b.writeUInt32LE(fields.pixelSize ?? 32, 12);
+  b.writeUInt32LE(fields.charCode ?? 65, 16);
+  b.writeUInt32LE(fields.flags ?? 0, 20);
+  b.writeBigUInt64LE(fields.epoch ?? 0n, 24);
+  b.writeBigUInt64LE(fields.libHandle ?? 0n, 32);
+  b.writeBigUInt64LE(fields.faceHandle ?? 0n, 40);
+  b.writeBigUInt64LE(fields.fontVa ?? 0n, 48);
+  b.writeBigUInt64LE(fields.fontSize ?? 0n, 56);
+  b.writeBigUInt64LE(fields.arenaVa ?? 0n, 64);
+  b.writeUInt32LE(fields.arenaCap ?? 0, 72);
+  b.writeBigUInt64LE(fields.outHandleVa ?? 0n, 80);
+  b.writeBigUInt64LE(fields.outFaceVaSlot ?? 0n, 88);
+  b.writeBigUInt64LE(fields.outSlotVaSlot ?? 0n, 96);
+  b.writeBigUInt64LE(fields.outBmpMetaVa ?? 0n, 104);
+  return b;
+}
+
+if (process.argv.includes("--selftest")) {
+  const opt = (k) => { const i = process.argv.indexOf(k); return i < 0 ? undefined : process.argv[i + 1]; };
+  const w64Path = opt("--w64");
+  const w32Path = opt("--w32-up64");
+  const probeAbiPath = opt("--probe-abi");
+  const fontPath = opt("--font");
+  const oraclePath = opt("--oracle");
+  const reportOut = opt("--report");
+  assert.ok(w64Path && w32Path && probeAbiPath && fontPath && oraclePath,
+    "missing required --selftest args");
+
+  const probeAbi = JSON.parse(readFileSync(probeAbiPath, "utf8"));
+  const oracle = JSON.parse(readFileSync(oraclePath, "utf8"));
+  const fontBytes = readFileSync(fontPath);
+  assert.equal(probeAbi.req_struct_bytes, KWFEX_FT_REQ_BYTES, "KFT1 struct must be 128B");
+  assert.equal(probeAbi.ptr_bytes, 8, "x86-64 probe ptr=8");
+  assert.equal(probeAbi.long_bytes, 8, "x86-64 probe long=8");
+
+  const rawW64 = readFileSync(w64Path);
+  const w64Mod = new WebAssembly.Module(rawW64);
+  const PAGE_MASK = 4095n;
+  const lmm = new Map();
+  const backBuf = new Uint8Array(2 * 1024 * 1024);
+  let nextOff = 0n;
+  const ensurePage = (va) => {
+    const pva = BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK;
+    if (!lmm.has(pva)) { lmm.set(pva, nextOff); nextOff += 4096n; }
+    return lmm.get(pva);
+  };
+  const readFn = (va, len) => {
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      const cur = va + BigInt(i);
+      out[i] = backBuf[Number(ensurePage(cur & ~PAGE_MASK) + (cur & PAGE_MASK))];
+    }
+    return out;
+  };
+  const writeFn = (va, data) => {
+    for (let i = 0; i < data.length; i++) {
+      const cur = va + BigInt(i);
+      backBuf[Number(ensurePage(cur & ~PAGE_MASK) + (cur & PAGE_MASK))] = data[i];
+    }
+  };
+  let w64Inst;
+  w64Inst = new WebAssembly.Instance(w64Mod, {
+    kwfex_guestva_raw: {
+      preflight_read_span: () => 0,
+      preflight_write_span: () => 0,
+      page_slice_read_span: (va, maxB, outOffPtr) => {
+        const cur = BigInt.asUintN(64, BigInt(va));
+        const off = ensurePage(cur & ~PAGE_MASK) + (cur & PAGE_MASK);
+        new DataView(w64Inst.exports.memory.buffer).setBigUint64(Number(outOffPtr), off, true);
+        return Math.min(Number(maxB), 4096 - Number(cur & PAGE_MASK));
+      },
+      page_slice_write_span: (va, maxB, outOffPtr) => {
+        const cur = BigInt.asUintN(64, BigInt(va));
+        const off = ensurePage(cur & ~PAGE_MASK) + (cur & PAGE_MASK);
+        new DataView(w64Inst.exports.memory.buffer).setBigUint64(Number(outOffPtr), off, true);
+        return Math.min(Number(maxB), 4096 - Number(cur & PAGE_MASK));
+      },
+    },
+    kwfex_backing_raw: {
+      copy_b2p: (dst, srcOff, n) => new Uint8Array(w64Inst.exports.memory.buffer)
+        .set(backBuf.subarray(Number(srcOff), Number(srcOff) + Number(n)), Number(dst)),
+      copy_p2b: (dstOff, src, n) => backBuf.set(new Uint8Array(w64Inst.exports.memory.buffer)
+        .subarray(Number(src), Number(src) + Number(n)), Number(dstOff)),
+    },
+  });
+
+  const disp = createFtLiveDispatch(w64Inst.exports);
+  const VA_ARGS = 0x80_b000_0000n, VA_RET = 0x80_b010_0000n, VA_GEN = 0x80_b020_0000n;
+  const VA_CFACE = 0x80_b030_0000n, VA_OUT = 0x80_b040_0000n, VA_FONT = 0x80_b100_0000n;
+  const VA_ARENA = 0x80_b200_0000n;
+  for (const va of [VA_ARGS, VA_RET, VA_GEN, VA_CFACE, VA_OUT]) ensurePage(va);
+  for (let i = 0; i < Math.ceil(fontBytes.length / 4096); i++) ensurePage(VA_FONT + BigInt(i * 4096));
+  for (let i = 0; i < 16; i++) ensurePage(VA_ARENA + BigInt(i * 4096));
+  writeFn(VA_FONT, fontBytes);
+
+  /* 1. Verify pre-accept unsupported rejection (0 mutation) */
+  assert.equal(disp.dispatch(makeReq({ magic: 0xdeadbeef, op: 1 })).accepted, false);
+  assert.equal(disp.dispatch(makeReq({ op: 99 })).accepted, false);
+  assert.equal(disp.stats.preAcceptUnsupported, 2);
+
+  /* 2. Verify 27/27 ABI match: x86-64 guest probe ELF == wasm64 LP64 */
+  const keys = [
+    "sizeof_FT_FaceRec", "sizeof_FT_GlyphSlotRec", "sizeof_FT_Glyph_Metrics",
+    "sizeof_FT_Outline", "sizeof_FT_Vector",
+    "off_face_num_glyphs", "off_face_family_name", "off_face_style_name", "off_face_glyph",
+    "off_slot_metrics", "off_slot_advance", "off_slot_format", "off_slot_outline",
+    "off_outline_n_contours", "off_outline_n_points", "off_outline_points",
+    "off_outline_tags", "off_outline_contours", "off_outline_flags",
+    "off_metrics_width", "off_metrics_height", "off_metrics_horiBearingX",
+    "off_metrics_horiBearingY", "off_metrics_horiAdvance", "off_metrics_vertBearingX",
+    "off_metrics_vertBearingY", "off_metrics_vertAdvance",
+  ];
+  assert.equal(w64Inst.exports.m2r_query_abi_lp64(VA_OUT), 0);
+  const w64Abi = Buffer.from(readFn(VA_OUT, keys.length * 4));
+  for (let i = 0; i < keys.length; i++) {
+    assert.equal(w64Abi.readUInt32LE(i * 4), probeAbi[keys[i]], `guest probe ELF ABI ${keys[i]} mismatch`);
+  }
+
+  /* 3. Full KFT1 dispatch round-trip: INIT -> NEW_FACE -> PUBLISH_FULL_X86 -> RENDER -> DONE */
+  assert.equal(disp.dispatch(makeReq({ op: KWFEX_FT_OP.INIT_LIBRARY, outHandleVa: VA_OUT })).status, 0);
+  const libH = Buffer.from(readFn(VA_OUT, 8)).readBigUInt64LE(0);
+  const retB = Buffer.alloc(24);
+  retB.writeBigUInt64LE(VA_FONT, 0); retB.writeBigUInt64LE(BigInt(fontBytes.length), 8); retB.writeBigUInt64LE(1n, 16);
+  writeFn(VA_RET, retB);
+  writeFn(VA_GEN, Buffer.alloc(16));
+  const argsB = Buffer.alloc(32);
+  argsB.writeBigUInt64LE(libH, 0); argsB.writeBigUInt64LE(VA_RET, 8);
+  argsB.writeBigUInt64LE(VA_GEN, 16); argsB.writeBigUInt64LE(VA_CFACE, 24);
+  writeFn(VA_ARGS, argsB);
+  assert.equal(disp.dispatch(makeReq({
+    op: KWFEX_FT_OP.NEW_MEMORY_FACE, epoch: 1n, arenaVa: VA_ARENA, arenaCap: 65536,
+    outHandleVa: VA_OUT, outFaceVaSlot: VA_OUT + 8n,
+  }), { packedArgsVa: VA_ARGS }).status, 0);
+  const faceH = Buffer.from(readFn(VA_OUT, 8)).readBigUInt64LE(0);
+  assert.equal(disp.dispatch(makeReq({
+    op: KWFEX_FT_OP.PUBLISH_FULL_X86_SLOT, faceHandle: faceH, pixelSize: 32, charCode: 65,
+    arenaVa: VA_ARENA, arenaCap: 65536, outFaceVaSlot: VA_OUT + 16n, outSlotVaSlot: VA_OUT + 24n,
+  })).status, 0);
+  assert.equal(disp.dispatch(makeReq({
+    op: KWFEX_FT_OP.RENDER_GLYPH_PUBLISH, faceHandle: faceH, pixelSize: 32, charCode: 65,
+    arenaVa: VA_ARENA, arenaCap: 65536, outBmpMetaVa: VA_OUT + 32n,
+  })).status, 0);
+  const mb = Buffer.from(readFn(VA_OUT + 32n, 40));
+  const bva = mb.readBigUInt64LE(24);
+  const blen = mb.readUInt32LE(32);
+  const gotSha = createHash("sha256").update(readFn(bva, blen)).digest("hex");
+  const expSha = createHash("sha256").update(Buffer.from(oracle.glyphs[0].bitmap.hex, "hex")).digest("hex");
+  assert.equal(gotSha, expSha, "KFT1 dispatch render SHA-256 exact match");
+  assert.equal(disp.dispatch(makeReq({ op: KWFEX_FT_OP.DONE_FACE, faceHandle: faceH })).status, 0);
+
+  const w32Sha = createHash("sha256").update(readFileSync(w32Path)).digest("hex");
+  const w64Sha = createHash("sha256").update(rawW64).digest("hex");
+  const report = {
+    schema: "kwfex-z3-m2-freetype-live-dispatch-report/v1",
+    evidenceLabel: "v8_mock_tlb_only",
+    liveLinuxIntegration: false,
+    reqContract: "KFT1/128B",
+    guestProbeAbiMatched: keys.length,
+    w32Up64Sha256: w32Sha,
+    w64Sha256: w64Sha,
+    bitmapASha256: gotSha,
+    dispatchStats: disp.stats,
+  };
+  if (reportOut) {
+    mkdirSync(dirname(reportOut), { recursive: true });
+    writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
+  }
+  console.log(`PASS [Z3_M2_FT_LIVE_DISPATCH_SELFTEST] req=KFT1/128B guest_probe_abi=${keys.length}/27 pre_accept_fb=${disp.stats.preAcceptUnsupported} dispatched=${disp.stats.dispatched} post_accept_faults=${disp.stats.postAcceptFaults} bmp_A_sha=${gotSha.slice(0, 12)} w32_up64_sha=${w32Sha.slice(0, 12)} w64_sha=${w64Sha.slice(0, 12)} liveLinuxIntegration=false`);
+}

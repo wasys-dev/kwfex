@@ -777,6 +777,40 @@ jobs:
             --oracle out/ft_real_oracle.json \
             --report out/m2-freetype-real-report.json | tee out/m2-freetype-real-summary.txt
           cat out/m2-freetype-real-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          # M2 Live ABI 10 Linux x86-64 FreeType readiness bundle (strictly v8_mock_tlb_only check here)
+          clang -std=c11 -O2 -Wall -Wextra -Werror \
+            -I "$FT_ROOT/include" \
+            thunk/fastmem-fex/inline/examples/ft_live_x86_probe.c \
+            -o out/ft_live_x86_probe
+          ./out/ft_live_x86_probe --selftest-abi > out/ft_live_x86_probe_abi.json
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            import { DEFAULT_TLB_LAYOUT, emitGuestVAVariants } from "./thunk/fastmem-fex/inline/guestva_inline_emitter.mjs";
+            const raw = readFileSync("out/m2_ft_real_w32.wasm");
+            const up64 = emitGuestVAVariants(raw, { tlbLayout: { ...DEFAULT_TLB_LAYOUT }, emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16 }).d.wasm;
+            const up32 = emitGuestVAVariants(raw, { tlbLayout: { ...DEFAULT_TLB_LAYOUT, profile: "up32", backingMemType: "wasm32", cpuIndexWidth: 32 }, emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16 }).d.wasm;
+            writeFileSync("out/m2_ft_real_w32_up64.wasm", up64);
+            writeFileSync("out/m2_ft_real_w32_up32.wasm", up32);
+          '
+          wasm-validate --enable-memory64 --enable-multi-memory out/m2_ft_real_w32_up64.wasm
+          wasm-validate --enable-multi-memory out/m2_ft_real_w32_up32.wasm
+          node --check thunk/fastmem-fex/inline/ft_live_c2_dispatch.mjs
+          node thunk/fastmem-fex/inline/ft_live_c2_dispatch.mjs --selftest \
+            --w64 out/m2_ft_real_w64.wasm \
+            --w32-up64 out/m2_ft_real_w32_up64.wasm \
+            --probe-abi out/ft_live_x86_probe_abi.json \
+            --font "$FONT_TTF" \
+            --oracle out/ft_real_oracle.json \
+            --report out/m2-freetype-live-dispatch-report.json | tee out/m2-freetype-live-dispatch-summary.txt
+          cat out/m2-freetype-live-dispatch-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p out/m2-ft-live-bundle
+          cp out/m2_ft_real_w32_up64.wasm out/m2_ft_real_w32_up32.wasm out/m2_ft_real_w64.wasm \
+             out/ft_live_x86_probe out/ft_live_x86_probe_abi.json \
+             thunk/fastmem-fex/inline/ft_live_c2_dispatch.mjs \
+             out/m2-freetype-real-report.json out/m2-freetype-live-dispatch-report.json \
+             out/m2-ft-live-bundle/
+          (cd out/m2-ft-live-bundle && sha256sum * > SHA256SUMS && cat SHA256SUMS)
           node --check thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs
           node thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs \
             --input out/fex_thunkgen_bridge_consumer.wasm \
@@ -1648,4 +1682,11 @@ jobs:
             out/preflight-span-summary.txt
             out/c2-upgrade-compat-summary.txt
             out/c1-test-summary.txt
+          retention-days: 14
+
+      - name: Upload M2 real FreeType 2.13.3 live ABI 10 readiness bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-z3-m2-freetype-live-bundle-${{ github.sha }}
+          path: out/m2-ft-live-bundle/
           retention-days: 14
