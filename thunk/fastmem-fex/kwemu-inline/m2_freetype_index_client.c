@@ -166,6 +166,59 @@ static const char *check_inherited(FT_Face face, const FT_ULong codes[COUNT],
 	return NULL;
 }
 
+/* The stock library owns its records and must never see corrupted pointers.
+ * On the thunk, warm a known nonzero mapping before each mutation: a stale
+ * memo hit would return that glyph instead of rejecting the changed graph.
+ * Restore each field before testing the next case or returning to cleanup. */
+static int check_tampering(FT_Face face, FT_ULong code, FT_UInt expected, unsigned *checks)
+{
+	FT_CharMap active = face->charmap, inactive = NULL;
+	FT_CharMap *maps = face->charmaps;
+	FT_Int active_index = -1, inactive_index = -1;
+	if (!expected || !active || !maps || face->num_charmaps < 2) return 0;
+	for (FT_Int i = 0; i < face->num_charmaps; ++i) {
+		if (maps[i] == active) active_index = i;
+		else if (maps[i] && inactive_index < 0) {
+			inactive = maps[i];
+			inactive_index = i;
+		}
+	}
+	if (active_index < 0 || inactive_index < 0 || !inactive) return 0;
+	const FT_Int num_maps = face->num_charmaps;
+	const FT_Long num_glyphs = face->num_glyphs;
+	FT_CharMapRec saved_active, saved_inactive;
+	memcpy(&saved_active, active, sizeof(saved_active));
+	memcpy(&saved_inactive, inactive, sizeof(saved_inactive));
+
+#define CHECK_TAMPER(change, restore) do { \
+	if (FT_Get_Char_Index(face, code) != expected) return 0; \
+	change; \
+	FT_UInt rejected = FT_Get_Char_Index(face, code); \
+	restore; \
+	if (rejected || FT_Get_Char_Index(face, code) != expected) return 0; \
+	++*checks; \
+} while (0)
+	CHECK_TAMPER(face->charmap = inactive, face->charmap = active);
+	CHECK_TAMPER(face->charmap = NULL, face->charmap = active);
+	CHECK_TAMPER(face->charmaps = NULL, face->charmaps = maps);
+	CHECK_TAMPER(maps[active_index] = inactive, maps[active_index] = active);
+	CHECK_TAMPER(maps[inactive_index] = active, maps[inactive_index] = inactive);
+	CHECK_TAMPER(face->num_charmaps = num_maps - 1, face->num_charmaps = num_maps);
+	CHECK_TAMPER(face->num_glyphs = num_glyphs - 1, face->num_glyphs = num_glyphs);
+	CHECK_TAMPER(active->face = NULL, memcpy(active, &saved_active, sizeof(saved_active)));
+	CHECK_TAMPER(active->encoding = (FT_Encoding)((uint32_t)active->encoding ^ 1u),
+		     memcpy(active, &saved_active, sizeof(saved_active)));
+	CHECK_TAMPER(active->platform_id ^= 1u, memcpy(active, &saved_active, sizeof(saved_active)));
+	CHECK_TAMPER(active->encoding_id ^= 1u, memcpy(active, &saved_active, sizeof(saved_active)));
+	CHECK_TAMPER(inactive->face = NULL, memcpy(inactive, &saved_inactive, sizeof(saved_inactive)));
+	CHECK_TAMPER(inactive->encoding = (FT_Encoding)((uint32_t)inactive->encoding ^ 1u),
+		     memcpy(inactive, &saved_inactive, sizeof(saved_inactive)));
+	CHECK_TAMPER(inactive->platform_id ^= 1u, memcpy(inactive, &saved_inactive, sizeof(saved_inactive)));
+	CHECK_TAMPER(inactive->encoding_id ^= 1u, memcpy(inactive, &saved_inactive, sizeof(saved_inactive)));
+#undef CHECK_TAMPER
+	return 1;
+}
+
 static void print_samples(const uint64_t samples[ROUNDS])
 {
 	putchar('[');
@@ -181,7 +234,7 @@ int main(void)
 	FT_UInt reference[COUNT];
 	uint64_t index_hash = 0, mixed_hash = 0, switch_hash = 0;
 	uint64_t index_ns[ROUNDS] = {0}, mixed_ns[ROUNDS] = {0};
-	unsigned missing = 0, extra_refs = 0, acquired_refs = 0;
+	unsigned missing = 0, extra_refs = 0, acquired_refs = 0, tamper_checks = 0;
 	const char *stage = "scope";
 	const char *scoped = getenv("KWFEX_FT_SCOPED");
 	const char *inherited = NULL;
@@ -216,6 +269,10 @@ int main(void)
 	stage = "inherited";
 	inherited = check_inherited(face, codes, reference);
 	if (!inherited) goto done;
+	/* Only the thunk rejects inherited faces; do not corrupt stock FreeType. */
+	stage = "tamper";
+	if (!strcmp(inherited, "rejected") &&
+	    !check_tampering(face, codes[33], reference[33], &tamper_checks)) goto done;
 	stage = "release_extra";
 	if (FT_Done_Face(face)) goto done;
 	--extra_refs;
@@ -238,6 +295,7 @@ done:
 	print_samples(index_ns);
 	printf(",\"mixedNs\":");
 	print_samples(mixed_ns);
-	printf(",\"inheritedIndex\":\"%s\",\"faceReferences\":%u}\n", inherited, acquired_refs);
+	printf(",\"inheritedIndex\":\"%s\",\"faceReferences\":%u,\"tamperChecks\":%u}\n",
+	       inherited, acquired_refs, tamper_checks);
 	return 0;
 }

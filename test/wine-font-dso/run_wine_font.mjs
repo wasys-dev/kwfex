@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import {
   copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const args = process.argv.slice(2);
@@ -15,7 +15,7 @@ const options = new Map();
 for (let i = 0; i < args.length; i += 2) {
   const key = args[i]?.replace(/^--/, "");
   const value = args[i + 1];
-  if (!args[i]?.startsWith("--") || ![...required, "timeout"].includes(key) ||
+  if (!args[i]?.startsWith("--") || ![...required, "timeout", "variant"].includes(key) ||
       options.has(key) || !value || value.startsWith("--"))
     throw new Error("usage: run_wine_font.mjs --kernel FILE --bundle DIR --upstream DIR " +
       "--work DIR --out DIR --arm stock|thunk --pe FILE --font FILE --dso FILE [--timeout SECONDS]");
@@ -34,6 +34,11 @@ if (!["", "0", "1"].includes(indicesOption)) throw new Error("KWFEX_FONT_INDICES
 const indices = indicesOption === "1";
 if (indices && (timing || compositeOption === "1"))
   throw new Error("KWFEX_FONT_INDICES cannot be combined with timing or composite mode");
+const variant = options.get("variant");
+if (indices && !["stock", "paged", "memo", "probe", "catalog"].includes(variant))
+  throw new Error("indices mode requires a known --variant");
+if (indices && ((variant === "stock") !== (arm === "stock")))
+  throw new Error("indices variant does not match arm");
 const composite = compositeOption === "1" && !timing;
 const requireSameLoader = composite && arm === "thunk";
 let compositeDir;
@@ -65,7 +70,16 @@ if (composite) {
   copyFileSync(join(compositeDir, "direct.so"), join(assets, "direct.so"));
   if (arm === "thunk") copyFileSync(join(compositeDir, "provider.so"), join(assets, "provider.so"));
 }
-const dsoHash = createHash("sha256").update(readFileSync(path("dso"))).digest("hex");
+const dsoBytes = readFileSync(path("dso"));
+const dsoHash = createHash("sha256").update(dsoBytes).digest("hex");
+if (indices) {
+  if (basename(path("dso")) !== "libfreetype.so.6" || basename(dirname(path("dso"))) !== variant)
+    throw new Error("indices DSO path does not match variant: " + variant);
+  if (dsoBytes.length < 64 || dsoBytes.readUInt32BE(0) !== 0x7f454c46 ||
+      dsoBytes[4] !== 2 || dsoBytes[5] !== 1 || dsoBytes[6] !== 1 ||
+      dsoBytes.readUInt16LE(16) !== 3 || dsoBytes.readUInt16LE(18) !== 62)
+    throw new Error("indices DSO must be an x86-64 ELF shared object");
+}
 const cp = spawnSync("cp", ["--reflink=auto", "--sparse=always",
   join(bundle, "components/wine-data.img"), data], { encoding: "utf8" });
 if (cp.error || cp.status !== 0) {
@@ -283,9 +297,14 @@ try {
       !Number.isSafeInteger(json.blendInk) || json.blendInk <= 0))
     fail("missing or invalid composite blend result");
   if (indices && (!/^[a-f0-9]{16}$/.test(json.indexHash ?? "") ||
+      !/^[a-f0-9]{16}$/.test(json.mixedHash ?? "") || !/^[a-f0-9]{16}$/.test(json.layoutHash ?? "") ||
       !Number.isSafeInteger(json.missing) || json.missing < 0 ||
       !Array.isArray(json.indexNs) || json.indexNs.length !== 5 ||
       !json.indexNs.every(n => Number.isSafeInteger(n) && n > 0) ||
+      !Array.isArray(json.mixedNs) || json.mixedNs.length !== 5 ||
+      !json.mixedNs.every(n => Number.isSafeInteger(n) && n > 0) ||
+      !Array.isArray(json.layoutNs) || json.layoutNs.length !== 5 ||
+      !json.layoutNs.every(n => Number.isSafeInteger(n) && n > 0) ||
       !/^[a-f0-9]{16}$/.test(json.dibHash ?? "") || !Number.isSafeInteger(json.dibInk) || json.dibInk <= 0 ||
       indexWallNs <= 0n))
     fail("missing or invalid index result");
@@ -340,6 +359,11 @@ try {
   if (unmountFailed) throw new Error("failed to unmount composite win32u");
 }
 if (indices) {
+  // The guest already checked this digest after copying the ELF and proved
+  // that Wine loaded the copied DSO. Emit identity only after a clean halt.
+  console.log("KWFEX_WINE_INDEX_PROVIDER " + JSON.stringify({
+    arm, variant, elfSha256: dsoHash, elfMachine: "x86_64", elfType: "DYN",
+  }));
   console.log("KWFEX_WINE_INDEX_WALL_NS=" + indexWallNs.toString());
   console.log("KWFEX_WINE_INDEX_WALL_SCOPE=guest-command-including-setup-stop-loader-proof-excluding-vm-lifecycle");
 }

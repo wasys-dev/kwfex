@@ -42,6 +42,9 @@
 #if defined(M2_FT_INDEX_PROBE) && !defined(M2_FT_INDEX_MEMO)
 #error "M2_FT_INDEX_PROBE requires M2_FT_INDEX_MEMO"
 #endif
+#if defined(M2_FT_INDEX_CATALOG) && M2_FT_INDEX_CATALOG && !defined(M2_FT_INDEX_PROBE)
+#error "M2_FT_INDEX_CATALOG requires M2_FT_INDEX_PROBE"
+#endif
 #if defined(M2_FT_STREAM) && !defined(M2_FT_FILE_CLIENT)
 #error "M2_FT_STREAM requires M2_FT_FILE_CLIENT"
 #endif
@@ -700,6 +703,9 @@ struct m2_charmap_page {
 	FT_Int num_maps;
 	FT_CharMap identities[M2_FREETYPE_MAX_CHARMAPS];
 	FT_CharMapRec records[M2_FREETYPE_MAX_CHARMAPS];
+#if defined(M2_FT_INDEX_CATALOG) && M2_FT_INDEX_CATALOG
+	int records_contiguous;
+#endif
 	struct m2_charmap_pair pairs[M2_CHARMAP_PAGE_ENTRIES];
 	uint32_t after;
 	unsigned count;
@@ -1590,8 +1596,33 @@ static int valid_charmap_catalog(const struct m2_x86_transport *ctx)
 	const struct m2_charmap_page *page = &ctx->charmap;
 	if (face->num_glyphs != ctx->num_glyphs || face->charmaps != page->maps ||
 	    face->num_charmaps != page->num_maps || page->num_maps < 0 ||
-	    page->num_maps > (FT_Int)M2_FREETYPE_MAX_CHARMAPS ||
-	    !valid_published_charmaps(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face))
+	    page->num_maps > (FT_Int)M2_FREETYPE_MAX_CHARMAPS)
+		return 0;
+#if defined(M2_FT_INDEX_CATALOG) && M2_FT_INDEX_CATALOG
+	if (page->records_contiguous) {
+		const uint64_t pointer_bytes = (uint64_t)page->num_maps * sizeof(page->identities[0]);
+		const uint64_t record_bytes = (uint64_t)page->num_maps * sizeof(page->records[0]);
+		if (!page->num_maps || !page->maps ||
+		    !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, page->maps, pointer_bytes) ||
+		    !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, page->identities[0], record_bytes))
+			return 0;
+		/* First compare every public pointer against the validated snapshot.
+		 * Only the saved pointers can be used to access the records. */
+		if (memcmp(page->maps, page->identities, (size_t)pointer_bytes) ||
+		    memcmp(page->identities[0], page->records, (size_t)record_bytes))
+			return 0;
+		/* A change can temporarily select another valid map before the
+		 * private active map is updated. Validate that case by identity. */
+		if (face->charmap && face->charmap != page->map) {
+			for (FT_Int i = 0; i < page->num_maps; ++i)
+				if (face->charmap == page->identities[i])
+					return 1;
+			return 0;
+		}
+		return 1;
+	}
+#endif
+	if (!valid_published_charmaps(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face))
 		return 0;
 	for (FT_Int i = 0; i < page->num_maps; ++i)
 		if (face->charmaps[i] != page->identities[i] ||
@@ -2868,6 +2899,24 @@ FT_Error m2_ft_open_snapshot(FT_Library library, const FT_Byte *font,
 		ctx->charmap.identities[i] = published->charmaps[i];
 		memcpy(&ctx->charmap.records[i], published->charmaps[i], sizeof(FT_CharMapRec));
 	}
+#if defined(M2_FT_INDEX_CATALOG) && M2_FT_INDEX_CATALOG
+	/* The open validation above checked each map's range, alignment and
+	 * face. Record only the layout, never a grant to skip later checks. */
+	struct m2_charmap_page *catalog = &ctx->charmap;
+	if (catalog->num_maps > 0 &&
+	    contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, catalog->identities[0],
+			   (uint64_t)catalog->num_maps * sizeof(catalog->records[0]))) {
+		const uintptr_t first = (uintptr_t)catalog->identities[0];
+		catalog->records_contiguous = 1;
+		for (FT_Int i = 1; i < catalog->num_maps; ++i) {
+			const uintptr_t address = (uintptr_t)catalog->identities[i];
+			if (address < first || address - first != (size_t)i * sizeof(catalog->records[0])) {
+				catalog->records_contiguous = 0;
+				break;
+			}
+		}
+	}
+#endif
 #endif
 	FT_Error error = m2_x86_ft_bind(&owned->binding, published, 0, ctx,
 		m2_x86_transport_load_render, m2_x86_transport_set_size,

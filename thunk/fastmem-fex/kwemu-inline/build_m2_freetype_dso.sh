@@ -79,7 +79,8 @@ if [[ ${KWFEX_BUILD_INDEX_CACHE:-0} == 1 ]]; then
   build_thunk "$out/paged" -DM2_FT_INDEX_CACHE=1
   build_thunk "$out/memo" -DM2_FT_INDEX_CACHE=1 -DM2_FT_INDEX_MEMO=1
   build_thunk "$out/probe" -DM2_FT_INDEX_CACHE=1 -DM2_FT_INDEX_MEMO=1 -DM2_FT_INDEX_PROBE=1
-  thunk_dirs+=("$out/paged" "$out/memo" "$out/probe")
+  build_thunk "$out/catalog" -DM2_FT_INDEX_CACHE=1 -DM2_FT_INDEX_MEMO=1 -DM2_FT_INDEX_PROBE=1 -DM2_FT_INDEX_CATALOG=1
+  thunk_dirs+=("$out/paged" "$out/memo" "$out/probe" "$out/catalog")
 fi
 if [[ ${KWFEX_BUILD_FT_STREAM:-0} == 1 ]]; then
   build_thunk "$out/stream" -DM2_FT_STREAM=1
@@ -177,6 +178,7 @@ if [[ ${KWFEX_BUILD_INDEX_CACHE:-0} == 1 ]]; then
   echo "M2_FT_DSO_PAGED=PASS out=$out paged=paged/libfreetype.so.6"
   echo "M2_FT_DSO_MEMO=PASS out=$out memo=memo/libfreetype.so.6"
   echo "M2_FT_DSO_PROBE=PASS out=$out probe=probe/libfreetype.so.6"
+  echo "M2_FT_DSO_CATALOG=PASS out=$out catalog=catalog/libfreetype.so.6"
 fi
 if [[ ${KWFEX_BUILD_FT_STREAM:-0} == 1 ]]; then
   echo "M2_FT_DSO_STREAM=PASS out=$out stream=stream/libfreetype.so.6"

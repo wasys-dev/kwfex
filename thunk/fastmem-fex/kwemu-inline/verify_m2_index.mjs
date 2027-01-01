@@ -6,7 +6,7 @@ const identities = [];
 const hostCounters = {};
 const timings = {};
 let provider;
-for (const arm of ['stock', 'paged', 'memo', 'probe']) {
+for (const arm of ['stock', 'paged', 'memo', 'probe', 'catalog']) {
   const log = readFileSync('results/bench-ft-index-' + arm + '.log', 'utf8');
   assert.deepEqual([...log.matchAll(/kernel exited: halt \(code ([^)]+)\)/g)].map(m => m[1]), ['0'],
     arm + ': halt');
@@ -20,8 +20,9 @@ for (const arm of ['stock', 'paged', 'memo', 'probe']) {
   const result = one('KWFEX_FT_INDEX', /KWFEX_FT_INDEX (\{[^\r\n]*\})/);
   assert.deepEqual(Object.keys(result).sort(),
     ['indexHash', 'mixedHash', 'switchHash', 'missing', 'indexNs', 'mixedNs', 'inheritedIndex',
-      'faceReferences'].sort(), arm + ': fields');
+      'faceReferences', 'tamperChecks'].sort(), arm + ': fields');
   assert.equal(result.faceReferences, 2, arm + ': extra face references');
+  assert.equal(result.tamperChecks, arm === 'stock' ? 0 : 15, arm + ': restored identity tampering checks');
   assert.equal(result.inheritedIndex, arm === 'stock' ? 'visible' : 'rejected', arm + ': inherited face');
   const identity = {};
   for (const key of ['indexHash', 'mixedHash', 'switchHash']) {
@@ -86,7 +87,7 @@ for (const arm of ['stock', 'paged', 'memo', 'probe']) {
     resumedFaults: h?.resumedAttempts ?? null }));
 }
 
-for (const arm of ['memo', 'probe']) {
+for (const arm of ['memo', 'probe', 'catalog']) {
   const saved = hostCounters.paged.charIndexQueries - hostCounters[arm].charIndexQueries;
   assert(saved >= 2048, arm + ' must avoid at least 2048 scalar index queries versus paged');
   console.log(JSON.stringify({ scope: 'UP64 FreeType index query reduction', baseline: 'paged', arm,
@@ -94,7 +95,16 @@ for (const arm of ['memo', 'probe']) {
     charIndexQueries: hostCounters[arm].charIndexQueries, baselineCharmapPages: hostCounters.paged.charmapPages,
     charmapPages: hostCounters[arm].charmapPages }));
 }
-for (const [baseline, arm] of [['paged', 'memo'], ['paged', 'probe'], ['memo', 'probe']]) {
+// Catalog changes only validation of the same probe. Its RPC workload must
+// match exactly; a faster time cannot be attributed to fewer host queries.
+assert.deepEqual([hostCounters.catalog.charIndexQueries, hostCounters.catalog.charmapPages],
+  [hostCounters.probe.charIndexQueries, hostCounters.probe.charmapPages],
+  'catalog: probe query workload');
+console.log(JSON.stringify({ scope: 'UP64 FreeType catalog validation workload',
+  baseline: 'probe', arm: 'catalog', charIndexQueries: hostCounters.catalog.charIndexQueries,
+  charmapPages: hostCounters.catalog.charmapPages, tamperChecks: 15 }));
+for (const [baseline, arm] of [['paged', 'memo'], ['paged', 'probe'], ['memo', 'probe'],
+  ['probe', 'catalog']]) {
   console.log(JSON.stringify({ scope: 'UP64 FreeType index median difference', baseline, arm,
     indexDeltaNs: timings[arm].index - timings[baseline].index,
     mixedDeltaNs: timings[arm].mixed - timings[baseline].mixed }));

@@ -8,8 +8,12 @@ tools=test/wine-font-dso
 ft=thunk/fastmem-fex/kwemu-inline
 run_arm() {
   local arm=$1 out=$2 timing=$3 variant=${4:-$1}
-  local -a args
+  local -a args variant_args
   args=()
+  variant_args=()
+  if [[ ${KWFEX_FONT_INDICES:-0} == 1 ]]; then
+    variant_args=(--variant "$variant")
+  fi
   if [[ "$arm" == thunk ]]; then
     local preload="$PWD/$ft/host_dispatch.mjs"
     if [[ ${KWFEX_FONT_COMPOSITE:-0} == 1 ]]; then
@@ -29,7 +33,7 @@ run_arm() {
       --arm "$arm" --kernel inputs/c2/candidate-kernel64.wasm --bundle "$bundle" \
       --work "$RUNNER_TEMP/work" --out "$out" --upstream "$upstream" --timeout 600 \
       --pe font_probe.exe --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
-      --dso "dso/$variant/libfreetype.so.6" >"$out/$arm.log" 2>&1; then
+      --dso "dso/$variant/libfreetype.so.6" "${variant_args[@]}" >"$out/$arm.log" 2>&1; then
     tail -c 6000 "$out/$arm.log"
     return 1
   fi
@@ -42,9 +46,12 @@ if [[ ${KWFEX_FONT_INDICES:-0} == 1 ]]; then
     echo 'indices and composite experiments must run separately' >&2
     exit 1
   fi
+  # Refuse to mix a new run with old results, including after a failed arm.
+  mkdir -p results
+  mkdir results/indices || { echo 'results/indices already exists; use a fresh output directory' >&2; exit 1; }
   for order in ab ba; do
-    variants=(stock paged memo probe)
-    if [[ "$order" == ba ]]; then variants=(probe memo paged stock); fi
+    variants=(stock paged memo probe catalog)
+    if [[ "$order" == ba ]]; then variants=(catalog probe memo paged stock); fi
     out="results/indices/$order"
     for variant in "${variants[@]}"; do
       if [[ "$variant" == stock ]]; then
@@ -54,13 +61,13 @@ if [[ ${KWFEX_FONT_INDICES:-0} == 1 ]]; then
         run_arm thunk "$out/$variant" 0 "$variant" || failed=1
       fi
     done
-    for variant in paged memo probe; do
+    for variant in paged memo probe catalog; do
       if ! node "$tools/verify_wine_font.mjs" "$out/stock.log" "$out/$variant/thunk.log" | tee "$out/$variant-report.json"; then
         failed=1
       fi
     done
   done
-  if ! node "$tools/verify_indices.mjs" results/indices/{ab,ba} | tee results/indices/summary.json; then
+  if ! node "$tools/verify_indices.mjs" results/indices/{ab,ba} results/inputs.sha256 | tee results/indices/summary.json; then
     failed=1
   fi
   exit "$failed"

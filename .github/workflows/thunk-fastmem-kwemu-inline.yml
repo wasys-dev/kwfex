@@ -434,12 +434,12 @@ jobs:
           readelf -l "$dso/runtime/init" | grep -F '/lib64/ld-linux-x86-64.so.2'
           install -m644 "$font_ttf" "$dso/runtime/DejaVuSans.ttf"
           mkdir -p "$dso/runtime/dev"
-          sha256sum "$dso"/{stock,thunk,paged,memo,probe,stream}/libfreetype.so.6 "$dso"/runtime/{init,lib64/*,lib/x86_64-linux-gnu/*} \
+          sha256sum "$dso"/{stock,thunk,paged,memo,probe,catalog,stream}/libfreetype.so.6 "$dso"/runtime/{init,lib64/*,lib/x86_64-linux-gnu/*} \
             > results/ft-dso-inputs.txt
           package_ft_pair() {
             local label=$1 arm
             local -a providers=(stock thunk)
-            if [[ "$label" == index ]]; then providers=(stock paged memo probe); fi
+            if [[ "$label" == index ]]; then providers=(stock paged memo probe catalog); fi
             (cd "$dso/runtime" && sha256sum init DejaVuSans.ttf) > "results/ft-$label-elf.txt"
             if [[ "$label" == collection ]]; then
               providers+=(stream)
@@ -1219,7 +1219,7 @@ jobs:
                 KWFEX_INLINE_M2_FREETYPE_MODULE_PATH="$PWD/inputs/m2-freetype/m2_ft_real_w64.wasm"
                 KWFEX_INLINE_M2_FREETYPE_DISPATCH_PATH="$PWD/inputs/m2-freetype/ft_live_c2_dispatch.mjs")
             fi
-            if [[ "$image" == scopes-thunk || "$image" == index-paged || "$image" == index-memo || "$image" == index-probe ]]; then
+            if [[ "$image" == scopes-thunk || "$image" == index-paged || "$image" == index-memo || "$image" == index-probe || "$image" == index-catalog ]]; then
               args+=(KWFEX_FT_SCOPED=1)
             fi
             env "${args[@]}" timeout 240 node "$UNKERNEL/js/cli.ts" \
@@ -1232,7 +1232,7 @@ jobs:
             boot_ft "$stem"
           done
           boot_ft collection-stream
-          for provider in stock paged memo probe; do
+          for provider in stock paged memo probe catalog; do
             boot_ft "index-$provider"
           done
           for client in bench file example outline dso exec wine geometry settings flags loader collection scopes index advances; do
