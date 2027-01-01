@@ -32,8 +32,8 @@
 #if defined(M2_FT_INDEX_CACHE) && (!defined(M2_FT_FILE_CLIENT) || !defined(M2_FT_DSO_UNLOAD))
 #error "M2_FT_INDEX_CACHE requires the DSO file client"
 #endif
-#if defined(M2_FT_FAST_INDEX) && !defined(M2_FT_INDEX_CACHE)
-#error "M2_FT_FAST_INDEX requires M2_FT_INDEX_CACHE"
+#if defined(M2_FT_INDEX_MEMO) && !defined(M2_FT_INDEX_CACHE)
+#error "M2_FT_INDEX_MEMO requires M2_FT_INDEX_CACHE"
 #endif
 #ifdef M2_FT_DSO_UNLOAD
 #include <sched.h>
@@ -622,6 +622,18 @@ struct m2_charmap_pair {
 _Static_assert(sizeof(struct m2_charmap_pair) * M2_CHARMAP_PAGE_ENTRIES == 512,
 	       "KFT1 charmap page layout");
 
+#ifdef M2_FT_INDEX_MEMO
+enum { M2_INDEX_MEMO_SETS = 1024, M2_INDEX_MEMO_WAYS = 4 };
+struct m2_index_memo_entry {
+	uint32_t key; /* Unicode scalar + 1; zero denotes an empty way. */
+	uint32_t index; /* Zero is a cached, successful missing mapping. */
+};
+struct m2_index_memo {
+	struct m2_index_memo_entry sets[M2_INDEX_MEMO_SETS][M2_INDEX_MEMO_WAYS];
+};
+_Static_assert(sizeof(struct m2_index_memo) <= 32768, "bounded per-face index memo");
+#endif
+
 /* The active map is recorded when the face is published. A changed public
  * pointer or record cannot select a different private FreeType charmap. */
 struct m2_charmap_page {
@@ -637,14 +649,9 @@ struct m2_charmap_page {
 	int terminal;
 	int valid;
 #ifdef M2_FT_INDEX_CACHE
-	/* Scan history only; glyph results live exclusively in pairs[]. */
+	/* Sequential lookup history is independent of the enumeration cursor. */
 	uint32_t scan_last;
 	unsigned scan_run;
-#endif
-#ifdef M2_FT_FAST_INDEX
-	/* Derived only from the validated catalog or a successful map change. */
-	int active_index;
-	int records_contiguous;
 #endif
 };
 
@@ -683,6 +690,9 @@ struct m2_x86_transport {
 	int transform_failed;
 	struct m2_outline_receipt outline;
 	struct m2_charmap_page charmap;
+#ifdef M2_FT_INDEX_MEMO
+	struct m2_index_memo *index_memo;
+#endif
 #endif
 	struct m2_bitmap_meta_v1 meta;
 	uint32_t publish_calls;
@@ -708,21 +718,15 @@ static int m2_ft_context_owned(const struct m2_x86_transport *ctx);
 
 #ifdef M2_FT_FILE_CLIENT
 static int valid_charmap_identity(const struct m2_x86_transport *ctx);
-#ifdef M2_FT_FAST_INDEX
-static int valid_fast_charmap_identity(const struct m2_x86_transport *ctx);
-#endif
-static inline int valid_index_charmap(const struct m2_x86_transport *ctx)
-{
-#ifdef M2_FT_FAST_INDEX
-	return valid_fast_charmap_identity(ctx);
-#else
-	return valid_charmap_identity(ctx);
-#endif
-}
 #ifdef M2_FT_INDEX_CACHE
 static int m2_ft_index_page(struct m2_x86_transport *ctx, FT_Face face,
 			    uint32_t code, FT_UInt *index);
 static void m2_ft_index_record(struct m2_x86_transport *ctx, uint32_t code, FT_UInt index);
+#ifdef M2_FT_INDEX_MEMO
+static int m2_ft_index_memo_lookup(const struct m2_x86_transport *ctx,
+				   uint32_t code, FT_UInt *index);
+static void m2_ft_index_memo_store(struct m2_x86_transport *ctx, uint32_t code, FT_UInt index);
+#endif
 #endif
 
 static void clear_outline_receipt(struct m2_x86_transport *ctx)
@@ -928,7 +932,7 @@ static FT_Error m2_x86_transport_get_char_index(void *opaque, FT_Face face,
 		return FT_Err_Invalid_Face_Handle;
 #endif
 #ifdef M2_FT_FILE_CLIENT
-	if (ctx->public_library && !valid_index_charmap(ctx)) {
+	if (ctx->public_library && !valid_charmap_identity(ctx)) {
 #ifdef M2_FT_INDEX_CACHE
 		ctx->charmap.scan_run = 0;
 #endif
@@ -951,7 +955,17 @@ static FT_Error m2_x86_transport_get_char_index(void *opaque, FT_Face face,
 #ifdef M2_FT_INDEX_CACHE
 	if (ctx->public_library) {
 		FT_UInt cached = 0;
-		const int found = m2_ft_index_page(ctx, face, (uint32_t)char_code, &cached);
+		int found = 0;
+#ifdef M2_FT_INDEX_MEMO
+		found = m2_ft_index_memo_lookup(ctx, (uint32_t)char_code, &cached);
+#endif
+		if (!found) {
+			found = m2_ft_index_page(ctx, face, (uint32_t)char_code, &cached);
+#ifdef M2_FT_INDEX_MEMO
+			if (found > 0)
+				m2_ft_index_memo_store(ctx, (uint32_t)char_code, cached);
+#endif
+		}
 		if (found < 0) {
 			ctx->charmap.scan_run = 0;
 			++ctx->index_errors;
@@ -993,8 +1007,12 @@ static FT_Error m2_x86_transport_get_char_index(void *opaque, FT_Face face,
 		return FT_Err_Invalid_Character_Code;
 	}
 #ifdef M2_FT_INDEX_CACHE
-	if (ctx->public_library)
+	if (ctx->public_library) {
+#ifdef M2_FT_INDEX_MEMO
+		m2_ft_index_memo_store(ctx, (uint32_t)char_code, (FT_UInt)index);
+#endif
 		m2_ft_index_record(ctx, (uint32_t)char_code, (FT_UInt)index);
+	}
 #endif
 	*index_out = (FT_UInt)index;
 	ctx->last_stage = "complete_index";
@@ -1307,6 +1325,10 @@ struct m2_sfnt_tables {
 struct m2_x86_owned_face {
 	struct m2_x86_transport transport;
 	struct m2_x86_ft_binding binding;
+#ifdef M2_FT_INDEX_MEMO
+	/* Allocated with the owned face, never on a caller's stack. */
+	struct m2_index_memo index_memo;
+#endif
 	void *arena;
 	uint32_t status;
 	int bound;
@@ -1462,38 +1484,6 @@ static int valid_charmap_identity(const struct m2_x86_transport *ctx)
 	return ctx->face->charmap == ctx->charmap.map && valid_charmap_catalog(ctx);
 }
 
-#ifdef M2_FT_FAST_INDEX
-/* The open path validated every map's alignment, arena range and face and
- * captured the exact pointers and records. Check the public pointer array
- * against that snapshot before reading any of the saved records. This is
- * equivalent to the catalog walk while the fixed snapshot remains valid. */
-static int valid_fast_charmap_identity(const struct m2_x86_transport *ctx)
-{
-	const FT_FaceRec *face = ctx->face;
-	const struct m2_charmap_page *page = &ctx->charmap;
-	if (!face || face->num_glyphs != ctx->num_glyphs ||
-	    face->charmap != page->map || face->charmaps != page->maps ||
-	    face->num_charmaps != page->num_maps || page->num_maps < 0 ||
-	    page->num_maps > (FT_Int)M2_FREETYPE_MAX_CHARMAPS)
-		return 0;
-	if (page->map && (page->active_index < 0 || page->active_index >= page->num_maps ||
-			  page->identities[page->active_index] != page->map))
-		return 0;
-	if (!page->num_maps)
-		return !page->maps && !page->map;
-	if (!page->maps || memcmp(page->maps, page->identities,
-				  (size_t)page->num_maps * sizeof(page->identities[0])))
-		return 0;
-	if (page->records_contiguous)
-		return !memcmp(page->identities[0], page->records,
-			       (size_t)page->num_maps * sizeof(page->records[0]));
-	for (FT_Int i = 0; i < page->num_maps; ++i)
-		if (memcmp(page->identities[i], &page->records[i], sizeof(page->records[i])))
-			return 0;
-	return 1;
-}
-#endif
-
 /* The output parameter must not overwrite any live published object. */
 static int valid_char_index_output(const FT_UInt *index)
 {
@@ -1561,14 +1551,68 @@ static int fetch_charmap_page(struct m2_x86_owned_face *owned, uint32_t after, i
 static int m2_ft_unicode_code(const struct m2_x86_transport *ctx, uint32_t code)
 {
 	const struct m2_charmap_page *page = &ctx->charmap;
-#ifdef M2_FT_FAST_INDEX
-	const int map = page->active_index;
-#else
 	const int map = charmap_index(page, page->map);
-#endif
 	return map >= 0 && page->records[map].encoding == FT_ENCODING_UNICODE &&
 		code <= 0x10ffffu && !(code >= 0xd800u && code <= 0xdfffu);
 }
+
+#ifdef M2_FT_INDEX_MEMO
+/* Mix all code bits before selecting a set, so nearby codes and codes
+ * separated by powers of two do not systematically evict each other. */
+static uint32_t m2_ft_index_hash(uint32_t key)
+{
+	key ^= key >> 16;
+	key *= UINT32_C(0x7feb352d);
+	key ^= key >> 15;
+	key *= UINT32_C(0x846ca68b);
+	return key ^ (key >> 16);
+}
+
+/* Called only after the normal owner, face, size and charmap validation.
+ * Keys and results are private to this face and cleared on a map change. */
+static int m2_ft_index_memo_lookup(const struct m2_x86_transport *ctx,
+				   uint32_t code, FT_UInt *index)
+{
+	if (!ctx->index_memo || !m2_ft_unicode_code(ctx, code))
+		return 0;
+	const uint32_t key = code + 1u;
+	const uint32_t hash = m2_ft_index_hash(key);
+	const struct m2_index_memo_entry *set =
+		ctx->index_memo->sets[hash & (M2_INDEX_MEMO_SETS - 1u)];
+	for (unsigned i = 0; i < M2_INDEX_MEMO_WAYS; ++i) {
+		if (set[i].key != key)
+			continue;
+		if (ctx->num_glyphs <= 0 || set[i].index >= (FT_ULong)ctx->num_glyphs)
+			return -1;
+		*index = (FT_UInt)set[i].index;
+		return 1;
+	}
+	return 0;
+}
+
+static void m2_ft_index_memo_store(struct m2_x86_transport *ctx, uint32_t code, FT_UInt index)
+{
+	if (!ctx->index_memo || !m2_ft_unicode_code(ctx, code) || ctx->num_glyphs <= 0 ||
+	    (FT_ULong)index >= (FT_ULong)ctx->num_glyphs)
+		return;
+	const uint32_t key = code + 1u;
+	const uint32_t hash = m2_ft_index_hash(key);
+	struct m2_index_memo_entry *set = ctx->index_memo->sets[hash & (M2_INDEX_MEMO_SETS - 1u)];
+	struct m2_index_memo_entry *empty = NULL;
+	for (unsigned i = 0; i < M2_INDEX_MEMO_WAYS; ++i) {
+		if (set[i].key == key) {
+			set[i].index = index;
+			return;
+		}
+		if (!set[i].key && !empty)
+			empty = &set[i];
+	}
+	if (!empty)
+		empty = &set[(hash >> 10) & (M2_INDEX_MEMO_WAYS - 1u)];
+	empty->index = index;
+	empty->key = key;
+}
+#endif
 
 /* A non-first page covers only (after, last]. A terminal page also
  * proves absence above last. Gaps inside the covered range are missing
@@ -1744,13 +1788,14 @@ static FT_Error change_charmap(FT_Face face, FT_CharMap target, uint32_t encodin
 		return FT_Err_Invalid_CharMap_Handle;
 
 	page->map = selected;
-#ifdef M2_FT_FAST_INDEX
-	page->active_index = selected_index;
-#endif
 	page->valid = 0;
 #ifdef M2_FT_INDEX_CACHE
 	page->scan_run = 0;
 	page->scan_last = 0;
+#endif
+#ifdef M2_FT_INDEX_MEMO
+	if (ctx->index_memo)
+		memset(ctx->index_memo, 0, sizeof(*ctx->index_memo));
 #endif
 	/* Changing a charmap does not change the loaded glyph. Update only the
 	 * recorded pointer; all other bytes and outline arrays remain checked. */
@@ -2535,6 +2580,9 @@ FT_Error m2_ft_open_snapshot(FT_Library library, const FT_Byte *font,
 	struct m2_x86_transport *ctx = &owned->transport;
 	ctx->arena_va = (uint64_t)(uintptr_t)owned->arena;
 	ctx->status_out = &owned->status;
+#ifdef M2_FT_INDEX_MEMO
+	ctx->index_memo = &owned->index_memo;
+#endif
 	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_NEW_MEMORY_FACE, &owned->status);
 #ifdef M2_FT_FILE_CLIENT
 	if (face_index) {
@@ -2623,26 +2671,6 @@ FT_Error m2_ft_open_snapshot(FT_Library library, const FT_Byte *font,
 		ctx->charmap.identities[i] = published->charmaps[i];
 		memcpy(&ctx->charmap.records[i], published->charmaps[i], sizeof(FT_CharMapRec));
 	}
-#ifdef M2_FT_FAST_INDEX
-	struct m2_charmap_page *page = &ctx->charmap;
-	page->active_index = charmap_index(page, page->map);
-	/* Use one comparison only when every validated record is adjacent and
-	 * the complete span is inside the published arena. Otherwise retain
-	 * the per-record comparisons. */
-	if (page->num_maps > 0 &&
-	    contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, page->identities[0],
-			   (uint64_t)page->num_maps * sizeof(page->records[0]))) {
-		const uintptr_t first = (uintptr_t)page->identities[0];
-		page->records_contiguous = 1;
-		for (FT_Int i = 1; i < page->num_maps; ++i) {
-			const uintptr_t address = (uintptr_t)page->identities[i];
-			if (address < first || address - first != (size_t)i * sizeof(page->records[0])) {
-				page->records_contiguous = 0;
-				break;
-			}
-		}
-	}
-#endif
 #endif
 	FT_Error error = m2_x86_ft_bind(&owned->binding, published, 0, ctx,
 		m2_x86_transport_load_render, m2_x86_transport_set_size,
