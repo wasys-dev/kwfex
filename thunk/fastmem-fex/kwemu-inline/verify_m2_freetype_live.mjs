@@ -529,6 +529,38 @@ assert.equal(completedActions[147].doneFaceVa, dualPass.secondary_record);
 assert.deepEqual([8, 9, 10, 11, 143, 144].map((index) => completedActions[index].charCode),
   [65, 65, 66, 66, 67, 67]);
 
+// These fields are a separate witness; the original glyph hash remains unchanged.
+const objectFields = parseMarker('KWFEX_M2_FREETYPE_OBJECT_FIELDS ', 69);
+assert.deepEqual(objectFields.map(({ phase, code }) => [phase, code]),
+  [['initial', 65], ['primary', 65], ['secondary', 66],
+    ...nativeMulti.map(({ code }) => ['multi', code]),
+    ['cow', 66], ['secondary_after_primary_close', 67]]);
+const objectViews = new Map([
+  ['initial', guest], ['primary', dualGlyphs[0]], ['secondary', dualGlyphs[1]],
+  ['cow', cowChild], ['secondary_after_primary_close', dualGlyphs[2]],
+]);
+for (const fields of objectFields) {
+  const native = nativeMulti.find((item) => item.code === fields.code);
+  const view = fields.phase === 'multi'
+    ? guestMulti.find((item) => item.code === fields.code) : objectViews.get(fields.phase);
+  assert.ok(native && view, 'object field witness has no matching glyph');
+  assert.equal(fields.face_va, view.face_va, 'object witness read a different face');
+  assert.equal(fields.slot_va, view.slot_va, 'object witness read a different slot');
+  assert.equal(fields.slot_face_va, fields.face_va, 'slot points at another face');
+  assert.deepEqual(fields.face_fields, multiOracle.face_fields,
+    fields.phase + " glyph " + fields.code + " face fields differ from native");
+  assert.deepEqual(fields.slot_fields, native.slot_fields,
+    fields.phase + " glyph " + fields.code + " slot fields differ from native");
+  assert.equal(fields.slot_fields.face_matches, true);
+  assert.ok(fields.slot_fields.glyph_index > 0);
+}
+assert.notEqual(dualGlyphs[0].face_va, dualGlyphs[1].face_va,
+  'independent faces share a full view');
+assert.notEqual(objectFields[1].slot_face_va, dualGlyphs[1].face_va,
+  'primary slot links to the secondary face');
+assert.notEqual(objectFields[2].slot_face_va, dualGlyphs[0].face_va,
+  'secondary slot links to the primary face');
+
 const coldOutput = parseMarker('KWFEX_M2_FREETYPE_COLD_OUTPUT ')[0];
 assert.equal(coldOutput.fork_child, true);
 assert.equal(coldOutput.untouched_before_op2, true);
@@ -575,7 +607,7 @@ assert.equal(summary.kernelResolverFaults + summary.codePageGuardRejects, restar
 const summaryModuleSha256 = summaryLine.match(
   /^KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=([0-9a-f]{64}) /)?.[1];
 assert.equal(summaryModuleSha256,
-  'd8b40210b1a978b407ecf04d81fb76fe69cd1a2f74e537db9b224d6b06d1d453',
+  '627291f22041eb7ce781dcfcd93c708bfb0504b6cf9b93b7375e905dee2e725e',
   'live FreeType module differs from the pinned Z3 LP64 artifact');
 assert.ok(BigInt(summary.pageSliceReadCalls) > 0n);
 assert.ok(BigInt(summary.pageSliceWriteCalls) > 0n);
@@ -586,10 +618,10 @@ assert.equal(Number(summaryLine.match(/codeFlagDirectWriteViolations=(\d+)/)?.[1
 const report = {
   schema: 'kwfex-c2-m2-freetype-live-linux/v2',
   source: {
-    z3Head: '2a2df8a4d41761420431265c76a018079ec13e5c',
-    z3Run: '53133306973',
-    z3ArtifactId: '18398938926',
-    z3ArtifactSha256: 'b86dc4480a4d68cfb3bd8202deeaafbf00716de53ac70709e56e4ff05fba8ce9',
+    z3Head: '0a482bc4924f9959a09a2dc93cd261658c86ea6f',
+    z3Run: '53137730048',
+    z3ArtifactId: '18400948945',
+    z3ArtifactSha256: '72d9c0cd38a994ac0c38af66938984e06b4c5fb374aa753b016ef85d46d6e3bf',
     moduleSha256: summaryModuleSha256,
     freetypeVersion: oracle.freetype_version,
     fairStockX86FreetypeBaseline: 'pending_x86_ft_static',
@@ -616,6 +648,8 @@ const report = {
   },
   forkCow: { child: cowChild, parentUnchanged: true },
   simultaneousFaces: { ...dualPass, glyphs: dualGlyphs },
+  objectFields: { nativeFace: multiOracle.face_fields, observations: objectFields,
+    nativeSlots: nativeMulti.map(({ code, slot_fields }) => ({ code, ...slot_fields })) },
   forkColdOutput: coldOutput,
   newFaceInput: faceInputMeasurements,
   inputReadRestarts: readRestarts,
@@ -642,6 +676,8 @@ process.stdout.write(
   'KWFEX_M2_FREETYPE_PROTECT_VERIFY_PASS read_only_rejected=1 ro_mutated=0 code_flag_rejected=1 code_mutated=0 code_marker_retained=1 codeFlagDirectWriteViolations=0 liveLinuxIntegration=true\n');
 process.stdout.write(
   'KWFEX_M2_FREETYPE_DUAL_VERIFY_PASS separate_arenas=1 source_zeroed=1 native_glyph_parity=1 primary_unchanged=1 secondary_after_primary_close=1 both_closed=1 guest_slot_repair=false liveLinuxIntegration=true\n');
+process.stdout.write(
+  'KWFEX_M2_FREETYPE_OBJECT_FIELDS_VERIFY_PASS native_glyphs=64 slot_face_links=1 independent_faces=1 cow=1 liveLinuxIntegration=true\n');
 process.stdout.write(
   `KWFEX_M2_FREETYPE_BITMAP_REUSE_VERIFY_PASS glyphs=64 distinct_addresses=${bitmapStorage.size} reuses=${bitmapReuses} size_changes_on_reuse=${bitmapSizeChanges} published_bytes=${bitmapPublishedBytes} observed_capacity_bytes=${bitmapObservedCapacity} liveLinuxIntegration=true\n`);
 process.stdout.write(

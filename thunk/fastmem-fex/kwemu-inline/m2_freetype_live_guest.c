@@ -267,7 +267,8 @@ static int validate_published_slot(uint64_t arena_va, uint32_t arena_cap,
 	    face->available_sizes || face->charmaps || face->generic.data ||
 	    face->generic.finalizer || face->size || face->charmap || face->driver ||
 	    face->memory || face->stream || face->extensions || face->internal ||
-	    slot->library || slot->face || slot->next || slot->generic.data ||
+	    slot->library || slot->face != face || !slot->glyph_index ||
+	    slot->next || slot->generic.data ||
 	    slot->generic.finalizer || slot->subglyphs || slot->other || slot->internal ||
 	    (slot->outline.n_points > 0 &&
 	     (!contains_range(arena_va, arena_cap, slot->outline.points,
@@ -291,6 +292,32 @@ static int validate_published_slot(uint64_t arena_va, uint32_t arena_cap,
 	*face_out = face;
 	*slot_out = slot;
 	return 0;
+}
+
+/* Independent of the existing canonical glyph bytes and bitmap digest. */
+static void print_object_fields(const char *phase, uint32_t code,
+				const FT_FaceRec *face, const FT_GlyphSlotRec *slot)
+{
+	fprintf(stderr,
+		"KWFEX_M2_FREETYPE_OBJECT_FIELDS {\"phase\":\"%s\",\"code\":%u,"
+		"\"face_va\":\"0x%llx\",\"slot_va\":\"0x%llx\",\"slot_face_va\":\"0x%llx\","
+		"\"face_fields\":{\"num_faces\":%lld,\"face_index\":%lld,\"units_per_EM\":%u,"
+		"\"ascender\":%d,\"descender\":%d,\"height\":%d,\"max_advance_width\":%d,"
+		"\"underline_position\":%d,\"underline_thickness\":%d,"
+		"\"bbox\":{\"xMin\":%lld,\"yMin\":%lld,\"xMax\":%lld,\"yMax\":%lld}},"
+		"\"slot_fields\":{\"glyph_index\":%u,\"linear_hori_advance\":%lld,"
+		"\"linear_vert_advance\":%lld,\"face_matches\":%s}}\n",
+		phase, code, (unsigned long long)(uintptr_t)face,
+		(unsigned long long)(uintptr_t)slot,
+		(unsigned long long)(uintptr_t)slot->face,
+		(long long)face->num_faces, (long long)face->face_index,
+		(unsigned)face->units_per_EM, (int)face->ascender, (int)face->descender,
+		(int)face->height, (int)face->max_advance_width,
+		(int)face->underline_position, (int)face->underline_thickness,
+		(long long)face->bbox.xMin, (long long)face->bbox.yMin,
+		(long long)face->bbox.xMax, (long long)face->bbox.yMax,
+		(unsigned)slot->glyph_index, (long long)slot->linearHoriAdvance,
+		(long long)slot->linearVertAdvance, slot->face == face ? "true" : "false");
 }
 
 /* Read only the producer-published graph. The digest uses the same canonical
@@ -368,6 +395,8 @@ static int read_live_glyph(const struct m2_freetype_req_v1 *base,
 static void print_dual_glyph(const char *phase, uint32_t code,
 			     const struct m2_dual_glyph *glyph)
 {
+	print_object_fields(phase, code, (const FT_FaceRec *)(uintptr_t)glyph->face_va,
+			    (const FT_GlyphSlotRec *)(uintptr_t)glyph->slot_va);
 	fprintf(stderr,
 		"KWFEX_M2_FREETYPE_DUAL_GLYPH {\"phase\":\"%s\",\"code\":%u,"
 		"\"face_va\":\"0x%llx\",\"slot_va\":\"0x%llx\","
@@ -547,7 +576,7 @@ int main(void)
 	if (face->available_sizes || face->charmaps || face->generic.data ||
 	    face->generic.finalizer || face->size || face->charmap || face->driver ||
 	    face->memory || face->stream || face->extensions || face->internal ||
-	    slot->library || slot->face || slot->next || slot->generic.data ||
+	    slot->library || slot->face != face || slot->next || slot->generic.data ||
 	    slot->generic.finalizer || slot->subglyphs || slot->other || slot->internal)
 		return stop_with_error("mem0_pointer_escape", face_va, arena_va,
 				       font, arena);
@@ -589,6 +618,7 @@ int main(void)
 				       bitmap_meta.width, font, arena);
 	char bitmap_sha256[65];
 	digest_hex(slot->bitmap.buffer, bitmap_meta.byte_len, bitmap_sha256);
+	print_object_fields("initial", 'A', face, slot);
 
 	request.op = M2_FT_DONE_FACE;
 	status_out = UINT32_MAX;
@@ -695,6 +725,11 @@ int main(void)
 		(const struct FT_FaceRec_ *)(uintptr_t)second_probe.face_va;
 	const struct FT_GlyphSlotRec_ *second_full_slot =
 		(const struct FT_GlyphSlotRec_ *)(uintptr_t)second_probe.slot_va;
+	if (primary_face == second_full_face || primary_slot == second_full_slot ||
+	    primary_slot->face != primary_face || second_full_slot->face != second_full_face ||
+	    primary_slot->face == second_full_face || second_full_slot->face == primary_face)
+		return stop_with_error("dual_face_cross_link", second_probe.face_va,
+				       primary_probe.face_va, font, arena);
 	FT_FaceRec second_face_copy;
 	FT_GlyphSlotRec second_slot_copy;
 	memcpy(&second_face_copy, second_full_face, sizeof(second_face_copy));
@@ -762,7 +797,7 @@ int main(void)
 		    multi_face->generic.data || multi_face->generic.finalizer ||
 		    multi_face->size || multi_face->charmap || multi_face->driver ||
 		    multi_face->memory || multi_face->stream || multi_face->extensions ||
-		    multi_face->internal || multi_slot->library || multi_slot->face ||
+		    multi_face->internal || multi_slot->library || multi_slot->face != multi_face ||
 		    multi_slot->next || multi_slot->generic.data ||
 		    multi_slot->generic.finalizer || multi_slot->subglyphs ||
 		    multi_slot->other || multi_slot->internal) {
@@ -789,6 +824,7 @@ int main(void)
 		multi_face = primary_face;
 		multi_slot = primary_slot;
 		++cached_reads;
+		print_object_fields("multi", code, multi_face, multi_slot);
 		const uint32_t bitmap_bytes = multi_meta.byte_len;
 		const uint8_t *bitmap = multi_slot->bitmap.buffer;
 		const uint64_t bitmap_va = (uint64_t)(uintptr_t)bitmap;
@@ -965,6 +1001,7 @@ int main(void)
 		char child_sha256[65];
 		digest_hex(child_slot->bitmap.buffer, child_meta.byte_len,
 			   child_sha256);
+		print_object_fields("cow", 'B', child_face, child_slot);
 		fprintf(stderr,
 		"KWFEX_M2_FREETYPE_COW_CHILD {\"code\":66,\"arena_va\":\"0x%llx\",\"arena_cap\":%u,\"face_va\":\"0x%llx\",\"slot_va\":\"0x%llx\",\"family_va\":\"0x%llx\",\"style_va\":\"0x%llx\",\"metrics\":{\"width\":%lld,\"height\":%lld,\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},\"advance_x\":%lld,\"advance_y\":%lld,\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,\"bitmap_bytes\":%u,\"bitmap_sha256\":\"%s\",\"guest_slot_repair\":false,\"transparent_object_sharing\":true,\"cow_minor_fault_delta\":%ld,\"cow_fault_during_guest_write\":true,\"transparent_restart\":true}\n",
 			(unsigned long long)arena_va, child_cap,

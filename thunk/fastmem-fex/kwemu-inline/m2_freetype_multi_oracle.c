@@ -12,6 +12,21 @@ static void print_hex(const uint8_t *bytes, size_t length)
 		printf("%02x", (unsigned)bytes[i]);
 }
 
+static void print_face_fields(FT_Face face)
+{
+	printf("{\"num_faces\":%lld,\"face_index\":%lld,\"units_per_EM\":%u,"
+	       "\"ascender\":%d,\"descender\":%d,\"height\":%d,"
+	       "\"max_advance_width\":%d,\"underline_position\":%d,"
+	       "\"underline_thickness\":%d,\"bbox\":{\"xMin\":%lld,\"yMin\":%lld,"
+	       "\"xMax\":%lld,\"yMax\":%lld}}",
+	       (long long)face->num_faces, (long long)face->face_index,
+	       (unsigned)face->units_per_EM, (int)face->ascender,
+	       (int)face->descender, (int)face->height, (int)face->max_advance_width,
+	       (int)face->underline_position, (int)face->underline_thickness,
+	       (long long)face->bbox.xMin, (long long)face->bbox.yMin,
+	       (long long)face->bbox.xMax, (long long)face->bbox.yMax);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc != 3) {
@@ -46,9 +61,11 @@ int main(int argc, char **argv)
 		return 7;
 
 	printf("{\"freetype_version\":\"%d.%d.%d\",\"family_name\":\"%s\","
-	       "\"pixel_size\":%u,\"first_code\":33,\"glyph_count\":64,\"glyphs\":[\n",
+	       "\"pixel_size\":%u,\"first_code\":33,\"glyph_count\":64,\"face_fields\":",
 	       FREETYPE_MAJOR, FREETYPE_MINOR, FREETYPE_PATCH,
 	       face->family_name ? face->family_name : "", pixel_size);
+	print_face_fields(face);
+	printf(",\"glyphs\":[\n");
 	for (unsigned code = 0x21; code <= 0x60; ++code) {
 		if (FT_Load_Char(face, code, FT_LOAD_NO_BITMAP) != 0 ||
 		    FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL) != 0)
@@ -57,12 +74,15 @@ int main(int argc, char **argv)
 		const unsigned pitch = slot->bitmap.pitch < 0
 			? (unsigned)(-slot->bitmap.pitch) : (unsigned)slot->bitmap.pitch;
 		const size_t byte_length = (size_t)slot->bitmap.rows * pitch;
-		if (byte_length != 0 && !slot->bitmap.buffer)
+		if ((byte_length != 0 && !slot->bitmap.buffer) || slot->face != face ||
+		    slot->glyph_index == 0 || slot->glyph_index != FT_Get_Char_Index(face, code))
 			return 9;
 		printf("{\"code\":%u,\"metrics\":{\"width\":%lld,\"height\":%lld,"
 		       "\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,"
 		       "\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},"
 		       "\"advance_x\":%lld,\"advance_y\":%lld,"
+		       "\"slot_fields\":{\"glyph_index\":%u,\"linear_hori_advance\":%lld,"
+		       "\"linear_vert_advance\":%lld,\"face_matches\":true},"
 		       "\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,"
 		       "\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,"
 		       "\"bitmap_bytes\":%zu,\"bitmap_hex\":\"",
@@ -75,6 +95,8 @@ int main(int argc, char **argv)
 		       (long long)slot->metrics.vertBearingY,
 		       (long long)slot->metrics.vertAdvance,
 		       (long long)slot->advance.x, (long long)slot->advance.y,
+		       (unsigned)slot->glyph_index, (long long)slot->linearHoriAdvance,
+		       (long long)slot->linearVertAdvance,
 		       (unsigned)slot->bitmap.width, (unsigned)slot->bitmap.rows,
 		       (int)slot->bitmap.pitch, (int)slot->bitmap_left,
 		       (int)slot->bitmap_top, (unsigned)slot->bitmap.pixel_mode,
