@@ -123,6 +123,8 @@ if (cleartype) {
   assert(Number.isSafeInteger(h.slotLcdRenders) && h.slotLcdRenders > 0 &&
     Number.isSafeInteger(h.slotLcdVRenders) && h.slotLcdVRenders >= 0 && h.slotRenders > 0 &&
     h.slotLcdRenders + h.slotLcdVRenders === h.slotRenders, 'invalid ClearType slot renders');
+  assert(Number.isSafeInteger(h.peakFacesPerResident) && h.peakFacesPerResident >= 5,
+    'ClearType fixture must exercise at least five faces per resident');
 } else assert.equal(h.slotRenders, 0, 'unexpected slot render fallback');
 assert.equal(h.scopedResidents, h.residentInstanceCreates, 'process scoped residents');
 assert(h.residentInstanceCreates >= h.scopedAddressSpaces && h.scopedAddressSpaces >= 1,
@@ -149,7 +151,9 @@ assert.equal(h.shutdownFaces, openFaces, 'VM shutdown must release all remaining
 assert.equal(h.shutdownLibraries, openLibraries, 'VM shutdown must release all remaining libraries');
 assert.equal(h.shutdownFailures, 0, 'VM shutdown failures');
 console.log(JSON.stringify({ scope: 'Wine FreeType DSO', parity: true, image: thunk.image,
-  ...(cleartype ? { cleartype: { slotRenders: h.slotRenders, lcd: h.slotLcdRenders, lcdV: h.slotLcdVRenders } } : {}),
+  ...(cleartype ? { cleartype: { hash: thunk.image.ctHash, ink: thunk.image.ctInk, color: thunk.image.ctColor,
+    peakFacesPerResident: h.peakFacesPerResident, slotRenders: h.slotRenders,
+    lcd: h.slotLcdRenders, lcdV: h.slotLcdVRenders } } : {}),
   resources: {
     preShutdown: { clean: preShutdownClean, openFaces, openLibraries, activeResidents },
     residents: { created: h.residentInstanceCreates, reused: h.residentInstanceReuses,

@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  'b8f342990327c7d21a135e1a548c0e8a89e8c4d6fb810475e4bb5d311e93b5db';
+  '5f53167659ca7730718a4b568b4606cec6358f0f44bb1828f15ce6ab65643d42';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',
@@ -411,6 +411,7 @@ const m2FreeTypeCounters = {
   scopedAddressSpaces: 0,
   residentRetires: 0,
   residentPeak: 0,
+  peakFacesPerResident: 0,
   shutdownFaces: 0,
   shutdownLibraries: 0,
   shutdownFailures: 0,
@@ -484,6 +485,7 @@ const ftScoped = process.env.KWFEX_FT_SCOPED === '1';
 const ftResidents = new Map();
 const ftRoots = new Set();
 const ftRejections = new Map();
+const ftOpenFailures = new Set();
 const m2Bench = process.env.KWFEX_M2_BENCH_ONLY === "1";
 const dispatchKeys = new Map();
 const firstSuccessfulKeyByOp = new Map();
@@ -1481,12 +1483,13 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       entry.dispatcher.dispatch(request, { packedArgsVa: address(packedArgsVaValue) });
     const grownPages = (entry.privateMemory.buffer.byteLength - entry.initialBytes) / 65536;
     assert.ok(Number.isInteger(grownPages) && grownPages >= entry.growthPages &&
-      grownPages <= 64, 'M2 FreeType exceeded its bounded private heap growth');
+      grownPages <= 160, 'M2 FreeType exceeded its bounded private heap growth');
     m2FreeTypeCounters.privateGrowthPages += grownPages - entry.growthPages;
     entry.growthPages = grownPages;
     let status = result.status | 0;
     if (active.m2RawError !== 0)
       status = active.m2RawError;
+    const openStatus = status;
     const advanceResult = advanceQuery && result.accepted && active.m2RawError === 0 ? status : null;
     const nameResult = nameQuery && result.accepted && active.m2RawError === 0 ? status : null;
     if (active.m2PendingWrite !== null)
@@ -1562,6 +1565,18 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       m2FreeTypeCounters.resumedAttempts += entry.pendingRestart.attempts;
       entry.pendingRestart = null;
     }
+    if (newFace && !requiredPageFault && (openError || status !== 0 || !result.accepted)) {
+      // Report terminal failures without guest addresses. Deduplicate repeated
+      // font probes and bound diagnostic output during application startup.
+      const detail = { op: parsed.op, fontBytes: Number(requestView.getBigUint64(56, true)),
+        faces: entry.faces.size, growthPages: entry.growthPages, status: openStatus,
+        accepted: result.accepted };
+      const key = JSON.stringify(detail);
+      if (ftOpenFailures.size < 64 && !ftOpenFailures.has(key)) {
+        ftOpenFailures.add(key);
+        process.stderr.write('KWFEX_FT_OPEN_FAILURE ' + key + '\n');
+      }
+    }
     if (status === 0 && openError) {
       m2FreeTypeCounters.faceOpenErrors++;
       if (indexedFace) m2FreeTypeCounters.indexedFaceErrors++;
@@ -1576,6 +1591,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       'M2 FreeType published an invalid face or handle');
       assert.ok(!m2FreeTypeFaces.has(handle), 'M2 FreeType reused a live face handle');
       m2FreeTypeFaces.set(handle, face);
+      m2FreeTypeCounters.peakFacesPerResident = Math.max(
+        m2FreeTypeCounters.peakFacesPerResident, m2FreeTypeFaces.size);
       if (indexedFace) m2FreeTypeCounters.indexedFaceOpens++;
     }
     if (status === 0 && doneHandle !== null) m2FreeTypeFaces.delete(doneHandle);
