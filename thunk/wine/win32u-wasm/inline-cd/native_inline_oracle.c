@@ -3044,6 +3044,82 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 83u && req.num_rects == 1u) {
+    /* Exact 3x3 9-tap median filter oracle
+     * (matching median_3x3_32_bsc / op 92): preserves source alpha. */
+    const int w = req.dst.width, h = req.dst.height;
+    if (w <= 0 || h <= 0) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint32_t *cm = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        for (int x = 0; x < w; ++x) {
+          uint8_t vals[3][9];
+          int idx = 0;
+          for (int dy = -1; dy <= 1; ++dy) {
+            int sy = y + dy;
+            if (sy < 0) sy = 0; else if (sy >= h) sy = h - 1;
+            const uint32_t *sr = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)sy * req.src.stride);
+            for (int dx = -1; dx <= 1; ++dx) {
+              int sx = x + dx;
+              if (sx < 0) sx = 0; else if (sx >= w) sx = w - 1;
+              const uint32_t p = sr[sx];
+              vals[0][idx] = (uint8_t)(p & 0xffu);
+              vals[1][idx] = (uint8_t)((p >> 8) & 0xffu);
+              vals[2][idx] = (uint8_t)((p >> 16) & 0xffu);
+              ++idx;
+            }
+          }
+          uint32_t out = cm[x] & 0xff000000u;
+          for (int c = 0; c < 3; ++c) {
+            for (int i = 0; i < 9; ++i) {
+              for (int j = i + 1; j < 9; ++j) {
+                if (vals[c][j] < vals[c][i]) {
+                  const uint8_t t = vals[c][i];
+                  vals[c][i] = vals[c][j];
+                  vals[c][j] = t;
+                }
+              }
+            }
+            out |= ((uint32_t)vals[c][4] << (c * 8));
+          }
+          d32[x] = out;
+        }
+      }
+    }
+  }
+  else if (req.variant == 84u && req.num_rects == 1u) {
+    /* Exact universal 4-channel swizzle + const 0x00/0xff + inv_mask oracle
+     * (matching channel_swizzle_mask_32_bsc / op 93):
+     *   dst.red_mask=packed sel[0..3] bytes, dst.green_mask=inv_mask(0..15). */
+    const int w = req.dst.width, h = req.dst.height;
+    const uint32_t psel = req.dst.red_mask;
+    const uint32_t inv_mask = req.dst.green_mask;
+    const int sel[4] = {
+      (int)(psel & 0xffu), (int)((psel >> 8) & 0xffu),
+      (int)((psel >> 16) & 0xffu), (int)((psel >> 24) & 0xffu)
+    };
+    if (w <= 0 || h <= 0 || (inv_mask & ~0xfu) != 0u ||
+        sel[0] > 5 || sel[1] > 5 || sel[2] > 5 || sel[3] > 5) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t p = s32[x];
+          uint32_t out = 0u;
+          for (int c = 0; c < 4; ++c) {
+            uint32_t v = (sel[c] < 4) ? ((p >> (sel[c] * 8)) & 0xffu) : (sel[c] == 5 ? 0xffu : 0x00u);
+            if ((inv_mask >> c) & 1u) v ^= 0xffu;
+            out |= (v << (c * 8));
+          }
+          d32[x] = out;
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;

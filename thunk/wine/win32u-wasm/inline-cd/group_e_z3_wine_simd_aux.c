@@ -8966,7 +8966,9 @@ static int32_t mbv_stage_row_sc(
     if (n <= 0) return n < 0 ? n : 1;
     int32_t i = 0;
     for (; i + 16 <= n; i += 16) wasm_v128_store(out + i, back_load_v128(s_off + (uint64_t)i));
+    #pragma clang loop vectorize(disable) unroll(disable)
     for (; i + 4 <= n; i += 4) *(uint32_t *)(out + i) = back_load_u32(s_off + (uint64_t)i);
+    #pragma clang loop vectorize(disable) unroll(disable)
     for (; i < n; ++i) out[i] = (uint8_t)back_load_u8(s_off + (uint64_t)i);
     out += n;
     cur_va += (uint64_t)(uint32_t)n;
@@ -9026,18 +9028,20 @@ static int32_t motion_blur_vert_32_bsc(
             src_va + (uint64_t)((int64_t)sy * (int64_t)s_stride), x0, sw);
         if (rc != 0) return rc;
       }
-      int32_t slots[17];
+      uint32_t *rptrs[17];
+      #pragma clang loop vectorize(disable) unroll(disable)
       for (int32_t dy = -radius; dy <= radius; ++dy) {
         int32_t sy = y + dy;
         if (sy < 0) sy = 0;
         else if (sy >= h) sy = h - 1;
-        slots[dy + radius] = sy % k_win;
+        rptrs[dy + radius] = ring[sy % k_win];
       }
       int32_t x = 0;
       for (; x + 4 <= sw; x += 4) {
         v128_t sb = v_0, sg = v_0, sr = v_0;
+        #pragma clang loop vectorize(disable) unroll(disable)
         for (int32_t i = 0; i < k_win; ++i) {
-          const v128_t p = wasm_v128_load(&ring[slots[i]][x]);
+          const v128_t p = wasm_v128_load(&rptrs[i][x]);
           sb = wasm_i32x4_add(sb, wasm_v128_and(p, v_ff));
           sg = wasm_i32x4_add(sg, wasm_v128_and(wasm_u32x4_shr(p, 8), v_ff));
           sr = wasm_i32x4_add(sr, wasm_v128_and(wasm_u32x4_shr(p, 16), v_ff));
@@ -9045,7 +9049,7 @@ static int32_t motion_blur_vert_32_bsc(
         const v128_t ob = wasm_u32x4_min(wasm_u32x4_shr(wasm_i32x4_add(wasm_i32x4_mul(sb, v_recip), v_32768), 16), v_ff);
         const v128_t og = wasm_u32x4_min(wasm_u32x4_shr(wasm_i32x4_add(wasm_i32x4_mul(sg, v_recip), v_32768), 16), v_ff);
         const v128_t or_ = wasm_u32x4_min(wasm_u32x4_shr(wasm_i32x4_add(wasm_i32x4_mul(sr, v_recip), v_32768), 16), v_ff);
-        const v128_t cp = wasm_v128_load(&ring[slots[radius]][x]);
+        const v128_t cp = wasm_v128_load(&rptrs[radius][x]);
         wasm_v128_store(&out_row[x], wasm_v128_or(wasm_v128_and(cp, v_amask),
             wasm_v128_or(ob, wasm_v128_or(wasm_i32x4_shl(og, 8), wasm_i32x4_shl(or_, 16)))));
       }
@@ -9054,12 +9058,12 @@ static int32_t motion_blur_vert_32_bsc(
         uint32_t sb = 0u, sg = 0u, sr = 0u;
         #pragma clang loop vectorize(disable) unroll(disable)
         for (int32_t i = 0; i < k_win; ++i) {
-          const uint32_t p = ring[slots[i]][x];
+          const uint32_t p = rptrs[i][x];
           sb += p & 0xffu;
           sg += (p >> 8) & 0xffu;
           sr += (p >> 16) & 0xffu;
         }
-        out_row[x] = mbh_emit_px_scalar(sb, sg, sr, ring[slots[radius]][x], recip_q16);
+        out_row[x] = mbh_emit_px_scalar(sb, sg, sr, rptrs[radius][x], recip_q16);
       }
       uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride) + (uint64_t)(x0 * 4);
       const uint8_t *rp = (const uint8_t *)out_row;
@@ -9351,6 +9355,193 @@ static int32_t posterize_threshold_32_bsc(
       for (; k < px; ++k) {
         const uint64_t off = (uint64_t)(k * 4);
         back_store_u32(d_off + off, posterize_thresh_px_scalar(back_load_u32(s_off + off), mode, uparam, step_q16));
+      }
+      d_va += (uint64_t)(uint32_t)(px * 4);
+      s_va += (uint64_t)(uint32_t)(px * 4);
+      rem -= px;
+    }
+  }
+  return 0;
+}
+
+#define MED3X3_CAS(a, b) do { \
+  const v128_t _mn = wasm_u8x16_min((a), (b)); \
+  (b) = wasm_u8x16_max((a), (b)); \
+  (a) = _mn; \
+} while (0)
+
+/* Direct2D / image-editor branchless 3x3 9-tap sorting-network median filter:
+ * Reuses blur_stage_row_sc 3-row rolling ring, 19-CAS Bose-Nelson/Paeth network
+ * in pure 4-px v128 u8x16.min/max SIMD, preserves alpha, ZERO .rodata/extract/replace_lane. */
+__attribute__((noinline))
+static int32_t median_3x3_32_bsc(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src_va, int32_t s_stride,
+    int32_t w, int32_t h,
+    gva_batch_span_cache_t *bsc) {
+  if (w <= 0 || h <= 0 || (int64_t)w > (INT32_MAX / 4) ||
+      (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2;
+  const int32_t rb = w * 4;
+  int32_t prc = batch_preflight_w(bsc, dst_va, rb, h, d_stride);
+  if (prc < 0) return prc;
+  prc = batch_preflight_r(bsc, src_va, rb, h, s_stride);
+  if (prc < 0) return prc;
+  if (bgra_ranges_overlap(dst_va, d_stride, rb, h, src_va, s_stride, rb, h)) return 1;
+
+  gva_span_cache_t d_sc, s_sc;
+  gva_sc_init_bsc(&d_sc, dst_va, rb, h, d_stride, bsc);
+  gva_sc_init_bsc(&s_sc, src_va, rb, h, s_stride, bsc);
+
+  enum { MD_STRIP = 256, MD_CAP = 264 };
+  _Alignas(16) uint32_t ring[3][MD_CAP];
+  _Alignas(16) uint32_t out_row[MD_CAP];
+  const v128_t v_amask = wasm_i32x4_splat((int32_t)0xff000000u);
+
+  for (int32_t x0 = 0; x0 < w; x0 += MD_STRIP) {
+    const int32_t sw = (w - x0) < MD_STRIP ? (w - x0) : MD_STRIP;
+    const int32_t pre_h = h < 2 ? h : 2;
+    for (int32_t py = 0; py < pre_h; ++py) {
+      const int32_t rc = blur_stage_row_sc(&s_sc, ring[py],
+          src_va + (uint64_t)((int64_t)py * (int64_t)s_stride), w, x0, sw);
+      if (rc != 0) return rc;
+    }
+    for (int32_t y = 0; y < h; ++y) {
+      const uint32_t *rt = ring[(y > 0 ? y - 1 : 0) % 3];
+      const uint32_t *rm = ring[y % 3];
+      const uint32_t *rb_ = ring[(y + 1 < h ? y + 1 : h - 1) % 3];
+      for (int32_t x = 0; x < sw; x += 4) {
+        v128_t p0 = wasm_v128_load(&rt[x]);
+        v128_t p1 = wasm_v128_load(&rt[x + 1]);
+        v128_t p2 = wasm_v128_load(&rt[x + 2]);
+        v128_t p3 = wasm_v128_load(&rm[x]);
+        v128_t p4 = wasm_v128_load(&rm[x + 1]);
+        v128_t p5 = wasm_v128_load(&rm[x + 2]);
+        v128_t p6 = wasm_v128_load(&rb_[x]);
+        v128_t p7 = wasm_v128_load(&rb_[x + 1]);
+        v128_t p8 = wasm_v128_load(&rb_[x + 2]);
+        const v128_t cp = p4;
+        MED3X3_CAS(p1, p2); MED3X3_CAS(p4, p5); MED3X3_CAS(p7, p8);
+        MED3X3_CAS(p0, p1); MED3X3_CAS(p3, p4); MED3X3_CAS(p6, p7);
+        MED3X3_CAS(p1, p2); MED3X3_CAS(p4, p5); MED3X3_CAS(p7, p8);
+        MED3X3_CAS(p0, p3); MED3X3_CAS(p5, p8); MED3X3_CAS(p4, p7);
+        MED3X3_CAS(p3, p6); MED3X3_CAS(p1, p4); MED3X3_CAS(p2, p5);
+        MED3X3_CAS(p4, p7); MED3X3_CAS(p4, p2); MED3X3_CAS(p6, p4);
+        MED3X3_CAS(p4, p2);
+        wasm_v128_store(&out_row[x], wasm_v128_bitselect(cp, p4, v_amask));
+      }
+      uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride) + (uint64_t)(x0 * 4);
+      const uint8_t *rp = (const uint8_t *)out_row;
+      int32_t rem = sw * 4;
+      while (rem > 0) {
+        uint64_t d_off = 0;
+        const int32_t n = gva_sc_write(&d_sc, d_va, rem, &d_off);
+        if (n <= 0) return n < 0 ? n : 1;
+        int32_t i = 0;
+        for (; i + 16 <= n; i += 16) back_store_v128(d_off + (uint64_t)i, wasm_v128_load(rp + i));
+        for (; i + 4 <= n; i += 4) back_store_u32(d_off + (uint64_t)i, *(const uint32_t *)(rp + i));
+        for (; i < n; ++i) back_store_u8(d_off + (uint64_t)i, rp[i]);
+        rp += n;
+        d_va += (uint64_t)(uint32_t)n;
+        rem -= n;
+      }
+      if (y + 2 < h) {
+        const int32_t rc = blur_stage_row_sc(&s_sc, ring[(y + 2) % 3],
+            src_va + (uint64_t)((int64_t)(y + 2) * (int64_t)s_stride), w, x0, sw);
+        if (rc != 0) return rc;
+      }
+    }
+  }
+  return 0;
+}
+#undef MED3X3_CAS
+
+__attribute__((noinline))
+static uint32_t ch_swiz_px_scalar(uint32_t p, int32_t s0, int32_t s1, int32_t s2, int32_t s3, uint32_t inv_mask) {
+  const int32_t sel[4] = { s0, s1, s2, s3 };
+  volatile uint32_t out = 0u;
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t c = 0; c < 4; ++c) {
+    uint32_t v = (sel[c] < 4) ? ((p >> (sel[c] * 8)) & 0xffu) : (sel[c] == 5 ? 0xffu : 0x00u);
+    if ((inv_mask >> c) & 1u) v ^= 0xffu;
+    out |= (v << (c * 8));
+  }
+  return out;
+}
+
+/* Universal 4-channel swizzle + const 0x00/0xff + per-channel bitwise invert:
+ * sel[0..3] in 0..5 (0=B,1=G,2=R,3=A,4=0x00,5=0xff), inv_mask=bits 0..3.
+ * Pure 4-px v128 i8x16.swizzle + v128.or + v128.xor, alias-safe in-place, ZERO .rodata. */
+__attribute__((noinline))
+static int32_t channel_swizzle_mask_32_bsc(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src_va, int32_t s_stride,
+    int32_t w, int32_t h,
+    int32_t s0, int32_t s1, int32_t s2, int32_t s3, uint32_t inv_mask,
+    gva_batch_span_cache_t *bsc) {
+  if (w <= 0 || h <= 0 || (int64_t)w > (INT32_MAX / 4) ||
+      (d_stride & 3) != 0 || (s_stride & 3) != 0 ||
+      s0 < 0 || s0 > 5 || s1 < 0 || s1 > 5 ||
+      s2 < 0 || s2 > 5 || s3 < 0 || s3 > 5 ||
+      (inv_mask & ~0xfu) != 0u) return 2;
+  const int32_t rb = w * 4;
+  const int32_t same = (dst_va == src_va && d_stride == s_stride);
+  int32_t prc = batch_preflight_w(bsc, dst_va, rb, h, d_stride);
+  if (prc < 0) return prc;
+  if (!same) {
+    prc = batch_preflight_r(bsc, src_va, rb, h, s_stride);
+    if (prc < 0) return prc;
+    if (bgra_ranges_overlap(dst_va, d_stride, rb, h, src_va, s_stride, rb, h)) return 1;
+  }
+
+  const int32_t sel[4] = { s0, s1, s2, s3 };
+  uint32_t base_idx = 0u, or_mask = 0u, xor_mask = 0u;
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t c = 0; c < 4; ++c) {
+    const uint32_t idx_b = (sel[c] < 4) ? (uint32_t)sel[c] : 0x80u;
+    base_idx |= (idx_b << (c * 8));
+    if (sel[c] == 5) or_mask |= (0xffu << (c * 8));
+    if ((inv_mask >> c) & 1u) xor_mask |= (0xffu << (c * 8));
+  }
+  const v128_t v_048c = wasm_i32x4_make(0x00000000, 0x04040404, 0x08080808, 0x0c0c0c0c);
+  const v128_t v_idx = wasm_i32x4_add(wasm_i32x4_splat((int32_t)base_idx), v_048c);
+  const v128_t v_or = wasm_i32x4_splat((int32_t)or_mask);
+  const v128_t v_xor = wasm_i32x4_splat((int32_t)xor_mask);
+
+  const int32_t is_contig = (d_stride == rb && s_stride == rb && (int64_t)rb * (int64_t)h <= INT32_MAX);
+  const int32_t rows = is_contig ? 1 : h;
+  const int32_t row_px = is_contig ? (w * h) : w;
+  gva_span_cache_t d_sc, s_sc;
+  gva_sc_init_bsc(&d_sc, dst_va, row_px * 4, rows, d_stride, bsc);
+  gva_sc_init_bsc(&s_sc, src_va, row_px * 4, rows, s_stride, bsc);
+
+  for (int32_t y = 0; y < rows; ++y) {
+    uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem = row_px;
+    while (rem > 0) {
+      uint64_t d_off = 0, s_off = 0;
+      int32_t n = 0;
+      if (same) {
+        n = gva_sc_write(&d_sc, d_va, rem * 4, &d_off);
+        s_off = d_off;
+      } else {
+        uint64_t aoffs[2];
+        n = gva_sc_rw(&d_sc, &s_sc, d_va, s_va, rem * 4, aoffs);
+        d_off = aoffs[0]; s_off = aoffs[1];
+      }
+      if (n < 0) return n;
+      const int32_t px = n >> 2;
+      if (px <= 0) return 1;
+      int32_t k = 0;
+      for (; k + 4 <= px; k += 4) {
+        const uint64_t off = (uint64_t)(k * 4);
+        const v128_t sv = back_load_v128(s_off + off);
+        back_store_v128(d_off + off, wasm_v128_xor(wasm_v128_or(wasm_i8x16_swizzle(sv, v_idx), v_or), v_xor));
+      }
+      #pragma clang loop vectorize(disable) unroll(disable)
+      for (; k < px; ++k) {
+        const uint64_t off = (uint64_t)(k * 4);
+        back_store_u32(d_off + off, ch_swiz_px_scalar(back_load_u32(s_off + off), s0, s1, s2, s3, inv_mask));
       }
       d_va += (uint64_t)(uint32_t)(px * 4);
       s_va += (uint64_t)(uint32_t)(px * 4);
@@ -16351,6 +16542,10 @@ static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128], gva_batch_span_cac
       return emboss_relief_32_bsc(dst, d_str, src, s_str, w, h, a0, a1, bsc);
     case KWFEX_DIBDRV_OP_EXT_POSTERIZE_THRESH_32:
       return posterize_threshold_32_bsc(dst, d_str, src, s_str, w, h, a0, a1, bsc);
+    case KWFEX_DIBDRV_OP_EXT_MEDIAN_3X3_32:
+      return median_3x3_32_bsc(dst, d_str, src, s_str, w, h, bsc);
+    case KWFEX_DIBDRV_OP_EXT_CHANNEL_SWIZZLE_32:
+      return channel_swizzle_mask_32_bsc(dst, d_str, src, s_str, w, h, a0, a1, a2, a3, (uint32_t)a4, bsc);
     default:
       return KWFEX_Z3E_RC_REJECT_FALLBK;
   }
