@@ -83,6 +83,10 @@ static_assert(sizeof(ft_real_slot_lp64) == 88u, "ft_real_slot_lp64 == 88");
 #define KWFEX_FT_MAX_FONT_BYTES (1024u * 1024u)
 static constexpr uint32_t KWFEX_FT_MAX_FACES = 4u;
 static constexpr uint32_t KWFEX_FT_MAX_ARENAS = 8u;
+struct ft_guest_buffer_t { uint64_t va; uint32_t cap; };
+struct ft_outline_buffers_t {
+  ft_guest_buffer_t points, tags, contours;
+};
 struct ft_lmm_arena_ctx_t {
   uint64_t base_va;
   uint32_t cap;
@@ -93,6 +97,12 @@ struct ft_lmm_arena_ctx_t {
   uint64_t pub_slot_va;
   uint64_t pub_fam_va;
   uint64_t pub_sty_va;
+  /* Two banks retain the last published image while the next is written.
+   * Addresses and capacities are logical only, never physical grants. */
+  ft_guest_buffer_t bitmaps[2];
+  ft_outline_buffers_t outlines[2];
+  uint32_t next_bitmap;
+  uint32_t next_outline;
 };
 
 struct ft_priv_face_wrap_t {
@@ -151,6 +161,22 @@ static inline uint64_t lmm_reserve(ft_lmm_plan_t *plan, uint32_t bytes) {
   const uint64_t va = plan->base_va + plan->top;
   plan->top += static_cast<uint32_t>(aligned);
   plan->allocs++;
+  return va;
+}
+/* Grow geometrically within the bump arena. Old allocations remain in the
+ * arena, so total growth per bank is bounded by the largest requested size.
+ * The caller commits the returned descriptor only after successful writes. */
+static inline uint64_t lmm_buffer(
+    ft_lmm_plan_t *plan, ft_guest_buffer_t *buf, uint32_t bytes) {
+  if (!bytes) return 0u;
+  if (buf->va && buf->cap >= bytes) return buf->va;
+  uint64_t cap = buf->cap ? buf->cap : 16u;
+  while (cap < bytes) cap *= 2u;
+  const uint64_t exact = (static_cast<uint64_t>(bytes) + 15u) & ~uint64_t(15u);
+  if (cap > UINT32_MAX || plan->top > plan->cap || cap > plan->cap - plan->top) cap = exact;
+  if (cap > UINT32_MAX) return 0u;
+  const uint64_t va = lmm_reserve(plan, static_cast<uint32_t>(cap));
+  if (va) { buf->va = va; buf->cap = static_cast<uint32_t>(cap); }
   return va;
 }
 static inline void lmm_commit(const ft_lmm_plan_t *plan) {
@@ -290,10 +316,14 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   const uint64_t pub_slot_va = plan.ctx->pub_slot_va ? plan.ctx->pub_slot_va : lmm_reserve(&plan, sizeof(FT_GlyphSlotRec));
   const uint64_t fam_va = plan.ctx->pub_fam_va ? plan.ctx->pub_fam_va : lmm_reserve(&plan, 128u);
   const uint64_t sty_va = plan.ctx->pub_sty_va ? plan.ctx->pub_sty_va : lmm_reserve(&plan, 128u);
-  const uint64_t pts_va = n_pts ? lmm_reserve(&plan, n_pts * static_cast<uint32_t>(sizeof(FT_Vector))) : 0u;
-  const uint64_t tags_va = n_pts ? lmm_reserve(&plan, n_pts) : 0u;
-  const uint64_t cnts_va = n_cnt ? lmm_reserve(&plan, n_cnt * 2u) : 0u;
-  const uint64_t bmp_va = bmp_bytes ? lmm_reserve(&plan, bmp_bytes) : 0u;
+  const uint32_t oi = plan.ctx->next_outline;
+  const uint32_t bi = plan.ctx->next_bitmap;
+  ft_outline_buffers_t outline_buf = plan.ctx->outlines[oi];
+  ft_guest_buffer_t bitmap_buf = plan.ctx->bitmaps[bi];
+  const uint64_t pts_va = lmm_buffer(&plan, &outline_buf.points, n_pts * static_cast<uint32_t>(sizeof(FT_Vector)));
+  const uint64_t tags_va = lmm_buffer(&plan, &outline_buf.tags, n_pts);
+  const uint64_t cnts_va = lmm_buffer(&plan, &outline_buf.contours, n_cnt * 2u);
+  const uint64_t bmp_va = lmm_buffer(&plan, &bitmap_buf, bmp_bytes);
   if (!pub_face_va || !pub_slot_va || !fam_va || !sty_va ||
       (n_pts && (!pts_va || !tags_va)) || (n_cnt && !cnts_va) ||
       (bmp_bytes && !bmp_va)) {
@@ -367,6 +397,14 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   plan.ctx->pub_slot_va = pub_slot_va;
   plan.ctx->pub_fam_va = fam_va;
   plan.ctx->pub_sty_va = sty_va;
+  if (n_pts || n_cnt) {
+    plan.ctx->outlines[oi] = outline_buf;
+    plan.ctx->next_outline = oi ^ 1u;
+  }
+  if (bmp_bytes) {
+    plan.ctx->bitmaps[bi] = bitmap_buf;
+    plan.ctx->next_bitmap = bi ^ 1u;
+  }
   return 0;
 #else
   (void)face_handle; (void)pixel_size; (void)char_code;
@@ -754,7 +792,10 @@ extern "C" int32_t m2r_render_glyph_publish(
   int32_t rc = bitmap_output_bytes(&s->bitmap, &byte_len);
   if (rc != 0) return rc;
   ft_lmm_plan_t plan = lmm_plan(fw, lmm_arena_va, lmm_arena_cap);
-  const uint64_t buf_va = byte_len ? lmm_reserve(&plan, byte_len) : 0u;
+  if (!plan.ctx) return -KWFEX_GVA_ST_OVERFLOW;
+  const uint32_t bi = plan.ctx->next_bitmap;
+  ft_guest_buffer_t bitmap_buf = plan.ctx->bitmaps[bi];
+  const uint64_t buf_va = lmm_buffer(&plan, &bitmap_buf, byte_len);
   if (byte_len && !buf_va) return -KWFEX_GVA_ST_OVERFLOW;
 
   /* Preflight the bitmap, metadata and live slot before any guest writes. */
@@ -793,7 +834,11 @@ extern "C" int32_t m2r_render_glyph_publish(
   meta.byte_len = byte_len;
   meta.pad = 0u;
   if ((rc = kwfex_tg_write_struct_checked(out_bmp_meta_va, &meta, sizeof(meta))) != 0) return rc;
-  if (byte_len) lmm_commit(&plan);
+  if (byte_len) {
+    lmm_commit(&plan);
+    plan.ctx->bitmaps[bi] = bitmap_buf;
+    plan.ctx->next_bitmap = bi ^ 1u;
+  }
   return 0;
 }
 

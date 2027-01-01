@@ -834,6 +834,28 @@ if (w64Path) {
     ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 200n, VA_C + 208n) === 0,
       "wasm64 return to original arena");
     assertStable();
+    const cycleGlyphs = [65, 103, 87, 64];
+    const cycle = () => {
+      for (const code of cycleGlyphs) {
+        ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, code, VA_SEQ, SEQ_CAP, VA_C + 200n, VA_C + 208n) === 0 &&
+           w64Ex.m2r_render_glyph_publish(fH2, oracle.pixel_size, code, VA_SEQ, SEQ_CAP, VA_C + 240n) === 0,
+          `wasm64 alternating full/render publication for ${code}`);
+      }
+    };
+    /* Warm both banks for every size, then prove repeated publication does
+     * not advance the arena or allocate additional guest buffers. */
+    cycle();
+    cycle();
+    const boundedUsed = w64Ex.m2r_lmm_arena_used();
+    const boundedAllocs = w64Ex.m2r_lmm_alloc_count();
+    for (let round = 0; round < 24; round++) {
+      cycle();
+      ok(w64Ex.m2r_lmm_arena_used() === boundedUsed && w64Ex.m2r_lmm_alloc_count() === boundedAllocs,
+        "wasm64 repeated full/render publication has bounded arena usage");
+    }
+    ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 200n, VA_C + 208n) === 0,
+      "wasm64 restore glyph A in stable slot");
+    assertStable();
     const slA = readSlotBmp(seqSlotVa);
     const lenA = slA.rows * Math.abs(slA.pitch);
     const bmpSnapA = Buffer.from(readFn(slA.buffer, lenA));
