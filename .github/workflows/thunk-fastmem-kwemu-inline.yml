@@ -565,6 +565,15 @@ jobs:
             mknod -m 600 dev/console c 5 1
             find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
           ' > "$RUNNER_TEMP/init-m2-freetype-live.cpio")
+          gcc -O2 -Wall -Wextra -Werror -fno-pie -DM2_FT_SINGLE_PUBLISH=1 \
+            -I vendor/pr96/thunk/fastmem-fex/mm \
+            -I "$z3_examples/ft_real_config" -I "$ft_root/include" \
+            -c "$ft_dir/m2_freetype_live_guest.c" -o "$RUNNER_TEMP/single_guest.o"
+          gcc -static -no-pie "$RUNNER_TEMP"/{single_guest,x86_consumer,x86_load}.o -o "$guest_app/init"
+          (cd "$guest_app" && fakeroot bash -euo pipefail -c '
+            mknod -m 600 dev/console c 5 1
+            find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+          ' > "$RUNNER_TEMP/init-m2-freetype-single.cpio")
           sha256sum "$font_ttf" inputs/m2-freetype/m2_ft_real_w64.wasm \
             inputs/m2-freetype/ft_live_c2_dispatch.mjs \
             results/m2-freetype-native-oracle.json \
@@ -960,38 +969,57 @@ jobs:
           # Use the pinned wasm64 artifact for this direct-layout witness:
           # Z3's publish_full_x86_slot implementation is intentionally
           # wasm64-only because it emits the native LP64 FreeType records.
-          log=results/m2-freetype-live
-          NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
-          KWFEX_INLINE_MODE=d \
-          KWFEX_INLINE_REUSE_INSTANCE=1 \
-          KWFEX_INLINE_PROFILE=up64 \
-          KWFEX_INLINE_MODULE_PATH="$PWD/results/pr92_mode_d-up64.wasm" \
-          KWFEX_INLINE_M2_FREETYPE_MODULE_PATH="$PWD/inputs/m2-freetype/m2_ft_real_w64.wasm" \
-          KWFEX_INLINE_M2_FREETYPE_DISPATCH_PATH="$PWD/inputs/m2-freetype/ft_live_c2_dispatch.mjs" \
-          timeout 240 node "$UNKERNEL/js/cli.ts" \
-            --kernel "$OUT/up/kernel64.wasm" --cpus 1 \
-            --initrd "$RUNNER_TEMP/init-m2-freetype-live.cpio" \
-            --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
-            </dev/null >"$log.out" 2>"$log.err" || {
-              tail -n 120 "$log.out" "$log.err"
-              exit 1
-            }
-          cat "$log.err" >> "$log.out"
-          grep -F 'KWFEX_M2_FREETYPE_GUEST_PASS ' "$log.out"
-          grep -F 'KWFEX_M2_FREETYPE_MULTI_PASS ' "$log.out"
-          grep -F 'KWFEX_M2_FREETYPE_THUNK_PASS ' "$log.out"
-          grep -F 'KWFEX_M2_FREETYPE_DUAL_PASS ' "$log.out"
-          grep -F 'KWFEX_M2_FREETYPE_COW_PASS child_code=66 parent_face_slot_bitmap_unchanged=1 parent_size_unchanged=1 linux_cow_store_resumed=1 cow_fault_during_guest_write=1 ' "$log.out"
-          grep -F 'KWFEX_M2_FREETYPE_PROTECT_PASS ro_rejected=1 ro_child_sigsegv=1 ro_mutated=0 code_flag_rejected=1 code_mutated=0 code_result_before=17 code_result_after=17 ' "$log.out"
-          grep -F 'KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 ' "$log.out"
-          grep -F 'kernel exited: halt (code 0)' "$log.out"
-          node thunk/fastmem-fex/kwemu-inline/verify_m2_freetype_live.mjs \
-            results/m2-freetype-native-oracle.json \
-            results/m2-freetype-multi-native-oracle.json "$log.out" \
-            results/m2-freetype-live.json |
-            tee results/m2-freetype-live-summary.txt
-          cat results/m2-freetype-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          for stem in live single single-ba live-ba; do
+            image="${stem%-ba}"
+            mode=publish_render
+            if [[ "$image" == single ]]; then mode=single_publish; fi
+            log="results/m2-freetype-$stem"
+            NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+            KWFEX_INLINE_MODE=d \
+            KWFEX_INLINE_REUSE_INSTANCE=1 \
+            KWFEX_INLINE_PROFILE=up64 \
+            KWFEX_INLINE_MODULE_PATH="$PWD/results/pr92_mode_d-up64.wasm" \
+            KWFEX_INLINE_M2_FREETYPE_MODULE_PATH="$PWD/inputs/m2-freetype/m2_ft_real_w64.wasm" \
+            KWFEX_INLINE_M2_FREETYPE_DISPATCH_PATH="$PWD/inputs/m2-freetype/ft_live_c2_dispatch.mjs" \
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$OUT/up/kernel64.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-m2-freetype-$image.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$log.out" 2>"$log.err" || {
+                tail -n 120 "$log.out" "$log.err"
+                exit 1
+              }
+            cat "$log.err" >> "$log.out"
+            grep -F 'KWFEX_M2_FREETYPE_GUEST_PASS ' "$log.out"
+            grep -F 'KWFEX_M2_FREETYPE_MULTI_PASS ' "$log.out"
+            grep -F 'KWFEX_M2_FREETYPE_THUNK_PASS ' "$log.out"
+            grep -F 'KWFEX_M2_FREETYPE_DUAL_PASS ' "$log.out"
+            grep -F 'KWFEX_M2_FREETYPE_COW_PASS child_code=66 parent_face_slot_bitmap_unchanged=1 parent_size_unchanged=1 linux_cow_store_resumed=1 cow_fault_during_guest_write=1 ' "$log.out"
+            grep -F 'KWFEX_M2_FREETYPE_PROTECT_PASS ro_rejected=1 ro_child_sigsegv=1 ro_mutated=0 code_flag_rejected=1 code_mutated=0 code_result_before=17 code_result_after=17 ' "$log.out"
+            grep -F 'KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 ' "$log.out"
+            grep -F 'kernel exited: halt (code 0)' "$log.out"
+            M2_EXPECT_LOAD_MODE="$mode" node thunk/fastmem-fex/kwemu-inline/verify_m2_freetype_live.mjs \
+              results/m2-freetype-native-oracle.json \
+              results/m2-freetype-multi-native-oracle.json "$log.out" \
+              "$log.json" |
+              tee "$log-summary.txt"
+            cat "$log-summary.txt" >> "$GITHUB_STEP_SUMMARY"
+          done
+          node --input-type=module <<'JS' | tee results/ft-load-pairs.json
+          import { readFileSync } from "node:fs";
+          import assert from "node:assert/strict";
+          const reports = ["live", "single", "single-ba", "live-ba"].map(stem =>
+            JSON.parse(readFileSync("results/m2-freetype-" + stem + ".json", "utf8")));
+          const ms = reports.map(r => {
+            assert.equal(r.multiGlyph.combinedSha256, reports[0].multiGlyph.combinedSha256);
+            assert(r.cleanHalt && r.multiGlyph.elapsedNs > 0);
+            return r.multiGlyph.elapsedNs / 1e6;
+          });
+          console.log(JSON.stringify({scope:"64 glyphs including validation and logging, new VM per run", ms,
+            liveOverSingleAB: ms[0]/ms[1], liveOverSingleBA: ms[3]/ms[2]}));
+          JS
           sha256sum results/m2-ft-real-native-oracle \
+            results/m2-freetype-{single,single-ba,live-ba}.json results/ft-load-pairs.json \
             results/m2-ft-multi-native-oracle \
             results/m2-ft-live-x86-probe results/m2-freetype-native-oracle.json \
             results/m2-freetype-multi-native-oracle.json \

@@ -7,6 +7,10 @@ assert.equal(process.argv.length, 6,
   'usage: verify_m2_freetype_live.mjs glyph-A-oracle.json multi-oracle.json guest-log trace.json');
 
 const [oraclePath, multiOraclePath, guestLogPath, tracePath] = process.argv.slice(2);
+const expectedLoadMode = process.env.M2_EXPECT_LOAD_MODE ?? 'publish_render';
+assert.ok(['publish_render', 'single_publish'].includes(expectedLoadMode),
+  'M2_EXPECT_LOAD_MODE must be publish_render or single_publish');
+const singlePublish = expectedLoadMode === 'single_publish';
 const oracle = JSON.parse(readFileSync(oraclePath, 'utf8'));
 const multiOracle = JSON.parse(readFileSync(multiOraclePath, 'utf8'));
 const guestLog = readFileSync(guestLogPath, 'utf8');
@@ -119,24 +123,56 @@ const actions = guestLog.split(/\r?\n/)
   .map((line) => JSON.parse(line.slice(actionPrefix.length)));
 const completedActions = actions.filter((item) => item.status === 0);
 const restartActions = actions.filter((item) => item.status !== 0);
-assert.ok(actions.length >= 144,
-  'expected KFT1 calls plus any genuine Linux demand-page restarts');
-assert.equal(completedActions.length, 148,
+// Consume only real successful actions in order. A single-publish thunk has
+// no op 4; the original lifecycle, fork COW and protection probes retain it.
+let actionCursor = 0;
+function takeAction(op, label, code) {
+  const item = completedActions[actionCursor++];
+  assert.ok(item, `${label}: missing completed action`);
+  assert.equal(item.op, op, `${label}: unexpected operation`);
+  assert.equal(item.status, 0, `${label}: operation failed`);
+  assert.equal(item.accepted, true, `${label}: operation was not accepted`);
+  assert.equal(item.flags, 0, `${label}: unexpected flags`);
+  if (code !== undefined) assert.equal(item.charCode, code, `${label}: wrong glyph`);
+  return item;
+}
+function takeThunkLoad(label, code) {
+  const load = takeAction(5, `${label} publish`, code);
+  const render = singlePublish ? null : takeAction(4, `${label} render`, code);
+  return { load, render, last: render ?? load };
+}
+takeAction(1, 'initial library');
+takeAction(2, 'initial face');
+takeAction(3, 'initial glyph load', 65);
+takeAction(5, 'initial full view', 65);
+takeAction(4, 'initial render', 65);
+takeAction(6, 'initial close');
+const primaryOpen = takeAction(2, 'primary face');
+const secondaryOpen = takeAction(2, 'secondary face');
+const primaryProbe = [takeAction(5, 'primary probe publish', 65),
+  takeAction(4, 'primary probe render', 65)];
+const secondaryProbe = [takeAction(5, 'secondary probe publish', 66),
+  takeAction(4, 'secondary probe render', 66)];
+const glyphActions = Array.from({ length: 64 }, (_, index) =>
+  takeThunkLoad(`glyph ${0x21 + index}`, 0x21 + index));
+const cowLoad = takeAction(5, 'fork COW publish', 66);
+const cowRender = takeAction(4, 'fork COW render', 66);
+const primaryClose = takeAction(6, 'primary close');
+const secondaryAfterClose = takeThunkLoad('secondary after primary close', 67);
+takeAction(2, 'cold face');
+takeAction(6, 'cold close');
+const secondaryClose = takeAction(6, 'secondary close');
+assert.equal(actionCursor, completedActions.length, 'unexpected completed KFT1 actions');
+assert.equal(completedActions.filter((item) => item.op === 4).length,
+  singlePublish ? 4 : 69, 'completed op 4 count differs by the required 65 thunk renders');
+assert.equal(completedActions.length, 18 + 65 * (singlePublish ? 1 : 2),
   'completed KFT1 lifecycle/render/protection request count changed');
-assert.deepEqual(completedActions.slice(0, 6).map((item) => item.op),
-  [1, 2, 3, 5, 4, 6]);
-assert.deepEqual(completedActions.map((item) => item.op),
-  [1, 2, 3, 5, 4, 6, 2, 2, 5, 4, 5, 4,
-    ...Array.from({ length: 64 }, () => [5, 4]).flat(),
-    5, 4, 6, 5, 4, 2, 6, 6],
-  'live face lifetimes or glyph publication order changed');
-assert.ok(completedActions.slice(0, 6).every((item) => item.accepted),
-  'the original glyph=A lifecycle changed or failed');
+assert.equal((singlePublish ? 1 : 2) * 65,
+  glyphActions.reduce((n, item) => n + (item.render ? 2 : 1), 0) +
+    (secondaryAfterClose.render ? 2 : 1), 'thunk action count changed');
+assert.equal(cowLoad.arenaVa, cowRender.arenaVa, 'fork COW changed its arena');
 assert.deepEqual(actions.map((item) => item.residentInstanceReuses),
   actions.map((_, index) => index), 'resident reuse accounting changed across restarts');
-
-assert.equal(completedActions[6].op, 2,
-  'multi-glyph face was not created after glyph=A');
 const guestMulti = parseMarker('KWFEX_M2_FREETYPE_MULTI_GLYPH ', 64);
 const nativeMulti = multiOracle.glyphs;
 assert.deepEqual(nativeMulti.map((item) => item.code),
@@ -202,28 +238,35 @@ for (let index = 0; index < 64; ++index) {
   nativeCanonical.push(canonicalGlyphBytes(native));
   guestCanonical.push(canonicalGlyphBytes(actual));
 
-  const before = completedActions[11 + index * 2];
-  const load = completedActions[12 + index * 2];
-  const render = completedActions[13 + index * 2];
+  const before = index === 0 ? secondaryProbe[1] : glyphActions[index - 1].last;
+  const { load, render, last } = glyphActions[index];
   assert.equal(load.op, 5, `glyph ${native.code} missing full-slot load action`);
-  assert.equal(render.op, 4, `glyph ${native.code} missing render action`);
   assert.equal(load.charCode, native.code);
-  assert.equal(render.charCode, native.code);
   assert.equal(load.status, 0);
-  assert.equal(render.status, 0);
-  const readCalls = BigInt(render.pageSliceReadCalls) - BigInt(before.pageSliceReadCalls);
-  const writeCalls = BigInt(render.pageSliceWriteCalls) - BigInt(before.pageSliceWriteCalls);
-  const dispatchElapsedNs = BigInt(load.elapsedNs) + BigInt(render.elapsedNs);
+  if (render) {
+    assert.equal(render.op, 4, `glyph ${native.code} missing render action`);
+    assert.equal(render.charCode, native.code);
+    assert.equal(render.status, 0);
+  }
+  assert.equal(load.arenaVa, primaryOpen.arenaVa, 'glyph load changed its arena');
+  if (render) assert.equal(render.arenaVa, load.arenaVa, 'render changed its arena');
+  const readCalls = BigInt(last.pageSliceReadCalls) - BigInt(before.pageSliceReadCalls);
+  const writeCalls = BigInt(last.pageSliceWriteCalls) - BigInt(before.pageSliceWriteCalls);
+  const dispatchElapsedNs = BigInt(load.elapsedNs) + (render ? BigInt(render.elapsedNs) : 0n);
   const guestElapsedNs = BigInt(actual.elapsed_ns);
+  assert.ok(readCalls >= 0n && dispatchElapsedNs > 0n,
+    `glyph ${native.code} has invalid host timing or read counters`);
   assert.ok(writeCalls > 0n,
     `glyph ${native.code} did not publish through checked live page slices`);
   assert.ok(guestElapsedNs > 0n,
     `glyph ${native.code} has no guest-side elapsed time`);
   perGlyphTiming.push({ code: native.code, pageSliceReadCalls: readCalls.toString(),
     pageSliceWriteCalls: writeCalls.toString(), elapsedNs: guestElapsedNs.toString(),
-    hostDispatchElapsedNs: dispatchElapsedNs.toString() });
+    guestElapsedNs: guestElapsedNs.toString(), bitmapSha256: bitmapSha,
+    hostDispatchElapsedNs: dispatchElapsedNs.toString(),
+    completedActionOps: render ? [load.op, render.op] : [load.op] });
   process.stdout.write(
-    `KWFEX_M2_FREETYPE_MULTI_GLYPH_TIMING code=${native.code} pageSliceReadCalls=${readCalls} pageSliceWriteCalls=${writeCalls} elapsed_ns=${guestElapsedNs} host_dispatch_elapsed_ns=${dispatchElapsedNs}\n`);
+    `KWFEX_M2_FREETYPE_MULTI_GLYPH_TIMING code=${native.code} pageSliceReadCalls=${readCalls} pageSliceWriteCalls=${writeCalls} elapsed_ns=${guestElapsedNs} host_dispatch_elapsed_ns=${dispatchElapsedNs} mode=${expectedLoadMode} completed_ops=${render ? '5,4' : '5'}\n`);
 }
 const expectedCombinedSha256 = createHash('sha256')
   .update(Buffer.concat(nativeCanonical)).digest('hex');
@@ -318,20 +361,11 @@ assert.equal(codePageAction.codeMarkerBefore?.marked, true,
 assert.equal(codePageAction.codeMarkerAfter?.marked, true,
   'code-page preflight changed the live code marker');
 assert.equal(codePageAction.codeFlagDirectWriteViolationDelta, 0);
-assert.deepEqual(completedActions.slice(12, 140).map((item) => item.status),
-  Array(128).fill(0), 'one of the 64 live multi-glyph load/render calls failed');
-assert.equal(completedActions[140].op, 5);
-assert.equal(completedActions[140].charCode, 66);
-assert.equal(completedActions[140].status, 0,
-  'fork child failed to publish glyph B into its private Linux-MM mapping');
-assert.equal(completedActions[141].op, 4);
-assert.equal(completedActions[141].charCode, 66);
-assert.equal(completedActions[141].status, 0,
-  'fork child failed to render glyph B into its private Linux-MM mapping');
-assert.equal(completedActions[142].op, 6);
-assert.equal(completedActions[145].op, 2);
-assert.equal(completedActions[146].op, 6);
-assert.equal(completedActions[147].op, 6);
+assert.ok(glyphActions.every(({ load, render }) => load.status === 0 &&
+  (singlePublish ? render === null : render?.status === 0)),
+  'one of the 64 live multi-glyph loads failed or used the wrong mode');
+assert.equal(cowLoad.status, 0, 'fork child failed to publish glyph B');
+assert.equal(cowRender.status, 0, 'fork child failed to render glyph B');
 assert.ok(actions.every((item) => item.accepted === true),
   'a KFT1 request was rejected before ABI acceptance');
 function containsSpan(outer, inner) {
@@ -482,11 +516,11 @@ for (const entry of bitmapStorage.values())
 assert.ok(BigInt(primaryArena.va) + BigInt(primaryArena.bytes) <= BigInt(secondaryArena.va) ||
   BigInt(secondaryArena.va) + BigInt(secondaryArena.bytes) <= BigInt(primaryArena.va),
   'simultaneously live faces shared an output arena');
-assert.equal(completedActions[6].arenaVa, primaryArena.va);
-assert.equal(completedActions[7].arenaVa, secondaryArena.va);
-for (const index of [6, 7]) {
-  assert.equal(completedActions[index].fontRead.base, dualPass.source_va);
-  assert.equal(completedActions[index].fontRead.size, dualPass.source_bytes);
+assert.equal(primaryOpen.arenaVa, primaryArena.va);
+assert.equal(secondaryOpen.arenaVa, secondaryArena.va);
+for (const open of [primaryOpen, secondaryOpen]) {
+  assert.equal(open.fontRead.base, dualPass.source_va);
+  assert.equal(open.fontRead.size, dualPass.source_bytes);
 }
 assert.deepEqual(dualGlyphs.map(({ phase, code }) => [phase, code]),
   [['primary', 65], ['secondary', 66], ['secondary_after_primary_close', 67]]);
@@ -523,13 +557,13 @@ for (const key of ['face_va', 'slot_va', 'family_va', 'style_va']) {
   assert.ok(containsSpan(cowArena, { va: cowChild[key], bytes: 1 }),
     `fork child ${key} is outside its requested arena`);
 }
-for (const index of [8, 9, 12]) assert.equal(completedActions[index].arenaVa, primaryArena.va);
-for (const index of [10, 11, 143, 144])
-  assert.equal(completedActions[index].arenaVa, secondaryArena.va);
-assert.equal(completedActions[142].doneFaceVa, dualPass.primary_record);
-assert.equal(completedActions[147].doneFaceVa, dualPass.secondary_record);
-assert.deepEqual([8, 9, 10, 11, 143, 144].map((index) => completedActions[index].charCode),
-  [65, 65, 66, 66, 67, 67]);
+for (const item of [...primaryProbe, cowLoad, cowRender])
+  assert.equal(item.arenaVa, primaryArena.va);
+for (const item of [...secondaryProbe, secondaryAfterClose.load,
+  ...(secondaryAfterClose.render ? [secondaryAfterClose.render] : [])])
+  assert.equal(item.arenaVa, secondaryArena.va);
+assert.equal(primaryClose.doneFaceVa, dualPass.primary_record);
+assert.equal(secondaryClose.doneFaceVa, dualPass.secondary_record);
 
 // These fields are a separate witness; the original glyph hash remains unchanged.
 const objectFields = parseMarker('KWFEX_M2_FREETYPE_OBJECT_FIELDS ', 69);
@@ -613,7 +647,8 @@ const summaryPayload = summaryLine.slice(summaryPrefix.length);
 const summary = JSON.parse(summaryPayload.slice(summaryPayload.indexOf('{'),
   summaryPayload.lastIndexOf('}') + 1));
 assert.equal(summary.dispatches, actions.length);
-assert.equal(summary.completed, 148);
+assert.equal(summary.completed, completedActions.length,
+  'host completed count differs from the verified action sequence');
 assert.equal(summary.rejected, restartActions.length);
 assert.equal(summary.residentInstanceCreates, 1);
 assert.ok(summary.residentInstanceReuses >= summary.dispatches - 1,
@@ -637,13 +672,37 @@ assert.equal(Number(summaryLine.match(/codeFlagDirectWriteViolations=(\d+)/)?.[1
 
 const [thunk] = parseMarker('KWFEX_M2_FREETYPE_THUNK_PASS ');
 for (const [key, expected] of Object.entries({
-  primary_calls: 64, primary_op5: 64, primary_op4: 64,
-  secondary_calls: 1, secondary_op5: 1, secondary_op4: 1,
+  mode: expectedLoadMode,
+  primary_calls: 64, primary_op5: glyphActions.length,
+  primary_op4: glyphActions.filter((item) => item.render !== null).length,
+  secondary_calls: 1, secondary_op5: 1,
+  secondary_op4: secondaryAfterClose.render ? 1 : 0,
   pixel_mode: 'gray', pixel_size: 32, load_flags: 12,
   unknown_face_rejected: true, unsupported_flags_rejected: true, x86_fallback: false,
+  per_glyph_timing_boundary:
+    'external_consumer_FT_Load_Char+validation+object_logging+digest+canonical',
+  total_timing_boundary: '64_glyph_loop_including_logging',
 })) assert.equal(thunk[key], expected, 'FT_Load_Char: ' + key);
+const guestTotalElapsedNs = BigInt(multiPass.elapsed_ns);
+const guestGlyphElapsedSumNs = perGlyphTiming.reduce((sum, glyph) =>
+  sum + BigInt(glyph.elapsedNs), 0n);
+assert.ok(guestTotalElapsedNs >= guestGlyphElapsedSumNs,
+  'guest total time is shorter than the measured glyph intervals');
+const thunkTiming = {
+  guestTotalElapsedNs: guestTotalElapsedNs.toString(),
+  guestGlyphElapsedSumNs: guestGlyphElapsedSumNs.toString(),
+  guestPerGlyph: perGlyphTiming,
+  scopes: {
+    guestTotal: '64-glyph loop including per-glyph logging; excludes setup and fork',
+    guestPerGlyph: 'external consumer FT_Load_Char, validation, object logging, digest and canonical append; excludes glyph record logging',
+    hostDispatch: 'sum of successful op dispatch elapsedNs only; excludes failed or restarted attempts',
+    pageSliceCounters: 'difference between completed action snapshots; includes intervening retries',
+  },
+};
 const report = {
-  thunk,
+  thunk: { ...thunk, expectedMode: expectedLoadMode,
+    completedActions: completedActions.length, combinedSha256: observedCombinedSha256,
+    nativeCombinedSha256: expectedCombinedSha256, timing: thunkTiming },
   schema: 'kwfex-c2-m2-freetype-live-linux/v2',
   source: {
     z3Head: 'f74fc28baa351a8aad820ae43487bde83500cea2',
@@ -664,6 +723,7 @@ const report = {
     glyphCount: 64,
     combinedSha256: observedCombinedSha256,
     elapsedNs: multiPass.elapsed_ns,
+    timingScopes: thunkTiming.scopes,
     glyphs: guestMulti,
     bitmapStorage: {
       distinctAddresses: bitmapStorage.size, reuses: bitmapReuses,
@@ -695,6 +755,8 @@ const report = {
   },
 };
 writeFileSync(tracePath, `${JSON.stringify(report, null, 2)}\n`);
+process.stdout.write(
+  `KWFEX_M2_FREETYPE_THUNK_VERIFY_PASS mode=${expectedLoadMode} primary_op5=${thunk.primary_op5} primary_op4=${thunk.primary_op4} secondary_op5=${thunk.secondary_op5} secondary_op4=${thunk.secondary_op4} guest_total_ns=${guestTotalElapsedNs} guest_glyph_sum_ns=${guestGlyphElapsedSumNs} combined_sha256=${observedCombinedSha256} liveLinuxIntegration=true\n`);
 process.stdout.write(
   `KWFEX_M2_FREETYPE_DEMAND_PAGING_PASS profile=up64 new_face_restarts=${report.demandPaging.newFaceRestartCount} font_input_amplification=1 fork_cold_output=1 semantics=linux_same_rip_restart liveLinuxIntegration=true\n`);
 process.stdout.write(

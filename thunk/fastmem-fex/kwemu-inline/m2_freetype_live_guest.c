@@ -39,6 +39,19 @@ extern FT_Error m2_freetype_x86_consumer_load_char(FT_Face face,
 #define M2_FREETYPE_FLAG_READ_ONLY_PROBE UINT32_C(1)
 #define M2_FREETYPE_FLAG_CODE_PAGE_PROBE UINT32_C(2)
 
+#ifndef M2_FT_SINGLE_PUBLISH
+#define M2_FT_SINGLE_PUBLISH 0
+#endif
+#if M2_FT_SINGLE_PUBLISH == 1
+#define M2_FT_RENDER_CALLS_PER_LOAD 0u
+#define M2_FT_THUNK_MODE "single_publish"
+#elif M2_FT_SINGLE_PUBLISH == 0
+#define M2_FT_RENDER_CALLS_PER_LOAD 1u
+#define M2_FT_THUNK_MODE "publish_render"
+#else
+#error "M2_FT_SINGLE_PUBLISH must be 0 or 1"
+#endif
+
 enum {
 	M2_FT_INIT_LIBRARY = 1,
 	M2_FT_NEW_MEMORY_FACE = 2,
@@ -423,8 +436,7 @@ static FT_Error m2_x86_transport_load_render(void *opaque, FT_Face face,
 	if (ctx->last_status)
 		return FT_Err_Invalid_Slot_Handle;
 
-	/* Preserve the checks between op 5 and op 4. The returned addresses must
-	 * match the previously validated public graph, before rendering writes. */
+	/* The returned addresses must match the previously validated public graph. */
 	ctx->last_stage = "published_view";
 	if (face_va != (uint64_t)(uintptr_t)ctx->face ||
 	    slot_va != (uint64_t)(uintptr_t)ctx->slot ||
@@ -445,6 +457,28 @@ static FT_Error m2_x86_transport_load_render(void *opaque, FT_Face face,
 	    ctx->slot->internal)
 		return FT_Err_Invalid_Slot_Handle;
 
+#if M2_FT_SINGLE_PUBLISH
+	/* Op 5 already publishes the rendered bitmap. Derive the private metadata
+	 * from the checked public slot; never write to the shared FreeType graph. */
+	ctx->last_stage = "published_bitmap";
+	const FT_Bitmap *bitmap = &ctx->slot->bitmap;
+	const int64_t pitch = bitmap->pitch;
+	const uint64_t stride = (uint64_t)(pitch < 0 ? -pitch : pitch);
+	const uint64_t bytes = (uint64_t)bitmap->rows * stride;
+	if (ctx->slot->format != FT_GLYPH_FORMAT_BITMAP ||
+	    bitmap->pixel_mode != FT_PIXEL_MODE_GRAY || bitmap->num_grays != 256 ||
+	    !bitmap->width || !bitmap->rows || stride < bitmap->width ||
+	    !bitmap->buffer || !bytes || bytes > UINT32_MAX ||
+	    !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, bitmap->buffer, bytes))
+		return FT_Err_Cannot_Render_Glyph;
+	ctx->meta = (struct m2_bitmap_meta_v1){
+		.width = bitmap->width, .rows = bitmap->rows, .pitch = bitmap->pitch,
+		.bitmap_left = ctx->slot->bitmap_left, .bitmap_top = ctx->slot->bitmap_top,
+		.pixel_mode = bitmap->pixel_mode,
+		.buffer_va = (uint64_t)(uintptr_t)bitmap->buffer, .byte_len = (uint32_t)bytes,
+	};
+#else
+	/* The comparison mode retains the checked op 4 publication. */
 	ctx->meta = (struct m2_bitmap_meta_v1){0};
 	request.op = M2_FT_RENDER_GLYPH;
 	request.out_bmp_meta_va = (uint64_t)(uintptr_t)&ctx->meta;
@@ -455,6 +489,7 @@ static FT_Error m2_x86_transport_load_render(void *opaque, FT_Face face,
 	ctx->last_status = status ? status : *ctx->status_out;
 	if (ctx->last_status)
 		return FT_Err_Cannot_Render_Glyph;
+#endif
 
 	const FT_FaceRec *published_face = NULL;
 	const FT_GlyphSlotRec *published_slot = NULL;
@@ -1043,7 +1078,7 @@ int main(void)
 	multi_elapsed_ns = monotonic_ns() - multi_started_ns;
 	if (primary_transport.successful_calls != M2_FREETYPE_MULTI_COUNT ||
 	    primary_transport.publish_calls != M2_FREETYPE_MULTI_COUNT ||
-	    primary_transport.render_calls != M2_FREETYPE_MULTI_COUNT ||
+	    primary_transport.render_calls != M2_FT_RENDER_CALLS_PER_LOAD * M2_FREETYPE_MULTI_COUNT ||
 	    secondary_transport.publish_calls || secondary_transport.render_calls) {
 		free(multi_payload);
 		return stop_with_error("thunk_call_counts", primary_transport.successful_calls,
@@ -1423,7 +1458,8 @@ int main(void)
 		return stop_with_error("protection_unmap", errno, 0, font, arena);
 	}
 	if (secondary_transport.successful_calls != 1 ||
-	    secondary_transport.publish_calls != 1 || secondary_transport.render_calls != 1 ||
+	    secondary_transport.publish_calls != 1 ||
+	    secondary_transport.render_calls != M2_FT_RENDER_CALLS_PER_LOAD ||
 	    m2_x86_ft_unbind(&secondary_binding) != 0) {
 		free(multi_payload);
 		return stop_with_error("thunk_unbind_secondary", secondary_transport.successful_calls,
@@ -1438,14 +1474,14 @@ int main(void)
 		return stop_with_error("protection_done_face", status, 0, font, arena);
 	}
 	fprintf(stderr,
-		"KWFEX_M2_FREETYPE_THUNK_PASS {\"primary_calls\":%u,\"primary_op5\":%u,"
+		"KWFEX_M2_FREETYPE_THUNK_PASS {\"mode\":\"%s\",\"primary_calls\":%u,\"primary_op5\":%u,"
 		"\"primary_op4\":%u,\"secondary_calls\":%u,\"secondary_op5\":%u,"
 		"\"secondary_op4\":%u,\"load_flags\":%ld,\"pixel_size\":%u,"
 		"\"pixel_mode\":\"gray\",\"unknown_face_rejected\":true,"
 		"\"unsupported_flags_rejected\":true,\"x86_fallback\":false,"
 		"\"per_glyph_timing_boundary\":\"external_consumer_FT_Load_Char+validation+object_logging+digest+canonical\","
 		"\"total_timing_boundary\":\"64_glyph_loop_including_logging\"}\n",
-		primary_transport.successful_calls, primary_transport.publish_calls,
+		M2_FT_THUNK_MODE, primary_transport.successful_calls, primary_transport.publish_calls,
 		primary_transport.render_calls, secondary_transport.successful_calls,
 		secondary_transport.publish_calls, secondary_transport.render_calls,
 		(long)M2_X86_FT_LOAD_FLAGS, M2_X86_FT_PPEM);
