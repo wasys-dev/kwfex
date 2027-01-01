@@ -9551,6 +9551,175 @@ static int32_t channel_swizzle_mask_32_bsc(
   return 0;
 }
 
+static inline v128_t dither555_4px_i32x4(
+    v128_t sv, v128_t vx, v128_t v_y, v128_t v_0, v128_t v_1, v128_t v_2,
+    v128_t v_4, v128_t v_t_31, v128_t v_ff) {
+  const v128_t xvy = wasm_v128_xor(vx, v_y);
+  const v128_t b4 = wasm_v128_or(
+      wasm_v128_or(wasm_i32x4_shl(wasm_v128_and(xvy, v_1), 3),
+                   wasm_i32x4_shl(wasm_v128_and(v_y, v_1), 2)),
+      wasm_v128_or(wasm_v128_and(xvy, v_2),
+                   wasm_v128_and(wasm_u32x4_shr(v_y, 1), v_1)));
+  const v128_t d = wasm_i32x4_sub(wasm_u32x4_shr(b4, 1), v_4);
+  const v128_t b = wasm_v128_and(sv, v_ff);
+  const v128_t g = wasm_v128_and(wasm_u32x4_shr(sv, 8), v_ff);
+  const v128_t r = wasm_v128_and(wasm_u32x4_shr(sv, 16), v_ff);
+  const v128_t b5 = wasm_i32x4_min(wasm_i32x4_max(wasm_i32x4_shr(wasm_i32x4_add(b, d), 3), v_0), v_t_31);
+  const v128_t g5 = wasm_i32x4_min(wasm_i32x4_max(wasm_i32x4_shr(wasm_i32x4_add(g, d), 3), v_0), v_t_31);
+  const v128_t r5 = wasm_i32x4_min(wasm_i32x4_max(wasm_i32x4_shr(wasm_i32x4_add(r, d), 3), v_0), v_t_31);
+  return wasm_v128_or(b5, wasm_v128_or(wasm_i32x4_shl(g5, 5), wasm_i32x4_shl(r5, 10)));
+}
+
+__attribute__((noinline))
+static uint16_t dither555_px_scalar(uint32_t p, int32_t x, int32_t y) {
+  const int32_t xvy = x ^ y;
+  const int32_t b4 = ((xvy & 1) << 3) | ((y & 1) << 2) | (xvy & 2) | ((y >> 1) & 1);
+  const int32_t d = (b4 >> 1) - 4;
+  volatile int32_t b5 = ((int32_t)(p & 0xffu) + d) >> 3;
+  volatile int32_t g5 = ((int32_t)((p >> 8) & 0xffu) + d) >> 3;
+  volatile int32_t r5 = ((int32_t)((p >> 16) & 0xffu) + d) >> 3;
+  if (b5 < 0) b5 = 0; else if (b5 > 31) b5 = 31;
+  if (g5 < 0) g5 = 0; else if (g5 > 31) g5 = 31;
+  if (r5 < 0) r5 = 0; else if (r5 > 31) r5 = 31;
+  return (uint16_t)(b5 | (g5 << 5) | (r5 << 10));
+}
+
+/* Wine dibdrv / legacy DirectDraw 32bpp BGRA -> 16bpp XRGB1555 w/ 4x4 ordered Bayer dither:
+ * Zero-.rodata bit-interleaved Bayer in pure 8-px v128 SIMD, overlap reject, volatile scalar tail. */
+__attribute__((noinline))
+static int32_t dither4x4_32_to_555_bsc(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src_va, int32_t s_stride,
+    int32_t w, int32_t h,
+    gva_batch_span_cache_t *bsc) {
+  if (w <= 0 || h <= 0 || (int64_t)w > (INT32_MAX / 4) ||
+      (d_stride & 1) != 0 || (s_stride & 3) != 0) return 2;
+  const int32_t d_rb = w * 2;
+  const int32_t s_rb = w * 4;
+  int32_t prc = batch_preflight_w(bsc, dst_va, d_rb, h, d_stride);
+  if (prc < 0) return prc;
+  prc = batch_preflight_r(bsc, src_va, s_rb, h, s_stride);
+  if (prc < 0) return prc;
+  if (bgra_ranges_overlap(dst_va, d_stride, d_rb, h, src_va, s_stride, s_rb, h)) return 1;
+
+  const v128_t v_0 = wasm_i32x4_splat(0), v_1 = wasm_i32x4_splat(1), v_2 = wasm_i32x4_splat(2);
+  const v128_t v_4 = wasm_i32x4_splat(4), v_8 = wasm_i32x4_splat(8);
+  const v128_t v_31 = wasm_i32x4_splat(31), v_ff = wasm_i32x4_splat(255);
+  const v128_t v_0123 = wasm_i32x4_make(0, 1, 2, 3);
+  const v128_t v_4567 = wasm_i32x4_make(4, 5, 6, 7);
+
+  gva_span_cache_t d_sc, s_sc;
+  gva_sc_init_bsc(&d_sc, dst_va, d_rb, h, d_stride, bsc);
+  gva_sc_init_bsc(&s_sc, src_va, s_rb, h, s_stride, bsc);
+
+  for (int32_t y = 0; y < h; ++y) {
+    const v128_t v_y = wasm_i32x4_splat(y);
+    uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t x = 0;
+    int32_t rem = w;
+    while (rem > 0) {
+      uint64_t d_off = 0, s_off = 0;
+      const int32_t nd = gva_sc_write(&d_sc, d_va, rem * 2, &d_off);
+      if (nd < 0) return nd;
+      const int32_t ns = gva_sc_read(&s_sc, s_va, rem * 4, &s_off);
+      if (ns < 0) return ns;
+      const int32_t px = (nd >> 1) < (ns >> 2) ? (nd >> 1) : (ns >> 2);
+      if (px <= 0) return 1;
+      int32_t k = 0;
+      v128_t vx0 = wasm_i32x4_add(wasm_i32x4_splat(x), v_0123);
+      v128_t vx1 = wasm_i32x4_add(wasm_i32x4_splat(x), v_4567);
+      for (; k + 8 <= px; k += 8) {
+        const v128_t p0 = dither555_4px_i32x4(back_load_v128(s_off + (uint64_t)(k * 4)), vx0, v_y, v_0, v_1, v_2, v_4, v_31, v_ff);
+        const v128_t p1 = dither555_4px_i32x4(back_load_v128(s_off + (uint64_t)(k * 4 + 16)), vx1, v_y, v_0, v_1, v_2, v_4, v_31, v_ff);
+        back_store_v128(d_off + (uint64_t)(k * 2), wasm_i16x8_narrow_i32x4(p0, p1));
+        vx0 = wasm_i32x4_add(vx0, v_8);
+        vx1 = wasm_i32x4_add(vx1, v_8);
+      }
+      #pragma clang loop vectorize(disable) unroll(disable)
+      for (; k < px; ++k) {
+        back_store_u16(d_off + (uint64_t)(k * 2), dither555_px_scalar(back_load_u32(s_off + (uint64_t)(k * 4)), x + k, y));
+      }
+      x += px;
+      d_va += (uint64_t)(uint32_t)(px * 2);
+      s_va += (uint64_t)(uint32_t)(px * 4);
+      rem -= px;
+    }
+  }
+  return 0;
+}
+
+__attribute__((noinline))
+static uint32_t disp_sample_px_scalar(
+    gva_span_cache_t *s_sc, uint64_t src_va, int32_t s_stride, int32_t w, int32_t h,
+    int32_t x, int32_t y, uint32_t dm_px, int32_t scale_x, int32_t scale_y) {
+  const int32_t dx = (int32_t)(dm_px & 0xffu) - 128;
+  const int32_t dy = (int32_t)((dm_px >> 8) & 0xffu) - 128;
+  int32_t sx = x + ((dx * scale_x) >> 8);
+  int32_t sy = y + ((dy * scale_y) >> 8);
+  if (sx < 0) sx = 0; else if (sx >= w) sx = w - 1;
+  if (sy < 0) sy = 0; else if (sy >= h) sy = h - 1;
+  uint64_t so = 0;
+  if (gva_sc_read(s_sc, src_va + (uint64_t)((int64_t)sy * (int64_t)s_stride) + (uint64_t)(sx * 4), 4, &so) < 4) return 0u;
+  volatile uint32_t p = back_load_u32(so);
+  return p;
+}
+
+/* Direct2D CLSID_D2D1DisplacementMap / game refraction distortion:
+ * 32bpp displacement map (aux_va: dx=B-128, dy=G-128) -> clamped 2D source gather.
+ * 3-buffer atomic preflight, 2-pair overlap reject, ZERO .rodata/extract/replace_lane. */
+__attribute__((noinline))
+static int32_t displacement_map_32_bsc(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src_va, int32_t s_stride,
+    uint64_t disp_va, int32_t dm_stride,
+    int32_t w, int32_t h, int32_t scale_x, int32_t scale_y,
+    gva_batch_span_cache_t *bsc) {
+  if (w <= 0 || h <= 0 || (int64_t)w > (INT32_MAX / 4) ||
+      (d_stride & 3) != 0 || (s_stride & 3) != 0 || (dm_stride & 3) != 0 ||
+      scale_x < -1024 || scale_x > 1024 || scale_y < -1024 || scale_y > 1024) return 2;
+  const int32_t rb = w * 4;
+  int32_t prc = batch_preflight_w(bsc, dst_va, rb, h, d_stride);
+  if (prc < 0) return prc;
+  prc = batch_preflight_r(bsc, src_va, rb, h, s_stride);
+  if (prc < 0) return prc;
+  prc = batch_preflight_r(bsc, disp_va, rb, h, dm_stride);
+  if (prc < 0) return prc;
+  if (bgra_ranges_overlap(dst_va, d_stride, rb, h, src_va, s_stride, rb, h) ||
+      bgra_ranges_overlap(dst_va, d_stride, rb, h, disp_va, dm_stride, rb, h)) return 1;
+
+  gva_span_cache_t d_sc, s_sc, dm_sc;
+  gva_sc_init_bsc(&d_sc, dst_va, rb, h, d_stride, bsc);
+  gva_sc_init_bsc(&s_sc, src_va, rb, h, s_stride, bsc);
+  gva_sc_init_bsc(&dm_sc, disp_va, rb, h, dm_stride, bsc);
+
+  for (int32_t y = 0; y < h; ++y) {
+    uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t dm_va = disp_va + (uint64_t)((int64_t)y * (int64_t)dm_stride);
+    int32_t x = 0;
+    int32_t rem = w;
+    while (rem > 0) {
+      uint64_t d_off = 0, dm_off = 0;
+      const int32_t nd = gva_sc_write(&d_sc, d_va, rem * 4, &d_off);
+      if (nd < 0) return nd;
+      const int32_t nm = gva_sc_read(&dm_sc, dm_va, rem * 4, &dm_off);
+      if (nm < 0) return nm;
+      const int32_t px = (nd >> 2) < (nm >> 2) ? (nd >> 2) : (nm >> 2);
+      if (px <= 0) return 1;
+      #pragma clang loop vectorize(disable) unroll(disable)
+      for (int32_t k = 0; k < px; ++k) {
+        const uint64_t off = (uint64_t)(k * 4);
+        back_store_u32(d_off + off, disp_sample_px_scalar(&s_sc, src_va, s_stride, w, h, x + k, y, back_load_u32(dm_off + off), scale_x, scale_y));
+      }
+      x += px;
+      d_va += (uint64_t)(uint32_t)(px * 4);
+      dm_va += (uint64_t)(uint32_t)(px * 4);
+      rem -= px;
+    }
+  }
+  return 0;
+}
+
 __attribute__((noinline))
 static uint32_t amt_blend_px_scalar(uint32_t dp, uint32_t m, uint32_t color_argb) {
   const uint32_t ca = color_argb >> 24;
@@ -16546,6 +16715,10 @@ static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128], gva_batch_span_cac
       return median_3x3_32_bsc(dst, d_str, src, s_str, w, h, bsc);
     case KWFEX_DIBDRV_OP_EXT_CHANNEL_SWIZZLE_32:
       return channel_swizzle_mask_32_bsc(dst, d_str, src, s_str, w, h, a0, a1, a2, a3, (uint32_t)a4, bsc);
+    case KWFEX_DIBDRV_OP_EXT_DITHER4X4_32_TO_555:
+      return dither4x4_32_to_555_bsc(dst, d_str, src, s_str, w, h, bsc);
+    case KWFEX_DIBDRV_OP_EXT_DISPLACEMENT_MAP_32:
+      return displacement_map_32_bsc(dst, d_str, src, s_str, auxva, m_str, w, h, a0, a1, bsc);
     default:
       return KWFEX_Z3E_RC_REJECT_FALLBK;
   }

@@ -3120,6 +3120,62 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 85u && req.num_rects == 1u) {
+    /* Exact 32bpp BGRA -> 16bpp XRGB1555 with 4x4 ordered Bayer dither oracle
+     * (matching dither4x4_32_to_555_bsc / op 94). */
+    const int w = req.dst.width, h = req.dst.height;
+    if (w <= 0 || h <= 0) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint16_t *d16 = (uint16_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          const int xvy = x ^ y;
+          const int b4 = ((xvy & 1) << 3) | ((y & 1) << 2) | (xvy & 2) | ((y >> 1) & 1);
+          const int32_t d = (b4 >> 1) - 4;
+          const uint32_t p = s32[x];
+          int32_t b5 = (((int32_t)(p & 0xffu) + d) >> 3);
+          int32_t g5 = (((int32_t)((p >> 8) & 0xffu) + d) >> 3);
+          int32_t r5 = (((int32_t)((p >> 16) & 0xffu) + d) >> 3);
+          if (b5 < 0) b5 = 0; else if (b5 > 31) b5 = 31;
+          if (g5 < 0) g5 = 0; else if (g5 > 31) g5 = 31;
+          if (r5 < 0) r5 = 0; else if (r5 > 31) r5 = 31;
+          d16[x] = (uint16_t)(b5 | (g5 << 5) | (r5 << 10));
+        }
+      }
+    }
+  }
+  else if (req.variant == 86u && req.num_rects == 1u) {
+    /* Exact 32bpp BGRA displacement map refraction oracle
+     * (matching displacement_map_32_bsc / op 95):
+     *   src_buf holds disp[...] || src32[...],
+     *   dst.red_mask=disp_stride, dst.green_mask=src_base_off,
+     *   dst.blue_mask=(uint32_t)scale_x, src.red_mask=(uint32_t)scale_y. */
+    const int w = req.dst.width, h = req.dst.height;
+    const int32_t disp_str = (int32_t)req.dst.red_mask;
+    const uint32_t src_base = req.dst.green_mask;
+    const int32_t scale_x = (int32_t)req.dst.blue_mask;
+    const int32_t scale_y = (int32_t)req.src.red_mask;
+    if (w <= 0 || h <= 0) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        const uint32_t *dm = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * disp_str);
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t dp = dm[x];
+          const int32_t dx = (int32_t)(dp & 0xffu) - 128;
+          const int32_t dy = (int32_t)((dp >> 8) & 0xffu) - 128;
+          int32_t sx = x + ((dx * scale_x) >> 8);
+          int32_t sy = y + ((dy * scale_y) >> 8);
+          if (sx < 0) sx = 0; else if (sx >= w) sx = w - 1;
+          if (sy < 0) sy = 0; else if (sy >= h) sy = h - 1;
+          d32[x] = ((const uint32_t *)(src_buf + src_base + (ptrdiff_t)sy * req.src.stride))[sx];
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;

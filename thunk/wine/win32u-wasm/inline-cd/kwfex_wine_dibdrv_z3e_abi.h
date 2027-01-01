@@ -135,7 +135,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_EMBOSS_RELIEF_32     = 90, /* emboss_relief_32_bsc: v128 4-px 3x3 directional emboss/relief, 3-row ring, aux[0]=mode(0:RGB,1:luma), aux[1]=strength_q8 */
   KWFEX_DIBDRV_OP_EXT_POSTERIZE_THRESH_32  = 91, /* posterize_threshold_32_bsc: v128 4-px posterize(levels=2..16)/threshold(0..255), preserves alpha, in-place safe */
   KWFEX_DIBDRV_OP_EXT_MEDIAN_3X3_32        = 92, /* median_3x3_32_bsc: v128 4-px branchless 19-CAS 3x3 sorting-network median filter, 3-row ring, preserves alpha */
-  KWFEX_DIBDRV_OP_EXT_CHANNEL_SWIZZLE_32   = 93  /* channel_swizzle_mask_32_bsc: v128 4-px i8x16.swizzle lane map(0..5) + inv_mask(0..15), alias-safe in-place */
+  KWFEX_DIBDRV_OP_EXT_CHANNEL_SWIZZLE_32   = 93, /* channel_swizzle_mask_32_bsc: v128 4-px i8x16.swizzle lane map(0..5) + inv_mask(0..15), alias-safe in-place */
+  KWFEX_DIBDRV_OP_EXT_DITHER4X4_32_TO_555  = 94, /* dither4x4_32_to_555_bsc: v128 8-px BGRA32->XRGB1555 w/ zero-.rodata bit-interleaved 4x4 Bayer dither */
+  KWFEX_DIBDRV_OP_EXT_DISPLACEMENT_MAP_32  = 95  /* displacement_map_32_bsc: 3-buf BGRA32 refraction distortion (aux_va=disp, m_str=disp_str, aux[0..1]=sx,sy) */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */
