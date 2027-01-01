@@ -428,6 +428,12 @@ let hybridProof;
     dv.setUint8(72, ca & 0xff); dv.setUint8(73, af & 0xff);
     return kdfPtr;
   };
+  const packedKdf1 = (...args) => {
+    const ptr = writeKdf1(...args);
+    const backing = new Uint8Array(144);
+    backing.set(memView().subarray(ptr, ptr + 128), 8);
+    return backing.subarray(8, 136);
+  };
   expectLmmFault = false;
   const kdfInit = makePattern(HLEN, 0x314159);
   const kdfSrc = makePattern(HLEN, 0x271828);
@@ -564,10 +570,10 @@ let hybridProof;
   assert.ok(LOW_SRC_VA + BigInt(HLEN) <= mem0Bytes, "low GuestVAs must collide numerically with mem0");
   mapFrag(LOW_DST_VA, HLEN + 4);
   mapFrag(LOW_SRC_VA, HLEN);
-  for (const [op, extra] of [
-    ["PATBLT", { rop: 0x00f00021, brushColorref: 0x00563412 }],
-    ["BITBLT", { rop: 0x00cc0020 }],
-    ["ALPHABLEND", { constAlpha: 191, alphaFmt: 1 }],
+  for (const [op, opId, extra] of [
+    ["PATBLT", 1, { rop: 0x00f00021, brushColorref: 0x00563412 }],
+    ["BITBLT", 4, { rop: 0x00cc0020 }],
+    ["ALPHABLEND", 2, { constAlpha: 191, alphaFmt: 1 }],
   ]) {
     wBytes(LOW_DST_VA, kdfInit);
     wBytes(LOW_SRC_VA, kdfSrc);
@@ -576,6 +582,12 @@ let hybridProof;
       l: 4, t: 4, r: 48, b: 48, ...extra,
     }), 0, `low GuestVA ${op}`);
     const got = rBytes(LOW_DST_VA, HLEN);
+    const wire = packedKdf1(opId, LOW_DST_VA, LOW_SRC_VA, HW, HH, HST, 4, 4, 48, 48,
+      extra.rop, 0, extra.brushColorref, extra.constAlpha, extra.alphaFmt);
+    assert.ok(wire.byteOffset > 0);
+    wBytes(LOW_DST_VA, kdfInit);
+    assert.equal(bridge.dispatchPacked(wire), 0, `packed low GuestVA ${op}`);
+    assert.equal(sha256(rBytes(LOW_DST_VA, HLEN)), sha256(got), `packed/object ${op} parity`);
     kdfInit.copy(memView(), dstPtr);
     kdfSrc.copy(memView(), srcPtr);
     const ref = op === "PATBLT" ? ex.kwfex_drv_patblt(HW, HH, HST, 4, 4, 48, 48, extra.rop, extra.brushColorref) :
@@ -592,7 +604,25 @@ let hybridProof;
     l: 4, t: 4, r: 48, b: 48, rop: 0x00cc0020,
   }), 0, "same GuestVA for source and destination");
   assert.equal(sha256(rBytes(LOW_DST_VA, HLEN)), sha256(kdfInit), "self copy leaves pixels unchanged");
+  assert.equal(bridge.dispatchPacked(packedKdf1(4, LOW_DST_VA, LOW_DST_VA, HW, HH, HST,
+    4, 4, 48, 48, 0x00cc0020)), 0, "packed same GuestVA for source and destination");
+  assert.equal(sha256(rBytes(LOW_DST_VA, HLEN)), sha256(kdfInit), "packed self copy leaves pixels unchanged");
   checks++;
+  /* Distinct, overlapping GuestVAs exercise directional copy through both APIs. */
+  const overlapInit = makePattern(HLEN + 4, 0x987654);
+  const overlapExpected = selfCopyRef(overlapInit, HST, 4, 4, 5, 4, 44, 44);
+  const overlapReq = {
+    op: "BITBLT", dstVa: LOW_DST_VA, srcVa: LOW_DST_VA + 4n, w: HW, h: HH, stride: HST,
+    l: 4, t: 4, r: 48, b: 48, rop: 0x00cc0020,
+  };
+  wBytes(LOW_DST_VA, overlapInit);
+  assert.equal(bridge.dispatch(overlapReq), 0, "object overlapping low GuestVAs");
+  assert.equal(sha256(rBytes(LOW_DST_VA, HLEN + 4)), sha256(overlapExpected), "object overlap parity");
+  wBytes(LOW_DST_VA, overlapInit);
+  assert.equal(bridge.dispatchPacked(packedKdf1(4, LOW_DST_VA, LOW_DST_VA + 4n, HW, HH, HST,
+    4, 4, 48, 48, 0x00cc0020)), 0, "packed overlapping low GuestVAs");
+  assert.equal(sha256(rBytes(LOW_DST_VA, HLEN + 4)), sha256(overlapExpected), "packed overlap parity");
+  checks += 2;
   const bStats = bridge.getStats();
   const bMeta = bridge.getMeta();
   assert.equal(bMeta.driverProvenance, "compiled_upstream_wine11_dibdrv_6_tus");
@@ -600,7 +630,7 @@ let hybridProof;
   assert.equal(bMeta.pixelProviderProvenance, "h3_mem1_bridge_arithmetic");
   assert.equal(bStats.pixelProviderMode, "h3_mem1_bridge_arithmetic");
   assert.equal(bStats.pixelProviderProvenance, "h3_mem1_bridge_arithmetic");
-  assert.equal(bStats.dispatches, 12);
+  assert.equal(bStats.dispatches, 18);
   assert.equal(bStats.stagingBytes, 0);
   assert.equal(bStats.trapHits, 0);
   assert.equal(bStats.mem0PointerEscapes, 0);
@@ -612,7 +642,7 @@ let hybridProof;
    * real driver runs. Its emitted KPF1 must never reach the provider when
    * dst, src, or the operation disagree with the active dispatch. */
   const NativeInstance = WebAssembly.Instance;
-  let mutateWire = null, probeBridge, probeCalls = 0, throwFromProvider = false;
+  let mutateWire = null, probeBridge, probeCalls = 0, throwFromProvider = false, growFromProvider = false;
   const probeReq = {
     op: "ALPHABLEND", dstVa: DST_VA, srcVa: SRC_VA, w: HW, h: HH, stride: HST,
     l: 4, t: 4, r: 48, b: 48, rop: 0x00cc0020, constAlpha: 191, alphaFmt: 1,
@@ -633,7 +663,9 @@ let hybridProof;
       kpf1Dispatcher: { dispatch: () => {
         probeCalls++;
         assert.throws(() => probeBridge.dispatch(probeReq), /KDF1_BRIDGE_BUSY/);
+        assert.throws(() => probeBridge.dispatchPacked(new Uint8Array(128)), /KDF1_BRIDGE_BUSY/);
         if (throwFromProvider) throw new Error("PROBE_COMMIT_FAILURE");
+        if (growFromProvider) probeBridge.getExports().memory.grow(1n);
         return 0;
       } },
     });
@@ -658,8 +690,33 @@ let hybridProof;
   assert.equal(probeBridge.dispatch(probeReq), 0, "dispatch recovers after provider exception");
   assert.equal(probeCalls, 3);
   assert.equal(probeBridge.getStats().rejectedKpf1Requests, 4);
+  const probeWire = packedKdf1(2, DST_VA, SRC_VA, HW, HH, HST, 4, 4, 48, 48, 0x00cc0020, 0, 0, 191, 1);
+  const dispatchCount = probeBridge.getStats().dispatches;
+  for (const off of [0, 4, 8, 12, 74, 127]) {
+    const bad = new Uint8Array(probeWire);
+    bad[off] ^= 0x80;
+    assert.equal(probeBridge.dispatchPacked(bad), 2, `reject invalid KDF1 byte ${off}`);
+  }
+  assert.throws(() => probeBridge.dispatchPacked(probeWire.subarray(0, 127)), /KDF1_PACKED_LENGTH/);
+  assert.throws(() => probeBridge.dispatchPacked(new Uint16Array(64)), /KDF1_PACKED_UINT8ARRAY_REQUIRED/);
+  assert.equal(probeBridge.dispatch({ ...probeReq, flags: 1 }), 2, "object and wire reject reserved flags");
+  assert.equal(probeBridge.getStats().dispatches, dispatchCount, "invalid packets never enter the driver");
+  assert.equal(probeCalls, 3, "invalid packets never reach the provider");
+
+  const beforeGrow = probeEx.memory.buffer;
+  const growReq = { ...probeReq, get w() { probeEx.memory.grow(1n); return HW; } };
+  assert.equal(probeBridge.dispatch(growReq), 0, "object getter may grow Wasm memory");
+  assert.notEqual(probeEx.memory.buffer, beforeGrow);
+  const aliasedWire = new Uint8Array(probeEx.memory.buffer, Number(probeEx.kwfex_drv_kdf1_req_ptr()), 128);
+  const beforeCallbackGrow = probeEx.memory.buffer;
+  growFromProvider = true;
+  assert.equal(probeBridge.dispatchPacked(aliasedWire), 0, "packed input may alias driver memory");
+  growFromProvider = false;
+  assert.notEqual(probeEx.memory.buffer, beforeCallbackGrow);
+  assert.equal(probeBridge.dispatchPacked(probeWire), 0, "packed dispatch after memory growth");
+  assert.equal(probeCalls, 6);
   probeBridge.destroy();
-  checks += 6;
+  checks += 12;
 
   /* Pluggable provider provenance pass-through + kpf1WasmBytes resident instantiation self-test */
   assert.throws(

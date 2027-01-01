@@ -48,6 +48,48 @@ function guestVa(value) {
   return va;
 }
 
+// Use the typed-array intrinsics so offset views, Buffers and cross-realm
+// Uint8Arrays work without trusting overridable instance properties.
+const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+const typedArrayTag = Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get;
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(typedArrayProto, "byteLength").get;
+const typedArraySet = Uint8Array.prototype.set;
+
+function packedKdf1(bytes) {
+  if (!ArrayBuffer.isView(bytes) || typedArrayTag.call(bytes) !== "Uint8Array") {
+    throw new TypeError("KDF1_PACKED_UINT8ARRAY_REQUIRED");
+  }
+  if (typedArrayByteLength.call(bytes) !== KDF1_BYTES) throw new RangeError("KDF1_PACKED_LENGTH");
+  return bytes;
+}
+
+function encodeKdf1(req) {
+  const op = resolveOp(req.op);
+  // Build compact metadata before taking a view of Wasm memory: caller
+  // getters or conversions can grow that memory.
+  const bytes = new Uint8Array(KDF1_BYTES);
+  const dv = new DataView(bytes.buffer);
+  dv.setUint32(0, KDF1_MAGIC, true);
+  dv.setUint32(4, KDF1_VERSION, true);
+  dv.setUint32(8, op, true);
+  dv.setUint32(12, (req.flags || 0) >>> 0, true);
+  dv.setBigUint64(16, guestVa(req.dstVa), true);
+  dv.setBigUint64(24, guestVa(req.srcVa), true);
+  dv.setInt32(32, req.w | 0, true);
+  dv.setInt32(36, req.h | 0, true);
+  dv.setInt32(40, req.stride | 0, true);
+  dv.setInt32(44, req.l | 0, true);
+  dv.setInt32(48, req.t | 0, true);
+  dv.setInt32(52, req.r | 0, true);
+  dv.setInt32(56, req.b | 0, true);
+  dv.setUint32(60, (req.rop || 0) >>> 0, true);
+  dv.setUint32(64, (req.penColorref || 0) >>> 0, true);
+  dv.setUint32(68, (req.brushColorref || 0) >>> 0, true);
+  dv.setUint8(72, (req.constAlpha || 0) & 0xff);
+  dv.setUint8(73, (req.alphaFmt || 0) & 0xff);
+  return bytes;
+}
+
 // A source-independent ROP3 can be lowered to solid_rects even for a blit.
 function ropUsesSource(rop) {
   const truth = (rop >>> 16) & 0xff;
@@ -66,6 +108,11 @@ function ropUsesSource(rop) {
  * `pixelProviderMode` must be `"c1_llvm_auto_fastmem"` or `"h3_mem1_bridge_arithmetic"`.
  * When `pixelProviderMode === "c1_llvm_auto_fastmem"`, an explicit `pixelProviderProvenance`
  * (or `kpf1Dispatcher.provenance`) string is required and passed through verbatim.
+ *
+ * `dispatch(req)` accepts an object; `dispatchPacked(bytes)` accepts exactly
+ * 128 bytes of KDF1 wire data as a Uint8Array. Both are synchronous and return
+ * the driver status. Invalid wire fields return KDF1 EINVAL (2); invalid
+ * packed types and lengths throw TypeError and RangeError respectively.
  */
 export function createKdf1DriverBridge({
   driverWasmBytes,
@@ -249,47 +296,44 @@ export function createKdf1DriverBridge({
   const driverSize = ex.kwfex_drv_driver_size() >>> 0;
   const physdevSize = ex.kwfex_drv_physdev_size() >>> 0;
 
+  const runDispatch = (prepare) => {
+    if (destroyed) throw new Error("KDF1_BRIDGE_DESTROYED");
+    if (dispatching) throw new Error("KDF1_BRIDGE_BUSY");
+    dispatching = true;
+    try {
+      // Prepare first: object getters may grow memory. Copy only the KDF1
+      // metadata; typedArraySet also handles a packet overlapping the target.
+      const bytes = prepare();
+      const target = new Uint8Array(ex.memory.buffer, kdfPtr, KDF1_BYTES);
+      typedArraySet.call(target, bytes);
+      const dv = new DataView(target.buffer, target.byteOffset, KDF1_BYTES);
+      const op = dv.getUint32(8, true);
+      if (dv.getUint32(0, true) !== KDF1_MAGIC || dv.getUint32(4, true) !== KDF1_VERSION ||
+          op < 1 || op > 6 || dv.getUint32(12, true) !== 0) return recordStatus(2);
+      for (let i = 74; i < KDF1_BYTES; i++) {
+        if (target[i] !== 0) return recordStatus(2);
+      }
+      // Bind only the exact validated wire values. No view of Wasm memory is
+      // used after the call, since a provider may grow it during a callback.
+      binding = {
+        op, dstVa: dv.getBigUint64(16, true), srcVa: dv.getBigUint64(24, true),
+        w: dv.getInt32(32, true), h: dv.getInt32(36, true), stride: dv.getInt32(40, true),
+        rop: dv.getUint32(60, true),
+      };
+      stats.dispatches++;
+      return recordStatus(ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(kdfPtr)) | 0);
+    } finally {
+      binding = null;
+      dispatching = false;
+    }
+  };
+
   return {
     dispatch(req) {
-      if (destroyed) throw new Error("KDF1_BRIDGE_DESTROYED");
-      if (dispatching) throw new Error("KDF1_BRIDGE_BUSY");
-      dispatching = true;
-      try {
-        const opId = resolveOp(req.op);
-        const buf = new Uint8Array(ex.memory.buffer, kdfPtr, KDF1_BYTES);
-        buf.fill(0);
-        const dv = new DataView(ex.memory.buffer, kdfPtr, KDF1_BYTES);
-        dv.setUint32(0, KDF1_MAGIC, true);
-        dv.setUint32(4, KDF1_VERSION, true);
-        dv.setUint32(8, opId, true);
-        dv.setUint32(12, (req.flags || 0) >>> 0, true);
-        dv.setBigUint64(16, guestVa(req.dstVa), true);
-        dv.setBigUint64(24, guestVa(req.srcVa), true);
-        dv.setInt32(32, req.w | 0, true);
-        dv.setInt32(36, req.h | 0, true);
-        dv.setInt32(40, req.stride | 0, true);
-        dv.setInt32(44, req.l | 0, true);
-        dv.setInt32(48, req.t | 0, true);
-        dv.setInt32(52, req.r | 0, true);
-        dv.setInt32(56, req.b | 0, true);
-        dv.setUint32(60, (req.rop || 0) >>> 0, true);
-        dv.setUint32(64, (req.penColorref || 0) >>> 0, true);
-        dv.setUint32(68, (req.brushColorref || 0) >>> 0, true);
-        dv.setUint8(72, (req.constAlpha || 0) & 0xff);
-        dv.setUint8(73, (req.alphaFmt || 0) & 0xff);
-        // Snapshot the exact wire values before entering Wasm. No caller
-        // properties are read while this binding is active.
-        binding = {
-          op: opId, dstVa: dv.getBigUint64(16, true), srcVa: dv.getBigUint64(24, true),
-          w: dv.getInt32(32, true), h: dv.getInt32(36, true), stride: dv.getInt32(40, true),
-          rop: dv.getUint32(60, true),
-        };
-        stats.dispatches++;
-        return recordStatus(ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(kdfPtr)) | 0);
-      } finally {
-        binding = null;
-        dispatching = false;
-      }
+      return runDispatch(() => encodeKdf1(req));
+    },
+    dispatchPacked(bytes) {
+      return runDispatch(() => packedKdf1(bytes));
     },
     getStats() {
       return {
