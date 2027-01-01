@@ -67,6 +67,7 @@ export const MULTIOP_EXPORTS = Object.freeze({
   36: { name: "solid_16", primary: "kwfex_z3e_solid_16", fallback: null },
   37: { name: "copy_rect_24", primary: "kwfex_z3e_copy_rect_24", fallback: null },
   38: { name: "dib_zc_dispatch_req", primary: "kwfex_dib_zc_dispatch_req", fallback: null },
+  39: { name: "c1_m1_dispatch_v1", primary: "kwfex_wine_dib_prim_dispatch_v1", fallback: null },
 });
 
 /* Ready-to-wire arm slot for C1 #116's 2-stage auto-hoist + auto-SIMD artifact */
@@ -295,6 +296,93 @@ export function createMultiOpResidentDispatcher({
     }
   }
 
+  let cachedPrivBuf = null;
+  let cachedPrivU8 = null;
+  let cachedPrivDv = null;
+
+  function dispatchC1Kpf1({ kernel, memory, cpu, reqBytes, reqPtr = 4096n, statusPtr = 4304n }) {
+    assert.equal(inFlight, false, "reentrant multi-op dispatch forbidden");
+    inFlight = true;
+    currentActive = { kernel, memory, cpu };
+    hostDispatchCalls++;
+    const st = opStats(39);
+    st.calls++;
+    try {
+      const curMemBuf = memory.buffer;
+      const curByteLen = curMemBuf.byteLength;
+      if (kernel !== cachedLayoutKernel || curMemBuf !== cachedLayoutMemBuf || curByteLen !== cachedLayoutByteLen) {
+        readC2Layout(kernel, memory, profile);
+        cachedLayoutKernel = kernel;
+        cachedLayoutMemBuf = curMemBuf;
+        cachedLayoutByteLen = curByteLen;
+        layoutChecksPerformed++;
+      } else {
+        layoutChecksCached++;
+      }
+      kernel.kwfex_gva_reset_v1(cpu);
+      getInstance(currentActive);
+      const ex = cachedExports;
+      const fn = cachedResolved[39];
+      if (!fn || !(ex.memory instanceof WebAssembly.Memory)) {
+        return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, requiredPageFault: false, returned: -1 };
+      }
+      if (ex.memory.buffer !== cachedPrivBuf) {
+        cachedPrivBuf = ex.memory.buffer;
+        cachedPrivU8 = new Uint8Array(cachedPrivBuf);
+        cachedPrivDv = new DataView(cachedPrivBuf);
+      }
+      const reqOff = Number(reqPtr);
+      const statusOff = Number(statusPtr);
+      cachedPrivU8.set(reqBytes, reqOff);
+      cachedPrivDv.setInt32(statusOff, 0x7fffffff, true);
+      if (cachedHasResetFault) ex.kwfex_guestva_reset_fault();
+      if (cachedHasResetStats) ex.kwfex_inline_reset_stats();
+
+      const t0 = performance.now();
+      let returned;
+      try {
+        if (cachedCanBind) {
+          const bind = checkBinding(currentActive);
+          if (bind !== null) ex.kwfex_inline_bind_tlb(bind.rBase, bind.wBase, 1);
+          else ex.kwfex_inline_bind_tlb(0n, 0n, 0);
+        }
+        returned = fn(reqPtr, statusPtr) | 0;
+      } finally {
+        if (cachedCanBind) ex.kwfex_inline_unbind_tlb();
+        st.wasmMs += performance.now() - t0;
+      }
+      const status = cachedPrivDv.getInt32(statusOff, true);
+      if (cachedHasStats) {
+        st.inlineReadHits += u64(ex.kwfex_inline_stats(0));
+        st.inlineWriteHits += u64(ex.kwfex_inline_stats(1));
+        if (cachedStatsLen >= 10) {
+          st.pageSliceHits += u64(ex.kwfex_inline_stats(8));
+          st.pageSliceMisses += u64(ex.kwfex_inline_stats(9));
+        } else {
+          const ph = u64(ex.kwfex_inline_stats(8));
+          const pm = u64(ex.kwfex_inline_stats(9));
+          if (ph > 0n || pm > 0n) {
+            pageSliceStatsSupported = true;
+            st.pageSliceHits += ph;
+            st.pageSliceMisses += pm;
+          }
+        }
+      }
+      if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+        return { status: KWFEX_WINE_BLEND_ERR_GUEST_FAULT, requiredPageFault: true, returned };
+      }
+      let guardReason = null;
+      if ((status === 1 || status === 2) && typeof ex.kwfex_c1_m1_dispatch_guard_v1 === "function") {
+        guardReason = ex.kwfex_c1_m1_dispatch_guard_v1(reqPtr) | 0;
+      }
+      if (status === KWFEX_WINE_BLEND_OK) st.commits++;
+      return { status, requiredPageFault: false, returned, guardReason };
+    } finally {
+      currentActive = null;
+      inFlight = false;
+    }
+  }
+
   function getStats() {
     const ops = {};
     let totalInlineHits = 0n;
@@ -340,5 +428,5 @@ export function createMultiOpResidentDispatcher({
     perOpArr.length = 0;
   }
 
-  return { staticAttestation, dispatchOp, getStats, resetStats };
+  return { staticAttestation, dispatchOp, dispatchC1Kpf1, getStats, resetStats };
 }

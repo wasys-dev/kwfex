@@ -1753,6 +1753,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
+          run-id: '53100983823'
+          name: guestva-marked-frontend-b31ac75c332dd967c941751f38493c39e0e39470
+          path: inputs/c1-m1-vtable
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
           run-id: '52817083327'
           name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
           path: ${{ runner.temp }}/abi10-bundle
@@ -1800,8 +1807,8 @@ jobs:
           cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
           sha256sum "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
 
-      - name: Boot live ABI 10 UP64 Linux Wine 11.0 M1 vtable hook (v_stock vs v_m1_vtable vs v_m1_upstream_h3) + 3-slot fork-COW
-        timeout-minutes: 30
+      - name: Boot live ABI 10 UP64 Linux Wine 11.0 M1 vtable hook (v_stock vs v_m1_vtable vs v_m1_upstream_h3 vs v_m1_upstream_c1) + 3-slot fork-COW
+        timeout-minutes: 35
         run: |
           set -euo pipefail
           UNKERNEL="$RUNNER_TEMP/unkernel-vtable-m1"
@@ -1826,6 +1833,17 @@ jobs:
           if [ -f "$H3_KPF1_DIR/SHA256SUMS" ]; then
             (cd "$H3_KPF1_DIR" && grep -F "dibdrv_full_prims_zc_up64.wasm" SHA256SUMS | sha256sum -c -)
           fi
+
+          C1_M1_WASM="$(find inputs/c1-m1-vtable -name wine-m1-vtable-auto-simd-up64.wasm | head -n 1)"
+          test -n "$C1_M1_WASM"
+          C1_M1_DIR="$(dirname "$C1_M1_WASM")"
+          C1_M1_EXPECTED_WASM_SHA="43417bcd1107089437b2cbd1ef355dfffbb0f8d9d74d6ff1fde5c777b574f3d2"
+          C1_M1_EXPECTED_PROV_SHA="8bb491d533f6dc4e24d9bc541d1bf3e69bd470029b8694c69aa3df06d66dad37"
+          C1_M1_EXPECTED_MAN_SHA="619d0a02fb66d54b81a2ed0e8fe93ae38ac0bf4f901772dfd4bc4cad3e108048"
+          test "$(sha256sum "$C1_M1_WASM" | awk '{print $1}')" = "$C1_M1_EXPECTED_WASM_SHA"
+          test "$(sha256sum "$C1_M1_DIR/wine-m1-vtable-provenance.json" | awk '{print $1}')" = "$C1_M1_EXPECTED_PROV_SHA"
+          test "$(sha256sum "$C1_M1_DIR/wine-m1-vtable-artifact-manifest.json" | awk '{print $1}')" = "$C1_M1_EXPECTED_MAN_SHA"
+          echo "Z2_VTABLE_M1_C1_SHA256=$C1_M1_EXPECTED_WASM_SHA prov=$C1_M1_EXPECTED_PROV_SHA manifest=$C1_M1_EXPECTED_MAN_SHA"
 
           C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
           bdir="$RUNNER_TEMP/abi10-bundle"
@@ -1873,26 +1891,51 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
 
-          node --input-type=module -e '
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
+          KWFEX_WINE_VTABLE_ARM="upstream_c1" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_C1_DIR="$PWD/$C1_M1_DIR" \
+          KWFEX_WINE_C1_WASM="wine-m1-vtable-auto-simd-up64.wasm" \
+          node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
+            --arm v_m1_upstream_c1 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$bdir" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-vtable-m1" \
+            --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
+
+          C1_M1_DIR_ENV="$C1_M1_DIR" node --input-type=module -e '
             import fs from "node:fs";
             const H3_KPF1_EXPECTED_SHA = "6edd9b017c1f35712ee735475d1db88f8976d72ca928ad6a5d6da11f0d10f8ab";
+            const C1_M1_EXPECTED_SHA = "43417bcd1107089437b2cbd1ef355dfffbb0f8d9d74d6ff1fde5c777b574f3d2";
+            const c1ProvDir = process.env.C1_M1_DIR_ENV;
+            const c1Provenance = JSON.parse(fs.readFileSync(`${c1ProvDir}/wine-m1-vtable-provenance.json`, "utf8"));
+            const c1Manifest = JSON.parse(fs.readFileSync(`${c1ProvDir}/wine-m1-vtable-artifact-manifest.json`, "utf8"));
             const parse = (a) => [...fs.readFileSync(`out/evidence-vtable-m1/${a}-stdout.txt`, "utf8").matchAll(/^Z2_VTABLE_M1_RESULT (\{.*\})$/gm)].map((m) => JSON.parse(m[1]));
             const base = parse("v_stock");
             const cand = parse("v_m1_vtable");
             const h3up = parse("v_m1_upstream_h3");
-            if (base.length !== 14 || cand.length !== 14 || h3up.length !== 14) {
-              throw new Error(`expected 14 M1 vtable results across 3 arms, got base=${base.length} cand=${cand.length} h3up=${h3up.length}`);
+            const c1up = parse("v_m1_upstream_c1");
+            if (base.length !== 14 || cand.length !== 14 || h3up.length !== 14 || c1up.length !== 14) {
+              throw new Error(`expected 14 M1 vtable results across 4 arms, got base=${base.length} cand=${cand.length} h3up=${h3up.length} c1up=${c1up.length}`);
             }
             const rows = [];
             for (const b of base) {
               const c = cand.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
               const u = h3up.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
+              const k = c1up.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
               if (!c || c.dst_sha256 !== b.dst_sha256) throw new Error(`VTABLE M1 MANUAL PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
-              if (!u || u.dst_sha256 !== b.dst_sha256) throw new Error(`VTABLE M1 UPSTREAM_H3 PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
+              if (!u || u.dst_sha256 !== b.dst_sha256) throw new Error(`VTABLE M1 H3_BRIDGE PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
+              if (!k || k.dst_sha256 !== b.dst_sha256) throw new Error(`VTABLE M1 UPSTREAM_C1 PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
               const spd = c.qpc_ms > 0 ? (b.qpc_ms / c.qpc_ms).toFixed(2) : "n/a";
               const spdH3 = u.qpc_ms > 0 ? (b.qpc_ms / u.qpc_ms).toFixed(2) : "n/a";
-              rows.push({ op: b.op, size: `${b.w}x${b.h}`, stock_ms: b.qpc_ms, vtable_ms: c.qpc_ms, spd: `${spd}x`, h3_up_ms: u.qpc_ms, h3_up_spd: `${spdH3}x`, iqr_b: c.qpc_batch_iqr_ms, h3_up_iqr_b: u.qpc_batch_iqr_ms, samples: c.samples, sha: b.dst_sha256.slice(0, 12) });
-              console.log(`Z2_VTABLE_M1_AB op=${b.op} size=${b.w}x${b.h} stock_ms=${b.qpc_ms} vtable_ms=${c.qpc_ms} spd=${spd}x h3_up_ms=${u.qpc_ms} h3_up_spd=${spdH3}x sha=${b.dst_sha256.slice(0,12)}`);
+              const spdC1 = k.qpc_ms > 0 ? (b.qpc_ms / k.qpc_ms).toFixed(2) : "n/a";
+              rows.push({ op: b.op, size: `${b.w}x${b.h}`, stock_ms: b.qpc_ms, vtable_ms: c.qpc_ms, spd: `${spd}x`, h3_up_ms: u.qpc_ms, h3_up_spd: `${spdH3}x`, c1_up_ms: k.qpc_ms, c1_up_spd: `${spdC1}x`, iqr_b: c.qpc_batch_iqr_ms, h3_up_iqr_b: u.qpc_batch_iqr_ms, c1_up_iqr_b: k.qpc_batch_iqr_ms, samples: c.samples, sha: b.dst_sha256.slice(0, 12) });
+              console.log(`Z2_VTABLE_M1_AB op=${b.op} size=${b.w}x${b.h} stock_ms=${b.qpc_ms} vtable_ms=${c.qpc_ms} spd=${spd}x h3_up_ms=${u.qpc_ms} h3_up_spd=${spdH3}x c1_up_ms=${k.qpc_ms} c1_up_spd=${spdC1}x sha=${b.dst_sha256.slice(0,12)}`);
             }
             const assertOrderedMrCow = (arm, cow) => {
               const ft = cow.faultTrace ?? [];
@@ -1999,9 +2042,44 @@ jobs:
             const h3LayoutChecks = (h3Startup.hostOverhead?.layoutChecksPerformed ?? 0) + (h3Pe.processInitStats?.hostOverhead?.layoutChecksPerformed ?? 0) + (h3Pe.hostOverhead?.layoutChecksPerformed ?? 0);
             const h3LayoutCached = (h3Startup.hostOverhead?.layoutChecksCached ?? 0) + (h3Pe.processInitStats?.hostOverhead?.layoutChecksCached ?? 0) + (h3Pe.hostOverhead?.layoutChecksCached ?? 0);
 
-            const summary = { schema: "z2.abi10.live_wine_vtable_m1.summary.v5", policy: "M1-FAULT-RECT-0101-1250+M1-PROVENANCE-0101-1347", contract: "kwfex_dibdrv_prim_contract_v1 (KPF1 192B)", m1LiveRoute: "multi_mem_c2_mem1_page_slice", c2KernelArtifact: 18316168022, h3ManualArtifact: 18370094464, h3UpstreamRun: 53089958974, h3UpstreamArtifact: 18381164727, armImplementationClass: { v_m1_vtable: "manual_simd_v128", v_m1_upstream_h3: "h3_mem1_bridge_arithmetic" }, upstreamWineAutoFastmemStatus: "pending_c1_upstream_c1_arm", armModuleSha256: { v_m1_vtable: pe.moduleSha256, v_m1_upstream_h3: h3Pe.moduleSha256 }, cases: 14, rows, slotCommits: sc, multiRectCalls: pe.multiRectCalls, guestCounters: manGC.lines, mainGuestCounter: manGC.mainGC, copyRectSizes: ps, hostOverhead: { totalLayoutChecks, totalLayoutCached, probe: pe.hostOverhead }, orderedMultiRectCow: { faultIdx: manCowTrace.faultIdx, commitIdx: manCowTrace.commitIdx, faultRect: manCowTrace.mrFault.faultRect }, startupStats: startup, peStats: pe, cowStats: cow, upstreamH3: { implementationClass: "h3_mem1_bridge_arithmetic", slotCommits: h3sc, multiRectCalls: h3Pe.multiRectCalls, preAcceptUnsupportedCalls: h3Pe.preAcceptUnsupportedCalls, postAcceptFaultCalls: h3Pe.postAcceptFaultCalls, guestCounters: h3GC.lines, mainGuestCounter: h3GC.mainGC, copyRectSizes: h3ps, hostOverhead: { totalLayoutChecks: h3LayoutChecks, totalLayoutCached: h3LayoutCached, probe: h3Pe.hostOverhead }, orderedMultiRectCow: { faultIdx: h3CowTrace.faultIdx, commitIdx: h3CowTrace.commitIdx, faultRect: h3CowTrace.mrFault.faultRect }, startupStats: h3Startup, peStats: h3Pe, cowStats: h3Cow } };
+            // Upstream C1 LLVM auto-FastMem (i16x8) verbatim Wine 11.0 primitives.c (artifact 18385754368, run 53100983823)
+            const c1Startup = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_upstream_c1-startup-stats.json", "utf8"));
+            const c1Pe = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_upstream_c1-stats.json", "utf8"));
+            const c1Cow = JSON.parse(fs.readFileSync("out/evidence-vtable-m1/v_m1_upstream_c1-cow-stats.json", "utf8"));
+            if (c1Pe.moduleSha256 !== C1_M1_EXPECTED_SHA) {
+              throw new Error(`upstream_c1 moduleSha256 mismatch: expected ${C1_M1_EXPECTED_SHA}, got ${c1Pe.moduleSha256}`);
+            }
+            if (c1Pe.liveWineModeDAccepted !== true || c1Pe.pageSliceStatsStatus !== "observed") {
+              throw new Error(`WINE-METRICS fail (upstream_c1): ${JSON.stringify(c1Pe)}`);
+            }
+            const c1sc = c1Pe.slotCommits;
+            if (c1sc.solid_rects !== 136 || c1sc.copy_rect_disjoint !== 136 || c1sc.copy_rect_overlap !== 272 || c1sc.blend_rects !== 680) {
+              throw new Error(`upstream_c1 exact 3-slot slotCommits mismatch: ${JSON.stringify(c1sc)} procInit=${JSON.stringify(c1Pe.processInitStats?.slotCommits)}`);
+            }
+            if ((c1Pe.multiRectCalls ?? 0) < 136) {
+              throw new Error(`upstream_c1 multiRectCalls<136: ${c1Pe.multiRectCalls}`);
+            }
+            const c1ps = c1Pe.copyRectSizes ?? {};
+            if (Object.keys(c1ps).length !== 2 || c1ps["64x64"] !== 68 || c1ps["256x256"] !== 68) {
+              throw new Error(`upstream_c1 copyRectSizes mismatch: ${JSON.stringify(c1ps)}`);
+            }
+            if (c1Pe.copyAccounting.pixelStagingBytes !== 0 || c1Pe.copyAccounting.metadataCopyBytes <= 0 || c1Pe.x86FallbackCalls !== 0) {
+              throw new Error(`upstream_c1 accounting mismatch: ${JSON.stringify(c1Pe.copyAccounting)}`);
+            }
+            if ((c1Pe.preAcceptUnsupportedCalls ?? 0) !== 0 || (c1Pe.postAcceptFaultCalls ?? 0) !== 0) {
+              throw new Error(`upstream_c1 expected zero fallbacks/errors, got pre=${c1Pe.preAcceptUnsupportedCalls} post=${c1Pe.postAcceptFaultCalls}`);
+            }
+            if (c1Cow.pageFaultUnwinds < 4 || c1Cow.sameRipRestarts < 4 || (c1Cow.preAcceptUnsupportedCalls ?? 0) !== 0 || (c1Cow.postAcceptFaultCalls ?? 0) !== 0 || c1Cow.x86FallbackCalls !== 0) {
+              throw new Error(`upstream_c1 fork-COW mismatch: ${JSON.stringify(c1Cow)}`);
+            }
+            const c1CowTrace = assertOrderedMrCow("upstream_c1", c1Cow);
+            const c1GC = assertStrictGuestCounters("upstream_c1", "out/evidence-vtable-m1/v_m1_upstream_c1-stderr.txt", 1088);
+            const c1LayoutChecks = (c1Startup.hostOverhead?.layoutChecksPerformed ?? 0) + (c1Pe.processInitStats?.hostOverhead?.layoutChecksPerformed ?? 0) + (c1Pe.hostOverhead?.layoutChecksPerformed ?? 0);
+            const c1LayoutCached = (c1Startup.hostOverhead?.layoutChecksCached ?? 0) + (c1Pe.processInitStats?.hostOverhead?.layoutChecksCached ?? 0) + (c1Pe.hostOverhead?.layoutChecksCached ?? 0);
+
+            const summary = { schema: "z2.abi10.live_wine_vtable_m1.summary.v6", policy: "M1-FAULT-RECT-0101-1250+M1-PROVENANCE-0101-1347", contract: "kwfex_dibdrv_prim_contract_v1 (KPF1 192B)", m1LiveRoute: "multi_mem_c2_mem1_page_slice", c2KernelArtifact: 18316168022, h3ManualArtifact: 18370094464, h3UpstreamRun: 53089958974, h3UpstreamArtifact: 18381164727, c1UpstreamRun: 53100983823, c1UpstreamArtifact: 18385754368, armImplementationClass: { v_m1_vtable: "manual_simd_v128", v_m1_upstream_h3: "h3_mem1_bridge_arithmetic", v_m1_upstream_c1: "llvm_auto_simd_upstream_primitives_c" }, armModuleSha256: { v_m1_vtable: pe.moduleSha256, v_m1_upstream_h3: h3Pe.moduleSha256, v_m1_upstream_c1: c1Pe.moduleSha256 }, cases: 14, rows, slotCommits: sc, multiRectCalls: pe.multiRectCalls, guestCounters: manGC.lines, mainGuestCounter: manGC.mainGC, copyRectSizes: ps, hostOverhead: { totalLayoutChecks, totalLayoutCached, probe: pe.hostOverhead }, orderedMultiRectCow: { faultIdx: manCowTrace.faultIdx, commitIdx: manCowTrace.commitIdx, faultRect: manCowTrace.mrFault.faultRect }, startupStats: startup, peStats: pe, cowStats: cow, upstreamH3: { implementationClass: "h3_mem1_bridge_arithmetic", slotCommits: h3sc, multiRectCalls: h3Pe.multiRectCalls, preAcceptUnsupportedCalls: h3Pe.preAcceptUnsupportedCalls, postAcceptFaultCalls: h3Pe.postAcceptFaultCalls, guestCounters: h3GC.lines, mainGuestCounter: h3GC.mainGC, copyRectSizes: h3ps, hostOverhead: { totalLayoutChecks: h3LayoutChecks, totalLayoutCached: h3LayoutCached, probe: h3Pe.hostOverhead }, orderedMultiRectCow: { faultIdx: h3CowTrace.faultIdx, commitIdx: h3CowTrace.commitIdx, faultRect: h3CowTrace.mrFault.faultRect }, startupStats: h3Startup, peStats: h3Pe, cowStats: h3Cow }, upstreamC1: { implementationClass: "llvm_auto_simd_upstream_primitives_c", selectedExport: "kwfex_wine_dib_prim_dispatch_v1", provenance: c1Provenance, manifest: c1Manifest, slotCommits: c1sc, multiRectCalls: c1Pe.multiRectCalls, preAcceptUnsupportedCalls: c1Pe.preAcceptUnsupportedCalls, postAcceptFaultCalls: c1Pe.postAcceptFaultCalls, guestCounters: c1GC.lines, mainGuestCounter: c1GC.mainGC, copyRectSizes: c1ps, hostOverhead: { totalLayoutChecks: c1LayoutChecks, totalLayoutCached: c1LayoutCached, probe: c1Pe.hostOverhead }, orderedMultiRectCow: { faultIdx: c1CowTrace.faultIdx, commitIdx: c1CowTrace.commitIdx, faultRect: c1CowTrace.mrFault.faultRect }, startupStats: c1Startup, peStats: c1Pe, cowStats: c1Cow } };
             fs.writeFileSync("out/evidence-vtable-m1/live-wine-vtable-m1-summary.json", JSON.stringify(summary, null, 2) + "\n");
-            console.log(`Z2_LIVE_WINE_VTABLE_M1=PASS arms=3/3 h3_class=h3_mem1_bridge_arithmetic upstream_c1_status=pending cases=14/14 solid=${sc.solid_rects} copy_disjoint=${sc.copy_rect_disjoint} copy_overlap=${sc.copy_rect_overlap} blend=${sc.blend_rects} multi_rect_calls=${pe.multiRectCalls} layout_checks=${totalLayoutChecks} layout_cached=${totalLayoutCached} pixel_staging_bytes=0 metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} multi_pf=${cow.multiRectPreflightFaults} fault_rect=${manCowTrace.mrFault.faultRect} man_stock_x86=${manGC.mainGC.stock_x86} h3_up_accepted=${h3GC.mainGC.accepted} h3_up_stock_x86=${h3GC.mainGC.stock_x86} h3_up_pre_accept_fb=${h3GC.mainGC.pre_accept_fb} h3_up_post_accept_err=${h3GC.mainGC.post_accept_err} h3_up_fault_rect=${h3CowTrace.mrFault.faultRect} h3_up_multi_pf=${h3Cow.multiRectPreflightFaults} h3_up_cow_pf=${h3Cow.pageFaultUnwinds} h3_up_cow_restarts=${h3Cow.sameRipRestarts} vm_halts=3/3`);
+            console.log(`Z2_LIVE_WINE_VTABLE_M1=PASS arms=4/4 h3_class=h3_mem1_bridge_arithmetic c1_class=llvm_auto_simd_upstream_primitives_c c1_sha=${c1Pe.moduleSha256.slice(0,12)} c1_pixel_math_changes=${c1Provenance.upstreamWine?.pixel_math_changes ?? "unknown"} cases=14/14 solid=${sc.solid_rects} copy_disjoint=${sc.copy_rect_disjoint} copy_overlap=${sc.copy_rect_overlap} blend=${sc.blend_rects} multi_rect_calls=${pe.multiRectCalls} pixel_staging_bytes=0 cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} multi_pf=${cow.multiRectPreflightFaults} fault_rect=${manCowTrace.mrFault.faultRect} man_stock_x86=${manGC.mainGC.stock_x86} h3_up_accepted=${h3GC.mainGC.accepted} h3_up_stock_x86=${h3GC.mainGC.stock_x86} h3_up_fault_rect=${h3CowTrace.mrFault.faultRect} h3_up_multi_pf=${h3Cow.multiRectPreflightFaults} c1_up_accepted=${c1GC.mainGC.accepted} c1_up_stock_x86=${c1GC.mainGC.stock_x86} c1_up_pre_accept_fb=${c1GC.mainGC.pre_accept_fb} c1_up_post_accept_err=${c1GC.mainGC.post_accept_err} c1_up_fault_rect=${c1CowTrace.mrFault.faultRect} c1_up_multi_pf=${c1Cow.multiRectPreflightFaults} c1_up_cow_pf=${c1Cow.pageFaultUnwinds} c1_up_cow_restarts=${c1Cow.sameRipRestarts} vm_halts=4/4`);
           ' | tee out/evidence-vtable-m1/summary-banner.txt
 
       - name: Upload live M1 vtable hook evidence

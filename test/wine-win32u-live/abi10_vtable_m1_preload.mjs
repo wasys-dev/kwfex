@@ -53,7 +53,7 @@ const implementationClass = isUpstreamC1
     : "manual_simd_v128";
 
 const wasmFile = isUpstreamC1
-  ? (process.env.KWFEX_WINE_C1_WASM || `wine-auto-hoist-simd-mode-d-${profile}-c2.wasm`)
+  ? (process.env.KWFEX_WINE_C1_WASM || `wine-m1-vtable-auto-simd-${profile}.wasm`)
   : isUpstreamH3
     ? `dibdrv_full_prims_zc_${profile}.wasm`
     : `kwfex_wine_dib_multi_z3e_v128_${profile}_c2.wasm`;
@@ -172,6 +172,7 @@ let cachedStageBuf = null;
 let cachedStagePtrU64 = 0n;
 let cachedStageIdx = -1;
 let cachedReqView = null;
+let cachedReqU8 = null;
 let cachedRectsView = null;
 
 function readGuestView(kernel, memory, cpu, va, len) {
@@ -191,6 +192,7 @@ function readGuestView(kernel, memory, cpu, va, len) {
     cachedStagePtrU64 = stagePtrU64;
     cachedStageIdx = start;
     cachedReqView = null;
+    cachedReqU8 = null;
     cachedRectsView = null;
     trace.stagePtrLookups++;
   }
@@ -199,8 +201,11 @@ function readGuestView(kernel, memory, cpu, va, len) {
   trace.metadataCopyBytes += len >>> 0;
   trace.zeroAllocReads++;
   if (len === 192) {
-    if (!cachedReqView) cachedReqView = new DataView(curBuf, start, 192);
-    return { ok: true, dv: cachedReqView };
+    if (!cachedReqView) {
+      cachedReqView = new DataView(curBuf, start, 192);
+      cachedReqU8 = new Uint8Array(curBuf, start, 192);
+    }
+    return { ok: true, dv: cachedReqView, u8: cachedReqU8 };
   }
   if (len === 16) {
     if (!cachedRectsView) cachedRectsView = new DataView(curBuf, start, 16);
@@ -390,7 +395,9 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     // It performs whole-request atomic multi-rect preflight inside Wasm before the
     // first pixel store, returning -5/-6/-1 (fault) or 1 (pre-accept unsupported).
     if (req.numRects > 1) trace.multiRectCalls++;
-    const r = disp.dispatchOp({ kernel, memory, cpu, opId: 38, args: [u64(a1)] });
+    const r = isUpstreamC1
+      ? disp.dispatchC1Kpf1({ kernel, memory, cpu, reqBytes: reqRes.u8 })
+      : disp.dispatchOp({ kernel, memory, cpu, opId: 38, args: [u64(a1)] });
     if (r.requiredPageFault) {
       trace.pageFaultUnwinds++;
       if (req.numRects > 1) trace.multiRectPreflightFaults++;
