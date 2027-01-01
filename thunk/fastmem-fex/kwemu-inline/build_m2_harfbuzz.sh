@@ -46,16 +46,36 @@ src="$work/src/src"
 [[ -f $src/harfbuzz.cc && -f $src/hb.h && -f $src/hb-ft.cc && -f $src/hb-ft.h ]] || {
   echo "unexpected HarfBuzz archive layout" >&2; exit 1;
 }
-# The amalgamation already includes hb-ft.cc. Compile it once, with the
-# upstream FreeType backend enabled; unused font backend sections are dropped.
+# The amalgamation includes hb-ft.cc. Leave its backend disabled here so
+# hb-face.cc and hb-font.cc do not register the automatic FreeType loaders.
+# Compile the unmodified adapter separately with the same private headers;
+# its references to the core face and OT code resolve against the amalgamation.
 grep -Fxq '#include "hb-ft.cc"' "$src/harfbuzz.cc" || {
   echo "HarfBuzz amalgamation does not include hb-ft.cc" >&2; exit 1;
 }
 
 g++ -O2 -std=c++11 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections \
-  -UHAVE_CONFIG_H -DHAVE_FREETYPE -I "$ft/include" -I "$src" \
+  -UHAVE_CONFIG_H -UHAVE_FREETYPE -I "$ft/include" -I "$src" \
   -c "$src/harfbuzz.cc" -o "$work/harfbuzz.o"
-ar rcs "$work/libharfbuzz.a" "$work/harfbuzz.o"
+g++ -O2 -std=c++11 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections \
+  -UHAVE_CONFIG_H -DHAVE_FREETYPE -I "$ft/include" -I "$src" \
+  -c "$src/hb-ft.cc" -o "$work/hb-ft.o"
+# Retain the real adapter sections reachable from the one API the client uses.
+# The full object also contains a lazy, process-wide FreeType library and font
+# backend; neither is needed by hb_ft_face_create_referenced.
+ld -r --gc-sections -u hb_ft_face_create_referenced "$work/hb-ft.o" -o "$work/hb-ft-face.o"
+# Check for startup code both before and after the partial link. Any imports it
+# retains are included in the final FreeType audit below.
+adapter_sections=$(readelf -SW "$work/hb-ft.o")
+if [[ $adapter_sections == *'.init_array'* || $adapter_sections == *'.ctors'* ]]; then
+  echo 'hb-ft.o has static initialization; checking the retained adapter' >&2
+  nm --defined-only "$work/hb-ft.o" | awk '$NF ~ /_GLOBAL__sub_I|__static_initialization/ {print $NF}' >&2
+fi
+adapter_sections=$(readelf -SW "$work/hb-ft-face.o")
+if [[ $adapter_sections == *'.init_array'* || $adapter_sections == *'.ctors'* ]]; then
+  echo 'hb-ft-face.o retains static initialization; checking all final FreeType imports' >&2
+fi
+ar rcs "$work/libharfbuzz.a" "$work/harfbuzz.o" "$work/hb-ft-face.o"
 gcc -O2 -Wall -Wextra -Werror -fno-pie -I "$ft/include" -I "$src" -Dmain=file_client_main \
   -c "$here/m2_freetype_hb_client.c" -o "$work/client.o"
 gcc -O2 -Wall -Wextra -Werror -fno-pie \
@@ -80,17 +100,32 @@ soname=$(readelf -d "$dso/stream/libfreetype.so.6" | awk -F'[][]' '/\(SONAME\)/ 
 [[ $soname == libfreetype.so.6 ]] || { echo "unexpected stream FreeType SONAME: $soname" >&2; exit 1; }
 check_elf "$work/hb-client" 'EXEC ('
 symbols=$(nm --defined-only "$work/hb-client" | awk '{print $3}')
-grep -Fxq hb_ft_face_create_referenced <<< "$symbols" || {
-  echo "missing upstream hb_ft_face_create_referenced" >&2; exit 1;
-}
-undefined_ft=$(nm -D --undefined-only "$work/hb-client" | awk '$NF ~ /^FT_/ {sub(/@.*/, "", $NF); print $NF}' | sort -u)
-grep -Fxq FT_Reference_Face <<< "$undefined_ft" || {
-  echo "missing FT_Reference_Face dependency" >&2; exit 1;
-}
-stream_exports=$(nm -D --defined-only "$dso/stream/libfreetype.so.6" | awk '{sub(/@.*/, "", $NF); print $NF}' | sort -u)
-while IFS= read -r sym; do
-  grep -Fxq "$sym" <<< "$stream_exports" || { echo "stream FreeType missing $sym" >&2; exit 1; }
-done <<< "$undefined_ft"
+printf '%s\n' "$symbols" | sort -u > "$work/defined"
+printf '%s\n' hb_ft_face_create_referenced hb_ot_font_set_funcs hb_face_create_for_tables \
+  | sort -u > "$work/required-hb"
+comm -23 "$work/required-hb" "$work/defined" > "$work/missing-hb"
+nm -D --undefined-only "$work/hb-client" | \
+  awk '$NF ~ /^FT_/ {sub(/@.*/, "", $NF); print $NF}' | sort -u > "$work/imported-ft"
+nm -D --defined-only "$dso/stream/libfreetype.so.6" | \
+  awk '{sub(/@.*/, "", $NF); print $NF}' | sort -u > "$work/stream-exports"
+# The client uses the face lifecycle and rendering APIs; the direct adapter
+# adds only the face reference and table access APIs. Unexpected imports can
+# retain an unwanted backend or static initializer, so audit those too.
+printf '%s\n' FT_Init_FreeType FT_Done_FreeType FT_New_Face FT_Reference_Face FT_Done_Face \
+  FT_Set_Pixel_Sizes FT_Load_Glyph FT_Load_Sfnt_Table FT_Sfnt_Table_Info | sort -u > "$work/required-ft"
+comm -23 "$work/required-ft" "$work/imported-ft" > "$work/missing-ft-imports"
+comm -13 "$work/required-ft" "$work/imported-ft" > "$work/unexpected-ft-imports"
+comm -23 "$work/imported-ft" "$work/stream-exports" > "$work/missing-stream-exports"
+if [[ -s $work/missing-hb || -s $work/missing-ft-imports || -s $work/unexpected-ft-imports ||
+      -s $work/missing-stream-exports ]]; then
+  for report in missing-hb missing-ft-imports unexpected-ft-imports missing-stream-exports; do
+    if [[ -s $work/$report ]]; then
+      echo "HarfBuzz symbol audit: $report" >&2
+      cat "$work/$report" >&2
+    fi
+  done
+  exit 1
+fi
 program_headers=$(readelf -l "$work/hb-client")
 [[ $program_headers == *'/lib64/ld-linux-x86-64.so.2'* ]] || {
   echo "unexpected ELF interpreter" >&2; exit 1;
