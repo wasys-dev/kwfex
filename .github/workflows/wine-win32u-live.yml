@@ -1813,11 +1813,20 @@ jobs:
           name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
           path: ${{ runner.temp }}/abi10-bundle
 
+      - name: Verify and stage the pinned Wine driver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18403413394/zip > inputs/driver.zip
+          echo '25f426db2cbb2cee9b02db579bdd233ddd62611e669fb6613bb81d9fc4c190b9  inputs/driver.zip' | sha256sum -c -
+          unzip -q inputs/driver.zip -d inputs/driver
+          (cd inputs/driver && sha256sum -c SHA256SUMS)
       - name: Compute M1 vtable win32u.so cache key
         id: vt-build
         run: |
           set -euo pipefail
-          PATCH_SHA="$(sha256sum thunk/wine/win32u-thunk/win32u-dib-vtable-m1-hook.patch | awk '{print $1}')"
+          PATCH_SHA="$(sha256sum thunk/wine/win32u-thunk/{win32u-dib-vtable-m1-hook.patch,win32u-kdf1-driver.patch,kwfex_kdf1_driver.h,kwfex_kdf1_provider.h} inputs/driver/kwfex_dibdrv_driver_contract_v1.h | sha256sum | awk '{print $1}')"
           echo "patch_sha=$PATCH_SHA" >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache@v4
@@ -1855,6 +1864,19 @@ jobs:
           test -n "$BUILT_SO"
           cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
           sha256sum "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
+
+          # Preserve the original control overlay; rebuild only the affected Wine TU and link.
+          hooks="$GITHUB_WORKSPACE/thunk/wine/win32u-thunk"
+          patch="$hooks/win32u-kdf1-driver.patch"
+          git -C /tmp/wine-vt-src apply --recount --check "$patch"
+          git -C /tmp/wine-vt-src apply --recount "$patch"
+          cp "$hooks"/kwfex_kdf1_{provider,driver}.h "$GITHUB_WORKSPACE/inputs/driver/kwfex_dibdrv_driver_contract_v1.h" \
+            /tmp/wine-vt-src/dlls/win32u/dibdrv/
+          make -j"$(nproc)" "${BUILT_SO#/tmp/wine-vt-build/}" >/tmp/wine-kdf1.log 2>&1 || \
+            { tail -n 100 /tmp/wine-kdf1.log; exit 1; }
+          cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-vtable-m1/direct.so"
+          grep -aFq 'Z2_DRIVER_DIRECT_COUNTERS' "$GITHUB_WORKSPACE/out/win32u-vtable-m1/direct.so"
+          sha256sum "$GITHUB_WORKSPACE/out/win32u-vtable-m1/direct.so"
 
       - name: Boot live ABI 10 UP64 Linux Wine 11.0 M1 vtable hook and C1 directional comparison
         timeout-minutes: 45
@@ -2339,15 +2361,6 @@ jobs:
             console.log(`Z2_LIVE_WINE_VTABLE_M1=PASS arms=5/5 h3_class=h3_mem1_bridge_arithmetic c1_class=llvm_auto_simd_upstream_primitives_c c1_sha=${c1Pe.moduleSha256.slice(0,12)} c1_pixel_math_changes=${c1Provenance.upstreamWine?.pixel_math_changes ?? "unknown"} cases=14/14 solid=${sc.solid_rects} copy_disjoint=${sc.copy_rect_disjoint} copy_overlap=${sc.copy_rect_overlap} blend=${sc.blend_rects} multi_rect_calls=${pe.multiRectCalls} pixel_staging_bytes=0 cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} multi_pf=${cow.multiRectPreflightFaults} fault_rect=${manCowTrace.mrFault.faultRect} man_stock_x86=${manGC.mainGC.stock_x86} h3_up_accepted=${h3GC.mainGC.accepted} h3_up_stock_x86=${h3GC.mainGC.stock_x86} h3_up_fault_rect=${h3CowTrace.mrFault.faultRect} h3_up_multi_pf=${h3Cow.multiRectPreflightFaults} c1_up_accepted=${c1GC.mainGC.accepted} c1_up_stock_x86=${c1GC.mainGC.stock_x86} c1_up_pre_accept_fb=${c1GC.mainGC.pre_accept_fb} c1_up_post_accept_err=${c1GC.mainGC.post_accept_err} c1_up_fault_rect=${c1CowTrace.mrFault.faultRect} c1_up_multi_pf=${c1Cow.multiRectPreflightFaults} c1_up_cow_pf=${c1Cow.pageFaultUnwinds} c1_up_cow_restarts=${c1Cow.sameRipRestarts} c1_dir_sha=${dirPe.moduleSha256.slice(0,12)} c1_dir_accepted=${dirGC.mainGC.accepted} c1_dir_fault_rect=${dirTrace.mrFault.faultRect} c1_dir_cow_pf=${dirCow.pageFaultUnwinds} c1_dir_cow_restarts=${dirCow.sameRipRestarts} vm_halts=5/5`);
           ' | tee out/evidence-vtable-m1/summary-banner.txt
 
-      - name: Verify and stage the pinned Wine driver
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh api repos/wasys-dev/kwfex/actions/artifacts/18403097969/zip > inputs/driver.zip
-          echo '35d97d665f74b3986156e473e02d90511cfad804bc7972a32ab61c227c6b36e3  inputs/driver.zip' | sha256sum -c -
-          unzip -q inputs/driver.zip -d inputs/driver
-          (cd inputs/driver && sha256sum -c SHA256SUMS)
       - name: Require Wine PE PatBlt, BitBlt and AlphaBlend through the packaged Wasm driver
         timeout-minutes: 12
         run: |
@@ -2391,6 +2404,33 @@ jobs:
               --provider-so "$provider" 2>&1 | tee "$out/$arm.log"
           done
           node test/wine-win32u-live/compare_driver_pe.mjs "$out" | tee "$out/driver-timing.json"
+      - name: Compare direct dib_driver entry with primitive replay on the same Wine overlay
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          out="$PWD/out/evidence-vtable-m1"
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -DKWFEX_WINE_KDF1_PROVIDER=1 -DKWFEX_WINE_DIRECT_DRIVER=1 -I inputs/driver \
+            -o inputs/direct-provider.so thunk/wine/win32u-thunk/wine_c2_vtable_provider.c
+          for arm in replay_a direct_a direct_b replay_b; do
+            provider="$PWD/inputs/kdf1-provider.so"
+            if [[ "$arm" == direct_* ]]; then provider="$PWD/inputs/direct-provider.so"; fi
+            KDF1_TIMING_ONLY=1 \
+            NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_kdf1_preload.mjs" \
+            KDF1_DRIVER_WASM="$PWD/inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm" \
+            KDF1_C1_WASM="$PWD/inputs/c1-up/wine-m1-vtable-auto-simd-up64-wp.wasm" \
+            KWFEX_WINE_VTABLE_ARM=upstream_c1 KWFEX_WINE_PROFILE=up64 \
+            KWFEX_WINE_C1_DIR="$PWD/inputs/c1-up" KWFEX_WINE_C1_WASM=wine-m1-vtable-auto-simd-up64-wp.wasm \
+            node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
+              --arm "$arm" --kernel "$PWD/$C2_KERNEL64" \
+              --bundle "$RUNNER_TEMP/abi10-bundle" --upstream "$RUNNER_TEMP/unkernel-vtable-m1" \
+              --work "$RUNNER_TEMP/vtable-m1-vm-work" --out "$out" \
+              --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+              --overlay-win32u "$PWD/out/win32u-vtable-m1/direct.so" \
+              --provider-so "$provider" 2>&1 | tee "$out/$arm.log"
+          done
+          node test/wine-win32u-live/compare_direct_driver.mjs "$out" | tee "$out/direct-timing.json"
       - name: Upload live M1 vtable hook evidence
         if: always()
         uses: actions/upload-artifact@v4

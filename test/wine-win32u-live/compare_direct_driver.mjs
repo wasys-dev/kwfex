@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT
+// Compare the complete Wine route, including transport and driver overhead.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+assert.equal(process.argv.length, 3, "usage: node compare_direct_driver.mjs OUT_DIR");
+const text = name => readFileSync(join(process.argv[2], name), "utf8");
+const ops = ["vtable_solid_rects_32", "vtable_copy_rect_32_disjoint", "vtable_copy_rect_32_overlap",
+  "vtable_blend_rects_8888_sca220", "vtable_blend_rects_8888_af255",
+  "vtable_blend_rects_8888_af200", "vtable_blend_rects_8888_clipped_2rect"];
+const keys = ops.flatMap(op => [64, 256].map(n => `${op}/${n}x${n}`));
+
+function samples(arm) {
+  const out = text(arm + "-stdout.txt"), rows = new Map();
+  assert.match(out, /^Z2_VTABLE_M1_PROBE_PASS cases=14 iters=64\r?$/m);
+  const lines = out.split(/\r?\n/).filter(l => l.startsWith("Z2_VTABLE_M1_RESULT"));
+  for (const line of lines) {
+    const m = /^Z2_VTABLE_M1_RESULT (\{.*\})$/.exec(line);
+    assert(m, arm + " malformed result");
+    const r = JSON.parse(m[1]), key = `${r.op}/${r.w}x${r.h}`;
+    assert(keys.includes(key) && !rows.has(key), arm + " duplicate or unknown " + key);
+    assert.match(r.dst_sha256, /^[0-9a-f]{64}$/);
+    assert.deepEqual([r.warmup, r.rounds, r.round_iters, r.iters, r.ok_count], [4, 4, 16, 64, 64]);
+    assert(Array.isArray(r.samples) && r.samples.length === 4 && r.samples.every(v => Number.isFinite(v) && v > 0));
+    const s = [...r.samples].sort((a, b) => a - b);
+    assert(Number.isFinite(r.qpc_ms) && r.qpc_ms > 0 && Math.abs(2 * (s[1] + s[2]) - r.qpc_ms) <= 0.00031,
+      arm + " QPC " + key);
+    rows.set(key, r);
+  }
+  assert.equal(rows.size, keys.length, arm + " incomplete");
+  return rows;
+}
+
+function guestCounters(arm) {
+  const lines = text(arm + "-stderr.txt").match(/Z2_VTABLE_M1_GUEST_COUNTERS .*/g) ?? [];
+  const counts = lines.map(l => l.match(/^Z2_VTABLE_M1_GUEST_COUNTERS accepted=(\d+) stock_x86=0 pre_accept_fb=0 post_accept_err=0\r?$/));
+  assert(counts.length && counts.every(Boolean), arm + " guest fallback or malformed counters");
+  return counts.map(m => Number(m[1]));
+}
+
+function directCounters(arm, stderr) {
+  const lines = stderr.match(/Z2_DRIVER_DIRECT_COUNTERS .*/g) ?? [];
+  const counts = lines.map(l => l.match(/^Z2_DRIVER_DIRECT_COUNTERS copy=(\d+) self=(\d+) blend=(\d+) pair=(\d+) errors=(\d+)\r?$/));
+  assert(counts.length && counts.every(Boolean), arm + " missing or malformed direct counters");
+  const parsed = counts.map(m => ({ copy: +m[1], self: +m[2], blend: +m[3], pair: +m[4], errors: +m[5] }));
+  assert(parsed.every(c => c.errors === 0 && c.blend >= c.pair), arm + " direct errors");
+  // Startup can add calls. Require one process to cover the complete PE workload.
+  const main = parsed.find(c => c.copy >= 136 && c.self >= 272 && c.pair >= 136 && c.blend - c.pair >= 408);
+  assert(main, arm + " direct path did not cover the PE workload");
+  return { main, all: parsed, nonPairBlend: main.blend - main.pair };
+}
+
+const stock = samples("v_stock");
+const halt = arm => {
+  const e = JSON.parse(text(arm + "-exit.json"));
+  assert.deepEqual([e.code, e.kind, e.reason], [0, "halt", "halt"], arm + " halt");
+  return e;
+};
+const halts = { v_stock: halt("v_stock") }, evidence = {}, timings = {};
+for (const arm of ["replay_a", "direct_a", "direct_b", "replay_b"]) {
+  halts[arm] = halt(arm);
+  assert.doesNotMatch(text(arm + ".log"), /KDF1_LIVE_(COMMIT|PF|ERROR)|KDF1 dispatch failed|KPF1 timing dispatch failed/);
+  const stats = JSON.parse(text(arm + "-stats.json"));
+  assert.equal(stats.label, arm + "_probe");
+  assert(Number.isSafeInteger(stats.commits) && stats.commits >= 0 && Number.isSafeInteger(stats.primitiveCalls) && stats.primitiveCalls >= 0);
+  assert(stats.commits + stats.primitiveCalls >= 1088, arm + " total commits");
+  const accepted = guestCounters(arm), stderr = text(arm + "-stderr.txt");
+  const isDirect = arm.startsWith("direct_");
+  if (!isDirect) {
+    assert(stats.commits >= 1088 && Math.max(...accepted) >= 1088, arm + " replay coverage");
+    assert.doesNotMatch(stderr, /Z2_DRIVER_DIRECT_COUNTERS/);
+  } else {
+    // PatBlt enters KDF1 through the M1 provider; the copy and blend operations use the direct layer.
+    assert(stats.commits >= 1088 && Math.max(...accepted) >= 136, arm + " remaining M1 coverage");
+  }
+  evidence[arm] = { kdf1Commits: stats.commits, m1PrimitiveCalls: stats.primitiveCalls, totalCommits: stats.commits + stats.primitiveCalls,
+    m1GuestAccepted: accepted, direct: isDirect ? directCounters(arm, stderr) : null };
+  timings[arm] = samples(arm);
+  for (const [key, r] of stock) assert.equal(timings[arm].get(key)?.dst_sha256, r.dst_sha256, arm + " pixels " + key);
+}
+
+const rows = keys.map(key => {
+  const ms = Object.fromEntries(Object.entries(timings).map(([arm, map]) => [arm, map.get(key).qpc_ms]));
+  const samplesMs = Object.fromEntries(Object.entries(timings).map(([arm, map]) => [arm, map.get(key).samples]));
+  const speedupAB = ms.replay_a / ms.direct_a, speedupBA = ms.replay_b / ms.direct_b;
+  return { key, sha256: stock.get(key).dst_sha256, stockMs: stock.get(key).qpc_ms, ms, samplesMs, speedupAB, speedupBA,
+    directSlowerAB: speedupAB < 1, directSlowerBA: speedupBA < 1 };
+});
+console.log(JSON.stringify({ scope: "Wine PE route QPC, four batches of 16 after four warmups; speedup = replay / direct. Counters prove routing, not speed.",
+  halts, evidence, rows }));

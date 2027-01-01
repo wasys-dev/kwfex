@@ -45,7 +45,12 @@ struct c2_vtable_args40 {
 _Static_assert(sizeof(struct c2_call_envelope_v) == 32, "envelope must be 32 bytes");
 _Static_assert(sizeof(struct c2_vtable_args40) == 40, "args40 must be 40 bytes");
 
+#if defined(KWFEX_WINE_KDF1_PROVIDER) && KWFEX_WINE_KDF1_PROVIDER == 1 && \
+    defined(KWFEX_WINE_DIRECT_DRIVER) && KWFEX_WINE_DIRECT_DRIVER == 1
+static __thread uint64_t g_last_restart_rip;
+#else
 static uint64_t g_last_restart_rip = 0;
+#endif
 
 uint64_t kwfex_wine_vtable_get_last_rip(void) {
     return g_last_restart_rip;
@@ -96,6 +101,11 @@ static int32_t c2_submit_args(const struct c2_vtable_args40 *args) {
  * The per-thread guest scratch is exclusively for up to 256 RECTs and is
  * alive throughout the synchronous CPUID and any Linux fault restart. */
 static __thread unsigned char g_kdf1_rect_scratch[4096] __attribute__((aligned(4096)));
+#if defined(KWFEX_WINE_DIRECT_DRIVER) && KWFEX_WINE_DIRECT_DRIVER == 1
+/* Both the primitive adapter and the direct entry share this scratch. A
+ * signal or nested hook must never reuse it during a CPUID or its restart. */
+static __thread int g_kdf1_submit_busy;
+#endif
 
 static int kdf1_canonical_surface(const kwfex_dibdrv_surface_va_v1 *s)
 {
@@ -223,6 +233,11 @@ static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
 static int32_t kdf1_submit_records(const kwfex_dibdrv_drv_req_v1 *records, uint32_t num_rects)
 {
     struct c2_vtable_args40 args;
+#if defined(KWFEX_WINE_DIRECT_DRIVER) && KWFEX_WINE_DIRECT_DRIVER == 1
+    int32_t status;
+    if (__atomic_exchange_n(&g_kdf1_submit_busy, 1, __ATOMIC_ACQUIRE))
+        return KWFEX_DIB_ST_UNMAPPED;
+#endif
     /* Scratch is separate from the read-only records and survives a fault
      * restart. The host reconstructs the RECTs from the records on entry. */
     args.magic = KWFEX_DIBDRV_DRV_MAGIC;
@@ -233,8 +248,78 @@ static int32_t kdf1_submit_records(const kwfex_dibdrv_drv_req_v1 *records, uint3
     args.flags = 0;
     /* Once routed, no status may trigger the vtable's stock retry. Real
      * page faults unwind in Linux before CPUID returns. */
+#if defined(KWFEX_WINE_DIRECT_DRIVER) && KWFEX_WINE_DIRECT_DRIVER == 1
+    status = c2_submit_args(&args);
+    __atomic_store_n(&g_kdf1_submit_busy, 0, __ATOMIC_RELEASE);
+    return status == KWFEX_DIB_ST_OK ? KWFEX_DIB_ST_OK : KWFEX_DIB_ST_UNMAPPED;
+#else
     return c2_submit_args(&args) == KWFEX_DIB_ST_OK ? KWFEX_DIB_ST_OK : KWFEX_DIB_ST_UNMAPPED;
+#endif
 }
+
+#if defined(KWFEX_WINE_DIRECT_DRIVER) && KWFEX_WINE_DIRECT_DRIVER == 1
+/* Direct records are supplied by Wine, but still validate the entire batch
+ * before accepting it. This is the same canonical 8888 subset used by the
+ * primitive adapter, plus same-surface SRCCOPY. */
+static int kdf1_direct_records_valid(const kwfex_dibdrv_drv_req_v1 *records, uint32_t count)
+{
+    const kwfex_dibdrv_drv_req_v1 *first = records;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const kwfex_dibdrv_drv_req_v1 *r = records + i;
+        int32_t dx = 0, dy = 0;
+        uint64_t span;
+        if (r->magic != KWFEX_DIBDRV_DRV_MAGIC || r->version != KWFEX_DIBDRV_DRV_VERSION ||
+            (r->op != KWFEX_KDF_OP_BITBLT && r->op != KWFEX_KDF_OP_ALPHABLEND) ||
+            !r->dst_va || !r->src_va || r->w <= 0 || r->h <= 0 || r->stride <= 0 ||
+            (r->stride & 3) || (uint64_t)(uint32_t)r->w * 4u > (uint32_t)r->stride ||
+            r->l < 0 || r->t < 0 || r->r <= r->l || r->b <= r->t ||
+            r->r > r->w || r->b > r->h || r->pen_colorref || r->brush_colorref || r->reserved0)
+            return 0;
+        if (r->op == KWFEX_KDF_OP_BITBLT)
+        {
+            if (count != 1 || r->rop != 0x00cc0020u || r->const_alpha || r->alpha_fmt ||
+                (r->flags != 0 && r->flags != KWFEX_KDF_FLAG_SELF_COPY)) return 0;
+        }
+        else if (r->flags || r->rop || r->alpha_fmt > 1) return 0;
+
+        if (r->flags == KWFEX_KDF_FLAG_SELF_COPY)
+        {
+            if (r->dst_va != r->src_va) return 0;
+            memcpy(&dx, &r->reserved[0], sizeof(dx));
+            memcpy(&dy, &r->reserved[1], sizeof(dy));
+            if ((int64_t)r->l + dx < 0 || (int64_t)r->t + dy < 0 ||
+                (int64_t)r->r + dx > r->w || (int64_t)r->b + dy > r->h) return 0;
+        }
+        for (unsigned int j = r->flags == KWFEX_KDF_FLAG_SELF_COPY ? 2 : 0; j < 13; ++j)
+            if (r->reserved[j]) return 0;
+        span = (uint64_t)(uint32_t)r->stride * (uint32_t)r->h;
+        if (r->dst_va > UINT64_MAX - span || r->src_va > UINT64_MAX - span) return 0;
+        if (r->flags != KWFEX_KDF_FLAG_SELF_COPY &&
+            !(r->dst_va + span <= r->src_va || r->src_va + span <= r->dst_va)) return 0;
+        if (i && (r->op != first->op || r->dst_va != first->dst_va || r->src_va != first->src_va ||
+                  r->w != first->w || r->h != first->h || r->stride != first->stride ||
+                  r->const_alpha != first->const_alpha || r->alpha_fmt != first->alpha_fmt)) return 0;
+    }
+    return 1;
+}
+
+/* The caller's records are copied before validation. The private copy and
+ * per-thread RECT scratch remain live until the synchronous CPUID returns. */
+__attribute__((visibility("default")))
+int32_t kwfex_wine_direct_kdf1_v1(const kwfex_dibdrv_drv_req_v1 *records, uint32_t count)
+{
+    kwfex_dibdrv_drv_req_v1 pair[2], *snapshot;
+    int32_t status;
+    if (!records || !count || count > KWFEX_DIBDRV_PRIM_MAX_RECTS) return KWFEX_DIB_ST_EINVAL;
+    snapshot = count <= 2 ? pair : malloc((size_t)count * sizeof(*snapshot));
+    if (!snapshot) return KWFEX_DIB_ST_UNMAPPED;
+    memcpy(snapshot, records, (size_t)count * sizeof(*snapshot));
+    status = kdf1_direct_records_valid(snapshot, count) ? kdf1_submit_records(snapshot, count) : KWFEX_DIB_ST_EINVAL;
+    if (snapshot != pair) free(snapshot);
+    return status;
+}
+#endif
 
 /* Keep the common clipped pair off the heap and the single-RECT stack small.
  * Each invocation owns its records until CPUID returns, including on restart. */
