@@ -30,6 +30,7 @@ typedef struct {
 #define min(a,b) ((a) < (b) ? (a) : (b))
 #define FIXME(...) do { ++warnings; fprintf(stderr, __VA_ARGS__); } while (0)
 enum { matrix_hori, matrix_vert, matrix_unrotated };
+static const BYTE masks[8] = {0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01};
 static unsigned warnings, render_calls;
 static FT_Error render_error;
 static FT_Render_Mode expected_mode;
