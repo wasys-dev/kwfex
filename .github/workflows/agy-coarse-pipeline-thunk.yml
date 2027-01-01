@@ -154,7 +154,34 @@ jobs:
 
           ls -lh out/ktx1_text_run_w64.wasm out/kad1_asset_decode_w64.wasm
 
+          # --- 3. KBT1 Whole-Frame 2D Sprite/Tilemap Batch (wasm64 + SIMD128) ---
+          mkdir -p out/kbt_w64
+          clang -std=c11 -O2 -Wall -Wextra -Werror \
+            -I thunk/coarse-pipelines/kbt1_sprite_batch \
+            thunk/coarse-pipelines/kbt1_sprite_batch/kbt1_native_oracle.c \
+            -o out/kbt1_native_oracle
+          ./out/kbt1_native_oracle out/kbt1_atlas.rgba out/kbt1_cmds.bin out/kbt1_oracle_frame.bgra
+
+          clang --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O2 -msimd128 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/coarse-pipelines/common -I thunk/coarse-pipelines/kbt1_sprite_batch \
+            -c thunk/coarse-pipelines/kbt1_sprite_batch/kbt1_sprite_batch_wasm.c \
+            -o out/kbt_w64/kbt1_sprite_batch_wasm.o
+          wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=65536 \
+            --export=kbt1_ptr_size --export=kbt1_long_size \
+            --export=kbt1_invalidate_atlas_cache --export=kbt1_exec_batch \
+            --export=kbt1_exec_single_cmd_fine \
+            out/kbt_w64/kbt1_sprite_batch_wasm.o -o out/kbt1_sprite_batch_w64.wasm
+          ls -lh out/kbt1_sprite_batch_w64.wasm
+
+          # Compile-check ABI 10 single-hypercall guest header
+          printf '#include "abi10_coarse_guest_v1.h"\nint main(void){return (int)sizeof(struct kwfex_abi10_coarse_env_v1);}\n' > out/check_abi10_hdr.c
+          clang -std=c11 -O2 -Wall -Wextra -Werror \
+            -I thunk/coarse-pipelines/abi10 \
+            out/check_abi10_hdr.c -o out/check_abi10_hdr
+
           # --- Run parity, COW/RO/code_flag zero-mutation, LRU cache, & fine-vs-coarse A/B ---
+          node --check thunk/coarse-pipelines/abi10/abi10_coarse_dispatcher.mjs
           node --check thunk/coarse-pipelines/test_coarse_pipelines.mjs
           node thunk/coarse-pipelines/test_coarse_pipelines.mjs \
             --ktx-w64 out/ktx1_text_run_w64.wasm \
@@ -166,6 +193,10 @@ jobs:
             --kad-zlib out/kad1_128.zlib \
             --kad-oracle-ov out/kad1_oracle_ov.bgra \
             --kad-oracle-bl out/kad1_oracle_bl.bgra \
+            --kbt-w64 out/kbt1_sprite_batch_w64.wasm \
+            --kbt-atlas out/kbt1_atlas.rgba \
+            --kbt-cmds out/kbt1_cmds.bin \
+            --kbt-oracle-frame out/kbt1_oracle_frame.bgra \
             --report out/coarse-pipelines-report.json | tee out/coarse-pipelines-summary.txt
           cat out/coarse-pipelines-summary.txt >> "$GITHUB_STEP_SUMMARY"
 
@@ -176,6 +207,7 @@ jobs:
           path: |
             out/ktx1_text_run_w64.wasm
             out/kad1_asset_decode_w64.wasm
+            out/kbt1_sprite_batch_w64.wasm
             out/coarse-pipelines-report.json
             out/coarse-pipelines-summary.txt
           if-no-files-found: error

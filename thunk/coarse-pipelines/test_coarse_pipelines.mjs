@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
+import { Abi10CoarseDispatcher, KWFEX_COARSE_OP } from "./abi10/abi10_coarse_dispatcher.mjs";
 
 const args = process.argv.slice(2);
 const opt = (k) => { const i = args.indexOf(k); return i < 0 ? undefined : args[i + 1]; };
@@ -26,10 +27,15 @@ const kadPngPath = opt("--kad-png");
 const kadZlibPath = opt("--kad-zlib");
 const kadOracleOvPath = opt("--kad-oracle-ov");
 const kadOracleBlPath = opt("--kad-oracle-bl");
+const kbtWasmPath = opt("--kbt-w64");
+const kbtAtlasPath = opt("--kbt-atlas");
+const kbtCmdsPath = opt("--kbt-cmds");
+const kbtOracleFramePath = opt("--kbt-oracle-frame");
 const reportOut = opt("--report");
 
 assert.ok(ktxWasmPath && ktxFontPath && ktxOracleBgraPath && ktxOracleMetaPath &&
-  kadWasmPath && kadPngPath && kadZlibPath && kadOracleOvPath && kadOracleBlPath,
+  kadWasmPath && kadPngPath && kadZlibPath && kadOracleOvPath && kadOracleBlPath &&
+  kbtWasmPath && kbtAtlasPath && kbtCmdsPath && kbtOracleFramePath,
   "missing required arguments");
 
 const PAGE_MASK = 4095n;
@@ -472,8 +478,196 @@ ok(Buffer.from(kadHost.readBytes(KA_REQ + 68n, 12)).readUInt32LE(8) === 32 * 32 
 
 console.log(`PASS [KAD1_COARSE_ASSET_DECODE] img=${K_W}x${K_H} png=${pngBytes.length}B zlib=${zlibBytes.length}B png_ov_sha=${kadOvSha.slice(0, 12)} png_bl_sha=${kadBlSha.slice(0, 12)} v8_png_ms=${pngMs.toFixed(3)} v8_zlib_ms=${zlibMs.toFixed(3)} shared_allocs=${kad.kad1_shared_allocs()} shared_frees=${kad.kad1_shared_frees()} cow_ro=-5 code_flag=-6 unmapped=-1 overlap=-7 checks=${checks} liveLinuxIntegration=false`);
 
+/* ============================================================================
+ * 3. KBT1 — Whole-Frame 2D Sprite/Tilemap Display-List Batch (SIMD128)
+ * ============================================================================ */
+const kbtMod = new WebAssembly.Module(readFileSync(kbtWasmPath));
+assertStrictSixImports(kbtMod, "KBT1");
+const kbtHost = new MockHost64();
+const kbtInst = new WebAssembly.Instance(kbtMod, kbtHost.imports());
+kbtHost.inst = kbtInst;
+const kbt = kbtInst.exports;
+ok(kbt.kbt1_ptr_size() === 8 && kbt.kbt1_long_size() === 8, "KBT1 wasm64 LP64 ptr=8 long=8");
+
+const kbtAtlas = readFileSync(kbtAtlasPath);
+const kbtCmdsRaw = Buffer.from(readFileSync(kbtCmdsPath));
+const kbtOracleFrame = readFileSync(kbtOracleFramePath);
+const kbtOracleSha = sha256(kbtOracleFrame);
+const KB_W = 512, KB_H = 256, KB_DIB_BYTES = KB_W * KB_H * 4;
+const kbtZeroBg = new Uint8Array(KB_DIB_BYTES);
+
+const KB_REQ   = 0x80_3000_0000n;
+const KB_CMDS  = 0x80_3010_0000n;
+const KB_ATLAS = 0x80_3100_0000n;
+const KB_DIB   = 0x80_3200_0000n;
+kbtHost.mapRange(KB_REQ, 4096);
+kbtHost.mapRange(KB_CMDS, kbtCmdsRaw.length);
+kbtHost.mapRange(KB_ATLAS, kbtAtlas.length);
+kbtHost.mapRange(KB_DIB, KB_DIB_BYTES);
+kbtHost.writeBytes(KB_ATLAS, kbtAtlas);
+
+const cmdCount = kbtCmdsRaw.length / 64;
+for (let i = 0; i < cmdCount; i++) {
+  if (kbtCmdsRaw.readUInt32LE(i * 64) !== 1) {
+    kbtCmdsRaw.writeBigUInt64LE(KB_ATLAS, i * 64 + 32);
+  }
+}
+kbtHost.writeBytes(KB_CMDS, kbtCmdsRaw);
+
+const buildKbtReq = (cnt = cmdCount, cmdsVa = KB_CMDS) => {
+  const r = Buffer.alloc(80);
+  r.writeUInt32LE(0x3154424b, 0);
+  r.writeUInt32LE(1, 4);
+  r.writeUInt32LE(cnt, 8);
+  r.writeUInt32LE(0, 12); /* BGRA */
+  r.writeBigUInt64LE(cmdsVa, 16);
+  r.writeBigUInt64LE(KB_DIB, 24);
+  r.writeUInt32LE(KB_W, 32);
+  r.writeUInt32LE(KB_H, 36);
+  r.writeUInt32LE(KB_W * 4, 40);
+  r.writeInt32LE(0, 48);
+  r.writeInt32LE(0, 52);
+  r.writeInt32LE(KB_W, 56);
+  r.writeInt32LE(KB_H, 60);
+  return r;
+};
+
+/* KBT1 fault isolation: COW-RO (-5), CODE_PAGE (-6), UNMAPPED (-1), OVERLAP (-7) */
+kbtHost.writeBytes(KB_DIB, kbtZeroBg);
+kbtHost.writeBytes(KB_REQ, buildKbtReq());
+const kbMidPage = (KB_DIB + BigInt(KB_DIB_BYTES / 2)) & ~PAGE_MASK;
+kbtHost.roPages.add(kbMidPage);
+kbtHost.resetCounters();
+ok(kbt.kbt1_exec_batch(KB_REQ) === -5, "KBT1 COW-RO aborted with -5");
+ok(kbtHost.writeSlices === 0 && Buffer.from(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES)).equals(kbtZeroBg),
+  "KBT1 COW-RO 0 guest writes & 0 bytes mutated");
+kbtHost.roPages.delete(kbMidPage);
+
+kbtHost.codePages.add(kbMidPage);
+kbtHost.resetCounters();
+ok(kbt.kbt1_exec_batch(KB_REQ) === -6, "KBT1 CODE_PAGE aborted with -6");
+ok(kbtHost.writeSlices === 0, "KBT1 CODE_PAGE 0 guest writes");
+kbtHost.codePages.delete(kbMidPage);
+
+const kbLastPage = (KB_DIB + BigInt(KB_DIB_BYTES - 1)) & ~PAGE_MASK;
+const kbSavedOff = kbtHost.pages.get(kbLastPage);
+kbtHost.unmapPage(kbLastPage);
+kbtHost.resetCounters();
+ok(kbt.kbt1_exec_batch(KB_REQ) === -1, "KBT1 UNMAPPED aborted with -1");
+ok(kbtHost.writeSlices === 0, "KBT1 UNMAPPED 0 guest writes");
+kbtHost.pages.set(kbLastPage, kbSavedOff);
+
+kbtHost.writeBytes(KB_REQ, buildKbtReq(1, KB_DIB + 64n));
+ok(kbt.kbt1_exec_batch(KB_REQ) === -7, "KBT1 OVERLAP rejected with -7");
+
+/* KBT1 Coarse batch (1 crossing, 64 commands) exact parity + timing */
+kbtHost.writeBytes(KB_DIB, kbtZeroBg);
+kbtHost.writeBytes(KB_REQ, buildKbtReq());
+const kbtCoarseSamples = [];
+for (let r = 0; r < 11; r++) {
+  kbtHost.resetCounters();
+  const t0 = performance.now();
+  ok(kbt.kbt1_exec_batch(KB_REQ) === 0, "KBT1 coarse batch ok");
+  kbtCoarseSamples.push(performance.now() - t0);
+}
+const kbtCoarseMs = median(kbtCoarseSamples);
+const kbtCoarseSlices = { read: kbtHost.readSlices, write: kbtHost.writeSlices };
+const kbtStats = Buffer.from(kbtHost.readBytes(KB_REQ + 64n, 8));
+ok(kbtStats.readUInt32LE(0) === cmdCount && kbtStats.readUInt32LE(4) > 0, "KBT1 out_cmds_done/pixels ok");
+ok(sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES)) === kbtOracleSha, `KBT1 coarse SHA-256 exact (${kbtOracleSha.slice(0, 12)})`);
+
+/* KBT1 Fine-grained baseline (64 crossings) exact parity + timing */
+kbtHost.writeBytes(KB_DIB, kbtZeroBg);
+kbtHost.resetCounters();
+const tKbtFine0 = performance.now();
+for (let i = 0; i < cmdCount; i++) {
+  ok(kbt.kbt1_exec_single_cmd_fine(KB_CMDS + BigInt(i * 64), KB_DIB, KB_W, KB_H, KB_W * 4, 0) >= 0, `KBT1 fine cmd ${i} ok`);
+}
+const kbtFineMs0 = performance.now() - tKbtFine0;
+const kbtFineSlices = { read: kbtHost.readSlices, write: kbtHost.writeSlices };
+ok(sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES)) === kbtOracleSha, "KBT1 fine SHA-256 exact");
+
+const kbtFineSamples = [kbtFineMs0];
+for (let r = 0; r < 10; r++) {
+  const t0 = performance.now();
+  for (let i = 0; i < cmdCount; i++) {
+    kbt.kbt1_exec_single_cmd_fine(KB_CMDS + BigInt(i * 64), KB_DIB, KB_W, KB_H, KB_W * 4, 0);
+  }
+  kbtFineSamples.push(performance.now() - t0);
+}
+const kbtFineMs = median(kbtFineSamples);
+const kbtModeledFineMs = kbtFineMs + (cmdCount * BOUNDARY_TAX_US) / 1000;
+const kbtModeledCoarseMs = kbtCoarseMs + (1 * BOUNDARY_TAX_US) / 1000;
+const kbtModeledSpeedup = kbtModeledFineMs / kbtModeledCoarseMs;
+
+console.log(`PASS [KBT1_COARSE_FRAME_BATCH] cmds=${cmdCount} crossings_coarse=1 crossings_fine=${cmdCount} fb=${KB_W}x${KB_H} sha=${kbtOracleSha.slice(0, 12)} slices_coarse=${kbtCoarseSlices.read}r/${kbtCoarseSlices.write}w slices_fine=${kbtFineSlices.read}r/${kbtFineSlices.write}w v8_fine_ms=${kbtFineMs.toFixed(3)} v8_coarse_ms=${kbtCoarseMs.toFixed(3)} modeled_9.5us_fine_ms=${kbtModeledFineMs.toFixed(3)} modeled_9.5us_coarse_ms=${kbtModeledCoarseMs.toFixed(3)} modeled_speedup=${kbtModeledSpeedup.toFixed(1)}x cow_ro=-5 code_flag=-6 unmapped=-1 overlap=-7 liveLinuxIntegration=false`);
+
+/* ============================================================================
+ * 4. ABI 10 Resident Coarse Dispatcher Smoke Test (KTX1 + KAD1 + KBT1)
+ * ============================================================================ */
+const dispHost = new MockHost64(12 * 1024 * 1024);
+const dispatcher = new Abi10CoarseDispatcher({
+  ktx1Wasm: readFileSync(ktxWasmPath),
+  kad1Wasm: readFileSync(kadWasmPath),
+  kbt1Wasm: readFileSync(kbtWasmPath),
+  hostHooks: {
+    createImports: (getMem) => {
+      const base = dispHost.imports();
+      return {
+        kwfex_guestva_raw: {
+          ...base.kwfex_guestva_raw,
+          page_slice_read_span: (va, maxB, outOffPtr) => {
+            dispHost.inst = { exports: { memory: getMem() } };
+            return base.kwfex_guestva_raw.page_slice_read_span(va, maxB, outOffPtr);
+          },
+          page_slice_write_span: (va, maxB, outOffPtr) => {
+            dispHost.inst = { exports: { memory: getMem() } };
+            return base.kwfex_guestva_raw.page_slice_write_span(va, maxB, outOffPtr);
+          },
+        },
+        kwfex_backing_raw: {
+          copy_b2p: (dst, srcOff, n) => new Uint8Array(getMem().buffer)
+            .set(dispHost.back.subarray(Number(srcOff), Number(srcOff) + Number(n)), Number(dst)),
+          copy_p2b: (dstOff, src, n) => dispHost.back
+            .set(new Uint8Array(getMem().buffer).subarray(Number(src), Number(src) + Number(n)), Number(dstOff)),
+        },
+      };
+    },
+    getSliceStats: () => ({ hits: dispHost.readSlices + dispHost.writeSlices, misses: 0, codeViolations: 0 }),
+  },
+});
+dispHost.mapRange(VA_FONT, fontBytes.length);
+dispHost.mapRange(VA_OUT, 4096);
+dispHost.mapRange(VA_REQ, 4096);
+dispHost.mapRange(VA_ITM, 512 * 16);
+dispHost.mapRange(VA_DIB, dibBytes);
+dispHost.writeBytes(VA_FONT, fontBytes);
+dispHost.writeBytes(VA_ITM, items64);
+dispHost.writeBytes(VA_DIB, bgBuf);
+ok(dispatcher.dispatch({ op: KWFEX_COARSE_OP.KTX1_LOAD_FONT, reqVa: VA_FONT, auxVa: VA_OUT, auxLen: fontBytes.length }) === 0, "disp load font ok");
+const dFaceH = Buffer.from(dispHost.readBytes(VA_OUT, 8)).readBigUInt64LE(0);
+const dKtxReq = buildKtxReq(n64); dKtxReq.writeBigUInt64LE(dFaceH, 16);
+dispHost.writeBytes(VA_REQ, dKtxReq);
+ok(dispatcher.dispatch({ op: KWFEX_COARSE_OP.KTX1_RENDER_RUN, reqVa: VA_REQ }) === 0, "disp KTX1 cold ok");
+ok(dispatcher.dispatch({ op: KWFEX_COARSE_OP.KTX1_RENDER_RUN, reqVa: VA_REQ }) === 0, "disp KTX1 warm ok");
+dispHost.mapRange(KA_REQ, 4096); dispHost.mapRange(KA_SRC, pngBytes.length); dispHost.mapRange(KA_DIB, K_DIB_BYTES);
+dispHost.writeBytes(KA_SRC, pngBytes);
+dispHost.writeBytes(KA_REQ, buildKadReq({ flags: 0, srcVa: KA_SRC, srcLen: pngBytes.length }));
+ok(dispatcher.dispatch({ op: KWFEX_COARSE_OP.KAD1_DECODE_DIB, reqVa: KA_REQ }) === 0, "disp KAD1 ok");
+dispHost.mapRange(KB_REQ, 4096); dispHost.mapRange(KB_CMDS, kbtCmdsRaw.length); dispHost.mapRange(KB_ATLAS, kbtAtlas.length); dispHost.mapRange(KB_DIB, KB_DIB_BYTES);
+dispHost.writeBytes(KB_ATLAS, kbtAtlas); dispHost.writeBytes(KB_CMDS, kbtCmdsRaw); dispHost.writeBytes(KB_REQ, buildKbtReq());
+ok(dispatcher.dispatch({ op: KWFEX_COARSE_OP.KBT1_EXEC_BATCH, reqVa: KB_REQ }) === 0, "disp KBT1 ok");
+ok(dispatcher.dispatch({ op: KWFEX_COARSE_OP.KTX1_DONE_FACE, auxVa: dFaceH }) === 0, "disp done font ok");
+ok(dispatcher.dispatch({ op: 99 }) === -8, "disp unsupported op pre-accept -8");
+const tel = dispatcher.getTelemetry();
+ok(tel.calls === 7 && tel.commits === 6 && tel.preAcceptFallbacks === 1 && tel.faultUnwinds === 0 &&
+   tel.codeFlagDirectWriteViolations === 0 &&
+   tel.lruHits + tel.lruMisses === 2 * n64 && tel.lruHits > n64 && tel.lruMisses > 0,
+  `disp telemetry ok: ${JSON.stringify(tel)}`);
+console.log(`PASS [ABI10_COARSE_DISPATCHER] calls=${tel.calls} commits=${tel.commits} pre_accept_fb=${tel.preAcceptFallbacks} faults=${tel.faultUnwinds} lru_hits=${tel.lruHits} lru_misses=${tel.lruMisses} code_violations=${tel.codeFlagDirectWriteViolations} liveLinuxIntegration=false`);
+
 const report = {
-  schema: "kwfex-coarse-pipelines-report/v1",
+  schema: "kwfex-coarse-pipelines-report/v2",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
   checks,
@@ -515,6 +709,27 @@ const report = {
     sharedAllocs: kad.kad1_shared_allocs(),
     sharedFrees: kad.kad1_shared_frees(),
   },
+  kbt1: {
+    cmdCount,
+    coarseCrossings: 1,
+    fineCrossings: cmdCount,
+    fbWidth: KB_W,
+    fbHeight: KB_H,
+    oracleSha256: kbtOracleSha,
+    coarseSlices: kbtCoarseSlices,
+    fineSlices: kbtFineSlices,
+    measuredV8Ms: {
+      fineMedian: Number(kbtFineMs.toFixed(3)),
+      coarseMedian: Number(kbtCoarseMs.toFixed(3)),
+    },
+    modeledBoundaryTax9_5usMs: {
+      fineTotal: Number(kbtModeledFineMs.toFixed(3)),
+      coarseTotal: Number(kbtModeledCoarseMs.toFixed(3)),
+      speedupX: Number(kbtModeledSpeedup.toFixed(2)),
+      note: "modeled_9_5us_per_crossing_added_to_measured_v8_ms_not_live_linux",
+    },
+  },
+  abi10DispatcherTelemetry: tel,
 };
 if (reportOut) {
   mkdirSync(dirname(reportOut), { recursive: true });

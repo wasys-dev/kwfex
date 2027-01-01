@@ -13,6 +13,10 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
+/* Called by src/smooth/smooth.c when ftdebug.c is omitted. */
+void FT_Trace_Disable(void) {}
+void FT_Trace_Enable(void) {}
+
 static void blend_px(uint8_t *px, uint32_t fmt, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t eff_a) {
   if (eff_a == 0u) return;
   const uint32_t inv_a = 255u - (uint32_t)eff_a;
