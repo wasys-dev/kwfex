@@ -100,6 +100,11 @@ export function createFtLiveDispatch(exports) {
             p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outBmpMetaVa);
           break;
         case KWFEX_FT_OP.PUBLISH_FULL_X86_SLOT:
+          /* One-call rendered glyph contract (wasm64): on status 0, read
+           * *outFaceVaSlot -> face->glyph, including bitmap, bearings, metrics
+           * and outline. No RENDER_GLYPH_PUBLISH is needed. The two output
+           * slots must be distinct and outside all live arena ranges. Use op 3
+           * for an unrendered load and op 4 for a separate render request. */
           rc = exports.m2r_publish_full_x86_slot(
             p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
           break;
@@ -236,7 +241,8 @@ if (process.argv.includes("--selftest")) {
     assert.equal(w64Abi.readUInt32LE(i * 4), probeAbi[keys[i]], `guest probe ELF ABI ${keys[i]} mismatch`);
   }
 
-  /* 3. Full KFT1 dispatch round-trip: INIT -> NEW_FACE -> PUBLISH_FULL_X86 -> RENDER -> DONE */
+  /* 3. INIT -> NEW_FACE -> PUBLISH_FULL_X86; consume the rendered glyph
+   * directly, then check the separate RENDER operation for compatibility. */
   assert.equal(disp.dispatch(makeReq({ op: KWFEX_FT_OP.INIT_LIBRARY, outHandleVa: VA_OUT })).status, 0);
   const libH = Buffer.from(readFn(VA_OUT, 8)).readBigUInt64LE(0);
   const retB = Buffer.alloc(24);
@@ -252,12 +258,18 @@ if (process.argv.includes("--selftest")) {
     outHandleVa: VA_OUT, outFaceVaSlot: VA_OUT + 8n,
   }), { packedArgsVa: VA_ARGS }).status, 0);
   const faceH = Buffer.from(readFn(VA_OUT, 8)).readBigUInt64LE(0);
+  const calls = () => [0, 1, 2].map(k => w64Inst.exports.m2r_glyph_call_count(k));
+  const beforeFull = calls();
   assert.equal(disp.dispatch(makeReq({
     op: KWFEX_FT_OP.PUBLISH_FULL_X86_SLOT, faceHandle: faceH, pixelSize: 32, charCode: 65,
     arenaVa: VA_ARENA, arenaCap: 65536, outFaceVaSlot: VA_OUT + 16n, outSlotVaSlot: VA_OUT + 24n,
   })).status, 0);
+  assert.deepEqual(calls().map((n, i) => n - beforeFull[i]), [1, 1, 1], "one full request sets size, loads and renders once");
   /* Read-only consumer proof (ZERO guest backfill!): read slot->bitmap.* directly from slot_va */
+  const pubFaceVa = Buffer.from(readFn(VA_OUT + 16n, 8)).readBigUInt64LE(0);
   const pubSlotVa = Buffer.from(readFn(VA_OUT + 24n, 8)).readBigUInt64LE(0);
+  assert.equal(Buffer.from(readFn(pubFaceVa, probeAbi.sizeof_FT_FaceRec)).readBigUInt64LE(probeAbi.off_face_glyph),
+    pubSlotVa, "full face->glyph is the returned slot");
   const gA = oracle.glyphs[0];
   const expSha = createHash("sha256").update(Buffer.from(gA.bitmap.hex, "hex")).digest("hex");
   const slotBuf0 = Buffer.from(readFn(pubSlotVa, probeAbi.sizeof_FT_GlyphSlotRec));

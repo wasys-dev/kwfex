@@ -622,6 +622,11 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
     ok(full(65, 0n) < 0 && render() === 0, `${label} render after failed full publication`);
     delta(before, [2, 2, 2], "failed full publication cannot be reused");
     before = calls();
+    ok(full() === 0, `${label} full before explicit pending clear`);
+    ex.m2r_invalidate_pending_glyphs();
+    ok(render() === 0, `${label} render after explicit pending clear`);
+    delta(before, [2, 2, 2], "explicit clear removes rendered pending glyph");
+    before = calls();
     ok(load() === 0 && full(103) === 0 && render() === 0, `${label} render after different full publication`);
     delta(before, [3, 3, 2], "rendered full publication invalidates");
   }
@@ -937,6 +942,33 @@ if (w64Path) {
     ok(inSeq(seqSlotVa), "wasm64 seq slot_va inside seq arena");
     const seqSizeVa = verifyFullSize(readFn, oracle, seqFaceVa, oracle.size_metrics, "wasm64 initial size");
     ok(inSeq(seqSizeVa), "wasm64 size lives in the face arena");
+    /* Each full request alone supplies the rendered bitmap; no op 4 or
+     * guest repair is needed to consume it. Compare every byte to native. */
+    for (const g of oracle.glyphs) {
+      const before = [0, 1, 2].map(k => w64Ex.m2r_glyph_call_count(k));
+      ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, g.code, VA_SEQ, SEQ_CAP,
+        VA_C + 200n, VA_C + 208n) === 0, `wasm64 one-call full ${g.code}`);
+      ok(before.every((n, k) => w64Ex.m2r_glyph_call_count(k) - n === 1), `wasm64 one-call counts ${g.code}`);
+      ok(Buffer.from(readFn(VA_C + 200n, 8)).readBigUInt64LE(0) === seqFaceVa &&
+         Buffer.from(readFn(VA_C + 208n, 8)).readBigUInt64LE(0) === seqSlotVa, "wasm64 stable full outputs");
+      verifyFullScalars(readFn, oracle, seqFaceVa, seqSlotVa, g, `wasm64 one-call ${g.code}`);
+      verifyFullSize(readFn, oracle, seqFaceVa, oracle.size_metrics, `wasm64 one-call ${g.code}`);
+      const slot = Buffer.from(readFn(seqSlotVa, abi.sizeof_FT_GlyphSlotRec));
+      const bm = abi.off_slot_bitmap;
+      const bytes = g.bitmap.rows * Math.abs(g.bitmap.pitch);
+      const bitmapVa = slot.readBigUInt64LE(bm + abi.off_bitmap_buffer);
+      ok(slot.readUInt32LE(bm + abi.off_bitmap_rows) === g.bitmap.rows &&
+         slot.readUInt32LE(bm + abi.off_bitmap_width) === g.bitmap.width &&
+         slot.readInt32LE(bm + abi.off_bitmap_pitch) === g.bitmap.pitch &&
+         slot.readUInt16LE(bm + abi.off_bitmap_num_grays) === g.bitmap.num_grays &&
+         slot.readUInt8(bm + abi.off_bitmap_pixel_mode) === g.bitmap.pixel_mode &&
+         slot.readUInt8(bm + abi.off_bitmap_palette_mode) === g.bitmap.palette_mode &&
+         slot.readBigUInt64LE(bm + abi.off_bitmap_palette) === 0n &&
+         slot.readInt32LE(abi.off_slot_bitmap_left) === g.bitmap.bitmap_left &&
+         slot.readInt32LE(abi.off_slot_bitmap_top) === g.bitmap.bitmap_top &&
+         Buffer.from(readFn(bitmapVa, bytes)).equals(Buffer.from(g.bitmap.hex, "hex")),
+        `wasm64 one-call bitmap native parity ${g.code}`);
+    }
     /* Two live faces keep distinct size records and metrics. */
     const VA_OTHER = 0x80_a820_0000n;
     mapRange(VA_OTHER, 65536);
@@ -993,6 +1025,24 @@ if (w64Path) {
     const styVa = faceBefore.readBigUInt64LE(abi.off_face_style_name);
     const slotBefore = Buffer.from(readFn(seqSlotVa, abi.sizeof_FT_GlyphSlotRec));
     const usedBefore = w64Ex.m2r_lmm_arena_used(), writesBefore = w64Writes;
+    const outBefore = Buffer.from(readFn(VA_C + 200n, 16));
+    const minBefore = Buffer.from(readFn(VA_SEQ, 24));
+    for (const [faceOut, slotOut] of [[VA_C + 200n, VA_C + 200n],
+      [VA_C + 200n, VA_C + 204n], [VA_SEQ + 16n, VA_C + 208n]]) {
+      ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, 103, VA_SEQ, SEQ_CAP, faceOut, slotOut) === -2,
+        "wasm64 aliased full outputs rejected");
+    }
+    const crossOut = VA_C + 4092n;
+    writeFn(crossOut, Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8));
+    roPages.add(VA_C + 4096n);
+    ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, 103, VA_SEQ, SEQ_CAP, crossOut, VA_C + 208n) === -5,
+      "wasm64 cross-page full output rejected");
+    roPages.delete(VA_C + 4096n);
+    ok(w64Writes === writesBefore && w64Ex.m2r_lmm_arena_used() === usedBefore &&
+       faceBytes().equals(faceBefore) && Buffer.from(readFn(seqSlotVa, abi.sizeof_FT_GlyphSlotRec)).equals(slotBefore) &&
+       Buffer.from(readFn(VA_C + 200n, 16)).equals(outBefore) && Buffer.from(readFn(VA_SEQ, 24)).equals(minBefore) &&
+       Buffer.from(readFn(crossOut, 8)).equals(Buffer.from([1, 2, 3, 4, 5, 6, 7, 8])),
+      "wasm64 failed full outputs leave all published bytes and cursor unchanged");
     roPages.add(seqSlotVa & ~PAGE_MASK);
     ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, 103, VA_SEQ, SEQ_CAP, VA_C + 200n, VA_C + 208n) === -5,
       "wasm64 repeated full publication rejects protected slot");
