@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Synchronous KDF1 dispatch for Linux ABI 10 / UP64. The caller owns the
 // dedicated 4096-byte guest scratch at a2 and the dispatcher implementation.
-import { createKdf1DriverBridge, KDF1_OPS } from "./kdf1_driver_host_bridge.mjs";
+import { createKdf1DriverBridge, decodeKdf1Request, KDF1_BYTES, KDF1_OPS } from "./kdf1_driver_host_bridge.mjs";
 import { createKdf1LinuxReader } from "./kdf1_linux_reader.mjs";
 
 const MAGIC = 0x4b444631n;
@@ -11,6 +11,10 @@ const FAULT = 1n; // KWFEX_FT_ERR_GUEST_FAULT in the outer transport.
 const INVALID = 2n;
 const INTERNAL = 4n;
 const MAX_BATCHES = 4096;
+const MAX_REQUESTS = 256;
+const BLEND_FIELDS = ["driverOp", "dstVa", "srcVa", "w", "h", "stride", "constAlpha", "alphaFormat"];
+
+class InvalidRequest extends Error {}
 
 function wireU64(value) {
   if (typeof value !== "bigint") throw new TypeError("KDF1_LIVE_I64_REQUIRED");
@@ -83,6 +87,46 @@ function intersects(a, n, b, m) {
   return a < b + m && b < a + n;
 }
 
+// All clips share a surface pair and blend parameters, but have independent bounds.
+// Validate the whole private snapshot before invoking the driver even once.
+function validateBlendBatch(requests, scratch) {
+  const first = requests[0];
+  if (first.driverOp !== KDF1_OPS.ALPHABLEND || !first.dstVa || !first.srcVa ||
+      first.w <= 0 || first.h <= 0 || first.stride <= 0 || (first.stride & 3) !== 0 ||
+      BigInt(first.w) * 4n > BigInt(first.stride) ||
+      first.l < 0 || first.t < 0 || first.r <= first.l || first.b <= first.t ||
+      first.r > first.w || first.b > first.h || first.alphaFormat > 1) {
+    throw new InvalidRequest("KDF1_LIVE_BATCH_CONTRACT");
+  }
+  const span = BigInt(first.h) * BigInt(first.stride);
+  if (first.dstVa + span > U64_LIMIT || first.srcVa + span > U64_LIMIT ||
+      intersects(first.dstVa, span, first.srcVa, span) ||
+      intersects(scratch, BigInt(SCRATCH_BYTES), first.dstVa, span) ||
+      intersects(scratch, BigInt(SCRATCH_BYTES), first.srcVa, span)) {
+    throw new InvalidRequest("KDF1_LIVE_BATCH_SURFACE_RANGE");
+  }
+  for (let i = 1; i < requests.length; ++i) {
+    const clip = requests[i];
+    if (BLEND_FIELDS.some((field) => clip[field] !== first[field]) ||
+        clip.l < 0 || clip.t < 0 || clip.r <= clip.l || clip.b <= clip.t ||
+        clip.r > first.w || clip.b > first.h) {
+      throw new InvalidRequest("KDF1_LIVE_BATCH_MISMATCH");
+    }
+  }
+}
+
+function validateBlendPlan(plan, request) {
+  const dv = plan.dv;
+  if (plan.op !== 3 || plan.rects.length === 0 || plan.dst.base !== request.dstVa || !plan.src || plan.src.base !== request.srcVa ||
+      plan.dst.width !== request.w || plan.dst.height !== request.h || plan.dst.stride !== request.stride ||
+      plan.src.width !== request.w || plan.src.height !== request.h || plan.src.stride !== request.stride ||
+      plan.dx !== 0 || plan.dy !== 0 || dv.getUint8(48) !== 0 || dv.getUint8(49) !== 0 ||
+      dv.getUint8(50) !== request.constAlpha || dv.getUint8(51) !== request.alphaFormat ||
+      plan.rects.some(({ l, t, r, b }) => l < request.l || t < request.t || r > request.r || b > request.b)) {
+    throw new Error("KDF1_LIVE_BATCH_PLAN");
+  }
+}
+
 function decodePlan(plan, ctx) {
   const dv = new DataView(plan.reqBytes.buffer, plan.reqBytes.byteOffset, plan.reqBytes.byteLength);
   const rv = new DataView(plan.rectsBytes.buffer, plan.rectsBytes.byteOffset, plan.rectsBytes.byteLength);
@@ -120,12 +164,13 @@ function decodePlan(plan, ctx) {
 // the scalar value; no pixel data is copied into a staging buffer.
 function probePlans(ctx, plans) {
   const { kernel, cpu } = ctx;
-  let lastRead = -1n, lastWrite = -1n;
-  function probe(s, x, y, width, writing) {
+  let lastSrcRead = -1n, lastDstRead = -1n, lastWrite = -1n;
+  function probe(s, x, y, width, access) {
+    const writing = access === "write";
     const start = s.base + BigInt(y) * BigInt(s.stride) + BigInt(x) * 4n;
     const end = start + BigInt(width) * 4n;
     for (let page = start >> 12n; page <= (end - 1n) >> 12n; ++page) {
-      if (page === (writing ? lastWrite : lastRead)) continue;
+      if (page === (writing ? lastWrite : access === "dst" ? lastDstRead : lastSrcRead)) continue;
       const va = page === (start >> 12n) ? start : page << 12n;
       let status;
       if (writing) {
@@ -134,7 +179,8 @@ function probePlans(ctx, plans) {
       } else {
         kernel.kwfex_gva_load_u8_v1(cpu, va);
         status = kernel.kwfex_gva_last_status_v1() >>> 0;
-        lastRead = page;
+        if (access === "dst") lastDstRead = page;
+        else lastSrcRead = page;
       }
       if (status !== 0) throw kernelFault(ctx, "pixel", writing ? 1 : 0);
     }
@@ -142,8 +188,9 @@ function probePlans(ctx, plans) {
   for (const plan of plans) {
     for (const { l, t, r, b } of plan.rects) {
       for (let y = t; y < b; ++y) {
-        probe(plan.dst, l, y, r - l, true);
-        if (plan.src) probe(plan.src, l + plan.dx, y + plan.dy, r - l, false);
+        probe(plan.dst, l, y, r - l, "write");
+        if (plan.op === 3) probe(plan.dst, l, y, r - l, "dst");
+        if (plan.src) probe(plan.src, l + plan.dx, y + plan.dy, r - l, "src");
       }
     }
   }
@@ -162,6 +209,20 @@ function writeRects(ctx, plan) {
     stageView(ctx, length).bytes.fill(0);
   }
   plan.dv.setBigUint64(32, ctx.scratch, true);
+}
+
+function preflightScratch(ctx, length) {
+  if (length < 1 || length > SCRATCH_BYTES) throw new Error("KDF1_LIVE_SCRATCH_LENGTH");
+  const { kernel, cpu, scratch } = ctx;
+  const status = kernel.kwfex_gva_check_write_v1(cpu, scratch, length) >>> 0;
+  if (status !== 0) throw kernelFault(ctx, "scratch", 1);
+  // The driver writes the rectangle list and C1 reads it. Check both rights
+  // before any pixel operation, including a possible page crossing.
+  const end = scratch + BigInt(length);
+  for (let va = scratch; va < end; va = ((va >> 12n) + 1n) << 12n) {
+    kernel.kwfex_gva_load_u8_v1(cpu, va);
+    if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) throw kernelFault(ctx, "scratch", 0);
+  }
 }
 
 export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMultiOpResidentDispatcher, onEvent }) {
@@ -196,20 +257,30 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
     },
   });
 
+  // a3=0 is the original single KDF1. a3=2..256 names that many
+  // consecutive 128-byte records at a1; a4/a5 are reserved and must be zero.
   function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
-    void op; void a3; void a4; void a5; void resultVa;
+    void op; void resultVa;
     if (wireU64(a0) !== MAGIC) {
       if (log) log("KDF1_LIVE_ERROR", { reason: "magic" });
       return INVALID;
     }
     if (active) throw new Error("KDF1_LIVE_REENTRANT");
+    if (!Number.isInteger(a3) || (a3 !== 0 && (a3 < 2 || a3 > MAX_REQUESTS)) ||
+        a4 !== 0 || typeof a5 !== "bigint" || wireU64(a5) !== 0n) {
+      if (log) log("KDF1_LIVE_ERROR", { reason: "batch_arguments" });
+      return INVALID;
+    }
+    const requestCount = a3 === 0 ? 1 : a3;
     const request = wireU64(a1), scratch = wireU64(a2);
+    const requestBytes = BigInt(requestCount) * BigInt(KDF1_BYTES);
     if (!scratch || scratch + BigInt(SCRATCH_BYTES) > U64_LIMIT ||
-        request + 128n > U64_LIMIT || intersects(request, 128n, scratch, BigInt(SCRATCH_BYTES))) {
+        request + requestBytes > U64_LIMIT || intersects(request, requestBytes, scratch, BigInt(SCRATCH_BYTES))) {
       if (log) log("KDF1_LIVE_ERROR", { reason: "scratch_or_request_range" });
       return INVALID;
     }
-    const ctx = { kernel, memory, cpu, scratch, plans: [], completed: 0, pixelStarted: false };
+    const ctx = { kernel, memory, cpu, scratch, plans: [], completed: 0, pixelStarted: false,
+      grouped: requestCount > 1 };
     active = ctx;
     try {
       // Never clear a fault owned by an earlier operation.
@@ -219,17 +290,44 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
         kernel, memory, cpu, stage: kernel.kwfex_gva_external_stage_v1(),
         stageCapacity: SCRATCH_BYTES, pointerBits,
       });
-      const result = bridge.dispatchGuestVa(request, reader, !!log);
-      if (result.requestFault) throw kernelFault(ctx, "request", 0);
-      if (result.status !== 0) throw new Error(`KDF1_LIVE_DRIVER_STATUS:${result.status}`);
-
-      const plans = ctx.plans.map((plan) => decodePlan(plan, ctx));
-      if (plans.length > 1) {
+      let requestInfo;
+      const plans = [];
+      if (!ctx.grouped) {
+        const result = bridge.dispatchGuestVa(request, reader, !!log);
+        if (result.requestFault) throw kernelFault(ctx, "request", 0);
+        if (result.status !== 0) throw new Error(`KDF1_LIVE_DRIVER_STATUS:${result.status}`);
+        requestInfo = result.requestInfo;
+        for (const p of ctx.plans) plans.push(decodePlan(p, ctx));
+      } else {
+        // Snapshot and validate every record before calling the driver.
+        const snapshots = [];
+        for (let i = 0; i < requestCount; ++i) {
+          const read = reader.readSpan(request + BigInt(i) * BigInt(KDF1_BYTES), KDF1_BYTES);
+          if (read.status !== 0) throw kernelFault(ctx, "request", 0);
+          snapshots.push(read.bytes);
+        }
+        const requests = snapshots.map(decodeKdf1Request);
+        if (requests.some((r) => r === null)) throw new InvalidRequest("KDF1_LIVE_REQUEST_CONTRACT");
+        validateBlendBatch(requests, scratch);
+        requestInfo = requests[0];
+        // Check each generated plan against the clip which generated it.
+        for (let i = 0; i < requestCount; ++i) {
+          const begin = ctx.plans.length;
+          const status = bridge.dispatchPacked(snapshots[i]);
+          if (status !== 0) throw new Error(`KDF1_LIVE_DRIVER_STATUS:${status}`);
+          if (ctx.plans.length === begin) throw new Error("KDF1_LIVE_EMPTY_BATCH_PLAN");
+          for (let n = begin; n < ctx.plans.length; ++n) {
+            const plan = decodePlan(ctx.plans[n], ctx);
+            validateBlendPlan(plan, requests[i]);
+            plans.push(plan);
+          }
+        }
+      }
+      if (ctx.grouped || plans.length > 1) {
         // A single KPF1 call already checks the entire set of rectangles in
         // Wasm before drawing. Only cross-batch replay needs a host preflight.
         const bytes = plans.reduce((max, p) => Math.max(max, p.rectsBytes.length), 0);
-        const status = kernel.kwfex_gva_check_write_v1(cpu, scratch, bytes) >>> 0;
-        if (status !== 0) throw kernelFault(ctx, "scratch", 1);
+        preflightScratch(ctx, bytes);
         probePlans(ctx, plans);
       }
       for (const plan of plans) {
@@ -244,10 +342,10 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
         ctx.pixelStarted = false;
       }
       if (log) {
-        const { driverOp, constAlpha, alphaFormat } = result.requestInfo;
+        const { driverOp, constAlpha, alphaFormat } = requestInfo;
         const blend = driverOp === KDF1_OPS.ALPHABLEND;
         log("KDF1_LIVE_COMMIT", {
-          requestVa: `0x${request.toString(16)}`, batches: ctx.completed,
+          requestVa: `0x${request.toString(16)}`, requestCount, batches: ctx.completed,
           scratchVa: `0x${scratch.toString(16)}`,
           pixelProvider: "c1_llvm_auto_fastmem", c1Sha256: c1Sha,
           driverOp, pixelOps: plans.map((plan) => plan.op),
@@ -263,11 +361,18 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
           phase: err.phase, faultVa: `0x${err.va.toString(16)}`,
           access: err.access === 0 ? "read" : "write", mmStatus: err.status,
         });
-        // A fault after a completed batch cannot safely restart the whole KDF1
-        // operation. Escape the Wasm call instead of returning to the kernel.
-        if (ctx.completed === 0) return FAULT;
-        if (log) log("KDF1_LIVE_ERROR", { reason: "fault_after_commit", completed: ctx.completed });
+        // Grouped operations preflight every page before the first pixel. A
+        // fault from inside their first pixel call may follow a partial store;
+        // never restart it. A single call retains C1's atomic preflight contract.
+        if (ctx.completed === 0 && (!ctx.grouped || !ctx.pixelStarted)) return FAULT;
+        if (log) log("KDF1_LIVE_ERROR", {
+          reason: ctx.completed ? "fault_after_commit" : "fault_during_pixel", completed: ctx.completed,
+        });
         throw err;
+      }
+      if (err instanceof InvalidRequest) {
+        if (log) log("KDF1_LIVE_ERROR", { reason: String(err), completed: ctx.completed });
+        return INVALID;
       }
       if (log) log("KDF1_LIVE_ERROR", { reason: String(err), completed: ctx.completed });
       // A failed C1 call may have stored pixels. Never allow a retry or fallback.

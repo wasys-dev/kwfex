@@ -27,6 +27,7 @@ enum {
     PAT_LEFT = 7, PAT_TOP = 9, PAT_RIGHT = 37, PAT_BOTTOM = 39,
     PATCOPY_ROP = 0x00f00021, PAT_BRUSH_COLORREF = 0x0056a2e3,
     PAT_PIXEL = 0x00e3a256, PAT_DST_SEED = 0x778899,
+    PAIR_BOTTOM1 = 15, PAIR_TOP2 = 24, PAIR_BOTTOM2 = 40,
     WITNESS_OFFSET = SURFACE_PAD + TOP * STRIDE + LEFT * 4,
 };
 
@@ -43,10 +44,10 @@ struct call_args {
 _Static_assert(sizeof(struct call_envelope) == 32, "C2 envelope size");
 _Static_assert(sizeof(struct call_args) == 40, "C2 arguments size");
 
-static int32_t submit_kdf1(const kwfex_dibdrv_drv_req_v1 *req, void *scratch)
+static int32_t submit_kdf1_count(const kwfex_dibdrv_drv_req_v1 *req, void *scratch, uint32_t count)
 {
     struct call_args args = { KWFEX_DIBDRV_DRV_MAGIC, (uintptr_t)req,
-                              (uintptr_t)scratch, 0, 0, 0 };
+                              (uintptr_t)scratch, count, 0, 0 };
     uint64_t result = 0;
     struct call_envelope env = {
         0x4b574654u, 1u, 1u, sizeof(args), (uintptr_t)&args, (uintptr_t)&result,
@@ -69,6 +70,11 @@ static int32_t submit_kdf1(const kwfex_dibdrv_drv_req_v1 *req, void *scratch)
         return -10000;
     }
     return (int32_t)(uint32_t)ax;
+}
+
+static int32_t submit_kdf1(const kwfex_dibdrv_drv_req_v1 *req, void *scratch)
+{
+    return submit_kdf1_count(req, scratch, 0);
 }
 
 /* Guard both ends, and touch the accessible pages before using guest VAs. */
@@ -400,6 +406,117 @@ static int exercise_patcopy(unsigned char *scratch)
     return 0;
 }
 
+/* The first rectangle fits on page zero; the second begins on a later page.
+ * A single envelope carries both records so a late COW fault must not replay
+ * the first rectangle's non-idempotent blend. */
+_Static_assert(SURFACE_PAD + (PAIR_BOTTOM1 - 1) * STRIDE + RIGHT * 4 <= PAGE_BYTES,
+               "first rectangle must fit in the privatized page");
+_Static_assert(SURFACE_PAD + PAIR_TOP2 * STRIDE + LEFT * 4 >= PAGE_BYTES,
+               "second rectangle must begin on a COW page");
+
+static int check_pair_blend_region(const unsigned char *dst, const char *phase)
+{
+    for (size_t i = 0; i < SURFACE_PAGES * PAGE_BYTES; ++i) {
+        unsigned char expected = blend_initial_byte(i, BLEND_DST_SEED);
+        if (i >= SURFACE_PAD && i < SURFACE_PAD + STRIDE * HEIGHT) {
+            size_t offset = i - SURFACE_PAD;
+            size_t y = offset / STRIDE, x_byte = offset % STRIDE;
+            int in_rows = (y >= TOP && y < PAIR_BOTTOM1) ||
+                          (y >= PAIR_TOP2 && y < PAIR_BOTTOM2);
+            if (in_rows && x_byte >= LEFT * 4 && x_byte < RIGHT * 4)
+                expected = blend_channel(expected, blend_initial_byte(i, BLEND_SRC_SEED));
+        }
+        if (dst[i] != expected) {
+            fprintf(stderr, "KDF1_LIVE_BLEND_PAIR_PIXEL_FAIL phase=%s offset=%zu got=%u expected=%u\n",
+                    phase, i, (unsigned)dst[i], (unsigned)expected);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int exercise_pair_blend(unsigned char *scratch)
+{
+    unsigned char *dst = guarded_pages(SURFACE_PAGES, 0);
+    unsigned char *src = guarded_pages(SURFACE_PAGES, 0);
+    unsigned char *request_pages = guarded_pages(2, 0);
+    if (!dst || !src || !request_pages) return 38;
+    fill_blend_region(dst, BLEND_DST_SEED);
+    fill_blend_region(src, BLEND_SRC_SEED);
+
+    kwfex_dibdrv_drv_req_v1 wire[2] = {{0}};
+    wire[0].magic = KWFEX_DIBDRV_DRV_MAGIC;
+    wire[0].version = KWFEX_DIBDRV_DRV_VERSION;
+    wire[0].op = KWFEX_KDF_OP_ALPHABLEND;
+    wire[0].dst_va = (uintptr_t)(dst + SURFACE_PAD);
+    wire[0].src_va = (uintptr_t)(src + SURFACE_PAD);
+    wire[0].w = WIDTH; wire[0].h = HEIGHT; wire[0].stride = STRIDE;
+    wire[0].l = LEFT; wire[0].t = TOP; wire[0].r = RIGHT; wire[0].b = PAIR_BOTTOM1;
+    wire[0].const_alpha = BLEND_ALPHA; wire[0].alpha_fmt = 1;
+    wire[1] = wire[0];
+    wire[1].t = PAIR_TOP2; wire[1].b = PAIR_BOTTOM2;
+    unsigned char *req_bytes = request_pages + PAGE_BYTES - sizeof(wire[0]);
+    memcpy(req_bytes, wire, sizeof(wire));
+    memcpy(blend_request_image, request_pages, sizeof(blend_request_image));
+    if (mprotect(src, SURFACE_PAGES * PAGE_BYTES, PROT_READ) != 0 ||
+        mprotect(request_pages, 2 * PAGE_BYTES, PROT_READ) != 0) {
+        perror("KDF1_LIVE_BLEND_PAIR_readonly");
+        return 39;
+    }
+    const kwfex_dibdrv_drv_req_v1 *req = (const void *)req_bytes;
+    memset(scratch, 0, PAGE_BYTES);
+    pid_t child = fork();
+    if (child < 0) { perror("KDF1_LIVE_BLEND_PAIR_fork"); return 40; }
+    if (child == 0) {
+        int ok = check_blend_region(dst, BLEND_DST_SEED, 0, "pair-child-before");
+        if (ok) {
+            /* This store privatizes page zero only. The second rectangle's
+             * destination pages remain shared and must fault on write. */
+            volatile unsigned char *first = dst + WITNESS_OFFSET;
+            *first = *first;
+            /* Keep any COW fault in this witness specific to the pixels. */
+            ((volatile unsigned char *)scratch)[0] = 0;
+            int32_t rc = submit_kdf1_count(req, scratch, 2);
+            if (rc != 0) {
+                fprintf(stderr, "KDF1_LIVE_BLEND_PAIR_DISPATCH_FAIL status=%d\n", rc);
+                ok = 0;
+            }
+        }
+        /* A second application would produce 38 70 b0 ff here. */
+        static const unsigned char once[4] = {0x50, 0x60, 0x80, 0xff};
+        if (ok && (memcmp(dst + WITNESS_OFFSET, once, sizeof(once)) != 0 ||
+                   memcmp(request_pages, blend_request_image, sizeof(blend_request_image)) != 0 ||
+                   !check_pair_blend_region(dst, "pair-child-after") ||
+                   !check_blend_region(src, BLEND_SRC_SEED, 0, "pair-source"))) {
+            fprintf(stderr, "KDF1_LIVE_BLEND_PAIR_VERIFY_FAIL\n");
+            ok = 0;
+        }
+        fflush(stderr);
+        _exit(ok ? 0 : 41);
+    }
+    int status;
+    while (waitpid(child, &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        perror("KDF1_LIVE_BLEND_PAIR_waitpid");
+        return 42;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "KDF1_LIVE_BLEND_PAIR_CHILD_FAIL wait_status=%d\n", status);
+        return 43;
+    }
+    if (!check_blend_region(dst, BLEND_DST_SEED, 0, "pair-parent-after") ||
+        !check_blend_region(src, BLEND_SRC_SEED, 0, "pair-parent-source") ||
+        memcmp(request_pages, blend_request_image, sizeof(blend_request_image)) != 0) return 44;
+    printf("KDF1_LIVE_BLEND_PAIR_PASS firstPrivatePage=0x%llx secondFirstPage=0x%llx "
+           "secondEnd=0x%llx requestVa=0x%llx\n",
+           (unsigned long long)(uintptr_t)dst,
+           (unsigned long long)((uintptr_t)(dst + SURFACE_PAD + PAIR_TOP2 * STRIDE + LEFT * 4) &
+                                ~(uintptr_t)(PAGE_BYTES - 1)),
+           (unsigned long long)(uintptr_t)(dst + SURFACE_PAD + (PAIR_BOTTOM2 - 1) * STRIDE + RIGHT * 4),
+           (unsigned long long)(uintptr_t)req);
+    return 0;
+}
+
 int main(void)
 {
     if (sysconf(_SC_PAGESIZE) != PAGE_BYTES) {
@@ -465,6 +582,8 @@ int main(void)
     if (const_status != 0) return const_status;
     int pat_status = exercise_patcopy(scratch);
     if (pat_status != 0) return pat_status;
+    int pair_status = exercise_pair_blend(scratch);
+    if (pair_status != 0) return pair_status;
     puts("KDF1_LIVE_GUEST_PASS");
     if (fflush(stdout) != 0) { perror("KDF1_LIVE_flush"); return 19; }
     if (reboot(RB_POWER_OFF) != 0) { perror("KDF1_LIVE_reboot"); return 20; }

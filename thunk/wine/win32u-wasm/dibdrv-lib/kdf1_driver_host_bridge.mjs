@@ -64,6 +64,28 @@ function packedKdf1(bytes) {
   return bytes;
 }
 
+function validKdf1(dv) {
+  const op = dv.getUint32(8, true);
+  if (dv.getUint32(0, true) !== KDF1_MAGIC || dv.getUint32(4, true) !== KDF1_VERSION ||
+      op < 1 || op > 6 || dv.getUint32(12, true) !== 0) return false;
+  for (let i = 74; i < KDF1_BYTES; ++i) if (dv.getUint8(i) !== 0) return false;
+  return true;
+}
+
+// Decode only a caller-owned 128-byte snapshot. The same validation is used
+// before passing a request to the resident driver.
+export function decodeKdf1Request(bytes) {
+  const packed = packedKdf1(bytes);
+  const dv = new DataView(packed.buffer, packed.byteOffset, KDF1_BYTES);
+  if (!validKdf1(dv)) return null;
+  return {
+    driverOp: dv.getUint32(8, true), dstVa: dv.getBigUint64(16, true), srcVa: dv.getBigUint64(24, true),
+    w: dv.getInt32(32, true), h: dv.getInt32(36, true), stride: dv.getInt32(40, true),
+    l: dv.getInt32(44, true), t: dv.getInt32(48, true), r: dv.getInt32(52, true), b: dv.getInt32(56, true),
+    constAlpha: dv.getUint8(72), alphaFormat: dv.getUint8(73),
+  };
+}
+
 function encodeKdf1(req) {
   const op = resolveOp(req.op);
   // Build compact metadata before taking a view of Wasm memory: caller
@@ -322,11 +344,7 @@ export function createKdf1DriverBridge({
       typedArraySet.call(target, bytes);
       const dv = new DataView(target.buffer, target.byteOffset, KDF1_BYTES);
       const op = dv.getUint32(8, true);
-      if (dv.getUint32(0, true) !== KDF1_MAGIC || dv.getUint32(4, true) !== KDF1_VERSION ||
-          op < 1 || op > 6 || dv.getUint32(12, true) !== 0) return recordStatus(2);
-      for (let i = 74; i < KDF1_BYTES; i++) {
-        if (target[i] !== 0) return recordStatus(2);
-      }
+      if (!validKdf1(dv)) return recordStatus(2);
       // Optional evidence uses the validated private snapshot, never a second
       // read of guest memory. No metadata object is created for ordinary calls.
       if (requestInfo) {
