@@ -533,6 +533,7 @@ jobs:
           fi
           echo 'LLVM_WINE_SOLID_32_BULK_FILL=PASS validated_write_span=1 checked_fallback=1'
           opt_status=0
+          KWFEX_GUESTVA_PROBE_PROFILE=up-fault-unwind \
           KWFEX_GUESTVA_REPORT="$out/wine-auto-hoist-simd-provenance.json" \
             opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
             -passes=kwfex-guestva-lower -S "$out/wine-auto-hoist-simd-backing.ll" \
@@ -545,7 +546,9 @@ jobs:
             "$out/wine-auto-hoist-simd-markers.ll" > "$out/wine-checked-row-copy.ll"
           grep -F 'call void @__kwfex_backing_raw_copy_b2b(' "$out/wine-checked-row-copy.ll"
           grep -F 'ret i32 2' "$out/wine-checked-row-copy.ll"
-          echo 'WINE_CHECKED_ROW_COPY=PASS stage=lowered_ir'
+          test "$(grep -Fc 'call i32 @__kwfex_auto_page_slice_read_span(' "$out/wine-checked-row-copy.ll")" -eq 1
+          test "$(grep -Fc 'call i32 @__kwfex_auto_page_slice_write_span(' "$out/wine-checked-row-copy.ll")" -eq 1
+          echo 'WINE_CHECKED_ROW_COPY=PASS stage=lowered_ir profile=up-fault-unwind read_probes=1 write_probes=1'
           if ! jq -e '
             .guest_pointer_bits == 64 and
             .totals.auto_hoisted_loops >= 12 and

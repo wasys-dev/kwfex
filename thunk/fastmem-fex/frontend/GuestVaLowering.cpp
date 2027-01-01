@@ -3540,7 +3540,6 @@ void defineGuestWideCopyGuard(Module &M) {
   }
   BasicBlock *ReadCheck = BasicBlock::Create(C, "read.check", F);
   BasicBlock *WriteCheck = BasicBlock::Create(C, "write.check", F);
-  BasicBlock *ReadAgain = BasicBlock::Create(C, "read.again", F);
   BasicBlock *OrderCheck = BasicBlock::Create(C, "order.check", F);
   BasicBlock *Miss = BasicBlock::Create(C, "fallback", F);
   IRBuilder<> B(Entry);
@@ -3560,10 +3559,17 @@ void defineGuestWideCopyGuard(Module &M) {
   Value *SrcOut = B.CreatePtrToInt(SrcSlot, I32, "src.out");
   B.CreateCondBr(B.CreateICmpEQ(B.CreateCall(Read, {SrcVA, N, SrcOut}), N), WriteCheck, Miss);
   B.SetInsertPoint(WriteCheck);
-  B.CreateCondBr(B.CreateICmpEQ(B.CreateCall(Write, {DstVA, N, DstOut}), N), ReadAgain, Miss);
-  B.SetInsertPoint(ReadAgain);
-  // A write probe can resolve COW and change the source mapping.
-  B.CreateCondBr(B.CreateICmpEQ(B.CreateCall(Read, {SrcVA, N, SrcOut}), N), OrderCheck, Miss);
+  // Only the synchronous UP binding guarantees stable translations until
+  // return. Its write probe can fill the TLB, but a COW fault must unwind
+  // the request before Linux changes the mapping. Other bindings recheck.
+  const char *Profile = std::getenv("KWFEX_GUESTVA_PROBE_PROFILE");
+  const bool Stable = BulkValue && Profile && StringRef(Profile) == "up-fault-unwind";
+  BasicBlock *AfterWrite = Stable ? OrderCheck : BasicBlock::Create(C, "read.again", F);
+  B.CreateCondBr(B.CreateICmpEQ(B.CreateCall(Write, {DstVA, N, DstOut}), N), AfterWrite, Miss);
+  if (!Stable) {
+    B.SetInsertPoint(AfterWrite);
+    B.CreateCondBr(B.CreateICmpEQ(B.CreateCall(Read, {SrcVA, N, SrcOut}), N), OrderCheck, Miss);
+  }
   B.SetInsertPoint(OrderCheck);
   Value *D = B.CreateLoad(I64, DstSlot), *S = B.CreateLoad(I64, SrcSlot);
   Value *Forward = B.CreateICmpULT(DstVA, SrcVA);
