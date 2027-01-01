@@ -100,7 +100,7 @@ const C2_M2_FREETYPE_LIVE = {
 	zipSha256: "9d310d6f2ea594e53c2914eae0baa2e02f0e66ebe29be239a42a0e49c2368974",
 	moduleSha256: "5dc78ff3238084a65dcf12b90752c124ac5bb9ab322e689192ff2e6ad7b1f91a",
 	z3Head: "907d8cddd7c3fc594e63922b7457feecca211f2c",
-	z3RunId: "53086766764",
+	z3Run: "53086766764",
 	z3ArtifactId: "18380098894",
 	z3ArtifactSha256: "bfc9a6da591819cde3b6a89cc13aa27b72b5f7905d528ff33cd45b01ad427cf8",
 };
@@ -2032,21 +2032,37 @@ function parseC2FreetypeLive(root) {
 	const metricKeys = ["width", "height", "horiBearingX", "horiBearingY", "horiAdvance", "vertBearingX", "vertBearingY", "vertAdvance"];
 	const sourceModuleSha256 = report.source?.moduleSha256;
 	const hostModuleSha256 = host?.moduleSha256;
-	if (report.schema !== "kwfex-c2-m2-freetype-live-linux/v1" || report.liveLinuxIntegration !== true ||
-		report.cleanHalt !== true || report.profile !== "up64" ||
-		report.source?.z3Head !== C2_M2_FREETYPE_LIVE.z3Head ||
-		report.source?.z3Run !== C2_M2_FREETYPE_LIVE.z3Run ||
-		report.source?.z3ArtifactId !== C2_M2_FREETYPE_LIVE.z3ArtifactId ||
-		report.source?.z3ArtifactSha256 !== C2_M2_FREETYPE_LIVE.z3ArtifactSha256 ||
-		(sourceModuleSha256 !== undefined && sourceModuleSha256 !== C2_M2_FREETYPE_LIVE.moduleSha256) ||
-		report.source?.freetypeVersion !== "2.13.3" || guest?.profile !== "up64" || guest?.version !== "2.13.3" ||
-		guest?.font !== "DejaVu Sans" || guest?.num_glyphs !== 6253 || guest?.glyph !== "A" ||
-		guest?.bitmap_meta_projected !== true || guest?.mem0_pointer_escape !== false ||
-		guest?.bitmap_sha256 !== "e2346683401920096fb0eb78b48e01dd895b56ed1815a4089db85ecae12a8bb7" ||
-		report.nativeBitmapSha256 !== guest?.bitmap_sha256 || nativeBitmapSha256 !== guest?.bitmap_sha256 ||
-		!report.nativeGlyph?.bitmap || metricKeys.some((key) => guest?.metrics?.[key] !== report.nativeGlyph?.metrics?.[key]) ||
-		compareLine.length !== 2 || !match || match[1] !== guest?.bitmap_sha256 || compareLine[1] !== expectedVerify) {
-		throw new Error(`C2 FreeType live report or marker contract mismatch: ${JSON.stringify({ schema: report.schema, profile: report.profile, guest, host, markerLines: compareLine, source: report.source })}`);
+	const reportChecks = [];
+	const checkReportField = (name, actual, expected) => reportChecks.push({ name, actual, expected, passed: actual === expected });
+	checkReportField("schema", report.schema, "kwfex-c2-m2-freetype-live-linux/v1");
+	checkReportField("liveLinuxIntegration", report.liveLinuxIntegration, true);
+	checkReportField("cleanHalt", report.cleanHalt, true);
+	checkReportField("profile", report.profile, "up64");
+	checkReportField("source.z3Head", report.source?.z3Head, C2_M2_FREETYPE_LIVE.z3Head);
+	checkReportField("source.z3Run", report.source?.z3Run, C2_M2_FREETYPE_LIVE.z3Run);
+	checkReportField("source.z3ArtifactId", report.source?.z3ArtifactId, C2_M2_FREETYPE_LIVE.z3ArtifactId);
+	checkReportField("source.z3ArtifactSha256", report.source?.z3ArtifactSha256, C2_M2_FREETYPE_LIVE.z3ArtifactSha256);
+	if (sourceModuleSha256 !== undefined) checkReportField("source.moduleSha256", sourceModuleSha256, C2_M2_FREETYPE_LIVE.moduleSha256);
+	checkReportField("source.freetypeVersion", report.source?.freetypeVersion, "2.13.3");
+	checkReportField("guest.profile", guest?.profile, "up64");
+	checkReportField("guest.version", guest?.version, "2.13.3");
+	checkReportField("guest.font", guest?.font, "DejaVu Sans");
+	checkReportField("guest.num_glyphs", guest?.num_glyphs, 6253);
+	checkReportField("guest.glyph", guest?.glyph, "A");
+	checkReportField("guest.bitmap_meta_projected", guest?.bitmap_meta_projected, true);
+	checkReportField("guest.mem0_pointer_escape", guest?.mem0_pointer_escape, false);
+	checkReportField("guest.bitmap_sha256", guest?.bitmap_sha256, "e2346683401920096fb0eb78b48e01dd895b56ed1815a4089db85ecae12a8bb7");
+	checkReportField("nativeBitmapSha256", report.nativeBitmapSha256, guest?.bitmap_sha256);
+	checkReportField("nativeGlyph.bitmap.hex sha256", nativeBitmapSha256, guest?.bitmap_sha256);
+	checkReportField("nativeGlyph.bitmap present", Boolean(report.nativeGlyph?.bitmap), true);
+	for (const key of metricKeys) checkReportField(`nativeGlyph.metrics.${key}`, report.nativeGlyph?.metrics?.[key], guest?.metrics?.[key]);
+	checkReportField("summary line count", compareLine.length, 2);
+	checkReportField("summary compare marker matched", Boolean(match), true);
+	checkReportField("summary compare marker bitmap hash", match?.[1], guest?.bitmap_sha256);
+	checkReportField("summary verify marker", compareLine[1], expectedVerify);
+	const failedReportChecks = reportChecks.filter(({ passed }) => !passed);
+	if (failedReportChecks.length > 0) {
+		throw new Error(`C2 FreeType live report contract mismatch: ${JSON.stringify(failedReportChecks.map(({ name, actual, expected }) => ({ name, actual, expected })))}`);
 	}
 	if ((hostModuleSha256 !== undefined && hostModuleSha256 !== C2_M2_FREETYPE_LIVE.moduleSha256) ||
 		exactNumber(host.dispatches, 6, "C2 FreeType dispatches") !== 6 ||
