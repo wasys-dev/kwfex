@@ -83,12 +83,14 @@ function buildBuckets(entry, stats) {
 
 function subsystemBreakdown(workloadKey, g) {
   const keys = workloadKey === "desktop_doc_app"
-    ? ["archive_inflate_ms", "image_decode_blit_ms", "text_and_ui_ms", "scroll_composite_ms", "hash_verify_ms"]
+    ? ["archive_inflate_ms", "image_decode_blit_ms", "text_and_ui_ms", "scroll_composite_ms", "hash_verify_ms", "setup_and_teardown_ms", "untimed_other_ms"]
     : workloadKey === "game2d_loop_app"
-      ? ["physics_ai_ms", "tilemap_bg_ms", "sprite_blend_ms", "hud_text_ms", "present_ms"]
+      ? ["physics_ai_ms", "tilemap_bg_ms", "sprite_blend_ms", "hud_text_ms", "present_ms", "setup_and_teardown_ms", "untimed_other_ms"]
       : ["png_decode_ms", "sprite_blit_ms", "ui_overlay_alpha_ms", "text_labels_ms", "hash_verify_ms"];
   const total = Number(g.total_workload_ms);
-  const items = keys.map((k) => {
+  const items = keys
+    .filter((k) => g[k] !== undefined || !k.endsWith("setup_and_teardown_ms") && !k.endsWith("untimed_other_ms"))
+    .map((k) => {
     const ms = Number(g[k] ?? 0);
     const share = total > 0 ? ms / total : 0;
     const amdahlCeiling = share < 0.9999 ? 1.0 / (1.0 - share) : 999.0;

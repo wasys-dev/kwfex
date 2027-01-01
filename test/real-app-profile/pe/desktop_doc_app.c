@@ -13,6 +13,7 @@
 #include <zlib.h>
 
 #include "sha256_mini.h"
+#include "ktx1_guest_helper.h"
 
 #define VIEW_W 512
 #define VIEW_H 512
@@ -76,19 +77,32 @@ static void build_source_payload(uint8_t *buf) {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1 && strcmp(argv[1], "--init-only") == 0) {
-        puts("REAL_APP_DOC_INIT_ONLY=PASS");
-        fflush(stdout);
-        return 0;
+    int coarse_text = 0;
+    const char *font_path = NULL;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--init-only") == 0) {
+            puts("REAL_APP_DOC_INIT_ONLY=PASS");
+            fflush(stdout);
+            return 0;
+        }
+        if (strcmp(argv[i], "--coarse-text") == 0) {
+            coarse_text = 1;
+        } else if (strcmp(argv[i], "--font-path") == 0 && i + 1 < argc) {
+            font_path = argv[++i];
+        }
     }
 
-    LARGE_INTEGER freq, t_start, t_end, p0, p1;
+    LARGE_INTEGER freq, t_start, t_end, p0, p1, s0, s1;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t_start);
 
     uint64_t gdi_calls = 0, text_calls = 0, alpha_calls = 0, bitblt_calls = 0, patblt_calls = 0;
+    uint64_t coarse_calls = 0, coarse_text_calls = 0;
+    uint32_t ktx1_glyphs = 0, ktx1_hits = 0, ktx1_misses = 0;
+    double setup_and_teardown_ms = 0.0;
 
     /* Prepare compressed archive in memory outside timed inflate */
+    QueryPerformanceCounter(&s0);
     uint8_t *raw_payload = (uint8_t *)malloc(PAYLOAD_BYTES);
     uint8_t *extracted = (uint8_t *)malloc(PAYLOAD_BYTES);
     uLongf comp_cap = compressBound((uLong)PAYLOAD_BYTES);
@@ -98,6 +112,8 @@ int main(int argc, char **argv) {
     uLongf comp_len = comp_cap;
     if (compress2(comp_buf, &comp_len, raw_payload, (uLong)PAYLOAD_BYTES, 6) != Z_OK) return 3;
     uLong expected_crc = crc32(0L, raw_payload, (uInt)PAYLOAD_BYTES);
+    QueryPerformanceCounter(&s1);
+    setup_and_teardown_ms += qpc_ms(s0, s1, freq);
 
     /* Phase 1: Real zlib 1.3.1 archive inflate + CRC-32 verify (x8 repeats ~320KB) */
     QueryPerformanceCounter(&p0);
@@ -111,6 +127,7 @@ int main(int argc, char **argv) {
     double archive_inflate_ms = qpc_ms(p0, p1, freq);
 
     /* Create GDI surfaces */
+    QueryPerformanceCounter(&s0);
     HDC screen_dc = GetDC(NULL);
     HDC view_dc = CreateCompatibleDC(screen_dc);
     HDC banner_dc = CreateCompatibleDC(screen_dc);
@@ -126,6 +143,18 @@ int main(int argc, char **argv) {
     HGDIOBJ old_view = SelectObject(view_dc, view_bmp);
     HGDIOBJ old_banner = SelectObject(banner_dc, banner_bmp);
     HGDIOBJ old_panel = SelectObject(panel_dc, panel_bmp);
+
+    uint64_t ktx1_face = 0u;
+    uint8_t *ktx1_font_buf = NULL;
+    uint32_t ktx1_font_len = 0u;
+    if (coarse_text) {
+        if (ktx1_load_default_font(font_path, &ktx1_face, &ktx1_font_buf, &ktx1_font_len) != 0) {
+            return 10;
+        }
+        ++coarse_calls;
+    }
+    QueryPerformanceCounter(&s1);
+    setup_and_teardown_ms += qpc_ms(s0, s1, freq);
 
     /* Phase 2: Decode extracted RGBA banner & panel + AlphaBlend */
     QueryPerformanceCounter(&p0);
@@ -162,13 +191,24 @@ int main(int argc, char **argv) {
     HGDIOBJ old_pen = SelectObject(view_dc, border_pen);
     HGDIOBJ old_brush = SelectObject(view_dc, tb_brush);
 
+    const uint32_t doc_fg_argb = 0xff000000u | (24u << 16) | (32u << 8) | 48u;
     RECT tb_rc = { 0, 0, VIEW_W, 36 };
     FillRect(view_dc, &tb_rc, tb_brush); ++patblt_calls; ++gdi_calls;
     for (int b = 0; b < 5; ++b) {
         Rectangle(view_dc, 8 + b * 96, 6, 96 + b * 96, 30); ++gdi_calls;
         char lbl[16];
         int ln = snprintf(lbl, sizeof(lbl), "Button %d", b + 1);
-        TextOutA(view_dc, 18 + b * 96, 11, lbl, ln); ++text_calls; ++gdi_calls;
+        if (coarse_text) {
+            GdiFlush();
+            if (ktx1_draw_ascii_run(ktx1_face, 14u, doc_fg_argb, 18 + b * 96, 11, lbl, ln,
+                                    view_bits, VIEW_W, VIEW_H, &ktx1_glyphs, &ktx1_hits, &ktx1_misses) != 0) {
+                return 11;
+            }
+            ++coarse_calls; ++coarse_text_calls;
+        } else {
+            TextOutA(view_dc, 18 + b * 96, 11, lbl, ln);
+        }
+        ++text_calls; ++gdi_calls;
     }
     MoveToEx(view_dc, 0, 36, NULL);
     LineTo(view_dc, VIEW_W, 36); ++gdi_calls;
@@ -176,15 +216,33 @@ int main(int argc, char **argv) {
     RECT hl_rc = { 12, 228, VIEW_W - 12, 248 };
     FillRect(view_dc, &hl_rc, hl_brush); ++patblt_calls; ++gdi_calls;
 
+    if (coarse_text) GdiFlush();
     for (int line = 0; line < 18; ++line) {
         const char *txt = (const char *)(extracted + (size_t)line * 80u);
-        ExtTextOutA(view_dc, 16, 132 + line * 20, ETO_CLIPPED, NULL, txt, 60, NULL);
+        if (coarse_text) {
+            if (ktx1_draw_ascii_run(ktx1_face, 14u, doc_fg_argb, 16, 132 + line * 20, txt, 60,
+                                    view_bits, VIEW_W, VIEW_H, &ktx1_glyphs, &ktx1_hits, &ktx1_misses) != 0) {
+                return 11;
+            }
+            ++coarse_calls; ++coarse_text_calls;
+        } else {
+            ExtTextOutA(view_dc, 16, 132 + line * 20, ETO_CLIPPED, NULL, txt, 60, NULL);
+        }
         ++text_calls; ++gdi_calls;
     }
     RECT status_rc = { 0, VIEW_H - 24, VIEW_W, VIEW_H };
     FillRect(view_dc, &status_rc, tb_brush); ++patblt_calls; ++gdi_calls;
     const char *st_line = "Ready | 96 lines | zlib 1.3.1 CRC OK";
-    TextOutA(view_dc, 12, VIEW_H - 20, st_line, (int)strlen(st_line));
+    if (coarse_text) {
+        GdiFlush();
+        if (ktx1_draw_ascii_run(ktx1_face, 14u, doc_fg_argb, 12, VIEW_H - 20, st_line, (int)strlen(st_line),
+                                view_bits, VIEW_W, VIEW_H, &ktx1_glyphs, &ktx1_hits, &ktx1_misses) != 0) {
+            return 11;
+        }
+        ++coarse_calls; ++coarse_text_calls;
+    } else {
+        TextOutA(view_dc, 12, VIEW_H - 20, st_line, (int)strlen(st_line));
+    }
     ++text_calls; ++gdi_calls;
     QueryPerformanceCounter(&p1);
     double text_and_ui_ms = qpc_ms(p0, p1, freq);
@@ -205,7 +263,16 @@ int main(int argc, char **argv) {
         ++patblt_calls; ++gdi_calls;
         int line_idx = (18 + f) % PAYLOAD_TEXT_LINES;
         const char *txt = (const char *)(extracted + (size_t)line_idx * 80u);
-        TextOutA(view_dc, 16, scroll_top + scroll_h - step_y + 2, txt, 60);
+        if (coarse_text) {
+            GdiFlush();
+            if (ktx1_draw_ascii_run(ktx1_face, 14u, doc_fg_argb, 16, scroll_top + scroll_h - step_y + 2, txt, 60,
+                                    view_bits, VIEW_W, VIEW_H, &ktx1_glyphs, &ktx1_hits, &ktx1_misses) != 0) {
+                return 11;
+            }
+            ++coarse_calls; ++coarse_text_calls;
+        } else {
+            TextOutA(view_dc, 16, scroll_top + scroll_h - step_y + 2, txt, 60);
+        }
         ++text_calls; ++gdi_calls;
         AlphaBlend(view_dc, VIEW_W - 140, scroll_top + scroll_h - step_y, 128, step_y,
                    banner_dc, 0, (f * 4) % (BANNER_H - step_y), 128, step_y, bf_src);
@@ -225,23 +292,11 @@ int main(int argc, char **argv) {
     QueryPerformanceCounter(&p1);
     double hash_verify_ms = qpc_ms(p0, p1, freq);
 
-    QueryPerformanceCounter(&t_end);
-    double total_workload_ms = qpc_ms(t_start, t_end, freq);
-
-    printf("REAL_APP_DOC_RESULT {\"workload\":\"desktop_doc_app\",\"view_w\":%d,\"view_h\":%d,\"frames\":%d,"
-           "\"zlib_version\":\"%s\",\"comp_bytes\":%lu,\"raw_bytes\":%d,"
-           "\"archive_inflate_ms\":%.4f,\"image_decode_blit_ms\":%.4f,\"text_and_ui_ms\":%.4f,"
-           "\"scroll_composite_ms\":%.4f,\"hash_verify_ms\":%.4f,\"total_workload_ms\":%.4f,"
-           "\"gdi_calls\":%llu,\"text_calls\":%llu,\"alpha_calls\":%llu,\"bitblt_calls\":%llu,\"patblt_calls\":%llu,"
-           "\"payload_sha256\":\"%s\",\"final_fb_sha256\":\"%s\"}\n",
-           VIEW_W, VIEW_H, SCROLL_FRAMES, zlibVersion(), (unsigned long)comp_len, PAYLOAD_BYTES,
-           archive_inflate_ms, image_decode_blit_ms, text_and_ui_ms,
-           scroll_composite_ms, hash_verify_ms, total_workload_ms,
-           (unsigned long long)gdi_calls, (unsigned long long)text_calls,
-           (unsigned long long)alpha_calls, (unsigned long long)bitblt_calls,
-           (unsigned long long)patblt_calls, payload_sha, fb_sha);
-    fflush(stdout);
-
+    QueryPerformanceCounter(&s0);
+    if (coarse_text) {
+        ktx1_done_font(ktx1_face, ktx1_font_buf);
+        ++coarse_calls;
+    }
     SelectObject(view_dc, old_font);
     SelectObject(view_dc, old_pen);
     SelectObject(view_dc, old_brush);
@@ -262,5 +317,34 @@ int main(int argc, char **argv) {
     free(comp_buf);
     free(extracted);
     free(raw_payload);
+    QueryPerformanceCounter(&s1);
+    setup_and_teardown_ms += qpc_ms(s0, s1, freq);
+
+    QueryPerformanceCounter(&t_end);
+    double total_workload_ms = qpc_ms(t_start, t_end, freq);
+    double accounted_ms = archive_inflate_ms + image_decode_blit_ms + text_and_ui_ms +
+                          scroll_composite_ms + hash_verify_ms + setup_and_teardown_ms;
+    double untimed_other_ms = total_workload_ms > accounted_ms ? (total_workload_ms - accounted_ms) : 0.0;
+
+    printf("REAL_APP_DOC_RESULT {\"workload\":\"desktop_doc_app\",\"mode\":\"%s\",\"view_w\":%d,\"view_h\":%d,\"frames\":%d,"
+           "\"zlib_version\":\"%s\",\"comp_bytes\":%lu,\"raw_bytes\":%d,"
+           "\"archive_inflate_ms\":%.4f,\"image_decode_blit_ms\":%.4f,\"text_and_ui_ms\":%.4f,"
+           "\"scroll_composite_ms\":%.4f,\"hash_verify_ms\":%.4f,"
+           "\"setup_and_teardown_ms\":%.4f,\"untimed_other_ms\":%.4f,\"total_workload_ms\":%.4f,"
+           "\"gdi_calls\":%llu,\"text_calls\":%llu,\"alpha_calls\":%llu,\"bitblt_calls\":%llu,\"patblt_calls\":%llu,"
+           "\"coarse_calls\":%llu,\"coarse_text_calls\":%llu,\"ktx1_glyphs_drawn\":%u,"
+           "\"ktx1_cache_hits\":%u,\"ktx1_cache_misses\":%u,"
+           "\"payload_sha256\":\"%s\",\"final_fb_sha256\":\"%s\"}\n",
+           coarse_text ? "coarse_ktx1" : "gdi_default",
+           VIEW_W, VIEW_H, SCROLL_FRAMES, zlibVersion(), (unsigned long)comp_len, PAYLOAD_BYTES,
+           archive_inflate_ms, image_decode_blit_ms, text_and_ui_ms,
+           scroll_composite_ms, hash_verify_ms,
+           setup_and_teardown_ms, untimed_other_ms, total_workload_ms,
+           (unsigned long long)gdi_calls, (unsigned long long)text_calls,
+           (unsigned long long)alpha_calls, (unsigned long long)bitblt_calls,
+           (unsigned long long)patblt_calls,
+           (unsigned long long)coarse_calls, (unsigned long long)coarse_text_calls,
+           ktx1_glyphs, ktx1_hits, ktx1_misses, payload_sha, fb_sha);
+    fflush(stdout);
     return 0;
 }

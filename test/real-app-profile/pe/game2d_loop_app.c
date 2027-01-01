@@ -11,7 +11,7 @@
 #include <string.h>
 
 #include "sha256_mini.h"
-#include "abi10_coarse_guest_v1.h"
+#include "ktx1_guest_helper.h"
 
 #define FB_W 512
 #define FB_H 512
@@ -136,6 +136,8 @@ static int32_t kbt1_submit_batch(struct kbt1_cmd_v1 *cmds, uint32_t count, uint3
 
 int main(int argc, char **argv) {
     int coarse_batch = 0;
+    int coarse_text = 0;
+    const char *font_path = NULL;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--init-only") == 0) {
             puts("REAL_APP_GAME2D_INIT_ONLY=PASS");
@@ -144,13 +146,19 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[i], "--coarse-batch") == 0) {
             coarse_batch = 1;
+        } else if (strcmp(argv[i], "--coarse-text") == 0) {
+            coarse_text = 1;
+        } else if (strcmp(argv[i], "--font-path") == 0 && i + 1 < argc) {
+            font_path = argv[++i];
         }
     }
 
-    LARGE_INTEGER freq, t_start, t_end, f0, f1, p0, p1;
+    LARGE_INTEGER freq, t_start, t_end, f0, f1, p0, p1, s0, s1;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t_start);
+    double setup_and_teardown_ms = 0.0;
 
+    QueryPerformanceCounter(&s0);
     HDC screen_dc = GetDC(NULL);
     HDC back_dc = CreateCompatibleDC(screen_dc);
     HDC front_dc = CreateCompatibleDC(screen_dc);
@@ -192,10 +200,25 @@ int main(int argc, char **argv) {
     SetBkMode(back_dc, TRANSPARENT);
     SetTextColor(back_dc, RGB(230, 240, 255));
 
+    uint64_t ktx1_face = 0u;
+    uint8_t *ktx1_font_buf = NULL;
+    uint32_t ktx1_font_len = 0u;
+    uint64_t coarse_calls = 0, coarse_text_calls = 0;
+    uint32_t ktx1_glyphs = 0, ktx1_hits = 0, ktx1_misses = 0;
+    if (coarse_text) {
+        if (ktx1_load_default_font(font_path, &ktx1_face, &ktx1_font_buf, &ktx1_font_len) != 0) {
+            return 10;
+        }
+        ++coarse_calls;
+    }
+    QueryPerformanceCounter(&s1);
+    setup_and_teardown_ms += qpc_ms(s0, s1, freq);
+
     double physics_ai_ms = 0.0, tilemap_bg_ms = 0.0, sprite_blend_ms = 0.0;
     double hud_text_ms = 0.0, present_ms = 0.0;
     double frame_ms[NUM_FRAMES];
-    uint64_t bitblt_calls = 0, alpha_calls = 0, text_calls = 0, patblt_calls = 0, coarse_calls = 0;
+    uint64_t bitblt_calls = 0, alpha_calls = 0, text_calls = 0, patblt_calls = 0;
+    const uint32_t hud_fg_argb = 0xff000000u | (230u << 16) | (240u << 8) | 255u;
     uint32_t score = 0;
     uint64_t checksum_state = 0;
     BLENDFUNCTION bf_spr = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
@@ -369,7 +392,16 @@ int main(int argc, char **argv) {
             char hud[64];
             int hn = snprintf(hud, sizeof(hud), "FRAME %02d/%d  SCORE %06u  ENT %d",
                               f + 1, NUM_FRAMES, score, NUM_ENTITIES);
-            TextOutA(back_dc, 12, 9, hud, hn); ++text_calls;
+            if (coarse_text) {
+                if (ktx1_draw_ascii_run(ktx1_face, 13u, hud_fg_argb, 12, 9, hud, hn,
+                                        back_bits, FB_W, FB_H, &ktx1_glyphs, &ktx1_hits, &ktx1_misses) != 0) {
+                    return 11;
+                }
+                ++coarse_calls; ++coarse_text_calls;
+            } else {
+                TextOutA(back_dc, 12, 9, hud, hn);
+            }
+            ++text_calls;
             QueryPerformanceCounter(&p1);
             hud_text_ms += qpc_ms(p0, p1, freq);
         } else {
@@ -420,7 +452,17 @@ int main(int argc, char **argv) {
             char hud[64];
             int hn = snprintf(hud, sizeof(hud), "FRAME %02d/%d  SCORE %06u  ENT %d",
                               f + 1, NUM_FRAMES, score, NUM_ENTITIES);
-            TextOutA(back_dc, 12, 9, hud, hn); ++text_calls;
+            if (coarse_text) {
+                GdiFlush();
+                if (ktx1_draw_ascii_run(ktx1_face, 13u, hud_fg_argb, 12, 9, hud, hn,
+                                        back_bits, FB_W, FB_H, &ktx1_glyphs, &ktx1_hits, &ktx1_misses) != 0) {
+                    return 11;
+                }
+                ++coarse_calls; ++coarse_text_calls;
+            } else {
+                TextOutA(back_dc, 12, 9, hud, hn);
+            }
+            ++text_calls;
             QueryPerformanceCounter(&p1);
             hud_text_ms += qpc_ms(p0, p1, freq);
         }
@@ -436,36 +478,21 @@ int main(int argc, char **argv) {
         frame_ms[f] = qpc_ms(f0, f1, freq);
     }
     GdiFlush();
-    QueryPerformanceCounter(&t_end);
-    double total_workload_ms = qpc_ms(t_start, t_end, freq);
 
     double sorted[NUM_FRAMES];
     memcpy(sorted, frame_ms, sizeof(sorted));
     qsort(sorted, NUM_FRAMES, sizeof(double), cmp_double);
     double p50_ms = sorted[NUM_FRAMES / 2];
     double p95_ms = sorted[(NUM_FRAMES * 95) / 100];
-    double fps = total_workload_ms > 0.0 ? (1000.0 * NUM_FRAMES) / total_workload_ms : 0.0;
 
     char fb_sha[65];
     ksha256_hex(front_bits, (size_t)FB_W * FB_H * 4u, fb_sha);
 
-    printf("REAL_APP_GAME2D_RESULT {\"workload\":\"game2d_loop_app\",\"mode\":\"%s\",\"fb_w\":%d,\"fb_h\":%d,\"frames\":%d,\"entities\":%d,"
-           "\"physics_ai_ms\":%.4f,\"tilemap_bg_ms\":%.4f,\"sprite_blend_ms\":%.4f,"
-           "\"hud_text_ms\":%.4f,\"present_ms\":%.4f,\"total_workload_ms\":%.4f,"
-           "\"p50_frame_ms\":%.4f,\"p95_frame_ms\":%.4f,\"fps\":%.2f,"
-           "\"bitblt_calls\":%llu,\"alpha_calls\":%llu,\"text_calls\":%llu,\"patblt_calls\":%llu,"
-           "\"coarse_calls\":%llu,\"score\":%u,\"checksum_state\":\"0x%llx\",\"final_fb_sha256\":\"%s\"}\n",
-           coarse_batch ? "coarse_kbt1" : "gdi_default",
-           FB_W, FB_H, NUM_FRAMES, NUM_ENTITIES,
-           physics_ai_ms, tilemap_bg_ms, sprite_blend_ms,
-           hud_text_ms, present_ms, total_workload_ms,
-           p50_ms, p95_ms, fps,
-           (unsigned long long)bitblt_calls, (unsigned long long)alpha_calls,
-           (unsigned long long)text_calls, (unsigned long long)patblt_calls,
-           (unsigned long long)coarse_calls,
-           score, (unsigned long long)checksum_state, fb_sha);
-    fflush(stdout);
-
+    QueryPerformanceCounter(&s0);
+    if (coarse_text) {
+        ktx1_done_font(ktx1_face, ktx1_font_buf);
+        ++coarse_calls;
+    }
     free(spr_straight);
     free(vig_straight);
 
@@ -489,5 +516,41 @@ int main(int argc, char **argv) {
     DeleteDC(spr_dc);
     DeleteDC(vig_dc);
     ReleaseDC(NULL, screen_dc);
+    QueryPerformanceCounter(&s1);
+    setup_and_teardown_ms += qpc_ms(s0, s1, freq);
+
+    QueryPerformanceCounter(&t_end);
+    double total_workload_ms = qpc_ms(t_start, t_end, freq);
+    double accounted_ms = physics_ai_ms + tilemap_bg_ms + sprite_blend_ms +
+                          hud_text_ms + present_ms + setup_and_teardown_ms;
+    double untimed_other_ms = total_workload_ms > accounted_ms ? (total_workload_ms - accounted_ms) : 0.0;
+    double fps = total_workload_ms > 0.0 ? (1000.0 * NUM_FRAMES) / total_workload_ms : 0.0;
+
+    const char *mode_str = (coarse_batch && coarse_text) ? "coarse_kbt1+ktx1"
+                         : coarse_batch ? "coarse_kbt1"
+                         : coarse_text ? "coarse_ktx1"
+                         : "gdi_default";
+
+    printf("REAL_APP_GAME2D_RESULT {\"workload\":\"game2d_loop_app\",\"mode\":\"%s\",\"fb_w\":%d,\"fb_h\":%d,\"frames\":%d,\"entities\":%d,"
+           "\"physics_ai_ms\":%.4f,\"tilemap_bg_ms\":%.4f,\"sprite_blend_ms\":%.4f,"
+           "\"hud_text_ms\":%.4f,\"present_ms\":%.4f,\"setup_and_teardown_ms\":%.4f,"
+           "\"untimed_other_ms\":%.4f,\"total_workload_ms\":%.4f,"
+           "\"p50_frame_ms\":%.4f,\"p95_frame_ms\":%.4f,\"fps\":%.2f,"
+           "\"bitblt_calls\":%llu,\"alpha_calls\":%llu,\"text_calls\":%llu,\"patblt_calls\":%llu,"
+           "\"coarse_calls\":%llu,\"coarse_text_calls\":%llu,\"ktx1_glyphs_drawn\":%u,"
+           "\"ktx1_cache_hits\":%u,\"ktx1_cache_misses\":%u,"
+           "\"score\":%u,\"checksum_state\":\"0x%llx\",\"final_fb_sha256\":\"%s\"}\n",
+           mode_str,
+           FB_W, FB_H, NUM_FRAMES, NUM_ENTITIES,
+           physics_ai_ms, tilemap_bg_ms, sprite_blend_ms,
+           hud_text_ms, present_ms, setup_and_teardown_ms,
+           untimed_other_ms, total_workload_ms,
+           p50_ms, p95_ms, fps,
+           (unsigned long long)bitblt_calls, (unsigned long long)alpha_calls,
+           (unsigned long long)text_calls, (unsigned long long)patblt_calls,
+           (unsigned long long)coarse_calls, (unsigned long long)coarse_text_calls,
+           ktx1_glyphs, ktx1_hits, ktx1_misses,
+           score, (unsigned long long)checksum_state, fb_sha);
+    fflush(stdout);
     return 0;
 }

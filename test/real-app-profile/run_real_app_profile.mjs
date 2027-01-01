@@ -32,6 +32,8 @@ const coarsePipelineWasm = opt("--coarse-pipeline-wasm") ? resolve(opt("--coarse
 const coarsePipelineKind = opt("--coarse-pipeline-kind", null); // "ktx1" | "kad1" | "kbt1" | combos (PR #121 slot)
 const coarseBatch = args.includes("--coarse-batch");
 const coarseDecode = args.includes("--coarse-decode");
+const coarseText = args.includes("--coarse-text");
+const fontPath = opt("--font-path", null);
 let ktx1Wasm = opt("--ktx1-wasm") ? resolve(opt("--ktx1-wasm")) : null;
 let kad1Wasm = opt("--kad1-wasm") ? resolve(opt("--kad1-wasm")) : null;
 let kbt1Wasm = opt("--kbt1-wasm") ? resolve(opt("--kbt1-wasm")) : null;
@@ -58,6 +60,9 @@ if (coarseBatch && !kbt1Wasm) {
 }
 if (coarseDecode && !kad1Wasm) {
   throw new Error("--coarse-decode requires --kad1-wasm (or --coarse-pipeline-wasm with --coarse-pipeline-kind kad1)");
+}
+if (coarseText && !ktx1Wasm) {
+  throw new Error("--coarse-text requires --ktx1-wasm (or --coarse-pipeline-wasm with --coarse-pipeline-kind ktx1)");
 }
 const hasCoarseHost = Boolean(ktx1Wasm || kad1Wasm || kbt1Wasm);
 if (hasCoarseHost) {
@@ -152,6 +157,8 @@ const rawTiming = {
         kbt1Wasm: kbt1Wasm ?? null,
         coarseBatch,
         coarseDecode,
+        coarseText,
+        fontPath: fontPath ?? null,
       }
     : { status: "ready_awaiting_pr121", supportedKinds: validCoarseKinds },
   workloads: {},
@@ -194,9 +201,10 @@ try {
     );
   }
 
+  const textExtraArgs = coarseText ? (fontPath ? ["--coarse-text", "--font-path", fontPath] : ["--coarse-text"]) : [];
   const jobs = [
-    { key: "desktop_doc_app", exe: "desktop_doc_app.exe", extraArgs: [], initMarker: "REAL_APP_DOC_INIT_ONLY=PASS", resPrefix: "REAL_APP_DOC_RESULT " },
-    { key: "game2d_loop_app", exe: "game2d_loop_app.exe", extraArgs: coarseBatch ? ["--coarse-batch"] : [], initMarker: "REAL_APP_GAME2D_INIT_ONLY=PASS", resPrefix: "REAL_APP_GAME2D_RESULT " },
+    { key: "desktop_doc_app", exe: "desktop_doc_app.exe", extraArgs: textExtraArgs, initMarker: "REAL_APP_DOC_INIT_ONLY=PASS", resPrefix: "REAL_APP_DOC_RESULT " },
+    { key: "game2d_loop_app", exe: "game2d_loop_app.exe", extraArgs: [...(coarseBatch ? ["--coarse-batch"] : []), ...textExtraArgs], initMarker: "REAL_APP_GAME2D_INIT_ONLY=PASS", resPrefix: "REAL_APP_GAME2D_RESULT " },
   ];
   if (assetPe) {
     jobs.push({ key: "asset_pack_app", exe: "asset_pack_app.exe", extraArgs: coarseDecode ? ["--coarse-decode"] : [], initMarker: "REAL_APP_ASSET_INIT_ONLY=PASS", resPrefix: "REAL_APP_ASSET_RESULT " });

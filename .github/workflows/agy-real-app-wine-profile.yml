@@ -74,7 +74,7 @@ jobs:
           command -v "$CC" >/dev/null || CC=x86_64-w64-mingw32-gcc
           mkdir -p out/real-app-pe
           "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
-            -I "$RUNNER_TEMP/zlib-src" -I test/real-app-profile/pe \
+            -I "$RUNNER_TEMP/zlib-src" -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
             -o out/real-app-pe/desktop_doc_app.exe \
             test/real-app-profile/pe/desktop_doc_app.c \
             "$RUNNER_TEMP/zlib-out/libz.a" -lmsimg32 -lgdi32 -luser32
