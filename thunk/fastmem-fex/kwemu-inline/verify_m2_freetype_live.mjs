@@ -117,15 +117,21 @@ const actionPrefix = 'KWFEX_M2_FREETYPE_HOST_ACTION profile=up64 ';
 const actions = guestLog.split(/\r?\n/)
   .filter((line) => line.startsWith(actionPrefix))
   .map((line) => JSON.parse(line.slice(actionPrefix.length)));
-assert.equal(actions.length, 142, 'expected 142 KFT1 lifecycle/render/protection calls');
-assert.deepEqual(actions.slice(0, 6).map((item) => item.op), [1, 2, 3, 5, 4, 6]);
-assert.ok(actions.slice(0, 6).every((item) => item.accepted && item.status === 0),
+const completedActions = actions.filter((item) => item.status === 0);
+const restartActions = actions.filter((item) => item.status !== 0);
+assert.ok(actions.length >= 142,
+  'expected KFT1 calls plus any genuine Linux demand-page restarts');
+assert.equal(completedActions.length, 140,
+  'completed KFT1 lifecycle/render/protection request count changed');
+assert.deepEqual(completedActions.slice(0, 6).map((item) => item.op),
+  [1, 2, 3, 5, 4, 6]);
+assert.ok(completedActions.slice(0, 6).every((item) => item.accepted),
   'the original glyph=A lifecycle changed or failed');
-assert.deepEqual(actions.slice(0, 6).map((item) => item.residentInstanceReuses),
+assert.deepEqual(completedActions.slice(0, 6).map((item) => item.residentInstanceReuses),
   [0, 1, 2, 3, 4, 5]);
 
-assert.equal(actions[6].op, 2, 'multi-glyph face was not created after glyph=A');
-assert.equal(actions[6].status, 0);
+assert.equal(completedActions[6].op, 2,
+  'multi-glyph face was not created after glyph=A');
 const guestMulti = parseMarker('KWFEX_M2_FREETYPE_MULTI_GLYPH ', 64);
 const nativeMulti = multiOracle.glyphs;
 assert.deepEqual(nativeMulti.map((item) => item.code),
@@ -159,9 +165,9 @@ for (let index = 0; index < 64; ++index) {
   nativeCanonical.push(canonicalGlyphBytes(native));
   guestCanonical.push(canonicalGlyphBytes(actual));
 
-  const before = actions[6 + index * 2];
-  const load = actions[7 + index * 2];
-  const render = actions[8 + index * 2];
+  const before = completedActions[6 + index * 2];
+  const load = completedActions[7 + index * 2];
+  const render = completedActions[8 + index * 2];
   assert.equal(load.op, 5, `glyph ${native.code} missing full-slot load action`);
   assert.equal(render.op, 4, `glyph ${native.code} missing render action`);
   assert.equal(load.charCode, native.code);
@@ -228,10 +234,16 @@ assert.match(cowPassLine, /guest_slot_repair=false transparent_object_sharing=tr
 const protect = guestLog.split(/\r?\n/).filter((line) =>
   line.includes('KWFEX_M2_FREETYPE_PROTECT_PASS '));
 assert.equal(protect.length, 1, 'FreeType protection marker is missing or duplicated');
-assert.match(protect[0], /ro_rejected=1 ro_mutated=0 code_flag_rejected=1 code_mutated=0/);
+assert.match(protect[0], /ro_rejected=1 ro_child_sigsegv=1 ro_mutated=0 code_flag_rejected=1 code_mutated=0/);
 assert.match(protect[0], /code_result_before=17 code_result_after=17/);
-const readOnlyAction = actions[139];
-const codePageAction = actions[140];
+const readOnlyActions = actions.filter((item) => item.op === 4 && item.flags === 1);
+const codePageActions = actions.filter((item) => item.op === 4 && item.flags === 2);
+assert.equal(readOnlyActions.length, 1,
+  'expected exactly one read-only negative-probe dispatch');
+assert.equal(codePageActions.length, 1,
+  'expected exactly one code-page negative-probe dispatch');
+const readOnlyAction = readOnlyActions[0];
+const codePageAction = codePageActions[0];
 assert.equal(readOnlyAction.op, 4);
 assert.equal(readOnlyAction.flags, 1);
 assert.notEqual(readOnlyAction.status, 0);
@@ -245,29 +257,32 @@ assert.equal(codePageAction.codeMarkerBefore?.marked, true,
 assert.equal(codePageAction.codeMarkerAfter?.marked, true,
   'code-page preflight changed the live code marker');
 assert.equal(codePageAction.codeFlagDirectWriteViolationDelta, 0);
-assert.deepEqual(actions.slice(7, 135).map((item) => item.status),
+assert.deepEqual(completedActions.slice(7, 135).map((item) => item.status),
   Array(128).fill(0), 'one of the 64 live multi-glyph load/render calls failed');
-assert.equal(actions[135].op, 5);
-assert.equal(actions[135].charCode, 66);
-assert.equal(actions[135].status, 0,
+assert.equal(completedActions[135].op, 5);
+assert.equal(completedActions[135].charCode, 66);
+assert.equal(completedActions[135].status, 0,
   'fork child failed to publish glyph B into its private Linux-MM mapping');
-assert.equal(actions[136].op, 4);
-assert.equal(actions[136].charCode, 66);
-assert.equal(actions[136].status, 0,
+assert.equal(completedActions[136].op, 4);
+assert.equal(completedActions[136].charCode, 66);
+assert.equal(completedActions[136].status, 0,
   'fork child failed to render glyph B into its private Linux-MM mapping');
-assert.equal(actions[137].op, 6);
-assert.equal(actions[137].status, 0);
-assert.equal(actions[138].op, 2);
-assert.equal(actions[138].status, 0);
-assert.equal(actions[141].op, 6);
-assert.equal(actions[141].status, 0);
+assert.equal(completedActions[137].op, 6);
+assert.equal(completedActions[138].op, 2);
+assert.equal(completedActions[139].op, 6);
 assert.ok(actions.every((item) => item.accepted === true),
   'a KFT1 request was rejected before ABI acceptance');
+assert.ok(restartActions.every((item) =>
+  (item.op === 2 && item.flags === 0 && item.status === 2) ||
+  (item.op === 4 && (item.flags === 1 || item.flags === 2))),
+  'a failed KFT1 dispatch was not a font demand-page restart or protected-output reject');
+assert.ok(restartActions.some((item) => item.op === 2),
+  'the live font workload did not exercise Linux demand-page restart');
 assert.ok(actions.every((item) => item.residentInstanceCreates === 1),
   'FreeType did not remain in one resident Wasm instance');
-assert.ok(actions.at(-1).residentInstanceReuses >= 64,
+assert.ok(completedActions.at(-1).residentInstanceReuses >= 64,
   'the live glyph loop did not reuse the resident FreeType instance');
-assert.equal(actions.at(-1).pageSliceFailures, 0);
+assert.equal(completedActions.at(-1).pageSliceFailures, 0);
 
 const summaryPrefix = 'KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 ';
 const summaryLine = guestLog.split(/\r?\n/).find((line) => line.startsWith(summaryPrefix));
@@ -275,16 +290,16 @@ assert.ok(summaryLine, 'M2 FreeType host summary is missing');
 const summaryPayload = summaryLine.slice(summaryPrefix.length);
 const summary = JSON.parse(summaryPayload.slice(summaryPayload.indexOf('{'),
   summaryPayload.lastIndexOf('}') + 1));
-assert.equal(summary.dispatches, 142);
+assert.equal(summary.dispatches, actions.length);
 assert.equal(summary.completed, 140);
-assert.equal(summary.rejected, 2);
+assert.equal(summary.rejected, restartActions.length);
 assert.equal(summary.residentInstanceCreates, 1);
-assert.ok(summary.residentInstanceReuses >= 141,
+assert.ok(summary.residentInstanceReuses >= summary.dispatches - 1,
   'the resident FreeType module was not reused for the 64-glyph/COW workload');
-assert.equal(summary.requestBytes, 142 * 128);
+assert.equal(summary.requestBytes, summary.dispatches * 128);
 assert.equal(summary.pageSliceFailures, 0);
-assert.equal(summary.kernelResolverFaults, 2,
-  'RO and code-page preflight rejects must be the only resolver failures');
+assert.equal(summary.kernelResolverFaults, restartActions.length,
+  'resolver-fault count differs from demand-page restarts and protected rejects');
 assert.equal(summary.moduleSha256,
   '16a6f53e66002590cab4c700ca086cf3a94d4543058966ec4102aae41396b53b',
   'live FreeType module differs from the pinned Z3 LP64 artifact');
@@ -321,11 +336,18 @@ const report = {
   forkCow: { child: cowChild, parentUnchanged: true },
   guestSlotRepair: false,
   transparentObjectSharing: true,
-  protections: { readOnlyRejected: true, codePageRejected: true,
+  protections: { readOnlyRejected: true, readOnlyChildSignal: 'SIGSEGV',
+    codePageRejected: true,
     bytesMutated: 0, codeMarkerRetained: true },
   hostSummary: summary,
+  demandPaging: {
+    fontPageRestartCount: restartActions.filter((item) => item.op === 2).length,
+    restartSemantics: 'Linux same-RIP page fault restart; no adapter retry suppression',
+  },
 };
 writeFileSync(tracePath, `${JSON.stringify(report, null, 2)}\n`);
+process.stdout.write(
+  `KWFEX_M2_FREETYPE_DEMAND_PAGING_PASS profile=up64 font_page_restarts=${report.demandPaging.fontPageRestartCount} semantics=linux_same_rip_restart liveLinuxIntegration=true\n`);
 process.stdout.write(
   `KWFEX_M2_FREETYPE_MULTI_COMPARE profile=up64 codes=0x21-0x60 glyphs=64 combined_sha256=${observedCombinedSha256} guest_slot_repair=false transparent_object_sharing=true resident_creates=${summary.residentInstanceCreates} resident_reuses=${summary.residentInstanceReuses} page_slice_read_calls=${summary.pageSliceReadCalls} page_slice_write_calls=${summary.pageSliceWriteCalls} elapsed_ns=${multiPass.elapsed_ns} fairStockX86FreetypeBaseline=pending_x86_ft_static liveLinuxIntegration=true\n`);
 process.stdout.write(

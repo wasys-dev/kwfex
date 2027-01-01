@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/reboot.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -798,14 +799,31 @@ int main(void)
 	request.arena_va = (uint64_t)(uintptr_t)read_only_page;
 	request.arena_cap = M2_FREETYPE_PAGE_BYTES;
 	request.out_bmp_meta_va = (uint64_t)(uintptr_t)&bitmap_meta;
-	status_out = UINT32_MAX;
-	status = m2_transport(&request, 0);
+	const pid_t read_only_child = fork();
+	if (read_only_child < 0)
+		return stop_with_error("read_only_fork", errno, 0, font, arena);
+	if (read_only_child == 0) {
+		status_out = UINT32_MAX;
+		status = m2_transport(&request, 0);
+		_exit(status == 0 ? 0 : 1);
+	}
+	int read_only_wait_status = 0;
+	pid_t read_only_waited;
+	do {
+		read_only_waited = waitpid(read_only_child, &read_only_wait_status, 0);
+	} while (read_only_waited < 0 && errno == EINTR);
+	const int read_only_child_sigsegv =
+		read_only_waited == read_only_child &&
+		WIFSIGNALED(read_only_wait_status) &&
+		WTERMSIG(read_only_wait_status) == SIGSEGV;
 	uint32_t read_only_mutated = 0;
 	for (uint32_t i = 0; i < M2_FREETYPE_PAGE_BYTES; ++i)
 		if (read_only_page[i] != 0xa5u)
 			read_only_mutated = 1;
-	if (status == 0 || read_only_mutated != 0)
-		return stop_with_error("read_only_preflight", status, 1,
+	if (!read_only_child_sigsegv || read_only_mutated != 0)
+		return stop_with_error("read_only_preflight",
+				       (uint64_t)(unsigned)read_only_wait_status,
+				       SIGSEGV,
 				       font, arena);
 
 	uint8_t *code_page = mmap(NULL, M2_FREETYPE_PAGE_BYTES,
@@ -849,8 +867,9 @@ int main(void)
 		return stop_with_error("code_page_preflight", status,
 				       code_page_after_result, font, arena);
 	fprintf(stderr,
-		"KWFEX_M2_FREETYPE_PROTECT_PASS ro_rejected=1 ro_mutated=%u code_flag_rejected=1 code_mutated=%u code_result_before=17 code_result_after=%u liveLinuxIntegration=true\n",
-		read_only_mutated, code_page_mutated, code_page_after_result);
+		"KWFEX_M2_FREETYPE_PROTECT_PASS ro_rejected=1 ro_child_sigsegv=%u ro_mutated=%u code_flag_rejected=1 code_mutated=%u code_result_before=17 code_result_after=%u liveLinuxIntegration=true\n",
+		read_only_child_sigsegv, read_only_mutated, code_page_mutated,
+		code_page_after_result);
 	fflush(stderr);
 	if (munmap(read_only_page, M2_FREETYPE_PAGE_BYTES) != 0 ||
 	    munmap(code_page, M2_FREETYPE_PAGE_BYTES) != 0) {
