@@ -28,6 +28,7 @@ const z2VtableC1Dir = args.has("--z2-vtable-c1-dir") ? resolve(args.get("--z2-vt
 const z2GeVtableM1Dir = args.has("--z2-ge-vtable-m1-dir") ? resolve(args.get("--z2-ge-vtable-m1-dir")) : null;
 const z2CheckedBackingDir = args.has("--z2-checked-backing-dir") ? resolve(args.get("--z2-checked-backing-dir"))
 	: args.has("--z2-directional-dir") ? resolve(args.get("--z2-directional-dir")) : null;
+const z2UpProbeDir = args.has("--z2-up-probe-dir") ? resolve(args.get("--z2-up-probe-dir")) : null;
 const z2MultiOpDir = args.has("--z2-multiop-dir") ? resolve(args.get("--z2-multiop-dir")) : null;
 const z2MultiOpIntermediateDir = args.has("--z2-multiop-intermediate-dir") ? resolve(args.get("--z2-multiop-intermediate-dir")) : null;
 const z2MultiOpPhaseJsonPath = args.has("--z2-multiop-phase-json")
@@ -41,8 +42,8 @@ const z3RealLibsSummaryLogPath = args.has("--z3-real-libs-summary-log") ? resolv
 const z3CrosspageWriteAtomicityLogPath = args.has("--z3-crosspage-write-atomicity-log") ? resolve(args.get("--z3-crosspage-write-atomicity-log")) : null;
 const z3AdditionalSuiteMarkersLogPath = args.has("--z3-additional-suite-markers-log") ? resolve(args.get("--z3-additional-suite-markers-log")) : null;
 const candidateContractSelfTest = args.has("--candidate-contract-self-test");
-if (!candidateContractSelfTest && (!z2GeVtableM1Dir || !z2VtableC1Dir || !z2CheckedBackingDir)) {
-	throw new Error("usage: compare.mjs requires --z2-ge-vtable-m1-dir DIR, --z2-vtable-c1-dir DIR and --z2-checked-backing-dir DIR for pinned M1 evidence");
+if (!candidateContractSelfTest && (!z2GeVtableM1Dir || !z2VtableC1Dir || !z2CheckedBackingDir || !z2UpProbeDir)) {
+	throw new Error("usage: compare.mjs requires --z2-ge-vtable-m1-dir DIR, --z2-vtable-c1-dir DIR, --z2-checked-backing-dir DIR and --z2-up-probe-dir DIR for pinned M1 evidence");
 }
 if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out", "--c1-frontend-dir", "--c1-atomic-preflight-log", "--z2-live-wine-dir", "--z2-vtable-m1-dir", "--z2-multiop-dir", "--z2-multiop-intermediate-dir", "--z2-proton-dir", "--z2-trace-on-dir", "--h3-multisize-dir", "--h3-century-ui-log", "--h3-dibdrv-stage-log", "--c2-trace", "--c2-artifact-dir", "--c2-real-lib-lto-json", "--c2-freetype-live-dir", "--z3-freetype-bundle-dir", "--z3-real-libs-summary-log", "--z3-crosspage-write-atomicity-log", "--z3-additional-suite-markers-log"].every((key) => args.has(key))) {
 	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --c1-frontend-dir DIR --c1-atomic-preflight-log FILE --z2-live-wine-dir DIR --z2-vtable-m1-dir DIR --z2-multiop-dir DIR --z2-multiop-intermediate-dir DIR --z2-proton-dir DIR --z2-trace-on-dir DIR --h3-multisize-dir DIR --h3-century-ui-log FILE --h3-dibdrv-stage-log FILE --c2-trace FILE --c2-artifact-dir DIR --c2-real-lib-lto-json FILE --c2-freetype-live-dir DIR --z3-freetype-bundle-dir DIR --z3-real-libs-summary-log FILE --z3-crosspage-write-atomicity-log FILE --out FILE [--candidate-manifest FILE]");
@@ -237,6 +238,18 @@ const Z2_CHECKED_BACKING = {
 		runId: "53116980682", artifact: "guestva-marked-frontend-e0a6a726f990ae4203c9e5f12a80070474860e8e",
 		mergeRef: "e0a6a726f990ae4203c9e5f12a80070474860e8e",
 		sha256: "988d92dbed44493482fb6ed8cc8e35087931127e62fdf8da49a7c3a95a640fcc",
+	},
+};
+
+const Z2_UP_PROBE = {
+	owner: "Z2", commit: "31173cf7ab88610cb9273021af8331629428e78e", runId: "53124112539", jobId: "164506072517",
+	artifactId: "18395734440", artifactName: "wine-win32u-live-vtable-m1-0858f29a202842b848b03666b7e99e7a371fdc48",
+	artifactSha256: "2b38f81c6c7695f7639e20645024be40210b97363c02bbae2770d9e1bb804068",
+	checkedBackingSource: Z2_CHECKED_BACKING.checkedBackingSource,
+	upSource: {
+		runId: "53123786257", mergeRef: "a5491a86b4066c7083cbf98b54ba2f49d529a4ef",
+		artifact: "guestva-marked-frontend-a5491a86b4066c7083cbf98b54ba2f49d529a4ef",
+		sha256: "b19148135c908400085a16a8b8329113faca8c99c9c4afa6f45235ce1d12a505",
 	},
 };
 
@@ -3373,7 +3386,15 @@ function parseZ2GeLiveVtableM1(root) {
 	};
 }
 
-function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { checkedBacking = false } = {}) {
+function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { checkedBacking = false, upProbe = false } = {}) {
+	if (upProbe && (!checkedBacking || pinnedArtifact.artifactId === Z2_CHECKED_BACKING.artifactId ||
+		pinnedArtifact.artifactSha256 === Z2_CHECKED_BACKING.artifactSha256 || pinnedArtifact.commit === Z2_CHECKED_BACKING.commit ||
+		!/^\d+$/.test(pinnedArtifact.upSource?.runId ?? "") || !/^[0-9a-f]{40}$/.test(pinnedArtifact.upSource?.mergeRef ?? "") ||
+		!pinnedArtifact.upSource?.artifact || !shaPattern.test(pinnedArtifact.upSource?.sha256 ?? "") ||
+		pinnedArtifact.upSource.sha256 === pinnedArtifact.checkedBackingSource.sha256 ||
+		pinnedArtifact.upSource.sha256 === "34f6a5740a171a90405347802550aaae534b8a01f4ec4f8a26b59fe6216cdf71")) {
+		throw new Error("Z2 M1 UP comparison requires distinct artifact and module pins");
+	}
 	const withC1 = checkedBacking || pinnedArtifact === Z2_LIVE_VTABLE_M1_C1;
 	if (checkedBacking && (!/^\d+$/.test(pinnedArtifact?.runId ?? "") || !/^\d+$/.test(pinnedArtifact?.jobId ?? "") ||
 		!/^\d+$/.test(pinnedArtifact?.artifactId ?? "") || !/^[0-9a-f]{40}$/.test(pinnedArtifact?.commit ?? "") ||
@@ -3426,6 +3447,7 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { checked
 	const arms = ["v_stock", "v_m1_vtable", "v_m1_upstream_h3"];
 	if (withC1) arms.push("v_m1_upstream_c1");
 	if (checkedBacking) arms.push("v_m1_upstream_c1_directional");
+	if (upProbe) arms.push("v_m1_upstream_c1_up");
 	const resultMaps = {};
 	for (const arm of arms) {
 		const output = readText(findUniqueArtifactFile(root, arm + "-stdout.txt", "Z2 live M1 vtable"));
@@ -3456,8 +3478,10 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { checked
 		const upstream = resultMaps.v_m1_upstream_h3.get(key);
 		const c1 = withC1 ? resultMaps.v_m1_upstream_c1.get(key) : null;
 		const dir = checkedBacking ? resultMaps.v_m1_upstream_c1_directional.get(key) : null;
+		const up = upProbe ? resultMaps.v_m1_upstream_c1_up.get(key) : null;
 		if (stock.dst_sha256 !== manual.dst_sha256 || stock.dst_sha256 !== upstream.dst_sha256 ||
-			(withC1 && stock.dst_sha256 !== c1.dst_sha256) || (checkedBacking && stock.dst_sha256 !== dir.dst_sha256)) {
+			(withC1 && stock.dst_sha256 !== c1.dst_sha256) || (checkedBacking && stock.dst_sha256 !== dir.dst_sha256) ||
+			(upProbe && stock.dst_sha256 !== up.dst_sha256)) {
 			throw new Error("Z2 M1 same-case output SHA-256 parity failed for " + key);
 		}
 		return {
@@ -3487,6 +3511,11 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { checked
 				checkedBackingSamples: dir.samples,
 				checkedBackingSlowerThanStock: dir.qpc_ms > stock.qpc_ms,
 				checkedBackingSlowerThanControl: dir.qpc_ms > c1.qpc_ms,
+			} : {}),
+			...(upProbe ? {
+				upQpcMs: up.qpc_ms, upSpeedupVsCheckedBacking: Number((dir.qpc_ms / up.qpc_ms).toFixed(2)),
+				upSpeedupVsStock: Number((stock.qpc_ms / up.qpc_ms).toFixed(2)), upBatchIqrMs: up.qpc_batch_iqr_ms,
+				upSamples: up.samples, upSlowerThanCheckedBacking: up.qpc_ms > dir.qpc_ms, upSlowerThanStock: up.qpc_ms > stock.qpc_ms,
 			} : {}),
 		};
 	});
@@ -3566,6 +3595,8 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { checked
 	let c1Fault = null;
 	let checkedBackingFault = null;
 	let copyCounters = null;
+	let upFault = null;
+	let upEvidence = null;
 	if (withC1) {
 		const c1 = summary.upstreamC1;
 		const provenance = c1?.provenance;
@@ -3712,6 +3743,62 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { checked
 				throw new Error("Z2 M1 checked backing comparison differs from raw QPC: " + row.op + "/" + row.size);
 			}
 		}
+		if (upProbe) {
+			const source = pinnedArtifact.upSource;
+			const probe = summary.upProbe;
+			if (probe?.run !== source.runId || probe.ref !== source.mergeRef || probe.sha256 !== source.sha256 ||
+				!Array.isArray(probe.rows) || probe.rows.length !== 14) throw new Error("Z2 M1 UP source or rows mismatch");
+			const arm = "v_m1_upstream_c1_up";
+			const readArm = (suffix) => parseJson(findUniqueArtifactFile(root, arm + "-" + suffix, "Z2 M1 UP"));
+			const [startup, pe, cow] = ["startup-stats.json", "stats.json", "cow-stats.json"].map(readArm);
+			for (const raw of [startup, pe, cow]) {
+				if (raw.moduleSha256 !== source.sha256 || raw.wasmFile !== "wine-m1-vtable-auto-simd-up64-wp.wasm" ||
+					raw.implementationClass !== "llvm_auto_simd_upstream_primitives_c" || raw.x86FallbackCalls !== 0 ||
+					raw.preAcceptUnsupportedCalls !== 0 || raw.postAcceptFaultCalls !== 0) throw new Error("Z2 M1 UP raw module or fallback mismatch");
+			}
+			validatePe(pe, "up");
+			if (!(cow.hostOverhead?.writeProbeCalls > 0)) throw new Error("Z2 M1 UP missing COW write probes");
+			const trace = cow.faultTrace ?? [];
+			const faultIdx = trace.findIndex((e) => e.event === "multi_rect_preflight_fault");
+			const fault = trace[faultIdx];
+			const commitIdx = trace.findIndex((e, i) => i > faultIdx && e.event === "same_rip_restart_commit" &&
+				e.cpuPtr === fault?.cpuPtr && e.reqVa === fault?.reqVa && e.op === fault?.op && e.numRects === fault?.numRects);
+			if (faultIdx < 0 || fault?.faultRect !== 1 || fault?.numRects !== 2 || commitIdx <= faultIdx ||
+				["rip", "pgd"].some((key) => fault[key] != null && fault[key] !== trace[commitIdx][key])) throw new Error("Z2 M1 UP ordered COW mismatch");
+			upFault = validateCow(cow, { faultIdx, commitIdx, faultRect: fault.faultRect }, "up");
+			const textFile = (suffix) => readText(findUniqueArtifactFile(root, arm + "-" + suffix, "Z2 M1 UP"));
+			if (!textFile("startup-stdout.txt").includes("Z2_VTABLE_M1_INIT_ONLY=PASS") ||
+				!textFile("stdout.txt").includes("Z2_VTABLE_M1_PROBE_PASS cases=14") ||
+				!/^code=0\r?\nZ2_LIVE_VTABLE_M1_COW_FORK_PASS=1 multi_rect_single_blend=1 parent_intact=1\r?$/m.test(textFile("cow-probe.log"))) {
+				throw new Error("Z2 M1 UP guest or COW proof missing");
+			}
+			const counters = (textFile("stderr.txt").match(/Z2_VTABLE_M1_GUEST_COUNTERS .*/g) ?? [])
+				.map((line) => line.match(/^Z2_VTABLE_M1_GUEST_COUNTERS accepted=(\d+) stock_x86=0 pre_accept_fb=0 post_accept_err=0\r?$/));
+			if (!counters.length || counters.some((counter) => !counter)) throw new Error("Z2 M1 UP guest counter mismatch");
+			const accepted = Math.max(...counters.map((counter) => Number(counter[1])));
+			if (accepted < 1088) throw new Error("Z2 M1 UP guest accepted count too low");
+			const upCounters = validateCopyCounters(pe, "up");
+			if (JSON.stringify(probe.counters) !== JSON.stringify(pe.copyExecution)) throw new Error("Z2 M1 UP raw copy counters differ from summary");
+			for (const kind of ["disjoint", "overlap"]) {
+				for (const [size, before] of Object.entries(copyCounters.checkedBacking[kind].bySize)) {
+					const after = upCounters[kind].bySize[size];
+					if (!after || after.commits !== before.commits || after.logicalBytesPerPlane !== before.logicalBytesPerPlane) {
+						throw new Error("Z2 M1 UP copy counter differs: " + kind + "/" + size);
+					}
+				}
+			}
+			const probeRows = new Map(probe.rows.map((r) => [r.op + "/" + r.size, r]));
+			if (probeRows.size !== 14) throw new Error("Z2 M1 UP duplicate summary rows");
+			for (const row of rows) {
+				const r = probeRows.get(row.op + "/" + row.size);
+				if (!r || r.checked_ms !== row.checkedBackingQpcMs || r.up_ms !== row.upQpcMs ||
+					r.speedup !== row.checkedBackingQpcMs / row.upQpcMs) throw new Error("Z2 M1 UP summary QPC mismatch: " + row.op + "/" + row.size);
+			}
+			const upBanner = readText(bannerPath).split(/\r?\n/).filter((line) => line.startsWith("Z2_UP_PROBE=PASS"));
+			if (upBanner.length !== 1 || upBanner[0] !== "Z2_UP_PROBE=PASS cases=14/14 vm_halts=6/6") throw new Error("Z2 M1 UP banner mismatch");
+			upEvidence = { source, copyCounters: upCounters, guestAccepted: accepted,
+				writeProbeCalls: pe.hostOverhead.writeProbeCalls, cowWriteProbeCalls: cow.hostOverhead.writeProbeCalls };
+		}
 	}
 	const vmHalts = {};
 	for (const arm of arms) {
@@ -3753,12 +3840,12 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { checked
 	}
 	if (Object.keys(fields).length !== Object.keys(bannerChecks).length) throw new Error("Z2 M1 summary banner has unexpected or missing fields");
 	return {
-		schema: checkedBacking ? "c3.z2-live-vtable-m1-checked-backing-import.v1"
+		schema: upProbe ? "c3.z2-live-vtable-m1-up-probe-import.v1" : checkedBacking ? "c3.z2-live-vtable-m1-checked-backing-import.v1"
 			: withC1 ? "c3.z2-live-vtable-m1-c1-import.v1" : "c3.z2-live-vtable-m1-import.v1",
 		status: "live_verified_m1",
 		liveLinuxIntegration: true,
 		evidenceClass: "live_abi10_linux",
-		classification: checkedBacking ? "live_abi10_linux_five_arm_wine11_m1_vtable"
+		classification: upProbe ? "live_abi10_linux_six_arm_wine11_m1_vtable" : checkedBacking ? "live_abi10_linux_five_arm_wine11_m1_vtable"
 			: withC1 ? "live_abi10_linux_four_arm_wine11_m1_vtable" : "live_abi10_linux_three_arm_wine11_m1_vtable",
 		arithmeticProvenance: "h3_mem1_bridge_arithmetic",
 		upstreamWineArithmeticLiveStatus: withC1 ? "live_verified_c1_upstream_primitives_c" : "pending_c1_upstream_c1_arm",
@@ -3789,7 +3876,7 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { checked
 		metadataCopyBytes: summary.peStats.copyAccounting.metadataCopyBytes,
 		copyAccountingScope: "M1 PE probe aggregate; same producer window as its copy accounting counters",
 		faultHandling: { manualV128: manualFault, upstreamH3: upstreamFault, ...(withC1 ? { upstreamC1: c1Fault } : {}),
-			...(checkedBacking ? { checkedBackingC1: checkedBackingFault } : {}) },
+			...(checkedBacking ? { checkedBackingC1: checkedBackingFault } : {}), ...(upProbe ? { upProbe: upFault } : {}) },
 		vmHalts: { count: Object.keys(vmHalts).length, expected: arms.length, arms: vmHalts },
 		upstreamC1M1Status: withC1 ? "live_verified_c1_upstream_primitives_c" : "pending_live_c1_wiring",
 		...(withC1 ? {
@@ -3827,6 +3914,18 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { checked
 			checkedBackingSlowerThanStock: rows.filter((r) => r.checkedBackingSlowerThanStock)
 				.map(({ op, size, stockQpcMs, checkedBackingQpcMs }) => ({ op, size, stockQpcMs, checkedBackingQpcMs })),
 			checkedBackingComparisonScope: "Same run and operation/size across separate boots; speedup is control QPC / checked backing QPC. Slowdowns use unrounded QPC.",
+		} : {}),
+		...(upProbe ? {
+			upProvenance: { source: upEvidence.source, checkedBackingSha256: pinnedArtifact.checkedBackingSource.sha256,
+				guestAccepted: upEvidence.guestAccepted, writeProbeCalls: upEvidence.writeProbeCalls, cowWriteProbeCalls: upEvidence.cowWriteProbeCalls },
+			upCopyCounters: upEvidence.copyCounters,
+			upComparisons: rows.map(({ op, size, checkedBackingQpcMs, upQpcMs, upSpeedupVsCheckedBacking, upSlowerThanCheckedBacking }) =>
+				({ op, size, checkedBackingQpcMs, upQpcMs, speedup: upSpeedupVsCheckedBacking, slowerThanCheckedBacking: upSlowerThanCheckedBacking })),
+			upSlowerThanCheckedBacking: rows.filter((r) => r.upSlowerThanCheckedBacking)
+				.map(({ op, size, checkedBackingQpcMs, upQpcMs }) => ({ op, size, checkedBackingQpcMs, upQpcMs })),
+			upSlowerThanStock: rows.filter((r) => r.upSlowerThanStock)
+				.map(({ op, size, stockQpcMs, upQpcMs }) => ({ op, size, stockQpcMs, upQpcMs })),
+			upComparisonScope: "Same Wine operation and size across separate boots; speedup is checked backing QPC / UP QPC. Slowdowns use unrounded QPC.",
 		} : {}),
 		banner: fields,
 	};
@@ -6254,6 +6353,11 @@ for (const row of z2CheckedBacking.rows) {
 	console.log("WINE_CHECKED_BACKING_QPC " + JSON.stringify({ op: row.op, size: row.size, stock: row.stockQpcMs,
 		control: row.upstreamC1QpcMs, checkedBacking: row.checkedBackingQpcMs, speedup: row.checkedBackingSpeedupVsControl }));
 }
+const z2UpProbe = parseZ2LiveVtableM1(z2UpProbeDir, Z2_UP_PROBE, { checkedBacking: true, upProbe: true });
+for (const row of z2UpProbe.rows) {
+	console.log("WINE_UP_QPC " + JSON.stringify({ op: row.op, size: row.size, checkedBacking: row.checkedBackingQpcMs,
+		up: row.upQpcMs, speedup: row.upSpeedupVsCheckedBacking, slower: row.upSlowerThanCheckedBacking }));
+}
 const z2GeLiveVtableM1 = parseZ2GeLiveVtableM1(z2GeVtableM1Dir);
 const z2WineMultiOp = z2MultiOpDir ? parseZ2WineMultiOp(z2MultiOpDir) : null;
 const z2WineMultiOpIntermediate = z2MultiOpIntermediateDir
@@ -6345,6 +6449,7 @@ const report = {
 	z2LiveVtableM1,
 	z2LiveVtableC1,
 	z2CheckedBacking,
+	z2UpProbe,
 	z2GeLiveVtableM1,
 	z2WineMultiOp,
 	z2WineMultiOpIntermediate,

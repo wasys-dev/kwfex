@@ -76,6 +76,10 @@ jobs:
           gh api "/repos/wasys-dev/kwfex/actions/jobs/164484630220" \
             --jq 'select(.run_id == 53117310069 and .run_attempt == 1 and .head_sha == "7b2fff68ae87cd46a4c6966e816ecc2e916ce566" and .name == "live-wine-vtable-m1" and .conclusion == "success") | .id' \
             | grep -Fx '164484630220'
+          download_pinned "53124112539" "18395734440" "wine-win32u-live-vtable-m1-0858f29a202842b848b03666b7e99e7a371fdc48" "sha256:2b38f81c6c7695f7639e20645024be40210b97363c02bbae2770d9e1bb804068" "$RUNNER_TEMP/guestva-pinned-up-probe"
+          gh api "/repos/wasys-dev/kwfex/actions/jobs/164506072517" \
+            --jq 'select(.run_id == 53124112539 and .run_attempt == 1 and .head_sha == "31173cf7ab88610cb9273021af8331629428e78e" and .name == "live-wine-vtable-m1" and .conclusion == "success") | .id' \
+            | grep -Fx '164506072517'
           # Keep the demand-paging run separate from the older single-glyph baseline.
           gh api "/repos/wasys-dev/kwfex/actions/jobs/164505125038" \
             --jq 'select(.run_id == 53123898144 and .head_sha == "e582364065664cd8145f1816f95d8b0781f78e2e" and .name == "live-c-d" and .conclusion == "success") | .id' \
@@ -571,6 +575,7 @@ jobs:
             --z2-vtable-m1-dir "$Z2_VTABLE_M1_PATH" \
             --z2-vtable-c1-dir "$RUNNER_TEMP/guestva-pinned-z2-vtable-c1" \
             --z2-checked-backing-dir "$RUNNER_TEMP/guestva-pinned-checked-backing" \
+            --z2-up-probe-dir "$RUNNER_TEMP/guestva-pinned-up-probe" \
             --z2-ge-vtable-m1-dir "$RUNNER_TEMP/guestva-pinned-ge-vtable-m1" \
             --z2-multiop-dir "$RUNNER_TEMP/guestva-pinned-z2-multiop" \
             --z2-multiop-intermediate-dir "$Z2_MULTIOP_INTERMEDIATE_PATH" \
@@ -588,6 +593,10 @@ jobs:
           jq -e '.validationPassed == true' "$RUNNER_TEMP/guestva-compare-report/report.json"
           jq -e '
             .z2LiveVtableC1.status == "live_verified_m1" and
+            .z2UpProbe.provenance.artifactId == "18395734440" and .z2UpProbe.vmHalts.count == 6 and
+            .z2UpProbe.parityCases == 14 and (.z2UpProbe.upComparisons | length) == 14 and
+            .z2UpProbe.upProvenance.guestAccepted >= 1088 and
+            all(.z2UpProbe.rows[]; .upQpcMs > 0 and .checkedBackingQpcMs > 0) and
             .z2CheckedBacking.provenance.artifactId == "18392733399" and .z2CheckedBacking.vmHalts.count == 5 and
             .z2CheckedBacking.parityCases == 14 and (.z2CheckedBacking.rows | length) == 14 and
             .z2CheckedBacking.checkedBackingProvenance.copyImplementation == "checked_backing_memmove" and
