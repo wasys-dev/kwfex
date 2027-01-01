@@ -1125,6 +1125,78 @@ if (w64Path) {
         "wasm64 setter recovers after unprotect without loading or rendering");
       checkOldGlyph();
     }
+
+    /* Query into a separate output word. A missing character maps to glyph
+     * zero successfully; neither query may change the published glyph. */
+    const indexOut = VA_C + 512n;
+    const allOtherCalls = () => [0, 1, 2, 3, 4].map(k => w64Ex.m2r_glyph_call_count(k));
+    const queryIndex = (code) => {
+      writeFn(indexOut, Buffer.alloc(8, 0xff));
+      ok(w64Ex.m2r_get_char_index(otherH, code, indexOut) === 0, `wasm64 char index ${code}`);
+      return Buffer.from(readFn(indexOut, 8)).readBigUInt64LE(0);
+    };
+    const querySlot = Buffer.from(readFn(otherSlot, abi.sizeof_FT_GlyphSlotRec));
+    const queryArena = Buffer.from(readFn(VA_OTHER, 65536));
+    const queryCalls = allOtherCalls();
+    const indexA = Number(queryIndex(65));
+    ok(indexA === nativeA.glyph_index && indexA > 0 && queryIndex(0x10ffff) === 0n,
+      "wasm64 char index maps A and the missing character");
+    const sameNumberCharIndex = Number(queryIndex(indexA));
+    ok(sameNumberCharIndex !== indexA &&
+       allOtherCalls().every((n, i) => n - queryCalls[i] === [0, 0, 0, 3, 0][i]) &&
+       Buffer.from(readFn(otherSlot, abi.sizeof_FT_GlyphSlotRec)).equals(querySlot) &&
+       Buffer.from(readFn(VA_OTHER, 65536)).equals(queryArena),
+      "wasm64 char index queries leave the published arena unchanged");
+
+    /* Reject an output in a live arena and a protected output before writing. */
+    const protectedIndexOut = VA_C + 4096n;
+    const indexSentinel = Buffer.alloc(8, 0xa5);
+    writeFn(protectedIndexOut, indexSentinel);
+    const indexWrites = w64Writes, rejectedQueryCalls = allOtherCalls();
+    ok(w64Ex.m2r_get_char_index(otherH, 65, otherSize) === -2,
+      "wasm64 char index rejects an output in a live arena");
+    roPages.add(protectedIndexOut);
+    ok(w64Ex.m2r_get_char_index(otherH, 65, protectedIndexOut) === -5,
+      "wasm64 char index rejects a protected output");
+    roPages.delete(protectedIndexOut);
+    ok(w64Writes === indexWrites && allOtherCalls().every((n, i) => n === rejectedQueryCalls[i]) &&
+       Buffer.from(readFn(protectedIndexOut, 8)).equals(indexSentinel) &&
+       Buffer.from(readFn(VA_OTHER, 65536)).equals(queryArena),
+      "wasm64 rejected char index queries leave outputs unchanged");
+
+    const publishIndex = (index) => w64Ex.m2r_publish_full_x86_glyph(
+      otherH, oracle.pixel_size, index, VA_OTHER, 65536, VA_C + 336n, VA_C + 344n);
+    let indexCalls = allOtherCalls();
+    ok(publishIndex(indexA) === 0 &&
+       allOtherCalls().every((n, i) => n - indexCalls[i] === [0, 0, 1, 0, 1][i]),
+      "wasm64 glyph index loads and renders A");
+    verifyFullScalars(readFn, oracle, otherFace, otherSlot, nativeA, "wasm64 indexed A");
+    const indexedA = readSlotBmp(otherSlot);
+    ok(Buffer.from(readFn(indexedA.buffer, indexedA.rows * Math.abs(indexedA.pitch))).equals(oldPixels),
+      "wasm64 indexed A pixels match the character publication");
+
+    /* The same numeric value is now a character code. It must load the
+     * mapped character, rather than reuse the indexed A bitmap for op 4. */
+    indexCalls = allOtherCalls();
+    ok(w64Ex.m2r_render_glyph_publish(otherH, oracle.pixel_size, indexA, VA_OTHER, 65536, VA_C + 640n) === 0 &&
+       allOtherCalls().every((n, i) => n - indexCalls[i] === [0, 1, 1, 0, 0][i]) &&
+       readSlotBmp(otherSlot).raw.readUInt32LE(abi.off_slot_glyph_index) === sameNumberCharIndex,
+      "wasm64 op 4 does not reuse an indexed glyph as a character");
+
+    const numGlyphs = Number(Buffer.from(readFn(otherFace, abi.sizeof_FT_FaceRec)).readBigInt64LE(abi.off_face_num_glyphs));
+    const beforeBadIndex = Buffer.from(readFn(VA_OTHER, 65536));
+    const badIndexUsed = w64Ex.m2r_lmm_arena_used(), badIndexWrites = w64Writes;
+    indexCalls = allOtherCalls();
+    ok(numGlyphs > 0 && numGlyphs <= 0xffffffff && publishIndex(numGlyphs) < 0 &&
+       allOtherCalls().every((n, i) => n === indexCalls[i]) && w64Writes === badIndexWrites &&
+       w64Ex.m2r_lmm_arena_used() === badIndexUsed &&
+       Buffer.from(readFn(VA_OTHER, 65536)).equals(beforeBadIndex),
+      "wasm64 rejects the first out-of-range glyph index before loading or writing");
+    indexCalls = allOtherCalls();
+    ok(publishIndex(0) === 0 &&
+       allOtherCalls().every((n, i) => n - indexCalls[i] === [1, 0, 1, 0, 1][i]) &&
+       readSlotBmp(otherSlot).raw.readUInt32LE(abi.off_slot_glyph_index) === 0,
+      "wasm64 missing character glyph zero loads and renders");
     ok(w64Ex.m2r_done_face(otherH) === 0, "wasm64 second size face close");
     /* Both update paths must recheck the size and publish the current scale.
      * A protected size must reject before touching the slot or cursor. */

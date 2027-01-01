@@ -32,6 +32,8 @@ export const KWFEX_FT_OP = Object.freeze({
   PUBLISH_FULL_X86_SLOT: 5,
   DONE_FACE: 6,
   SET_PIXEL_SIZES: 7,
+  GET_CHAR_INDEX: 8,
+  LOAD_GLYPH_PUBLISH: 9,
 });
 
 export function parseKft1Request(buf) {
@@ -45,7 +47,7 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 7) {
+  if (op < 1 || op > 9) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   return {
@@ -116,6 +118,17 @@ export function createFtLiveDispatch(exports) {
           /* LP64 only: update the existing full view's size record. No glyph
            * is loaded or rendered, and the exact arena must already exist. */
           rc = exports.m2r_set_pixel_sizes(p.faceHandle, p.pixelSize, p.arenaVa, p.arenaCap);
+          break;
+        case KWFEX_FT_OP.GET_CHAR_INDEX:
+          /* outHandleVa receives a zero-extended glyph index; zero means
+           * .notdef and is a successful lookup. */
+          rc = exports.m2r_get_char_index(p.faceHandle, p.charCode, p.outHandleVa);
+          break;
+        case KWFEX_FT_OP.LOAD_GLYPH_PUBLISH:
+          /* The wire charCode field is a glyph index for op 9. This path
+           * loads by index directly and cannot satisfy a char-code op 4. */
+          rc = exports.m2r_publish_full_x86_glyph(
+            p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
           break;
       }
       if (rc < 0) stats.postAcceptFaults++;
