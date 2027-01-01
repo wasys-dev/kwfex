@@ -2144,6 +2144,86 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 59u && req.num_rects == 1u) {
+    /* Exact 3x3 Unsharp Mask oracle (matching unsharp_mask_32_bsc / op 68):
+     *   offset_x=amount_q8(0..1024), sca=threshold(0..255). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int32_t amt = req.offset_x;
+    const int32_t thr = (int32_t)req.source_constant_alpha;
+    if (w <= 0 || h <= 0 || amt < 0 || amt > 1024 || thr < 0 || thr > 255) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        const uint32_t *sm = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          uint32_t sum_b = 0, sum_g = 0, sum_r = 0;
+          for (int ky = -1; ky <= 1; ++ky) {
+            int sy = y + ky; if (sy < 0) { sy = 0; } if (sy >= h) { sy = h - 1; }
+            const uint32_t *sr = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)sy * req.src.stride);
+            for (int kx = -1; kx <= 1; ++kx) {
+              int sx = x + kx; if (sx < 0) { sx = 0; } if (sx >= w) { sx = w - 1; }
+              const uint32_t p = sr[sx];
+              sum_b += p & 0xffu;
+              sum_g += (p >> 8) & 0xffu;
+              sum_r += (p >> 16) & 0xffu;
+            }
+          }
+          const uint32_t op = sm[x];
+          const int32_t ch_orig[3] = { (int32_t)(op & 0xffu), (int32_t)((op >> 8) & 0xffu), (int32_t)((op >> 16) & 0xffu) };
+          const int32_t ch_blur[3] = { (int32_t)((sum_b + 4u) / 9u), (int32_t)((sum_g + 4u) / 9u), (int32_t)((sum_r + 4u) / 9u) };
+          uint32_t out = op & 0xff000000u;
+          for (int c = 0; c < 3; ++c) {
+            const int32_t diff = ch_orig[c] - ch_blur[c];
+            const int32_t adiff = diff < 0 ? -diff : diff;
+            int32_t v = ch_orig[c];
+            if (adiff >= thr) {
+              v += (diff * amt) >> 8;
+            }
+            if (v < 0) { v = 0; }
+            if (v > 255) { v = 255; }
+            out |= ((uint32_t)v << (c * 8));
+          }
+          d32[x] = out;
+        }
+      }
+    }
+  }
+  else if (req.variant == 60u && req.num_rects == 1u) {
+    /* Exact 32bpp BGRA -> 1bpp MSB-first monochrome oracle (matching convert_32_to_1_mono_bsc / op 69):
+     *   offset_x=mode(0=threshold, 1=4x4 Bayer), sca=threshold(0..255). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int mode = req.offset_x;
+    const int32_t thr = (int32_t)req.source_constant_alpha;
+    static const int32_t bayer4[4][4] = {
+      {   0, 128,  32, 160 },
+      { 192,  64, 224,  96 },
+      {  48, 176,  16, 144 },
+      { 240, 112, 208,  80 },
+    };
+    if (w <= 0 || h <= 0 || (mode != 0 && mode != 1) || thr < 0 || thr > 255) {
+      rc = 1u;
+    } else {
+      const int d_rb = (w + 7) >> 3;
+      for (int y = 0; y < h; ++y) {
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint8_t *d8 = dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride;
+        for (int bx = 0; bx < d_rb; ++bx) {
+          uint8_t out_b = 0u;
+          const int px0 = bx * 8;
+          const int bits_n = (w - px0) < 8 ? (w - px0) : 8;
+          for (int i = 0; i < bits_n; ++i) {
+            const uint32_t p = s32[px0 + i];
+            const uint32_t b = p & 0xffu, g = (p >> 8) & 0xffu, r = (p >> 16) & 0xffu;
+            const int32_t luma = (int32_t)((r * 77u + g * 150u + b * 29u + 128u) >> 8);
+            const int hit = mode ? (luma > bayer4[y & 3][i & 3]) : (luma >= thr);
+            if (hit) { out_b |= (uint8_t)(0x80u >> i); }
+          }
+          d8[bx] = out_b;
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;

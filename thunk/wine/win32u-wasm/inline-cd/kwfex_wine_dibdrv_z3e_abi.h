@@ -109,7 +109,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_STRETCH_565_TO_32  = 64, /* stretch_16_565_to_32_bsc: scaled RGB565->BGRA32 (1:1 v128 fast path + nearest/bilin), aux[0]=mode(0|1), aux[1]=alpha */
   KWFEX_DIBDRV_OP_EXT_SHADOW_BLUR_32     = 65, /* shadow_blur_alpha_32_bsc: v128 alpha-blur drop shadow SRC_OVER, ca=shadow_argb, aux[0]=radius(1|2) */
   KWFEX_DIBDRV_OP_EXT_STRETCH_555_TO_32  = 66, /* stretch_16_555_to_32_bsc: scaled XRGB1555->BGRA32 (1:1 v128 fast path + nearest/bilin), aux[0]=mode(0|1), aux[1]=alpha */
-  KWFEX_DIBDRV_OP_EXT_BICUBIC_STR_32     = 67  /* bicubic_stretch_32_bsc: Catmull-Rom 4x4 Q8 fixed-point bicubic resize BGRA32, 4-row span cache */
+  KWFEX_DIBDRV_OP_EXT_BICUBIC_STR_32     = 67, /* bicubic_stretch_32_bsc: Catmull-Rom 4x4 Q8 fixed-point bicubic resize BGRA32, 4-row span cache */
+  KWFEX_DIBDRV_OP_EXT_UNSHARP_MASK_32    = 68, /* unsharp_mask_32_bsc: v128 3x3 Unsharp Mask BGRA32, 3-row ring, aux[0]=amount_q8(0..1024), aux[1]=threshold(0..255) */
+  KWFEX_DIBDRV_OP_EXT_CONVERT_32_TO_1_MONO = 69 /* convert_32_to_1_mono_bsc: v128 8-px i8x16.bitmask BGRA32->1bpp MSB-first, aux[0]=mode(0=thr,1=Bayer4x4), aux[1]=threshold */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */
