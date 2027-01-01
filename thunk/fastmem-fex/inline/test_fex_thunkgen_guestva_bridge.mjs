@@ -363,6 +363,88 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   epRc = ex.fex_tg_pattern_b_shared_glyph_dib_op(VA_FACE, VA_DIB, VA_STAT);
   ok(epRc === -6, `${label} pattern B post-inv code_flag=-6 (rc=${epRc})`);
 
+  /* --- Pattern C: Hybrid-MM + FreeType 4-pitfall & opaque-handle contract --- */
+  const VA_STR  = 0x80_8120_0000n;
+  const VA_GEN  = 0x80_8130_0000n;
+  const VA_RET  = 0x80_8140_0000n;
+  const VA_OL   = 0x80_8150_0000n;
+  const VA_PTS  = 0x80_8160_0000n;
+  const VA_TAGS = 0x80_8170_0000n;
+  const VA_CNTS = 0x80_8180_0000n;
+  const VA_OSUM = 0x80_8190_0000n;
+  h.mapRange(VA_STR, 4096); h.mapRange(VA_GEN, 4096); h.mapRange(VA_RET, 4096);
+  h.mapRange(VA_OL, 4096); h.mapRange(VA_PTS, 4096); h.mapRange(VA_TAGS, 4096);
+  h.mapRange(VA_CNTS, 4096); h.mapRange(VA_OSUM, 4096);
+  h.tlbValidFlag = 1;
+  ex.kwfex_guestva_reset_fault();
+
+  /* 0: Opaque-handle lifecycle (alloc, resolve, kind-reject, free, UAF, double-free) */
+  ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_STR, 64, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 0) === 0,
+    `${label} pattern C opaque handle lifecycle ok`);
+  /* 1: (a) Publish .rodata C string into Linux MM (COW_RO/-6/overflow zero mutation) */
+  ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_STR, 64, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 1) === 18 &&
+     Buffer.from(h.readBytes(VA_STR, 18)).equals(Buffer.from("FreeType-MIT-Test\0", "ascii")),
+    `${label} pattern C .rodata publish exact`);
+  ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_STR, 8, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 1) === -3,
+    `${label} pattern C .rodata small cap=-3`);
+  ex.kwfex_guestva_reset_fault();
+  ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_COW, 64, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 1) === -5 &&
+     h.readBytes(VA_COW, 64).every((v) => v === 0x33),
+    `${label} pattern C .rodata COW_RO=-5`);
+  ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_CODE, 64, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 1) === -6 &&
+     h.readBytes(VA_CODE, 64).every((v) => v === 0x44),
+    `${label} pattern C .rodata code_flag=-6`);
+  /* 2: (b) FT_Generic.finalizer reverse-callback boundary (-9, no fault latch) */
+  const genBuf = Buffer.alloc(16);
+  genBuf.writeBigUInt64LE(0x1234n, 0); genBuf.writeBigUInt64LE(0n, 8);
+  h.writeBytes(VA_GEN, genBuf);
+  ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_STR, 64, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 2) === 0,
+    `${label} pattern C null finalizer ok`);
+  genBuf.writeBigUInt64LE(0x401234n, 8); h.writeBytes(VA_GEN, genBuf);
+  ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_STR, 64, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 2) === -9 &&
+     ex.kwfex_guestva_fault_code() === 0,
+    `${label} pattern C non-null finalizer=-9 no latch`);
+  /* 3: (c) FT_New_Memory_Face caller-retained Linux-MM buffer reference */
+  const retBuf = Buffer.alloc(24);
+  retBuf.writeBigUInt64LE(VA_G_SRC, 0); retBuf.writeBigUInt64LE(65536n, 8); retBuf.writeBigUInt64LE(5n, 16);
+  h.writeBytes(VA_RET, retBuf);
+  ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_STR, 64, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 3) === 0,
+    `${label} pattern C retained buf live epoch ok`);
+  ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_STR, 64, VA_GEN, VA_RET, 6n, VA_OL, VA_OSUM, 3) === -1,
+    `${label} pattern C retained buf stale epoch=-1`);
+  retBuf.writeBigUInt64LE(0x7fff_0000_1000n, 0); h.writeBytes(VA_RET, retBuf);
+  ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_STR, 64, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 3) === -1,
+    `${label} pattern C retained buf unmapped=-1`);
+  ex.kwfex_guestva_reset_fault();
+  /* 4: (d) Nested FT_Outline pointer graph (points + tags + contours) */
+  const pts = Buffer.alloc(64); // 4 FT_Vector_lp64 (x, y)
+  const tags = Buffer.from([1, 0, 1, 2]);
+  const cnts = Buffer.alloc(4); cnts.writeUInt16LE(1, 0); cnts.writeUInt16LE(3, 2);
+  let expOlSum = 0;
+  for (let i = 0; i < 4; i++) {
+    const x = 10 + i * 5, y = 20 + i * 7;
+    pts.writeBigInt64LE(BigInt(x), i * 16); pts.writeBigInt64LE(BigInt(y), i * 16 + 8);
+    expOlSum = (expOlSum + x + y + tags[i]) >>> 0;
+  }
+  expOlSum = (expOlSum + 1 + 3) >>> 0;
+  h.writeBytes(VA_PTS, pts); h.writeBytes(VA_TAGS, tags); h.writeBytes(VA_CNTS, cnts);
+  const ol = Buffer.alloc(40);
+  ol.writeInt16LE(2, 0); ol.writeInt16LE(4, 2);
+  ol.writeBigUInt64LE(VA_PTS, 8); ol.writeBigUInt64LE(VA_TAGS, 16); ol.writeBigUInt64LE(VA_CNTS, 24);
+  h.writeBytes(VA_OL, ol);
+  ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_STR, 64, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 4) === 0 &&
+     Buffer.from(h.readBytes(VA_OSUM, 4)).readUInt32LE(0) === expOlSum,
+    `${label} pattern C nested FT_Outline sum exact`);
+  ol.writeBigUInt64LE(0x7fff_0000_2000n, 16); h.writeBytes(VA_OL, ol);
+  ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_STR, 64, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 4) === -1,
+    `${label} pattern C nested FT_Outline dangling tags=-1`);
+  ex.kwfex_guestva_reset_fault();
+  ol.writeBigUInt64LE(VA_TAGS, 16); h.writeBytes(VA_OL, ol);
+  ex.kwfex_inline_unbind_tlb(); h.tlbValidFlag = 0;
+  ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_STR, 64, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 4) === -1,
+    `${label} pattern C nested FT_Outline tlb_valid=0 fail-closed`);
+  h.tlbValidFlag = 1;
+
   ok(h.dummyWrites === 0, `${label} zero dummy writes`);
   summary[label] = { ok: true, imports: fnImports.length, aH, dummyWrites: h.dummyWrites };
 }

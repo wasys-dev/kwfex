@@ -194,3 +194,115 @@ extern "C" int32_t fex_tg_pattern_b_shared_glyph_dib_op(
   if ((rc = kwfex_tg_write_u32_checked(out_status_va, sum ^ hist[0])) != 0) return rc;
   return KWFEX_GVA_ST_OK;
 }
+
+/* ---- Pattern C: Hybrid-MM + FreeType 4-pitfall & opaque-handle contract ---- */
+struct __attribute__((packed)) fex_tg_ft_outline_lp64 {
+  int16_t n_contours;
+  int16_t n_points;
+  uint32_t pad0;
+  guest_layout<void *> points;    /* FT_Vector_lp64[n_points] (16B each: i64 x, i64 y) */
+  guest_layout<uint8_t *> tags;   /* uint8_t[n_points] */
+  guest_layout<uint16_t *> contours; /* uint16_t[n_contours] */
+  int32_t flags;
+  uint32_t pad1;
+};
+static_assert(sizeof(fex_tg_ft_outline_lp64) == 40u, "ft_outline LP64 == 40");
+static_assert(offsetof(fex_tg_ft_outline_lp64, points) == 8u, "points @ 8");
+static_assert(offsetof(fex_tg_ft_outline_lp64, tags) == 16u, "tags @ 16");
+static_assert(offsetof(fex_tg_ft_outline_lp64, contours) == 24u, "contours @ 24");
+
+static kwfex_tg_handle_table_t g_tg_handles;
+static uint32_t g_tg_handles_ready = 0u;
+static uint32_t g_tg_opaque_obj = 0x46544f42u; /* "FTOB" private in mem0 */
+
+extern "C" int32_t fex_tg_pattern_c_hybrid_mm_edges(
+    uint64_t str_dst_va, uint32_t str_dst_cap,
+    uint64_t generic_va, uint64_t retained_va, uint64_t live_epoch,
+    uint64_t outline_va, uint64_t out_sum_va, int32_t mode) {
+  if (!g_tg_handles_ready) {
+    kwfex_tg_handle_table_init(&g_tg_handles);
+    g_tg_handles_ready = 1u;
+  }
+  if (mode == 0) {
+    /* Opaque-handle lifecycle: alloc -> resolve -> kind-reject -> free -> UAF-reject -> double-free-reject */
+    const uint64_t h = kwfex_tg_handle_alloc(&g_tg_handles, &g_tg_opaque_obj, 7u);
+    if (h == 0u) return -10;
+    /* Handle must NEVER equal the raw mem0 pointer! */
+    if (h == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&g_tg_opaque_obj))) return -11;
+    void *p = kwfex_tg_handle_resolve(&g_tg_handles, h, 7u);
+    if (p != &g_tg_opaque_obj) return -12;
+    if (kwfex_tg_handle_resolve(&g_tg_handles, h, 99u) != nullptr) return -13; /* wrong kind */
+    if (kwfex_tg_handle_free(&g_tg_handles, h, 7u) != 0) return -14;
+    if (kwfex_tg_handle_resolve(&g_tg_handles, h, 7u) != nullptr) return -15; /* stale/UAF */
+    if (kwfex_tg_handle_free(&g_tg_handles, h, 7u) == 0) return -16;           /* double-free */
+    return KWFEX_GVA_ST_OK;
+  }
+  if (mode == 1) {
+    /* (a) Publish .rodata C string into caller-owned Linux-MM buffer (never leak mem0 addr!). */
+    guest_layout<const char *> pub;
+    pub.data = 0u;
+    const int32_t n = kwfex_tg_publish_cstr_checked(
+        str_dst_va, str_dst_cap, "FreeType-MIT-Test", &pub);
+    if (n < 0) return n;
+    if (pub.data != str_dst_va) return -17;
+    return n;
+  }
+  if (mode == 2) {
+    /* (b) FT_Generic.finalizer-style reverse-callback boundary check. */
+    kwfex_tg_generic_cb_lp64 gen;
+    const int32_t rc = kwfex_tg_read_struct_checked(generic_va, &gen, sizeof(gen));
+    if (rc != 0) return rc;
+    return kwfex_tg_check_finalizer_boundary(&gen);
+  }
+  if (mode == 3) {
+    /* (c) FT_New_Memory_Face-style caller-retained Linux-MM buffer reference. */
+    kwfex_tg_retained_buf_lp64 ref;
+    const int32_t rc = kwfex_tg_read_struct_checked(retained_va, &ref, sizeof(ref));
+    if (rc != 0) return rc;
+    return kwfex_tg_validate_retained_buf(&ref, live_epoch);
+  }
+  if (mode == 4) {
+    /* (d) Nested FT_Outline pointer graph: points + tags + contours directly in Linux MM. */
+    fex_tg_ft_outline_lp64 ol;
+    int32_t rc;
+    if ((rc = kwfex_tg_read_struct_checked(outline_va, &ol, sizeof(ol))) != 0) return rc;
+    if (ol.n_points < 0 || ol.n_contours < 0 || ol.n_points > 256 || ol.n_contours > 64) {
+      return -KWFEX_GVA_ST_OVERFLOW;
+    }
+    const uint64_t pts_bytes = static_cast<uint64_t>(ol.n_points) * 16u;
+    const uint64_t tags_bytes = static_cast<uint64_t>(ol.n_points);
+    const uint64_t cnt_bytes = static_cast<uint64_t>(ol.n_contours) * 2u;
+    if ((rc = kwfex_raw_preflight_write_span(out_sum_va, 4u)) != 0) return rc;
+    if (pts_bytes > 0u && (rc = kwfex_raw_preflight_read_span(ol.points.data, pts_bytes)) != 0) return rc;
+    if (tags_bytes > 0u && (rc = kwfex_raw_preflight_read_span(ol.tags.data, tags_bytes)) != 0) return rc;
+    if (cnt_bytes > 0u && (rc = kwfex_raw_preflight_read_span(ol.contours.data, cnt_bytes)) != 0) return rc;
+
+    uint32_t acc = 0u;
+    uint64_t off = 0u;
+    if (pts_bytes > 0u) {
+      const int32_t n = kwfex_raw_page_slice_read_span(ol.points.data, static_cast<int32_t>(pts_bytes), &off);
+      if (n != static_cast<int32_t>(pts_bytes)) return -KWFEX_GVA_ST_UNMAPPED;
+      for (int32_t i = 0; i < ol.n_points; ++i) {
+        acc += kwfex_back_load_u32(off + static_cast<uint64_t>(i * 16));
+        acc += kwfex_back_load_u32(off + static_cast<uint64_t>(i * 16 + 8));
+      }
+    }
+    if (tags_bytes > 0u) {
+      const int32_t n = kwfex_raw_page_slice_read_span(ol.tags.data, static_cast<int32_t>(tags_bytes), &off);
+      if (n != static_cast<int32_t>(tags_bytes)) return -KWFEX_GVA_ST_UNMAPPED;
+      for (int32_t i = 0; i < ol.n_points; ++i) {
+        acc += kwfex_back_load_u8(off + static_cast<uint64_t>(i));
+      }
+    }
+    if (cnt_bytes > 0u) {
+      const int32_t n = kwfex_raw_page_slice_read_span(ol.contours.data, static_cast<int32_t>(cnt_bytes), &off);
+      if (n != static_cast<int32_t>(cnt_bytes)) return -KWFEX_GVA_ST_UNMAPPED;
+      for (int32_t i = 0; i < ol.n_contours; ++i) {
+        acc += kwfex_back_load_u16(off + static_cast<uint64_t>(i * 2));
+      }
+    }
+    if ((rc = kwfex_tg_write_u32_checked(out_sum_va, acc)) != 0) return rc;
+    return KWFEX_GVA_ST_OK;
+  }
+  return -KWFEX_GVA_ST_OVERFLOW;
+}

@@ -57,6 +57,16 @@ struct __attribute__((packed)) guest_layout<T * const> {
 
 static_assert(sizeof(guest_layout<void *>) == 8u, "guest_layout<void*> must be LP64 8 bytes");
 static_assert(sizeof(guest_layout<const uint8_t *>) == 8u, "guest_layout<const u8*> must be LP64 8 bytes");
+#if defined(__wasm64__)
+static_assert(sizeof(void *) == 8u && sizeof(long) == 8u, "wasm64 target must be LP64");
+#elif defined(__wasm32__)
+static_assert(sizeof(void *) == 4u && sizeof(guest_layout<void *>) == 8u,
+              "wasm32 target must keep 64-bit LP64 guest_layout<T*>");
+#endif
+
+/* Reverse-callback boundary status: guest function pointer cannot be invoked
+ * directly inside Wasm; host transport must dispatch back to x86. */
+#define KWFEX_GVA_ST_CALLBACK_BOUNDARY 9
 
 /* Resettable Wasm-private scratch arena (strictly in mem0 — NEVER escaped to GuestVA!). */
 struct kwfex_tg_arena_t {
@@ -194,6 +204,129 @@ template<typename T>
 static inline int32_t kwfex_tg_write_guest_ptr_checked(
     uint64_t field_guest_va, guest_layout<T *> value_guest_va) {
   return kwfex_tg_write_u64_checked(field_guest_va, value_guest_va.data);
+}
+
+/* ---- 1. Opaque-handle table (strictly in mem0; x86 NEVER dereferences!) ---- */
+#define KWFEX_TG_MAX_HANDLES 64u
+
+struct kwfex_tg_handle_slot_t {
+  void *ptr;
+  uint32_t kind;
+  uint32_t gen;
+  uint8_t used;
+  uint8_t pad[3];
+};
+
+struct kwfex_tg_handle_table_t {
+  kwfex_tg_handle_slot_t slots[KWFEX_TG_MAX_HANDLES];
+};
+
+static inline void kwfex_tg_handle_table_init(kwfex_tg_handle_table_t *tbl) {
+  for (uint32_t i = 0u; i < KWFEX_TG_MAX_HANDLES; ++i) {
+    tbl->slots[i].ptr = nullptr;
+    tbl->slots[i].kind = 0u;
+    tbl->slots[i].gen = 1u;
+    tbl->slots[i].used = 0u;
+    tbl->slots[i].pad[0] = 0u;
+    tbl->slots[i].pad[1] = 0u;
+    tbl->slots[i].pad[2] = 0u;
+  }
+}
+
+/* Encodes opaque handle as (gen << 32) | (slot + 1) — never a raw mem0 pointer! */
+static inline uint64_t kwfex_tg_handle_alloc(
+    kwfex_tg_handle_table_t *tbl, void *priv_ptr, uint32_t kind) {
+  if (!tbl || !priv_ptr) return 0u;
+  for (uint32_t i = 0u; i < KWFEX_TG_MAX_HANDLES; ++i) {
+    if (!tbl->slots[i].used) {
+      tbl->slots[i].ptr = priv_ptr;
+      tbl->slots[i].kind = kind;
+      tbl->slots[i].used = 1u;
+      if (tbl->slots[i].gen == 0u) tbl->slots[i].gen = 1u;
+      return (static_cast<uint64_t>(tbl->slots[i].gen) << 32u) | static_cast<uint64_t>(i + 1u);
+    }
+  }
+  return 0u;
+}
+
+static inline void *kwfex_tg_handle_resolve(
+    const kwfex_tg_handle_table_t *tbl, uint64_t handle, uint32_t expected_kind) {
+  if (!tbl || handle == 0u) return nullptr;
+  const uint32_t idx1 = static_cast<uint32_t>(handle & 0xffffffffu);
+  const uint32_t gen = static_cast<uint32_t>(handle >> 32u);
+  if (idx1 == 0u || idx1 > KWFEX_TG_MAX_HANDLES || gen == 0u) return nullptr;
+  const kwfex_tg_handle_slot_t *s = &tbl->slots[idx1 - 1u];
+  if (!s->used || s->gen != gen || s->kind != expected_kind) return nullptr;
+  return s->ptr;
+}
+
+static inline int32_t kwfex_tg_handle_free(
+    kwfex_tg_handle_table_t *tbl, uint64_t handle, uint32_t expected_kind) {
+  if (!tbl || handle == 0u) return -KWFEX_GVA_ST_PROT;
+  const uint32_t idx1 = static_cast<uint32_t>(handle & 0xffffffffu);
+  const uint32_t gen = static_cast<uint32_t>(handle >> 32u);
+  if (idx1 == 0u || idx1 > KWFEX_TG_MAX_HANDLES || gen == 0u) return -KWFEX_GVA_ST_PROT;
+  kwfex_tg_handle_slot_t *s = &tbl->slots[idx1 - 1u];
+  if (!s->used || s->gen != gen || s->kind != expected_kind) return -KWFEX_GVA_ST_PROT;
+  s->ptr = nullptr;
+  s->kind = 0u;
+  s->used = 0u;
+  s->gen++;
+  if (s->gen == 0u) s->gen = 1u;
+  return KWFEX_GVA_ST_OK;
+}
+
+/* ---- 2. FreeType / Hybrid-MM public-object edge-case helpers ---- */
+
+/* (a) Publish Wasm .rodata C string into caller-owned Linux-MM buffer (never leak mem0 addr!). */
+static inline int32_t kwfex_tg_publish_cstr_checked(
+    uint64_t dst_guest_va, uint32_t dst_cap, const char *rodata_cstr,
+    guest_layout<const char *> *out_guest_ptr) {
+  if (!rodata_cstr || !out_guest_ptr) return -KWFEX_GVA_ST_OVERFLOW;
+  uint32_t len = 0u;
+  while (rodata_cstr[len] != '\0') {
+    if (len >= dst_cap) return -KWFEX_GVA_ST_OVERFLOW;
+    ++len;
+  }
+  const uint32_t need = len + 1u;
+  if (need == 0u || need > dst_cap) return -KWFEX_GVA_ST_OVERFLOW;
+  const int32_t rc = kwfex_tg_write_struct_checked(
+      dst_guest_va, rodata_cstr, static_cast<int32_t>(need));
+  if (rc != 0) return rc;
+  out_guest_ptr->data = dst_guest_va;
+  return static_cast<int32_t>(need);
+}
+
+/* (b) FT_Generic.finalizer-style reverse-callback boundary check. */
+struct __attribute__((packed)) kwfex_tg_generic_cb_lp64 {
+  guest_layout<void *> data;
+  guest_layout<void *> finalizer;
+};
+static_assert(sizeof(kwfex_tg_generic_cb_lp64) == 16u, "generic_cb LP64 == 16");
+static_assert(offsetof(kwfex_tg_generic_cb_lp64, finalizer) == 8u, "finalizer @ 8");
+
+static inline int32_t kwfex_tg_check_finalizer_boundary(
+    const kwfex_tg_generic_cb_lp64 *gen) {
+  if (!gen) return -KWFEX_GVA_ST_OVERFLOW;
+  /* Never cast/call a guest VA as a Wasm indirect function pointer! */
+  if (gen->finalizer.data != 0u) return -KWFEX_GVA_ST_CALLBACK_BOUNDARY;
+  return KWFEX_GVA_ST_OK;
+}
+
+/* (c) FT_New_Memory_Face-style caller-retained Linux-MM buffer reference (no dual copy). */
+struct __attribute__((packed)) kwfex_tg_retained_buf_lp64 {
+  guest_layout<const uint8_t *> base;
+  uint64_t size;
+  uint64_t epoch;
+};
+static_assert(sizeof(kwfex_tg_retained_buf_lp64) == 24u, "retained_buf LP64 == 24");
+static_assert(offsetof(kwfex_tg_retained_buf_lp64, size) == 8u, "size @ 8");
+static_assert(offsetof(kwfex_tg_retained_buf_lp64, epoch) == 16u, "epoch @ 16");
+
+static inline int32_t kwfex_tg_validate_retained_buf(
+    const kwfex_tg_retained_buf_lp64 *ref, uint64_t live_epoch) {
+  if (!ref || ref->epoch != live_epoch || ref->size == 0u) return -KWFEX_GVA_ST_UNMAPPED;
+  return kwfex_raw_preflight_read_span(ref->base.data, ref->size);
 }
 
 #endif /* __cplusplus */
