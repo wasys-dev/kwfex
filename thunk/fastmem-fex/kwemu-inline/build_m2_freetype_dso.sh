@@ -44,7 +44,7 @@ common=(-O2 -fPIC -shared -DFT2_BUILD_LIBRARY -I "$config" -I "$ft/include" \
 # Match the modules used by the existing stock CI arm. Do not restrict its
 # exports or link it into the thunk.
 gcc "${common[@]}" \
-  "$ft"/src/{base/{ftsystem,ftinit,ftbase,ftdebug},sfnt/sfnt,truetype/truetype,smooth/smooth}.c \
+  "$ft"/src/{base/{ftsystem,ftinit,ftbase,ftdebug,ftwinfnt},sfnt/sfnt,truetype/truetype,smooth/smooth}.c \
   -o "$out/stock/libfreetype.so.6" -lm
 # Compile only the upstream arithmetic, trigonometry, and outline units for the thunk.
 # Section GC and the export map retain the public math functions and their
@@ -98,6 +98,7 @@ api=(FT_Init_FreeType FT_Done_FreeType FT_New_Face FT_New_Memory_Face FT_Done_Fa
      FT_MulDiv FT_MulFix FT_Matrix_Multiply FT_Vector_Length FT_Vector_Unit \
      FT_Outline_Get_CBox FT_Outline_Translate FT_Outline_Transform FT_Outline_Embolden FT_Vector_Transform \
      FT_Outline_Get_Bitmap FT_Library_Version FT_Get_TrueType_Engine_Type \
+     FT_Property_Set FT_Property_Get FT_Library_SetLcdFilter FT_Get_WinFNT_Header \
      FT_Load_Char FT_Load_Glyph FT_Render_Glyph FT_Get_Kerning)
 stock_exports=$(exports "$out/stock/libfreetype.so.6")
 for sym in "${api[@]}" FT_Outline_Check; do

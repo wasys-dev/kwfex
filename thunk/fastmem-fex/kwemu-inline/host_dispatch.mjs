@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  '6549f7e0b337c60cd65daa9628ea118c81aafd1413997db1884ca5046f2c232b';
+  '1b8c8d81b5aeb76cadf4a26502048704f234b7be5fc1697a37908ea08287ffaa';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',
@@ -433,6 +433,11 @@ const m2FreeTypeCounters = {
   outlineBitmapBytes: 0,
   outlineStagedReadBytes: 0,
   libraryInfoQueries: 0,
+  propertyGets: 0,
+  propertySets: 0,
+  lcdSets: 0,
+  winFntQueries: 0,
+  libraryErrors: 0,
   charIndexQueries: 0,
   indexedLoads: 0,
   kerningQueries: 0,
@@ -1265,6 +1270,7 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
     'm2r_publish_outline_char', 'm2r_publish_outline_glyph', 'm2r_render_current_slot', 'm2r_charmap_page',
     'm2r_change_charmap', 'm2r_load_sfnt_table', 'm2r_sfnt_table_info', 'm2r_sfnt_name',
     'm2r_sfnt_tables', 'm2r_outline_bitmap', 'm2r_library_info',
+    'm2r_set_library_property', 'm2r_get_tt_version', 'm2r_winfnt_header',
     'm2r_glyph_call_count'])
     assert.equal(typeof body.exports[name], 'function',
       `M2 FreeType module lacks ${name}`);
@@ -1370,9 +1376,11 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const info = parsed.ok && parsed.op === 27;
     const beforeBitmap = bitmap ? entry.body.exports.m2r_glyph_call_count(14) : null;
     const beforeInfoQuery = info ? entry.body.exports.m2r_glyph_call_count(15) : null;
-    // Rendering adds coverage to the existing bitmap. Fault in the completion
+    const libraryCall = parsed.ok && parsed.op >= 28 && parsed.op <= 30;
+    const beforeHeader = parsed.ok && parsed.op === 30 ? entry.body.exports.m2r_glyph_call_count(16) : null;
+    // Rendering and property updates have side effects. Fault in the completion
     // word first, so a retry never composites the same outline twice.
-    const statusCheck = bitmap && statusOut !== 0n ? m2CheckWriteSpan(statusOut, 4) : 0;
+    const statusCheck = (bitmap || libraryCall) && statusOut !== 0n ? m2CheckWriteSpan(statusOut, 4) : 0;
     const result = statusCheck !== 0 ? { accepted: false, status: statusCheck } :
       entry.dispatcher.dispatch(request, { packedArgsVa: address(packedArgsVaValue) });
     let status = result.status | 0;
@@ -1411,15 +1419,20 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
         `tag=0x${BigInt(codeMarkerAfter.tag).toString(16)} ` +
         `entryHex=${codeMarkerAfter.entryHex} tlbValid=${codeMarkerAfter.valid}`);
     }
+    // A positive FT_Error is an application result in the guest completion
+    // word. Only transport faults belong to the Linux restart protocol.
+    const libraryError = libraryCall && result.accepted && active.m2RawError === 0 && status > 0;
     if (parsed.ok && statusOut !== 0n && statusCheck === 0) {
       const statusWrite = kernelExport('kwfex_gva_store_u32_v1',
         [cpu, statusOut, status >>> 0]) | 0;
       if (statusWrite !== 0) {
-        if (status === 0) {
+        if (status === 0 || libraryError) {
           m2RecordFault('status-write', statusOut, 4);
           m2FreeTypeCounters.kernelResolverFaults++;
         }
         status = statusWrite;
+      } else if (libraryError) {
+        status = 0;
       }
     }
     const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
@@ -1534,6 +1547,17 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       else if (parsed.op === 18) m2FreeTypeCounters.outlineGlyphs++;
       else if (parsed.op === 19) m2FreeTypeCounters.slotRenders++;
       else m2FreeTypeCounters.kerningQueries++;
+    }
+    if (libraryCall && result.accepted && status === 0) {
+      const bytes = parsed.op === 30 ? 208 : parsed.op === 29 ? 4 : 0;
+      assert.equal(rawWriteByteDelta, libraryError ? 0 : bytes, 'wrong FreeType library output size');
+      if (libraryError) m2FreeTypeCounters.libraryErrors++;
+      if (parsed.op === 30) {
+        assert.equal(entry.body.exports.m2r_glyph_call_count(16) - beforeHeader, 1);
+        m2FreeTypeCounters.winFntQueries++;
+      } else if (parsed.op === 29) m2FreeTypeCounters.propertyGets++;
+      else if (parsed.pixelSize === 1) m2FreeTypeCounters.propertySets++;
+      else m2FreeTypeCounters.lcdSets++;
     }
     m2FreeTypeCounters.dispatches++;
     m2FreeTypeCounters.requestBytes += 128;

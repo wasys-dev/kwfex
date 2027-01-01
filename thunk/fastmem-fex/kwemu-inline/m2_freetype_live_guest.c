@@ -6,6 +6,7 @@
 #include FT_TRUETYPE_TABLES_H
 #include FT_SFNT_NAMES_H
 #include FT_OUTLINE_H
+#include FT_WINFONTS_H
 #endif
 
 #include "contract.h"
@@ -100,6 +101,9 @@ enum {
 	M2_FT_SFNT_TABLES = 25,
 	M2_FT_OUTLINE_BITMAP = 26,
 	M2_FT_LIBRARY_INFO = 27,
+	M2_FT_SET_LIBRARY_PROPERTY = 28,
+	M2_FT_GET_TT_VERSION = 29,
+	M2_FT_WINFNT_HEADER = 30,
 #endif
 };
 
@@ -191,10 +195,13 @@ static uint32_t m2_transport(struct m2_freetype_req_v1 *request,
 #ifdef M2_FT_FILE_CLIENT
 	if (request->op == M2_FT_LOAD_SFNT_TABLE || request->op == M2_FT_SFNT_TABLE_INFO ||
 	    request->op == M2_FT_SFNT_NAME || request->op == M2_FT_SFNT_TABLES ||
-	    request->op == M2_FT_OUTLINE_BITMAP || request->op == M2_FT_LIBRARY_INFO) {
+	    request->op == M2_FT_OUTLINE_BITMAP || request->op == M2_FT_LIBRARY_INFO ||
+	    request->op == M2_FT_GET_TT_VERSION || request->op == M2_FT_WINFNT_HEADER) {
 		const uintptr_t out = (uintptr_t)request->out_handle_va;
 		const uint64_t size = request->op == M2_FT_OUTLINE_BITMAP ? request->arena_cap :
 			request->op == M2_FT_LIBRARY_INFO ? 16u :
+			request->op == M2_FT_GET_TT_VERSION ? sizeof(uint32_t) :
+			request->op == M2_FT_WINFNT_HEADER ? sizeof(FT_WinFNT_HeaderRec) :
 			request->op == M2_FT_SFNT_TABLES ? 1808u :
 			request->op == M2_FT_SFNT_NAME ?
 			(request->pixel_size ? 16u : 16u + 65535u) :
@@ -2024,6 +2031,8 @@ void FT_Set_Transform(FT_Face face, FT_Matrix *matrix, FT_Vector *delta)
 
 #ifdef M2_FT_FILE_CLIENT
 #include "m2_freetype_library_info.inc"
+#include "m2_freetype_properties.inc"
+#include "m2_freetype_winfnt.inc"
 #endif
 
 FT_Error FT_Init_FreeType(FT_Library *library)
