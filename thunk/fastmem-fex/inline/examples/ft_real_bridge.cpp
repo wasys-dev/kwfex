@@ -475,7 +475,8 @@ enum ft_full_kind {
 static int32_t publish_full_x86(
     uint64_t face_handle, uint32_t pixel_size, uint32_t code_or_index, ft_full_kind kind,
     uint64_t lmm_arena_va, uint32_t lmm_arena_cap,
-    uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
+    uint64_t out_face_va_slot, uint64_t out_slot_va_slot,
+    uint32_t outline_load_flags = FT_LOAD_DEFAULT) {
 #if defined(__wasm64__)
   ft_face_call_guard guard;
   if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
@@ -502,6 +503,13 @@ static int32_t publish_full_x86(
   const bool load_render = kind == FT_FULL_RENDER_CHAR || kind == FT_FULL_RENDER_INDEX;
   const bool load_outline = kind == FT_FULL_OUTLINE_CHAR || kind == FT_FULL_OUTLINE_INDEX;
   const bool render_current = kind == FT_FULL_CURRENT;
+  /* Outline loads never render. Accept only these independent FreeType
+   * flags and the normal/mono hinting target. The old exports use DEFAULT.
+   * The previous outline was consumed above, including on invalid input. */
+  constexpr uint32_t allowed_outline_flags = static_cast<uint32_t>(
+      FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING | FT_LOAD_NO_AUTOHINT | FT_LOAD_TARGET_MONO);
+  if (load_outline && (outline_load_flags & ~allowed_outline_flags))
+    return -KWFEX_GVA_ST_PROT;
   uint64_t expected_bmp_va = 0u;
   uint32_t expected_bmp_bytes = 0u, expected_width = 0u, expected_rows = 0u;
   int expected_pitch = 0;
@@ -598,7 +606,8 @@ static int32_t publish_full_x86(
     if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
     /* FT_LOAD_RENDER is the standard load flag. It deliberately permits
      * embedded bitmaps; do not add FT_LOAD_NO_BITMAP to this path. */
-    const FT_Int32 flags = load_outline ? FT_LOAD_DEFAULT : load_render ? FT_LOAD_RENDER : FT_LOAD_NO_BITMAP;
+    const FT_Int32 flags = load_outline ? static_cast<FT_Int32>(outline_load_flags) :
+        load_render ? FT_LOAD_RENDER : FT_LOAD_NO_BITMAP;
     ferr = by_index ? pub_load_glyph(fw, code_or_index, flags) : pub_load_char(fw, code_or_index, flags);
     if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
     if (!load_render && !load_outline) {
@@ -875,6 +884,7 @@ static int32_t publish_full_x86(
 #else
   (void)face_handle; (void)pixel_size; (void)code_or_index; (void)kind;
   (void)lmm_arena_va; (void)lmm_arena_cap; (void)out_face_va_slot; (void)out_slot_va_slot;
+  (void)outline_load_flags;
   return -KWFEX_GVA_ST_UNMAPPED;
 #endif
 }
@@ -925,6 +935,24 @@ extern "C" int32_t m2r_publish_outline_glyph(
     uint64_t arena_va, uint32_t arena_cap, uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
   return publish_full_x86(face_handle, pixel_size, glyph_index, FT_FULL_OUTLINE_INDEX, arena_va, arena_cap,
                           out_face_va_slot, out_slot_va_slot);
+}
+
+/* Flagged outline loads use the same publication and one-use current-slot
+ * credential as the default exports. No render flag is accepted. */
+extern "C" int32_t m2r_publish_outline_char_flags(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t char_code,
+    uint64_t arena_va, uint32_t arena_cap, uint64_t out_face_va_slot, uint64_t out_slot_va_slot,
+    uint32_t load_flags) {
+  return publish_full_x86(face_handle, pixel_size, char_code, FT_FULL_OUTLINE_CHAR, arena_va, arena_cap,
+                          out_face_va_slot, out_slot_va_slot, load_flags);
+}
+
+extern "C" int32_t m2r_publish_outline_glyph_flags(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t glyph_index,
+    uint64_t arena_va, uint32_t arena_cap, uint64_t out_face_va_slot, uint64_t out_slot_va_slot,
+    uint32_t load_flags) {
+  return publish_full_x86(face_handle, pixel_size, glyph_index, FT_FULL_OUTLINE_INDEX, arena_va, arena_cap,
+                          out_face_va_slot, out_slot_va_slot, load_flags);
 }
 
 extern "C" int32_t m2r_render_current_slot(

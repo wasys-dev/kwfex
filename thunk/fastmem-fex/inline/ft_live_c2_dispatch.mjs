@@ -24,6 +24,9 @@ export const KWFEX_FT_REQ_MAGIC = 0x3154464b; /* "KFT1" LE */
 export const KWFEX_FT_REQ_VER = 1;
 export const KWFEX_FT_REQ_BYTES = 128;
 
+/* FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP | FT_LOAD_NO_AUTOHINT | FT_LOAD_TARGET_MONO. */
+const OUTLINE_LOAD_FLAGS = 0x0002800a;
+
 export const KWFEX_FT_OP = Object.freeze({
   INIT_LIBRARY: 1,
   NEW_MEMORY_FACE: 2,
@@ -85,6 +88,10 @@ export function parseKft1Request(buf) {
   if ((op === KWFEX_FT_OP.LOAD_OUTLINE_CHAR || op === KWFEX_FT_OP.LOAD_OUTLINE_GLYPH ||
        op === KWFEX_FT_OP.RENDER_CURRENT_SLOT) && dv.getUint32(20, true) !== 0) {
     return { ok: false, preAccept: true, code: 1, reason: "reserved_outline_flags" };
+  }
+  if ((op === KWFEX_FT_OP.LOAD_OUTLINE_CHAR || op === KWFEX_FT_OP.LOAD_OUTLINE_GLYPH) &&
+      (dv.getUint32(76, true) & ~OUTLINE_LOAD_FLAGS) !== 0) {
+    return { ok: false, preAccept: true, code: 1, reason: "invalid_outline_load_flags" };
   }
   if (op === KWFEX_FT_OP.CHARMAP_PAGE) {
     const first = dv.getUint32(12, true);
@@ -249,14 +256,24 @@ export function createFtLiveDispatch(exports) {
           rc = exports.m2r_set_transform(p.faceHandle, ...p.transform);
           break;
         case KWFEX_FT_OP.LOAD_OUTLINE_CHAR:
-          /* Publish the unrendered FT_LOAD_DEFAULT outline by character. */
-          rc = exports.m2r_publish_outline_char(
-            p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          /* kerningMode carries load_flags only for the outline load ops. */
+          if (p.kerningMode === 0) {
+            rc = exports.m2r_publish_outline_char(
+              p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          } else {
+            rc = exports.m2r_publish_outline_char_flags(
+              p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot, p.kerningMode);
+          }
           break;
         case KWFEX_FT_OP.LOAD_OUTLINE_GLYPH:
           /* charCode carries a glyph index. */
-          rc = exports.m2r_publish_outline_glyph(
-            p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          if (p.kerningMode === 0) {
+            rc = exports.m2r_publish_outline_glyph(
+              p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          } else {
+            rc = exports.m2r_publish_outline_glyph_flags(
+              p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot, p.kerningMode);
+          }
           break;
         case KWFEX_FT_OP.RENDER_CURRENT_SLOT:
           /* charCode is the expected index of the published outline. */

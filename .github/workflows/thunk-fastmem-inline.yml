@@ -765,6 +765,7 @@ jobs:
             --export=m2r_get_char_index --export=m2r_charmap_page --export=m2r_change_charmap --export=m2r_load_sfnt_table --export=m2r_sfnt_table_info --export=m2r_sfnt_name --export=m2r_sfnt_tables --export=m2r_outline_bitmap --export=m2r_library_info --export=m2r_set_library_property --export=m2r_get_tt_version --export=m2r_winfnt_header --export=m2r_publish_full_x86_glyph --export=m2r_get_kerning \
             --export=m2r_init_library --export=m2r_new_memory_face \
             --export=m2r_load_char_publish --export=m2r_get_family_name_gen \
+            --export=m2r_publish_outline_char_flags --export=m2r_publish_outline_glyph_flags \
             --export=m2r_render_glyph_publish --export=m2r_bench_render_batch \
             --export=m2r_done_face --export=m2r_done_library --export=m2r_publish_new_x86_face --export=m2r_publish_render_char --export=m2r_publish_render_glyph --export=m2r_publish_outline_char --export=m2r_publish_outline_glyph --export=m2r_render_current_slot \
             out/ft_w32/*.o -o out/m2_ft_real_w32.wasm
@@ -790,6 +791,7 @@ jobs:
             --export=m2r_get_char_index --export=m2r_charmap_page --export=m2r_change_charmap --export=m2r_load_sfnt_table --export=m2r_sfnt_table_info --export=m2r_sfnt_name --export=m2r_sfnt_tables --export=m2r_outline_bitmap --export=m2r_library_info --export=m2r_set_library_property --export=m2r_get_tt_version --export=m2r_winfnt_header --export=m2r_publish_full_x86_glyph --export=m2r_get_kerning \
             --export=m2r_init_library --export=m2r_new_memory_face \
             --export=m2r_load_char_publish --export=m2r_get_family_name_gen \
+            --export=m2r_publish_outline_char_flags --export=m2r_publish_outline_glyph_flags \
             --export=m2r_render_glyph_publish --export=m2r_bench_render_batch \
             --export=m2r_done_face --export=m2r_done_library --export=m2r_publish_new_x86_face --export=m2r_publish_render_char --export=m2r_publish_render_glyph --export=m2r_publish_outline_char --export=m2r_publish_outline_glyph --export=m2r_render_current_slot \
             out/ft_w64/*.o -o out/m2_ft_real_w64.wasm
