@@ -275,45 +275,69 @@ static int32_t probe_region(uint64_t va, uint64_t bytes, int access) {
 /* The UP write probe unwinds before a COW mapping changes. While a request
  * is being preflighted, no guest stores or mapping changes can occur. Cache
  * only successful virtual-page permissions, separately for each access. */
-enum { C1_PAGE_CACHE_SLOTS = 16 };
+enum { C1_PAGE_CACHE_RANGES = 4 };
 typedef struct {
-  uint32_t valid;
-  uint64_t tags[C1_PAGE_CACHE_SLOTS];
+  uint64_t first, last;  // Inclusive virtual page numbers.
+} c1_page_range;
+typedef struct {
+  unsigned count, victim;
+  c1_page_range ranges[C1_PAGE_CACHE_RANGES];
 } c1_page_cache;
 typedef struct {
   c1_page_cache dst_write, src_read, dst_read;
 } c1_blend_page_cache;
+
+static void remember_page_range(c1_page_cache *cache, uint64_t first, uint64_t last) {
+  // Merge only overlapping or adjacent authorized ranges. A missing page
+  // must be probed before the ranges on either side can be joined.
+  unsigned i = 0;
+  while (i < cache->count) {
+    c1_page_range r = cache->ranges[i];
+    if (last + 1u < r.first || r.last + 1u < first) {
+      ++i;
+      continue;
+    }
+    if (r.first < first) first = r.first;
+    if (r.last > last) last = r.last;
+    cache->ranges[i] = cache->ranges[--cache->count];
+  }
+  if (cache->count < C1_PAGE_CACHE_RANGES) {
+    cache->ranges[cache->count++] = (c1_page_range){first, last};
+  } else {
+    // Eviction only loses a hit; it cannot authorize an unchecked page.
+    cache->ranges[cache->victim] = (c1_page_range){first, last};
+    cache->victim = (cache->victim + 1u) % C1_PAGE_CACHE_RANGES;
+  }
+}
 
 static int32_t probe_region_cached(uint64_t va, uint64_t bytes, int access,
                                     c1_page_cache *cache) {
   if (!cache || !bytes || va > UINT64_MAX - bytes)
     return probe_region(va, bytes, access);
 
-  // Skip only an authorized prefix. Never probe padding between rows or
-  // infer permissions from a different virtual address or access type.
-  while (bytes) {
+  // Skip only a previously authorized prefix. Ranges are page granular;
+  // padding between rows and other access types never contribute grants.
+  uint64_t end_page = (va + bytes - 1u) / C1_GUEST_PAGE_BYTES;
+  for (;;) {
     uint64_t page = va / C1_GUEST_PAGE_BYTES;
-    unsigned slot = (unsigned)(page % C1_PAGE_CACHE_SLOTS);
-    if (!(cache->valid & (1u << slot)) || cache->tags[slot] != page) break;
-    uint64_t n = C1_GUEST_PAGE_BYTES - (va & (C1_GUEST_PAGE_BYTES - 1u));
-    if (n > bytes) n = bytes;
-    va += n;
-    bytes -= n;
+    unsigned i = 0;
+    while (i < cache->count &&
+           (page < cache->ranges[i].first || page > cache->ranges[i].last)) ++i;
+    if (i == cache->count) break;
+    uint64_t last = cache->ranges[i].last;
+    if (last >= end_page) return 0;
+    // last < end_page, so the next page address cannot overflow.
+    uint64_t next = (last + 1u) * C1_GUEST_PAGE_BYTES;
+    bytes -= next - va;
+    va = next;
   }
-  if (!bytes) return 0;
   int32_t status = probe_region(va, bytes, access);
   if (status != 0) return status;
 
-  // A successful span covers every page. Keep at most the last few pages;
-  // eviction can only cause another checked probe.
+  // The successful span covers every page from first through last.
   uint64_t first = va / C1_GUEST_PAGE_BYTES;
   uint64_t last = (va + bytes - 1u) / C1_GUEST_PAGE_BYTES;
-  if (last - first >= C1_PAGE_CACHE_SLOTS) first = last - C1_PAGE_CACHE_SLOTS + 1u;
-  for (uint64_t page = first; page <= last; ++page) {
-    unsigned slot = (unsigned)(page % C1_PAGE_CACHE_SLOTS);
-    cache->tags[slot] = page;
-    cache->valid |= 1u << slot;
-  }
+  remember_page_range(cache, first, last);
   return 0;
 }
 #define C1_PROBE_REGION(va, bytes, access) probe_region_cached((va), (bytes), (access), cache)
@@ -559,7 +583,8 @@ static __attribute__((noinline)) int32_t blend_preflight_batch(
     const dib_info *dst, int32_t num_rects, const RECT *rects,
     const dib_info *src, const POINT *offset) {
   c1_blend_page_cache cache;
-  cache.dst_write.valid = cache.src_read.valid = cache.dst_read.valid = 0u;
+  cache.dst_write.count = cache.src_read.count = cache.dst_read.count = 0u;
+  cache.dst_write.victim = cache.src_read.victim = cache.dst_read.victim = 0u;
   for (int32_t i = 0; i < num_rects; ++i) {
     int32_t row_bytes, height;
     uint64_t dst_va, src_va;
@@ -827,7 +852,8 @@ int32_t kwfex_c1_atomic_copy_rect_32(const dib_info *dst, const RECT *rect,
 static __attribute__((noinline)) int32_t solid_preflight_batch(
     const dib_info *dst, int32_t num_rects, const RECT *rects, uint32_t and_mask) {
   c1_page_cache write_cache, read_cache;
-  write_cache.valid = read_cache.valid = 0u;
+  write_cache.count = read_cache.count = 0u;
+  write_cache.victim = read_cache.victim = 0u;
   for (int32_t i = 0; i < num_rects; ++i) {
     int32_t row_bytes, height;
     int32_t shape = rect_geometry(&rects[i], &row_bytes, &height);

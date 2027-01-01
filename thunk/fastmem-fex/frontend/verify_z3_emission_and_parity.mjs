@@ -700,45 +700,68 @@ function verifyC1M1Multi(width, layout, baseline, multi) {
   function run(wasm, op, scenario) {
     const host = new GuestMemory(layout, null, { trapOnUnmapped: false });
     const imports = host.imports(true);
+    let firstFault = null;
+    const recordFault = (kind, va) => {
+      firstFault ??= { kind, va: BigInt(va) };
+    };
+    for (const name of ["load_u8", "load_u16", "load_u32", "load_u64"]) {
+      const load = imports.kwfex_guestva[name];
+      imports.kwfex_guestva[name] = (va) => {
+        const entry = host.pages.get(BigInt(va) & ~PAGE_MASK);
+        if (!entry || !entry.readable) recordFault("read", va);
+        return load(va);
+      };
+    }
     imports.kwfex_guestva.check_write = (va) => {
       const entry = host.pages.get(BigInt(va) & ~PAGE_MASK);
-      if (!entry || !entry.writable) return 2;
-      if (entry.codeGuard) return 6;
+      if (!entry || !entry.writable) { recordFault("write", va); return 2; }
+      if (entry.codeGuard) { recordFault("write", va); return 6; }
       host.fillTlb(va, true);
       return 0;
     };
     const instance = new WebAssembly.Instance(new WebAssembly.Module(wasm), imports);
-    const src = 0x99_0000_0000n, dst = 0x99_0001_0000n, rects = 0x99_0002_0000n;
-    const length = 4128 * 2;
+    const src = 0x99_0000_0000n, dst = 0x99_0200_0000n, rects = 0x99_0400_0000n;
+    const long = scenario === "long-range", gap = scenario.startsWith("gap-");
+    const stride = long || gap ? Number(PAGE) : 4128;
+    const height = long ? 40 : gap ? 3 : 2;
+    const surfaceWidth = long || gap ? 1024 : 1032;
+    const length = stride * height;
     const source = scenario === "alias" ? dst : src;
     host.mapRange(dst, length);
     if (scenario === "physical-alias") {
       for (let off = 0n; off < BigInt(length); off += PAGE)
         host.mapAliasPage(src + off, dst + off);
     } else if (source !== dst) host.mapRange(src, length);
-    host.mapRange(rects, 32);
+    const rectCount = gap ? 3 : 2;
+    host.mapRange(rects, rectCount * 16);
     host.writeGuest(dst, Uint8Array.from({ length }, (_, i) => (i * 11 + 93) & 255));
     if (source !== dst && scenario !== "physical-alias")
       host.writeGuest(src, Uint8Array.from({ length }, (_, i) => (i * 29 + 17) & 255));
-    const rectBytes = new Uint8Array(32), rv = new DataView(rectBytes.buffer);
+    const rectBytes = new Uint8Array(rectCount * 16), rv = new DataView(rectBytes.buffer);
     const crossing = ["cow-ro", "code", "unmapped-src", "fault-order"].includes(scenario);
-    const coords = [0, 0, 4, 1, ...(crossing ? [1022, 0, 1028, 1] : [4, 0, 8, 1])];
+    // Pages 0 and 2 are authorized first. Page 1 must still be checked when
+    // the third rectangle reaches it, even if the ranges on either side hit.
+    const coords = gap ? [0, 0, 4, 1, 0, 2, 4, 3, 0, 1, 4, 2] :
+      long ? [0, 0, 4, height, 4, 0, 8, height] :
+      [0, 0, 4, 1, ...(crossing ? [1022, 0, 1028, 1] : [4, 0, 8, 1])];
     coords.forEach((n, i) => rv.setInt32(i * 4, n, true));
     host.writeGuest(rects, rectBytes);
     if (scenario === "cow-ro" || scenario === "fault-order") host.setWritable(dst + PAGE, false);
+    if (scenario === "gap-cow") host.setWritable(dst + PAGE, false);
     if (scenario === "code") host.markCodePage(dst + PAGE);
     if (scenario === "unmapped-src" || scenario === "fault-order") host.pages.delete(src + PAGE);
+    if (scenario === "gap-src" || (scenario === "gap-cow" && op === 3)) host.pages.delete(src + PAGE);
     const view = privateView(instance), request = new DataView(view.buffer, 4096, 192);
     request.setUint32(0, 0x4b504631, true); request.setUint32(4, 1, true);
-    request.setUint32(8, op, true); request.setUint32(16, 2, true);
+    request.setUint32(8, op, true); request.setUint32(16, rectCount, true);
     request.setUint32(28, 13, true); request.setBigUint64(32, rects, true);
     if (op === 1) request.setUint32(40, 0x00ff00ff, true);
     request.setUint32(44, 0x7f31a5c9, true);
     request.setUint8(50, 137); request.setUint8(51, 1);
     const surface = (offset, bits) => {
       request.setBigUint64(offset, bits, true);
-      request.setInt32(offset + 16, 1032, true); request.setInt32(offset + 20, 2, true);
-      request.setInt32(offset + 24, 4128, true); request.setUint32(offset + 28, 32, true);
+      request.setInt32(offset + 16, surfaceWidth, true); request.setInt32(offset + 20, height, true);
+      request.setInt32(offset + 24, stride, true); request.setUint32(offset + 28, 32, true);
       request.setUint8(offset + 52, 16); request.setUint8(offset + 53, 8);
       request.setUint8(offset + 55, 8); request.setUint8(offset + 56, 8);
       request.setUint8(offset + 57, 8);
@@ -747,7 +770,7 @@ function verifyC1M1Multi(width, layout, baseline, multi) {
     instance.exports.kwfex_inline_bind_tlb(host.readBase, host.writeBase, host.tlbValid);
     host.primeRange(dst, length);
     host.primeRange(source, length, { read: true, write: false });
-    host.primeRange(rects, 32, { read: true, write: false });
+    host.primeRange(rects, rectCount * 16, { read: true, write: false });
     const before = host.readGuest(dst, length);
     const stats = instance.exports.kwfex_inline_stats;
     const hits = Number(stats(INLINE_STATS_PAGE_SLICE_HITS));
@@ -756,25 +779,40 @@ function verifyC1M1Multi(width, layout, baseline, multi) {
     const sliceHits = Number(stats(INLINE_STATS_PAGE_SLICE_HITS)) - hits;
     const output = host.readGuest(dst, length);
     instance.exports.kwfex_inline_unbind_tlb();
-    if (crossing) {
+    if (crossing || gap) {
       ensure(returned !== 0 && status !== 0, `M1 ${width} ${scenario}: expected rejection`);
       same(output, before, `M1 ${width} ${scenario}: partial destination write`);
     } else {
       ensure(returned === 0 && status === 0, `M1 ${width} ${scenario}: dispatch failed`);
     }
-    return { returned, status, sliceHits, output };
+    return { returned, status, sliceHits, output, firstFault };
   }
-  for (const op of [1, 3]) for (const scenario of ["same-page", "cow-ro", "code", "unmapped-src", "fault-order", "alias", "physical-alias"]) {
-    if (op === 1 && ["unmapped-src", "fault-order", "alias", "physical-alias"].includes(scenario)) continue;
+  for (const op of [1, 3]) for (const scenario of ["same-page", "cow-ro", "code", "unmapped-src", "fault-order", "alias", "physical-alias", "gap-cow", "gap-src", "long-range"]) {
+    if (op === 1 && ["unmapped-src", "fault-order", "alias", "physical-alias", "gap-src"].includes(scenario)) continue;
     const base = run(baseline, op, scenario), candidate = run(multi, op, scenario);
     ensure(base.returned === candidate.returned && base.status === candidate.status,
            `M1 ${width} op=${op} ${scenario}: status differs from baseline`);
     same(candidate.output, base.output, `M1 ${width} op=${op} ${scenario}: output differs`);
+    assert.deepEqual(candidate.firstFault, base.firstFault,
+                     `M1 ${width} op=${op} ${scenario}: first fault differs`);
+    if (scenario === "gap-cow" || scenario === "gap-src") {
+      const expected = scenario === "gap-cow"
+        ? { kind: "write", va: 0x99_0200_0000n + PAGE }
+        : { kind: "read", va: 0x99_0000_0000n + PAGE };
+      assert.deepEqual(base.firstFault, expected, `M1 ${width} ${scenario}: unexpected first fault`);
+    }
     if (scenario === "same-page")
       ensure(candidate.sliceHits < base.sliceHits,
              `M1 ${width} op=${op}: expected fewer page probes, got ${candidate.sliceHits}/${base.sliceHits}`);
+    if (scenario === "long-range") {
+      // The second rectangle revisits 40 pages, beyond the old 16-page
+      // cache. Count slice probes only; this is not a timing measurement.
+      ensure(base.sliceHits - candidate.sliceHits >= 40,
+             `M1 ${width} op=${op}: expected range reuse, probes=${candidate.sliceHits}/${base.sliceHits}`);
+      console.log(`KWFEX_C1_M1_MULTI_PROBES width=${width} op=${op} pages=40 baseline=${base.sliceHits} multi=${candidate.sliceHits}`);
+    }
   }
-  console.log(`KWFEX_C1_M1_MULTI_PREFLIGHT=PASS width=${width} ops=solid,blend cases=same-page,cow-ro,code,unmapped-src,fault-order,alias,physical-alias baseline_parity=1`);
+  console.log(`KWFEX_C1_M1_MULTI_PREFLIGHT=PASS width=${width} ops=solid,blend cases=same-page,cow-ro,code,unmapped-src,fault-order,alias,physical-alias,gap-cow,gap-src,long-range baseline_parity=1`);
 }
 
 function verifyC1GuestVaAtomics(rawPath) {
