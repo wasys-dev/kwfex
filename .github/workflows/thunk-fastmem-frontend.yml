@@ -577,7 +577,9 @@ jobs:
             cat "$out/wine-auto-hoist-simd.log" >&2
             exit 1
           fi
-          for loop in for.body45 for.body20 for.body122 for.body85; do
+          # simple-loop-unswitch versions these three source loops with `.us`.
+          # Keep checking each source loop family while accepting that LLVM suffix.
+          for loop in for.body45 for.body20.us for.body122.us for.body85.us; do
             if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_8888 loop=$loop " \
               "$out/wine-auto-hoist-simd.log"; then
               echo "LLVM_WINE_AUTO_HOIST_SIMD=FAIL missing blend_rects_8888 loop $loop" >&2
@@ -613,7 +615,8 @@ jobs:
             cat "$out/wine-primitives.ll" >&2
             exit 1
           fi
-          for loop in for.body45 for.body20 for.body122 for.body85; do
+          # The scalar pipeline runs the same unswitched Wine loop forms.
+          for loop in for.body45 for.body20.us for.body122.us for.body85.us; do
             if ! grep -Fq "KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend_rects_8888 loop=$loop " \
               "$out/wine-auto-hoist.log"; then
               echo "LLVM_WINE_BLEND_8888_INNER_LOOPS=FAIL missing hoist for blend_rects_8888/$loop" >&2
