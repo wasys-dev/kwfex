@@ -227,6 +227,17 @@ const Z2_LIVE_VTABLE_M1_C1 = {
 	artifactSha256: "48461bd19725dfe1ed973a9a09605c4b2c66b35674b163868916e3d823277393",
 };
 
+const Z2_DIRECTIONAL = {
+	owner: "Z2", commit: "d7b72905368b599a04367f39212c931ee25aca70", runId: "53113772154", jobId: "164473492847",
+	artifactId: "18391393774", artifactName: "wine-win32u-live-vtable-m1-48888e073deeb5e04ffcf412590a62fc92c293bd",
+	artifactSha256: "355570f379ba69def45bed1f4ea2108f115324e40217052886b6147a52d9002b",
+	directionalSource: {
+		runId: "53113263397", artifact: "guestva-marked-frontend-13f7d97ad015088c8a0824c31a1e67649401e1d7",
+		mergeRef: "13f7d97ad015088c8a0824c31a1e67649401e1d7",
+		sha256: "398ed17af1cf4597e1fe99eae57981603127e20c98405e52fc5e64b48430065a",
+	},
+};
+
 const Z2_GE_LIVE_VTABLE_M1 = {
 	owner: "Z2",
 	commit: "6ff0ab3cea515e2427a18eb374b691020203e66e",
@@ -6187,6 +6198,11 @@ const c1MarkedFrontend = c1FrontendDir ? parseC1MarkedFrontend(c1FrontendDir, c1
 const z2LiveWine = z2LiveWineDir ? parseZ2LiveWine(z2LiveWineDir) : null;
 const z2LiveVtableM1 = z2VtableM1Dir ? parseZ2LiveVtableM1(z2VtableM1Dir) : null;
 const z2LiveVtableC1 = parseZ2LiveVtableM1(z2VtableC1Dir, Z2_LIVE_VTABLE_M1_C1);
+const z2Directional = parseZ2LiveVtableM1(resolve(args.get("--z2-directional-dir")), Z2_DIRECTIONAL, { directional: true });
+for (const row of z2Directional.rows) {
+	console.log("WINE_DIRECTIONAL_QPC " + JSON.stringify({ op: row.op, size: row.size, stock: row.stockQpcMs,
+		control: row.upstreamC1QpcMs, directional: row.directionalQpcMs, speedup: row.directionalSpeedupVsControl }));
+}
 const z2GeLiveVtableM1 = parseZ2GeLiveVtableM1(z2GeVtableM1Dir);
 const z2WineMultiOp = z2MultiOpDir ? parseZ2WineMultiOp(z2MultiOpDir) : null;
 const z2WineMultiOpIntermediate = z2MultiOpIntermediateDir
@@ -6277,6 +6293,7 @@ const report = {
 	z2LiveWine,
 	z2LiveVtableM1,
 	z2LiveVtableC1,
+	z2Directional,
 	z2GeLiveVtableM1,
 	z2WineMultiOp,
 	z2WineMultiOpIntermediate,

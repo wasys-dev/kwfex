@@ -72,6 +72,10 @@ jobs:
           gh api "/repos/wasys-dev/kwfex/actions/jobs/164460324192" \
             --jq 'select(.run_id == 53109525389 and .run_attempt == 1 and .head_sha == "8f01e1cba09ab54532f8afc2fa95c2f8103ff708" and .name == "live-wine-vtable-m1" and .conclusion == "success") | .id' \
             | grep -Fx '164460324192'
+          download_pinned "53113772154" "18391393774" "wine-win32u-live-vtable-m1-48888e073deeb5e04ffcf412590a62fc92c293bd" "sha256:355570f379ba69def45bed1f4ea2108f115324e40217052886b6147a52d9002b" "$RUNNER_TEMP/guestva-pinned-directional"
+          gh api "/repos/wasys-dev/kwfex/actions/jobs/164473492847" \
+            --jq 'select(.run_id == 53113772154 and .run_attempt == 1 and .head_sha == "d7b72905368b599a04367f39212c931ee25aca70" and .name == "live-wine-vtable-m1" and .conclusion == "success") | .id' \
+            | grep -Fx '164473492847'
           download_pinned \
             "52845864349" "18280791247" \
             "fastmem-fex-mm-c37115ba5e157d4e27be8b53678d4a52a2740a6d" \
@@ -556,6 +560,7 @@ jobs:
             --z2-live-wine-dir "$RUNNER_TEMP/guestva-pinned-z2-fair-wine" \
             --z2-vtable-m1-dir "$Z2_VTABLE_M1_PATH" \
             --z2-vtable-c1-dir "$RUNNER_TEMP/guestva-pinned-z2-vtable-c1" \
+            --z2-directional-dir "$RUNNER_TEMP/guestva-pinned-directional" \
             --z2-ge-vtable-m1-dir "$RUNNER_TEMP/guestva-pinned-ge-vtable-m1" \
             --z2-multiop-dir "$RUNNER_TEMP/guestva-pinned-z2-multiop" \
             --z2-multiop-intermediate-dir "$Z2_MULTIOP_INTERMEDIATE_PATH" \
@@ -573,6 +578,9 @@ jobs:
           jq -e '.validationPassed == true' "$RUNNER_TEMP/guestva-compare-report/report.json"
           jq -e '
             .z2LiveVtableC1.status == "live_verified_m1" and
+            .z2Directional.provenance.artifactId == "18391393774" and .z2Directional.vmHalts.count == 5 and
+            .z2Directional.parityCases == 14 and (.z2Directional.rows | length) == 14 and
+            all(.z2Directional.rows[]; .directionalQpcMs > 0 and .upstreamC1QpcMs > 0) and
             .z2LiveVtableC1.liveLinuxIntegration == true and
             .z2LiveVtableC1.provenance.artifactId == "18389014362" and
             .z2LiveVtableC1.upstreamC1M1Status == "live_verified_c1_upstream_primitives_c" and
