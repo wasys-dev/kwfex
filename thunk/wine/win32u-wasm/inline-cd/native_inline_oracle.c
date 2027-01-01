@@ -2373,6 +2373,91 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 65u && req.num_rects == 1u) {
+    /* Exact BGRA32 -> 3-plane I420 oracle (matching convert_bgra32_to_i420_bsc / op 74):
+     *   offset_x=matrix(0=BT.601, 1=BT.709), dst_buf holds Y || U || V,
+     *   dst.red_mask=uv_stride, dst.green_mask=u_base, dst.blue_mask=v_base. */
+    const int w = req.dst.width, h = req.dst.height;
+    const int mat = req.offset_x;
+    const int32_t uv_str = (int32_t)req.dst.red_mask;
+    const uint32_t u_base = req.dst.green_mask;
+    const uint32_t v_base = req.dst.blue_mask;
+    if (w <= 0 || h <= 0 || (w & 1) != 0 || (h & 1) != 0 || (mat != 0 && mat != 1)) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint8_t *dy = dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride;
+        for (int x = 0; x < w; ++x) {
+          const uint32_t p = s32[x];
+          const int32_t b = (int32_t)(p & 0xffu), g = (int32_t)((p >> 8) & 0xffu), r = (int32_t)((p >> 16) & 0xffu);
+          int32_t luma = mat ? (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16)
+                             : (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+          if (luma < 0) { luma = 0; } if (luma > 255) { luma = 255; }
+          dy[x] = (uint8_t)luma;
+        }
+      }
+      for (int uy = 0; uy < (h >> 1); ++uy) {
+        const uint32_t *r0 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)(uy * 2) * req.src.stride);
+        const uint32_t *r1 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)(uy * 2 + 1) * req.src.stride);
+        uint8_t *du = dst_buf + u_base + (ptrdiff_t)uy * uv_str;
+        uint8_t *dv = dst_buf + v_base + (ptrdiff_t)uy * uv_str;
+        for (int ux = 0; ux < (w >> 1); ++ux) {
+          const int x = ux * 2;
+          const uint32_t ps[4] = { r0[x], r0[x + 1], r1[x], r1[x + 1] };
+          uint32_t bs = 0, gs = 0, rs = 0;
+          for (int k = 0; k < 4; ++k) {
+            bs += ps[k] & 0xffu; gs += (ps[k] >> 8) & 0xffu; rs += (ps[k] >> 16) & 0xffu;
+          }
+          const int32_t b = (int32_t)((bs + 2u) >> 2), g = (int32_t)((gs + 2u) >> 2), r = (int32_t)((rs + 2u) >> 2);
+          int32_t u = mat ? (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128)
+                          : (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+          int32_t v = mat ? (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128)
+                          : (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+          if (u < 0) { u = 0; } if (u > 255) { u = 255; }
+          if (v < 0) { v = 0; } if (v > 255) { v = 255; }
+          du[ux] = (uint8_t)u;
+          dv[ux] = (uint8_t)v;
+        }
+      }
+    }
+  }
+  else if (req.variant == 66u && req.num_rects == 1u) {
+    /* Exact Direct2D 8-mode blend oracle (matching blend_modes_d2d_32_bsc / op 75):
+     *   offset_x=mode (0..7), preserves dst alpha byte. */
+    const int w = req.dst.width, h = req.dst.height;
+    const int mode = req.offset_x;
+    if (w <= 0 || h <= 0 || mode < 0 || mode > 7) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t dp = d32[x], sp = s32[x];
+          uint32_t out = dp & 0xff000000u;
+          for (int c = 0; c < 3; ++c) {
+            const int shf = c * 8;
+            const int32_t d = (int32_t)((dp >> shf) & 0xffu);
+            const int32_t s = (int32_t)((sp >> shf) & 0xffu);
+            int32_t r = d;
+            if (mode == 0) { r = d + s; }
+            else if (mode == 1) { r = (d * s + 127) / 255; }
+            else if (mode == 2) { r = 255 - (((255 - d) * (255 - s) + 127) / 255); }
+            else if (mode == 3) { r = d < s ? d : s; }
+            else if (mode == 4) { r = d > s ? d : s; }
+            else if (mode == 5) { r = d > s ? (d - s) : (s - d); }
+            else if (mode == 6) { r = d + s - 2 * ((d * s + 127) / 255); }
+            else { r = d - s; }
+            if (r < 0) { r = 0; }
+            if (r > 255) { r = 255; }
+            out |= ((uint32_t)r << shf);
+          }
+          d32[x] = out;
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
