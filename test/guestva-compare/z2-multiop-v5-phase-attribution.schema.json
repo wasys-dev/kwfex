@@ -7,17 +7,17 @@
   "properties": {
     "schema": { "const": "z2.abi10.live_wine_multiop.summary.v5" },
     "policy": { "const": "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918" },
-    "ops": { "const": 11 },
-    "cases": { "const": 22 },
+    "ops": { "enum": [11, 21, 25] },
+    "cases": { "enum": [22, 42, 50] },
     "rows": {
       "type": "array",
       "minItems": 22,
-      "maxItems": 22,
+      "maxItems": 50,
       "items": {
         "type": "object",
         "required": ["op", "size", "stock_ms", "multi_ms", "speedup", "sha"],
         "properties": {
-          "op": { "enum": ["blend_8888", "blend_32", "solid_32", "copy_rect_32_disjoint", "copy_rect_32_overlap", "rop_xor_32", "stretch_up_32", "gradient_fill_h_32", "gradient_fill_v_32", "blend_565", "blend_555"] },
+          "op": { "enum": ["blend_8888", "blend_32", "solid_32", "copy_rect_32_disjoint", "copy_rect_32_overlap", "rop_xor_32", "stretch_up_32", "gradient_fill_h_32", "gradient_fill_v_32", "blend_565", "blend_555", "blend_stretch_8888", "transparent_blt_32", "gradient_triangle_32", "patblt_invert_32", "transparent_stretch_32", "blend_24", "blend_stretch_32", "patblt_patinvert_32", "rop_and_32", "rop_or_32", "patblt_blackness_32", "patblt_whiteness_32", "solid_16_565", "copy_rect_24_disjoint"] },
           "size": { "enum": ["64x64", "256x256"] },
           "stock_ms": { "type": "number", "exclusiveMinimum": 0 },
           "multi_ms": { "type": "number", "exclusiveMinimum": 0 },
@@ -27,17 +27,10 @@
         "additionalProperties": true
       }
     },
-    "startupPerOp": {
-      "type": "object",
-      "additionalProperties": { "$ref": "#/$defs/perOpRecord" }
-    },
-    "processInitPerOp": {
-      "type": "object",
-      "additionalProperties": { "$ref": "#/$defs/perOpRecord" }
-    },
+    "startupPerOp": { "type": "object", "additionalProperties": { "$ref": "#/$defs/perOpRecord" } },
+    "processInitPerOp": { "type": "object", "additionalProperties": { "$ref": "#/$defs/perOpRecord" } },
     "probePerOp": {
       "type": "object",
-      "required": ["blend_8888", "blend_32", "solid_rects_32", "rop_xor_32", "copy_rect_32", "copy_rect_32_memmove", "stretch_blit_32", "gradient_rect_32", "blend_565", "blend_555"],
       "properties": {
         "blend_8888": { "$ref": "#/$defs/probe136" },
         "blend_32": { "$ref": "#/$defs/probe136" },
@@ -48,19 +41,63 @@
         "stretch_blit_32": { "$ref": "#/$defs/probe136" },
         "gradient_rect_32": { "$ref": "#/$defs/probe272" },
         "blend_565": { "$ref": "#/$defs/probe136" },
-        "blend_555": { "$ref": "#/$defs/probe136" }
+        "blend_555": { "$ref": "#/$defs/probe136" },
+        "blend_stretch_8888": { "$ref": "#/$defs/probe136" },
+        "transparent_blt_32": { "$ref": "#/$defs/probe136" },
+        "gradient_triangle_32": { "$ref": "#/$defs/probe136" },
+        "patblt_invert_32": { "$ref": "#/$defs/probe136" },
+        "transparent_stretch_32": { "$ref": "#/$defs/probe136" },
+        "blend_24": { "$ref": "#/$defs/probe136" },
+        "blend_stretch_32": { "$ref": "#/$defs/probe136" },
+        "patblt_patinvert_32": { "$ref": "#/$defs/probe136" },
+        "rop_and_32": { "$ref": "#/$defs/probe136" },
+        "rop_or_32": { "$ref": "#/$defs/probe136" },
+        "patblt_blackness_32": { "$ref": "#/$defs/probe136" },
+        "patblt_whiteness_32": { "$ref": "#/$defs/probe136" },
+        "solid_16": { "$ref": "#/$defs/probe136" },
+        "copy_rect_24": { "$ref": "#/$defs/probe136" }
       },
       "additionalProperties": false
     },
     "peStats": {
       "type": "object",
       "required": ["copyRect32Sizes"],
-      "properties": {
-        "copyRect32Sizes": { "$ref": "#/$defs/copyRect32Sizes" }
-      },
+      "properties": { "copyRect32Sizes": { "$ref": "#/$defs/copyRect32Sizes" } },
       "additionalProperties": true
     }
   },
+  "allOf": [
+    {
+      "if": { "properties": { "ops": { "const": 11 } }, "required": ["ops"] },
+      "then": {
+        "properties": {
+          "cases": { "const": 22 },
+          "rows": { "minItems": 22, "maxItems": 22 },
+          "probePerOp": { "required": ["blend_8888", "blend_32", "solid_rects_32", "rop_xor_32", "copy_rect_32", "copy_rect_32_memmove", "stretch_blit_32", "gradient_rect_32", "blend_565", "blend_555"] }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "ops": { "const": 21 } }, "required": ["ops"] },
+      "then": {
+        "properties": {
+          "cases": { "const": 42 },
+          "rows": { "minItems": 42, "maxItems": 42 },
+          "probePerOp": { "required": ["blend_8888", "blend_32", "solid_rects_32", "rop_xor_32", "copy_rect_32", "copy_rect_32_memmove", "stretch_blit_32", "gradient_rect_32", "blend_565", "blend_555", "blend_stretch_8888", "transparent_blt_32", "gradient_triangle_32", "patblt_invert_32", "transparent_stretch_32", "blend_24", "blend_stretch_32", "patblt_patinvert_32", "rop_and_32", "rop_or_32"] }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "ops": { "const": 25 } }, "required": ["ops"] },
+      "then": {
+        "properties": {
+          "cases": { "const": 50 },
+          "rows": { "minItems": 50, "maxItems": 50 },
+          "probePerOp": { "required": ["blend_8888", "blend_32", "solid_rects_32", "rop_xor_32", "copy_rect_32", "copy_rect_32_memmove", "stretch_blit_32", "gradient_rect_32", "blend_565", "blend_555", "blend_stretch_8888", "transparent_blt_32", "gradient_triangle_32", "patblt_invert_32", "transparent_stretch_32", "blend_24", "blend_stretch_32", "patblt_patinvert_32", "rop_and_32", "rop_or_32", "patblt_blackness_32", "patblt_whiteness_32", "solid_16", "copy_rect_24"] }
+        }
+      }
+    }
+  ],
   "$defs": {
     "perOpRecord": {
       "type": "object",
@@ -83,10 +120,7 @@
     "copyRect32Sizes": {
       "type": "object",
       "required": ["64x64", "256x256"],
-      "properties": {
-        "64x64": { "const": 136 },
-        "256x256": { "const": 136 }
-      },
+      "properties": { "64x64": { "const": 136 }, "256x256": { "const": 136 } },
       "additionalProperties": false
     }
   },

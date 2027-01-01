@@ -86,14 +86,19 @@ jobs:
             "sha256:941e325eda45ece6a4087b7aa5ba5eff8402eaca0362bcbd3cacac2d3bf21c2f" \
             "$RUNNER_TEMP/guestva-pinned-z2-fair-wine"
           download_pinned \
-            "53039058003" "18359593875" \
-            "wine-win32u-live-multiop-7d09eb6c917c75784a2b88899985f4d621c36572" \
-            "sha256:9b07232fdfc7ba84393b992c81a8fba35a35cd7db053f7f5932e803fc6496607" \
+            "53067084917" "18372567123" \
+            "wine-win32u-live-multiop-5e1a212a474bd4a4e1d27cb41d520b2346a8dd35" \
+            "sha256:d65d80585dfa3cdcde61eb95057c3d39c88a4f25320251ae98c0ed78c39b46df" \
             "$RUNNER_TEMP/guestva-pinned-z2-multiop"
           download_pinned \
-            "53047843092" "18364480419" \
-            "wine-win32u-inline-cd-df78ab04d8d848ea047ad7fdfebb8cc9be5b5893" \
-            "sha256:f687e8be2eb74720a9d53b073fd5dbea75c32fcc0a1f5064200f2a703d2384bf" \
+            "53063609572" "18370169450" \
+            "wine-win32u-live-multiop-96d7bbb04d14a67c666fbfef616cf9502482e332" \
+            "sha256:9aee3f4d5284b595f0f7f421b8c2df2cc99184bf9bb310a1b7bd6764398d447e" \
+            "$RUNNER_TEMP/guestva-pinned-z2-multiop-small-rect-reference"
+          download_pinned \
+            "53068113515" "18371778332" \
+            "wine-win32u-inline-cd-6a02296caf78ca24bd8a0bde230938892d1dc514" \
+            "sha256:25543717d2f83c9427300ffd0725d7740112dce281195aadf1268cebb226e46b" \
             "$RUNNER_TEMP/guestva-pinned-h3-ceiling"
           download_pinned \
             "53039058003" "18360682914" \
@@ -101,9 +106,9 @@ jobs:
             "sha256:3f7e886ec8452dad5ddafb5fec607240261611e65f3f1139a178c616fa54545d" \
             "$RUNNER_TEMP/guestva-pinned-proton-ge"
           download_pinned \
-            "53048286342" "18363134129" \
-            "thunk-fastmem-inline-09a58a91d0d0641c5f5cdad6473f537f0b9cba01" \
-            "sha256:581e74bc10afb0647d103dbc2917df1b87ea83fd5f431c4a7a6fefd4a742d564" \
+            "53067337247" "18371957063" \
+            "thunk-fastmem-inline-789dac370ea2e5dee19d7d620560fee47c1f6efb" \
+            "sha256:3634f813b6cb37c12aaa7a32248f249d0770fc42a68e50c3d3f26761b0b26332" \
             "$RUNNER_TEMP/guestva-pinned-z3-group-e"
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18358149315" \
             --jq 'select(.size_in_bytes == 757056 and .digest == "sha256:990ac93e45f69bcc25bafbc326daf23deec96d41ee5d3c68dc86b009b736146b" and .workflow_run.id == 53037290213 and .workflow_run.head_sha == "f6ac91e3573f0a993d366b8085c012bc1a03a3b5") | .id' \
@@ -111,21 +116,24 @@ jobs:
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18325125439" \
             --jq 'select(.size_in_bytes == 45142 and .workflow_run.head_sha == "5ea4a89b25cddbc7883ca3e2d15605b8ad2c2f3e") | .id' \
             | grep -Fx '18325125439'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18359593875" \
-            --jq 'select(.size_in_bytes == 15345 and .digest == "sha256:9b07232fdfc7ba84393b992c81a8fba35a35cd7db053f7f5932e803fc6496607" and .workflow_run.id == 53039058003 and .workflow_run.head_sha == "fbf6b0cf15082f7d71309bac9346d7afd923b02f") | .id' \
-            | grep -Fx '18359593875'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18364480419" \
-            --jq 'select(.size_in_bytes == 919177 and .digest == "sha256:f687e8be2eb74720a9d53b073fd5dbea75c32fcc0a1f5064200f2a703d2384bf" and .workflow_run.id == 53047843092 and .workflow_run.head_sha == "829f7cddc804e64d2129d448351907e03389c96c") | .id' \
-            | grep -Fx '18364480419'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18372567123" \
+            --jq 'select(.size_in_bytes == 20191 and .digest == "sha256:d65d80585dfa3cdcde61eb95057c3d39c88a4f25320251ae98c0ed78c39b46df" and .workflow_run.id == 53067084917 and .workflow_run.head_sha == "46738e9a8b2aeced5d974d241b91beeb61d5f141") | .id' \
+            | grep -Fx '18372567123'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18370169450" \
+            --jq 'select(.size_in_bytes == 18628 and .digest == "sha256:9aee3f4d5284b595f0f7f421b8c2df2cc99184bf9bb310a1b7bd6764398d447e" and .workflow_run.id == 53063609572 and .workflow_run.head_sha == "ca4f329e321656d90f75a47bb0f2b58c4fcde1cb") | .id' \
+            | grep -Fx '18370169450'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18371778332" \
+            --jq 'select(.size_in_bytes == 1131833 and .digest == "sha256:25543717d2f83c9427300ffd0725d7740112dce281195aadf1268cebb226e46b" and .workflow_run.id == 53068113515 and .workflow_run.head_sha == "6af3ed2b42ce0e84bdfe12c877623365078505a1") | .id' \
+            | grep -Fx '18371778332'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18360538357" \
             --jq 'select(.size_in_bytes == 16332650 and .digest == "sha256:f62c20571a618d6f575d385b2b60b496c244e31e6bf4dde23645419dc1c677fb" and .workflow_run.id == 53039056673 and .workflow_run.head_sha == "649efd44d8b16d01bc47c98b3bc077574671b28a") | .id' \
             | grep -Fx '18360538357'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18361553540" \
             --jq 'select(.size_in_bytes == 71532 and .digest == "sha256:941e325eda45ece6a4087b7aa5ba5eff8402eaca0362bcbd3cacac2d3bf21c2f" and .workflow_run.id == 53039058003 and .workflow_run.head_sha == "fbf6b0cf15082f7d71309bac9346d7afd923b02f") | .id' \
             | grep -Fx '18361553540'
-          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18363134129" \
-            --jq 'select(.size_in_bytes == 351089 and .digest == "sha256:581e74bc10afb0647d103dbc2917df1b87ea83fd5f431c4a7a6fefd4a742d564" and .workflow_run.id == 53048286342 and .workflow_run.head_sha == "2bf54b537b8111a434b3b02eb2e298c22abaf045") | .id' \
-            | grep -Fx '18363134129'
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18371957063" \
+            --jq 'select(.size_in_bytes == 459190 and .digest == "sha256:3634f813b6cb37c12aaa7a32248f249d0770fc42a68e50c3d3f26761b0b26332" and .workflow_run.id == 53067337247 and .workflow_run.head_sha == "18d2d8c619c83917ea29fe7dc2f5b2808f36c119") | .id' \
+            | grep -Fx '18371957063'
           gh api "/repos/wasys-dev/kwfex/actions/artifacts/18360682914" \
             --jq 'select(.size_in_bytes == 15565 and .digest == "sha256:3f7e886ec8452dad5ddafb5fec607240261611e65f3f1139a178c616fa54545d" and .workflow_run.id == 53039058003 and .workflow_run.head_sha == "fbf6b0cf15082f7d71309bac9346d7afd923b02f") | .id' \
             | grep -Fx '18360682914'
@@ -161,10 +169,10 @@ jobs:
           [[ "$(sha256sum "${h3_dispatch_manifests[0]}" | awk '{print $1}')" == "1e6d4c7e4e3dfc4a0bfe96b10bfb2709977388a6cc9666153037f9da16b86b20" ]]
           echo "H3_MULTISIZE_PATH=${h3_reports[0]}" >> "$GITHUB_ENV"
           {
-            gh run view 53047843092 --repo wasys-dev/kwfex --job 164262706734 --log \
+            gh run view 53068113515 --repo wasys-dev/kwfex --job 164328961398 --log \
               | grep -E 'H3_CENTURY_100_EXPORTS_CHECK=PASS|H3_WINE_UI_HUD_FRAME=PASS|H3_UPSTREAM_DIBDRV_DIFF=PASS|H3_WINE_STRESS_60FPS_COW_RESUME=PASS' \
               | sed -nE 's/^.*Z (H3_CENTURY_100_EXPORTS_CHECK=PASS.*|H3_WINE_UI_HUD_FRAME=PASS.*|H3_UPSTREAM_DIBDRV_DIFF=PASS.*|H3_WINE_STRESS_60FPS_COW_RESUME=PASS.*)$/\1/p'
-            gh run view 53047843092 --repo wasys-dev/kwfex --job 164262706695 --log \
+            gh run view 53068113515 --repo wasys-dev/kwfex --job 164328960885 --log \
               | grep -F 'H3_PROTON_DIBDRV_DIFF=PASS' \
               | sed -nE 's/^.*Z (H3_PROTON_DIBDRV_DIFF=PASS.*)$/\1/p' \
               | sort -u
@@ -178,23 +186,23 @@ jobs:
           mapfile -t z3_group_e_headers < <(find "$RUNNER_TEMP/guestva-pinned-z3-group-e" -type f -name kwfex_guestva_group_e.h -print)
           [[ "${#z3_group_e_headers[@]}" -eq 1 ]]
           test -s "${z3_group_e_headers[0]}"
-          gh run view 53048286342 --repo wasys-dev/kwfex --job 164264153568 --log \
+          gh run view 53067337247 --repo wasys-dev/kwfex --job 164326442091 --log \
             | grep -F 'PASS [Z3_REAL_LIBS_SUITE]' \
             | sed -nE 's/^.*Z (PASS \[Z3_REAL_LIBS_SUITE\].*)$/\1/p' \
             > "$RUNNER_TEMP/z3-real-libs-suite-marker.txt"
           [[ "$(wc -l < "$RUNNER_TEMP/z3-real-libs-suite-marker.txt")" -eq 1 ]]
           echo "Z3_REAL_LIBS_SUMMARY_LOG=$RUNNER_TEMP/z3-real-libs-suite-marker.txt" >> "$GITHUB_ENV"
-          gh run view 53048286342 --repo wasys-dev/kwfex --job 164264153568 --log \
+          gh run view 53067337247 --repo wasys-dev/kwfex --job 164326442091 --log \
             | grep -F 'PASS [Z3_CROSSPAGE_WRITE_ATOMICITY_CHECK]' \
             | sed -nE 's/^.*Z (PASS \[Z3_CROSSPAGE_WRITE_ATOMICITY_CHECK\].*)$/\1/p' \
             > "$RUNNER_TEMP/z3-crosspage-write-atomicity-marker.txt"
           [[ "$(wc -l < "$RUNNER_TEMP/z3-crosspage-write-atomicity-marker.txt")" -eq 1 ]]
           echo "Z3_CROSSPAGE_WRITE_ATOMICITY_LOG=$RUNNER_TEMP/z3-crosspage-write-atomicity-marker.txt" >> "$GITHUB_ENV"
-          gh run view 53048286342 --repo wasys-dev/kwfex --job 164264153568 --log \
+          gh run view 53067337247 --repo wasys-dev/kwfex --job 164326442091 --log \
             | grep -E 'PASS \[Z3_(DEFLATE_RAY_BLAKE2|PNG_LTO_BTREE_MERKLE|SAFEPOINT_CANCEL_RESUME|POLY1305_XXH64_SKIN|LZ4_AABB_SHA512|RADIX_RLE_HMAC|VIDEO_LTO_AES_HIST|AUDIO_LTO_BASE64|BULK_BACKING_SHA3_BILINEAR_LTO|NARROW_STORE_BLAKE3_HMAC_PIXFMT_LTO|XCHACHA20_BC4_BWT_LTO|BC5_VP8L_RANGECODER_LTO|SIPHASH_FLAC_SOBEL_LTO|SHA384_MP3SUBBAND_LZMA_LTO|H264DEBLOCK_SHA1_DEFLATE_LTO|BC7_ARGON2_HKDF_AES256_LTO)_CHECK\]' \
             | sed -nE 's/^.*Z (PASS \[Z3_[A-Z0-9_]+_CHECK\].*)$/\1/p' \
             > "$RUNNER_TEMP/z3-additional-suite-markers.txt"
-          [[ "$(wc -l < "$RUNNER_TEMP/z3-additional-suite-markers.txt")" -eq 16 ]]
+          [[ "$(wc -l < "$RUNNER_TEMP/z3-additional-suite-markers.txt")" -eq 19 ]]
           echo "Z3_ADDITIONAL_SUITE_MARKERS_LOG=$RUNNER_TEMP/z3-additional-suite-markers.txt" >> "$GITHUB_ENV"
           gh run view 53037290213 --repo wasys-dev/kwfex --job 164227966682 --log \
             | grep -E 'KWFEX_C1_(ATOMIC_WINE_PREFLIGHT(_SPANS)?|WINE_AC_SRC_ALPHA|GENERIC_MIT_LIBS_AUTO_HOIST)=PASS' \
@@ -213,6 +221,10 @@ jobs:
           else
             echo "Z2_MULTIOP_PHASE_PATH=" >> "$GITHUB_ENV"
           fi
+          mapfile -t z2_multiop_reference_summaries < <(find "$RUNNER_TEMP/guestva-pinned-z2-multiop-small-rect-reference" -type f -name live-wine-multiop-summary.json -print)
+          [[ "${#z2_multiop_reference_summaries[@]}" -eq 1 ]]
+          test -s "${z2_multiop_reference_summaries[0]}"
+          echo "Z2_MULTIOP_REFERENCE_PATH=$RUNNER_TEMP/guestva-pinned-z2-multiop-small-rect-reference" >> "$GITHUB_ENV"
           mapfile -t z2_trace_on_summaries < <(find "$RUNNER_TEMP/guestva-quarantined-z2-trace-on" -type f -name live-wine-inline-d-summary.json -print)
           [[ "${#z2_trace_on_summaries[@]}" -eq 1 ]]
           test -s "${z2_trace_on_summaries[0]}"
@@ -347,13 +359,16 @@ jobs:
           jq -e '
             ."$schema" == "https://json-schema.org/draft/2020-12/schema" and
             .properties.schema.const == "z2.abi10.live_wine_multiop.summary.v5" and
-            .properties.ops.const == 11 and .properties.cases.const == 22 and
+            .properties.ops.enum == [11, 21, 25] and .properties.cases.enum == [22, 42, 50] and
             (.required | index("rows") != null) and
-            .properties.rows.minItems == 22 and .properties.rows.maxItems == 22 and
+            .properties.rows.minItems == 22 and .properties.rows.maxItems == 50 and
             .properties.startupPerOp.type == "object" and
             .properties.processInitPerOp.type == "object" and
             (.required | index("peStats") != null) and
-            .properties.probePerOp.required == ["blend_8888", "blend_32", "solid_rects_32", "rop_xor_32", "copy_rect_32", "copy_rect_32_memmove", "stretch_blit_32", "gradient_rect_32", "blend_565", "blend_555"] and
+            (.allOf | length) == 3 and
+            .allOf[0].then.properties.cases.const == 22 and
+            .allOf[1].then.properties.cases.const == 42 and
+            .allOf[2].then.properties.cases.const == 50 and
             .properties.probePerOp.additionalProperties == false and
             .properties.probePerOp.properties.blend_8888."$ref" == "#/$defs/probe136" and
             .properties.probePerOp.properties.blend_32."$ref" == "#/$defs/probe136" and
@@ -365,6 +380,20 @@ jobs:
             .properties.probePerOp.properties.gradient_rect_32."$ref" == "#/$defs/probe272" and
             .properties.probePerOp.properties.blend_565."$ref" == "#/$defs/probe136" and
             .properties.probePerOp.properties.blend_555."$ref" == "#/$defs/probe136" and
+            .properties.probePerOp.properties.blend_stretch_8888."$ref" == "#/$defs/probe136" and
+            .properties.probePerOp.properties.transparent_blt_32."$ref" == "#/$defs/probe136" and
+            .properties.probePerOp.properties.gradient_triangle_32."$ref" == "#/$defs/probe136" and
+            .properties.probePerOp.properties.patblt_invert_32."$ref" == "#/$defs/probe136" and
+            .properties.probePerOp.properties.transparent_stretch_32."$ref" == "#/$defs/probe136" and
+            .properties.probePerOp.properties.blend_24."$ref" == "#/$defs/probe136" and
+            .properties.probePerOp.properties.blend_stretch_32."$ref" == "#/$defs/probe136" and
+            .properties.probePerOp.properties.patblt_patinvert_32."$ref" == "#/$defs/probe136" and
+            .properties.probePerOp.properties.rop_and_32."$ref" == "#/$defs/probe136" and
+            .properties.probePerOp.properties.rop_or_32."$ref" == "#/$defs/probe136" and
+            .properties.probePerOp.properties.patblt_blackness_32."$ref" == "#/$defs/probe136" and
+            .properties.probePerOp.properties.patblt_whiteness_32."$ref" == "#/$defs/probe136" and
+            .properties.probePerOp.properties.solid_16."$ref" == "#/$defs/probe136" and
+            .properties.probePerOp.properties.copy_rect_24."$ref" == "#/$defs/probe136" and
             .properties.peStats.required == ["copyRect32Sizes"] and
             .properties.peStats.properties.copyRect32Sizes."$ref" == "#/$defs/copyRect32Sizes" and
             ."$defs".probe136.properties.commits.const == 136 and
@@ -410,6 +439,7 @@ jobs:
             --c1-atomic-preflight-log "$C1_ATOMIC_PREFLIGHT_LOG" \
             --z2-live-wine-dir "$RUNNER_TEMP/guestva-pinned-z2-fair-wine" \
             --z2-multiop-dir "$RUNNER_TEMP/guestva-pinned-z2-multiop" \
+            --z2-multiop-reference-dir "$Z2_MULTIOP_REFERENCE_PATH" \
             --z2-proton-dir "$RUNNER_TEMP/guestva-pinned-proton-ge" \
             --z2-trace-on-dir "$RUNNER_TEMP/guestva-quarantined-z2-trace-on" \
             --h3-multisize-dir "$RUNNER_TEMP/guestva-pinned-h3-ceiling" \
@@ -437,12 +467,53 @@ jobs:
             .c1AtomicWinePreflight.genericMitLibs.imports == 12 and
             .c1AtomicWinePreflight.genericMitLibs.cowCodeAliasExact == 1 and
             .h3CenturyUiEvidence.liveLinuxIntegration == false and
-            .h3CenturyUiEvidence.upstreamDibdrvDiff.checksUp64 == 660 and
-            .h3CenturyUiEvidence.upstreamDibdrvDiff.checksUp32 == 660 and
+            .h3CenturyUiEvidence.upstreamDibdrvDiff.checksUp64 == 2605 and
+            .h3CenturyUiEvidence.upstreamDibdrvDiff.checksUp32 == 2605 and
             .h3CenturyUiEvidence.upstreamDibdrvDiff.misses == 0 and
             .h3CenturyUiEvidence.upstreamDibdrvDiff.bytesMutated == 0 and
-            .h3CenturyUiEvidence.protonDibdrvDiff.checks == 175 and
+            .h3CenturyUiEvidence.protonDibdrvDiff.checks == 625 and
             .h3CenturyUiEvidence.protonDibdrvDiff.imports == 0
+          ' "$RUNNER_TEMP/guestva-compare-report/report.json"
+          jq -e '
+            .z2WineMultiOp.liveLinuxIntegration == true and
+            .z2WineMultiOp.artifactId == "18372567123" and
+            .z2WineMultiOp.operationCount == 25 and
+            .z2WineMultiOp.parityCases == 50 and
+            .z2WineMultiOpReference.artifactId == "18370169450" and
+            .z2SmallRectRegression.schema == "c3.z2-small-rect-regression.v1" and
+            .z2SmallRectRegression.liveLinuxIntegration == true and
+            .z2SmallRectRegression.sharedOperationCount == 21 and
+            .z2SmallRectRegression.currentOperationCount == 25 and
+            .z2SmallRectRegression.comparisonOperationCount == 21 and
+            .z2SmallRectRegression.outputDigestMatchesAcrossSnapshotsCount == 21 and
+            .z2SmallRectRegression.priorSlowerOperationCount == 7 and
+            .z2SmallRectRegression.currentSlowerOperationCount == 3 and
+            .z2SmallRectRegression.currentOnlyOperationCount == 4 and
+            .z2SmallRectRegression.currentOnlySlowerOperationCount == 4 and
+            .z2SmallRectRegression.crossRunPoolingAllowed == false and
+            ((.z2SmallRectRegression.priorSlowerOperations | index("copy_rect_32_overlap")) != null) and
+            ((.z2SmallRectRegression.priorSlowerOperations | index("rop_or_32")) != null) and
+            .matchedStageCostAblation.schema == "c3.matched-stage-cost-ablation.v1" and
+            .matchedStageCostAblation.stageWindows.repeatedProbe.traceInTimedLoop == false and
+            .matchedStageCostAblation.stageWindows.repeatedProbe.startupTieringSeparated == true and
+            .matchedStageCostAblation.stageWindows.repeatedProbe.aggregateSampleCountPerSizeAndArm == 1 and
+            (.matchedStageCostAblation.stageWindows.repeatedProbe.armsAndSizes | length) == 2 and
+            ([.matchedStageCostAblation.stageWindows.repeatedProbe.armsAndSizes[].sameImmutableInputIdentityProven] | all(. == false)) and
+            ([.matchedStageCostAblation.stageWindows.repeatedProbe.armsAndSizes[].samePEScenarioDefinition] | all(. == true)) and
+            .matchedStageCostAblation.stageWindows.peSmoke.stockArmDispatchTiming == "not_emitted" and
+            .matchedStageCostAblation.counterWindows.fairWineRepeat.pixelStagingBytes == null and
+            .matchedStageCostAblation.counterWindows.fairWineRepeat.metadataCopyBytes == null and
+            .matchedStageCostAblation.structuralAblation.rowCoalescing.pages == 64 and
+            .matchedStageCostAblation.structuralAblation.rowCoalescing.bytes == 262144 and
+            .matchedStageCostAblation.structuralAblation.rowCoalescing.scalarHits == 8 and
+            .matchedStageCostAblation.structuralAblation.rowCoalescing.simdHits == 8 and
+            .matchedStageCostAblation.structuralAblation.rowCoalescing.misses == 0 and
+            .matchedStageCostAblation.structuralAblation.rowCoalescing.exactSha256 == true and
+            .matchedStageCostAblation.structuralAblation.rowCoalescing.warmZeroCCalls == true and
+            .matchedStageCostAblation.provenance.c1StructuralArtifactMatchesEmbeddedLiveModule == false and
+            .matchedStageCostAblation.provenance.h3StructuralArtifactMatchesEmbeddedLiveModule == false and
+            .matchedStageCostAblation.structuralAblation.rowCoalescing.liveLinuxIntegration == false and
+            .matchedStageCostAblation.structuralAblation.packedChannelSimd.h3ManualSimd.liveLinuxIntegration == false
           ' "$RUNNER_TEMP/guestva-compare-report/report.json"
           jq -r '
             "# GuestVA comparison",
@@ -464,6 +535,24 @@ jobs:
             "| --- | --- | ---: | ---: | ---: | --- |",
             (.z2WineMultiOp.rows[] | "| \(.op) | \(.size) | \(.stockQpcMs) | \(.optimizedQpcMs) | \(.stockOverOptimizedRatio)x | \(.sha256) |"),
             "The \(.z2WineMultiOp.parityCases) rows cover \(.z2WineMultiOp.operationCount) GDI operations at 64x64 and 256x256. A ratio below 1 means the optimized multi-op arm took longer for that row; this is not full-game FPS.",
+            "64x64 regression snapshots: \(.z2SmallRectRegression.comparisonOperationCount) shared operations; reference slower=\(.z2SmallRectRegression.priorSlowerOperationCount)/\(.z2SmallRectRegression.comparisonOperationCount) (\(.z2SmallRectRegression.priorSlowerOperations | join(", "))); current slower on the same shared set=\(.z2SmallRectRegression.currentSlowerOperationCount)/\(.z2SmallRectRegression.comparisonOperationCount) (\(.z2SmallRectRegression.currentSlowerOperations | join(", "))); current-only=\(.z2SmallRectRegression.currentOnlyOperationCount), slower=\(.z2SmallRectRegression.currentOnlySlowerOperationCount) (\(.z2SmallRectRegression.currentOnlySlowerOperations | join(", "))). Output digests match across snapshots for \(.z2SmallRectRegression.outputDigestMatchesAcrossSnapshotsCount)/\(.z2SmallRectRegression.comparisonOperationCount) shared rows, but input bytes are not proven identical. Each artifact contributes one paired observation per operation; producer revisions are not pooled as independent repeats.",
+            "| 64x64 operation | Reference stock/optimized ms | Reference ratio | Current stock/optimized ms | Current ratio | Output digest matches |",
+            "| --- | ---: | ---: | ---: | ---: | --- |",
+            (.z2SmallRectRegression.perOperation[] | "| \(.op) | \(.prior.stockQpcMs)/\(.prior.optimizedQpcMs) | \(.prior.stockOverOptimizedRatio)x | \(.current.stockQpcMs)/\(.current.optimizedQpcMs) | \(.current.stockOverOptimizedRatio)x | \(.outputDigestMatchesAcrossSnapshots) |"),
+            "Matched live same-run stage timing: artifact \(.matchedStageCostAblation.provenance.z2ArtifactId), run \(.matchedStageCostAblation.provenance.z2RunId); one PE workload definition and byte-exact output digest parity across stock/manual/automatic arms, but no input digest was emitted. Startup/tiering is separate; each QPC row is one aggregate over 64 timed calls after four warmups per size. No whole-game FPS claim.",
+            "| Size | Arm | Producer classification | QPC ms | Stock/arm | Sample design | Output SHA-256 |",
+            "| --- | --- | --- | ---: | ---: | --- | --- |",
+            (.matchedStageCostAblation.stageWindows.repeatedProbe.armsAndSizes[] as $size | $size.arms[] | "| \($size.size) | \(.id) | \(.producer) | \(.qpcMs) | \(.qpcToStockRatio)x | one 64-call aggregate | \(.outputSha256) |"),
+            "PE dispatch stage is separate. Stock PE dispatch timing was not emitted. Manual SIMD and LLVM-auto SIMD each use five observed PE calls; primary versus checked Mode C fallback commits remain explicit:",
+            (.matchedStageCostAblation.stageWindows.peSmoke.arms[] | "| \(.arm) | \(.implementationClass) | \(.totalDispatchMs) ms | attempts=\(.dispatchAttempts) commits=\(.wasmBlendCommits) primary/fallback=\(.primaryCommits)/\(.checkedModeCFallbackCommits) x86Fallback=\(.x86FallbackCalls) codeFlagViolations=\(.codeFlagDirectWriteViolations) |"),
+            "Counter windows are separate from the per-size QPC rows. Repeat counters cover both sizes, eight warmups, and 128 timed calls; multi-op counters cover the aggregate probe phase, including warmups. No exact per-size timed-only counter join is claimed:",
+            "Fair-repeat counter arms: \(.matchedStageCostAblation.counterWindows.fairWineRepeat.perArmAcrossBothSizes | tojson)",
+            "Multi-op counter window: \(.matchedStageCostAblation.counterWindows.z2MultiOpProbe | tojson)",
+            "C1 row coalescing and C1 packed-channel LLVM auto-SIMD are structural-only `v8_mock_tlb_only` with the same exact-SHA and warm-zero-C guard contract. H3 manual-SIMD is separate structural evidence with its own parity, lane-op, DIBDRV, and COW guards. Cross-artifact input/guard identity is not proven, and these medians are not cross-artifact timing pairs:",
+            "C1 coalescing: \(.matchedStageCostAblation.structuralAblation.rowCoalescing | tojson)",
+            "C1 automatic SIMD: \(.matchedStageCostAblation.structuralAblation.packedChannelSimd.c1LlvmAutoSimd.rows | tojson)",
+            "H3 manual SIMD: \(.matchedStageCostAblation.structuralAblation.packedChannelSimd.h3ManualSimd.rows | tojson)",
+            "Structural C1/H3 fault and parity guard summaries: \(.matchedStageCostAblation.structuralAblation.faultOutcomes | tojson)",
             "Live Wine implementation classes remain separate: manual SIMD=z3e_v128; LLVM-auto scalar=e_auto; LLVM-auto SIMD=e_auto_simd",
             "GE-Proton Mode D accepted: \(.liveProtonModeD), evidence=\(.z2ProtonModeD.evidenceStatus), mode=\(.z2ProtonModeD.mode), scope=\(.z2ProtonModeD.comparisonScope), implementation=\(.z2ProtonModeD.implementationClass)",
             "GE-Proton split-copy counters: pixelStagingBytes=\(.z2ProtonModeD.pixelStagingBytes), metadataCopyBytes=\(.z2ProtonModeD.metadataCopyBytes), granularity=\(.z2ProtonModeD.counterGranularity), zeroCopyClaimRejected=\(.z2ProtonModeD.zeroCopyClaimRejected), legacyAggregateCopiedBytes=\(.z2ProtonModeD.reportedAggregateCopiedBytes // "not emitted")",
