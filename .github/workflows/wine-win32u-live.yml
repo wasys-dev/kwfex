@@ -2344,8 +2344,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api repos/wasys-dev/kwfex/actions/artifacts/18401922929/zip > inputs/driver.zip
-          echo 'ad8b51d2638296deedd124958f2d124e40d3bcbdde4da571c9f2a2e4ea5ceb26  inputs/driver.zip' | sha256sum -c -
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18402717709/zip > inputs/driver.zip
+          echo 'a011b0307ac69e08532001e16e9411aab1d05e37fe440bcbed726334416d35ce  inputs/driver.zip' | sha256sum -c -
           unzip -q inputs/driver.zip -d inputs/driver
           (cd inputs/driver && sha256sum -c SHA256SUMS)
       - name: Require Wine PE PatBlt, BitBlt and AlphaBlend through the packaged Wasm driver
@@ -2371,6 +2371,26 @@ jobs:
             --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
             --provider-so "$PWD/inputs/kdf1-provider.so" 2>&1 | tee "$out/kdf1.log"
           node test/wine-win32u-live/check_kdf1_live.mjs "$out"
+          # New VM and wineprefix for every arm, identical PE, kernel, C1
+          # and preload. Reverse order for the second pair to expose drift.
+          for arm in kpf1_a kdf1_a kdf1_b kpf1_b; do
+            provider="$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so"
+            if [[ "$arm" == kdf1_* ]]; then provider="$PWD/inputs/kdf1-provider.so"; fi
+            KDF1_TIMING_ONLY=1 \
+            NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_kdf1_preload.mjs" \
+            KDF1_DRIVER_WASM="$PWD/inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm" \
+            KDF1_C1_WASM="$PWD/inputs/c1-up/wine-m1-vtable-auto-simd-up64-wp.wasm" \
+            KWFEX_WINE_VTABLE_ARM=upstream_c1 KWFEX_WINE_PROFILE=up64 \
+            KWFEX_WINE_C1_DIR="$PWD/inputs/c1-up" KWFEX_WINE_C1_WASM=wine-m1-vtable-auto-simd-up64-wp.wasm \
+            node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
+              --arm "$arm" --kernel "$PWD/$C2_KERNEL64" \
+              --bundle "$RUNNER_TEMP/abi10-bundle" --upstream "$RUNNER_TEMP/unkernel-vtable-m1" \
+              --work "$RUNNER_TEMP/vtable-m1-vm-work" --out "$out" \
+              --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+              --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+              --provider-so "$provider" 2>&1 | tee "$out/$arm.log"
+          done
+          node test/wine-win32u-live/compare_driver_pe.mjs "$out" | tee "$out/driver-timing.json"
       - name: Upload live M1 vtable hook evidence
         if: always()
         uses: actions/upload-artifact@v4

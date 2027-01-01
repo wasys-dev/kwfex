@@ -40,6 +40,7 @@ const commits = [...log.matchAll(/^KDF1_LIVE_COMMIT (\{.*\})$/gm)].map(m => JSON
 const groups = new Map();
 for (const commit of commits) {
   assert.equal(commit.batches, commit.requestCount);
+  assert.equal(commit.pixelCalls, 1);
   assert.equal(commit.pixelProvider, "c1_llvm_auto_fastmem");
   assert.equal(commit.c1Sha256, process.env.C1_UP_SHA);
   if (commit.probePhase !== "probe") continue;
