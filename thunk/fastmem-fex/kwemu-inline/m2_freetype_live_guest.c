@@ -80,6 +80,10 @@ enum {
 	M2_FT_PUBLISH_NEW_FACE = 12,
 	M2_FT_RENDER_CHAR = 13,
 	M2_FT_LOAD_RENDER_GLYPH = 14,
+#ifdef M2_FT_FILE_CLIENT
+	M2_FT_SET_CHAR_SIZE = 15,
+	M2_FT_SET_TRANSFORM = 16,
+#endif
 };
 
 struct __attribute__((packed)) m2_freetype_req_v1 {
@@ -483,6 +487,9 @@ struct m2_x86_transport {
 	FT_Long num_glyphs;
 	FT_Library public_library;
 	int strict_mapped;
+#ifdef M2_FT_FILE_CLIENT
+	int transform_failed;
+#endif
 	struct m2_bitmap_meta_v1 meta;
 	uint32_t publish_calls;
 	uint32_t render_calls;
@@ -679,6 +686,12 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 					  FT_ULong value, int by_index, FT_Int32 load_flags)
 {
 	struct m2_x86_transport *ctx = opaque;
+#ifdef M2_FT_FILE_CLIENT
+	if (ctx->transform_failed) {
+		ctx->last_stage = "transform_failed";
+		return FT_Err_Invalid_Slot_Handle;
+	}
+#endif
 	const int render_only = load_flags == (FT_Int32)FT_LOAD_RENDER;
 	if (!render_only && load_flags != M2_X86_FT_LOAD_FLAGS)
 		return FT_Err_Invalid_Argument;
@@ -875,6 +888,121 @@ static int32_t lifecycle_call(struct m2_freetype_req_v1 *request, uint64_t args)
 	const uint32_t rc = m2_transport(request, args);
 	return (int32_t)(rc ? rc : *status);
 }
+
+#ifdef M2_FT_FILE_CLIENT
+_Static_assert(sizeof(FT_F26Dot6) == 8 && sizeof(FT_Fixed) == 8 &&
+	       sizeof(FT_Pos) == 8, "file client requires the LP64 FreeType ABI");
+
+/* Look up the face before dereferencing any caller-provided address. */
+static struct m2_x86_owned_face *find_file_client_face(FT_Face face)
+{
+	for (struct m2_x86_library *lib = owned_libraries; lib; lib = lib->next)
+		for (struct m2_x86_owned_face *it = lib->faces; it; it = it->next)
+			if (it->bound && it->transport.face == face)
+				return it;
+	return NULL;
+}
+
+static int valid_file_client_face(const struct m2_x86_owned_face *owned)
+{
+	const struct m2_x86_transport *ctx = &owned->transport;
+	const FT_Face face = owned->binding.face;
+	return face && face == ctx->face && face->glyph == ctx->slot &&
+		face->size == ctx->size && ctx->slot && ctx->slot->face == face &&
+		ctx->slot->library == ctx->public_library && ctx->size == owned->binding.size &&
+		valid_published_size(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face) &&
+		owned->binding.pixel_size == ctx->pixel_size &&
+		ctx->size->metrics.x_ppem == ctx->pixel_size &&
+		ctx->size->metrics.y_ppem == ctx->pixel_size;
+}
+
+FT_Error FT_Set_Char_Size(FT_Face face, FT_F26Dot6 char_width, FT_F26Dot6 char_height,
+			  FT_UInt horz_resolution, FT_UInt vert_resolution)
+{
+	struct m2_x86_owned_face *owned = find_file_client_face(face);
+	if (!owned || !valid_file_client_face(owned))
+		return FT_Err_Invalid_Face_Handle;
+	if ((char_width && char_height && char_width != char_height) ||
+	    (horz_resolution && vert_resolution && horz_resolution != vert_resolution))
+		return FT_Err_Invalid_Argument;
+	struct m2_x86_transport *ctx = &owned->transport;
+	FT_FaceRec face_before;
+	FT_GlyphSlotRec slot_before;
+	FT_SizeRec size_before;
+	memcpy(&face_before, face, sizeof(face_before));
+	memcpy(&slot_before, ctx->slot, sizeof(slot_before));
+	memcpy(&size_before, ctx->size, sizeof(size_before));
+	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_SET_CHAR_SIZE, &owned->status);
+	request.face_handle = ctx->handle;
+	request.arena_va = ctx->arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	/* These fields carry signed 64-bit values, not guest pointers. */
+	request.font_va = (uint64_t)(int64_t)char_width;
+	request.font_size = (uint64_t)(int64_t)char_height;
+	request.pixel_size = horz_resolution;
+	request.char_code = vert_resolution;
+	const int32_t rc = lifecycle_call(&request, 0);
+	if (memcmp(&face_before, face, sizeof(face_before)) ||
+	    memcmp(&slot_before, ctx->slot, sizeof(slot_before)) ||
+	    (rc && memcmp(&size_before, ctx->size, sizeof(size_before))) || rc ||
+	    !valid_published_size(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face) ||
+	    !ctx->size->metrics.x_ppem || ctx->size->metrics.x_ppem != ctx->size->metrics.y_ppem)
+		return FT_Err_Invalid_Pixel_Size;
+	ctx->pixel_size = ctx->size->metrics.x_ppem;
+	owned->binding.pixel_size = ctx->pixel_size;
+	return 0;
+}
+
+static void transform_failed(struct m2_x86_transport *ctx, const char *stage, int32_t status)
+{
+	ctx->transform_failed = 1;
+	fprintf(stderr, "KWFEX_M2_FREETYPE_TRANSFORM_ERROR stage=%s status=%d\n", stage, status);
+	fflush(stderr);
+}
+
+void FT_Set_Transform(FT_Face face, FT_Matrix *matrix, FT_Vector *delta)
+{
+	struct m2_x86_owned_face *owned = find_file_client_face(face);
+	if (!owned)
+		return;
+	struct m2_x86_transport *ctx = &owned->transport;
+	if (!valid_file_client_face(owned)) {
+		transform_failed(ctx, "face", -1);
+		return;
+	}
+	FT_FaceRec face_before;
+	FT_GlyphSlotRec slot_before;
+	FT_SizeRec size_before;
+	memcpy(&face_before, face, sizeof(face_before));
+	memcpy(&slot_before, ctx->slot, sizeof(slot_before));
+	memcpy(&size_before, ctx->size, sizeof(size_before));
+	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_SET_TRANSFORM, &owned->status);
+	request.face_handle = ctx->handle;
+	request.arena_va = ctx->arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	/* Op 16 uses six signed 64-bit values in these fields. No caller
+	 * pointers cross the transport. Null inputs mean identity and zero. */
+	request.font_va = (uint64_t)(int64_t)(matrix ? matrix->xx : 0x10000L);
+	request.font_size = (uint64_t)(int64_t)(matrix ? matrix->xy : 0);
+	request.out_handle_va = (uint64_t)(int64_t)(matrix ? matrix->yx : 0);
+	request.out_face_va_slot = (uint64_t)(int64_t)(matrix ? matrix->yy : 0x10000L);
+	request.out_slot_va_slot = (uint64_t)(int64_t)(delta ? delta->x : 0);
+	request.out_bmp_meta_va = (uint64_t)(int64_t)(delta ? delta->y : 0);
+	const int32_t rc = lifecycle_call(&request, 0);
+	if (rc) {
+		transform_failed(ctx, "transport", rc);
+		return;
+	}
+	if (memcmp(&face_before, face, sizeof(face_before)) ||
+	    memcmp(&slot_before, ctx->slot, sizeof(slot_before)) ||
+	    memcmp(&size_before, ctx->size, sizeof(size_before)) || !valid_file_client_face(owned)) {
+		transform_failed(ctx, "published_view", -1);
+		return;
+	}
+	/* A successful absolute transform makes this face usable again. */
+	ctx->transform_failed = 0;
+}
+#endif
 
 FT_Error FT_Init_FreeType(FT_Library *library)
 {

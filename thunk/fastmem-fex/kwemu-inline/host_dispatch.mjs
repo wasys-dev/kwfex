@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  '8eb1b7ee03701368f062c46803a891be7917be131f9ad1f1ada0b16df48461b3';
+  'f9a91f2f116a30d234720acf79f0e7f4f56938d11b3d34b55001712aaac4780f';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',
@@ -409,6 +409,8 @@ const genericMitCounters = {
 const m2FreeTypeCounters = {
   dispatches: 0,
   sizeUpdates: 0,
+  pointSizes: 0,
+  transforms: 0,
   charIndexQueries: 0,
   indexedLoads: 0,
   kerningQueries: 0,
@@ -585,7 +587,11 @@ function kernelExport(name, args) {
   assert.ok(active, `${name} escaped synchronous dispatch lifetime`);
   const fn = active.kernel[name];
   assert.equal(typeof fn, 'function', `kwemu export missing: ${name}`);
-  if (guestAccessNames.has(name)) stats.guestAccessImports++;
+  if (guestAccessNames.has(name)) {
+    stats.guestAccessImports++;
+    const trace = active.warmImportKinds;
+    if (trace) trace[name] = (trace[name] ?? 0) + 1;
+  }
   if (name === 'kwfex_gva_copy_from_v1' || name === 'kwfex_gva_copy_to_v1')
     stats.checkedTransportCalls++;
   return fn(...args);
@@ -1221,7 +1227,7 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
   for (const name of ['m2r_init_library', 'm2r_new_memory_face',
     'm2r_load_char_publish',
     'm2r_publish_full_x86_slot', 'm2r_render_glyph_publish',
-    'm2r_done_face', 'm2r_set_pixel_sizes', 'm2r_get_char_index',
+    'm2r_done_face', 'm2r_set_pixel_sizes', 'm2r_set_char_size', 'm2r_set_transform', 'm2r_get_char_index',
     'm2r_publish_full_x86_glyph', 'm2r_get_kerning', 'm2r_done_library',
     'm2r_publish_new_x86_face', 'm2r_publish_render_char', 'm2r_publish_render_glyph',
     'm2r_glyph_call_count'])
@@ -1304,6 +1310,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const codePageGuardRejectsBefore = m2FreeTypeCounters.codePageGuardRejects;
     const directWriteViolationsBefore = stats.codeFlagDirectWriteViolations;
     const changingSize = parsed.ok && parsed.op === 7;
+    const setter = parsed.ok && (parsed.op === 15 || parsed.op === 16)
+      ? Array.from({length: 8}, (_, i) => entry.body.exports.m2r_glyph_call_count(i)) : null;
     const freshCounts = parsed.ok && parsed.op === 12
       ? [0, 1, 2, 3, 4, 5].map(i => entry.body.exports.m2r_glyph_call_count(i)) : null;
     const beforeIndex = parsed.ok && ((parsed.op >= 8 && parsed.op <= 10) || parsed.op === 13 || parsed.op === 14)
@@ -1375,6 +1383,13 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     if (status === 0 && doneHandle !== null) m2FreeTypeFaces.delete(doneHandle);
     if (status === 0 && parsed.ok && parsed.op === 1) m2FreeTypeCounters.libraryCreates++;
     if (status === 0 && parsed.ok && parsed.op === 11) m2FreeTypeCounters.libraryReleases++;
+    if (setter && status === 0) {
+      setter[parsed.op === 15 ? 6 : 7]++;
+      assert.deepEqual(setter.map((_, i) => entry.body.exports.m2r_glyph_call_count(i)), setter,
+        'point sizing or transform must invoke its FreeType setter exactly once without rendering');
+      if (parsed.op === 15) m2FreeTypeCounters.pointSizes++;
+      else m2FreeTypeCounters.transforms++;
+    }
     if (status === 0 && freshCounts) {
       assert.deepEqual(freshCounts.map((_, i) => entry.body.exports.m2r_glyph_call_count(i)), freshCounts,
         'publishing a fresh face must not set sizes or load a glyph');
@@ -1567,6 +1582,7 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
     const importsBefore = stats.guestAccessImports;
     const callbacksBefore = stats.tlbBindingCallbacks;
     const queriesBefore = stats.tlbBaseQueries;
+    if (phase === 2) active.warmImportKinds = Object.create(null);
     const operationStarted = process.hrtime.bigint();
     let rawStatus;
     try {
@@ -1584,6 +1600,8 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
     }
     const status = rawStatus >>> 0;
     const operationGuestVaImports = stats.guestAccessImports - importsBefore;
+    if (phase === 2 && operationGuestVaImports)
+      console.error('KWFEX_REAL_LIB_WARM_IMPORTS', profile, JSON.stringify(active.warmImportKinds));
     const operationTlbBindingCallbacks = stats.tlbBindingCallbacks - callbacksBefore;
     const operationTlbBaseQueries = stats.tlbBaseQueries - queriesBefore;
     const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
