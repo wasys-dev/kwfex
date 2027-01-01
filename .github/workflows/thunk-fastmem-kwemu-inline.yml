@@ -1,0 +1,1301 @@
+# SPDX-License-Identifier: MIT
+name: kwemu current-CPU inline FastMem C/D live (C2)
+
+on:
+  pull_request:
+    paths:
+      - 'thunk/fastmem-fex/kwemu-inline/**'
+      - '.github/workflows/thunk-fastmem-kwemu-inline.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: thunk-fastmem-kwemu-inline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  live-c-d:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      JOBS: '3'
+      BINARYEN_CORES: '2'
+      UNKERNEL_PIN: '242405bba3ba617b63044c03e6d7d8ce53bf82f1'
+      PR96_PIN: '68c381dad47320701a1bb7d0bb6f439f4e0dc3b0'
+      TOOLING_PIN: '7ea1185f44b91742163440ef03e5a167420c6adb'
+      Z3_RUN_PIN: '53023772555'
+      Z3_RUN_MERGE_PIN: 'b80d899bb63dcd9bb602e99f951eced809b4105a'
+      Z3_ADAPTER_RUN_PIN: '53023772591'
+      Z3_ARTIFACT_ID: '18354705282'
+      Z3_ARTIFACT_NAME: 'thunk-fastmem-inline-72c942f150ae0fc0126ccf329c1ce8a29f6affab'
+      Z3_ARTIFACT_DIGEST: 'sha256:d5252913cbb956f3a767008028f08a598d7dd0034360d72aa405b35b9f8607bb'
+      C1_RUN_PIN: '52995542532'
+      C1_HEAD_PIN: '5e58a38b734b963b7a48d91630b51afc5a1d8cef'
+      C1_ARTIFACT_ID: '18342458170'
+      C1_ARTIFACT_NAME: 'guestva-marked-frontend-3bb2c9469f318d0291e9879521dc3d2a1ea16b7a'
+      C1_ARTIFACT_DIGEST: 'sha256:0f0bac1d08829069dcde9ab531b231dbe803dd480471781d002fbc9c6790619d'
+      C1_GENERIC_RUN_PIN: '53037290213'
+      C1_GENERIC_HEAD_PIN: 'f6ac91e3573f0a993d366b8085c012bc1a03a3b5'
+      C1_GENERIC_ARTIFACT_ID: '18358149315'
+      C1_GENERIC_ARTIFACT_NAME: 'guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec'
+      C1_GENERIC_ARTIFACT_DIGEST: 'sha256:990ac93e45f69bcc25bafbc326daf23deec96d41ee5d3c68dc86b009b736146b'
+      M2_RUN_PIN: '53212870697'
+      M2_HEAD_PIN: 'c5cad8bd7bc13b10fcaf02df4b35ebe60603f8f8'
+      M2_ARTIFACT_ID: '18430213738'
+      M2_ARTIFACT_NAME: 'kwfex-z3-m2-freetype-live-bundle-920669d14f240acf10bc1cc972fc6575c08de0fa'
+      M2_ARTIFACT_DIGEST: 'sha256:dafce8132b7d869cca006e8aafc2eba2d5f456c0f9c634d929ea167bef4d63d8'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check FreeType provider pins before fetching dependencies
+        run: node thunk/fastmem-fex/kwemu-inline/check_m2_provider_pins.mjs
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: 68c381dad47320701a1bb7d0bb6f439f4e0dc3b0
+          path: vendor/pr96
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: f6ac91e3573f0a993d366b8085c012bc1a03a3b5
+          path: vendor/c1-generic-source
+          sparse-checkout: thunk/fastmem-fex/frontend
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: c5cad8bd7bc13b10fcaf02df4b35ebe60603f8f8
+          path: vendor/z3-m2-source
+          sparse-checkout: thunk/fastmem-fex/inline
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: 7ea1185f44b91742163440ef03e5a167420c6adb
+          path: tooling
+          sparse-checkout: |
+            upstream.lock
+            upstream/build-cpu.sh
+            upstream/link.sh
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: '0.16.0'
+      - name: Verify frozen #86, #96 and Z3 D inputs
+        timeout-minutes: 4
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p results inputs
+          test "$(git -C vendor/unkernel rev-parse HEAD)" = "$UNKERNEL_PIN"
+          test "$(git -C vendor/pr96 rev-parse HEAD)" = "$PR96_PIN"
+          test "$(git -C tooling rev-parse HEAD)" = "$TOOLING_PIN"
+          test "$(git -C vendor/c1-generic-source rev-parse HEAD)" = "$C1_GENERIC_HEAD_PIN"
+          test "$(git -C vendor/z3-m2-source rev-parse HEAD)" = "$M2_HEAD_PIN"
+          gh api "repos/wasys-dev/kwfex/actions/runs/52771126678" \
+            --jq '.conclusion' | grep -Fx success
+          gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN" \
+            --jq '.conclusion' | grep -Fx success
+          gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN" \
+            --jq '.head_sha' | grep -Fx "$Z3_RUN_MERGE_PIN"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_ADAPTER_RUN_PIN" \
+            --jq '.conclusion' | grep -Fx success
+          gh api "repos/wasys-dev/kwfex/actions/runs/$C1_RUN_PIN" \
+            --jq '.conclusion' | grep -Fx success
+          gh api "repos/wasys-dev/kwfex/actions/runs/$C1_RUN_PIN" \
+            --jq '.head_sha' | grep -Fx "$C1_HEAD_PIN"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$C1_GENERIC_RUN_PIN" \
+            --jq '.conclusion' | grep -Fx success
+          gh api "repos/wasys-dev/kwfex/actions/runs/$C1_GENERIC_RUN_PIN" \
+            --jq '.head_sha' | grep -Fx "$C1_GENERIC_HEAD_PIN"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$M2_RUN_PIN" \
+            --jq '.conclusion' | grep -Fx success
+          gh api "repos/wasys-dev/kwfex/actions/runs/$M2_RUN_PIN" \
+            --jq '.head_sha' | grep -Fx "$M2_HEAD_PIN"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN/artifacts" \
+            --jq ".artifacts[] | select(.id == $Z3_ARTIFACT_ID and .name == \"$Z3_ARTIFACT_NAME\") | .digest" |
+            grep -Fx "$Z3_ARTIFACT_DIGEST"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$C1_RUN_PIN/artifacts" \
+            --jq ".artifacts[] | select(.id == $C1_ARTIFACT_ID and .name == \"$C1_ARTIFACT_NAME\") | .digest" |
+            grep -Fx "$C1_ARTIFACT_DIGEST"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$C1_GENERIC_RUN_PIN/artifacts" \
+            --jq ".artifacts[] | select(.id == $C1_GENERIC_ARTIFACT_ID and .name == \"$C1_GENERIC_ARTIFACT_NAME\") | .digest" |
+            grep -Fx "$C1_GENERIC_ARTIFACT_DIGEST"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$M2_RUN_PIN/artifacts" \
+            --jq ".artifacts[] | select(.id == $M2_ARTIFACT_ID and .name == \"$M2_ARTIFACT_NAME\") | .digest" |
+            grep -Fx "$M2_ARTIFACT_DIGEST"
+          gh api "repos/wasys-dev/kwfex/actions/runs/52771126678/artifacts" \
+            --jq '.artifacts[] | select(.id == 18250663215 and .name == "upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a") | .id' |
+            grep -Fx '18250663215'
+          printf '%s\n' \
+            "unkernel=$UNKERNEL_PIN" "pr96=$PR96_PIN" \
+            "tooling=$TOOLING_PIN" \
+            'stock_run=52771126678' 'stock_artifact=18250663215' \
+            "z3_run=$Z3_RUN_PIN" \
+            "z3_run_merge=$Z3_RUN_MERGE_PIN" \
+            "z3_adapter_run=$Z3_ADAPTER_RUN_PIN" \
+            "z3_artifact_id=$Z3_ARTIFACT_ID" \
+            "z3_artifact_name=$Z3_ARTIFACT_NAME" \
+            "z3_artifact_digest=$Z3_ARTIFACT_DIGEST" \
+            "c1_run=$C1_RUN_PIN" "c1_head=$C1_HEAD_PIN" \
+            "c1_artifact_id=$C1_ARTIFACT_ID" \
+            "c1_artifact_name=$C1_ARTIFACT_NAME" \
+            "c1_artifact_digest=$C1_ARTIFACT_DIGEST" \
+            "c1_generic_run=$C1_GENERIC_RUN_PIN" \
+            "c1_generic_head=$C1_GENERIC_HEAD_PIN" \
+            "c1_generic_artifact_id=$C1_GENERIC_ARTIFACT_ID" \
+            "c1_generic_artifact_name=$C1_GENERIC_ARTIFACT_NAME" \
+            "c1_generic_artifact_digest=$C1_GENERIC_ARTIFACT_DIGEST" \
+            "m2_run=$M2_RUN_PIN" "m2_head=$M2_HEAD_PIN" \
+            "m2_artifact_id=$M2_ARTIFACT_ID" \
+            "m2_artifact_name=$M2_ARTIFACT_NAME" \
+            "m2_artifact_digest=$M2_ARTIFACT_DIGEST" > results/input-pins.txt
+          cat results/input-pins.txt
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53023772555'
+          name: thunk-fastmem-inline-72c942f150ae0fc0126ccf329c1ce8a29f6affab
+          path: inputs/z3
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52995542532'
+          name: guestva-marked-frontend-3bb2c9469f318d0291e9879521dc3d2a1ea16b7a
+          path: inputs/c1
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53037290213'
+          name: guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec
+          path: inputs/c1-generic
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53212870697'
+          name: kwfex-z3-m2-freetype-live-bundle-920669d14f240acf10bc1cc972fc6575c08de0fa
+          path: inputs/m2-freetype
+      - name: Verify pinned kernels and transformed C/D modules
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          grep -Fx 'profile=up' inputs/stock/build.txt
+          grep -Fx 'abi=10' inputs/stock/build.txt
+          grep -Fx "unkernel=$UNKERNEL_PIN" inputs/stock/build.txt
+          (cd inputs/stock && sha256sum -c <<'SUMS'
+          c5bf429f51d364ff06f456711b32835fe8cc2e3f511d8b289a854127bfce28e3  kernel32.wasm
+          53248a26bacc7b4e092c6427e14d12576c1f1004ee254fb62764f13add5b429c  kernel64.wasm
+          SUMS
+          )
+          test -s inputs/z3/out/pr92_raw.wasm
+          test -s inputs/z3/out/pr92_mode_c.wasm
+          test -s inputs/z3/thunk/fastmem-fex/inline/kwfex_guestva_group_e.h
+          test -s inputs/z3/thunk/fastmem-fex/inline/guestva_inline_emitter.mjs
+          test -s inputs/z3/thunk/fastmem-fex/inline/tlb_layout_v1.json
+          test -s inputs/z3/thunk/fastmem-fex/inline/tlb_layout_up32_v1.json
+          test -s inputs/c1/guestva-c1-atomics-mode-d-up32.wasm
+          test -s inputs/c1/guestva-c1-atomics-mode-d-up64.wasm
+          (cd inputs/c1 && sha256sum -c <<'SUMS'
+          bbbfc5ecd070c21daa04e9b7f959ecb03af06bfc17885edf4789993acc5f2463  guestva-c1-atomics-mode-d-up32.wasm
+          f29c9888fe7789352ddbf0417b2ff8ceb265929b47282f8c11b6295cdf3a5b95  guestva-c1-atomics-mode-d-up64.wasm
+          SUMS
+          )
+          (cd inputs/c1-generic && sha256sum -c <<'SUMS'
+          ecdc817a82589367a699b2cdc0be2e35d65e35ac9f913832d634e2b3cf6227b6  mit-libs-auto-simd-mode-d-up64.wasm
+          2a7585883bb98ce02dc2637c679274f5ea4a9fca4cfe0e7251638a93ad62060c  mit-libs-auto-simd-mode-d-up32.wasm
+          SUMS
+          )
+          test -s inputs/m2-freetype/m2_ft_real_w64.wasm
+          test -s inputs/m2-freetype/ft_live_x86_probe
+          test -s inputs/m2-freetype/ft_live_x86_probe_abi.json
+          test -s inputs/m2-freetype/ft_live_c2_dispatch.mjs
+          (cd inputs/m2-freetype && sha256sum -c SHA256SUMS)
+          (cd inputs/m2-freetype && sha256sum -c <<'SUMS'
+          31fd8965defaa46b6b80bbc01137faebee2c4bb508af363c34cb1be8dc6638d6  m2_ft_real_w64.wasm
+          SUMS
+          )
+          cp inputs/stock/kernel32.wasm results/stock-kernel32.wasm
+          cp inputs/stock/kernel64.wasm results/stock-kernel64.wasm
+          cp inputs/c1-generic/mit-libs-auto-simd-mode-d-up32.wasm \
+            results/c1-generic-mit-d-up32.wasm
+          cp inputs/c1-generic/mit-libs-auto-simd-mode-d-up64.wasm \
+            results/c1-generic-mit-d-up64.wasm
+          cp inputs/m2-freetype/m2_ft_real_w64.wasm \
+            results/m2-ft-real-w64.wasm
+          cp inputs/m2-freetype/ft_live_c2_dispatch.mjs \
+            results/m2-ft-live-c2-dispatch.mjs
+          cp inputs/m2-freetype/ft_live_x86_probe_abi.json \
+            results/m2-ft-live-x86-probe-pinned-abi.json
+      - name: Install LLVM 22 and Linux image tools
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
+            -o "$RUNNER_TEMP/llvm.asc"
+          gpg --show-keys --with-colons "$RUNNER_TEMP/llvm.asc" |
+            grep '^fpr:::::::::6084F3CF814B57C1CF12EFD515CF4D18AF4F7421:'
+          sudo install -m644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/llvm.asc
+          echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' |
+            sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22 \
+            llvm-22-dev libunwind-22-dev cmake ninja-build flex bison bc m4 \
+            binutils libelf-dev libssl-dev libxml2-dev libzstd-dev fakeroot cpio wabt
+          echo '/usr/lib/llvm-22/bin' >> "$GITHUB_PATH"
+      - name: Configure isolated source and output paths
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          {
+            echo "UNKERNEL=$RUNNER_TEMP/unkernel-fastmem-inline"
+            echo "OUT=$RUNNER_TEMP/up-fastmem-inline-output"
+            echo "TOOLCHAIN=$RUNNER_TEMP/toolchain"
+          } >> "$GITHUB_ENV"
+      - name: Build pinned FreeType oracle, static clients and shared libraries before the kernel
+        id: freetype_build
+        timeout-minutes: 18
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core python3-fonttools
+          font_ttf=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          test -s "$font_ttf"
+          test "$(stat -c%s "$font_ttf")" -le 1048576
+          mkdir -p "$RUNNER_TEMP/m2-ft-src" "$RUNNER_TEMP/m2-ft-config/freetype/config"
+          ft_tar="$RUNNER_TEMP/m2-ft-src/freetype-2.13.3.tar.gz"
+          curl -fsSL --retry 3 \
+            https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.gz \
+            -o "$ft_tar" || curl -fsSL --retry 3 \
+            https://downloads.sourceforge.net/freetype/freetype-2.13.3.tar.gz \
+            -o "$ft_tar"
+          echo "5c3a8e78f7b24c20b25b54ee575d6daa40007a5f4eea2845861c3409b3021747  $ft_tar" | sha256sum -c -
+          tar -xzf "$ft_tar" -C "$RUNNER_TEMP/m2-ft-src"
+          ft_root="$RUNNER_TEMP/m2-ft-src/freetype-2.13.3"
+          z3_examples=vendor/z3-m2-source/thunk/fastmem-fex/inline/examples
+          cp "$z3_examples/ft_real_config/freetype/config/ftmodule.h" \
+            "$RUNNER_TEMP/m2-ft-config/freetype/config/ftmodule.h"
+          cp "$z3_examples/ft_real_config/freetype/config/ftoption.h" \
+            "$RUNNER_TEMP/m2-ft-config/freetype/config/ftoption.h"
+          clang -std=c99 -O2 -DFT2_BUILD_LIBRARY \
+            -I "$RUNNER_TEMP/m2-ft-config" -I "$ft_root/include" \
+            "$z3_examples/ft_real_native_oracle.c" \
+            "$ft_root/src/base/ftsystem.c" \
+            "$ft_root/src/base/ftinit.c" \
+            "$ft_root/src/base/ftbase.c" \
+            "$ft_root/src/sfnt/sfnt.c" \
+            "$ft_root/src/truetype/truetype.c" \
+            "$ft_root/src/smooth/smooth.c" \
+            "$ft_root/src/raster/raster.c" \
+            -o results/m2-ft-real-native-oracle
+          results/m2-ft-real-native-oracle "$font_ttf" 32 \
+            > results/m2-freetype-native-oracle.json
+          clang -std=c99 -O2 -DFT2_BUILD_LIBRARY \
+            -I "$RUNNER_TEMP/m2-ft-config" -I "$ft_root/include" \
+            thunk/fastmem-fex/kwemu-inline/m2_freetype_multi_oracle.c \
+            "$ft_root/src/base/ftsystem.c" \
+            "$ft_root/src/base/ftinit.c" \
+            "$ft_root/src/base/ftbase.c" \
+            "$ft_root/src/base/ftdebug.c" \
+            "$ft_root/src/sfnt/sfnt.c" \
+            "$ft_root/src/truetype/truetype.c" \
+            "$ft_root/src/smooth/smooth.c" \
+            "$ft_root/src/raster/raster.c" \
+            -o results/m2-ft-multi-native-oracle
+          results/m2-ft-multi-native-oracle "$font_ttf" 32 \
+            > results/m2-freetype-multi-native-oracle.json
+          clang -std=c11 -O2 -Wall -Wextra -Werror \
+            -I "$ft_root/include" \
+            "$z3_examples/ft_live_x86_probe.c" \
+            -o results/m2-ft-live-x86-probe
+          results/m2-ft-live-x86-probe --selftest-abi \
+            > results/m2-ft-live-x86-probe-abi.json
+          cmp inputs/m2-freetype/ft_live_x86_probe_abi.json \
+            results/m2-ft-live-x86-probe-abi.json
+          guest_app="$RUNNER_TEMP/m2-freetype-live-app"
+          mkdir -p "$guest_app/dev"
+          ft_dir=thunk/fastmem-fex/kwemu-inline
+          for unit in x86_consumer x86_load live_guest; do
+            gcc -O2 -Wall -Wextra -Werror -fno-pie \
+              -I vendor/pr96/thunk/fastmem-fex/mm \
+              -I "$z3_examples/ft_real_config" -I "$ft_root/include" \
+              -c "$ft_dir/m2_freetype_$unit.c" -o "$RUNNER_TEMP/$unit.o"
+          done
+          nm -u "$RUNNER_TEMP/x86_consumer.o" | grep -E ' U FT_Load_Char$'
+          nm -g --defined-only "$RUNNER_TEMP/x86_load.o" | grep -E ' T FT_Load_Char$'
+          gcc -static -no-pie "$RUNNER_TEMP"/{live_guest,x86_consumer,x86_load}.o -o "$guest_app/init"
+          nm -g --defined-only "$guest_app/init" | grep -E ' T FT_Load_Char$'
+          install -m644 "$font_ttf" "$guest_app/DejaVuSans.ttf"
+          (cd "$guest_app" && fakeroot bash -euo pipefail -c '
+            mknod -m 600 dev/console c 5 1
+            find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+          ' > "$RUNNER_TEMP/init-m2-freetype-live.cpio")
+          gcc -O2 -Wall -Wextra -Werror -fno-pie -DM2_FT_SINGLE_PUBLISH=1 \
+            -I vendor/pr96/thunk/fastmem-fex/mm \
+            -I "$z3_examples/ft_real_config" -I "$ft_root/include" \
+            -c "$ft_dir/m2_freetype_live_guest.c" -o "$RUNNER_TEMP/single_guest.o"
+          gcc -static -no-pie "$RUNNER_TEMP"/{single_guest,x86_consumer,x86_load}.o -o "$guest_app/init"
+          (cd "$guest_app" && fakeroot bash -euo pipefail -c '
+            mknod -m 600 dev/console c 5 1
+            find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+          ' > "$RUNNER_TEMP/init-m2-freetype-single.cpio")
+          # Use the same timed consumer, font, FT modules and build options in all three arms.
+          cc=(gcc -O2 -fno-pie -I vendor/pr96/thunk/fastmem-fex/mm
+              -I "$RUNNER_TEMP/m2-ft-config" -I "$ft_root/include")
+          "${cc[@]}" -Wall -Wextra -Werror -c "$ft_dir/m2_freetype_load_bench.c" -o "$RUNNER_TEMP/bench.o"
+          for image in stock live single; do
+            if [[ "$image" == stock ]]; then
+              "${cc[@]}" -Wall -Wextra -Werror -DM2_FT_BENCH_STOCK=1 \
+                -c "$ft_dir/m2_freetype_load_bench.c" -o "$RUNNER_TEMP/stock.o"
+              "${cc[@]}" -static -no-pie -DFT2_BUILD_LIBRARY "$RUNNER_TEMP/stock.o" \
+                "$ft_root"/src/{base/{ftsystem,ftinit,ftbase,ftdebug},sfnt/sfnt,truetype/truetype,smooth/smooth,raster/raster}.c \
+                -o "$guest_app/init"
+            else
+              single=0
+              if [[ "$image" == single ]]; then single=1; fi
+              "${cc[@]}" -Wall -Wextra -Werror -DM2_FT_BENCH_THUNK=1 -DM2_FT_SINGLE_PUBLISH="$single" \
+                -static -no-pie "$ft_dir/m2_freetype_live_guest.c" "$RUNNER_TEMP"/{bench,x86_consumer,x86_load}.o \
+                -o "$guest_app/init"
+            fi
+            (cd "$guest_app" && fakeroot bash -euo pipefail -c '
+              mknod -m 600 dev/console c 5 1
+              find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+            ' > "$RUNNER_TEMP/bench-ft-$image.cpio")
+          done
+          # Link one unchanged, ordinary application object against either
+          # upstream x86 FreeType or the file-backed Wasm thunk. The small
+          # PID 1 wrapper is identical in both images.
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_file_client.c" -o "$RUNNER_TEMP/file_client.o"
+          "${cc[@]}" -Wall -Wextra -Werror -c "$ft_dir/m2_freetype_file_init.c" -o "$RUNNER_TEMP/file_init.o"
+          "${cc[@]}" -Wall -Wextra -Werror -DM2_FT_FILE_CLIENT=1 -DM2_FT_SINGLE_PUBLISH=1 \
+            -c "$ft_dir/m2_freetype_live_guest.c" -o "$RUNNER_TEMP/file_transport.o"
+          "${cc[@]}" -Wall -Wextra -Werror -c "$ft_dir/m2_freetype_file.c" -o "$RUNNER_TEMP/file_face.o"
+          # Compile the unmodified tutorial once. Both initramfs variants
+          # exercise exactly the same 25-degree text renderer and PID 1.
+          curl -fsSL --retry 3 https://freetype.org/freetype2/docs/tutorial/example1.c -o "$RUNNER_TEMP/ft-example1.c"
+          echo "2a49792f6edd6efb343dccb51546c8bba8ffb024dd4c85c600ffce9a84975117  $RUNNER_TEMP/ft-example1.c" | sha256sum -c -
+          "${cc[@]}" -include stdlib.h -Dmain=ft_example_main -c "$RUNNER_TEMP/ft-example1.c" -o "$RUNNER_TEMP/example_client.o"
+          "${cc[@]}" -Wall -Wextra -Werror -c "$ft_dir/m2_freetype_example_init.c" -o "$RUNNER_TEMP/example_init.o"
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_outline_client.c" -o "$RUNNER_TEMP/outline_client.o"
+          "${cc[@]}" -Wall -Wextra -Werror -DM2_FT_FILE_CLIENT=1 \
+            -c "$ft_dir/m2_freetype_x86_load.c" -o "$RUNNER_TEMP/file_load.o"
+          ar rcs "$RUNNER_TEMP/libkwfex-freetype.a" "$RUNNER_TEMP"/{file_transport,file_face,file_load}.o
+          for image in file-stock file-thunk example-stock example-thunk outline-stock outline-thunk; do
+            client="${image%-*}"
+            init=file
+            if [[ "$client" == example ]]; then init=example; fi
+            objects=("$RUNNER_TEMP/${client}_client.o" "$RUNNER_TEMP/${init}_init.o")
+            if [[ "$image" == *-stock ]]; then
+              "${cc[@]}" -static -no-pie -DFT2_BUILD_LIBRARY "${objects[@]}" \
+                "$ft_root"/src/{base/{ftsystem,ftinit,ftbase,ftdebug},sfnt/sfnt,truetype/truetype,smooth/smooth,raster/raster}.c \
+                -lm -o "$guest_app/init"
+            else
+              "${cc[@]}" -static -no-pie "${objects[@]}" "$RUNNER_TEMP/libkwfex-freetype.a" -lm -o "$guest_app/init"
+            fi
+            (cd "$guest_app" && fakeroot bash -euo pipefail -c '
+              mknod -m 600 dev/console c 5 1
+              mknod -m 666 dev/null c 1 3
+              find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+            ' > "$RUNNER_TEMP/bench-ft-$image.cpio")
+          done
+          # One executable linked to stock FreeType. Only the SONAME provider
+          # changes between these two otherwise identical Linux images.
+          dso="$RUNNER_TEMP/ft-dso"
+          KWFEX_BUILD_INDEX_CACHE=1 KWFEX_BUILD_FT_STREAM=1 KWFEX_BUILD_FT_WINDOW=1 KWFEX_BUILD_FT_COMBINED=1 \
+            bash "$ft_dir/build_m2_freetype_dso.sh" "$ft_root" "$RUNNER_TEMP/m2-ft-config" \
+            vendor/pr96/thunk/fastmem-fex/mm "$dso"
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_cmap_client.c" -o "$RUNNER_TEMP/cmap_client.o"
+          "${cc[@]}" -no-pie "$RUNNER_TEMP"/{cmap_client,file_init}.o -L"$dso/stock" \
+            -l:libfreetype.so.6 -Wl,-rpath,/lib -o "$dso/runtime/init"
+          readelf -d "$dso/runtime/init" | grep -F 'Shared library: [libfreetype.so.6]'
+          readelf -l "$dso/runtime/init" | grep -F '/lib64/ld-linux-x86-64.so.2'
+          install -m644 "$font_ttf" "$dso/runtime/DejaVuSans.ttf"
+          mkdir -p "$dso/runtime/dev"
+          sha256sum "$dso"/{stock,thunk,paged,memo,probe,catalog,stream,window}/libfreetype.so.6 "$dso"/runtime/{init,lib64/*,lib/x86_64-linux-gnu/*} \
+            > results/ft-dso-inputs.txt
+          package_ft_pair() {
+            local label=$1 arm
+            local -a providers=(stock thunk)
+            if [[ "$label" == advances ]]; then providers+=(window); fi
+            if [[ "$label" == index ]]; then providers=(stock paged memo probe catalog); fi
+            (cd "$dso/runtime" && sha256sum init DejaVuSans.ttf) > "results/ft-$label-elf.txt"
+            if [[ "$label" == collection ]]; then
+              providers+=(stream)
+              (cd "$dso/runtime" && sha256sum Faces.ttc) >> "results/ft-$label-elf.txt"
+            fi
+            for arm in "${providers[@]}"; do
+              install -m755 "$dso/$arm/libfreetype.so.6" "$dso/runtime/lib/libfreetype.so.6"
+              (cd "$dso/runtime" && sha256sum -c "$GITHUB_WORKSPACE/results/ft-$label-elf.txt" >&2 &&
+                fakeroot bash -euo pipefail -c '
+                  mknod -m 600 dev/console c 5 1
+                  find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+                ' > "$RUNNER_TEMP/bench-ft-$label-$arm.cpio")
+            done
+          }
+          package_ft_pair dso
+          # Separate the cost of direct public FreeType calls from Wine GDI.
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_index_client.c" -o "$RUNNER_TEMP/index_client.o"
+          "${cc[@]}" -no-pie "$RUNNER_TEMP"/{index_client,file_init}.o -L"$dso/stock" \
+            -l:libfreetype.so.6 -Wl,-rpath,/lib -o "$dso/runtime/init"
+          package_ft_pair index
+          # Only the selected upstream Wine font routines run in this ELF.
+          bash "$ft_dir/build_m2_wine_font.sh" "$ft_root" "$dso" "$RUNNER_TEMP/ft-wine"
+          install -m755 "$RUNNER_TEMP/ft-wine/wine-font-client" "$dso/runtime/init"
+          package_ft_pair wine
+          bash "$ft_dir/build_m2_wine_subpixel.sh" "$ft_root" "$dso" "$RUNNER_TEMP/ft-wine"
+          install -m755 "$RUNNER_TEMP/ft-wine/wine-subpixel-client" "$dso/runtime/init"
+          package_ft_pair subpixel
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_geometry_client.c" -o "$RUNNER_TEMP/geometry_client.o"
+          "${cc[@]}" -no-pie "$RUNNER_TEMP"/{geometry_client,file_init}.o -L"$dso/stock" \
+            -l:libfreetype.so.6 -Wl,-rpath,/lib -o "$dso/runtime/init"
+          package_ft_pair geometry
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_settings_client.c" -o "$RUNNER_TEMP/settings_client.o"
+          "${cc[@]}" -no-pie "$RUNNER_TEMP"/{settings_client,file_init}.o -L"$dso/stock" \
+            -l:libfreetype.so.6 -Wl,-rpath,/lib -o "$dso/runtime/init"
+          package_ft_pair settings
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_flags_client.c" -o "$RUNNER_TEMP/flags_client.o"
+          "${cc[@]}" -no-pie "$RUNNER_TEMP"/{flags_client,file_init}.o -L"$dso/stock" \
+            -l:libfreetype.so.6 -Wl,-rpath,/lib -o "$dso/runtime/init"
+          package_ft_pair flags
+          bash "$ft_dir/build_m2_wine_loader.sh" "$ft_root" "$dso" "$RUNNER_TEMP/ft-wine"
+          install -m755 "$RUNNER_TEMP/ft-wine/wine-loader-client" "$dso/runtime/init"
+          package_ft_pair loader
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_scopes_client.c" -o "$RUNNER_TEMP/scopes_client.o"
+          "${cc[@]}" -no-pie "$RUNNER_TEMP"/{scopes_client,file_init}.o -ldl -Wl,-z,defs -o "$dso/runtime/init"
+          package_ft_pair scopes
+          # Measure one x86 ELF with stock and Wasm-backed providers.
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_advances_client.c" -o "$RUNNER_TEMP/advances_client.o"
+          "${cc[@]}" -no-pie "$RUNNER_TEMP"/{advances_client,file_init}.o -L"$dso/stock" \
+            -l:libfreetype.so.6 -Wl,-rpath,/lib -o "$dso/runtime/init"
+          package_ft_pair advances
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_lcd_client.c" -o "$RUNNER_TEMP/lcd_client.o"
+          "${cc[@]}" -no-pie "$RUNNER_TEMP"/{lcd_client,file_init}.o -L"$dso/stock" \
+            -l:libfreetype.so.6 -Wl,-rpath,/lib -o "$dso/runtime/init"
+          package_ft_pair lcd
+          /usr/bin/python3 "$ft_dir/build_m2_collection.py" "$dso/runtime/Faces.ttc" \
+            | tee results/ft-collection-inputs.txt
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_collection_client.c" -o "$RUNNER_TEMP/collection_client.o"
+          "${cc[@]}" -no-pie "$RUNNER_TEMP"/{collection_client,file_init}.o -L"$dso/stock" \
+            -l:libfreetype.so.6 -Wl,-rpath,/lib -o "$dso/runtime/init"
+          package_ft_pair collection
+          rm "$dso/runtime/Faces.ttc"
+          # Run the upstream executable with its own main and capture stdout
+          # from a separate Linux process. Only swap the DSO, never relink it.
+          "${cc[@]}" -no-pie -include stdlib.h "$RUNNER_TEMP/ft-example1.c" \
+            -L"$dso/stock" -l:libfreetype.so.6 -Wl,-rpath,/lib -lm -o "$dso/runtime/example1"
+          readelf -d "$dso/runtime/example1" | grep -F 'Shared library: [libfreetype.so.6]'
+          "${cc[@]}" -static -no-pie -Wall -Wextra -Werror "$ft_dir/m2_freetype_exec_init.c" \
+            -o "$dso/runtime/init"
+          (cd "$dso/runtime" && sha256sum init example1) > results/ft-exec-inputs.txt
+          for arm in stock thunk; do
+            install -m755 "$dso/$arm/libfreetype.so.6" "$dso/runtime/lib/libfreetype.so.6"
+            (cd "$dso/runtime" && sha256sum -c "$GITHUB_WORKSPACE/results/ft-exec-inputs.txt" >&2 &&
+              fakeroot bash -euo pipefail -c '
+                mknod -m 600 dev/console c 5 1
+                find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+              ' > "$RUNNER_TEMP/bench-ft-exec-$arm.cpio")
+          done
+          sha256sum "$RUNNER_TEMP"/bench-ft-*.cpio "$ft_dir"/m2_freetype_load_bench.{c,h} \
+            "$RUNNER_TEMP"/{file_client.o,example_client.o,outline_client.o,ft-example1.c,libkwfex-freetype.a} > results/bench-ft-inputs.txt
+          sha256sum "$font_ttf" inputs/m2-freetype/m2_ft_real_w64.wasm \
+            inputs/m2-freetype/ft_live_c2_dispatch.mjs \
+            results/m2-freetype-native-oracle.json \
+            results/m2-freetype-multi-native-oracle.json \
+            results/m2-ft-live-x86-probe-abi.json \
+            thunk/fastmem-fex/kwemu-inline/m2_freetype_multi_oracle.c \
+            thunk/fastmem-fex/kwemu-inline/m2_freetype_x86_{load.h,load.c,consumer.c} \
+            thunk/fastmem-fex/kwemu-inline/m2_freetype_live_guest.c \
+            > results/m2-freetype-input-sha256.txt
+      - name: Build the ABI 10 adapter in a temporary pinned tree
+        timeout-minutes: 55
+        run: |
+          set -euo pipefail
+          cp -a vendor/unkernel "$UNKERNEL"
+          python3 thunk/fastmem-fex/kwemu-inline/overlay.py "$UNKERNEL"
+          prefix="$RUNNER_TEMP/kwemu-fastmem-inline-prefix"
+          mkdir -p "$prefix" "$OUT/up"
+          (cd "$UNKERNEL" && zig build -j"$JOBS" \
+            -Dkwemu-x86=true -Dkwemu-jit=true -Dkwemu-atomics=false \
+            --prefix "$prefix")
+          install -m644 "$prefix/lib/libkwemu.a" "$OUT/up/libkwfex.a"
+          install -m644 "$UNKERNEL/include/kw_emu.h" "$OUT/up/kw_emu.h"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -O2 \
+            -ffreestanding -fno-builtin -fno-stack-protector -nostdlib \
+            -Wall -Wextra -Werror -I vendor/pr96/thunk/fastmem-fex/mm \
+            -c vendor/pr96/thunk/fastmem-fex/mm/guest_service.c \
+            -o "$RUNNER_TEMP/guest_service.o"
+          llvm-ar-22 r "$OUT/up/libkwfex.a" "$RUNNER_TEMP/guest_service.o"
+          llvm-ranlib-22 "$OUT/up/libkwfex.a"
+          cat > "$OUT/up/build.txt" <<EOF
+          unkernel=$UNKERNEL_PIN
+          profile=up
+          zig=0.16.0
+          abi=10
+          x86=true
+          jit=true
+          atomics=false
+          fastmem_kwemu_inline=1
+          EOF
+          (cd "$OUT/up" && sha256sum libkwfex.a kw_emu.h build.txt > SHA256SUMS)
+          cat "$OUT/up/build.txt" "$OUT/up/SHA256SUMS"
+      - uses: actions/cache/restore@v4
+        id: linker
+        with:
+          path: |
+            ${{ runner.temp }}/toolchain/lld22/bin/lld
+            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
+          key: lld22-up-abi10-fastmem-inline-${{ hashFiles('vendor/unkernel/kernel/patches/llvm/*.patch', 'scripts/hybrid/prepare-lld.sh') }}
+      - name: Prepare pinned standalone linker
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          bash scripts/hybrid/prepare-lld.sh
+          mkdir -p "$UNKERNEL/vendor/toolchain"
+          ln -sfn "$TOOLCHAIN/lld22/bin" "$UNKERNEL/vendor/toolchain/bin"
+      - name: Install final-link C2 export shim
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          install -m755 thunk/fastmem-fex/kwemu-inline/wasm-ld-export-wrapper.sh \
+            "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper"
+          ln -sfn "$TOOLCHAIN/lld22/bin/wasm-ld-export-wrapper" \
+            "$TOOLCHAIN/lld22/bin/wasm-ld"
+          echo "KWFEX_REAL_WASM_LD=$TOOLCHAIN/lld22/bin/lld" >> "$GITHUB_ENV"
+      - uses: actions/cache/save@v4
+        if: steps.linker.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ${{ runner.temp }}/toolchain/lld22/bin/lld
+            ${{ runner.temp }}/toolchain/lld22/bin/.llvm-patches
+          key: ${{ steps.linker.outputs.cache-primary-key }}
+      - name: Link and verify live UP32 and UP64 kernels
+        id: live_kernel
+        timeout-minutes: 65
+        run: |
+          set -euo pipefail
+          host_bin="$UNKERNEL/vendor/toolchain/host-bin"
+          host_ld="$(command -v ld)"
+          host_lld="$(command -v ld.lld-22 || command -v ld.lld)"
+          host_cc="$(command -v gcc)"
+          mkdir -p "$host_bin"
+          ln -sfn "$host_ld" "$host_bin/ld"
+          ln -sfn "$host_lld" "$host_bin/ld.lld"
+          wrapper_dir="$RUNNER_TEMP/kwfex-host-tools"
+          mkdir -p "$wrapper_dir"
+          printf '#!/bin/sh\nexec %s -B%s/ "$@"\n' "$host_cc" "$host_bin" > "$wrapper_dir/gcc"
+          chmod +x "$wrapper_dir/gcc"
+          export PATH="$wrapper_dir:$host_bin:$PATH"
+          export COMPILER_PATH="$host_bin${COMPILER_PATH:+:$COMPILER_PATH}"
+          export HOSTLD="$host_ld"
+          printf 'int main(void) { return 0; }\n' |
+            gcc -fuse-ld=lld -x c -o "$RUNNER_TEMP/hostcc-link-check" -
+          bash tooling/upstream/link.sh up
+          grep -Fx 'abi=10' "$OUT/up/build.txt"
+          grep -Fx 'profile=up' "$OUT/up/build.txt"
+          grep -Fx "unkernel=$UNKERNEL_PIN" "$OUT/up/build.txt"
+          cp "$OUT/up/kernel32.wasm" results/candidate-kernel32.wasm
+          cp "$OUT/up/kernel64.wasm" results/candidate-kernel64.wasm
+          sha256sum results/candidate-kernel*.wasm | tee results/candidate-kernel-sha256.txt
+          node thunk/fastmem-fex/kwemu-inline/verify_kernel_exports.mjs \
+            "$OUT/up/kernel32.wasm" "$OUT/up/kernel64.wasm"
+      - name: Adapt and build the pinned ABI 10 live guest
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          python3 thunk/fastmem-fex/kwemu-inline/adapt_guest_workload.py \
+            vendor/pr96 "$RUNNER_TEMP/guest_workload_c2.c"
+          build_guest() {
+            local arm="$1"
+            local app_dir="$RUNNER_TEMP/app-$arm"
+            mkdir -p "$app_dir/dev"
+            gcc -static -no-pie -O2 -Wall -Wextra -Werror \
+              -DKWFEX_ARM="$arm" -I vendor/pr96/thunk/fastmem-fex/mm \
+              "$RUNNER_TEMP/guest_workload_c2.c" \
+              -o "$app_dir/init"
+            (cd "$app_dir" && fakeroot bash -euo pipefail -c '
+              mknod -m 600 dev/console c 5 1
+              find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+            ' > "$RUNNER_TEMP/init-$arm.cpio")
+          }
+          build_guest 1
+          build_guest 2
+          gcc -static -no-pie -O2 -Wall -Wextra -Werror \
+            -I vendor/pr96/thunk/fastmem-fex/mm \
+            thunk/fastmem-fex/kwemu-inline/group_e_live_guest.c \
+            -o "$RUNNER_TEMP/group-e-init"
+          mkdir -p "$RUNNER_TEMP/group-e-app/dev"
+          install -m755 "$RUNNER_TEMP/group-e-init" "$RUNNER_TEMP/group-e-app/init"
+          (cd "$RUNNER_TEMP/group-e-app" && fakeroot bash -euo pipefail -c '
+            mknod -m 600 dev/console c 5 1
+            find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+          ' > "$RUNNER_TEMP/init-group-e.cpio")
+          for width in 64 32; do
+            profile="up$width"
+            app_dir="$RUNNER_TEMP/atomics-app-$width"
+            mkdir -p "$app_dir/dev"
+            gcc -static -no-pie -O2 -Wall -Wextra -Werror \
+              -DKWFEX_ATOMICS_PROFILE=\"$profile\" \
+              -I vendor/pr96/thunk/fastmem-fex/mm \
+              thunk/fastmem-fex/kwemu-inline/c11_atomics_live_guest.c \
+              -o "$app_dir/init"
+            (cd "$app_dir" && fakeroot bash -euo pipefail -c '
+              mknod -m 600 dev/console c 5 1
+              find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+            ' > "$RUNNER_TEMP/init-c11-atomics-$width.cpio")
+          done
+          for width in 64 32; do
+            profile="up$width"
+            for arm in stock inline; do
+              app_dir="$RUNNER_TEMP/real-lib-$arm-$profile-app"
+              mkdir -p "$app_dir/dev"
+              if [[ "$arm" == stock ]]; then
+                gcc -static -no-pie -O3 -flto -Wall -Wextra -Werror \
+                  -DKWFEX_REAL_LIB_PROFILE=\"$profile\" \
+                  -I vendor/pr96/thunk/fastmem-fex/mm \
+                  thunk/fastmem-fex/kwemu-inline/real_lib_lto_guest.c \
+                  thunk/fastmem-fex/kwemu-inline/real_lib_lto.c \
+                  -o "$app_dir/init"
+              else
+                gcc -static -no-pie -O3 -flto -Wall -Wextra -Werror \
+                  -DKWFEX_REAL_LIB_INLINE=1 \
+                  -DKWFEX_REAL_LIB_PROFILE=\"$profile\" \
+                  -I vendor/pr96/thunk/fastmem-fex/mm \
+                  thunk/fastmem-fex/kwemu-inline/real_lib_lto_guest.c \
+                  -o "$app_dir/init"
+              fi
+              (cd "$app_dir" && fakeroot bash -euo pipefail -c '
+                mknod -m 600 dev/console c 5 1
+                find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+              ' > "$RUNNER_TEMP/init-real-lib-$arm-$width.cpio")
+            done
+          done
+          for width in 64 32; do
+            profile="up$width"
+            for arm in stock inline; do
+              app_dir="$RUNNER_TEMP/generic-mit-$arm-$profile-app"
+              mkdir -p "$app_dir/dev"
+              if [[ "$arm" == stock ]]; then
+                gcc -static -no-pie -O3 -flto -Wall -Wextra -Werror \
+                  -Wno-attributes -DKWFEX_GENERIC_MIT_STOCK=1 \
+                  -DKWFEX_GENERIC_MIT_PROFILE=\"$profile\" \
+                  -I vendor/pr96/thunk/fastmem-fex/mm \
+                  thunk/fastmem-fex/kwemu-inline/generic_mit_live_guest.c \
+                  vendor/c1-generic-source/thunk/fastmem-fex/frontend/real_mit_libs_corpus.c \
+                  -o "$app_dir/init"
+              else
+                gcc -static -no-pie -O3 -Wall -Wextra -Werror \
+                  -DKWFEX_GENERIC_MIT_PROFILE=\"$profile\" \
+                  -I vendor/pr96/thunk/fastmem-fex/mm \
+                  thunk/fastmem-fex/kwemu-inline/generic_mit_live_guest.c \
+                  -o "$app_dir/init"
+              fi
+              (cd "$app_dir" && fakeroot bash -euo pipefail -c '
+                mknod -m 600 dev/console c 5 1
+                find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+              ' > "$RUNNER_TEMP/init-generic-mit-$arm-$width.cpio")
+            done
+          done
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 \
+            -ffreestanding -fno-builtin -fno-stack-protector \
+            -Wall -Wextra -Werror -DKWFEX_GROUP_E_CHECKED=1 \
+            -c thunk/fastmem-fex/kwemu-inline/group_e_live.c \
+            -o "$RUNNER_TEMP/group-e-live-checked.o"
+          wasm-ld-22 --no-entry --allow-undefined --export-memory \
+            -z stack-size=65536 --export=kwfex_group_e_fill_u32 \
+            "$RUNNER_TEMP/group-e-live-checked.o" \
+            -o results/group-e-live-checked.wasm
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 \
+            -ffreestanding -fno-builtin -fno-stack-protector \
+            -Wall -Wextra -Werror \
+            -I inputs/z3/thunk/fastmem-fex/inline \
+            -c thunk/fastmem-fex/kwemu-inline/group_e_live.c \
+            -o "$RUNNER_TEMP/group-e-live.o"
+          wasm-ld-22 --no-entry --allow-undefined --export-memory \
+            -z stack-size=65536 --export=kwfex_group_e_fill_u32 \
+            "$RUNNER_TEMP/group-e-live.o" \
+            -o "$RUNNER_TEMP/group-e-live-raw.wasm"
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O3 -flto \
+            -ffreestanding -fno-builtin -fno-stack-protector \
+            -Wall -Wextra -Werror -DKWFEX_REAL_LIB_WASM=1 \
+            -I inputs/z3/thunk/fastmem-fex/inline \
+            -c thunk/fastmem-fex/kwemu-inline/real_lib_lto.c \
+            -o "$RUNNER_TEMP/real-lib-lto.o"
+          wasm-ld-22 --lto-O2 --no-entry --allow-undefined --export-memory \
+            -z stack-size=65536 \
+            --export=kwfex_real_lib_lto_run \
+            --export=kwfex_real_lib_lto_probe_write \
+            "$RUNNER_TEMP/real-lib-lto.o" \
+            -o "$RUNNER_TEMP/real-lib-lto-raw.wasm"
+      - name: Boot checked C and real current-CPU inline D (UP64 first, UP32 independent)
+        timeout-minutes: 75
+        run: |
+          set -euo pipefail
+          for width in 64 32; do
+            profile="up$width"
+            c_log="results/boot-$width-checked"
+            NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+            KWFEX_INLINE_MODE=c \
+            KWFEX_INLINE_REUSE_INSTANCE=0 \
+            KWFEX_INLINE_PROFILE="$profile" \
+            KWFEX_INLINE_MODULE_PATH="$PWD/inputs/z3/out/pr92_mode_c.wasm" \
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$OUT/up/kernel$width.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-1.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$c_log.out" 2>"$c_log.err" || {
+                tail -n 100 "$c_log.out" "$c_log.err"
+                exit 1
+              }
+            cat "$c_log.err" >> "$c_log.out"
+            grep -F 'KWFEX_FT_LIVE_PASS arm=checked ' "$c_log.out"
+            grep -F 'kernel exited: halt (code 0)' "$c_log.out"
+            grep -F "KWFEX_INLINE_HOST_SUMMARY mode=c profile=$profile " "$c_log.out"
+            echo "KWFEX_INLINE_CLOSED width=$width arm=checked code=0 kind=halt reason=halt"
+
+            if [[ "$width" == 64 ]]; then
+              layout_template="$PWD/inputs/z3/thunk/fastmem-fex/inline/tlb_layout_v1.json"
+            else
+              layout_template="$PWD/inputs/z3/thunk/fastmem-fex/inline/tlb_layout_up32_v1.json"
+            fi
+            node thunk/fastmem-fex/kwemu-inline/emit_profile.mjs \
+              "$profile" "$c_log.out" "$OUT/up/kernel$width.wasm" \
+              "$PWD/inputs/z3/out/pr92_raw.wasm" \
+              "$PWD/inputs/z3/thunk/fastmem-fex/inline/guestva_inline_emitter.mjs" \
+              "$layout_template" "$RUNNER_TEMP/emitted-$profile" |
+              tee "results/layout-$profile.txt"
+            node inputs/z3/thunk/fastmem-fex/inline/guestva_inline_emitter.mjs \
+              "$RUNNER_TEMP/group-e-live-raw.wasm" \
+              --tlb-layout "$RUNNER_TEMP/emitted-$profile/$profile-tlb-layout.json" \
+              --emit-page-slice --max-span-pages 16 --counters \
+              --out-d "results/group-e-live-d-$profile.wasm" \
+              --report "results/group-e-live-report-$profile.json" |
+              tee "results/group-e-live-emit-$profile.txt"
+            jq -e '.d.mode == "D" and .d.emitPageSliceHelpers == true and .d.maxSpanPages == 16 and .d.rawPageSliceImportsLowered >= 2 and .d.backingRawImportsLowered >= 1' \
+              "results/group-e-live-report-$profile.json" >/dev/null
+            jq -e '.c.mode == "C"' \
+              "results/group-e-live-report-$profile.json" >/dev/null
+            if [[ "$width" == 64 ]]; then
+              wasm-validate --enable-memory64 --enable-multi-memory \
+                "results/group-e-live-d-$profile.wasm"
+            else
+              wasm-validate --enable-multi-memory \
+                "results/group-e-live-d-$profile.wasm"
+            fi
+            node inputs/z3/thunk/fastmem-fex/inline/guestva_inline_emitter.mjs \
+              "$RUNNER_TEMP/real-lib-lto-raw.wasm" \
+              --tlb-layout "$RUNNER_TEMP/emitted-$profile/$profile-tlb-layout.json" \
+              --emit-page-slice --max-span-pages 16 --counters \
+              --out-d "results/real-lib-lto-d-$profile.wasm" \
+              --report "results/real-lib-lto-report-$profile.json" |
+              tee "results/real-lib-lto-emit-$profile.txt"
+            jq -e '.d.mode == "D" and .d.emitPageSliceHelpers == true and .d.maxSpanPages == 16 and .d.rawPageSliceImportsLowered >= 2 and .d.backingRawImportsLowered >= 1' \
+              "results/real-lib-lto-report-$profile.json" >/dev/null
+            if [[ "$width" == 64 ]]; then
+              wasm-validate --enable-memory64 --enable-multi-memory \
+                "results/real-lib-lto-d-$profile.wasm"
+            else
+              wasm-validate --enable-multi-memory \
+                "results/real-lib-lto-d-$profile.wasm"
+            fi
+            cp "$RUNNER_TEMP/emitted-$profile/pr92_mode_c.wasm" \
+              "results/pr92_mode_c-$profile.wasm"
+            cp "$RUNNER_TEMP/emitted-$profile/pr92_mode_d.wasm" \
+              "results/pr92_mode_d-$profile.wasm"
+            cp "$RUNNER_TEMP/emitted-$profile/inline-report.json" \
+              "results/inline-report-$profile.json"
+            cp "$RUNNER_TEMP/emitted-$profile/layout-attestation.json" \
+              "results/layout-attestation-$profile.json"
+            if [[ "$width" == 64 ]]; then
+              cmp "$PWD/inputs/z3/out/pr92_mode_c.wasm" \
+                "results/pr92_mode_c-$profile.wasm"
+            fi
+            wasm-validate --enable-memory64 --enable-multi-memory \
+              "results/pr92_mode_c-$profile.wasm"
+            if [[ "$width" == 64 ]]; then
+              wasm-validate --enable-memory64 --enable-multi-memory \
+                "results/pr92_mode_d-$profile.wasm"
+            else
+              wasm-validate --enable-multi-memory "results/pr92_mode_d-$profile.wasm"
+            fi
+
+            d_log="results/boot-$width-inline"
+            NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+            KWFEX_INLINE_MODE=d \
+            KWFEX_INLINE_REUSE_INSTANCE=0 \
+            KWFEX_INLINE_PROFILE="$profile" \
+            KWFEX_INLINE_MODULE_PATH="$PWD/results/pr92_mode_d-$profile.wasm" \
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$OUT/up/kernel$width.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-2.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$d_log.out" 2>"$d_log.err" || {
+                tail -n 100 "$d_log.out" "$d_log.err"
+                exit 1
+              }
+            cat "$d_log.err" >> "$d_log.out"
+            grep -F 'KWFEX_FT_LIVE_PASS arm=inline ' "$d_log.out"
+            grep -F 'kernel exited: halt (code 0)' "$d_log.out"
+            grep -F "KWFEX_INLINE_HOST_SUMMARY mode=d profile=$profile " "$d_log.out"
+            grep -F "KWFEX_INLINE_SMC_CODEFLAG_WITNESS mode=d profile=$profile " "$d_log.out"
+            echo "KWFEX_INLINE_CLOSED width=$width arm=inline code=0 kind=halt reason=halt"
+
+            for reuse_mode in c d; do
+              if [[ "$reuse_mode" == c ]]; then
+                reuse_module="$PWD/inputs/z3/out/pr92_mode_c.wasm"
+                reuse_initrd="$RUNNER_TEMP/init-1.cpio"
+                reuse_arm=checked
+              else
+                reuse_module="$PWD/results/pr92_mode_d-$profile.wasm"
+                reuse_initrd="$RUNNER_TEMP/init-2.cpio"
+                reuse_arm=inline
+              fi
+              reuse_log="results/boot-$width-$reuse_arm-resident"
+              NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+              KWFEX_INLINE_MODE="$reuse_mode" \
+              KWFEX_INLINE_REUSE_INSTANCE=1 \
+              KWFEX_INLINE_PROFILE="$profile" \
+              KWFEX_INLINE_MODULE_PATH="$reuse_module" \
+              timeout 240 node "$UNKERNEL/js/cli.ts" \
+                --kernel "$OUT/up/kernel$width.wasm" --cpus 1 \
+                --initrd "$reuse_initrd" \
+                --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+                </dev/null >"$reuse_log.out" 2>"$reuse_log.err" || {
+                  tail -n 100 "$reuse_log.out" "$reuse_log.err"
+                  exit 1
+                }
+              cat "$reuse_log.err" >> "$reuse_log.out"
+              grep -F "KWFEX_FT_LIVE_PASS arm=$reuse_arm " "$reuse_log.out"
+              grep -F 'kernel exited: halt (code 0)' "$reuse_log.out"
+              grep -F "KWFEX_INLINE_HOST_SUMMARY mode=$reuse_mode profile=$profile " \
+                "$reuse_log.out"
+              if [[ "$reuse_mode" == d ]]; then
+                grep -F "KWFEX_INLINE_SMC_CODEFLAG_WITNESS mode=d profile=$profile " \
+                  "$reuse_log.out"
+              fi
+              echo "KWFEX_INLINE_CLOSED width=$width arm=$reuse_arm resident=1 code=0 kind=halt reason=halt"
+            done
+          done
+          for quiet_profile in up64 up32; do
+            quiet_width="${quiet_profile#up}"
+            for quiet_mode in c d; do
+              if [[ "$quiet_mode" == c ]]; then
+                quiet_module="$PWD/inputs/z3/out/pr92_mode_c.wasm"
+                quiet_initrd="$RUNNER_TEMP/init-1.cpio"
+                quiet_arm=checked
+              else
+                quiet_module="$PWD/results/pr92_mode_d-$quiet_profile.wasm"
+                quiet_initrd="$RUNNER_TEMP/init-2.cpio"
+                quiet_arm=inline
+              fi
+              quiet_log="results/boot-$quiet_width-$quiet_arm-resident-quiet"
+              NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+              KWFEX_INLINE_MODE="$quiet_mode" \
+              KWFEX_INLINE_REUSE_INSTANCE=1 \
+              KWFEX_INLINE_QUIET_TIMING=1 \
+              KWFEX_INLINE_PROFILE="$quiet_profile" \
+              KWFEX_INLINE_MODULE_PATH="$quiet_module" \
+              timeout 240 node "$UNKERNEL/js/cli.ts" \
+                --kernel "$OUT/up/kernel$quiet_width.wasm" --cpus 1 \
+                --initrd "$quiet_initrd" \
+                --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+                </dev/null >"$quiet_log.out" 2>"$quiet_log.err" || {
+                  tail -n 100 "$quiet_log.out" "$quiet_log.err"
+                  exit 1
+                }
+              cat "$quiet_log.err" >> "$quiet_log.out"
+              grep -F "KWFEX_FT_LIVE_PASS arm=$quiet_arm " "$quiet_log.out"
+              grep -F 'kernel exited: halt (code 0)' "$quiet_log.out"
+              grep -F "KWFEX_INLINE_QUIET_TIMING_SUMMARY mode=$quiet_mode profile=$quiet_profile " \
+                "$quiet_log.out"
+              echo "KWFEX_INLINE_CLOSED width=$quiet_width arm=$quiet_arm resident=1 quiet=1 code=0 kind=halt reason=halt"
+            done
+          done
+          node thunk/fastmem-fex/kwemu-inline/verify_live.mjs \
+            results/boot-64-checked.out results/boot-64-inline.out \
+            results/boot-32-checked.out results/boot-32-inline.out \
+            results/c-vs-d-trace.json \
+            results/boot-64-checked-resident.out \
+            results/boot-64-inline-resident.out \
+            results/boot-32-checked-resident.out \
+            results/boot-32-inline-resident.out | tee results/c-vs-d-summary.txt
+          node thunk/fastmem-fex/kwemu-inline/verify_quiet_timing.mjs \
+            results/boot-64-checked-resident-quiet.out \
+            results/boot-64-inline-resident-quiet.out up64 | tee results/quiet-timing-summary.txt
+          node thunk/fastmem-fex/kwemu-inline/verify_quiet_timing.mjs \
+            results/boot-32-checked-resident-quiet.out \
+            results/boot-32-inline-resident-quiet.out up32 \
+            | tee -a results/quiet-timing-summary.txt
+          for width in 64 32; do
+            profile="up$width"
+            for mode in c d; do
+              if [[ "$mode" == c ]]; then
+                main_module="$PWD/inputs/z3/out/pr92_mode_c.wasm"
+                group_module="$PWD/results/group-e-live-checked.wasm"
+                arm=checked
+              else
+                main_module="$PWD/results/pr92_mode_d-$profile.wasm"
+                group_module="$PWD/results/group-e-live-d-$profile.wasm"
+                arm=inline
+              fi
+              log="results/group-e-$width-$arm"
+              NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+              KWFEX_INLINE_MODE="$mode" \
+              KWFEX_INLINE_REUSE_INSTANCE=0 \
+              KWFEX_INLINE_PROFILE="$profile" \
+              KWFEX_INLINE_MODULE_PATH="$main_module" \
+              KWFEX_INLINE_GROUP_E_MODULE_PATH="$group_module" \
+              timeout 240 node "$UNKERNEL/js/cli.ts" \
+                --kernel "$OUT/up/kernel$width.wasm" --cpus 1 \
+                --initrd "$RUNNER_TEMP/init-group-e.cpio" \
+                --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+                </dev/null >"$log.out" 2>"$log.err" || {
+                  tail -n 100 "$log.out" "$log.err"
+                  exit 1
+                }
+              cat "$log.err" >> "$log.out"
+              grep -F 'KWFEX_GROUP_E_LIVE_PASS rounds=64 bytes_per_round=65536' "$log.out"
+              grep -F 'kernel exited: halt (code 0)' "$log.out"
+              grep -F "KWFEX_GROUP_E_HOST_SUMMARY mode=$mode profile=$profile " "$log.out"
+              echo "KWFEX_GROUP_E_CLOSED width=$width arm=$arm code=0 kind=halt reason=halt"
+            done
+          done
+          node thunk/fastmem-fex/kwemu-inline/verify_group_e_live.mjs \
+            results/group-e-64-checked.out results/group-e-64-inline.out up64 \
+            results/group-e-32-checked.out results/group-e-32-inline.out up32 \
+            results/group-e-live-trace.json | tee results/group-e-live-summary.txt
+          for width in 64 32; do
+            profile="up$width"
+            atomic_module="$PWD/inputs/c1/guestva-c1-atomics-mode-d-$profile.wasm"
+            log="results/c11-atomics-$width"
+            NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+            KWFEX_INLINE_MODE=d \
+            KWFEX_INLINE_REUSE_INSTANCE=0 \
+            KWFEX_INLINE_PROFILE="$profile" \
+            KWFEX_INLINE_MODULE_PATH="$PWD/results/pr92_mode_d-$profile.wasm" \
+            KWFEX_INLINE_ATOMICS_MODULE_PATH="$atomic_module" \
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$OUT/up/kernel$width.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-c11-atomics-$width.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$log.out" 2>"$log.err" || {
+                tail -n 100 "$log.out" "$log.err"
+                exit 1
+              }
+            cat "$log.err" >> "$log.out"
+            grep -F "KWFEX_LIVE_C11_ATOMICS_PASS profile=$profile ops=18" "$log.out"
+            grep -F 'kernel exited: halt (code 0)' "$log.out"
+            echo "KWFEX_LIVE_C11_ATOMICS_CLOSED width=$width code=0 kind=halt reason=halt"
+          done
+          node thunk/fastmem-fex/kwemu-inline/verify_live_c11_atomics.mjs \
+            results/c11-atomics-64.out results/c11-atomics-32.out \
+            results/c11-atomics-live.json | tee results/c11-atomics-live-summary.txt
+          for width in 64 32; do
+            profile="up$width"
+            stock_log="results/real-lib-$width-stock"
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$PWD/inputs/stock/kernel$width.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-real-lib-stock-$width.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$stock_log.out" 2>"$stock_log.err" || {
+                tail -n 100 "$stock_log.out" "$stock_log.err"
+                exit 1
+              }
+            cat "$stock_log.err" >> "$stock_log.out"
+            grep -F "KWFEX_LIVE_REAL_LIB_LTO_PASS arm=stock_kwemu profile=$profile " \
+              "$stock_log.out"
+            grep -F 'kernel exited: halt (code 0)' "$stock_log.out"
+
+            inline_log="results/real-lib-$width-inline"
+            NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+            KWFEX_INLINE_MODE=d \
+            KWFEX_INLINE_REUSE_INSTANCE=1 \
+            KWFEX_INLINE_PROFILE="$profile" \
+            KWFEX_INLINE_MODULE_PATH="$PWD/results/pr92_mode_d-$profile.wasm" \
+            KWFEX_INLINE_REAL_LIB_MODULE_PATH="$PWD/results/real-lib-lto-d-$profile.wasm" \
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$OUT/up/kernel$width.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-real-lib-inline-$width.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$inline_log.out" 2>"$inline_log.err" || {
+                tail -n 100 "$inline_log.out" "$inline_log.err"
+                exit 1
+              }
+            cat "$inline_log.err" >> "$inline_log.out"
+            grep -F "KWFEX_LIVE_REAL_LIB_LTO_PASS arm=inline_d_group_e profile=$profile " \
+              "$inline_log.out"
+            grep -F 'kernel exited: halt (code 0)' "$inline_log.out"
+            grep -F "KWFEX_LIVE_REAL_LIB_HOST_SUMMARY profile=$profile " \
+              "$inline_log.out"
+          done
+          node thunk/fastmem-fex/kwemu-inline/verify_real_lib_lto.mjs \
+            results/real-lib-64-stock.out results/real-lib-64-inline.out up64 \
+            results/real-lib-32-stock.out results/real-lib-32-inline.out up32 \
+            results/real-lib-lto-live.json | tee results/real-lib-lto-live-summary.txt
+          for width in 64 32; do
+            profile="up$width"
+            stock_log="results/generic-mit-$width-stock"
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$PWD/inputs/stock/kernel$width.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-generic-mit-stock-$width.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$stock_log.out" 2>"$stock_log.err" || {
+                tail -n 100 "$stock_log.out" "$stock_log.err"
+                exit 1
+              }
+            cat "$stock_log.err" >> "$stock_log.out"
+            grep -F "KWFEX_LIVE_C1_GENERIC_AUTO_SIMD_PASS arm=stock_kwemu profile=$profile " \
+              "$stock_log.out"
+            grep -F 'kernel exited: halt (code 0)' "$stock_log.out"
+
+            inline_log="results/generic-mit-$width-inline"
+            if [[ "$width" == 64 ]]; then
+              generic_module="$PWD/inputs/c1-generic/mit-libs-auto-simd-mode-d-up64.wasm"
+            else
+              generic_module="$PWD/inputs/c1-generic/mit-libs-auto-simd-mode-d-up32.wasm"
+            fi
+            NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+            KWFEX_INLINE_MODE=d \
+            KWFEX_INLINE_REUSE_INSTANCE=1 \
+            KWFEX_INLINE_PROFILE="$profile" \
+            KWFEX_INLINE_MODULE_PATH="$PWD/results/pr92_mode_d-$profile.wasm" \
+            KWFEX_INLINE_GENERIC_MIT_MODULE_PATH="$generic_module" \
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$OUT/up/kernel$width.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-generic-mit-inline-$width.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$inline_log.out" 2>"$inline_log.err" || {
+                tail -n 100 "$inline_log.out" "$inline_log.err"
+                exit 1
+              }
+            cat "$inline_log.err" >> "$inline_log.out"
+            grep -F "KWFEX_LIVE_C1_GENERIC_AUTO_SIMD_PASS arm=c1_auto_simd_inline profile=$profile " \
+              "$inline_log.out"
+            grep -F 'kernel exited: halt (code 0)' "$inline_log.out"
+            sed -n '/^KWFEX_MIT_ENTRY_TRACE /p' "$inline_log.out"
+            grep -F "KWFEX_LIVE_C1_GENERIC_MIT_HOST_SUMMARY profile=$profile " \
+              "$inline_log.out"
+          done
+          node thunk/fastmem-fex/kwemu-inline/verify_c1_generic_mit_live.mjs \
+            results/generic-mit-64-stock.out results/generic-mit-64-inline.out \
+            results/generic-mit-32-stock.out results/generic-mit-32-inline.out \
+            results/c1-generic-mit-live.json \
+            results/real-lib-64-inline.out results/real-lib-32-inline.out \
+            | tee results/c1-generic-mit-live-summary.txt
+          cat results/c-vs-d-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          cat results/quiet-timing-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          cat results/group-e-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          cat results/c11-atomics-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          cat results/real-lib-lto-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          cat results/c1-generic-mit-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          sha256sum inputs/stock/kernel*.wasm inputs/z3/out/pr92_raw.wasm \
+            inputs/z3/out/pr92_mode_c.wasm results/pr92_mode_c-*.wasm \
+            results/pr92_mode_d-*.wasm results/candidate-kernel*.wasm \
+            results/group-e-live-d-*.wasm results/group-e-live-checked.wasm \
+            inputs/c1/guestva-c1-atomics-mode-d-up32.wasm \
+            inputs/c1/guestva-c1-atomics-mode-d-up64.wasm \
+            inputs/c1-generic/mit-libs-auto-simd-mode-d-up32.wasm \
+            inputs/c1-generic/mit-libs-auto-simd-mode-d-up64.wasm \
+            results/real-lib-lto-d-*.wasm results/real-lib-lto-report-*.json \
+            vendor/c1-generic-source/thunk/fastmem-fex/frontend/real_mit_libs_corpus.c \
+            thunk/fastmem-fex/kwemu-inline/generic_mit_live_guest.c \
+            thunk/fastmem-fex/kwemu-inline/verify_c1_generic_mit_live.mjs \
+            thunk/fastmem-fex/kwemu-inline/real_lib_lto.c \
+            thunk/fastmem-fex/kwemu-inline/real_lib_lto.h \
+            thunk/fastmem-fex/kwemu-inline/real_lib_lto_guest.c \
+            thunk/fastmem-fex/kwemu-inline/verify_real_lib_lto.mjs \
+            > results/all-kernel-module-sha256.txt
+      - name: Boot live ABI 10 Linux FreeType LP64 guest against Linux MM
+        # Preserve independent Linux evidence even if the separate timing gate fails.
+        if: ${{ !cancelled() && steps.live_kernel.outcome == 'success' && steps.freetype_build.outcome == 'success' }}
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          # Use the pinned wasm64 artifact for this direct-layout witness:
+          # Z3's publish_full_x86_slot implementation is intentionally
+          # wasm64-only because it emits the native LP64 FreeType records.
+          for stem in live single single-ba live-ba; do
+            image="${stem%-ba}"
+            mode=publish_render
+            if [[ "$image" == single ]]; then mode=single_publish; fi
+            log="results/m2-freetype-$stem"
+            NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+            KWFEX_INLINE_MODE=d \
+            KWFEX_INLINE_REUSE_INSTANCE=1 \
+            KWFEX_INLINE_PROFILE=up64 \
+            KWFEX_INLINE_MODULE_PATH="$PWD/results/pr92_mode_d-up64.wasm" \
+            KWFEX_INLINE_M2_FREETYPE_MODULE_PATH="$PWD/inputs/m2-freetype/m2_ft_real_w64.wasm" \
+            KWFEX_INLINE_M2_FREETYPE_DISPATCH_PATH="$PWD/inputs/m2-freetype/ft_live_c2_dispatch.mjs" \
+            timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$OUT/up/kernel64.wasm" --cpus 1 \
+              --initrd "$RUNNER_TEMP/init-m2-freetype-$image.cpio" \
+              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              </dev/null >"$log.out" 2>"$log.err" || {
+                tail -n 120 "$log.out" "$log.err"
+                exit 1
+              }
+            cat "$log.err" >> "$log.out"
+            grep -F 'KWFEX_M2_FREETYPE_GUEST_PASS ' "$log.out"
+            grep -F 'KWFEX_M2_FREETYPE_MULTI_PASS ' "$log.out"
+            grep -F 'KWFEX_M2_FREETYPE_THUNK_PASS ' "$log.out"
+            grep -F 'KWFEX_M2_FREETYPE_DUAL_PASS ' "$log.out"
+            grep -F 'KWFEX_M2_FREETYPE_COW_PASS child_code=66 parent_face_slot_bitmap_unchanged=1 parent_size_unchanged=1 linux_cow_store_resumed=1 cow_fault_during_guest_write=1 ' "$log.out"
+            grep -F 'KWFEX_M2_FREETYPE_PROTECT_PASS ro_rejected=1 ro_child_sigsegv=1 ro_mutated=0 code_flag_rejected=1 code_mutated=0 code_result_before=17 code_result_after=17 ' "$log.out"
+            grep -F 'KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 ' "$log.out"
+            grep -F 'kernel exited: halt (code 0)' "$log.out"
+            M2_EXPECT_LOAD_MODE="$mode" node thunk/fastmem-fex/kwemu-inline/verify_m2_freetype_live.mjs \
+              results/m2-freetype-native-oracle.json \
+              results/m2-freetype-multi-native-oracle.json "$log.out" \
+              "$log.json" |
+              tee "$log-summary.txt"
+            cat "$log-summary.txt" >> "$GITHUB_STEP_SUMMARY"
+          done
+          node --input-type=module <<'JS' | tee results/ft-load-pairs.json
+          import { readFileSync } from "node:fs";
+          import assert from "node:assert/strict";
+          const reports = ["live", "single", "single-ba", "live-ba"].map(stem =>
+            JSON.parse(readFileSync("results/m2-freetype-" + stem + ".json", "utf8")));
+          const ms = reports.map(r => {
+            assert.equal(r.multiGlyph.combinedSha256, reports[0].multiGlyph.combinedSha256);
+            assert(r.cleanHalt && r.multiGlyph.elapsedNs > 0);
+            return r.multiGlyph.elapsedNs / 1e6;
+          });
+          console.log(JSON.stringify({scope:"64 glyphs including validation and logging, new VM per run", ms,
+            liveOverSingleAB: ms[0]/ms[1], liveOverSingleBA: ms[3]/ms[2]}));
+          JS
+          sha256sum results/m2-ft-real-native-oracle \
+            results/m2-freetype-{single,single-ba,live-ba}.json results/ft-load-pairs.json \
+            results/m2-ft-multi-native-oracle \
+            results/m2-ft-live-x86-probe results/m2-freetype-native-oracle.json \
+            results/m2-freetype-multi-native-oracle.json \
+            results/m2-freetype-live.json results/m2-freetype-live-summary.txt \
+            results/m2-freetype-input-sha256.txt \
+            thunk/fastmem-fex/kwemu-inline/m2_freetype_multi_oracle.c \
+            thunk/fastmem-fex/kwemu-inline/m2_freetype_x86_{load.h,load.c,consumer.c} \
+            thunk/fastmem-fex/kwemu-inline/m2_freetype_live_guest.c \
+            thunk/fastmem-fex/kwemu-inline/verify_m2_freetype_live.mjs \
+            > results/m2-freetype-live-sha256.txt
+      - name: Compare stock x86 and both Wasm FT_Load_Char routes in Linux without per-call logs
+        if: ${{ !cancelled() && steps.live_kernel.outcome == 'success' && steps.freetype_build.outcome == 'success' }}
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          failed=0
+          boot_ft() {
+            local stem=$1 image log
+            local cmdline='console=hvc0 rdinit=/init'
+            local -a args
+            image="${stem%-ba}"
+            # The linked index DSO reads its scope in the ELF constructor,
+            # before main. Give all providers the same Linux init environment.
+            if [[ "$image" == index-* ]]; then cmdline+=' KWFEX_FT_SCOPED=1'; fi
+            log="results/bench-ft-$stem.log"
+            args=()
+            if [[ "$image" != stock && "$image" != *-stock ]]; then
+              args=(NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs"
+                KWFEX_M2_BENCH_ONLY=1 KWFEX_INLINE_MODE=d KWFEX_INLINE_REUSE_INSTANCE=1 KWFEX_INLINE_PROFILE=up64
+                KWFEX_INLINE_MODULE_PATH="$PWD/results/pr92_mode_d-up64.wasm"
+                KWFEX_INLINE_M2_FREETYPE_MODULE_PATH="$PWD/inputs/m2-freetype/m2_ft_real_w64.wasm"
+                KWFEX_INLINE_M2_FREETYPE_DISPATCH_PATH="$PWD/inputs/m2-freetype/ft_live_c2_dispatch.mjs")
+            fi
+            if [[ "$image" == scopes-thunk || "$image" == index-paged || "$image" == index-memo || "$image" == index-probe || "$image" == index-catalog ]]; then
+              args+=(KWFEX_FT_SCOPED=1)
+            fi
+            env "${args[@]}" timeout 240 node "$UNKERNEL/js/cli.ts" \
+              --kernel "$OUT/up/kernel64.wasm" --cpus 1 --initrd "$RUNNER_TEMP/bench-ft-$image.cpio" \
+              --distro none --timeout 210 --append "$cmdline" \
+              </dev/null >"$log" 2>&1 || { tail -n 40 "$log"; failed=1; }
+            grep -E 'KWFEX_M2_FREETYPE_BENCH|KWFEX_FT_FILE_LINE|KWFEX_FT_EXAMPLE|KWFEX_FT_OUTLINE|KWFEX_FT_DSO|KWFEX_FT_EXEC|KWFEX_FT_HB|KWFEX_FT_WINE|KWFEX_FT_GEOMETRY|KWFEX_FT_SETTINGS|KWFEX_FT_FLAGS|KWFEX_FT_LOADER|KWFEX_FT_COLLECTION|KWFEX_FT_ADVANCES|KWFEX_FT_LCD|KWFEX_WINE_SUBPIXEL|KWFEX_FT_SCOPES|KWFEX_FT_INDEX|KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES|kernel exited: halt' "$log" || failed=1
+          }
+          for stem in stock live single single-ba live-ba stock-ba file-stock file-thunk example-stock example-thunk outline-stock outline-thunk exec-stock exec-thunk dso-stock dso-thunk wine-stock wine-thunk geometry-stock geometry-thunk settings-stock settings-thunk flags-stock flags-thunk loader-stock loader-thunk collection-stock collection-thunk scopes-stock scopes-thunk advances-stock advances-thunk advances-window lcd-stock lcd-thunk subpixel-stock subpixel-thunk; do
+            boot_ft "$stem"
+          done
+          boot_ft collection-stream
+          for provider in stock paged memo probe catalog; do
+            boot_ft "index-$provider"
+          done
+          for client in bench file example outline dso exec wine geometry settings flags loader collection scopes index advances lcd subpixel; do
+            report="$client"
+            if [[ "$client" == bench ]]; then report=report; fi
+            verifier="$client"
+            if [[ "$client" == exec ]]; then verifier=example; fi
+            if [[ "$client" == settings || "$client" == loader ]]; then verifier=library; fi
+            node "thunk/fastmem-fex/kwemu-inline/verify_m2_$verifier.mjs" "$client" \
+              | tee "results/bench-ft-$report.json" || failed=1
+          done
+          # Exercise real OpenType shaping without changing either the renderer
+          # or the shaping executable between providers. Keep the earlier
+          # comparisons observable even on a dependency or link failure here.
+          ft_dir=thunk/fastmem-fex/kwemu-inline
+          dso="$RUNNER_TEMP/ft-dso"
+          KWFEX_BUILD_FT_COMBINED=1 KWFEX_BUILD_FT_WINDOW=1 KWFEX_BUILD_FT_STREAM=1 bash "$ft_dir/build_m2_harfbuzz.sh" "$RUNNER_TEMP/m2-ft-src/freetype-2.13.3" "$dso" "$RUNNER_TEMP/ft-hb"
+          rm "$dso/runtime/example1"
+          (cd "$dso" && sha256sum {stock,stream,stream-window,stream-combined,stream-sparse}/libfreetype.so.6) | tee results/ft-hb-providers.txt
+          for route in hb hb-font; do
+            install -m755 "$RUNNER_TEMP/ft-hb/$route-client" "$dso/runtime/init"
+            (cd "$dso/runtime" && sha256sum init DejaVuSans.ttf) > "results/ft-$route-inputs.txt"
+            arms=(stock thunk)
+            if [[ "$route" == hb-font ]]; then arms+=(window combined sparse); fi
+            for arm in "${arms[@]}"; do
+              case "$arm" in
+                stock) provider=stock ;;
+                thunk) provider=stream ;;
+                window) provider=stream-window ;;
+                combined) provider=stream-combined ;;
+                sparse) provider=stream-sparse ;;
+              esac
+              install -m755 "$dso/$provider/libfreetype.so.6" "$dso/runtime/lib/libfreetype.so.6"
+              cmp "$dso/$provider/libfreetype.so.6" "$dso/runtime/lib/libfreetype.so.6"
+              (cd "$dso/runtime" && sha256sum -c "$GITHUB_WORKSPACE/results/ft-$route-inputs.txt" >&2 &&
+                fakeroot bash -euo pipefail -c '
+                  mknod -m 600 dev/console c 5 1
+                  find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+                ' > "$RUNNER_TEMP/bench-ft-$route-$arm.cpio")
+            done
+          done
+          for arm in stock thunk thunk-ba stock-ba; do
+            boot_ft "hb-$arm"
+          done
+          node "$ft_dir/verify_m2_hb.mjs" | tee results/bench-ft-hb.json || failed=1
+          for arm in stock thunk window combined sparse sparse-ba combined-ba window-ba thunk-ba stock-ba; do
+            boot_ft "hb-font-$arm"
+          done
+          node "$ft_dir/verify_m2_hb_font.mjs" | tee results/bench-ft-hb-font.json || failed=1
+          exit "$failed"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kwemu-inline-c-d-${{ github.event.pull_request.head.sha || github.sha }}
+          path: results/
+          retention-days: 14
+          if-no-files-found: warn

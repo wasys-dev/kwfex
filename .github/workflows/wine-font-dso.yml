@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: MIT
+name: Wine GDI through the FreeType DSO (UP64)
+on:
+  pull_request:
+    paths:
+      - 'test/wine-font-dso/**'
+      - '.github/workflows/wine-font-dso.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: wine-font-dso-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  font-pe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check FreeType provider pins before fetching dependencies
+        run: node thunk/fastmem-fex/kwemu-inline/check_m2_provider_pins.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: 68c381dad47320701a1bb7d0bb6f439f4e0dc3b0
+          path: vendor/pr96
+          sparse-checkout: thunk/fastmem-fex/mm
+          persist-credentials: false
+      - name: Reuse the paired FreeType source and module from the Linux workflow
+        id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          src=.github/workflows/thunk-fastmem-kwemu-inline.yml
+          pin() { sed -n "s/^      M2_$1: '\([^']*\)'$/\1/p" "$src"; }
+          rev=$(pin HEAD_PIN)
+          run=$(pin RUN_PIN)
+          name=$(pin ARTIFACT_NAME)
+          id=$(pin ARTIFACT_ID)
+          [[ "$rev" =~ ^[a-f0-9]{40}$ && "$run" =~ ^[0-9]+$ && "$id" =~ ^[0-9]+$ ]]
+          [[ "$name" =~ ^kwfex-z3-m2-freetype-live-bundle-[a-f0-9]{40}$ ]]
+          gh api "repos/wasys-dev/kwfex/actions/runs/$run" \
+            --jq 'select(.conclusion == "success") | .head_sha' | grep -Fx "$rev"
+          artifact() {
+            gh api "repos/wasys-dev/kwfex/actions/artifacts/$1" > "results/$1.json"
+            jq -e --arg run "$2" --arg name "$3" --arg digest "$4" \
+              '(.workflow_run.id | tostring) == $run and .name == $name and .digest == $digest and .expired == false' \
+              "results/$1.json"
+          }
+          artifact "$id" "$run" "$name" "$(pin ARTIFACT_DIGEST)"
+          artifact 18414067392 53168539589 kwemu-inline-c-d-5c59ebb8ced834d061e0b9157a5c4d3dc2ff0720 \
+            sha256:193c2c212774212b9234b5358c1e863d1bbc545ec56c0d144c2b7a336ff3f847
+          artifact 18270370386 52817083327 abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186 \
+            sha256:4795754897ea95d708aec414053dd7eef36bf1d7eddb6b141eb9b4a253cec95b
+          printf 'source=%s\nrun=%s\nbundle=%s\n' "$rev" "$run" "$name" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: ${{ steps.pin.outputs.source }}
+          path: vendor/ft
+          sparse-checkout: thunk/fastmem-fex/inline/examples/ft_real_config
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.pin.outputs.run }}
+          name: ${{ steps.pin.outputs.bundle }}
+          path: inputs/ft
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53168539589'
+          name: kwemu-inline-c-d-5c59ebb8ced834d061e0b9157a5c4d3dc2ff0720
+          path: inputs/c2
+      - name: Build one Windows executable and five Linux SONAME providers
+        env:
+          KWFEX_BUILD_INDEX_CACHE: '1'
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -qy --no-install-recommends gcc-mingw-w64-x86-64-posix fonts-dejavu-core
+          (cd inputs/ft && sha256sum -c SHA256SUMS)
+          ft=thunk/fastmem-fex/kwemu-inline
+          cp -a vendor/unkernel "$RUNNER_TEMP/kernel"
+          python3 "$ft/overlay.py" "$RUNNER_TEMP/kernel"
+          file=freetype-2.13.3.tar.gz
+          curl -fsSL --retry 3 "https://download.savannah.gnu.org/releases/freetype/$file" -o "$file" ||
+            curl -fsSL --retry 3 "https://downloads.sourceforge.net/freetype/$file" -o "$file"
+          echo "5c3a8e78f7b24c20b25b54ee575d6daa40007a5f4eea2845861c3409b3021747  $file" | sha256sum -c -
+          tar -xzf "$file"
+          # Keep the x86 C runtime. Only the module list and FT options are shared.
+          mkdir -p config/freetype/config
+          cp vendor/ft/thunk/fastmem-fex/inline/examples/ft_real_config/freetype/config/{ftmodule,ftoption}.h config/freetype/config/
+          bash "$ft/build_m2_freetype_dso.sh" freetype-2.13.3 config vendor/pr96/thunk/fastmem-fex/mm dso
+          x86_64-w64-mingw32-gcc-posix -O2 -std=c11 -Wall -Wextra -Werror \
+            test/wine-font-dso/font_probe.c -lgdi32 -lmsimg32 -luser32 -o font_probe.exe
+          sha256sum font_probe.exe /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
+            dso/{stock,thunk,paged,memo,probe,catalog}/libfreetype.so.6 inputs/c2/{candidate-kernel64,pr92_mode_d-up64}.wasm \
+            inputs/ft/{ft_live_c2_dispatch.mjs,m2_ft_real_w64.wasm} | tee results/inputs.sha256
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/wine
+      - name: Run both arms on the original Wine installation
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/wine"
+          (cd "$bundle"
+           jq -er 'select(.abi == 10 and .guestArch == "x86_64") | .assets |
+             (.kernel,.debianErofs,.wineOpt) | .sha256 + "  " + .path' abi10-bundle-manifest.json | sha256sum -c -
+           fallocate -d components/wine-data.img || true)
+          bash test/wine-font-dso/run_pair.sh "$bundle" "$RUNNER_TEMP/kernel"
+      - name: Compare ClearType DIB pixels and LCD slot renders on unmodified Wine
+        env:
+          KWFEX_FONT_CLEARTYPE: '1'
+        run: bash test/wine-font-dso/run_pair.sh "$RUNNER_TEMP/wine" "$RUNNER_TEMP/kernel"
+      # Keep the original installation and its timings independent of the
+      # experiment below. Both composite arms mount the same win32u.so.
+      - uses: actions/checkout@v4
+        with:
+          ref: 27cdf76ba83e3e88b2ec3c766ae2fe0973cc5da9
+          path: inputs/z2
+          persist-credentials: false
+          sparse-checkout: |
+            thunk/wine/win32u-thunk
+            test/wine-win32u-live
+      - name: Stage pinned KDF1 driver and LLVM Wine pixel module
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          download() {
+            local zip="$RUNNER_TEMP/$2.zip"
+            gh api "repos/wasys-dev/kwfex/actions/artifacts/$1/zip" > "$zip"
+            echo "$3  $zip" | sha256sum -c -
+            unzip -q "$zip" -d "inputs/$2"
+          }
+          download 18411792368 driver a8315d1a45a549162337f1f364fe2a984c9d9cdd761e98f859448680deb13eb2
+          (cd inputs/driver && sha256sum -c SHA256SUMS)
+          download 18405073508 c1-local e8affd75ddaeb691f75e55a15743ca76ff09c06dc29fc9098e29fdeef980852b
+          echo '795159f7ad89bc5754d43126279b78e426d5d8ef38c1a5a3e85ea03d9861924a  inputs/c1-local/wine-m1-vtable-auto-simd-up64-wp.wasm' | sha256sum -c -
+      - uses: actions/cache@v4
+        id: composite
+        with:
+          path: inputs/composite
+          key: wine11-font-kdf1-u2404-db11d0fe-27cdf76b-18411792368-${{ hashFiles('test/wine-font-dso/build_composite.sh') }}
+      - name: Build the direct Wine DIB driver with FreeType enabled
+        if: steps.composite.outputs.cache-hit != 'true'
+        env:
+          WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
+        run: |
+          set -euo pipefail
+          sudo apt-get install -qy --no-install-recommends flex bison make gcc pkg-config libfreetype-dev libfontconfig-dev
+          bash test/wine-font-dso/build_composite.sh
+      - name: Composite real GDI text with the Wine driver in the same VM
+        env:
+          KWFEX_FONT_COMPOSITE: '1'
+        run: |
+          set -euo pipefail
+          sha256sum inputs/composite/{direct,provider}.so inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm \
+            inputs/c1-local/wine-m1-vtable-auto-simd-up64-wp.wasm >> results/inputs.sha256
+          bash test/wine-font-dso/run_pair.sh "$RUNNER_TEMP/wine" "$RUNNER_TEMP/kernel"
+      - name: Blend the ClearType DIB through the same Wine driver in both orders
+        env:
+          KWFEX_FONT_COMPOSITE: '1'
+          KWFEX_FONT_CLEARTYPE: '1'
+        run: bash test/wine-font-dso/run_pair.sh "$RUNNER_TEMP/wine" "$RUNNER_TEMP/kernel"
+      - name: Compare ordered and mixed Unicode lookups against stock Wine
+        env:
+          KWFEX_FONT_INDICES: '1'
+        run: bash test/wine-font-dso/run_pair.sh "$RUNNER_TEMP/wine" "$RUNNER_TEMP/kernel"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wine-font-dso-${{ github.sha }}
+          path: results/
+          retention-days: 7
+          if-no-files-found: warn
