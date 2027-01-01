@@ -2967,6 +2967,83 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 81u && req.num_rects == 1u) {
+    /* Exact 3x3 directional emboss/relief oracle
+     * (matching emboss_relief_32_bsc / op 90):
+     *   dst.red_mask=mode(0:RGB,1:luma), dst.green_mask=strength_q8(0..1024). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int mode = (int)req.dst.red_mask;
+    const int32_t str_q8 = (int32_t)req.dst.green_mask;
+    if (w <= 0 || h <= 0 || (mode != 0 && mode != 1) || str_q8 < 0 || str_q8 > 1024) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        const int y0 = y > 0 ? y - 1 : 0;
+        const int y2 = y + 1 < h ? y + 1 : h - 1;
+        const uint32_t *r0 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y0 * req.src.stride);
+        const uint32_t *r1 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        const uint32_t *r2 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y2 * req.src.stride);
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          const int x0 = x > 0 ? x - 1 : 0;
+          const int x2 = x + 1 < w ? x + 1 : w - 1;
+          const uint32_t ptl = r0[x0], pbr = r2[x2], cp = r1[x];
+          if (mode == 0) {
+            uint32_t out = cp & 0xff000000u;
+            for (int c = 0; c < 3; ++c) {
+              const int32_t diff = (int32_t)((pbr >> (c * 8)) & 0xffu) - (int32_t)((ptl >> (c * 8)) & 0xffu);
+              int32_t v = 128 + ((diff * str_q8) >> 8);
+              if (v < 0) v = 0; else if (v > 255) v = 255;
+              out |= ((uint32_t)v << (c * 8));
+            }
+            d32[x] = out;
+          } else {
+            const int32_t ltl = (77 * (int32_t)((ptl >> 16) & 0xffu) + 150 * (int32_t)((ptl >> 8) & 0xffu) + 29 * (int32_t)(ptl & 0xffu) + 128) >> 8;
+            const int32_t lbr = (77 * (int32_t)((pbr >> 16) & 0xffu) + 150 * (int32_t)((pbr >> 8) & 0xffu) + 29 * (int32_t)(pbr & 0xffu) + 128) >> 8;
+            int32_t v = 128 + (((lbr - ltl) * str_q8) >> 8);
+            if (v < 0) v = 0; else if (v > 255) v = 255;
+            const uint32_t u = (uint32_t)v;
+            d32[x] = (cp & 0xff000000u) | u | (u << 8) | (u << 16);
+          }
+        }
+      }
+    }
+  }
+  else if (req.variant == 82u && req.num_rects == 1u) {
+    /* Exact posterize (mode=0, levels=2..16) & binary threshold (mode=1, thresh=0..255) oracle
+     * (matching posterize_threshold_32_bsc / op 91):
+     *   dst.red_mask=mode, dst.green_mask=param. */
+    const int w = req.dst.width, h = req.dst.height;
+    const int mode = (int)req.dst.red_mask;
+    const uint32_t param = req.dst.green_mask;
+    if (w <= 0 || h <= 0 || (mode == 0 && (param < 2u || param > 16u)) ||
+        (mode == 1 && param > 255u) || (mode != 0 && mode != 1)) {
+      rc = 1u;
+    } else {
+      const uint32_t step_q16 = mode == 0 ? ((255u * 65536u + ((param - 1u) >> 1)) / (param - 1u)) : 0u;
+      for (int y = 0; y < h; ++y) {
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t p = s32[x];
+          if (mode == 0) {
+            uint32_t out = p & 0xff000000u;
+            for (int c = 0; c < 3; ++c) {
+              const uint32_t ch = (p >> (c * 8)) & 0xffu;
+              const uint32_t bin = (ch * param) >> 8;
+              uint32_t v = (bin * step_q16 + 32768u) >> 16;
+              if (v > 255u) v = 255u;
+              out |= (v << (c * 8));
+            }
+            d32[x] = out;
+          } else {
+            const uint32_t yv = (77u * ((p >> 16) & 0xffu) + 150u * ((p >> 8) & 0xffu) + 29u * (p & 0xffu) + 128u) >> 8;
+            d32[x] = (p & 0xff000000u) | (yv >= param ? 0x00ffffffu : 0x00000000u);
+          }
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
