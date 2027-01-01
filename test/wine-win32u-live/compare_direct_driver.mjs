@@ -58,7 +58,7 @@ const halt = arm => {
   return e;
 };
 const halts = { v_stock: halt("v_stock") }, evidence = {}, timings = {};
-for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "direct_b", "kdf1_b", "kpf1_b"]) {
+for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "local_a", "local_b", "direct_b", "kdf1_b", "kpf1_b"]) {
   halts[arm] = halt(arm);
   assert.doesNotMatch(text(arm + ".log"), /KDF1_LIVE_(COMMIT|PF|ERROR)|KDF1 dispatch failed|KPF1 timing dispatch failed/);
   const stats = JSON.parse(text(arm + "-stats.json"));
@@ -66,7 +66,10 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "direct_b", "kdf1_b", "kpf1_b
   assert(Number.isSafeInteger(stats.commits) && stats.commits >= 0 && Number.isSafeInteger(stats.primitiveCalls) && stats.primitiveCalls >= 0);
   assert(stats.commits + stats.primitiveCalls >= 1088, arm + " total commits");
   const accepted = guestCounters(arm), stderr = text(arm + "-stderr.txt");
-  const isDirect = arm.startsWith("direct_");
+  const isLocal = arm.startsWith("local_");
+  const isDirect = isLocal || arm.startsWith("direct_");
+  assert(Number.isSafeInteger(stats.localCalls) && stats.localCalls <= stats.commits &&
+    (isLocal ? stats.localCalls >= 1088 : stats.localCalls === 0), arm + " private rectangle coverage " + stats.localCalls);
   console.error("WINE_DRIVER_ROUTE", arm, JSON.stringify({
     kdf1: stats.commits, primitive: stats.primitiveCalls, accepted,
     direct: stderr.match(/Z2_DRIVER_DIRECT_COUNTERS .*/g) ?? [],
@@ -81,7 +84,7 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "direct_b", "kdf1_b", "kpf1_b
     assert(stats.commits >= 1088 && Math.max(...accepted) >= 136, arm + " remaining M1 coverage");
   }
   evidence[arm] = { kdf1Commits: stats.commits, m1PrimitiveCalls: stats.primitiveCalls, totalCommits: stats.commits + stats.primitiveCalls,
-    m1GuestAccepted: accepted, direct: isDirect ? directCounters(arm, stderr) : null };
+    localCalls: stats.localCalls, m1GuestAccepted: accepted, direct: isDirect ? directCounters(arm, stderr) : null };
   timings[arm] = samples(arm);
   for (const [key, r] of stock) assert.equal(timings[arm].get(key)?.dst_sha256, r.dst_sha256, arm + " pixels " + key);
 }
@@ -92,6 +95,8 @@ const rows = keys.map(key => {
   const speedupAB = ms.kdf1_a / ms.direct_a, speedupBA = ms.kdf1_b / ms.direct_b;
   return { key, sha256: stock.get(key).dst_sha256, stockMs: stock.get(key).qpc_ms, ms, samplesMs, speedupAB, speedupBA,
     primitiveOverDirectAB: ms.kpf1_a / ms.direct_a, primitiveOverDirectBA: ms.kpf1_b / ms.direct_b,
+    stagedOverLocalAB: ms.direct_a / ms.local_a, stagedOverLocalBA: ms.direct_b / ms.local_b,
+    primitiveOverLocalAB: ms.kpf1_a / ms.local_a, primitiveOverLocalBA: ms.kpf1_b / ms.local_b,
     directSlowerAB: speedupAB < 1, directSlowerBA: speedupBA < 1 };
 });
 console.log(JSON.stringify({ scope: "Wine PE route QPC, four batches of 16 after four warmups; speedup = replay / direct. Counters prove routing, not speed.",

@@ -1818,8 +1818,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api repos/wasys-dev/kwfex/actions/artifacts/18404807210/zip > inputs/driver.zip
-          echo '9b0e94a528f08e13da742b87a0823feaca4f46678dbe458d43ceab8d9b560d10  inputs/driver.zip' | sha256sum -c -
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18404827564/zip > inputs/driver.zip
+          echo 'fa86b7ec69c2b5ede48ec942049c9544945d6206e25121542d2efa83e4377fac  inputs/driver.zip' | sha256sum -c -
           unzip -q inputs/driver.zip -d inputs/driver
           (cd inputs/driver && sha256sum -c SHA256SUMS)
       - name: Compute M1 vtable win32u.so cache key
@@ -2384,10 +2384,18 @@ jobs:
             --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
             --provider-so "$PWD/inputs/kdf1-provider.so" 2>&1 | tee "$out/kdf1.log"
           node test/wine-win32u-live/check_kdf1_live.mjs "$out"
-      - name: Compare primitive, driver replay and direct dib_driver with the same Wine overlay
-        timeout-minutes: 22
+      - name: Download the private rectangle capable pixel module for all timing arms
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53148160117'
+          name: guestva-marked-frontend-e23a3a59246bd8c4f4cdd9ea7205c4326575079d
+          path: inputs/c1-local
+      - name: Compare primitive, replay, direct and private rectangles with the same Wine overlay
+        timeout-minutes: 30
         run: |
           set -euo pipefail
+          echo '795159f7ad89bc5754d43126279b78e426d5d8ef38c1a5a3e85ea03d9861924a  inputs/c1-local/wine-m1-vtable-auto-simd-up64-wp.wasm' | sha256sum -c -
           C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
           out="$PWD/out/evidence-vtable-m1"
           gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
@@ -2395,18 +2403,20 @@ jobs:
             -o inputs/direct-provider.so thunk/wine/win32u-thunk/wine_c2_vtable_provider.c
           # Use a fresh VM and prefix per arm. All three providers share the
           # same Wine build, PE, pixel module and kernel in both orders.
-          for arm in kpf1_a kdf1_a direct_a direct_b kdf1_b kpf1_b; do
+          for arm in kpf1_a kdf1_a direct_a local_a local_b direct_b kdf1_b kpf1_b; do
+            local_rects=0
             case "$arm" in
               kpf1_*) provider="$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" ;;
               kdf1_*) provider="$PWD/inputs/kdf1-provider.so" ;;
               direct_*) provider="$PWD/inputs/direct-provider.so" ;;
+              local_*) provider="$PWD/inputs/direct-provider.so"; local_rects=1 ;;
             esac
-            KDF1_TIMING_ONLY=1 \
+            KDF1_TIMING_ONLY=1 KDF1_LOCAL_RECTS="$local_rects" \
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_kdf1_preload.mjs" \
             KDF1_DRIVER_WASM="$PWD/inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm" \
-            KDF1_C1_WASM="$PWD/inputs/c1-up/wine-m1-vtable-auto-simd-up64-wp.wasm" \
+            KDF1_C1_WASM="$PWD/inputs/c1-local/wine-m1-vtable-auto-simd-up64-wp.wasm" \
             KWFEX_WINE_VTABLE_ARM=upstream_c1 KWFEX_WINE_PROFILE=up64 \
-            KWFEX_WINE_C1_DIR="$PWD/inputs/c1-up" KWFEX_WINE_C1_WASM=wine-m1-vtable-auto-simd-up64-wp.wasm \
+            KWFEX_WINE_C1_DIR="$PWD/inputs/c1-local" KWFEX_WINE_C1_WASM=wine-m1-vtable-auto-simd-up64-wp.wasm \
             node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
               --arm "$arm" --kernel "$PWD/$C2_KERNEL64" \
               --bundle "$RUNNER_TEMP/abi10-bundle" --upstream "$RUNNER_TEMP/unkernel-vtable-m1" \
