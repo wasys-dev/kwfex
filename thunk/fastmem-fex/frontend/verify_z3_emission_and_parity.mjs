@@ -2226,42 +2226,57 @@ function winePrimitiveDigest(wasm, layout, prepare) {
   return sha256(prepared.output());
 }
 
-function winePrimitiveBench(wasm, layout, prepare) {
-  const host = new GuestMemory(layout);
-  const instance = instantiate(wasm, host, true);
-  const prepared = prepare(host, instance, 64, 64);
-  const warmupRuns = 30;
-  const sampleCount = 9;
-  const iterationsPerSample = 20;
-  prepared.run();
-  const firstDigest = sha256(prepared.output());
-  prepared.reset();
-  for (let i = 0; i < warmupRuns; i++) prepared.run();
-  const before = host.loadCalls + host.storeCalls;
-  const stats = instance.exports.kwfex_inline_stats;
-  const pageSliceBefore = typeof stats === "function"
-    ? Number(stats(INLINE_STATS_PAGE_SLICE_HITS)) : 0;
-  const samples = [];
-  for (let sample = 0; sample < sampleCount; sample++) {
-    const start = performance.now();
-    for (let iteration = 0; iteration < iterationsPerSample; iteration++) prepared.run();
-    samples.push(((performance.now() - start) * 1000) / iterationsPerSample);
+// Time D0, scalar and SIMD together on independent fixtures. Fixed counts and
+// rotating order keep tiering and scheduling from favoring one variant.
+function wineShortBenches(wasms, layout, prepare, iterationsPerSample) {
+  const warmupRuns = 4096;
+  const sampleCount = 15;
+  const cases = wasms.map((wasm) => {
+    const host = new GuestMemory(layout);
+    const instance = instantiate(wasm, host, true);
+    const prepared = prepare(host, instance);
+    prepared.run();
+    const firstDigest = sha256(prepared.output());
+    prepared.reset();
+    return { host, instance, prepared, firstDigest, samples: [] };
+  });
+  const order = (round, slot) => (round % 3 + (round % 2 ? 3 - slot : slot)) % 3;
+  const warmupBatch = 64;
+  for (let batch = 0; batch < warmupRuns / warmupBatch; batch++) {
+    for (let slot = 0; slot < 3; slot++) {
+      const { prepared } = cases[order(batch, slot)];
+      for (let i = 0; i < warmupBatch; i++) prepared.run();
+    }
   }
-  const timedPageSliceHits = typeof stats === "function"
-    ? Number(stats(INLINE_STATS_PAGE_SLICE_HITS)) - pageSliceBefore : 0;
-  const sorted = [...samples].sort((a, b) => a - b);
-  return {
-    median_us: sorted[Math.floor(sorted.length / 2)],
-    min_us: sorted[0],
-    max_us: sorted[sorted.length - 1],
-    warmup_runs: warmupRuns,
-    sample_count: sampleCount,
-    iterations_per_sample: iterationsPerSample,
-    callback_delta: host.loadCalls + host.storeCalls - before,
-    timed_page_slice_hits: timedPageSliceHits,
-    first_digest: firstDigest,
-    digest: sha256(prepared.output()),
-  };
+  for (const item of cases) {
+    const stats = item.instance.exports.kwfex_inline_stats;
+    item.callbacksBefore = item.host.loadCalls + item.host.storeCalls;
+    item.pageSliceBefore = typeof stats === "function"
+      ? Number(stats(INLINE_STATS_PAGE_SLICE_HITS)) : 0;
+  }
+  for (let sample = 0; sample < sampleCount; sample++) {
+    for (let slot = 0; slot < 3; slot++) {
+      const item = cases[order(sample, slot)];
+      const start = performance.now();
+      for (let i = 0; i < iterationsPerSample; i++) item.prepared.run();
+      item.samples.push(((performance.now() - start) * 1000) / iterationsPerSample);
+    }
+  }
+  return cases.map(({ host, instance, prepared, firstDigest, samples,
+                       callbacksBefore, pageSliceBefore }) => {
+    const stats = instance.exports.kwfex_inline_stats;
+    const sorted = [...samples].sort((a, b) => a - b);
+    return {
+      median_us: sorted[Math.floor(sorted.length / 2)],
+      min_us: sorted[0], max_us: sorted[sorted.length - 1],
+      warmup_runs: warmupRuns, sample_count: sampleCount,
+      iterations_per_sample: iterationsPerSample,
+      callback_delta: host.loadCalls + host.storeCalls - callbacksBefore,
+      timed_page_slice_hits: typeof stats === "function"
+        ? Number(stats(INLINE_STATS_PAGE_SLICE_HITS)) - pageSliceBefore : 0,
+      first_digest: firstDigest, digest: sha256(prepared.output()),
+    };
+  });
 }
 
 function reportWineAutoESimd(target, cDigest, d0Bench, eBench, eSimdBench,
@@ -2480,47 +2495,6 @@ function wineBench(wasm, layout) {
   return { us_per_call: elapsedUsPerCall,
            digest: sha256(Buffer.from(JSON.stringify(result))),
            callback_delta: host.loadCalls + host.storeCalls - before };
-}
-
-function wineBlendBench(wasm, layout, width, height, exportName) {
-  const host = new GuestMemory(layout);
-  const instance = instantiate(wasm, host, true);
-  const prepared = prepareWineBlend(host, instance, width, height, exportName);
-  const warmupRuns = 30;
-  const sampleCount = 9;
-  const iterationsPerSample = 20;
-  prepared.run();
-  const firstDigest = sha256(prepared.output());
-  prepared.reset();
-  for (let i = 0; i < warmupRuns; i++) prepared.run();
-
-  const before = host.loadCalls + host.storeCalls;
-  const stats = instance.exports.kwfex_inline_stats;
-  const pageSliceBefore = typeof stats === "function"
-    ? Number(stats(INLINE_STATS_PAGE_SLICE_HITS)) : 0;
-  const samples = [];
-  for (let sample = 0; sample < sampleCount; sample++) {
-    const start = performance.now();
-    for (let iteration = 0; iteration < iterationsPerSample; iteration++)
-      prepared.run();
-    samples.push(((performance.now() - start) * 1000) / iterationsPerSample);
-  }
-  const timedPageSliceHits = typeof stats === "function"
-    ? Number(stats(INLINE_STATS_PAGE_SLICE_HITS)) - pageSliceBefore : 0;
-  const sorted = [...samples].sort((a, b) => a - b);
-  const outputDigest = sha256(prepared.output());
-  return {
-    median_us: sorted[Math.floor(sorted.length / 2)],
-    min_us: sorted[0],
-    max_us: sorted[sorted.length - 1],
-    warmup_runs: warmupRuns,
-    sample_count: sampleCount,
-    iterations_per_sample: iterationsPerSample,
-    callback_delta: host.loadCalls + host.storeCalls - before,
-    timed_page_slice_hits: timedPageSliceHits,
-    first_digest: firstDigest,
-    digest: outputDigest,
-  };
 }
 
 function wineRuntimeAlphaBench(wasm, layout, isD, width = 256, height = 256) {
@@ -4070,12 +4044,10 @@ ensure(wineTinyD0Bench.callback_delta === 0 && wineTinyAutoBench.callback_delta 
        "warm Wine 4x2 D0/auto-hoisted workload must have zero C callbacks");
 console.log(`WINE_AUTO_E_V8_MICROBENCH_TINY label=v8_mock_tlb_microbench_only workload=full_wine_case rect=4x2 warmup=3 iterations=20 d0_us=${wineTinyD0Bench.us_per_call.toFixed(3)} auto_e_us=${wineTinyAutoBench.us_per_call.toFixed(3)} speedup=${(wineTinyD0Bench.us_per_call / wineTinyAutoBench.us_per_call).toFixed(3)} warm_0_c_calls=true all_sha256_parity=true`);
 
-const wineD0Bench = wineBlendBench(wine.d64, up64Layout, 64, 64,
-                                   "kwfex_wine_blend_8888");
-const wineAutoBench = wineBlendBench(wineAuto.d64, up64Layout, 64, 64,
-                                     "kwfex_wine_blend_8888");
-const wineAutoSimdBench = wineBlendBench(wineAutoSimd.d64, up64Layout, 64, 64,
-                                         "kwfex_wine_blend_8888");
+const [wineD0Bench, wineAutoBench, wineAutoSimdBench] = wineShortBenches(
+  [wine.d64, wineAuto.d64, wineAutoSimd.d64], up64Layout,
+  (host, instance) => prepareWineBlend(host, instance, 64, 64,
+                                       "kwfex_wine_blend_8888"), 1024);
 const wineC64Digest = wineBlendDigest(wine.c, up64Layout, 64, 64,
                                       "kwfex_wine_blend_8888");
 const wine8888Report = reportWineAutoESimd("blend_8888", wineC64Digest,
@@ -4089,12 +4061,10 @@ const wineAutoSimd256Span = wineBlendSpanProbe(
 ensure(wineAuto256Span.page_slice_hits === wineAutoSimd256Span.page_slice_hits,
   `Wine scalar/SIMD Group E did not hold identical row-span probes: scalar=${wineAuto256Span.page_slice_hits} simd=${wineAutoSimd256Span.page_slice_hits}`);
 console.log(`WINE_MULTI_PAGE_SPAN_COALESCING=PASS target=blend_8888 rect=256x256 pages=${wineAuto256Span.page_count} bytes=${wineAuto256Span.byte_length} scalar_hits=${wineAuto256Span.page_slice_hits} simd_hits=${wineAutoSimd256Span.page_slice_hits} max_span_pages=16 misses=0 exact_sha256=1 warm_0_c_calls=true`);
-const wine32D0Bench = wineBlendBench(wine.d64, up64Layout, 64, 64,
-                                     "kwfex_wine_blend_32");
-const wine32AutoBench = wineBlendBench(wineAuto.d64, up64Layout, 64, 64,
-                                       "kwfex_wine_blend_32");
-const wine32AutoSimdBench = wineBlendBench(wineAutoSimd.d64, up64Layout, 64, 64,
-                                           "kwfex_wine_blend_32");
+const [wine32D0Bench, wine32AutoBench, wine32AutoSimdBench] = wineShortBenches(
+  [wine.d64, wineAuto.d64, wineAutoSimd.d64], up64Layout,
+  (host, instance) => prepareWineBlend(host, instance, 64, 64,
+                                       "kwfex_wine_blend_32"), 1024);
 const wine32CDigest = wineBlendDigest(wine.c, up64Layout, 64, 64,
                                       "kwfex_wine_blend_32");
 const wine32Report = reportWineAutoESimd("blend_32", wine32CDigest,
@@ -4156,9 +4126,9 @@ same(wineC2Simd.solidDigest,
 same(wineC2Simd.copyDigest,
      winePrimitiveDigest(wine.c, up64Layout, prepareWineCopy32),
      "C2 SIMD-candidate copy_rect_32 single-call/Mode C parity");
-const wineSolidD0Bench = winePrimitiveBench(wine.d64, up64Layout, prepareWineSolid32);
-const wineSolidAutoBench = winePrimitiveBench(wineAuto.d64, up64Layout, prepareWineSolid32);
-const wineSolidAutoSimdBench = winePrimitiveBench(wineAutoSimd.d64, up64Layout, prepareWineSolid32);
+const [wineSolidD0Bench, wineSolidAutoBench, wineSolidAutoSimdBench] = wineShortBenches(
+  [wine.d64, wineAuto.d64, wineAutoSimd.d64], up64Layout,
+  (host, instance) => prepareWineSolid32(host, instance, 64, 64), 8192);
 const wineSolidCDigest = winePrimitiveDigest(wine.c, up64Layout, prepareWineSolid32);
 same(wineC2.solidDigest, wineSolidAutoBench.first_digest,
      "C2 solid_32 single-call/AUTO_E first-output parity");
@@ -4167,13 +4137,9 @@ same(wineC2Simd.solidDigest, wineSolidAutoSimdBench.first_digest,
 const wineSolidReport = reportWineAutoESimd("solid_32", wineSolidCDigest,
   wineSolidD0Bench, wineSolidAutoBench, wineSolidAutoSimdBench,
   wineAutoSimdVectorMemoryOps);
-ensure(wineSolidReport.auto_e_simd_us <= wineSolidReport.auto_e_us,
-  `solid_32 Group E SIMD regressed against scalar: ` +
-  `scalar=${wineSolidReport.auto_e_us.toFixed(3)}us ` +
-  `simd=${wineSolidReport.auto_e_simd_us.toFixed(3)}us`);
-const wineCopyD0Bench = winePrimitiveBench(wine.d64, up64Layout, prepareWineCopy32);
-const wineCopyAutoBench = winePrimitiveBench(wineAuto.d64, up64Layout, prepareWineCopy32);
-const wineCopyAutoSimdBench = winePrimitiveBench(wineAutoSimd.d64, up64Layout, prepareWineCopy32);
+const [wineCopyD0Bench, wineCopyAutoBench, wineCopyAutoSimdBench] = wineShortBenches(
+  [wine.d64, wineAuto.d64, wineAutoSimd.d64], up64Layout,
+  (host, instance) => prepareWineCopy32(host, instance, 64, 64), 8192);
 const wineCopyCDigest = winePrimitiveDigest(wine.c, up64Layout, prepareWineCopy32);
 same(wineC2.copyDigest, wineCopyAutoBench.first_digest,
      "C2 copy_rect_32 single-call/AUTO_E first-output parity");
@@ -4183,6 +4149,15 @@ const wineCopyReport = reportWineAutoESimd("copy_rect_32", wineCopyCDigest,
   wineCopyD0Bench, wineCopyAutoBench, wineCopyAutoSimdBench,
   wineAutoSimdVectorMemoryOps);
 const scalarVsSimdReports = [wine8888Report, wine32Report, wineSolidReport, wineCopyReport];
+const slowItems = [["blend_8888", wine8888Report], ["blend_32", wine32Report],
+  ["solid_32", wineSolidReport], ["copy_rect_32", wineCopyReport]]
+  .filter(([, item]) => item.auto_e_simd_us > item.auto_e_us)
+  .map(([target, item]) => ({ target, scalar_us: item.auto_e_us, simd_us: item.auto_e_simd_us }));
+console.log(`WINE_AUTO_E_SIMD_SLOW_ITEMS=${JSON.stringify(slowItems)}`);
+ensure(wineSolidReport.auto_e_simd_us <= wineSolidReport.auto_e_us,
+  `solid_32 Group E SIMD regressed against scalar: ` +
+  `scalar=${wineSolidReport.auto_e_us.toFixed(3)}us ` +
+  `simd=${wineSolidReport.auto_e_simd_us.toFixed(3)}us`);
 ensure(scalarVsSimdReports.every((item) => item.sha256_parity && item.warm_0_c_calls),
        "Wine scalar/AUTO_E/AUTO_E_SIMD timing rows require exact parity and zero warm callbacks");
 const scalarSimdSpeedup = (item) => item.auto_e_us / item.auto_e_simd_us;
