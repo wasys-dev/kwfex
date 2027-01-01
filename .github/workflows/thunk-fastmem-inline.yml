@@ -473,6 +473,9 @@ jobs:
             --export=portable_pcapng_ipv4_tcp_guestva \
             --export=portable_aes256_xts_disk_guestva \
             --export=portable_conv2d_relu_f32x4_guestva \
+            --export=portable_toml_config_guestva \
+            --export=portable_aes128_ocb3_guestva \
+            --export=portable_layernorm_softmax_f32x4_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -1188,6 +1191,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/pcapng-aesxts-conv2d-lto-report.json | tee out/pcapng-aesxts-conv2d-lto-summary.txt
           cat out/pcapng-aesxts-conv2d-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_toml_ocb3_layernorm_lto.mjs
+          node thunk/fastmem-fex/inline/test_toml_ocb3_layernorm_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/toml-ocb3-layernorm-lto-report.json | tee out/toml-ocb3-layernorm-lto-summary.txt
+          cat out/toml-ocb3-layernorm-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
