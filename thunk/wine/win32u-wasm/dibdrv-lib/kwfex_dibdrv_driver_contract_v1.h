@@ -39,12 +39,17 @@ extern "C" {
  * int32 source-minus-destination x/y offsets in two's complement. */
 #define KWFEX_KDF_FLAG_SELF_COPY     UINT32_C(1)
 
+/* BITBLT only: disjoint, equally sized 8888 surfaces, 1:1 SRCCOPY.
+ * reserved[0..1] contain signed source-minus-destination x/y offsets;
+ * at least one must be nonzero. Mutually exclusive with SELF_COPY. */
+#define KWFEX_KDF_FLAG_SOURCE_OFFSET  UINT32_C(2)
+
 /* 128 B: LP64-neutral driver-level dispatch request (zero raw pointers). */
 typedef struct kwfex_dibdrv_drv_req_v1 {
   uint32_t magic;          /* +0: KWFEX_DIBDRV_DRV_MAGIC */
   uint32_t version;        /* +4: KWFEX_DIBDRV_DRV_VERSION */
   uint32_t op;             /* +8: KWFEX_KDF_OP_* (1..6) */
-  uint32_t flags;          /* +12: 0 or KWFEX_KDF_FLAG_SELF_COPY */
+  uint32_t flags;          /* +12: 0, SELF_COPY, or SOURCE_OFFSET */
   uint64_t dst_va;         /* +16: GuestVA of destination DIB row 0 in mem1 */
   uint64_t src_va;         /* +24: GuestVA of source DIB row 0 in mem1 (or 0) */
   int32_t  w;              /* +32: surface width in pixels */
@@ -60,7 +65,7 @@ typedef struct kwfex_dibdrv_drv_req_v1 {
   uint8_t  const_alpha;    /* +72: BLENDFUNCTION.SourceConstantAlpha (0..255) */
   uint8_t  alpha_fmt;      /* +73: BLENDFUNCTION.AlphaFormat (0 or AC_SRC_ALPHA) */
   uint16_t reserved0;      /* +74: must be 0 */
-  uint32_t reserved[13];   /* +76: zero except self-copy dx/dy in [0]/[1] */
+  uint32_t reserved[13];   /* +76: zero except flagged copy dx/dy in [0]/[1] */
 } kwfex_dibdrv_drv_req_v1;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L

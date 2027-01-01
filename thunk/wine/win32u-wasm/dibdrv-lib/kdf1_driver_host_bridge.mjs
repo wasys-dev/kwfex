@@ -18,6 +18,7 @@ export const KDF1_BYTES = 128;
 export const KPF1_BYTES = 192;
 export const KDF1_GUEST_READ_FAULT = 3;
 export const KDF1_FLAG_SELF_COPY = 1;
+export const KDF1_FLAG_SOURCE_OFFSET = 2;
 const CAPTURE_STRIDE = KPF1_BYTES + 256 * 16;
 
 export const DRIVER_PROVENANCE = "compiled_upstream_wine11_dibdrv_6_tus";
@@ -75,7 +76,7 @@ function validKdf1(dv, flags = dv.getUint32(12, true)) {
     for (let i = 74; i < KDF1_BYTES; ++i) if (dv.getUint8(i) !== 0) return false;
     return true;
   }
-  if (flags !== KDF1_FLAG_SELF_COPY || op !== KDF1_OPS.BITBLT ||
+  if ((flags !== KDF1_FLAG_SELF_COPY && flags !== KDF1_FLAG_SOURCE_OFFSET) || op !== KDF1_OPS.BITBLT ||
       dv.getUint32(60, true) !== 0x00cc0020 || dv.getUint32(64, true) !== 0 ||
       dv.getUint32(68, true) !== 0 || dv.getUint16(72, true) !== 0 ||
       dv.getUint16(74, true) !== 0) return false;
@@ -85,11 +86,14 @@ function validKdf1(dv, flags = dv.getUint32(12, true)) {
   const l = dv.getInt32(44, true), t = dv.getInt32(48, true);
   const r = dv.getInt32(52, true), b = dv.getInt32(56, true);
   const dx = dv.getInt32(76, true), dy = dv.getInt32(80, true);
-  if (!dst || dst !== src || w <= 0 || h <= 0 || stride <= 0 || (stride & 3) !== 0 ||
-      w * 4 > stride || dst + BigInt(h) * BigInt(stride) >= (1n << 64n) ||
+  if (!dst || !src || w <= 0 || h <= 0 || stride <= 0 || (stride & 3) !== 0 ||
+      w * 4 > stride ||
       l < 0 || t < 0 || r <= l || b <= t || r > w || b > h ||
       l + dx < 0 || t + dy < 0 || r + dx > w || b + dy > h) return false;
-  return true;
+  const span = BigInt(h) * BigInt(stride), limit = 1n << 64n;
+  if (dst + span >= limit || src + span >= limit) return false;
+  if (flags === KDF1_FLAG_SELF_COPY) return dst === src;
+  return span <= 0x7fffffffn && (dx !== 0 || dy !== 0) && (dst + span <= src || src + span <= dst);
 }
 
 function decodeKdf1Fields(dv, op, flags) {
@@ -99,8 +103,9 @@ function decodeKdf1Fields(dv, op, flags) {
     l: dv.getInt32(44, true), t: dv.getInt32(48, true), r: dv.getInt32(52, true), b: dv.getInt32(56, true),
     constAlpha: dv.getUint8(72), alphaFormat: dv.getUint8(73),
   };
-  if (flags === KDF1_FLAG_SELF_COPY) {
-    request.selfCopy = true;
+  if (flags === KDF1_FLAG_SELF_COPY || flags === KDF1_FLAG_SOURCE_OFFSET) {
+    if (flags === KDF1_FLAG_SELF_COPY) request.selfCopy = true;
+    else request.sourceOffset = true;
     request.offsetX = dv.getInt32(76, true);
     request.offsetY = dv.getInt32(80, true);
   }
@@ -144,11 +149,12 @@ function encodeKdf1(req) {
   dv.setUint32(68, (req.brushColorref || 0) >>> 0, true);
   dv.setUint8(72, (req.constAlpha || 0) & 0xff);
   dv.setUint8(73, (req.alphaFmt || 0) & 0xff);
-  if (dv.getUint32(12, true) === KDF1_FLAG_SELF_COPY) {
+  const flags = dv.getUint32(12, true);
+  if (flags === KDF1_FLAG_SELF_COPY || flags === KDF1_FLAG_SOURCE_OFFSET) {
     const x = req.offsetX ?? 0, y = req.offsetY ?? 0;
     if (!Number.isInteger(x) || x < -0x80000000 || x > 0x7fffffff ||
         !Number.isInteger(y) || y < -0x80000000 || y > 0x7fffffff) {
-      throw new RangeError("KDF1_SELF_COPY_OFFSET_RANGE");
+      throw new RangeError(flags === KDF1_FLAG_SELF_COPY ? "KDF1_SELF_COPY_OFFSET_RANGE" : "KDF1_SOURCE_OFFSET_RANGE");
     }
     dv.setInt32(76, x, true);
     dv.setInt32(80, y, true);
@@ -356,24 +362,26 @@ export function createKdf1DriverBridge({
       stride: decoded ? decoded.stride : dv.getInt32(40, true),
       rop: dv.getUint32(60, true),
     };
-    if (dv.getUint32(12, true) === KDF1_FLAG_SELF_COPY) {
-      current.selfCopy = {
+    const flags = dv.getUint32(12, true);
+    if (flags === KDF1_FLAG_SELF_COPY || flags === KDF1_FLAG_SOURCE_OFFSET) {
+      current.copyCheck = {
         l: dv.getInt32(44, true), t: dv.getInt32(48, true),
         r: dv.getInt32(52, true), b: dv.getInt32(56, true),
         offsetX: dv.getInt32(76, true), offsetY: dv.getInt32(80, true),
+        sourceOffset: flags === KDF1_FLAG_SOURCE_OFFSET,
         plan: null, invalid: false,
       };
     }
     return current;
   };
 
-  const finishSelfCopy = () => {
-    const self = binding.selfCopy;
-    if (self.invalid || !self.plan) return recordStatus(2);
+  const finishCheckedCopy = () => {
+    const copy = binding.copyCheck;
+    if (copy.invalid || !copy.plan) return recordStatus(2);
     stats.kpf1Commits++;
     inCommit = true;
     try {
-      return recordStatus(commitHandler(self.plan.rq, self.plan.rcs, self.plan.n) | 0);
+      return recordStatus(commitHandler(copy.plan.rq, copy.plan.rcs, copy.plan.n) | 0);
     } finally {
       inCommit = false;
     }
@@ -383,7 +391,7 @@ export function createKdf1DriverBridge({
     const reject = (pointer = false) => {
       stats.rejectedKpf1Requests++;
       if (pointer) stats.mem0PointerEscapes++;
-      if (binding?.selfCopy) binding.selfCopy.invalid = true;
+      if (binding?.copyCheck) binding.copyCheck.invalid = true;
       return 2; // KWFEX_DIB_ST_EINVAL
     };
     // The driver is resident and its private structs are reused. Only a
@@ -423,17 +431,18 @@ export function createKdf1DriverBridge({
     if (!matchesSurface(rdv, 64, current) || (!solid && !matchesSurface(rdv, 128, current)) ||
         (solid && !allZero(rdv, 128, 192))) return reject();
     const rcs = mem.slice(rcOff, rcOff + n * 16);
-    if (current.selfCopy) {
-      const self = current.selfCopy;
+    if (current.copyCheck) {
+      const check = current.copyCheck;
       const rect = new DataView(rcs.buffer, rcs.byteOffset, rcs.byteLength);
-      if (self.plan || !copy || n !== 1 || dstVa !== srcVa ||
-          rdv.getInt32(20, true) !== self.offsetX || rdv.getInt32(24, true) !== self.offsetY ||
-          rdv.getInt32(28, true) !== 13 || rect.getInt32(0, true) !== self.l ||
-          rect.getInt32(4, true) !== self.t || rect.getInt32(8, true) !== self.r ||
-          rect.getInt32(12, true) !== self.b) return reject();
+      if (check.plan || !copy || n !== 1 || (dstVa === srcVa) !== !check.sourceOffset ||
+          (check.sourceOffset && rdv.getUint32(52, true) !== 0) ||
+          rdv.getInt32(20, true) !== check.offsetX || rdv.getInt32(24, true) !== check.offsetY ||
+          rdv.getInt32(28, true) !== 13 || rect.getInt32(0, true) !== check.l ||
+          rect.getInt32(4, true) !== check.t || rect.getInt32(8, true) !== check.r ||
+          rect.getInt32(12, true) !== check.b) return reject();
       // The driver must finish with exactly one verified copy plan before
       // any pixel provider can run. A second callback invalidates it.
-      self.plan = { rq, rcs, n };
+      check.plan = { rq, rcs, n };
       return 0;
     }
     stats.kpf1Commits++;
@@ -491,8 +500,9 @@ export function createKdf1DriverBridge({
         requestInfo.driverOp = op;
         requestInfo.constAlpha = dv.getUint8(72);
         requestInfo.alphaFormat = dv.getUint8(73);
-        if (flags === KDF1_FLAG_SELF_COPY) {
-          requestInfo.selfCopy = true;
+        if (flags === KDF1_FLAG_SELF_COPY || flags === KDF1_FLAG_SOURCE_OFFSET) {
+          if (flags === KDF1_FLAG_SELF_COPY) requestInfo.selfCopy = true;
+          else requestInfo.sourceOffset = true;
           requestInfo.offsetX = dv.getInt32(76, true);
           requestInfo.offsetY = dv.getInt32(80, true);
         }
@@ -501,11 +511,11 @@ export function createKdf1DriverBridge({
       // used after the call, since a provider may grow it during a callback.
       binding = bindRequest(dv, decoded);
       stats.dispatches++;
-      if (binding.selfCopy) {
-        // The KDF1 driver routes this flag to its same-surface BitBlt entry.
+      if (binding.copyCheck) {
+        // Validate the complete Wine copy plan before calling the pixel provider.
         const rc = ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(kdfPtr)) | 0;
         if (rc !== 0) return recordStatus(rc);
-        return finishSelfCopy();
+        return finishCheckedCopy();
       }
       return recordStatus(ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(kdfPtr)) | 0);
     } finally {
@@ -562,9 +572,9 @@ export function createKdf1DriverBridge({
         binding = bindRequest(new DataView(entry.snapshot.buffer), entry.info);
         const status = acceptKpf1(slot, slot + KPF1_BYTES, n);
         if (status !== 0) return recordStatus(status);
-        if (binding.selfCopy) {
-          const selfStatus = finishSelfCopy();
-          if (selfStatus !== 0) return selfStatus;
+        if (binding.copyCheck) {
+          const copyStatus = finishCheckedCopy();
+          if (copyStatus !== 0) return copyStatus;
         }
       }
       return recordStatus(0);

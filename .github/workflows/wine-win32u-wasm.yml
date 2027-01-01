@@ -2933,6 +2933,7 @@ jobs:
           pair_writes = []
           pair_faults = []
           scrolls = []
+          offsets = []
           blend = None
           patcopy = None
           pair = None
@@ -2948,6 +2949,8 @@ jobs:
                   pair = {k: int(v, 16) for k, v in (p.split("=") for p in line.split("KDF1_LIVE_BLEND_PAIR_PASS ", 1)[1].split())}
               if "KDF1_LIVE_SELF_COPY_DIRECTION_PASS " in line:
                   scrolls.append({k: int(v, 0) for k, v in (p.split("=") for p in line.split("KDF1_LIVE_SELF_COPY_DIRECTION_PASS ", 1)[1].split())})
+              if "KDF1_LIVE_SOURCE_OFFSET_PASS " in line:
+                  offsets.append({k: int(v, 0) for k, v in (p.split("=") for p in line.split("KDF1_LIVE_SOURCE_OFFSET_PASS ", 1)[1].split())})
               if "KDF1_LIVE_ERROR" in line:
                   raise SystemExit(line)
               if "KDF1_LIVE_COMMIT " in line:
@@ -2977,15 +2980,20 @@ jobs:
                           pair_writes.append(item)
                       else:
                           assert item["phase"] in ("request", "pixel") and item["access"] == "read"
-          assert len(commits) == 9 and commits[0] == commits[1] and writes
+          assert len(commits) == 11 and commits[0] == commits[1] and writes
           assert all((c["dstWidth"], c["dstHeight"]) == (64, 64) for c in commits)
           routes = [(c["driverOp"], c["pixelOps"], c["constAlpha"], c["alphaFormat"]) for c in commits]
           assert routes[:7] == [(4, [2], None, None)] * 2 + [(2, [3], 128, 1)] * 2 + [(2, [3], 128, 0), (1, [1], None, None), (2, [3, 3], 128, 1)], routes
-          assert routes[7:] == [(4, [2], None, None)] * 2
+          assert routes[7:] == [(4, [2], None, None)] * 4
           assert len(scrolls) == 2 and not any(c.get("selfCopy") for c in commits[:7])
-          for delta, witness, commit in zip([4, -4], scrolls, commits[7:], strict=True):
+          for delta, witness, commit in zip([4, -4], scrolls, commits[7:9], strict=True):
               assert witness["changedBytes"] > 0 and witness["requestVa"] == int(commit["requestVa"], 16)
               assert commit["selfCopy"] is True and commit["pixelCalls"] == 1
+              assert (commit["offsetX"], commit["offsetY"]) == (witness["dx"], witness["dy"]) == (delta, delta)
+          assert not any(c.get("sourceOffset") for c in commits[:9])
+          for delta, witness, commit in zip([4, -4], offsets, commits[9:], strict=True):
+              assert witness["changed"] > 0 and commit["sourceOffset"] and not commit["selfCopy"]
+              assert commit["pixelCalls"] == 1
               assert (commit["offsetX"], commit["offsetY"]) == (witness["dx"], witness["dy"]) == (delta, delta)
           assert commits[2] == commits[3] and blend and blend_writes
           assert int(commits[2]["requestVa"], 16) == blend["requestVa"]
@@ -2999,7 +3007,7 @@ jobs:
           assert all(w["requestVa"] == commits[6]["requestVa"] and
                      pair["secondFirstPage"] <= int(w["faultVa"], 16) < pair["secondEnd"] for w in pair_writes)
           print("KDF1_LIVE_PIXEL_MODULE", sys.argv[2], expected_sha, "capture=" + sys.argv[3])
-          print("KDF1_LIVE_LINUX_PASS commits=9 self_scrolls=2 alpha_formats=0,1 patcopy=1 pair_late_faults=%d pixel_write_faults=%d blend_late_faults=%d halt=1" % (len(pair_writes), len(writes), len(blend_writes)))
+          print("KDF1_LIVE_LINUX_PASS commits=11 self_scrolls=2 source_offsets=2 alpha_formats=0,1 patcopy=1 pair_late_faults=%d pixel_write_faults=%d blend_late_faults=%d halt=1" % (len(pair_writes), len(writes), len(blend_writes)))
           PY
           done
       - uses: actions/upload-artifact@v4

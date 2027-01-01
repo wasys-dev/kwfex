@@ -591,6 +591,81 @@ static int exercise_self_copy(unsigned char *scratch)
     return 0;
 }
 
+/* Independent surfaces exercise the source-offset flag without self aliasing.
+ * Keep both originals so every destination pixel and both guard regions are checked. */
+static unsigned char offset_src_original[SURFACE_PAGES * PAGE_BYTES];
+static unsigned char offset_dst_original[SURFACE_PAGES * PAGE_BYTES];
+
+static int exercise_source_offset(unsigned char *scratch)
+{
+    for (int direction = 0; direction < 2; ++direction) {
+        const int32_t dx = direction == 0 ? 4 : -4;
+        const int32_t dy = direction == 0 ? 4 : -4;
+        unsigned char *dst = guarded_pages(SURFACE_PAGES, 0);
+        unsigned char *src = guarded_pages(SURFACE_PAGES, 0);
+        unsigned char *request_pages = guarded_pages(2, 0);
+        if (!dst || !src || !request_pages) return 50;
+        fill_region(dst, direction == 0 ? 0x12345u : 0x54321u);
+        fill_region(src, direction == 0 ? 0x98765u : 0x56789u);
+        memcpy(offset_dst_original, dst, sizeof(offset_dst_original));
+        memcpy(offset_src_original, src, sizeof(offset_src_original));
+
+        kwfex_dibdrv_drv_req_v1 wire = {0};
+        wire.magic = KWFEX_DIBDRV_DRV_MAGIC;
+        wire.version = KWFEX_DIBDRV_DRV_VERSION;
+        wire.op = KWFEX_KDF_OP_BITBLT;
+        wire.flags = KWFEX_KDF_FLAG_SOURCE_OFFSET;
+        wire.dst_va = (uintptr_t)(dst + SURFACE_PAD);
+        wire.src_va = (uintptr_t)(src + SURFACE_PAD);
+        wire.w = WIDTH; wire.h = HEIGHT; wire.stride = STRIDE;
+        wire.l = SELF_LEFT; wire.t = SELF_TOP; wire.r = SELF_RIGHT; wire.b = SELF_BOTTOM;
+        wire.rop = SRCCOPY_ROP;
+        wire.reserved[0] = (uint32_t)dx;
+        wire.reserved[1] = (uint32_t)dy;
+        unsigned char *req_bytes = request_pages + PAGE_BYTES - sizeof(wire) / 2;
+        memcpy(req_bytes, &wire, sizeof(wire));
+        memcpy(request_image, request_pages, sizeof(request_image));
+        if (mprotect(src, SURFACE_PAGES * PAGE_BYTES, PROT_READ) != 0 ||
+            mprotect(request_pages, 2 * PAGE_BYTES, PROT_READ) != 0) {
+            perror("KDF1_LIVE_SOURCE_OFFSET_readonly");
+            return 51;
+        }
+        const kwfex_dibdrv_drv_req_v1 *req = (const void *)req_bytes;
+        memset(scratch, 0, PAGE_BYTES);
+        int32_t rc = submit_kdf1(req, scratch);
+        if (rc != 0 || memcmp(request_pages, request_image, sizeof(request_image)) != 0 ||
+            memcmp(src, offset_src_original, sizeof(offset_src_original)) != 0) {
+            fprintf(stderr, "KDF1_LIVE_SOURCE_OFFSET_DISPATCH_FAIL dx=%d dy=%d status=%d\n", dx, dy, rc);
+            return 52;
+        }
+        size_t changed = 0;
+        for (size_t i = 0; i < sizeof(offset_dst_original); ++i) {
+            unsigned char expected = offset_dst_original[i];
+            if (i >= SURFACE_PAD && i < SURFACE_PAD + STRIDE * HEIGHT) {
+                int offset = (int)(i - SURFACE_PAD);
+                int y = offset / STRIDE, x_byte = offset % STRIDE;
+                if (y >= SELF_TOP && y < SELF_BOTTOM && x_byte >= SELF_LEFT * 4 && x_byte < SELF_RIGHT * 4) {
+                    size_t from = (size_t)(SURFACE_PAD + (y + dy) * STRIDE + x_byte + dx * 4);
+                    expected = offset_src_original[from];
+                    /* Count changed 32-bit pixels, not individual bytes. */
+                    if (!(x_byte & 3) && memcmp(offset_src_original + from, offset_dst_original + i, 4)) ++changed;
+                }
+            }
+            if (dst[i] != expected) {
+                fprintf(stderr, "KDF1_LIVE_SOURCE_OFFSET_PIXEL_FAIL dx=%d dy=%d offset=%zu got=%u expected=%u\n",
+                        dx, dy, i, (unsigned)dst[i], (unsigned)expected);
+                return 53;
+            }
+        }
+        if (!changed) {
+            fprintf(stderr, "KDF1_LIVE_SOURCE_OFFSET_WITNESS_FAIL dx=%d dy=%d\n", dx, dy);
+            return 54;
+        }
+        printf("KDF1_LIVE_SOURCE_OFFSET_PASS dx=%d dy=%d changed=%zu\n", dx, dy, changed);
+    }
+    return 0;
+}
+
 int main(void)
 {
     if (sysconf(_SC_PAGESIZE) != PAGE_BYTES) {
@@ -660,6 +735,8 @@ int main(void)
     if (pair_status != 0) return pair_status;
     int self_status = exercise_self_copy(scratch);
     if (self_status != 0) return self_status;
+    int offset_status = exercise_source_offset(scratch);
+    if (offset_status != 0) return offset_status;
     puts("KDF1_LIVE_GUEST_PASS");
     if (fflush(stdout) != 0) { perror("KDF1_LIVE_flush"); return 19; }
     if (reboot(RB_POWER_OFF) != 0) { perror("KDF1_LIVE_reboot"); return 20; }

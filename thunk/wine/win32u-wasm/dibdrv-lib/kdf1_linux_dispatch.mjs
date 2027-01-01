@@ -407,7 +407,8 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
               pixelProvider: "c1_llvm_auto_fastmem", c1Sha256: c1Sha,
               driverOp, dstWidth: requestInfo.w, dstHeight: requestInfo.h,
               constAlpha: blend ? requestInfo.constAlpha : null, alphaFormat: blend ? requestInfo.alphaFormat : null,
-              selfCopy: requestInfo.selfCopy === true, offsetX: requestInfo.offsetX ?? 0, offsetY: requestInfo.offsetY ?? 0,
+              selfCopy: requestInfo.selfCopy === true, sourceOffset: requestInfo.sourceOffset === true,
+              offsetX: requestInfo.offsetX ?? 0, offsetY: requestInfo.offsetY ?? 0,
             });
           }
           return 0n;
@@ -480,6 +481,7 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
           dstWidth: plans[0]?.dst.width ?? null, dstHeight: plans[0]?.dst.height ?? null,
           constAlpha: blend ? constAlpha : null, alphaFormat: blend ? alphaFormat : null,
           selfCopy: requestInfo.selfCopy === true,
+          sourceOffset: requestInfo.sourceOffset === true,
           offsetX: requestInfo.offsetX ?? 0, offsetY: requestInfo.offsetY ?? 0,
         });
       }
