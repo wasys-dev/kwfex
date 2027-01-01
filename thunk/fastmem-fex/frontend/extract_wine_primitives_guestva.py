@@ -106,15 +106,95 @@ static inline guest_u16_ptr get_pixel_ptr_16(const dib_info *dib, int x, int y) 
   return (guest_u16_ptr)(dib->bits_va + byte_delta);
 }
 
+/* The slice helpers return the validated backing offsets for a guest span.
+ * Mode C returns zero; cold or unsafe spans also use the byte path below. */
+extern int32_t __kwfex_auto_page_slice_read_span(uint64_t, int32_t, uint32_t)
+  __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read_span")));
+extern int32_t __kwfex_auto_page_slice_write_span(uint64_t, int32_t, uint32_t)
+  __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write_span")));
+typedef uint64_t __attribute__((address_space(1), aligned(1), may_alias)) guest_unaligned_u64;
+typedef const uint64_t __attribute__((address_space(1), aligned(1), may_alias)) guest_const_unaligned_u64;
+
+static inline void copy_guest_16(guest_u8_ptr dst, guest_const_u8_ptr src) {
+  /* Read the entire chunk before writing it, including for unaligned spans. */
+  uint64_t lo = *(guest_const_unaligned_u64 *)src;
+  uint64_t hi = *(guest_const_unaligned_u64 *)(src + 8);
+  *(guest_unaligned_u64 *)dst = lo;
+  *(guest_unaligned_u64 *)(dst + 8) = hi;
+}
+
 /* Boundary implementation for the pinned copy_rect_32 memmove branch. */
 static inline guest_u32_ptr memmove(guest_u32_ptr dst,
                                     guest_const_u32_ptr src, size_t bytes) {
   guest_u32_ptr result = dst;
   guest_u8_ptr dst_bytes = (guest_u8_ptr)dst;
   guest_const_u8_ptr src_bytes = (guest_const_u8_ptr)src;
-  if (dst < (guest_u32_ptr)src) {
+  uint64_t dst_va = (uint64_t)(uintptr_t)dst;
+  uint64_t src_va = (uint64_t)(uintptr_t)src;
+  if (dst_va == src_va) return result;
+  int forward = dst_va < src_va;
+  /* Work within both guest pages. The backing offsets also detect aliases
+   * whose physical ordering disagrees with the guest copy direction. */
+  while (bytes >= 16) {
+    uint64_t d = (uint64_t)(uintptr_t)dst_bytes;
+    uint64_t s = (uint64_t)(uintptr_t)src_bytes;
+    size_t d_avail, s_avail;
+    if (forward) {
+      d_avail = 4096u - (size_t)(d & 4095u);
+      s_avail = 4096u - (size_t)(s & 4095u);
+    } else {
+      d += bytes - 1u;
+      s += bytes - 1u;
+      d_avail = (size_t)(d & 4095u) + 1u;
+      s_avail = (size_t)(s & 4095u) + 1u;
+    }
+    size_t span = bytes < d_avail ? bytes : d_avail;
+    if (span > s_avail) span = s_avail;
+    size_t start = forward ? 0u : bytes - span;
+    if (span >= 16u) {
+      uint64_t offsets[2] = {0, 0}; /* destination, source */
+      uint32_t out = (uint32_t)(uintptr_t)offsets;
+      d = (uint64_t)(uintptr_t)(dst_bytes + start);
+      s = (uint64_t)(uintptr_t)(src_bytes + start);
+      /* Recheck the read mapping after a write probe may have resolved COW. */
+      if (__kwfex_auto_page_slice_read_span(s, (int32_t)span, out + 8u) != (int32_t)span ||
+          __kwfex_auto_page_slice_write_span(d, (int32_t)span, out) != (int32_t)span ||
+          __kwfex_auto_page_slice_read_span(s, (int32_t)span, out + 8u) != (int32_t)span)
+        break;
+      uint64_t db = offsets[0], sb = offsets[1];
+      if ((forward && db > sb && db - sb < span) ||
+          (!forward && sb > db && sb - db < span))
+        break;
+    }
+    if (forward) {
+      size_t pos = 0u;
+      while (span - pos >= 16u) {
+        copy_guest_16(dst_bytes + pos, src_bytes + pos);
+        pos += 16u;
+      }
+      while (pos < span) {
+        dst_bytes[pos] = src_bytes[pos];
+        ++pos;
+      }
+      dst_bytes += span;
+      src_bytes += span;
+    } else {
+      size_t pos = span;
+      while (pos >= 16u) {
+        pos -= 16u;
+        copy_guest_16(dst_bytes + start + pos, src_bytes + start + pos);
+      }
+      while (pos) {
+        --pos;
+        dst_bytes[start + pos] = src_bytes[start + pos];
+      }
+    }
+    bytes -= span;
+  }
+  /* Preserve the original direction and fault behavior on any miss or alias. */
+  if (forward) {
     while (bytes--) *dst_bytes++ = *src_bytes++;
-  } else if (dst > (guest_u32_ptr)src) {
+  } else {
     dst_bytes += bytes;
     src_bytes += bytes;
     while (bytes--) *--dst_bytes = *--src_bytes;
@@ -473,7 +553,7 @@ void kwfex_wine_m1_blend_rects_8888(const dib_info *dst, int32_t num_rects,
             "typed AS1 get_pixel_ptr_32/get_pixel_ptr_16 address formation",
             "AS1 pointer type qualification on existing source/destination cursor locals in selected Wine functions",
             "pinned ROPS_WITHOUT_COPY macro retained for the selected copy_rect_32 helpers",
-            "GuestVA-aware boundary memmove implementation for copy_rect_32's native copy branch",
+            "GuestVA-aware boundary memmove with validated directional 16-byte chunks and byte fallback",
             "runtime-alpha and fixed-mode wrappers around unchanged Wine bodies",
             "C wrappers and color-table pointer provenance probe",
         ],
