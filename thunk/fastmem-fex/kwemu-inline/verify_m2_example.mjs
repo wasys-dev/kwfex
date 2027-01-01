@@ -25,7 +25,11 @@ for (const arm of ['stock', 'thunk']) {
   const h = read(/KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=[a-f0-9]{64} (\{.*\}) codeFlagDirectWriteViolations=0\b/g);
   assert.deepEqual([h.libraryCreates, h.libraryReleases, h.unloadedViews, h.sizeUpdates], [1, 1, 1, 0]);
   // The tutorial skips failed loads. Require the complete six-character string.
-  assert.deepEqual([h.pointSizes, h.transforms, h.renderedChars, h.residentInstanceCreates, h.rejected], [1, 6, 6, 1, 0]);
+  assert.deepEqual([h.pointSizes, h.transforms, h.renderedChars, h.residentInstanceCreates], [1, 6, 6, 1]);
+  assert.equal(h.rejected, h.restartAttempts);
+  assert.equal(h.restartAttempts, h.resumedAttempts);
+  assert.equal(h.completed + h.rejected, h.dispatches);
   console.log(JSON.stringify({scope: 'UP64 FreeType example1', halts: 2, image,
-    pointSizes: h.pointSizes, transforms: h.transforms, renderedChars: h.renderedChars}));
+    pointSizes: h.pointSizes, transforms: h.transforms, renderedChars: h.renderedChars,
+    resumedFaults: h.resumedAttempts}));
 }

@@ -2,6 +2,9 @@
 #include "m2_freetype_x86_load.h"
 #include FT_ERRORS_H
 #include <stdint.h>
+#ifdef M2_FT_FILE_CLIENT
+extern void m2_ft_file_invalidate_outline(FT_Face face);
+#endif
 
 _Static_assert(sizeof(void *) == 8 && sizeof(FT_Long) == 8 &&
 	       sizeof(FT_Int32) == 4 && sizeof(FT_Vector) == 16,
@@ -22,7 +25,23 @@ static int valid_view(FT_Face face, FT_GlyphSlot slot, FT_Size size,
 
 static int valid_load_flags(FT_Int32 flags)
 {
+#ifdef M2_FT_FILE_CLIENT
+	if (flags == FT_LOAD_DEFAULT)
+		return 1;
+#endif
 	return flags == (FT_Int32)FT_LOAD_RENDER || flags == M2_X86_FT_LOAD_FLAGS;
+}
+
+static int valid_loaded_format(FT_GlyphSlot slot, FT_Int32 flags)
+{
+#ifdef M2_FT_FILE_CLIENT
+	if (flags == FT_LOAD_DEFAULT)
+		return slot->format == FT_GLYPH_FORMAT_OUTLINE;
+#else
+	(void)flags;
+#endif
+	return slot->format == FT_GLYPH_FORMAT_BITMAP &&
+		slot->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY && slot->bitmap.num_grays == 256;
 }
 
 FT_Error m2_x86_ft_bind(struct m2_x86_ft_binding *binding, FT_Face face,
@@ -72,6 +91,9 @@ FT_Error m2_x86_ft_unbind(struct m2_x86_ft_binding *binding)
  * supports only the registered, sized faces and the verified grayscale mode. */
 FT_Error FT_Load_Char(FT_Face face, FT_ULong char_code, FT_Int32 load_flags)
 {
+#ifdef M2_FT_FILE_CLIENT
+	m2_ft_file_invalidate_outline(face);
+#endif
 	struct m2_x86_ft_binding *binding = bindings;
 	while (binding && binding->face != face)
 		binding = binding->next;
@@ -89,9 +111,7 @@ FT_Error FT_Load_Char(FT_Face face, FT_ULong char_code, FT_Int32 load_flags)
 	if (error)
 		return error;
 	if (!valid_view(face, binding->slot, binding->size, binding->pixel_size) ||
-	    binding->slot->format != FT_GLYPH_FORMAT_BITMAP ||
-	    binding->slot->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY ||
-	    binding->slot->bitmap.num_grays != 256)
+	    !valid_loaded_format(binding->slot, load_flags))
 		return FT_Err_Cannot_Render_Glyph;
 	return 0;
 }
@@ -140,6 +160,9 @@ FT_UInt FT_Get_Char_Index(FT_Face face, FT_ULong char_code)
  * character code or fall back to FT_Load_Char. */
 FT_Error FT_Load_Glyph(FT_Face face, FT_UInt glyph_index, FT_Int32 load_flags)
 {
+#ifdef M2_FT_FILE_CLIENT
+	m2_ft_file_invalidate_outline(face);
+#endif
 	struct m2_x86_ft_binding *binding = bindings;
 	while (binding && binding->face != face)
 		binding = binding->next;
@@ -155,10 +178,7 @@ FT_Error FT_Load_Glyph(FT_Face face, FT_UInt glyph_index, FT_Int32 load_flags)
 	if (error)
 		return error;
 	if (!valid_view(face, binding->slot, binding->size, binding->pixel_size) ||
-	    binding->slot->glyph_index != glyph_index ||
-	    binding->slot->format != FT_GLYPH_FORMAT_BITMAP ||
-	    binding->slot->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY ||
-	    binding->slot->bitmap.num_grays != 256)
+	    binding->slot->glyph_index != glyph_index || !valid_loaded_format(binding->slot, load_flags))
 		return FT_Err_Cannot_Render_Glyph;
 	return 0;
 }

@@ -27,7 +27,10 @@ for (const arm of ['stock', 'thunk']) {
   assert.deepEqual([h.libraryCreates, h.libraryReleases, h.unloadedViews, h.sizeUpdates], [1, 1, 1, 1]);
   assert.deepEqual([h.charIndexQueries, h.kerningQueries, h.renderedChars, h.renderedGlyphs], [16, 14, 1, 16]);
   assert.equal(h.residentInstanceCreates, 1);
-  assert.equal(h.rejected, 0);
+  assert.equal(h.rejected, h.restartAttempts);
+  assert.equal(h.restartAttempts, h.resumedAttempts);
+  assert.equal(h.completed + h.rejected, h.dispatches);
   console.log(JSON.stringify({ scope: 'UP64 FT_New_Face text layout', halts: 2, line,
-    renderedChars: h.renderedChars, renderedGlyphs: h.renderedGlyphs, kerning: h.kerningQueries }));
+    renderedChars: h.renderedChars, renderedGlyphs: h.renderedGlyphs, kerning: h.kerningQueries,
+    resumedFaults: h.resumedAttempts }));
 }

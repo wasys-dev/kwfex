@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  'f9a91f2f116a30d234720acf79f0e7f4f56938d11b3d34b55001712aaac4780f';
+  '72a5e82b7bbf6e1d8749f94159c26057605a6519159384347ca2c072ad331f32';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',
@@ -406,11 +406,19 @@ const genericMitCounters = {
   wasmExecNs: 0n,
   dispatchWallNs: 0n,
 };
+// The benchmark runs a single serialized client. A Linux retry has to
+// return to the same request, including its complete wire representation.
+let pendingFtRestart;
 const m2FreeTypeCounters = {
+  restartAttempts: 0,
+  resumedAttempts: 0,
   dispatches: 0,
   sizeUpdates: 0,
   pointSizes: 0,
   transforms: 0,
+  outlineChars: 0,
+  outlineGlyphs: 0,
+  slotRenders: 0,
   charIndexQueries: 0,
   indexedLoads: 0,
   kerningQueries: 0,
@@ -1230,6 +1238,7 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
     'm2r_done_face', 'm2r_set_pixel_sizes', 'm2r_set_char_size', 'm2r_set_transform', 'm2r_get_char_index',
     'm2r_publish_full_x86_glyph', 'm2r_get_kerning', 'm2r_done_library',
     'm2r_publish_new_x86_face', 'm2r_publish_render_char', 'm2r_publish_render_glyph',
+    'm2r_publish_outline_char', 'm2r_publish_outline_glyph', 'm2r_render_current_slot',
     'm2r_glyph_call_count'])
     assert.equal(typeof body.exports[name], 'function',
       `M2 FreeType module lacks ${name}`);
@@ -1271,6 +1280,12 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const requestView = new DataView(request.buffer, request.byteOffset, request.byteLength);
     const statusOut = requestView.getBigUint64(112, true);
     const parsed = m2FreeTypeDispatchApi.parseKft1Request(request);
+    if (m2Bench && pendingFtRestart) {
+      const p = pendingFtRestart;
+      assert(p.cpu === cpu && p.kernel === kernel && p.requestVa === requestVa &&
+        p.args === active.m2PackedArgsVa && p.request.equals(request),
+        'Linux resumed a different FreeType request after a fault');
+    }
     if (parsed.ok && parsed.op === 2) {
       const base = requestView.getBigUint64(48, true);
       const size = requestView.getBigUint64(56, true);
@@ -1314,7 +1329,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       ? Array.from({length: 8}, (_, i) => entry.body.exports.m2r_glyph_call_count(i)) : null;
     const freshCounts = parsed.ok && parsed.op === 12
       ? [0, 1, 2, 3, 4, 5].map(i => entry.body.exports.m2r_glyph_call_count(i)) : null;
-    const beforeIndex = parsed.ok && ((parsed.op >= 8 && parsed.op <= 10) || parsed.op === 13 || parsed.op === 14)
+    const beforeIndex = parsed.ok && ((parsed.op >= 8 && parsed.op <= 10) || parsed.op === 13 || parsed.op === 14 ||
+      (parsed.op >= 17 && parsed.op <= 19))
       ? [1, 2, 3, 4, 5].map(i => entry.body.exports.m2r_glyph_call_count(i)) : null;
     const beforeSize = changingSize ? [1, 2].map(i => entry.body.exports.m2r_glyph_call_count(i)) : null;
     const result = entry.dispatcher.dispatch(request,
@@ -1369,6 +1385,17 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
     const faultVa = requiredPageFault ? u64(kernel.kwfex_gva_last_fault_addr_v1()) : 0n;
     const faultAccess = requiredPageFault ? kernel.kwfex_gva_last_fault_access_v1() >>> 0 : 0;
+    if (m2Bench && requiredPageFault) {
+      assert(parsed.ok && status !== 0 && active.m2FaultSpan && active.m2RawError !== 0,
+        'unattributed FreeType page fault');
+      pendingFtRestart ??= { cpu, kernel, requestVa, args: active.m2PackedArgsVa, request, attempts: 0 };
+      pendingFtRestart.attempts++;
+      m2FreeTypeCounters.restartAttempts++;
+    } else if (m2Bench && pendingFtRestart) {
+      assert.equal(status, 0, 'faulted FreeType operation did not resume successfully');
+      m2FreeTypeCounters.resumedAttempts += pendingFtRestart.attempts;
+      pendingFtRestart = undefined;
+    }
     if (status === 0 && parsed.ok && parsed.op === 2) {
       const slots = active.m2FaceOutputs;
       assert.ok(slots.every((slot) => slot.mask === 255),
@@ -1404,12 +1431,16 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     if (beforeIndex && status === 0) {
       const delta = beforeIndex.map((n, i) => entry.body.exports.m2r_glyph_call_count(i + 1) - n);
       const expected = { 8: [0, 0, 1, 0, 0], 9: [0, 1, 0, 1, 0], 10: [0, 0, 0, 0, 1],
-        13: [1, 0, 0, 0, 0], 14: [0, 0, 0, 1, 0] };
+        13: [1, 0, 0, 0, 0], 14: [0, 0, 0, 1, 0],
+        17: [1, 0, 0, 0, 0], 18: [0, 0, 0, 1, 0], 19: [0, 1, 0, 0, 0] };
       assert.deepEqual(delta, expected[parsed.op], 'unexpected FreeType call during indexed glyph or kerning query');
       if (parsed.op === 8) m2FreeTypeCounters.charIndexQueries++;
       else if (parsed.op === 9) m2FreeTypeCounters.indexedLoads++;
       else if (parsed.op === 13) m2FreeTypeCounters.renderedChars++;
       else if (parsed.op === 14) m2FreeTypeCounters.renderedGlyphs++;
+      else if (parsed.op === 17) m2FreeTypeCounters.outlineChars++;
+      else if (parsed.op === 18) m2FreeTypeCounters.outlineGlyphs++;
+      else if (parsed.op === 19) m2FreeTypeCounters.slotRenders++;
       else m2FreeTypeCounters.kerningQueries++;
     }
     m2FreeTypeCounters.dispatches++;

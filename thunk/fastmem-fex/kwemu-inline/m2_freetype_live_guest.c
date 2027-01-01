@@ -83,6 +83,9 @@ enum {
 #ifdef M2_FT_FILE_CLIENT
 	M2_FT_SET_CHAR_SIZE = 15,
 	M2_FT_SET_TRANSFORM = 16,
+	M2_FT_LOAD_OUTLINE_CHAR = 17,
+	M2_FT_LOAD_OUTLINE_GLYPH = 18,
+	M2_FT_RENDER_OUTLINE = 19,
 #endif
 };
 
@@ -292,7 +295,8 @@ static int valid_published_size(uint64_t arena_va, uint32_t arena_cap,
 				const FT_FaceRec *face)
 {
 	const FT_SizeRec *size = face->size;
-	return size && contains_range(arena_va, arena_cap, size, sizeof(*size)) &&
+	return size && !((uintptr_t)size % _Alignof(FT_SizeRec)) &&
+		contains_range(arena_va, arena_cap, size, sizeof(*size)) &&
 		size->face == face && !size->generic.data &&
 		!size->generic.finalizer && !size->internal;
 }
@@ -314,13 +318,15 @@ static int valid_published_charmaps(uint64_t arena_va, uint32_t arena_cap,
 	if (!face->charmap && !face->charmaps)
 		return 1; /* Legacy views do not publish charmaps. */
 	if (face->num_charmaps <= 0 || !face->charmaps ||
+	    (uintptr_t)face->charmaps % _Alignof(FT_CharMap) ||
 	    !contains_range(arena_va, arena_cap, face->charmaps,
 			    (uint64_t)face->num_charmaps * sizeof(*face->charmaps)))
 		return 0;
 	int active_found = !face->charmap;
 	for (int i = 0; i < face->num_charmaps; ++i) {
 		FT_CharMap map = face->charmaps[i];
-		if (!contains_range(arena_va, arena_cap, map, sizeof(*map)) || map->face != face)
+		if ((uintptr_t)map % _Alignof(FT_CharMapRec) ||
+		    !contains_range(arena_va, arena_cap, map, sizeof(*map)) || map->face != face)
 			return 0;
 		active_found |= map == face->charmap;
 	}
@@ -339,7 +345,8 @@ static int validate_published_slot_impl(uint64_t arena_va, uint32_t arena_cap,
 			    (const void *)(uintptr_t)meta->buffer_va,
 			    meta->byte_len))
 		return -1;
-	if (!contains_range(arena_va, arena_cap,
+	if (face_va % _Alignof(FT_FaceRec) || slot_va % _Alignof(FT_GlyphSlotRec) ||
+	    !contains_range(arena_va, arena_cap,
 			    (const void *)(uintptr_t)face_va, sizeof(FT_FaceRec)) ||
 	    !contains_range(arena_va, arena_cap,
 			    (const void *)(uintptr_t)slot_va, sizeof(FT_GlyphSlotRec)))
@@ -472,6 +479,23 @@ struct m2_bitmap_storage {
 
 #endif
 
+#ifdef M2_FT_FILE_CLIENT
+struct m2_outline_receipt {
+	FT_FaceRec face;
+	FT_SizeRec size;
+	FT_GlyphSlotRec slot;
+	uint8_t *data;
+	uint8_t *face_data;
+	size_t points_bytes;
+	size_t tags_bytes;
+	size_t contours_bytes;
+	size_t family_bytes;
+	size_t style_bytes;
+	size_t charmap_array_bytes;
+	int valid;
+};
+#endif
+
 /* This context is private to the x86 caller. In particular, the handle is
  * obtained from op 2 and explicitly paired with the published full face. */
 struct m2_x86_transport {
@@ -489,6 +513,7 @@ struct m2_x86_transport {
 	int strict_mapped;
 #ifdef M2_FT_FILE_CLIENT
 	int transform_failed;
+	struct m2_outline_receipt outline;
 #endif
 	struct m2_bitmap_meta_v1 meta;
 	uint32_t publish_calls;
@@ -507,6 +532,126 @@ struct m2_x86_transport {
 	const char *last_stage;
 	uint32_t last_status;
 };
+
+#ifdef M2_FT_FILE_CLIENT
+static void clear_outline_receipt(struct m2_x86_transport *ctx)
+{
+	free(ctx->outline.data);
+	free(ctx->outline.face_data);
+	ctx->outline = (struct m2_outline_receipt){0};
+}
+
+/* Capture the complete public records and the actual outline arrays. A
+ * receipt is usable once, and only while every published byte still matches. */
+static FT_Error capture_outline_receipt(struct m2_x86_transport *ctx)
+{
+	const FT_GlyphSlotRec *slot = ctx->slot;
+	if (slot->format != FT_GLYPH_FORMAT_OUTLINE ||
+	    slot->bitmap.buffer || slot->bitmap.palette || slot->control_data || slot->control_len ||
+	    ctx->size->metrics.x_ppem != ctx->pixel_size ||
+	    ctx->size->metrics.y_ppem != ctx->pixel_size)
+		return FT_Err_Invalid_Slot_Handle;
+	const FT_Outline *ol = &slot->outline;
+	const uint64_t points = (uint64_t)ol->n_points;
+	const uint64_t contours = (uint64_t)ol->n_contours;
+	if (points > M2_FREETYPE_ARENA_BYTES / sizeof(FT_Vector) || contours > points ||
+	    (points && !contours))
+		return FT_Err_Invalid_Outline;
+	const size_t pb = (size_t)points * sizeof(FT_Vector);
+	const size_t tb = (size_t)points;
+	const size_t cb = (size_t)contours * sizeof(short);
+	if (pb + tb + cb > M2_FREETYPE_ARENA_BYTES ||
+	    (ol->points && ((uintptr_t)ol->points % _Alignof(FT_Vector) ||
+	     !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, ol->points, pb ? pb : 1))) ||
+	    (!ol->points && pb) ||
+	    (ol->tags && !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES,
+					 ol->tags, tb ? tb : 1)) || (!ol->tags && tb) ||
+	    (ol->contours && ((uintptr_t)ol->contours % _Alignof(short) ||
+	     !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, ol->contours, cb ? cb : 1))) ||
+	    (!ol->contours && cb))
+		return FT_Err_Invalid_Outline;
+	uint64_t previous = 0;
+	for (uint64_t i = 0; i < contours; ++i) {
+		const uint64_t end = (uint64_t)ol->contours[i];
+		if (end >= points || (i && end <= previous) || (i + 1 == contours && end != points - 1))
+			return FT_Err_Invalid_Outline;
+		previous = end;
+	}
+	const FT_FaceRec *face = ctx->face;
+	if (!valid_published_string(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face->family_name) ||
+	    !valid_published_string(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face->style_name) ||
+	    !valid_published_charmaps(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face))
+		return FT_Err_Invalid_Face_Handle;
+	const size_t fb = face->family_name ? strlen(face->family_name) + 1 : 0;
+	const size_t sb = face->style_name ? strlen(face->style_name) + 1 : 0;
+	const size_t cm = face->charmaps ? (size_t)face->num_charmaps * sizeof(*face->charmaps) : 0;
+	const size_t cr = face->charmaps ? (size_t)face->num_charmaps * sizeof(FT_CharMapRec) : 0;
+	uint8_t *copy = pb + tb + cb ? malloc(pb + tb + cb) : NULL;
+	if (pb + tb + cb && !copy)
+		return FT_Err_Out_Of_Memory;
+	uint8_t *face_copy = fb + sb + cm + cr ? malloc(fb + sb + cm + cr) : NULL;
+	if (fb + sb + cm + cr && !face_copy) {
+		free(copy);
+		return FT_Err_Out_Of_Memory;
+	}
+	size_t offset = 0;
+	if (fb) { memcpy(face_copy + offset, face->family_name, fb); offset += fb; }
+	if (sb) { memcpy(face_copy + offset, face->style_name, sb); offset += sb; }
+	if (cm) { memcpy(face_copy + offset, face->charmaps, cm); offset += cm; }
+	for (size_t i = 0; i < cr / sizeof(FT_CharMapRec); ++i) {
+		memcpy(face_copy + offset, face->charmaps[i], sizeof(FT_CharMapRec));
+		offset += sizeof(FT_CharMapRec);
+	}
+	if (pb) memcpy(copy, ol->points, pb);
+	if (tb) memcpy(copy + pb, ol->tags, tb);
+	if (cb) memcpy(copy + pb + tb, ol->contours, cb);
+	struct m2_outline_receipt *r = &ctx->outline;
+	memcpy(&r->face, ctx->face, sizeof(r->face));
+	memcpy(&r->size, ctx->size, sizeof(r->size));
+	memcpy(&r->slot, slot, sizeof(r->slot));
+	r->data = copy;
+	r->face_data = face_copy;
+	r->points_bytes = pb;
+	r->tags_bytes = tb;
+	r->contours_bytes = cb;
+	r->family_bytes = fb;
+	r->style_bytes = sb;
+	r->charmap_array_bytes = cm;
+	r->valid = 1;
+	return 0;
+}
+
+static int outline_receipt_matches(const struct m2_x86_transport *ctx)
+{
+	const struct m2_outline_receipt *r = &ctx->outline;
+	if (!r->valid || memcmp(&r->face, ctx->face, sizeof(r->face)) ||
+	    memcmp(&r->size, ctx->size, sizeof(r->size)) ||
+	    memcmp(&r->slot, ctx->slot, sizeof(r->slot)))
+		return 0;
+	const FT_FaceRec *face = ctx->face;
+	size_t offset = 0;
+	if (r->family_bytes && memcmp(r->face_data + offset, face->family_name, r->family_bytes))
+		return 0;
+	offset += r->family_bytes;
+	if (r->style_bytes && memcmp(r->face_data + offset, face->style_name, r->style_bytes))
+		return 0;
+	offset += r->style_bytes;
+	if (r->charmap_array_bytes && memcmp(r->face_data + offset, face->charmaps,
+					     r->charmap_array_bytes))
+		return 0;
+	offset += r->charmap_array_bytes;
+	for (size_t i = 0; i < r->charmap_array_bytes / sizeof(*face->charmaps); ++i) {
+		if (memcmp(r->face_data + offset, face->charmaps[i], sizeof(FT_CharMapRec)))
+			return 0;
+		offset += sizeof(FT_CharMapRec);
+	}
+	const FT_Outline *ol = &ctx->slot->outline;
+	return (!r->points_bytes || !memcmp(r->data, ol->points, r->points_bytes)) &&
+		(!r->tags_bytes || !memcmp(r->data + r->points_bytes, ol->tags, r->tags_bytes)) &&
+		(!r->contours_bytes || !memcmp(r->data + r->points_bytes + r->tags_bytes,
+					       ol->contours, r->contours_bytes));
+}
+#endif
 
 #if M2_FT_BENCH_THUNK
 /* Hash the pointed-to glyph data as well as checking the public records.
@@ -624,6 +769,9 @@ static FT_Error m2_x86_transport_set_size(void *opaque, FT_Face face,
 					  FT_UInt pixel_size)
 {
 	struct m2_x86_transport *ctx = opaque;
+#ifdef M2_FT_FILE_CLIENT
+	clear_outline_receipt(ctx);
+#endif
 	if (face != ctx->face || face->glyph != ctx->slot || face->size != ctx->size ||
 	    !valid_published_size(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face))
 		return FT_Err_Invalid_Face_Handle;
@@ -687,13 +835,19 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 {
 	struct m2_x86_transport *ctx = opaque;
 #ifdef M2_FT_FILE_CLIENT
+	clear_outline_receipt(ctx);
+	const int outline_only = load_flags == (FT_Int32)FT_LOAD_DEFAULT;
+	if (outline_only && !ctx->public_library)
+		return FT_Err_Invalid_Argument;
 	if (ctx->transform_failed) {
 		ctx->last_stage = "transform_failed";
 		return FT_Err_Invalid_Slot_Handle;
 	}
+#else
+	const int outline_only = 0;
 #endif
 	const int render_only = load_flags == (FT_Int32)FT_LOAD_RENDER;
-	if (!render_only && load_flags != M2_X86_FT_LOAD_FLAGS)
+	if (!render_only && !outline_only && load_flags != M2_X86_FT_LOAD_FLAGS)
 		return FT_Err_Invalid_Argument;
 	if (face != ctx->face || face->size != ctx->size ||
 	    !valid_published_size(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face) ||
@@ -710,6 +864,11 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 
 	struct m2_freetype_req_v1 request = ctx->base;
 	uint64_t face_va = 0, slot_va = 0;
+#ifdef M2_FT_FILE_CLIENT
+	if (outline_only)
+		request.op = by_index ? M2_FT_LOAD_OUTLINE_GLYPH : M2_FT_LOAD_OUTLINE_CHAR;
+	else
+#endif
 	request.op = render_only ? (by_index ? M2_FT_LOAD_RENDER_GLYPH : M2_FT_RENDER_CHAR) :
 		(by_index ? M2_FT_LOAD_GLYPH_PUBLISH : M2_FT_PUBLISH_FULL_X86_SLOT);
 	request.flags = 0;
@@ -723,9 +882,12 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	request.out_bmp_meta_va = 0;
 	request.status_out = (uint64_t)(uintptr_t)ctx->status_out;
 	*ctx->status_out = UINT32_MAX;
-	ctx->last_stage = render_only ? (by_index ? "render_glyph" : "render_char") :
+	ctx->last_stage = outline_only ? "load_outline" :
+		render_only ? (by_index ? "render_glyph" : "render_char") :
 		(by_index ? "load_glyph" : "publish");
-	if (render_only && by_index)
+	if (outline_only) {
+		/* Outline loads have their own one-use receipt. */
+	} else if (render_only && by_index)
 		++ctx->render_glyph_calls;
 	else if (render_only)
 		++ctx->render_char_calls;
@@ -762,6 +924,19 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	    ctx->slot->internal)
 		return FT_Err_Invalid_Slot_Handle;
 
+#ifdef M2_FT_FILE_CLIENT
+	if (outline_only) {
+		if ((by_index && ctx->slot->glyph_index != value) ||
+		    ctx->slot->format != FT_GLYPH_FORMAT_OUTLINE)
+			return FT_Err_Invalid_Slot_Handle;
+		((FT_GlyphSlot)ctx->slot)->library = ctx->public_library;
+		FT_Error error = capture_outline_receipt(ctx);
+		if (error)
+			return error;
+		ctx->last_stage = "complete_outline";
+		return 0;
+	}
+#endif
 	/* Ops 9, 13 and 14 are single publications. Only op 5 retains the
 	 * optional comparison mode that also exercises op 4. */
 	if (render_only || by_index || M2_FT_SINGLE_PUBLISH) {
@@ -903,6 +1078,24 @@ static struct m2_x86_owned_face *find_file_client_face(FT_Face face)
 	return NULL;
 }
 
+/* Called at the start of the standard load entry points, including when their
+ * local argument validation will reject the request. */
+void m2_ft_file_invalidate_outline(FT_Face face)
+{
+	struct m2_x86_owned_face *owned = find_file_client_face(face);
+	if (owned)
+		clear_outline_receipt(&owned->transport);
+}
+
+static struct m2_x86_owned_face *find_file_client_slot(FT_GlyphSlot slot)
+{
+	for (struct m2_x86_library *lib = owned_libraries; lib; lib = lib->next)
+		for (struct m2_x86_owned_face *it = lib->faces; it; it = it->next)
+			if (it->bound && it->transport.slot == slot)
+				return it;
+	return NULL;
+}
+
 static int valid_file_client_face(const struct m2_x86_owned_face *owned)
 {
 	const struct m2_x86_transport *ctx = &owned->transport;
@@ -916,11 +1109,70 @@ static int valid_file_client_face(const struct m2_x86_owned_face *owned)
 		ctx->size->metrics.y_ppem == ctx->pixel_size;
 }
 
+FT_Error FT_Render_Glyph(FT_GlyphSlot slot, FT_Render_Mode render_mode)
+{
+	struct m2_x86_owned_face *owned = find_file_client_slot(slot);
+	if (!owned)
+		return FT_Err_Invalid_Slot_Handle;
+	struct m2_x86_transport *ctx = &owned->transport;
+	if (render_mode != FT_RENDER_MODE_NORMAL || ctx->transform_failed ||
+	    !valid_file_client_face(owned) || !outline_receipt_matches(ctx)) {
+		clear_outline_receipt(ctx);
+		return render_mode != FT_RENDER_MODE_NORMAL ? FT_Err_Invalid_Argument : FT_Err_Invalid_Outline;
+	}
+	/* The private producer can render this publication exactly once. Consume
+	 * the receipt even if the transport or output validation fails. */
+	const FT_UInt glyph_index = slot->glyph_index;
+	clear_outline_receipt(ctx);
+	uint64_t face_va = 0, slot_va = 0;
+	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_RENDER_OUTLINE, &owned->status);
+	request.face_handle = ctx->handle;
+	request.pixel_size = ctx->pixel_size;
+	request.char_code = glyph_index;
+	request.arena_va = ctx->arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	request.out_face_va_slot = (uint64_t)(uintptr_t)&face_va;
+	request.out_slot_va_slot = (uint64_t)(uintptr_t)&slot_va;
+	if (lifecycle_call(&request, 0))
+		return FT_Err_Cannot_Render_Glyph;
+	if (face_va != (uint64_t)(uintptr_t)ctx->face || slot_va != (uint64_t)(uintptr_t)ctx->slot)
+		return FT_Err_Invalid_Slot_Handle;
+
+	const FT_Bitmap *bitmap = &ctx->slot->bitmap;
+	const int64_t pitch = bitmap->pitch;
+	const uint64_t stride = (uint64_t)(pitch < 0 ? -pitch : pitch);
+	const uint64_t bytes = (uint64_t)bitmap->rows * stride;
+	if (bytes > UINT32_MAX || (bytes && !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES,
+							  bitmap->buffer, bytes)))
+		return FT_Err_Cannot_Render_Glyph;
+	struct m2_bitmap_meta_v1 meta = {
+		.width = bitmap->width, .rows = bitmap->rows, .pitch = bitmap->pitch,
+		.bitmap_left = slot->bitmap_left, .bitmap_top = slot->bitmap_top,
+		.pixel_mode = bitmap->pixel_mode, .buffer_va = (uint64_t)(uintptr_t)bitmap->buffer,
+		.byte_len = (uint32_t)bytes,
+	};
+	const FT_FaceRec *published_face = NULL;
+	const FT_GlyphSlotRec *published_slot = NULL;
+	if (validate_published_slot_impl(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face_va, slot_va,
+					 &meta, 1, &published_face, &published_slot) ||
+	    published_face != ctx->face || published_slot != ctx->slot ||
+	    published_slot->glyph_index != glyph_index || published_face->size != ctx->size ||
+	    published_face->family_name != ctx->family || published_face->style_name != ctx->style ||
+	    ctx->size->metrics.x_ppem != ctx->pixel_size || ctx->size->metrics.y_ppem != ctx->pixel_size)
+		return FT_Err_Invalid_Slot_Handle;
+	((FT_GlyphSlot)ctx->slot)->library = ctx->public_library;
+	ctx->meta = meta;
+	return 0;
+}
+
 FT_Error FT_Set_Char_Size(FT_Face face, FT_F26Dot6 char_width, FT_F26Dot6 char_height,
 			  FT_UInt horz_resolution, FT_UInt vert_resolution)
 {
 	struct m2_x86_owned_face *owned = find_file_client_face(face);
-	if (!owned || !valid_file_client_face(owned))
+	if (!owned)
+		return FT_Err_Invalid_Face_Handle;
+	clear_outline_receipt(&owned->transport);
+	if (!valid_file_client_face(owned))
 		return FT_Err_Invalid_Face_Handle;
 	if ((char_width && char_height && char_width != char_height) ||
 	    (horz_resolution && vert_resolution && horz_resolution != vert_resolution))
@@ -966,6 +1218,7 @@ void FT_Set_Transform(FT_Face face, FT_Matrix *matrix, FT_Vector *delta)
 	if (!owned)
 		return;
 	struct m2_x86_transport *ctx = &owned->transport;
+	clear_outline_receipt(ctx);
 	if (!valid_file_client_face(owned)) {
 		transform_failed(ctx, "face", -1);
 		return;
@@ -1036,6 +1289,7 @@ static FT_Error close_owned_face(struct m2_x86_library *lib,
 		return FT_Err_Invalid_Face_Handle;
 #ifdef M2_FT_FILE_CLIENT
 	FT_Face file_face = owned->bound ? (FT_Face)owned->transport.face : NULL;
+	clear_outline_receipt(&owned->transport);
 #endif
 	if (owned->transport.handle) {
 		struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_DONE_FACE, &owned->status);
