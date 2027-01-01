@@ -6,27 +6,29 @@
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 struct image {
 	int mode, pixel_mode, pitch, left, top;
 	unsigned code, width, rows, ink;
 	uint64_t hash;
+	FT_Byte *pixels;
 };
 
-static int render(FT_Face face, FT_UInt index, unsigned code, FT_Render_Mode mode,
-		  int pixel_mode, struct image *out, FT_Error *error)
+static FT_Int32 target_for(FT_Render_Mode mode)
 {
-	/* Each render starts from a freshly loaded outline, including NORMAL
-	 * after the two LCD modes. No bitmap is reused across modes. */
-	const FT_Int32 target = mode == FT_RENDER_MODE_LCD ? FT_LOAD_TARGET_LCD :
-	                        mode == FT_RENDER_MODE_LCD_V ? FT_LOAD_TARGET_LCD_V : FT_LOAD_TARGET_NORMAL;
-	*error = FT_Load_Glyph(face, index, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING | target);
-	if (*error) return 0;
+	return mode == FT_RENDER_MODE_LCD ? FT_LOAD_TARGET_LCD :
+	       mode == FT_RENDER_MODE_LCD_V ? FT_LOAD_TARGET_LCD_V : FT_LOAD_TARGET_NORMAL;
+}
+
+/* Keep only meaningful pixels from the two-step reference. Direct loads are
+ * compared row by row; pitch padding is never read. */
+static int capture(FT_Face face, FT_UInt index, unsigned code, FT_Render_Mode mode,
+		   int pixel_mode, struct image *out, const struct image *reference)
+{
 	FT_GlyphSlot slot = face->glyph;
-	if (!slot || slot->glyph_index != index || slot->format != FT_GLYPH_FORMAT_OUTLINE ||
-	    slot->outline.n_points <= 0 || slot->outline.n_contours <= 0) return 0;
-	*error = FT_Render_Glyph(slot, mode);
-	if (*error || slot->format != FT_GLYPH_FORMAT_BITMAP) return 0;
+	if (!slot || slot->glyph_index != index || slot->format != FT_GLYPH_FORMAT_BITMAP) return 0;
 	const FT_Bitmap *bm = &slot->bitmap;
 	if (!bm->buffer || !bm->width || !bm->rows || bm->width > 4096 || bm->rows > 4096 ||
 	    bm->pitch <= 0 || bm->pitch > 16384 || bm->width > (unsigned)bm->pitch ||
@@ -44,11 +46,24 @@ static int render(FT_Face face, FT_UInt index, unsigned code, FT_Render_Mode mod
 	out->top = slot->bitmap_top;
 	out->ink = 0;
 	out->hash = UINT64_C(14695981039346656037);
+	if (reference) {
+		if (out->width != reference->width || out->rows != reference->rows ||
+		    out->pitch != reference->pitch || out->left != reference->left ||
+		    out->top != reference->top || !reference->pixels) return 0;
+	} else {
+		out->pixels = malloc((size_t)bm->width * bm->rows);
+		if (!out->pixels) return 0;
+	}
 	unsigned partial = 0;
 	/* Width is the number of meaningful bytes for these 8-bit modes.
 	 * Never include pitch padding in the digest or coverage count. */
 	for (unsigned y = 0; y < bm->rows; ++y) {
 		const FT_Byte *row = bm->buffer + (size_t)y * (unsigned)bm->pitch;
+		if (reference) {
+			if (memcmp(row, reference->pixels + (size_t)y * bm->width, bm->width)) return 0;
+		} else {
+			memcpy(out->pixels + (size_t)y * bm->width, row, bm->width);
+		}
 		for (unsigned x = 0; x < bm->width; ++x) {
 			unsigned value = row[x];
 			out->hash = (out->hash ^ value) * UINT64_C(1099511628211);
@@ -56,7 +71,22 @@ static int render(FT_Face face, FT_UInt index, unsigned code, FT_Render_Mode mod
 			partial += value != 0 && value != 255;
 		}
 	}
-	return out->ink != 0 && partial != 0;
+	return out->ink != 0 && partial != 0 &&
+	       (!reference || (out->ink == reference->ink && out->hash == reference->hash));
+}
+
+static int render(FT_Face face, FT_UInt index, unsigned code, FT_Render_Mode mode,
+		  int pixel_mode, struct image *out, FT_Error *error)
+{
+	/* Each render starts from a freshly loaded outline, including NORMAL
+	 * after the two LCD modes. No bitmap is reused across modes. */
+	*error = FT_Load_Glyph(face, index, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING | target_for(mode));
+	if (*error) return 0;
+	FT_GlyphSlot slot = face->glyph;
+	if (!slot || slot->glyph_index != index || slot->format != FT_GLYPH_FORMAT_OUTLINE ||
+	    slot->outline.n_points <= 0 || slot->outline.n_contours <= 0) return 0;
+	*error = FT_Render_Glyph(slot, mode);
+	return !*error && capture(face, index, code, mode, pixel_mode, out, NULL);
 }
 
 int main(void)
@@ -67,7 +97,8 @@ int main(void)
 	FT_Library lib = NULL;
 	FT_Face face = NULL;
 	FT_UInt indices[2];
-	struct image images[3][2];
+	struct image images[3][2] = {0};
+	struct image direct_char[2][2] = {0}, direct_glyph[2][2] = {0};
 	FT_Error error = 0;
 	const char *stage = "init";
 	unsigned code = 0;
@@ -92,8 +123,22 @@ int main(void)
 		}
 		if (images[m][0].hash == images[m][1].hash) goto done;
 	}
+	for (unsigned m = 0; m < 2; ++m) {
+		mode = (int)modes[m];
+		const FT_Int32 flags = FT_LOAD_RENDER | FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING | target_for(modes[m]);
+		for (unsigned i = 0; i < 2; ++i) {
+			code = codes[i];
+			stage = "direct_char";
+			if ((error = FT_Load_Char(face, code, flags)) ||
+			    !capture(face, indices[i], code, modes[m], pixel_modes[m], &direct_char[m][i], &images[m][i])) goto done;
+			stage = "direct_glyph";
+			if ((error = FT_Load_Glyph(face, indices[i], flags)) ||
+			    !capture(face, indices[i], code, modes[m], pixel_modes[m], &direct_glyph[m][i], &images[m][i])) goto done;
+		}
+	}
 	ok = 1;
 done:
+	for (unsigned m = 0; m < 3; ++m) for (unsigned i = 0; i < 2; ++i) free(images[m][i].pixels);
 	if (face) {
 		FT_Error e = FT_Done_Face(face);
 		if (e) { ok = 0; stage = "done_face"; error = e; }
@@ -107,14 +152,19 @@ done:
 			stage, mode, code, (int)error);
 		return 1;
 	}
-	printf("KWFEX_FT_LCD {\"cases\":[");
-	for (unsigned m = 0; m < 3; ++m) for (unsigned i = 0; i < 2; ++i) {
-		const struct image *im = &images[m][i];
-		printf("%s{\"mode\":%d,\"code\":%u,\"pixelMode\":%d,\"width\":%u,\"rows\":%u,"
-		       "\"pitch\":%d,\"left\":%d,\"top\":%d,\"ink\":%u,\"hash\":\"%016" PRIx64 "\"}",
-		       (m || i) ? "," : "", im->mode, im->code, im->pixel_mode, im->width,
-		       im->rows, im->pitch, im->left, im->top, im->ink, im->hash);
+	printf("KWFEX_FT_LCD {");
+	const char *names[] = { "cases", "directChar", "directGlyph" };
+	for (unsigned a = 0; a < 3; ++a) {
+		printf("%s\"%s\":[", a ? "," : "", names[a]);
+		for (unsigned m = 0; m < (a ? 2u : 3u); ++m) for (unsigned i = 0; i < 2; ++i) {
+			const struct image *im = a == 0 ? &images[m][i] : a == 1 ? &direct_char[m][i] : &direct_glyph[m][i];
+			printf("%s{\"mode\":%d,\"code\":%u,\"pixelMode\":%d,\"width\":%u,\"rows\":%u,"
+			       "\"pitch\":%d,\"left\":%d,\"top\":%d,\"ink\":%u,\"hash\":\"%016" PRIx64 "\"}",
+			       (m || i) ? "," : "", im->mode, im->code, im->pixel_mode, im->width,
+			       im->rows, im->pitch, im->left, im->top, im->ink, im->hash);
+		}
+		printf("]");
 	}
-	printf("]}\n");
+	printf("}\n");
 	return 0;
 }

@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 
 const modes = new Map([[3, 5], [4, 6], [0, 2]]);
 const expected = new Set([...modes.keys()].flatMap(mode => [65, 103].map(code => mode + ':' + code)));
+const directExpected = new Set([3, 4].flatMap(mode => [65, 103].map(code => mode + ':' + code)));
+const sortImages = cases => [...cases].sort((a, b) => a.mode - b.mode || a.code - b.code);
 let reference;
 for (const arm of ['stock', 'thunk']) {
   const log = readFileSync('results/bench-ft-lcd-' + arm + '.log', 'utf8');
@@ -15,24 +17,33 @@ for (const arm of ['stock', 'thunk']) {
     return JSON.parse(matches[0][1]);
   };
   const result = one(/^KWFEX_FT_LCD (\{.*\})\r?$/gm);
-  assert(Array.isArray(result.cases) && result.cases.length === expected.size, arm + ' case count');
-  const seen = new Set();
-  for (const c of result.cases) {
-    const key = c.mode + ':' + c.code;
-    assert(expected.has(key) && !seen.has(key), arm + ' unexpected or repeated ' + key);
-    seen.add(key);
-    assert.equal(c.pixelMode, modes.get(c.mode), arm + ' pixel mode ' + key);
-    assert(Number.isSafeInteger(c.width) && c.width > 0 && c.width <= 4096 &&
-      Number.isSafeInteger(c.rows) && c.rows > 0 && c.rows <= 4096 &&
-      Number.isSafeInteger(c.pitch) && c.pitch >= c.width && c.pitch <= 16384, arm + ' bitmap geometry ' + key);
-    assert(Number.isSafeInteger(c.left) && Number.isSafeInteger(c.top), arm + ' bearings ' + key);
-    assert(Number.isSafeInteger(c.ink) && c.ink > 0 && c.ink <= c.width * c.rows, arm + ' ink ' + key);
-    assert.match(c.hash, /^[a-f0-9]{16}$/, arm + ' pixel hash ' + key);
-    if (c.mode === 3) assert.equal(c.width % 3, 0, arm + ' horizontal LCD width');
-    if (c.mode === 4) assert.equal(c.rows % 3, 0, arm + ' vertical LCD rows');
+  function checkImages(cases, keys, label) {
+    assert(Array.isArray(cases) && cases.length === keys.size, arm + ' ' + label + ' case count');
+    const seen = new Set();
+    for (const c of cases) {
+      const key = c.mode + ':' + c.code;
+      assert(keys.has(key) && !seen.has(key), arm + ' ' + label + ' unexpected or repeated ' + key);
+      seen.add(key);
+      assert.equal(c.pixelMode, modes.get(c.mode), arm + ' pixel mode ' + key);
+      assert(Number.isSafeInteger(c.width) && c.width > 0 && c.width <= 4096 &&
+        Number.isSafeInteger(c.rows) && c.rows > 0 && c.rows <= 4096 &&
+        Number.isSafeInteger(c.pitch) && c.pitch >= c.width && c.pitch <= 16384, arm + ' bitmap geometry ' + key);
+      assert(Number.isSafeInteger(c.left) && Number.isSafeInteger(c.top), arm + ' bearings ' + key);
+      assert(Number.isSafeInteger(c.ink) && c.ink > 0 && c.ink <= c.width * c.rows, arm + ' ink ' + key);
+      assert.match(c.hash, /^[a-f0-9]{16}$/, arm + ' pixel hash ' + key);
+      if (c.mode === 3) assert.equal(c.width % 3, 0, arm + ' horizontal LCD width');
+      if (c.mode === 4) assert.equal(c.rows % 3, 0, arm + ' vertical LCD rows');
+    }
+    assert.deepEqual(seen, keys, arm + ' incomplete ' + label + ' coverage');
   }
-  assert.deepEqual(seen, expected, arm + ' incomplete LCD coverage');
-  const normalized = { ...result, cases: [...result.cases].sort((a, b) => a.mode - b.mode || a.code - b.code) };
+  checkImages(result.cases, expected, 'two-step');
+  checkImages(result.directChar, directExpected, 'directChar');
+  checkImages(result.directGlyph, directExpected, 'directGlyph');
+  const normalized = { ...result, cases: sortImages(result.cases),
+    directChar: sortImages(result.directChar), directGlyph: sortImages(result.directGlyph) };
+  const lcdCases = normalized.cases.filter(c => directExpected.has(c.mode + ':' + c.code));
+  assert.deepEqual(normalized.directChar, lcdCases, arm + ' direct character/two-step parity');
+  assert.deepEqual(normalized.directGlyph, lcdCases, arm + ' direct glyph/two-step parity');
   if (arm === 'stock') {
     assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_HOST_SUMMARY/);
     reference = normalized;
@@ -46,12 +57,13 @@ for (const arm of ['stock', 'thunk']) {
   [1, 1, 1, 1, 0, 0, 0, 1], 'FreeType lifecycle');
   assert(h.residentInstanceReuses > 0, 'resident instance reuse');
   assert.deepEqual([h.slotRenders, h.outlineChars, h.outlineGlyphs, h.charIndexQueries,
-    h.renderedChars, h.renderedGlyphs], [6, 0, 6, 2, 0, 0], 'slot render coverage');
+    h.renderedChars, h.renderedGlyphs], [6, 0, 6, 2, 4, 4], 'slot and direct render coverage');
   assert.deepEqual([h.slotLcdRenders, h.slotLcdVRenders], [2, 2], 'LCD mode dispatch');
   assert.equal(h.rejected, h.restartAttempts, 'fault restart attempts');
   assert.equal(h.restartAttempts, h.resumedAttempts, 'fault resumes');
   assert.equal(h.completed + h.rejected, h.dispatches, 'dispatch accounting');
   console.log(JSON.stringify({ scope: 'UP64 FreeType LCD and grayscale slot rendering', halts: 2,
-    result: normalized, slotRenders: h.slotRenders, openFaces: 0, libraryReleases: h.libraryReleases,
+    result: normalized, slotRenders: h.slotRenders, renderedChars: h.renderedChars,
+    renderedGlyphs: h.renderedGlyphs, openFaces: 0, libraryReleases: h.libraryReleases,
     resumedFaults: h.resumedAttempts }));
 }

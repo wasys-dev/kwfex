@@ -599,6 +599,7 @@ static int validate_published_slot_mode_impl(uint64_t arena_va, uint32_t arena_c
 	return 0;
 }
 
+#ifndef M2_FT_FILE_CLIENT
 static int validate_published_slot_impl(uint64_t arena_va, uint32_t arena_cap,
 				   uint64_t face_va, uint64_t slot_va,
 				   const struct m2_bitmap_meta_v1 *meta,
@@ -610,7 +611,6 @@ static int validate_published_slot_impl(uint64_t arena_va, uint32_t arena_cap,
 					 meta, allow_notdef, FT_RENDER_MODE_NORMAL, face_out, slot_out);
 }
 
-#ifndef M2_FT_FILE_CLIENT
 /* The original 64 glyph and protection witnesses still require a real
  * mapped glyph. The text transport may additionally receive .notdef. */
 static int validate_published_slot(uint64_t arena_va, uint32_t arena_cap,
@@ -1339,7 +1339,8 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	if (ctx->public_library && !valid_charmap_identity(ctx))
 		return FT_Err_Invalid_CharMap_Handle;
 	const int outline_only = m2_ft_outline_flags(load_flags);
-	if (outline_only && !ctx->public_library)
+	const int lcd_render = m2_ft_lcd_render_flags(load_flags);
+	if ((outline_only || lcd_render) && !ctx->public_library)
 		return FT_Err_Invalid_Argument;
 	if (ctx->transform_failed) {
 		ctx->last_stage = "transform_failed";
@@ -1347,8 +1348,9 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	}
 #else
 	const int outline_only = 0;
+	const int lcd_render = 0;
 #endif
-	const int render_only = load_flags == (FT_Int32)FT_LOAD_RENDER;
+	const int render_only = load_flags == (FT_Int32)FT_LOAD_RENDER || lcd_render;
 	if (!render_only && !outline_only && load_flags != M2_X86_FT_LOAD_FLAGS)
 		return FT_Err_Invalid_Argument;
 	if (face != ctx->face || face->size != ctx->size ||
@@ -1374,8 +1376,9 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	request.op = render_only ? (by_index ? M2_FT_LOAD_RENDER_GLYPH : M2_FT_RENDER_CHAR) :
 		(by_index ? M2_FT_LOAD_GLYPH_PUBLISH : M2_FT_PUBLISH_FULL_X86_SLOT);
 	request.flags = 0;
+	request.kerning_mode = 0;
 #ifdef M2_FT_FILE_CLIENT
-	if (outline_only)
+	if (outline_only || lcd_render)
 		request.kerning_mode = (uint32_t)load_flags;
 #endif
 	request.face_handle = ctx->handle;
@@ -1458,9 +1461,9 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 		const uint64_t bytes = (uint64_t)bitmap->rows * stride;
 		const int empty = bitmap->width == 0 && bitmap->rows == 0 && pitch == 0;
 		if (ctx->slot->format != FT_GLYPH_FORMAT_BITMAP ||
-		    bitmap->pixel_mode != FT_PIXEL_MODE_GRAY || bitmap->num_grays != 256 ||
-		    (!empty && (!bitmap->width || !bitmap->rows || stride < bitmap->width ||
-				 !bitmap->buffer || !bytes)) || bytes > UINT32_MAX ||
+		    (!lcd_render && (bitmap->pixel_mode != FT_PIXEL_MODE_GRAY || bitmap->num_grays != 256 ||
+		     (!empty && (!bitmap->width || !bitmap->rows || stride < bitmap->width ||
+				  !bitmap->buffer || !bytes)))) || bytes > UINT32_MAX ||
 		    (bytes && !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, bitmap->buffer, bytes)) ||
 		    (!bytes && bitmap->buffer &&
 		     !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, bitmap->buffer, 1)))
@@ -1490,9 +1493,14 @@ static FT_Error m2_x86_transport_load_impl(void *opaque, FT_Face face,
 	ctx->last_stage = "rendered_view";
 	const int allow_notdef = by_index || !ctx->strict_mapped || value < M2_FREETYPE_MULTI_FIRST ||
 		value >= M2_FREETYPE_MULTI_FIRST + M2_FREETYPE_MULTI_COUNT;
-	if (validate_published_slot_impl(ctx->arena_va, M2_FREETYPE_ARENA_BYTES,
-					 face_va, slot_va, &ctx->meta, allow_notdef,
-					 &published_face, &published_slot) != 0 ||
+	FT_Render_Mode render_mode = FT_RENDER_MODE_NORMAL;
+#ifdef M2_FT_FILE_CLIENT
+	if (lcd_render)
+		render_mode = FT_LOAD_TARGET_MODE(load_flags);
+#endif
+	if (validate_published_slot_mode_impl(ctx->arena_va, M2_FREETYPE_ARENA_BYTES,
+					      face_va, slot_va, &ctx->meta, allow_notdef, render_mode,
+					      &published_face, &published_slot) != 0 ||
 	    published_face != ctx->face || published_slot != ctx->slot ||
 	    (by_index && published_slot->glyph_index != value) ||
 	    published_face->size != ctx->size || published_face->family_name != ctx->family ||

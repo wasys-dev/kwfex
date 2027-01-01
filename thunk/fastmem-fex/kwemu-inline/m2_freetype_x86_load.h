@@ -11,6 +11,16 @@
 #define M2_X86_FT_LOAD_FLAGS ((FT_Int32)(FT_LOAD_NO_BITMAP | FT_LOAD_RENDER))
 
 #ifdef M2_FT_FILE_CLIENT
+/* The single-call LCD render path supports only these exact flag sets. */
+static inline int m2_ft_lcd_render_flags(FT_Int32 flags)
+{
+	const FT_Int32 base = (FT_Int32)(FT_LOAD_RENDER | FT_LOAD_NO_BITMAP);
+	return flags == (base | FT_LOAD_TARGET_LCD) ||
+		flags == (base | FT_LOAD_TARGET_LCD | FT_LOAD_NO_HINTING) ||
+		flags == (base | FT_LOAD_TARGET_LCD_V) ||
+		flags == (base | FT_LOAD_TARGET_LCD_V | FT_LOAD_NO_HINTING);
+}
+
 /* Only these flags can be carried by the outline operations. */
 static inline int m2_ft_outline_flags(FT_Int32 flags)
 {
