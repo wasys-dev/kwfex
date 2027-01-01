@@ -639,6 +639,22 @@ jobs:
             -c thunk/fastmem-fex/inline/examples/fex_thunkgen_bridge_consumer.cpp \
             -o out/fex_thunkgen_bridge_consumer_wasm64.o
           echo "DUAL_ABI_WASM64_LP64_COMPILE_OK=1"
+          # Verify declarative FEX thunkgen -> GuestVA bridge codegen for M1 Wine + M2 FreeType
+          node --check thunk/fastmem-fex/inline/gen_fex_thunkgen_bridge.mjs
+          node thunk/fastmem-fex/inline/gen_fex_thunkgen_bridge.mjs \
+            --manifest thunk/fastmem-fex/inline/manifests/wine_primitive_funcs.json \
+            --out out/gen_wine_primitive_funcs.hpp
+          node thunk/fastmem-fex/inline/gen_fex_thunkgen_bridge.mjs \
+            --manifest thunk/fastmem-fex/inline/manifests/freetype_core.json \
+            --out out/gen_freetype_core.hpp
+          printf '#include "gen_wine_primitive_funcs.hpp"\n#include "gen_freetype_core.hpp"\nextern "C" int kwfex_tg_gen_smoke(void) { return 0; }\n' > out/gen_bridge_smoke.cpp
+          clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline -I out -c out/gen_bridge_smoke.cpp -o out/gen_bridge_smoke_w32.o
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline -I out -c out/gen_bridge_smoke.cpp -o out/gen_bridge_smoke_w64.o
+          echo "THUNKGEN_BRIDGE_CODEGEN_DUAL_ABI_OK=1"
           node --check thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs
           node thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs \
             --input out/fex_thunkgen_bridge_consumer.wasm \

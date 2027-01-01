@@ -1,0 +1,51 @@
+{
+  "library": "freetype_core",
+  "structs": [
+    {
+      "name": "kwfex_ft_face_min_lp64",
+      "lp64_size": 24,
+      "fields": [
+        { "name": "num_glyphs", "c_type": "uint64_t", "offset": 0 },
+        { "name": "glyph_slot", "c_type": "guest_layout<void *>", "offset": 8 },
+        { "name": "family_name", "c_type": "guest_layout<const char *>", "offset": 16 }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "FT_New_Memory_Face",
+      "domain": "freetype_hybrid",
+      "params": [
+        { "name": "lib_handle", "kind": "private_handle", "handle_kind": 1 },
+        { "name": "retained_font", "kind": "retained_buf", "c_type": "const uint8_t *" },
+        { "name": "generic_cb", "kind": "guest_cb_boundary", "c_type": "void *" },
+        { "name": "face_out", "kind": "shared_struct", "struct_type": "kwfex_ft_face_min_lp64", "c_type": "kwfex_ft_face_min_lp64 *" }
+      ],
+      "spans": []
+    },
+    {
+      "name": "FT_Get_Family_Name",
+      "domain": "freetype_hybrid",
+      "params": [
+        { "name": "face_handle", "kind": "private_handle", "handle_kind": 2 },
+        { "name": "dst_str", "kind": "rodata_cstr_out", "cap_param": "dst_cap" },
+        { "name": "dst_cap", "kind": "scalar_u32" },
+        { "name": "pad", "kind": "scalar_u32" }
+      ],
+      "spans": []
+    },
+    {
+      "name": "FT_Blit_Glyph_1D",
+      "domain": "freetype_hybrid",
+      "params": [
+        { "name": "dst_pixels", "kind": "shared_span", "c_type": "uint8_t *" },
+        { "name": "dst_len", "kind": "scalar_u64" },
+        { "name": "src_glyph", "kind": "shared_span", "c_type": "const uint8_t *" },
+        { "name": "src_len", "kind": "scalar_u64" }
+      ],
+      "spans": [
+        { "kind": "span_disjoint_rw", "dst": "dst_pixels", "dst_len": "dst_len", "src": "src_glyph", "src_len": "src_len" }
+      ]
+    }
+  ]
+}

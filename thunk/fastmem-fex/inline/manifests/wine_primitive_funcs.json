@@ -1,0 +1,66 @@
+{
+  "library": "wine_primitive_funcs",
+  "structs": [
+    {
+      "name": "kwfex_wine_dib_info_lp64",
+      "lp64_size": 32,
+      "fields": [
+        { "name": "width", "c_type": "uint32_t", "offset": 0 },
+        { "name": "height", "c_type": "uint32_t", "offset": 4 },
+        { "name": "stride", "c_type": "int32_t", "offset": 8 },
+        { "name": "pad", "c_type": "uint32_t", "offset": 12 },
+        { "name": "bits", "c_type": "guest_layout<uint8_t *>", "offset": 16 },
+        { "name": "color_table", "c_type": "guest_layout<const uint32_t *>", "offset": 24 }
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "name": "solid_rects",
+      "domain": "wine_dibdrv",
+      "params": [
+        { "name": "dst_dib", "kind": "shared_struct", "struct_type": "kwfex_wine_dib_info_lp64", "c_type": "kwfex_wine_dib_info_lp64 *" },
+        { "name": "dst_bits", "kind": "shared_span", "c_type": "uint8_t *" },
+        { "name": "dst_stride", "kind": "scalar_i64" },
+        { "name": "row_bytes", "kind": "scalar_i32" },
+        { "name": "height", "kind": "scalar_i32" },
+        { "name": "color", "kind": "scalar_u32" }
+      ],
+      "spans": [
+        { "kind": "rect_coalesce_write", "dst": "dst_bits", "dst_stride": "dst_stride", "row_bytes": "row_bytes", "h": "height" }
+      ]
+    },
+    {
+      "name": "copy_rect",
+      "domain": "wine_dibdrv",
+      "params": [
+        { "name": "dst_bits", "kind": "shared_span", "c_type": "uint8_t *" },
+        { "name": "dst_stride", "kind": "scalar_i64" },
+        { "name": "src_bits", "kind": "shared_span", "c_type": "const uint8_t *" },
+        { "name": "src_stride", "kind": "scalar_i64" },
+        { "name": "row_bytes", "kind": "scalar_i32" },
+        { "name": "height", "kind": "scalar_i32" }
+      ],
+      "spans": [
+        { "kind": "rect_coalesce_rw", "dst": "dst_bits", "dst_stride": "dst_stride", "src": "src_bits", "src_stride": "src_stride", "row_bytes": "row_bytes", "h": "height" }
+      ]
+    },
+    {
+      "name": "blend_rects_aux",
+      "domain": "wine_dibdrv",
+      "params": [
+        { "name": "dst_bits", "kind": "shared_span", "c_type": "uint8_t *" },
+        { "name": "dst_stride", "kind": "scalar_i64" },
+        { "name": "src_bits", "kind": "shared_span", "c_type": "const uint8_t *" },
+        { "name": "src_stride", "kind": "scalar_i64" },
+        { "name": "aux_mask", "kind": "shared_span", "c_type": "const uint8_t *" },
+        { "name": "aux_stride", "kind": "scalar_i64" },
+        { "name": "row_bytes", "kind": "scalar_i32" },
+        { "name": "height", "kind": "scalar_i32" }
+      ],
+      "spans": [
+        { "kind": "rect_coalesce_rw3", "dst": "dst_bits", "dst_stride": "dst_stride", "src": "src_bits", "src_stride": "src_stride", "aux": "aux_mask", "aux_stride": "aux_stride", "row_bytes": "row_bytes", "h": "height" }
+      ]
+    }
+  ]
+}
