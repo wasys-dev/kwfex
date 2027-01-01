@@ -735,11 +735,22 @@ struct m2_outline_receipt {
 };
 #endif
 
-#ifdef M2_FT_ADVANCE_WINDOW
+/* Sparse scripts often alternate between far-apart glyph indices. Keep
+ * isolated values instead of transferring a whole page on every collision.
+ * Both policies have the same key, ownership and invalidation rules. */
+#if defined(M2_FT_ADVANCE_WINDOW) && defined(M2_FT_ADVANCE_SPARSE)
+#error "select a single advance cache policy"
+#elif defined(M2_FT_ADVANCE_WINDOW) || defined(M2_FT_ADVANCE_SPARSE)
+#define M2_FT_ADVANCE_CACHE 1
+#ifdef M2_FT_ADVANCE_SPARSE
+enum { M2_ADVANCE_WINDOW_ITEMS = 1, M2_ADVANCE_PAGES = 64 };
+#else
+enum { M2_ADVANCE_WINDOW_ITEMS = 64, M2_ADVANCE_PAGES = 2 };
+#endif
 struct m2_advance_page {
 	FT_UInt start, count;
 	FT_Int32 flags;
-	FT_Fixed values[64];
+	FT_Fixed values[M2_ADVANCE_WINDOW_ITEMS];
 };
 #endif
 
@@ -760,8 +771,8 @@ struct m2_x86_transport {
 	int strict_mapped;
 #ifdef M2_FT_FILE_CLIENT
 	int transform_failed;
-#ifdef M2_FT_ADVANCE_WINDOW
-	struct m2_advance_page advance_pages[2];
+#ifdef M2_FT_ADVANCE_CACHE
+	struct m2_advance_page advance_pages[M2_ADVANCE_PAGES];
 #endif
 	struct m2_outline_receipt outline;
 	struct m2_charmap_page charmap;
@@ -792,11 +803,12 @@ struct m2_x86_transport {
 	uint32_t last_status;
 };
 
-#ifdef M2_FT_ADVANCE_WINDOW
+#ifdef M2_FT_ADVANCE_CACHE
 /* Invalidate before any request that could partially update the provider. */
 static void invalidate_advances(struct m2_x86_transport *ctx)
 {
-	ctx->advance_pages[0].count = ctx->advance_pages[1].count = 0;
+	for (unsigned i = 0; i < M2_ADVANCE_PAGES; ++i)
+		ctx->advance_pages[i].count = 0;
 }
 #endif
 
@@ -1147,7 +1159,7 @@ static FT_Error m2_x86_transport_set_size(void *opaque, FT_Face face,
 		return FT_Err_Invalid_Face_Handle;
 #endif
 #ifdef M2_FT_FILE_CLIENT
-#ifdef M2_FT_ADVANCE_WINDOW
+#ifdef M2_FT_ADVANCE_CACHE
 	invalidate_advances(ctx);
 #endif
 	clear_outline_receipt(ctx);
@@ -1974,7 +1986,7 @@ static FT_Error change_charmap(FT_Face face, FT_CharMap target, uint32_t encodin
 	if (!select && target_index < 0)
 		return FT_Err_Invalid_CharMap_Handle;
 
-#ifdef M2_FT_ADVANCE_WINDOW
+#ifdef M2_FT_ADVANCE_CACHE
 	invalidate_advances(ctx);
 #endif
 	/* The producer changes only face->charmap after validating the request.
@@ -2552,7 +2564,7 @@ FT_Error FT_Set_Char_Size(FT_Face face, FT_F26Dot6 char_width, FT_F26Dot6 char_h
 	struct m2_x86_owned_face *owned = find_file_client_face(face);
 	if (!owned)
 		return FT_Err_Invalid_Face_Handle;
-#ifdef M2_FT_ADVANCE_WINDOW
+#ifdef M2_FT_ADVANCE_CACHE
 	invalidate_advances(&owned->transport);
 #endif
 	clear_outline_receipt(&owned->transport);
@@ -2602,7 +2614,7 @@ void FT_Set_Transform(FT_Face face, FT_Matrix *matrix, FT_Vector *delta)
 	if (!owned)
 		return;
 	struct m2_x86_transport *ctx = &owned->transport;
-#ifdef M2_FT_ADVANCE_WINDOW
+#ifdef M2_FT_ADVANCE_CACHE
 	invalidate_advances(ctx);
 #endif
 	clear_outline_receipt(ctx);

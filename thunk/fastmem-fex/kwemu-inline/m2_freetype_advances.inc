@@ -19,8 +19,8 @@ static FT_Error fetch_advances(struct m2_x86_owned_face *owned, FT_UInt start, F
 	return (FT_Error)status;
 }
 
-#ifdef M2_FT_ADVANCE_WINDOW
-enum { M2_ADVANCE_WINDOW_ITEMS = 64 };
+#ifdef M2_FT_ADVANCE_CACHE
+_Static_assert((M2_ADVANCE_WINDOW_ITEMS & (M2_ADVANCE_WINDOW_ITEMS - 1)) == 0, "power-of-two advance window");
 
 /* Called after all normal input and output checks. Only successful page
  * results are retained; an unsuccessful page can still contain a glyph
@@ -32,7 +32,7 @@ static int get_advance_window(struct m2_x86_owned_face *owned, FT_UInt glyph, FT
 	const FT_UInt start = glyph & ~(FT_UInt)(M2_ADVANCE_WINDOW_ITEMS - 1u);
 	const FT_UInt remaining = glyphs - start;
 	const FT_UInt count = remaining < M2_ADVANCE_WINDOW_ITEMS ? remaining : M2_ADVANCE_WINDOW_ITEMS;
-	struct m2_advance_page *page = &pages[(start / M2_ADVANCE_WINDOW_ITEMS) & 1u];
+	struct m2_advance_page *page = &pages[(start / M2_ADVANCE_WINDOW_ITEMS) % M2_ADVANCE_PAGES];
 	_Static_assert(sizeof(page->values) / sizeof(page->values[0]) == M2_ADVANCE_WINDOW_ITEMS,
 		       "advance page layout");
 	if (page->count == count && page->start == start && page->flags == flags) {
@@ -82,7 +82,7 @@ static FT_Error get_advances(FT_Face face, FT_UInt start, FT_UInt count,
 	    !valid_sfnt_output(advances, (uint64_t)count * sizeof(*advances)))
 		return FT_Err_Invalid_Argument;
 
-#ifdef M2_FT_ADVANCE_WINDOW
+#ifdef M2_FT_ADVANCE_CACHE
 	if (single && count == 1 && (flags & (FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING))) {
 		FT_Error error;
 		if (get_advance_window(owned, start, glyphs, flags, advances, &error))
