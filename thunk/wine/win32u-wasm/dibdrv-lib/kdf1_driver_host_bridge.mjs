@@ -16,6 +16,7 @@ export const KDF1_VERSION = 1;
 export const KDF1_BYTES = 128;
 export const KPF1_BYTES = 192;
 export const KDF1_GUEST_READ_FAULT = 3;
+export const KDF1_FLAG_SELF_COPY = 1;
 
 export const DRIVER_PROVENANCE = "compiled_upstream_wine11_dibdrv_6_tus";
 export const PIXEL_PROVIDER_MODES = Object.freeze({
@@ -64,11 +65,28 @@ function packedKdf1(bytes) {
   return bytes;
 }
 
-function validKdf1(dv) {
+function validKdf1(dv, flags = dv.getUint32(12, true)) {
   const op = dv.getUint32(8, true);
   if (dv.getUint32(0, true) !== KDF1_MAGIC || dv.getUint32(4, true) !== KDF1_VERSION ||
-      op < 1 || op > 6 || dv.getUint32(12, true) !== 0) return false;
-  for (let i = 74; i < KDF1_BYTES; ++i) if (dv.getUint8(i) !== 0) return false;
+      op < 1 || op > 6) return false;
+  if (flags === 0) {
+    for (let i = 74; i < KDF1_BYTES; ++i) if (dv.getUint8(i) !== 0) return false;
+    return true;
+  }
+  if (flags !== KDF1_FLAG_SELF_COPY || op !== KDF1_OPS.BITBLT ||
+      dv.getUint32(60, true) !== 0x00cc0020 || dv.getUint32(64, true) !== 0 ||
+      dv.getUint32(68, true) !== 0 || dv.getUint16(72, true) !== 0 ||
+      dv.getUint16(74, true) !== 0) return false;
+  for (let i = 84; i < KDF1_BYTES; ++i) if (dv.getUint8(i) !== 0) return false;
+  const dst = dv.getBigUint64(16, true), src = dv.getBigUint64(24, true);
+  const w = dv.getInt32(32, true), h = dv.getInt32(36, true), stride = dv.getInt32(40, true);
+  const l = dv.getInt32(44, true), t = dv.getInt32(48, true);
+  const r = dv.getInt32(52, true), b = dv.getInt32(56, true);
+  const dx = dv.getInt32(76, true), dy = dv.getInt32(80, true);
+  if (!dst || dst !== src || w <= 0 || h <= 0 || stride <= 0 || (stride & 3) !== 0 ||
+      w * 4 > stride || dst + BigInt(h) * BigInt(stride) >= (1n << 64n) ||
+      l < 0 || t < 0 || r <= l || b <= t || r > w || b > h ||
+      l + dx < 0 || t + dy < 0 || r + dx > w || b + dy > h) return false;
   return true;
 }
 
@@ -78,12 +96,19 @@ export function decodeKdf1Request(bytes) {
   const packed = packedKdf1(bytes);
   const dv = new DataView(packed.buffer, packed.byteOffset, KDF1_BYTES);
   if (!validKdf1(dv)) return null;
-  return {
+  const selfCopy = dv.getUint32(12, true) === KDF1_FLAG_SELF_COPY;
+  const request = {
     driverOp: dv.getUint32(8, true), dstVa: dv.getBigUint64(16, true), srcVa: dv.getBigUint64(24, true),
     w: dv.getInt32(32, true), h: dv.getInt32(36, true), stride: dv.getInt32(40, true),
     l: dv.getInt32(44, true), t: dv.getInt32(48, true), r: dv.getInt32(52, true), b: dv.getInt32(56, true),
     constAlpha: dv.getUint8(72), alphaFormat: dv.getUint8(73),
   };
+  if (selfCopy) {
+    request.selfCopy = true;
+    request.offsetX = dv.getInt32(76, true);
+    request.offsetY = dv.getInt32(80, true);
+  }
+  return request;
 }
 
 function encodeKdf1(req) {
@@ -110,6 +135,15 @@ function encodeKdf1(req) {
   dv.setUint32(68, (req.brushColorref || 0) >>> 0, true);
   dv.setUint8(72, (req.constAlpha || 0) & 0xff);
   dv.setUint8(73, (req.alphaFmt || 0) & 0xff);
+  if (dv.getUint32(12, true) === KDF1_FLAG_SELF_COPY) {
+    const x = req.offsetX ?? 0, y = req.offsetY ?? 0;
+    if (!Number.isInteger(x) || x < -0x80000000 || x > 0x7fffffff ||
+        !Number.isInteger(y) || y < -0x80000000 || y > 0x7fffffff) {
+      throw new RangeError("KDF1_SELF_COPY_OFFSET_RANGE");
+    }
+    dv.setInt32(76, x, true);
+    dv.setInt32(80, y, true);
+  }
   return bytes;
 }
 
@@ -258,6 +292,7 @@ export function createKdf1DriverBridge({
         const reject = (pointer = false) => {
           stats.rejectedKpf1Requests++;
           if (pointer) stats.mem0PointerEscapes++;
+          if (binding?.selfCopy) binding.selfCopy.invalid = true;
           return 2; // KWFEX_DIB_ST_EINVAL
         };
         // The driver is resident and its private structs are reused. Only a
@@ -303,6 +338,19 @@ export function createKdf1DriverBridge({
         if (!matchesSurface(64) || (!solid && !matchesSurface(128)) ||
             (solid && rq.subarray(128, 192).some((v) => v !== 0))) return reject();
         const rcs = mem.slice(rcOff, rcOff + n * 16);
+        if (current.selfCopy) {
+          const self = current.selfCopy;
+          const rect = new DataView(rcs.buffer, rcs.byteOffset, rcs.byteLength);
+          if (self.plan || !copy || n !== 1 || dstVa !== srcVa ||
+              rdv.getInt32(20, true) !== self.offsetX || rdv.getInt32(24, true) !== self.offsetY ||
+              rdv.getInt32(28, true) !== 13 || rect.getInt32(0, true) !== self.l ||
+              rect.getInt32(4, true) !== self.t || rect.getInt32(8, true) !== self.r ||
+              rect.getInt32(12, true) !== self.b) return reject();
+          // The driver must finish with exactly one verified copy plan before
+          // any pixel provider can run. A second callback invalidates it.
+          self.plan = { rq, rcs, n };
+          return 0;
+        }
         stats.kpf1Commits++;
         inCommit = true;
         try {
@@ -344,13 +392,19 @@ export function createKdf1DriverBridge({
       typedArraySet.call(target, bytes);
       const dv = new DataView(target.buffer, target.byteOffset, KDF1_BYTES);
       const op = dv.getUint32(8, true);
-      if (!validKdf1(dv)) return recordStatus(2);
+      const flags = dv.getUint32(12, true);
+      if (!validKdf1(dv, flags)) return recordStatus(2);
       // Optional evidence uses the validated private snapshot, never a second
       // read of guest memory. No metadata object is created for ordinary calls.
       if (requestInfo) {
         requestInfo.driverOp = op;
         requestInfo.constAlpha = dv.getUint8(72);
         requestInfo.alphaFormat = dv.getUint8(73);
+        if (flags === KDF1_FLAG_SELF_COPY) {
+          requestInfo.selfCopy = true;
+          requestInfo.offsetX = dv.getInt32(76, true);
+          requestInfo.offsetY = dv.getInt32(80, true);
+        }
       }
       // Bind only the exact validated wire values. No view of Wasm memory is
       // used after the call, since a provider may grow it during a callback.
@@ -360,6 +414,25 @@ export function createKdf1DriverBridge({
         rop: dv.getUint32(60, true),
       };
       stats.dispatches++;
+      if (flags === KDF1_FLAG_SELF_COPY) {
+        const self = binding.selfCopy = {
+          l: dv.getInt32(44, true), t: dv.getInt32(48, true),
+          r: dv.getInt32(52, true), b: dv.getInt32(56, true),
+          offsetX: dv.getInt32(76, true), offsetY: dv.getInt32(80, true),
+          plan: null, invalid: false,
+        };
+        // The KDF1 driver routes this flag to its same-surface BitBlt entry.
+        const rc = ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(kdfPtr)) | 0;
+        if (rc !== 0) return recordStatus(rc);
+        if (self.invalid || !self.plan) return recordStatus(2);
+        stats.kpf1Commits++;
+        inCommit = true;
+        try {
+          return recordStatus(commitHandler(self.plan.rq, self.plan.rcs, self.plan.n) | 0);
+        } finally {
+          inCommit = false;
+        }
+      }
       return recordStatus(ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(kdfPtr)) | 0);
     } finally {
       binding = null;

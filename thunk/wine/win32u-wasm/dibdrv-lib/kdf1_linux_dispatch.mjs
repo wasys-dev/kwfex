@@ -401,6 +401,8 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
           driverOp, pixelOps: plans.map((plan) => plan.op),
           dstWidth: plans[0]?.dst.width ?? null, dstHeight: plans[0]?.dst.height ?? null,
           constAlpha: blend ? constAlpha : null, alphaFormat: blend ? alphaFormat : null,
+          selfCopy: requestInfo.selfCopy === true,
+          offsetX: requestInfo.offsetX ?? 0, offsetY: requestInfo.offsetY ?? 0,
         });
       }
       return 0n;

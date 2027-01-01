@@ -517,6 +517,80 @@ static int exercise_pair_blend(unsigned char *scratch)
     return 0;
 }
 
+/* Each direction starts from its own original image. Compare the entire
+ * allocation against that snapshot so a reverse scroll cannot hide an error. */
+enum { SELF_LEFT = 8, SELF_TOP = 8, SELF_RIGHT = 60, SELF_BOTTOM = 60 };
+static unsigned char self_copy_original[SURFACE_PAGES * PAGE_BYTES];
+
+_Static_assert(SELF_LEFT >= 4 && SELF_TOP >= 4 && SELF_RIGHT + 4 <= WIDTH && SELF_BOTTOM + 4 <= HEIGHT,
+               "both self-copy source rectangles must fit the surface");
+_Static_assert(SURFACE_PAD + SELF_TOP * STRIDE < PAGE_BYTES &&
+               SURFACE_PAD + (SELF_BOTTOM - 1) * STRIDE >= 2 * PAGE_BYTES,
+               "self-copy must cross guest pages");
+
+static int exercise_self_copy(unsigned char *scratch)
+{
+    for (int direction = 0; direction < 2; ++direction) {
+        const int32_t dx = direction == 0 ? 4 : -4;
+        const int32_t dy = direction == 0 ? 4 : -4;
+        unsigned char *surface = guarded_pages(SURFACE_PAGES, 0);
+        unsigned char *request_pages = guarded_pages(2, 0);
+        if (!surface || !request_pages) return 45;
+        fill_region(surface, direction == 0 ? 0x13579bu : 0x2468acu);
+        memcpy(self_copy_original, surface, sizeof(self_copy_original));
+
+        kwfex_dibdrv_drv_req_v1 wire = {0};
+        wire.magic = KWFEX_DIBDRV_DRV_MAGIC;
+        wire.version = KWFEX_DIBDRV_DRV_VERSION;
+        wire.op = KWFEX_KDF_OP_BITBLT;
+        wire.flags = KWFEX_KDF_FLAG_SELF_COPY;
+        wire.dst_va = wire.src_va = (uintptr_t)(surface + SURFACE_PAD);
+        wire.w = WIDTH; wire.h = HEIGHT; wire.stride = STRIDE;
+        wire.l = SELF_LEFT; wire.t = SELF_TOP; wire.r = SELF_RIGHT; wire.b = SELF_BOTTOM;
+        wire.rop = SRCCOPY_ROP;
+        wire.reserved[0] = (uint32_t)dx;
+        wire.reserved[1] = (uint32_t)dy;
+        unsigned char *req_bytes = request_pages + PAGE_BYTES - sizeof(wire) / 2;
+        memcpy(req_bytes, &wire, sizeof(wire));
+        memcpy(request_image, request_pages, sizeof(request_image));
+        if (mprotect(request_pages, 2 * PAGE_BYTES, PROT_READ) != 0) {
+            perror("KDF1_LIVE_SELF_COPY_readonly");
+            return 46;
+        }
+        const kwfex_dibdrv_drv_req_v1 *req = (const void *)req_bytes;
+        memset(scratch, 0, PAGE_BYTES);
+        int32_t rc = submit_kdf1(req, scratch);
+        if (rc != 0 || memcmp(request_pages, request_image, sizeof(request_image)) != 0) {
+            fprintf(stderr, "KDF1_LIVE_SELF_COPY_DISPATCH_FAIL dx=%d dy=%d status=%d\n", dx, dy, rc);
+            return 47;
+        }
+        size_t changed = 0;
+        for (size_t i = 0; i < sizeof(self_copy_original); ++i) {
+            unsigned char expected = self_copy_original[i];
+            if (i >= SURFACE_PAD && i < SURFACE_PAD + STRIDE * HEIGHT) {
+                int offset = (int)(i - SURFACE_PAD);
+                int y = offset / STRIDE, x_byte = offset % STRIDE;
+                if (y >= SELF_TOP && y < SELF_BOTTOM && x_byte >= SELF_LEFT * 4 && x_byte < SELF_RIGHT * 4)
+                    expected = self_copy_original[SURFACE_PAD + (y + dy) * STRIDE + x_byte + dx * 4];
+            }
+            if (expected != self_copy_original[i]) ++changed;
+            if (surface[i] != expected) {
+                fprintf(stderr, "KDF1_LIVE_SELF_COPY_PIXEL_FAIL dx=%d dy=%d offset=%zu got=%u expected=%u\n",
+                        dx, dy, i, (unsigned)surface[i], (unsigned)expected);
+                return 48;
+            }
+        }
+        if (changed == 0) {
+            fprintf(stderr, "KDF1_LIVE_SELF_COPY_WITNESS_FAIL dx=%d dy=%d\n", dx, dy);
+            return 49;
+        }
+        printf("KDF1_LIVE_SELF_COPY_DIRECTION_PASS dx=%d dy=%d changedBytes=%zu requestVa=0x%llx\n",
+               dx, dy, changed, (unsigned long long)(uintptr_t)req);
+    }
+    puts("KDF1_LIVE_SELF_COPY_PASS directions=2");
+    return 0;
+}
+
 int main(void)
 {
     if (sysconf(_SC_PAGESIZE) != PAGE_BYTES) {
@@ -584,6 +658,8 @@ int main(void)
     if (pat_status != 0) return pat_status;
     int pair_status = exercise_pair_blend(scratch);
     if (pair_status != 0) return pair_status;
+    int self_status = exercise_self_copy(scratch);
+    if (self_status != 0) return self_status;
     puts("KDF1_LIVE_GUEST_PASS");
     if (fflush(stdout) != 0) { perror("KDF1_LIVE_flush"); return 19; }
     if (reboot(RB_POWER_OFF) != 0) { perror("KDF1_LIVE_reboot"); return 20; }

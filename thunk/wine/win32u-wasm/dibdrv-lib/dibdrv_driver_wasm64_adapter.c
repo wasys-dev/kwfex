@@ -788,6 +788,14 @@ uint8_t *kwfex_drv_kdf1_req_ptr(void) {
   return g_drv_kdf1_req;
 }
 
+/* The self-copy implementation below runs Wine's same-physdev StretchBlt.
+ * Its copy_rect callback emits KPF1 with the original source offset and the
+ * same GuestVA for both surfaces; the pixel provider selects copy direction. */
+int32_t kwfex_drv_bitblt_overlap_lmm(
+    uint64_t dst_va, int32_t w, int32_t h, int32_t stride,
+    int32_t dx, int32_t dy, int32_t sx, int32_t sy,
+    int32_t bw, int32_t bh, uint32_t rop);
+
 /* Phase 2 KDF1 (128 B) driver-level dispatch entrypoint: routes all 6 ops
  * (PATBLT, ALPHABLEND, STRETCHBLT, BITBLT, RECTANGLE, LINETO) through unmodified
  * Wine 11.0 `dib_driver` into fragmented Linux-MM `mem1` PFNs via `KPF1` (`staging=0`). */
@@ -800,6 +808,29 @@ int32_t kwfex_drv_dispatch_kdf1_lmm(const kwfex_dibdrv_drv_req_v1 *req) {
       (int64_t)req->w * 4 > (int64_t)req->stride || req->dst_va == 0u) {
     return KWFEX_DIB_ST_EINVAL;
   }
+  if (req->flags == KWFEX_KDF_FLAG_SELF_COPY) {
+    int32_t dx, dy;
+    if (req->op != KWFEX_KDF_OP_BITBLT || req->src_va != req->dst_va ||
+        req->rop != UINT32_C(0x00cc0020) || req->pen_colorref || req->brush_colorref ||
+        req->const_alpha || req->alpha_fmt || req->reserved0) return KWFEX_DIB_ST_EINVAL;
+    for (unsigned int i = 2; i < 13; ++i)
+      if (req->reserved[i]) return KWFEX_DIB_ST_EINVAL;
+    /* Preserve the signed two's-complement offsets without an unsigned to
+     * signed conversion. Check all sums in 64 bits before narrowing. */
+    memcpy(&dx, &req->reserved[0], sizeof(dx));
+    memcpy(&dy, &req->reserved[1], sizeof(dy));
+    int64_t sl = (int64_t)req->l + dx, st = (int64_t)req->t + dy;
+    int64_t sr = (int64_t)req->r + dx, sb = (int64_t)req->b + dy;
+    uint64_t span = (uint64_t)(uint32_t)req->stride * (uint32_t)req->h;
+    if (req->l < 0 || req->t < 0 || req->r <= req->l || req->b <= req->t ||
+        req->r > req->w || req->b > req->h || sl < 0 || st < 0 ||
+        sr > req->w || sb > req->h || req->dst_va > UINT64_MAX - span)
+      return KWFEX_DIB_ST_EINVAL;
+    return kwfex_drv_bitblt_overlap_lmm(req->dst_va, req->w, req->h, req->stride,
+        req->l, req->t, (int32_t)sl, (int32_t)st,
+        req->r - req->l, req->b - req->t, req->rop);
+  }
+  if (req->flags) return KWFEX_DIB_ST_EINVAL;
   const int32_t need_src = (req->op == KWFEX_KDF_OP_ALPHABLEND ||
                             req->op == KWFEX_KDF_OP_STRETCHBLT ||
                             req->op == KWFEX_KDF_OP_BITBLT);
