@@ -445,6 +445,7 @@ const m2FreeTypeCounters = {
   libraryCreates: 0,
   libraryReleases: 0,
   faceOpenErrors: 0,
+  privateGrowthPages: 0,
   unloadedViews: 0,
   renderedChars: 0,
   renderedGlyphs: 0,
@@ -1257,7 +1258,10 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
       'M2 FreeType resident library cannot move between CPU states');
     assert.strictEqual(entry.moduleSha256, m2FreeTypeModuleSha256,
       'M2 FreeType resident module identity changed');
-    assert.strictEqual(entry.body.exports.memory.buffer, entry.privateBuffer,
+    // The freestanding FT allocator can grow its private heap. That
+    // detaches the old ArrayBuffer, not the Memory that owns the objects.
+    // Imports acquire their views on each call, including during growth.
+    assert.strictEqual(entry.body.exports.memory, entry.privateMemory,
       'M2 FreeType private memory identity changed');
     m2FreeTypeCounters.residentInstanceReuses++;
     return entry;
@@ -1269,7 +1273,8 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
     moduleSha256: m2FreeTypeModuleSha256,
     body: null,
     dispatcher: null,
-    privateBuffer: null,
+    privateMemory: null,
+    initialBytes: 0,
   };
   const body = new WebAssembly.Instance(m2FreeTypeModule,
     makeM2FreeTypeImports(entry));
@@ -1294,7 +1299,8 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
     'm2r_glyph_call_count'])
     assert.equal(typeof body.exports[name], 'function',
       `M2 FreeType module lacks ${name}`);
-  entry.privateBuffer = body.exports.memory.buffer;
+  entry.privateMemory = body.exports.memory;
+  entry.initialBytes = entry.privateMemory.buffer.byteLength;
   entry.dispatcher = m2FreeTypeDispatchApi.createFtLiveDispatch(body.exports);
   m2FreeTypeResidentInstance = entry;
   m2FreeTypeCounters.residentInstanceCreates++;
@@ -1406,6 +1412,10 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       ? m2CheckWriteSpan(statusOut, 4) : 0;
     const result = statusCheck !== 0 ? { accepted: false, status: statusCheck } :
       entry.dispatcher.dispatch(request, { packedArgsVa: address(packedArgsVaValue) });
+    const grownPages = (entry.privateMemory.buffer.byteLength - entry.initialBytes) / 65536;
+    assert.ok(Number.isInteger(grownPages) && grownPages >= m2FreeTypeCounters.privateGrowthPages &&
+      grownPages <= 64, 'M2 FreeType exceeded its bounded private heap growth');
+    m2FreeTypeCounters.privateGrowthPages = grownPages;
     let status = result.status | 0;
     if (active.m2RawError !== 0)
       status = active.m2RawError;
