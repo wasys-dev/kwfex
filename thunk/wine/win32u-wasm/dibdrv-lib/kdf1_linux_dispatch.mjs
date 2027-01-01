@@ -266,12 +266,16 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
       return INVALID;
     }
     if (active) throw new Error("KDF1_LIVE_REENTRANT");
-    if (!Number.isInteger(a3) || (a3 !== 0 && (a3 < 2 || a3 > MAX_REQUESTS)) ||
-        a4 !== 0 || typeof a5 !== "bigint" || wireU64(a5) !== 0n) {
+    // The Wasm import can widen the u32 fields in the guest envelope to
+    // i64. Check the entire value before narrowing, including reserved bits.
+    const count = typeof a3 === "bigint" && a3 >= 0n && a3 <= BigInt(MAX_REQUESTS)
+      ? Number(a3) : a3;
+    if (!Number.isInteger(count) || (count !== 0 && (count < 2 || count > MAX_REQUESTS)) ||
+        (a4 !== 0 && a4 !== 0n) || (a5 !== 0 && a5 !== 0n)) {
       if (log) log("KDF1_LIVE_ERROR", { reason: "batch_arguments" });
       return INVALID;
     }
-    const requestCount = a3 === 0 ? 1 : a3;
+    const requestCount = count === 0 ? 1 : count;
     const request = wireU64(a1), scratch = wireU64(a2);
     const requestBytes = BigInt(requestCount) * BigInt(KDF1_BYTES);
     if (!scratch || scratch + BigInt(SCRATCH_BYTES) > U64_LIMIT ||
