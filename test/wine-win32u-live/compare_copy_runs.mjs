@@ -200,6 +200,8 @@ function sliceComparison(kind, size, baseline, candidate) {
   if (kind === "overlap") {
     assert(cs < bs, size + " " + baseline + "/" + candidate + " did not reduce slice lookups per request");
     if (size === "60x60") assert(BigInt(c.hits) < BigInt(b.hits), size + " slice hits did not decrease");
+    if (size === "252x252")
+      assert(cs < 2n * 252n * BigInt(c.requests), size + " " + candidate + " replayed per-row slices");
   }
   const perRequest = (v) => ({
     hits: Number(v.hits) / v.requests, misses: Number(v.misses) / v.requests,

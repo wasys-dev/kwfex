@@ -53,11 +53,25 @@ export function geCopyRuns(rows, readArm, baseSha, candidateSha) {
     const perArm = Object.fromEntries(arms.map(id => [id, slices(id, size)]));
     const requests = perArm[arms[0]].requests;
     for (const id of arms) assert.equal(perArm[id].requests, requests, size + " unmatched request coverage");
+    let pathEvidence;
+    if (size === "252x252") {
+      // A full row-by-row replay probes both planes for each of 252 rows.
+      // Check the combined observed count over all requests, not QPC time.
+      const fullRowReplaySlicesPerRequest = 2 * 252;
+      for (const id of ["ge_v_runs_a", "ge_v_runs_b"])
+        assert.ok(perArm[id].hits + perArm[id].misses < fullRowReplaySlicesPerRequest * requests,
+          id + " overlap slice count is consistent with full row replay");
+      pathEvidence = { fullRowReplaySlicesPerRequest,
+        candidateSlicesPerRequest: { ge_v_runs_a: perArm.ge_v_runs_a.slicesPerRequest,
+          ge_v_runs_b: perArm.ge_v_runs_b.slicesPerRequest },
+        basis: "Full replay needs at least one source and one destination slice per row; " +
+          "the aggregate bound excludes full replay of the measured request set, not every individual replay." };
+    }
     return { op: row.op, dibSize: row.size, actualRect: size, qpcMs: ms,
       baseOverRunsAB: ms.baseA / ms.runsA, baseOverRunsBA: ms.baseB / ms.runsB,
       stockOverBaseAB: ms.stock / ms.baseA, stockOverBaseBA: ms.stock / ms.baseB,
       stockOverRunsAB: ms.stock / ms.runsA, stockOverRunsBA: ms.stock / ms.runsB,
-      sliceLookupsPerRequest: perArm };
+      sliceLookupsPerRequest: perArm, ...(pathEvidence ? { pathEvidence } : {}) };
   });
 
   return { scope: "GE-Proton Wine KPF1 overlap scrolls; QPC ratios are baseline / copy-runs. " +
