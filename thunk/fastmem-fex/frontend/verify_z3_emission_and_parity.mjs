@@ -1544,8 +1544,8 @@ function verifyC1M1Vtable(scalar, simd) {
     request.setUint8(51, alphaFormat);
     request.setUint32(52, 0, true);
     request.setBigUint64(56, 0n, true);
-    putM1Surface(view, 64, dstBase, 4096);
-    putM1Surface(view, 128, srcBase, 4096);
+    putM1Surface(request, 64, dstBase, 4096);
+    putM1Surface(request, 128, srcBase, 4096);
     view.setInt32(Number(statusPtr), 0x7fffffff, true);
     return { srcBase, dstBase, srcLength: length, dstLength: length,
       extraReadRanges: [{ va: rectsVa, length: 32 }], requestPtr, statusPtr,
@@ -1635,8 +1635,8 @@ function verifyC1M1Vtable(scalar, simd) {
     request.setUint8(50, 255); request.setUint8(51, 0);
     request.setUint32(52, flags, true);
     request.setBigUint64(56, 0n, true);
-    putM1Surface(view, 64, dstBase, 32);
-    putM1Surface(view, 128, srcBase, 32);
+    putM1Surface(request, 64, dstBase, 32);
+    putM1Surface(request, 128, srcBase, 32);
     view.setInt32(Number(statusPtr), 0x7fffffff, true);
     return { srcBase, dstBase, srcLength: 4096, dstLength: 4096,
       extraReadRanges: [{ va: rectsVa, length: 16 }], requestPtr, statusPtr,
