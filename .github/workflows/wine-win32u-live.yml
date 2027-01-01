@@ -2139,6 +2139,19 @@ jobs:
           echo "GE_PROTON_POST_PREP_PRIMITIVES_SHA256=$GE_PRIM_SHA"
           git -C "$GE_SRC/wine" apply --recount --check "$PWD/thunk/wine/win32u-thunk/win32u-dib-vtable-m1-hook.patch"
           git -C "$GE_SRC/wine" apply --recount "$PWD/thunk/wine/win32u-thunk/win32u-dib-vtable-m1-hook.patch"
+          if [ ! -f "$GE_SRC/wine/include/wine/vulkan.h" ]; then
+            mkdir -p "$GE_SRC/wine/include/wine"
+            GEN_VK="$(find "$RUNNER_TEMP/c1-ge" -path '*/include/wine/vulkan.h' | head -n 1 || true)"
+            if [ -n "$GEN_VK" ]; then
+              echo "Copying GE-Proton generated vulkan.h from c1-ge: $GEN_VK"
+              cp "$GEN_VK" "$GE_SRC/wine/include/wine/vulkan.h"
+            else
+              echo "Copying fallback vulkan.h from pinned wine-mirror db11d0fe"
+              curl -fsSL --max-time 60 \
+                "https://raw.githubusercontent.com/wine-mirror/wine/db11d0fe6a169c457e23d007e20404643d067aa8/include/wine/vulkan.h" \
+                -o "$GE_SRC/wine/include/wine/vulkan.h"
+            fi
+          fi
           cd "$GE_BLD"
           "$GE_SRC/wine/configure" \
             --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
