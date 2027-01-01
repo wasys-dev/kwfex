@@ -231,6 +231,8 @@ const report = {
   schema: "kwfex.dibdrv-full-prims-fastmem.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
+  liveWineDibsFragmented5of5: true,
+  m1LiveRoute: "multi_mem_c2_mem1_page_slice",
   multiMemZeroCopyForUnmodifiedPrimitivesC: "requires_llvm_mem1_lowering_or_shared_single_mem",
   variants: { UP64: up64, UP32: up32 },
 };

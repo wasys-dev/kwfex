@@ -380,10 +380,14 @@ jobs:
           "$RUNNER_TEMP/dibdrv_lp64_gen" > "$RUNNER_TEMP/dibdrv_lp64_expected.h"
           cat "$RUNNER_TEMP/dibdrv_lp64_expected.h"
           clang-22 --target=wasm64-unknown-unknown -std=gnu11 -O2 -ffreestanding \
-            -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -DKWFEX_CHECK_WASM64_EXACT \
-            -I"$RUNNER_TEMP" -I"$SRC/full-tu" -I"$SRC/full-tu/syscompat" \
+            -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D__wasi__ -DKWFEX_CHECK_WASM64_EXACT \
+            -I"$RUNNER_TEMP" -I"$SRC/full-tu" -I"$SRC/full-tu/syscompat" -isystem "$SYS_INC" \
             -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine" \
             -c "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" -o "$RUNNER_TEMP/dibdrv_lp64_abi_check_wasm64.o"
+          # Verify pure-MIT M1 wire contract header compiles cleanly on x86-64, wasm64 LP64, and wasm32!
+          gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -Wall -Wextra -Werror -fsyntax-only -x c "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h"
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -Wall -Wextra -Werror -fsyntax-only -x c "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h"
           echo "DIBDRV_WASM64_LP64_ABI_OK=1"
           # Non-fatal diagnostic probe of unmodified primitives.c under wasm64 LP64!
           if clang-22 --target=wasm64-unknown-unknown -std=gnu11 -O2 -ferror-limit=10 \
@@ -437,6 +441,7 @@ jobs:
           cp "$SRC/dibdrv-lib/build_dibdrv_lib.sh" "$SRC/dibdrv-lib/dibdrv_wasm_adapter.c" \
              "$SRC/dibdrv-lib/dibdrv_full_prims_adapter.c" "$SRC/dibdrv-lib/dibdrv_full_prims_fastmem.c" \
              "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" \
+             "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" \
              "$SRC/dibdrv-lib/test_dibdrv_full_prims_parity.mjs" "$SRC/dibdrv-lib/test_dibdrv_full_prims_fastmem.mjs" \
              "$SRC/dibdrv-lib/dibdrv_native_oracle.c" "$SRC/dibdrv-lib/config_native/config.h" "$OUT/"
           (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
