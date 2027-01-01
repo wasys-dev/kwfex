@@ -105,7 +105,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_CONVERT_32_TO_565  = 60, /* convert_32_to_16_565_bsc: v128 8-px BGRA32->RGB565, aux[0]=dither(0=trunc,1=2x2 Bayer) */
   KWFEX_DIBDRV_OP_EXT_COLOR_MATRIX_32    = 61, /* color_matrix_4x4_32_bsc: v128 i32x4 4x4 Q8.8 ColorMatrix+bias (mask_va=80B, 20xi32), alias-safe in-place */
   KWFEX_DIBDRV_OP_EXT_CONVERT_32_TO_8_GRAY = 62, /* convert_32_to_8_gray_bsc: v128 16-px BGRA32->8bpp gray, aux[0]=matrix(0=BT.601,1=BT.709) */
-  KWFEX_DIBDRV_OP_EXT_GRADIENT_QUAD_32   = 63  /* gradient_bilinear_quad_32_bsc: v128 4-px i32x4 4-corner bilinear gradient, ca=c00, res0=c10, aux[0..1]=c01,c11 */
+  KWFEX_DIBDRV_OP_EXT_GRADIENT_QUAD_32   = 63, /* gradient_bilinear_quad_32_bsc: v128 4-px i32x4 4-corner bilinear gradient, ca=c00, res0=c10, aux[0..1]=c01,c11 */
+  KWFEX_DIBDRV_OP_EXT_STRETCH_565_TO_32  = 64, /* stretch_16_565_to_32_bsc: scaled RGB565->BGRA32 (1:1 v128 fast path + nearest/bilin), aux[0]=mode(0|1), aux[1]=alpha */
+  KWFEX_DIBDRV_OP_EXT_SHADOW_BLUR_32     = 65  /* shadow_blur_alpha_32_bsc: v128 alpha-blur drop shadow SRC_OVER, ca=shadow_argb, aux[0]=radius(1|2) */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */
