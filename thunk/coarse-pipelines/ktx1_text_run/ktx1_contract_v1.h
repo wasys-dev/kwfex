@@ -11,7 +11,9 @@
 #include <stddef.h>
 
 #define KTX1_MAGIC         0x3158544bu /* "KTX1" LE */
+#define KTX1_BATCH_MAGIC   0x3142544bu /* "KTB1" LE */
 #define KTX1_VERSION       1u
+#define KTX1_MAX_BATCH     32u
 #define KTX1_MAX_ITEMS     512u
 #define KTX1_MAX_FONT_SIZE (1024u * 1024u)
 #define KTX1_MAX_DIB_W     2048u
@@ -55,16 +57,34 @@ struct __attribute__((packed)) ktx1_text_run_req_v1 {
   uint32_t out_pixels_hit;   /* @92 Output: non-zero coverage pixels blended */
 };
 
+struct __attribute__((packed)) ktx1_runs_batch_req_v1 {
+  uint32_t magic;            /* @0  KTX1_BATCH_MAGIC */
+  uint32_t version;          /* @4  KTX1_VERSION */
+  uint32_t count;            /* @8  1..KTX1_MAX_BATCH */
+  uint32_t reserved0;        /* @12 */
+  uint64_t runs_va;          /* @16 GuestVA -> ktx1_text_run_req_v1[count] */
+  uint32_t out_runs_drawn;   /* @24 Output: runs rendered */
+  uint32_t out_glyphs_total; /* @28 Output: total glyphs composited */
+  uint32_t out_cache_hits;   /* @32 Output: total LRU hits across batch */
+  uint32_t out_cache_misses; /* @36 Output: total LRU misses across batch */
+  int32_t  status_out;       /* @40 Output: KWFEX_CF_ST_* status */
+  uint32_t reserved1;        /* @44 */
+};
+
 #ifdef __cplusplus
 static_assert(sizeof(ktx1_glyph_item_v1) == 16u, "ktx1_glyph_item_v1 == 16");
 static_assert(sizeof(ktx1_text_run_req_v1) == 96u, "ktx1_text_run_req_v1 == 96");
+static_assert(sizeof(ktx1_runs_batch_req_v1) == 48u, "ktx1_runs_batch_req_v1 == 48");
 static_assert(offsetof(ktx1_text_run_req_v1, dst_dib_va) == 56u, "dst_dib_va @ 56");
 static_assert(offsetof(ktx1_text_run_req_v1, out_glyphs_drawn) == 80u, "out_glyphs_drawn @ 80");
+static_assert(offsetof(ktx1_runs_batch_req_v1, out_runs_drawn) == 24u, "out_runs_drawn @ 24");
 #else
 _Static_assert(sizeof(struct ktx1_glyph_item_v1) == 16u, "ktx1_glyph_item_v1 == 16");
 _Static_assert(sizeof(struct ktx1_text_run_req_v1) == 96u, "ktx1_text_run_req_v1 == 96");
+_Static_assert(sizeof(struct ktx1_runs_batch_req_v1) == 48u, "ktx1_runs_batch_req_v1 == 48");
 _Static_assert(offsetof(struct ktx1_text_run_req_v1, dst_dib_va) == 56u, "dst_dib_va @ 56");
 _Static_assert(offsetof(struct ktx1_text_run_req_v1, out_glyphs_drawn) == 80u, "out_glyphs_drawn @ 80");
+_Static_assert(offsetof(struct ktx1_runs_batch_req_v1, out_runs_drawn) == 24u, "out_runs_drawn @ 24");
 #endif
 
 #endif /* KWFEX_KTX1_CONTRACT_V1_H */

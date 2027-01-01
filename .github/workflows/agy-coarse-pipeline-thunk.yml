@@ -79,7 +79,7 @@ jobs:
             --export=ktx1_cache_hits --export=ktx1_cache_misses \
             --export=ktx1_priv_allocs --export=ktx1_priv_frees \
             --export=ktx1_reset_cache --export=ktx1_init --export=ktx1_load_font_mem \
-            --export=ktx1_done_face --export=ktx1_render_text_run --export=ktx1_render_single_glyph_fine \
+            --export=ktx1_done_face --export=ktx1_render_text_run --export=ktx1_render_runs_batch_v1 --export=ktx1_render_single_glyph_fine \
             out/ft_w64/*.o -o out/ktx1_text_run_w64.wasm
           wasm2wat --enable-memory64 out/ktx1_text_run_w64.wasm > out/ktx1.wat
           for tok in 'i16x8\.mul' 'i16x8\.add' 'i16x8\.shr_u' 'i8x16\.narrow_i16x8_u'; do

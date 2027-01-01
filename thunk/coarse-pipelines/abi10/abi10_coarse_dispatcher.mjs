@@ -21,6 +21,7 @@ export const KWFEX_COARSE_OP = Object.freeze({
   KBT1_EXEC_BATCH:   5,
   KAD1_DECODE_BATCH:    6,
   KAD1_ZLIB_UNCOMPRESS: 7,
+  KTX1_RENDER_BATCH:    8,
 });
 
 function assertStrictImports(mod, label) {
@@ -161,6 +162,19 @@ export class Abi10CoarseDispatcher {
           tWasm0 = performance.now();
           rc = this.instances.kad1.exports.kad1_zlib_uncompress_v1(BigInt(reqVa));
           tWasm1 = performance.now();
+        }
+        break;
+      case KWFEX_COARSE_OP.KTX1_RENDER_BATCH:
+        opName = "KTX1_RENDER_BATCH";
+        if (this.instances.ktx1) {
+          const ex = this.instances.ktx1.exports;
+          const h0 = ex.ktx1_cache_hits();
+          const m0 = ex.ktx1_cache_misses();
+          tWasm0 = performance.now();
+          rc = ex.ktx1_render_runs_batch_v1(BigInt(reqVa));
+          tWasm1 = performance.now();
+          this.stats.lruHits += (ex.ktx1_cache_hits() - h0) >>> 0;
+          this.stats.lruMisses += (ex.ktx1_cache_misses() - m0) >>> 0;
         }
         break;
       default:

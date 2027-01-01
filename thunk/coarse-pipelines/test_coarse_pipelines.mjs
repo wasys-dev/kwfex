@@ -198,7 +198,7 @@ function median(arr) {
  * ============================================================================ */
 const ktxMod = new WebAssembly.Module(readFileSync(ktxWasmPath));
 assertStrictSixImports(ktxMod, "KTX1");
-const ktxHost = new MockHost64();
+const ktxHost = new MockHost64(12 * 1024 * 1024);
 const ktxInst = new WebAssembly.Instance(ktxMod, ktxHost.imports());
 ktxHost.inst = ktxInst;
 const ktx = ktxInst.exports;
@@ -413,6 +413,75 @@ const fineWarmMs = median(fineWarmSamples);
 const fineModeledTotalMs = fineWarmMs + (n64 * BOUNDARY_TAX_US) / 1000;
 const coarseModeledTotalMs = coarseWarmMs + (1 * BOUNDARY_TAX_US) / 1000;
 const modeledSpeedup = fineModeledTotalMs / coarseModeledTotalMs;
+
+/* KTX1 Multi-Run Batch ("KTB1"): 20 UI text lines (body + buttons + status bar)
+ * rendered in ONE Wasm crossing vs 20 individual ktx1_render_text_run calls! */
+const N_KTB = 20;
+const VA_KTB_REQ  = 0x80_1300_0000n;
+const VA_KTB_RUNS = 0x80_1310_0000n;
+const VA_KTB_DIBS = 0x80_1400_0000n; /* 20 * 256 KiB = 5 MiB */
+ktxHost.mapRange(VA_KTB_REQ, 4096);
+ktxHost.mapRange(VA_KTB_RUNS, N_KTB * 96);
+ktxHost.mapRange(VA_KTB_DIBS, N_KTB * dibBytes);
+const ktbRunsBuf = Buffer.alloc(N_KTB * 96);
+const ktbColors = [0xfff0f4f8, 0xff9ecbff, 0xff85e89d, 0xffffea7f, 0xfff97583];
+for (let i = 0; i < N_KTB; i++) {
+  const r = buildKtxReq(n64, i % 4 === 0 ? 1 : 0); /* mix gray & ClearType LCD */
+  r.writeUInt32LE(ktbColors[i % ktbColors.length] >>> 0, 32);
+  r.writeBigUInt64LE(VA_KTB_DIBS + BigInt(i * dibBytes), 56);
+  r.copy(ktbRunsBuf, i * 96);
+  ktxHost.writeBytes(VA_KTB_DIBS + BigInt(i * dibBytes), bgBuf);
+}
+const ktbBatchReq = Buffer.alloc(48);
+ktbBatchReq.writeUInt32LE(0x3142544b, 0); /* "KTB1" */
+ktbBatchReq.writeUInt32LE(1, 4);
+ktbBatchReq.writeUInt32LE(N_KTB, 8);
+ktbBatchReq.writeBigUInt64LE(VA_KTB_RUNS, 16);
+ktxHost.writeBytes(VA_KTB_RUNS, ktbRunsBuf);
+ktxHost.writeBytes(VA_KTB_REQ, ktbBatchReq);
+
+/* COW-RO (-5) on line #10 MUST leave lines #0..#9 completely untouched! */
+const ktbLine10Page = (VA_KTB_DIBS + BigInt(10 * dibBytes)) & ~PAGE_MASK;
+ktxHost.roPages.add(ktbLine10Page);
+ktxHost.resetCounters();
+ok(ktx.ktx1_render_runs_batch_v1(VA_KTB_REQ) === -5, "KTB1 COW-RO line #10 -> -5");
+ok(Buffer.from(ktxHost.readBytes(VA_KTB_REQ + 40n, 4)).readInt32LE(0) === -5, "KTB1 status_out=-5");
+for (let i = 0; i <= 10; i++) {
+  ok(Buffer.from(ktxHost.readBytes(VA_KTB_DIBS + BigInt(i * dibBytes), dibBytes)).equals(bgBuf),
+    `KTB1 COW-RO line #${i} 0 bytes mutated`);
+}
+ktxHost.roPages.delete(ktbLine10Page);
+
+/* Clean 20-line KTB1 batch (1 crossing) vs 20 individual ktx1_render_text_run calls */
+const ktbBatchSamples = [];
+for (let rep = 0; rep < 5; rep++) {
+  const t0 = performance.now();
+  ok(ktx.ktx1_render_runs_batch_v1(VA_KTB_REQ) === 0, "KTB1 20-line batch ok");
+  ktbBatchSamples.push(performance.now() - t0);
+}
+const ktbBatchMs = median(ktbBatchSamples);
+const ktbOut = Buffer.from(ktxHost.readBytes(VA_KTB_REQ + 24n, 20));
+ok(ktbOut.readUInt32LE(0) === N_KTB && ktbOut.readUInt32LE(4) === N_KTB * n64 &&
+   ktbOut.readUInt32LE(16) === 0, "KTB1 20-line batch output stats ok");
+const ktbExpectedShas = [];
+for (let i = 0; i < N_KTB; i++) {
+  ktbExpectedShas.push(sha256(ktxHost.readBytes(VA_KTB_DIBS + BigInt(i * dibBytes), dibBytes)));
+  ktxHost.writeBytes(VA_KTB_DIBS + BigInt(i * dibBytes), bgBuf);
+}
+const ktbFineSamples = [];
+for (let rep = 0; rep < 5; rep++) {
+  const t0 = performance.now();
+  for (let i = 0; i < N_KTB; i++) {
+    ok(ktx.ktx1_render_text_run(VA_KTB_RUNS + BigInt(i * 96)) === 0, `KTB1 fine line ${i} ok`);
+  }
+  ktbFineSamples.push(performance.now() - t0);
+}
+const ktbFineMs = median(ktbFineSamples);
+for (let i = 0; i < N_KTB; i++) {
+  ok(sha256(ktxHost.readBytes(VA_KTB_DIBS + BigInt(i * dibBytes), dibBytes)) === ktbExpectedShas[i],
+    `KTB1 20-line batch vs individual line #${i} SHA-256 exact`);
+}
+console.log(`PASS [KTB1_MULTI_RUN_BATCH] runs=${N_KTB} glyphs=${N_KTB * n64} crossings_coarse=1 crossings_fine=${N_KTB} v8_fine_ms=${ktbFineMs.toFixed(3)} v8_coarse_ms=${ktbBatchMs.toFixed(3)} modeled_9.5us_fine_ms=${(ktbFineMs + N_KTB * BOUNDARY_TAX_US / 1000).toFixed(3)} modeled_9.5us_coarse_ms=${(ktbBatchMs + BOUNDARY_TAX_US / 1000).toFixed(3)} cow_ro_line10=-5 liveLinuxIntegration=false`);
 
 ok(ktx.ktx1_done_face(faceH) === 0, "KTX1 done_face ok");
 ok(ktx.ktx1_render_text_run(VA_REQ) === -2, "KTX1 post-free UAF rejected -2");
