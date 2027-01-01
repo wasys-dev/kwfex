@@ -3563,7 +3563,7 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
     const b = new Uint8Array(128), dv = new DataView(b.buffer);
     dv.setUint32(0x00, 0x4b443332, true); dv.setUint32(0x04, 2, true); dv.setUint32(0x08, 74, true);
     dv.setBigUint64(0x10, yVa, true); dv.setBigUint64(0x18, sVa, true);
-    dv.setBigUint64(0x20, uVa, true); dv.setBigUint64(0x28, vVa, true);
+    dv.setBigUint64(0x20, uVa, true); dv.setBigUint64(0x78, vVa, true);
     dv.setInt32(0x30, ys, true); dv.setInt32(0x34, ss, true); dv.setInt32(0x38, uvs, true);
     dv.setInt32(0x3c, w, true); dv.setInt32(0x40, h, true);
     dv.setInt32(0x58, mat, true);
