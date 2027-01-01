@@ -2517,26 +2517,89 @@ function instantiateForDispatch(kernel, memory) {
   return body;
 }
 
-function residentIdentityMatches(kernel, memory, cpu) {
-  if (!reuseInstance || !residentInstance) return false;
-  const privateBuffer = residentInstance.privateMemory.buffer;
-  return residentInstance.kernel === kernel && residentInstance.cpu === cpu &&
-    residentInstance.memory === memory &&
-    residentInstance.backingBuffer === memory.buffer &&
-    residentInstance.moduleSha256 === moduleSha256 &&
-    privateBuffer === residentInstance.privateBuffer &&
-    privateBuffer.byteLength === residentInstance.privateSnapshot.byteLength;
+function residentIdentityMismatches(entry, kernel, memory, cpu, layout) {
+  const reasons = [];
+  if (entry.kernel !== kernel) reasons.push('kernel');
+  if (entry.cpu !== cpu) reasons.push('cpu');
+  if (entry.memory !== memory) reasons.push('backing_memory');
+  if (entry.moduleSha256 !== moduleSha256) reasons.push('module_sha256');
+  // A Memory's buffer is a replaceable view. Its static layout must still
+  // match, and its current length may only grow for the same Memory object.
+  if (entry.memory === memory) {
+    if (entry.layout !== layout) {
+      const layoutKeys = Object.keys(layout).filter((key) => key !== 'backing_current_bytes');
+      if (Object.keys(entry.layout).length !== Object.keys(layout).length ||
+          layoutKeys.some((key) => entry.layout[key] !== layout[key]))
+        reasons.push('kernel_layout');
+    }
+    if (memory.buffer.byteLength < entry.backingBytes)
+      reasons.push('backing_memory_shrank');
+  }
+  if (entry.body.exports.memory !== entry.privateMemory || entry.privateMemory === memory)
+    reasons.push('private_memory_identity');
+  if (entry.privateMemory.buffer.byteLength !== entry.privateSnapshot.byteLength)
+    reasons.push('private_memory_size');
+  return reasons;
 }
 
 function readDispatchLayout(kernel, memory, cpu) {
-  if (residentIdentityMatches(kernel, memory, cpu)) return residentInstance.layout;
+  const entry = reuseInstance ? residentInstance : null;
+  if (entry && entry.kernel === kernel && entry.cpu === cpu &&
+      entry.memory === memory && entry.moduleSha256 === moduleSha256 &&
+      entry.body.exports.memory === entry.privateMemory) {
+    const backingBuffer = memory.buffer;
+    const privateBuffer = entry.privateMemory.buffer;
+    // Kernel layout exports are constants of the same kernel. The only
+    // dynamic layout field is the current backing byte length.
+    if (backingBuffer === entry.backingBuffer &&
+        backingBuffer.byteLength === entry.backingBytes &&
+        privateBuffer === entry.privateBuffer &&
+        privateBuffer.byteLength === entry.privateSnapshot.byteLength)
+      return entry.layout;
+  }
   return readLayout(kernel, memory);
+}
+
+// Rebuild every view after a buffer is re-exposed. The snapshot is an
+// independent copy of the original private image, never a view of Wasm memory.
+function residentPrivateViews(privateBuffer, privateSnapshot) {
+  assert.equal(privateBuffer.byteLength, privateSnapshot.byteLength,
+    'resident private memory changed size');
+  const privateBytes = new Uint8Array(privateBuffer);
+  const privateBufferView = Buffer.from(privateBuffer);
+  const privateSnapshotBuffer = Buffer.from(privateSnapshot.buffer,
+    privateSnapshot.byteOffset, privateSnapshot.byteLength);
+  const privatePages = [];
+  for (let offset = 0; offset < privateBytes.byteLength; offset += PRIVATE_PAGE_BYTES) {
+    const end = Math.min(offset + PRIVATE_PAGE_BYTES, privateBytes.byteLength);
+    privatePages.push({
+      current: privateBufferView.subarray(offset, end),
+      initial: privateSnapshotBuffer.subarray(offset, end),
+    });
+  }
+  const privateResetBlocks = [];
+  for (let offset = 0; offset < privateBytes.byteLength;
+    offset += PRIVATE_RESET_BLOCK_BYTES) {
+    const end = Math.min(offset + PRIVATE_RESET_BLOCK_BYTES, privateBytes.byteLength);
+    const firstPage = Math.floor(offset / PRIVATE_PAGE_BYTES);
+    privateResetBlocks.push({
+      current: privateBufferView.subarray(offset, end),
+      initial: privateSnapshotBuffer.subarray(offset, end),
+      firstPage,
+      pageCount: Math.ceil(end / PRIVATE_PAGE_BYTES) - firstPage,
+    });
+  }
+  return { privateBuffer, privateBytes, privateDataView: new DataView(privateBuffer),
+    privateBufferView, privateSnapshotBuffer, privatePages, privateResetBlocks };
 }
 
 function instantiateOrReuse(kernel, memory, cpu) {
   if (!reuseInstance) return instantiateForDispatch(kernel, memory);
-  const sameIdentity = residentIdentityMatches(kernel, memory, cpu);
-  if (!sameIdentity && residentInstance) {
+  const mismatches = residentInstance
+    ? residentIdentityMismatches(residentInstance, kernel, memory, cpu, active.layout) : [];
+  if (mismatches.length !== 0) {
+    process.stderr.write(`KWFEX_INLINE_RESIDENT_EVICT mode=${mode} profile=${profile} ` +
+      `${JSON.stringify({ reasons: mismatches })}\n`);
     if (mode === 'd') timedWasmExec(() =>
       residentInstance.body.exports.kwfex_inline_unbind_tlb());
     residentInstance = null;
@@ -2548,52 +2611,23 @@ function instantiateOrReuse(kernel, memory, cpu) {
     const privateMemory = body.exports.memory;
     assert.ok(privateMemory instanceof WebAssembly.Memory,
       'resident module must export its private memory');
+    assert.notStrictEqual(privateMemory, memory,
+      'resident private memory must remain separate from kernel memory');
     const privateBuffer = privateMemory.buffer;
-    const privateBytes = new Uint8Array(privateBuffer);
-    const privateSnapshot = privateBytes.slice();
-    const privateBufferView = Buffer.from(privateBuffer);
-    const privateSnapshotBuffer = Buffer.from(privateSnapshot.buffer,
-      privateSnapshot.byteOffset, privateSnapshot.byteLength);
-    const privatePages = [];
-    for (let offset = 0; offset < privateBytes.byteLength;
-      offset += PRIVATE_PAGE_BYTES) {
-      const end = Math.min(offset + PRIVATE_PAGE_BYTES, privateBytes.byteLength);
-      privatePages.push({
-        current: privateBufferView.subarray(offset, end),
-        initial: privateSnapshotBuffer.subarray(offset, end),
-      });
-    }
-    const privateResetBlocks = [];
-    for (let offset = 0; offset < privateBytes.byteLength;
-      offset += PRIVATE_RESET_BLOCK_BYTES) {
-      const end = Math.min(offset + PRIVATE_RESET_BLOCK_BYTES,
-        privateBytes.byteLength);
-      const firstPage = Math.floor(offset / PRIVATE_PAGE_BYTES);
-      privateResetBlocks.push({
-        current: privateBufferView.subarray(offset, end),
-        initial: privateSnapshotBuffer.subarray(offset, end),
-        firstPage,
-        pageCount: Math.ceil(end / PRIVATE_PAGE_BYTES) - firstPage,
-      });
-    }
+    const privateSnapshot = new Uint8Array(privateBuffer).slice();
     residentInstance = {
       kernel,
       cpu,
       memory,
       backingBuffer: memory.buffer,
+      backingBytes: memory.buffer.byteLength,
       moduleSha256,
       body,
       layout: active.layout,
       dLayout: active.dLayout,
       privateMemory,
-      privateBuffer,
-      privateBytes,
-      privateDataView: new DataView(privateBuffer),
-      privateBufferView,
       privateSnapshot,
-      privateSnapshotBuffer,
-      privatePages,
-      privateResetBlocks,
+      ...residentPrivateViews(privateBuffer, privateSnapshot),
     };
     stats.residentInstanceCreates++;
     return body;
@@ -2601,9 +2635,35 @@ function instantiateOrReuse(kernel, memory, cpu) {
 
   const cached = residentInstance;
   if (mode === 'd') timedWasmExec(() => cached.body.exports.kwfex_inline_unbind_tlb());
+  // Re-attest the module's private/backing layout against the current kernel
+  // before restoring its image and binding this dispatch's CPU.
+  if (mode === 'd' && cached.layout !== active.layout) {
+    const info = cached.body.exports.kwfex_inline_layout_info;
+    assert.equal(info(0), cached.dLayout.privateMemIdx, 'resident private index changed');
+    assert.equal(info(1), cached.dLayout.backingMemIdx, 'resident backing index changed');
+    assert.equal(info(2) === 1, cached.dLayout.memory64, 'resident backing width changed');
+    assert.equal(info(3), 12, 'resident page shift changed');
+    assert.equal(info(4), 16384, 'resident TLB size changed');
+    assert.equal(info(5) === 1, active.layout.backing_shared,
+      'resident backing sharedness changed');
+  }
   active.dLayout = cached.dLayout;
-  assert.strictEqual(cached.privateMemory.buffer, cached.privateBuffer,
-    'resident private memory buffer identity changed during dispatch reset');
+  const privateBuffer = cached.privateMemory.buffer;
+  assert.equal(privateBuffer.byteLength, cached.privateSnapshot.byteLength,
+    'resident private memory changed size during dispatch reset');
+  const backingBuffer = memory.buffer;
+  if (backingBuffer !== cached.backingBuffer || privateBuffer !== cached.privateBuffer) {
+    process.stderr.write(`KWFEX_INLINE_RESIDENT_BUFFER_REFRESH mode=${mode} profile=${profile} ` +
+      `${JSON.stringify({ backingReexposed: backingBuffer !== cached.backingBuffer,
+        backingBytesBefore: cached.backingBytes, backingBytesAfter: backingBuffer.byteLength,
+        privateReexposed: privateBuffer !== cached.privateBuffer,
+        privateBytes: privateBuffer.byteLength })}\n`);
+  }
+  if (privateBuffer !== cached.privateBuffer)
+    Object.assign(cached, residentPrivateViews(privateBuffer, cached.privateSnapshot));
+  cached.backingBuffer = backingBuffer;
+  cached.backingBytes = backingBuffer.byteLength;
+  cached.layout = active.layout;
   const privateBytes = cached.privateBytes;
   assert.equal(privateBytes.byteLength, cached.privateSnapshot.byteLength,
     'resident private memory changed size during dispatch reset');
