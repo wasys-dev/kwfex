@@ -423,7 +423,7 @@ jobs:
           # One executable linked to stock FreeType. Only the SONAME provider
           # changes between these two otherwise identical Linux images.
           dso="$RUNNER_TEMP/ft-dso"
-          bash "$ft_dir/build_m2_freetype_dso.sh" "$ft_root" "$RUNNER_TEMP/m2-ft-config" \
+          KWFEX_BUILD_INDEX_CACHE=1 bash "$ft_dir/build_m2_freetype_dso.sh" "$ft_root" "$RUNNER_TEMP/m2-ft-config" \
             vendor/pr96/thunk/fastmem-fex/mm "$dso"
           "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
             -c "$ft_dir/m2_freetype_cmap_client.c" -o "$RUNNER_TEMP/cmap_client.o"
@@ -433,15 +433,17 @@ jobs:
           readelf -l "$dso/runtime/init" | grep -F '/lib64/ld-linux-x86-64.so.2'
           install -m644 "$font_ttf" "$dso/runtime/DejaVuSans.ttf"
           mkdir -p "$dso/runtime/dev"
-          sha256sum "$dso"/{stock,thunk}/libfreetype.so.6 "$dso"/runtime/{init,lib64/*,lib/x86_64-linux-gnu/*} \
+          sha256sum "$dso"/{stock,thunk,paged,memo}/libfreetype.so.6 "$dso"/runtime/{init,lib64/*,lib/x86_64-linux-gnu/*} \
             > results/ft-dso-inputs.txt
           package_ft_pair() {
             local label=$1 arm
+            local -a providers=(stock thunk)
+            if [[ "$label" == index ]]; then providers=(stock paged memo); fi
             (cd "$dso/runtime" && sha256sum init DejaVuSans.ttf) > "results/ft-$label-elf.txt"
             if [[ "$label" == collection ]]; then
               (cd "$dso/runtime" && sha256sum Faces.ttc) >> "results/ft-$label-elf.txt"
             fi
-            for arm in stock thunk; do
+            for arm in "${providers[@]}"; do
               install -m755 "$dso/$arm/libfreetype.so.6" "$dso/runtime/lib/libfreetype.so.6"
               (cd "$dso/runtime" && sha256sum -c "$GITHUB_WORKSPACE/results/ft-$label-elf.txt" >&2 &&
                 fakeroot bash -euo pipefail -c '
@@ -451,6 +453,12 @@ jobs:
             done
           }
           package_ft_pair dso
+          # Separate the cost of direct public FreeType calls from Wine GDI.
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_index_client.c" -o "$RUNNER_TEMP/index_client.o"
+          "${cc[@]}" -no-pie "$RUNNER_TEMP"/{index_client,file_init}.o -L"$dso/stock" \
+            -l:libfreetype.so.6 -Wl,-rpath,/lib -o "$dso/runtime/init"
+          package_ft_pair index
           # Only the selected upstream Wine font routines run in this ELF.
           bash "$ft_dir/build_m2_wine_font.sh" "$ft_root" "$dso" "$RUNNER_TEMP/ft-wine"
           install -m755 "$RUNNER_TEMP/ft-wine/wine-font-client" "$dso/runtime/init"
@@ -1188,8 +1196,12 @@ jobs:
           failed=0
           boot_ft() {
             local stem=$1 image log
+            local cmdline='console=hvc0 rdinit=/init'
             local -a args
             image="${stem%-ba}"
+            # The linked index DSO reads its scope in the ELF constructor,
+            # before main. Give all providers the same Linux init environment.
+            if [[ "$image" == index-* ]]; then cmdline+=' KWFEX_FT_SCOPED=1'; fi
             log="results/bench-ft-$stem.log"
             args=()
             if [[ "$image" != stock && "$image" != *-stock ]]; then
@@ -1199,17 +1211,22 @@ jobs:
                 KWFEX_INLINE_M2_FREETYPE_MODULE_PATH="$PWD/inputs/m2-freetype/m2_ft_real_w64.wasm"
                 KWFEX_INLINE_M2_FREETYPE_DISPATCH_PATH="$PWD/inputs/m2-freetype/ft_live_c2_dispatch.mjs")
             fi
-            if [[ "$image" == scopes-thunk ]]; then args+=(KWFEX_FT_SCOPED=1); fi
+            if [[ "$image" == scopes-thunk || "$image" == index-paged || "$image" == index-memo ]]; then
+              args+=(KWFEX_FT_SCOPED=1)
+            fi
             env "${args[@]}" timeout 240 node "$UNKERNEL/js/cli.ts" \
               --kernel "$OUT/up/kernel64.wasm" --cpus 1 --initrd "$RUNNER_TEMP/bench-ft-$image.cpio" \
-              --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+              --distro none --timeout 210 --append "$cmdline" \
               </dev/null >"$log" 2>&1 || { tail -n 40 "$log"; failed=1; }
-            grep -E 'KWFEX_M2_FREETYPE_BENCH|KWFEX_FT_FILE_LINE|KWFEX_FT_EXAMPLE|KWFEX_FT_OUTLINE|KWFEX_FT_DSO|KWFEX_FT_EXEC|KWFEX_FT_HB|KWFEX_FT_WINE|KWFEX_FT_GEOMETRY|KWFEX_FT_SETTINGS|KWFEX_FT_FLAGS|KWFEX_FT_LOADER|KWFEX_FT_COLLECTION|KWFEX_FT_SCOPES|KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES|kernel exited: halt' "$log" || failed=1
+            grep -E 'KWFEX_M2_FREETYPE_BENCH|KWFEX_FT_FILE_LINE|KWFEX_FT_EXAMPLE|KWFEX_FT_OUTLINE|KWFEX_FT_DSO|KWFEX_FT_EXEC|KWFEX_FT_HB|KWFEX_FT_WINE|KWFEX_FT_GEOMETRY|KWFEX_FT_SETTINGS|KWFEX_FT_FLAGS|KWFEX_FT_LOADER|KWFEX_FT_COLLECTION|KWFEX_FT_SCOPES|KWFEX_FT_INDEX|KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES|kernel exited: halt' "$log" || failed=1
           }
           for stem in stock live single single-ba live-ba stock-ba file-stock file-thunk example-stock example-thunk outline-stock outline-thunk exec-stock exec-thunk dso-stock dso-thunk wine-stock wine-thunk geometry-stock geometry-thunk settings-stock settings-thunk flags-stock flags-thunk loader-stock loader-thunk collection-stock collection-thunk scopes-stock scopes-thunk; do
             boot_ft "$stem"
           done
-          for client in bench file example outline dso exec wine geometry settings flags loader collection scopes; do
+          for provider in stock paged memo; do
+            boot_ft "index-$provider"
+          done
+          for client in bench file example outline dso exec wine geometry settings flags loader collection scopes index; do
             report="$client"
             if [[ "$client" == bench ]]; then report=report; fi
             verifier="$client"
