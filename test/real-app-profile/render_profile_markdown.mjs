@@ -24,32 +24,36 @@ const report = JSON.parse(readFileSync(reportPath, "utf8"));
 const runtimeLabel = runtimeTag === "wine11" ? "Wine 11.0 x86-64" : "GE-Proton11-20 x86-64";
 const baseArm = report.baseline_arm;
 const candArm = report.candidate_arm;
+const coarseArm = report.coarse_arm ?? null;
 const lines = [];
 
 lines.push(`## Real-App Whole-System Profile — ${runtimeLabel} (\`${runtimeTag}\`)`);
 lines.push("");
-lines.push(`- **Schema:** \`${report.schema}\` | **Live Linux:** \`${report.liveLinuxIntegration}\` | **Baseline:** \`${baseArm}\` | **Candidate:** \`${candArm ?? "none"}\``);
+lines.push(`- **Schema:** \`${report.schema}\` | **Live Linux:** \`${report.liveLinuxIntegration}\` | **Baseline:** \`${baseArm}\` | **Vtable M1:** \`${candArm ?? "none"}\` | **Coarse:** \`${coarseArm ?? "none"}\``);
 lines.push(`- **Coarse pipeline slot:** \`${report.coarse_pipeline_slot?.status ?? "unknown"}\``);
 lines.push("");
 lines.push("### End-to-End Whole-App Summary");
 lines.push("");
-lines.push("| Workload | Stock (ms) | Thunked (ms) | Whole-App Speedup | Host Tax (μs/call) | Pixel Staging (B) | Parity | Notes |");
-lines.push("| --- | ---: | ---: | ---: | ---: | ---: | :---: | --- |");
+lines.push("| Workload | Stock (ms) | Vtable M1 (ms) | Coarse (ms) | M1 Spd | Coarse Spd | Host Tax (μs/call) | Parity (M1 / Coarse) | Notes |");
+lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- |");
 
 for (const [wKey, w] of Object.entries(report.workloads)) {
   const b = w.baseline.buckets;
   const c = w.candidate?.buckets ?? null;
+  const k = w.coarse?.buckets ?? null;
   const spd = w.amdahl_whole_app_speedup !== null ? `${w.amdahl_whole_app_speedup}×` : "n/a";
-  const tax = c ? `${c.us_per_call}` : "n/a";
-  const stage = c ? `${c.pixel_staging_bytes}` : "0";
-  const parity = w.parity_ok === null ? "baseline" : w.parity_ok ? "exact" : "MISMATCH";
+  const kspd = w.coarse?.whole_app_speedup !== null && w.coarse?.whole_app_speedup !== undefined ? `${w.coarse.whole_app_speedup}×` : "n/a";
+  const tax = k ? `${k.us_per_call}` : (c ? `${c.us_per_call}` : "n/a");
+  const parityM1 = w.parity_ok === null ? "—" : w.parity_ok ? "exact" : "MISMATCH";
+  const parityCoarse = w.coarse ? w.coarse.parity_note : "—";
   let notes = `top: ${w.top_bottleneck.subsystem} (${w.top_bottleneck.share_pct}%)`;
   if (w.game2d_metrics) {
-    notes = `FPS ${w.game2d_metrics.stock_fps}→${w.game2d_metrics.thunk_fps} (${w.game2d_metrics.game2d_fps_ratio}×), p50 ${w.game2d_metrics.stock_p50_ms}→${w.game2d_metrics.thunk_p50_ms}ms, p95 ${w.game2d_metrics.stock_p95_ms}→${w.game2d_metrics.thunk_p95_ms}ms`;
+    notes = `FPS ${w.game2d_metrics.stock_fps}→${w.game2d_metrics.thunk_fps}` +
+      (w.coarse ? `→${w.coarse.guest_result.fps} (calls=${w.coarse.coarse_calls})` : ` (${w.game2d_metrics.game2d_fps_ratio}×)`);
   } else if (w.baseline.guest_result.fps) {
     notes = `FPS ${w.baseline.guest_result.fps}, p50 ${w.baseline.guest_result.p50_frame_ms}ms, p95 ${w.baseline.guest_result.p95_frame_ms}ms`;
   }
-  lines.push(`| \`${wKey}\` | ${b.steady_workload_ms} | ${c ? c.steady_workload_ms : "—"} | ${spd} | ${tax} | ${stage} | ${parity} | ${notes} |`);
+  lines.push(`| \`${wKey}\` | ${b.steady_workload_ms} | ${c ? c.steady_workload_ms : "—"} | ${k ? k.steady_workload_ms : "—"} | ${spd} | ${kspd} | ${tax} | ${parityM1} / ${parityCoarse} | ${notes} |`);
 }
 
 for (const [wKey, w] of Object.entries(report.workloads)) {

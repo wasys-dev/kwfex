@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "abi10_coarse_guest_v1.h"
+#include "c2_coarse_call.h"
 
 static int ktx1_load_default_font(const char *override_path, uint64_t *out_face,
                                   uint8_t **out_buf, uint32_t *out_len) {
@@ -35,7 +35,7 @@ static int ktx1_load_default_font(const char *override_path, uint64_t *out_face,
         if (got != (size_t)sz) { free(buf); continue; }
 
         uint64_t face = 0u;
-        int32_t rc = kwfex_abi10_coarse_call(
+        int32_t rc = kwfex_coarse_submit(
             KWFEX_COARSE_OP_KTX1_LOAD_FONT,
             (uint64_t)(uintptr_t)buf,
             (uint64_t)(uintptr_t)&face,
@@ -91,7 +91,7 @@ static int32_t ktx1_draw_ascii_run(uint64_t face, uint32_t pixel_size, uint32_t 
     req.dst_height = dib_h;
     req.dst_stride = dib_w * 4u;
 
-    int32_t rc = kwfex_abi10_coarse_call(
+    int32_t rc = kwfex_coarse_submit(
         KWFEX_COARSE_OP_KTX1_RENDER_RUN,
         (uint64_t)(uintptr_t)&req,
         0u, 0u);
@@ -107,7 +107,7 @@ static int32_t ktx1_draw_ascii_run(uint64_t face, uint32_t pixel_size, uint32_t 
 
 static void ktx1_done_font(uint64_t face, uint8_t *buf) {
     if (face != 0u) {
-        (void)kwfex_abi10_coarse_call(KWFEX_COARSE_OP_KTX1_DONE_FACE, 0u, face, 0u);
+        (void)kwfex_coarse_submit(KWFEX_COARSE_OP_KTX1_DONE_FACE, 0u, face, 0u);
     }
     free(buf);
 }

@@ -17,6 +17,7 @@ const opt = (n, d = null) => {
 const outDir = resolve(opt("--dir", "out/real-app-profile"));
 const baselineArm = opt("--baseline", "stock_x86");
 const candidateArm = opt("--candidate", null);
+const coarseArm = opt("--coarse", null);
 const reportPath = resolve(opt("--out", join(outDir, "real_app_profile_report.json")));
 
 const round4 = (v) => Number(Number(v).toFixed(4));
@@ -25,7 +26,7 @@ function readJsonIfExists(p) {
   return existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : null;
 }
 
-function buildBuckets(entry, stats) {
+function buildBuckets(entry, stats, coarseStats = null) {
   const steadyMs = Number(entry.guest_result.total_workload_ms);
   const startupInitMs = Number(entry.startup_init_ms);
   const processWallMs = Number(entry.process_wall_ms);
@@ -38,18 +39,34 @@ function buildBuckets(entry, stats) {
   let sameRipRestarts = 0;
   let pixelStagingBytes = 0;
   let metadataCopyBytes = 0;
+  let lruHits = 0;
+  let lruMisses = 0;
+  let codeViolations = 0;
 
   if (stats) {
-    hostCalls = Number(stats.hostOverhead?.hostDispatchCalls ?? 0);
-    thunkTotalMs = Number(stats.totalDispatchMs ?? 0);
+    hostCalls += Number(stats.hostOverhead?.hostDispatchCalls ?? 0);
+    thunkTotalMs += Number(stats.totalDispatchMs ?? 0);
     for (const op of Object.values(stats.perOp ?? {})) {
       thunkWasmMs += Number(op.wasmMs ?? 0);
     }
-    mmFaultCowMs = Number(stats.mmFaultCowMs ?? 0);
-    cowFaults = Number(stats.pageFaultUnwinds ?? 0);
-    sameRipRestarts = Number(stats.sameRipRestarts ?? 0);
-    pixelStagingBytes = Number(stats.copyAccounting?.pixelStagingBytes ?? 0);
-    metadataCopyBytes = Number(stats.copyAccounting?.metadataCopyBytes ?? 0);
+    mmFaultCowMs += Number(stats.mmFaultCowMs ?? 0);
+    cowFaults += Number(stats.pageFaultUnwinds ?? 0);
+    sameRipRestarts += Number(stats.sameRipRestarts ?? 0);
+    pixelStagingBytes += Number(stats.copyAccounting?.pixelStagingBytes ?? 0);
+    metadataCopyBytes += Number(stats.copyAccounting?.metadataCopyBytes ?? 0);
+  }
+  if (coarseStats?.coarse) {
+    const cs = coarseStats.coarse;
+    hostCalls += Number(cs.calls ?? 0);
+    thunkTotalMs += Number(cs.hostBoundaryMs ?? 0) + Number(cs.wasmOnlyMs ?? 0);
+    thunkWasmMs += Number(cs.wasmOnlyMs ?? 0);
+    cowFaults += Number(cs.faultUnwinds ?? 0);
+    lruHits += Number(cs.lruHits ?? 0);
+    lruMisses += Number(cs.lruMisses ?? 0);
+    codeViolations += Number(cs.codeFlagDirectWriteViolations ?? 0);
+  }
+  if (codeViolations !== 0) {
+    throw new Error(`FATAL: codeFlagDirectWriteViolations=${codeViolations}`);
   }
 
   // Strictly non-overlapping buckets summing to 100% of steady_workload_ms:
@@ -78,6 +95,9 @@ function buildBuckets(entry, stats) {
     same_rip_restarts: sameRipRestarts,
     pixel_staging_bytes: pixelStagingBytes,
     metadata_copy_bytes: metadataCopyBytes,
+    lru_hits: lruHits,
+    lru_misses: lruMisses,
+    code_flag_violations: codeViolations,
   };
 }
 
@@ -110,20 +130,24 @@ if (!baseRaw) throw new Error(`missing baseline raw JSON: ${baselineArm}-raw.jso
 const baseExit = readJsonIfExists(join(outDir, `${baselineArm}-exit.json`));
 const candRaw = candidateArm ? readJsonIfExists(join(outDir, `${candidateArm}-raw.json`)) : null;
 const candExit = candidateArm ? readJsonIfExists(join(outDir, `${candidateArm}-exit.json`)) : null;
+const coarseRaw = coarseArm ? readJsonIfExists(join(outDir, `${coarseArm}-raw.json`)) : null;
+const coarseExit = coarseArm ? readJsonIfExists(join(outDir, `${coarseArm}-exit.json`)) : null;
 
 const report = {
-  schema: "kwfex.real_app_profile.report.v2",
+  schema: "kwfex.real_app_profile.report.v3",
   liveLinuxIntegration: true,
   runtime: "Wine 11.0 x86-64 (ABI 10 Linux)",
   baseline_arm: baselineArm,
   candidate_arm: candidateArm,
-  coarse_pipeline_slot: candRaw?.coarse_pipeline ?? baseRaw.coarse_pipeline ?? {
+  coarse_arm: coarseArm,
+  coarse_pipeline_slot: coarseRaw?.coarse_pipeline ?? candRaw?.coarse_pipeline ?? baseRaw.coarse_pipeline ?? {
     status: "ready_awaiting_pr121",
-    supportedKinds: ["ktx1", "kad1", "ktx1+kad1"],
+    supportedKinds: ["ktx1", "kad1", "kbt1", "ktx1+kad1", "ktx1+kad1+kbt1"],
   },
   vm_halts: {
     [baselineArm]: baseExit,
     ...(candidateArm ? { [candidateArm]: candExit } : {}),
+    ...(coarseArm ? { [coarseArm]: coarseExit } : {}),
   },
   workloads: {},
 };
@@ -205,6 +229,52 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
     candSummary = { buckets: cBuckets, subsystems: cSubs, guest_result: cEntry.guest_result };
   }
 
+  let coarseSummary = null;
+  let coarseSpeedup = null;
+  let coarseParity = null;
+  let coarseParityNote = null;
+  if (coarseRaw?.workloads?.[wKey]) {
+    const kEntry = coarseRaw.workloads[wKey];
+    const kStats = readJsonIfExists(join(outDir, `${coarseArm}-${wKey}-stats.json`));
+    const kCoarseStats = readJsonIfExists(join(outDir, `${coarseArm}-${wKey}-stats.coarse.json`));
+    const kBuckets = buildBuckets(kEntry, kStats, kCoarseStats);
+    const kSubs = subsystemBreakdown(wKey, kEntry.guest_result);
+    const fbExact = bEntry.guest_result.final_fb_sha256 === kEntry.guest_result.final_fb_sha256;
+    const mode = kEntry.guest_result.mode ?? "gdi_default";
+    if (wKey === "asset_pack_app") {
+      const assetExact = bEntry.guest_result.asset_sha256 === kEntry.guest_result.asset_sha256;
+      coarseParity = fbExact && assetExact;
+      coarseParityNote = coarseParity ? "exact" : "MISMATCH";
+      if (!coarseParity) {
+        throw new Error(`coarse parity mismatch on asset_pack_app: fbExact=${fbExact} assetExact=${assetExact}`);
+      }
+    } else if (wKey === "game2d_loop_app") {
+      const csExact = bEntry.guest_result.checksum_state === kEntry.guest_result.checksum_state;
+      if (!csExact) {
+        throw new Error(`coarse checksum_state mismatch on game2d_loop_app`);
+      }
+      coarseParity = fbExact;
+      coarseParityNote = fbExact ? "exact" : (mode.includes("kbt1") ? "straight_alpha_kbt1_v1" : "MISMATCH");
+    } else {
+      const payExact = bEntry.guest_result.payload_sha256 === kEntry.guest_result.payload_sha256;
+      coarseParity = fbExact && payExact;
+      coarseParityNote = coarseParity ? "exact" : (mode.includes("ktx1") ? "freetype_ktx1_metrics" : "MISMATCH");
+    }
+    coarseSpeedup = kBuckets.steady_workload_ms > 0
+      ? round4(bBuckets.steady_workload_ms / kBuckets.steady_workload_ms)
+      : null;
+    coarseSummary = {
+      mode,
+      buckets: kBuckets,
+      subsystems: kSubs,
+      guest_result: kEntry.guest_result,
+      coarse_calls: Number(kEntry.guest_result.coarse_calls ?? 0),
+      parity_ok: coarseParity,
+      parity_note: coarseParityNote,
+      whole_app_speedup: coarseSpeedup,
+    };
+  }
+
   report.workloads[wKey] = {
     baseline: {
       buckets: bBuckets,
@@ -212,6 +282,7 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
       guest_result: bEntry.guest_result,
     },
     candidate: candSummary,
+    coarse: coarseSummary,
     subsystem_comparison: subsystemComparison,
     game2d_metrics: game2dMetrics,
     parity_ok: parityOk,
@@ -220,7 +291,7 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
     top_3_remaining_bottlenecks: top3Remaining,
   };
 
-  console.log(`\n=== ${wKey} (${baselineArm}${candidateArm ? ` vs ${candidateArm}` : ""}) ===`);
+  console.log(`\n=== ${wKey} (${baselineArm}${candidateArm ? ` vs ${candidateArm}` : ""}${coarseArm ? ` vs ${coarseArm}` : ""}) ===`);
   console.log(
     `baseline: startup_init_ms=${bBuckets.startup_init_ms} steady_workload_ms=${bBuckets.steady_workload_ms} ` +
     `sha=${bEntry.guest_result.final_fb_sha256.slice(0, 12)}` +
@@ -234,6 +305,18 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
       `wasm_ms=${cb.thunk_wasm_compute_ms} mm_cow_ms=${cb.mm_fault_cow_ms} calls=${cb.thunk_calls} ` +
       `pixel_staging_bytes=${cb.pixel_staging_bytes} parity_ok=${parityOk} whole_app_speedup=${wholeAppSpeedup}x`,
     );
+  }
+  if (coarseSummary) {
+    const kb = coarseSummary.buckets;
+    console.log(
+      `coarse(${coarseSummary.mode}): steady_workload_ms=${kb.steady_workload_ms} ` +
+      `coarse_calls=${coarseSummary.coarse_calls} boundary_ms=${kb.thunk_host_boundary_ms} (${kb.us_per_call} us/call) ` +
+      `wasm_ms=${kb.thunk_wasm_compute_ms} lru=${kb.lru_hits}/${kb.lru_hits + kb.lru_misses} ` +
+      `parity=${coarseSummary.parity_note} whole_app_speedup=${coarseSummary.whole_app_speedup}x` +
+      (wKey === "game2d_loop_app" ? ` fps=${coarseSummary.guest_result.fps} p50=${coarseSummary.guest_result.p50_frame_ms}ms p95=${coarseSummary.guest_result.p95_frame_ms}ms` : ""),
+    );
+  }
+  if (candSummary) {
     if (game2dMetrics) {
       console.log(`  game2d: fps=${game2dMetrics.stock_fps} -> ${game2dMetrics.thunk_fps} (${game2dMetrics.game2d_fps_ratio}x) p50=${game2dMetrics.stock_p50_ms}->${game2dMetrics.thunk_p50_ms}ms p95=${game2dMetrics.stock_p95_ms}->${game2dMetrics.thunk_p95_ms}ms`);
     }

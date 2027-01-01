@@ -74,16 +74,19 @@ jobs:
           command -v "$CC" >/dev/null || CC=x86_64-w64-mingw32-gcc
           mkdir -p out/real-app-pe
           "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
             -I "$RUNNER_TEMP/zlib-src" -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
             -o out/real-app-pe/desktop_doc_app.exe \
             test/real-app-profile/pe/desktop_doc_app.c \
             "$RUNNER_TEMP/zlib-out/libz.a" -lmsimg32 -lgdi32 -luser32
           "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
             -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
             -o out/real-app-pe/game2d_loop_app.exe \
             test/real-app-profile/pe/game2d_loop_app.c \
             -lmsimg32 -lgdi32 -luser32
           "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
             -I "$RUNNER_TEMP/zlib-src" -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
             -o out/real-app-pe/asset_pack_app.exe \
             test/real-app-profile/pe/asset_pack_app.c \
@@ -103,12 +106,14 @@ jobs:
           retention-days: 14
 
   live-abi10-profile-compare:
-    name: Live ABI 10 Linux Wine 11.0 Head-to-Head (stock_x86 vs thunked_vtable_m1)
+    name: Live ABI 10 Linux Wine 11.0 3-Arm Profile (stock vs vtable_m1 vs coarse)
     needs: [build-pe-workloads]
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 45
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
+      COARSE_RUN_ID: '53216476493'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-d1f02a8f55297665e365e49c4c2e8fda75a59d59
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -158,6 +163,13 @@ jobs:
           run-id: '52817083327'
           name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
           path: ${{ runner.temp }}/abi10-bundle
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.COARSE_RUN_ID }}
+          name: ${{ env.COARSE_ARTIFACT_NAME }}
+          path: inputs/coarse-pipelines
 
       - name: Compute M1 vtable win32u.so cache key
         id: vt-build
@@ -250,10 +262,32 @@ jobs:
             --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so"
 
+          KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_w64.wasm' | head -n 1)"
+          KAD1_WASM="$(find inputs/coarse-pipelines -name 'kad1_asset_decode_w64.wasm' | head -n 1)"
+          KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_w64.wasm' | head -n 1)"
+          test -n "$KTX1_WASM" -a -n "$KAD1_WASM" -a -n "$KBT1_WASM"
+
+          node --experimental-strip-types test/real-app-profile/run_real_app_profile.mjs \
+            --arm coarse_pipeline \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/real-app-profile" \
+            --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
+            --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
+            --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --ktx1-wasm "$PWD/$KTX1_WASM" \
+            --kad1-wasm "$PWD/$KAD1_WASM" \
+            --kbt1-wasm "$PWD/$KBT1_WASM" \
+            --coarse-batch \
+            --coarse-decode
+
           node test/real-app-profile/profile_breakdown.mjs \
             --dir "$PWD/out/real-app-profile" \
             --baseline stock_x86 \
             --candidate thunked_vtable_m1 \
+            --coarse coarse_pipeline \
             --out "$PWD/out/real-app-profile/real_app_profile_report.json" \
             | tee out/real-app-profile/summary-banner.txt
 

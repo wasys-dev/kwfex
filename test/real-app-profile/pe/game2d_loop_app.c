@@ -125,7 +125,7 @@ static int32_t kbt1_submit_batch(struct kbt1_cmd_v1 *cmds, uint32_t count, uint3
     req.clip_y0 = 0;
     req.clip_x1 = FB_W;
     req.clip_y1 = FB_H;
-    int32_t rc = kwfex_abi10_coarse_call(
+    int32_t rc = kwfex_coarse_submit(
         KWFEX_COARSE_OP_KBT1_EXEC_BATCH, (uint64_t)(uintptr_t)&req, 0u, 0u);
     if (rc != 0) {
         fprintf(stderr, "KBT1_EXEC_BATCH failed frame=%d count=%u rc=%d\n",

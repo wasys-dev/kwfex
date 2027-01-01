@@ -15,7 +15,7 @@ import { Abi10CoarseDispatcher } from "./coarse/abi10/abi10_coarse_dispatcher.mj
 
 export const KWFEX_ABI10_CPUID_COARSE_LEAF = 0x4b575843n; // "KWXC"
 const PAGE_BYTES = 4096;
-const MAX_SLICE_BYTES = 65536;
+const MAX_SLICE_BYTES = 4096;
 
 function writeGuestBytesFromStage(kernel, memory, cpu, dstVa, stageOff, len) {
   const n = len >>> 0;

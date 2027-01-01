@@ -14,7 +14,7 @@
 #include <zlib.h>
 
 #include "sha256_mini.h"
-#include "abi10_coarse_guest_v1.h"
+#include "c2_coarse_call.h"
 
 #define FB_W 512
 #define FB_H 512
@@ -265,7 +265,7 @@ int main(int argc, char **argv) {
                 req.dst_stride = (uint32_t)tex[i].w * 4u;
                 req.dst_x = 0;
                 req.dst_y = 0;
-                int32_t rc = kwfex_abi10_coarse_call(
+                int32_t rc = kwfex_coarse_submit(
                     KWFEX_COARSE_OP_KAD1_DECODE_DIB, (uint64_t)(uintptr_t)&req, 0u, 0u);
                 if (rc != 0 || req.out_img_width != (uint32_t)tex[i].w || req.out_img_height != (uint32_t)tex[i].h) {
                     fprintf(stderr, "KAD1_DECODE_DIB failed tex=%d pass=%d rc=%d got=%ux%u\n",
