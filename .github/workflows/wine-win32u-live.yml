@@ -2107,11 +2107,16 @@ jobs:
   proton-ge11-20-vtable-m1:
     needs: [contract-and-pe]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       GE_COMMIT: 328521370a8b98e5771add055d36ce598b2e3f41
       GE_WINE_COMMIT: 1d4d61c60193012ae453001e4fe90708e13cbd49
       GE_STAGING_COMMIT: 6cc805ea57132eeaf44764e9213823c9b8d0d300
+      # Wine 11.0 primitives from #116, exercised by the GE-Proton guest.
+      C1_WP_RUN_ID: '53110378009'
+      C1_WP_ARTIFACT: 'guestva-marked-frontend-cee84051176c054814dd71950525498fc7dfcd47'
+      C1_WP_SHA: 'aa39f15cfeda418f0c336a1ca62dd00a122e2535a6ef0026ea1b2d254c5dba88'
+      C1_WP_DIR: inputs/c1-m1-vtable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2161,6 +2166,20 @@ jobs:
           run-id: '53089958974'
           name: kwfex-h3-dibdrv-kpf1-live-bundle-a6c0c5fa42e0ee5bc9df6d5d04c21b8298f8a9f8
           path: inputs/h3-kpf1-upstream
+
+      - name: Require pinned C1 artifact for the GE-Proton comparison
+        run: |
+          set -euo pipefail
+          [[ "$C1_WP_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$C1_WP_RUN_ID" =~ ^[0-9]+$ ]]
+          test -n "$C1_WP_ARTIFACT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.C1_WP_RUN_ID }}
+          name: ${{ env.C1_WP_ARTIFACT }}
+          path: ${{ env.C1_WP_DIR }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -2257,8 +2276,8 @@ jobs:
           cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/ge-win32u-vtable-m1/win32u.so"
           sha256sum "$GITHUB_WORKSPACE/out/ge-win32u-vtable-m1/win32u.so"
 
-      - name: Boot live ABI 10 UP64 Linux GE-Proton11-20 M1 vtable hook (ge_v_stock vs ge_v_m1_vtable vs ge_v_m1_upstream_h3)
-        timeout-minutes: 30
+      - name: Boot live ABI 10 UP64 Linux GE-Proton11-20 M1 vtable hook
+        timeout-minutes: 40
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=3 update -qq
@@ -2280,6 +2299,18 @@ jobs:
           H3_KPF1_EXPECTED_SHA="6edd9b017c1f35712ee735475d1db88f8976d72ca928ad6a5d6da11f0d10f8ab"
           test "$(sha256sum "$H3_KPF1_WASM" | awk '{print $1}')" = "$H3_KPF1_EXPECTED_SHA"
           H3_KPF1_DIR="$(dirname "$H3_KPF1_WASM")"
+
+          C1_WP_WASM="$C1_WP_DIR/wine-m1-vtable-auto-simd-up64-wp.wasm"
+          test "$(sha256sum "$C1_WP_WASM" | awk '{print $1}')" = "$C1_WP_SHA"
+          jq -e --arg digest "$C1_WP_SHA" '
+            .schema == "kwfex.c1.wine-m1-vtable-live.v1" and
+            .c1CheckoutCommit == "cee84051176c054814dd71950525498fc7dfcd47" and
+            .modules.up64.sha256 == $digest and
+            .modules.up64.file == "wine-m1-vtable-auto-simd-up64-wp.wasm" and
+            .options.emitWriteProbeImport == true and
+            .addedImport == {module:"kwfex_guestva", name:"check_write", kind:"function"}
+          ' "$C1_WP_DIR/wine-m1-vtable-live-manifest.json" >/dev/null
+          echo "Z2_GE_VTABLE_M1_C1_WP_SHA256=$C1_WP_SHA run=$C1_WP_RUN_ID artifact=$C1_WP_ARTIFACT"
 
           C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
           bdir="$RUNNER_TEMP/abi10-bundle"
@@ -2333,26 +2364,52 @@ jobs:
             --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
             --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
 
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
+          KWFEX_WINE_VTABLE_ARM="upstream_c1" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_C1_DIR="$PWD/$C1_WP_DIR" \
+          KWFEX_WINE_C1_WASM="wine-m1-vtable-auto-simd-up64-wp.wasm" \
+          node --experimental-strip-types test/wine-win32u-live/run_proton_ge11_20_vtable_m1.mjs \
+            --arm ge_v_m1_upstream_c1 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$bdir" \
+            --proton-data "$wdir/proton-x64-data.img" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/evidence-ge-vtable-m1" \
+            --win32u-so "$PWD/out/ge-win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+            --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
+
           node --input-type=module -e '
             import fs from "node:fs";
             const H3_KPF1_EXPECTED_SHA = "6edd9b017c1f35712ee735475d1db88f8976d72ca928ad6a5d6da11f0d10f8ab";
             const parse = (a) => [...fs.readFileSync(`out/evidence-ge-vtable-m1/${a}-stdout.txt`, "utf8").matchAll(/^Z2_VTABLE_M1_RESULT (\{.*\})$/gm)].map((m) => JSON.parse(m[1]));
             const base = parse("ge_v_stock");
-            const cand = parse("ge_v_m1_vtable");
-            const h3up = parse("ge_v_m1_upstream_h3");
-            if (base.length !== 14 || cand.length !== 14 || h3up.length !== 14) {
-              throw new Error(`expected 14 GE-Proton M1 vtable results, got base=${base.length} cand=${cand.length} h3up=${h3up.length}`);
+            if (!process.env.C1_WP_SHA) throw new Error("C1 module pin missing");
+            const arms = [
+              ["ge_v_m1_vtable", "vtable"],
+              ["ge_v_m1_upstream_h3", "h3_up"],
+              ["ge_v_m1_upstream_c1", "c1_up"],
+            ].map(([id, key]) => ({ id, key, results: parse(id) }));
+            if (base.length !== 14 || arms.some((arm) => arm.results.length !== 14)) {
+              throw new Error(`expected 14 GE-Proton M1 results per arm: stock=${base.length} ${JSON.stringify(arms.map((a) => [a.id, a.results.length]))}`);
             }
             const rows = [];
             for (const b of base) {
-              const c = cand.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
-              const u = h3up.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
-              if (!c || c.dst_sha256 !== b.dst_sha256) throw new Error(`GE VTABLE M1 MANUAL PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
-              if (!u || u.dst_sha256 !== b.dst_sha256) throw new Error(`GE VTABLE M1 UPSTREAM_H3 PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
-              const spd = c.qpc_ms > 0 ? (b.qpc_ms / c.qpc_ms).toFixed(2) : "n/a";
-              const spdH3 = u.qpc_ms > 0 ? (b.qpc_ms / u.qpc_ms).toFixed(2) : "n/a";
-              rows.push({ op: b.op, size: `${b.w}x${b.h}`, stock_ms: b.qpc_ms, vtable_ms: c.qpc_ms, spd: `${spd}x`, h3_up_ms: u.qpc_ms, h3_up_spd: `${spdH3}x`, sha: b.dst_sha256.slice(0, 12) });
-              console.log(`Z2_GE_VTABLE_M1_AB op=${b.op} size=${b.w}x${b.h} stock_ms=${b.qpc_ms} vtable_ms=${c.qpc_ms} spd=${spd}x h3_up_ms=${u.qpc_ms} h3_up_spd=${spdH3}x sha=${b.dst_sha256.slice(0,12)}`);
+              const row = { op: b.op, size: `${b.w}x${b.h}`, stock_ms: b.qpc_ms, sha: b.dst_sha256.slice(0, 12) };
+              for (const arm of arms) {
+                const result = arm.results.find((x) => x.op === b.op && x.w === b.w && x.h === b.h);
+                if (!result || result.dst_sha256 !== b.dst_sha256)
+                  throw new Error(`GE VTABLE M1 ${arm.id} PARITY MISMATCH op=${b.op} ${b.w}x${b.h}`);
+                const speed = result.qpc_ms > 0 ? (b.qpc_ms / result.qpc_ms).toFixed(2) : "n/a";
+                row[`${arm.key}_ms`] = result.qpc_ms;
+                row[arm.key === "vtable" ? "spd" : `${arm.key}_spd`] = `${speed}x`;
+              }
+              const c1Timing = ` c1_up_ms=${row.c1_up_ms} c1_up_spd=${row.c1_up_spd}`;
+              console.log(`Z2_GE_VTABLE_M1_AB op=${b.op} size=${b.w}x${b.h} stock_ms=${b.qpc_ms} vtable_ms=${row.vtable_ms} spd=${row.spd} h3_up_ms=${row.h3_up_ms} h3_up_spd=${row.h3_up_spd}${c1Timing} sha=${row.sha}`);
+              rows.push(row);
             }
             const assertOrderedMrCow = (arm, cow) => {
               const ft = cow.faultTrace ?? [];
@@ -2384,26 +2441,48 @@ jobs:
               if (!mainGC || mainGC.accepted < 1088) throw new Error(`${arm} accepted<1088: ${JSON.stringify(parsed)}`);
               return { lines, mainGC };
             };
-            const pe = JSON.parse(fs.readFileSync("out/evidence-ge-vtable-m1/ge_v_m1_vtable-stats.json", "utf8"));
-            const cow = JSON.parse(fs.readFileSync("out/evidence-ge-vtable-m1/ge_v_m1_vtable-cow-stats.json", "utf8"));
-            const h3Pe = JSON.parse(fs.readFileSync("out/evidence-ge-vtable-m1/ge_v_m1_upstream_h3-stats.json", "utf8"));
-            const h3Cow = JSON.parse(fs.readFileSync("out/evidence-ge-vtable-m1/ge_v_m1_upstream_h3-cow-stats.json", "utf8"));
-            if (h3Pe.moduleSha256 !== H3_KPF1_EXPECTED_SHA) throw new Error(`GE upstream_h3 SHA mismatch: ${h3Pe.moduleSha256}`);
-            for (const [label, s] of [["ge_v_m1_vtable", pe], ["ge_v_m1_upstream_h3", h3Pe]]) {
-              if (s.liveWineModeDAccepted !== true || s.pageSliceStatsStatus !== "observed") throw new Error(`${label} WINE-METRICS fail`);
-              const sc = s.slotCommits;
-              if (sc.solid_rects !== 136 || sc.copy_rect_disjoint !== 136 || sc.copy_rect_overlap !== 272 || sc.blend_rects !== 680) {
+            const readArm = (id, label) => {
+              const read = (suffix) => JSON.parse(fs.readFileSync(`out/evidence-ge-vtable-m1/${id}-${suffix}stats.json`, "utf8"));
+              const startup = read("startup-");
+              const pe = read("");
+              const cow = read("cow-");
+              if (pe.liveWineModeDAccepted !== true || pe.pageSliceStatsStatus !== "observed")
+                throw new Error(`${label} WINE-METRICS fail: ${JSON.stringify(pe)}`);
+              const sc = pe.slotCommits;
+              if (sc.solid_rects !== 136 || sc.copy_rect_disjoint !== 136 || sc.copy_rect_overlap !== 272 || sc.blend_rects !== 680)
                 throw new Error(`${label} slotCommits mismatch: ${JSON.stringify(sc)}`);
+              if ((pe.multiRectCalls ?? 0) < 136) throw new Error(`${label} multiRectCalls<136`);
+              const sizes = pe.copyRectSizes ?? {};
+              if (Object.keys(sizes).length !== 2 || sizes["64x64"] !== 68 || sizes["256x256"] !== 68)
+                throw new Error(`${label} copyRectSizes mismatch: ${JSON.stringify(sizes)}`);
+              if (pe.copyAccounting.pixelStagingBytes !== 0 || pe.copyAccounting.metadataCopyBytes <= 0 || pe.x86FallbackCalls !== 0)
+                throw new Error(`${label} accounting fail: ${JSON.stringify(pe.copyAccounting)}`);
+              for (const s of [pe, cow]) {
+                if ((s.preAcceptUnsupportedCalls ?? 0) !== 0 || (s.postAcceptFaultCalls ?? 0) !== 0 || s.x86FallbackCalls !== 0)
+                  throw new Error(`${label} fallback/error: ${JSON.stringify(s)}`);
               }
-              if ((s.multiRectCalls ?? 0) < 136) throw new Error(`${label} multiRectCalls<136: ${s.multiRectCalls}`);
-              if (s.copyAccounting.pixelStagingBytes !== 0 || s.copyAccounting.metadataCopyBytes <= 0 || s.x86FallbackCalls !== 0) {
-                throw new Error(`${label} accounting fail: ${JSON.stringify(s.copyAccounting)}`);
-              }
+              if (cow.pageFaultUnwinds < 4 || cow.sameRipRestarts < 4)
+                throw new Error(`${label} fork-COW mismatch: ${JSON.stringify(cow)}`);
+              const trace = assertOrderedMrCow(label, cow);
+              const gc = assertStrictGC(label, `out/evidence-ge-vtable-m1/${id}-stderr.txt`);
+              const layoutChecks = (startup.hostOverhead?.layoutChecksPerformed ?? 0) + (pe.processInitStats?.hostOverhead?.layoutChecksPerformed ?? 0) + (pe.hostOverhead?.layoutChecksPerformed ?? 0);
+              const layoutCached = (startup.hostOverhead?.layoutChecksCached ?? 0) + (pe.processInitStats?.hostOverhead?.layoutChecksCached ?? 0) + (pe.hostOverhead?.layoutChecksCached ?? 0);
+              if (layoutChecks < 1 || layoutChecks > 4 || layoutCached < 900)
+                throw new Error(`${label} layout cache mismatch: checks=${layoutChecks} cached=${layoutCached}`);
+              return { startup, pe, cow, trace, gc, layoutChecks, layoutCached };
+            };
+            const manual = readArm("ge_v_m1_vtable", "ge_manual_v128");
+            const h3 = readArm("ge_v_m1_upstream_h3", "ge_upstream_h3");
+            if (h3.pe.moduleSha256 !== H3_KPF1_EXPECTED_SHA)
+              throw new Error(`GE upstream_h3 SHA mismatch: ${h3.pe.moduleSha256}`);
+            const c1 = readArm("ge_v_m1_upstream_c1", "ge_upstream_c1");
+            for (const s of [c1.startup, c1.pe, c1.cow]) {
+              if (s.moduleSha256 !== process.env.C1_WP_SHA || s.wasmFile !== "wine-m1-vtable-auto-simd-up64-wp.wasm" || s.implementationClass !== "llvm_auto_simd_upstream_primitives_c")
+                throw new Error("GE C1 live dispatch did not use the pinned write-probe module");
             }
-            const manTrace = assertOrderedMrCow("ge_manual_v128", cow);
-            const h3Trace = assertOrderedMrCow("ge_upstream_h3", h3Cow);
-            const manGC = assertStrictGC("ge_manual_v128", "out/evidence-ge-vtable-m1/ge_v_m1_vtable-stderr.txt");
-            const h3GC = assertStrictGC("ge_upstream_h3", "out/evidence-ge-vtable-m1/ge_v_m1_upstream_h3-stderr.txt");
+            if (!(c1.cow.hostOverhead?.writeProbeCalls > 0)) throw new Error("GE C1 COW did not call check_write");
+            const { pe, cow, trace: manTrace, gc: manGC } = manual;
+            const { pe: h3Pe, cow: h3Cow, trace: h3Trace, gc: h3GC } = h3;
             const summary = {
               schema: "z2.abi10.ge_proton_vtable_m1.summary.v1",
               runtime: "GE-Proton11-20",
@@ -2417,14 +2496,26 @@ jobs:
               h3UpstreamRun: 53089958974,
               h3UpstreamArtifact: 18381164727,
               armImplementationClass: { ge_v_m1_vtable: "manual_simd_v128", ge_v_m1_upstream_h3: "h3_mem1_bridge_arithmetic" },
-              upstreamWineAutoFastmemStatus: "pending_c1_upstream_c1_arm",
+              upstreamWineAutoFastmemStatus: "verified_upstream_c1",
               armModuleSha256: { ge_v_m1_vtable: pe.moduleSha256, ge_v_m1_upstream_h3: h3Pe.moduleSha256 },
               cases: 14, rows,
               manual: { slotCommits: pe.slotCommits, multiRectCalls: pe.multiRectCalls, mainGuestCounter: manGC.mainGC, orderedMultiRectCow: { faultIdx: manTrace.faultIdx, commitIdx: manTrace.commitIdx, faultRect: manTrace.mrFault.faultRect } },
               upstreamH3: { implementationClass: "h3_mem1_bridge_arithmetic", slotCommits: h3Pe.slotCommits, multiRectCalls: h3Pe.multiRectCalls, mainGuestCounter: h3GC.mainGC, orderedMultiRectCow: { faultIdx: h3Trace.faultIdx, commitIdx: h3Trace.commitIdx, faultRect: h3Trace.mrFault.faultRect } },
             };
+            summary.armImplementationClass.ge_v_m1_upstream_c1 = "llvm_auto_simd_upstream_primitives_c";
+            summary.armModuleSha256.ge_v_m1_upstream_c1 = c1.pe.moduleSha256;
+            summary.c1WriteProbeSource = { runId: process.env.C1_WP_RUN_ID, artifact: process.env.C1_WP_ARTIFACT, sha256: process.env.C1_WP_SHA };
+            summary.upstreamC1 = {
+              implementationClass: "llvm_auto_simd_upstream_primitives_c", selectedExport: "kwfex_wine_dib_prim_dispatch_v1",
+              slotCommits: c1.pe.slotCommits, multiRectCalls: c1.pe.multiRectCalls,
+              preAcceptUnsupportedCalls: c1.pe.preAcceptUnsupportedCalls, postAcceptFaultCalls: c1.pe.postAcceptFaultCalls,
+              mainGuestCounter: c1.gc.mainGC, copyRectSizes: c1.pe.copyRectSizes,
+              hostOverhead: { totalLayoutChecks: c1.layoutChecks, totalLayoutCached: c1.layoutCached, probe: c1.pe.hostOverhead },
+              orderedMultiRectCow: { faultIdx: c1.trace.faultIdx, commitIdx: c1.trace.commitIdx, faultRect: c1.trace.mrFault.faultRect },
+              startupStats: c1.startup, peStats: c1.pe, cowStats: c1.cow,
+            };
             fs.writeFileSync("out/evidence-ge-vtable-m1/ge-proton-vtable-m1-summary.json", JSON.stringify(summary, null, 2) + "\n");
-            console.log(`Z2_GE_PROTON11_20_VTABLE_M1=PASS zero_bitblt_patch=1 h3_class=h3_mem1_bridge_arithmetic upstream_c1_status=pending arms=3/3 cases=14/14 solid=136 copy_disjoint=136 copy_overlap=272 blend=680 pixel_staging_bytes=0 man_accepted=${manGC.mainGC.accepted} man_stock_x86=${manGC.mainGC.stock_x86} man_fault_rect=${manTrace.mrFault.faultRect} man_multi_pf=${cow.multiRectPreflightFaults} h3_up_accepted=${h3GC.mainGC.accepted} h3_up_stock_x86=${h3GC.mainGC.stock_x86} h3_up_post_accept_err=${h3GC.mainGC.post_accept_err} h3_up_fault_rect=${h3Trace.mrFault.faultRect} h3_up_multi_pf=${h3Cow.multiRectPreflightFaults} vm_halts=3/3`);
+            console.log(`Z2_GE_PROTON11_20_VTABLE_M1=PASS zero_bitblt_patch=1 h3_class=h3_mem1_bridge_arithmetic upstream_c1_status=verified arms=4/4 cases=14/14 solid=136 copy_disjoint=136 copy_overlap=272 blend=680 pixel_staging_bytes=0 man_accepted=${manGC.mainGC.accepted} man_stock_x86=${manGC.mainGC.stock_x86} man_fault_rect=${manTrace.mrFault.faultRect} man_multi_pf=${cow.multiRectPreflightFaults} h3_up_accepted=${h3GC.mainGC.accepted} h3_up_stock_x86=${h3GC.mainGC.stock_x86} h3_up_post_accept_err=${h3GC.mainGC.post_accept_err} h3_up_fault_rect=${h3Trace.mrFault.faultRect} h3_up_multi_pf=${h3Cow.multiRectPreflightFaults} c1_up_accepted=${c1.gc.mainGC.accepted} c1_up_fault_rect=${c1.trace.mrFault.faultRect} vm_halts=4/4`);
           ' | tee out/evidence-ge-vtable-m1/summary-banner.txt
 
       - name: Upload GE-Proton11-20 M1 vtable hook evidence
