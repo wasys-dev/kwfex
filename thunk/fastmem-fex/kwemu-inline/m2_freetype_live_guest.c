@@ -35,6 +35,9 @@
 #if defined(M2_FT_INDEX_MEMO) && !defined(M2_FT_INDEX_CACHE)
 #error "M2_FT_INDEX_MEMO requires M2_FT_INDEX_CACHE"
 #endif
+#if defined(M2_FT_INDEX_PROBE) && !defined(M2_FT_INDEX_MEMO)
+#error "M2_FT_INDEX_PROBE requires M2_FT_INDEX_MEMO"
+#endif
 #ifdef M2_FT_DSO_UNLOAD
 #include <sched.h>
 #include <stdatomic.h>
@@ -623,15 +626,28 @@ _Static_assert(sizeof(struct m2_charmap_pair) * M2_CHARMAP_PAGE_ENTRIES == 512,
 	       "KFT1 charmap page layout");
 
 #ifdef M2_FT_INDEX_MEMO
+#ifdef M2_FT_INDEX_PROBE
+enum { M2_INDEX_MEMO_SLOTS = 4096, M2_INDEX_MEMO_PROBES = 16 };
+#else
 enum { M2_INDEX_MEMO_SETS = 1024, M2_INDEX_MEMO_WAYS = 4 };
+#endif
 struct m2_index_memo_entry {
 	uint32_t key; /* Unicode scalar + 1; zero denotes an empty way. */
 	uint32_t index; /* Zero is a cached, successful missing mapping. */
 };
 struct m2_index_memo {
+#ifdef M2_FT_INDEX_PROBE
+	struct m2_index_memo_entry entries[M2_INDEX_MEMO_SLOTS];
+#else
 	struct m2_index_memo_entry sets[M2_INDEX_MEMO_SETS][M2_INDEX_MEMO_WAYS];
+#endif
 };
 _Static_assert(sizeof(struct m2_index_memo) <= 32768, "bounded per-face index memo");
+#ifdef M2_FT_INDEX_PROBE
+_Static_assert((M2_INDEX_MEMO_SLOTS & (M2_INDEX_MEMO_SLOTS - 1)) == 0 &&
+	       (M2_INDEX_MEMO_PROBES & (M2_INDEX_MEMO_PROBES - 1)) == 0 &&
+	       M2_INDEX_MEMO_PROBES <= M2_INDEX_MEMO_SLOTS, "bounded index probe");
+#endif
 #endif
 
 /* The active map is recorded when the face is published. A changed public
@@ -1577,17 +1593,36 @@ static int m2_ft_index_memo_lookup(const struct m2_x86_transport *ctx,
 		return 0;
 	const uint32_t key = code + 1u;
 	const uint32_t hash = m2_ft_index_hash(key);
+	const struct m2_index_memo_entry *entry = NULL;
+#ifdef M2_FT_INDEX_PROBE
+	const uint32_t start = hash & (M2_INDEX_MEMO_SLOTS - 1u);
+	/* Entries are never deleted individually. An empty slot therefore ends
+	 * the probe; replacement only occurs in a fully occupied window. */
+	for (unsigned i = 0; i < M2_INDEX_MEMO_PROBES; ++i) {
+		const struct m2_index_memo_entry *candidate =
+			&ctx->index_memo->entries[(start + i) & (M2_INDEX_MEMO_SLOTS - 1u)];
+		if (!candidate->key)
+			break;
+		if (candidate->key == key) {
+			entry = candidate;
+			break;
+		}
+	}
+#else
 	const struct m2_index_memo_entry *set =
 		ctx->index_memo->sets[hash & (M2_INDEX_MEMO_SETS - 1u)];
-	for (unsigned i = 0; i < M2_INDEX_MEMO_WAYS; ++i) {
-		if (set[i].key != key)
-			continue;
-		if (ctx->num_glyphs <= 0 || set[i].index >= (FT_ULong)ctx->num_glyphs)
-			return -1;
-		*index = (FT_UInt)set[i].index;
-		return 1;
-	}
-	return 0;
+	for (unsigned i = 0; i < M2_INDEX_MEMO_WAYS; ++i)
+		if (set[i].key == key) {
+			entry = &set[i];
+			break;
+		}
+#endif
+	if (!entry)
+		return 0;
+	if (ctx->num_glyphs <= 0 || entry->index >= (FT_ULong)ctx->num_glyphs)
+		return -1;
+	*index = (FT_UInt)entry->index;
+	return 1;
 }
 
 static void m2_ft_index_memo_store(struct m2_x86_transport *ctx, uint32_t code, FT_UInt index)
@@ -1597,20 +1632,36 @@ static void m2_ft_index_memo_store(struct m2_x86_transport *ctx, uint32_t code, 
 		return;
 	const uint32_t key = code + 1u;
 	const uint32_t hash = m2_ft_index_hash(key);
+	struct m2_index_memo_entry *target = NULL;
+#ifdef M2_FT_INDEX_PROBE
+	const uint32_t start = hash & (M2_INDEX_MEMO_SLOTS - 1u);
+	for (unsigned i = 0; i < M2_INDEX_MEMO_PROBES; ++i) {
+		struct m2_index_memo_entry *candidate =
+			&ctx->index_memo->entries[(start + i) & (M2_INDEX_MEMO_SLOTS - 1u)];
+		if (!candidate->key || candidate->key == key) {
+			target = candidate;
+			break;
+		}
+	}
+	if (!target) {
+		const uint32_t victim = (hash >> 12) & (M2_INDEX_MEMO_PROBES - 1u);
+		target = &ctx->index_memo->entries[(start + victim) & (M2_INDEX_MEMO_SLOTS - 1u)];
+	}
+#else
 	struct m2_index_memo_entry *set = ctx->index_memo->sets[hash & (M2_INDEX_MEMO_SETS - 1u)];
-	struct m2_index_memo_entry *empty = NULL;
 	for (unsigned i = 0; i < M2_INDEX_MEMO_WAYS; ++i) {
 		if (set[i].key == key) {
-			set[i].index = index;
-			return;
+			target = &set[i];
+			break;
 		}
-		if (!set[i].key && !empty)
-			empty = &set[i];
+		if (!set[i].key && !target)
+			target = &set[i];
 	}
-	if (!empty)
-		empty = &set[(hash >> 10) & (M2_INDEX_MEMO_WAYS - 1u)];
-	empty->index = index;
-	empty->key = key;
+	if (!target)
+		target = &set[(hash >> 10) & (M2_INDEX_MEMO_WAYS - 1u)];
+#endif
+	target->index = index;
+	target->key = key;
 }
 #endif
 

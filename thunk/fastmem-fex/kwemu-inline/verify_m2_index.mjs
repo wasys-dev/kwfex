@@ -4,8 +4,9 @@ import { readFileSync } from 'node:fs';
 
 const identities = [];
 const hostCounters = {};
+const timings = {};
 let provider;
-for (const arm of ['stock', 'paged', 'memo']) {
+for (const arm of ['stock', 'paged', 'memo', 'probe']) {
   const log = readFileSync('results/bench-ft-index-' + arm + '.log', 'utf8');
   assert.deepEqual([...log.matchAll(/kernel exited: halt \(code ([^)]+)\)/g)].map(m => m[1]), ['0'],
     arm + ': halt');
@@ -18,7 +19,8 @@ for (const arm of ['stock', 'paged', 'memo']) {
   };
   const result = one('KWFEX_FT_INDEX', /KWFEX_FT_INDEX (\{[^\r\n]*\})/);
   assert.deepEqual(Object.keys(result).sort(),
-    ['indexHash', 'mixedHash', 'switchHash', 'missing', 'indexNs', 'mixedNs'].sort(), arm + ': fields');
+    ['indexHash', 'mixedHash', 'switchHash', 'missing', 'indexNs', 'mixedNs', 'inheritedIndex'].sort(), arm + ': fields');
+  assert.equal(result.inheritedIndex, arm === 'stock' ? 'visible' : 'rejected', arm + ': inherited face');
   const identity = {};
   for (const key of ['indexHash', 'mixedHash', 'switchHash']) {
     assert.match(result[key], /^[a-f0-9]{16}$/, arm + ': ' + key);
@@ -34,6 +36,7 @@ for (const arm of ['stock', 'paged', 'memo']) {
     assert(result[key].every(n => Number.isSafeInteger(n) && n > 0), arm + ': ' + key + ' values');
   }
   const median = values => [...values].sort((a, b) => a - b)[2];
+  timings[arm] = { index: median(result.indexNs), mixed: median(result.mixedNs) };
   let h = null;
   if (arm === 'stock') {
     assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES/);
@@ -76,13 +79,21 @@ for (const arm of ['stock', 'paged', 'memo']) {
   }
   console.log(JSON.stringify({ scope: 'UP64 Linux x86-64 FreeType index', arm, halts: 1, codePoints: 2048, result,
     moduleSha256: h ? provider : null,
-    indexMedianNs: median(result.indexNs), mixedMedianNs: median(result.mixedNs),
+    indexMedianNs: timings[arm].index, mixedMedianNs: timings[arm].mixed,
     charIndexQueries: h?.charIndexQueries ?? null, charmapPages: h?.charmapPages ?? null,
     resumedFaults: h?.resumedAttempts ?? null }));
 }
 
-const saved = hostCounters.paged.charIndexQueries - hostCounters.memo.charIndexQueries;
-assert(saved >= 2048, 'memo must avoid at least 2048 scalar index queries versus paged');
-console.log(JSON.stringify({ scope: 'UP64 FreeType index query reduction', scalarQueriesSaved: saved,
-  pagedCharIndexQueries: hostCounters.paged.charIndexQueries, memoCharIndexQueries: hostCounters.memo.charIndexQueries,
-  pagedCharmapPages: hostCounters.paged.charmapPages, memoCharmapPages: hostCounters.memo.charmapPages }));
+for (const arm of ['memo', 'probe']) {
+  const saved = hostCounters.paged.charIndexQueries - hostCounters[arm].charIndexQueries;
+  assert(saved >= 2048, arm + ' must avoid at least 2048 scalar index queries versus paged');
+  console.log(JSON.stringify({ scope: 'UP64 FreeType index query reduction', baseline: 'paged', arm,
+    scalarQueriesSaved: saved, baselineCharIndexQueries: hostCounters.paged.charIndexQueries,
+    charIndexQueries: hostCounters[arm].charIndexQueries, baselineCharmapPages: hostCounters.paged.charmapPages,
+    charmapPages: hostCounters[arm].charmapPages }));
+}
+for (const [baseline, arm] of [['paged', 'memo'], ['paged', 'probe'], ['memo', 'probe']]) {
+  console.log(JSON.stringify({ scope: 'UP64 FreeType index median difference', baseline, arm,
+    indexDeltaNs: timings[arm].index - timings[baseline].index,
+    mixedDeltaNs: timings[arm].mixed - timings[baseline].mixed }));
+}

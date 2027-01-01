@@ -4,12 +4,16 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 enum { COUNT = 2048, MIX_STEP = 701, ROUNDS = 5 };
 _Static_assert(!(COUNT & (COUNT - 1)) && (MIX_STEP & 1), "full permutation");
@@ -135,6 +139,33 @@ static int check_switch(FT_Face face, const FT_ULong codes[COUNT], const FT_UInt
 	return 1;
 }
 
+/* Observe the inherited face after fork, without changing the parent's face.
+ * Use distinct exit codes so a rejected lookup cannot be confused with an
+ * unexpected glyph, a signal, or a failed wait. */
+static const char *check_inherited(FT_Face face, const FT_ULong codes[COUNT],
+				   const FT_UInt reference[COUNT])
+{
+	enum { VISIBLE = 41, REJECTED = 42, UNEXPECTED = 43 };
+	const unsigned index = 33; /* U+0041, known present in DejaVu Sans. */
+	const FT_UInt expected = reference[index];
+	if (!expected || FT_Get_Char_Index(face, codes[index]) != expected ||
+	    FT_Get_Char_Index(face, codes[index]) != expected) return NULL;
+	pid_t child = fork();
+	if (child < 0) return NULL;
+	if (!child) {
+		FT_UInt glyph = FT_Get_Char_Index(face, codes[index]);
+		_exit(glyph == expected ? VISIBLE : glyph == 0 ? REJECTED : UNEXPECTED);
+	}
+	int status;
+	pid_t waited;
+	do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+	if (waited != child || !WIFEXITED(status) ||
+	    FT_Get_Char_Index(face, codes[index]) != expected) return NULL;
+	if (WEXITSTATUS(status) == VISIBLE) return "visible";
+	if (WEXITSTATUS(status) == REJECTED) return "rejected";
+	return NULL;
+}
+
 static void print_samples(const uint64_t samples[ROUNDS])
 {
 	putchar('[');
@@ -153,6 +184,7 @@ int main(void)
 	unsigned missing = 0;
 	const char *stage = "scope";
 	const char *scoped = getenv("KWFEX_FT_SCOPED");
+	const char *inherited = NULL;
 	int ok = 0;
 	if (!scoped || strcmp(scoped, "1")) goto done;
 	stage = "codes";
@@ -169,6 +201,9 @@ int main(void)
 	if (!measure(face, codes, reference, &mixed_hash, mixed_ns, &missing, 1)) goto done;
 	stage = "switch";
 	if (!check_switch(face, codes, reference, &switch_hash)) goto done;
+	stage = "inherited";
+	inherited = check_inherited(face, codes, reference);
+	if (!inherited) goto done;
 	ok = 1;
 done:
 	if (face && FT_Done_Face(face)) { stage = "done_face"; ok = 0; }
@@ -183,6 +218,6 @@ done:
 	print_samples(index_ns);
 	printf(",\"mixedNs\":");
 	print_samples(mixed_ns);
-	puts("}");
+	printf(",\"inheritedIndex\":\"%s\"}\n", inherited);
 	return 0;
 }
