@@ -11,7 +11,7 @@ const median = values => [...values].sort((a, b) => a - b)[2];
 let reference, moduleSha256;
 
 function readArm(dir, name) {
-  const path = join(dir, name + '.log');
+  const path = name === 'stock' ? join(dir, 'stock.log') : join(dir, name, 'thunk.log');
   const log = readFileSync(path, 'utf8');
   assert.doesNotMatch(log, /KWFEX_WINE_FONT_(PE_ERROR|DSO_NOT_LOADED)|KWFEX_WINE_INDEX_ERROR|KWFEX_M2_FREETYPE_(FAIL|TRANSFORM_ERROR|UNLOAD_ERROR)/);
   function one(marker, pattern) {
@@ -56,8 +56,7 @@ function readArm(dir, name) {
     assert.equal(active[0].module, moduleSha256, path + ': provider changed between arms');
     assert(summaries.every(s => s.module === active[0].module), path + ': module mismatch');
     const { dispatches, charIndexQueries, charmapPages } = active[0].h;
-    if (name === 'thunk') assert(charIndexQueries > 0, path + ': missing scalar index queries');
-    if (name === 'paged' || name === 'memo') assert(charmapPages > 0, path + ': missing paged charmap reads');
+    assert(charmapPages > 0, path + ': missing paged charmap reads');
     host = { dispatches, charIndexQueries, charmapPages };
   }
   return { indexNs, mixedNs, indexMedianNs: median(indexNs), mixedMedianNs: median(mixedNs), wallNs, host };
@@ -65,17 +64,23 @@ function readArm(dir, name) {
 
 function ratios(arms, metric) {
   const ns = name => arms[name][metric];
-  return { stockOverScalar: ns('stock') / ns('scalar'), stockOverPaged: ns('stock') / ns('paged'),
-    stockOverMemo: ns('stock') / ns('memo'), scalarOverPaged: ns('scalar') / ns('paged'),
-    scalarOverMemo: ns('scalar') / ns('memo'), pagedOverMemo: ns('paged') / ns('memo') };
+  return { stockOverPaged: ns('stock') / ns('paged'), stockOverMemo: ns('stock') / ns('memo'),
+    stockOverProbe: ns('stock') / ns('probe'), pagedOverMemo: ns('paged') / ns('memo'),
+    pagedOverProbe: ns('paged') / ns('probe'), memoOverProbe: ns('memo') / ns('probe') };
+}
+function hostDifference(arms, first, second) {
+  return Object.fromEntries(['dispatches', 'charIndexQueries', 'charmapPages']
+    .map(key => [key, arms[first].host[key] - arms[second].host[key]]));
 }
 const groups = Object.fromEntries(dirs.map((dir, i) => {
-  const order = i ? ['memo', 'paged', 'thunk', 'stock'] : ['stock', 'thunk', 'paged', 'memo'];
-  const arms = Object.fromEntries(order.map(name => [name === 'thunk' ? 'scalar' : name, readArm(dir, name)]));
-  const pagedMinusMemo = Object.fromEntries(['dispatches', 'charIndexQueries', 'charmapPages']
-    .map(key => [key, arms.paged.host[key] - arms.memo.host[key]]));
+  const order = i ? ['probe', 'memo', 'paged', 'stock'] : ['stock', 'paged', 'memo', 'probe'];
+  const arms = Object.fromEntries(order.map(name => [name, readArm(dir, name)]));
+  const pagedMinusMemo = hostDifference(arms, 'paged', 'memo');
+  const pagedMinusProbe = hostDifference(arms, 'paged', 'probe');
   assert(pagedMinusMemo.charIndexQueries >= 2048, 'memo did not eliminate one full round of scalar queries');
-  return [i ? 'BA' : 'AB', { order, arms, pagedMinusMemo, ratios: {
+  assert(pagedMinusProbe.charIndexQueries >= 2048, 'probe did not eliminate one full round of scalar queries');
+  return [i ? 'BA' : 'AB', { order, arms, hostDifferences: { pagedMinusMemo, pagedMinusProbe,
+    memoMinusProbe: hostDifference(arms, 'memo', 'probe') }, ratios: {
     ordered: ratios(arms, 'indexMedianNs'), mixed: ratios(arms, 'mixedMedianNs'), wall: ratios(arms, 'wallNs'),
   } }];
 }));

@@ -43,24 +43,19 @@ if [[ ${KWFEX_FONT_INDICES:-0} == 1 ]]; then
     exit 1
   fi
   for order in ab ba; do
-    variants=(stock thunk paged memo)
-    if [[ "$order" == ba ]]; then variants=(memo paged thunk stock); fi
+    variants=(stock paged memo probe)
+    if [[ "$order" == ba ]]; then variants=(probe memo paged stock); fi
     out="results/indices/$order"
     for variant in "${variants[@]}"; do
-      if [[ "$variant" == paged || "$variant" == memo ]]; then
-        run_arm thunk "$out/$variant" 0 "$variant" || failed=1
-        cp "$out/$variant/thunk.log" "$out/$variant.log" || failed=1
+      if [[ "$variant" == stock ]]; then
+        run_arm stock "$out" 0 || failed=1
       else
-        run_arm "$variant" "$out" 0 || failed=1
+        # Keep the log next to the VM exit record checked by verify_wine_font.
+        run_arm thunk "$out/$variant" 0 "$variant" || failed=1
       fi
     done
-    for variant in thunk paged memo; do
-      if [[ "$variant" == thunk ]]; then
-        log="$out/thunk.log" report="$out/report.json"
-      else
-        log="$out/$variant/thunk.log" report="$out/$variant-report.json"
-      fi
-      if ! node "$tools/verify_wine_font.mjs" "$out/stock.log" "$log" | tee "$report"; then
+    for variant in paged memo probe; do
+      if ! node "$tools/verify_wine_font.mjs" "$out/stock.log" "$out/$variant/thunk.log" | tee "$out/$variant-report.json"; then
         failed=1
       fi
     done
