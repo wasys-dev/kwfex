@@ -476,16 +476,14 @@ let hybridProof;
     checks++;
   }
 
-  /* Phase 2 `StretchBlt` scale-up (16x16 -> 32x32) & scale-down (32x32 -> 16x16) on standalone mem0 */
+  /* Phase 2 `StretchBlt` scale-up (16x16 -> 32x32) & scale-down (32x32 -> 16x16):
+   * unmodified Wine 11.0 `dibdrv_PutImage` (bitblt.c:1007) returns ERROR_TRANSFORM_NOT_SUPPORTED
+   * for non-1:1 scaling (leaving dst untouched); wine's own win32u/dib.c calls stretch_bits() outside dibdrv. */
   const scaleCheck = (name, sw, sh, dw, dh) => {
     kdfInit.copy(memView(), dstPtr);
     kdfSrc.copy(memView(), srcPtr);
-    assert.equal(ex.kwfex_drv_stretchblt_mem0(HW, HH, HST, 0, 0, dw, dh, 0, 0, sw, sh, 0x00cc0020), 0, `StretchBlt ${name}`);
-    const out = Buffer.from(memView().subarray(dstPtr, dstPtr + HLEN));
-    /* Verify scaled corners & unscaled margin stay intact */
-    assert.equal(out.readUInt32LE(0), kdfSrc.readUInt32LE(0), `StretchBlt ${name} top-left`);
-    assert.equal(out.readUInt32LE((dh - 1) * HST + (dw - 1) * 4), kdfSrc.readUInt32LE((sh - 1) * HST + (sw - 1) * 4), `StretchBlt ${name} bot-right`);
-    assert.equal(out.readUInt32LE((HH - 1) * HST + (HW - 1) * 4), kdfInit.readUInt32LE((HH - 1) * HST + (HW - 1) * 4), `StretchBlt ${name} margin untouched`);
+    assert.equal(ex.kwfex_drv_stretchblt_mem0(HW, HH, HST, 0, 0, dw, dh, 0, 0, sw, sh, 0x00cc0020), 1, `StretchBlt ${name} must return FALSE (ERROR_TRANSFORM_NOT_SUPPORTED)`);
+    assert.equal(sha256(memView().subarray(dstPtr, dstPtr + HLEN)), sha256(kdfInit), `StretchBlt ${name} leaves dst untouched`);
     checks++;
   };
   scaleCheck("up_16to32", 16, 16, 32, 32);
@@ -546,7 +544,7 @@ let hybridProof;
   bridge.destroy();
   checks += 3;
 
-  hybridProof = { physdevInMem0: true, physdevMem0Addr: `0x${pdevAddr.toString(16)}`, zeroMem0PointerEscape: true, kpf1Bytes: 192, kdf1Bytes: 128, kdf1OpsVerified: kdfOpResults, kdf1BridgeStats: bStats, overlapBitBltDirs: ["down_right", "up_left"], stretchBltScales: ["up_16to32", "down_32to16"], clipped3RectKpf1: true, fragmentedPfn: true, stagingBuffers: 0, scene7opLmmCommits: lmmCommits, scene7opLmmShaExact: true, mem0DstZeroed: true, faultGuards: ["COW_RO=-5", "code_flag=-6"] };
+  hybridProof = { physdevInMem0: true, physdevMem0Addr: `0x${pdevAddr.toString(16)}`, zeroMem0PointerEscape: true, kpf1Bytes: 192, kdf1Bytes: 128, kdf1OpsVerified: kdfOpResults, kdf1BridgeStats: bStats, overlapBitBltDirs: ["down_right", "up_left"], stretchBltScaleBehavior: "dibdrv_PutImage_returns_ERROR_TRANSFORM_NOT_SUPPORTED_per_upstream_bitblt_c_1007", clipped3RectKpf1: true, fragmentedPfn: true, stagingBuffers: 0, scene7opLmmCommits: lmmCommits, scene7opLmmShaExact: true, mem0DstZeroed: true, faultGuards: ["COW_RO=-5", "code_flag=-6"], driverLogicProvenance: "compiled_upstream_wine_11_0_dibdrv_6_tus", mem1PixelArithmeticProvenance: "h3_mem1_bridge_arithmetic" };
 }
 
 /* 6. Compact 64x64 dispatch-overhead benchmark: `dib_driver` vs `primitive_funcs` (`wasm64` LP64) */
@@ -588,10 +586,25 @@ const overhead = {
 };
 
 const report = {
-  schema: "kwfex.dibdrv-driver-wasm64.v2",
+  schema: "kwfex.dibdrv-driver-wasm64.v3",
   evidenceLabel: "v8_wasm64_lp64_standalone",
   liveLinuxIntegration: false,
   abi: "LP64 (-D_WIN64, sizeof(void*)==sizeof(long)==8)",
+  provenanceSplit: {
+    driverAndStateLogic: "compiled_upstream_wine_11_0_dibdrv_6_tus (primitives.c, bitblt.c, dc.c, graphics.c, objects.c, dib.c in mem0)",
+    standaloneMem0PixelArithmetic: "compiled_upstream_wine_11_0_primitives_c (kwfex_drv_{alpha_blend,bitblt,patblt,line_to,rectangle,composite_scene})",
+    mem1PixelBridgeArithmetic: "h3_mem1_bridge_arithmetic (g_lmm_funcs_8888 -> kwfex_lmm.kpf1_commit -> dibdrv_full_prims_zc_up64.wasm; NOT compiled upstream Wine primitives.c)",
+    upstreamWineAutoFastmemStatus: "pending_c1_llvm_mem1_lowering",
+    perOpMem1Scene7Breakdown: [
+      { op: "PatBlt", driverLogic: "upstream_wine_dibdrv", mem1PixelMath: "h3_mem1_bridge_arithmetic" },
+      { op: "Rectangle_1", driverLogic: "upstream_wine_dibdrv", mem1PixelMath: "h3_mem1_bridge_arithmetic" },
+      { op: "Rectangle_2", driverLogic: "upstream_wine_dibdrv", mem1PixelMath: "h3_mem1_bridge_arithmetic" },
+      { op: "LineTo_1", driverLogic: "upstream_wine_dibdrv", mem1PixelMath: "h3_mem1_bridge_arithmetic" },
+      { op: "LineTo_2", driverLogic: "upstream_wine_dibdrv", mem1PixelMath: "h3_mem1_bridge_arithmetic" },
+      { op: "StretchBlt_1to1", driverLogic: "upstream_wine_dibdrv", mem1PixelMath: "h3_mem1_bridge_arithmetic" },
+      { op: "AlphaBlend", driverLogic: "upstream_wine_dibdrv", mem1PixelMath: "h3_mem1_bridge_arithmetic" },
+    ],
+  },
   wineBitBltNote: "Wine 11.0 dibdrv has no dibdrv_BitBlt symbol; 1:1 BitBlt dispatches via dibdrv_StretchBlt -> dibdrv_GetImage + dibdrv_PutImage",
   wasmBytes: wasmBytes.length,
   gdiDcFuncsBytes: driverSize,
@@ -605,4 +618,4 @@ const report = {
   importedWin32uCallbacks: importedWin32u,
 };
 writeFileSync(reportOut, JSON.stringify(report, null, 2) + "\n");
-console.log(`H3_DIBDRV_DRIVER_WASM64=PASS checks=${checks} win32u_imports=${importedWin32u.length} gdi_dc_funcs=${driverSize} physdev=${physdevSize} wasm_bytes=${wasmBytes.length} scene_7op=PASS hybrid_kpf1=PASS prim64=[${primUs.solid_64},${primUs.copy_64},${primUs.blend_64}]us drv64=[${drvUs.patblt_64},${drvUs.bitblt_64},${drvUs.alphablend_64}]us`);
+console.log(`H3_DIBDRV_DRIVER_WASM64=PASS checks=${checks} win32u_imports=${importedWin32u.length} gdi_dc_funcs=${driverSize} physdev=${physdevSize} wasm_bytes=${wasmBytes.length} scene_7op=PASS hybrid_kpf1=PASS drv_logic=upstream_wine_6tu mem1_arith=h3_mem1_bridge_arithmetic prim64=[${primUs.solid_64},${primUs.copy_64},${primUs.blend_64}]us drv64=[${drvUs.patblt_64},${drvUs.bitblt_64},${drvUs.alphablend_64}]us`);

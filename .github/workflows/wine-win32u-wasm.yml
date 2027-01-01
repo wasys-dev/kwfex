@@ -737,6 +737,18 @@ jobs:
           cp "$OUT/emit-report-dibdrv-zc-up64-c2.json" "$BUNDLE/"
           cp "$OUT/emit-report-dibdrv-zc-up32-c2.json" "$BUNDLE/"
           cp "$OUT/dibdrv-full-prims-fastmem.json" "$BUNDLE/"
+          cat > "$BUNDLE/PROVENANCE.json" <<'JSON'
+          {
+            "schema": "kwfex.h3-kpf1-live-bundle-provenance.v1",
+            "id": "M1-PROVENANCE-0101-1347",
+            "bundle": "kwfex-h3-dibdrv-kpf1-live-bundle",
+            "wasm_files": ["dibdrv_full_prims_zc_up64.wasm", "dibdrv_full_prims_zc_up32.wasm"],
+            "linked_object": "dibdrv_zc.o (dibdrv_full_prims_fastmem.c)",
+            "arithmetic_provenance": "h3_mem1_bridge_arithmetic",
+            "compiled_upstream_wine_primitives_c": false,
+            "note": "zc_solid_*, zc_copy_*, and zc_blend_8888_px are H3 mem1 bridge arithmetic (NOT compiled upstream Wine primitives.c). blend_32/555/565 use verbatim extracted Wine helpers. Compiled upstream Wine primitives.c -> mem1 zero-copy awaits C1 LLVM auto-FastMem lowering."
+          }
+          JSON
           (cd "$BUNDLE" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
           ls -la "$BUNDLE"
 
@@ -1071,10 +1083,11 @@ jobs:
               extra = (
                   anchor + "\n"
                   "W32KAPI void window_surface_add_app_paint_rect( struct window_surface *surface, const RECT *rect );\n"
-                  "W32KAPI void window_surface_add_gdi_over_paint_rect( struct window_surface *surface, const RECT *rect );"
+                  "W32KAPI void window_surface_add_gdi_over_paint_rect( struct window_surface *surface, const RECT *rect );\n"
+                  "W32KAPI void window_surface_add_self_paint_rect( struct window_surface *surface, const RECT *rect );"
               )
               p.write_text(txt.replace(anchor, extra, 1))
-              print("GE_GDI_DRIVER_HEADER_SHIM=APPLIED (2 Proton decls)")
+              print("GE_GDI_DRIVER_HEADER_SHIM=APPLIED (3 Proton decls)")
           else:
               print("GE_GDI_DRIVER_HEADER_SHIM=ALREADY_PRESENT")
           PY

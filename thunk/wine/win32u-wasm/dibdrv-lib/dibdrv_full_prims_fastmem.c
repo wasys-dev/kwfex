@@ -3,6 +3,16 @@
  * Zero-copy Linux-MM FastMem bridge for Wine 11.0 `dibdrv` `primitive_funcs`
  * (eliminating `static uint8_t g_fp_src[] / g_fp_dst[]` private staging copies!).
  *
+ * PROVENANCE (`M1-PROVENANCE-0101-1347`):
+ *   - Multi-memory C2 (`dibdrv_full_prims_zc_{up64,up32}.wasm`) links `dibdrv_zc.o`
+ *     alone (`arithmetic_provenance = h3_mem1_bridge_arithmetic`): `zc_solid_*`,
+ *     `zc_copy_*`, and `zc_blend_8888_px` are H3 bridge `mem1` pixel arithmetic,
+ *     NOT compiled upstream Wine `primitives.c` `funcs_8888.*`.
+ *   - `zc_blend_{32,555,565}` invoke verbatim extracted `blend_rgb` / `get_field`
+ *     / `rgb_to_pixel_masks` helpers (`wine_dib_blend_subset.inc`).
+ *   - Compiled unmodified upstream Wine `primitives.c` -> `mem1` zero-copy awaits
+ *     C1 LLVM auto-FastMem lowering (or single-memory mode below).
+ *
  * Strictly honest architectural split:
  *   1. Multi-memory C2 (`mem0` private, `mem1` = `kwfex_guestva_backing.mem`):
  *      `kwfex_dib_zc_solid_8888` and `kwfex_dib_zc_copy_8888` validate GuestVA

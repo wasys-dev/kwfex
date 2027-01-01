@@ -597,13 +597,17 @@ function runVariant(wasmPath, isMem64, label) {
 const up64 = runVariant(up64Path, true, "UP64");
 const up32 = runVariant(up32Path, false, "UP32");
 const report = {
-  schema: "kwfex.dibdrv-full-prims-fastmem.v1",
+  schema: "kwfex.dibdrv-full-prims-fastmem.v2",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
   liveWineDibsFragmented5of5: true,
   m1LiveRoute: "multi_mem_c2_mem1_page_slice",
+  arithmeticProvenance: "h3_mem1_bridge_arithmetic",
+  compiledUpstreamWinePrimitivesC: false,
+  upstreamWineAutoFastmemStatus: "pending_c1_llvm_mem1_lowering",
+  blend8888Provenance: "h3_mem1_bridge_arithmetic (zc_blend_8888_px; NOT compiled upstream Wine primitives.c)",
   multiMemZeroCopyForUnmodifiedPrimitivesC: "requires_llvm_mem1_lowering_or_shared_single_mem",
   variants: { UP64: up64, UP32: up32 },
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
-console.log(`H3_DIBDRV_FASTMEM_ZC=PASS checks=${up64.checks + up32.checks} imports=13 staging=0`);
+console.log(`H3_DIBDRV_FASTMEM_ZC=PASS checks=${up64.checks + up32.checks} imports=13 staging=0 provenance=h3_mem1_bridge_arithmetic`);

@@ -179,6 +179,8 @@ export function createKdf1DriverBridge({
       return {
         gdiDcFuncsBytes: driverSize,
         dibdrvPhysdevBytes: physdevSize,
+        driverLogicProvenance: "compiled_upstream_wine_11_0_dibdrv_6_tus",
+        mem1ArithmeticProvenance: "h3_mem1_bridge_arithmetic",
         importedWin32uCount: importedWin32uCallbacks.length,
         importedWin32uCallbacks: [...importedWin32uCallbacks],
         mem0DstPtr: dstPtr,
