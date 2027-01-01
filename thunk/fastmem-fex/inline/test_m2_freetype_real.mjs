@@ -506,12 +506,25 @@ if (w64Path) {
   const w64Mod = new WebAssembly.Module(rawW64);
   const w64Imports = WebAssembly.Module.imports(w64Mod);
   const lmm = new Map();
-  const backBuf = new Uint8Array(2 * 1024 * 1024);
+  const roPages = new Set();
+  const backBuf = new Uint8Array(4 * 1024 * 1024);
   let nextOff = 0n;
   const ensurePage = (va) => {
     const pva = BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK;
     if (!lmm.has(pva)) { lmm.set(pva, nextOff); nextOff += 4096n; }
     return lmm.get(pva);
+  };
+  const checkSpanWritable = (va, len) => {
+    const start = BigInt.asUintN(64, BigInt(va));
+    const n = Math.max(0, Number(len));
+    if (n === 0) return 0;
+    const end = start + BigInt(n);
+    let p = start & ~PAGE_MASK;
+    while (p < end) {
+      if (roPages.has(p)) return -5;
+      p += 4096n;
+    }
+    return 0;
   };
   const mapRange = (va, len) => {
     const n = Math.ceil(len / 4096);
@@ -536,7 +549,7 @@ if (w64Path) {
   const stubImp = {
     kwfex_guestva_raw: {
       preflight_read_span: () => 0,
-      preflight_write_span: () => 0,
+      preflight_write_span: (va, len) => checkSpanWritable(va, len),
       page_slice_read_span: (va, maxB, outOffPtr) => {
         w64Reads++;
         const cur = BigInt.asUintN(64, BigInt(va));
@@ -559,8 +572,9 @@ if (w64Path) {
         return span;
       },
       page_slice_write_span: (va, maxB, outOffPtr) => {
-        w64Writes++;
         const cur = BigInt.asUintN(64, BigInt(va));
+        if (roPages.has(cur & ~PAGE_MASK)) return -5;
+        w64Writes++;
         const off = ensurePage(cur & ~PAGE_MASK) + (cur & PAGE_MASK);
         new DataView(w64Inst.exports.memory.buffer).setBigUint64(Number(outOffPtr), off, true);
         return Math.min(Number(maxB), 4096 - Number(cur & PAGE_MASK));
@@ -606,6 +620,124 @@ if (w64Path) {
   const warm64Writes = w64Writes - w1;
   ok(coldFaceReads > 0 && coldFaceReads <= 24 && warm64Reads === 0 && warm64Writes > 0,
     `coldFaceReads=${coldFaceReads} (coalesced 64K spans vs 191@4K) warm64Reads=${warm64Reads} warm64Writes=${warm64Writes}`);
+
+  /* Sequential multi-glyph read-only slot->bitmap + metrics + COW-RO -5 test
+   * on the SAME face_va/slot_va WITHOUT calling m2r_publish_full_x86_slot again! */
+  let seq64Bytes = 0;
+  if (oracle.abi_x86_64 && oracle.abi_x86_64.off_slot_bitmap !== undefined) {
+    const abi = oracle.abi_x86_64;
+    const bmBase = abi.off_slot_bitmap;
+    const VA_SEQ = 0x80_a800_0000n;
+    const SEQ_CAP = 262144;
+    mapRange(VA_SEQ, SEQ_CAP);
+    const inSeq = (va) => va >= VA_SEQ && va < VA_SEQ + BigInt(SEQ_CAP);
+    const oracleByCode = new Map(oracle.glyphs.map((g) => [g.code, g]));
+    const readSlotBmp = (slotVa) => {
+      const s = Buffer.from(readFn(slotVa, abi.sizeof_FT_GlyphSlotRec));
+      return {
+        raw: s,
+        rows: s.readUInt32LE(bmBase + abi.off_bitmap_rows),
+        width: s.readUInt32LE(bmBase + abi.off_bitmap_width),
+        pitch: s.readInt32LE(bmBase + abi.off_bitmap_pitch),
+        buffer: s.readBigUInt64LE(bmBase + abi.off_bitmap_buffer),
+        num_grays: s.readUInt16LE(bmBase + abi.off_bitmap_num_grays),
+        pixel_mode: s.readUInt8(bmBase + abi.off_bitmap_pixel_mode),
+        palette_mode: s.readUInt8(bmBase + abi.off_bitmap_palette_mode),
+        palette: s.readBigUInt64LE(bmBase + abi.off_bitmap_palette),
+        bitmap_left: s.readInt32LE(abi.off_slot_bitmap_left),
+        bitmap_top: s.readInt32LE(abi.off_slot_bitmap_top),
+        mWidth: Number(s.readBigInt64LE(abi.off_slot_metrics + abi.off_metrics_width)),
+        mHeight: Number(s.readBigInt64LE(abi.off_slot_metrics + abi.off_metrics_height)),
+        mHoriAdv: Number(s.readBigInt64LE(abi.off_slot_metrics + abi.off_metrics_horiAdvance)),
+      };
+    };
+
+    /* 1. Publish initial full slot ONCE for 'A' (65) */
+    ok(w64Ex.m2r_publish_full_x86_slot(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 200n, VA_C + 208n) === 0,
+      "wasm64 seq initial publish_full_x86_slot('A') ok");
+    const seqSlotVa = Buffer.from(readFn(VA_C + 208n, 8)).readBigUInt64LE(0);
+    ok(inSeq(seqSlotVa), "wasm64 seq slot_va inside seq arena");
+    const slA = readSlotBmp(seqSlotVa);
+    const lenA = slA.rows * Math.abs(slA.pitch);
+    const bmpSnapA = Buffer.from(readFn(slA.buffer, lenA));
+
+    /* 2. Flip slot_va page COW-RO (-5) right before glyph #2 ('g'):
+     *    0 guest writes, slot_va & glyph #1 bitmap buffer 100% intact! */
+    const gG = oracleByCode.get(103);
+    const slotPage = seqSlotVa & ~PAGE_MASK;
+    roPages.add(slotPage);
+    const writesBeforeRo = w64Writes;
+    ok(w64Ex.m2r_render_glyph_publish(fH2, oracle.pixel_size, gG.code, VA_SEQ, SEQ_CAP, VA_C + 240n) === -5,
+      "wasm64 seq COW-RO slot_va page aborted with -5");
+    ok(w64Writes === writesBeforeRo, "wasm64 seq COW-RO slot_va performed 0 guest writes");
+    ok(Buffer.from(readFn(seqSlotVa, abi.sizeof_FT_GlyphSlotRec)).equals(slA.raw),
+      "wasm64 seq COW-RO slot_va 0 bytes mutated (glyph 'A' intact)");
+    ok(Buffer.from(readFn(slA.buffer, lenA)).equals(bmpSnapA),
+      "wasm64 seq COW-RO bitmap buffer 0 bytes mutated (glyph 'A' intact)");
+    roPages.delete(slotPage);
+
+    /* Idempotent retry after unprotecting succeeds with exact glyph 'g' SHA-256! */
+    ok(w64Ex.m2r_render_glyph_publish(fH2, oracle.pixel_size, gG.code, VA_SEQ, SEQ_CAP, VA_C + 240n) === 0,
+      "wasm64 seq COW-RO retry render('g') ok");
+    const slGRetry = readSlotBmp(seqSlotVa);
+    const expG = Buffer.from(gG.bitmap.hex, "hex");
+    ok(slGRetry.palette === 0n && inSeq(slGRetry.buffer) &&
+       slGRetry.rows === gG.bitmap.rows && slGRetry.width === gG.bitmap.width &&
+       slGRetry.pitch === gG.bitmap.pitch && slGRetry.num_grays === gG.bitmap.num_grays &&
+       slGRetry.pixel_mode === gG.bitmap.pixel_mode &&
+       slGRetry.bitmap_left === gG.bitmap.bitmap_left && slGRetry.bitmap_top === gG.bitmap.bitmap_top &&
+       slGRetry.mWidth === gG.metrics.width && slGRetry.mHeight === gG.metrics.height &&
+       slGRetry.mHoriAdv === gG.metrics.horiAdvance &&
+       createHash("sha256").update(readFn(slGRetry.buffer, expG.length)).digest("hex") ===
+         createHash("sha256").update(expG).digest("hex"),
+      "wasm64 seq COW-RO retry read-only slot->bitmap & metrics match 'g' exact");
+
+    /* 3. Sequential ['A','B','W','g','@'] via load_char + render_glyph ONLY (no re-publish!) */
+    for (const code of [65, 66, 87, 103, 64]) {
+      ok(w64Ex.m2r_load_char_publish(fH2, oracle.pixel_size, code, VA_SEQ, SEQ_CAP, VA_C + 216n) === 0,
+        `wasm64 seq load_char(${code}) ok`);
+      ok(w64Ex.m2r_render_glyph_publish(fH2, oracle.pixel_size, code, VA_SEQ, SEQ_CAP, VA_C + 240n) === 0,
+        `wasm64 seq render_glyph(${code}) ok`);
+      const mb = Buffer.from(readFn(VA_C + 240n, 40));
+      const sl = readSlotBmp(seqSlotVa);
+      ok(sl.palette === 0n && sl.buffer === mb.readBigUInt64LE(24) &&
+         sl.width === mb.readUInt32LE(0) && sl.rows === mb.readUInt32LE(4) &&
+         sl.pitch === mb.readInt32LE(8) && sl.bitmap_left === mb.readInt32LE(12) &&
+         sl.bitmap_top === mb.readInt32LE(16) && sl.pixel_mode === mb.readUInt32LE(20),
+        `wasm64 seq read-only slot->bitmap synced with meta for code=${code}`);
+      const og = oracleByCode.get(code);
+      if (og) {
+        const expB = Buffer.from(og.bitmap.hex, "hex");
+        ok(sl.mWidth === og.metrics.width && sl.mHeight === og.metrics.height &&
+           sl.mHoriAdv === og.metrics.horiAdvance &&
+           sl.num_grays === og.bitmap.num_grays &&
+           createHash("sha256").update(readFn(sl.buffer, expB.length)).digest("hex") ===
+             createHash("sha256").update(expB).digest("hex"),
+          `wasm64 seq oracle exact match for '${og.char}'`);
+      }
+    }
+
+    /* 4. Full 64-glyph sequence (ASCII 32..95) on the SAME slot_va without re-publish! */
+    for (let code = 32; code < 96; code++) {
+      ok(w64Ex.m2r_load_char_publish(fH2, 32, code, VA_SEQ, SEQ_CAP, VA_C + 216n) === 0,
+        `wasm64 seq64 load(${code}) ok`);
+      ok(w64Ex.m2r_render_glyph_publish(fH2, 32, code, VA_SEQ, SEQ_CAP, VA_C + 240n) === 0,
+        `wasm64 seq64 render(${code}) ok`);
+      const mb = Buffer.from(readFn(VA_C + 240n, 40));
+      const mBufVa = mb.readBigUInt64LE(24);
+      const mByteLen = mb.readUInt32LE(32);
+      const sl = readSlotBmp(seqSlotVa);
+      ok(sl.palette === 0n && sl.buffer === mBufVa &&
+         (mByteLen === 0 ? sl.buffer === 0n : inSeq(sl.buffer)) &&
+         sl.width === mb.readUInt32LE(0) && sl.rows === mb.readUInt32LE(4) &&
+         sl.pitch === mb.readInt32LE(8) && sl.bitmap_left === mb.readInt32LE(12) &&
+         sl.bitmap_top === mb.readInt32LE(16) && sl.pixel_mode === mb.readUInt32LE(20),
+        `wasm64 seq64 read-only slot->bitmap exact for code=${code}`);
+      seq64Bytes += mByteLen;
+    }
+    ok(seq64Bytes === w64Res.benchBytes, `wasm64 seq64 bytes=${seq64Bytes} == benchBytes ${w64Res.benchBytes}`);
+  }
+
   ok(w64Ex.m2r_done_face(fH2) === 0, "wasm64 slice-count done_face ok");
   console.log(`M2_FT_SLICE_COSTS cold_face_read_slices_4k_baseline=191 cold_face_read_slices_64k_span=${coldFaceReads} warm_batch64_read_slices=${warm64Reads} warm_batch64_write_slices=${warm64Writes} writes_per_glyph=${(warm64Writes / 64).toFixed(2)}`);
   ok(w64Res.benchBytes === summary.up64.benchBytes,
