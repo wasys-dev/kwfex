@@ -320,6 +320,7 @@ const stats = {
   writeHits: 0n,
   slowFills: 0n,
   codeSlowWrites: 0n,
+  codePreflightRejects: 0,
   codeFlagWitnesses: 0,
   codeSlowWriteWitnesses: 0,
   codeFlagDirectWriteViolations: 0,
@@ -343,6 +344,8 @@ const realLibCounters = {
   tlbBaseQueries: 0,
   pageSliceHits: 0n,
   pageSliceMisses: 0n,
+  rawCodeSlowPathSignals: 0n,
+  codePreflightRejects: 0,
   wasmExecNs: 0n,
   dispatchWallNs: 0n,
 };
@@ -358,6 +361,8 @@ const genericMitCounters = {
   pageSliceHits: 0n,
   pageSliceMisses: 0n,
   codeSlowWrites: 0n,
+  rawCodeSlowPathSignals: 0n,
+  checkedWriteBytes: 0n,
   codeDirectWriteHits: 0n,
   wasmExecNs: 0n,
   dispatchWallNs: 0n,
@@ -922,8 +927,16 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
     let codeFlagSetAfter = null;
     let codeDirectWriteHits = null;
     let codeSlowWrites = null;
+    let rawCodeSlowPathSignals = null;
+    let codePageSliceHits = null;
+    let codePageSliceMisses = null;
+    let checkedWriteBytes = null;
     let codeDirectWriteHitsBefore = 0n;
-    let codeSlowWritesBefore = 0n;
+    let rawCodeSlowPathSignalsBefore = 0n;
+    let codePageSliceHitsBefore = 0n;
+    let codePageSliceMissesBefore = 0n;
+    let checkedWriteCallsBefore = 0n;
+    let checkedWriteBytesBefore = 0n;
     if (phase === 4) {
       const codeFlag = u64(active.layout.code_flag);
       codeBytesBefore = u64(kernel.kwfex_gva_load_u64_v1(cpu, outputVa));
@@ -937,7 +950,13 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
         `slot=${codeEntryBefore.slot} tag=0x${codeEntryBefore.tag.toString(16)} ` +
         `entryHex=${codeEntryBefore.entryHex} tlbValid=${codeEntryBefore.valid}`);
       codeDirectWriteHitsBefore = u64(body.exports.kwfex_inline_stats(1));
-      codeSlowWritesBefore = u64(body.exports.kwfex_inline_stats(3));
+      // Emitter stat 3 records a code-page guard signal, including a
+      // rejected page-slice attempt. It does not prove a checked store ran.
+      rawCodeSlowPathSignalsBefore = u64(body.exports.kwfex_inline_stats(3));
+      codePageSliceHitsBefore = u64(body.exports.kwfex_inline_stats(8));
+      codePageSliceMissesBefore = u64(body.exports.kwfex_inline_stats(9));
+      checkedWriteCallsBefore = u64(kernel.kwfex_gva_write_calls_v1());
+      checkedWriteBytesBefore = u64(kernel.kwfex_gva_write_bytes_v1());
     }
     const importsBefore = stats.guestAccessImports;
     const callbacksBefore = stats.tlbBindingCallbacks;
@@ -970,8 +989,16 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
       codeEntryAfter = inspectWriteTlbEntry(memory, outputVa);
       codeDirectWriteHits = u64(body.exports.kwfex_inline_stats(1)) -
         codeDirectWriteHitsBefore;
-      codeSlowWrites = u64(body.exports.kwfex_inline_stats(3)) -
-        codeSlowWritesBefore;
+      rawCodeSlowPathSignals = u64(body.exports.kwfex_inline_stats(3)) -
+        rawCodeSlowPathSignalsBefore;
+      codePageSliceHits = u64(body.exports.kwfex_inline_stats(8)) -
+        codePageSliceHitsBefore;
+      codePageSliceMisses = u64(body.exports.kwfex_inline_stats(9)) -
+        codePageSliceMissesBefore;
+      codeSlowWrites = u64(kernel.kwfex_gva_write_calls_v1()) -
+        checkedWriteCallsBefore;
+      checkedWriteBytes = u64(kernel.kwfex_gva_write_bytes_v1()) -
+        checkedWriteBytesBefore;
       const markedAfter = codeEntryAfter.valid &&
         (codeEntryAfter.tag & codeFlag) !== 0n &&
         (codeEntryAfter.tag & (codeFlag - 1n)) === (outputVa >> 12n);
@@ -979,6 +1006,9 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
       stats.codeFlagWitnesses++;
       stats.writeHits += codeDirectWriteHits;
       stats.codeSlowWrites += codeSlowWrites;
+      stats.codePreflightRejects += Number(rawCodeSlowPathSignals);
+      realLibCounters.rawCodeSlowPathSignals += rawCodeSlowPathSignals;
+      realLibCounters.codePreflightRejects += Number(rawCodeSlowPathSignals);
       if (codeDirectWriteHits !== 0n)
         stats.codeFlagDirectWriteViolations++;
       assert.notEqual(status, 0,
@@ -992,7 +1022,15 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
       assert.equal(codeDirectWriteHits, 0n,
         'real library no-mutation preflight took a direct write hit');
       assert.equal(codeSlowWrites, 0n,
-        'real library no-mutation preflight reached the checked write path');
+        'real library no-mutation preflight executed a checked write');
+      assert.equal(checkedWriteBytes, 0n,
+        'real library no-mutation preflight published checked write bytes');
+      assert.equal(rawCodeSlowPathSignals, 1n,
+        'real library code-page preflight did not record exactly one code-flag guard signal');
+      assert.equal(codePageSliceHits, 0n,
+        'real library no-mutation preflight acquired a writable page slice');
+      assert.equal(codePageSliceMisses, 1n,
+        'real library no-mutation preflight did not fail its page-slice lookup');
     }
     const pageSliceHits = u64(body.exports.kwfex_inline_stats(8));
     const pageSliceMisses = u64(body.exports.kwfex_inline_stats(9));
@@ -1028,6 +1066,11 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
       codeTagAfter: codeEntryAfter?.tag.toString(),
       codeDirectWriteHits: codeDirectWriteHits?.toString(),
       codeSlowWrites: codeSlowWrites?.toString(),
+      rawCodeSlowPathSignals: rawCodeSlowPathSignals?.toString(),
+      codePreflightRejects: phase === 4 ? Number(rawCodeSlowPathSignals) : undefined,
+      codePageSliceHits: codePageSliceHits?.toString(),
+      codePageSliceMisses: codePageSliceMisses?.toString(),
+      checkedWriteBytes: checkedWriteBytes?.toString(),
       operationWasmExecNs: (active.wasmExecNs).toString(),
       operationElapsedNs: (process.hrtime.bigint() - operationStarted).toString(),
       residentInstanceCreates: realLibCounters.residentInstanceCreates,
@@ -1046,6 +1089,8 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
       operationTlbBaseQueries: realLibCounters.tlbBaseQueries,
       pageSliceHits: realLibCounters.pageSliceHits.toString(),
       pageSliceMisses: realLibCounters.pageSliceMisses.toString(),
+      rawCodeSlowPathSignals: realLibCounters.rawCodeSlowPathSignals.toString(),
+      codePreflightRejects: realLibCounters.codePreflightRejects,
       wasmExecNs: realLibCounters.wasmExecNs.toString(),
       dispatchWallNs: realLibCounters.dispatchWallNs.toString(),
     })}\n`);
@@ -1245,9 +1290,13 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
     let codeBytesAfter = null;
     let codeMarkerBefore = null;
     let codeWritesBefore = 0n;
-    let codeSlowWritesBefore = 0n;
+    let rawCodeSlowPathSignalsBefore = 0n;
+    let checkedWriteCallsBefore = 0n;
+    let checkedWriteBytesBefore = 0n;
     let codeDirectWriteDelta = null;
     let codeSlowWriteDelta = null;
+    let rawCodeSlowPathSignalDelta = null;
+    let checkedWriteBytesDelta = null;
     const codeBytesVa = destinationVa > 0n ? destinationVa - 1n : destinationVa;
     if (phaseId === 4) {
       // Match dispatchC11Atomics: a read-only access refreshes the live
@@ -1264,7 +1313,11 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
         `slot=${codeEntryBefore.slot} tag=0x${codeEntryBefore.tag.toString(16)} ` +
         `entryHex=${codeEntryBefore.entryHex} tlbValid=${codeEntryBefore.valid}`);
       codeWritesBefore = u64(body.exports.kwfex_inline_stats(1));
-      codeSlowWritesBefore = u64(body.exports.kwfex_inline_stats(3));
+      // Keep the emitter guard signal distinct from actual checked GuestVA
+      // write callbacks and committed bytes.
+      rawCodeSlowPathSignalsBefore = u64(body.exports.kwfex_inline_stats(3));
+      checkedWriteCallsBefore = u64(kernel.kwfex_gva_write_calls_v1());
+      checkedWriteBytesBefore = u64(kernel.kwfex_gva_write_bytes_v1());
     }
     const importsBefore = stats.guestAccessImports;
     const callbacksBefore = stats.tlbBindingCallbacks;
@@ -1327,8 +1380,12 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
       codeEntryAfter = inspectWriteTlbEntry(memory, destinationVa);
       codeDirectWriteDelta = u64(body.exports.kwfex_inline_stats(1)) -
         codeWritesBefore;
-      codeSlowWriteDelta = u64(body.exports.kwfex_inline_stats(3)) -
-        codeSlowWritesBefore;
+      rawCodeSlowPathSignalDelta = u64(body.exports.kwfex_inline_stats(3)) -
+        rawCodeSlowPathSignalsBefore;
+      codeSlowWriteDelta = u64(kernel.kwfex_gva_write_calls_v1()) -
+        checkedWriteCallsBefore;
+      checkedWriteBytesDelta = u64(kernel.kwfex_gva_write_bytes_v1()) -
+        checkedWriteBytesBefore;
       codeMarkerAfter = codeEntryAfter.valid &&
         (codeEntryAfter.tag & codeFlag) !== 0n &&
         (codeEntryAfter.tag & (codeFlag - 1n)) === (destinationVa >> 12n);
@@ -1339,6 +1396,8 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
       if (codeDirectWriteDelta !== 0n)
         stats.codeFlagDirectWriteViolations++;
       genericMitCounters.codeSlowWrites += codeSlowWriteDelta;
+      genericMitCounters.rawCodeSlowPathSignals += rawCodeSlowPathSignalDelta;
+      genericMitCounters.checkedWriteBytes += checkedWriteBytesDelta;
       genericMitCounters.codeDirectWriteHits += codeDirectWriteDelta;
       assert.equal(status, 0,
         'C1 generic ordinary code-page write did not complete');
@@ -1346,6 +1405,10 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
         'C1 generic ordinary code-page write did not change the target byte');
       assert.equal(codeSlowWriteDelta, 1n,
         'C1 generic code-page first store did not use exactly one checked SMC slow write');
+      assert.equal(rawCodeSlowPathSignalDelta, 1n,
+        'C1 generic code-page first store did not record exactly one page-slice guard signal');
+      assert.equal(checkedWriteBytesDelta, 1n,
+        'C1 generic code-page first store did not commit exactly one byte');
       assert.equal(codeDirectWriteDelta, 0n,
         'C1 generic code-marked first store took a direct inline hit');
       assert.equal(stats.codeFlagDirectWriteViolations, 0,
@@ -1383,6 +1446,8 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
       codeBytesAfter: codeBytesAfter?.toString(),
       codeDirectWriteHits: codeDirectWriteDelta?.toString(),
       codeSlowWrites: codeSlowWriteDelta?.toString(),
+      rawCodeSlowPathSignals: rawCodeSlowPathSignalDelta?.toString(),
+      checkedWriteBytes: checkedWriteBytesDelta?.toString(),
       codeMarkerAfter,
       codeTagBefore: codeEntryBefore?.tag.toString(),
       codeTagAfter: codeEntryAfter?.tag.toString(),
@@ -1405,6 +1470,8 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
       pageSliceHits: genericMitCounters.pageSliceHits.toString(),
       pageSliceMisses: genericMitCounters.pageSliceMisses.toString(),
       codeSlowWrites: genericMitCounters.codeSlowWrites.toString(),
+      rawCodeSlowPathSignals: genericMitCounters.rawCodeSlowPathSignals.toString(),
+      checkedWriteBytes: genericMitCounters.checkedWriteBytes.toString(),
       codeDirectWriteHits: genericMitCounters.codeDirectWriteHits.toString(),
       wasmExecNs: genericMitCounters.wasmExecNs.toString(),
       dispatchWallNs: genericMitCounters.dispatchWallNs.toString(),

@@ -47,15 +47,16 @@ function readInlineActions(run, profile) {
     [1, 1, 1, 1]);
   assert.deepEqual(actions.map((action) => action.residentInstanceReuses),
     [0, 1, 2, 3]);
-  for (const action of actions) {
+  const expectedPageSliceMisses = ['0', '0', '1', '1'];
+  for (const [index, action] of actions.entries()) {
     assert.equal(action.mode, 'd');
     assert.equal(action.profile, profile);
     assert.equal(action.operationTlbBindingCallbacks, 0,
       `${run.path}/${action.phase}: TLB callback was used`);
     assert.equal(action.operationTlbBaseQueries, 0,
       `${run.path}/${action.phase}: TLB base query was used`);
-    assert.equal(action.pageSliceMisses, '0',
-      `${run.path}/${action.phase}: a page-slice lookup missed`);
+    assert.equal(action.pageSliceMisses, expectedPageSliceMisses[index],
+      `${run.path}/${action.phase}: unexpected page-slice miss count`);
   }
   const [warmup, timed] = actions;
   assert.ok(warmup.operationGuestVaImports > 0,
@@ -100,7 +101,17 @@ function readInlineActions(run, profile) {
   assert.equal(codePage.codeDirectWriteHits, '0',
     `${run.path}/code_page: preflight took a direct write hit`);
   assert.equal(codePage.codeSlowWrites, '0',
-    `${run.path}/code_page: preflight reached the checked write path`);
+    `${run.path}/code_page: preflight executed a checked write`);
+  assert.equal(codePage.checkedWriteBytes, '0',
+    `${run.path}/code_page: preflight published checked write bytes`);
+  assert.equal(codePage.rawCodeSlowPathSignals, '1',
+    `${run.path}/code_page: expected one raw emitter code-flag guard signal`);
+  assert.equal(codePage.codePreflightRejects, 1,
+    `${run.path}/code_page: expected one classified code-flag preflight rejection`);
+  assert.equal(codePage.codePageSliceHits, '0',
+    `${run.path}/code_page: preflight acquired a writable page slice`);
+  assert.equal(codePage.codePageSliceMisses, '1',
+    `${run.path}/code_page: preflight did not fail its page-slice lookup`);
   const summaryPrefix = `KWFEX_LIVE_REAL_LIB_HOST_SUMMARY profile=${profile} `;
   const summaryLines = run.text.split(/\r?\n/).filter((line) =>
     line.startsWith(summaryPrefix));
@@ -111,6 +122,9 @@ function readInlineActions(run, profile) {
   assert.deepEqual(summaries.map((item) => item.dispatches), [1, 2, 3, 4]);
   assert.deepEqual(summaries.map((item) => item.completed), [1, 2, 2, 2]);
   assert.deepEqual(summaries.map((item) => item.rejected), [0, 0, 1, 2]);
+  assert.deepEqual(summaries.map((item) => item.pageSliceMisses),
+    ['0', '0', '1', '2'],
+    `${run.path}: cumulative protection page-slice misses differ`);
   assert.ok(BigInt(summaries[1].pageSliceHits) >
     BigInt(summaries[0].pageSliceHits),
   `${run.path}/measure: cumulative page-slice hits did not increase`);
@@ -148,8 +162,24 @@ function readInlineActions(run, profile) {
     actions.reduce((total, action) => total + action.operationGuestVaImports, 0));
   assert.equal(summary.operationTlbBindingCallbacks, 0);
   assert.equal(summary.operationTlbBaseQueries, 0);
+  assert.equal(summary.rawCodeSlowPathSignals, '1');
+  assert.equal(summary.codePreflightRejects, 1);
   assert.ok(BigInt(summary.pageSliceHits) > 0n);
-  assert.equal(summary.pageSliceMisses, '0');
+  assert.equal(summary.pageSliceMisses, '2');
+  const hostSummaryPrefix = `KWFEX_INLINE_HOST_SUMMARY mode=d profile=${profile} `;
+  const hostSummaryLine = run.text.split(/\r?\n/)
+    .find((line) => line.startsWith(hostSummaryPrefix));
+  assert.ok(hostSummaryLine, `${run.path}: inline host summary missing`);
+  const hostSummary = JSON.parse(
+    hostSummaryLine.slice(hostSummaryLine.indexOf('{')));
+  assert.ok(Number(hostSummary.codeFlagWitnesses) > 0,
+    `${run.path}: no live code-page witness was recorded`);
+  assert.equal(Number(hostSummary.codeSlowWrites), 0,
+    `${run.path}: no-mutation preflight counted an actual checked write`);
+  assert.equal(Number(hostSummary.codePreflightRejects), 1,
+    `${run.path}: code-page guard rejection was not classified`);
+  assert.equal(Number(hostSummary.codeFlagDirectWriteViolations), 0,
+    `${run.path}: preflight reached a direct code-page write`);
   return { actions, summary };
 }
 
@@ -196,11 +226,16 @@ function compare(stock, inline, profile) {
       codeTagAfter: host.actions[3].codeTagAfter,
       directWriteHits: host.actions[3].codeDirectWriteHits,
       checkedSlowWrites: host.actions[3].codeSlowWrites,
+      rawCodeSlowPathSignals: host.actions[3].rawCodeSlowPathSignals,
+      preflightRejects: host.actions[3].codePreflightRejects,
+      checkedWriteBytes: host.actions[3].checkedWriteBytes,
+      pageSliceHits: host.actions[3].codePageSliceHits,
+      pageSliceMisses: host.actions[3].codePageSliceMisses,
     },
     cleanHalts: 2,
   };
   process.stdout.write(
-    `KWFEX_LIVE_REAL_LIB_LTO_COMPARE profile=${profile} bytes=65536 rounds=64 output_bytes=65536 stock_elapsed_ns=${result.stockElapsedNs} inline_elapsed_ns=${result.inlineElapsedNs} stock_over_inline=${result.stockOverInline.toFixed(3)} inline_wasm_exec_ns=${result.inlineWasmExecNs} warm_guestva_imports=${result.operationGuestVaImports} total_guestva_imports=${result.totalGuestVaImports} warm_tlb_callbacks=${result.operationTlbBindingCallbacks} warm_tlb_base_queries=${result.operationTlbBaseQueries} page_slice_hits=${result.pageSliceHits} page_slice_misses=${result.pageSliceMisses} ro_mutated=${result.readOnlyMutated} code_flag_mutated=${result.codeFlagMutated} no_mutation_code_preflight=verified resident_creates=${result.residentInstanceCreates} resident_reuses=${result.residentInstanceReuses}\n`);
+    `KWFEX_LIVE_REAL_LIB_LTO_COMPARE profile=${profile} bytes=65536 rounds=64 output_bytes=65536 stock_elapsed_ns=${result.stockElapsedNs} inline_elapsed_ns=${result.inlineElapsedNs} stock_over_inline=${result.stockOverInline.toFixed(3)} inline_wasm_exec_ns=${result.inlineWasmExecNs} warm_guestva_imports=${result.operationGuestVaImports} total_guestva_imports=${result.totalGuestVaImports} warm_tlb_callbacks=${result.operationTlbBindingCallbacks} warm_tlb_base_queries=${result.operationTlbBaseQueries} page_slice_hits=${result.pageSliceHits} page_slice_misses=${result.pageSliceMisses} ro_mutated=${result.readOnlyMutated} code_flag_mutated=${result.codeFlagMutated} no_mutation_code_preflight=verified preflight_guard_signals=${result.codePagePreflight.rawCodeSlowPathSignals} preflight_checked_writes=${result.codePagePreflight.checkedSlowWrites} preflight_checked_write_bytes=${result.codePagePreflight.checkedWriteBytes} resident_creates=${result.residentInstanceCreates} resident_reuses=${result.residentInstanceReuses}\n`);
   return result;
 }
 

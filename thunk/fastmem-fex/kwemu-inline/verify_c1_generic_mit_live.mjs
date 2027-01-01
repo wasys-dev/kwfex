@@ -170,6 +170,10 @@ function readHostActions(run, profile) {
     `${run.path}: first code-marked store took a direct inline hit`);
   assert.equal(codeAction.codeSlowWrites, '1',
     `${run.path}: first code-marked store did not take exactly one checked slow write`);
+  assert.equal(codeAction.rawCodeSlowPathSignals, '1',
+    `${run.path}: first code-marked store did not record one page-slice guard signal`);
+  assert.equal(codeAction.checkedWriteBytes, '1',
+    `${run.path}: first code-marked store did not commit exactly one byte`);
   assert.notEqual(codeAction.codeBytesAfter, codeAction.codeBytesBefore,
     `${run.path}: checked code-page store did not change the instruction bytes`);
   assert.equal(codeAction.codeMarkerAfter,
@@ -238,6 +242,10 @@ function readHostActions(run, profile) {
     actions.length);
   assert.equal(final.codeSlowWrites, '1',
     `${run.path}: expected exactly one checked code-page slow write`);
+  assert.equal(final.rawCodeSlowPathSignals, '1',
+    `${run.path}: expected exactly one page-slice guard signal`);
+  assert.equal(final.checkedWriteBytes, '1',
+    `${run.path}: expected exactly one committed code-page byte`);
   assert.equal(final.codeDirectWriteHits, '0',
     `${run.path}: direct writes occurred during the code-page probe`);
   assert.ok(BigInt(final.pageSliceHits) > 0n);
@@ -290,6 +298,10 @@ function readNoMutationPreflight(path, profile) {
     inlineSummaryLine.slice(inlineSummaryLine.indexOf('{')));
   assert.equal(inlineSummary.codeFlagDirectWriteViolations, 0,
     `${path}: code-page preflight observed a direct-write violation`);
+  assert.equal(Number(inlineSummary.codeSlowWrites), 0,
+    `${path}: no-mutation preflight counted an actual checked write`);
+  assert.equal(Number(inlineSummary.codePreflightRejects), 1,
+    `${path}: no-mutation preflight guard rejection was not classified`);
   return {
     profile,
     mechanism: action.codePageProof,
@@ -373,7 +385,7 @@ function compare(stock, inline, profile) {
   assert.equal(warmPageSliceMisses, 0n,
     `${profile}: aggregate warm page-slice misses were nonzero`);
   process.stdout.write(
-    `KWFEX_LIVE_C1_GENERIC_AUTO_SIMD_COMPARE profile=${profile} bytes_per_kernel=65536 rounds=64 kernels=u8,u16,f32 stock_elapsed_ns=${result.stockElapsedNs} inline_elapsed_ns=${result.inlineElapsedNs} stock_over_inline=${result.stockOverInline.toFixed(3)} warm_guestva_imports=0 warm_tlb_callbacks=0 warm_tlb_base_queries=0 page_slice_hits=${result.pageSliceHits} page_slice_misses=${result.pageSliceMisses} resident_creates=${result.residentInstanceCreates} ro_mutated=0 smc_checked_slow_write=verified code_reexecuted=verified code_before_result=17 code_after_result=18 code_direct_write_hits=0 code_flag_direct_write_violations=0 code_slow_writes=${host.codeAction.codeSlowWrites} no_mutation_preflight=verified output_sha256_u8=${result.outputSha256.u8} output_sha256_f32=${result.outputSha256.f32} output_sha256_u16=${result.outputSha256.u16}\n`);
+    `KWFEX_LIVE_C1_GENERIC_AUTO_SIMD_COMPARE profile=${profile} bytes_per_kernel=65536 rounds=64 kernels=u8,u16,f32 stock_elapsed_ns=${result.stockElapsedNs} inline_elapsed_ns=${result.inlineElapsedNs} stock_over_inline=${result.stockOverInline.toFixed(3)} warm_guestva_imports=0 warm_tlb_callbacks=0 warm_tlb_base_queries=0 page_slice_hits=${result.pageSliceHits} page_slice_misses=${result.pageSliceMisses} resident_creates=${result.residentInstanceCreates} ro_mutated=0 smc_checked_slow_write=verified code_reexecuted=verified code_before_result=17 code_after_result=18 code_direct_write_hits=0 code_flag_direct_write_violations=0 code_slow_writes=${host.codeAction.codeSlowWrites} code_raw_guard_signals=${host.codeAction.rawCodeSlowPathSignals} code_checked_write_bytes=${host.codeAction.checkedWriteBytes} no_mutation_preflight=verified output_sha256_u8=${result.outputSha256.u8} output_sha256_f32=${result.outputSha256.f32} output_sha256_u16=${result.outputSha256.u16}\n`);
   return result;
 }
 
