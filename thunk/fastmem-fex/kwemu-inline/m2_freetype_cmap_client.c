@@ -251,6 +251,12 @@ static int check_sfnt(FT_Face face, size_t *bytes, unsigned *info_calls, uint64_
 	for (unsigned y = 0; y < bitmap.rows; ++y)
 		memcpy(pixels + y * bitmap.width, bitmap.buffer + y * bitmap.pitch, bitmap.width);
 
+	/* DejaVu Sans has no VDMX. Wine falls back to height calculation
+	 * when the optional metrics query reports Table_Missing. */
+	FT_ULong missing = 0;
+	if (FT_Load_Sfnt_Table(face, FT_MAKE_TAG('V', 'D', 'M', 'X'), 0, NULL, &missing)
+	    != FT_Err_Table_Missing || missing) return 0;
+
 	FT_ULong head_len = 0, cmap_len = 0, file_len = 0;
 	FT_Byte head[54], slice[33], raw[19], header[12], dir[12 + 16 * 128];
 	FT_Byte *cmap = NULL;

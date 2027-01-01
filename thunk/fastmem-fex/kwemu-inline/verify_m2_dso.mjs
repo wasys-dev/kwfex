@@ -29,6 +29,7 @@ for (const arm of ['stock', 'thunk']) {
   assert(Number.isInteger(image.switchedEntries) && image.switchedEntries >= 100 && image.switchedEntries <= 256);
   assert.equal(h.charmapChanges, 2);
   assert(Number.isInteger(image.sfntBytes) && image.sfntBytes > 4096);
+  assert.equal(h.sfntErrors, 1);
   assert.deepEqual([h.sfntQueries, h.sfntReads, h.sfntBytes], [3, 6, image.sfntBytes]);
   assert(Number.isInteger(image.sfntInfoCalls) && image.sfntInfoCalls > 1);
   assert.equal(h.sfntInfoCalls, image.sfntInfoCalls);

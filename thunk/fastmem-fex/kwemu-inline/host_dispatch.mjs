@@ -422,6 +422,7 @@ const m2FreeTypeCounters = {
   charmapPages: 0,
   charmapChanges: 0,
   sfntQueries: 0,
+  sfntErrors: 0,
   sfntReads: 0,
   sfntBytes: 0,
   sfntInfoCalls: 0,
@@ -1434,7 +1435,10 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     }
     // A positive FT_Error is an application result in the guest completion
     // word. Only transport faults belong to the Linux restart protocol.
-    const libraryError = libraryCall && result.accepted && active.m2RawError === 0 && status > 0;
+    // Wine probes optional font tables (e.g. VDMX). An absent table must
+    // reach FT_Load_Sfnt_Table as FT_Err_Table_Missing, not as a failed CPUID.
+    const libraryError = (libraryCall || beforeSfnt !== null) &&
+      result.accepted && active.m2RawError === 0 && status > 0;
     if (parsed.ok && statusOut !== 0n && statusCheck === 0) {
       const statusWrite = kernelExport('kwfex_gva_store_u32_v1',
         [cpu, statusOut, status >>> 0]) | 0;
@@ -1529,7 +1533,11 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       assert.equal(rawWriteByteDelta, 16);
       m2FreeTypeCounters.sfntInfoCalls++;
     }
-    if (beforeSfnt !== null && status === 0) {
+    if (beforeSfnt !== null && status === 0 && libraryError) {
+      assert.equal(entry.body.exports.m2r_glyph_call_count(10), beforeSfnt);
+      assert.equal(rawWriteByteDelta, 0, 'failed SFNT request modified guest output');
+      m2FreeTypeCounters.sfntErrors++;
+    } else if (beforeSfnt !== null && status === 0) {
       assert.equal(entry.body.exports.m2r_glyph_call_count(10) - beforeSfnt, 1);
       if (!parsed.fontSize) m2FreeTypeCounters.sfntQueries++;
       else {
