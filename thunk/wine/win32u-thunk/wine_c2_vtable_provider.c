@@ -118,6 +118,7 @@ static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
     const int solid = req->op == KWFEX_DIB_OP_SOLID_RECTS;
     const int copy = req->op == KWFEX_DIB_OP_COPY_RECT;
     const int blend = req->op == KWFEX_DIB_OP_BLEND_RECTS;
+    const int self_copy = copy && dst->bits_va && dst->bits_va == src->bits_va;
     uint64_t bytes;
     int32_t rect[4];
 
@@ -128,9 +129,10 @@ static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
     if ((!solid && !copy && !blend) || req->fmt_id != KWFEX_DIB_FMT_8888 ||
         req->reserved0 || !num_rects || num_rects > KWFEX_DIBDRV_PRIM_MAX_RECTS ||
         (num_rects != 1 && !blend) || !req->rects_va ||
-        req->offset_x || req->offset_y ||
+        (!self_copy && (req->offset_x || req->offset_y || req->flags)) ||
+        (self_copy && (req->flags & ~KWFEX_DIB_FLAG_OVERLAP)) ||
         req->and_mask || req->blend_op || req->blend_flags ||
-        req->flags || req->epoch ||
+        req->epoch ||
         (solid && (req->rop2 || req->const_alpha || req->alpha_fmt ||
                    (req->xor_mask & 0xff000000u) ||
                    memcmp(src, &empty_surface, sizeof(*src)))) ||
@@ -146,8 +148,9 @@ static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
 
     bytes = (uint64_t)(uint32_t)dst->stride * (uint32_t)dst->height;
     if (dst->bits_va > UINT64_MAX - bytes ||
-        (!solid && (src->bits_va > UINT64_MAX - bytes ||
-         !(dst->bits_va + bytes <= src->bits_va || src->bits_va + bytes <= dst->bits_va))))
+        (!solid && src->bits_va > UINT64_MAX - bytes) ||
+        (!solid && !self_copy &&
+         !(dst->bits_va + bytes <= src->bits_va || src->bits_va + bytes <= dst->bits_va)))
         return 0;
 
     uint64_t rects_va = req->rects_va;
@@ -172,7 +175,16 @@ static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
         out->brush_colorref = ((pixel & 0xffu) << 16) | (pixel & 0xff00u) | ((pixel >> 16) & 0xffu);
     }
     else if (copy)
+    {
         out->rop = 0x00cc0020u; /* SRCCOPY */
+        if (self_copy)
+        {
+            out->flags = KWFEX_KDF_FLAG_SELF_COPY;
+            /* Signed-to-unsigned conversion preserves the two's-complement wire bits. */
+            out->reserved[0] = (uint32_t)req->offset_x;
+            out->reserved[1] = (uint32_t)req->offset_y;
+        }
+    }
     else
     {
         out->const_alpha = req->const_alpha;
@@ -187,6 +199,18 @@ static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
         if (rect[0] < 0 || rect[1] < 0 || rect[2] <= rect[0] || rect[3] <= rect[1] ||
             rect[2] > dst->width || rect[3] > dst->height)
             return 0;
+        if (self_copy)
+        {
+            /* The input offset is source minus destination. Validate all four
+             * source edges before narrowing or submitting any record. The
+             * checked full surface span above covers every in-bounds row. */
+            int64_t sl = (int64_t)rect[0] + req->offset_x;
+            int64_t st = (int64_t)rect[1] + req->offset_y;
+            int64_t sr = (int64_t)rect[2] + req->offset_x;
+            int64_t sb = (int64_t)rect[3] + req->offset_y;
+            if (sl < 0 || st < 0 || sr > src->width || sb > src->height)
+                return 0;
+        }
         if (i) out[i] = out[0];
         out[i].l = rect[0];
         out[i].t = rect[1];

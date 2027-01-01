@@ -2344,8 +2344,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api repos/wasys-dev/kwfex/actions/artifacts/18402717709/zip > inputs/driver.zip
-          echo 'a011b0307ac69e08532001e16e9411aab1d05e37fe440bcbed726334416d35ce  inputs/driver.zip' | sha256sum -c -
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18403097969/zip > inputs/driver.zip
+          echo '35d97d665f74b3986156e473e02d90511cfad804bc7972a32ab61c227c6b36e3  inputs/driver.zip' | sha256sum -c -
           unzip -q inputs/driver.zip -d inputs/driver
           (cd inputs/driver && sha256sum -c SHA256SUMS)
       - name: Require Wine PE PatBlt, BitBlt and AlphaBlend through the packaged Wasm driver

@@ -30,7 +30,7 @@ for (const arm of ["kpf1_a", "kdf1_a", "kdf1_b", "kpf1_b"]) {
   assert.doesNotMatch(text(arm + ".log"), /KDF1_LIVE_(COMMIT|PF|ERROR)/);
   const stats = JSON.parse(text(arm + "-stats.json"));
   assert.equal(stats.label, arm + "_probe");
-  if (arm.startsWith("kdf1")) assert(stats.commits >= 816 && stats.primitiveCalls >= 272);
+  if (arm.startsWith("kdf1")) assert(stats.commits >= 1088);
   else assert(stats.commits === 0 && stats.primitiveCalls >= 1088);
   const lines = text(arm + "-stderr.txt").match(/Z2_VTABLE_M1_GUEST_COUNTERS .*/g) ?? [];
   const counts = lines.map(line => line.match(/^Z2_VTABLE_M1_GUEST_COUNTERS accepted=(\d+) stock_x86=0 pre_accept_fb=0 post_accept_err=0\r?$/));
@@ -42,4 +42,4 @@ const rows = [...stock.keys()].map(key => {
   const ms = Object.fromEntries(Object.entries(times).map(([arm, map]) => [arm, map.get(key).qpc_ms]));
   return { key, ms, speedupAB: ms.kpf1_a / ms.kdf1_a, speedupBA: ms.kpf1_b / ms.kdf1_b };
 });
-console.log(JSON.stringify({ scope: "Wine PE route QPC, same C1; overlap stays KPF1", halts: 4, rows }));
+console.log(JSON.stringify({ scope: "Wine PE route QPC, same C1; including both scroll directions", halts: 4, rows }));
