@@ -82,7 +82,6 @@ static_assert(sizeof(ft_real_slot_lp64) == 88u, "ft_real_slot_lp64 == 88");
 
 #define KWFEX_FT_MAX_FONT_BYTES (1024u * 1024u)
 static constexpr uint32_t KWFEX_FT_MAX_FACES = 4u;
-static uint8_t g_font_buf[KWFEX_FT_MAX_FACES][KWFEX_FT_MAX_FONT_BYTES] __attribute__((aligned(16)));
 struct ft_lmm_arena_ctx_t {
   uint64_t base_va;
   uint32_t cap;
@@ -92,6 +91,7 @@ struct ft_lmm_arena_ctx_t {
 
 struct ft_priv_face_wrap_t {
   FT_Face face;
+  uint8_t *font_buf; /* FT_New_Memory_Face retains this private allocation. */
   uint64_t face_va;
   ft_lmm_arena_ctx_t lmm;
   uint64_t last_pub_slot_va;
@@ -403,10 +403,14 @@ extern "C" int32_t m2r_new_memory_face(
   };
   if ((rc = preflight_outputs(fixed_outputs, sizeof(fixed_outputs) / sizeof(fixed_outputs[0]))) != 0) return rc;
 
+  if ((rc = kwfex_raw_preflight_read_span(rb.base.data, rb.size)) != 0) return rc;
+  /* The private allocator splits and coalesces freed blocks. Each face owns
+   * its snapshot even when two opens use the same mutable GuestVA. */
+  uint8_t *font_buf = static_cast<uint8_t *>(kwfex_ft_priv_alloc(static_cast<size_t>(rb.size)));
+  if (!font_buf) return -KWFEX_GVA_ST_OVERFLOW;
   /* Read real TrueType font bytes from Linux-MM GuestVA using multi-page
    * span-batched reads (up to 16 pages = 64 KiB per page_slice_read_span call,
    * cutting cold host crossings ~10-15x vs 4 KiB loops on contiguous PFNs!). */
-  if ((rc = kwfex_raw_preflight_read_span(rb.base.data, rb.size)) != 0) return rc;
   {
     const uint32_t total = static_cast<uint32_t>(rb.size);
     uint32_t pos = 0u;
@@ -416,34 +420,47 @@ extern "C" int32_t m2r_new_memory_face(
       const int32_t req = static_cast<int32_t>(rem > 65536u ? 65536u : rem);
       const int32_t n = kwfex_raw_page_slice_read_span(
           rb.base.data + static_cast<uint64_t>(pos), req, &off);
-      if (n <= 0) return -KWFEX_GVA_ST_UNMAPPED;
-      kwfex_back_copy_b2p(g_font_buf[face_index] + pos, off, n);
+      if (n <= 0 || n > req) {
+        kwfex_ft_priv_free(font_buf);
+        return -KWFEX_GVA_ST_UNMAPPED;
+      }
+      kwfex_back_copy_b2p(font_buf + pos, off, n);
       pos += static_cast<uint32_t>(n);
     }
   }
 
   FT_Face face = nullptr;
   const FT_Error ferr = FT_New_Memory_Face(
-      lib, g_font_buf[face_index], static_cast<FT_Long>(rb.size), 0, &face);
-  if (ferr != 0 || !face) return -30 - static_cast<int32_t>(ferr);
+      lib, font_buf, static_cast<FT_Long>(rb.size), 0, &face);
+  if (ferr != 0 || !face) {
+    kwfex_ft_priv_free(font_buf);
+    return -30 - static_cast<int32_t>(ferr);
+  }
 
   const char *fam = face->family_name ? face->family_name : "";
   const uint32_t name_bytes = cstr_output_bytes(fam, 128u);
   if (!name_bytes) {
     FT_Done_Face(face);
+    kwfex_ft_priv_free(font_buf);
     return -KWFEX_GVA_ST_OVERFLOW;
   }
   if ((rc = preflight_output(name_va, name_bytes)) != 0) {
     FT_Done_Face(face);
+    kwfex_ft_priv_free(font_buf);
     return rc;
   }
   /* No guest store or arena/handle allocation occurs until every output is
    * checked. Reserve the handle before writing so exhaustion is atomic too. */
   const uint64_t fh = kwfex_tg_handle_alloc(&g_ft_handles, fw, 2u);
-  if (fh == 0u) { FT_Done_Face(face); return -KWFEX_GVA_ST_OVERFLOW; }
-  auto discard = [face, fh](int32_t err) {
+  if (fh == 0u) {
+    FT_Done_Face(face);
+    kwfex_ft_priv_free(font_buf);
+    return -KWFEX_GVA_ST_OVERFLOW;
+  }
+  auto discard = [face, font_buf, fh](int32_t err) {
     kwfex_tg_handle_free(&g_ft_handles, fh, 2u);
     FT_Done_Face(face);
+    kwfex_ft_priv_free(font_buf);
     return err;
   };
   if (fh == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fw))) return discard(-11);
@@ -465,6 +482,7 @@ extern "C" int32_t m2r_new_memory_face(
   if ((rc = kwfex_tg_write_u64_checked(out_face_handle_va, fh)) != 0) return discard(rc);
   if ((rc = kwfex_tg_write_u64_checked(out_face_va_slot, face_va)) != 0) return discard(rc);
   fw->face = face;
+  fw->font_buf = font_buf;
   fw->face_va = face_va;
   lmm_commit(&fw->lmm, &plan);
   return KWFEX_GVA_ST_OK;
@@ -662,7 +680,9 @@ extern "C" int32_t m2r_done_face(uint64_t face_handle) {
   const int32_t wrc = kwfex_tg_write_struct_checked(fw->face_va, zeros, sizeof(zeros));
   if (wrc != 0) return wrc;
   FT_Done_Face(fw->face);
+  kwfex_ft_priv_free(fw->font_buf);
   fw->face = nullptr;
+  fw->font_buf = nullptr;
   fw->face_va = 0u;
   fw->last_pub_slot_va = 0u;
   fw->lmm = {};

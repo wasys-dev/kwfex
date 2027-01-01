@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: MIT
- * Freestanding libc + 2 MiB private mem0 freelist allocator for real upstream
+ * Freestanding libc + bounded private mem0 freelist allocator for real upstream
  * FreeType 2.13.3 on wasm32 & wasm64 (zero WASI, zero libc, zero env.memset).
  */
 #include <stddef.h>
 #include <stdint.h>
 
 #define KWFEX_FT_HEAP_BYTES (2u * 1024u * 1024u)
+#define KWFEX_FT_GROW_PAGES_MAX 64u /* at most 4 MiB beyond the static heap */
+#define KWFEX_WASM_PAGE_BYTES 65536u
 
 typedef struct kwfex_ft_blk {
   size_t size; /* payload bytes, 16-byte aligned */
@@ -19,6 +21,7 @@ static kwfex_ft_blk_t *g_ft_head = NULL;
 static uint32_t g_ft_alloc_count = 0u;
 static uint32_t g_ft_free_count = 0u;
 static size_t g_ft_bytes_live = 0u;
+static size_t g_ft_grown_pages = 0u;
 
 static inline size_t align16(size_t n) {
   return (n + 15u) & ~(size_t)15u;
@@ -206,12 +209,45 @@ static void coalesce_free(void) {
   }
 }
 
+/* Grow only the original private linear memory 0. Group E lowering remaps
+ * memory.size and memory.grow to the private memory index, never the backing.
+ * Newly grown blocks join the same reclaiming list as the static heap. */
+static int grow_private_heap(size_t need) {
+#if defined(__wasm__)
+  if (g_ft_grown_pages >= KWFEX_FT_GROW_PAGES_MAX) return 0;
+  size_t pages = (need + sizeof(kwfex_ft_blk_t) + KWFEX_WASM_PAGE_BYTES - 1u) / KWFEX_WASM_PAGE_BYTES;
+  const size_t remaining = KWFEX_FT_GROW_PAGES_MAX - g_ft_grown_pages;
+  if (pages > remaining) pages = remaining;
+  const size_t old_pages = __builtin_wasm_memory_size(0);
+  if (old_pages > SIZE_MAX / KWFEX_WASM_PAGE_BYTES ||
+      pages > SIZE_MAX / KWFEX_WASM_PAGE_BYTES - old_pages) return 0;
+  const size_t start = __builtin_wasm_memory_grow(0, pages);
+  if (start == (size_t)-1) return 0;
+  kwfex_ft_blk_t *block = (kwfex_ft_blk_t *)(uintptr_t)(start * KWFEX_WASM_PAGE_BYTES);
+  block->size = pages * KWFEX_WASM_PAGE_BYTES - sizeof(*block);
+  block->used = 0u;
+  block->next = NULL;
+  block->pad = 0u;
+  kwfex_ft_blk_t *tail = g_ft_head;
+  while (tail->next) tail = tail->next;
+  tail->next = block;
+  g_ft_grown_pages += pages;
+  coalesce_free();
+  return 1;
+#else
+  (void)need;
+  return 0;
+#endif
+}
+
 void *kwfex_ft_priv_alloc(size_t size) {
   heap_init_once();
   if (size == 0) size = 16;
   const size_t need = align16(size);
-  if (need < size) return NULL;
-  kwfex_ft_blk_t *cur = g_ft_head;
+  if (need < size || need > KWFEX_FT_HEAP_BYTES + KWFEX_FT_GROW_PAGES_MAX * KWFEX_WASM_PAGE_BYTES) return NULL;
+  kwfex_ft_blk_t *cur;
+retry:
+  cur = g_ft_head;
   while (cur) {
     if (!cur->used && cur->size >= need) {
       if (cur->size >= need + sizeof(kwfex_ft_blk_t) + 16u) {
@@ -230,6 +266,7 @@ void *kwfex_ft_priv_alloc(size_t size) {
     }
     cur = cur->next;
   }
+  if (grow_private_heap(need)) goto retry;
   return NULL;
 }
 
@@ -258,6 +295,7 @@ void *kwfex_ft_priv_realloc(void *ptr, size_t new_size) {
     kwfex_ft_priv_free(ptr);
     return NULL;
   }
+  if (new_size > SIZE_MAX - 15u) return NULL;
   kwfex_ft_blk_t *blk = (kwfex_ft_blk_t *)((uint8_t *)ptr - sizeof(kwfex_ft_blk_t));
   const size_t need = align16(new_size);
   if (blk->size >= need) return ptr;

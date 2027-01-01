@@ -442,11 +442,14 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
   // face before a second successful open could restore a shared buffer.
   writeFn(VA_FONT, Buffer.alloc(fontBytes.length));
   const usedBeforeSecond = ex.m2r_lmm_arena_used();
+  const privateBeforeSecond = ex.m2r_priv_bytes_live();
   const malformed = ex.m2r_new_memory_face(VA_ARGS, 42n, VA_SECOND, 65536, VA_OUT + 256n, VA_OUT + 264n);
   ok(malformed < -30, `${label} FreeType rejected malformed second face (rc=${malformed})`);
   ok(ex.m2r_lmm_arena_used() === usedBeforeSecond, `${label} failed open preserves arena`);
+  ok(ex.m2r_priv_bytes_live() === privateBeforeSecond, `${label} failed open releases font snapshot`);
   verifyFirstFace("failed second open");
   const firstCursor = ex.m2r_lmm_arena_used();
+  const privateBeforeSuccessfulSecond = ex.m2r_priv_bytes_live();
   writeFn(VA_FONT, fontBytes);
   const secondOpen = ex.m2r_new_memory_face(VA_ARGS, 42n, VA_SECOND, 65536, VA_OUT + 256n, VA_OUT + 264n);
   ok(secondOpen === 0, `${label} second face open (rc=${secondOpen})`);
@@ -458,7 +461,40 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
      ex.m2r_load_char_publish(secondH, oracle.pixel_size, 65, VA_SECOND, 65536, VA_OUT + 272n) === -2,
     `${label} second face closed and handle invalidated`);
   ok(ex.m2r_lmm_arena_used() === firstCursor, `${label} first arena cursor survives second close`);
+  ok(ex.m2r_priv_bytes_live() === privateBeforeSuccessfulSecond,
+    `${label} second close releases its font snapshot and face`);
   verifyFirstFace("second close");
+
+  /* Four simultaneous real faces from the same mutable input, twice.
+   * Closing in reverse must recycle the private heap for the next round. */
+  const arenas = [VA_SECOND, 0x80_a5b0_0000n, 0x80_a5c0_0000n];
+  for (const va of arenas.slice(1)) mapFn(va, 4096);
+  for (let round = 0; round < 2; round++) {
+    const privateBefore = ex.m2r_priv_bytes_live();
+    const handles = [];
+    for (let i = 0; i < arenas.length; i++) {
+      const out = VA_OUT + 320n + BigInt(i * 16);
+      ok(ex.m2r_new_memory_face(VA_ARGS, 42n, arenas[i], 65536, out, out + 8n) === 0,
+        `${label} round ${round} face ${i + 2} open`);
+      handles.push(Buffer.from(readFn(out, 8)).readBigUInt64LE(0));
+    }
+    ok(new Set([faceH, ...handles]).size === 4, `${label} four distinct handles`);
+    writeFn(VA_FONT, Buffer.alloc(fontBytes.length));
+    for (let i = 0; i < handles.length; i++) {
+      const meta = VA_OUT + 512n + BigInt(i * 40);
+      ok(ex.m2r_render_glyph_publish(handles[i], oracle.pixel_size, checkGlyph.code, arenas[i], 65536, meta) === 0,
+        `${label} face ${i + 2} renders after input changes`);
+      const b = Buffer.from(readFn(meta, 40));
+      ok(Buffer.from(readFn(b.readBigUInt64LE(24), b.readUInt32LE(32))).equals(Buffer.from(checkGlyph.bitmap.hex, "hex")),
+        `${label} face ${i + 2} retains its own font`);
+    }
+    writeFn(VA_FONT, fontBytes);
+    for (let i = handles.length - 1; i >= 0; i--) {
+      ok(ex.m2r_done_face(handles[i]) === 0, `${label} close face ${i + 2}`);
+    }
+    ok(ex.m2r_priv_bytes_live() === privateBefore, `${label} all private allocations reclaimed`);
+  }
+  verifyFirstFace("four face reuse");
 
   const doneRc = ex.m2r_done_face(faceH);
   ok(doneRc === 0, `${label} done_face ok (rc=${doneRc})`);
