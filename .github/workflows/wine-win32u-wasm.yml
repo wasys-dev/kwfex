@@ -674,6 +674,11 @@ jobs:
             -o "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm"
           node --check "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs"
           node --check "$SRC/dibdrv-lib/kdf1_linux_reader.mjs"
+          node --check "$SRC/dibdrv-lib/kdf1_linux_dispatch.mjs"
+          if grep -nE 'from "node:|require\(|process\.env|globalThis\.' "$SRC/dibdrv-lib/kdf1_linux_dispatch.mjs"; then
+            echo 'Linux driver dispatch must use injected dependencies' >&2
+            exit 1
+          fi
           ! grep -qE 'from "node:|require\(|spawnSync|child_process' "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs"
           # Fetch & SHA-256 verify C1 #116 (b34cfce7) LLVM auto-FastMem M1 vtable artifact (18390495011)
           # to compose 100% compiled upstream Wine C: dib_driver 6/6 TUs -> KPF1 192B -> C1 i16x8 primitives.c!
@@ -736,6 +741,7 @@ jobs:
              "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" \
              "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h" \
              "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs" "$SRC/dibdrv-lib/kdf1_linux_reader.mjs" \
+             "$SRC/dibdrv-lib/kdf1_linux_dispatch.mjs" \
              "$SRC/dibdrv-lib/test_dibdrv_full_prims_parity.mjs" "$SRC/dibdrv-lib/test_dibdrv_full_prims_fastmem.mjs" \
              "$SRC/dibdrv-lib/test_dibdrv_full_prims_wasm64.mjs" "$SRC/dibdrv-lib/bench_dibdrv_private_mem.mjs" \
              "$SRC/dibdrv-lib/dibdrv_driver_wasm64_adapter.c" "$SRC/dibdrv-lib/test_dibdrv_driver_wasm64.mjs" \
@@ -776,6 +782,7 @@ jobs:
           cp "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h" "$DRV_BUNDLE/"
           cp "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" "$DRV_BUNDLE/"
           cp "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs" "$SRC/dibdrv-lib/kdf1_linux_reader.mjs" "$DRV_BUNDLE/"
+          cp "$SRC/dibdrv-lib/kdf1_linux_dispatch.mjs" "$DRV_BUNDLE/"
           cp "$OUT/dibdrv-driver-wasm64.json" "$DRV_BUNDLE/"
           cp "$OUT/dibdrv-driver-import-classification.json" "$DRV_BUNDLE/"
           (cd "$DRV_BUNDLE" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
@@ -2834,9 +2841,12 @@ jobs:
           }
           download 18316168022 5c272275bcb4a0ac219362ea174418156c03ca4cce543a52e885e55d4327f052 \
             candidate-kernel64.wasm inputs/kernel.wasm
-          download 18395308652 73bb13c82c07168c844fa5c8f9b7a36bed802d62851f7d056587338c63c52d64 \
+          download 18399273984 de74442aba151f4c132cb01b1f16654c128fd2fe5030c88fe4fca5ea16de0b6a \
             wine-m1-vtable-auto-simd-up64-wp.wasm inputs/c1.wasm
-          echo 'b19148135c908400085a16a8b8329113faca8c99c9c4afa6f45235ce1d12a505  inputs/c1.wasm' | sha256sum -c -
+          echo 'b6f63660f885c236102b605b6563c44c59744d25454f4ec25cf7749b904c4a23  inputs/c1.wasm' | sha256sum -c -
+          for file in kdf1_driver_host_bridge.mjs kdf1_linux_reader.mjs kdf1_linux_dispatch.mjs; do
+            cmp "inputs/driver/$file" "thunk/wine/win32u-wasm/dibdrv-lib/$file"
+          done
       - name: Build x86-64 KDF1 caller and wire the ABI 10 host import
         run: |
           set -euo pipefail
@@ -2892,6 +2902,7 @@ jobs:
               if "KDF1_LIVE_COMMIT " in line:
                   item = json.loads(line.split("KDF1_LIVE_COMMIT ", 1)[1])
                   assert item["batches"] == 1 and item["pixelProvider"] == "c1_llvm_auto_fastmem"
+                  assert item["c1Sha256"] == "b6f63660f885c236102b605b6563c44c59744d25454f4ec25cf7749b904c4a23"
                   commits.append(item)
               if "KDF1_LIVE_PF " in line:
                   item = json.loads(line.split("KDF1_LIVE_PF ", 1)[1])
