@@ -14,6 +14,13 @@ for (const arm of ['stock', 'thunk']) {
     return JSON.parse(m[1]);
   };
   const result = one('KWFEX_FT_SCOPES', /KWFEX_FT_SCOPES (\{[^\r\n]*\})/);
+  const pidLine = [...log.matchAll(/KWFEX_FT_GETPID_NS=(\d+(?:,\d+){4})\r?$/gm)];
+  assert.equal(log.split('KWFEX_FT_GETPID_NS').length - 1, 1, arm + ': PID sample count');
+  assert.equal(pidLine.length, 1, arm + ': malformed PID timings');
+  const samples = pidLine[0][1].split(',').map(Number);
+  assert(samples.every(n => Number.isSafeInteger(n) && n > 0), arm + ': invalid PID timing');
+  console.log(JSON.stringify({ scope: 'UP64 x86 getpid loop (independent of Wine)', arm,
+    calls: 2048, samplesNs: samples, medianNs: [...samples].sort((a, b) => a - b)[2] }));
   assert.deepEqual([result.libraries, result.reloads, result.childExit], [19, 17, 0]);
   assert(Number.isSafeInteger(result.ink) && result.ink > 0);
   assert.match(result.pixelHash, /^[a-f0-9]{16}$/);

@@ -12,9 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
-enum { CANVAS = 128, RELOADS = 17 };
+enum { CANVAS = 128, RELOADS = 17, GETPID_CALLS = 2048, GETPID_ROUNDS = 5 };
 struct ft_api {
 	void *handle;
 	__typeof__(&FT_Init_FreeType) init;
@@ -39,6 +40,34 @@ struct child_report {
 static void report_error(const char *stage)
 {
 	fprintf(stderr, "KWFEX_FT_SCOPES_ERROR stage=%s\n", stage);
+}
+
+static int monotonic_ns(uint64_t *out)
+{
+	struct timespec t;
+	if (clock_gettime(CLOCK_MONOTONIC, &t) || t.tv_sec < 0 || t.tv_nsec < 0 ||
+	    t.tv_nsec >= 1000000000L ||
+	    (uint64_t)t.tv_sec > (UINT64_MAX - (uint64_t)t.tv_nsec) / UINT64_C(1000000000))
+		return 0;
+	*out = (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
+	return 1;
+}
+
+/* Measure the same libc getpid call used by the scoped DSO. Each sample is
+ * the total for GETPID_CALLS checked calls; discard the first warmup round. */
+static int measure_getpid(uint64_t samples[GETPID_ROUNDS])
+{
+	const pid_t expected = getpid();
+	if (expected <= 0) { report_error("getpid_expected"); return 0; }
+	for (unsigned round = 0; round <= GETPID_ROUNDS; ++round) {
+		uint64_t start, end;
+		if (!monotonic_ns(&start)) { report_error("getpid_clock"); return 0; }
+		for (unsigned i = 0; i < GETPID_CALLS; ++i)
+			if (getpid() != expected) { report_error("getpid_mismatch"); return 0; }
+		if (!monotonic_ns(&end) || end <= start) { report_error("getpid_clock"); return 0; }
+		if (round) samples[round - 1] = end - start;
+	}
+	return 1;
 }
 
 static int open_api(struct ft_api *api)
@@ -189,6 +218,7 @@ int main(void)
 	FT_Face face = NULL;
 	struct sample baseline, current;
 	struct child_report child = {0};
+	uint64_t getpid_ns[GETPID_ROUNDS] = {0};
 	unsigned libraries = 0, reloads = 0;
 	int pipes[2] = {-1, -1}, child_exit = -1, rc = 1;
 	if (setenv("KWFEX_FT_SCOPED", "1", 1)) { report_error("setenv"); return 1; }
@@ -196,6 +226,7 @@ int main(void)
 	if (!open_objects(&api, &library, &face)) { report_error("parent_open"); goto done; }
 	++libraries;
 	if (!render(&api, face, &baseline)) { report_error("parent_render"); goto done; }
+	if (!measure_getpid(getpid_ns)) goto done;
 	if (pipe(pipes)) { report_error("pipe"); goto done; }
 	pid_t pid = fork();
 	if (pid < 0) { report_error("fork"); goto done; }
@@ -249,9 +280,14 @@ done:
 		if (!close_objects(&api, &library, &face)) rc = 1;
 		if (!close_api(&api, 0)) rc = 1;
 	}
-	if (!rc)
+	if (!rc) {
+		printf("KWFEX_FT_GETPID_NS=");
+		for (unsigned i = 0; i < GETPID_ROUNDS; ++i)
+			printf("%s%" PRIu64, i ? "," : "", getpid_ns[i]);
+		putchar('\n');
 		printf("KWFEX_FT_SCOPES {\"libraries\":%u,\"reloads\":%u,\"childExit\":%d,"
 		       "\"ink\":%" PRIu64 ",\"pixelHash\":\"%016" PRIx64 "\"}\n",
 		       libraries, reloads, child_exit, baseline.ink, baseline.hash);
+	}
 	return rc;
 }
