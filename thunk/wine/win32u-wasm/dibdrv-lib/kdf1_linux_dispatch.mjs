@@ -257,7 +257,8 @@ function preflightScratch(ctx, length) {
   }
 }
 
-export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMultiOpResidentDispatcher, onEvent }) {
+export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMultiOpResidentDispatcher, onEvent,
+  localRects = false }) {
   if (typeof c1Sha !== "string" || !/^[0-9a-f]{64}$/.test(c1Sha)) {
     throw new TypeError("KDF1_LIVE_C1_SHA256_REQUIRED");
   }
@@ -269,6 +270,8 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
   const c1 = createMultiOpResidentDispatcher({
     moduleBytes: c1Bytes, profile: "up64", preferSimd: true, requireWriteProbe: true,
   });
+  if (localRects && c1.supportsLocalRects !== true) throw new Error("KDF1_LOCAL_RECTS_UNAVAILABLE");
+  let localCommits = 0;
 
   let active = null;
   // One immutable binding only. A kernel's exported layout describes its
@@ -378,6 +381,12 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
       }
       const merged = ctx.grouped ? mergeDisjointBlendPlans(plans, ctx) : null;
       const pixelPlans = merged ? [merged] : plans;
+      // A driver-owned rectangle is metadata, not a pixel address. For a
+      // single complete call pass its coordinates directly, without a
+      // write to guest scratch followed by a read from the pixel module.
+      // Keep the original preflight for split calls and longer clip lists.
+      const local = localRects && pixelPlans.length === 1 &&
+        pixelPlans[0].numRects <= 2 && pixelPlans[0].numRects === pixelPlans[0].rects.length;
       // A fused call has C1's whole-request preflight, just like a single
       // original KPF1 call. A rejected page can be retried by the guest.
       ctx.atomicC1 = !!merged;
@@ -385,18 +394,22 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
         // A single KPF1 call already checks the entire set of rectangles in
         // Wasm before drawing. Only cross-batch replay needs a host preflight.
         const bytes = pixelPlans.reduce((max, p) => Math.max(max, p.rectsBytes.length), 0);
-        preflightScratch(ctx, bytes);
+        if (!local) preflightScratch(ctx, bytes);
         if (!merged) probePlans(ctx, plans);
       }
       for (const plan of pixelPlans) {
         requireClean(ctx);
-        writeRects(ctx, plan);
-        requireClean(ctx);
+        if (!local) {
+          writeRects(ctx, plan);
+          requireClean(ctx);
+        }
         ctx.pixelStarted = true;
-        const result = c1.dispatchC1Kpf1({ kernel, memory, cpu, reqBytes: plan.reqBytes });
+        const result = c1.dispatchC1Kpf1({ kernel, memory, cpu, reqBytes: plan.reqBytes,
+          localRects: local ? plan.rects : undefined });
         if (result.requiredPageFault) throw kernelFault(ctx, "pixel");
         if (result.status !== 0) throw new Error(`KDF1_LIVE_C1_STATUS:${result.status}`);
         ctx.completed++;
+        if (local) localCommits++;
         ctx.pixelStarted = false;
       }
       if (log) {
@@ -404,7 +417,7 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
         const blend = driverOp === KDF1_OPS.ALPHABLEND;
         log("KDF1_LIVE_COMMIT", {
           requestVa: `0x${request.toString(16)}`, requestCount, batches: plans.length,
-          pixelCalls: ctx.completed,
+          pixelCalls: ctx.completed, localRects: local,
           scratchVa: `0x${scratch.toString(16)}`,
           pixelProvider: "c1_llvm_auto_fastmem", c1Sha256: c1Sha,
           driverOp, pixelOps: plans.map((plan) => plan.op),
@@ -444,5 +457,5 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
       ctx.plans.length = 0;
     }
     }
-  return { dispatch };
+  return { dispatch, localCommitCount: () => localCommits };
 }
