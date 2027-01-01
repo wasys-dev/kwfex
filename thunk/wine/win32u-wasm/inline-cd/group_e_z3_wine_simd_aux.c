@@ -9721,6 +9721,206 @@ static int32_t displacement_map_32_bsc(
 }
 
 __attribute__((noinline))
+static uint32_t ms_avg_px_scalar(const uint32_t *acc4, uint32_t recip_q16) {
+  volatile uint32_t ob = (acc4[0] * recip_q16 + 32768u) >> 16;
+  volatile uint32_t og = (acc4[1] * recip_q16 + 32768u) >> 16;
+  volatile uint32_t or_ = (acc4[2] * recip_q16 + 32768u) >> 16;
+  volatile uint32_t oa = (acc4[3] * recip_q16 + 32768u) >> 16;
+  if (ob > 255u) ob = 255u;
+  if (og > 255u) og = 255u;
+  if (or_ > 255u) or_ = 255u;
+  if (oa > 255u) oa = 255u;
+  return ob | (og << 8) | (or_ << 16) | (oa << 24);
+}
+
+/* Direct2D / game-UI arbitrary bx*by (2..16) block-average mosaic/pixelate:
+ * Strip-buffered block accumulators read every src row & write every dst row EXACTLY ONCE;
+ * exact Q16 reciprocal + pure 4-px v128 splat fill, overlap reject, ZERO .rodata. */
+__attribute__((noinline))
+static int32_t pixelate_mosaic_32_bsc(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src_va, int32_t s_stride,
+    int32_t w, int32_t h, int32_t bx, int32_t by,
+    gva_batch_span_cache_t *bsc) {
+  if (w <= 0 || h <= 0 || (int64_t)w > (INT32_MAX / 4) ||
+      (d_stride & 3) != 0 || (s_stride & 3) != 0 ||
+      bx < 2 || bx > 16 || by < 2 || by > 16) return 2;
+  const int32_t rb = w * 4;
+  int32_t prc = batch_preflight_w(bsc, dst_va, rb, h, d_stride);
+  if (prc < 0) return prc;
+  prc = batch_preflight_r(bsc, src_va, rb, h, s_stride);
+  if (prc < 0) return prc;
+  if (bgra_ranges_overlap(dst_va, d_stride, rb, h, src_va, s_stride, rb, h)) return 1;
+
+  gva_span_cache_t d_sc, s_sc;
+  gva_sc_init_bsc(&d_sc, dst_va, rb, h, d_stride, bsc);
+  gva_sc_init_bsc(&s_sc, src_va, rb, h, s_stride, bsc);
+
+  const int32_t strip_w = (256 / bx) * bx;
+  uint32_t acc[128][4];
+  uint32_t avg_px[128];
+
+  for (int32_t y0 = 0; y0 < h; y0 += by) {
+    const int32_t bh = (y0 + by <= h) ? by : (h - y0);
+    for (int32_t x0 = 0; x0 < w; x0 += strip_w) {
+      const int32_t sw = (w - x0) < strip_w ? (w - x0) : strip_w;
+      const int32_t nblk = (sw + bx - 1) / bx;
+      #pragma clang loop vectorize(disable) unroll(disable)
+      for (int32_t b = 0; b < nblk; ++b) {
+        acc[b][0] = 0u; acc[b][1] = 0u; acc[b][2] = 0u; acc[b][3] = 0u;
+      }
+      for (int32_t dy = 0; dy < bh; ++dy) {
+        uint64_t s_va = src_va + (uint64_t)((int64_t)(y0 + dy) * (int64_t)s_stride) + (uint64_t)(x0 * 4);
+        int32_t x = 0;
+        int32_t rem = sw;
+        while (rem > 0) {
+          uint64_t s_off = 0;
+          const int32_t ns = gva_sc_read(&s_sc, s_va, rem * 4, &s_off);
+          if (ns < 0) return ns;
+          const int32_t px = ns >> 2;
+          if (px <= 0) return 1;
+          #pragma clang loop vectorize(disable) unroll(disable)
+          for (int32_t k = 0; k < px; ++k) {
+            const uint32_t p = back_load_u32(s_off + (uint64_t)(k * 4));
+            const int32_t bi = (x + k) / bx;
+            acc[bi][0] += p & 0xffu;
+            acc[bi][1] += (p >> 8) & 0xffu;
+            acc[bi][2] += (p >> 16) & 0xffu;
+            acc[bi][3] += (p >> 24) & 0xffu;
+          }
+          x += px;
+          s_va += (uint64_t)(uint32_t)(px * 4);
+          rem -= px;
+        }
+      }
+      const uint32_t full_cnt = (uint32_t)(bx * bh);
+      const uint32_t full_recip = (65536u + (full_cnt >> 1)) / full_cnt;
+      #pragma clang loop vectorize(disable) unroll(disable)
+      for (int32_t b = 0; b < nblk; ++b) {
+        const int32_t bw = ((b + 1) * bx <= sw) ? bx : (sw - b * bx);
+        const uint32_t cnt = (uint32_t)(bw * bh);
+        const uint32_t recip = (cnt == full_cnt) ? full_recip : ((65536u + (cnt >> 1)) / cnt);
+        avg_px[b] = ms_avg_px_scalar(acc[b], recip);
+      }
+      for (int32_t dy = 0; dy < bh; ++dy) {
+        const uint64_t d_row = dst_va + (uint64_t)((int64_t)(y0 + dy) * (int64_t)d_stride) + (uint64_t)(x0 * 4);
+        for (int32_t b = 0; b < nblk; ++b) {
+          const int32_t bw = ((b + 1) * bx <= sw) ? bx : (sw - b * bx);
+          const uint32_t pv = avg_px[b];
+          const v128_t vp = wasm_i32x4_splat((int32_t)pv);
+          uint64_t d_va = d_row + (uint64_t)(b * bx * 4);
+          int32_t rem = bw;
+          while (rem > 0) {
+            uint64_t d_off = 0;
+            const int32_t nd = gva_sc_write(&d_sc, d_va, rem * 4, &d_off);
+            if (nd < 0) return nd;
+            const int32_t px = nd >> 2;
+            if (px <= 0) return 1;
+            int32_t k = 0;
+            for (; k + 4 <= px; k += 4) back_store_v128(d_off + (uint64_t)(k * 4), vp);
+            #pragma clang loop vectorize(disable) unroll(disable)
+            for (; k < px; ++k) back_store_u32(d_off + (uint64_t)(k * 4), pv);
+            d_va += (uint64_t)(uint32_t)(px * 4);
+            rem -= px;
+          }
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+/* Win32 / Direct2D / Game HUD 3x3 alpha-dilated outer stroke/outline effect:
+ * Reuses blur_stage_row_sc 3-row rolling ring, branchless u8x16.max alpha dilation,
+ * composites src SRC_OVER (outline_bgr, max_a) in pure 4-px v128 div255_round_u16x8, ZERO .rodata. */
+__attribute__((noinline))
+static int32_t alpha_outline_32_bsc(
+    uint64_t dst_va, int32_t d_stride,
+    uint64_t src_va, int32_t s_stride,
+    int32_t w, int32_t h, uint32_t outline_bgr,
+    gva_batch_span_cache_t *bsc) {
+  if (w <= 0 || h <= 0 || (int64_t)w > (INT32_MAX / 4) ||
+      (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2;
+  const int32_t rb = w * 4;
+  int32_t prc = batch_preflight_w(bsc, dst_va, rb, h, d_stride);
+  if (prc < 0) return prc;
+  prc = batch_preflight_r(bsc, src_va, rb, h, s_stride);
+  if (prc < 0) return prc;
+  if (bgra_ranges_overlap(dst_va, d_stride, rb, h, src_va, s_stride, rb, h)) return 1;
+
+  gva_span_cache_t d_sc, s_sc;
+  gva_sc_init_bsc(&d_sc, dst_va, rb, h, d_stride, bsc);
+  gva_sc_init_bsc(&s_sc, src_va, rb, h, s_stride, bsc);
+
+  enum { AO_STRIP = 256, AO_CAP = 264 };
+  _Alignas(16) uint32_t ring[3][AO_CAP];
+  _Alignas(16) uint32_t out_row[AO_CAP];
+  const v128_t v_255_16 = wasm_i16x8_splat(255);
+  const v128_t v_amask = wasm_i32x4_splat((int32_t)0xff000000u);
+  const v128_t v_ol = wasm_i32x4_splat((int32_t)(outline_bgr & 0x00ffffffu));
+  const v128_t v_ol16 = wasm_u16x8_extend_low_u8x16(v_ol);
+
+  for (int32_t x0 = 0; x0 < w; x0 += AO_STRIP) {
+    const int32_t sw = (w - x0) < AO_STRIP ? (w - x0) : AO_STRIP;
+    const int32_t pre_h = h < 2 ? h : 2;
+    for (int32_t py = 0; py < pre_h; ++py) {
+      const int32_t rc = blur_stage_row_sc(&s_sc, ring[py],
+          src_va + (uint64_t)((int64_t)py * (int64_t)s_stride), w, x0, sw);
+      if (rc != 0) return rc;
+    }
+    for (int32_t y = 0; y < h; ++y) {
+      const uint32_t *rt = ring[(y > 0 ? y - 1 : 0) % 3];
+      const uint32_t *rm = ring[y % 3];
+      const uint32_t *rb_ = ring[(y + 1 < h ? y + 1 : h - 1) % 3];
+      for (int32_t x = 0; x < sw; x += 4) {
+        const v128_t m0 = wasm_u8x16_max(wasm_v128_load(&rt[x]), wasm_v128_load(&rt[x + 1]));
+        const v128_t m1 = wasm_u8x16_max(wasm_v128_load(&rt[x + 2]), wasm_v128_load(&rm[x]));
+        const v128_t cp = wasm_v128_load(&rm[x + 1]);
+        const v128_t m2 = wasm_u8x16_max(cp, wasm_v128_load(&rm[x + 2]));
+        const v128_t m3 = wasm_u8x16_max(wasm_v128_load(&rb_[x]), wasm_v128_load(&rb_[x + 1]));
+        const v128_t mx = wasm_u8x16_max(wasm_u8x16_max(wasm_u8x16_max(m0, m1), wasm_u8x16_max(m2, m3)), wasm_v128_load(&rb_[x + 2]));
+        const v128_t ma = wasm_u16x8_extend_low_u8x16(wasm_i8x16_shuffle(mx, mx, 3,7,11,15, 3,7,11,15, 3,7,11,15, 3,7,11,15));
+        const v128_t sa = wasm_u16x8_extend_low_u8x16(wasm_i8x16_shuffle(cp, cp, 3,7,11,15, 3,7,11,15, 3,7,11,15, 3,7,11,15));
+        const v128_t bg_eff = div255_round_u16x8(wasm_i16x8_mul(ma, wasm_i16x8_sub(v_255_16, sa)));
+        const v128_t oa = wasm_u16x8_min(wasm_i16x8_add(sa, bg_eff), v_255_16);
+        const v128_t sa01 = wasm_i8x16_shuffle(sa, sa, 0,1,0,1,0,1,0,1, 2,3,2,3,2,3,2,3);
+        const v128_t sa23 = wasm_i8x16_shuffle(sa, sa, 4,5,4,5,4,5,4,5, 6,7,6,7,6,7,6,7);
+        const v128_t be01 = wasm_i8x16_shuffle(bg_eff, bg_eff, 0,1,0,1,0,1,0,1, 2,3,2,3,2,3,2,3);
+        const v128_t be23 = wasm_i8x16_shuffle(bg_eff, bg_eff, 4,5,4,5,4,5,4,5, 6,7,6,7,6,7,6,7);
+        const v128_t r01 = div255_round_u16x8(wasm_i16x8_add(
+            wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(cp), sa01), wasm_i16x8_mul(v_ol16, be01)));
+        const v128_t r23 = div255_round_u16x8(wasm_i16x8_add(
+            wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(cp), sa23), wasm_i16x8_mul(v_ol16, be23)));
+        const v128_t rgb_out = wasm_u8x16_narrow_i16x8(r01, r23);
+        const v128_t oa_bytes = wasm_i8x16_shuffle(oa, oa, 0,0,0,0, 2,2,2,2, 4,4,4,4, 6,6,6,6);
+        wasm_v128_store(&out_row[x], wasm_v128_bitselect(oa_bytes, rgb_out, v_amask));
+      }
+      uint64_t d_va = dst_va + (uint64_t)((int64_t)y * (int64_t)d_stride) + (uint64_t)(x0 * 4);
+      const uint8_t *rp = (const uint8_t *)out_row;
+      int32_t rem = sw * 4;
+      while (rem > 0) {
+        uint64_t d_off = 0;
+        const int32_t n = gva_sc_write(&d_sc, d_va, rem, &d_off);
+        if (n <= 0) return n < 0 ? n : 1;
+        int32_t i = 0;
+        for (; i + 16 <= n; i += 16) back_store_v128(d_off + (uint64_t)i, wasm_v128_load(rp + i));
+        for (; i + 4 <= n; i += 4) back_store_u32(d_off + (uint64_t)i, *(const uint32_t *)(rp + i));
+        for (; i < n; ++i) back_store_u8(d_off + (uint64_t)i, rp[i]);
+        rp += n;
+        d_va += (uint64_t)(uint32_t)n;
+        rem -= n;
+      }
+      if (y + 2 < h) {
+        const int32_t rc = blur_stage_row_sc(&s_sc, ring[(y + 2) % 3],
+            src_va + (uint64_t)((int64_t)(y + 2) * (int64_t)s_stride), w, x0, sw);
+        if (rc != 0) return rc;
+      }
+    }
+  }
+  return 0;
+}
+
+__attribute__((noinline))
 static uint32_t amt_blend_px_scalar(uint32_t dp, uint32_t m, uint32_t color_argb) {
   const uint32_t ca = color_argb >> 24;
   const uint32_t a = div255_floor_u32(m * ca);
@@ -16719,6 +16919,10 @@ static int32_t dibdrv_dispatch_one_v2(const uint8_t buf[128], gva_batch_span_cac
       return dither4x4_32_to_555_bsc(dst, d_str, src, s_str, w, h, bsc);
     case KWFEX_DIBDRV_OP_EXT_DISPLACEMENT_MAP_32:
       return displacement_map_32_bsc(dst, d_str, src, s_str, auxva, m_str, w, h, a0, a1, bsc);
+    case KWFEX_DIBDRV_OP_EXT_PIXELATE_MOSAIC_32:
+      return pixelate_mosaic_32_bsc(dst, d_str, src, s_str, w, h, a0, a1, bsc);
+    case KWFEX_DIBDRV_OP_EXT_ALPHA_OUTLINE_32:
+      return alpha_outline_32_bsc(dst, d_str, src, s_str, w, h, ca, bsc);
     default:
       return KWFEX_Z3E_RC_REJECT_FALLBK;
   }
