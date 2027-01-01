@@ -15,7 +15,9 @@
 static inline int m2_ft_outline_flags(FT_Int32 flags)
 {
 	return (flags & ~(FT_Int32)(FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING |
-				    FT_LOAD_NO_AUTOHINT | FT_LOAD_TARGET_MONO)) == 0;
+				    FT_LOAD_NO_AUTOHINT | FT_LOAD_TARGET_MONO |
+				    FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH | FT_LOAD_PEDANTIC |
+				    FT_LOAD_VERTICAL_LAYOUT)) == 0;
 }
 #endif
 

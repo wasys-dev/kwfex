@@ -14,7 +14,10 @@ for (const arm of ['stock', 'thunk']) {
   };
   const flags = one(/KWFEX_FT_FLAGS (\{.*\})/g);
   assert.deepEqual([flags.glyphs, flags.sizes, flags.flags, flags.charLoads, flags.glyphLoads],
-    [4, 3, 5, 60, 60]);
+    [4, 3, 11, 132, 132]);
+  assert.deepEqual([flags.wineGray8, flags.wineMono, flags.wineVertical, flags.wineRetries],
+    [12, 12, 12, 36]);
+  assert(Number.isInteger(flags.wineRetryChanges) && flags.wineRetryChanges > 0 && flags.wineRetryChanges <= 36);
   assert(flags.hintGeometryChanges > 0 || flags.hintMetricChanges > 0);
   assert.match(flags.geometryHash, /^[a-f0-9]{16}$/);
   assert.match(flags.metricsHash, /^[a-f0-9]{16}$/);
@@ -28,7 +31,7 @@ for (const arm of ['stock', 'thunk']) {
   const h = one(/KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=[a-f0-9]{64} (\{.*\}) codeFlagDirectWriteViolations=0\b/g);
   assert.deepEqual([h.libraryCreates, h.libraryReleases, h.unloadedViews, h.sizeUpdates,
     h.residentInstanceCreates, h.outlineChars, h.outlineGlyphs, h.slotRenders, h.renderedChars, h.renderedGlyphs],
-    [1, 1, 1, 3, 1, 60, 60, 0, 0, 0]);
+    [1, 1, 1, 3, 1, 132, 132, 0, 0, 0]);
   assert.equal(h.rejected, h.restartAttempts);
   assert.equal(h.restartAttempts, h.resumedAttempts);
   assert.equal(h.completed + h.rejected, h.dispatches);
