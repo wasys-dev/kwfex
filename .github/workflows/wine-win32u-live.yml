@@ -974,6 +974,14 @@ jobs:
           name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
           path: ${{ runner.temp }}/abi10-bundle
 
+      - name: Fetch the newer C1 frontend for a matched SIMD comparison
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53202423521'
+          name: guestva-marked-frontend-9b403333d603c267c25139b233baf415534cff35
+          path: inputs/c1-simd-current
+
       - name: Boot live ABI 10 UP64 Linux Wine 11.0 fair TRACE=0 8-arm A/B (64x64 + 256x256, incl. z3e_v128 + e_auto + e_auto_simd) + real fork-COW
         timeout-minutes: 51
         run: |
@@ -1017,26 +1025,35 @@ jobs:
             --pe "$PWD/inputs/pe/alphablend_probe.exe" \
             --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe"
 
-          for arm in c d0 z3e z3e_wp z3e_v128 e_auto e_auto_simd; do
-            echo "=== ARM $arm: C2 #118 (18316168022) + H3 #111 (18370094464, 66 opcodes) + C1 #116 (18358149315, 12/12 + span-carry) + TRACE=0 64x64/256x256 A/B + fork-COW ==="
+          sha256sum -c <<'SUMS'
+          a1dce9ceca2ed09ebb79709ee9254d315a42ff6bc1842fb98c34d8e09ac7a025  inputs/c1-frontend/wine-auto-hoist-simd-mode-d-up64-c2.wasm
+          298410198151956ddac3b69894ea2708b5b2c720fc8e344cb19429250cebff1c  inputs/c1-simd-current/wine-auto-hoist-simd-mode-d-up64-c2.wasm
+          SUMS
+          run_wine_arm() {
+            local arm="$1" frontend="$2" out="$3"
+            echo "=== Wine 11 $arm: $frontend -> $out ==="
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_c2_wine_preload.mjs" \
             KWFEX_WINE_LIVE_ARM="$arm" \
             KWFEX_WINE_PROFILE="up64" \
             KWFEX_WINE_RESIDENT_INSTANCE="1" \
             KWFEX_WINE_H3_DIR="$PWD/inputs/h3-inline-cd" \
-            KWFEX_WINE_C1_DIR="$PWD/inputs/c1-frontend" \
+            KWFEX_WINE_C1_DIR="$PWD/inputs/$frontend" \
             node --experimental-strip-types test/wine-win32u-live/run_live_wine_c2.mjs \
               --arm "$arm" \
               --kernel "$PWD/$C2_KERNEL64" \
               --bundle "$bdir" \
               --upstream "$UNKERNEL" \
               --work "$wdir" \
-              --out "$PWD/out/evidence-live-d" \
+              --out "$out" \
               --pe "$PWD/inputs/pe/alphablend_probe.exe" \
               --repeat-pe "$PWD/inputs/pe/alphablend_repeat_probe.exe" \
               --overlay-win32u "$PWD/inputs/win32u-overlay/win32u.so" \
               --provider-so "$PWD/inputs/pe/libkwfex_wine_blend_c2_provider.so" \
               --cow-probe "$PWD/inputs/pe/wine_cow_fork_probe"
+          }
+          evidence="$PWD/out/evidence-live-d"
+          for arm in c d0 z3e z3e_wp z3e_v128 e_auto e_auto_simd; do
+            run_wine_arm "$arm" c1-frontend "$evidence"
           done
 
           echo "=== LIVE 8-ARM PARITY, FAIR TRACE=0 (64x64 + 256x256) A/B, FORK-COW & HALT 0 ==="
@@ -1222,6 +1239,11 @@ jobs:
             fs.writeFileSync("out/evidence-live-d/live-wine-inline-d-summary.json", JSON.stringify(summary, null, 2) + "\n");
             console.log(`Z2_LIVE_WINE_FAIR_8ARM_AB=PASS policy=PROTON-COUNTERS-1231-2037 arms=8/8 trace=0 pe_commits=5/5 repeat_iters=64 sha64=${ref64.slice(0,12)} sha256=${ref256.slice(0,12)} stock64=${stock64} stock256=${stock256} z3e_wp64=${repeatGuest.z3e_wp.s64.qpc_ms} z3e_wp256=${repeatGuest.z3e_wp.s256.qpc_ms} z3e_v128_64=${repeatGuest.z3e_v128.s64.qpc_ms} z3e_v128_256=${repeatGuest.z3e_v128.s256.qpc_ms} e_auto64=${repeatGuest.e_auto.s64.qpc_ms} e_auto256=${repeatGuest.e_auto.s256.qpc_ms} e_auto_simd64=${repeatGuest.e_auto_simd.s64.qpc_ms} e_auto_simd256=${repeatGuest.e_auto_simd.s256.qpc_ms} code_flag_violations=0 vm_halts=8/8`);
           ' | tee out/evidence-live-d/summary-banner.txt
+          # The last arm above is previous-A. Each invocation stages a fresh disk.
+          run_wine_arm e_auto_simd c1-simd-current "$evidence/current-a"
+          run_wine_arm e_auto_simd c1-simd-current "$evidence/current-b"
+          run_wine_arm e_auto_simd c1-frontend "$evidence/previous-b"
+          node test/wine-win32u-live/compare_frontend_simd.mjs "$evidence" | tee "$evidence/frontend-simd.json"
 
       - name: Upload live ABI 10 UP64 Wine 11.0 inline D / Z3E / COW evidence (for C3 #117)
         if: always()

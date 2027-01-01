@@ -277,7 +277,9 @@ function buildReport(label) {
     c2KernelRef: "89c82ff2 (18316168022)",
     h3ArtifactRef: "96af5e35 (18370094464)",
     z3ArtifactRef: "607de7a4 (18338241790)",
-    c1ArtifactRef: isEAuto ? "f6ac91e3 (18358149315)" : null,
+    c1ArtifactRef: !isEAuto ? null :
+      s.moduleSha256 === "298410198151956ddac3b69894ea2708b5b2c720fc8e344cb19429250cebff1c"
+        ? "52ccbce9 (18425434435)" : "f6ac91e3 (18358149315)",
     arm,
     label,
     mode: s.mode,
