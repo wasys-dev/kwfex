@@ -19,8 +19,10 @@ const c2GroupEArtifactDir = args.has("--c2-group-e-dir") ? resolve(args.get("--c
 const c1FrontendDir = args.has("--c1-frontend-dir") ? resolve(args.get("--c1-frontend-dir")) : null;
 const c1AtomicPreflightLogPath = args.has("--c1-atomic-preflight-log") ? resolve(args.get("--c1-atomic-preflight-log")) : null;
 const h3CenturyUiLogPath = args.has("--h3-century-ui-log") ? resolve(args.get("--h3-century-ui-log")) : null;
+const h3DibdrvStageLogPath = args.has("--h3-dibdrv-stage-log") ? resolve(args.get("--h3-dibdrv-stage-log")) : null;
 const z2LiveWineDir = args.has("--z2-live-wine-dir") ? resolve(args.get("--z2-live-wine-dir")) : null;
 const z2MultiOpDir = args.has("--z2-multiop-dir") ? resolve(args.get("--z2-multiop-dir")) : null;
+const z2MultiOpIntermediateDir = args.has("--z2-multiop-intermediate-dir") ? resolve(args.get("--z2-multiop-intermediate-dir")) : null;
 const z2MultiOpPhaseJsonPath = args.has("--z2-multiop-phase-json")
 	? resolve(args.get("--z2-multiop-phase-json"))
 	: args.has("--z2-multiop-v4-json") ? resolve(args.get("--z2-multiop-v4-json")) : null;
@@ -32,8 +34,8 @@ const z3RealLibsSummaryLogPath = args.has("--z3-real-libs-summary-log") ? resolv
 const z3CrosspageWriteAtomicityLogPath = args.has("--z3-crosspage-write-atomicity-log") ? resolve(args.get("--z3-crosspage-write-atomicity-log")) : null;
 const z3AdditionalSuiteMarkersLogPath = args.has("--z3-additional-suite-markers-log") ? resolve(args.get("--z3-additional-suite-markers-log")) : null;
 const candidateContractSelfTest = args.has("--candidate-contract-self-test");
-if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out", "--c1-frontend-dir", "--c1-atomic-preflight-log", "--z2-live-wine-dir", "--z2-multiop-dir", "--z2-proton-dir", "--z2-trace-on-dir", "--h3-multisize-dir", "--h3-century-ui-log", "--c2-trace", "--c2-artifact-dir", "--c2-real-lib-lto-json", "--z3-real-libs-summary-log", "--z3-crosspage-write-atomicity-log", "--z3-additional-suite-markers-log"].every((key) => args.has(key))) {
-	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --c1-frontend-dir DIR --c1-atomic-preflight-log FILE --z2-live-wine-dir DIR --z2-multiop-dir DIR --z2-proton-dir DIR --z2-trace-on-dir DIR --h3-multisize-dir DIR --h3-century-ui-log FILE --c2-trace FILE --c2-artifact-dir DIR --c2-real-lib-lto-json FILE --z3-real-libs-summary-log FILE --z3-crosspage-write-atomicity-log FILE --out FILE [--candidate-manifest FILE]");
+if (!candidateContractSelfTest && !["--fex-dir", "--up64-dir", "--candidate-dir", "--out", "--c1-frontend-dir", "--c1-atomic-preflight-log", "--z2-live-wine-dir", "--z2-multiop-dir", "--z2-multiop-intermediate-dir", "--z2-proton-dir", "--z2-trace-on-dir", "--h3-multisize-dir", "--h3-century-ui-log", "--h3-dibdrv-stage-log", "--c2-trace", "--c2-artifact-dir", "--c2-real-lib-lto-json", "--z3-real-libs-summary-log", "--z3-crosspage-write-atomicity-log", "--z3-additional-suite-markers-log"].every((key) => args.has(key))) {
+	throw new Error("usage: compare.mjs --fex-dir DIR --up64-dir DIR --candidate-dir DIR --c1-frontend-dir DIR --c1-atomic-preflight-log FILE --z2-live-wine-dir DIR --z2-multiop-dir DIR --z2-multiop-intermediate-dir DIR --z2-proton-dir DIR --z2-trace-on-dir DIR --h3-multisize-dir DIR --h3-century-ui-log FILE --h3-dibdrv-stage-log FILE --c2-trace FILE --c2-artifact-dir DIR --c2-real-lib-lto-json FILE --z3-real-libs-summary-log FILE --z3-crosspage-write-atomicity-log FILE --out FILE [--candidate-manifest FILE]");
 }
 
 const LIVE_BASELINES = [
@@ -155,15 +157,15 @@ const Z2_LIVE_WINE = {
 	owner: "Z2",
 	pullRequest: 112,
 	branch: "codex/z2-wine-win32u-thunk",
-	commit: "fbf6b0cf15082f7d71309bac9346d7afd923b02f",
-	runId: "53039058003",
-	jobId: "164234404565",
-	artifactId: "18361553540",
-	artifactName: "wine-win32u-live-inline-d-7d09eb6c917c75784a2b88899985f4d621c36572",
-	zipBytes: 71532,
-	zipSha256: "941e325eda45ece6a4087b7aa5ba5eff8402eaca0362bcbd3cacac2d3bf21c2f",
+	commit: "b41838760dc177f8d82886507d71a418acb6dc17",
+	runId: "53073871131",
+	jobId: "164348003838",
+	artifactId: "18376820580",
+	artifactName: "wine-win32u-live-inline-d-62265e4a526fc5b44692320db09998615acf2510",
+	zipBytes: 76049,
+	zipSha256: "9dedff39c0a9f5afe66181c634b909f87d5a0881b4c6816db770c567b122dd58",
 	c2KernelArtifact: "18316168022",
-	h3Artifact: "18359717727",
+	h3Artifact: "18370094464",
 	z3Artifact: "18338241790",
 	z3PageSliceStatsArtifact: "18325563472",
 	c1Artifact: "18358149315",
@@ -182,6 +184,21 @@ const Z2_PROTON_MODE_D = {
 
 const Z2_WINE_MULTIOP = {
 	owner: "Z2",
+	commit: "b41838760dc177f8d82886507d71a418acb6dc17",
+	runId: "53073871131",
+	jobId: "164347732212",
+	artifactId: "18374956989",
+	artifactName: "wine-win32u-live-multiop-62265e4a526fc5b44692320db09998615acf2510",
+	zipBytes: 26832,
+	zipSha256: "6bf7278f237dcb68c5bb685db76ecfe13a804f621eb18c60b91715c8ee397f3c",
+	expectedH3Artifact: 18370094464,
+	expectedOps: 25,
+	expectedCases: 50,
+	classification: "live_linux_wine_multiop_gdi_three_phase_attribution_with_4x16_steady_state_and_host_cache_evidence",
+};
+
+const Z2_WINE_MULTIOP_INTERMEDIATE = {
+	owner: "Z2",
 	commit: "46738e9a8b2aeced5d974d241b91beeb61d5f141",
 	runId: "53067084917",
 	jobId: "164325974780",
@@ -192,7 +209,7 @@ const Z2_WINE_MULTIOP = {
 	expectedH3Artifact: 18370094464,
 	expectedOps: 25,
 	expectedCases: 50,
-	classification: "live_linux_wine_multiop_gdi_three_phase_attribution_and_qpc_probe",
+	classification: "live_linux_wine_multiop_gdi_intermediate_small_rect_snapshot",
 };
 
 const Z2_WINE_MULTIOP_SMALL_RECT_REFERENCE = {
@@ -208,6 +225,19 @@ const Z2_WINE_MULTIOP_SMALL_RECT_REFERENCE = {
 	expectedOps: 21,
 	expectedCases: 42,
 	classification: "live_linux_wine_multiop_gdi_historical_small_rect_snapshot",
+};
+
+const H3_DIBDRV_STAGE_ATTRIBUTION = {
+	owner: "H3",
+	commit: "1e23e0b741784cb78629d9bc25dde2c17fde62a8",
+	runId: "53080446960",
+	jobId: "164368692635",
+	artifactId: "18378096483",
+	artifactName: "wine-win32u-dibdrv-lib-46ebd2d711a485908117d1e9c5fc7b241d789567",
+	zipBytes: 373249,
+	zipSha256: "15c2aa07c2a20816f437a96e1bce4858316a45a1e89adda25ed5c97c6428d219",
+	liveLinuxIntegration: false,
+	classification: "v8_mock_tlb_only",
 };
 
 const Z2_TRACE_ON_QUARANTINE = {
@@ -632,11 +662,12 @@ const Z2_MULTIOP_V5_CONTRACTS = {
 
 function validateZ2MultiOpV5PhaseAttribution(summary, pinnedArtifact = null) {
 	const plainRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+	const isV6 = summary?.schema === "z2.abi10.live_wine_multiop.summary.v6";
 	const has32x32Key = (value) => plainRecord(value) && Object.entries(value).some(([key, nested]) =>
 		key.toLowerCase().includes("32x32") || has32x32Key(nested));
 	const policy = "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918";
 	const contract = Z2_MULTIOP_V5_CONTRACTS[summary?.ops];
-	if (summary?.schema !== "z2.abi10.live_wine_multiop.summary.v5" || summary.policy !== policy ||
+	if (!(summary?.schema === "z2.abi10.live_wine_multiop.summary.v5" || isV6) || summary.policy !== policy ||
 		!contract || summary.cases !== contract.cases ||
 		!plainRecord(summary.startupPerOp) || !plainRecord(summary.processInitPerOp) ||
 		!plainRecord(summary.probePerOp) || !plainRecord(summary.peStats)) {
@@ -671,6 +702,34 @@ function validateZ2MultiOpV5PhaseAttribution(summary, pinnedArtifact = null) {
 		sizes["64x64"] !== 136 || sizes["256x256"] !== 136) {
 		throw new Error(`Z2 multi-op v5 copyRect32Sizes must be exactly 136 calls at 64x64 and 256x256: ${JSON.stringify(sizes)}`);
 	}
+	let hostOverhead = null;
+	if (isV6) {
+		const host = summary.hostOverhead;
+		const stages = [host?.startup, host?.processInit, host?.probe];
+		if (summary.sampling !== "4x16_steady_state_after_warmup4" || !plainRecord(host) ||
+			stages.some((stage) => !plainRecord(stage)) ||
+			exactNumber(host.totalLayoutChecks, 1, "Z2 multi-op v6 hostOverhead.totalLayoutChecks") !== 1 ||
+			exactNumber(host.totalLayoutCached, 3773, "Z2 multi-op v6 hostOverhead.totalLayoutCached") !== 3773 ||
+			exactNumber(host.startup.layoutChecksPerformed, 1, "Z2 multi-op v6 startup layout checks") !== 1 ||
+			exactNumber(host.startup.layoutChecksCached, 32, "Z2 multi-op v6 startup cached layouts") !== 32 ||
+			exactNumber(host.processInit.layoutChecksPerformed, 0, "Z2 multi-op v6 process-init layout checks") !== 0 ||
+			exactNumber(host.processInit.layoutChecksCached, 6, "Z2 multi-op v6 process-init cached layouts") !== 6 ||
+			exactNumber(host.probe.layoutChecksPerformed, 0, "Z2 multi-op v6 probe layout checks") !== 0 ||
+			exactNumber(host.probe.layoutChecksCached, 3735, "Z2 multi-op v6 probe cached layouts") !== 3735 ||
+			exactNumber(host.startup.stagePtrLookups, 1, "Z2 multi-op v6 startup stage-pointer lookups") !== 1 ||
+			exactNumber(host.probe.stagePtrLookups, 0, "Z2 multi-op v6 probe stage-pointer lookups") !== 0 ||
+			exactNumber(host.startup.stagePtrCached, 65, "Z2 multi-op v6 startup cached stage pointers") !== 65 ||
+			exactNumber(host.probe.stagePtrCached, 7466, "Z2 multi-op v6 probe cached stage pointers") !== 7466) {
+			throw new Error(`Z2 multi-op v6 sampling/host-overhead contract mismatch: ${JSON.stringify({ sampling: summary.sampling, host })}`);
+		}
+		if (host.startup.layoutChecksPerformed + host.processInit.layoutChecksPerformed + host.probe.layoutChecksPerformed !== host.totalLayoutChecks ||
+			host.startup.layoutChecksCached + host.processInit.layoutChecksCached + host.probe.layoutChecksCached !== host.totalLayoutCached ||
+			host.startup.stagePtrLookups + host.probe.stagePtrLookups !== 1 ||
+			host.startup.stagePtrCached + host.probe.stagePtrCached !== 7531) {
+			throw new Error(`Z2 multi-op v6 host-overhead phase totals do not reconcile: ${JSON.stringify(host)}`);
+		}
+		hostOverhead = { ...host };
+	}
 	return {
 		schema: "c3.z2-multiop-phase-import.v2",
 		producerSchema: summary.schema,
@@ -686,11 +745,13 @@ function validateZ2MultiOpV5PhaseAttribution(summary, pinnedArtifact = null) {
 		probePerOp,
 		copyRect32Sizes: { ...sizes },
 		expectedProbeCommits: { ...probeCommits },
+		sampling: isV6 ? summary.sampling : null,
+		hostOverhead,
 	};
 }
 
 function validateZ2MultiOpPhaseAttribution(summary, pinnedArtifact = null) {
-	if (summary?.schema === "z2.abi10.live_wine_multiop.summary.v5") {
+	if (summary?.schema === "z2.abi10.live_wine_multiop.summary.v5" || summary?.schema === "z2.abi10.live_wine_multiop.summary.v6") {
 		return validateZ2MultiOpV5PhaseAttribution(summary, pinnedArtifact);
 	}
 	return validateZ2MultiOpV4PhaseAttribution(summary, pinnedArtifact);
@@ -2365,7 +2426,7 @@ function parseZ2LiveWine(root) {
 	if (summary.schema !== "z2.abi10.live_wine_inline_d.summary.v7" ||
 		summary.policy !== "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918" || summary.traceInTimedLoop !== false ||
 		summary.liveLinuxIntegration !== true || summary.liveWineModeDAccepted !== true ||
-		summary.c2KernelArtifact !== 18316168022 || summary.h3Artifact !== 18359717727 ||
+		summary.c2KernelArtifact !== 18316168022 || summary.h3Artifact !== 18370094464 ||
 		summary.z3Artifact !== 18338241790 || summary.z3PageSliceStatsArtifact !== 18325563472 ||
 		summary.c1Artifact !== 18358149315 ||
 		Object.keys(markerCounts).length !== Object.keys(expectedMarkers).length ||
@@ -2507,12 +2568,17 @@ function parseZ2LiveWine(root) {
 			}
 			const qpcMs = Number(item.qpc_ms);
 			const stockQpcMs = Number(guestResults.a_stock[key]?.qpc_ms);
+			const qpcBatchIqrMs = item.qpc_batch_iqr_ms == null ? null : Number(item.qpc_batch_iqr_ms);
 			if (!Number.isFinite(qpcMs) || qpcMs <= 0 || !Number.isFinite(stockQpcMs) || stockQpcMs <= 0) {
 				throw new Error(`Z2 ${arm} ${size} QPC samples must be positive finite measurements`);
+			}
+			if (arm === "a_stock" ? qpcBatchIqrMs !== null : !Number.isFinite(qpcBatchIqrMs) || qpcBatchIqrMs <= 0) {
+				throw new Error(`Z2 ${arm} ${size} batch-IQR field does not match the producer's emitted sample summary: ${JSON.stringify(item.qpc_batch_iqr_ms ?? null)}`);
 			}
 			sizeRows[size] = {
 				iterations: 64,
 				qpcMs,
+				qpcBatchIqrMs,
 				stockQpcMs,
 				qpcToStockRatio: Number((stockQpcMs / qpcMs).toFixed(2)),
 				dstSha256: item.dst_sha256,
@@ -2566,6 +2632,19 @@ function parseZ2LiveWine(root) {
 		if (!repeatBanner?.includes("trace=0 ") || !repeatBanner.includes("host_ms=") || !repeatBanner.includes("wasm_ms=")) {
 			throw new Error(`Z2 ${arm} fair repeat banner is malformed`);
 		}
+		if (arm === "a_stock") {
+			if (repeatBanner.includes("iqr64_b=") || repeatBanner.includes("iqr256_b=")) {
+				throw new Error("Z2 stock repeat banner unexpectedly reports optimized-arm batch IQR fields");
+			}
+		} else {
+			for (const [field, size] of [["iqr64_b", "64x64"], ["iqr256_b", "256x256"]]) {
+				const token = repeatBanner.match(new RegExp(`(?:^| )${field}=([^ ]+)`))?.[1];
+				const expected = sizeRows[size].qpcBatchIqrMs;
+				if (!token || Number(token) !== expected) {
+					throw new Error(`Z2 ${arm} ${field} banner differs from its measured guest batch IQR: ${JSON.stringify({ token, expected })}`);
+				}
+			}
+		}
 		const expectedRepeatModeDAccepted = arm !== "c";
 		if (host.liveWineModeDAccepted !== expectedRepeatModeDAccepted) {
 			throw new Error(`Z2 repeated ${arm} per-phase Mode D acceptance differs from its module attribution`);
@@ -2590,6 +2669,8 @@ function parseZ2LiveWine(root) {
 			pageSliceStatsStatus: host.pageSliceStatsStatus,
 			pageSliceHits: repeatPageSliceHits,
 			pageSliceMisses: repeatPageSliceMisses,
+			pixelStagingBytes: observedProtonCounter(host.pixelStagingBytes, `Z2 repeated ${arm}.pixelStagingBytes`),
+			metadataCopyBytes: observedProtonCounter(host.metadataCopyBytes, `Z2 repeated ${arm}.metadataCopyBytes`),
 			preflightFastTlbHits: host.preflightFastTlbHits == null ? null : observedProtonCounter(host.preflightFastTlbHits, `Z2 repeated ${arm}.preflightFastTlbHits`),
 			preflightSlowGvaChecks: host.preflightSlowGvaChecks == null ? null : observedProtonCounter(host.preflightSlowGvaChecks, `Z2 repeated ${arm}.preflightSlowGvaChecks`),
 			traceCallCount: traceCalls,
@@ -2600,13 +2681,15 @@ function parseZ2LiveWine(root) {
 				timedCalls: 128,
 				sizeCount: 2,
 				includesWarmups: true,
+				hostDispatchMs: Number(host.totalDispatchMs),
+				wasmOnlyMs: Number(host.wasmOnlyMs),
 				pageSliceHits: repeatPageSliceHits,
 				pageSliceMisses: repeatPageSliceMisses,
 				residentInstanceCreates: primaryCreates,
 				residentInstanceReuses: reuse,
-				pixelStagingBytes: null,
-				metadataCopyBytes: null,
-				copyAccountingStatus: "not_emitted_for_repeat_ab",
+				pixelStagingBytes: observedProtonCounter(host.pixelStagingBytes, `Z2 repeated ${arm}.counterWindow.pixelStagingBytes`),
+				metadataCopyBytes: observedProtonCounter(host.metadataCopyBytes, `Z2 repeated ${arm}.counterWindow.metadataCopyBytes`),
+				copyAccountingStatus: "observed_for_136_call_repeat_host_aggregate",
 				exactPerSizeQpcCounterJoin: false,
 			},
 		};
@@ -2735,6 +2818,8 @@ function parseZ2LiveWine(root) {
 			const stockQpcMs = Number(guestResults.a_stock[key].qpc_ms);
 			return [size, {
 				qpcMs,
+				qpcBatchIqrMs: guestResults[arm][key].qpc_batch_iqr_ms == null ? null : Number(guestResults[arm][key].qpc_batch_iqr_ms),
+				batchIqrScope: arm === "a_stock" ? "not_emitted_by_pinned_stock_arm" : "four-batch QPC IQR from same 4x16 probe",
 				stockQpcMs,
 				qpcToStockRatio: Number((stockQpcMs / qpcMs).toFixed(2)),
 				dstSha256: guestResults[arm][key].dst_sha256,
@@ -2763,9 +2848,11 @@ function parseZ2LiveWine(root) {
 		qpcTiming: {
 			status: "accepted_same_scope_qpc_to_qpc_trace_zero",
 			speedupAllowed: true,
+			traceInTimedLoop: false,
 			reason: "matched guest QPC measurements per image size with TRACE=0 in all eight arms; scope is the 64-iteration probe, not full-game FPS",
+			sampling: { design: "4x16_steady_state_after_warmup4", warmupCallsPerSize: 4, timedIterationsPerSizeAndArm: 64, batchCount: 4, iterationsPerBatch: 16 },
 			byArmAndSize: qpcRows,
-			phaseTimingScope: "host_ms and wasm_ms are separate dispatcher phase counters and are not divided by stock guest QPC",
+			phaseTimingScope: "host_ms and wasm_ms are separate dispatcher phase counters and are not divided by stock guest QPC; qpc_batch_iqr_ms is reported only where emitted by the producer",
 		},
 		forkCowProbe: { classification: "separate_fork_cow_probe", calls: 2, arms: cow },
 		eAutoExecutionAttribution: {
@@ -2821,7 +2908,8 @@ function parseZ2WineMultiOp(root, pinnedArtifact = Z2_WINE_MULTIOP) {
 	const summaryPath = findUniqueArtifactFile(root, "live-wine-multiop-summary.json", "Z2 live Wine multi-op");
 	const bannerPath = findUniqueArtifactFile(root, "summary-banner.txt", "Z2 live Wine multi-op");
 	const summary = parseJson(summaryPath);
-	const isV5 = summary.schema === "z2.abi10.live_wine_multiop.summary.v5";
+	const isV6 = summary.schema === "z2.abi10.live_wine_multiop.summary.v6";
+	const isV5 = summary.schema === "z2.abi10.live_wine_multiop.summary.v5" || isV6;
 	const lines = readText(bannerPath).trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 	const v5Contract = isV5 ? Z2_MULTIOP_V5_CONTRACTS[summary.ops] : null;
 	const operations = isV5
@@ -2837,7 +2925,8 @@ function parseZ2WineMultiOp(root, pinnedArtifact = Z2_WINE_MULTIOP) {
 			throw new Error(`Z2 multi-op ${label} fails WINE-METRICS/PROTON-COUNTERS: ${JSON.stringify(stats)}`);
 		}
 	};
-	const expectedSchema = isV5 ? "z2.abi10.live_wine_multiop.summary.v5" : "z2.abi10.live_wine_multiop.summary.v1";
+	const expectedSchema = isV6 ? "z2.abi10.live_wine_multiop.summary.v6"
+		: isV5 ? "z2.abi10.live_wine_multiop.summary.v5" : "z2.abi10.live_wine_multiop.summary.v1";
 	const expectedPolicy = isV5
 		? "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918"
 		: "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918";
@@ -2973,6 +3062,7 @@ function parseZ2WineMultiOp(root, pinnedArtifact = Z2_WINE_MULTIOP) {
 		["Z2_MULTIOP_PROCESS_INIT_COPY_RECT_SIZES=", summary.processInitStats.copyRect32Sizes ?? {}],
 		["Z2_MULTIOP_PROBE_PEROP=", summary.probePerOp],
 		["Z2_MULTIOP_PROBE_COPY_RECT_SIZES=", summary.peStats.copyRect32Sizes ?? {}],
+		...(isV6 ? [["Z2_MULTIOP_HOST_OVERHEAD=", summary.hostOverhead]] : []),
 	] : [];
 	const canonicalizeJson = (value) => Array.isArray(value) ? value.map(canonicalizeJson)
 		: value && typeof value === "object"
@@ -3006,7 +3096,7 @@ function parseZ2WineMultiOp(root, pinnedArtifact = Z2_WINE_MULTIOP) {
 		: Number(passMatch?.[1]) === peStats.residentInstanceCreates && Number(passMatch?.[2]) === peStats.residentInstanceReuses &&
 			Number(passMatch?.[3]) === peStats.copyAccounting.pixelStagingBytes && Number(passMatch?.[4]) === peStats.copyAccounting.metadataCopyBytes &&
 			Number(passMatch?.[5]) === cowStats.pageFaultUnwinds && Number(passMatch?.[6]) === cowStats.sameRipRestarts;
-	const expectedBannerLines = expectedPairs.size + (isV5 ? 6 : 1);
+	const expectedBannerLines = expectedPairs.size + (isV6 ? 7 : isV5 ? 6 : 1);
 	if (!passMatch || passLineCount !== 1 || rowBannerCount !== expectedPairs.size || lines.length !== expectedBannerLines ||
 		phaseBannerMismatches.length !== 0 || !bannerCountersMatch ||
 		(isV5 && v5Totals.creates !== 1)) {
@@ -3053,6 +3143,8 @@ function parseZ2WineMultiOp(root, pinnedArtifact = Z2_WINE_MULTIOP) {
 			pixelStagingBytes: peStats.copyAccounting.pixelStagingBytes,
 			metadataCopyBytes: peStats.copyAccounting.metadataCopyBytes,
 			counterScope: "all v5 probePerOp operations and sizes; not attributed to an individual QPC row",
+			sampling: isV6 ? summary.sampling : null,
+			hostOverhead: isV6 ? summary.hostOverhead : null,
 		} : null,
 		x86FallbackCalls: peStats.x86FallbackCalls,
 		cow: { pageFaultUnwinds: cowStats.pageFaultUnwinds, sameRipRestarts: cowStats.sameRipRestarts, x86FallbackCalls: cowStats.x86FallbackCalls, metadataCopyBytes: cowStats.copyAccounting.metadataCopyBytes },
@@ -3124,7 +3216,8 @@ function buildZ2SmallRectRegression(current, reference) {
 function buildMatchedStageCostAblation(z2LiveWine, z2MultiOp, c1, h3, h3CenturyUiEvidence) {
 	if (z2LiveWine?.liveLinuxIntegration !== true || z2LiveWine?.liveWineModeD !== true ||
 		z2LiveWine.qpcTiming?.status !== "accepted_same_scope_qpc_to_qpc_trace_zero" ||
-		z2LiveWine.qpcTiming?.speedupAllowed !== true ||
+		z2LiveWine.qpcTiming?.speedupAllowed !== true || z2LiveWine.qpcTiming?.traceInTimedLoop !== false ||
+		z2LiveWine.qpcTiming?.sampling?.batchCount !== 4 || z2LiveWine.qpcTiming?.sampling?.iterationsPerBatch !== 16 ||
 		c1?.liveLinuxIntegration !== false || h3?.liveLinuxIntegration !== false ||
 		c1?.crossCheck?.liveLinuxIntegration !== false || h3CenturyUiEvidence?.liveLinuxIntegration !== false) {
 		throw new Error("Matched stage-cost report requires validated live Z2 plus separate C1/H3 structural-only artifacts");
@@ -3132,6 +3225,7 @@ function buildMatchedStageCostAblation(z2LiveWine, z2MultiOp, c1, h3, h3CenturyU
 	const armMap = [
 		{ id: "stock", z2Arm: "a_stock", producer: "stock kwemu", moduleArtifactId: null },
 		{ id: "manual_simd", z2Arm: "z3e_v128", producer: "manual SIMD module in same Z2 run", moduleArtifactId: z2LiveWine.h3Artifact },
+		{ id: "automatic_scalar", z2Arm: "e_auto", producer: "LLVM-auto scalar module in same Z2 run", moduleArtifactId: z2LiveWine.c1Artifact },
 		{ id: "automatic_simd", z2Arm: "e_auto_simd", producer: "LLVM-auto SIMD module in same Z2 run", moduleArtifactId: z2LiveWine.c1Artifact },
 	];
 	const sizes = ["64x64", "256x256"];
@@ -3146,6 +3240,7 @@ function buildMatchedStageCostAblation(z2LiveWine, z2MultiOp, c1, h3, h3CenturyU
 			return {
 				id, z2Arm, producer, moduleArtifactId, qpcMs: measured.qpcMs, outputSha256: measured.dstSha256,
 				sampleCount: 1, aggregateTimedIterations: 64,
+				qpcBatchIqrMs: measured.qpcBatchIqrMs,
 				qpcToStockRatio: measured.qpcToStockRatio,
 			};
 		});
@@ -3236,7 +3331,8 @@ function buildMatchedStageCostAblation(z2LiveWine, z2MultiOp, c1, h3, h3CenturyU
 	const repeatCounterArms = ["z3e_v128", "e_auto_simd"].map((arm) => {
 		const window = z2LiveWine.repeatedArms[arm]?.counterWindow;
 		if (!window || window.calls !== 136 || window.warmupCalls !== 8 || window.timedCalls !== 128 ||
-			window.sizeCount !== 2 || window.includesWarmups !== true || window.exactPerSizeQpcCounterJoin !== false) {
+			window.sizeCount !== 2 || window.includesWarmups !== true || window.exactPerSizeQpcCounterJoin !== false ||
+			![window.hostDispatchMs, window.wasmOnlyMs].every((value) => Number.isFinite(value) && value > 0)) {
 			throw new Error(`Z2 repeat counters for ${arm} do not declare their exact aggregate window`);
 		}
 		return { arm, ...window };
@@ -3251,7 +3347,7 @@ function buildMatchedStageCostAblation(z2LiveWine, z2MultiOp, c1, h3, h3CenturyU
 			c1StructuralArtifactMatchesEmbeddedLiveModule: String(c1.artifactId) === String(z2LiveWine.c1Artifact),
 			h3StructuralArtifactMatchesEmbeddedLiveModule: String(h3.artifactId) === String(z2LiveWine.h3Artifact),
 			c1AndH3StructuralLiveLinuxIntegration: false },
-		stageWindows: {
+			stageWindows: {
 			peSmoke: {
 				callsPerInstrumentedArm: 5,
 				stockArmDispatchTiming: "not_emitted",
@@ -3262,11 +3358,12 @@ function buildMatchedStageCostAblation(z2LiveWine, z2MultiOp, c1, h3, h3CenturyU
 				note: "Manual and LLVM-auto SIMD PE dispatch counters are reported separately. Stock PE dispatch timing was not emitted, so this is not a three-arm PE timing comparison.",
 			},
 			repeatedProbe: { traceInTimedLoop: false, iterationsPerSizeAndArm: 64, aggregateSampleCountPerSizeAndArm: 1,
+				sampling: z2LiveWine.qpcTiming.sampling,
 				armsAndSizes: steadyRows,
 				startupTieringSeparated: true,
 				warmupCallsPerSize: 4,
 				inputDigestEmitted: false,
-				note: "Each QPC value is one aggregate over 64 timed iterations after four per-size warmups. Raw iterations, variance, and an input digest were not emitted; output SHA-256 parity is verified.",
+				note: "Each QPC value is one 64-iteration per-size aggregate after four warmups. The producer also emits a four-batch QPC IQR for non-stock arms; raw samples, stock IQR, and input digests are absent. Output SHA-256 parity is verified.",
 			},
 		},
 		matchedOutcomeGuards: {
@@ -3287,10 +3384,22 @@ function buildMatchedStageCostAblation(z2LiveWine, z2MultiOp, c1, h3, h3CenturyU
 				counterTimingJoin: "probe phase aggregate across all operations and both sizes; not attached to individual per-size QPC rows" },
 			fairWineRepeat: {
 				perArmAcrossBothSizes: repeatCounterArms,
-				pixelStagingBytes: null,
-				metadataCopyBytes: null,
-				copyAccountingStatus: "not_emitted_for_repeat_ab",
-				counterTimingJoin: "136-call host aggregate includes 8 warmups and 128 timed calls over both sizes; not joined to a single 64-call QPC row",
+				pixelStagingBytes: "per-arm 136-call aggregate; see perArmAcrossBothSizes",
+				metadataCopyBytes: "per-arm 136-call aggregate; see perArmAcrossBothSizes",
+				copyAccountingStatus: "observed_for_136_call_repeat_host_aggregate",
+				exactPerSizeQpcCounterJoin: false,
+				counterCoverage: {
+					callsPerArm: 136,
+					warmupCallsAcrossBothSizes: 8,
+					timedCallsAcrossBothSizes: 128,
+					sizeCount: 2,
+					sameRepeatHostAggregate: ["hostDispatchMs", "wasmOnlyMs", "pageSliceHits", "pageSliceMisses", "residentInstanceCreates", "residentInstanceReuses", "pixelStagingBytes", "metadataCopyBytes"],
+					timingFieldsShareExactAggregateWithCounters: true,
+					windowScope: "same repeat_ab host stats record; 136 calls across both sizes including 8 warmups",
+					sameAsSinglePerSizeQpcWindow: false,
+					exactPerSizeCounterAllocation: false,
+				},
+				counterTimingJoin: "hostDispatchMs and wasmOnlyMs share the exact 136-call repeat_ab stats aggregate with all listed counters; includes 8 warmups and 128 timed calls across both sizes, so it is not joined to a single 64-call per-size QPC row",
 			},
 		},
 		structuralAblation: {
@@ -3326,6 +3435,127 @@ function buildMatchedStageCostAblation(z2LiveWine, z2MultiOp, c1, h3, h3CenturyU
 					x86FallbackCalls: 0, codeFlagDirectWriteViolations: 0 },
 			},
 		},
+	};
+}
+
+function parseH3DibdrvStageAttribution(logPath) {
+	if (!logPath || !existsSync(logPath)) throw new Error("H3 DIBDRV stage attribution marker log is missing");
+	const lines = readText(logPath).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+	const privateMarkers = [...new Set(lines.filter((line) => line.startsWith("PASS [H3_WINE_DIBDRV_LIB_PARITY]")))];
+	const fastmemMarkers = lines.filter((line) => line.startsWith("H3_DIBDRV_FASTMEM_ZC=PASS "));
+	if (privateMarkers.length !== 1 || fastmemMarkers.length !== 1) {
+		throw new Error(`H3 stage marker inventory mismatch: ${JSON.stringify({ privateMarkers, fastmemMarkers })}`);
+	}
+	const privateFields = parsePinnedMarker(privateMarkers[0], "PASS [H3_WINE_DIBDRV_LIB_PARITY]", "H3 DIBDRV private-Wasm component");
+	const fastmemFields = parsePinnedMarker(fastmemMarkers[0], "H3_DIBDRV_FASTMEM_ZC=PASS", "H3 DIBDRV FastMem structural component");
+	const privateCounts = {
+		checks: exactNumber(privateFields.checks, 655, "H3 DIBDRV component parity checks"),
+		imports: exactNumber(privateFields.imports, 0, "H3 DIBDRV private component imports"),
+		invokedImports: exactNumber(privateFields.invoked_imports, 0, "H3 DIBDRV private component invoked imports"),
+		instances: exactNumber(privateFields.instances, 1, "H3 DIBDRV private component instances"),
+		wasmBytes: exactNumber(privateFields.wasm_bytes, 105448, "H3 DIBDRV private component Wasm bytes"),
+	};
+	const fastmem = {
+		checks: exactNumber(fastmemFields.checks, 28, "H3 DIBDRV structural FastMem checks"),
+		imports: exactNumber(fastmemFields.imports, 13, "H3 DIBDRV structural FastMem imports"),
+		staging: exactNumber(fastmemFields.staging, 0, "H3 DIBDRV structural FastMem staging"),
+	};
+	return {
+		...H3_DIBDRV_STAGE_ATTRIBUTION,
+		source: "pinned_actions_job_log",
+		liveLinuxIntegration: false,
+		classification: "v8_mock_tlb_only",
+		privateMemoryComponentWasm: { ...privateCounts, memoryClass: "private_wasm_component", outputParityChecks: privateCounts.checks },
+		fastMemStructuralBaseline: { ...fastmem, liveLinuxIntegration: false, classification: "v8_mock_tlb_only" },
+		liveM1Status: "pending_live_m1",
+		rawMarkers: privateMarkers.concat(fastmemMarkers),
+	};
+}
+
+function buildFiveWayAttributionMatrix(z2LiveWine, h3DibdrvStage) {
+	if (z2LiveWine?.liveLinuxIntegration !== true || z2LiveWine.liveWineModeD !== true ||
+		z2LiveWine.qpcTiming?.traceInTimedLoop !== false || z2LiveWine.qpcTiming?.speedupAllowed !== true ||
+		h3DibdrvStage?.liveLinuxIntegration !== false || h3DibdrvStage.classification !== "v8_mock_tlb_only") {
+		throw new Error("Five-way attribution requires validated same-run live Wine plus separately tagged structural H3 stages");
+	}
+	const sizes = ["64x64", "256x256"];
+	const stockRows = z2LiveWine.qpcTiming.byArmAndSize.a_stock;
+	const liveResultFor = (arm) => Object.fromEntries(sizes.map((size) => {
+		const row = z2LiveWine.qpcTiming.byArmAndSize[arm]?.[size];
+		const stock = stockRows?.[size];
+		if (!row || !stock || !Number.isFinite(row.qpcMs) || row.qpcMs <= 0 || !Number.isFinite(stock.qpcMs) || stock.qpcMs <= 0 ||
+			row.dstSha256 !== stock.dstSha256 || row.qpcToStockRatio !== Number((stock.qpcMs / row.qpcMs).toFixed(2))) {
+			throw new Error(`Five-way live result ${arm}/${size} lacks same-run QPC and byte parity: ${JSON.stringify({ row, stock })}`);
+		}
+		return [size, { qpcMs: row.qpcMs, stockQpcMs: stock.qpcMs, ratioVsStock: row.qpcToStockRatio,
+			qpcBatchIqrMs: row.qpcBatchIqrMs, batchIqrScope: row.batchIqrScope, outputSha256: row.dstSha256 }];
+	}));
+	const stockTiming = Object.fromEntries(sizes.map((size) => {
+		const row = stockRows?.[size];
+		if (!row || !Number.isFinite(row.qpcMs) || row.qpcMs <= 0) throw new Error(`Five-way stock QPC missing for ${size}`);
+		return [size, { qpcMs: row.qpcMs, outputSha256: row.dstSha256 }];
+	}));
+	return {
+		schema: "c3.five-way-attribution-matrix.v1",
+		liveLinuxIntegration: true,
+		classification: "separate_live_abi10_linux_and_v8_mock_tlb_only_evidence",
+		z2RunId: z2LiveWine.runId,
+		z2ArtifactId: z2LiveWine.artifactId,
+		liveComparisonsUseSameArtifactAndScenario: true,
+		crossScopeRatiosAllowed: false,
+		qpcSampling: z2LiveWine.qpcTiming.sampling,
+		counterWindowCaveat: "Page hits/misses, resident reuses, pixel staging, and metadata copies are aggregate 136-call repeat-host counters across both sizes including 8 warmups. They are not per-size exact joins to the 64-call QPC windows; no per-size counter ratio is computed.",
+		rows: [
+			{
+				id: "stock_x86_wine",
+				label: "Stock x86 Wine",
+				liveLinuxIntegration: true,
+				evidenceClass: "live_abi10_linux",
+				implementationClass: "stock_kwemu",
+				resultsBySize: stockTiming,
+				comparisonReference: "baseline",
+			},
+			{
+				id: "manual_wasm_live_fastmem",
+				label: "Manual Wasm SIMD + live FastMem",
+				liveLinuxIntegration: true,
+				evidenceClass: "live_abi10_linux",
+				implementationClass: "manual_simd_v128",
+				arm: "z3e_v128",
+				resultsBySize: liveResultFor("z3e_v128"),
+				comparisonReference: "same-run stock x86 Wine at matched size",
+			},
+			{
+				id: "llvm_auto_wasm_live_fastmem",
+				label: "LLVM-auto Wasm + live FastMem",
+				liveLinuxIntegration: true,
+				evidenceClass: "live_abi10_linux",
+				arms: {
+					e_auto: { implementationClass: "llvm_auto_scalar", resultsBySize: liveResultFor("e_auto") },
+					e_auto_simd: { implementationClass: "llvm_auto_simd", resultsBySize: liveResultFor("e_auto_simd") },
+				},
+				comparisonReference: "same-run stock x86 Wine at matched size; scalar and auto-SIMD rows remain separate",
+			},
+			{
+				id: "upstream_dibdrv_component_wasm_private_memory",
+				label: "Upstream Wine dibdrv component Wasm + private memory",
+				liveLinuxIntegration: false,
+				evidenceClass: "v8_mock_tlb_only",
+				artifactId: h3DibdrvStage.artifactId,
+				stage: h3DibdrvStage.privateMemoryComponentWasm,
+				ratioVsLiveStock: null,
+			},
+			{
+				id: "upstream_dibdrv_component_wasm_fastmem",
+				label: "Upstream Wine dibdrv component Wasm + FastMem structural baseline",
+				liveLinuxIntegration: false,
+				evidenceClass: "v8_mock_tlb_only",
+				artifactId: h3DibdrvStage.artifactId,
+				stage: h3DibdrvStage.fastMemStructuralBaseline,
+				liveM1Status: "pending_live_m1",
+				ratioVsLiveStock: null,
+			},
+		],
 	};
 }
 
@@ -4617,6 +4847,33 @@ if (candidateContractSelfTest) {
 		JSON.stringify(z2MultiOpV5Good.copyRect32Sizes) !== JSON.stringify({ "64x64": 136, "256x256": 136 })) {
 		throw new Error("Z2 multi-op v5 positive three-phase attribution fixture failed");
 	}
+	const z2MultiOpV6Fixture = () => {
+		const fixture = z2MultiOpV5Fixture(25);
+		fixture.schema = "z2.abi10.live_wine_multiop.summary.v6";
+		fixture.sampling = "4x16_steady_state_after_warmup4";
+		fixture.hostOverhead = {
+			totalLayoutChecks: 1,
+			totalLayoutCached: 3773,
+			startup: { layoutChecksPerformed: 1, layoutChecksCached: 32, stagePtrLookups: 1, stagePtrCached: 65 },
+			processInit: { layoutChecksPerformed: 0, layoutChecksCached: 6 },
+			probe: { layoutChecksPerformed: 0, layoutChecksCached: 3735, stagePtrLookups: 0, stagePtrCached: 7466 },
+		};
+		return fixture;
+	};
+	const z2MultiOpV6Good = validateZ2MultiOpV5PhaseAttribution(z2MultiOpV6Fixture());
+	if (z2MultiOpV6Good.producerSchema !== "z2.abi10.live_wine_multiop.summary.v6" ||
+		z2MultiOpV6Good.sampling !== "4x16_steady_state_after_warmup4" ||
+		z2MultiOpV6Good.hostOverhead?.totalLayoutChecks !== 1 ||
+		z2MultiOpV6Good.hostOverhead?.totalLayoutCached !== 3773 ||
+		z2MultiOpV6Good.hostOverhead?.probe?.stagePtrCached !== 7466) {
+		throw new Error("Z2 multi-op v6 positive host-layout attribution fixture failed");
+	}
+	const z2MultiOpV6StagePtrDrift = z2MultiOpV6Fixture();
+	z2MultiOpV6StagePtrDrift.hostOverhead.probe.stagePtrCached = 7465;
+	let rejectedV6StagePtrDrift = false;
+	try { validateZ2MultiOpV5PhaseAttribution(z2MultiOpV6StagePtrDrift); }
+	catch { rejectedV6StagePtrDrift = true; }
+	if (!rejectedV6StagePtrDrift) throw new Error("Z2 multi-op v6 importer accepted probe stage-pointer cache drift");
 	for (const operationCount of [21, 25]) {
 		const expandedGood = validateZ2MultiOpV5PhaseAttribution(z2MultiOpV5Fixture(operationCount));
 		const expectedContract = Z2_MULTIOP_V5_CONTRACTS[operationCount];
@@ -4691,9 +4948,9 @@ if (candidateContractSelfTest) {
 	});
 	const repeatCounter = () => ({
 		name: "repeat_ab host aggregate", calls: 136, warmupCalls: 8, timedCalls: 128, sizeCount: 2,
-		includesWarmups: true, pageSliceHits: 10, pageSliceMisses: 1, residentInstanceCreates: 1,
-		residentInstanceReuses: 140, pixelStagingBytes: null, metadataCopyBytes: null,
-		copyAccountingStatus: "not_emitted_for_repeat_ab", exactPerSizeQpcCounterJoin: false,
+		includesWarmups: true, hostDispatchMs: 12, wasmOnlyMs: 8, pageSliceHits: 10, pageSliceMisses: 1, residentInstanceCreates: 1,
+		residentInstanceReuses: 140, pixelStagingBytes: 0, metadataCopyBytes: 1024,
+		copyAccountingStatus: "observed_for_136_call_repeat_host_aggregate", exactPerSizeQpcCounterJoin: false,
 	});
 	const matchedStageFixture = buildMatchedStageCostAblation(
 		{
@@ -4701,10 +4958,11 @@ if (candidateContractSelfTest) {
 			liveWineModeD: true,
 			artifactId: "z2-stage-test",
 			runId: "z2-run-stage-test",
-			qpcTiming: { status: "accepted_same_scope_qpc_to_qpc_trace_zero", speedupAllowed: true,
-				byArmAndSize: { a_stock: testArmRows(1), z3e_v128: testArmRows(1.5), e_auto_simd: testArmRows(1.25) } },
+			qpcTiming: { status: "accepted_same_scope_qpc_to_qpc_trace_zero", speedupAllowed: true, traceInTimedLoop: false,
+				sampling: { design: "4x16_steady_state_after_warmup4", batchCount: 4, iterationsPerBatch: 16 },
+				byArmAndSize: { a_stock: testArmRows(1), z3e_v128: testArmRows(1.5), e_auto: testArmRows(1.1), e_auto_simd: testArmRows(1.25) } },
 			outputParity: { sha256BySize: { "64x64": testOutput64, "256x256": testOutput256 } },
-			implementationClassByArm: { z3e_v128: "manual_simd", e_auto_simd: "llvm_auto_simd" },
+			implementationClassByArm: { z3e_v128: "manual_simd", e_auto: "llvm_auto_scalar", e_auto_simd: "llvm_auto_simd" },
 			peArms: {
 				z3e_v128: { totalDispatchMs: 5, dispatchAttempts: 5, wasmBlendCommits: 5, x86FallbackCalls: 0,
 					codeFlagDirectWriteViolations: 0, residentInstanceUsage: { primaryModule: { wasmBlendCommits: 5 }, checkedModeCFallback: null } },
@@ -4733,6 +4991,7 @@ if (candidateContractSelfTest) {
 			stressCowResume: { cowResumeExact: true, parentIntact: true } },
 	);
 	if (matchedStageFixture.stageWindows.repeatedProbe.armsAndSizes.length !== 2 ||
+		matchedStageFixture.stageWindows.repeatedProbe.armsAndSizes.some((row) => !["stock", "manual_simd", "automatic_scalar", "automatic_simd"].every((id) => row.arms.some((arm) => arm.id === id))) ||
 		matchedStageFixture.stageWindows.peSmoke.arms.some((row) => row.arm === "a_stock") ||
 		matchedStageFixture.stageWindows.peSmoke.stockArmDispatchTiming !== "not_emitted" ||
 		matchedStageFixture.stageWindows.repeatedProbe.armsAndSizes.some((row) => row.inputDigestEmitted !== false || row.sameImmutableInputIdentityProven !== false) ||
@@ -4743,8 +5002,31 @@ if (candidateContractSelfTest) {
 		matchedStageFixture.structuralAblation.rowCoalescing.misses !== 0 ||
 		matchedStageFixture.provenance.c1StructuralArtifactMatchesEmbeddedLiveModule !== false ||
 		matchedStageFixture.provenance.h3StructuralArtifactMatchesEmbeddedLiveModule !== false ||
+		matchedStageFixture.counterWindows.fairWineRepeat.counterCoverage.sameAsSinglePerSizeQpcWindow !== false ||
+		matchedStageFixture.counterWindows.fairWineRepeat.counterCoverage.callsPerArm !== 136 ||
+		matchedStageFixture.counterWindows.fairWineRepeat.counterCoverage.timingFieldsShareExactAggregateWithCounters !== true ||
+		matchedStageFixture.counterWindows.fairWineRepeat.perArmAcrossBothSizes.some((row) => row.hostDispatchMs !== 12 || row.wasmOnlyMs !== 8) ||
+		matchedStageFixture.counterWindows.fairWineRepeat.perArmAcrossBothSizes.some((row) => row.pixelStagingBytes !== 0 || row.metadataCopyBytes !== 1024) ||
 		matchedStageFixture.structuralAblation.packedChannelSimd.h3ManualSimd.inputsMatchedToC1Artifact !== false) {
 		throw new Error("Matched automatic/manual stage report overstated PE timing, input identity, or counter scope");
+	}
+	const fiveWayFixture = buildFiveWayAttributionMatrix({
+		liveLinuxIntegration: true, liveWineModeD: true, runId: "z2-fiveway-test", artifactId: "z2-fiveway-artifact",
+		qpcTiming: {
+			traceInTimedLoop: false, speedupAllowed: true,
+			sampling: { design: "4x16_steady_state_after_warmup4", batchCount: 4, iterationsPerBatch: 16 },
+			byArmAndSize: { a_stock: testArmRows(1), z3e_v128: testArmRows(1.5), e_auto: testArmRows(1.1), e_auto_simd: testArmRows(1.25) },
+		},
+	}, {
+		artifactId: "h3-fiveway-test", liveLinuxIntegration: false, classification: "v8_mock_tlb_only",
+		privateMemoryComponentWasm: { checks: 655 }, fastMemStructuralBaseline: { checks: 28 }, liveM1Status: "pending_live_m1",
+	});
+	if (fiveWayFixture.rows.length !== 5 || fiveWayFixture.crossScopeRatiosAllowed !== false ||
+		fiveWayFixture.rows.slice(0, 3).some((row) => row.liveLinuxIntegration !== true || row.evidenceClass !== "live_abi10_linux") ||
+		fiveWayFixture.rows.slice(3).some((row) => row.liveLinuxIntegration !== false || row.evidenceClass !== "v8_mock_tlb_only") ||
+		fiveWayFixture.rows[4].liveM1Status !== "pending_live_m1" || fiveWayFixture.rows[3].ratioVsLiveStock !== null ||
+		fiveWayFixture.rows[4].ratioVsLiveStock !== null) {
+		throw new Error("Five-way attribution fixture mixed live and structural evidence or filled the pending live-M1 slot");
 	}
 	const z3RealLibsMarkerBase = "PASS [Z3_REAL_LIBS_SUITE] workloads=8 checks=116 imports=12 dummy_writes=0 code_flag_violations=0 zlib_adler=7.8x/8.48x libpng_gray=1.5x/2.2x pixman_over=4.29x/4.88x utf8=39.09x/40.79x dxt1=150.74us(1.02x) pcm_mix=14.62x/11.03x idct8x8=14.42us(1.01x) sha256_64k=371.3us queue128=9.55us variants=up64,up64_shared,up32,up32_shared";
 	const z3RealLibsV2 = parseZ3RealLibsSuiteMarker(z3RealLibsMarkerBase, "kwfex-z3-real-libs-summary/v2");
@@ -4847,7 +5129,7 @@ if (candidateContractSelfTest) {
 	console.log("GUESTVA_C1_C11_ATOMICS_CONTRACT_PASS ops=18 variants=up64,up64_shared,up32,up32_shared imports=12 bytes_mutated=0 shared_0xfe=1 unshared_0xfe=0 liveLinuxIntegration=false z3Ops=18 z3Checks=60");
 	console.log(`GUESTVA_C2_C11_ATOMICS_IMPORT_PASS profiles=${c2C11PinnedFixture.profiles.length} opsPerProfile=18 zeroWarmImportsCallbacksBaseQueries=1 faults=ro,code_flag,unmapped,misaligned halt0=1 pinnedMatrixFlip=1 negativeCases=${c2C11NegativeMutations.length}`);
 	console.log(`GUESTVA_C2_REAL_LIB_LTO_IMPORT_PASS profiles=${c2RealLibLtoPinnedFixture.profiles.length} scope=stock_kwemu_vs_live_abi10_inline_D cleanHalts=4 zeroWarmImportsCallbacksBaseQueries=1 MIT=1 negativeCases=${c2RealLibLtoNegativeMutations.length}`);
-	console.log("GUESTVA_Z2_MULTIOP_PHASE_IMPORT_PASS v4=compatible v5=startup+processInit+probe contracts=11/21/25 ops cases=22/42/50 tested=1 pinnedV5Artifact=18372567123 smallRectReferenceArtifact=18370169450 rejectedMissingBlend32=1 rejectedStretchDrift=1 rejectedCopySizeDrift=1 rejected32x32ProbeLeak=1 rejectedUnexpectedV4Op=1");
+	console.log("GUESTVA_Z2_MULTIOP_PHASE_IMPORT_PASS v4=compatible v5=startup+processInit+probe v6=4x16+hostLayout contracts=11/21/25 ops cases=22/42/50 tested=1 pinnedV6Artifact=18374956989 smallRectIntermediateArtifact=18372567123 smallRectReferenceArtifact=18370169450 rejectedMissingBlend32=1 rejectedStretchDrift=1 rejectedCopySizeDrift=1 rejected32x32ProbeLeak=1 rejectedUnexpectedV4Op=1 rejectedV6StagePtrDrift=1");
 	console.log("GUESTVA_Z2_SMALL_RECT_REGRESSION_PASS snapshots=2 crossRunPooling=0 matchedSharedOps=1 currentOps=2 oneAggregatePerOperation=1");
 	console.log("GUESTVA_MATCHED_STAGE_COST_ABLATION_PASS arms=stock,manual_simd,automatic_simd sizes=64x64,256x256 qpcSamples=oneAggregatePerSizeAndArm warmupsSeparated=1 inputDigestEmitted=0 perSizeCounterJoin=0 structuralC1H3Separate=1");
 	console.log("GUESTVA_CAPABILITY_MATRIX_CONTRACT_PASS rows=7 c1_atomic_preflight_kernels=6 structural_only=1");
@@ -4912,14 +5194,25 @@ const c1AtomicWinePreflight = parseC1AtomicWinePreflight(c1AtomicPreflightLogPat
 const c1MarkedFrontend = c1FrontendDir ? parseC1MarkedFrontend(c1FrontendDir, c1AtomicWinePreflight) : null;
 const z2LiveWine = z2LiveWineDir ? parseZ2LiveWine(z2LiveWineDir) : null;
 const z2WineMultiOp = z2MultiOpDir ? parseZ2WineMultiOp(z2MultiOpDir) : null;
+const z2WineMultiOpIntermediate = z2MultiOpIntermediateDir
+	? parseZ2WineMultiOp(z2MultiOpIntermediateDir, Z2_WINE_MULTIOP_INTERMEDIATE) : null;
 const z2WineMultiOpReference = z2MultiOpReferenceDir
 	? parseZ2WineMultiOp(z2MultiOpReferenceDir, Z2_WINE_MULTIOP_SMALL_RECT_REFERENCE)
 	: null;
-const z2SmallRectRegression = z2WineMultiOp && z2WineMultiOpReference
-	? buildZ2SmallRectRegression(z2WineMultiOp, z2WineMultiOpReference)
+
+const z2SmallRectRegression = z2WineMultiOpIntermediate && z2WineMultiOpReference
+	? buildZ2SmallRectRegression(z2WineMultiOpIntermediate, z2WineMultiOpReference)
 	: {
 		schema: "c3.z2-small-rect-regression.v1",
-		status: "pending_two_pinned_live_multiop_snapshots",
+		status: "pending_historical_and_intermediate_live_multiop_snapshots",
+		liveLinuxIntegration: false,
+		crossRunPoolingAllowed: false,
+	};
+const z2SmallRectLatestRegression = z2WineMultiOp && z2WineMultiOpIntermediate
+	? buildZ2SmallRectRegression(z2WineMultiOp, z2WineMultiOpIntermediate)
+	: {
+		schema: "c3.z2-small-rect-regression.v1",
+		status: "pending_intermediate_and_latest_live_multiop_snapshots",
 		liveLinuxIntegration: false,
 		crossRunPoolingAllowed: false,
 	};
@@ -4943,6 +5236,7 @@ const z2ProtonModeD = z2ProtonDir ? parseZ2ProtonModeD(z2ProtonDir) : null;
 const z2TraceOnQuarantine = z2TraceOnDir ? parseZ2TraceOnQuarantine(z2TraceOnDir) : null;
 const h3MultisizeCeiling = h3MultisizeDir ? parseH3MultisizeCeiling(h3MultisizeDir) : null;
 const h3CenturyUiEvidence = parseH3CenturyUiEvidence(h3CenturyUiLogPath);
+const h3DibdrvStageAttribution = parseH3DibdrvStageAttribution(h3DibdrvStageLogPath);
 const z3RealLibsSuite = parseZ3RealLibsSuite(z3RealLibsSummaryLogPath);
 const z3CrosspageWriteAtomicity = parseZ3CrosspageWriteAtomicity(z3CrosspageWriteAtomicityLogPath);
 const z3AdditionalSuiteMarkers = parseZ3AdditionalSuiteMarkers(z3AdditionalSuiteMarkersLogPath);
@@ -4956,6 +5250,7 @@ const matchedStageCostAblation = z2LiveWine && z2WineMultiOp && c1MarkedFrontend
 		status: "pending_required_pinned_artifacts",
 		liveLinuxIntegration: false,
 	};
+const fiveWayAttributionMatrix = buildFiveWayAttributionMatrix(z2LiveWine, h3DibdrvStageAttribution);
 
 const candidateArtifactManifest = candidateManifestPath && existsSync(candidateManifestPath)
 	? parseJson(candidateManifestPath) : [];
@@ -4986,9 +5281,12 @@ const report = {
 	c1SimdWatLogEvidence: C1_SIMD_WAT_LOG_EVIDENCE,
 	z2LiveWine,
 	z2WineMultiOp,
+	z2WineMultiOpIntermediate,
 	z2WineMultiOpReference,
 	z2SmallRectRegression,
+	z2SmallRectLatestRegression,
 	matchedStageCostAblation,
+	fiveWayAttributionMatrix,
 	z2MultiOpPhaseAttribution,
 	z2ProtonModeD,
 	liveProtonModeD: z2ProtonModeD?.modeDAccepted === true,
@@ -4996,6 +5294,7 @@ const report = {
 	liveWineModeD: z2LiveWine?.liveWineModeD === true,
 	h3MultisizeCeiling,
 	h3CenturyUiEvidence,
+	h3DibdrvStageAttribution,
 	z3GroupEConsumer: Z3_GROUP_E_CONSUMER,
 	z3PreflightLogEvidence: Z3_PREFLIGHT_LOG_EVIDENCE,
 	z3LatestStructuralEvidence: Z3_LATEST_STRUCTURAL_EVIDENCE,
