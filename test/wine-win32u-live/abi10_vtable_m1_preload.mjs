@@ -32,18 +32,33 @@ const KWFEX_DIB_OP_BLEND_RECTS = 3;
 const KWFEX_DIB_FLAG_OVERLAP = 2;
 
 const h3Dir = process.env.KWFEX_WINE_H3_DIR ? resolve(process.env.KWFEX_WINE_H3_DIR) : null;
+const c1Dir = process.env.KWFEX_WINE_C1_DIR ? resolve(process.env.KWFEX_WINE_C1_DIR) : null;
 const statsOut = process.env.KWFEX_WINE_STATS_OUT ? resolve(process.env.KWFEX_WINE_STATS_OUT) : null;
 const profile = process.env.KWFEX_WINE_PROFILE || "up64";
-const vtableArm = process.env.KWFEX_WINE_VTABLE_ARM || "manual_v128"; // "manual_v128" | "upstream_h3"
+const vtableArm = process.env.KWFEX_WINE_VTABLE_ARM || "manual_v128"; // "manual_v128" | "upstream_h3" | "upstream_c1"
 const isUpstreamH3 = vtableArm === "upstream_h3";
-assert.ok(h3Dir, "KWFEX_WINE_H3_DIR is required");
-assert.ok(vtableArm === "manual_v128" || isUpstreamH3, `invalid KWFEX_WINE_VTABLE_ARM: ${vtableArm}`);
+const isUpstreamC1 = vtableArm === "upstream_c1";
+const isKpf1Dispatch = isUpstreamH3 || isUpstreamC1;
+assert.ok(
+  vtableArm === "manual_v128" || isUpstreamH3 || isUpstreamC1,
+  `invalid KWFEX_WINE_VTABLE_ARM: ${vtableArm}`,
+);
+const moduleDir = isUpstreamC1 ? (c1Dir ?? h3Dir) : h3Dir;
+assert.ok(moduleDir, isUpstreamC1 ? "KWFEX_WINE_C1_DIR (or KWFEX_WINE_H3_DIR) is required" : "KWFEX_WINE_H3_DIR is required");
 
-const wasmFile = isUpstreamH3
-  ? `dibdrv_full_prims_zc_${profile}.wasm`
-  : `kwfex_wine_dib_multi_z3e_v128_${profile}_c2.wasm`;
+const implementationClass = isUpstreamC1
+  ? "llvm_auto_simd_upstream_primitives_c"
+  : isUpstreamH3
+    ? "z3_lowered_upstream_primitives_c"
+    : "manual_simd_v128";
+
+const wasmFile = isUpstreamC1
+  ? (process.env.KWFEX_WINE_C1_WASM || `wine-auto-hoist-simd-mode-d-${profile}-c2.wasm`)
+  : isUpstreamH3
+    ? `dibdrv_full_prims_zc_${profile}.wasm`
+    : `kwfex_wine_dib_multi_z3e_v128_${profile}_c2.wasm`;
 const disp = createMultiOpResidentDispatcher({
-  moduleBytes: readFileSync(resolve(h3Dir, wasmFile)),
+  moduleBytes: readFileSync(resolve(moduleDir, wasmFile)),
   profile,
   preferSimd: true,
 });
@@ -369,12 +384,11 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   };
 
   let finalStatus = KWFEX_WINE_BLEND_OK;
-  if (isUpstreamH3) {
-    // Merged upstream Wine path: execute H3 #111 verbatim-extracted
-    // `dibdrv_full_prims_zc_up64.wasm` directly via `kwfex_dib_zc_dispatch_req(req_va)`.
+  if (isKpf1Dispatch) {
+    // Merged upstream Wine path (`upstream_h3` or `upstream_c1`): execute compiled
+    // upstream `primitives.c` Wasm directly via `kwfex_dib_zc_dispatch_req(req_va)`.
     // It performs whole-request atomic multi-rect preflight inside Wasm before the
-    // first pixel store, returning -5/-6/-1 (fault) or 1 (pre-accept unsupported,
-    // e.g. self-overlap memmove -> honest guest stock_x86 counter!).
+    // first pixel store, returning -5/-6/-1 (fault) or 1 (pre-accept unsupported).
     if (req.numRects > 1) trace.multiRectCalls++;
     const r = disp.dispatchOp({ kernel, memory, cpu, opId: 38, args: [u64(a1)] });
     if (r.requiredPageFault) {
@@ -597,6 +611,7 @@ function buildReport(label) {
     schema: "z2.abi10.vtable_m1.stats.v1",
     label,
     vtableArm,
+    implementationClass,
     wasmFile,
     contract: "kwfex_dibdrv_prim_contract_v1 (KPF1 192B)",
     m1LiveRoute: "multi_mem_c2_mem1_page_slice",
