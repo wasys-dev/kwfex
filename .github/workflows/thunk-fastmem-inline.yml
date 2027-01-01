@@ -643,13 +643,31 @@ jobs:
           node --check thunk/fastmem-fex/inline/gen_fex_thunkgen_bridge.mjs
           node thunk/fastmem-fex/inline/gen_fex_thunkgen_bridge.mjs \
             --manifest thunk/fastmem-fex/inline/manifests/wine_primitive_funcs.json \
-            --out out/gen_wine_primitive_funcs.hpp
+            --out out/gen_wine_primitive_funcs.hpp \
+            --out-host-stub out/host_stub_wine_primitive_funcs.mjs
           node thunk/fastmem-fex/inline/gen_fex_thunkgen_bridge.mjs \
             --manifest thunk/fastmem-fex/inline/manifests/freetype_core.json \
-            --out out/gen_freetype_core.hpp
+            --out out/gen_freetype_core.hpp \
+            --out-host-stub out/host_stub_freetype_core.mjs
           node thunk/fastmem-fex/inline/gen_fex_thunkgen_bridge.mjs \
             --manifest thunk/fastmem-fex/inline/manifests/zlib_core.json \
-            --out out/gen_zlib_core.hpp
+            --out out/gen_zlib_core.hpp \
+            --out-host-stub out/host_stub_zlib_core.mjs
+          node --check out/host_stub_wine_primitive_funcs.mjs
+          node --check out/host_stub_freetype_core.mjs
+          node --check out/host_stub_zlib_core.mjs
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { createWinePrimitiveFuncsHostDispatch } from "./out/host_stub_wine_primitive_funcs.mjs";
+            import { createFreetypeCoreHostDispatch } from "./out/host_stub_freetype_core.mjs";
+            import { createZlibCoreHostDispatch } from "./out/host_stub_zlib_core.mjs";
+            for (const fn of [createWinePrimitiveFuncsHostDispatch, createFreetypeCoreHostDispatch, createZlibCoreHostDispatch]) {
+              const d = fn({});
+              assert.equal(d.dispatch(new Uint8Array(16)).accepted, false);
+              assert.equal(d.stats.preAcceptUnsupported, 1);
+            }
+            console.log("HOST_STUB_CODEGEN_3LIBS_OK=1");
+          '
           printf '#include "gen_wine_primitive_funcs.hpp"\n#include "gen_freetype_core.hpp"\n#include "gen_zlib_core.hpp"\nextern "C" int kwfex_tg_gen_smoke(void) { return 0; }\n' > out/gen_bridge_smoke.cpp
           clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
             -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
@@ -863,6 +881,59 @@ jobs:
             --zlib-abi out/zlib_x86_64_abi.json \
             --report out/m3-zlib-stream-report.json | tee out/m3-zlib-stream-summary.txt
           cat out/m3-zlib-stream-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          # Real unmodified upstream zlib 1.3.1 (-DZ_SOLO, zlib license, zero GPL)
+          mkdir -p out/zlib-src out/zlib_w32 out/zlib_w64
+          Z_TAR="out/zlib-src/zlib-1.3.1.tar.gz"
+          curl -fsSL --retry 3 "https://zlib.net/fossils/zlib-1.3.1.tar.gz" -o "$Z_TAR" \
+            || curl -fsSL --retry 3 "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz" -o "$Z_TAR"
+          echo "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23  $Z_TAR" | sha256sum -c -
+          tar -xzf "$Z_TAR" -C out/zlib-src
+          Z_ROOT="out/zlib-src/zlib-1.3.1"
+          Z_SRCS=(adler32.c crc32.c deflate.c inflate.c inffast.c inftrees.c trees.c zutil.c)
+
+          Z_W32_FLAGS=(--target=wasm32-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DZ_SOLO -DSTDC -I thunk/fastmem-fex/inline/examples/zlib_real_shim -I "$Z_ROOT")
+          clang "${Z_W32_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/zlib_real_shim/zlib_real_libc.c -o out/zlib_w32/z_libc.o
+          for s in "${Z_SRCS[@]}"; do
+            clang "${Z_W32_FLAGS[@]}" -Wno-unused-parameter -c "$Z_ROOT/$s" -o "out/zlib_w32/${s%.c}.o"
+          done
+          clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -DZ_SOLO -DSTDC -I thunk/fastmem-fex/inline/examples/zlib_real_shim -isystem "$Z_ROOT" \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m3_zlib_real_bridge.cpp -o out/zlib_w32/m3_zlib_real_bridge.o
+          wasm-ld --no-entry --import-undefined --export-memory -z stack-size=65536 \
+            --export=m3zr_ptr_size --export=m3zr_long_size --export=m3zr_zstream_lp64_size \
+            --export=m3zr_priv_allocs --export=m3zr_priv_frees \
+            --export=m3zr_deflate_init --export=m3zr_deflate_chunk --export=m3zr_deflate_end \
+            --export=m3zr_inflate_init --export=m3zr_inflate_chunk --export=m3zr_inflate_end \
+            out/zlib_w32/*.o -o out/m3_zlib_real_w32.wasm
+
+          Z_W64_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DZ_SOLO -DSTDC -I thunk/fastmem-fex/inline/examples/zlib_real_shim -I "$Z_ROOT")
+          clang "${Z_W64_FLAGS[@]}" -Wall -Wextra -Werror -c thunk/fastmem-fex/inline/examples/zlib_real_shim/zlib_real_libc.c -o out/zlib_w64/z_libc.o
+          for s in "${Z_SRCS[@]}"; do
+            clang "${Z_W64_FLAGS[@]}" -Wno-unused-parameter -c "$Z_ROOT/$s" -o "out/zlib_w64/${s%.c}.o"
+          done
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -DZ_SOLO -DSTDC -I thunk/fastmem-fex/inline/examples/zlib_real_shim -isystem "$Z_ROOT" \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m3_zlib_real_bridge.cpp -o out/zlib_w64/m3_zlib_real_bridge.o
+          wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=65536 \
+            --export=m3zr_ptr_size --export=m3zr_long_size --export=m3zr_zstream_lp64_size \
+            --export=m3zr_priv_allocs --export=m3zr_priv_frees \
+            --export=m3zr_deflate_init --export=m3zr_deflate_chunk --export=m3zr_deflate_end \
+            --export=m3zr_inflate_init --export=m3zr_inflate_chunk --export=m3zr_inflate_end \
+            out/zlib_w64/*.o -o out/m3_zlib_real_w64.wasm
+
+          ls -lh out/m3_zlib_real_w32.wasm out/m3_zlib_real_w64.wasm
+          node --check thunk/fastmem-fex/inline/test_m3_zlib_real.mjs
+          node thunk/fastmem-fex/inline/test_m3_zlib_real.mjs \
+            --w32 out/m3_zlib_real_w32.wasm \
+            --w64 out/m3_zlib_real_w64.wasm \
+            --font "$FONT_TTF" \
+            --report out/m3-zlib-real-report.json | tee out/m3-zlib-real-summary.txt
+          cat out/m3-zlib-real-summary.txt >> "$GITHUB_STEP_SUMMARY"
           node --check thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs
           node thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs \
             --input out/fex_thunkgen_bridge_consumer.wasm \

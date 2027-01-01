@@ -30,8 +30,9 @@ const args = process.argv.slice(2);
 const opt = (k) => { const i = args.indexOf(k); return i < 0 ? undefined : args[i + 1]; };
 const manifestPath = opt("--manifest");
 const outPath = opt("--out");
+const outHostStub = opt("--out-host-stub");
 if (!manifestPath || !outPath) {
-  console.error("usage: gen_fex_thunkgen_bridge.mjs --manifest <file.json> --out <file.hpp>");
+  console.error("usage: gen_fex_thunkgen_bridge.mjs --manifest <file.json> --out <file.hpp> [--out-host-stub <file.mjs>]");
   process.exit(2);
 }
 
@@ -192,4 +193,77 @@ for (const fn of m.functions) {
 lines.push(`#endif /* ${guard} */`);
 mkdirSync(dirname(outPath), { recursive: true });
 writeFileSync(outPath, `${lines.join("\n")}\n`);
-console.log(`GEN_OK library=${m.library} structs=${(m.structs || []).length} functions=${m.functions.length} out=${outPath}`);
+
+/* 3. Optional ABI 10 host dispatch skeleton (--out-host-stub <file.mjs>) */
+if (outHostStub) {
+  const libIdent = sanitize(m.library);
+  const pascal = libIdent.split("_").filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join("");
+  const layouts = {};
+  const ops = {};
+  m.functions.forEach((fn, idx) => {
+    const fnName = sanitize(fn.name);
+    ops[fnName.toUpperCase()] = idx + 1;
+    let total = 0;
+    const params = fn.params.map((p) => {
+      const sz = (p.kind === "scalar_u32" || p.kind === "scalar_i32") ? 4 : 8;
+      const rec = { name: p.name, kind: p.kind, offset: total, size: sz };
+      total += sz;
+      return rec;
+    });
+    layouts[fnName] = { op: idx + 1, bytes: total, domain: fn.domain || "hybrid", params };
+  });
+  const magic = libIdent.slice(0, 3).toUpperCase().padEnd(3, "X") + "1";
+  const magicHex =
+    (magic.charCodeAt(0) | (magic.charCodeAt(1) << 8) | (magic.charCodeAt(2) << 16) | (magic.charCodeAt(3) << 24)) >>> 0;
+  const stub = [
+    "// SPDX-License-Identifier: MIT",
+    `// AUTO-GENERATED ABI 10 host dispatch skeleton by gen_fex_thunkgen_bridge.mjs for '${m.library}'.`,
+    "// Enforces strict M1-RESTART-0101-1203 separation: pre-accept unsupported (status 1/2, 0 mutation)",
+    "// vs post-accept faults (status < 0, never silently recomputed on stock x86).",
+    `export const KWFEX_${libIdent.toUpperCase()}_MAGIC = 0x${magicHex.toString(16)}; // "${magic}" LE`,
+    `export const KWFEX_${libIdent.toUpperCase()}_VERSION = 1;`,
+    `export const KWFEX_${libIdent.toUpperCase()}_OPS = Object.freeze(${JSON.stringify(ops, null, 2)});`,
+    `export const KWFEX_${libIdent.toUpperCase()}_ARGS_LAYOUTS = Object.freeze(${JSON.stringify(layouts, null, 2)});`,
+    "",
+    `export function create${pascal}HostDispatch(handlers = {}) {`,
+    "  const stats = { dispatched: 0, preAcceptUnsupported: 0, postAcceptFaults: 0 };",
+    "  const byOp = new Map();",
+    `  for (const [fnName, meta] of Object.entries(KWFEX_${libIdent.toUpperCase()}_ARGS_LAYOUTS)) {`,
+    "    byOp.set(meta.op, { fnName, meta });",
+    "  }",
+    "  return {",
+    "    stats,",
+    "    dispatch(reqBuf, ctx = {}) {",
+    "      if (!reqBuf || reqBuf.length < 16) {",
+    "        stats.preAcceptUnsupported++;",
+    "        return { accepted: false, status: 1, reason: 'short_req' };",
+    "      }",
+    "      const dv = new DataView(reqBuf.buffer, reqBuf.byteOffset, reqBuf.byteLength);",
+    `      if (dv.getUint32(0, true) !== KWFEX_${libIdent.toUpperCase()}_MAGIC || dv.getUint32(4, true) !== KWFEX_${libIdent.toUpperCase()}_VERSION) {`,
+    "        stats.preAcceptUnsupported++;",
+    "        return { accepted: false, status: 1, reason: 'bad_magic_or_version' };",
+    "      }",
+    "      const op = dv.getUint32(8, true);",
+    "      const entry = byOp.get(op);",
+    "      if (!entry) {",
+    "        stats.preAcceptUnsupported++;",
+    "        return { accepted: false, status: 2, reason: `unsupported_op_${op}` };",
+    "      }",
+    "      const fn = handlers[entry.fnName];",
+    "      if (typeof fn !== 'function') {",
+    "        stats.preAcceptUnsupported++;",
+    "        return { accepted: false, status: 2, reason: `unwired_handler_${entry.fnName}` };",
+    "      }",
+    "      stats.dispatched++;",
+    "      const rc = fn(reqBuf, ctx, entry.meta);",
+    "      if (rc < 0) stats.postAcceptFaults++;",
+    "      return { accepted: true, status: rc, op, fnName: entry.fnName };",
+    "    },",
+    "  };",
+    "}",
+    "",
+  ];
+  mkdirSync(dirname(outHostStub), { recursive: true });
+  writeFileSync(outHostStub, stub.join("\n"));
+}
+console.log(`GEN_OK library=${m.library} structs=${(m.structs || []).length} functions=${m.functions.length} out=${outPath}${outHostStub ? ` host_stub=${outHostStub}` : ""}`);
