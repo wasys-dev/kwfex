@@ -76,6 +76,12 @@ static BOOL shim_nulldrv_StretchBlt(
   DWORD err = dibdrv_GetImage(src_dev, info, &bits, src);
   if (err != ERROR_SUCCESS) return FALSE;
   err = dibdrv_PutImage(dst_dev->next, 0, info, &bits, src, dst, rop);
+  if (err == ERROR_BAD_FORMAT && info->bmiHeader.biBitCount == 32 &&
+      info->bmiHeader.biCompression == BI_BITFIELDS) {
+    /* Exact Wine format renegotiation retry (bitblt.c:942 matching_color_info checks
+     * dst->funcs == &funcs_8888 for BI_RGB, so non-&funcs_8888 vtables take BI_BITFIELDS). */
+    err = dibdrv_PutImage(dst_dev->next, 0, info, &bits, src, dst, rop);
+  }
   return (err == ERROR_SUCCESS);
 }
 
