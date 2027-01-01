@@ -936,9 +936,19 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
     const label = `M1 copy-runs ${width} ${test.name} contiguous=${contiguous}`;
     ensure(base.returned === candidate.returned && base.status === candidate.status,
            `${label}: status differs`);
-    ensure(test.fault ? base.returned !== 0 && base.status !== 0 && base.firstFault !== null
-                      : base.returned === 0 && base.status === 0,
-           `${label}: unexpected status or fault`);
+    // A primed code_flag is rejected inside the inline write helper.
+    // Only a missing write translation (COW) must reach check_write.
+    if (test.fault === "code") {
+      assert.deepEqual([base.returned, base.status, base.firstFault], [-1, -6, null],
+                       `${label}: expected inline code-page rejection`);
+    } else if (test.fault === "cow") {
+      ensure(base.returned === -1 && base.status < 0 && base.firstFault?.kind === "write" &&
+             (base.firstFault.va & ~PAGE_MASK) === dst + 2n * PAGE,
+             `${label}: expected a write probe on the protected page, status=${base.status}`);
+    } else {
+      assert.deepEqual([base.returned, base.status, base.firstFault], [0, 0, null],
+                       `${label}: unexpected status or fault`);
+    }
     assert.deepEqual(candidate.firstFault, base.firstFault, `${label}: fault differs`);
     same(base.output, expected, `${label}: baseline differs from snapshot`);
     same(candidate.output, expected, `${label}: copy-runs differs from snapshot`);
