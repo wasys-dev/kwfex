@@ -444,6 +444,7 @@ const m2FreeTypeCounters = {
   kerningQueries: 0,
   libraryCreates: 0,
   libraryReleases: 0,
+  faceOpenErrors: 0,
   unloadedViews: 0,
   renderedChars: 0,
   renderedGlyphs: 0,
@@ -1337,7 +1338,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
         p.args === active.m2PackedArgsVa && p.request.equals(request),
         'Linux resumed a different FreeType request after a fault');
     }
-    if (parsed.ok && parsed.op === 2) {
+    const newFace = parsed.ok && parsed.op === 2;
+    if (newFace) {
       const base = requestView.getBigUint64(48, true);
       const size = requestView.getBigUint64(56, true);
       assert.ok(size > 0n && size <= 1048576n && base + size < (1n << 64n),
@@ -1400,7 +1402,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const beforeHeader = parsed.ok && parsed.op === 30 ? entry.body.exports.m2r_glyph_call_count(16) : null;
     // Rendering and property updates have side effects. Fault in the completion
     // word first, so a retry never composites the same outline twice.
-    const statusCheck = (bitmap || libraryCall) && statusOut !== 0n ? m2CheckWriteSpan(statusOut, 4) : 0;
+    const statusCheck = (bitmap || libraryCall || newFace) && statusOut !== 0n
+      ? m2CheckWriteSpan(statusOut, 4) : 0;
     const result = statusCheck !== 0 ? { accepted: false, status: statusCheck } :
       entry.dispatcher.dispatch(request, { packedArgsVa: address(packedArgsVaValue) });
     let status = result.status | 0;
@@ -1443,8 +1446,14 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     // word. Only transport faults belong to the Linux restart protocol.
     // Wine probes optional font tables (e.g. VDMX). An absent table must
     // reach FT_Load_Sfnt_Table as FT_Err_Table_Missing, not as a failed CPUID.
-    const libraryError = (libraryCall || beforeSfnt !== null) &&
-      result.accepted && active.m2RawError === 0 && status > 0;
+    // New_Memory_Face uses -(30 + FT_Error) to distinguish unsupported
+    // fonts from GuestVA faults. Wine probes several formats at startup.
+    // Preserve the exact signed result for lifecycle_call, even on retry.
+    const openError = newFace && result.accepted && active.m2RawError === 0 &&
+      status < -30 && status >= -285;
+    if (openError) assert.equal(rawWriteByteDelta, 0, 'failed face open published guest data');
+    const libraryError = openError || ((libraryCall || beforeSfnt !== null) &&
+      result.accepted && active.m2RawError === 0 && status > 0);
     if (parsed.ok && statusOut !== 0n && statusCheck === 0) {
       const statusWrite = kernelExport('kwfex_gva_store_u32_v1',
         [cpu, statusOut, status >>> 0]) | 0;
@@ -1472,7 +1481,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       m2FreeTypeCounters.resumedAttempts += pendingFtRestart.attempts;
       pendingFtRestart = undefined;
     }
-    if (status === 0 && parsed.ok && parsed.op === 2) {
+    if (status === 0 && openError) m2FreeTypeCounters.faceOpenErrors++;
+    if (status === 0 && newFace && !openError) {
       const slots = active.m2FaceOutputs;
       assert.ok(slots.every((slot) => slot.mask === 255),
         'M2 FreeType did not publish both new-face output slots');
