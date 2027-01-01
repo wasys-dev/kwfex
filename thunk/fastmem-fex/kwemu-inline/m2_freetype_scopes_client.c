@@ -3,6 +3,7 @@
 /* Exercise independent FreeType lifetimes across fork and repeated dlclose. */
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_ERRORS_H
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -21,6 +22,7 @@ struct ft_api {
 	__typeof__(&FT_Init_FreeType) init;
 	__typeof__(&FT_Done_FreeType) done;
 	__typeof__(&FT_New_Face) new_face;
+	__typeof__(&FT_Reference_Face) reference_face;
 	__typeof__(&FT_Done_Face) done_face;
 	__typeof__(&FT_Set_Pixel_Sizes) set_size;
 	__typeof__(&FT_Load_Char) load_char;
@@ -35,6 +37,7 @@ struct sample {
 struct child_report {
 	struct sample sample;
 	unsigned libraries;
+	unsigned inherited_reference_visible;
 };
 
 static void report_error(const char *stage)
@@ -90,6 +93,7 @@ static int open_api(struct ft_api *api)
 	BIND(init, FT_Init_FreeType);
 	BIND(done, FT_Done_FreeType);
 	BIND(new_face, FT_New_Face);
+	BIND(reference_face, FT_Reference_Face);
 	BIND(done_face, FT_Done_Face);
 	BIND(set_size, FT_Set_Pixel_Sizes);
 	BIND(load_char, FT_Load_Char);
@@ -189,14 +193,22 @@ static int transfer(int fd, void *buffer, size_t bytes, int writing)
 	return 1;
 }
 
-/* The child never calls through the inherited API or uses the inherited face. */
-static void run_child(int output)
+/* Probe the inherited face's reference ownership before opening a child
+ * library. Native FreeType permits it; the scoped provider rejects it. Balance
+ * the reference if the native implementation accepted it. */
+static void run_child(int output, const struct ft_api *inherited_api, FT_Face inherited_face)
 {
 	struct ft_api api = {0};
 	FT_Library library = NULL;
 	FT_Face face = NULL;
 	struct child_report report = {0};
-	int ok = open_api(&api);
+	FT_Error error = inherited_api->reference_face(inherited_face);
+	int ok = error == 0 || error == FT_Err_Invalid_Face_Handle;
+	if (!error) {
+		report.inherited_reference_visible = 1;
+		if (inherited_api->done_face(inherited_face)) ok = 0;
+	}
+	if (ok) ok = open_api(&api);
 	if (ok) {
 		ok = open_objects(&api, &library, &face);
 		if (ok) {
@@ -219,12 +231,16 @@ int main(void)
 	struct sample baseline, current;
 	struct child_report child = {0};
 	uint64_t getpid_ns[GETPID_ROUNDS] = {0};
-	unsigned libraries = 0, reloads = 0;
+	unsigned libraries = 0, reloads = 0, face_references = 0;
 	int pipes[2] = {-1, -1}, child_exit = -1, rc = 1;
 	if (setenv("KWFEX_FT_SCOPED", "1", 1)) { report_error("setenv"); return 1; }
 	if (!open_api(&api)) goto done;
 	if (!open_objects(&api, &library, &face)) { report_error("parent_open"); goto done; }
 	++libraries;
+	/* The partial release must leave the original face usable for rendering. */
+	if (api.reference_face(face)) { report_error("reference"); goto done; }
+	++face_references;
+	if (api.done_face(face)) { report_error("release_partial"); goto done; }
 	if (!render(&api, face, &baseline)) { report_error("parent_render"); goto done; }
 	if (!measure_getpid(getpid_ns)) goto done;
 	if (pipe(pipes)) { report_error("pipe"); goto done; }
@@ -232,7 +248,7 @@ int main(void)
 	if (pid < 0) { report_error("fork"); goto done; }
 	if (!pid) {
 		(void)close(pipes[0]);
-		run_child(pipes[1]);
+		run_child(pipes[1], &api, face);
 	}
 	(void)close(pipes[1]);
 	pipes[1] = -1;
@@ -265,13 +281,22 @@ int main(void)
 			report_error("reload_render");
 			goto done;
 		}
+		/* The final library close owns the face even with an extra reference.
+		 * Do not release that reference or use the face after Done_FreeType. */
+		if (i == RELOADS - 1) {
+			if (api.reference_face(face)) { report_error("reload_reference"); goto done; }
+			++face_references;
+			if (api.done(library)) { report_error("forced_library_close"); goto done; }
+			library = NULL;
+			face = NULL;
+		}
 		if (!close_objects(&api, &library, &face) || !close_api(&api, 1)) {
 			report_error("reload_close");
 			goto done;
 		}
 		++reloads;
 	}
-	if (libraries != 19 || reloads != RELOADS) { report_error("counts"); goto done; }
+	if (libraries != 19 || reloads != RELOADS || face_references != 2) { report_error("counts"); goto done; }
 	rc = 0;
 done:
 	if (pipes[0] >= 0) (void)close(pipes[0]);
@@ -286,8 +311,10 @@ done:
 			printf("%s%" PRIu64, i ? "," : "", getpid_ns[i]);
 		putchar('\n');
 		printf("KWFEX_FT_SCOPES {\"libraries\":%u,\"reloads\":%u,\"childExit\":%d,"
+		       "\"faceReferences\":%u,\"inheritedReference\":\"%s\","
 		       "\"ink\":%" PRIu64 ",\"pixelHash\":\"%016" PRIx64 "\"}\n",
-		       libraries, reloads, child_exit, baseline.ink, baseline.hash);
+		       libraries, reloads, child_exit, face_references,
+		       child.inherited_reference_visible ? "visible" : "rejected", baseline.ink, baseline.hash);
 	}
 	return rc;
 }

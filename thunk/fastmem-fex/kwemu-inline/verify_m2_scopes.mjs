@@ -22,14 +22,17 @@ for (const arm of ['stock', 'thunk']) {
   console.log(JSON.stringify({ scope: 'UP64 x86 getpid loop (independent of Wine)', arm,
     calls: 2048, samplesNs: samples, medianNs: [...samples].sort((a, b) => a - b)[2] }));
   assert.deepEqual([result.libraries, result.reloads, result.childExit], [19, 17, 0]);
+  assert.equal(result.faceReferences, 2, arm + ': parent face references');
+  const { inheritedReference, ...common } = result;
+  assert.equal(inheritedReference, arm === 'stock' ? 'visible' : 'rejected', arm + ': inherited reference');
   assert(Number.isSafeInteger(result.ink) && result.ink > 0);
   assert.match(result.pixelHash, /^[a-f0-9]{16}$/);
   if (arm === 'stock') {
     assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES/);
-    stock = result;
+    stock = common;
     continue;
   }
-  assert.deepEqual(result, stock, 'scoped FreeType pixel parity');
+  assert.deepEqual(common, stock, 'scoped FreeType pixel parity');
   const summaries = log.split(/\r?\n/).filter(line => line.includes('KWFEX_M2_FREETYPE_HOST_SUMMARY')).map(line => {
     const m = /KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=([a-f0-9]{64}|null) (\{.*\}) codeFlagDirectWriteViolations=(\d+)\b/.exec(line);
     assert(m, 'malformed host summary');

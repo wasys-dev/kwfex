@@ -19,7 +19,9 @@ for (const arm of ['stock', 'paged', 'memo', 'probe']) {
   };
   const result = one('KWFEX_FT_INDEX', /KWFEX_FT_INDEX (\{[^\r\n]*\})/);
   assert.deepEqual(Object.keys(result).sort(),
-    ['indexHash', 'mixedHash', 'switchHash', 'missing', 'indexNs', 'mixedNs', 'inheritedIndex'].sort(), arm + ': fields');
+    ['indexHash', 'mixedHash', 'switchHash', 'missing', 'indexNs', 'mixedNs', 'inheritedIndex',
+      'faceReferences'].sort(), arm + ': fields');
+  assert.equal(result.faceReferences, 2, arm + ': extra face references');
   assert.equal(result.inheritedIndex, arm === 'stock' ? 'visible' : 'rejected', arm + ': inherited face');
   const identity = {};
   for (const key of ['indexHash', 'mixedHash', 'switchHash']) {

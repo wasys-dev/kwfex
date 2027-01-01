@@ -1347,6 +1347,7 @@ struct m2_x86_owned_face {
 #endif
 	void *arena;
 	uint32_t status;
+	uint32_t refs;
 	int bound;
 #ifdef M2_FT_FILE_CLIENT
 	uint64_t font_bytes;
@@ -1418,21 +1419,32 @@ static int32_t lifecycle_call(struct m2_freetype_req_v1 *request, uint64_t args)
 	return (int32_t)(rc ? rc : *status);
 }
 
+/* Look up the face before dereferencing any caller-provided address. */
+static struct m2_x86_owned_face *find_bound_face(FT_Face face, struct m2_x86_library **owner)
+{
+	if (!face)
+		return NULL;
+	for (struct m2_x86_library *lib = owned_libraries; lib; lib = lib->next) {
+		if (!m2_ft_library_current(lib))
+			continue;
+		for (struct m2_x86_owned_face *it = lib->faces; it; it = it->next) {
+			if (it->bound && it->transport.face == face) {
+				if (owner)
+					*owner = lib;
+				return it;
+			}
+		}
+	}
+	return NULL;
+}
+
 #ifdef M2_FT_FILE_CLIENT
 _Static_assert(sizeof(FT_F26Dot6) == 8 && sizeof(FT_Fixed) == 8 &&
 	       sizeof(FT_Pos) == 8, "file client requires the LP64 FreeType ABI");
 
-/* Look up the face before dereferencing any caller-provided address. */
 static struct m2_x86_owned_face *find_file_client_face(FT_Face face)
 {
-	for (struct m2_x86_library *lib = owned_libraries; lib; lib = lib->next) {
-		if (!m2_ft_library_current(lib))
-			continue;
-		for (struct m2_x86_owned_face *it = lib->faces; it; it = it->next)
-			if (it->bound && it->transport.face == face)
-				return it;
-	}
-	return NULL;
+	return find_bound_face(face, NULL);
 }
 
 /* Called at the start of the standard load entry points, including when their
@@ -2521,16 +2533,32 @@ static FT_Error close_owned_face(struct m2_x86_library *lib,
 	return error;
 }
 
+/* Retain one producer face across all references. Ownership is private,
+ * independent of mutable public glyph, size and charmap state. */
+FT_Error FT_Reference_Face(FT_Face face)
+{
+	struct m2_x86_owned_face *owned = find_bound_face(face, NULL);
+	if (!owned || !owned->refs)
+		return FT_Err_Invalid_Face_Handle;
+	/* FreeType's internal reference count is a signed int. */
+	if (owned->refs >= INT32_MAX)
+		return FT_Err_Invalid_Argument;
+	++owned->refs;
+	return 0;
+}
+
 FT_Error FT_Done_Face(FT_Face face)
 {
-	for (struct m2_x86_library *lib = owned_libraries; lib; lib = lib->next) {
-		if (!m2_ft_library_current(lib))
-			continue;
-		for (struct m2_x86_owned_face *it = lib->faces; it; it = it->next)
-			if (it->bound && it->transport.face == face)
-				return close_owned_face(lib, it);
+	struct m2_x86_library *lib = NULL;
+	struct m2_x86_owned_face *owned = find_bound_face(face, &lib);
+	if (!owned || !owned->refs)
+		return FT_Err_Invalid_Face_Handle;
+	if (owned->refs > 1) {
+		--owned->refs;
+		return 0;
 	}
-	return FT_Err_Invalid_Face_Handle;
+	/* Keep the last reference until the producer close succeeds. */
+	return close_owned_face(lib, owned);
 }
 
 FT_Error FT_Done_FreeType(FT_Library library)
@@ -2731,8 +2759,9 @@ FT_Error m2_ft_open_snapshot(FT_Library library, const FT_Byte *font,
 		(void)close_owned_face(lib, owned);
 		return error;
 	}
-	owned->bound = 1;
 	slot->library = ctx->public_library;
+	owned->refs = 1;
+	owned->bound = 1;
 	*face = published;
 	return 0;
 }

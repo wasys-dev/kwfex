@@ -181,7 +181,7 @@ int main(void)
 	FT_UInt reference[COUNT];
 	uint64_t index_hash = 0, mixed_hash = 0, switch_hash = 0;
 	uint64_t index_ns[ROUNDS] = {0}, mixed_ns[ROUNDS] = {0};
-	unsigned missing = 0;
+	unsigned missing = 0, extra_refs = 0, acquired_refs = 0;
 	const char *stage = "scope";
 	const char *scoped = getenv("KWFEX_FT_SCOPED");
 	const char *inherited = NULL;
@@ -199,13 +199,33 @@ int main(void)
 	if (!measure(face, codes, reference, &index_hash, index_ns, &missing, 0)) goto done;
 	stage = "mixed";
 	if (!measure(face, codes, reference, &mixed_hash, mixed_ns, &missing, 1)) goto done;
+	/* Keep the original face alive across partial releases and the switch/fork
+	 * checks. Each successful reference must have a matching Done_Face. */
+	stage = "reference";
+	for (unsigned i = 0; i < 2; ++i) {
+		if (FT_Reference_Face(face)) goto done;
+		++extra_refs;
+		++acquired_refs;
+	}
+	stage = "release_partial";
+	if (FT_Done_Face(face)) goto done;
+	--extra_refs;
+	if (!reference[33] || FT_Get_Char_Index(face, codes[33]) != reference[33]) goto done;
 	stage = "switch";
 	if (!check_switch(face, codes, reference, &switch_hash)) goto done;
 	stage = "inherited";
 	inherited = check_inherited(face, codes, reference);
 	if (!inherited) goto done;
+	stage = "release_extra";
+	if (FT_Done_Face(face)) goto done;
+	--extra_refs;
+	if (FT_Get_Char_Index(face, codes[33]) != reference[33]) goto done;
 	ok = 1;
 done:
+	while (face && extra_refs) {
+		--extra_refs;
+		if (FT_Done_Face(face)) { stage = "done_extra"; ok = 0; }
+	}
 	if (face && FT_Done_Face(face)) { stage = "done_face"; ok = 0; }
 	if (library && FT_Done_FreeType(library)) { stage = "done_library"; ok = 0; }
 	if (!ok) {
@@ -218,6 +238,6 @@ done:
 	print_samples(index_ns);
 	printf(",\"mixedNs\":");
 	print_samples(mixed_ns);
-	printf(",\"inheritedIndex\":\"%s\"}\n", inherited);
+	printf(",\"inheritedIndex\":\"%s\",\"faceReferences\":%u}\n", inherited, acquired_refs);
 	return 0;
 }
