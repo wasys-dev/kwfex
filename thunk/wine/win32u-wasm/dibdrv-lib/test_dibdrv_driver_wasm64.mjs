@@ -20,9 +20,9 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 
-const [wasmPath, primsWasmPath, zcUp64Path, nativeOraclePath, reportOut] = process.argv.slice(2);
+const [wasmPath, primsWasmPath, zcUp64Path, contractPath, nativeOraclePath, reportOut] = process.argv.slice(2);
 if (!reportOut) {
-  throw new Error("usage: test_dibdrv_driver_wasm64.mjs <driver_wasm64.wasm> <full_prims_wasm64.wasm> <zc_up64_c2.wasm> <dibdrv_oracle_gcc> <report.json>");
+  throw new Error("usage: test_dibdrv_driver_wasm64.mjs <driver_wasm64.wasm> <full_prims_wasm64.wasm> <zc_up64_c2.wasm> <12cb_contract.json> <dibdrv_oracle_gcc> <report.json>");
 }
 
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
@@ -65,11 +65,22 @@ const wasmBytes = readFileSync(wasmPath);
 assert.ok(WebAssembly.validate(wasmBytes), "WebAssembly.validate failed on driver wasm64");
 const mod = new WebAssembly.Module(wasmBytes);
 const imps = WebAssembly.Module.imports(mod).filter((i) => i.kind === "function");
-const importedWin32u = imps.map((i) => `${i.module}.${i.name}`).sort();
+const envImps = imps.filter((i) => i.module === "env");
+const importedWin32u = envImps.map((i) => `${i.module}.${i.name}`).sort();
 
+/* Verify machine-readable 12-callback contract matches Wasm env.* imports 1-for-1! */
+const contract12 = JSON.parse(readFileSync(contractPath, "utf8"));
+const contractNames = contract12.callbacks.map((c) => c.name).sort();
+assert.deepEqual(importedWin32u, contractNames, "12-callback contract must match Wasm env.* imports exactly");
+
+let kpf1CommitHandler = () => { throw new Error("KPF1_COMMIT_HANDLER_UNBOUND"); };
 const trapHits = [];
-const importObj = {};
-for (const imp of imps) {
+const importObj = {
+  kwfex_lmm: {
+    kpf1_commit: (reqPtr, rectsPtr, numRects) => kpf1CommitHandler(reqPtr, rectsPtr, numRects),
+  },
+};
+for (const imp of envImps) {
   importObj[imp.module] = importObj[imp.module] || {};
   importObj[imp.module][imp.name] = () => {
     const key = `${imp.module}.${imp.name}`;
@@ -327,7 +338,51 @@ let hybridProof;
     setMode(lastP, 4096, {});
     checks++;
   }
-  hybridProof = { physdevInMem0: true, physdevMem0Addr: `0x${pdevAddr.toString(16)}`, zeroMem0PointerEscape: true, kpf1Bytes: 192, fragmentedPfn: true, stagingBuffers: 0, faultGuards: ["COW_RO=-5", "code_flag=-6"] };
+
+  /* M1.10: ALL 7 unmodified dib_driver ops executing directly into fragmented mem1 PFNs (ZERO mem0 pixels!) */
+  const RECTS_VA = 0x0000555501800000n;
+  mapFrag(RECTS_VA, 4096 * 2);
+  const sSrc7 = makePattern(HLEN, 0xc0ffee42);
+  const zeroBuf = Buffer.alloc(HLEN);
+  zeroBuf.copy(memView(), dstPtr);
+  zeroBuf.copy(memView(), srcPtr);
+  wBytes(DST_VA, zeroBuf);
+  wBytes(SRC_VA, sSrc7);
+  kpf1CommitHandler = (rPtr0, rcPtr0, numR) => {
+    const rq = Buffer.from(memView().subarray(Number(rPtr0), Number(rPtr0) + 192));
+    const n = numR >>> 0;
+    if (n > 0) {
+      const rcs = Buffer.from(memView().subarray(Number(rcPtr0), Number(rcPtr0) + n * 16));
+      wBytes(RECTS_VA, rcs);
+      rq.writeBigUInt64LE(RECTS_VA, 32);
+    } else {
+      rq.writeBigUInt64LE(0n, 32);
+    }
+    /* Verify ZERO mem0 pointer escapes in req dst/src bits_va */
+    assert.ok(rq.readBigUInt64LE(64) >= mem0Bytes, "lmm req dst_va must not point into mem0");
+    if (rq.readUInt32LE(8) !== 1) assert.ok(rq.readBigUInt64LE(128) >= mem0Bytes, "lmm req src_va must not point into mem0");
+    wBytes(REQ_VA, rq);
+    return zc.kwfex_dib_zc_dispatch_req(REQ_VA);
+  };
+  assert.equal(ex.kwfex_drv_composite_scene_lmm(DST_VA, SRC_VA, 191, 1), 7, "7-op lmm scene must return 7");
+  assert.equal(ex.kwfex_drv_lmm_fault(), 0);
+  const lmmCommits = ex.kwfex_drv_lmm_commits() >>> 0;
+  assert.ok(lmmCommits >= 7, `expected >=7 KPF1 commits, got ${lmmCommits}`);
+  assert.equal(sha256(rBytes(DST_VA, HLEN)), sceneSha, "7-op fragmented mem1 scene MUST match standalone mem0 scene SHA-256 bit-exact!");
+  assert.equal(sha256(memView().subarray(dstPtr, dstPtr + HLEN)), sha256(zeroBuf), "mem0 dst buffer MUST stay all-zero (zero pixel staging!)");
+  assert.equal(trapHits.length, 0);
+  checks += 3;
+
+  /* Fault guard on full 7-op LMM scene: COW_RO=-5 & code_flag=-6 abort with storeCalls=0 and zero mutation! */
+  for (const [m, expRc] of [[{ cowRo: true }, -5], [{ codeMarked: true }, -6]]) {
+    wBytes(DST_VA, zeroBuf); setMode(lastP, 4096, m); storeCalls = 0;
+    assert.equal(ex.kwfex_drv_composite_scene_lmm(DST_VA, SRC_VA, 191, 1), expRc);
+    assert.equal(storeCalls, 0);
+    assert.equal(sha256(rBytes(DST_VA, HLEN)), sha256(zeroBuf));
+    setMode(lastP, 4096, {});
+    checks++;
+  }
+  hybridProof = { physdevInMem0: true, physdevMem0Addr: `0x${pdevAddr.toString(16)}`, zeroMem0PointerEscape: true, kpf1Bytes: 192, fragmentedPfn: true, stagingBuffers: 0, scene7opLmmCommits: lmmCommits, scene7opLmmShaExact: true, mem0DstZeroed: true, faultGuards: ["COW_RO=-5", "code_flag=-6"] };
 }
 
 /* 6. Compact 64x64 dispatch-overhead benchmark: `dib_driver` vs `primitive_funcs` (`wasm64` LP64) */

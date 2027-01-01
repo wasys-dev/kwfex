@@ -661,6 +661,7 @@ jobs:
             --export=kwfex_drv_last_status \
             --export=kwfex_drv_alpha_blend --export=kwfex_drv_bitblt --export=kwfex_drv_patblt \
             --export=kwfex_drv_line_to --export=kwfex_drv_rectangle --export=kwfex_drv_composite_scene \
+            --export=kwfex_drv_composite_scene_lmm --export=kwfex_drv_lmm_commits --export=kwfex_drv_lmm_fault \
             --export=kwfex_drv_test_mit_helpers \
             --export=kwfex_drv_physdev_mem0_addr --export=kwfex_drv_kpf1_req_ptr --export=kwfex_drv_build_kpf1_req \
             "$RUNNER_TEMP/w64_audit/driver_adapter.o" "$RUNNER_TEMP/libwine_dibdrv_w64.a" \
@@ -670,6 +671,7 @@ jobs:
             "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm" \
             "$OUT/kwfex_wine_dibdrv_full_prims_wasm64.wasm" \
             "$OUT/kwfex_dibdrv_zc_up64_c2.wasm" \
+            "$SRC/dibdrv-lib/kwfex_dibdrv_12cb_contract_v1.json" \
             "$RUNNER_TEMP/dibdrv_oracle_gcc" \
             "$OUT/dibdrv-driver-wasm64.json"
           # Count retained functions inside driver wasm64 via Node WebAssembly.Module metadata
@@ -712,6 +714,7 @@ jobs:
              "$SRC/dibdrv-lib/test_dibdrv_full_prims_parity.mjs" "$SRC/dibdrv-lib/test_dibdrv_full_prims_fastmem.mjs" \
              "$SRC/dibdrv-lib/test_dibdrv_full_prims_wasm64.mjs" "$SRC/dibdrv-lib/bench_dibdrv_private_mem.mjs" \
              "$SRC/dibdrv-lib/dibdrv_driver_wasm64_adapter.c" "$SRC/dibdrv-lib/test_dibdrv_driver_wasm64.mjs" \
+             "$SRC/dibdrv-lib/kwfex_dibdrv_12cb_contract_v1.json" \
              "$SRC/dibdrv-lib/dibdrv_native_oracle.c" "$SRC/dibdrv-lib/config_native/config.h" "$OUT/"
           (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
 

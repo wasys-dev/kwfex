@@ -548,6 +548,202 @@ int32_t kwfex_drv_composite_scene(uint8_t ca, uint8_t af) {
   return ok ? 7 : -1;
 }
 
+/* M1.10: Direct Linux-MM `mem1` pixel integration via `primitive_funcs` -> `KPF1` `192B`.
+ * ZERO pixel bytes enter mem0 during `kwfex_drv_composite_scene_lmm`! */
+__attribute__((import_module("kwfex_lmm"), import_name("kpf1_commit")))
+extern int32_t kwfex_lmm_kpf1_commit(const void *req_mem0, const RECT *rects_mem0, uint32_t num_rects);
+
+static primitive_funcs g_lmm_funcs_8888;
+static int32_t  g_lmm_fault = 0;
+static uint32_t g_lmm_commits = 0u;
+
+static void lmm_fill_base_req(kwfex_dibdrv_prim_req_v1 *q, uint32_t op, const dib_info *dst, const dib_info *src) {
+  memset(q, 0, sizeof(*q));
+  q->magic = KWFEX_DIBDRV_PRIM_MAGIC;
+  q->version = KWFEX_DIBDRV_PRIM_VERSION;
+  q->op = op;
+  q->fmt_id = KWFEX_DIB_FMT_8888;
+  q->dst.bits_va = (uint64_t)(uintptr_t)dst->bits.ptr;
+  q->dst.width = dst->width;
+  q->dst.height = dst->height;
+  q->dst.stride = dst->stride;
+  q->dst.bit_count = 32u;
+  q->dst.fmt_id = KWFEX_DIB_FMT_8888;
+  if (src) {
+    q->src.bits_va = (uint64_t)(uintptr_t)src->bits.ptr;
+    q->src.width = src->width;
+    q->src.height = src->height;
+    q->src.stride = src->stride;
+    q->src.bit_count = 32u;
+    q->src.fmt_id = KWFEX_DIB_FMT_8888;
+  }
+}
+
+static void lmm_submit_batch(kwfex_dibdrv_prim_req_v1 *q, const RECT *rcs, int num) {
+  if (g_lmm_fault != 0 || num <= 0) return;
+  int idx = 0;
+  while (idx < num && g_lmm_fault == 0) {
+    int n = num - idx;
+    if (n > 256) n = 256;
+    q->num_rects = (uint32_t)n;
+    g_lmm_commits++;
+    const int32_t rc = kwfex_lmm_kpf1_commit(q, rcs + idx, (uint32_t)n);
+    if (rc != 0) g_lmm_fault = rc;
+    idx += n;
+  }
+}
+
+static void lmm_solid_rects(const dib_info *dib, int num, const RECT *rc, DWORD and_m, DWORD xor_m) {
+  kwfex_dibdrv_prim_req_v1 q;
+  lmm_fill_base_req(&q, KWFEX_DIB_OP_SOLID_RECTS, dib, NULL);
+  q.and_mask = and_m;
+  q.xor_mask = xor_m;
+  lmm_submit_batch(&q, rc, num);
+}
+
+static void lmm_solid_line(const dib_info *dib, const POINT *start, const struct line_params *params,
+                           DWORD and_m, DWORD xor_m) {
+  if (g_lmm_fault != 0 || !params || params->length == 0u) return;
+  RECT batch[256];
+  int count = 0;
+  int x = start->x, y = start->y;
+  int err = params->err_start;
+  int major_dx = params->x_major ? params->x_inc : 0;
+  int major_dy = params->x_major ? 0 : params->y_inc;
+  int minor_dx = params->x_major ? 0 : params->x_inc;
+  int minor_dy = params->x_major ? params->y_inc : 0;
+  kwfex_dibdrv_prim_req_v1 q;
+  lmm_fill_base_req(&q, KWFEX_DIB_OP_SOLID_RECTS, dib, NULL);
+  q.and_mask = and_m;
+  q.xor_mask = xor_m;
+  for (unsigned int i = 0u; i < params->length; ++i) {
+    batch[count].left = x;
+    batch[count].top = y;
+    batch[count].right = x + 1;
+    batch[count].bottom = y + 1;
+    count++;
+    if (count == 256) {
+      lmm_submit_batch(&q, batch, count);
+      count = 0;
+      if (g_lmm_fault != 0) return;
+    }
+    if (err + params->bias > 0) {
+      x += minor_dx; y += minor_dy;
+      err += params->err_add_1;
+    } else {
+      err += params->err_add_2;
+    }
+    x += major_dx; y += major_dy;
+  }
+  if (count > 0) lmm_submit_batch(&q, batch, count);
+}
+
+static void lmm_copy_rect(const dib_info *dst, const RECT *rc, const dib_info *src,
+                          const POINT *origin, int rop2, int overlap) {
+  (void)overlap;
+  if (g_lmm_fault != 0) return;
+  if (rop2 != R2_COPYPEN) { g_lmm_fault = 1; return; }
+  kwfex_dibdrv_prim_req_v1 q;
+  lmm_fill_base_req(&q, KWFEX_DIB_OP_COPY_RECT, dst, src);
+  q.offset_x = origin->x - rc->left;
+  q.offset_y = origin->y - rc->top;
+  q.rop2 = rop2;
+  lmm_submit_batch(&q, rc, 1);
+}
+
+static void lmm_blend_rects(const dib_info *dst, int num, const RECT *rc, const dib_info *src,
+                            const POINT *offset, BLENDFUNCTION blend) {
+  kwfex_dibdrv_prim_req_v1 q;
+  lmm_fill_base_req(&q, KWFEX_DIB_OP_BLEND_RECTS, dst, src);
+  q.offset_x = offset->x;
+  q.offset_y = offset->y;
+  q.blend_op = blend.BlendOp;
+  q.blend_flags = blend.BlendFlags;
+  q.const_alpha = blend.SourceConstantAlpha;
+  q.alpha_fmt = blend.AlphaFormat;
+  lmm_submit_batch(&q, rc, num);
+}
+
+__attribute__((visibility("default")))
+uint32_t kwfex_drv_lmm_commits(void) { return g_lmm_commits; }
+
+__attribute__((visibility("default")))
+int32_t kwfex_drv_lmm_fault(void) { return g_lmm_fault; }
+
+/* Runs ALL 7 unmodified Wine 11.0 dib_driver ops with pixel buffers strictly in Linux-MM mem1! */
+__attribute__((visibility("default")))
+int32_t kwfex_drv_composite_scene_lmm(uint64_t dst_va, uint64_t src_va, uint8_t ca, uint8_t af) {
+  const int32_t W = 64, H = 64, ST = 256;
+  g_lmm_funcs_8888 = funcs_8888;
+  g_lmm_funcs_8888.solid_rects = lmm_solid_rects;
+  g_lmm_funcs_8888.solid_line  = lmm_solid_line;
+  g_lmm_funcs_8888.copy_rect   = lmm_copy_rect;
+  g_lmm_funcs_8888.blend_rects = lmm_blend_rects;
+  g_lmm_fault = 0;
+  g_lmm_commits = 0u;
+
+  init_dib32_pdev(&g_dst_dc, &g_dst_attr, &g_dst_pdev, (uint8_t *)(uintptr_t)dst_va, W, H, ST);
+  init_dib32_pdev(&g_src_dc, &g_src_attr, &g_src_pdev, (uint8_t *)(uintptr_t)src_va, W, H, ST);
+  g_dst_pdev.dib.funcs = &g_lmm_funcs_8888;
+  g_src_pdev.dib.funcs = &g_lmm_funcs_8888;
+  g_dst_attr.map_mode = MM_TEXT;
+  g_dst_attr.rop_mode = R2_COPYPEN;
+  g_dst_attr.graphics_mode = GM_COMPATIBLE;
+  g_dst_attr.arc_direction = AD_COUNTERCLOCKWISE;
+  g_solid_logpen.lopnStyle = PS_SOLID;
+  g_solid_logpen.lopnWidth.x = 1;
+  g_solid_logpen.lopnWidth.y = 0;
+  g_solid_logbrush.lbStyle = BS_SOLID;
+  g_solid_logbrush.lbHatch = 0;
+
+  struct bitblt_coords dc, sc;
+  BOOL ok = TRUE;
+  g_solid_logbrush.lbColor = 0x00201008u;
+  dibdrv_SelectBrush(&g_dst_pdev.dev, SOLID_BRUSH_HANDLE, NULL);
+  fill_coords(&dc, 0, 0, W, H);
+  ok = ok && dibdrv_PatBlt(&g_dst_pdev.dev, &dc, PATCOPY);
+  if (g_lmm_fault != 0) return g_lmm_fault;
+
+  g_solid_logpen.lopnColor = 0x00eecc44u;
+  g_solid_logbrush.lbColor = 0x00334455u;
+  dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
+  dibdrv_SelectBrush(&g_dst_pdev.dev, SOLID_BRUSH_HANDLE, NULL);
+  ok = ok && dibdrv_Rectangle(&g_dst_pdev.dev, 4, 4, 60, 60);
+  if (g_lmm_fault != 0) return g_lmm_fault;
+
+  g_solid_logpen.lopnColor = 0x00ffffffu;
+  g_solid_logbrush.lbColor = 0x001122aau;
+  dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
+  dibdrv_SelectBrush(&g_dst_pdev.dev, SOLID_BRUSH_HANDLE, NULL);
+  ok = ok && dibdrv_Rectangle(&g_dst_pdev.dev, 12, 12, 36, 36);
+  if (g_lmm_fault != 0) return g_lmm_fault;
+
+  g_solid_logpen.lopnColor = 0x0000ff88u;
+  dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
+  g_dst_attr.cur_pos.x = 4; g_dst_attr.cur_pos.y = 4;
+  ok = ok && dibdrv_LineTo(&g_dst_pdev.dev, 59, 59);
+  if (g_lmm_fault != 0) return g_lmm_fault;
+
+  g_solid_logpen.lopnColor = 0x00ff8800u;
+  dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
+  g_dst_attr.cur_pos.x = 59; g_dst_attr.cur_pos.y = 4;
+  ok = ok && dibdrv_LineTo(&g_dst_pdev.dev, 4, 59);
+  if (g_lmm_fault != 0) return g_lmm_fault;
+
+  fill_coords(&dc, 32, 16, 24, 24);
+  fill_coords(&sc, 32, 16, 24, 24);
+  ok = ok && dibdrv_StretchBlt(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, SRCCOPY);
+  if (g_lmm_fault != 0) return g_lmm_fault;
+
+  fill_coords(&dc, 20, 20, 32, 32);
+  fill_coords(&sc, 20, 20, 32, 32);
+  BLENDFUNCTION bf = { 0, 0, ca, af };
+  ok = ok && dibdrv_AlphaBlend(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, bf);
+  if (g_lmm_fault != 0) return g_lmm_fault;
+
+  return ok ? 7 : -1;
+}
+
 /* Hybrid-MM proof: expose private mem0 physdev address + emit pure GuestVA 192B KPF1 req (ZERO mem0 escapes!). */
 __attribute__((visibility("default")))
 uint64_t kwfex_drv_physdev_mem0_addr(void) {
