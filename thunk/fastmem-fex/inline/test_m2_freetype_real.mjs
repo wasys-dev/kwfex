@@ -237,9 +237,11 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
 
   /* Fault-guard checks on real FT_Render_Glyph Linux-MM writes (wasm32 MockHost) */
   if (dummyWritesFn) {
-    const VA_RO = 0x80_a500_0000n;
-    const VA_CODE = 0x80_a510_0000n;
-    const VA_UNMAP = 0x80_a520_0000n;
+    /* Keep these pages out of the font's direct mapped DTLB slots:
+     * a5000000 aliases a1000000 (VA_FONT) in the 64 MiB TLB. */
+    const VA_RO = 0x80_a580_0000n;
+    const VA_CODE = 0x80_a590_0000n;
+    const VA_UNMAP = 0x80_a5a0_0000n;
     mapFn(VA_RO, 4096, { write: false, code: false });
     mapFn(VA_CODE, 4096, { write: true, code: true });
     const rcRo = ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_RO, 4096, VA_OUT + 176n);
@@ -417,6 +419,16 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
   mapFn(VA_SECOND, 4096);
   // The family-name call reused VA_ARGS for a different signature.
   writeFn(VA_ARGS, argsB);
+  const restoredArgs = Buffer.from(readFn(VA_ARGS, 32));
+  const retained = Buffer.from(readFn(VA_RET, 24));
+  ok(restoredArgs.readBigUInt64LE(0) === libH &&
+     restoredArgs.readBigUInt64LE(8) === VA_RET &&
+     restoredArgs.readBigUInt64LE(16) === VA_GEN &&
+     restoredArgs.readBigUInt64LE(24) === VA_CFACE &&
+     retained.readBigUInt64LE(0) === VA_FONT &&
+     retained.readBigUInt64LE(8) === BigInt(fontBytes.length) &&
+     retained.readBigUInt64LE(16) === 42n,
+    `${label} repeated open has the original descriptor, handle and epoch`);
   const checkGlyph = oracle.glyphs.find(g => g.bitmap);
   const verifyFirstFace = (step) => {
     ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, checkGlyph.code, VA_ARENA, ARENA_CAP, VA_OUT + 176n) === 0,
