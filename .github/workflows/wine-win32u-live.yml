@@ -1935,7 +1935,7 @@ jobs:
           node test/wine-win32u-live/emit_c1_live_write_probe.mjs \
             "$C1_M1_DIR" inputs/z3-source/thunk/fastmem-fex/inline out/evidence-vtable-m1
 
-          node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
+          KDF1_SOURCE_OFFSET=1 node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
             --arm v_stock \
             --kernel "$PWD/inputs/stock/kernel64.wasm" \
             --bundle "$bdir" \

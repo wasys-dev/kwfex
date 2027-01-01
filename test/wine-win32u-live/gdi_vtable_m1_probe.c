@@ -243,6 +243,25 @@ static uint32_t blend_constant_128(uint32_t dst, uint32_t src) {
     return result;
 }
 
+static void emit_atlas_result(const char *op, const double raw[4], const uint32_t *dst, size_t pixels) {
+    double s[4] = { raw[0], raw[1], raw[2], raw[3] };
+    for (int i = 0; i < 4; ++i)
+        for (int j = i + 1; j < 4; ++j)
+            if (s[j] < s[i]) { double t = s[i]; s[i] = s[j]; s[j] = t; }
+    const double med = 0.5 * (s[1] + s[2]);
+    const double iqr = 0.5 * (s[2] + s[3]) - 0.5 * (s[0] + s[1]);
+    sha256_ctx sc;
+    char hex[65];
+    sha_init(&sc);
+    sha_update(&sc, dst, pixels * sizeof(*dst));
+    sha_hex(&sc, hex);
+    printf("KDF1_ATLAS_RESULT {\"op\":\"%s\",\"verify_calls\":1,\"warmup\":4,\"rounds\":4,\"round_iters\":16,"
+           "\"iters\":64,\"ok_count\":64,\"total_calls\":69,\"qpc_ms\":%.4f,\"qpc_batch_median_ms\":%.4f,"
+           "\"qpc_batch_iqr_ms\":%.4f,\"samples\":[%.4f,%.4f,%.4f,%.4f],\"dst_sha256\":\"%s\"}\n",
+           op, med * 4.0, med, iqr, raw[0], raw[1], raw[2], raw[3], hex);
+    fflush(stdout);
+}
+
 /* Separate, untimed DIBs keep these checks out of the 14 benchmark cases.
  * Offsets are source minus destination, in pixels. */
 static int run_source_offset(void) {
@@ -357,7 +376,8 @@ done:
 /* Distinct top-down 32-bit DIBs have different dimensions and row strides.
  * Both source rectangles touch the atlas's right and bottom edges. */
 static int run_source_geometry(void) {
-    enum { DW = 96, DH = 80, SW = 72, SH = 64, CW = 24, CH = 20, SX = SW - CW, SY = SH - CH };
+    enum { DW = 96, DH = 80, SW = 72, SH = 64, CW = 24, CH = 20, SX = SW - CW, SY = SH - CH,
+           WARMUP = 4, ROUNDS = 4, R_ITERS = 16, TOTAL_CALLS = 1 + WARMUP + ROUNDS * R_ITERS };
     static const int dest_x[2] = { 70, 8 }, dest_y[2] = { 59, 9 };
     uint32_t dst_before[DW * DH], src_before[SW * SH];
     uint32_t *dpx = NULL, *spx = NULL;
@@ -366,6 +386,9 @@ static int run_source_geometry(void) {
     HGDIOBJ old_dst = NULL, old_src = NULL;
     HRGN clip = NULL;
     const BLENDFUNCTION bf = { AC_SRC_OVER, 0, 128, 0 };
+    LARGE_INTEGER freq, t0, t1;
+    double samples[ROUNDS];
+    int ok;
     int rc = 32;
     dst_dc = CreateCompatibleDC(NULL);
     src_dc = CreateCompatibleDC(NULL);
@@ -376,6 +399,8 @@ static int run_source_geometry(void) {
     old_dst = SelectObject(dst_dc, dst_bmp);
     old_src = SelectObject(src_dc, src_bmp);
     if (!old_dst || old_dst == HGDI_ERROR || !old_src || old_src == HGDI_ERROR) goto done;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) goto done;
+    const double ms_scale = 1000.0 / (double)freq.QuadPart;
 
     for (int op = 0; op < 2; ++op) {
         const int l = dest_x[op], t = dest_y[op];
@@ -391,32 +416,51 @@ static int run_source_geometry(void) {
         memcpy(src_before, spx, sizeof(src_before));
         clip = CreateRectRgn(cl, ct, cr, cb);
         if (!clip || SelectClipRgn(dst_dc, clip) == ERROR) goto done;
-        BOOL ok = op == 0 ? BitBlt(dst_dc, l, t, CW, CH, src_dc, SX, SY, SRCCOPY) :
+        const BOOL first_ok = op == 0 ? BitBlt(dst_dc, l, t, CW, CH, src_dc, SX, SY, SRCCOPY) :
             AlphaBlend(dst_dc, l, t, CW, CH, src_dc, SX, SY, CW, CH, bf);
-        if (!ok || !GdiFlush()) goto done;
-        if (memcmp(spx, src_before, sizeof(src_before)) != 0) {
-            fprintf(stderr, "KDF1_GEOMETRY_PE_FAIL source op=%d\n", op);
-            goto done;
-        }
-        int changed = 0;
-        for (int y = 0; y < DH; ++y) for (int x = 0; x < DW; ++x) {
-            const int i = y * DW + x;
-            const int inside = x >= cl && x < cr && y >= ct && y < cb;
-            uint32_t expected = dst_before[i];
-            if (inside) {
-                const uint32_t src = src_before[(SY + y - t) * SW + SX + x - l];
-                expected = op == 0 ? src : blend_constant_128(dst_before[i], src);
+        if (!first_ok || !GdiFlush()) goto done;
+        for (int phase = 0; phase < 2; ++phase) {
+            if (phase) {
+                /* Same flush and QPC boundaries as the 14 benchmark rows.
+                 * No pixel inspection or output occurs in the timed loops. */
+                if (op == 0) {
+                    for (int i = 0; i < WARMUP; ++i)
+                        if (!BitBlt(dst_dc, l, t, CW, CH, src_dc, SX, SY, SRCCOPY)) goto done;
+                    TIME_4X16(BitBlt(dst_dc, l, t, CW, CH, src_dc, SX, SY, SRCCOPY));
+                } else {
+                    for (int i = 0; i < WARMUP; ++i)
+                        if (!AlphaBlend(dst_dc, l, t, CW, CH, src_dc, SX, SY, CW, CH, bf)) goto done;
+                    TIME_4X16(AlphaBlend(dst_dc, l, t, CW, CH, src_dc, SX, SY, CW, CH, bf));
+                }
+                if (ok != ROUNDS * R_ITERS) goto done;
             }
-            if (dpx[i] != expected) {
-                fprintf(stderr, "KDF1_GEOMETRY_PE_FAIL destination op=%d x=%d y=%d\n", op, x, y);
+            if (memcmp(spx, src_before, sizeof(src_before)) != 0) {
+                fprintf(stderr, "KDF1_GEOMETRY_PE_FAIL source op=%d phase=%d\n", op, phase);
                 goto done;
             }
-            if (inside && dpx[i] != dst_before[i]) ++changed;
+            int changed = 0;
+            for (int y = 0; y < DH; ++y) for (int x = 0; x < DW; ++x) {
+                const int i = y * DW + x;
+                const int inside = x >= cl && x < cr && y >= ct && y < cb;
+                uint32_t expected = dst_before[i];
+                if (inside) {
+                    const uint32_t src = src_before[(SY + y - t) * SW + SX + x - l];
+                    if (op == 0) expected = src;
+                    else for (int n = 0; n < (phase ? TOTAL_CALLS : 1); ++n)
+                        expected = blend_constant_128(expected, src);
+                }
+                if (dpx[i] != expected) {
+                    fprintf(stderr, "KDF1_GEOMETRY_PE_FAIL destination op=%d phase=%d x=%d y=%d\n", op, phase, x, y);
+                    goto done;
+                }
+                if (inside && dpx[i] != dst_before[i]) ++changed;
+            }
+            if (!changed) {
+                fprintf(stderr, "KDF1_GEOMETRY_PE_FAIL unchanged op=%d phase=%d\n", op, phase);
+                goto done;
+            }
         }
-        if (!changed) {
-            fprintf(stderr, "KDF1_GEOMETRY_PE_FAIL unchanged op=%d\n", op);
-            goto done;
-        }
+        emit_atlas_result(op == 0 ? "copy" : "blend", samples, dpx, DW * DH);
         SelectClipRgn(dst_dc, NULL);
         DeleteObject(clip);
         clip = NULL;
