@@ -655,6 +655,34 @@ jobs:
             -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
             -I thunk/fastmem-fex/inline -I out -c out/gen_bridge_smoke.cpp -o out/gen_bridge_smoke_w64.o
           echo "THUNKGEN_BRIDGE_CODEGEN_DUAL_ABI_OK=1"
+          clang++ --target=wasm32-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m2_freetype_bidir_consumer.cpp \
+            -o out/m2_freetype_bidir_w32.o
+          wasm-ld --no-entry --import-undefined --export-memory \
+            --export=m2_ft_ptr_size --export=m2_ft_long_size \
+            --export=m2_ft_init_library --export=m2_ft_new_memory_face_bidir \
+            --export=m2_ft_get_family_name_gen --export=m2_ft_observe_x86_mutation \
+            --export=m2_ft_done_face_bidir \
+            out/m2_freetype_bidir_w32.o -o out/m2_freetype_bidir_w32.wasm
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -I thunk/fastmem-fex/inline -I out \
+            -c thunk/fastmem-fex/inline/examples/m2_freetype_bidir_consumer.cpp \
+            -o out/m2_freetype_bidir_w64.o
+          wasm-ld -mwasm64 --no-entry --import-undefined --export-memory \
+            --export=m2_ft_ptr_size --export=m2_ft_long_size \
+            --export=m2_ft_init_library --export=m2_ft_new_memory_face_bidir \
+            --export=m2_ft_get_family_name_gen --export=m2_ft_observe_x86_mutation \
+            --export=m2_ft_done_face_bidir \
+            out/m2_freetype_bidir_w64.o -o out/m2_freetype_bidir_w64.wasm
+          node --check thunk/fastmem-fex/inline/test_m2_freetype_bidir.mjs
+          node thunk/fastmem-fex/inline/test_m2_freetype_bidir.mjs \
+            --w32 out/m2_freetype_bidir_w32.wasm \
+            --w64 out/m2_freetype_bidir_w64.wasm \
+            --report out/m2-freetype-bidir-report.json | tee out/m2-freetype-bidir-summary.txt
+          cat out/m2-freetype-bidir-summary.txt >> "$GITHUB_STEP_SUMMARY"
           node --check thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs
           node thunk/fastmem-fex/inline/test_fex_thunkgen_guestva_bridge.mjs \
             --input out/fex_thunkgen_bridge_consumer.wasm \

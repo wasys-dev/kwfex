@@ -67,7 +67,12 @@ for (const st of m.structs || []) {
   structMap.set(st.name, st);
   lines.push(`struct __attribute__((packed)) ${st.name} {`);
   for (const f of st.fields) {
-    lines.push(`  ${f.c_type} ${f.name};`);
+    const arrMatch = /^(.+?)\[(\d+)\]$/.exec(String(f.c_type).trim());
+    if (arrMatch) {
+      lines.push(`  ${arrMatch[1].trim()} ${f.name}[${arrMatch[2]}];`);
+    } else {
+      lines.push(`  ${f.c_type} ${f.name};`);
+    }
   }
   lines.push("};");
   lines.push(`static_assert(sizeof(${st.name}) == ${st.lp64_size}u, "${st.name} LP64 size mismatch");`);
