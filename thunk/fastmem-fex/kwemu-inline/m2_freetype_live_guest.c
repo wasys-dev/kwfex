@@ -258,7 +258,6 @@ static int validate_published_slot(uint64_t arena_va, uint32_t arena_cap,
 	    face->memory || face->stream || face->extensions || face->internal ||
 	    slot->library || slot->face || slot->next || slot->generic.data ||
 	    slot->generic.finalizer || slot->subglyphs || slot->other || slot->internal ||
-	    slot->outline.n_points < 0 || slot->outline.n_contours < 0 ||
 	    (slot->outline.n_points > 0 &&
 	     (!contains_range(arena_va, arena_cap, slot->outline.points,
 			      (uint64_t)slot->outline.n_points * sizeof(FT_Vector)) ||
