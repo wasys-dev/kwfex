@@ -42,6 +42,11 @@ jobs:
       C1_GENERIC_ARTIFACT_ID: '18358149315'
       C1_GENERIC_ARTIFACT_NAME: 'guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec'
       C1_GENERIC_ARTIFACT_DIGEST: 'sha256:990ac93e45f69bcc25bafbc326daf23deec96d41ee5d3c68dc86b009b736146b'
+      M2_RUN_PIN: '53086766764'
+      M2_HEAD_PIN: '907d8cddd7c3fc594e63922b7457feecca211f2c'
+      M2_ARTIFACT_ID: '18380098894'
+      M2_ARTIFACT_NAME: 'kwfex-z3-m2-freetype-live-bundle-69f7eede6c1ef7ee292de48d3dd8e7db41e0851e'
+      M2_ARTIFACT_DIGEST: 'sha256:bfc9a6da591819cde3b6a89cc13aa27b72b5f7905d528ff33cd45b01ad427cf8'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,6 +69,13 @@ jobs:
           ref: f6ac91e3573f0a993d366b8085c012bc1a03a3b5
           path: vendor/c1-generic-source
           sparse-checkout: thunk/fastmem-fex/frontend
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wasys-dev/kwfex
+          ref: 907d8cddd7c3fc594e63922b7457feecca211f2c
+          path: vendor/z3-m2-source
+          sparse-checkout: thunk/fastmem-fex/inline
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
@@ -93,6 +105,7 @@ jobs:
           test "$(git -C vendor/pr96 rev-parse HEAD)" = "$PR96_PIN"
           test "$(git -C tooling rev-parse HEAD)" = "$TOOLING_PIN"
           test "$(git -C vendor/c1-generic-source rev-parse HEAD)" = "$C1_GENERIC_HEAD_PIN"
+          test "$(git -C vendor/z3-m2-source rev-parse HEAD)" = "$M2_HEAD_PIN"
           gh api "repos/wasys-dev/kwfex/actions/runs/52771126678" \
             --jq '.conclusion' | grep -Fx success
           gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN" \
@@ -109,6 +122,10 @@ jobs:
             --jq '.conclusion' | grep -Fx success
           gh api "repos/wasys-dev/kwfex/actions/runs/$C1_GENERIC_RUN_PIN" \
             --jq '.head_sha' | grep -Fx "$C1_GENERIC_HEAD_PIN"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$M2_RUN_PIN" \
+            --jq '.conclusion' | grep -Fx success
+          gh api "repos/wasys-dev/kwfex/actions/runs/$M2_RUN_PIN" \
+            --jq '.head_sha' | grep -Fx "$M2_HEAD_PIN"
           gh api "repos/wasys-dev/kwfex/actions/runs/$Z3_RUN_PIN/artifacts" \
             --jq ".artifacts[] | select(.id == $Z3_ARTIFACT_ID and .name == \"$Z3_ARTIFACT_NAME\") | .digest" |
             grep -Fx "$Z3_ARTIFACT_DIGEST"
@@ -118,6 +135,9 @@ jobs:
           gh api "repos/wasys-dev/kwfex/actions/runs/$C1_GENERIC_RUN_PIN/artifacts" \
             --jq ".artifacts[] | select(.id == $C1_GENERIC_ARTIFACT_ID and .name == \"$C1_GENERIC_ARTIFACT_NAME\") | .digest" |
             grep -Fx "$C1_GENERIC_ARTIFACT_DIGEST"
+          gh api "repos/wasys-dev/kwfex/actions/runs/$M2_RUN_PIN/artifacts" \
+            --jq ".artifacts[] | select(.id == $M2_ARTIFACT_ID and .name == \"$M2_ARTIFACT_NAME\") | .digest" |
+            grep -Fx "$M2_ARTIFACT_DIGEST"
           gh api "repos/wasys-dev/kwfex/actions/runs/52771126678/artifacts" \
             --jq '.artifacts[] | select(.id == 18250663215 and .name == "upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a") | .id' |
             grep -Fx '18250663215'
@@ -139,7 +159,11 @@ jobs:
             "c1_generic_head=$C1_GENERIC_HEAD_PIN" \
             "c1_generic_artifact_id=$C1_GENERIC_ARTIFACT_ID" \
             "c1_generic_artifact_name=$C1_GENERIC_ARTIFACT_NAME" \
-            "c1_generic_artifact_digest=$C1_GENERIC_ARTIFACT_DIGEST" > results/input-pins.txt
+            "c1_generic_artifact_digest=$C1_GENERIC_ARTIFACT_DIGEST" \
+            "m2_run=$M2_RUN_PIN" "m2_head=$M2_HEAD_PIN" \
+            "m2_artifact_id=$M2_ARTIFACT_ID" \
+            "m2_artifact_name=$M2_ARTIFACT_NAME" \
+            "m2_artifact_digest=$M2_ARTIFACT_DIGEST" > results/input-pins.txt
           cat results/input-pins.txt
       - uses: actions/download-artifact@v4
         with:
@@ -165,6 +189,12 @@ jobs:
           run-id: '53037290213'
           name: guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec
           path: inputs/c1-generic
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53086766764'
+          name: kwfex-z3-m2-freetype-live-bundle-69f7eede6c1ef7ee292de48d3dd8e7db41e0851e
+          path: inputs/m2-freetype
       - name: Verify pinned kernels and transformed C/D modules
         timeout-minutes: 4
         run: |
@@ -195,12 +225,27 @@ jobs:
           2a7585883bb98ce02dc2637c679274f5ea4a9fca4cfe0e7251638a93ad62060c  mit-libs-auto-simd-mode-d-up32.wasm
           SUMS
           )
+          test -s inputs/m2-freetype/m2_ft_real_w64.wasm
+          test -s inputs/m2-freetype/ft_live_x86_probe
+          test -s inputs/m2-freetype/ft_live_x86_probe_abi.json
+          test -s inputs/m2-freetype/ft_live_c2_dispatch.mjs
+          (cd inputs/m2-freetype && sha256sum -c SHA256SUMS)
+          (cd inputs/m2-freetype && sha256sum -c <<'SUMS'
+          5dc78ff3238084a65dcf12b90752c124ac5bb9ab322e689192ff2e6ad7b1f91a  m2_ft_real_w64.wasm
+          SUMS
+          )
           cp inputs/stock/kernel32.wasm results/stock-kernel32.wasm
           cp inputs/stock/kernel64.wasm results/stock-kernel64.wasm
           cp inputs/c1-generic/mit-libs-auto-simd-mode-d-up32.wasm \
             results/c1-generic-mit-d-up32.wasm
           cp inputs/c1-generic/mit-libs-auto-simd-mode-d-up64.wasm \
             results/c1-generic-mit-d-up64.wasm
+          cp inputs/m2-freetype/m2_ft_real_w64.wasm \
+            results/m2-ft-real-w64.wasm
+          cp inputs/m2-freetype/ft_live_c2_dispatch.mjs \
+            results/m2-ft-live-c2-dispatch.mjs
+          cp inputs/m2-freetype/ft_live_x86_probe_abi.json \
+            results/m2-ft-live-x86-probe-pinned-abi.json
       - name: Install LLVM 22 and Linux image tools
         timeout-minutes: 12
         run: |
@@ -445,6 +490,67 @@ jobs:
             --export=kwfex_real_lib_lto_probe_write \
             "$RUNNER_TEMP/real-lib-lto.o" \
             -o "$RUNNER_TEMP/real-lib-lto-raw.wasm"
+      - name: Build pinned FreeType oracle and static ABI 10 guest
+        timeout-minutes: 18
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+          font_ttf=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          test -s "$font_ttf"
+          test "$(stat -c%s "$font_ttf")" -le 1048576
+          mkdir -p "$RUNNER_TEMP/m2-ft-src" "$RUNNER_TEMP/m2-ft-config/freetype/config"
+          ft_tar="$RUNNER_TEMP/m2-ft-src/freetype-2.13.3.tar.gz"
+          curl -fsSL --retry 3 \
+            https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.gz \
+            -o "$ft_tar" || curl -fsSL --retry 3 \
+            https://downloads.sourceforge.net/freetype/freetype-2.13.3.tar.gz \
+            -o "$ft_tar"
+          echo "5c3a8e78f7b24c20b25b54ee575d6daa40007a5f4eea2845861c3409b3021747  $ft_tar" | sha256sum -c -
+          tar -xzf "$ft_tar" -C "$RUNNER_TEMP/m2-ft-src"
+          ft_root="$RUNNER_TEMP/m2-ft-src/freetype-2.13.3"
+          z3_examples=vendor/z3-m2-source/thunk/fastmem-fex/inline/examples
+          cp "$z3_examples/ft_real_config/freetype/config/ftmodule.h" \
+            "$RUNNER_TEMP/m2-ft-config/freetype/config/ftmodule.h"
+          cp "$z3_examples/ft_real_config/freetype/config/ftoption.h" \
+            "$RUNNER_TEMP/m2-ft-config/freetype/config/ftoption.h"
+          clang -std=c99 -O2 -DFT2_BUILD_LIBRARY \
+            -I "$RUNNER_TEMP/m2-ft-config" -I "$ft_root/include" \
+            "$z3_examples/ft_real_native_oracle.c" \
+            "$ft_root/src/base/ftsystem.c" \
+            "$ft_root/src/base/ftinit.c" \
+            "$ft_root/src/base/ftbase.c" \
+            "$ft_root/src/sfnt/sfnt.c" \
+            "$ft_root/src/truetype/truetype.c" \
+            "$ft_root/src/smooth/smooth.c" \
+            -o results/m2-ft-real-native-oracle
+          results/m2-ft-real-native-oracle "$font_ttf" 32 \
+            > results/m2-freetype-native-oracle.json
+          clang -std=c11 -O2 -Wall -Wextra -Werror \
+            -I "$ft_root/include" \
+            "$z3_examples/ft_live_x86_probe.c" \
+            -o results/m2-ft-live-x86-probe
+          results/m2-ft-live-x86-probe --selftest-abi \
+            > results/m2-ft-live-x86-probe-abi.json
+          cmp inputs/m2-freetype/ft_live_x86_probe_abi.json \
+            results/m2-ft-live-x86-probe-abi.json
+          guest_app="$RUNNER_TEMP/m2-freetype-live-app"
+          mkdir -p "$guest_app/dev"
+          gcc -static -no-pie -O2 -Wall -Wextra -Werror \
+            -I vendor/pr96/thunk/fastmem-fex/mm \
+            -I "$z3_examples/ft_real_config" -I "$ft_root/include" \
+            thunk/fastmem-fex/kwemu-inline/m2_freetype_live_guest.c \
+            -o "$guest_app/init"
+          install -m644 "$font_ttf" "$guest_app/DejaVuSans.ttf"
+          (cd "$guest_app" && fakeroot bash -euo pipefail -c '
+            mknod -m 600 dev/console c 5 1
+            find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+          ' > "$RUNNER_TEMP/init-m2-freetype-live.cpio")
+          sha256sum "$font_ttf" inputs/m2-freetype/m2_ft_real_w64.wasm \
+            inputs/m2-freetype/ft_live_c2_dispatch.mjs \
+            results/m2-freetype-native-oracle.json \
+            results/m2-ft-live-x86-probe-abi.json \
+            thunk/fastmem-fex/kwemu-inline/m2_freetype_live_guest.c \
+            > results/m2-freetype-input-sha256.txt
       - name: Boot checked C and real current-CPU inline D (UP64 first, UP32 independent)
         timeout-minutes: 75
         run: |
@@ -822,6 +928,45 @@ jobs:
             thunk/fastmem-fex/kwemu-inline/real_lib_lto_guest.c \
             thunk/fastmem-fex/kwemu-inline/verify_real_lib_lto.mjs \
             > results/all-kernel-module-sha256.txt
+      - name: Boot live ABI 10 Linux FreeType LP64 guest against Linux MM
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          # Use the pinned wasm64 artifact for this direct-layout witness:
+          # Z3's publish_full_x86_slot implementation is intentionally
+          # wasm64-only because it emits the native LP64 FreeType records.
+          log=results/m2-freetype-live
+          NODE_OPTIONS="--import=$PWD/thunk/fastmem-fex/kwemu-inline/host_dispatch.mjs" \
+          KWFEX_INLINE_MODE=d \
+          KWFEX_INLINE_REUSE_INSTANCE=1 \
+          KWFEX_INLINE_PROFILE=up64 \
+          KWFEX_INLINE_MODULE_PATH="$PWD/results/pr92_mode_d-up64.wasm" \
+          KWFEX_INLINE_M2_FREETYPE_MODULE_PATH="$PWD/inputs/m2-freetype/m2_ft_real_w64.wasm" \
+          KWFEX_INLINE_M2_FREETYPE_DISPATCH_PATH="$PWD/inputs/m2-freetype/ft_live_c2_dispatch.mjs" \
+          timeout 240 node "$UNKERNEL/js/cli.ts" \
+            --kernel "$OUT/up/kernel64.wasm" --cpus 1 \
+            --initrd "$RUNNER_TEMP/init-m2-freetype-live.cpio" \
+            --distro none --timeout 210 --append 'console=hvc0 rdinit=/init' \
+            </dev/null >"$log.out" 2>"$log.err" || {
+              tail -n 120 "$log.out" "$log.err"
+              exit 1
+            }
+          cat "$log.err" >> "$log.out"
+          grep -F 'KWFEX_M2_FREETYPE_GUEST_PASS ' "$log.out"
+          grep -F 'KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 ' "$log.out"
+          grep -F 'kernel exited: halt (code 0)' "$log.out"
+          node thunk/fastmem-fex/kwemu-inline/verify_m2_freetype_live.mjs \
+            results/m2-freetype-native-oracle.json "$log.out" \
+            results/m2-freetype-live.json |
+            tee results/m2-freetype-live-summary.txt
+          cat results/m2-freetype-live-summary.txt >> "$GITHUB_STEP_SUMMARY"
+          sha256sum results/m2-ft-real-native-oracle \
+            results/m2-ft-live-x86-probe results/m2-freetype-native-oracle.json \
+            results/m2-freetype-live.json results/m2-freetype-live-summary.txt \
+            results/m2-freetype-input-sha256.txt \
+            thunk/fastmem-fex/kwemu-inline/m2_freetype_live_guest.c \
+            thunk/fastmem-fex/kwemu-inline/verify_m2_freetype_live.mjs \
+            > results/m2-freetype-live-sha256.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

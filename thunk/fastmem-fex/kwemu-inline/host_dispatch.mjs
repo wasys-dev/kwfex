@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 
 const mode = process.env.KWFEX_INLINE_MODE;
 const profile = process.env.KWFEX_INLINE_PROFILE;
@@ -26,10 +27,15 @@ const groupEModulePath = process.env.KWFEX_INLINE_GROUP_E_MODULE_PATH ?? null;
 const atomicsModulePath = process.env.KWFEX_INLINE_ATOMICS_MODULE_PATH ?? null;
 const realLibModulePath = process.env.KWFEX_INLINE_REAL_LIB_MODULE_PATH ?? null;
 const genericMitModulePath = process.env.KWFEX_INLINE_GENERIC_MIT_MODULE_PATH ?? null;
+const m2FreeTypeModulePath = process.env.KWFEX_INLINE_M2_FREETYPE_MODULE_PATH ?? null;
+const m2FreeTypeDispatchPath = process.env.KWFEX_INLINE_M2_FREETYPE_DISPATCH_PATH ?? null;
+assert.equal(Boolean(m2FreeTypeModulePath), Boolean(m2FreeTypeDispatchPath),
+  'M2 FreeType module and KFT1 dispatcher must be configured together');
 const GROUP_E_COMMAND = 0x4b57464547525045n;
 const C11_ATOMICS_COMMAND = 0x4b57464331314154n;
 const REAL_LIB_COMMAND = 0x4b5746524c544f31n;
 const GENERIC_MIT_COMMAND = 0x4b57464331474d31n;
+const M2_FREETYPE_COMMAND = 0x4b57464d32465431n;
 
 const moduleBytes = readFileSync(modulePath);
 const moduleSha256 = createHash('sha256').update(moduleBytes).digest('hex');
@@ -178,6 +184,39 @@ const genericMitImports = genericMitModule
   ? WebAssembly.Module.imports(genericMitModule) : [];
 const genericMitMemoryImports = genericMitModuleBytes
   ? importedMemories(genericMitModuleBytes) : [];
+const m2FreeTypeModuleBytes = m2FreeTypeModulePath
+  ? readFileSync(m2FreeTypeModulePath) : null;
+const m2FreeTypeModuleSha256 = m2FreeTypeModuleBytes
+  ? createHash('sha256').update(m2FreeTypeModuleBytes).digest('hex') : null;
+const m2FreeTypeModule = m2FreeTypeModuleBytes
+  ? new WebAssembly.Module(m2FreeTypeModuleBytes) : null;
+const m2FreeTypeImports = m2FreeTypeModule
+  ? WebAssembly.Module.imports(m2FreeTypeModule) : [];
+const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
+  ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
+const m2FreeTypeExpectedModuleSha256 =
+  '5dc78ff3238084a65dcf12b90752c124ac5bb9ab322e689192ff2e6ad7b1f91a';
+const m2FreeTypeExpectedImports = [
+  'kwfex_guestva_raw.preflight_read_span',
+  'kwfex_guestva_raw.preflight_write_span',
+  'kwfex_guestva_raw.page_slice_read_span',
+  'kwfex_guestva_raw.page_slice_write_span',
+  'kwfex_backing_raw.copy_b2p',
+  'kwfex_backing_raw.copy_p2b',
+];
+if (m2FreeTypeModule) {
+  assert.equal(profile, 'up64', 'M2 FreeType LP64 module requires the UP64 guest');
+  assert.equal(m2FreeTypeModuleSha256, m2FreeTypeExpectedModuleSha256,
+    'pinned Z3 M2 FreeType wasm64 module SHA-256 mismatch');
+  assert.ok(m2FreeTypeDispatchApi?.createFtLiveDispatch,
+    'pinned Z3 M2 FreeType KFT1 dispatcher is unavailable');
+  const actual = m2FreeTypeImports.filter((item) => item.kind === 'function')
+    .map((item) => `${item.module}.${item.name}`).sort();
+  assert.deepEqual(actual, [...m2FreeTypeExpectedImports].sort(),
+    'pinned Z3 M2 FreeType raw import surface mismatch');
+  assert.equal(m2FreeTypeImports.length, m2FreeTypeExpectedImports.length,
+    'pinned Z3 M2 FreeType module has unexpected imports');
+}
 const c1GenericMitModuleSha256 = {
   up32: '2a7585883bb98ce02dc2637c679274f5ea4a9fca4cfe0e7251638a93ad62060c',
   up64: 'ecdc817a82589367a699b2cdc0be2e35d65e35ac9f913832d634e2b3cf6227b6',
@@ -367,6 +406,23 @@ const genericMitCounters = {
   wasmExecNs: 0n,
   dispatchWallNs: 0n,
 };
+const m2FreeTypeCounters = {
+  dispatches: 0,
+  completed: 0,
+  rejected: 0,
+  residentInstanceCreates: 0,
+  residentInstanceReuses: 0,
+  requestBytes: 0,
+  rawReadCalls: 0,
+  rawWriteCalls: 0,
+  rawReadBytes: 0,
+  rawWriteBytes: 0,
+  pageSliceReadCalls: 0,
+  pageSliceWriteCalls: 0,
+  pageSliceFailures: 0,
+  kernelResolverFaults: 0,
+};
+let m2FreeTypeResidentInstance = null;
 const dispatchKeys = new Map();
 const firstSuccessfulKeyByOp = new Map();
 const dispatchEvents = [];
@@ -848,6 +904,259 @@ function instantiateRealLib(kernel, memory) {
     shared: info(5) === 1,
   };
   return body;
+}
+
+function activeM2StagePointer(length) {
+  assert.ok(active?.m2StagePointer !== undefined,
+    'M2 FreeType staging escaped the current synchronous CPU dispatch');
+  const pointer = address(active.m2StagePointer);
+  const end = pointer + BigInt(length);
+  assert.ok(end >= pointer && end <= BigInt(active.memory.buffer.byteLength),
+    'M2 FreeType staging range is outside current kernel memory');
+  return pointer;
+}
+
+function m2CopyGuestToStage(guestVa, length) {
+  const byteLength = u32(length);
+  const stage = activeM2StagePointer(byteLength);
+  const status = kernelExport('kwfex_gva_copy_from_v1',
+    [active.cpu, address(guestVa), byteLength, stage]) | 0;
+  if (status !== 0) {
+    active.m2RawError = status;
+    m2FreeTypeCounters.kernelResolverFaults++;
+  }
+  return status;
+}
+
+function m2WritePrivateOffset(body, outOffsetPointer, backingOffset) {
+  const offset = toIndex(outOffsetPointer, 'M2 FreeType output-offset pointer');
+  const view = new DataView(body.exports.memory.buffer);
+  assert.ok(offset + 8 <= view.byteLength,
+    'M2 FreeType output-offset slot is outside private memory');
+  view.setBigUint64(offset, address(backingOffset), true);
+}
+
+function makeM2FreeTypeImports(entry) {
+  return {
+    kwfex_guestva_raw: {
+      preflight_read_span: (guestVa, length) => {
+        const status = m2CopyGuestToStage(guestVa, length);
+        return status;
+      },
+      preflight_write_span: (guestVa, length) => {
+        const byteLength = u32(length);
+        const status = kernelExport('kwfex_gva_check_write_v1',
+          [active.cpu, address(guestVa), byteLength]) | 0;
+        if (status !== 0) {
+          active.m2RawError = status;
+          m2FreeTypeCounters.kernelResolverFaults++;
+          return status;
+        }
+        return 0;
+      },
+      page_slice_read_span: (guestVa, maxBytes, outOffsetPointer) => {
+        const va = address(guestVa);
+        const pageLeft = Number(4096n - (va & 4095n));
+        const byteLength = Math.min(u32(maxBytes), pageLeft);
+        if (byteLength === 0 || m2CopyGuestToStage(va, byteLength) !== 0) {
+          m2FreeTypeCounters.pageSliceFailures++;
+          return 0;
+        }
+        m2WritePrivateOffset(entry.body, outOffsetPointer,
+          activeM2StagePointer(byteLength));
+        m2FreeTypeCounters.pageSliceReadCalls++;
+        return byteLength;
+      },
+      page_slice_write_span: (guestVa, maxBytes, outOffsetPointer) => {
+        const va = address(guestVa);
+        const pageLeft = Number(4096n - (va & 4095n));
+        const byteLength = Math.min(u32(maxBytes), pageLeft);
+        if (byteLength === 0) {
+          m2FreeTypeCounters.pageSliceFailures++;
+          return 0;
+        }
+        const status = kernelExport('kwfex_gva_check_write_v1',
+          [active.cpu, va, byteLength]) | 0;
+        if (status !== 0) {
+          active.m2RawError = status;
+          m2FreeTypeCounters.kernelResolverFaults++;
+          m2FreeTypeCounters.pageSliceFailures++;
+          return 0;
+        }
+        const stage = activeM2StagePointer(byteLength);
+        active.m2PendingWrite = { guestVa: va, byteLength, stage };
+        m2WritePrivateOffset(entry.body, outOffsetPointer, stage);
+        m2FreeTypeCounters.pageSliceWriteCalls++;
+        return byteLength;
+      },
+    },
+    kwfex_backing_raw: {
+      copy_b2p: (privateDst, backingSrc, length) => {
+        const byteLength = u32(length);
+        const src = toIndex(backingSrc, 'M2 FreeType staged read source');
+        const dst = toIndex(privateDst, 'M2 FreeType private read destination');
+        const stage = toIndex(activeM2StagePointer(byteLength),
+          'M2 FreeType kernel staging index');
+        assert.equal(src, stage,
+          'M2 FreeType read copy did not consume the current call staging span');
+        const privateBytes = new Uint8Array(entry.body.exports.memory.buffer);
+        const kernelBytes = new Uint8Array(active.memory.buffer);
+        assert.ok(dst + byteLength <= privateBytes.length &&
+          src + byteLength <= kernelBytes.length,
+        'M2 FreeType read copy range exceeds an attested memory');
+        privateBytes.set(kernelBytes.subarray(src, src + byteLength), dst);
+        m2FreeTypeCounters.rawReadCalls++;
+        m2FreeTypeCounters.rawReadBytes += byteLength;
+      },
+      copy_p2b: (backingDst, privateSrc, length) => {
+        const byteLength = u32(length);
+        const dst = toIndex(backingDst, 'M2 FreeType staged write destination');
+        const src = toIndex(privateSrc, 'M2 FreeType private write source');
+        const pending = active.m2PendingWrite;
+        const stage = toIndex(activeM2StagePointer(byteLength),
+          'M2 FreeType kernel staging index');
+        assert.ok(pending && dst === stage && byteLength <= pending.byteLength &&
+          pending.stage === BigInt(dst),
+        'M2 FreeType write copy lacks a current validated GuestVA span');
+        const privateBytes = new Uint8Array(entry.body.exports.memory.buffer);
+        const kernelBytes = new Uint8Array(active.memory.buffer);
+        assert.ok(src + byteLength <= privateBytes.length &&
+          dst + byteLength <= kernelBytes.length,
+        'M2 FreeType write copy range exceeds an attested memory');
+        kernelBytes.set(privateBytes.subarray(src, src + byteLength), dst);
+        const status = kernelExport('kwfex_gva_copy_to_v1',
+          [active.cpu, pending.guestVa, byteLength, active.m2StagePointer]) | 0;
+        if (status !== 0) {
+          active.m2RawError = status;
+          m2FreeTypeCounters.kernelResolverFaults++;
+        } else {
+          m2FreeTypeCounters.rawWriteCalls++;
+          m2FreeTypeCounters.rawWriteBytes += byteLength;
+        }
+        active.m2PendingWrite = null;
+      },
+    },
+  };
+}
+
+function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
+  assert.ok(m2FreeTypeModule && m2FreeTypeDispatchApi,
+    'M2 FreeType KFT1 module is not configured');
+  if (m2FreeTypeResidentInstance) {
+    const entry = m2FreeTypeResidentInstance;
+    assert.strictEqual(entry.kernel, kernel,
+      'M2 FreeType resident library cannot move between kernel instances');
+    assert.strictEqual(entry.memory, memory,
+      'M2 FreeType resident library cannot move between backing memories');
+    assert.strictEqual(entry.backingBuffer, memory.buffer,
+      'M2 FreeType backing memory changed during resident library lifetime');
+    assert.strictEqual(entry.cpu, cpu,
+      'M2 FreeType resident library cannot move between CPU states');
+    assert.strictEqual(entry.moduleSha256, m2FreeTypeModuleSha256,
+      'M2 FreeType resident module identity changed');
+    assert.strictEqual(entry.body.exports.memory.buffer, entry.privateBuffer,
+      'M2 FreeType private memory identity changed');
+    m2FreeTypeCounters.residentInstanceReuses++;
+    return entry;
+  }
+
+  const entry = {
+    kernel, memory, cpu,
+    backingBuffer: memory.buffer,
+    moduleSha256: m2FreeTypeModuleSha256,
+    body: null,
+    dispatcher: null,
+    privateBuffer: null,
+  };
+  const body = new WebAssembly.Instance(m2FreeTypeModule,
+    makeM2FreeTypeImports(entry));
+  entry.body = body;
+  assert.ok(body.exports.memory instanceof WebAssembly.Memory,
+    'M2 FreeType module does not export private memory');
+  assert.equal(body.exports.m2r_ptr_size(), 8,
+    'M2 FreeType module pointer size is not LP64');
+  assert.equal(body.exports.m2r_long_size(), 8,
+    'M2 FreeType module long size is not LP64');
+  for (const name of ['m2r_init_library', 'm2r_new_memory_face',
+    'm2r_publish_full_x86_slot', 'm2r_render_glyph_publish',
+    'm2r_done_face'])
+    assert.equal(typeof body.exports[name], 'function',
+      `M2 FreeType module lacks ${name}`);
+  entry.privateBuffer = body.exports.memory.buffer;
+  entry.dispatcher = m2FreeTypeDispatchApi.createFtLiveDispatch(body.exports);
+  m2FreeTypeResidentInstance = entry;
+  m2FreeTypeCounters.residentInstanceCreates++;
+  return entry;
+}
+
+function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
+  packedArgsVaValue, requestBytesValue) {
+  assert.equal(active, null,
+    'M2 FreeType dispatch reentered a live CPU binding');
+  assert.equal(u32(requestBytesValue), 128,
+    'M2 FreeType KFT1 request must be exactly 128 bytes');
+  const started = process.hrtime.bigint();
+  active = {
+    kernel, memory, backingMemory: memory, cpu,
+    dLayout: null, binding: null,
+    m2RawError: 0, m2PendingWrite: null,
+  };
+  try {
+    active.layout = readLayout(kernel, memory);
+    active.m2StagePointer = address(kernel.kwfex_gva_external_stage_v1());
+    assert.ok(activeM2StagePointer(1048576) <= BigInt(memory.buffer.byteLength),
+      'M2 FreeType kernel stage does not cover the bounded font read');
+    kernelExport('kwfex_gva_reset_v1', [cpu]);
+    const entry = m2FreeTypeBodyForDispatch(kernel, memory, cpu);
+    const requestVa = address(requestVaValue);
+    if (m2CopyGuestToStage(requestVa, 128) !== 0)
+      return packed(active.m2RawError || 1, 0);
+    const stageOffset = toIndex(activeM2StagePointer(128),
+      'M2 FreeType KFT1 request staging index');
+    const request = Buffer.from(new Uint8Array(memory.buffer, stageOffset, 128));
+    const requestView = new DataView(request.buffer, request.byteOffset, request.byteLength);
+    const statusOut = requestView.getBigUint64(112, true);
+    const result = entry.dispatcher.dispatch(request,
+      { packedArgsVa: address(packedArgsVaValue) });
+    let status = result.status | 0;
+    if (active.m2RawError !== 0)
+      status = active.m2RawError;
+    if (active.m2PendingWrite !== null)
+      throw new Error('M2 FreeType export returned with an unconsumed write span');
+    const parsed = m2FreeTypeDispatchApi.parseKft1Request(request);
+    if (parsed.ok && statusOut !== 0n) {
+      const statusWrite = kernelExport('kwfex_gva_store_u32_v1',
+        [cpu, statusOut, status >>> 0]) | 0;
+      if (statusWrite !== 0)
+        status = statusWrite;
+    }
+    m2FreeTypeCounters.dispatches++;
+    m2FreeTypeCounters.requestBytes += 128;
+    if (status === 0) m2FreeTypeCounters.completed++;
+    else m2FreeTypeCounters.rejected++;
+    const summary = {
+      op: parsed.ok ? parsed.op : null,
+      accepted: result.accepted,
+      status,
+      residentInstanceCreates: m2FreeTypeCounters.residentInstanceCreates,
+      residentInstanceReuses: m2FreeTypeCounters.residentInstanceReuses,
+      requestBytes: 128,
+      rawReadCalls: m2FreeTypeCounters.rawReadCalls,
+      rawWriteCalls: m2FreeTypeCounters.rawWriteCalls,
+      rawReadBytes: m2FreeTypeCounters.rawReadBytes,
+      rawWriteBytes: m2FreeTypeCounters.rawWriteBytes,
+      pageSliceReadCalls: m2FreeTypeCounters.pageSliceReadCalls,
+      pageSliceWriteCalls: m2FreeTypeCounters.pageSliceWriteCalls,
+      pageSliceFailures: m2FreeTypeCounters.pageSliceFailures,
+      kernelResolverFaults: m2FreeTypeCounters.kernelResolverFaults,
+      moduleSha256: m2FreeTypeModuleSha256,
+      elapsedNs: (process.hrtime.bigint() - started).toString(),
+    };
+    process.stderr.write(`KWFEX_M2_FREETYPE_HOST_ACTION profile=up64 ${JSON.stringify(summary)}\n`);
+    return packed(status, 0);
+  } finally {
+    active = null;
+  }
 }
 
 function sameRealLibIdentity(kernel, memory, cpu) {
@@ -2321,6 +2630,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     return dispatchRealLib(kernel, memory, cpu, a1, a2, a3, a4, a5);
   if ((op >>> 0) === 1 && address(a0) === GENERIC_MIT_COMMAND && genericMitModule)
     return dispatchGenericMit(kernel, memory, cpu, a1, a2, a3, a4, a5);
+  if ((op >>> 0) === 1 && address(a0) === M2_FREETYPE_COMMAND && m2FreeTypeModule)
+    return dispatchM2FreeType(kernel, memory, cpu, a1, a2, a3);
   const guestArgs = [address(a0), address(a1), address(a2), u32(a3), u32(a4), address(a5)];
   const operation = op >>> 0;
   const key = `${operation}:${address(a0)}:${address(a1)}:${address(a2)}:${address(a3)}:${address(a4)}:${address(a5)}:${address(resultVa)}`;
@@ -2681,6 +2992,8 @@ process.on('exit', () => {
     `KWFEX_INLINE_HOST_SUMMARY mode=${mode} profile=${profile} module_sha256=${moduleSha256} ${JSON.stringify(report)}\n`);
   process.stderr.write(
     `KWFEX_INLINE_DISPATCH_TRACE mode=${mode} profile=${profile} events=${JSON.stringify(dispatchEvents)}\n`);
+  if (m2FreeTypeModule)
+    process.stderr.write(`KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=${m2FreeTypeModuleSha256} ${JSON.stringify(serialize(m2FreeTypeCounters))} codeFlagDirectWriteViolations=${stats.codeFlagDirectWriteViolations}\n`);
   if (quietTimingEnabled)
     process.stderr.write(`KWFEX_INLINE_QUIET_TIMING_SUMMARY mode=${mode} profile=${profile} ${JSON.stringify(serialize(quietTimingProof))}\n`);
 });
