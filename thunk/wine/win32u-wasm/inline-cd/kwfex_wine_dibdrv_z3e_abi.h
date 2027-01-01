@@ -97,7 +97,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_LUT_GAMMA_32       = 52, /* lut_gamma_curves_32_bsc: 3x256B R/G/B LUT (mask_va), aux[0]=alpha_mode(0=src,1=dst,2=0xff), alias-safe in-place */
   KWFEX_DIBDRV_OP_EXT_RADIAL_GRAD_32     = 53, /* radial_gradient_32_bsc: v128 f32x4 2-stop radial gradient, ca=inner, res0=outer, aux[0..2]=cx,cy,radius */
   KWFEX_DIBDRV_OP_EXT_CONVERT_32_TO_555  = 54, /* convert_32_to_16_555_bsc: v128 8-px XRGB8888->RGB555 (0RRRRRGGGGGBBBBB), 1:2 dual-cursor */
-  KWFEX_DIBDRV_OP_EXT_PORTER_DUFF_32     = 55  /* porter_duff_modes_32_bsc: v128 premul BGRA8888 Porter-Duff, aux[0]=0:SRC_IN,1:DST_IN,2:SRC_OUT,3:DST_OUT,4:SRC_ATOP,5:XOR */
+  KWFEX_DIBDRV_OP_EXT_PORTER_DUFF_32     = 55, /* porter_duff_modes_32_bsc: v128 premul BGRA8888 Porter-Duff, aux[0]=0:SRC_IN,1:DST_IN,2:SRC_OUT,3:DST_OUT,4:SRC_ATOP,5:XOR */
+  KWFEX_DIBDRV_OP_EXT_CONVERT_32_TO_24_BGR = 56, /* convert_32_to_24_bgr_bsc: v128 i8x16.swizzle 32bpp->24bpp packed, aux[0]=swap_rb(0|1), 4096%3 straddle-safe */
+  KWFEX_DIBDRV_OP_EXT_MASK_BLT_32        = 57  /* mask_blt_32_bsc: v128 1bpp MSB-first mask blit onto 32bpp, ca=pat, aux[0..2]=fg_rop,bg_rop,mask_x */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */

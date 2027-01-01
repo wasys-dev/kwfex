@@ -1642,6 +1642,67 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 47u && req.num_rects == 1u) {
+    /* Exact 32bpp BGRA/RGBA -> 24bpp packed BGR/RGB oracle
+     * (matching convert_32_to_24_bgr_bsc / op 56): sca=swap_rb (0|1). */
+    const int w = req.dst.width, h = req.dst.height;
+    const int swap_rb = (int)req.source_constant_alpha;
+    if (w <= 0 || h <= 0 || (swap_rb != 0 && swap_rb != 1)) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        uint8_t *d8 = dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride;
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t p = s32[x];
+          const uint8_t b0 = (uint8_t)(p & 0xffu);
+          const uint8_t b1 = (uint8_t)((p >> 8) & 0xffu);
+          const uint8_t b2 = (uint8_t)((p >> 16) & 0xffu);
+          d8[x * 3 + 0] = swap_rb ? b2 : b0;
+          d8[x * 3 + 1] = b1;
+          d8[x * 3 + 2] = swap_rb ? b0 : b2;
+        }
+      }
+    }
+  }
+  else if (req.variant == 48u && req.num_rects == 1u) {
+    /* Exact 1bpp MSB-first MaskBlt onto 32bpp oracle (matching mask_blt_32_bsc / op 57):
+     *   src_buf = mask_bytes (m_stride * h) + src pixels,
+     *   dst.red_mask=pat_color, dst.green_mask=fg_rop, dst.blue_mask=bg_rop,
+     *   offset_x=mask_x (>= 0), offset_y=m_stride (> 0). */
+    const int w = req.dst.width, h = req.dst.height;
+    const uint32_t pat = req.dst.red_mask;
+    const int fg_rop = (int)req.dst.green_mask;
+    const int bg_rop = (int)req.dst.blue_mask;
+    const int mask_x = req.offset_x;
+    const int m_stride = req.offset_y;
+    const uint32_t m_total = (uint32_t)(m_stride > 0 ? m_stride : 0) * (uint32_t)(h > 0 ? h : 0);
+    if (w <= 0 || h <= 0 || mask_x < 0 || m_stride <= 0 || src_len < m_total ||
+        fg_rop < 0 || fg_rop > 5 || bg_rop < 0 || bg_rop > 5) {
+      rc = 1u;
+    } else {
+      const uint8_t *m_base = src_buf;
+      const uint8_t *s_base = src_buf + m_total;
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint32_t *s32 = (const uint32_t *)(s_base + src_row0 + (ptrdiff_t)y * req.src.stride);
+        const uint8_t *mr = m_base + (ptrdiff_t)y * m_stride;
+        for (int x = 0; x < w; ++x) {
+          const int bit_idx = mask_x + x;
+          const int mbit = (mr[bit_idx >> 3] >> (7 - (bit_idx & 7))) & 1;
+          const int rop = mbit ? fg_rop : bg_rop;
+          const uint32_t dp = d32[x];
+          const uint32_t sp = s32[x];
+          if (rop == 0) { d32[x] = sp; }
+          else if (rop == 1) { d32[x] = dp; }
+          else if (rop == 2) { d32[x] = sp ^ dp; }
+          else if (rop == 3) { d32[x] = sp & dp; }
+          else if (rop == 4) { d32[x] = sp | dp; }
+          else { d32[x] = pat; }
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
