@@ -344,14 +344,24 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   /* Post-invalidation epoch / TLB refresh */
   writeCowCodeB(VA_EP, 30, 99n);
   ok(ex.fex_tg_pattern_b_shared_glyph_dib_op(VA_FACE, VA_DIB, VA_STAT) === 0, `${label} pattern B pre-inv ok`);
+  const epRcAfterPre = Buffer.from(h.readBytes(VA_SLOT, 24)).readUInt32LE(16);
+  const epWpAfterPre = Buffer.from(h.readBytes(VA_DIB, 32)).readBigUInt64LE(24);
   h.mapPage(VA_EP + 12288n, epOffs[3], { read: true, write: false });
   ex.kwfex_inline_unbind_tlb();
   h.tlbValidFlag = 0;
-  ok(ex.fex_tg_pattern_b_shared_glyph_dib_op(VA_FACE, VA_DIB, VA_STAT) === -5, `${label} pattern B tlb_valid=0 fails closed`);
+  /* First op in Pattern B is kwfex_tg_read_struct_checked(face_va), which fails closed (-1)
+   * when tlb_valid()==0 (zero mutation to any shared struct or buffer!). */
+  let epRc = ex.fex_tg_pattern_b_shared_glyph_dib_op(VA_FACE, VA_DIB, VA_STAT);
+  ok(epRc === -1 &&
+     Buffer.from(h.readBytes(VA_SLOT, 24)).readUInt32LE(16) === epRcAfterPre &&
+     Buffer.from(h.readBytes(VA_DIB, 32)).readBigUInt64LE(24) === epWpAfterPre,
+    `${label} pattern B tlb_valid=0 fails closed (rc=${epRc})`);
   h.tlbValidFlag = 1;
-  ok(ex.fex_tg_pattern_b_shared_glyph_dib_op(VA_FACE, VA_DIB, VA_STAT) === -5, `${label} pattern B post-inv COW_RO=-5`);
+  epRc = ex.fex_tg_pattern_b_shared_glyph_dib_op(VA_FACE, VA_DIB, VA_STAT);
+  ok(epRc === -5, `${label} pattern B post-inv COW_RO=-5 (rc=${epRc})`);
   h.mapPage(VA_EP + 12288n, epOffs[3], { read: true, write: true, code: true });
-  ok(ex.fex_tg_pattern_b_shared_glyph_dib_op(VA_FACE, VA_DIB, VA_STAT) === -6, `${label} pattern B post-inv code_flag=-6`);
+  epRc = ex.fex_tg_pattern_b_shared_glyph_dib_op(VA_FACE, VA_DIB, VA_STAT);
+  ok(epRc === -6, `${label} pattern B post-inv code_flag=-6 (rc=${epRc})`);
 
   ok(h.dummyWrites === 0, `${label} zero dummy writes`);
   summary[label] = { ok: true, imports: fnImports.length, aH, dummyWrites: h.dummyWrites };

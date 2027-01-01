@@ -8,14 +8,18 @@
  * packed-args structs plug straight into #115's validated GuestVA FastMem spans.
  *
  * Memory-domain contract (NO-PRIVATE-POINTER-ESCAPE INVARIANT):
- *   1. Wasm-private linear memory (mem0): internal scratch buffers, codec state,
- *      resettable bump arena (kwfex_tg_arena_t). NEVER write a mem0 address into
- *      a Linux-MM shared struct field!
+ *   1. Wasm-private linear memory (mem0): stack, non-escaping internal heap,
+ *      codec scratch buffers, resettable bump arena (kwfex_tg_arena_t), AND
+ *      library-internal opaque handles (never dereferenced by guest x86 code).
+ *      NEVER write a mem0 address into a Linux-MM shared struct field!
  *   2. Linux-MM shared objects/buffers (GuestVA): always carried as opaque
  *      uint64_t (guest_layout<T*>), NEVER inferred from fixed/high/low address
  *      heuristics, ALWAYS validated against live kwemu TLB + Linux MM via
  *      #115's zero-extra-import primitives (imports=12, unmasked code_flag=1<<63,
  *      COW_RO=-5, non-packed=-4 no latch, physical alias/overlap=-7 no latch).
+ *   3. Target ABI note: guest_layout<T*> preserves full 64-bit LP64 width on
+ *      wasm32 compute modules AND aligns directly with wasm64 LP64 modules
+ *      (sizeof(void*) == sizeof(long) == 8) for shared x86-64 structs.
  *
  * Freestanding C++20 safe: zero libc++, zero libdl, zero WASI imports.
  */
