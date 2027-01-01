@@ -29,9 +29,9 @@ const { setProbeStartListener, startSolidProbe } = await import("./abi10_vtable_
 const primitives = globalThis.__kwfexFastmemHost;
 const c1Bytes = readFileSync(process.env.KDF1_C1_WASM);
 let phase = "startup";
-let localBase = 0;
+let captureBase = 0;
 const driver = createKdf1LinuxDispatch({
-  localRects: timingOnly && process.env.KDF1_LOCAL_RECTS === "1",
+  capturePlans: timingOnly && process.env.KDF1_CAPTURE_PLANS === "1",
   driverBytes: readFileSync(process.env.KDF1_DRIVER_WASM), c1Bytes,
   c1Sha: createHash("sha256").update(c1Bytes).digest("hex"),
   createMultiOpResidentDispatcher,
@@ -81,13 +81,13 @@ globalThis.__kwfexFastmemHost = {
     setAutoSplitOnFirstBlend(start) {
       if (start) {
         commits = primitiveCalls = 0;
-        localBase = driver.localCommitCount();
+        captureBase = driver.captureCount();
       }
     },
     snapshotAndReset(label, path) {
-      const localCalls = driver.localCommitCount() - localBase;
-      writeFileSync(path, JSON.stringify({ label, commits, primitiveCalls, localCalls }));
-      localBase += localCalls;
+      const capturedCalls = driver.captureCount() - captureBase;
+      writeFileSync(path, JSON.stringify({ label, commits, primitiveCalls, capturedCalls }));
+      captureBase += capturedCalls;
       commits = primitiveCalls = 0;
     },
   } : {
