@@ -1,0 +1,453 @@
+{
+  "schema": "kwfex.wine-dib-multi-z3e-exports.v1",
+  "module": "kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm",
+  "rawInput": "kwfex_wine_dib_multi_z3e_v128_up64_raw.wasm",
+  "licenseSplit": {
+    "wineDerivedKernels": "LGPL-2.1-or-later (wine-mirror/wine@db11d0fe, byte-identical to GE-Proton11-20 1d4d61c6)",
+    "glueAndHarnesses": "MIT"
+  },
+  "abi": {
+    "target": "C2 #118 unmodified UP64 non-shared",
+    "backingImport": "kwfex_guestva_backing.mem",
+    "memoryDesc": { "address": "i64", "shared": false, "initialPages": 46, "maxPages": 262144 },
+    "functionImportCount": 13,
+    "functionImports": [
+      "kwfex_guestva.tlb_r_base",
+      "kwfex_guestva.tlb_w_base",
+      "kwfex_guestva.tlb_valid",
+      "kwfex_guestva.load_u8",
+      "kwfex_guestva.load_u16",
+      "kwfex_guestva.load_u32",
+      "kwfex_guestva.load_u64",
+      "kwfex_guestva.store_u8",
+      "kwfex_guestva.store_u16",
+      "kwfex_guestva.store_u32",
+      "kwfex_guestva.store_u64",
+      "kwfex_guestva.last_status",
+      "kwfex_guestva.check_write"
+    ],
+    "pinnedZ3ArtifactId": 18363321506,
+    "pinnedZ3Sha256": "3e5aea50a040bbc598fa4d71869d7c7d6bb56ca88034bdff77dddcc4003e63e1",
+    "maxSpanPages": 16,
+    "statsIndices": {
+      "safepoint_yields": 7,
+      "page_slice_hits": 8,
+      "page_slice_misses": 9
+    },
+    "resetStatsBindOrderingNote": "kwfex_inline_reset_stats() resets tlbBoundGlobalIdx=0; always call kwfex_inline_bind_tlb(rBase, wBase, valid) AFTER kwfex_inline_reset_stats(), and call kwfex_inline_unbind_tlb() in finally.",
+    "returnCodes": {
+      "0": "ok (complete, zero partial writes)",
+      "1": "non-fatal reject (alias overlap on strict ops, or page slice < min bytes) — caller runs checked Mode C / host fallback",
+      "2": "invalid arguments (w<=0, h<=0, unaligned stride, shift out of range)",
+      "-1": "unmapped guest page (demand paging) — zero partial writes",
+      "-5": "COW_RO / non-writable dst page or tlb_valid=0 — zero partial writes, safe same-RIP restart after COW",
+      "-6": "code_flag=1<<63 SMC-marked dst page — zero partial writes, route to slow-path write"
+    }
+  },
+  "exports": {
+    "kwfex_z3e_blend_8888": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, stride:i32, const_alpha:i32, alpha_fmt:i32, src_compression:i32) -> i32",
+      "impl": "blend_8888_v128 (4 px/iter i16x8, exact div255 + Wine 32-bit | carry, all 4 blend_rects_8888 branches)"
+    },
+    "kwfex_z3e_blend_32": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, r_shift:i32, g_shift:i32, b_shift:i32, r_len:i32, g_len:i32, b_len:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
+      "impl": "blend_32_v128 (4 px/iter RGB888/BGR888, byte3==0) with verbatim scalar fallback for non-888 bitfields"
+    },
+    "kwfex_z3e_blend_555": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
+      "impl": "blend_555_v128 (8 px/iter pure-horizontal v128 verbatim Wine 11.0 blend_rects_555, exact | carry, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_blend_565": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, r_shift:i32, g_shift:i32, b_shift:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
+      "impl": "blend_565_v128 (8 px/iter pure-horizontal v128 verbatim Wine 11.0 blend_rects_16 RGB565/BGR565, exact | carry, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_blend_24": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
+      "impl": "blend_24_v128 (4 px/iter pure-horizontal v128 i8x16.swizzle + v128.bitselect tail preserve, verbatim Wine 11.0 blend_rects_24, exact | carry, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_rop2_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32, rop2:i32) -> i32",
+      "impl": "unified 16-ROP2 binary blitter R2_BLACK(1)..R2_WHITE(16) (8 px/iter pure-horizontal v128 on 8-page page_slice_{write,rw}_span, dst-only BLACK/WHITE/NOT skip src, R2_NOP zero-mutation)"
+    },
+    "kwfex_z3e_transparent_blit_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32, transparent_color:i32) -> i32",
+      "impl": "Win32 GdiTransparentBlt 32-bpp color-keyed blit (8 px/iter v128, compares RGB 0x00ffffff ignoring byte 3, preserves full dst incl. byte 3 on match)"
+    },
+    "kwfex_z3e_gradient_rect_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, w:i32, h:i32, c0_rgba:i32, c1_rgba:i32, vertical:i32) -> i32",
+      "impl": "Win32 GdiGradientFill GRADIENT_FILL_RECT_H/V Q16 fixed-point linear ramp (vertical: v128.store/memory.fill per row; horizontal: 4 px/iter v128 row 0 + memory.copy row dup)"
+    },
+    "kwfex_z3e_mask_blit_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, mask_va:i64, mask_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "Win32 MaskBlt 32-bpp dst/src + 1-bpp MSB-first monochrome mask (8 px/iter v128.bitselect over page_slice_rw3_span, src==mask alias allowed, dst alias rejected, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_bilinear_stretch_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
+      "impl": "2x2 bilinear 32-bpp BGRA stretch (8.8 fixed-point, SWAR H lerp + page_slice_read_span row staging + 1-row top/bot swap cache + pure-horizontal 4 px/iter v128 i16x8.mul/u16x8.shr vertical blend, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_premul_alpha_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "straight-to-premultiplied BGRA32 alpha conversion (8 px/iter pure-horizontal v128, exact (c*a+127)/255, preserves byte 3, in-place & out-of-place, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_convert_8_to_8888": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, pal_va:i64, w:i32, h:i32) -> i32",
+      "impl": "8-bpp indexed palette -> BGRA8888 (rgbReserved masked to 0x00, stages 1024B palette once via page_slice_read_span, rejects dst vs src/pal alias, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_flip_y_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "vertical top-down <-> bottom-up 32-bpp DIB flip (64 B/iter 4x-unrolled v128, out-of-place page_slice_rw_span + in-place row swap, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_swap_rb_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "BGRA32 <-> RGBA32 channel swap for Canvas2D/WebGPU presentation (64 B/iter 4x-unrolled i8x16.shuffle, in-place & out-of-place, alias/straddle safe, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_convert_4_to_8888": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, pal_va:i64, w:i32, h:i32) -> i32",
+      "impl": "4-bpp 16-color indexed palette -> BGRA8888 (MSB-first nibbles, rgbReserved->0x00, stages 64B palette once via page_slice_read_span, 32/16 px/iter i8x16.swizzle, rejects dst vs src/pal alias, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_blend_const_alpha_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32, sca:i32) -> i32",
+      "impl": "constant-alpha GdiAlphaBlend (AC_SRC_ALPHA==0, ((x+1)+((x+1)>>8))>>8, 8 px/iter pure i16x8 over page_slice_rw_span, alias reject rc=1, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_color_matrix_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, mat_va:i64, w:i32, h:i32) -> i32",
+      "impl": "4x4 fixed-point 8.8 signed int16_t[16] BGRA color-matrix transform (stages 32B matrix once via page_slice_read_span, 4 px/iter i32x4.dot_i16x8_s + narrow clamp [0,255], in-place & out-of-place, alias reject rc=1, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_porter_duff_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32, mode:i32) -> i32",
+      "impl": "premultiplied BGRA32 Porter-Duff compositing (mode 0=SRC_OVER 1=DST_OVER 2=SRC_IN 3=SRC_OUT, invalid->-2, exact ((x+1)+((x+1)>>8))>>8 + clamp [0,255], 8 px/iter pure i16x8 over page_slice_rw_span, alias reject rc=1, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_rotate90_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, src_w:i32, src_h:i32, cw:i32) -> i32",
+      "impl": "90-degree CW/CCW BGRA32 rotation via 4x4 in-register v128 i32x4.shuffle transpose (edge/cross-page checked fallback, alias reject rc=1, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_poly_span_fill_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, spans_va:i64, span_count:i32, color:i32) -> i32",
+      "impl": "batched Win32 HRGN/Polygon/Ellipse/RoundRect horizontal scanline span fill ({y,x0,x1} 12B spans, atomic Phase-1 preflight, 64 B/iter 4x-unrolled v128.store / uniform back_fill_b, alias reject rc=1, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_box_blur_3x3_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, src_va:i64, src_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "exact 3x3 RGBA box blur ((sum_9+4)/9, clamp-to-edge, 3-row rolling stack ring, pure i16x8 sum + u32x4.extmul ((x*7282)>>16), zero scalar blur tail, alias reject rc=1, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_alpha_mask_tint_32": {
+      "sig": "(dst_va:i64, dst_stride:i32, mask_va:i64, mask_stride:i32, w:i32, h:i32, color_argb:i32) -> i32",
+      "impl": "colored 8-bpp alpha-mask glyph/icon tinting onto BGRA32 (exact ((x+1)+((x+1)>>8))>>8, 8 px/iter pure i16x8 over dual-cursor write_span/read_span, alias reject rc=1, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_preflight_rect_rw": {
+      "sig": "(dst_va:i64, dst_stride:i64, src_va:i64, src_stride:i64, row_bytes:i32, h:i32) -> i32",
+      "impl": "Wasm-internal page-deduped 2D strided rect RW preflight (0 dummy writes, -1/-5/-6 fail-closed)"
+    },
+    "kwfex_z3e_preflight_rect_write": {
+      "sig": "(dst_va:i64, dst_stride:i64, row_bytes:i32, h:i32) -> i32",
+      "impl": "Wasm-internal page-deduped 2D strided rect write-only preflight (0 dummy writes, -1/-5/-6 fail-closed)"
+    },
+    "kwfex_z3e_preflight_rect_read": {
+      "sig": "(src_va:i64, src_stride:i64, row_bytes:i32, h:i32) -> i32",
+      "impl": "Wasm-internal page-deduped 2D strided rect read-only preflight (0 dummy writes, -1 fail-closed)"
+    },
+    "kwfex_z3e_preflight_rect_rw3": {
+      "sig": "(dst_va:i64, dst_stride:i64, src1_va:i64, src1_stride:i64, src2_va:i64, src2_stride:i64, rb_dst:i32, rb_s1:i32, rb_s2:i32, h:i32) -> i32",
+      "impl": "Wasm-internal page-deduped 3-stream asymmetric 2D strided rect preflight (0 dummy writes, -1/-5/-6 fail-closed)"
+    },
+    "kwfex_z3e_stretch_blit_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
+      "impl": "unified single-call Wine StretchBlt (arbitrary up/down DDA + 2x/0.5x v128 + same-size overlap-safe memmove, atomic upfront 2D preflight)"
+    },
+    "kwfex_z3e_clipped_solid_32": {
+      "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, clips_va:i64, clip_count:i32, rop_and:i32, rop_xor:i32) -> i32",
+      "impl": "single-call multi-clip-rect atomic GDI solid fill (reads RECT[clip_count] from GuestVA, bounds-clamps, Phase-1 atomic preflight, 0 partial writes on -1/-5/-6)"
+    },
+    "kwfex_z3e_clipped_copy_rect_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, bounds_w:i32, bounds_h:i32, clips_va:i64, clip_count:i32) -> i32",
+      "impl": "single-call multi-clip-rect atomic GDI BitBlt copy (overlap-safe memmove, Phase-1 atomic preflight, 0 partial writes)"
+    },
+    "kwfex_z3e_clipped_blend_8888": {
+      "sig": "(dst_va:i64, src_va:i64, stride:i32, bounds_w:i32, bounds_h:i32, clips_va:i64, clip_count:i32, const_alpha:i32, alpha_fmt:i32, src_compression:i32) -> i32",
+      "impl": "single-call multi-clip-rect atomic GDI AlphaBlend 8888 (v128, Phase-1 atomic preflight, 0 partial writes)"
+    },
+    "kwfex_z3e_clipped_blend_32": {
+      "sig": "(dst_va:i64, src_va:i64, d_stride:i32, s_stride:i32, bounds_w:i32, bounds_h:i32, clips_va:i64, clip_count:i32, r_shift:i32, g_shift:i32, b_shift:i32, r_len:i32, g_len:i32, b_len:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
+      "impl": "single-call multi-clip-rect atomic GDI AlphaBlend 32 RGB/BGR (stack-cached <=64 rects, zero duplicate preflight, v128, 0 partial writes)"
+    },
+    "kwfex_z3e_blend_stretch_8888": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, const_alpha:i32, alpha_fmt:i32, src_compression:i32) -> i32",
+      "impl": "scaled GDI AlphaBlend 8888 (exact Wine Bresenham DDA + 256-px stack strip v128 + 1:1 fast path, atomic 2D preflight, 0 partial writes, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_blend_stretch_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, r_shift:i32, g_shift:i32, b_shift:i32, r_len:i32, g_len:i32, b_len:i32, const_alpha:i32, alpha_fmt:i32) -> i32",
+      "impl": "scaled GDI AlphaBlend 32 RGB/BGR (exact Wine Bresenham DDA + 256-px stack strip v128 + 1:1 fast path, atomic 2D preflight, 0 partial writes, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_transparent_stretch_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, transparent_color:i32) -> i32",
+      "impl": "scaled GDI TransparentBlt 32 (exact Wine Bresenham DDA + 256-px stack strip v128.bitselect + 1:1 fast path, atomic 2D preflight, 0 partial writes, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_rop3_blit_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32, pat_color:i32, rop3_code:i32) -> i32",
+      "impl": "ternary BitBlt ROP3 dispatcher (14 Win32 ROP3 codes in pure v128 bitwise SIMD, solid pat_color, overlap-safe SRCCOPY/binary ops, fail-closed rc=1 for unsupported, atomic 2D preflight)"
+    },
+    "kwfex_z3e_halftone_stretch_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
+      "impl": "HALFTONE / bilinear 32-bpp StretchBlt (1:1 memmove fast path + exact 8.8 fixed-point i16x8 SIMD bilinear_stretch_32, upscaling & downscaling, atomic 2D preflight, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_tile_pattern_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, pat_va:i64, p_stride:i32, pat_w:i32, pat_h:i32, org_x:i32, org_y:i32, rop_mode:i32) -> i32",
+      "impl": "arbitrary pat_w x pat_h CreatePatternBrush 32-bpp tiler (signed org_x/org_y, negative strides, rop_mode 0..3, 256-px stack tile v128 loop, atomic 2D preflight, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_batch_blend_8888": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, descs_va:i64, count:i32, const_alpha:i32, alpha_fmt:i32, src_compression:i32) -> i32",
+      "impl": "single-call batched sprite/glyph AlphaBlend 8888 ({dx,dy,sx,sy,w,h} 24B descriptors, stack-cached <=64 + >64 streaming, exact dst/descs alias reject, atomic Phase-1 2D preflight, zero duplicate preflight, v128)"
+    },
+    "kwfex_z3e_batch_copy_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, descs_va:i64, count:i32) -> i32",
+      "impl": "single-call batched sprite/glyph 32-bpp overlap-safe BitBlt copy ({dx,dy,sx,sy,w,h} 24B descriptors, stack-cached <=64 + >64 streaming, exact dst/descs alias reject, atomic Phase-1 2D preflight, zero duplicate preflight)"
+    },
+    "kwfex_z3e_solid_16": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, color16:i32) -> i32",
+      "impl": "16-bpp RGB565/RGB555 fast v128 fill (i16x8.splat / uniform back_fill_b, negative stride & cross-page safe, atomic 2D preflight, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_copy_rect_16": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "16-bpp overlap-safe memmove copy (H+/H-/V+/self/diagonal, odd widths, negative stride, back_copy_b2b, atomic 2D preflight)"
+    },
+    "kwfex_z3e_solid_24": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, color_bgr:i32) -> i32",
+      "impl": "24-bpp RGB/BGR fast fill (48 B = 16-px repeating 3xv128 pattern / uniform back_fill_b, arbitrary stride & mid-pixel page straddles, atomic 2D preflight, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_copy_rect_24": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "24-bpp overlap-safe memmove copy (H+/H-/V+/self/diagonal, odd widths, negative stride, back_copy_b2b, atomic 2D preflight)"
+    },
+    "kwfex_z3e_unpremul_alpha_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "4 px/iter pure-horizontal f32x4.div unpremultiply BGRA32 (exact for all [0..255]x[0..255], a==0->0, a==255->unchanged, in-place & out-of-place, atomic 2D preflight, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_batch_hline_32": {
+      "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, spans_va:i64, count:i32) -> i32",
+      "impl": "batched horizontal-span / rasterized-polygon-edge fill ({x,y,len,color} 16B descriptors, stack-cached <=64 + >64 streaming, exact dst/spans alias reject, atomic Phase-1 preflight, pure v128/back_fill_b)"
+    },
+    "kwfex_z3e_text_aa_8_to_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_mask_va:i64, m_stride:i32, w:i32, h:i32, fg_color:i32) -> i32",
+      "impl": "8-bit grayscale AA glyph mask -> 32-bit BGRA/XRGB (gva_dual_cursor_t + atomic 2D preflight + 8 px/iter v128, m==0 preserves dst byte 3, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_text_mono_1_to_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_bits_va:i64, b_stride:i32, bit_offset:i32, w:i32, h:i32, fg_color:i32, bg_color:i32, opaque:i32) -> i32",
+      "impl": "1-bit MSB-first monochrome glyph bitmap -> 32-bit dst (opaque/transparent, arbitrary bit_offset, gva_dual_cursor_t + atomic 2D preflight + 8 px/iter v128.bitselect, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_text_lcd_subpixel_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_mask_va:i64, m_stride:i32, w:i32, h:i32, fg_color:i32, mask_bpp:i32) -> i32",
+      "impl": "ClearType/LCD 3-channel RGB subpixel glyph mask -> 32-bit dst (mask_bpp=3 packed BGR via i8x16.swizzle + gva_dual_cursor_t, mask_bpp=4 XRGB via draw_subpixel_glyph_8888_v128, atomic 2D preflight, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_gradient_fill_rect_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, c0_bgra:i32, c1_bgra:i32, mode:i32) -> i32",
+      "impl": "Windows GdiGradientFill horizontal (mode=0) & vertical (mode=1) 32-bit linear RGB interpolation (Q16 fixed-point pure v128 / back_fill_b, atomic 2D preflight, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_line_bresenham_32": {
+      "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, x0:i32, y0:i32, x1:i32, y1:i32, color:i32) -> i32",
+      "impl": "clipped integer Bresenham line segment (H/V fast paths + Cohen-Sutherland clip + page-deduped atomic fault-before-write + cached-page render, 0 partial writes)"
+    },
+    "kwfex_z3e_roundrect_fill_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, rx:i32, ry:i32, fill_color:i32) -> i32",
+      "impl": "filled rounded rectangle (exact int64 ellipse insets + pure v128/back_fill_b horizontal spans + upfront atomic 2D preflight, 0 partial writes)"
+    },
+    "kwfex_z3e_blend_565_to_8888_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src565_va:i64, s_stride:i32, w:i32, h:i32, const_alpha:i32) -> i32",
+      "impl": "direct RGB565 16-bit source + constant alpha (0..255) blended onto 32-bit XRGB8888 dst via gva_dual_cursor_t + 8 px/iter i16x8 SIMD (zero intermediate buffer, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_stretch_565_to_8888_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src565_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
+      "impl": "direct nearest-neighbor scaled RGB565 16-bit source -> 32-bit XRGB8888 dst via Wine Bresenham DDA + 256-px stack strip + 8 px/iter expand_565_x4 v128 (0 extract/replace_lane)"
+    },
+    "kwfex_z3e_alpha_fill_rect_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, fg_argb:i32) -> i32",
+      "impl": "constant-color semi-transparent RGBA rectangle overlay (fg_argb over dst, 8 px/iter pure i16x8 over 16-page write spans, upfront atomic 2D preflight, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_blit_colorkey_stretch_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, colorkey:i32) -> i32",
+      "impl": "nearest-neighbor scaled 32-bit sprite blit with transparent colorkey (TransparentBlt via Wine DDA + 256-px stack strip + v128.bitselect, forwards to kwfex_z3e_transparent_stretch_32)"
+    },
+    "kwfex_z3e_blit_8bpp_pal_to_32_stretch": {
+      "sig": "(dst_va:i64, d_stride:i32, src8_va:i64, s_stride:i32, palette_va:i64, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
+      "impl": "nearest-neighbor scaled 8-bit paletted DIB + 256-entry u32 palette -> 32-bit XRGB8888 (rgbReserved->0x00, stack-staged palette, Wine DDA + 256-px strip + 4x-unrolled v128 stores)"
+    },
+    "kwfex_z3e_polygon_scanline_fill_32": {
+      "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, pts_va:i64, n_pts:i32, color:i32) -> i32",
+      "impl": "concave/convex N-vertex (3<=n<=64) integer polygon scanline fill (even-odd winding rule, bounded stack buffers, atomic bbox 2D preflight, v128/back_fill_b spans, noinline SLP-guarded helpers)"
+    },
+    "kwfex_z3e_ellipse_fill_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, fill_color:i32) -> i32",
+      "impl": "filled integer ellipse using exact doubled-coord int64 scanline insets (noinline SLP-guarded helper, w/h<=32768 overflow-proof) + solid_32_v128_nopf horizontal spans + atomic upfront 2D write preflight"
+    },
+    "kwfex_z3e_blit_24bpp_to_32_stretch": {
+      "sig": "(dst_va:i64, d_stride:i32, src24_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
+      "impl": "nearest-neighbor scaled 24-bit BGR DIB -> 32-bit XRGB8888 (rgbReserved->0x00, Wine DDA + 256-px stack strip + 4x-unrolled v128 stores, cross-page byte fallback, atomic upfront preflight)"
+    },
+    "kwfex_z3e_gaussian_blur5_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "exact 2-pass separable [1,4,6,4,1]^T*[1,4,6,4,1]/256 5-tap Gaussian blur (clamp-to-edge, w<=512, 5-row uint16 stack ring with zero intermediate rounding error, 4 px/iter pure i16x8 vertical pass, alias reject rc=1)"
+    },
+    "kwfex_z3e_bilinear_alpha_stretch_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, const_alpha:i32) -> i32",
+      "impl": "Q8 bilinear-filtered scaled premultiplied AlphaBlend (AC_SRC_ALPHA + const_alpha, dst_w/src_w<=1024, reuses bilin_lerp_swar + 1-row swap cache + 4 px/iter pure i16x8 SRC_OVER, alias reject rc=1, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_blit_16bpp_555_to_32_stretch": {
+      "sig": "(dst_va:i64, d_stride:i32, src555_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32) -> i32",
+      "impl": "nearest-neighbor scaled 15-bit RGB555 DIB -> 32-bit XRGB8888 (reuses dda_sample_row16_chunk + expand_555_x4 8 px/iter v128 + 1:1 fast path)"
+    },
+    "kwfex_z3e_blit_32_to_24bpp_convert": {
+      "sig": "(dst24_va:i64, d_stride:i32, src32_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "32-bit XRGB8888 -> 24-bit packed BGR conversion (DWORD-padded strides, forwards to kwfex_z3e_convert_8888_to_24_v128 gva_dual_cursor_t + i8x16.swizzle 4px->12B)"
+    },
+    "kwfex_z3e_radial_gradient_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, cx:i32, cy:i32, radius:i32, inner_color:i32, outer_color:i32) -> i32",
+      "impl": "smooth radial gradient fill via exact integer isqrt (noinline SLP-guarded) + Q8 color lerp over hoisted 16-page write spans + atomic upfront 2D preflight"
+    },
+    "kwfex_z3e_poly_bezier_stroke_32": {
+      "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, x0:i32, y0:i32, x1:i32, y1:i32, x2:i32, y2:i32, x3:i32, y3:i32, color:i32) -> i32",
+      "impl": "clipped cubic Bezier curve stroke (fixed 32-step exact integer evaluation -> clipped Bresenham segments reusing kwfex_z3e_line_bresenham_32) with atomic 2D bbox preflight"
+    },
+    "kwfex_z3e_blit_32_to_16bpp_555_convert": {
+      "sig": "(dst16_va:i64, d_stride:i32, src32_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "fast 32-bit XRGB8888 -> 15-bit RGB555 conversion via gva_dual_cursor_t (1:2) + 8 px/iter pure v128 (pack_8888_to_555_x4 + u16x8.narrow_i32x4)"
+    },
+    "kwfex_z3e_gamma_lut_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, lut_r_va:i64, lut_g_va:i64, lut_b_va:i64, w:i32, h:i32) -> i32",
+      "impl": "per-channel 256-entry RGB gamma/color-grading LUT transform (byte 3 alpha preserved, stack-staged LUTs, in-place & out-of-place via hoisted 16-page spans, atomic upfront preflight)"
+    },
+    "kwfex_z3e_convolve_3x3_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, kernel_va:i64, div_shift:i32, bias:i32, w:i32, h:i32) -> i32",
+      "impl": "generic 3x3 signed int16_t[9] convolution kernel (clamp-to-edge, div_shift 0..16, bias, overflow-proof i32x4 SIMD 4 px/iter, 3-row 12 KiB stack ring, alias reject rc=1)"
+    },
+    "kwfex_z3e_flood_fill_scanline_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, seed_x:i32, seed_y:i32, fill_color:i32) -> i32",
+      "impl": "non-recursive bounded-stack (1024-seg 16 KiB) scanline flood fill (GDI ExtFloodFill FLOODFILLSURFACE, atomic upfront 2D preflight, solid_32_v128_nopf runs, -1 if seed OOB)"
+    },
+    "kwfex_z3e_mask_blt_2src_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_fg_va:i64, fg_stride:i32, src_bg_va:i64, bg_stride:i32, mask_va:i64, m_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "Windows GDI MaskBlt 2-source + 1-bit MSB-first monochrome mask (8 px/iter pure v128.bitselect, atomic upfront 4-rect preflight, alias reject rc=1)"
+    },
+    "kwfex_z3e_nv12_to_xrgb8888_bt709": {
+      "sig": "(dst_va:i64, d_stride:i32, y_va:i64, y_stride:i32, uv_va:i64, uv_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "semi-planar NV12 -> 32-bit XRGB8888 BT.709 limited-range (4 px/iter pure i32x4 SIMD, atomic upfront 3-plane preflight, alias reject rc=1, 0 extract/replace_lane)"
+    },
+    "kwfex_z3e_blit_32_to_luma8": {
+      "sig": "(dst8_va:i64, d_stride:i32, src32_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "fast 32-bit XRGB8888 -> 8-bit BT.601 grayscale ((77R+150G+29B+128)>>8) via gva_dual_cursor_t (1:4) + 16 px/iter pure SIMD128 (1 v128.store per 16 px)"
+    },
+    "kwfex_z3e_desaturate_tint_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32, amount:i32, tint_xrgb:i32) -> i32",
+      "impl": "disabled-UI desaturation + optional tint (byte 3 alpha preserved, in-place & out-of-place via hoisted 16-page spans, 4 px/iter pure i16x8/i32x4 SIMD)"
+    },
+    "kwfex_z3e_yuy2_to_xrgb8888_bt709": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "packed 4:2:2 YUY2 (Y0 U Y1 V) -> 32-bit XRGB8888 BT.709 limited-range via gva_dual_cursor_t (2:1) + 4 px/iter pure i32x4 SIMD (zero extract/replace_lane)"
+    },
+    "kwfex_z3e_hatch_brush_tile_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, pattern_8x8:i64, fg_color:i32, bg_color:i32, opaque:i32, brush_org_x:i32, brush_org_y:i32) -> i32",
+      "impl": "arbitrary 8x8 monochrome bitmask hatch brush tile fill (opaque & transparent, signed brush_org_x/y, 8 px/iter pure v128.bitselect, atomic upfront 2D preflight)"
+    },
+    "kwfex_z3e_draw_bevel_frame_32": {
+      "sig": "(dst_va:i64, d_stride:i32, w:i32, h:i32, border_w:i32, tl_color:i32, br_color:i32) -> i32",
+      "impl": "1-call 4-edge UI border/bevel (zero interior overwrite, reuses solid_32_v128_nopf top/bottom spans + left/right strips, atomic upfront 2D preflight)"
+    },
+    "kwfex_z3e_blit_affine_nn_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, u0_q16:i32, v0_q16:i32, dudx_q16:i32, dvdx_q16:i32, dudy_q16:i32, dvdy_q16:i32, oob_mode:i32) -> i32",
+      "impl": "2D affine Q16 fixed-point nearest-neighbor sprite warp (PlgBlt/SetWorldTransform rotation/scale/shear, oob skip/clamp, noinline SLP-guarded steppers, atomic upfront 2D preflight)"
+    },
+    "kwfex_z3e_triangle_fill_flat_32": {
+      "sig": "(dst_va:i64, d_stride:i32, bounds_w:i32, bounds_h:i32, x0:i32, y0:i32, x1:i32, y1:i32, x2:i32, y2:i32, fill_color:i32) -> i32",
+      "impl": "clipped integer flat-colored triangle rasterizer (exact top-left edge-function convention, zero floats, solid_32_v128_nopf horizontal spans, atomic upfront bbox 2D preflight)"
+    },
+    "kwfex_z3e_blit_bilinear_affine_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, dst_w:i32, dst_h:i32, src_w:i32, src_h:i32, u0_q16:i32, v0_q16:i32, dudx_q16:i32, dvdx_q16:i32, dudy_q16:i32, dvdy_q16:i32, oob_mode:i32) -> i32",
+      "impl": "smooth Q8 bilinear-filtered 2D affine sprite rotation/scale/shear (PlgBlt smooth mode, noinline SLP-guarded steppers, reuses bilin_lerp_swar, atomic upfront 2D preflight, alias reject rc=1)"
+    },
+    "kwfex_z3e_blend_additive_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32, alpha:i32) -> i32",
+      "impl": "saturating additive alpha blend (min(255, dst + (src*alpha+127)/255), 8 px/iter pure i16x8 SIMD + u8x16.narrow, in-place & out-of-place via gva_dual_cursor_t)"
+    },
+    "kwfex_z3e_blend_multiply_32": {
+      "sig": "(dst_va:i64, d_stride:i32, src_va:i64, s_stride:i32, w:i32, h:i32) -> i32",
+      "impl": "multiplicative shadow/lightmap blend ((dst*src+127)/255, 8 px/iter pure i16x8 div255_round_u16x8 SIMD, in-place & out-of-place via gva_dual_cursor_t)"
+    },
+    "kwfex_z3e_pattern_8x8_32": {
+      "sig": "(dst_va_row0:i64, w:i32, h:i32, d_stride:i32, pat_va:i64, x_org:i32, y_org:i32, rop_mode:i32) -> i32",
+      "impl": "8x8 brush PatBlt tile fill (8 px/iter v128, rop_mode 0=PATCOPY 1=PATINVERT 2=OR 3=AND, neg origin & page-straddle safe)"
+    },
+    "kwfex_z3e_solid_32": {
+      "sig": "(dst_va:i64, w:i32, h:i32, stride:i32, rop_and:i32, rop_xor:i32) -> i32",
+      "impl": "uniform-byte memory.fill + Z3 fill_u32 4x-unrolled v128.store + scalar ROP mask/xor"
+    },
+    "kwfex_z3e_solid_rects_32": {
+      "sig": "(dst_va_row0:i64, d_stride:i32, rects_va:i64, num_rects:i32, rop_and:i32, rop_xor:i32) -> i32",
+      "impl": "Wine 11.0 solid_rects_32 batch multi-rect fill (page_slice_read cached cursor + cross-page byte fallback + atomic Phase-1 preflight over all non-empty rects, zero partial writes on -1/-5/-6)"
+    },
+    "kwfex_z3e_copy_rect_32": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "coalesced memory.copy 0 0, strict alias-overlap reject (rc=1)"
+    },
+    "kwfex_z3e_copy_rect_32_memmove": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "overlap-safe memmove (H/V/diagonal, bottom-up row + right-to-left horizontal chunking, memory.copy 0 0)"
+    },
+    "kwfex_z3e_rop_xor_32": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "rop_copy_32_v128 (R2_XORPEN=7)"
+    },
+    "kwfex_z3e_rop_or_32": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "rop_copy_32_v128 (R2_MERGEPEN=15, SRCPAINT)"
+    },
+    "kwfex_z3e_rop_and_32": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "rop_copy_32_v128 (R2_MASKPEN=9, SRCAND)"
+    },
+    "kwfex_z3e_rop_not_32": {
+      "sig": "(dst_va:i64, w:i32, h:i32, d_stride:i32) -> i32",
+      "impl": "dst-only 16 B/iter v128.not (R2_NOT=6, DSTINVERT)"
+    },
+    "kwfex_z3e_rop_copy_32_v128": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, rop2:i32) -> i32",
+      "impl": "all 16 GDI ROP2 ops (16 B/iter v128)"
+    },
+    "kwfex_z3e_stretch_32": {
+      "sig": "(dst_va:i64, src_va:i64, dst_w:i32, dst_h:i32, d_stride:i32, src_w:i32, src_h:i32, s_stride:i32) -> i32",
+      "impl": "stretch_32_v128 (2x/0.5x H i32x4.shuffle + 2x V memory.copy 0 0) with verbatim Wine 11.0 Bresenham DDA fallback for non-integer/cross-page rows"
+    },
+    "kwfex_z3e_convert_555_to_8888": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "convert_555_to_8888_v128 (8 px/iter)"
+    },
+    "kwfex_z3e_convert_565_to_8888": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, r_shift:i32, g_shift:i32, b_shift:i32) -> i32",
+      "impl": "convert_565_to_8888_v128 (8 px/iter RGB565/BGR565)"
+    },
+    "kwfex_z3e_convert_24_to_8888": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "convert_24_to_8888_v128 (4 px/iter i8x16.swizzle)"
+    },
+    "kwfex_z3e_convert_8888_to_24": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32) -> i32",
+      "impl": "convert_8888_to_24_v128 (4 px/iter i8x16.swizzle)"
+    },
+    "kwfex_z3e_convert_8888_to_565": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, r_shift:i32, g_shift:i32, b_shift:i32) -> i32",
+      "impl": "convert_8888_to_565_v128 (8 px/iter u16x8.narrow)"
+    },
+    "kwfex_z3e_draw_subpixel_glyph_8888": {
+      "sig": "(dst_va:i64, glyph_va:i64, w:i32, h:i32, d_stride:i32, g_stride:i32, text_pixel:i32) -> i32",
+      "impl": "draw_subpixel_glyph_8888_v128 (4 px/iter ClearType RGB mask, byte3 preserved iff glyph==0)"
+    },
+    "kwfex_z3e_draw_gray_glyph_8888": {
+      "sig": "(dst_va:i64, mask_va:i64, w:i32, h:i32, d_stride:i32, m_stride:i32, text_pixel:i32) -> i32",
+      "impl": "draw_gray_glyph_8888_v128 (4 px/iter 8-bit grayscale mask via verbatim Wine 11.0 blend_color/blend_subpixel, m4==0 fast skip, byte3 preserved iff alpha==0)"
+    },
+    "kwfex_z3e_convert_1_to_8888_v128": {
+      "sig": "(dst_va:i64, src_va:i64, w:i32, h:i32, d_stride:i32, s_stride:i32, c0:i32, c1:i32) -> i32",
+      "impl": "convert_to_8888 case 1 MSB-first monochrome mask/cursor/bitmap expansion (8 px/iter bitselect)"
+    },
+    "kwfex_z3e_dibdrv_dispatch_batch_v2": {
+      "sig": "(descs_va:i64, count:i32, out_done_va:i64) -> i32",
+      "impl": "Wasm-internal command-stream batch dispatcher over 128B kwfex_dibdrv_desc_v2_t[] (local gva_span_cache_t, all 18 Wine dibdrv hooks + 6 HUD extensions, exact mid-batch fault isolation writing done_count=i)"
+    }
+  }
+}

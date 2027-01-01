@@ -1,0 +1,3022 @@
+name: Wine 11 win32u DIB AlphaBlend Wasm component (H3)
+
+on:
+  pull_request:
+    paths:
+      - "thunk/wine/win32u-wasm/**"
+      - "test/wine-driver-live/**"
+      - ".github/workflows/wine-win32u-wasm.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wine-win32u-wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - name: Install clang-22/lld-22/wabt/gcc/python3
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc python3
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22
+          clang-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+          gcc --version | head -n 1
+          node -v
+
+      - name: Fetch pinned Wine 11.0 primitives.c + COPYING.LIB (db11d0fe) and extract verbatim LGPL subset
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          WINE_SHA="db11d0fe6a169c457e23d007e20404643d067aa8"
+          mkdir -p "$RUNNER_TEMP/wine_src" "$RUNNER_TEMP/wine_out/generated" "$RUNNER_TEMP/wine_out/license"
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_SHA}/dlls/win32u/dibdrv/primitives.c" \
+            -o "$RUNNER_TEMP/wine_src/primitives.c"
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_SHA}/COPYING.LIB" \
+            -o "$RUNNER_TEMP/wine_src/COPYING.LIB"
+
+          # Prove GE-Proton11-20 (ValveSoftware/wine @ 1d4d61c6) primitives.c is BYTE-IDENTICAL to Wine 11.0 db11d0fe!
+          GE_WINE_SHA="1d4d61c60193012ae453001e4fe90708e13cbd49"
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/ValveSoftware/wine/${GE_WINE_SHA}/dlls/win32u/dibdrv/primitives.c" \
+            -o "$RUNNER_TEMP/wine_src/ge_primitives.c"
+          W11_PRIM_SHA="$(sha256sum "$RUNNER_TEMP/wine_src/primitives.c" | awk '{print $1}')"
+          GE_PRIM_SHA="$(sha256sum "$RUNNER_TEMP/wine_src/ge_primitives.c" | awk '{print $1}')"
+          test "$W11_PRIM_SHA" = "$GE_PRIM_SHA"
+          echo "GE_PROTON_PRIMITIVES_BYTE_IDENTICAL=1 sha256=$W11_PRIM_SHA"
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_SHA}/dlls/win32u/dibdrv/bitblt.c" \
+            -o "$RUNNER_TEMP/wine_src/bitblt.c"
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/ValveSoftware/wine/${GE_WINE_SHA}/dlls/win32u/dibdrv/bitblt.c" \
+            -o "$RUNNER_TEMP/wine_src/ge_bitblt.c"
+          test "$(sha256sum "$RUNNER_TEMP/wine_src/bitblt.c" | awk '{print $1}')" = "$(sha256sum "$RUNNER_TEMP/wine_src/ge_bitblt.c" | awk '{print $1}')"
+          echo "GE_PROTON_BITBLT_BYTE_IDENTICAL=1 sha256=$(sha256sum "$RUNNER_TEMP/wine_src/bitblt.c" | awk '{print $1}')"
+          python3 thunk/wine/win32u-wasm/extract_wine_blend.py \
+            "$RUNNER_TEMP/wine_src/primitives.c" \
+            "$RUNNER_TEMP/wine_src/COPYING.LIB" \
+            "$RUNNER_TEMP/wine_out/generated/wine_dib_blend_subset.inc" \
+            "$RUNNER_TEMP/wine_out/provenance.json"
+          cp "$RUNNER_TEMP/wine_src/COPYING.LIB" "$RUNNER_TEMP/wine_out/license/WINE-COPYING.LIB"
+          echo "WINE_EXTRACT_OK=1"
+
+      - name: Compile native oracle + zero-import resident wasm32 component and verify byte-exact parity
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          SRC="thunk/wine/win32u-wasm"
+          GEN="$RUNNER_TEMP/wine_out/generated"
+          OUT="$RUNNER_TEMP/wine_out"
+
+          # 1. Native ground-truth oracle (GCC & Clang compile identical Wine 11.0 code!)
+          gcc -std=c11 -O2 -Wall -Wextra -Werror \
+            -I"$SRC" -I"$GEN" \
+            "$SRC/wine_dib_blend_unit.c" "$SRC/native_blend_ref.c" \
+            -o "$RUNNER_TEMP/native_blend_gcc"
+          clang-22 -std=c11 -O2 -Wall -Wextra -Werror \
+            -I"$SRC" -I"$GEN" \
+            "$SRC/wine_dib_blend_unit.c" "$SRC/native_blend_ref.c" \
+            -o "$RUNNER_TEMP/native_blend_clang"
+
+          # 2. Freestanding zero-import resident wasm32 component (section GC, no WASI/libc!)
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 -Wall -Wextra -Werror \
+            -ffreestanding -fno-builtin -ffunction-sections -fdata-sections \
+            -mno-bulk-memory -mno-simd128 -mno-atomics \
+            -I"$SRC" -I"$GEN" \
+            -c "$SRC/wine_dib_blend_unit.c" -o "$RUNNER_TEMP/wine_dib_blend_unit.o"
+
+          # Strictly NO --allow-undefined: proves ZERO external/WASI/Node imports!
+          wasm-ld-22 --no-entry --gc-sections --export-memory -z stack-size=65536 --initial-memory=2621440 \
+            --export=kwfex_wb_src_ptr \
+            --export=kwfex_wb_src_cap \
+            --export=kwfex_wb_dst_ptr \
+            --export=kwfex_wb_dst_cap \
+            --export=kwfex_wb_rects_ptr \
+            --export=kwfex_wb_req_ptr \
+            --export=kwfex_wb_max_rects \
+            --export=kwfex_wb_abi_version \
+            --export=kwfex_wb_call_count \
+            --export=kwfex_wb_last_status \
+            --export=kwfex_wb_reset \
+            --export=kwfex_wb_dispatch_req \
+            "$RUNNER_TEMP/wine_dib_blend_unit.o" \
+            -o "$OUT/kwfex_wine_win32u_blend.wasm"
+
+          wasm-validate "$OUT/kwfex_wine_win32u_blend.wasm"
+          echo "WASM_VALIDATE_OK=1"
+
+          # 2b. Stage 2 Scoped FastMem guest-pixel wasm32 component (imports ONLY env.memory, ZERO function imports!)
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 -Wall -Wextra -Werror \
+            -ffreestanding -fno-builtin -ffunction-sections -fdata-sections \
+            -mno-bulk-memory -mno-simd128 -mno-atomics \
+            -I"$SRC" -I"$GEN" \
+            -c "$SRC/wine_dib_blend_fastmem_unit.c" -o "$RUNNER_TEMP/wine_dib_blend_fastmem_unit.o"
+
+          # Strictly NO --allow-undefined: proves ONLY env.memory is imported (ZERO WASI/JS function imports)!
+          wasm-ld-22 --no-entry --import-memory --gc-sections --stack-first -z stack-size=65536 \
+            --export=kwfex_wbfm_req_ptr \
+            --export=kwfex_wbfm_rects_ptr \
+            --export=kwfex_wbfm_tlb_ptr \
+            --export=kwfex_wbfm_max_tlb \
+            --export=kwfex_wbfm_max_rects \
+            --export=kwfex_wbfm_private_end \
+            --export=kwfex_wbfm_abi_version \
+            --export=kwfex_wbfm_set_tlb_count \
+            --export=kwfex_wbfm_set_epoch \
+            --export=kwfex_wbfm_epoch \
+            --export=kwfex_wbfm_call_count \
+            --export=kwfex_wbfm_span_hits \
+            --export=kwfex_wbfm_misses \
+            --export=kwfex_wbfm_epoch_rejects \
+            --export=kwfex_wbfm_perm_faults \
+            --export=kwfex_wbfm_last_status \
+            --export=kwfex_wbfm_last_reason \
+            --export=kwfex_wbfm_reset \
+            --export=kwfex_wbfm_dispatch_req \
+            "$RUNNER_TEMP/wine_dib_blend_fastmem_unit.o" \
+            -o "$OUT/kwfex_wine_win32u_blend_fastmem.wasm"
+
+          wasm-validate "$OUT/kwfex_wine_win32u_blend_fastmem.wasm"
+          echo "WASM_FASTMEM_VALIDATE_OK=1"
+
+          # 3. Verify byte-for-byte parity against BOTH GCC & Clang native Wine 11.0 oracles
+          node "$SRC/test_wine_win32u_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_blend.wasm" \
+            "$RUNNER_TEMP/native_blend_gcc" \
+            "$OUT/parity-gcc.json"
+          node "$SRC/test_wine_win32u_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_blend.wasm" \
+            "$RUNNER_TEMP/native_blend_clang" \
+            "$OUT/parity-clang.json"
+
+          # 3b. Verify Stage 2 3-way parity (Native == Mixed == Scoped FastMem) + cross-page/fault/invalidation
+          node "$SRC/test_wine_win32u_fastmem_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_blend.wasm" \
+            "$OUT/kwfex_wine_win32u_blend_fastmem.wasm" \
+            "$RUNNER_TEMP/native_blend_gcc" \
+            "$OUT/fastmem-parity-gcc.json"
+          node "$SRC/test_wine_win32u_fastmem_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_blend.wasm" \
+            "$OUT/kwfex_wine_win32u_blend_fastmem.wasm" \
+            "$RUNNER_TEMP/native_blend_clang" \
+            "$OUT/fastmem-parity-clang.json"
+
+          # Confirm browser ES loaders have ZERO Node-only imports
+          ! grep -qE 'from "node:|require\(|spawnSync|child_process' \
+            "$SRC/wine_win32u_wasm_host.mjs" "$SRC/wine_win32u_fastmem_host.mjs"
+          echo "BROWSER_ESM_CLEAN_OK=1"
+
+          cp "$SRC/kwfex_wine_win32u_abi.h" "$SRC/wine_win32u_wasm_host.mjs" \
+             "$SRC/wine_win32u_fastmem_host.mjs" "$SRC/wine_dib_blend_unit.c" \
+             "$SRC/wine_dib_blend_fastmem_unit.c" "$SRC/extract_wine_blend.py" "$OUT/"
+          (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload reusable Wine 11 win32u Wasm artifact (LGPL-2.1-or-later + MIT glue)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-alphablend-wasm-${{ github.sha }}
+          path: ${{ runner.temp }}/wine_out/
+          retention-days: 14
+          if-no-files-found: error
+
+  wine-win32u-full-tu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - name: Install clang-22/lld-22/llvm-22/wabt/gcc/git/python3
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc git python3
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22
+          clang-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+
+      - name: Fetch only the pinned Wine 11.0 revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: wine-mirror/wine
+          ref: db11d0fe6a169c457e23d007e20404643d067aa8
+          path: vendor/wine
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            include
+            dlls/win32u
+      - name: Verify and stage the pinned Wine tree
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          WINE_DIR="$RUNNER_TEMP/wine_full"
+          test "$(git -C vendor/wine rev-parse HEAD)" = db11d0fe6a169c457e23d007e20404643d067aa8
+          mv vendor/wine "$WINE_DIR"
+          test -f "$WINE_DIR/dlls/win32u/dibdrv/primitives.c"
+          test -f "$WINE_DIR/COPYING.LIB"
+          echo "WINE_SPARSE_OK=1"
+
+      - name: Fetch pinned wasi-sysroot-25.0 (real musl C headers + libc.a/libm.a)
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          curl -fsSL --max-time 120 \
+            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sysroot-25.0.tar.gz" \
+            -o "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz"
+          echo "d09c62c18efcddffe4b2fdd8c5830109cc8e36130cdbc9acdc0bd1b204c942bb  $RUNNER_TEMP/wasi-sysroot-25.0.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/wasi-sysroot"
+          tar -xzf "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz" -C "$RUNNER_TEMP/wasi-sysroot" --strip-components=1
+          rm -f "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz"
+          ls -la "$RUNNER_TEMP/wasi-sysroot/include"
+
+      - name: Compile & link COMPLETE original Wine 11.0 primitives.c TU + verify parity vs GCC/Clang native oracles
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          SRC="thunk/wine/win32u-wasm"
+          OUT="$RUNNER_TEMP/full_tu_out"
+          mkdir -p "$OUT/generated" "$OUT/license"
+          chmod +x "$SRC/full-tu/build_primitives_tu.sh"
+          SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasip1"
+          test -d "$SYS_INC" || SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasi"
+          WINE_SRC_DIR="$RUNNER_TEMP/wine_full" \
+          OUT_DIR="$OUT" \
+          WINE_COMMIT="db11d0fe6a169c457e23d007e20404643d067aa8" \
+          SYSROOT_INC="$SYS_INC" \
+          CLANG="clang-22" WASM_LD="wasm-ld-22" LLVM_NM="llvm-nm-22" \
+            "$SRC/full-tu/build_primitives_tu.sh"
+
+          # Build matched native GCC & Clang oracles from pinned Wine 11.0 primitives.c
+          python3 "$SRC/extract_wine_blend.py" \
+            "$RUNNER_TEMP/wine_full/dlls/win32u/dibdrv/primitives.c" \
+            "$RUNNER_TEMP/wine_full/COPYING.LIB" \
+            "$OUT/generated/wine_dib_blend_subset.inc" \
+            "$OUT/oracle-provenance.json"
+          gcc -std=c11 -O2 -Wall -Wextra -Werror \
+            -I"$SRC" -I"$OUT/generated" \
+            "$SRC/wine_dib_blend_unit.c" "$SRC/native_blend_ref.c" \
+            -o "$RUNNER_TEMP/fulltu_oracle_gcc"
+          clang-22 -std=c11 -O2 -Wall -Wextra -Werror \
+            -I"$SRC" -I"$OUT/generated" \
+            "$SRC/wine_dib_blend_unit.c" "$SRC/native_blend_ref.c" \
+            -o "$RUNNER_TEMP/fulltu_oracle_clang"
+
+          # Verify byte-for-byte parity (incl. exact Z2 #112 temp-src negative-offset live case!)
+          node "$SRC/full-tu/test_full_tu_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_full_tu.wasm" \
+            "$RUNNER_TEMP/fulltu_oracle_gcc" \
+            "$OUT/full-tu-parity-gcc.json"
+          node "$SRC/full-tu/test_full_tu_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_full_tu.wasm" \
+            "$RUNNER_TEMP/fulltu_oracle_clang" \
+            "$OUT/full-tu-parity-clang.json"
+
+          cp "$RUNNER_TEMP/wine_full/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
+          cp "$SRC/full-tu/build_primitives_tu.sh" "$SRC/full-tu/config.h" \
+             "$SRC/full-tu/primitives_tu_adapter.c" "$OUT/"
+          cp "$SRC/full-tu/syscompat/setjmp.h" "$OUT/syscompat-setjmp.h"
+          rm -rf "$OUT/generated"
+          (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload Wine 11 full-TU report and object
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-full-tu-${{ github.sha }}
+          path: ${{ runner.temp }}/full_tu_out/
+          retention-days: 14
+          if-no-files-found: warn
+
+  wine-win32u-dibdrv-lib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Install clang-22/lld-22/llvm-22/wabt/gcc/git/python3
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc git python3
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22
+
+      - name: Fetch only the pinned Wine 11.0 revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: wine-mirror/wine
+          ref: db11d0fe6a169c457e23d007e20404643d067aa8
+          path: vendor/wine
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            include
+            dlls/win32u
+      - name: Verify and stage the pinned Wine tree and wasi-sysroot-25.0
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          WINE_DIR="$RUNNER_TEMP/wine_dibdrv"
+          test "$(git -C vendor/wine rev-parse HEAD)" = db11d0fe6a169c457e23d007e20404643d067aa8
+          mv vendor/wine "$WINE_DIR"
+
+          curl -fsSL --max-time 120 \
+            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sysroot-25.0.tar.gz" \
+            -o "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz"
+          echo "d09c62c18efcddffe4b2fdd8c5830109cc8e36130cdbc9acdc0bd1b204c942bb  $RUNNER_TEMP/wasi-sysroot-25.0.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/wasi-sysroot"
+          tar -xzf "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz" -C "$RUNNER_TEMP/wasi-sysroot" --strip-components=1
+          rm -f "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz"
+
+      - name: Build reusable multi-TU libwine_dibdrv.a -> kwfex_wine_win32u_dibdrv.wasm + native GCC/Clang parity
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SRC="thunk/wine/win32u-wasm"
+          OUT="$RUNNER_TEMP/dibdrv_out"
+          WINE="$RUNNER_TEMP/wine_dibdrv"
+          mkdir -p "$OUT/license"
+          chmod +x "$SRC/dibdrv-lib/build_dibdrv_lib.sh"
+          SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasip1"
+          test -d "$SYS_INC" || SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasi"
+          WINE_SRC_DIR="$WINE" \
+          OUT_DIR="$OUT" \
+          WINE_COMMIT="db11d0fe6a169c457e23d007e20404643d067aa8" \
+          SYSROOT_INC="$SYS_INC" \
+          CLANG="clang-22" LLVM_AR="llvm-ar-22" WASM_LD="wasm-ld-22" LLVM_NM="llvm-nm-22" \
+            "$SRC/dibdrv-lib/build_dibdrv_lib.sh"
+
+          # Build native x86-64 GCC & Clang oracles from the EXACT SAME unmodified Wine 11.0 TUs!
+          NAT_INC=(-I"$SRC/dibdrv-lib/config_native" -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine" -I"$SRC")
+          NAT_SRC=("$WINE/dlls/win32u/dibdrv/primitives.c" "$WINE/dlls/win32u/dibdrv/objects.c" "$WINE/dlls/win32u/dib.c" "$SRC/dibdrv-lib/dibdrv_native_oracle.c")
+          NAT_FLAGS=(-std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all)
+          gcc "${NAT_FLAGS[@]}" "${NAT_INC[@]}" "${NAT_SRC[@]}" -lm -o "$RUNNER_TEMP/dibdrv_oracle_gcc"
+          clang-22 "${NAT_FLAGS[@]}" "${NAT_INC[@]}" "${NAT_SRC[@]}" -lm -o "$RUNNER_TEMP/dibdrv_oracle_clang"
+
+          # Verify multi-op byte-exact parity (blend_8888, blend_32, solid_rects, copy_rect, get_rop_codes, get_default_color_table)
+          node "$SRC/dibdrv-lib/test_dibdrv_lib_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_dibdrv.wasm" \
+            "$RUNNER_TEMP/dibdrv_oracle_gcc" \
+            "$OUT/dibdrv-parity-gcc.json"
+          node "$SRC/dibdrv-lib/test_dibdrv_lib_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_dibdrv.wasm" \
+            "$RUNNER_TEMP/dibdrv_oracle_clang" \
+            "$OUT/dibdrv-parity-clang.json"
+          node "$SRC/dibdrv-lib/test_dibdrv_full_prims_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_dibdrv_full_prims.wasm" \
+            "$RUNNER_TEMP/dibdrv_oracle_gcc" \
+            "$OUT/dibdrv-full-prims-parity.json"
+
+          # Dual-ABI wasm64 LP64 layout verification against native x86-64 GCC (sizeof(void*)==sizeof(long)==8)!
+          gcc -std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB \
+            "${NAT_INC[@]}" "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" \
+            -o "$RUNNER_TEMP/dibdrv_lp64_gen"
+          "$RUNNER_TEMP/dibdrv_lp64_gen" > "$RUNNER_TEMP/dibdrv_lp64_expected.h"
+          cat "$RUNNER_TEMP/dibdrv_lp64_expected.h"
+          # Tiny freestanding wasm64 stub headers (NO -D__wasi__, NO wasm32-wasip1 sysroot/wasi/api.h!)
+          W64_INC="$RUNNER_TEMP/wasm64_stubs"
+          mkdir -p "$W64_INC/sys"
+          cat > "$W64_INC/math.h" <<'H'
+          #pragma once
+          double fabs(double); float fabsf(float);
+          double floor(double); double ceil(double); double rint(double); double round(double);
+          double sqrt(double); double sin(double); double cos(double); double tan(double);
+          double atan2(double, double); double hypot(double, double); double pow(double, double);
+          #define M_PI 3.14159265358979323846
+          #define INFINITY (__builtin_inff())
+          #define NAN (__builtin_nanf(""))
+          H
+          cat > "$W64_INC/stdlib.h" <<'H'
+          #pragma once
+          #include <stddef.h>
+          void *malloc(size_t); void *calloc(size_t, size_t); void *realloc(void *, size_t); void free(void *);
+          void abort(void); void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
+          long strtol(const char *, char **, int); unsigned long strtoul(const char *, char **, int);
+          int abs(int);
+          #define EXIT_FAILURE 1
+          #define EXIT_SUCCESS 0
+          H
+          cat > "$W64_INC/string.h" <<'H'
+          #pragma once
+          #include <stddef.h>
+          void *memcpy(void *, const void *, size_t); void *memmove(void *, const void *, size_t);
+          void *memset(void *, int, size_t); int memcmp(const void *, const void *, size_t);
+          size_t strlen(const char *); int strcmp(const char *, const char *);
+          int strncmp(const char *, const char *, size_t);
+          char *strcpy(char *, const char *); char *strncpy(char *, const char *, size_t);
+          char *strcat(char *, const char *); char *strncat(char *, const char *, size_t);
+          char *strchr(const char *, int); char *strrchr(const char *, int); char *strstr(const char *, const char *);
+          H
+          cat > "$W64_INC/stdio.h" <<'H'
+          #pragma once
+          #include <stdarg.h>
+          #include <stddef.h>
+          typedef struct _kwfex_file FILE;
+          int snprintf(char *, size_t, const char *, ...);
+          int vsnprintf(char *, size_t, const char *, va_list);
+          int sprintf(char *, const char *, ...);
+          H
+          cat > "$W64_INC/assert.h" <<'H'
+          #pragma once
+          #define assert(expr) ((void)0)
+          H
+          cat > "$W64_INC/errno.h" <<'H'
+          #pragma once
+          #define ENOMEM 12
+          #define EINVAL 22
+          H
+          cat > "$W64_INC/ctype.h" <<'H'
+          #pragma once
+          int isdigit(int); int isalpha(int); int isalnum(int); int isxdigit(int);
+          int isspace(int); int isprint(int); int islower(int); int isupper(int);
+          int tolower(int); int toupper(int);
+          H
+          cat > "$W64_INC/time.h" <<'H'
+          #pragma once
+          typedef long time_t;
+          struct timespec { time_t tv_sec; long tv_nsec; };
+          struct tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; };
+          H
+          cat > "$W64_INC/sys/types.h" <<'H'
+          #pragma once
+          #include <stddef.h>
+          #include <stdint.h>
+          typedef long ssize_t;
+          typedef int64_t off_t;
+          H
+          cat > "$W64_INC/pthread.h" <<'H'
+          #pragma once
+          typedef struct { int __opaque; } pthread_mutex_t;
+          #define PTHREAD_MUTEX_INITIALIZER { 0 }
+          int pthread_mutex_lock(pthread_mutex_t *);
+          int pthread_mutex_unlock(pthread_mutex_t *);
+          H
+          clang-22 --target=wasm64-unknown-unknown -std=gnu11 -O2 -ffreestanding \
+            -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 -DKWFEX_CHECK_WASM64_EXACT \
+            -I"$RUNNER_TEMP" -I"$SRC/full-tu" -I"$SRC/full-tu/syscompat" -isystem "$W64_INC" \
+            -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine" \
+            -c "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" -o "$RUNNER_TEMP/dibdrv_lp64_abi_check_wasm64.o"
+          # Verify pure-MIT M1 (KPF1) and Phase 2 (KDF1) wire contract headers compile cleanly on x86-64, wasm64 LP64, and wasm32!
+          gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -Wall -Wextra -Werror -fsyntax-only -x c "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h"
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -Wall -Wextra -Werror -fsyntax-only -x c "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h"
+          gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -Wall -Wextra -Werror -fsyntax-only -x c "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h"
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -Wall -Wextra -Werror -fsyntax-only -x c "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h"
+          echo "DIBDRV_WASM64_LP64_ABI_OK=1"
+          # Non-fatal diagnostic probe of unmodified primitives.c under wasm64 LP64!
+          if clang-22 --target=wasm64-unknown-unknown -std=gnu11 -O2 -ferror-limit=10 \
+            -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 \
+            -ffunction-sections -fdata-sections -mno-bulk-memory -mno-simd128 -mno-atomics \
+            -I"$SRC/full-tu" -I"$SRC/full-tu/syscompat" -isystem "$W64_INC" \
+            -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine" \
+            -c "$WINE/dlls/win32u/dibdrv/primitives.c" -o "$RUNNER_TEMP/primitives_wasm64.o" 2>"$RUNNER_TEMP/primitives_wasm64.err"; then
+            echo "WASM64_PRIMITIVES_TU=OK bytes=$(wc -c < "$RUNNER_TEMP/primitives_wasm64.o" | tr -d ' ')"
+            # Full real wasm64 LP64 link + Node 26 V8 memory64 execution parity (imports=0, sizeof(primitive_funcs)=144)!
+            W64_FLAGS=(--target=wasm64-unknown-unknown -std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 -ffunction-sections -fdata-sections -mno-bulk-memory -mno-simd128 -mno-atomics -I"$SRC/full-tu" -I"$SRC/full-tu/syscompat" -isystem "$W64_INC" -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine")
+            clang-22 "${W64_FLAGS[@]}" -c "$WINE/dlls/win32u/dibdrv/objects.c" -o "$RUNNER_TEMP/objects_wasm64.o"
+            clang-22 "${W64_FLAGS[@]}" -c "$WINE/dlls/win32u/dib.c" -o "$RUNNER_TEMP/dib_wasm64.o"
+            clang-22 "${W64_FLAGS[@]}" -I"$SRC" -DKWFEX_HAS_REAL_COLOR_TABLE -c "$SRC/dibdrv-lib/dibdrv_full_prims_adapter.c" -o "$RUNNER_TEMP/adapter_wasm64.o"
+            llvm-ar-22 rcs "$RUNNER_TEMP/libwine_dibdrv_wasm64.a" "$RUNNER_TEMP/primitives_wasm64.o" "$RUNNER_TEMP/objects_wasm64.o" "$RUNNER_TEMP/dib_wasm64.o"
+            wasm-ld-22 -mwasm64 --no-entry --gc-sections --export-memory \
+              -z stack-size=65536 --initial-memory=2621440 \
+              --export=kwfex_dib_src_ptr --export=kwfex_dib_dst_ptr --export=kwfex_dib_rects_ptr \
+              --export=kwfex_dib_req_ptr --export=kwfex_dib_rop_out_ptr \
+              --export=kwfex_dib_call_count --export=kwfex_dib_last_status \
+              --export=kwfex_dib_table_count --export=kwfex_dib_struct_size \
+              --export=kwfex_dib_funcs_table_ptr \
+              --export=kwfex_dib_funcs_8888_ptr --export=kwfex_dib_funcs_32_ptr \
+              --export=kwfex_dib_funcs_24_ptr --export=kwfex_dib_funcs_555_ptr \
+              --export=kwfex_dib_funcs_16_ptr --export=kwfex_dib_funcs_8_ptr \
+              --export=kwfex_dib_funcs_4_ptr --export=kwfex_dib_funcs_1_ptr \
+              --export=kwfex_dib_fp_solid_rects --export=kwfex_dib_fp_copy_rect \
+              --export=kwfex_dib_fp_blend_rects --export=kwfex_dib_fp_get_rop_codes \
+              --export=kwfex_dib_fp_get_default_color_table \
+              "$RUNNER_TEMP/adapter_wasm64.o" "$RUNNER_TEMP/libwine_dibdrv_wasm64.a" \
+              -o "$OUT/kwfex_wine_dibdrv_full_prims_wasm64.wasm"
+            node -e 'const fs=require("node:fs"); const b=fs.readFileSync(process.argv[1]); if (!WebAssembly.validate(b)) { console.error("WebAssembly.validate failed:", process.argv[1]); process.exit(1); } console.log("DIBDRV_WASM64_VALIDATE_OK=1 bytes=" + b.length);' "$OUT/kwfex_wine_dibdrv_full_prims_wasm64.wasm"
+            node --check "$SRC/dibdrv-lib/test_dibdrv_full_prims_wasm64.mjs"
+            node "$SRC/dibdrv-lib/test_dibdrv_full_prims_wasm64.mjs" \
+              "$OUT/kwfex_wine_dibdrv_full_prims_wasm64.wasm" \
+              "$RUNNER_TEMP/dibdrv_oracle_gcc" \
+              "$OUT/dibdrv-full-prims-wasm64.json"
+            node --check "$SRC/dibdrv-lib/bench_dibdrv_private_mem.mjs"
+            node "$SRC/dibdrv-lib/bench_dibdrv_private_mem.mjs" \
+              "$OUT/kwfex_wine_win32u_dibdrv_full_prims.wasm" \
+              "$OUT/kwfex_wine_dibdrv_full_prims_wasm64.wasm" \
+              "$OUT/dibdrv-private-mem-bench.json"
+          else
+            echo "WASM64_PRIMITIVES_TU=BLOCKED first_err=$(grep -m1 'error:' "$RUNNER_TEMP/primitives_wasm64.err" || head -n 1 "$RUNNER_TEMP/primitives_wasm64.err")"
+            exit 1
+          fi
+
+          # Zero-copy Linux-MM FastMem bridge (multi-memory C2 UP64 + UP32, ZERO g_fp_src/dst staging buffers!)
+          # Extract verbatim Wine 11.0 blend_rgb / get_field / rgb_to_pixel_masks / blend_argb* for multi-format KPF1!
+          mkdir -p "$RUNNER_TEMP/zc_inc"
+          python3 "$SRC/extract_wine_blend.py" \
+            "$WINE/dlls/win32u/dibdrv/primitives.c" \
+            "$WINE/COPYING.LIB" \
+            "$RUNNER_TEMP/zc_inc/wine_dib_blend_subset.inc" \
+            "$OUT/dibdrv-zc-blend-provenance.json"
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -mno-simd128 -mno-atomics -Wall -Wextra -Werror -Wno-unused-function \
+            -I"$SRC/dibdrv-lib" -I"$RUNNER_TEMP/zc_inc" \
+            -c "$SRC/dibdrv-lib/dibdrv_full_prims_fastmem.c" -o "$RUNNER_TEMP/dibdrv_zc.o"
+          wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_dib_zc_solid_8888 \
+            --export=kwfex_dib_zc_copy_8888 \
+            --export=kwfex_dib_zc_blend_8888 \
+            --export=kwfex_dib_zc_blend_32 \
+            --export=kwfex_dib_zc_blend_555 \
+            --export=kwfex_dib_zc_blend_565 \
+            --export=kwfex_dib_zc_solid_16 \
+            --export=kwfex_dib_zc_copy_16 \
+            --export=kwfex_dib_zc_dispatch_req \
+            --export=kwfex_dib_zc_has_staging_buffers \
+            "$RUNNER_TEMP/dibdrv_zc.o" -o "$OUT/kwfex_dibdrv_zc_raw.wasm"
+          # Fetch exact pinned SHA-256-verified Z3 #115 emitter artifact (18363321506) matching wine-win32u-inline-cd
+          mkdir -p "$RUNNER_TEMP/z3_zc"
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18363321506/zip" > "$RUNNER_TEMP/z3_zc.zip"
+          echo "3e5aea50a040bbc598fa4d71869d7c7d6bb56ca88034bdff77dddcc4003e63e1  $RUNNER_TEMP/z3_zc.zip" | sha256sum -c -
+          python3 -m zipfile -e "$RUNNER_TEMP/z3_zc.zip" "$RUNNER_TEMP/z3_zc"
+          rm -f "$RUNNER_TEMP/z3_zc.zip"
+          Z3_ZC_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_zc" -name guestva_inline_emitter.mjs | head -n 1)")"
+          node "$Z3_ZC_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_dibdrv_zc_raw.wasm" \
+            --tlb-layout "$Z3_ZC_DIR/tlb_layout_v1.json" \
+            --max-span-pages=16 \
+            --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_dibdrv_zc_up64_c2.wasm" \
+            --report "$OUT/emit-report-dibdrv-zc-up64-c2.json"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_dibdrv_zc_up64_c2.wasm"
+          node "$Z3_ZC_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_dibdrv_zc_raw.wasm" \
+            --tlb-layout "$Z3_ZC_DIR/tlb_layout_up32_v1.json" \
+            --max-span-pages=16 \
+            --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 65536 \
+            --out-d "$OUT/kwfex_dibdrv_zc_up32_c2.wasm" \
+            --report "$OUT/emit-report-dibdrv-zc-up32-c2.json"
+          wasm-validate --enable-multi-memory "$OUT/kwfex_dibdrv_zc_up32_c2.wasm"
+          node --check "$SRC/dibdrv-lib/test_dibdrv_full_prims_fastmem.mjs"
+          node "$SRC/dibdrv-lib/test_dibdrv_full_prims_fastmem.mjs" \
+            "$OUT/kwfex_dibdrv_zc_up64_c2.wasm" \
+            "$OUT/kwfex_dibdrv_zc_up32_c2.wasm" \
+            "$RUNNER_TEMP/dibdrv_oracle_gcc" \
+            "$OUT/dibdrv-full-prims-fastmem.json"
+
+          # Audit & compile ALL 6 upstream Wine 11.0 dibdrv TUs under wasm64 LP64 (M1.5 Phase 2 prep)!
+          mkdir -p "$RUNNER_TEMP/w64_audit"
+          W64_AUDIT_FLAGS=(--target=wasm64-unknown-unknown -std=gnu11 -O2 -ferror-limit=10 \
+            -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 \
+            -ffunction-sections -fdata-sections -mno-bulk-memory -mno-simd128 -mno-atomics \
+            -I"$SRC/full-tu" -I"$SRC/full-tu/syscompat" -isystem "$W64_INC" \
+            -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine")
+          : > "$RUNNER_TEMP/w64_audit/results.tsv"
+          for rel in \
+            "dlls/win32u/dibdrv/primitives.c" \
+            "dlls/win32u/dibdrv/bitblt.c" \
+            "dlls/win32u/dibdrv/dc.c" \
+            "dlls/win32u/dibdrv/graphics.c" \
+            "dlls/win32u/dibdrv/objects.c" \
+            "dlls/win32u/dib.c"; do
+            base="$(basename "$rel" .c)"
+            obj="$RUNNER_TEMP/w64_audit/${base}.o"
+            log="$RUNNER_TEMP/w64_audit/${base}.err"
+            sha="$(sha256sum "$WINE/$rel" | awk '{print $1}')"
+            if clang-22 "${W64_AUDIT_FLAGS[@]}" -c "$WINE/$rel" -o "$obj" 2>"$log"; then
+              llvm-nm-22 -u "$obj" > "$RUNNER_TEMP/w64_audit/${base}.undef.txt"
+              llvm-nm-22 --defined-only -g "$obj" > "$RUNNER_TEMP/w64_audit/${base}.def.txt"
+              sz="$(wc -c < "$obj" | tr -d ' ')"
+              printf "ok\t%s\t%s\t%s\t\n" "$rel" "$sha" "$sz" >> "$RUNNER_TEMP/w64_audit/results.tsv"
+            else
+              ferr="$(grep -m1 'error:' "$log" || head -n 1 "$log" || true)"
+              printf "fail\t%s\t%s\t0\t%s\n" "$rel" "$sha" "$ferr" >> "$RUNNER_TEMP/w64_audit/results.tsv"
+            fi
+          done
+          python3 - "$RUNNER_TEMP/w64_audit" "$OUT/dibdrv-wasm64-tu-audit.json" <<'PY'
+          import json, pathlib, sys
+          d = pathlib.Path(sys.argv[1])
+          compiled, blocked = [], []
+          all_defs, all_undefs = set(), set()
+          per_tu_undefs = {}
+          dib_driver_syms = []
+          for line in (d / "results.tsv").read_text().splitlines():
+              st, rel, sha, sz, err = line.split("\t", 4)
+              base = pathlib.Path(rel).stem
+              if st == "ok":
+                  defs = [l.split()[-1] for l in (d / f"{base}.def.txt").read_text().splitlines() if l.strip()]
+                  undefs = [l.split()[-1] for l in (d / f"{base}.undef.txt").read_text().splitlines() if l.strip()]
+                  all_defs.update(defs)
+                  all_undefs.update(undefs)
+                  per_tu_undefs[base] = undefs
+                  dib_driver_syms.extend([s for s in defs if "dibdrv" in s or "dib_driver" in s])
+                  compiled.append({"file": rel, "sha256": sha, "object_bytes": int(sz), "defined_count": len(defs), "undef_count": len(undefs)})
+              else:
+                  blocked.append({"file": rel, "sha256": sha, "first_error": err})
+          ext_deps = sorted(all_undefs - all_defs)
+          builtins = {"memcpy", "memmove", "memset", "memcmp", "__assert_fail", "abort", "malloc", "calloc", "realloc", "free"}
+          win32u_deps = sorted([s for s in ext_deps if s not in builtins and not s.startswith("__")])
+          audit = {
+              "schema": "kwfex.dibdrv-wasm64-tu-audit.v1",
+              "target": "wasm64-unknown-unknown",
+              "abi": "LP64 (-D_WIN64)",
+              "compiled_count": len(compiled),
+              "blocked_count": len(blocked),
+              "compiled": compiled,
+              "blocked": blocked,
+              "dib_driver_symbol_count": len(set(dib_driver_syms)),
+              "dib_driver_symbols": sorted(set(dib_driver_syms)),
+              "total_defined_symbols": len(all_defs),
+              "external_undef_count": len(ext_deps),
+              "external_win32u_dep_count": len(win32u_deps),
+              "external_win32u_deps": win32u_deps,
+              "dc_undef_count": len(per_tu_undefs.get("dc", [])),
+          }
+          pathlib.Path(sys.argv[2]).write_text(json.dumps(audit, indent=2) + "\n")
+          print(f"WASM64_DIBDRV_TU_AUDIT compiled_tus={len(compiled)} blocked_tus={len(blocked)} dib_driver_syms={len(set(dib_driver_syms))} ext_deps={len(ext_deps)} win32u_deps={len(win32u_deps)}")
+          PY
+
+          # Phase 2: Archive ALL 6 wasm64 LP64 dibdrv TUs into libwine_dibdrv_w64.a and link real `dib_driver` component!
+          llvm-ar-22 rcs "$RUNNER_TEMP/libwine_dibdrv_w64.a" \
+            "$RUNNER_TEMP/w64_audit/primitives.o" \
+            "$RUNNER_TEMP/w64_audit/bitblt.o" \
+            "$RUNNER_TEMP/w64_audit/dc.o" \
+            "$RUNNER_TEMP/w64_audit/graphics.o" \
+            "$RUNNER_TEMP/w64_audit/objects.o" \
+            "$RUNNER_TEMP/w64_audit/dib.o"
+          clang-22 "${W64_AUDIT_FLAGS[@]}" -I"$SRC" -I"$SRC/dibdrv-lib" \
+            -c "$SRC/dibdrv-lib/dibdrv_driver_wasm64_adapter.c" \
+            -o "$RUNNER_TEMP/w64_audit/driver_adapter.o"
+          wasm-ld-22 -mwasm64 --no-entry --gc-sections --allow-undefined --export-memory \
+            -z stack-size=65536 --initial-memory=2621440 \
+            --export=kwfex_drv_dst_ptr --export=kwfex_drv_src_ptr \
+            --export=kwfex_drv_driver_ptr --export=kwfex_drv_driver_size \
+            --export=kwfex_drv_physdev_size --export=kwfex_drv_call_count \
+            --export=kwfex_drv_last_status \
+            --export=kwfex_drv_alpha_blend --export=kwfex_drv_bitblt --export=kwfex_drv_patblt \
+            --export=kwfex_drv_line_to --export=kwfex_drv_rectangle --export=kwfex_drv_composite_scene \
+            --export=kwfex_drv_composite_scene_lmm --export=kwfex_drv_lmm_commits --export=kwfex_drv_lmm_fault --export=kwfex_drv_lmm_step \
+            --export=kwfex_drv_test_mit_helpers \
+            --export=kwfex_drv_kdf1_req_ptr --export=kwfex_drv_dispatch_kdf1_lmm \
+            --export=kwfex_drv_capture_input_ptr --export=kwfex_drv_capture_output_ptr --export=kwfex_drv_capture_kdf1 --export=kwfex_drv_plan_single \
+            --export=kwfex_drv_stretchblt_mem0 --export=kwfex_drv_bitblt_overlap_lmm \
+            --export=kwfex_drv_physdev_mem0_addr --export=kwfex_drv_kpf1_req_ptr --export=kwfex_drv_build_kpf1_req \
+            "$RUNNER_TEMP/w64_audit/driver_adapter.o" "$RUNNER_TEMP/libwine_dibdrv_w64.a" \
+            -o "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm"
+          node --check "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs"
+          node --check "$SRC/dibdrv-lib/kdf1_wasm_link.mjs"
+          node --input-type=module -e 'const link = await import(process.argv[1]); link.compileKdf1WasmLink();' "$PWD/$SRC/dibdrv-lib/kdf1_wasm_link.mjs"
+          node --check "$SRC/dibdrv-lib/kdf1_linux_reader.mjs"
+          node --check "$SRC/dibdrv-lib/kdf1_linux_dispatch.mjs"
+          if grep -nE 'from "node:|require\(|process\.env|globalThis\.' "$SRC/dibdrv-lib/kdf1_linux_dispatch.mjs"; then
+            echo 'Linux driver dispatch must use injected dependencies' >&2
+            exit 1
+          fi
+          ! grep -qE 'from "node:|require\(|spawnSync|child_process' "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs"
+          # Fetch & SHA-256 verify C1 #116 (b34cfce7) LLVM auto-FastMem M1 vtable artifact (18390495011)
+          # to compose 100% compiled upstream Wine C: dib_driver 6/6 TUs -> KPF1 192B -> C1 i16x8 primitives.c!
+          mkdir -p "$RUNNER_TEMP/c1_m1_vtable"
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18390495011/zip" > "$RUNNER_TEMP/c1_m1_vtable.zip"
+          echo "969d0259bf4378a07b7d7e9845443a73d50c9c46259d60016d2c8d3a5f48f214  $RUNNER_TEMP/c1_m1_vtable.zip" | sha256sum -c -
+          python3 -m zipfile -e "$RUNNER_TEMP/c1_m1_vtable.zip" "$RUNNER_TEMP/c1_m1_vtable"
+          rm -f "$RUNNER_TEMP/c1_m1_vtable.zip"
+          C1_M1_WASM="$(find "$RUNNER_TEMP/c1_m1_vtable" -name 'wine-m1-vtable-auto-simd-up64-wp.wasm' | head -n 1)"
+          C1_M1_PROV="$(find "$RUNNER_TEMP/c1_m1_vtable" -name 'wine-m1-vtable-live-manifest.json' | head -n 1)"
+          test -f "$C1_M1_WASM" && test -f "$C1_M1_PROV"
+          echo "aa39f15cfeda418f0c336a1ca62dd00a122e2535a6ef0026ea1b2d254c5dba88  $C1_M1_WASM" | sha256sum -c -
+          jq -e '.c1CheckoutCommit == "cee84051176c054814dd71950525498fc7dfcd47"' "$C1_M1_PROV" >/dev/null
+          node --check "$SRC/dibdrv-lib/test_dibdrv_driver_wasm64.mjs"
+          node "$SRC/dibdrv-lib/test_dibdrv_driver_wasm64.mjs" \
+            "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm" \
+            "$OUT/kwfex_wine_dibdrv_full_prims_wasm64.wasm" \
+            "$OUT/kwfex_dibdrv_zc_up64_c2.wasm" \
+            "$SRC/dibdrv-lib/kwfex_dibdrv_12cb_contract_v1.json" \
+            "$RUNNER_TEMP/dibdrv_oracle_gcc" \
+            "$OUT/dibdrv-driver-wasm64.json" \
+            "$C1_M1_WASM" \
+            "$C1_M1_PROV"
+          # Count retained functions inside driver wasm64 via Node WebAssembly.Module metadata
+          node -e '
+            const fs = require("node:fs");
+            const b = fs.readFileSync(process.argv[1]);
+            const m = new WebAssembly.Module(b);
+            const imps = WebAssembly.Module.imports(m).filter(i => i.kind === "function");
+            const exps = WebAssembly.Module.exports(m).filter(e => e.kind === "function");
+            // Read wasm Function section (id=3) count directly (no old wabt table64 issue!)
+            let i = 8, fnCount = 0;
+            const uleb = () => { let v = 0, s = 0; while (true) { const x = b[i++]; v |= (x & 0x7f) << s; if (!(x & 0x80)) return v; s += 7; } };
+            while (i < b.length) { const id = b[i++], sz = uleb(); if (id === 3) { fnCount = uleb(); break; } i += sz; }
+            console.log(`DIBDRV_DRIVER_WASM64_FUNCS retained_funcs=${fnCount} exports=${exps.length} win32u_imports=${imps.length} bytes=${b.length}`);
+          ' "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm"
+
+          # M1.9: Record exact 12 remaining irreducible x86 Win32u reverse callbacks (down from 24!)
+          python3 - "$OUT/dibdrv-driver-wasm64.json" "$OUT/dibdrv-driver-import-classification.json" <<'PY'
+          import json, pathlib, sys
+          drv = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          imps = drv["importedWin32uCallbacks"]
+          out = {
+              "schema": "kwfex.dibdrv-driver-import-classification.v2",
+              "previous_imports": 24,
+              "implemented_in_adapter_mit": 5,
+              "implemented_in_adapter_lmm_read_fail_closed": 7,
+              "total_remaining_imports": len(imps),
+              "win32u_reverse_callback_count": len(imps),
+              "win32u_reverse_callbacks": imps,
+          }
+          pathlib.Path(sys.argv[2]).write_text(json.dumps(out, indent=2) + "\n")
+          print(f"DIBDRV_IMPORT_CLASS total={len(imps)} mit=0 lmm_read=0 win32u_cb={len(imps)} reduced_from=24")
+          PY
+
+          cp "$WINE/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
+          cp "$SRC/dibdrv-lib/build_dibdrv_lib.sh" "$SRC/dibdrv-lib/dibdrv_wasm_adapter.c" \
+             "$SRC/dibdrv-lib/dibdrv_full_prims_adapter.c" "$SRC/dibdrv-lib/dibdrv_full_prims_fastmem.c" \
+             "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" \
+             "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" \
+             "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h" \
+             "$SRC/dibdrv-lib/kdf1_wasm_link.mjs" "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs" "$SRC/dibdrv-lib/kdf1_linux_reader.mjs" \
+             "$SRC/dibdrv-lib/kdf1_linux_dispatch.mjs" \
+             "$SRC/dibdrv-lib/test_dibdrv_full_prims_parity.mjs" "$SRC/dibdrv-lib/test_dibdrv_full_prims_fastmem.mjs" \
+             "$SRC/dibdrv-lib/test_dibdrv_full_prims_wasm64.mjs" "$SRC/dibdrv-lib/bench_dibdrv_private_mem.mjs" \
+             "$SRC/dibdrv-lib/dibdrv_driver_wasm64_adapter.c" "$SRC/dibdrv-lib/test_dibdrv_driver_wasm64.mjs" \
+             "$SRC/dibdrv-lib/kwfex_dibdrv_12cb_contract_v1.json" \
+             "$SRC/dibdrv-lib/dibdrv_native_oracle.c" "$SRC/dibdrv-lib/config_native/config.h" "$OUT/"
+          (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+
+          # Package dedicated clean KPF1 live bundle for Z2 ABI 10 Linux M1 consumption (#8070)
+          BUNDLE="$RUNNER_TEMP/kpf1_live_bundle"
+          rm -rf "$BUNDLE" && mkdir -p "$BUNDLE"
+          cp "$OUT/kwfex_dibdrv_zc_up64_c2.wasm" "$BUNDLE/dibdrv_full_prims_zc_up64.wasm"
+          cp "$OUT/kwfex_dibdrv_zc_up32_c2.wasm" "$BUNDLE/dibdrv_full_prims_zc_up32.wasm"
+          cp "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" "$BUNDLE/"
+          cp "$OUT/dibdrv-zc-blend-provenance.json" "$BUNDLE/"
+          cp "$OUT/emit-report-dibdrv-zc-up64-c2.json" "$BUNDLE/"
+          cp "$OUT/emit-report-dibdrv-zc-up32-c2.json" "$BUNDLE/"
+          cp "$OUT/dibdrv-full-prims-fastmem.json" "$BUNDLE/"
+          cat > "$BUNDLE/PROVENANCE.json" <<'JSON'
+          {
+            "schema": "kwfex.h3-kpf1-live-bundle-provenance.v1",
+            "id": "M1-PROVENANCE-0101-1347",
+            "bundle": "kwfex-h3-dibdrv-kpf1-live-bundle",
+            "wasm_files": ["dibdrv_full_prims_zc_up64.wasm", "dibdrv_full_prims_zc_up32.wasm"],
+            "linked_object": "dibdrv_zc.o (dibdrv_full_prims_fastmem.c)",
+            "arithmetic_provenance": "h3_mem1_bridge_arithmetic",
+            "compiled_upstream_wine_primitives_c": false,
+            "note": "zc_solid_*, zc_copy_*, and zc_blend_8888_px are H3 mem1 bridge arithmetic (NOT compiled upstream Wine primitives.c). blend_32/555/565 use verbatim extracted Wine helpers. Compiled upstream Wine primitives.c -> mem1 zero-copy awaits C1 LLVM auto-FastMem lowering."
+          }
+          JSON
+          (cd "$BUNDLE" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+          ls -la "$BUNDLE"
+
+          # Package dedicated Phase 2 dib_driver wasm64 consumable bundle for Z2 ABI 10 Linux (#8107)
+          DRV_BUNDLE="$RUNNER_TEMP/driver_wasm64_bundle"
+          rm -rf "$DRV_BUNDLE" && mkdir -p "$DRV_BUNDLE"
+          cp "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm" "$DRV_BUNDLE/"
+          cp "$SRC/dibdrv-lib/kwfex_dibdrv_12cb_contract_v1.json" "$DRV_BUNDLE/"
+          cp "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h" "$DRV_BUNDLE/"
+          cp "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" "$DRV_BUNDLE/"
+          cp "$SRC/dibdrv-lib/kdf1_wasm_link.mjs" "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs" "$SRC/dibdrv-lib/kdf1_linux_reader.mjs" "$DRV_BUNDLE/"
+          cp "$SRC/dibdrv-lib/kdf1_linux_dispatch.mjs" "$DRV_BUNDLE/"
+          cp "$OUT/dibdrv-driver-wasm64.json" "$DRV_BUNDLE/"
+          cp "$OUT/dibdrv-driver-import-classification.json" "$DRV_BUNDLE/"
+          (cd "$DRV_BUNDLE" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+          ls -la "$DRV_BUNDLE"
+
+      - name: Upload reusable multi-TU libwine_dibdrv.a + Wasm artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-dibdrv-lib-${{ github.sha }}
+          path: ${{ runner.temp }}/dibdrv_out/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload dedicated KPF1 live bundle for Z2 ABI 10 Linux M1
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-h3-dibdrv-kpf1-live-bundle-${{ github.sha }}
+          path: ${{ runner.temp }}/kpf1_live_bundle/
+          retention-days: 14
+
+      - name: Upload dedicated Phase 2 dib_driver wasm64 bundle for Z2 ABI 10 Linux
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-h3-dibdrv-driver-wasm64-bundle-${{ github.sha }}
+          path: ${{ runner.temp }}/driver_wasm64_bundle/
+          retention-days: 14
+
+  proton-ge11-20-dibdrv-lib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - name: Install clang-22/lld-22/llvm-22/wabt/gcc/git/python3
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc git python3
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22
+
+      - name: Sparse-checkout GE-Proton11-20 pinned ValveSoftware/wine + patch repos + wasi-sysroot-25.0
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          GE_COMMIT="328521370a8b98e5771add055d36ce598b2e3f41"
+          WINE_COMMIT="1d4d61c60193012ae453001e4fe90708e13cbd49"
+          STAGING_COMMIT="6cc805ea57132eeaf44764e9213823c9b8d0d300"
+
+          WINE_DIR="$RUNNER_TEMP/ge_wine"
+          git clone --filter=blob:none --no-checkout https://github.com/ValveSoftware/wine.git "$WINE_DIR"
+          git -C "$WINE_DIR" sparse-checkout init --cone
+          git -C "$WINE_DIR" sparse-checkout set include dlls/win32u
+          git -C "$WINE_DIR" checkout --detach "$WINE_COMMIT"
+
+          GE_DIR="$RUNNER_TEMP/ge_proton"
+          git clone --filter=blob:none --no-checkout https://github.com/GloriousEggroll/proton-ge-custom.git "$GE_DIR"
+          git -C "$GE_DIR" sparse-checkout init --cone
+          git -C "$GE_DIR" sparse-checkout set patches
+          git -C "$GE_DIR" checkout --detach "$GE_COMMIT"
+
+          STAGING_DIR="$RUNNER_TEMP/ge_staging"
+          git clone --filter=blob:none --no-checkout https://github.com/wine-staging/wine-staging.git "$STAGING_DIR"
+          git -C "$STAGING_DIR" sparse-checkout init --cone
+          git -C "$STAGING_DIR" sparse-checkout set patches
+          git -C "$STAGING_DIR" checkout --detach "$STAGING_COMMIT"
+
+          curl -fsSL --max-time 120 \
+            "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sysroot-25.0.tar.gz" \
+            -o "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz"
+          echo "d09c62c18efcddffe4b2fdd8c5830109cc8e36130cdbc9acdc0bd1b204c942bb  $RUNNER_TEMP/wasi-sysroot-25.0.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/wasi-sysroot"
+          tar -xzf "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz" -C "$RUNNER_TEMP/wasi-sysroot" --strip-components=1
+          rm -f "$RUNNER_TEMP/wasi-sysroot-25.0.tar.gz"
+
+      - name: Audit GE-Proton/wine-staging patches, build libge_proton11_20_dibdrv.a + Wasm + native parity
+        timeout-minutes: 6
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SRC="thunk/wine/win32u-wasm"
+          OUT="$RUNNER_TEMP/ge_dibdrv_out"
+          WINE="$RUNNER_TEMP/ge_wine"
+          WINE_COMMIT="1d4d61c60193012ae453001e4fe90708e13cbd49"
+          mkdir -p "$OUT/license"
+
+          python3 "$SRC/dibdrv-lib/audit_ge_proton_patches.py" \
+            "$RUNNER_TEMP/ge_proton/patches" \
+            "$RUNNER_TEMP/ge_staging/patches" \
+            "$OUT/ge-proton-patch-audit.json"
+
+          # Overlay the 3 exact C1 #114 (18296263967) protonprep-patched files (dc.c, dibdrv.h, dib.c)
+          # BEFORE building so ALL 6/6 compiled TUs match C1's GE-Proton11-20 win32u.so 100% verbatim!
+          C1_ZIP="$RUNNER_TEMP/c1_source_overlay.zip"
+          C1_DIR="$RUNNER_TEMP/c1_source_overlay"
+          APPLIED_OVERLAY=0
+          if gh api "repos/wasys-dev/kwfex/actions/artifacts/18296263967/zip" > "$C1_ZIP" 2>"$RUNNER_TEMP/c1_dl.err"; then
+            mkdir -p "$C1_DIR"
+            python3 -m zipfile -e "$C1_ZIP" "$C1_DIR"
+            rm -f "$C1_ZIP"
+            for rel in "dlls/win32u/dibdrv/dc.c" "dlls/win32u/dibdrv/dibdrv.h" "dlls/win32u/dib.c"; do
+              c1_src="$C1_DIR/source-overlay/wine/$rel"
+              test -f "$c1_src"
+              cp "$c1_src" "$WINE/$rel"
+              echo "C1_OVERLAY_APPLIED $rel sha256=$(sha256sum "$WINE/$rel" | awk '{print $1}')"
+            done
+            APPLIED_OVERLAY=3
+          else
+            echo "C1_OVERLAY_DOWNLOAD_FAILED: $(cat "$RUNNER_TEMP/c1_dl.err")"
+            exit 1
+          fi
+
+          chmod +x "$SRC/dibdrv-lib/build_dibdrv_lib.sh"
+          SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasip1"
+          test -d "$SYS_INC" || SYS_INC="$RUNNER_TEMP/wasi-sysroot/include/wasm32-wasi"
+          WINE_SRC_DIR="$WINE" \
+          OUT_DIR="$OUT" \
+          WINE_COMMIT="$WINE_COMMIT" \
+          ARCHIVE_NAME="libge_proton11_20_dibdrv.a" \
+          WASM_NAME="kwfex_ge_proton11_20_win32u_dibdrv.wasm" \
+          SYSROOT_INC="$SYS_INC" \
+          CLANG="clang-22" LLVM_AR="llvm-ar-22" WASM_LD="wasm-ld-22" LLVM_NM="llvm-nm-22" \
+            "$SRC/dibdrv-lib/build_dibdrv_lib.sh"
+
+          # Matched native x86-64 GCC & Clang oracles from the EXACT SAME GE-Proton11-20 TUs!
+          NAT_INC=(-I"$SRC/dibdrv-lib/config_native" -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine" -I"$SRC")
+          NAT_SRC=("$WINE/dlls/win32u/dibdrv/primitives.c" "$WINE/dlls/win32u/dibdrv/objects.c" "$WINE/dlls/win32u/dib.c" "$SRC/dibdrv-lib/dibdrv_native_oracle.c")
+          NAT_FLAGS=(-std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -ffunction-sections -fdata-sections -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all)
+          gcc "${NAT_FLAGS[@]}" "${NAT_INC[@]}" "${NAT_SRC[@]}" -lm -o "$RUNNER_TEMP/ge_dibdrv_oracle_gcc"
+          clang-22 "${NAT_FLAGS[@]}" "${NAT_INC[@]}" "${NAT_SRC[@]}" -lm -o "$RUNNER_TEMP/ge_dibdrv_oracle_clang"
+
+          node "$SRC/dibdrv-lib/test_dibdrv_lib_parity.mjs" \
+            "$OUT/kwfex_ge_proton11_20_win32u_dibdrv.wasm" \
+            "$RUNNER_TEMP/ge_dibdrv_oracle_gcc" \
+            "$OUT/ge-dibdrv-parity-gcc.json" \
+            "$WINE_COMMIT"
+          node "$SRC/dibdrv-lib/test_dibdrv_lib_parity.mjs" \
+            "$OUT/kwfex_ge_proton11_20_win32u_dibdrv.wasm" \
+            "$RUNNER_TEMP/ge_dibdrv_oracle_clang" \
+            "$OUT/ge-dibdrv-parity-clang.json" \
+            "$WINE_COMMIT"
+          node "$SRC/dibdrv-lib/test_dibdrv_full_prims_parity.mjs" \
+            "$OUT/kwfex_ge_proton11_20_win32u_dibdrv_full_prims.wasm" \
+            "$RUNNER_TEMP/ge_dibdrv_oracle_gcc" \
+            "$OUT/ge-dibdrv-full-prims-parity.json"
+
+          # Confirm browser ES loaders remain clean
+          ! grep -qE 'from "node:|require\(|spawnSync|child_process' \
+            "$SRC/wine_win32u_wasm_host.mjs" "$SRC/wine_win32u_fastmem_host.mjs"
+          echo "GE_PROTON_BROWSER_ESM_CLEAN_OK=1"
+
+          # Verify wine_dib_guestva_boundary.h static asserts (64-bit guest VA preserved on wasm32!)
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -Wall -Wextra -Werror -ffreestanding \
+            -x c -c - -o /dev/null <<'CCHECK'
+          #include "thunk/wine/win32u-wasm/wine_dib_guestva_boundary.h"
+          uint64_t check_va(const kwfex_wine_dib_guest_info_v1 *d, int32_t x, int32_t y) {
+            return kwfex_wine_pixel_va_32(d, x, y);
+          }
+          CCHECK
+          python3 -m json.tool "$SRC/wine_dib_guestva_boundary.json" > /dev/null
+          echo "GUESTVA_BOUNDARY_SPEC_OK=1"
+
+          # Verify 7/7 exact file parity against C1 #114 (18296263967) after applying the 3 protonprep files!
+          python3 - "$WINE" "$C1_DIR" "$OUT/ge-proton-c1-reconciliation.json" "$APPLIED_OVERLAY" <<'PY'
+          import hashlib, json, pathlib, sys
+          wine_dir = pathlib.Path(sys.argv[1])
+          c1_dir = pathlib.Path(sys.argv[2])
+          out_json = pathlib.Path(sys.argv[3])
+          applied = int(sys.argv[4])
+          targets = [
+              "dlls/win32u/dibdrv/primitives.c",
+              "dlls/win32u/dibdrv/bitblt.c",
+              "dlls/win32u/dibdrv/dc.c",
+              "dlls/win32u/dibdrv/graphics.c",
+              "dlls/win32u/dibdrv/objects.c",
+              "dlls/win32u/dibdrv/dibdrv.h",
+              "dlls/win32u/dib.c",
+          ]
+          def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+          c1_files = list(c1_dir.rglob("*.c")) + list(c1_dir.rglob("*.h"))
+          matches, diffs, missing = [], [], []
+          for rel in targets:
+              wp = wine_dir / rel
+              wsha = sha(wp) if wp.exists() else None
+              found = [p for p in c1_files if str(p).endswith(rel)]
+              if not found:
+                  missing.append({"file": rel, "wine_sha256": wsha})
+              else:
+                  csha = sha(found[0])
+                  entry = {"file": rel, "wine_sha256": wsha, "c1_sha256": csha, "c1_path": str(found[0].relative_to(c1_dir))}
+                  if wsha == csha: matches.append(entry)
+                  else: diffs.append(entry)
+          rep = {
+              "schema": "kwfex.ge-proton11-20.c1-reconciliation.v1",
+              "c1_artifact_id": 18296263967,
+              "dibdrv_patches_applied": applied,
+              "overlaid_files": ["dlls/win32u/dibdrv/dc.c", "dlls/win32u/dibdrv/dibdrv.h", "dlls/win32u/dib.c"],
+              "status": "exact_match" if (len(matches) == len(targets) and not diffs and not missing) else "mismatch",
+              "exact_file_matches": matches,
+              "exact_file_diffs": diffs,
+              "missing": missing,
+          }
+          out_json.write_text(json.dumps(rep, indent=2) + "\n")
+          print(f"C1_RECONCILE_OK matches={len(matches)} diffs={len(diffs)} missing={len(missing)} overlaid={applied}")
+          if rep["status"] != "exact_match":
+              raise SystemExit(f"expected 7/7 exact match with C1 #114, got diffs={diffs} missing={missing}")
+          PY
+          rm -rf "$C1_DIR"
+
+          # GE-Proton11-20 6-TU wasm64 LP64 audit (verifies 144B/136B layout parity w/ Wine 11.0!)
+          GE_W64_INC="$RUNNER_TEMP/ge_wasm64_stubs"
+          mkdir -p "$GE_W64_INC/sys" "$RUNNER_TEMP/ge_w64_audit"
+          cat > "$GE_W64_INC/math.h" <<'H'
+          #pragma once
+          double fabs(double); float fabsf(float);
+          double floor(double); double ceil(double); double rint(double); double round(double);
+          double sqrt(double); double sin(double); double cos(double); double tan(double);
+          double atan2(double, double); double hypot(double, double); double pow(double, double);
+          #define M_PI 3.14159265358979323846
+          #define INFINITY (__builtin_inff())
+          #define NAN (__builtin_nanf(""))
+          H
+          cat > "$GE_W64_INC/stdlib.h" <<'H'
+          #pragma once
+          #include <stddef.h>
+          void *malloc(size_t); void *calloc(size_t, size_t); void *realloc(void *, size_t); void free(void *);
+          void abort(void); void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
+          long strtol(const char *, char **, int); unsigned long strtoul(const char *, char **, int);
+          int abs(int);
+          #define EXIT_FAILURE 1
+          #define EXIT_SUCCESS 0
+          H
+          cat > "$GE_W64_INC/string.h" <<'H'
+          #pragma once
+          #include <stddef.h>
+          void *memcpy(void *, const void *, size_t); void *memmove(void *, const void *, size_t);
+          void *memset(void *, int, size_t); int memcmp(const void *, const void *, size_t);
+          size_t strlen(const char *); int strcmp(const char *, const char *);
+          int strncmp(const char *, const char *, size_t);
+          char *strcpy(char *, const char *); char *strncpy(char *, const char *, size_t);
+          char *strcat(char *, const char *); char *strncat(char *, const char *, size_t);
+          char *strchr(const char *, int); char *strrchr(const char *, int); char *strstr(const char *, const char *);
+          H
+          cat > "$GE_W64_INC/stdio.h" <<'H'
+          #pragma once
+          #include <stdarg.h>
+          #include <stddef.h>
+          typedef struct _kwfex_file FILE;
+          int snprintf(char *, size_t, const char *, ...);
+          int vsnprintf(char *, size_t, const char *, va_list);
+          int sprintf(char *, const char *, ...);
+          H
+          cat > "$GE_W64_INC/assert.h" <<'H'
+          #pragma once
+          #define assert(expr) ((void)0)
+          H
+          cat > "$GE_W64_INC/errno.h" <<'H'
+          #pragma once
+          #define ENOMEM 12
+          #define EINVAL 22
+          H
+          cat > "$GE_W64_INC/ctype.h" <<'H'
+          #pragma once
+          int isdigit(int); int isalpha(int); int isalnum(int); int isxdigit(int);
+          int isspace(int); int isprint(int); int islower(int); int isupper(int);
+          int tolower(int); int toupper(int);
+          H
+          cat > "$GE_W64_INC/time.h" <<'H'
+          #pragma once
+          typedef long time_t;
+          struct timespec { time_t tv_sec; long tv_nsec; };
+          struct tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; };
+          H
+          cat > "$GE_W64_INC/sys/types.h" <<'H'
+          #pragma once
+          #include <stddef.h>
+          #include <stdint.h>
+          typedef long ssize_t;
+          typedef int64_t off_t;
+          H
+          cat > "$GE_W64_INC/pthread.h" <<'H'
+          #pragma once
+          typedef struct { int __opaque; } pthread_mutex_t;
+          #define PTHREAD_MUTEX_INITIALIZER { 0 }
+          int pthread_mutex_lock(pthread_mutex_t *);
+          int pthread_mutex_unlock(pthread_mutex_t *);
+          H
+          gcc -std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB \
+            "${NAT_INC[@]}" "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" \
+            -o "$RUNNER_TEMP/ge_lp64_gen"
+          "$RUNNER_TEMP/ge_lp64_gen" > "$RUNNER_TEMP/dibdrv_lp64_expected.h"
+          GE_W64_FLAGS=(--target=wasm64-unknown-unknown -std=gnu11 -O2 -ferror-limit=10 \
+            -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 \
+            -ffunction-sections -fdata-sections -mno-bulk-memory -mno-simd128 -mno-atomics \
+            -I"$RUNNER_TEMP" -I"$SRC/full-tu" -I"$SRC/full-tu/syscompat" -isystem "$GE_W64_INC" \
+            -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine")
+          clang-22 "${GE_W64_FLAGS[@]}" -DKWFEX_CHECK_WASM64_EXACT \
+            -c "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" -o "$RUNNER_TEMP/ge_w64_audit/abi_check.o"
+          # GE-Proton11-20 dc.c:321 calls window_surface_add_app_paint_rect (declared in GE's
+          # patched include/wine/gdi_driver.h, not in ValveSoftware/wine base header). Inject the
+          # exact 2 Proton declarations solely for GE-Proton's wasm64 TU audit (Wine 11.0 untouched!).
+          python3 - "$WINE/include/wine/gdi_driver.h" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          txt = p.read_text()
+          if "window_surface_add_app_paint_rect" not in txt:
+              anchor = "W32KAPI void window_surface_flush( struct window_surface *surface );"
+              if anchor not in txt:
+                  raise SystemExit("anchor window_surface_flush not found in gdi_driver.h")
+              extra = (
+                  anchor + "\n"
+                  "W32KAPI void window_surface_add_app_paint_rect( struct window_surface *surface, const RECT *rect );\n"
+                  "W32KAPI void window_surface_add_gdi_over_paint_rect( struct window_surface *surface, const RECT *rect );\n"
+                  "W32KAPI void window_surface_add_self_paint_rect( struct window_surface *surface, const RECT *rect );"
+              )
+              p.write_text(txt.replace(anchor, extra, 1))
+              print("GE_GDI_DRIVER_HEADER_SHIM=APPLIED (3 Proton decls)")
+          else:
+              print("GE_GDI_DRIVER_HEADER_SHIM=ALREADY_PRESENT")
+          PY
+          python3 - "$WINE/dlls/win32u/ntgdi_private.h" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          txt = p.read_text()
+          if "enum surface_gdi_source" not in txt:
+              old_decl = "extern void dibdrv_set_window_surface( DC *dc, struct window_surface *surface );"
+              if old_decl not in txt:
+                  raise SystemExit("anchor dibdrv_set_window_surface not found in ntgdi_private.h")
+              new_decl = (
+                  "enum surface_gdi_source { SURFACE_GDI_DEFAULT, SURFACE_GDI_OVER_CHILD, SURFACE_GDI_OVER_SELF };\n"
+                  "extern void dibdrv_set_window_surface( DC *dc, struct window_surface *surface, enum surface_gdi_source source );"
+              )
+              p.write_text(txt.replace(old_decl, new_decl, 1))
+              print("GE_NTGDI_PRIVATE_HEADER_SHIM=APPLIED (surface_gdi_source + dibdrv_set_window_surface)")
+          else:
+              print("GE_NTGDI_PRIVATE_HEADER_SHIM=ALREADY_PRESENT")
+          PY
+          : > "$RUNNER_TEMP/ge_w64_audit/results.tsv"
+          for rel in \
+            "dlls/win32u/dibdrv/primitives.c" \
+            "dlls/win32u/dibdrv/bitblt.c" \
+            "dlls/win32u/dibdrv/dc.c" \
+            "dlls/win32u/dibdrv/graphics.c" \
+            "dlls/win32u/dibdrv/objects.c" \
+            "dlls/win32u/dib.c"; do
+            base="$(basename "$rel" .c)"
+            obj="$RUNNER_TEMP/ge_w64_audit/${base}.o"
+            log="$RUNNER_TEMP/ge_w64_audit/${base}.err"
+            sha="$(sha256sum "$WINE/$rel" | awk '{print $1}')"
+            if clang-22 "${GE_W64_FLAGS[@]}" -c "$WINE/$rel" -o "$obj" 2>"$log"; then
+              llvm-nm-22 --defined-only -g "$obj" > "$RUNNER_TEMP/ge_w64_audit/${base}.def.txt"
+              sz="$(wc -c < "$obj" | tr -d ' ')"
+              printf "ok\t%s\t%s\t%s\t\n" "$rel" "$sha" "$sz" >> "$RUNNER_TEMP/ge_w64_audit/results.tsv"
+            else
+              ferr="$(grep -m1 'error:' "$log" || head -n 1 "$log" || true)"
+              printf "fail\t%s\t%s\t0\t%s\n" "$rel" "$sha" "$ferr" >> "$RUNNER_TEMP/ge_w64_audit/results.tsv"
+            fi
+          done
+          python3 - "$RUNNER_TEMP/ge_w64_audit" "$RUNNER_TEMP/dibdrv_lp64_expected.h" "$OUT/ge-dibdrv-wasm64-tu-audit.json" <<'PY'
+          import json, pathlib, re, sys
+          d = pathlib.Path(sys.argv[1])
+          hdr = pathlib.Path(sys.argv[2]).read_text()
+          m_pf = re.search(r"EXP_SIZEOF_PRIMITIVE_FUNCS\s+(\d+)", hdr)
+          m_di = re.search(r"EXP_SIZEOF_DIB_INFO\s+(\d+)", hdr)
+          pf_sz = int(m_pf.group(1)) if m_pf else -1
+          di_sz = int(m_di.group(1)) if m_di else -1
+          compiled, blocked = [], []
+          dib_driver_syms = set()
+          for line in (d / "results.tsv").read_text().splitlines():
+              st, rel, sha, sz, err = line.split("\t", 4)
+              base = pathlib.Path(rel).stem
+              if st == "ok":
+                  defs = [l.split()[-1] for l in (d / f"{base}.def.txt").read_text().splitlines() if l.strip()]
+                  dib_driver_syms.update(s for s in defs if "dibdrv" in s or "dib_driver" in s)
+                  compiled.append({"file": rel, "sha256": sha, "object_bytes": int(sz), "defined_count": len(defs)})
+              else:
+                  blocked.append({"file": rel, "sha256": sha, "first_error": err})
+          audit = {
+              "schema": "kwfex.ge-proton11-20.dibdrv-wasm64-tu-audit.v1",
+              "target": "wasm64-unknown-unknown",
+              "abi": "LP64 (-D_WIN64)",
+              "lp64_sizeof_primitive_funcs": pf_sz,
+              "lp64_sizeof_dib_info": di_sz,
+              "compiled_count": len(compiled),
+              "blocked_count": len(blocked),
+              "compiled": compiled,
+              "blocked": blocked,
+              "dib_driver_symbol_count": len(dib_driver_syms),
+          }
+          pathlib.Path(sys.argv[3]).write_text(json.dumps(audit, indent=2) + "\n")
+          b0 = f" blocker={blocked[0]['file']}:{blocked[0]['first_error']}" if blocked else ""
+          print(f"GE_WASM64_DIBDRV_TU_AUDIT compiled_tus={len(compiled)} blocked_tus={len(blocked)} dib_driver_syms={len(dib_driver_syms)} lp64_pf={pf_sz} lp64_dib={di_sz}{b0}")
+          PY
+
+          cp "$WINE/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
+          cp "$SRC/dibdrv-lib/build_dibdrv_lib.sh" "$SRC/dibdrv-lib/audit_ge_proton_patches.py" \
+             "$SRC/dibdrv-lib/dibdrv_wasm_adapter.c" "$SRC/dibdrv-lib/dibdrv_native_oracle.c" \
+             "$SRC/dibdrv-lib/config_native/config.h" \
+             "$SRC/wine_dib_guestva_boundary.h" "$SRC/wine_dib_guestva_boundary.json" "$OUT/"
+          (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+
+      - name: Upload GE-Proton11-20 win32u/dibdrv Wasm artifact (LGPL-2.1-or-later + MIT glue)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ge-proton11-20-win32u-dibdrv-wasm-${{ github.sha }}
+          path: ${{ runner.temp }}/ge_dibdrv_out/
+          retention-days: 14
+          if-no-files-found: warn
+
+  wine-win32u-inline-cd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Install clang-22/lld-22/wabt/gcc/python3
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc python3
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22
+          clang-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+          node -v
+
+      - name: Emit & verify Mode C + Mode D (8 variants, 2-slot MRU + shared) Wine 11.0 DIB Wasm via Z3 #115 (18299622906)
+        timeout-minutes: 6
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SRC="thunk/wine/win32u-wasm"
+          ICD="$SRC/inline-cd"
+          OUT="$RUNNER_TEMP/inline_cd_out"
+          WINE_SHA="db11d0fe6a169c457e23d007e20404643d067aa8"
+          mkdir -p "$RUNNER_TEMP/wine_src" "$RUNNER_TEMP/z3_inline" "$OUT/generated" "$OUT/license"
+
+          node --check "$ICD/build_raw_wine_guestva.mjs"
+          node --check "$ICD/test_wine_dib_inline_parity.mjs"
+
+          # 1. Fetch pinned Z3 #115 emitter artifact (18363321506, 256bc9ef: Z3_SIPHASH_FLAC_SOBEL_LTO_CHECK)
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18363321506/zip" > "$RUNNER_TEMP/z3_inline.zip"
+          echo "3e5aea50a040bbc598fa4d71869d7c7d6bb56ca88034bdff77dddcc4003e63e1  $RUNNER_TEMP/z3_inline.zip" | sha256sum -c -
+          python3 -m zipfile -e "$RUNNER_TEMP/z3_inline.zip" "$RUNNER_TEMP/z3_inline"
+          rm -f "$RUNNER_TEMP/z3_inline.zip"
+          Z3_DIR="$(dirname "$(find "$RUNNER_TEMP/z3_inline" -name guestva_inline_emitter.mjs | head -n 1)")"
+          echo "Z3_EMITTER_DIR=$Z3_DIR"
+          test -f "$Z3_DIR/guestva_inline_emitter.mjs"
+          test -f "$Z3_DIR/tlb_layout_v1.json"
+          test -f "$Z3_DIR/tlb_layout_up32_v1.json"
+
+          # 2. Fetch pinned Wine 11.0 primitives.c + COPYING.LIB and extract BOTH GuestVA-wrapped & unmodified native subsets (5 formats!)
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_SHA}/dlls/win32u/dibdrv/primitives.c" \
+            -o "$RUNNER_TEMP/wine_src/primitives.c"
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_SHA}/COPYING.LIB" \
+            -o "$RUNNER_TEMP/wine_src/COPYING.LIB"
+
+          # Prove GE-Proton11-20 (ValveSoftware/wine @ 1d4d61c6) primitives.c is BYTE-IDENTICAL to Wine 11.0 db11d0fe!
+          GE_WINE_SHA="1d4d61c60193012ae453001e4fe90708e13cbd49"
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/ValveSoftware/wine/${GE_WINE_SHA}/dlls/win32u/dibdrv/primitives.c" \
+            -o "$RUNNER_TEMP/wine_src/ge_primitives.c"
+          W11_PRIM_SHA="$(sha256sum "$RUNNER_TEMP/wine_src/primitives.c" | awk '{print $1}')"
+          GE_PRIM_SHA="$(sha256sum "$RUNNER_TEMP/wine_src/ge_primitives.c" | awk '{print $1}')"
+          test "$W11_PRIM_SHA" = "$GE_PRIM_SHA"
+          echo "GE_PROTON_PRIMITIVES_BYTE_IDENTICAL=1 sha256=$W11_PRIM_SHA"
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_SHA}/dlls/win32u/dibdrv/bitblt.c" \
+            -o "$RUNNER_TEMP/wine_src/bitblt.c"
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/ValveSoftware/wine/${GE_WINE_SHA}/dlls/win32u/dibdrv/bitblt.c" \
+            -o "$RUNNER_TEMP/wine_src/ge_bitblt.c"
+          test "$(sha256sum "$RUNNER_TEMP/wine_src/bitblt.c" | awk '{print $1}')" = "$(sha256sum "$RUNNER_TEMP/wine_src/ge_bitblt.c" | awk '{print $1}')"
+          echo "GE_PROTON_BITBLT_BYTE_IDENTICAL=1 sha256=$(sha256sum "$RUNNER_TEMP/wine_src/bitblt.c" | awk '{print $1}')"
+
+          python3 "$ICD/extract_wine_blend_guestva.py" \
+            "$RUNNER_TEMP/wine_src/primitives.c" \
+            "$RUNNER_TEMP/wine_src/COPYING.LIB" \
+            "$OUT/generated/wine_dib_blend_guestva.inc" \
+            "$OUT/inline-provenance.json"
+
+          python3 "$ICD/extract_wine_blend_guestva.py" \
+            "$RUNNER_TEMP/wine_src/primitives.c" \
+            "$RUNNER_TEMP/wine_src/COPYING.LIB" \
+            "$OUT/generated/wine_dib_blend_native.inc" \
+            "$OUT/oracle-provenance.json" --native
+
+          gcc -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I"$SRC" -I"$OUT/generated" \
+            "$ICD/native_inline_oracle.c" \
+            -lm -o "$RUNNER_TEMP/inline_oracle_gcc"
+          clang-22 -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I"$SRC" -I"$OUT/generated" \
+            "$ICD/native_inline_oracle.c" \
+            -lm -o "$RUNNER_TEMP/inline_oracle_clang"
+
+          # 3. Compile GuestVA-marked Wine unit (8888, 32, 24, 555, 16) -> raw memidx=1 Wasm -> 6 Z3 C/D variants
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 -Wall -Wextra -Werror \
+            -ffreestanding -fno-builtin -ffunction-sections -fdata-sections \
+            -mno-bulk-memory -mno-simd128 -mno-atomics \
+            -I"$SRC" -I"$OUT/generated" \
+            -c "$ICD/wine_dib_inline_unit.c" -o "$RUNNER_TEMP/wine_dib_inline_unit.o"
+
+          wasm-ld-22 --no-entry --gc-sections --allow-undefined --export-memory \
+            -z stack-size=65536 --initial-memory=524288 \
+            --export=kwfex_wbi_req_ptr \
+            --export=kwfex_wbi_rects_ptr \
+            --export=kwfex_wbi_max_rects \
+            --export=kwfex_wbi_abi_version \
+            --export=kwfex_wbi_call_count \
+            --export=kwfex_wbi_last_status \
+            --export=kwfex_wbi_reset \
+            --export=kwfex_wbi_dispatch_req \
+            --export=kwfex_wbi_dispatch_fmt_req \
+            --export=kwfex_wbi_dispatch_pal_req \
+            --export=kwfex_wbi_dispatch_pal4_req \
+            --export=kwfex_wbi_dispatch_solid_32 \
+            --export=kwfex_wbi_dispatch_copy_rect_32 \
+            "$RUNNER_TEMP/wine_dib_inline_unit.o" \
+            -o "$RUNNER_TEMP/wine_dib_clang.wasm"
+
+          node "$ICD/build_raw_wine_guestva.mjs" \
+            "$Z3_DIR/guestva_inline_emitter.mjs" \
+            "$RUNNER_TEMP/wine_dib_clang.wasm" \
+            "$OUT/wine_dib_raw.wasm"
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --out-c "$OUT/kwfex_wine_dib_mode_c.wasm" \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up64.wasm" \
+            --report "$OUT/emit-report-up64.json" \
+            --counters
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up64_mru.wasm" \
+            --report "$OUT/emit-report-up64-mru.json" \
+            --counters --hoist-mru --mru-read-slots 4
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up64_shared.wasm" \
+            --report "$OUT/emit-report-up64-shared.json" \
+            --counters
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_mode_d2_up64_shared_mru.wasm" \
+            --report "$OUT/emit-report-d2-up64-shared-mru.json" \
+            --counters --hoist-mru --mru-read-slots 2
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru.wasm" \
+            --report "$OUT/emit-report-up64-shared-mru.json" \
+            --counters --hoist-mru --mru-read-slots 4
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up32.wasm" \
+            --report "$OUT/emit-report-up32.json" \
+            --counters
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up32_shared.wasm" \
+            --report "$OUT/emit-report-up32-shared.json" \
+            --counters
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_mode_d2_up32_shared_mru.wasm" \
+            --report "$OUT/emit-report-d2-up32-shared-mru.json" \
+            --counters --hoist-mru --mru-read-slots 2
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up32_shared_mru.wasm" \
+            --report "$OUT/emit-report-up32-shared-mru.json" \
+            --counters --hoist-mru --mru-read-slots 4
+
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_c.wasm"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64.wasm"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64_mru.wasm"
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64_shared.wasm"
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d2_up64_shared_mru.wasm"
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru.wasm"
+          wasm-validate --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up32.wasm"
+          wasm-validate --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up32_shared.wasm"
+          wasm-validate --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d2_up32_shared_mru.wasm"
+          wasm-validate --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up32_shared_mru.wasm"
+          echo "INLINE_CD_WASM_VALIDATE_OK=1"
+
+          # 4. Verify 3-way parity across 5 formats x 8 variants (incl. combined shared+MRU, contiguous vs scattered noncontiguous 5-page DIBs!)
+          node "$ICD/test_wine_dib_inline_parity.mjs" \
+            "$OUT/kwfex_wine_dib_mode_c.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_mru.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared_mru.wasm" \
+            "$RUNNER_TEMP/inline_oracle_gcc" \
+            "$OUT/inline-cd-parity-gcc.json"
+
+          node "$ICD/test_wine_dib_inline_parity.mjs" \
+            "$OUT/kwfex_wine_dib_mode_c.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_mru.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared_mru.wasm" \
+            "$RUNNER_TEMP/inline_oracle_clang" \
+            "$OUT/inline-cd-parity-clang.json"
+
+          node "$ICD/test_wine_dib_inline_parity.mjs" \
+            "$OUT/kwfex_wine_dib_mode_c.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_mru.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared_mru.wasm" \
+            "$RUNNER_TEMP/inline_oracle_clang" \
+            "$OUT/inline-cd-parity-clang.json"
+
+          # 5. Companion clang-22 -O2 -msimd128 build: measure honestly how many v128 ops appear in raw & Mode D (C2-ready shared+MRU4)!
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 -Wall -Wextra -Werror \
+            -ffreestanding -fno-builtin -ffunction-sections -fdata-sections \
+            -mno-bulk-memory -msimd128 -mno-atomics \
+            -I"$SRC" -I"$OUT/generated" \
+            -c "$ICD/wine_dib_inline_unit.c" -o "$RUNNER_TEMP/wine_dib_inline_unit_simd.o"
+
+          wasm-ld-22 --no-entry --gc-sections --allow-undefined --export-memory \
+            -z stack-size=65536 --initial-memory=524288 \
+            --export=kwfex_wbi_req_ptr \
+            --export=kwfex_wbi_rects_ptr \
+            --export=kwfex_wbi_max_rects \
+            --export=kwfex_wbi_abi_version \
+            --export=kwfex_wbi_call_count \
+            --export=kwfex_wbi_last_status \
+            --export=kwfex_wbi_reset \
+            --export=kwfex_wbi_dispatch_req \
+            --export=kwfex_wbi_dispatch_fmt_req \
+            --export=kwfex_wbi_dispatch_pal_req \
+            --export=kwfex_wbi_dispatch_pal4_req \
+            --export=kwfex_wbi_dispatch_solid_32 \
+            --export=kwfex_wbi_dispatch_copy_rect_32 \
+            "$RUNNER_TEMP/wine_dib_inline_unit_simd.o" \
+            -o "$RUNNER_TEMP/wine_dib_clang_simd.wasm"
+
+          node "$ICD/build_raw_wine_guestva.mjs" \
+            "$Z3_DIR/guestva_inline_emitter.mjs" \
+            "$RUNNER_TEMP/wine_dib_clang_simd.wasm" \
+            "$OUT/wine_dib_raw_simd.wasm"
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw_simd.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-c "$OUT/kwfex_wine_dib_mode_c_simd.wasm" \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru_simd.wasm" \
+            --report "$OUT/emit-report-up64-shared-mru-simd.json" \
+            --counters --hoist-mru --mru-read-slots 4
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/wine_dib_raw_simd.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_mode_d_up32_shared_mru_simd.wasm" \
+            --report "$OUT/emit-report-up32-shared-mru-simd.json" \
+            --counters --hoist-mru --mru-read-slots 4
+
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_c_simd.wasm"
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru_simd.wasm"
+          wasm-validate --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up32_shared_mru_simd.wasm"
+
+          # wine_dib_raw_simd.wasm is Z3's pre-rewrite IR (imported raw memidx=0 before rewrite); inspect mode_c_simd (valid!) & raw (--no-check)!
+          wasm2wat --no-check --enable-memory64 --enable-multi-memory "$OUT/wine_dib_raw_simd.wasm" > "$RUNNER_TEMP/raw_simd.wat"
+          wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru_simd.wasm" > "$RUNNER_TEMP/d64_simd.wat"
+          python3 - "$RUNNER_TEMP/raw_simd.wat" "$RUNNER_TEMP/d64_simd.wat" "$OUT/emit-report-up64-shared-mru-simd.json" "$OUT/simd-op-audit.json" <<'PY'
+          import json, pathlib, re, sys
+          raw_wat = pathlib.Path(sys.argv[1]).read_text()
+          d64_wat = pathlib.Path(sys.argv[2]).read_text()
+          emit_rep = json.loads(pathlib.Path(sys.argv[3]).read_text())["d"]
+          def count_ops(wat):
+              return {
+                  "v128_any": len(re.findall(r"\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.", wat)),
+                  "v128_load": len(re.findall(r"\bv128\.load\w*", wat)),
+                  "v128_store": len(re.findall(r"\bv128\.store\w*", wat)),
+                  "v128_const": len(re.findall(r"\bv128\.const\b", wat)),
+              }
+          audit = {
+              "schema": "kwfex.wine-win32u-simd-audit.v1",
+              "flags": "-O2 -msimd128 -mno-bulk-memory -mno-atomics",
+              "raw_simd_wat": count_ops(raw_wat),
+              "d_up64_shared_mru_simd_wat": count_ops(d64_wat),
+              "z3_lowered_guestva": {
+                  "mem1LoadsLowered": emit_rep.get("mem1LoadsLowered"),
+                  "mem1StoresLowered": emit_rep.get("mem1StoresLowered"),
+                  "mem1SimdLoadsLowered": emit_rep.get("mem1SimdLoadsLowered"),
+                  "mem1SimdStoresLowered": emit_rep.get("mem1SimdStoresLowered"),
+                  "mem1SimdSubOpsLowered": emit_rep.get("mem1SimdSubOpsLowered"),
+              },
+              "raw_wasm_bytes": pathlib.Path("inline_cd_out/wine_dib_raw_simd.wasm").stat().st_size if pathlib.Path("inline_cd_out/wine_dib_raw_simd.wasm").exists() else None,
+              "note": "Honest measurement: __kwfex_gva_raw_* helper calls keep GuestVA memory accesses scalar unless direct memidx=1 loads/stores are emitted by C1 LLVM pass; private memory 0 ops (e.g., g_lookup_ctx memset) may auto-vectorize.",
+          }
+          pathlib.Path(sys.argv[4]).write_text(json.dumps(audit, indent=2) + "\n")
+          print("SIMD_OP_AUDIT " + json.dumps(audit["raw_simd_wat"]) + " d64=" + json.dumps(audit["d_up64_shared_mru_simd_wat"]) + " z3=" + json.dumps(audit["z3_lowered_guestva"]))
+          PY
+
+          # Verify full 18-case x 9-format parity on BOTH -msimd128 UP64 & UP32 shared+MRU4 binaries!
+          node "$ICD/test_wine_dib_inline_parity.mjs" \
+            "$OUT/kwfex_wine_dib_mode_c.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_mru.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru_simd.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared_mru_simd.wasm" \
+            "$RUNNER_TEMP/inline_oracle_gcc" \
+            "$OUT/inline-cd-parity-simd-gcc.json"
+
+          node "$ICD/test_wine_dib_inline_parity.mjs" \
+            "$OUT/kwfex_wine_dib_mode_c.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_mru.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru_simd.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared_mru_simd.wasm" \
+            "$RUNNER_TEMP/inline_oracle_clang" \
+            "$OUT/inline-cd-parity-simd-clang.json"
+
+          # Extract verbatim LGPL-2.1-or-later ROPS_WITHOUT_COPY macro from pinned Wine 11.0 primitives.c!
+          python3 - "$RUNNER_TEMP/wine_src/primitives.c" "$OUT/generated/wine_dib_rop_subset.inc" <<'PY'
+          import pathlib, re, sys
+          src = pathlib.Path(sys.argv[1]).read_text()
+          hdr = src[:src.index("*/") + 2]
+          assert "GNU Lesser General Public" in hdr
+          m = re.search(r"#define ROPS_WITHOUT_COPY\(.*?case R2_WHITE:[^\n]*", src, re.S)
+          assert m, "ROPS_WITHOUT_COPY macro not found in upstream primitives.c"
+          out = (
+              hdr + "\n\n/* Verbatim extract from wine-mirror/wine@db11d0fe dlls/win32u/dibdrv/primitives.c\n"
+              " * SPDX-License-Identifier: LGPL-2.1-or-later */\n" + m.group(0) + "\n"
+          )
+          pathlib.Path(sys.argv[2]).write_text(out)
+          print(f"EXTRACTED_WINE_ROP_SUBSET=1 bytes={len(out)}")
+          PY
+
+          # Extract verbatim LGPL-2.1-or-later convert_to_8888 (case 24, case 555 & case 565) pixel expressions from Wine 11.0 primitives.c!
+          python3 - "$RUNNER_TEMP/wine_src/primitives.c" "$OUT/generated/wine_dib_convert_subset.inc" <<'PY'
+          import pathlib, re, sys
+          src = pathlib.Path(sys.argv[1]).read_text()
+          hdr = src[:src.index("*/") + 2]
+          assert "GNU Lesser General Public" in hdr
+          m24 = re.search(r"\*dst_pixel\+\+ = (\(\(rgb\.rgbRed << 16\).*?);", src)
+          m555 = re.search(r"\*dst_pixel\+\+ = (\(\(src_val << 9\).*?\(\(src_val >> 2\) & 0x000007\));", src, re.S)
+          m565 = re.search(r"\*dst_pixel\+\+ = (\(\(\(src_val >> src->red_shift\)[^;]*?0x00fc00[^;]*?\(\(src_val >> src->blue_shift\)\s*>>\s*2\) & 0x000007\));", src, re.S)
+          assert m24 and m555 and m565, "convert_to_8888 case 24/555/565 expressions not found in upstream primitives.c"
+          e24 = m24.group(1)
+          e555 = m555.group(1)
+          e565 = m565.group(1)
+          out = (
+              hdr + "\n\n/* Verbatim convert_to_8888 pixel expressions from wine-mirror/wine@db11d0fe\n"
+              " * dlls/win32u/dibdrv/primitives.c (SPDX-License-Identifier: LGPL-2.1-or-later) */\n"
+              "static inline DWORD kwfex_wine_conv_24_to_8888_px(BYTE r, BYTE g, BYTE b) {\n"
+              "    RGBQUAD rgb = { b, g, r, 0 };\n"
+              f"    return {e24};\n"
+              "}\n"
+              "static inline DWORD kwfex_wine_conv_555_to_8888_px(DWORD src_val) {\n"
+              f"    return {e555};\n"
+              "}\n"
+              "static inline DWORD kwfex_wine_conv_565_to_8888_px(DWORD src_val, int r_shift, int g_shift, int b_shift) {\n"
+              "    struct { int red_shift, green_shift, blue_shift; } src_s = { r_shift, g_shift, b_shift }, *src = &src_s;\n"
+              f"    return {e565};\n"
+              "}\n"
+          )
+          pathlib.Path(sys.argv[2]).write_text(out)
+          print(f"EXTRACTED_WINE_CONVERT_SUBSET=1 bytes={len(out)}")
+          PY
+
+          # Extract verbatim LGPL-2.1-or-later convert_to_24 & convert_to_16 (case 32 funcs_8888) from Wine 11.0 primitives.c!
+          python3 - "$RUNNER_TEMP/wine_src/primitives.c" "$OUT/generated/wine_dib_rev_convert_subset.inc" <<'PY'
+          import pathlib, re, sys
+          src = pathlib.Path(sys.argv[1]).read_text()
+          hdr = src[:src.index("*/") + 2]
+          assert "GNU Lesser General Public" in hdr
+          m24 = re.search(
+              r"static void convert_to_24\(.*?if\(src->funcs == &funcs_8888\).*?src_val = \*src_pixel\+\+;\n(.*?)\n                \}\n                if\(pad_size\)",
+              src, re.S)
+          m16 = re.search(
+              r"static void convert_to_16\(.*?if\(src->funcs == &funcs_8888\).*?\*dst_pixel\+\+ = (rgb_to_pixel_masks\(dst, src_val >> 16, src_val >> 8, src_val\));",
+              src, re.S)
+          assert m24 and m16, "convert_to_24 / convert_to_16 case 32 funcs_8888 not found in upstream primitives.c"
+          out = (
+              hdr + "\n\n/* Verbatim convert_to_24 & convert_to_16 (case 32 funcs_8888) from\n"
+              " * wine-mirror/wine@db11d0fe dlls/win32u/dibdrv/primitives.c (SPDX-License-Identifier: LGPL-2.1-or-later) */\n"
+              "static inline void kwfex_wine_conv_8888_to_24_px(DWORD src_val, BYTE out_bgr[3]) {\n"
+              "    BYTE *dst_pixel = out_bgr;\n"
+              f"{m24.group(1)}\n"
+              "}\n"
+              "static inline WORD kwfex_wine_conv_8888_to_16_px(const dib_info *dst, DWORD src_val) {\n"
+              f"    return (WORD){m16.group(1)};\n"
+              "}\n"
+          )
+          pathlib.Path(sys.argv[2]).write_text(out)
+          print(f"EXTRACTED_WINE_REV_CONVERT_SUBSET=1 bytes={len(out)}")
+          PY
+
+          # Extract verbatim LGPL-2.1-or-later blend_subpixel (ClearType/RGB glyph mask) from Wine 11.0 primitives.c!
+          python3 - "$RUNNER_TEMP/wine_src/primitives.c" "$OUT/generated/wine_dib_text_subset.inc" <<'PY'
+          import pathlib, re, sys
+          src = pathlib.Path(sys.argv[1]).read_text()
+          hdr = src[:src.index("*/") + 2]
+          assert "GNU Lesser General Public" in hdr
+          m_bs = re.search(
+              r"return (blend_color\( r, text >> 16, \(BYTE\)\(alpha >> 16\) \) << 16 \|[^;]+);",
+              src, re.S)
+          assert m_bs, "blend_subpixel linear expression not found in upstream primitives.c"
+          out = (
+              hdr + "\n\n/* Verbatim blend_subpixel (gamma_ramp == NULL) expression from\n"
+              " * wine-mirror/wine@db11d0fe dlls/win32u/dibdrv/primitives.c (SPDX-License-Identifier: LGPL-2.1-or-later) */\n"
+              "static inline DWORD kwfex_wine_blend_subpixel_linear(BYTE r, BYTE g, BYTE b, DWORD text, DWORD alpha) {\n"
+              f"    return {m_bs.group(1)};\n"
+              "}\n"
+          )
+          pathlib.Path(sys.argv[2]).write_text(out)
+          print(f"EXTRACTED_WINE_TEXT_SUBSET=1 bytes={len(out)}")
+          PY
+
+          # Extract verbatim LGPL-2.1-or-later stretch_row_32 & shrink_row_32 (STRETCH_DELETESCANS) from Wine 11.0 primitives.c!
+          python3 - "$RUNNER_TEMP/wine_src/primitives.c" "$OUT/generated/wine_dib_stretch_subset.inc" <<'PY'
+          import pathlib, re, sys
+          src = pathlib.Path(sys.argv[1]).read_text()
+          hdr = src[:src.index("*/") + 2]
+          assert "GNU Lesser General Public" in hdr
+          m_st = re.search(r"static void stretch_row_32\(.*?if \(mode == STRETCH_DELETESCANS \|\| !keep_dst\)\s*\{\n(.*?)\n    \}\n    else", src, re.S)
+          m_sh = re.search(r"static void shrink_row_32\(.*?if \(mode == STRETCH_DELETESCANS\)\s*\{\n(.*?)\n    \}\n    else", src, re.S)
+          assert m_st and m_sh, "stretch_row_32 / shrink_row_32 STRETCH_DELETESCANS blocks not found in upstream primitives.c"
+          st_body, sh_body = m_st.group(1), m_sh.group(1)
+          out = (
+              hdr + "\n\n/* Verbatim stretch_row_32 & shrink_row_32 STRETCH_DELETESCANS bodies from\n"
+              " * wine-mirror/wine@db11d0fe dlls/win32u/dibdrv/primitives.c (SPDX-License-Identifier: LGPL-2.1-or-later)\n"
+              " * + Bresenham setup from bitblt.c lines 1166-1182 (m=0, n=0). */\n"
+              "struct kwfex_wine_stretch_params { int err_start, err_add_1, err_add_2; unsigned int length; int dst_inc, src_inc; };\n"
+              "static inline void kwfex_wine_init_stretch_params(int dst_len, int src_len, struct kwfex_wine_stretch_params *p, int *is_stretch) {\n"
+              "    p->dst_inc = 1; p->src_inc = 1;\n"
+              "    if (src_len > dst_len) {\n"
+              "        p->err_start = 3 * dst_len - 2 * src_len;\n"
+              "        p->err_add_1 = 2 * dst_len - 2 * src_len;\n"
+              "        p->err_add_2 = 2 * dst_len;\n"
+              "        p->length = (unsigned int)src_len;\n"
+              "        *is_stretch = 0;\n"
+              "    } else {\n"
+              "        p->err_start = 3 * src_len - 2 * dst_len;\n"
+              "        p->err_add_1 = 2 * src_len - 2 * dst_len;\n"
+              "        p->err_add_2 = 2 * src_len;\n"
+              "        p->length = (unsigned int)dst_len;\n"
+              "        *is_stretch = 1;\n"
+              "    }\n"
+              "}\n"
+              "static inline void kwfex_wine_stretch_row_32(DWORD *dst_ptr, const DWORD *src_ptr, const struct kwfex_wine_stretch_params *params) {\n"
+              "    int err = params->err_start; unsigned int width;\n"
+              f"{st_body}\n"
+              "}\n"
+              "static inline void kwfex_wine_shrink_row_32(DWORD *dst_ptr, const DWORD *src_ptr, const struct kwfex_wine_stretch_params *params) {\n"
+              "    int err = params->err_start; unsigned int width;\n"
+              f"{sh_body}\n"
+              "}\n"
+          )
+          pathlib.Path(sys.argv[2]).write_text(out)
+          print(f"EXTRACTED_WINE_STRETCH_SUBSET=1 bytes={len(out)}")
+          PY
+
+          # 6. Group F (Pure Private-Memory Wasm Ceiling, scalar -O2 & -O2 -msimd128, zero GuestVA wrappers!) + V8 Matrix Benchmark (C/D0/D2/D4/F)
+          node --check "$ICD/bench_matrix_v8.mjs"
+          for mode in scalar simd; do
+            SIMD_FLAG="-mno-simd128"
+            if [[ "$mode" == "simd" ]]; then SIMD_FLAG="-msimd128"; fi
+            clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-function \
+              -ffreestanding -fno-builtin -ffunction-sections -fdata-sections \
+              -mno-bulk-memory "$SIMD_FLAG" -mno-atomics \
+              -I"$SRC" -I"$OUT/generated" \
+              -c "$ICD/group_f_private_unit.c" -o "$RUNNER_TEMP/group_f_${mode}.o"
+            wasm-ld-22 --no-entry --gc-sections --export-memory \
+              -z stack-size=65536 --initial-memory=1048576 \
+              --export=kwfex_f_dst_ptr \
+              --export=kwfex_f_src_ptr \
+              --export=kwfex_f_blend_8888 \
+              --export=kwfex_f_solid_32 \
+              --export=kwfex_f_copy_rect_32 \
+              --export=kwfex_f_blend_32 \
+              --export=kwfex_f_rop_copy_32 \
+              --export=kwfex_f_convert_555_to_8888 \
+              --export=kwfex_f_convert_565_to_8888 \
+              --export=kwfex_f_convert_24_to_8888 \
+              --export=kwfex_f_convert_8888_to_24 \
+              --export=kwfex_f_convert_8888_to_565 \
+              --export=kwfex_f_draw_subpixel_glyph_8888 \
+              --export=kwfex_f_convert_1_to_8888 \
+              --export=kwfex_f_stretch_32 \
+              "$RUNNER_TEMP/group_f_${mode}.o" \
+              -o "$OUT/kwfex_wine_dib_group_f_${mode}.wasm"
+            wasm-validate "$OUT/kwfex_wine_dib_group_f_${mode}.wasm"
+          done
+          # Bulk-memory Group F ceiling (memory.copy) for apples-to-apples copy_rect_32 ablation!
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-function \
+            -ffreestanding -fno-builtin -ffunction-sections -fdata-sections \
+            -mbulk-memory -mno-simd128 -mno-atomics \
+            -I"$SRC" -I"$OUT/generated" \
+            -c "$ICD/group_f_private_unit.c" -o "$RUNNER_TEMP/group_f_bulk.o"
+          wasm-ld-22 --no-entry --gc-sections --export-memory \
+            -z stack-size=65536 --initial-memory=1048576 \
+            --export=kwfex_f_dst_ptr \
+            --export=kwfex_f_src_ptr \
+            --export=kwfex_f_blend_8888 \
+            --export=kwfex_f_solid_32 \
+            --export=kwfex_f_copy_rect_32 \
+            --export=kwfex_f_blend_32 \
+            --export=kwfex_f_rop_copy_32 \
+            --export=kwfex_f_convert_555_to_8888 \
+            --export=kwfex_f_convert_565_to_8888 \
+            --export=kwfex_f_convert_24_to_8888 \
+            --export=kwfex_f_convert_8888_to_24 \
+            --export=kwfex_f_convert_8888_to_565 \
+            --export=kwfex_f_draw_subpixel_glyph_8888 \
+            --export=kwfex_f_convert_1_to_8888 \
+            --export=kwfex_f_stretch_32 \
+            "$RUNNER_TEMP/group_f_bulk.o" \
+            -o "$OUT/kwfex_wine_dib_group_f_bulk.wasm"
+          wasm-validate "$OUT/kwfex_wine_dib_group_f_bulk.wasm"
+          wasm2wat "$OUT/kwfex_wine_dib_group_f_simd.wasm" > "$RUNNER_TEMP/group_f_simd.wat"
+          python3 - "$RUNNER_TEMP/group_f_simd.wat" "$OUT/group-f-simd-audit.json" <<'PY'
+          import collections, json, pathlib, re, sys
+          wat = pathlib.Path(sys.argv[1]).read_text()
+          all_v = re.findall(r"\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z0-9_]+", wat)
+          ops = {
+              "v128_any": len(all_v),
+              "v128_load": len(re.findall(r"\bv128\.load\w*", wat)),
+              "v128_store": len(re.findall(r"\bv128\.store\w*", wat)),
+              "v128_const": len(re.findall(r"\bv128\.const\b", wat)),
+              "top15": collections.Counter(all_v).most_common(15),
+          }
+          pathlib.Path(sys.argv[2]).write_text(json.dumps({"schema": "kwfex.group-f-simd-audit.v2", "ops": ops}, indent=2) + "\n")
+          print("GROUP_F_SIMD_AUDIT " + json.dumps(ops))
+          PY
+
+          # 6b. Group E (Hoisted Page-Chunked Inline FastMem, scalar & -msimd128, zero data segments on env.memory!)
+          python3 "$SRC/extract_wine_blend.py" \
+            "$RUNNER_TEMP/wine_src/primitives.c" \
+            "$RUNNER_TEMP/wine_src/COPYING.LIB" \
+            "$OUT/generated/wine_dib_blend_subset.inc" \
+            "$OUT/group-e-provenance.json"
+          # Emit field_masks verbatim as pure arithmetic (verified against upstream array values!)
+          # and force-inline rgb_to_pixel_masks so Group E has ZERO Data/DataCount/Start/__stack_pointer on env.memory!
+          python3 - "$OUT/generated/wine_dib_blend_subset.inc" <<'PY'
+          import pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          text = p.read_text()
+          m = re.search(r"static const (DWORD|BYTE|int|unsigned(?: int)?) field_masks\[[^\]]*\]\s*=\s*\{([^}]*)\};", text, re.S)
+          if m:
+              ty = m.group(1)
+              vals = [v.strip() for v in re.sub(r"/\*.*?\*/", "", m.group(2), flags=re.S).split(",") if v.strip()]
+              ints = [int(re.sub(r"[uUlL]+$", "", v), 0) for v in vals]
+              if ints == [(1 << i) - 1 for i in range(len(ints))] and len(ints) == 33:
+                  fn = (
+                      f"static inline __attribute__((always_inline)) {ty} kwfex_field_masks_fn(int idx) {{ "
+                      f"if (idx <= 0) return ({ty})0u; if (idx >= 32) return ({ty})0xffffffffu; return ({ty})((1u << idx) - 1u); }}"
+                  )
+              elif ints == [0] * len(ints):
+                  fn = f"static inline __attribute__((always_inline)) {ty} kwfex_field_masks_fn(int idx) {{ (void)idx; return ({ty})0u; }}"
+              else:
+                  print(f"UNEXPECTED_FIELD_MASKS ints={ints}")
+                  cases = " ".join(f"if (idx == {i}) return ({ty})({v});" for i, v in enumerate(vals))
+                  fn = f"static inline {ty} kwfex_field_masks_fn(int idx) {{ {cases} return 0; }}"
+              text = text[:m.start()] + fn + text[m.end():]
+              text = re.sub(r"\bfield_masks\[([^\]]+)\]", r"kwfex_field_masks_fn(\1)", text)
+              print(f"CONVERTED_FIELD_MASKS_TO_PURE_CODE count={len(vals)} exact_mask_formula={ints == [(1 << i) - 1 for i in range(len(ints))]}")
+          text, n_rpm = re.subn(r"\bstatic DWORD rgb_to_pixel_masks\(", "static inline __attribute__((always_inline)) DWORD rgb_to_pixel_masks(", text)
+          assert n_rpm == 1, f"expected 1 rgb_to_pixel_masks definition, got {n_rpm}"
+          p.write_text(text)
+          print("INLINED_RGB_TO_PIXEL_MASKS=1")
+          PY
+          for mode in scalar simd; do
+            SIMD_FLAG="-mno-simd128"
+            if [[ "$mode" == "simd" ]]; then SIMD_FLAG="-msimd128"; fi
+            clang-22 --target=wasm32-unknown-unknown -std=c11 -O2 -Wall -Wextra -Werror \
+              -ffreestanding -fno-builtin -ffunction-sections -fdata-sections -fno-jump-tables \
+              -mbulk-memory "$SIMD_FLAG" -matomics \
+              -I"$SRC" -I"$OUT/generated" \
+              -c "$ICD/group_e_hoisted_unit.c" -o "$RUNNER_TEMP/group_e_${mode}.o"
+            wasm-ld-22 --no-entry --import-memory --shared-memory --max-memory=16777216 \
+              --gc-sections --allow-undefined \
+              -z stack-size=0 --initial-memory=6291456 \
+              --export=kwfex_inline_layout_info \
+              --export=kwfex_e_blend_8888 \
+              --export=kwfex_e_solid_32 \
+              --export=kwfex_e_copy_rect_32 \
+              --export=kwfex_e_blend_32 \
+              --export=kwfex_e_blend_24 \
+              --export=kwfex_e_blend_555 \
+              --export=kwfex_e_blend_16 \
+              --export=kwfex_e_blend_pal8 \
+              --export=kwfex_e_blend_pal4 \
+              "$RUNNER_TEMP/group_e_${mode}.o" \
+              -o "$OUT/kwfex_wine_dib_group_e_${mode}.wasm"
+            wasm-validate --enable-threads "$OUT/kwfex_wine_dib_group_e_${mode}.wasm"
+            # Amendment V1.1 attestation (NO pipe+SIGPIPE!): ZERO Data/DataCount/Start AND ZERO global.set 0 on imported env.memory!
+            wasm-objdump -h "$OUT/kwfex_wine_dib_group_e_${mode}.wasm" > "$RUNNER_TEMP/group_e_${mode}.hdr"
+            cat "$RUNNER_TEMP/group_e_${mode}.hdr"
+            if grep -qE '^\s*(Data|DataCount|Start)\b' "$RUNNER_TEMP/group_e_${mode}.hdr"; then
+              echo "ERROR: Group E ($mode) contains forbidden Data/DataCount/Start section!" >&2
+              exit 1
+            fi
+            wasm2wat --enable-threads "$OUT/kwfex_wine_dib_group_e_${mode}.wasm" > "$RUNNER_TEMP/group_e_${mode}.wat"
+            if grep -q 'global\.set 0' "$RUNNER_TEMP/group_e_${mode}.wat"; then
+              echo "ERROR: Group E ($mode) writes global 0 (__stack_pointer)!" >&2
+              exit 1
+            fi
+            echo "GROUP_E_ZERO_DATA_AND_STACK_OK mode=$mode"
+          done
+          wasm2wat --enable-threads "$OUT/kwfex_wine_dib_group_e_simd.wasm" > "$RUNNER_TEMP/group_e_simd.wat"
+          python3 - "$RUNNER_TEMP/group_e_simd.wat" "$OUT/group-e-simd-audit.json" <<'PY'
+          import collections, json, pathlib, re, sys
+          wat = pathlib.Path(sys.argv[1]).read_text()
+          all_v = re.findall(r"\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z0-9_]+", wat)
+          ops = {"v128_any": len(all_v), "v128_load": len(re.findall(r"\bv128\.load\w*", wat)), "v128_store": len(re.findall(r"\bv128\.store\w*", wat)), "top15": collections.Counter(all_v).most_common(15)}
+          pathlib.Path(sys.argv[2]).write_text(json.dumps({"schema": "kwfex.group-e-simd-audit.v1", "ops": ops}, indent=2) + "\n")
+          print("GROUP_E_SIMD_AUDIT " + json.dumps(ops))
+          PY
+
+          node "$ICD/bench_matrix_v8.mjs" \
+            "$OUT/kwfex_wine_dib_mode_c.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d2_up64_shared_mru.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up64_shared_mru.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d2_up32_shared_mru.wasm" \
+            "$OUT/kwfex_wine_dib_mode_d_up32_shared_mru.wasm" \
+            "$OUT/kwfex_wine_dib_group_e_scalar.wasm" \
+            "$OUT/kwfex_wine_dib_group_e_simd.wasm" \
+            "$OUT/kwfex_wine_dib_group_f_scalar.wasm" \
+            "$OUT/kwfex_wine_dib_group_f_simd.wasm" \
+            "$RUNNER_TEMP/inline_oracle_gcc" \
+            "$OUT/bench-matrix-v8.json"
+
+          # Verify handwritten Group E copy_rect_32 lowered __builtin_memcpy -> memory.copy (pipe-free)!
+          grep -q 'memory\.copy' "$RUNNER_TEMP/group_e_scalar.wat"
+          echo "GROUP_E_BULK_MEMORY_COPY_OK=1"
+
+          # 6c. Zero-TLB-code Wine 11.0 Group E powered by Z3 #115 (18306502647, --emit-page-slice --counters matching C2 #118 ABI!)
+          node --check "$ICD/test_group_e_z3_wine.mjs"
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -mno-simd128 -mno-atomics -Wall -Wextra -Werror \
+            -I"$SRC" -I"$OUT/generated" \
+            -c "$ICD/group_e_z3_wine_unit.c" -o "$RUNNER_TEMP/group_e_z3_wine.o"
+          # Per-kernel SIMD aux: keeps blend_8888/blend_32 scalar-optimal while giving solid_32_v128, rop_copy_32_v128, blend_8888_v128, convert_{555,565}_to_8888_v128 v128 loops!
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -msimd128 -mno-atomics -Wall -Wextra -Werror -Wno-unused-function \
+            -I"$SRC" -I"$OUT/generated" \
+            -c "$ICD/group_e_z3_wine_simd_aux.c" -o "$RUNNER_TEMP/group_e_z3_wine_simd_aux.o"
+          wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_z3e_blend_8888 \
+            --export=kwfex_z3e_blend_8888_v128 \
+            --export=kwfex_z3e_blend_32 \
+            --export=kwfex_z3e_blend_32_v128 \
+            --export=kwfex_z3e_solid_32 \
+            --export=kwfex_z3e_solid_32_v128 \
+            --export=kwfex_z3e_copy_rect_32 \
+            --export=kwfex_z3e_rop_copy_32 \
+            --export=kwfex_z3e_rop_copy_32_v128 \
+            --export=kwfex_z3e_convert_555_to_8888 \
+            --export=kwfex_z3e_convert_555_to_8888_v128 \
+            --export=kwfex_z3e_convert_565_to_8888 \
+            --export=kwfex_z3e_convert_565_to_8888_v128 \
+            --export=kwfex_z3e_convert_16_to_8888 \
+            --export=kwfex_z3e_convert_24_to_8888 \
+            --export=kwfex_z3e_convert_24_to_8888_v128 \
+            --export=kwfex_z3e_convert_8888_to_24 \
+            --export=kwfex_z3e_convert_8888_to_24_v128 \
+            --export=kwfex_z3e_convert_8888_to_565 \
+            --export=kwfex_z3e_convert_8888_to_565_v128 \
+            --export=kwfex_z3e_draw_subpixel_glyph_8888 \
+            --export=kwfex_z3e_draw_subpixel_glyph_8888_v128 \
+            --export=kwfex_z3e_draw_gray_glyph_8888 \
+            --export=kwfex_z3e_draw_gray_glyph_8888_v128 \
+            --export=kwfex_z3e_rop_not_32_v128 \
+            --export=kwfex_z3e_stretch_32 \
+            "$RUNNER_TEMP/group_e_z3_wine.o" \
+            "$RUNNER_TEMP/group_e_z3_wine_simd_aux.o" \
+            -o "$RUNNER_TEMP/group_e_z3_wine_raw.wasm"
+          # Drop-in v128 live build (-DKWFEX_Z3E_V128_DROPIN=1): kwfex_z3e_blend_{8888,32} route straight to bit-exact v128!
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -mno-simd128 -mno-atomics -Wall -Wextra -Werror -DKWFEX_Z3E_V128_DROPIN=1 \
+            -I"$SRC" -I"$OUT/generated" \
+            -c "$ICD/group_e_z3_wine_unit.c" -o "$RUNNER_TEMP/group_e_z3_wine_v128.o"
+          wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_z3e_blend_8888 \
+            --export=kwfex_z3e_blend_32 \
+            --export=kwfex_z3e_solid_32 \
+            --export=kwfex_z3e_copy_rect_32 \
+            --export=kwfex_z3e_rop_copy_32_v128 \
+            --export=kwfex_z3e_convert_555_to_8888_v128 \
+            --export=kwfex_z3e_convert_565_to_8888_v128 \
+            --export=kwfex_z3e_convert_24_to_8888 \
+            "$RUNNER_TEMP/group_e_z3_wine_v128.o" \
+            "$RUNNER_TEMP/group_e_z3_wine_simd_aux.o" \
+            -o "$OUT/kwfex_wine_dib_z3e_v128_wp_raw.wasm"
+          # Single unified multi-op drop-in live ABI 10 module (ALL 11+ Wine 11.0 hot ops + memmove-safe overlap copy!)
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -mno-simd128 -mno-atomics -Wall -Wextra -Werror \
+            -c "$ICD/group_e_z3_wine_multi_exports.c" -o "$RUNNER_TEMP/group_e_z3_wine_multi_exports.o"
+          wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_z3e_blend_8888 \
+            --export=kwfex_z3e_blend_32 \
+            --export=kwfex_z3e_blend_555 \
+            --export=kwfex_z3e_blend_565 \
+            --export=kwfex_z3e_blend_24 \
+            --export=kwfex_z3e_solid_32 \
+            --export=kwfex_z3e_solid_rects_32 \
+            --export=kwfex_z3e_pattern_8x8_32 \
+            --export=kwfex_z3e_copy_rect_32 \
+            --export=kwfex_z3e_copy_rect_32_memmove \
+            --export=kwfex_z3e_transparent_blit_32 \
+            --export=kwfex_z3e_gradient_rect_32 \
+            --export=kwfex_z3e_mask_blit_32 \
+            --export=kwfex_z3e_bilinear_stretch_32 \
+            --export=kwfex_z3e_premul_alpha_32 \
+            --export=kwfex_z3e_convert_8_to_8888 \
+            --export=kwfex_z3e_flip_y_32 \
+            --export=kwfex_z3e_swap_rb_32 \
+            --export=kwfex_z3e_convert_4_to_8888 \
+            --export=kwfex_z3e_blend_const_alpha_32 \
+            --export=kwfex_z3e_color_matrix_32 \
+            --export=kwfex_z3e_porter_duff_32 \
+            --export=kwfex_z3e_rotate90_32 \
+            --export=kwfex_z3e_poly_span_fill_32 \
+            --export=kwfex_z3e_box_blur_3x3_32 \
+            --export=kwfex_z3e_alpha_mask_tint_32 \
+            --export=kwfex_z3e_preflight_rect_rw \
+            --export=kwfex_z3e_preflight_rect_write \
+            --export=kwfex_z3e_preflight_rect_read \
+            --export=kwfex_z3e_preflight_rect_rw3 \
+            --export=kwfex_z3e_stretch_blit_32 \
+            --export=kwfex_z3e_clipped_solid_32 \
+            --export=kwfex_z3e_clipped_copy_rect_32 \
+            --export=kwfex_z3e_clipped_blend_8888 \
+            --export=kwfex_z3e_clipped_blend_32 \
+            --export=kwfex_z3e_blend_stretch_8888 \
+            --export=kwfex_z3e_blend_stretch_32 \
+            --export=kwfex_z3e_transparent_stretch_32 \
+            --export=kwfex_z3e_rop3_blit_32 \
+            --export=kwfex_z3e_halftone_stretch_32 \
+            --export=kwfex_z3e_tile_pattern_32 \
+            --export=kwfex_z3e_batch_blend_8888 \
+            --export=kwfex_z3e_batch_copy_32 \
+            --export=kwfex_z3e_solid_16 \
+            --export=kwfex_z3e_copy_rect_16 \
+            --export=kwfex_z3e_solid_24 \
+            --export=kwfex_z3e_copy_rect_24 \
+            --export=kwfex_z3e_unpremul_alpha_32 \
+            --export=kwfex_z3e_batch_hline_32 \
+            --export=kwfex_z3e_text_aa_8_to_32 \
+            --export=kwfex_z3e_text_mono_1_to_32 \
+            --export=kwfex_z3e_text_lcd_subpixel_32 \
+            --export=kwfex_z3e_gradient_fill_rect_32 \
+            --export=kwfex_z3e_line_bresenham_32 \
+            --export=kwfex_z3e_roundrect_fill_32 \
+            --export=kwfex_z3e_blend_565_to_8888_32 \
+            --export=kwfex_z3e_stretch_565_to_8888_32 \
+            --export=kwfex_z3e_alpha_fill_rect_32 \
+            --export=kwfex_z3e_blit_colorkey_stretch_32 \
+            --export=kwfex_z3e_blit_8bpp_pal_to_32_stretch \
+            --export=kwfex_z3e_polygon_scanline_fill_32 \
+            --export=kwfex_z3e_ellipse_fill_32 \
+            --export=kwfex_z3e_blit_24bpp_to_32_stretch \
+            --export=kwfex_z3e_gaussian_blur5_32 \
+            --export=kwfex_z3e_bilinear_alpha_stretch_32 \
+            --export=kwfex_z3e_blit_16bpp_555_to_32_stretch \
+            --export=kwfex_z3e_blit_32_to_24bpp_convert \
+            --export=kwfex_z3e_radial_gradient_32 \
+            --export=kwfex_z3e_poly_bezier_stroke_32 \
+            --export=kwfex_z3e_blit_32_to_16bpp_555_convert \
+            --export=kwfex_z3e_gamma_lut_32 \
+            --export=kwfex_z3e_convolve_3x3_32 \
+            --export=kwfex_z3e_flood_fill_scanline_32 \
+            --export=kwfex_z3e_mask_blt_2src_32 \
+            --export=kwfex_z3e_nv12_to_xrgb8888_bt709 \
+            --export=kwfex_z3e_blit_32_to_luma8 \
+            --export=kwfex_z3e_desaturate_tint_32 \
+            --export=kwfex_z3e_yuy2_to_xrgb8888_bt709 \
+            --export=kwfex_z3e_hatch_brush_tile_32 \
+            --export=kwfex_z3e_draw_bevel_frame_32 \
+            --export=kwfex_z3e_blit_affine_nn_32 \
+            --export=kwfex_z3e_triangle_fill_flat_32 \
+            --export=kwfex_z3e_blit_bilinear_affine_32 \
+            --export=kwfex_z3e_blend_additive_32 \
+            --export=kwfex_z3e_blend_multiply_32 \
+            --export=kwfex_z3e_dibdrv_dispatch_batch_v2 \
+            --export=kwfex_z3e_rop2_32 \
+            --export=kwfex_z3e_rop_xor_32 \
+            --export=kwfex_z3e_rop_or_32 \
+            --export=kwfex_z3e_rop_and_32 \
+            --export=kwfex_z3e_rop_not_32 \
+            --export=kwfex_z3e_rop_copy_32_v128 \
+            --export=kwfex_z3e_stretch_32 \
+            --export=kwfex_z3e_convert_555_to_8888 \
+            --export=kwfex_z3e_convert_565_to_8888 \
+            --export=kwfex_z3e_convert_24_to_8888 \
+            --export=kwfex_z3e_convert_8888_to_24 \
+            --export=kwfex_z3e_convert_8888_to_565 \
+            --export=kwfex_z3e_draw_subpixel_glyph_8888 \
+            --export=kwfex_z3e_draw_gray_glyph_8888 \
+            --export=kwfex_z3e_convert_1_to_8888_v128 \
+            "$RUNNER_TEMP/group_e_z3_wine_v128.o" \
+            "$RUNNER_TEMP/group_e_z3_wine_simd_aux.o" \
+            "$RUNNER_TEMP/group_e_z3_wine_multi_exports.o" \
+            -o "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_raw.wasm"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$RUNNER_TEMP/group_e_z3_wine_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --emit-page-slice --counters --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_up64_shared.wasm" \
+            --report "$OUT/emit-report-z3e-up64-shared.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$RUNNER_TEMP/group_e_z3_wine_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --emit-page-slice --counters --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_up32_shared.wasm" \
+            --report "$OUT/emit-report-z3e-up32-shared.json"
+          # Additive write-probe pair (13 imports: kwfex_guestva.check_write -> C2 #118 kwfex_gva_check_write_v1!)
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$RUNNER_TEMP/group_e_z3_wine_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --emit-page-slice --emit-write-probe-import --counters --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_wp_up64_shared.wasm" \
+            --report "$OUT/emit-report-z3e-wp-up64-shared.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$RUNNER_TEMP/group_e_z3_wine_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --emit-page-slice --emit-write-probe-import --counters --backing-shared --backing-min-pages 96 --backing-max-pages 256 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_wp_up32_shared.wasm" \
+            --report "$OUT/emit-report-z3e-wp-up32-shared.json"
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up64_shared.wasm"
+          wasm-validate --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up32_shared.wasm"
+          wasm-validate --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_wp_up64_shared.wasm"
+          wasm-validate --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_wp_up32_shared.wasm"
+
+          # 6d. Real-kernel-compatible NON-SHARED C2 #118 live set (UP64 max=262144, UP32 max=65536, shared=false)
+          # PLUS raw marked inputs so any consumer can re-emit against arbitrary kernel env.memory limits!
+          cp "$OUT/wine_dib_raw.wasm" "$OUT/kwfex_wine_dib_guestva_raw.wasm"
+          cp "$RUNNER_TEMP/group_e_z3_wine_raw.wasm" "$OUT/kwfex_wine_dib_z3e_raw.wasm"
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --counters --mru-slots 0 --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_wine_dib_d0_up64_c2.wasm" \
+            --report "$OUT/emit-report-d0-up64-c2.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --counters --mru-slots 1 --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_wine_dib_d1_up64_c2.wasm" \
+            --report "$OUT/emit-report-d1-up64-c2.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --counters --mru-slots 2 --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_wine_dib_d2_up64_c2.wasm" \
+            --report "$OUT/emit-report-d2-up64-c2.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --counters --mru-slots 4 --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_wine_dib_d4_up64_c2.wasm" \
+            --report "$OUT/emit-report-d4-up64-c2.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_z3e_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --emit-page-slice --counters --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_up64_c2.wasm" \
+            --report "$OUT/emit-report-z3e-up64-c2.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_z3e_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_wp_up64_c2.wasm" \
+            --report "$OUT/emit-report-z3e-wp-up64-c2.json"
+          # Additive drop-in SIMD v128 live C2 binary (exact 13-import ABI matching z3e_wp_up64_c2.wasm!)
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_z3e_v128_wp_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_v128_wp_up64_c2.wasm" \
+            --report "$OUT/emit-report-z3e-v128-wp-up64-c2.json"
+          # Single unified multi-op drop-in live ABI 10 binary (41 Wine 11.0 ops, 16-page span coalescing + stats idx 8/9!)
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --max-span-pages=16 \
+            --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            --report "$OUT/emit-report-multi-z3e-v128-up64-c2.json"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --max-span-pages=16 \
+            --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 65536 \
+            --out-d "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            --report "$OUT/emit-report-multi-z3e-v128-up32-c2.json"
+          wasm-validate --enable-multi-memory "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm"
+          # Honest WAT SIMD audit directly on unified multi-op C2 binary (proves zero extract_lane/replace_lane scalarization!)
+          wasm2wat --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" > "$RUNNER_TEMP/multi_z3e_v128.wat"
+          python3 - "$RUNNER_TEMP/multi_z3e_v128.wat" "$OUT/multi-z3e-simd-audit.json" <<'PY'
+          import collections, json, pathlib, re, sys
+          wat = pathlib.Path(sys.argv[1]).read_text()
+          all_v = re.findall(r"\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z0-9_]+", wat)
+          cnt = collections.Counter(all_v)
+          ops = {
+              "v128_any": len(all_v),
+              "extract_lane": sum(v for k, v in cnt.items() if "extract_lane" in k),
+              "replace_lane": sum(v for k, v in cnt.items() if "replace_lane" in k),
+              "v128_load": sum(v for k, v in cnt.items() if k.startswith("v128.load")),
+              "v128_store": sum(v for k, v in cnt.items() if k.startswith("v128.store")),
+              "load32_zero": cnt.get("v128.load32_zero", 0),
+              "load8x8_u": cnt.get("v128.load8x8_u", 0),
+              "load16x4_u": cnt.get("v128.load16x4_u", 0),
+              "load64_zero": cnt.get("v128.load64_zero", 0),
+              "store64_lane": cnt.get("v128.store64_lane", 0),
+              "i16x8_mul": cnt.get("i16x8.mul", 0),
+              "u8x16_narrow": cnt.get("i8x16.narrow_i16x8_u", 0),
+              "i8x16_shuffle": cnt.get("i8x16.shuffle", 0),
+              "i8x16_swizzle": cnt.get("i8x16.swizzle", 0),
+              "v128_bitselect": cnt.get("v128.bitselect", 0),
+              "memory_copy": len(re.findall(r"\bmemory\.copy\b", wat)),
+              "memory_fill": len(re.findall(r"\bmemory\.fill\b", wat)),
+              "top15": cnt.most_common(15),
+          }
+          pathlib.Path(sys.argv[2]).write_text(json.dumps({"schema": "kwfex.multi-z3e-simd-audit.v1", "ops": ops}, indent=2) + "\n")
+          print("MULTI_Z3E_SIMD_AUDIT " + json.dumps(ops))
+          if ops["load8x8_u"] < 1 or ops["load16x4_u"] < 1 or ops["load32_zero"] < 1 or ops["store64_lane"] < 1 or ops["memory_copy"] < 1 or ops["memory_fill"] < 1:
+              raise SystemExit(f"expected v128.load8x8_u, load16x4_u, load32_zero, store64_lane, memory.copy and memory.fill in multi_z3e_v128: {ops}")
+          if ops["extract_lane"] != 0 or ops["replace_lane"] != 0:
+              exp_map = {m.group(2): m.group(1) for m in re.finditer(r'\(export "([^"]+)" \(func (\$[^\s)]+|\d+)\)\)', wat)}
+              for m in re.finditer(r'\(func\s+(\$[^\s)]+)\s+\(export "([^"]+)"\)', wat):
+                  exp_map[m.group(1)] = m.group(2)
+              culprits = []
+              cur_fn = None
+              cur_hdr = ""
+              cur_ext = 0
+              cur_rep = 0
+              for line in wat.splitlines():
+                  fm = re.match(r'\s*\(func\s+(\$\S+|\(;(\d+);\))', line)
+                  if fm:
+                      if cur_fn is not None and (cur_ext or cur_rep):
+                          culprits.append((cur_ext + cur_rep, exp_map.get(cur_fn, cur_fn), cur_ext, cur_rep, cur_hdr[:140]))
+                      cur_fn = fm.group(2) if fm.group(2) is not None else fm.group(1)
+                      cur_hdr = line.strip()
+                      cur_ext = 0
+                      cur_rep = 0
+                  else:
+                      if "extract_lane" in line:
+                          cur_ext += 1
+                      if "replace_lane" in line:
+                          cur_rep += 1
+              if cur_fn is not None and (cur_ext or cur_rep):
+                  culprits.append((cur_ext + cur_rep, exp_map.get(cur_fn, cur_fn), cur_ext, cur_rep, cur_hdr[:140]))
+              culprits.sort(reverse=True)
+              print("MULTI_Z3E_SIMD_AUDIT_CULPRITS " + json.dumps(culprits[:10]))
+              raise SystemExit(f"forbidden extract_lane/replace_lane in multi_z3e_v128: {ops}")
+          PY
+          # Build dedicated native GCC oracle from verbatim Wine 11.0 primitives.c blend_color + blend_subpixel!
+          cat > "$RUNNER_TEMP/wine_text_oracle.c" <<'C'
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          typedef uint8_t BYTE;
+          typedef uint16_t WORD;
+          typedef uint32_t DWORD;
+          typedef int32_t BOOL;
+          typedef int32_t LONG;
+          #define BI_RGB 0u
+          #define BI_BITFIELDS 3u
+          #define AC_SRC_ALPHA 1u
+          typedef struct { BYTE rgbBlue, rgbGreen, rgbRed, rgbReserved; } RGBQUAD;
+          typedef struct { LONG left, top, right, bottom; } RECT;
+          typedef struct { LONG x, y; } POINT;
+          typedef struct { BYTE BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; } BLENDFUNCTION;
+          typedef struct { void *ptr; } dib_bits_t;
+          typedef struct {
+            dib_bits_t bits; RECT rect; int32_t bit_count; int32_t stride; uint32_t compression;
+            int red_shift, green_shift, blue_shift, red_len, green_len, blue_len;
+            const RGBQUAD *color_table; int color_table_size;
+          } dib_info;
+          static inline int IsRectEmpty(const RECT *r) { return r->left >= r->right || r->top >= r->bottom; }
+          static inline const RGBQUAD *get_dib_color_table(const dib_info *d) { return d->color_table; }
+          static inline void memset_32(DWORD *start, DWORD val, DWORD size) { while (size--) *start++ = val; }
+          #define assert(cond) ((void)0)
+          #include "wine_dib_blend_native.inc"
+          #include "wine_dib_text_subset.inc"
+          int main(void) {
+            uint32_t mode = 0, text_px = 0; int32_t w = 0, h = 0;
+            if (fread(&mode, 4, 1, stdin) != 1 || fread(&w, 4, 1, stdin) != 1 ||
+                fread(&h, 4, 1, stdin) != 1 || fread(&text_px, 4, 1, stdin) != 1) return 2;
+            size_t npx = (size_t)w * (size_t)h;
+            uint32_t *dst = (uint32_t *)malloc(npx * 4u);
+            size_t mbytes = mode == 0u ? npx : npx * 4u;
+            uint8_t *mask = (uint8_t *)malloc(mbytes);
+            if (!dst || !mask) return 3;
+            if (fread(dst, 4, npx, stdin) != npx || fread(mask, 1, mbytes, stdin) != mbytes) return 4;
+            for (size_t i = 0; i < npx; ++i) {
+              uint32_t alpha = mode == 0u ? ((uint32_t)mask[i] * 0x00010101u) : ((const uint32_t *)mask)[i];
+              if (alpha == 0u) continue;
+              uint32_t dpx = dst[i];
+              dst[i] = kwfex_wine_blend_subpixel_linear((BYTE)(dpx >> 16), (BYTE)(dpx >> 8), (BYTE)dpx, text_px, alpha);
+            }
+            if (fwrite(dst, 4, npx, stdout) != npx) return 5;
+            free(dst); free(mask);
+            return 0;
+          }
+          C
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-function -I"$OUT/generated" \
+            "$RUNNER_TEMP/wine_text_oracle.c" -o "$RUNNER_TEMP/wine_text_oracle_gcc"
+          cat > "$RUNNER_TEMP/wine_rb_pal4_oracle.c" <<'C'
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          int main(void) {
+            uint32_t mode = 0; int32_t w = 0, h = 0, s_stride = 0;
+            if (fread(&mode, 4, 1, stdin) != 1 || fread(&w, 4, 1, stdin) != 1 ||
+                fread(&h, 4, 1, stdin) != 1 || fread(&s_stride, 4, 1, stdin) != 1) return 2;
+            size_t out_n = (size_t)w * (size_t)h;
+            uint32_t *dst = (uint32_t *)malloc(out_n * 4u);
+            if (!dst) return 3;
+            if (mode == 0u) {
+              /* swap_rb_32: BGRA32 <-> RGBA32 */
+              uint8_t *src = (uint8_t *)malloc((size_t)s_stride * (size_t)h);
+              if (!src) return 3;
+              if (fread(src, 1, (size_t)s_stride * (size_t)h, stdin) != (size_t)s_stride * (size_t)h) return 4;
+              for (int32_t y = 0; y < h; ++y) {
+                const uint32_t *sr = (const uint32_t *)(src + (size_t)y * (size_t)s_stride);
+                for (int32_t x = 0; x < w; ++x) {
+                  uint32_t p = sr[x];
+                  dst[(size_t)y * (size_t)w + (size_t)x] =
+                      ((p & 0x00ff0000u) >> 16) | ((p & 0x000000ffu) << 16) | (p & 0xff00ff00u);
+                }
+              }
+              free(src);
+            } else if (mode == 1u) {
+              /* convert_4_to_8888: 64B RGBQUAD pal + MSB-first 4bpp src, rgbReserved -> 0x00 */
+              uint32_t pal[16];
+              if (fread(pal, 4, 16, stdin) != 16) return 4;
+              for (int i = 0; i < 16; ++i) pal[i] &= 0x00ffffffu;
+              uint8_t *src = (uint8_t *)malloc((size_t)s_stride * (size_t)h);
+              if (!src) return 3;
+              if (fread(src, 1, (size_t)s_stride * (size_t)h, stdin) != (size_t)s_stride * (size_t)h) return 4;
+              for (int32_t y = 0; y < h; ++y) {
+                const uint8_t *sr = src + (size_t)y * (size_t)s_stride;
+                for (int32_t x = 0; x < w; ++x) {
+                  uint8_t b = sr[x >> 1];
+                  uint32_t idx = (x & 1) ? (b & 0xfu) : ((b >> 4) & 0xfu);
+                  dst[(size_t)y * (size_t)w + (size_t)x] = pal[idx];
+                }
+              }
+              free(src);
+            } else if (mode == 2u) {
+              /* blend_const_alpha_32: dst = ((s*sca + d*(255-sca) + 1) + ((... + 1) >> 8)) >> 8 */
+              uint32_t sca = (uint32_t)s_stride & 0xffu;
+              uint32_t ia = 255u - sca;
+              size_t n = out_n * 4u;
+              uint8_t *d = (uint8_t *)malloc(n);
+              uint8_t *s = (uint8_t *)malloc(n);
+              if (!d || !s) { free(d); free(s); free(dst); return 3; }
+              if (fread(d, 1, n, stdin) != n || fread(s, 1, n, stdin) != n) { free(d); free(s); free(dst); return 4; }
+              uint8_t *o = (uint8_t *)dst;
+              for (size_t i = 0; i < n; ++i) {
+                uint32_t t = (uint32_t)s[i] * sca + (uint32_t)d[i] * ia + 1u;
+                o[i] = (uint8_t)((t + (t >> 8)) >> 8);
+              }
+              free(d); free(s);
+            } else if (mode == 3u) {
+              /* color_matrix_32: 32B row-major int16_t[16] 8.8 fixed-point BGRA transform */
+              int16_t m[16];
+              if (fread(m, 2, 16, stdin) != 16) { free(dst); return 4; }
+              uint8_t *src = (uint8_t *)malloc((size_t)s_stride * (size_t)h);
+              if (!src) { free(dst); return 3; }
+              if (fread(src, 1, (size_t)s_stride * (size_t)h, stdin) != (size_t)s_stride * (size_t)h) { free(src); free(dst); return 4; }
+              for (int32_t y = 0; y < h; ++y) {
+                const uint32_t *sr = (const uint32_t *)(src + (size_t)y * (size_t)s_stride);
+                for (int32_t x = 0; x < w; ++x) {
+                  uint32_t p = sr[x];
+                  int32_t c[4] = { (int32_t)(p & 0xffu), (int32_t)((p >> 8) & 0xffu),
+                                   (int32_t)((p >> 16) & 0xffu), (int32_t)(p >> 24) };
+                  uint32_t op = 0;
+                  for (int r = 0; r < 4; ++r) {
+                    int32_t acc = (int32_t)m[r * 4 + 0] * c[0] + (int32_t)m[r * 4 + 1] * c[1] +
+                                  (int32_t)m[r * 4 + 2] * c[2] + (int32_t)m[r * 4 + 3] * c[3];
+                    int32_t v = acc >= 0 ? (acc >> 8) : -(((-acc) + 255) >> 8);
+                    if (v < 0) v = 0; else if (v > 255) v = 255;
+                    op |= ((uint32_t)v << (r * 8));
+                  }
+                  dst[(size_t)y * (size_t)w + (size_t)x] = op;
+                }
+              }
+              free(src);
+            } else if (mode == 4u) {
+              /* porter_duff_32: s_stride encodes mode (0..3) */
+              uint32_t pmode = (uint32_t)s_stride;
+              size_t n = out_n * 4u;
+              uint8_t *d = (uint8_t *)malloc(n);
+              uint8_t *s = (uint8_t *)malloc(n);
+              if (!d || !s) { free(d); free(s); free(dst); return 3; }
+              if (fread(d, 1, n, stdin) != n || fread(s, 1, n, stdin) != n) { free(d); free(s); free(dst); return 4; }
+              uint8_t *o = (uint8_t *)dst;
+              for (size_t i = 0; i < out_n; ++i) {
+                uint32_t sa = s[i * 4u + 3u], da = d[i * 4u + 3u];
+                for (size_t c = 0; c < 4u; ++c) {
+                  uint32_t sc = s[i * 4u + c], dc = d[i * 4u + c], oc, t;
+                  if (pmode == 0u) { t = dc * (255u - sa) + 1u; oc = sc + ((t + (t >> 8)) >> 8); }
+                  else if (pmode == 1u) { t = sc * (255u - da) + 1u; oc = dc + ((t + (t >> 8)) >> 8); }
+                  else if (pmode == 2u) { t = sc * da + 1u; oc = (t + (t >> 8)) >> 8; }
+                  else { t = sc * (255u - da) + 1u; oc = (t + (t >> 8)) >> 8; }
+                  o[i * 4u + c] = (uint8_t)(oc > 255u ? 255u : oc);
+                }
+              }
+              free(d); free(s);
+            } else if (mode == 5u || mode == 6u) {
+              /* rotate90_32: mode==5 CW, mode==6 CCW; src is w x h, dst is h x w */
+              int32_t cw = (mode == 5u) ? 1 : 0;
+              uint8_t *src = (uint8_t *)malloc((size_t)s_stride * (size_t)h);
+              if (!src) { free(dst); return 3; }
+              if (fread(src, 1, (size_t)s_stride * (size_t)h, stdin) != (size_t)s_stride * (size_t)h) { free(src); free(dst); return 4; }
+              for (int32_t y = 0; y < h; ++y) {
+                const uint32_t *sr = (const uint32_t *)(src + (size_t)y * (size_t)s_stride);
+                for (int32_t x = 0; x < w; ++x) {
+                  int32_t dy = cw ? x : (w - 1 - x);
+                  int32_t dx = cw ? (h - 1 - y) : y;
+                  dst[(size_t)dy * (size_t)h + (size_t)dx] = sr[x];
+                }
+              }
+              free(src);
+            } else if (mode == 7u) {
+              /* box_blur_3x3_32: exact (sum_9 + 4) / 9 clamp-to-edge RGBA box blur */
+              uint8_t *src = (uint8_t *)malloc((size_t)s_stride * (size_t)h);
+              if (!src) { free(dst); return 3; }
+              if (fread(src, 1, (size_t)s_stride * (size_t)h, stdin) != (size_t)s_stride * (size_t)h) { free(src); free(dst); return 4; }
+              uint8_t *o = (uint8_t *)dst;
+              for (int32_t y = 0; y < h; ++y) {
+                for (int32_t x = 0; x < w; ++x) {
+                  uint32_t s[4] = {0, 0, 0, 0};
+                  for (int32_t dy = -1; dy <= 1; ++dy) {
+                    int32_t sy = y + dy;
+                    if (sy < 0) sy = 0; else if (sy >= h) sy = h - 1;
+                    for (int32_t dx = -1; dx <= 1; ++dx) {
+                      int32_t sx = x + dx;
+                      if (sx < 0) sx = 0; else if (sx >= w) sx = w - 1;
+                      const uint8_t *p = src + (size_t)sy * (size_t)s_stride + (size_t)sx * 4u;
+                      for (int c = 0; c < 4; ++c) s[c] += p[c];
+                    }
+                  }
+                  uint8_t *dp = o + ((size_t)y * (size_t)w + (size_t)x) * 4u;
+                  for (int c = 0; c < 4; ++c) dp[c] = (uint8_t)((s[c] + 4u) / 9u);
+                }
+              }
+              free(src);
+            } else if (mode == 8u) {
+              /* alpha_mask_tint_32: s_stride encodes color_argb */
+              uint32_t color = (uint32_t)s_stride;
+              uint32_t ca = color >> 24;
+              uint32_t tint[4] = { color & 0xffu, (color >> 8) & 0xffu, (color >> 16) & 0xffu, 255u };
+              size_t n = out_n * 4u;
+              uint8_t *d = (uint8_t *)malloc(n);
+              uint8_t *m = (uint8_t *)malloc(out_n);
+              if (!d || !m) { free(d); free(m); free(dst); return 3; }
+              if (fread(d, 1, n, stdin) != n || fread(m, 1, out_n, stdin) != out_n) { free(d); free(m); free(dst); return 4; }
+              uint8_t *o = (uint8_t *)dst;
+              for (size_t i = 0; i < out_n; ++i) {
+                uint32_t ta = (uint32_t)m[i] * ca + 1u;
+                uint32_t a = (ta + (ta >> 8)) >> 8;
+                uint32_t ia = 255u - a;
+                for (size_t c = 0; c < 4u; ++c) {
+                  uint32_t t = tint[c] * a + (uint32_t)d[i * 4u + c] * ia + 1u;
+                  o[i * 4u + c] = (uint8_t)((t + (t >> 8)) >> 8);
+                }
+              }
+              free(d); free(m);
+            } else {
+              free(dst); return 6;
+            }
+            if (fwrite(dst, 4, out_n, stdout) != out_n) return 5;
+            free(dst);
+            return 0;
+          }
+          C
+          gcc -std=c11 -O2 -Wall -Wextra -Werror \
+            "$RUNNER_TEMP/wine_rb_pal4_oracle.c" -o "$RUNNER_TEMP/wine_rb_pal4_oracle_gcc"
+          node --check "$ICD/test_multi_z3e_v128_c2.mjs"
+          node "$ICD/test_multi_z3e_v128_c2.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$RUNNER_TEMP/inline_oracle_gcc" \
+            "$OUT/multi-z3e-v128-c2-report.json" \
+            "$RUNNER_TEMP/wine_text_oracle_gcc" \
+            "$RUNNER_TEMP/wine_rb_pal4_oracle_gcc"
+          node --check "$ICD/test_h3_text_gradient_parity.mjs"
+          node "$ICD/test_h3_text_gradient_parity.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-text-gradient-parity.json"
+          node --check "$ICD/test_h3_ui_565_parity.mjs"
+          node "$ICD/test_h3_ui_565_parity.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-ui-565-parity.json"
+          node --check "$ICD/test_h3_overlay_pal_poly_parity.mjs"
+          node "$ICD/test_h3_overlay_pal_poly_parity.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-overlay-pal-poly-parity.json"
+          node --check "$ICD/test_h3_80_exports_parity.mjs"
+          node "$ICD/test_h3_80_exports_parity.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-80-exports-parity.json"
+          node --check "$ICD/test_h3_84_exports_parity.mjs"
+          node "$ICD/test_h3_84_exports_parity.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-84-exports-parity.json"
+          node --check "$ICD/test_h3_88_exports_parity.mjs"
+          node "$ICD/test_h3_88_exports_parity.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-88-exports-parity.json"
+          node --check "$ICD/test_h3_92_exports_parity.mjs"
+          node "$ICD/test_h3_92_exports_parity.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-92-exports-parity.json"
+          node --check "$ICD/test_h3_96_exports_parity.mjs"
+          node "$ICD/test_h3_96_exports_parity.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-96-exports-parity.json"
+          node --check "$ICD/test_h3_100_exports_parity.mjs"
+          node "$ICD/test_h3_100_exports_parity.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-100-exports-parity.json"
+          node --check "$ICD/test_h3_wine_ui_hud_frame.mjs"
+          node "$ICD/test_h3_wine_ui_hud_frame.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-wine-ui-hud-frame.json"
+          node --check "$ICD/test_h3_upstream_dibdrv_differential.mjs"
+          node "$ICD/test_h3_upstream_dibdrv_differential.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$RUNNER_TEMP/inline_oracle_gcc" \
+            "$OUT/h3-upstream-dibdrv-differential.json"
+          gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c "$ICD/kwfex_wine_dibdrv_z3e_abi.h"
+          node --check "$ICD/test_h3_wine_real_app_gdi_abi.mjs"
+          node "$ICD/test_h3_wine_real_app_gdi_abi.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$ICD/wine_dibdrv_dispatch_manifest_v2.json" \
+            "$OUT/h3-wine-real-app-gdi-abi.json"
+          node --check "$ICD/test_h3_wine_stress_60fps_cow_resume.mjs"
+          node "$ICD/test_h3_wine_stress_60fps_cow_resume.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-wine-stress-60fps-cow-resume.json"
+          node --check "$ICD/test_h3_wine_desktop_640x480_batch_compare.mjs"
+          node "$ICD/test_h3_wine_desktop_640x480_batch_compare.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-wine-desktop-640x480-batch-compare.json"
+          node --check "$ICD/test_h3_wine_text_paragraph_batch.mjs"
+          node "$ICD/test_h3_wine_text_paragraph_batch.mjs" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_multi_z3e_v128_up32_c2.wasm" \
+            "$OUT/h3-wine-text-paragraph-batch.json"
+
+          # Standalone matched 4-arm AlphaBlend ablation (#7951): scalar (-mno-simd128) vs v128 (-msimd128), row vs flat!
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -mno-simd128 -mno-atomics -Wall -Wextra -Werror \
+            -c "$ICD/alphablend_4arm_scalar.c" -o "$RUNNER_TEMP/alphablend_4arm_scalar.o"
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
+            -msimd128 -mno-atomics -Wall -Wextra -Werror \
+            -c "$ICD/alphablend_4arm_simd.c" -o "$RUNNER_TEMP/alphablend_4arm_simd.o"
+          wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=ab_reset_counters \
+            --export=ab_get_span_lookups \
+            --export=ab_get_span_fetches \
+            --export=ab_get_last_can_flatten \
+            --export=ab_ranges_overlap \
+            --export=ab_can_flatten \
+            --export=ab_8888_arm_a_scalar_row \
+            --export=ab_8888_arm_b_scalar_flat \
+            --export=ab_8888_arm_c_simd_row \
+            --export=ab_8888_arm_d_simd_flat \
+            --export=ab_8888_arm_e_i32x4_flat \
+            --export=ab_32_arm_a_scalar_row \
+            --export=ab_32_arm_b_scalar_flat \
+            --export=ab_32_arm_c_simd_row \
+            --export=ab_32_arm_d_simd_flat \
+            --export=ab_32_arm_e_i32x4_flat \
+            "$RUNNER_TEMP/alphablend_4arm_scalar.o" \
+            "$RUNNER_TEMP/alphablend_4arm_simd.o" \
+            -o "$OUT/kwfex_alphablend_4arm_ablation_raw.wasm"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_alphablend_4arm_ablation_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_v1.json" \
+            --max-span-pages=16 \
+            --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 262144 \
+            --out-d "$OUT/kwfex_alphablend_4arm_ablation_up64_c2.wasm" \
+            --report "$OUT/emit-report-alphablend-4arm-up64-c2.json"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_alphablend_4arm_ablation_up64_c2.wasm"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_alphablend_4arm_ablation_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --max-span-pages=16 \
+            --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 65536 \
+            --out-d "$OUT/kwfex_alphablend_4arm_ablation_up32_c2.wasm" \
+            --report "$OUT/emit-report-alphablend-4arm-up32-c2.json"
+          wasm-validate --enable-multi-memory "$OUT/kwfex_alphablend_4arm_ablation_up32_c2.wasm"
+          wasm2wat --enable-memory64 --enable-multi-memory "$OUT/kwfex_alphablend_4arm_ablation_up64_c2.wasm" > "$RUNNER_TEMP/alphablend_4arm.wat"
+          wasm2wat --enable-multi-memory "$OUT/kwfex_alphablend_4arm_ablation_raw.wasm" > "$RUNNER_TEMP/alphablend_4arm_raw.wat"
+          AUDIT_RC=0
+          python3 - "$RUNNER_TEMP/alphablend_4arm.wat" "$RUNNER_TEMP/alphablend_4arm_raw.wat" "$OUT/alphablend-4arm-wat-audit.json" <<'PY' || AUDIT_RC=$?
+          import json, pathlib, re, sys
+          v_re = re.compile(r"\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.[a-z0-9_]+")
+          call_re = re.compile(r"\bcall\s+(\$\S+|\d+)\b")
+          def parse_wat(path):
+              wat = pathlib.Path(path).read_text()
+              exp_map = {m.group(2): m.group(1) for m in re.finditer(r'\(export "([^"]+)" \(func (\$[^\s)]+|\d+)\)\)', wat)}
+              for m in re.finditer(r'\(func\s+(\$[^\s)]+)\s+\(export "([^"]+)"\)', wat):
+                  exp_map[m.group(1)] = m.group(2)
+              per_fn = {}
+              cur_id = None
+              cur_lines = 0
+              cur_v128 = 0
+              cur_ext = 0
+              cur_rep = 0
+              cur_calls = []
+              cur_bk = {"i16x8": 0, "i32x4": 0, "load": 0, "store": 0, "shuffle": 0, "narrow": 0}
+              def flush():
+                  if cur_id is not None:
+                      name = exp_map.get(cur_id, cur_id)
+                      per_fn[name] = {
+                          "func_id": cur_id,
+                          "lines": cur_lines,
+                          "v128": cur_v128,
+                          "extract_lane": cur_ext,
+                          "replace_lane": cur_rep,
+                          "calls": sorted(set(cur_calls)),
+                          "bk": dict(cur_bk),
+                      }
+              for line in wat.splitlines():
+                  fm = re.match(r'\s*\(func\s+(\$\S+|\(;(\d+);\))', line)
+                  if fm:
+                      flush()
+                      cur_id = fm.group(2) if fm.group(2) is not None else fm.group(1)
+                      cur_lines = 1
+                      cur_v128 = cur_ext = cur_rep = 0
+                      cur_calls = []
+                      cur_bk = {"i16x8": 0, "i32x4": 0, "load": 0, "store": 0, "shuffle": 0, "narrow": 0}
+                  elif cur_id is not None:
+                      cur_lines += 1
+                      ops = v_re.findall(line)
+                      cur_v128 += len(ops)
+                      for op in ops:
+                          if op.startswith("i16x8."):
+                              cur_bk["i16x8"] += 1
+                          elif op.startswith("i32x4."):
+                              cur_bk["i32x4"] += 1
+                          elif op.startswith("v128.load"):
+                              cur_bk["load"] += 1
+                          elif op.startswith("v128.store"):
+                              cur_bk["store"] += 1
+                          elif op.startswith("i8x16.shuffle"):
+                              cur_bk["shuffle"] += 1
+                          if "narrow" in op:
+                              cur_bk["narrow"] += 1
+                      cur_ext += line.count("extract_lane")
+                      cur_rep += line.count("replace_lane")
+                      for cm in call_re.finditer(line):
+                          cur_calls.append(cm.group(1))
+              flush()
+              by_id = {v["func_id"]: v for v in per_fn.values()}
+              def trans_stats(fid, seen=None):
+                  if seen is None:
+                      seen = set()
+                  if fid in seen or fid not in by_id:
+                      return 0, {"i16x8": 0, "i32x4": 0, "load": 0, "store": 0, "shuffle": 0, "narrow": 0}
+                  seen.add(fid)
+                  v = by_id[fid]["v128"]
+                  tb = dict(by_id[fid]["bk"])
+                  for c in by_id[fid]["calls"]:
+                      cv, cb = trans_stats(c, seen)
+                      v += cv
+                      for bk_k, bk_v in cb.items():
+                          tb[bk_k] += bk_v
+                  return v, tb
+              for v in per_fn.values():
+                  vt, bt = trans_stats(v["func_id"])
+                  v["v128_trans"] = vt
+                  v["bk_trans"] = bt
+              return {
+                  "total_v128": len(v_re.findall(wat)),
+                  "total_extract_lane": sum(v["extract_lane"] for v in per_fn.values()),
+                  "total_replace_lane": sum(v["replace_lane"] for v in per_fn.values()),
+                  "per_fn": per_fn,
+                  "top_v128": sorted([(k, v["func_id"], v["lines"], v["v128"]) for k, v in per_fn.items() if v["v128"] > 0], key=lambda x: -x[3])[:12],
+              }
+          c2 = parse_wat(sys.argv[1])
+          raw = parse_wat(sys.argv[2])
+          scalar_arms = ["ab_8888_arm_a_scalar_row", "ab_8888_arm_b_scalar_flat", "ab_32_arm_a_scalar_row", "ab_32_arm_b_scalar_flat"]
+          u16_arms = ["ab_8888_arm_c_simd_row", "ab_8888_arm_d_simd_flat", "ab_32_arm_c_simd_row", "ab_32_arm_d_simd_flat"]
+          i32_arms = ["ab_8888_arm_e_i32x4_flat", "ab_32_arm_e_i32x4_flat"]
+          simd_arms = u16_arms + i32_arms
+          arms = {k: c2["per_fn"].get(k) for k in scalar_arms + simd_arms}
+          raw_arms = {k: (raw["per_fn"].get(k) or raw["per_fn"].get("$" + k)) for k in scalar_arms + simd_arms}
+          audit = {
+              "schema": "kwfex.alphablend-5arm-wat-audit.v1",
+              "total_v128": c2["total_v128"],
+              "total_extract_lane": c2["total_extract_lane"],
+              "total_replace_lane": c2["total_replace_lane"],
+              "raw_total_v128": raw["total_v128"],
+              "arms": arms,
+              "raw_arms": raw_arms,
+              "top_v128": c2["top_v128"],
+              "raw_top_v128": raw["top_v128"],
+          }
+          pathlib.Path(sys.argv[3]).write_text(json.dumps(audit, indent=2) + "\n")
+          print("ALPHABLEND_4ARM_WAT_AUDIT " + json.dumps(audit))
+          assert c2["total_extract_lane"] == 0 and c2["total_replace_lane"] == 0, f"extract/replace lane found: ext={c2['total_extract_lane']} rep={c2['total_replace_lane']}"
+          for k in scalar_arms:
+              assert arms[k] is not None and arms[k]["v128"] == 0 and arms[k]["v128_trans"] == 0, f"scalar arm {k} has v128 ops: {arms[k]}"
+          for k in u16_arms:
+              assert arms[k] is not None and arms[k]["v128_trans"] > 0 and arms[k]["bk_trans"]["i16x8"] > arms[k]["bk_trans"]["i32x4"], f"u16x8 arm {k} bad breakdown: {arms[k]}"
+              assert raw_arms[k] is not None and raw_arms[k]["v128"] > 0, f"raw simd arm {k} has zero v128 ops: {raw_arms[k]}"
+          for k in i32_arms:
+              assert arms[k] is not None and arms[k]["v128_trans"] > 0 and arms[k]["bk_trans"]["i32x4"] > arms[k]["bk_trans"]["i16x8"], f"i32x4 arm {k} bad breakdown: {arms[k]}"
+              assert raw_arms[k] is not None and raw_arms[k]["v128"] > 0, f"raw i32x4 arm {k} has zero v128 ops: {raw_arms[k]}"
+          PY
+          node --check "$ICD/test_h3_alphablend_4arm_ablation.mjs"
+          node "$ICD/test_h3_alphablend_4arm_ablation.mjs" \
+            "$OUT/kwfex_alphablend_4arm_ablation_up64_c2.wasm" \
+            "$OUT/kwfex_alphablend_4arm_ablation_up32_c2.wasm" \
+            "$RUNNER_TEMP/inline_oracle_gcc" \
+            "$OUT/h3-alphablend-4arm-ablation.json"
+          test "$AUDIT_RC" -eq 0
+
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_guestva_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --counters --backing-min-pages 46 --backing-max-pages 65536 \
+            --out-d "$OUT/kwfex_wine_dib_d0_up32_c2.wasm" \
+            --report "$OUT/emit-report-d0-up32-c2.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_z3e_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --emit-page-slice --counters --backing-min-pages 46 --backing-max-pages 65536 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_up32_c2.wasm" \
+            --report "$OUT/emit-report-z3e-up32-c2.json"
+          node "$Z3_DIR/guestva_inline_emitter.mjs" "$OUT/kwfex_wine_dib_z3e_raw.wasm" \
+            --tlb-layout "$Z3_DIR/tlb_layout_up32_v1.json" \
+            --emit-page-slice --emit-write-probe-import --counters --backing-min-pages 46 --backing-max-pages 65536 \
+            --out-d "$OUT/kwfex_wine_dib_z3e_wp_up32_c2.wasm" \
+            --report "$OUT/emit-report-z3e-wp-up32-c2.json"
+
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_d0_up64_c2.wasm"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_d1_up64_c2.wasm"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_d2_up64_c2.wasm"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_d4_up64_c2.wasm"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up64_c2.wasm"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_wp_up64_c2.wasm"
+          wasm-validate --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_v128_wp_up64_c2.wasm"
+          wasm-validate --enable-multi-memory "$OUT/kwfex_wine_dib_d0_up32_c2.wasm"
+          wasm-validate --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up32_c2.wasm"
+          wasm-validate --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_wp_up32_c2.wasm"
+
+          node --input-type=module - "$OUT" <<'JS'
+          import assert from "node:assert/strict";
+          import { readFileSync } from "node:fs";
+          const out = process.argv[2];
+          const stub = (withCheckWrite) => ({
+            tlb_r_base: () => 0n, tlb_w_base: () => 0n, tlb_valid: () => 0,
+            load_u8: () => 0, load_u16: () => 0, load_u32: () => 0, load_u64: () => 0n,
+            store_u8: () => 0, store_u16: () => 0, store_u32: () => 0, store_u64: () => 0,
+            last_status: () => 0,
+            ...(withCheckWrite ? { check_write: () => 0 } : {}),
+          });
+          const mem64 = new WebAssembly.Memory({ initial: 46n, maximum: 32768n, address: "i64", shared: false });
+          const mem32 = new WebAssembly.Memory({ initial: 46, maximum: 32768, shared: false });
+          for (const [f, mem, is64, wp] of [
+            ["kwfex_wine_dib_d0_up64_c2.wasm", mem64, true, false],
+            ["kwfex_wine_dib_z3e_up64_c2.wasm", mem64, true, false],
+            ["kwfex_wine_dib_z3e_wp_up64_c2.wasm", mem64, true, true],
+            ["kwfex_wine_dib_z3e_v128_wp_up64_c2.wasm", mem64, true, true],
+            ["kwfex_wine_dib_d0_up32_c2.wasm", mem32, false, false],
+            ["kwfex_wine_dib_z3e_up32_c2.wasm", mem32, false, false],
+            ["kwfex_wine_dib_z3e_wp_up32_c2.wasm", mem32, false, true],
+          ]) {
+            const mod = new WebAssembly.Module(readFileSync(`${out}/${f}`));
+            const fnImps = WebAssembly.Module.imports(mod).filter((i) => i.kind === "function");
+            assert.equal(fnImps.length, wp ? 13 : 12, `${f} fn import count`);
+            const inst = new WebAssembly.Instance(mod, { kwfex_guestva: stub(wp), kwfex_guestva_backing: { mem } });
+            assert.equal(inst.exports.kwfex_inline_layout_info(2), is64 ? 1 : 0, `${f} isMem64`);
+            assert.equal(inst.exports.kwfex_inline_layout_info(5), 0, `${f} backingShared=0`);
+            assert.equal(inst.exports.kwfex_inline_layout_info(10), wp ? 1 : 0, `${f} writeProbe`);
+            if (f.includes("v128_wp")) {
+              for (const sym of ["kwfex_z3e_blend_8888", "kwfex_z3e_blend_32", "kwfex_z3e_solid_32", "kwfex_z3e_copy_rect_32", "kwfex_inline_bind_tlb", "kwfex_inline_unbind_tlb", "kwfex_inline_stats", "kwfex_inline_reset_stats"]) {
+                assert.equal(typeof inst.exports[sym], "function", `${f} missing drop-in export ${sym}`);
+              }
+            }
+          }
+          console.log("C2_NON_SHARED_LIVE_SET_LINK_OK=1 count=7 mem64_max=32768 mem32_max=32768 v128_dropin=1");
+          JS
+
+          # 6e. Multi-size controlled Wine 11.0 ablation (4x2, 64x64, 256x256): C vs D0/D1/D2/D4 vs Z3E (incl. solid_32_v128 + rop_copy_32) vs E vs F ceiling!
+          node --check "$ICD/bench_multisize_wine.mjs"
+          node "$ICD/bench_multisize_wine.mjs" \
+            "$OUT/kwfex_wine_dib_mode_c.wasm" \
+            "$OUT/kwfex_wine_dib_d0_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_d1_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_d2_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_d4_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_z3e_up64_c2.wasm" \
+            "$OUT/kwfex_wine_dib_z3e_up32_c2.wasm" \
+            "$OUT/kwfex_wine_dib_group_e_scalar.wasm" \
+            "$OUT/kwfex_wine_dib_group_f_scalar.wasm" \
+            "$OUT/kwfex_wine_dib_group_f_simd.wasm" \
+            "$OUT/kwfex_wine_dib_group_f_bulk.wasm" \
+            "$OUT/multisize-wine-ablation.json"
+          # Log kwfex_z3e_solid_32 WAT excerpt (up64 vs up32) to diagnose any i32.wrap_i64 loop delta
+          wasm2wat --enable-threads --enable-memory64 --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up64_shared.wasm" > "$RUNNER_TEMP/z3e_up64.wat"
+          wasm2wat --enable-threads --enable-multi-memory "$OUT/kwfex_wine_dib_z3e_up32_shared.wasm" > "$RUNNER_TEMP/z3e_up32.wat"
+          echo "Z3E_SOLID32_WRAP_COUNTS up64=$(grep -c 'i32\.wrap_i64' "$RUNNER_TEMP/z3e_up64.wat" || true) up32=$(grep -c 'i32\.wrap_i64' "$RUNNER_TEMP/z3e_up32.wat" || true)"
+          node "$ICD/test_group_e_z3_wine.mjs" \
+            "$OUT/kwfex_wine_dib_z3e_up64_shared.wasm" \
+            "$OUT/kwfex_wine_dib_z3e_up32_shared.wasm" \
+            "$OUT/kwfex_wine_dib_group_e_scalar.wasm" \
+            "$OUT/kwfex_wine_dib_group_e_simd.wasm" \
+            "$RUNNER_TEMP/inline_oracle_gcc" \
+            "$OUT/group-e-z3-wine.json" \
+            "$OUT/kwfex_wine_dib_z3e_wp_up64_shared.wasm" \
+            "$OUT/kwfex_wine_dib_z3e_wp_up32_shared.wasm"
+
+          cp "$RUNNER_TEMP/wine_src/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
+          cp "$ICD/extract_wine_blend_guestva.py" "$ICD/wine_dib_inline_unit.c" \
+             "$ICD/native_inline_oracle.c" "$ICD/group_f_private_unit.c" \
+             "$ICD/group_e_hoisted_unit.c" "$ICD/group_e_z3_wine_unit.c" "$ICD/group_e_z3_wine_simd_aux.c" \
+             "$ICD/group_e_z3_wine_multi_exports.c" "$ICD/test_multi_z3e_v128_c2.mjs" \
+             "$ICD/test_h3_text_gradient_parity.mjs" \
+             "$ICD/test_h3_ui_565_parity.mjs" \
+             "$ICD/test_h3_overlay_pal_poly_parity.mjs" \
+             "$ICD/test_h3_80_exports_parity.mjs" \
+             "$ICD/test_h3_84_exports_parity.mjs" \
+             "$ICD/test_h3_88_exports_parity.mjs" \
+             "$ICD/test_h3_92_exports_parity.mjs" \
+             "$ICD/test_h3_96_exports_parity.mjs" \
+             "$ICD/test_h3_100_exports_parity.mjs" \
+             "$ICD/test_h3_wine_ui_hud_frame.mjs" \
+             "$ICD/test_h3_upstream_dibdrv_differential.mjs" \
+             "$ICD/kwfex_wine_dibdrv_z3e_abi.h" \
+             "$ICD/test_h3_wine_real_app_gdi_abi.mjs" \
+             "$ICD/test_h3_wine_stress_60fps_cow_resume.mjs" \
+             "$ICD/test_h3_wine_desktop_640x480_batch_compare.mjs" \
+             "$ICD/test_h3_wine_text_paragraph_batch.mjs" \
+             "$ICD/alphablend_4arm_common.h" \
+             "$ICD/alphablend_4arm_scalar.c" \
+             "$ICD/alphablend_4arm_simd.c" \
+             "$ICD/test_h3_alphablend_4arm_ablation.mjs" \
+             "$ICD/wine_dibdrv_dispatch_manifest_v2.json" \
+             "$ICD/kwfex_wine_dib_multi_z3e_exports.json" \
+             "$ICD/build_raw_wine_guestva.mjs" "$ICD/test_wine_dib_inline_parity.mjs" \
+             "$ICD/bench_matrix_v8.mjs" "$ICD/test_group_e_z3_wine.mjs" "$ICD/bench_multisize_wine.mjs" \
+             "$SRC/wine_dib_guestva_boundary.h" "$SRC/wine_dib_guestva_boundary.json" "$OUT/"
+          cp "$Z3_DIR/tlb_layout_v1.json" "$Z3_DIR/tlb_layout_up32_v1.json" "$OUT/"
+          (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload Wine 11 Mode C & D (inline paged FastMem) Wasm artifact (LGPL-2.1-or-later + MIT glue)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-win32u-inline-cd-${{ github.sha }}
+          path: ${{ runner.temp }}/inline_cd_out/
+          retention-days: 14
+          if-no-files-found: warn
+
+  wine-dibdrv-linux:
+    needs: wine-win32u-dibdrv-lib
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 31173cf7ab88610cb9273021af8331629428e78e
+          path: vendor/z2
+          sparse-checkout: test/wine-win32u-live
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/download-artifact@v4
+        with:
+          name: kwfex-h3-dibdrv-driver-wasm64-bundle-${{ github.sha }}
+          path: inputs/driver
+      - name: Pin the ABI 10 UP64 kernel and checked backing pixel module
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd inputs/driver && sha256sum -c SHA256SUMS)
+          download() {
+            local id=$1 digest=$2 file=$3 dest=$4
+            gh api "repos/wasys-dev/kwfex/actions/artifacts/$id/zip" > "$RUNNER_TEMP/$id.zip"
+            echo "$digest  $RUNNER_TEMP/$id.zip" | sha256sum -c -
+            unzip -p "$RUNNER_TEMP/$id.zip" "$file" > "$dest"
+            test -s "$dest"
+          }
+          download 18316168022 5c272275bcb4a0ac219362ea174418156c03ca4cce543a52e885e55d4327f052 \
+            candidate-kernel64.wasm inputs/kernel.wasm
+          download 18399273984 de74442aba151f4c132cb01b1f16654c128fd2fe5030c88fe4fca5ea16de0b6a \
+            wine-m1-vtable-auto-simd-up64-wp.wasm inputs/c1.wasm
+          echo 'b6f63660f885c236102b605b6563c44c59744d25454f4ec25cf7749b904c4a23  inputs/c1.wasm' | sha256sum -c -
+          download 18404200300 357d3b75aa786344b430d9b62e99f811634a2456ff896fcac54da417e38a95e1 \
+            wine-m1-vtable-auto-simd-up64-wp-multi.wasm inputs/c1-multi.wasm
+          echo '2aea3d355b5e133feb71d6b465e44a15c39c3a8da9be06290a0e2b303537861e  inputs/c1-multi.wasm' | sha256sum -c -
+          for file in kdf1_wasm_link.mjs kdf1_driver_host_bridge.mjs kdf1_linux_reader.mjs kdf1_linux_dispatch.mjs; do
+            cmp "inputs/driver/$file" "thunk/wine/win32u-wasm/dibdrv-lib/$file"
+          done
+      - name: Build x86-64 KDF1 caller and wire the ABI 10 host import
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fakeroot cpio
+          mkdir -p rootfs/dev evidence
+          gcc -static -no-pie -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-wasm/dibdrv-lib test/wine-driver-live/kdf1_init.c -o rootfs/init
+          (cd rootfs && fakeroot bash -euo pipefail -c '
+            mknod -m 600 dev/console c 5 1
+            find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+          ' > ../inputs/init.cpio)
+          python3 - <<'PY'
+          from pathlib import Path
+          kernel = Path("vendor/unkernel/js/core/kernel.ts")
+          source = kernel.read_text()
+          anchor = "\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n"
+          if source.count(anchor) != 1:
+              raise SystemExit("unexpected ABI 10 import table")
+          binding = """        imports.kwfex_fex = {
+                      dispatch: (...args: unknown[]) =>
+                          (globalThis as any).__kwfexFastmemHost.dispatch(this.exports, this.memory, ...args)
+                  };
+          """
+          kernel.write_text(source.replace(anchor, anchor + binding))
+          PY
+          sha256sum rootfs/init inputs/kernel.wasm inputs/c1.wasm inputs/c1-multi.wasm inputs/driver/*.wasm > evidence/inputs.sha256
+      - name: Require real Linux driver dispatch, COW isolation and shutdown
+        run: |
+          set -euo pipefail
+          for variant in c1 c1-multi c1-capture; do
+            image="$variant"
+            capture=0
+            log=evidence/kdf1.log
+            if [[ "$variant" == c1-multi ]]; then log=evidence/kdf1-multi.log; fi
+            if [[ "$variant" == c1-capture ]]; then
+              image=c1-multi
+              capture=1
+              log=evidence/kdf1-capture.log
+            fi
+            KDF1_CAPTURE="$capture" \
+            KDF1_DRIVER_WASM="$PWD/inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm" \
+            KDF1_C1_WASM="$PWD/inputs/$image.wasm" \
+            NODE_OPTIONS="--import=$PWD/test/wine-driver-live/kdf1_preload.mjs" \
+              timeout 240 node vendor/unkernel/js/cli.ts \
+                --kernel "$PWD/inputs/kernel.wasm" --cpus 1 \
+                --initrd "$PWD/inputs/init.cpio" --distro none --timeout 210 \
+                --append 'console=hvc0 rdinit=/init' </dev/null 2>&1 | tee "$log"
+            grep -F 'KDF1_LIVE_GUEST_PASS' "$log"
+            grep -F 'KDF1_LIVE_BLEND_CONST_PASS' "$log"
+            grep -F 'KDF1_LIVE_PATCOPY_PASS' "$log"
+            grep -F 'KDF1_LIVE_BLEND_PAIR_PASS' "$log"
+            grep -F 'KDF1_LIVE_SELF_COPY_PASS directions=2' "$log"
+            grep -F 'kernel exited: halt (code 0)' "$log"
+            python3 - "$log" "$image" "$capture" <<'PY'
+          import json, sys, hashlib
+          from pathlib import Path
+          expected_sha = hashlib.sha256(Path("inputs", sys.argv[2] + ".wasm").read_bytes()).hexdigest()
+          commits = []
+          writes = []
+          blend_writes = []
+          pair_writes = []
+          pair_faults = []
+          scrolls = []
+          offsets = []
+          blend = None
+          patcopy = None
+          pair = None
+          for line in Path(sys.argv[1]).read_text(errors="replace").splitlines():
+              if "KDF1_LIVE_BLEND_PASS " in line:
+                  assert blend is None
+                  blend = {k: int(v, 16) for k, v in (p.split("=") for p in line.split("KDF1_LIVE_BLEND_PASS ", 1)[1].split())}
+              if "KDF1_LIVE_PATCOPY_PASS " in line:
+                  assert patcopy is None
+                  patcopy = {k: int(v, 16) for k, v in (p.split("=") for p in line.split("KDF1_LIVE_PATCOPY_PASS ", 1)[1].split())}
+              if "KDF1_LIVE_BLEND_PAIR_PASS " in line:
+                  assert pair is None
+                  pair = {k: int(v, 16) for k, v in (p.split("=") for p in line.split("KDF1_LIVE_BLEND_PAIR_PASS ", 1)[1].split())}
+              if "KDF1_LIVE_SELF_COPY_DIRECTION_PASS " in line:
+                  scrolls.append({k: int(v, 0) for k, v in (p.split("=") for p in line.split("KDF1_LIVE_SELF_COPY_DIRECTION_PASS ", 1)[1].split())})
+              if "KDF1_LIVE_SOURCE_OFFSET_PASS " in line:
+                  offsets.append({k: int(v, 0) for k, v in (p.split("=") for p in line.split("KDF1_LIVE_SOURCE_OFFSET_PASS ", 1)[1].split())})
+              if "KDF1_LIVE_ERROR" in line:
+                  raise SystemExit(line)
+              if "KDF1_LIVE_COMMIT " in line:
+                  item = json.loads(line.split("KDF1_LIVE_COMMIT ", 1)[1])
+                  assert item["pixelProvider"] == "c1_llvm_auto_fastmem"
+                  assert item["captured"] == (sys.argv[3] == "1"), item
+                  if len(commits) != 6:
+                      assert item["batches"] == 1 and item.get("requestCount", 1) == 1
+                  else:
+                      assert len(commits) == 6 and item["requestCount"] == 2
+                      assert item["batches"] == 2 and item["pixelOps"] == [3, 3]
+                      assert item["pixelCalls"] == 1, item
+                  assert item["c1Sha256"] == expected_sha
+                  commits.append(item)
+              if "KDF1_LIVE_PF " in line:
+                  item = json.loads(line.split("KDF1_LIVE_PF ", 1)[1])
+                  if len(commits) == 1 and item["phase"] == "pixel" and item["access"] == "write":
+                      assert item["requestVa"] == commits[0]["requestVa"]
+                      writes.append(item["faultVa"])
+                  if len(commits) == 3 and item["phase"] == "pixel" and item["access"] == "write":
+                      assert item["requestVa"] == commits[2]["requestVa"]
+                      blend_writes.append(int(item["faultVa"], 16))
+                  if len(commits) == 6:
+                      pair_faults.append(item)
+                      if item["access"] == "write":
+                          assert item["phase"] == "pixel"
+                          pair_writes.append(item)
+                      else:
+                          assert item["phase"] in ("request", "pixel") and item["access"] == "read"
+          assert len(commits) == 15 and commits[0] == commits[1] and writes
+          assert all((c["dstWidth"], c["dstHeight"]) == (64, 64) for c in commits)
+          routes = [(c["driverOp"], c["pixelOps"], c["constAlpha"], c["alphaFormat"]) for c in commits]
+          assert routes[:7] == [(4, [2], None, None)] * 2 + [(2, [3], 128, 1)] * 2 + [(2, [3], 128, 0), (1, [1], None, None), (2, [3, 3], 128, 1)], routes
+          assert routes[7:13] == [(4, [2], None, None)] * 4 + [(2, [3], 128, 0)] * 2
+          assert routes[13:] == [(4, [2], None, None), (2, [3], 128, 0)]
+          assert len(scrolls) == 2 and not any(c.get("selfCopy") for c in commits[:7])
+          for delta, witness, commit in zip([4, -4], scrolls, commits[7:9], strict=True):
+              assert witness["changedBytes"] > 0 and witness["requestVa"] == int(commit["requestVa"], 16)
+              assert commit["selfCopy"] is True and commit["pixelCalls"] == 1
+              assert (commit["offsetX"], commit["offsetY"]) == (witness["dx"], witness["dy"]) == (delta, delta)
+          assert not any(c.get("sourceOffset") for c in commits[:9])
+          for delta, witness, commit in zip([(4, 4), (-4, -4), (4, -4), (-4, 4), (0, 0), (-4, -4)], offsets, commits[9:], strict=True):
+              assert witness["changed"] > 0 and commit["sourceOffset"] and not commit["selfCopy"]
+              assert commit["pixelCalls"] == 1
+              assert (commit["offsetX"], commit["offsetY"]) == (witness["dx"], witness["dy"]) == delta
+          assert [(w["srcWidth"], w["srcHeight"], w["srcStride"]) for w in offsets] == [(64, 64, 256)] * 4 + [(60, 61, 240), (56, 56, 224)]
+          for witness, commit in zip(offsets[4:], commits[13:], strict=True):
+              assert commit["sourceGeometry"] and all(commit[k] == witness[k] for k in ("srcWidth", "srcHeight", "srcStride"))
+          assert commits[2] == commits[3] and blend and blend_writes
+          assert int(commits[2]["requestVa"], 16) == blend["requestVa"]
+          assert blend["dstStart"] < blend["firstUnprivatizedPage"] < blend["dstEnd"]
+          assert all(blend["firstUnprivatizedPage"] <= va < blend["dstEnd"] for va in blend_writes)
+          assert patcopy and int(commits[5]["requestVa"], 16) == patcopy["requestVa"]
+          assert (patcopy["brushColorref"], patcopy["pixel"], patcopy["rop"]) == (0x0056a2e3, 0x00e3a256, 0x00f00021)
+          assert pair and int(commits[6]["requestVa"], 16) == pair["requestVa"] and pair_writes
+          assert all(f["requestVa"] == commits[6]["requestVa"] for f in pair_faults)
+          assert pair["firstPrivatePage"] + 4096 <= pair["secondFirstPage"] < pair["secondEnd"]
+          assert all(w["requestVa"] == commits[6]["requestVa"] and
+                     pair["secondFirstPage"] <= int(w["faultVa"], 16) < pair["secondEnd"] for w in pair_writes)
+          print("KDF1_LIVE_PIXEL_MODULE", sys.argv[2], expected_sha, "capture=" + sys.argv[3])
+          print("KDF1_LIVE_LINUX_PASS commits=15 self_scrolls=2 source_offsets=4 independent_surfaces=2 alpha_formats=0,1 patcopy=1 pair_late_faults=%d pixel_write_faults=%d blend_late_faults=%d halt=1" % (len(pair_writes), len(writes), len(blend_writes)))
+          PY
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wine-dibdrv-linux-${{ github.sha }}
+          path: evidence/
+          retention-days: 14

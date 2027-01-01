@@ -1,0 +1,127 @@
+{
+  "schema": "kwfex.dibdrv-12cb-reverse-thunk-contract.v1",
+  "target": "wasm64-unknown-unknown",
+  "abi": "LP64 (-D_WIN64, sizeof(void*)==sizeof(long)==8)",
+  "wine_commit": "db11d0fe6a169c457e23d007e20404643d067aa8",
+  "wine_tus_compiled": "6/6 (primitives.c, bitblt.c, dc.c, graphics.c, objects.c, dib.c)",
+  "ge_proton_note": "GE-Proton11-20 is reported strictly separately (5/6 TUs; blocker dc.c:321 window_surface_add_app_paint_rect; LP64 144B/136B matches Wine 11.0)",
+  "hot_path_summary": "0 of 12 callbacks are invoked by AlphaBlend, StretchBlt/BitBlt, PatBlt, Rectangle, or LineTo (trapHits=0)",
+  "hybrid_mm_classes": [
+    "private_mem0_opaque",
+    "shared_linux_mm_direct_rw",
+    "shared_linux_mm_readonly_desc",
+    "x86_handle_table_reverse_cb",
+    "x86_region_allocator_reverse_cb",
+    "x86_font_rasterizer_reverse_cb"
+  ],
+  "callbacks": [
+    {
+      "name": "env.GDI_GetObjPtr",
+      "wasm64_sig": "(i64, i32) -> i64",
+      "x86_64_lp64_c_sig": "void *GDI_GetObjPtr(HGDIOBJ handle, DWORD type)",
+      "pointer_ownership": "x86_win32u_owns_handle_table; returned object pointer MUST NOT escape mem0",
+      "hybrid_mm_class": "x86_handle_table_reverse_cb",
+      "hot_path_tier": "obj_lookup_only",
+      "m1_m2_takeover_impact": "Cold for M1 solid/copy/blend (physdev already holds dib_info); needed only for uncached DC/region object derefs"
+    },
+    {
+      "name": "env.GDI_ReleaseObj",
+      "wasm64_sig": "(i64) -> ()",
+      "x86_64_lp64_c_sig": "void GDI_ReleaseObj(HGDIOBJ handle)",
+      "pointer_ownership": "x86_win32u_owns_handle_table_lock",
+      "hybrid_mm_class": "x86_handle_table_reverse_cb",
+      "hot_path_tier": "obj_lookup_only",
+      "m1_m2_takeover_impact": "Paired unlock for GDI_GetObjPtr; 0 hits on M1 hot path"
+    },
+    {
+      "name": "env.NtGdiCombineRgn",
+      "wasm64_sig": "(i64, i64, i64, i32) -> i32",
+      "x86_64_lp64_c_sig": "INT NtGdiCombineRgn(HRGN dest, HRGN src1, HRGN src2, INT mode)",
+      "pointer_ownership": "x86_win32u_owns_hrgn_arena",
+      "hybrid_mm_class": "x86_region_allocator_reverse_cb",
+      "hot_path_tier": "cold_region_or_path_only",
+      "m1_m2_takeover_impact": "Needed only for complex clip-region boolean ops (wide pens / RoundRect / Ellipse)"
+    },
+    {
+      "name": "env.NtGdiCreateEllipticRgn",
+      "wasm64_sig": "(i32, i32, i32, i32) -> i64",
+      "x86_64_lp64_c_sig": "HRGN NtGdiCreateEllipticRgn(INT left, INT top, INT right, INT bottom)",
+      "pointer_ownership": "x86_win32u_owns_hrgn_arena",
+      "hybrid_mm_class": "x86_region_allocator_reverse_cb",
+      "hot_path_tier": "cold_region_or_path_only",
+      "m1_m2_takeover_impact": "Ellipse/Arc/Chord/Pie only; 0 hits for M1"
+    },
+    {
+      "name": "env.NtGdiCreateRectRgn",
+      "wasm64_sig": "(i32, i32, i32, i32) -> i64",
+      "x86_64_lp64_c_sig": "HRGN NtGdiCreateRectRgn(INT left, INT top, INT right, INT bottom)",
+      "pointer_ownership": "x86_win32u_owns_hrgn_arena",
+      "hybrid_mm_class": "x86_region_allocator_reverse_cb",
+      "hot_path_tier": "cold_region_or_path_only",
+      "m1_m2_takeover_impact": "Needed only when clip != NULL & pdev->clip != NULL in PutImage or wide pen outlines"
+    },
+    {
+      "name": "env.NtGdiCreateRoundRectRgn",
+      "wasm64_sig": "(i32, i32, i32, i32, i32, i32) -> i64",
+      "x86_64_lp64_c_sig": "HRGN NtGdiCreateRoundRectRgn(INT l, INT t, INT r, INT b, INT ew, INT eh)",
+      "pointer_ownership": "x86_win32u_owns_hrgn_arena",
+      "hybrid_mm_class": "x86_region_allocator_reverse_cb",
+      "hot_path_tier": "cold_region_or_path_only",
+      "m1_m2_takeover_impact": "RoundRect only; 0 hits for M1"
+    },
+    {
+      "name": "env.NtGdiDeleteObjectApp",
+      "wasm64_sig": "(i64) -> i32",
+      "x86_64_lp64_c_sig": "BOOL NtGdiDeleteObjectApp(HANDLE obj)",
+      "pointer_ownership": "x86_win32u_owns_hrgn_arena",
+      "hybrid_mm_class": "x86_region_allocator_reverse_cb",
+      "hot_path_tier": "cold_region_or_path_only",
+      "m1_m2_takeover_impact": "Frees temporary HRGN created by NtGdiCreate*Rgn; 0 hits for M1"
+    },
+    {
+      "name": "env.NtGdiGetGlyphOutline",
+      "wasm64_sig": "(i64, i32, i32, i64, i32, i64, i64, i32) -> i32",
+      "x86_64_lp64_c_sig": "ULONG NtGdiGetGlyphOutline(HDC hdc, UINT ch, UINT fmt, GLYPHMETRICS *gm, ULONG size, void *buf, const MAT2 *mat, BOOL ignore_rot)",
+      "pointer_ownership": "caller_linux_mm_buf_va_and_glyphmetrics_out",
+      "hybrid_mm_class": "x86_font_rasterizer_reverse_cb",
+      "hot_path_tier": "glyph_text_only",
+      "m1_m2_takeover_impact": "Routes directly to M2 FreeType 2.13.3 Wasm component (zero x86 crossing once M2 is wired)"
+    },
+    {
+      "name": "env.NtGdiOffsetRgn",
+      "wasm64_sig": "(i64, i32, i32) -> i32",
+      "x86_64_lp64_c_sig": "INT NtGdiOffsetRgn(HRGN hrgn, INT x, INT y)",
+      "pointer_ownership": "x86_win32u_owns_hrgn_arena",
+      "hybrid_mm_class": "x86_region_allocator_reverse_cb",
+      "hot_path_tier": "cold_region_or_path_only",
+      "m1_m2_takeover_impact": "Temporary HRGN translation only; 0 hits for M1"
+    },
+    {
+      "name": "env.add_rect_to_region",
+      "wasm64_sig": "(i64, i64) -> i32",
+      "x86_64_lp64_c_sig": "BOOL add_rect_to_region(HRGN hrgn, const RECT *rect)",
+      "pointer_ownership": "x86_win32u_owns_hrgn_arena; rect is readonly guest/mem0 16B",
+      "hybrid_mm_class": "x86_region_allocator_reverse_cb",
+      "hot_path_tier": "cold_region_or_path_only",
+      "m1_m2_takeover_impact": "Wide/dashed pen raster-to-region conversion; 0 hits for M1"
+    },
+    {
+      "name": "env.create_polypolygon_region",
+      "wasm64_sig": "(i64, i64, i32, i32) -> i64",
+      "x86_64_lp64_c_sig": "HRGN create_polypolygon_region(const POINT *pts, const INT *counts, INT polygons, INT mode)",
+      "pointer_ownership": "x86_win32u_owns_hrgn_arena; pts/counts are readonly arrays",
+      "hybrid_mm_class": "x86_region_allocator_reverse_cb",
+      "hot_path_tier": "cold_region_or_path_only",
+      "m1_m2_takeover_impact": "PolyPolygon fill/stroke only; 0 hits for M1"
+    },
+    {
+      "name": "env.free_gdi_path",
+      "wasm64_sig": "(i64) -> ()",
+      "x86_64_lp64_c_sig": "void free_gdi_path(struct gdi_path *path)",
+      "pointer_ownership": "x86_win32u_owns_path_heap",
+      "hybrid_mm_class": "x86_region_allocator_reverse_cb",
+      "hot_path_tier": "cold_region_or_path_only",
+      "m1_m2_takeover_impact": "StrokePath/FillPath cleanup only; 0 hits for M1"
+    }
+  ]
+}
