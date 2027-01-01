@@ -357,6 +357,8 @@ const genericMitCounters = {
   tlbBaseQueries: 0,
   pageSliceHits: 0n,
   pageSliceMisses: 0n,
+  codeSlowWrites: 0n,
+  codeDirectWriteHits: 0n,
   wasmExecNs: 0n,
   dispatchWallNs: 0n,
 };
@@ -895,6 +897,7 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
   const byteCount = u32(byteCountValue);
   const rounds = u32(roundsValue);
   const phase = u32(phaseValue);
+  const outputVa = address(outputVaValue);
   const phaseNames = { 1: 'warmup', 2: 'measure', 3: 'read_only', 4: 'code_page' };
   assert.ok(phaseNames[phase], `unknown real library LTO phase ${phase}`);
   active = { kernel, memory, backingMemory: memory, cpu, dLayout: null,
@@ -911,6 +914,27 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
     body.exports.kwfex_inline_reset_stats();
     assert.equal(prebindCurrentTlb(body), true,
       'real library LTO current-CPU TLB prebind was not valid');
+    let codeEntryBefore = null;
+    let codeEntryAfter = null;
+    let codeBytesBefore = null;
+    let codeBytesAfter = null;
+    let codeFlagSetBefore = null;
+    let codeFlagSetAfter = null;
+    let codeDirectWriteHits = null;
+    let codeSlowWrites = null;
+    if (phase === 4) {
+      const codeFlag = u64(active.layout.code_flag);
+      codeBytesBefore = u64(kernel.kwfex_gva_load_u64_v1(cpu, outputVa));
+      codeEntryBefore = inspectWriteTlbEntry(memory, outputVa);
+      const markedBefore = codeEntryBefore.valid &&
+        (codeEntryBefore.tag & codeFlag) !== 0n &&
+        (codeEntryBefore.tag & (codeFlag - 1n)) === (outputVa >> 12n);
+      codeFlagSetBefore = markedBefore;
+      assert.ok(markedBefore,
+        `real library no-mutation preflight lacks a live code marker: va=0x${outputVa.toString(16)} ` +
+        `slot=${codeEntryBefore.slot} tag=0x${codeEntryBefore.tag.toString(16)} ` +
+        `entryHex=${codeEntryBefore.entryHex} tlbValid=${codeEntryBefore.valid}`);
+    }
     const importsBefore = stats.guestAccessImports;
     const callbacksBefore = stats.tlbBindingCallbacks;
     const queriesBefore = stats.tlbBaseQueries;
@@ -936,6 +960,34 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
     const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
     assert.equal(requiredPageFault, 0,
       `real library LTO ${phaseNames[phase]} unexpectedly requested Linux fault restart`);
+    if (phase === 4) {
+      const codeFlag = u64(active.layout.code_flag);
+      codeBytesAfter = u64(kernel.kwfex_gva_load_u64_v1(cpu, outputVa));
+      codeEntryAfter = inspectWriteTlbEntry(memory, outputVa);
+      codeDirectWriteHits = u64(body.exports.kwfex_inline_stats(1));
+      codeSlowWrites = u64(body.exports.kwfex_inline_stats(3));
+      const markedAfter = codeEntryAfter.valid &&
+        (codeEntryAfter.tag & codeFlag) !== 0n &&
+        (codeEntryAfter.tag & (codeFlag - 1n)) === (outputVa >> 12n);
+      codeFlagSetAfter = markedAfter;
+      stats.codeFlagWitnesses++;
+      stats.writeHits += codeDirectWriteHits;
+      stats.codeSlowWrites += codeSlowWrites;
+      if (codeDirectWriteHits !== 0n)
+        stats.codeFlagDirectWriteViolations++;
+      assert.notEqual(status, 0,
+        'real library no-mutation preflight unexpectedly accepted a code-page write');
+      assert.equal(codeBytesAfter, codeBytesBefore,
+        'real library no-mutation preflight changed code-page bytes');
+      assert.ok(markedAfter,
+        `real library no-mutation preflight changed the live code marker: va=0x${outputVa.toString(16)} ` +
+        `slot=${codeEntryAfter.slot} tag=0x${codeEntryAfter.tag.toString(16)} ` +
+        `entryHex=${codeEntryAfter.entryHex} tlbValid=${codeEntryAfter.valid}`);
+      assert.equal(codeDirectWriteHits, 0n,
+        'real library no-mutation preflight took a direct write hit');
+      assert.equal(codeSlowWrites, 0n,
+        'real library no-mutation preflight reached the checked write path');
+    }
     const pageSliceHits = u64(body.exports.kwfex_inline_stats(8));
     const pageSliceMisses = u64(body.exports.kwfex_inline_stats(9));
     realLibCounters.dispatches++;
@@ -958,6 +1010,18 @@ function dispatchRealLib(kernel, memory, cpu, sourceVaValue, outputVaValue,
       operationTlbBaseQueries,
       pageSliceHits: pageSliceHits.toString(),
       pageSliceMisses: pageSliceMisses.toString(),
+      requiredPageFault,
+      codePageProof: phase === 4 ? 'no_mutation_preflight' : undefined,
+      codeProbeExport: phase === 4
+        ? 'kwfex_real_lib_lto_probe_write' : undefined,
+      codeFlagSetBefore: codeFlagSetBefore ?? undefined,
+      codeFlagSetAfter: codeFlagSetAfter ?? undefined,
+      codeBytesBefore: codeBytesBefore?.toString(),
+      codeBytesAfter: codeBytesAfter?.toString(),
+      codeTagBefore: codeEntryBefore?.tag.toString(),
+      codeTagAfter: codeEntryAfter?.tag.toString(),
+      codeDirectWriteHits: codeDirectWriteHits?.toString(),
+      codeSlowWrites: codeSlowWrites?.toString(),
       operationWasmExecNs: (active.wasmExecNs).toString(),
       operationElapsedNs: (process.hrtime.bigint() - operationStarted).toString(),
       residentInstanceCreates: realLibCounters.residentInstanceCreates,
@@ -1147,7 +1211,7 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
   const phaseNames = { 1: 'warmup', 2: 'measure', 3: 'read_only', 4: 'code_page' };
   assert.ok(names[kernelId], `unknown C1 generic MIT kernel ${kernelId}`);
   assert.ok(phaseNames[phaseId], `unknown C1 generic MIT phase ${phaseId}`);
-  const expectedCount = phaseId >= 3 ? 32
+  const expectedCount = phaseId === 3 ? 32 : phaseId === 4 ? 1
     : kernelId === 1 ? 65536 : kernelId === 2 ? 16384 : 32768;
   assert.equal(count, expectedCount,
     `C1 generic MIT ${names[kernelId]} element count mismatch`);
@@ -1172,21 +1236,29 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
 
     let codeEntryBefore = null;
     let codeBytesBefore = null;
+    let codeBytesAfter = null;
+    let codeMarkerBefore = null;
     let codeWritesBefore = 0n;
+    let codeSlowWritesBefore = 0n;
+    let codeDirectWriteDelta = null;
+    let codeSlowWriteDelta = null;
+    const codeBytesVa = destinationVa > 0n ? destinationVa - 1n : destinationVa;
     if (phaseId === 4) {
       // Match dispatchC11Atomics: a read-only access refreshes the live
       // current-CPU translation before inspecting the write-TLB code marker.
       // It does not write or alter the code page.
-      codeBytesBefore = u64(kernel.kwfex_gva_load_u64_v1(cpu, destinationVa));
+      codeBytesBefore = u64(kernel.kwfex_gva_load_u64_v1(cpu, codeBytesVa));
       codeEntryBefore = inspectWriteTlbEntry(memory, destinationVa);
       const codeFlag = u64(active.layout.code_flag);
-      assert.ok(codeEntryBefore.valid &&
+      codeMarkerBefore = codeEntryBefore.valid &&
         (codeEntryBefore.tag & codeFlag) !== 0n &&
-        (codeEntryBefore.tag & (codeFlag - 1n)) === (destinationVa >> 12n),
+        (codeEntryBefore.tag & (codeFlag - 1n)) === (destinationVa >> 12n);
+      assert.ok(codeMarkerBefore,
       `C1 generic MIT code probe lacks live code marker: va=0x${destinationVa.toString(16)} ` +
         `slot=${codeEntryBefore.slot} tag=0x${codeEntryBefore.tag.toString(16)} ` +
         `entryHex=${codeEntryBefore.entryHex} tlbValid=${codeEntryBefore.valid}`);
       codeWritesBefore = u64(body.exports.kwfex_inline_stats(1));
+      codeSlowWritesBefore = u64(body.exports.kwfex_inline_stats(3));
     }
     const importsBefore = stats.guestAccessImports;
     const callbacksBefore = stats.tlbBindingCallbacks;
@@ -1241,22 +1313,37 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
     const pageSliceHits = u64(body.exports.kwfex_inline_stats(8));
     const pageSliceMisses = u64(body.exports.kwfex_inline_stats(9));
     let codeEntryAfter = null;
-    let codeDirectWriteDelta = null;
+    let codeMarkerAfter = null;
     if (phaseId === 4) {
       const codeFlag = u64(active.layout.code_flag);
-      const codeBytesAfter = u64(
-        kernel.kwfex_gva_load_u64_v1(cpu, destinationVa));
+      codeBytesAfter = u64(
+        kernel.kwfex_gva_load_u64_v1(cpu, codeBytesVa));
       codeEntryAfter = inspectWriteTlbEntry(memory, destinationVa);
       codeDirectWriteDelta = u64(body.exports.kwfex_inline_stats(1)) -
         codeWritesBefore;
-      assert.equal(codeBytesAfter, codeBytesBefore,
-        'C1 generic MIT code-marked write changed guest bytes');
-      assert.equal(codeDirectWriteDelta, 0n,
-        'C1 generic MIT code-marked write took a direct inline hit');
-      assert.ok(codeEntryAfter.valid &&
+      codeSlowWriteDelta = u64(body.exports.kwfex_inline_stats(3)) -
+        codeSlowWritesBefore;
+      codeMarkerAfter = codeEntryAfter.valid &&
         (codeEntryAfter.tag & codeFlag) !== 0n &&
-        (codeEntryAfter.tag & (codeFlag - 1n)) === (destinationVa >> 12n),
-      'C1 generic MIT code-marked write cleared the live code marker');
+        (codeEntryAfter.tag & (codeFlag - 1n)) === (destinationVa >> 12n);
+      stats.codeFlagWitnesses++;
+      stats.writeHits += codeDirectWriteDelta;
+      stats.codeSlowWrites += codeSlowWriteDelta;
+      if (codeSlowWriteDelta > 0n) stats.codeSlowWriteWitnesses++;
+      if (codeDirectWriteDelta !== 0n)
+        stats.codeFlagDirectWriteViolations++;
+      genericMitCounters.codeSlowWrites += codeSlowWriteDelta;
+      genericMitCounters.codeDirectWriteHits += codeDirectWriteDelta;
+      assert.equal(status, 0,
+        'C1 generic ordinary code-page write did not complete');
+      assert.notEqual(codeBytesAfter, codeBytesBefore,
+        'C1 generic ordinary code-page write did not change the target byte');
+      assert.equal(codeSlowWriteDelta, 1n,
+        'C1 generic code-page first store did not use exactly one checked SMC slow write');
+      assert.equal(codeDirectWriteDelta, 0n,
+        'C1 generic code-marked first store took a direct inline hit');
+      assert.equal(stats.codeFlagDirectWriteViolations, 0,
+        'C1 generic code-marked first store violated direct-write prevention');
     }
     genericMitCounters.dispatches++;
     if (status === 0) genericMitCounters.completed++;
@@ -1273,14 +1360,24 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
     const summary = {
       mode: 'd', profile, kernel: names[kernelId], phase: phaseNames[phaseId],
       status, completed: status === 0, count, rounds,
-      outputBytes: status === 0 ? 65536 : 0,
+      outputBytes: status === 0
+        ? (phaseId === 4 ? count : 65536) : 0,
       operationGuestVaImports, operationTlbBindingCallbacks,
       operationTlbBaseQueries, pageSliceHits: pageSliceHits.toString(),
       pageSliceMisses: pageSliceMisses.toString(), requiredPageFault,
       faultAddress: faultAddress.toString(), faultAccess,
       destinationVa: destinationVa.toString(),
-      codeFlagSet: phaseId === 4 ? true : undefined,
+      codeFlagSet: codeMarkerBefore ?? undefined,
+      codePageProof: phaseId === 4
+        ? 'ordinary_c1_checked_slow_write_then_guest_reexecution' : undefined,
+      codeWriteExport: phaseId === 4
+        ? 'kwfex_mit_png_up_u8' : undefined,
+      codeBytesVa: phaseId === 4 ? codeBytesVa.toString() : undefined,
+      codeBytesBefore: codeBytesBefore?.toString(),
+      codeBytesAfter: codeBytesAfter?.toString(),
       codeDirectWriteHits: codeDirectWriteDelta?.toString(),
+      codeSlowWrites: codeSlowWriteDelta?.toString(),
+      codeMarkerAfter,
       codeTagBefore: codeEntryBefore?.tag.toString(),
       codeTagAfter: codeEntryAfter?.tag.toString(),
       operationWasmExecNs: active.wasmExecNs.toString(),
@@ -1301,10 +1398,13 @@ function dispatchGenericMit(kernel, memory, cpu, sourceVaValue,
       operationTlbBaseQueries: genericMitCounters.tlbBaseQueries,
       pageSliceHits: genericMitCounters.pageSliceHits.toString(),
       pageSliceMisses: genericMitCounters.pageSliceMisses.toString(),
+      codeSlowWrites: genericMitCounters.codeSlowWrites.toString(),
+      codeDirectWriteHits: genericMitCounters.codeDirectWriteHits.toString(),
       wasmExecNs: genericMitCounters.wasmExecNs.toString(),
       dispatchWallNs: genericMitCounters.dispatchWallNs.toString(),
     })}\n`);
-    return packed(status, status === 0 ? 65536 : 0);
+    return packed(status, status === 0
+      ? (phaseId === 4 ? count : 65536) : 0);
   } finally {
     if (unbindTlb) {
       const unbind = unbindTlb;

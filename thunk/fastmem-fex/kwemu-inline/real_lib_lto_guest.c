@@ -227,11 +227,14 @@ int main(void)
 			     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (code == MAP_FAILED)
 		return 49;
-	code[0] = 0xc3;
-	*(uint64_t *)(void *)(code + 8u) = UINT64_C(0x1122334455667788);
+	/* Keep the live write-TLB entry through code execution, matching the
+	 * C11 and generic-MIT SMC probes. The following preflight must observe a
+	 * genuinely code-marked page and leave both its bytes and marker intact. */
 	if (mprotect(code, (size_t)PAGE_BYTES,
 		     PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
 		return 50;
+	code[0] = 0xc3;
+	*(uint64_t *)(void *)(code + 8u) = UINT64_C(0x1122334455667788);
 	__builtin___clear_cache((char *)(void *)code,
 				(char *)(void *)(code + 1u));
 	((void (*)(void))(uintptr_t)code)();

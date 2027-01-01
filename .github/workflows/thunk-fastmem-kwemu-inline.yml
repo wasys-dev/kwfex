@@ -796,7 +796,9 @@ jobs:
           node thunk/fastmem-fex/kwemu-inline/verify_c1_generic_mit_live.mjs \
             results/generic-mit-64-stock.out results/generic-mit-64-inline.out \
             results/generic-mit-32-stock.out results/generic-mit-32-inline.out \
-            results/c1-generic-mit-live.json | tee results/c1-generic-mit-live-summary.txt
+            results/c1-generic-mit-live.json \
+            results/real-lib-64-inline.out results/real-lib-32-inline.out \
+            | tee results/c1-generic-mit-live-summary.txt
           cat results/c-vs-d-summary.txt >> "$GITHUB_STEP_SUMMARY"
           cat results/quiet-timing-summary.txt >> "$GITHUB_STEP_SUMMARY"
           cat results/group-e-live-summary.txt >> "$GITHUB_STEP_SUMMARY"

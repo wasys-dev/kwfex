@@ -358,38 +358,63 @@ int main(void)
 	if (code == MAP_FAILED)
 		return 45;
 	/* Match the passing C11 atomics probe: make the mapping RWX first, then
-	 * write the stub and data so the write-TLB entry exists when execution
-	 * marks it as code. A later mprotect would flush that entry. */
+	 * write and execute the old instruction so the live write-TLB carries its
+	 * code marker before the C1 ordinary writer is dispatched. */
 	if (mprotect(code, (size_t)PAGE_BYTES,
 		     PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
 		return 46;
 	memset(code, 0x5a, (size_t)PAGE_BYTES);
 	code[0] = 0xc3;
+	code[8] = 0xb8u; /* mov eax, 0x11; ret */
+	code[9] = 0x11u;
+	code[10] = 0u;
+	code[11] = 0u;
+	code[12] = 0u;
+	code[13] = 0xc3u;
 	__builtin___clear_cache((char *)(void *)code,
-				(char *)(void *)(code + 1u));
+				(char *)(void *)(code + 14u));
 	((void (*)(void))(uintptr_t)code)();
+	typedef uint32_t (*code_fn_t)(void);
+	code_fn_t volatile code_fn = (code_fn_t)(uintptr_t)(code + 8u);
+	const uint32_t code_before_exec = code_fn();
+	if (code_before_exec != UINT32_C(0x11))
+		return 47;
 	const volatile uint8_t code_page_touch = code[8];
 	(void)code_page_touch;
+	/* C1's ordinary u8 writer adds source[0] to destination[0]. Change exactly
+	 * one immediate byte, so the only legal write is the checked first store
+	 * that invalidates the already-executed code page. */
+	source[0] = 1u;
 	uint32_t code_status = 0;
-	const int code_trapped = faultable_transport(source, code + 8u,
-						    32u, KERNEL_U8,
+	const int code_trapped = faultable_transport(source, code + 9u,
+						    1u, KERNEL_U8,
 						    4u, &code_status);
+	__builtin___clear_cache((char *)(void *)(code + 8u),
+				(char *)(void *)(code + 14u));
+	const uint32_t code_after_write = code_fn();
 	uint32_t ro_mutated = 0;
-	uint32_t code_flag_mutated = 0;
+	uint32_t code_page_bytes_verified = 1;
 	for (size_t i = 0; i < (size_t)PAGE_BYTES; ++i) {
 		if (read_only[i] != 0x6du) ro_mutated = 1u;
-		if (code[i] != (i == 0 ? 0xc3u : 0x5au)) code_flag_mutated = 1u;
+		const uint8_t expected = i == 0 ? 0xc3u
+			: i == 8 ? 0xb8u
+			: i == 9 ? 0x12u
+			: i == 13 ? 0xc3u : 0x5au;
+		if (code[i] != expected) code_page_bytes_verified = 0u;
 	}
 	if ((!ro_trapped && ro_status == KWFEX_FT_OK) ||
-	    (!code_trapped && code_status == KWFEX_FT_OK) ||
-	    ro_mutated != 0u || code_flag_mutated != 0u)
+	    code_trapped || code_status != KWFEX_FT_OK ||
+	    code_after_write != UINT32_C(0x12) ||
+	    ro_mutated != 0u || code_page_bytes_verified == 0u)
 		return 47;
 	if (munmap(code, (size_t)PAGE_BYTES) != 0 ||
 	    munmap(read_only, (size_t)PAGE_BYTES) != 0)
 		return 52;
-	printf("KWFEX_LIVE_C1_GENERIC_AUTO_SIMD_PASS arm=c1_auto_simd_inline profile=%s bytes_per_kernel=65536 rounds=64 output_sha256_u8=%s output_sha256_f32=%s output_sha256_u16=%s elapsed_ns=%llu ro_mutated=%u code_flag_mutated=%u ro_rejected=1 code_flag_rejected=1 liveLinuxIntegration=true\n",
+	printf("KWFEX_LIVE_C1_GENERIC_AUTO_SIMD_PASS arm=c1_auto_simd_inline profile=%s bytes_per_kernel=65536 rounds=64 output_sha256_u8=%s output_sha256_f32=%s output_sha256_u16=%s elapsed_ns=%llu ro_mutated=%u code_page_smc_write=1 code_reexecuted=1 code_before_result=%u code_after_result=%u code_write_bytes=1 code_page_bytes_verified=%u ro_rejected=1 liveLinuxIntegration=true\n",
 	       KWFEX_GENERIC_MIT_PROFILE, sha_u8, sha_f32, sha_u16,
-	       (unsigned long long)elapsed_ns, ro_mutated, code_flag_mutated);
+	       (unsigned long long)elapsed_ns, ro_mutated, code_before_exec,
+	       code_after_write,
+	       code_page_bytes_verified);
 #else
 	printf("KWFEX_LIVE_C1_GENERIC_AUTO_SIMD_PASS arm=stock_kwemu profile=%s bytes_per_kernel=65536 rounds=64 output_sha256_u8=%s output_sha256_f32=%s output_sha256_u16=%s elapsed_ns=%llu liveLinuxIntegration=true\n",
 	       KWFEX_GENERIC_MIT_PROFILE, sha_u8, sha_f32, sha_u16,

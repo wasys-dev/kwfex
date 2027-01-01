@@ -85,6 +85,22 @@ function readInlineActions(run, profile) {
     assert.equal(action.outputBytes, 0,
       `${run.path}/${phase}: rejected protection probe published output`);
   }
+  const codePage = actions.find((action) => action.phase === 'code_page');
+  assert.equal(codePage.codePageProof, 'no_mutation_preflight',
+    `${run.path}/code_page: expected explicit no-mutation preflight`);
+  assert.equal(codePage.codeProbeExport, 'kwfex_real_lib_lto_probe_write');
+  assert.equal(codePage.codeFlagSetBefore, true,
+    `${run.path}/code_page: preflight did not start with a live code marker`);
+  assert.equal(codePage.codeFlagSetAfter, true,
+    `${run.path}/code_page: preflight did not preserve the live code marker`);
+  assert.equal(codePage.codeBytesAfter, codePage.codeBytesBefore,
+    `${run.path}/code_page: preflight changed executable-page bytes`);
+  assert.equal(codePage.codeTagAfter, codePage.codeTagBefore,
+    `${run.path}/code_page: preflight changed the live write-TLB tag`);
+  assert.equal(codePage.codeDirectWriteHits, '0',
+    `${run.path}/code_page: preflight took a direct write hit`);
+  assert.equal(codePage.codeSlowWrites, '0',
+    `${run.path}/code_page: preflight reached the checked write path`);
   const summaryPrefix = `KWFEX_LIVE_REAL_LIB_HOST_SUMMARY profile=${profile} `;
   const summaryLines = run.text.split(/\r?\n/).filter((line) =>
     line.startsWith(summaryPrefix));
@@ -169,10 +185,22 @@ function compare(stock, inline, profile) {
     residentInstanceReuses: host.summary.residentInstanceReuses,
     readOnlyMutated: Number(inline.marker.ro_mutated),
     codeFlagMutated: Number(inline.marker.code_flag_mutated),
+    codePagePreflight: {
+      mechanism: 'no_mutation_preflight',
+      export: host.actions[3].codeProbeExport,
+      codeFlagSetBefore: host.actions[3].codeFlagSetBefore,
+      codeFlagSetAfter: host.actions[3].codeFlagSetAfter,
+      codeBytesBefore: host.actions[3].codeBytesBefore,
+      codeBytesAfter: host.actions[3].codeBytesAfter,
+      codeTagBefore: host.actions[3].codeTagBefore,
+      codeTagAfter: host.actions[3].codeTagAfter,
+      directWriteHits: host.actions[3].codeDirectWriteHits,
+      checkedSlowWrites: host.actions[3].codeSlowWrites,
+    },
     cleanHalts: 2,
   };
   process.stdout.write(
-    `KWFEX_LIVE_REAL_LIB_LTO_COMPARE profile=${profile} bytes=65536 rounds=64 output_bytes=65536 stock_elapsed_ns=${result.stockElapsedNs} inline_elapsed_ns=${result.inlineElapsedNs} stock_over_inline=${result.stockOverInline.toFixed(3)} inline_wasm_exec_ns=${result.inlineWasmExecNs} warm_guestva_imports=${result.operationGuestVaImports} total_guestva_imports=${result.totalGuestVaImports} warm_tlb_callbacks=${result.operationTlbBindingCallbacks} warm_tlb_base_queries=${result.operationTlbBaseQueries} page_slice_hits=${result.pageSliceHits} page_slice_misses=${result.pageSliceMisses} ro_mutated=${result.readOnlyMutated} code_flag_mutated=${result.codeFlagMutated} resident_creates=${result.residentInstanceCreates} resident_reuses=${result.residentInstanceReuses}\n`);
+    `KWFEX_LIVE_REAL_LIB_LTO_COMPARE profile=${profile} bytes=65536 rounds=64 output_bytes=65536 stock_elapsed_ns=${result.stockElapsedNs} inline_elapsed_ns=${result.inlineElapsedNs} stock_over_inline=${result.stockOverInline.toFixed(3)} inline_wasm_exec_ns=${result.inlineWasmExecNs} warm_guestva_imports=${result.operationGuestVaImports} total_guestva_imports=${result.totalGuestVaImports} warm_tlb_callbacks=${result.operationTlbBindingCallbacks} warm_tlb_base_queries=${result.operationTlbBaseQueries} page_slice_hits=${result.pageSliceHits} page_slice_misses=${result.pageSliceMisses} ro_mutated=${result.readOnlyMutated} code_flag_mutated=${result.codeFlagMutated} no_mutation_code_preflight=verified resident_creates=${result.residentInstanceCreates} resident_reuses=${result.residentInstanceReuses}\n`);
   return result;
 }
 
