@@ -302,6 +302,11 @@ jobs:
       - name: Checkout kwfex
         uses: actions/checkout@v4
 
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
       - name: Install clang-22/lld-22/llvm-22/wabt/gcc/git/python3
         timeout-minutes: 6
         run: |
