@@ -157,7 +157,7 @@ function matches(text, pattern) {
   return [...text.matchAll(new RegExp(pattern.source, pattern.flags))].length;
 }
 
-function loopFrameStats(body, vectorMemoryFunctions) {
+function loopFrameStats(body, vectorMemoryLoadFunctions, vectorMemoryStoreFunctions) {
   const code = stripWatComments(body);
   const frames = loopFrames(code);
   return frames.map((frame) => {
@@ -173,11 +173,18 @@ function loopFrameStats(body, vectorMemoryFunctions) {
       cursor = child.end + 1;
     }
     directBody += code.slice(cursor, frame.end + 1);
-    const callsVectorMemoryHelper = [...directBody.matchAll(/\bcall \$([^\s()]+)/g)]
-      .some((match) => vectorMemoryFunctions.has(match[1]));
+    const calledFunctions = [...directBody.matchAll(/\bcall \$([^\s()]+)/g)]
+      .map((match) => match[1]);
+    const vectorLoadCallTargets = calledFunctions.filter((name) =>
+      vectorMemoryLoadFunctions.has(name));
+    const vectorStoreCallTargets = calledFunctions.filter((name) =>
+      vectorMemoryStoreFunctions.has(name));
     const vectorOps = matches(directBody,
       /\b(?:v128|i8x16|i16x8|i32x4|i64x2|f32x4|f64x2)\.(?!(?:extract_lane(?:_[su])?|replace_lane)\b)[a-z0-9_.]+\b/g);
-    const vectorMemoryOps = matches(directBody, /\bv128\.(?:load|store)[a-z0-9_.]*\b/g);
+    const directVectorLoads = matches(directBody, /\bv128\.load[a-z0-9_.]*\b/g);
+    const directVectorStores = matches(directBody, /\bv128\.store[a-z0-9_.]*\b/g);
+    const vectorLoadSites = directVectorLoads + vectorLoadCallTargets.length;
+    const vectorStoreSites = directVectorStores + vectorStoreCallTargets.length;
     const directLines = directBody.split(/\r?\n/)
       .map((line) => line.trim()).filter(Boolean);
     return {
@@ -189,9 +196,25 @@ function loopFrameStats(body, vectorMemoryFunctions) {
       directLocalUpdates: matches(directBody, /\blocal\.(?:set|tee)\b/g),
       directTail: directLines.slice(-6),
       vectorOps,
-      isHotVectorLoop: vectorOps > 0 || vectorMemoryOps > 0 || callsVectorMemoryHelper,
+      directVectorLoads,
+      directVectorStores,
+      vectorLoadSites,
+      vectorStoreSites,
+      vectorLoadCallTargets,
+      vectorStoreCallTargets,
+      isHotVectorLoop: vectorOps > 0 || vectorLoadSites > 0 || vectorStoreSites > 0,
     };
   });
+}
+
+function aggregateCallTargets(loops, field) {
+  const counts = new Map();
+  for (const loop of loops) {
+    for (const target of loop[field])
+      counts.set(target, (counts.get(target) ?? 0) + 1);
+  }
+  return [...counts.entries()].sort(([left], [right]) => left.localeCompare(right))
+    .map(([target, count]) => `$${target}:${count}`).join(",") || "none";
 }
 
 for (const name of exports) {
@@ -213,11 +236,12 @@ for (const name of exports) {
       replace_lane: inFunction(/\b[a-z0-9]+\.replace_lane\b/g),
     };
   }).filter((entry) => entry.extract_lane || entry.replace_lane);
-  const vectorMemoryFunctions = new Set(reachable.filter((fn) =>
-    matches(fn.body, /\bv128\.(?:load|store)[a-z0-9_.]*\b/g) > 0)
-    .map((fn) => fn.name));
+  const vectorMemoryLoadFunctions = new Set(reachable.filter((fn) =>
+    matches(fn.body, /\bv128\.load[a-z0-9_.]*\b/g) > 0).map((fn) => fn.name));
+  const vectorMemoryStoreFunctions = new Set(reachable.filter((fn) =>
+    matches(fn.body, /\bv128\.store[a-z0-9_.]*\b/g) > 0).map((fn) => fn.name));
   const loopStats = reachable.flatMap((fn) =>
-    loopFrameStats(fn.body, vectorMemoryFunctions).map((loop) => ({
+    loopFrameStats(fn.body, vectorMemoryLoadFunctions, vectorMemoryStoreFunctions).map((loop) => ({
       ...loop,
       function: fn.name,
     })));
@@ -230,6 +254,14 @@ for (const name of exports) {
   // Keep the scalar lane operations there separate from the innermost loop
   // that carries the vectorized memory/arithmetic work.
   const hotVectorLoops = innermostLoops.filter((loop) => loop.isHotVectorLoop);
+  const hotVectorLoopLoadSites = hotVectorLoops.reduce((total, loop) =>
+    total + loop.vectorLoadSites, 0);
+  const hotVectorLoopStoreSites = hotVectorLoops.reduce((total, loop) =>
+    total + loop.vectorStoreSites, 0);
+  const hotVectorLoopLoadCallTargets = aggregateCallTargets(hotVectorLoops,
+    "vectorLoadCallTargets");
+  const hotVectorLoopStoreCallTargets = aggregateCallTargets(hotVectorLoops,
+    "vectorStoreCallTargets");
   const outerLoops = loopStats.filter((loop) => loop.childCount > 0);
   const outerReductionLoops = outerLoops.filter((loop) =>
     (loop.extractLane > 0 || loop.replaceLane > 0) &&
@@ -267,6 +299,14 @@ for (const name of exports) {
     hot_vector_loop_extract_lane: hotVectorLoopExtractLane,
     hot_vector_loop_replace_lane: hotVectorLoopReplaceLane,
     hot_vector_loop_count: hotVectorLoops.length,
+    hot_vector_loop_load_sites: hotVectorLoopLoadSites,
+    hot_vector_loop_store_sites: hotVectorLoopStoreSites,
+    hot_vector_loop_load_helper_calls: hotVectorLoops.reduce((total, loop) =>
+      total + loop.vectorLoadCallTargets.length, 0),
+    hot_vector_loop_store_helper_calls: hotVectorLoops.reduce((total, loop) =>
+      total + loop.vectorStoreCallTargets.length, 0),
+    hot_vector_loop_load_call_targets: hotVectorLoopLoadCallTargets,
+    hot_vector_loop_store_call_targets: hotVectorLoopStoreCallTargets,
     outer_reduction_loop_count: outerReductionLoops.length,
     outer_reduction_loop_extract_lane: outerReductionLoops.reduce((total, loop) =>
       total + loop.extractLane, 0),
@@ -291,7 +331,7 @@ for (const name of exports) {
   const laneSourceText = laneSources.length
     ? laneSources.map((entry) => `${entry.function}:${entry.extract_lane}/${entry.replace_lane}`).join(",")
     : "none";
-  console.log(`${marker} fn=${name} impl=$${implementation} reachable=${reachable.length} v128_loads=${row.v128_loads} v128_stores=${row.v128_stores} simd_ops=${row.simd_ops} memory_copies=${row.memory_copies} memory_fills=${row.memory_fills} extract_lane=${row.extract_lane} replace_lane=${row.replace_lane} innermost_loop_extract_lane=${row.innermost_loop_extract_lane} innermost_loop_replace_lane=${row.innermost_loop_replace_lane} hot_vector_loop_count=${row.hot_vector_loop_count} hot_vector_loop_extract_lane=${row.hot_vector_loop_extract_lane} hot_vector_loop_replace_lane=${row.hot_vector_loop_replace_lane} outer_reduction_loop_count=${row.outer_reduction_loop_count} outer_reduction_loop_extract_lane=${row.outer_reduction_loop_extract_lane} outer_reduction_loop_replace_lane=${row.outer_reduction_loop_replace_lane} lane_sources=${laneSourceText}`);
+  console.log(`${marker} fn=${name} impl=$${implementation} reachable=${reachable.length} v128_loads=${row.v128_loads} v128_stores=${row.v128_stores} simd_ops=${row.simd_ops} memory_copies=${row.memory_copies} memory_fills=${row.memory_fills} extract_lane=${row.extract_lane} replace_lane=${row.replace_lane} innermost_loop_extract_lane=${row.innermost_loop_extract_lane} innermost_loop_replace_lane=${row.innermost_loop_replace_lane} hot_vector_loop_count=${row.hot_vector_loop_count} hot_vector_loop_load_sites=${row.hot_vector_loop_load_sites} hot_vector_loop_store_sites=${row.hot_vector_loop_store_sites} hot_vector_loop_load_helper_calls=${row.hot_vector_loop_load_helper_calls} hot_vector_loop_store_helper_calls=${row.hot_vector_loop_store_helper_calls} hot_vector_loop_load_call_targets=${row.hot_vector_loop_load_call_targets} hot_vector_loop_store_call_targets=${row.hot_vector_loop_store_call_targets} hot_vector_loop_extract_lane=${row.hot_vector_loop_extract_lane} hot_vector_loop_replace_lane=${row.hot_vector_loop_replace_lane} outer_reduction_loop_count=${row.outer_reduction_loop_count} outer_reduction_loop_extract_lane=${row.outer_reduction_loop_extract_lane} outer_reduction_loop_replace_lane=${row.outer_reduction_loop_replace_lane} lane_sources=${laneSourceText}`);
   if (isWineAudit && (name === "kwfex_wine_blend_8888" ||
                       name === "kwfex_wine_blend_32")) {
     assert(row.row_reset_wat.nested_outer_loop_count > 0 &&
@@ -349,14 +389,18 @@ for (const name of exports) {
     assert(row.v128_loads > 0 && row.v128_stores > 0 && row.i16x8_ops > 0,
       `${name} did not retain i16x8 width-8 SIMD`);
   } else if (name === "kwfex_mit_sum_u32") {
-    assert(row.v128_loads > 0 && row.i32x4_ops > 0,
+    assert(row.v128_loads > 0 && row.hot_vector_loop_load_sites >= 1 &&
+           row.i32x4_ops > 0,
       `${name} did not retain i32x4 reduction SIMD`);
   } else if (name === "kwfex_mit_dot_f32") {
-    assert(row.v128_loads >= 2 && row.f32x4_ops > 0,
-      `${name} did not retain two-stream f32x4 reduction SIMD`);
+    assert(row.v128_loads > 0 && row.hot_vector_loop_load_sites >= 2 &&
+           row.f32x4_ops > 0,
+      `${name} expected two hot-loop vector load sites; got sites=${row.hot_vector_loop_load_sites} helper_calls=${row.hot_vector_loop_load_helper_calls} targets=${row.hot_vector_loop_load_call_targets}`);
   } else if (name === "kwfex_mit_axpy_f64") {
-    assert(row.v128_loads >= 2 && row.v128_stores > 0 && row.f64x2_ops > 0,
-      `${name} did not retain f64x2 AXPY SIMD`);
+    assert(row.v128_loads > 0 && row.v128_stores > 0 &&
+           row.hot_vector_loop_load_sites >= 2 &&
+           row.hot_vector_loop_store_sites >= 1 && row.f64x2_ops > 0,
+      `${name} expected two vector load sites and one store site; got loads=${row.hot_vector_loop_load_sites} stores=${row.hot_vector_loop_store_sites}`);
   } else {
     assert(row.simd_ops > 0, `${name} implementation ${implementation} was not SIMD-vectorized`);
   }
