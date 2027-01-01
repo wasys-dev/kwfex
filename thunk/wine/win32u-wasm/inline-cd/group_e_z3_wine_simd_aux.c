@@ -4910,6 +4910,33 @@ static int32_t convert_32_to_16_555_bsc(
  *   mode 4: SRC_ATOP (src * da + dst * (255 - sa))
  *   mode 5: XOR      (src * (255 - da) + dst * (255 - sa))
  * Uses u16x8.add_sat + div255_round_u16x8 so even non-premul inputs saturate safely. */
+/* Noinline scalar tail helper prevents Clang SLP vectorization of b/g/r/a lanes (0 extract/replace_lane). */
+__attribute__((noinline))
+static uint32_t pd_blend_px_scalar(uint32_t sp, uint32_t dp, int32_t mode) {
+  const uint32_t sa = (sp >> 24) & 0xffu;
+  const uint32_t da = (dp >> 24) & 0xffu;
+  uint32_t fs = 0u, fd = 0u;
+  if (mode == 0) fs = da;
+  else if (mode == 1) fd = sa;
+  else if (mode == 2) fs = 255u - da;
+  else if (mode == 3) fd = 255u - sa;
+  else if (mode == 4) { fs = da; fd = 255u - sa; }
+  else { fs = 255u - da; fd = 255u - sa; }
+  uint32_t out = 0u;
+  #pragma clang loop vectorize(disable) unroll(disable)
+  for (int32_t c = 0; c < 4; ++c) {
+    const int32_t sh = c * 8;
+    uint32_t sum = ((sp >> sh) & 0xffu) * fs + ((dp >> sh) & 0xffu) * fd;
+    if (sum > 65535u) sum = 65535u;
+    uint32_t t = sum + 127u;
+    if (t > 65535u) t = 65535u;
+    uint32_t v = ((t + 1u) + (t >> 8)) >> 8;
+    if (v > 255u) v = 255u;
+    out |= (v << sh);
+  }
+  return out;
+}
+
 __attribute__((noinline))
 static int32_t porter_duff_modes_32_bsc(
     uint64_t dst_va, int32_t d_stride,
@@ -4980,27 +5007,7 @@ static int32_t porter_duff_modes_32_bsc(
       for (; i < chunk; i += 4) {
         const uint32_t sp = back_load_u32(s + (uint64_t)i);
         const uint32_t dp = back_load_u32(d + (uint64_t)i);
-        const uint32_t sa = (sp >> 24) & 0xffu;
-        const uint32_t da = (dp >> 24) & 0xffu;
-        uint32_t fs = 0u, fd = 0u;
-        if (mode == 0) fs = da;
-        else if (mode == 1) fd = sa;
-        else if (mode == 2) fs = 255u - da;
-        else if (mode == 3) fd = 255u - sa;
-        else if (mode == 4) { fs = da; fd = 255u - sa; }
-        else { fs = 255u - da; fd = 255u - sa; }
-        uint32_t out = 0u;
-        for (int32_t c = 0; c < 4; ++c) {
-          const int32_t sh = c * 8;
-          uint32_t sum = ((sp >> sh) & 0xffu) * fs + ((dp >> sh) & 0xffu) * fd;
-          if (sum > 65535u) sum = 65535u;
-          uint32_t t = sum + 127u;
-          if (t > 65535u) t = 65535u;
-          uint32_t v = ((t + 1u) + (t >> 8)) >> 8;
-          if (v > 255u) v = 255u;
-          out |= (v << sh);
-        }
-        back_store_u32(d + (uint64_t)i, out);
+        back_store_u32(d + (uint64_t)i, pd_blend_px_scalar(sp, dp, mode));
       }
       d_va += (uint64_t)(uint32_t)chunk;
       s_va += (uint64_t)(uint32_t)chunk;
