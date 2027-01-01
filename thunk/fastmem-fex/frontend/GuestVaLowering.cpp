@@ -3763,7 +3763,12 @@ public:
               R.Backing && R.Stub == "__kwfex_backing_raw_load_v64";
           const unsigned VectorBits = guestValueBits(ResultTy, DL, LI, R.Backing);
           const bool WideBackingVector = R.Backing && VectorBits > 128;
-          Type *RawVectorTy = (Low64BackingVector || WideBackingVector)
+          // One backing import has one LLVM function type. Different lane
+          // types all use the same Wasm v128 ABI, but declaring the same
+          // symbol with each lane type makes the Wasm backend introduce
+          // forwarding functions. Use a canonical type and bitcast at the
+          // boundary so the emitter can lower each load at its call site.
+          Type *RawVectorTy = R.Backing
                                   ? FixedVectorType::get(I64, 2)
                                   : ResultTy;
           FixedVectorType *WideVectorTy = nullptr;
@@ -3829,6 +3834,9 @@ public:
             }
           } else {
             Raw = B.CreateCall(Stub, {VA}, "kwfex.gva.raw.load.v128");
+            if (R.Backing && !Low64BackingVector && Raw->getType() != ResultTy)
+              Raw = B.CreateBitCast(Raw, ResultTy,
+                                    "kwfex.backing.load.v128.bits");
           }
           if (Low64BackingVector) {
             Value *Wide = B.CreateBitCast(Raw, WideVectorTy,
@@ -3939,6 +3947,16 @@ public:
             ValueToStore = B.CreateBitCast(Wide, FixedVectorType::get(I64, 2),
                                            "kwfex.backing.store.v64.bits");
             StoreTy = ValueToStore->getType();
+          }
+          // Match the canonical v128 import type used for wide and low-half
+          // stores too. Preserve the bits when the loop uses other lane types.
+          if (R.Backing && !Low64BackingVector) {
+            Type *RawVectorTy = FixedVectorType::get(I64, 2);
+            if (StoreTy != RawVectorTy) {
+              ValueToStore = B.CreateBitCast(ValueToStore, RawVectorTy,
+                                             "kwfex.backing.store.v128.bits");
+              StoreTy = RawVectorTy;
+            }
           }
           FunctionType *FT = FunctionType::get(Type::getVoidTy(C), {I64, StoreTy}, false);
           FunctionCallee Stub;
