@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "thunk/wine/win32u-wasm/**"
+      - "test/wine-driver-live/**"
       - ".github/workflows/wine-win32u-wasm.yml"
   workflow_dispatch:
 
@@ -2787,3 +2788,117 @@ jobs:
           path: ${{ runner.temp }}/inline_cd_out/
           retention-days: 14
           if-no-files-found: warn
+
+  wine-dibdrv-linux:
+    needs: wine-win32u-dibdrv-lib
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 31173cf7ab88610cb9273021af8331629428e78e
+          path: vendor/z2
+          sparse-checkout: test/wine-win32u-live
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: actions/download-artifact@v4
+        with:
+          name: kwfex-h3-dibdrv-driver-wasm64-bundle-${{ github.sha }}
+          path: inputs/driver
+      - name: Pin the ABI 10 UP64 kernel and checked backing pixel module
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd inputs/driver && sha256sum -c SHA256SUMS)
+          download() {
+            local id=$1 digest=$2 file=$3 dest=$4
+            gh api "repos/wasys-dev/kwfex/actions/artifacts/$id/zip" > "$RUNNER_TEMP/$id.zip"
+            echo "$digest  $RUNNER_TEMP/$id.zip" | sha256sum -c -
+            unzip -p "$RUNNER_TEMP/$id.zip" "$file" > "$dest"
+            test -s "$dest"
+          }
+          download 18316168022 5c272275bcb4a0ac219362ea174418156c03ca4cce543a52e885e55d4327f052 \
+            candidate-kernel64.wasm inputs/kernel.wasm
+          download 18395308652 73bb13c82c07168c844fa5c8f9b7a36bed802d62851f7d056587338c63c52d64 \
+            wine-m1-vtable-auto-simd-up64-wp.wasm inputs/c1.wasm
+          echo 'b19148135c908400085a16a8b8329113faca8c99c9c4afa6f45235ce1d12a505  inputs/c1.wasm' | sha256sum -c -
+      - name: Build x86-64 KDF1 caller and wire the ABI 10 host import
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fakeroot cpio
+          mkdir -p rootfs/dev evidence
+          gcc -static -no-pie -O2 -Wall -Wextra -Werror \
+            -I thunk/wine/win32u-wasm/dibdrv-lib test/wine-driver-live/kdf1_init.c -o rootfs/init
+          (cd rootfs && fakeroot bash -euo pipefail -c '
+            mknod -m 600 dev/console c 5 1
+            find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0
+          ' > ../inputs/init.cpio)
+          python3 - <<'PY'
+          from pathlib import Path
+          kernel = Path("vendor/unkernel/js/core/kernel.ts")
+          source = kernel.read_text()
+          anchor = "\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n"
+          if source.count(anchor) != 1:
+              raise SystemExit("unexpected ABI 10 import table")
+          binding = """        imports.kwfex_fex = {
+                      dispatch: (...args: unknown[]) =>
+                          (globalThis as any).__kwfexFastmemHost.dispatch(this.exports, this.memory, ...args)
+                  };
+          """
+          kernel.write_text(source.replace(anchor, anchor + binding))
+          PY
+          sha256sum rootfs/init inputs/kernel.wasm inputs/c1.wasm inputs/driver/*.wasm > evidence/inputs.sha256
+      - name: Require real Linux driver dispatch, COW isolation and shutdown
+        run: |
+          set -euo pipefail
+          KDF1_DRIVER_WASM="$PWD/inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm" \
+          KDF1_C1_WASM="$PWD/inputs/c1.wasm" \
+          NODE_OPTIONS="--import=$PWD/test/wine-driver-live/kdf1_preload.mjs" \
+            timeout 240 node vendor/unkernel/js/cli.ts \
+              --kernel "$PWD/inputs/kernel.wasm" --cpus 1 \
+              --initrd "$PWD/inputs/init.cpio" --distro none --timeout 210 \
+              --append 'console=hvc0 rdinit=/init' </dev/null 2>&1 | tee evidence/kdf1.log
+          grep -F 'KDF1_LIVE_GUEST_PASS' evidence/kdf1.log
+          grep -F 'kernel exited: halt (code 0)' evidence/kdf1.log
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          commits = []
+          writes = []
+          for line in Path("evidence/kdf1.log").read_text(errors="replace").splitlines():
+              if "KDF1_LIVE_ERROR" in line:
+                  raise SystemExit(line)
+              if "KDF1_LIVE_COMMIT " in line:
+                  item = json.loads(line.split("KDF1_LIVE_COMMIT ", 1)[1])
+                  assert item["batches"] == 1 and item["pixelProvider"] == "c1_llvm_auto_fastmem"
+                  commits.append(item)
+              if "KDF1_LIVE_PF " in line:
+                  item = json.loads(line.split("KDF1_LIVE_PF ", 1)[1])
+                  if len(commits) == 1 and item["phase"] == "pixel" and item["access"] == "write":
+                      assert item["requestVa"] == commits[0]["requestVa"]
+                      writes.append(item["faultVa"])
+          assert len(commits) == 2 and commits[0] == commits[1] and writes
+          print("KDF1_LIVE_LINUX_PASS commits=2 pixel_write_faults=%d halt=1" % len(writes))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wine-dibdrv-linux-${{ github.sha }}
+          path: evidence/
+          retention-days: 14
