@@ -3335,6 +3335,9 @@ public:
       M.addModuleFlag(Module::Warning, "kwfex.guestva.auto_hoist.loops", Hoisted);
       M.addModuleFlag(Module::Warning, "kwfex.guestva.auto_hoist.write_loops", Writes);
       M.addModuleFlag(Module::Warning, "kwfex.guestva.auto_hoist.rw_loops", ReadWrite);
+      // Only the backing-enabled profile can emit kwfex_backing_raw operations.
+      if (VectorizableBacking)
+        M.addModuleFlag(Module::Warning, "kwfex.guestva.auto_hoist.backing_bulk", 1);
     }
     return PreservedAnalyses::none();
   }
@@ -3435,8 +3438,10 @@ public:
 // The two permissions are checked separately because memmove may overlap.
 // A wide access is safe only when the entire span is contiguous and physical
 // overlap agrees with the direction chosen from the original guest pointers.
+// Return 0 for checked bytes, 1 for checked wide accesses, or 2 after a
+// validated backing copy in the backing-enabled profile.
 void defineGuestWideCopyGuard(Module &M) {
-  GlobalValue *Named = M.getNamedValue("__kwfex_guestva_can_copy_wide");
+  GlobalValue *Named = M.getNamedValue("__kwfex_guestva_try_copy_wide");
   if (!Named) return;
   Function *F = dyn_cast<Function>(Named);
   auto ValidValueAttrs = [](AttributeSet Attrs, bool IsLength = false) {
@@ -3483,30 +3488,33 @@ void defineGuestWideCopyGuard(Module &M) {
   }
 
   LLVMContext &C = M.getContext();
-  Type *I32 = Type::getInt32Ty(C), *I64 = Type::getInt64Ty(C);
+  Type *I32 = Type::getInt32Ty(C), *I64 = Type::getInt64Ty(C), *Void = Type::getVoidTy(C);
   FunctionType *SliceTy = FunctionType::get(I32, {I64, I32, I32}, false);
-  auto CheckSliceSymbol = [&](StringRef Name, StringRef Import) {
+  auto CheckImportSymbol = [&](StringRef Name, StringRef ModuleName, StringRef Import,
+                               FunctionType *ExpectedTy) {
     GlobalValue *V = M.getNamedValue(Name);
     if (!V) return;
     auto *Decl = dyn_cast<Function>(V);
     if (!Decl || !Decl->isDeclaration() || !Decl->hasExternalLinkage() ||
         !Decl->hasDefaultVisibility() || Decl->getAddressSpace() != 0 ||
         Decl->getDLLStorageClass() != GlobalValue::DefaultStorageClass ||
-        Decl->getFunctionType() != SliceTy || Decl->getCallingConv() != CallingConv::C ||
+        Decl->getFunctionType() != ExpectedTy || Decl->getCallingConv() != CallingConv::C ||
         Decl->getMemoryEffects() != MemoryEffects::unknown() ||
         Decl->hasFnAttribute(Attribute::Speculatable) || Decl->hasFnAttribute(Attribute::NoReturn) ||
         Decl->hasFnAttribute(Attribute::ReturnsTwice) ||
         !ValidValueAttrs(Decl->getAttributes().getRetAttrs()) ||
         !Decl->hasFnAttribute("wasm-import-module") || !Decl->hasFnAttribute("wasm-import-name") ||
-        Decl->getFnAttribute("wasm-import-module").getValueAsString() != "kwfex_guestva_raw" ||
+        Decl->getFnAttribute("wasm-import-module").getValueAsString() != ModuleName ||
         Decl->getFnAttribute("wasm-import-name").getValueAsString() != Import)
       reject(nullptr, "INVALID_GUEST_WIDE_COPY_SLICE_IMPORT");
     for (unsigned I = 0; I < Decl->arg_size(); ++I)
       if (!ValidValueAttrs(Decl->getAttributes().getParamAttrs(I)))
         reject(nullptr, "INVALID_GUEST_WIDE_COPY_SLICE_IMPORT_ATTRIBUTES");
   };
-  CheckSliceSymbol("__kwfex_auto_page_slice_read_span", "page_slice_read_span");
-  CheckSliceSymbol("__kwfex_auto_page_slice_write_span", "page_slice_write_span");
+  CheckImportSymbol("__kwfex_auto_page_slice_read_span", "kwfex_guestva_raw",
+                    "page_slice_read_span", SliceTy);
+  CheckImportSymbol("__kwfex_auto_page_slice_write_span", "kwfex_guestva_raw",
+                    "page_slice_write_span", SliceTy);
   Function *Read = M.getFunction("__kwfex_auto_page_slice_read_span");
   Function *Write = M.getFunction("__kwfex_auto_page_slice_write_span");
   F->setLinkage(GlobalValue::InternalLinkage);
@@ -3518,6 +3526,17 @@ void defineGuestWideCopyGuard(Module &M) {
   if (!Read || !Write) {
     IRBuilder<>(Entry).CreateRet(ConstantInt::get(I32, 0));
     return;
+  }
+  Metadata *BulkFlag = M.getModuleFlag("kwfex.guestva.auto_hoist.backing_bulk");
+  auto *BulkValue = BulkFlag ? mdconst::dyn_extract<ConstantInt>(BulkFlag) : nullptr;
+  if (BulkFlag && (!BulkValue || !BulkValue->isOne()))
+    reject(nullptr, "INVALID_GUEST_BACKING_BULK_PROFILE");
+  FunctionCallee Copy;
+  if (BulkValue) {
+    FunctionType *CopyTy = FunctionType::get(Void, {I64, I64, I32}, false);
+    CheckImportSymbol("__kwfex_backing_raw_copy_b2b", "kwfex_backing_raw", "copy_b2b", CopyTy);
+    Copy = addWasmImport(M, "__kwfex_backing_raw_copy_b2b",
+                         "kwfex_backing_raw", "copy_b2b", CopyTy);
   }
   BasicBlock *ReadCheck = BasicBlock::Create(C, "read.check", F);
   BasicBlock *WriteCheck = BasicBlock::Create(C, "write.check", F);
@@ -3552,7 +3571,17 @@ void defineGuestWideCopyGuard(Module &M) {
   Value *Distance = B.CreateSelect(DstAfter, B.CreateSub(D, S), B.CreateSub(S, D));
   Value *WrongOrder = B.CreateSelect(Forward, DstAfter, SrcAfter);
   Value *Unsafe = B.CreateAnd(WrongOrder, B.CreateICmpULT(Distance, Len));
-  B.CreateRet(B.CreateZExt(B.CreateNot(Unsafe), I32));
+  if (BulkValue) {
+    BasicBlock *CopyBlock = BasicBlock::Create(C, "copy.backing", F);
+    B.CreateCondBr(Unsafe, Miss, CopyBlock);
+    B.SetInsertPoint(CopyBlock);
+    // The span helpers authorized every byte and proved both offsets contiguous.
+    // copy_b2b is memory.copy, so matching overlap direction is sufficient.
+    B.CreateCall(Copy, {D, S, N});
+    B.CreateRet(ConstantInt::get(I32, 2));
+  } else {
+    B.CreateRet(B.CreateZExt(B.CreateNot(Unsafe), I32));
+  }
   B.SetInsertPoint(Miss);
   B.CreateRet(ConstantInt::get(I32, 0));
 }

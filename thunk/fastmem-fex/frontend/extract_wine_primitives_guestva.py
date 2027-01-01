@@ -108,10 +108,10 @@ static inline guest_u16_ptr get_pixel_ptr_16(const dib_info *dib, int x, int y) 
 
 typedef uint64_t __attribute__((address_space(1), aligned(1), may_alias)) guest_unaligned_u64;
 typedef const uint64_t __attribute__((address_space(1), aligned(1), may_alias)) guest_const_unaligned_u64;
-/* Compiler intrinsic: GuestVaFrontendPass checks both backing spans and their
- * ordering. It returns false when it cannot prove a wide copy is safe. */
+/* Compiler intrinsic: 0 means checked bytes, 1 means checked wide accesses,
+ * and 2 means the validated backing copy has completed. */
 extern __attribute__((visibility("default"))) int
-__kwfex_guestva_can_copy_wide(guest_u8_ptr, guest_const_u8_ptr, uint64_t);
+__kwfex_guestva_try_copy_wide(guest_u8_ptr, guest_const_u8_ptr, uint64_t);
 
 static inline void copy_guest_16_forward(guest_u8_ptr dst, guest_const_u8_ptr src) {
   *(guest_unaligned_u64 *)dst = *(guest_const_unaligned_u64 *)src;
@@ -133,7 +133,9 @@ static inline guest_u32_ptr memmove(guest_u32_ptr dst,
   int forward = dst < (guest_u32_ptr)src;
   /* Preflight checks permissions, not physical alias ordering. Use wide
    * accesses only when the compiler's span guard proves the order safe. */
-  int wide = bytes >= 16u && __kwfex_guestva_can_copy_wide(dst_bytes, src_bytes, bytes);
+  int wide = 0;
+  if (bytes >= 16u) wide = __kwfex_guestva_try_copy_wide(dst_bytes, src_bytes, bytes);
+  if (wide == 2) return result;
   if (forward) {
     if (wide) while (bytes >= 16u) {
       copy_guest_16_forward(dst_bytes, src_bytes);
@@ -503,7 +505,7 @@ void kwfex_wine_m1_blend_rects_8888(const dib_info *dst, int32_t num_rects,
             "typed AS1 get_pixel_ptr_32/get_pixel_ptr_16 address formation",
             "AS1 pointer type qualification on existing source/destination cursor locals in selected Wine functions",
             "pinned ROPS_WITHOUT_COPY macro retained for the selected copy_rect_32 helpers",
-            "GuestVA-aware boundary memmove with validated directional 16-byte chunks and byte fallback",
+            "GuestVA boundary memmove with validated backing copy, directional chunks and byte fallback",
             "runtime-alpha and fixed-mode wrappers around unchanged Wine bodies",
             "C wrappers and color-table pointer provenance probe",
         ],

@@ -540,6 +540,12 @@ jobs:
             2>"$out/wine-auto-hoist-simd-lower.log" || opt_status=$?
           cat "$out/wine-auto-hoist-simd-lower.log" >&2
           test "$opt_status" -eq 0
+          # Check the generated memmove helper, not unrelated bulk-copy fixtures.
+          sed -n '/^define .*@__kwfex_guestva_try_copy_wide(/,/^}/p' \
+            "$out/wine-auto-hoist-simd-markers.ll" > "$out/wine-checked-row-copy.ll"
+          grep -F 'call void @__kwfex_backing_raw_copy_b2b(' "$out/wine-checked-row-copy.ll"
+          grep -F 'ret i32 2' "$out/wine-checked-row-copy.ll"
+          echo 'WINE_CHECKED_ROW_COPY=PASS stage=lowered_ir'
           if ! jq -e '
             .guest_pointer_bits == 64 and
             .totals.auto_hoisted_loops >= 12 and
