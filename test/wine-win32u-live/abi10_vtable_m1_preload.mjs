@@ -494,6 +494,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       },
     };
     resetCountersOnly(curMetaBytes);
+    onProbeStart?.();
     trace.autoSplitOnFirstBlend = false;
   }
 
@@ -794,6 +795,9 @@ function buildReport(label) {
     processInitStats: trace.processInitSnapshot,
   };
 }
+
+let onProbeStart;
+export function setProbeStartListener(listener) { onProbeStart = listener; }
 
 globalThis.__kwfexFastmemHost = {
   dispatch,

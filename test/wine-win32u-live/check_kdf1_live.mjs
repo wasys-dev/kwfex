@@ -24,23 +24,37 @@ const exit = report("exit.json");
 assert.deepEqual([exit.code, exit.kind, exit.reason], [0, "halt", "halt"]);
 const stats = report("stats.json");
 const driver = report("stats.json.driver.json");
-const startup = report("startup-stats.json.driver.json");
 assert.equal(driver.label, "v_m1_kdf1_probe");
-assert.equal(driver.commits, 2 * (4 + 64));
+assert.equal(driver.phase, "probe");
+const perCase = 2 * (4 + 64);
+assert.equal(driver.commits, 4 * perCase);
 assert.equal(stats.slotCommits.copy_rect_disjoint, 0);
 assert.equal(stats.slotCommits.copy_rect_overlap, 272);
 assert.equal(stats.slotCommits.solid_rects, 136);
-assert.equal(stats.slotCommits.blend_rects, 680);
+// Two clipped rectangles per remaining blend stay on KPF1.
+assert.equal(stats.slotCommits.blend_rects, 2 * perCase);
 assert.equal(stats.copyAccounting.pixelStagingBytes, 0);
 const log = text("kdf1.log");
 assert.doesNotMatch(log, /KDF1_LIVE_ERROR/);
 const commits = [...log.matchAll(/^KDF1_LIVE_COMMIT (\{.*\})$/gm)].map(m => JSON.parse(m[1]));
-assert.equal(commits.length, driver.commits + startup.commits);
+const groups = new Map();
 for (const commit of commits) {
   assert.equal(commit.batches, 1);
   assert.equal(commit.pixelProvider, "c1_llvm_auto_fastmem");
   assert.equal(commit.c1Sha256, process.env.C1_UP_SHA);
+  if (commit.probePhase !== "probe") continue;
+  let key;
+  if (commit.driverOp === 4) {
+    assert.deepEqual(commit.pixelOps, [2]);
+    key = "copy";
+  } else {
+    assert.equal(commit.driverOp, 2);
+    assert.deepEqual(commit.pixelOps, [3]);
+    key = "blend-" + commit.constAlpha + "-" + commit.alphaFormat;
+  }
+  groups.set(key, (groups.get(key) ?? 0) + 1);
 }
+assert.deepEqual(groups, new Map(["copy", "blend-220-0", "blend-255-1", "blend-200-1"].map(key => [key, perCase])));
 const counters = text("v_m1_kdf1-stderr.txt").match(/Z2_VTABLE_M1_GUEST_COUNTERS .*/g) ?? [];
 let accepted = 0;
 for (const line of counters) {
@@ -49,4 +63,4 @@ for (const line of counters) {
   accepted = Math.max(accepted, Number(m[1]));
 }
 assert.ok(accepted >= 1088);
-console.log("Z2_WINE_KDF1_PASS", JSON.stringify({ cases: 14, accepted, driver, halt: true }));
+console.log("Z2_WINE_KDF1_PASS", JSON.stringify({ cases: 14, accepted, driver, groups: Object.fromEntries(groups), halt: true }));

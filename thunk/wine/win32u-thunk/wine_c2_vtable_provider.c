@@ -109,20 +109,25 @@ static int kdf1_canonical_surface(const kwfex_dibdrv_surface_va_v1 *s)
            s->fmt_id == KWFEX_DIB_FMT_8888 && !s->reserved;
 }
 
-static int kdf1_copy_request(const kwfex_dibdrv_prim_req_v1 *req,
-                             kwfex_dibdrv_drv_req_v1 *out)
+static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
+                                  kwfex_dibdrv_drv_req_v1 *out)
 {
     const kwfex_dibdrv_surface_va_v1 *dst = &req->dst, *src = &req->src;
+    const int copy = req->op == KWFEX_DIB_OP_COPY_RECT;
+    const int blend = req->op == KWFEX_DIB_OP_BLEND_RECTS;
     uint64_t bytes;
     int32_t rect[4];
 
-    /* R2_COPYPEN is the copy_rect vtable operation for SRCCOPY. Reject
-     * unrepresentable flags, offsets and auxiliary fields before accepting. */
-    if (req->op != KWFEX_DIB_OP_COPY_RECT || req->fmt_id != KWFEX_DIB_FMT_8888 ||
+    /* R2_COPYPEN is the copy_rect operation for SRCCOPY. AlphaBlend
+     * requires AC_SRC_OVER, zero BlendFlags and either AlphaFormat 0 or 1.
+     * Reject unrepresentable flags, offsets and auxiliary fields first. */
+    if ((!copy && !blend) || req->fmt_id != KWFEX_DIB_FMT_8888 ||
         req->reserved0 || req->num_rects != 1 || !req->rects_va ||
-        req->offset_x || req->offset_y || req->rop2 != 13 ||
+        req->offset_x || req->offset_y ||
         req->and_mask || req->xor_mask || req->blend_op || req->blend_flags ||
-        req->const_alpha || req->alpha_fmt || req->flags || req->epoch ||
+        req->flags || req->epoch ||
+        (copy && (req->rop2 != 13 || req->const_alpha || req->alpha_fmt)) ||
+        (blend && (req->rop2 || req->alpha_fmt > 1)) ||
         !kdf1_canonical_surface(dst) || !kdf1_canonical_surface(src) ||
         dst->width != src->width || dst->height != src->height ||
         dst->stride != src->stride)
@@ -142,7 +147,7 @@ static int kdf1_copy_request(const kwfex_dibdrv_prim_req_v1 *req,
     memset(out, 0, sizeof(*out));
     out->magic = KWFEX_DIBDRV_DRV_MAGIC;
     out->version = KWFEX_DIBDRV_DRV_VERSION;
-    out->op = KWFEX_KDF_OP_BITBLT;
+    out->op = copy ? KWFEX_KDF_OP_BITBLT : KWFEX_KDF_OP_ALPHABLEND;
     out->dst_va = dst->bits_va;
     out->src_va = src->bits_va;
     out->w = dst->width;
@@ -152,7 +157,13 @@ static int kdf1_copy_request(const kwfex_dibdrv_prim_req_v1 *req,
     out->t = rect[1];
     out->r = rect[2];
     out->b = rect[3];
-    out->rop = 0x00cc0020u; /* SRCCOPY */
+    if (copy)
+        out->rop = 0x00cc0020u; /* SRCCOPY */
+    else
+    {
+        out->const_alpha = req->const_alpha;
+        out->alpha_fmt = req->alpha_fmt;
+    }
     return 1;
 }
 #endif
@@ -166,7 +177,7 @@ int32_t kwfex_wine_dib_prim_submit_v1(const kwfex_dibdrv_prim_req_v1 *req) {
 #if defined(KWFEX_WINE_KDF1_PROVIDER) && KWFEX_WINE_KDF1_PROVIDER == 1
     {
         kwfex_dibdrv_drv_req_v1 wire;
-        if (kdf1_copy_request(req, &wire)) {
+        if (kdf1_primitive_request(req, &wire)) {
             int32_t status;
             /* KDF1 uses the same 40-byte argument record: a0 = tag,
              * a1 = request, a2 = dedicated scratch, a3..a5 = 0. */
