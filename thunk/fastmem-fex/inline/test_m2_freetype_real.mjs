@@ -2331,6 +2331,63 @@ if (w64Path) {
     }
     rejectCurrent(nativeA.glyph_index, "direct render consumed slot");
 
+    /* Gray rendering uses FT_LOAD_RENDER, optionally NO_HINTING, NO_BITMAP
+     * and the LIGHT target. Compare the actual char and glyph loads. */
+    const grayDirect = () => {
+      const s = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec));
+      const width = s.readUInt32LE(bm + abi.off_bitmap_width), rows = s.readUInt32LE(bm + abi.off_bitmap_rows);
+      const pitch = s.readInt32LE(bm + abi.off_bitmap_pitch), pixels = s.readBigUInt64LE(bm + abi.off_bitmap_buffer);
+      const bytes = rows * pitch;
+      ok(readWord(VA_C + 768n) === freshFace && readWord(VA_C + 776n) === freshSlot && checkMaps() &&
+         s.readBigUInt64LE(abi.off_slot_face) === freshFace && s.readUInt32LE(abi.off_slot_glyph_index) === nativeA.glyph_index &&
+         s.readUInt32LE(abi.off_slot_format) === 0x62697473 && s.readUInt8(bm + abi.off_bitmap_pixel_mode) === 2 &&
+         s.readUInt16LE(bm + abi.off_bitmap_num_grays) === 256 && width > 0 && rows > 0 && pitch >= width &&
+         Number.isSafeInteger(bytes) && bytes > 0 && pixels >= freshArena && pixels + BigInt(bytes) <= freshArena + 65536n,
+        "wasm64 direct gray publishes a valid bitmap in the stable slot");
+      const bitmap = Buffer.from(readFn(pixels, bytes));
+      let coverage = false;
+      for (let y = 0; y < rows; ++y) coverage ||= bitmap.subarray(y * pitch, y * pitch + width).some(b => b !== 0);
+      ok(coverage, "wasm64 direct gray has nonzero glyph coverage");
+      return { width, rows, pitch, bitmap, left: s.readInt32LE(abi.off_slot_bitmap_left),
+        top: s.readInt32LE(abi.off_slot_bitmap_top), metrics: s.subarray(abi.off_slot_metrics, abi.off_slot_metrics + 64),
+        advance: s.subarray(abi.off_slot_advance, abi.off_slot_advance + 16) };
+    };
+    const grayBadCalls = calls(), grayBadWrites = w64Writes, grayBadDispatches = dispatch.stats.dispatched;
+    const grayBadArena = Buffer.from(readFn(freshArena, 65536));
+    for (const [op, code] of [[KWFEX_FT_OP.RENDER_CHAR, 65], [KWFEX_FT_OP.RENDER_GLYPH, nativeA.glyph_index]]) {
+      for (const flags of [0x2, 0x7, 0x100c, 0x5000c, 0xffffffff]) {
+        const rejected = dispatch.dispatch(directRenderReq(op, code, flags));
+        ok(!rejected.accepted && rejected.status === 1, `wasm64 direct gray op ${op} rejects invalid flags`);
+      }
+    }
+    ok(dispatch.stats.dispatched === grayBadDispatches && w64Writes === grayBadWrites &&
+       calls().every((n, i) => n === grayBadCalls[i]) && Buffer.from(readFn(freshArena, 65536)).equals(grayBadArena),
+      "wasm64 invalid gray flags have no FreeType calls or guest writes");
+    let firstGray = true, unhintedGray;
+    for (const flags of [0x6, 0xe, 0x1000c]) {
+      let charResult;
+      for (const [op, code, loadIndex] of [[KWFEX_FT_OP.RENDER_CHAR, 65, 1],
+        [KWFEX_FT_OP.RENDER_GLYPH, nativeA.glyph_index, 4]]) {
+        const before = calls(), expected = [firstGray ? 1 : 0, 0, 0, 0, 0, 0];
+        expected[loadIndex] = 1;
+        const result = dispatch.dispatch(directRenderReq(op, code, flags));
+        ok(result.accepted && result.status === 0 && calls().every((n, i) => n - before[i] === expected[i]),
+          `wasm64 direct gray op ${op} flags ${flags.toString(16)} uses one FT load`);
+        firstGray = false;
+        const rendered = grayDirect();
+        if (op === KWFEX_FT_OP.RENDER_CHAR) charResult = rendered;
+        else {
+          const same = (a, b) => a.width === b.width && a.rows === b.rows && a.pitch === b.pitch &&
+            a.left === b.left && a.top === b.top && a.bitmap.equals(b.bitmap) &&
+            a.metrics.equals(b.metrics) && a.advance.equals(b.advance);
+          ok(same(rendered, charResult), `wasm64 direct gray flags ${flags.toString(16)} char/glyph parity`);
+          if (flags === 0x6) unhintedGray = rendered;
+          if (flags === 0xe) ok(same(rendered, unhintedGray), "wasm64 NO_BITMAP preserves unhinted DejaVu A");
+        }
+      }
+    }
+    rejectCurrent(nativeA.glyph_index, "direct gray render consumed slot");
+
     loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [1, 1, 0, 0, 0, 0], nativeA);
     ok(dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CHAR, 65)).status === 0, "wasm64 replace outline with op 13");
     rejectCurrent(nativeA.glyph_index, "replaced slot");

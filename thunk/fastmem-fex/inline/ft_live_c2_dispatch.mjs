@@ -26,6 +26,10 @@ export const KWFEX_FT_REQ_BYTES = 128;
 
 /* Wine's outline flags and target modes (NORMAL, MONO, LCD, LCD_V). */
 const OUTLINE_LOAD_FLAGS = 0x0007829a;
+/* Exact FT_Load_* render combinations; zero selects the legacy export. */
+const RENDER_LOAD_FLAGS = Object.freeze([
+  0, 0x6, 0xe, 0x1000c, 0x3000c, 0x3000e, 0x4000c, 0x4000e,
+]);
 /* FT_Get_Advances load flags supported by the LP64 result publisher. */
 const ADVANCE_LOAD_FLAGS = 0x200f0a1b;
 const U64_MAX = 0xffffffffffffffffn;
@@ -83,6 +87,7 @@ export function parseKft1Request(buf) {
   if (op < 1 || op > KWFEX_FT_OP.GET_CHAR_VARIANT) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
+  const renderLoad = op === KWFEX_FT_OP.RENDER_CHAR || op === KWFEX_FT_OP.RENDER_GLYPH;
   if (op === KWFEX_FT_OP.NEW_MEMORY_FACE_INDEXED &&
       (dv.getUint32(16, true) < 1 || dv.getUint32(16, true) > 65535)) {
     return { ok: false, preAccept: true, code: 1, reason: "invalid_collection_index" };
@@ -94,8 +99,7 @@ export function parseKft1Request(buf) {
       dv.getUint32(20, true) !== 0) {
     return { ok: false, preAccept: true, code: 1, reason: "reserved_render_flags" };
   }
-  if ((op === KWFEX_FT_OP.RENDER_CHAR || op === KWFEX_FT_OP.RENDER_GLYPH) &&
-      ![0, 0x3000c, 0x3000e, 0x4000c, 0x4000e].includes(dv.getUint32(76, true))) {
+  if (renderLoad && !RENDER_LOAD_FLAGS.includes(dv.getUint32(76, true))) {
     return { ok: false, preAccept: true, code: 1, reason: "invalid_render_load_flags" };
   }
   if ((op === KWFEX_FT_OP.SET_CHAR_SIZE || op === KWFEX_FT_OP.SET_TRANSFORM) &&
@@ -198,6 +202,7 @@ export function parseKft1Request(buf) {
     arenaVa: dv.getBigUint64(64, true),
     arenaCap: dv.getUint32(72, true),
     kerningMode: dv.getUint32(76, true),
+    renderLoadFlags: renderLoad ? dv.getUint32(76, true) : null,
     outHandleVa: dv.getBigUint64(80, true),
     outFaceVaSlot: dv.getBigUint64(88, true),
     outSlotVaSlot: dv.getBigUint64(96, true),
@@ -288,23 +293,23 @@ export function createFtLiveDispatch(exports) {
             p.faceHandle, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
           break;
         case KWFEX_FT_OP.RENDER_CHAR:
-          /* Offset 76 selects the LCD load flags; zero keeps the original path. */
-          if (p.kerningMode === 0) {
+          /* Offset 76 selects the render load flags; zero keeps the original path. */
+          if (p.renderLoadFlags === 0) {
             rc = exports.m2r_publish_render_char(
               p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
           } else {
             rc = exports.m2r_publish_render_char_flags(
-              p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot, p.kerningMode);
+              p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot, p.renderLoadFlags);
           }
           break;
         case KWFEX_FT_OP.RENDER_GLYPH:
           /* The same contract, with a glyph index in the charCode field. */
-          if (p.kerningMode === 0) {
+          if (p.renderLoadFlags === 0) {
             rc = exports.m2r_publish_render_glyph(
               p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
           } else {
             rc = exports.m2r_publish_render_glyph_flags(
-              p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot, p.kerningMode);
+              p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot, p.renderLoadFlags);
           }
           break;
         case KWFEX_FT_OP.SET_CHAR_SIZE:
@@ -318,7 +323,7 @@ export function createFtLiveDispatch(exports) {
           rc = exports.m2r_set_transform(p.faceHandle, ...p.transform);
           break;
         case KWFEX_FT_OP.LOAD_OUTLINE_CHAR:
-          /* Offset 76 carries FT_Load_* flags for outline and direct LCD loads. */
+          /* Offset 76 carries FT_Load_* flags for the outline load. */
           if (p.kerningMode === 0) {
             rc = exports.m2r_publish_outline_char(
               p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
