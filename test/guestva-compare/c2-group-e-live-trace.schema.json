@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wasys-dev.github.io/kwfex/c2-group-e-live-trace-v1.schema.json",
+  "title": "C2 live ABI 10 Group E 64 KiB checked versus inline trace",
+  "type": "object",
+  "required": ["schema", "source", "pairs"],
+  "properties": {
+    "schema": { "const": "kwfex-group-e-live-c-d-v1" },
+    "source": { "const": "real ABI 10 Linux guest and current-CPU TLB" },
+    "pairs": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "$ref": "#/$defs/profilePair" }
+    }
+  },
+  "$defs": {
+    "counter": {
+      "type": ["integer", "string"],
+      "minimum": 0,
+      "pattern": "^(0|[1-9][0-9]*)$"
+    },
+    "arm": {
+      "type": "object",
+      "required": ["elapsedNs", "dispatchWallNs", "operationWasmExecNs", "guestVaImports"],
+      "properties": {
+        "elapsedNs": { "$ref": "#/$defs/counter" },
+        "dispatchWallNs": { "$ref": "#/$defs/counter" },
+        "operationWasmExecNs": { "$ref": "#/$defs/counter" },
+        "guestVaImports": { "type": "integer", "minimum": 0 },
+        "tlbBindingCallbacks": { "type": "integer", "minimum": 0 },
+        "tlbBaseQueries": { "type": "integer", "minimum": 0 },
+        "pageSliceHits": { "$ref": "#/$defs/counter" },
+        "pageSliceHitsPerRound": { "type": "integer", "minimum": 0 },
+        "pageSliceMisses": { "$ref": "#/$defs/counter" }
+      },
+      "additionalProperties": true
+    },
+    "inlineArm": {
+      "allOf": [
+        { "$ref": "#/$defs/arm" },
+        {
+          "type": "object",
+          "required": ["tlbBindingCallbacks", "pageSliceHits", "pageSliceHitsPerRound", "pageSliceMisses"]
+        }
+      ]
+    },
+    "profilePair": {
+      "type": "object",
+      "required": ["profile", "rounds", "bytesPerRound", "bytesTotal", "contiguousPages", "sha256", "checked", "inline", "checkedOverInlineWall", "checkedOverInlineWasm"],
+      "properties": {
+        "profile": { "enum": ["up32", "up64"] },
+        "rounds": { "const": 64 },
+        "bytesPerRound": { "const": 65536 },
+        "bytesTotal": { "const": 4194304 },
+        "contiguousPages": { "const": 16 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "checked": { "$ref": "#/$defs/arm" },
+        "inline": { "$ref": "#/$defs/inlineArm" },
+        "checkedOverInlineWall": { "type": "number", "exclusiveMinimum": 0 },
+        "checkedOverInlineWasm": { "type": "number", "exclusiveMinimum": 0 }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

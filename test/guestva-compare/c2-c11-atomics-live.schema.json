@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wasys-dev.github.io/kwfex/c2-c11-atomics-live.schema.json",
+  "title": "C2 live ABI 10 Linux C11 atomics verifier report",
+  "type": "object",
+  "required": ["schema", "operationsPerProfile", "profiles"],
+  "properties": {
+    "schema": { "const": "kwfex.live-abi10-c11-atomics.v1" },
+    "operationsPerProfile": { "const": 18 },
+    "profiles": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "$ref": "#/$defs/profile" }
+    }
+  },
+  "$defs": {
+    "zero": { "const": 0 },
+    "warm": {
+      "type": "object",
+      "required": ["guestVaImports", "tlbCallbacks", "tlbBaseQueries"],
+      "properties": {
+        "guestVaImports": { "$ref": "#/$defs/zero" },
+        "tlbCallbacks": { "$ref": "#/$defs/zero" },
+        "tlbBaseQueries": { "$ref": "#/$defs/zero" }
+      },
+      "additionalProperties": true
+    },
+    "failures": {
+      "type": "object",
+      "required": ["readOnlyMutated", "codeFlagMutated", "codeFlagViolations", "unmappedTrap", "misalignedTrap"],
+      "properties": {
+        "readOnlyMutated": { "$ref": "#/$defs/zero" },
+        "codeFlagMutated": { "$ref": "#/$defs/zero" },
+        "codeFlagViolations": { "$ref": "#/$defs/zero" },
+        "unmappedTrap": { "const": true },
+        "misalignedTrap": { "const": true }
+      },
+      "additionalProperties": true
+    },
+    "profile": {
+      "type": "object",
+      "required": ["profile", "width", "liveLinuxIntegration", "operations", "warm", "failures", "guestMarker", "cleanHalt"],
+      "properties": {
+        "profile": { "enum": ["up64", "up32"] },
+        "width": { "enum": [32, 64] },
+        "liveLinuxIntegration": { "const": true },
+        "operations": { "const": 18 },
+        "warm": { "$ref": "#/$defs/warm" },
+        "failures": { "$ref": "#/$defs/failures" },
+        "guestMarker": {
+          "type": "string",
+          "pattern": "^KWFEX_LIVE_C11_ATOMICS_PASS profile=(up64|up32) ops=18 warm_guestva_imports=0 warm_tlb_callbacks=0 warm_tlb_base_queries=0 ro_mutated=0 code_flag_mutated=0 unmapped_trap=1 misaligned_trap=1 halt=0 liveLinuxIntegration=true$"
+        },
+        "cleanHalt": { "const": true }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

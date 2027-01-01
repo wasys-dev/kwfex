@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wasys-dev.github.io/kwfex/schemas/z2-proton-mode-d.schema.json",
+  "title": "Pinned Z2 ABI 10 GE-Proton Mode D producer summary",
+  "type": "object",
+  "required": [
+    "schema",
+    "policy",
+    "comparison_scope",
+    "implementation_class",
+    "traceInTimedLoop",
+    "c2KernelArtifact",
+    "h3Artifact",
+    "liveLinuxIntegration",
+    "liveWineModeDAccepted",
+    "vmHaltTuples",
+    "guestRepeatResults",
+    "peStats",
+    "repeatStats",
+    "cowStats"
+  ],
+  "properties": {
+    "schema": { "const": "z2.abi10.ge_proton_mode_d.summary.v1" },
+    "policy": { "const": "PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918" },
+    "comparison_scope": { "const": "stock_vs_optimized_config_single_op" },
+    "implementation_class": { "const": "manual_simd_v128" },
+    "traceInTimedLoop": { "const": false },
+    "c2KernelArtifact": { "const": 18316168022 },
+    "h3Artifact": { "const": 18359717727 },
+    "liveLinuxIntegration": { "const": true },
+    "liveWineModeDAccepted": { "const": true },
+    "vmHaltTuples": {
+      "type": "object",
+      "required": ["proton_d_stock", "proton_z3e_v128"],
+      "properties": {
+        "proton_d_stock": { "$ref": "#/$defs/cleanHalt" },
+        "proton_z3e_v128": { "$ref": "#/$defs/cleanHalt" }
+      }
+    },
+    "guestRepeatResults": {
+      "type": "object",
+      "required": ["proton_d_stock", "proton_z3e_v128"],
+      "properties": {
+        "proton_d_stock": { "$ref": "#/$defs/repeatSizesStock" },
+        "proton_z3e_v128": { "$ref": "#/$defs/repeatSizesOptimized" }
+      }
+    },
+    "peStats": { "$ref": "#/$defs/peStats" },
+    "repeatStats": { "$ref": "#/$defs/repeatStats" },
+    "cowStats": { "$ref": "#/$defs/cowStats" }
+  },
+  "$defs": {
+    "cleanHalt": {
+      "type": "object",
+      "required": ["code", "kind", "reason"],
+      "properties": {
+        "code": { "const": 0 },
+        "kind": { "const": "halt" },
+        "reason": { "const": "halt" }
+      }
+    },
+    "repeatResult": {
+      "type": "object",
+      "required": ["qpc_ms", "dst_sha256"],
+      "properties": {
+        "qpc_ms": { "type": "number", "exclusiveMinimum": 0 },
+        "dst_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "repeatSizesStock": {
+      "type": "object",
+      "required": ["s64", "s256"],
+      "properties": {
+        "s64": { "$ref": "#/$defs/repeatResult" },
+        "s256": { "$ref": "#/$defs/repeatResult" }
+      }
+    },
+    "repeatSizesOptimized": {
+      "type": "object",
+      "required": ["z64", "z256"],
+      "properties": {
+        "z64": { "$ref": "#/$defs/repeatResult" },
+        "z256": { "$ref": "#/$defs/repeatResult" }
+      }
+    },
+    "peStats": {
+      "type": "object",
+      "required": [
+        "dispatchAttempts", "wasmBlendCommits", "variant8888", "variant32",
+        "liveWineModeDAccepted", "x86FallbackCalls", "codeFlagDirectWriteViolations",
+        "pixelStagingBytes", "metadataCopyBytes", "copyAccounting"
+      ],
+      "properties": {
+        "dispatchAttempts": { "const": 5 },
+        "wasmBlendCommits": { "const": 5 },
+        "variant8888": { "const": 4 },
+        "variant32": { "const": 1 },
+        "liveWineModeDAccepted": { "const": true },
+        "x86FallbackCalls": { "const": 0 },
+        "codeFlagDirectWriteViolations": { "const": 0 },
+        "pixelStagingBytes": { "const": 0 },
+        "metadataCopyBytes": { "const": 760 },
+        "copyAccounting": { "$ref": "#/$defs/measuredCopyAccounting" }
+      }
+    },
+    "repeatStats": {
+      "type": "object",
+      "required": [
+        "dispatchAttempts", "wasmBlendCommits", "liveWineModeDAccepted",
+        "pageSliceStatsStatus", "pageSliceHits", "pageSliceMisses",
+        "x86FallbackCalls", "codeFlagDirectWriteViolations",
+        "pixelStagingBytes", "metadataCopyBytes", "copyAccounting"
+      ],
+      "properties": {
+        "dispatchAttempts": { "const": 136 },
+        "wasmBlendCommits": { "const": 136 },
+        "liveWineModeDAccepted": { "const": true },
+        "pageSliceStatsStatus": { "const": "observed" },
+        "pageSliceHits": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$", "const": "9180" },
+        "pageSliceMisses": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$", "const": "0" },
+        "x86FallbackCalls": { "const": 0 },
+        "codeFlagDirectWriteViolations": { "const": 0 },
+        "pixelStagingBytes": { "const": 0 },
+        "metadataCopyBytes": { "const": 20672 },
+        "copyAccounting": { "$ref": "#/$defs/measuredCopyAccounting" }
+      }
+    },
+    "measuredCopyAccounting": {
+      "type": "object",
+      "required": ["policy", "pixelStagingBytes", "metadataCopyBytes", "totalHostCopiedBytes", "source"],
+      "properties": {
+        "policy": { "const": "PROTON-COUNTERS-1231-2037" },
+        "pixelStagingBytes": { "const": 0 },
+        "metadataCopyBytes": { "type": "integer", "minimum": 1 },
+        "totalHostCopiedBytes": { "type": "integer", "minimum": 1 },
+        "source": { "const": "measured_copy_from_v1" }
+      }
+    },
+    "cowStats": {
+      "type": "object",
+      "required": ["pageFaultUnwinds", "sameRipRestarts", "x86FallbackCalls", "codeFlagDirectWriteViolations"],
+      "properties": {
+        "pageFaultUnwinds": { "type": "integer", "minimum": 2 },
+        "sameRipRestarts": { "const": 2 },
+        "x86FallbackCalls": { "const": 0 },
+        "codeFlagDirectWriteViolations": { "const": 0 }
+      }
+    }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wasys-dev.github.io/kwfex/z2-multiop-v6-phase-attribution.schema.json",
+  "title": "Z2 live Wine multi-op v6 phase and host-layout attribution",
+  "type": "object",
+  "required": ["schema", "policy", "sampling", "c2KernelArtifact", "h3Artifact", "ops", "cases", "rows", "hostOverhead", "startupPerOp", "processInitPerOp", "probePerOp", "startupStats", "processInitStats", "peStats", "cowStats"],
+  "properties": {
+    "schema": { "const": "z2.abi10.live_wine_multiop.summary.v6" },
+    "policy": { "const": "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918" },
+    "sampling": { "const": "4x16_steady_state_after_warmup4" },
+    "c2KernelArtifact": { "const": 18316168022 },
+    "h3Artifact": { "const": 18370094464 },
+    "ops": { "const": 25 },
+    "cases": { "const": 50 },
+    "rows": { "type": "array", "minItems": 50, "maxItems": 50 },
+    "startupPerOp": { "type": "object" },
+    "processInitPerOp": { "type": "object" },
+    "probePerOp": {
+      "type": "object",
+      "required": ["blend_8888", "blend_32", "solid_rects_32", "rop_xor_32", "copy_rect_32", "copy_rect_32_memmove", "stretch_blit_32", "gradient_rect_32", "blend_565", "blend_555", "blend_stretch_8888", "transparent_blt_32", "gradient_triangle_32", "patblt_invert_32", "transparent_stretch_32", "blend_24", "blend_stretch_32", "patblt_patinvert_32", "rop_and_32", "rop_or_32", "patblt_blackness_32", "patblt_whiteness_32", "solid_16", "copy_rect_24"],
+      "additionalProperties": true
+    },
+    "hostOverhead": {
+      "type": "object",
+      "required": ["totalLayoutChecks", "totalLayoutCached", "startup", "processInit", "probe"],
+      "properties": {
+        "totalLayoutChecks": { "const": 1 },
+        "totalLayoutCached": { "const": 3773 },
+        "startup": {
+          "type": "object",
+          "required": ["layoutChecksPerformed", "layoutChecksCached", "stagePtrLookups", "stagePtrCached"],
+          "properties": { "layoutChecksPerformed": { "const": 1 }, "layoutChecksCached": { "const": 32 }, "stagePtrLookups": { "const": 1 }, "stagePtrCached": { "const": 65 } },
+          "additionalProperties": true
+        },
+        "processInit": {
+          "type": "object",
+          "required": ["layoutChecksPerformed", "layoutChecksCached"],
+          "properties": { "layoutChecksPerformed": { "const": 0 }, "layoutChecksCached": { "const": 6 } },
+          "additionalProperties": true
+        },
+        "probe": {
+          "type": "object",
+          "required": ["layoutChecksPerformed", "layoutChecksCached", "stagePtrLookups", "stagePtrCached"],
+          "properties": { "layoutChecksPerformed": { "const": 0 }, "layoutChecksCached": { "const": 3735 }, "stagePtrLookups": { "const": 0 }, "stagePtrCached": { "const": 7466 } },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "startupStats": { "type": "object" },
+    "processInitStats": { "type": "object" },
+    "peStats": { "type": "object" },
+    "cowStats": { "type": "object" }
+  },
+  "additionalProperties": true
+}

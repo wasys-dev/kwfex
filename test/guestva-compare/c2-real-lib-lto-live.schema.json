@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wasys-dev.github.io/kwfex/c2-real-lib-lto-live.schema.json",
+  "title": "C2 live ABI 10 real MIT C library LTO comparison",
+  "type": "object",
+  "required": [
+    "schema",
+    "liveLinuxIntegration",
+    "traceMode",
+    "zeroCopy",
+    "sourceLicense",
+    "algorithm",
+    "pairs"
+  ],
+  "properties": {
+    "schema": { "const": "kwfex-live-real-lib-lto-compare-v1" },
+    "liveLinuxIntegration": { "const": true },
+    "traceMode": { "const": 0 },
+    "zeroCopy": { "const": true },
+    "sourceLicense": { "const": "MIT" },
+    "algorithm": { "const": "shared C CRC32 plus Adler-32 over 64 KiB, 64 measured rounds" },
+    "pairs": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": { "$ref": "#/$defs/profilePair" }
+    }
+  },
+  "$defs": {
+    "profilePair": {
+      "type": "object",
+      "required": [
+        "profile",
+        "algorithm",
+        "inputBytes",
+        "rounds",
+        "outputBytes",
+        "outputSha256",
+        "stockElapsedNs",
+        "inlineElapsedNs",
+        "stockOverInline",
+        "inlineWasmExecNs",
+        "pageSliceHits",
+        "pageSliceMisses",
+        "operationGuestVaImports",
+        "totalGuestVaImports",
+        "operationTlbBindingCallbacks",
+        "operationTlbBaseQueries",
+        "residentInstanceCreates",
+        "residentInstanceReuses",
+        "readOnlyMutated",
+        "codeFlagMutated",
+        "cleanHalts"
+      ],
+      "properties": {
+        "profile": { "enum": ["up64", "up32"] },
+        "algorithm": { "const": "shared-C-CRC32-Adler32" },
+        "inputBytes": { "const": 65536 },
+        "rounds": { "const": 64 },
+        "outputBytes": { "const": 65536 },
+        "outputSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "stockElapsedNs": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+        "inlineElapsedNs": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+        "stockOverInline": { "type": "number", "exclusiveMinimum": 0 },
+        "inlineWasmExecNs": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+        "pageSliceHits": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
+        "pageSliceMisses": { "type": "string", "const": "0" },
+        "operationGuestVaImports": { "const": 0 },
+        "totalGuestVaImports": { "type": "integer", "minimum": 0 },
+        "operationTlbBindingCallbacks": { "const": 0 },
+        "operationTlbBaseQueries": { "const": 0 },
+        "residentInstanceCreates": { "const": 1 },
+        "residentInstanceReuses": { "const": 3 },
+        "readOnlyMutated": { "const": 0 },
+        "codeFlagMutated": { "const": 0 },
+        "cleanHalts": { "const": 2 }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}
