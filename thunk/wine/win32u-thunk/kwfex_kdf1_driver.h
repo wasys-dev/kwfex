@@ -82,7 +82,20 @@ static int kwfex_kdf1_driver_try( PHYSDEV dst_dev, struct bitblt_coords *dst,
         (int64_t)dst->visrect.bottom + oy != src->visrect.bottom) return -1;
     self = dbase == sbase;
     if (self ? !!blend : (dbase < sbase + ssize && sbase < dbase + dsize)) return -1;
-    if ((blend || !self) && (ox || oy)) return -1;
+    if (blend && (ox || oy)) return -1;
+    if (!self && (ox || oy))
+    {
+#ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET
+        /* Wine's distinct-surface GetImage constructs BITMAPINFO using
+         * signed height * stride. Only the direct provider advertises
+         * offset support; the Wine TU is shared by all provider modes. */
+        if (!kwfex_kdf1_source_offset_ready() || blend || dsize > INT32_MAX ||
+            ox < INT32_MIN || ox > INT32_MAX ||
+            oy < INT32_MIN || oy > INT32_MAX) return -1;
+#else
+        return -1;
+#endif
+    }
 
     if (!get_clipped_rects( ddib, &dst->visrect, pdev->clip, &clipped )) return -1;
     if (clipped.count < 1 || clipped.count > KWFEX_KDF1_DRIVER_MAX_RECTS ||
@@ -133,6 +146,14 @@ static int kwfex_kdf1_driver_try( PHYSDEV dst_dev, struct bitblt_coords *dst,
                 records[i].reserved[0] = (uint32_t)ox;
                 records[i].reserved[1] = (uint32_t)oy;
             }
+#ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET
+            else if (ox || oy)
+            {
+                records[i].flags = KWFEX_KDF_FLAG_SOURCE_OFFSET;
+                records[i].reserved[0] = (uint32_t)ox;
+                records[i].reserved[1] = (uint32_t)oy;
+            }
+#endif
         }
     }
     ret = !kwfex_kdf1_submit( records, clipped.count );

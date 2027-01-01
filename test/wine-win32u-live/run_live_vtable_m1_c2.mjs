@@ -151,7 +151,7 @@ try {
 
   const probeCmd = [
     ...envHeader,
-    "wine /mnt/z2/gdi_vtable_m1_probe.exe",
+    "wine /mnt/z2/gdi_vtable_m1_probe.exe" + (process.env.KDF1_SOURCE_OFFSET === "1" ? " --source-offset" : ""),
     "rc=$?",
     "wineserver -k || true",
     "exit $rc",

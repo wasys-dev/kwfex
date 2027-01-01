@@ -1818,8 +1818,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api repos/wasys-dev/kwfex/actions/artifacts/18407095432/zip > inputs/driver.zip
-          echo '9a25c650719c3445b044e538871e743a453fd714135b1811a2f0d6be49e8c4d0  inputs/driver.zip' | sha256sum -c -
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18407885104/zip > inputs/driver.zip
+          echo 'e47cce4e800e497cc48630e96bd3cc7a550c9fd315cbfcfcff341ab98aeedfa0  inputs/driver.zip' | sha256sum -c -
           unzip -q inputs/driver.zip -d inputs/driver
           (cd inputs/driver && sha256sum -c SHA256SUMS)
       - name: Compute M1 vtable win32u.so cache key
@@ -2413,7 +2413,7 @@ jobs:
               capture_*) provider="$PWD/inputs/direct-provider.so"; capture_plans=1 ;;
               linked_*) provider="$PWD/inputs/direct-provider.so"; capture_plans=1; link_single=1 ;;
             esac
-            KDF1_TIMING_ONLY=1 KDF1_LINK_SINGLE="$link_single" KDF1_CAPTURE_PLANS="$capture_plans" \
+            KDF1_TIMING_ONLY=1 KDF1_SOURCE_OFFSET=1 KDF1_LINK_SINGLE="$link_single" KDF1_CAPTURE_PLANS="$capture_plans" \
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_kdf1_preload.mjs" \
             KDF1_DRIVER_WASM="$PWD/inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm" \
             KDF1_C1_WASM="$PWD/inputs/c1-local/wine-m1-vtable-auto-simd-up64-wp.wasm" \

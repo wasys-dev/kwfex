@@ -233,6 +233,69 @@ static int run_size(int W, int H, int WARMUP, int ITERS) {
     return 0;
 }
 
+/* Separate, untimed DIBs keep these checks out of the 14 benchmark cases.
+ * Offsets are source minus destination, in pixels. */
+static int run_source_offset(void) {
+    enum { W = 64, H = 64, L = 8, T = 8, CW = 48, CH = 48 };
+    static const int dx[2] = { 4, -4 }, dy[2] = { -4, 4 };
+    uint32_t dst_before[W * H], src_before[W * H];
+    uint32_t *dpx = NULL, *spx = NULL;
+    HDC dst_dc = NULL, src_dc = NULL;
+    HBITMAP dst_bmp = NULL, src_bmp = NULL;
+    HGDIOBJ old_dst = NULL, old_src = NULL;
+    int rc = 30;
+    dst_dc = CreateCompatibleDC(NULL);
+    src_dc = CreateCompatibleDC(NULL);
+    if (!dst_dc || !src_dc) goto done;
+    dst_bmp = create_dib32(dst_dc, W, H, &dpx);
+    src_bmp = create_dib32(src_dc, W, H, &spx);
+    if (!dst_bmp || !src_bmp || !dpx || !spx) goto done;
+    old_dst = SelectObject(dst_dc, dst_bmp);
+    old_src = SelectObject(src_dc, src_bmp);
+    if (!old_dst || old_dst == HGDI_ERROR || !old_src || old_src == HGDI_ERROR) goto done;
+
+    for (int direction = 0; direction < 2; ++direction) {
+        if (!GdiFlush()) goto done;
+        seed_patterns(dpx, spx, W, H);
+        memcpy(dst_before, dpx, sizeof(dst_before));
+        memcpy(src_before, spx, sizeof(src_before));
+        if (!BitBlt(dst_dc, L, T, CW, CH, src_dc, L + dx[direction], T + dy[direction], SRCCOPY) ||
+            !GdiFlush()) goto done;
+        if (memcmp(spx, src_before, sizeof(src_before)) != 0) {
+            fprintf(stderr, "KDF1_SOURCE_OFFSET_PE_FAIL source direction=%d\n", direction);
+            goto done;
+        }
+        int changed = 0;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const int i = y * W + x;
+                const int inside = x >= L && x < L + CW && y >= T && y < T + CH;
+                const uint32_t expected = inside ? src_before[(y + dy[direction]) * W + x + dx[direction]] : dst_before[i];
+                if (dpx[i] != expected) {
+                    fprintf(stderr, "KDF1_SOURCE_OFFSET_PE_FAIL destination direction=%d x=%d y=%d\n", direction, x, y);
+                    goto done;
+                }
+                if (inside && dpx[i] != dst_before[i]) ++changed;
+            }
+        }
+        if (!changed) {
+            fprintf(stderr, "KDF1_SOURCE_OFFSET_PE_FAIL unchanged direction=%d\n", direction);
+            goto done;
+        }
+    }
+    rc = 0;
+done:
+    GdiFlush();
+    if (old_dst && old_dst != HGDI_ERROR) SelectObject(dst_dc, old_dst);
+    if (old_src && old_src != HGDI_ERROR) SelectObject(src_dc, old_src);
+    if (dst_bmp) DeleteObject(dst_bmp);
+    if (src_bmp) DeleteObject(src_bmp);
+    if (dst_dc) DeleteDC(dst_dc);
+    if (src_dc) DeleteDC(src_dc);
+    if (rc) fprintf(stderr, "KDF1_SOURCE_OFFSET_PE_FAIL\n");
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--init-only") == 0) {
         HDC screen = GetDC(NULL);
@@ -251,5 +314,14 @@ int main(int argc, char **argv) {
     if (rc != 0) return rc;
     printf("Z2_VTABLE_M1_PROBE_PASS cases=14 iters=64\n");
     fflush(stdout);
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--source-offset") == 0) {
+            rc = run_source_offset();
+            if (rc != 0) return rc;
+            printf("KDF1_SOURCE_OFFSET_PE_PASS count=2\n");
+            fflush(stdout);
+            break;
+        }
+    }
     return 0;
 }

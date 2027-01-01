@@ -258,9 +258,15 @@ static int32_t kdf1_submit_records(const kwfex_dibdrv_drv_req_v1 *records, uint3
 }
 
 #if defined(KWFEX_WINE_DIRECT_DRIVER) && KWFEX_WINE_DIRECT_DRIVER == 1
+#ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET
+/* Presence of this symbol advertises the direct-only wire extension to the
+ * Wine TU. Replay providers must not advertise it. */
+__attribute__((visibility("default")))
+void kwfex_wine_direct_source_offset_v1(void) {}
+#endif
+
 /* Direct records are supplied by Wine, but still validate the entire batch
- * before accepting it. This is the same canonical 8888 subset used by the
- * primitive adapter, plus same-surface SRCCOPY. */
+ * before accepting it. The primitive adapter retains its original subset. */
 static int kdf1_direct_records_valid(const kwfex_dibdrv_drv_req_v1 *records, uint32_t count)
 {
     const kwfex_dibdrv_drv_req_v1 *first = records;
@@ -268,7 +274,11 @@ static int kdf1_direct_records_valid(const kwfex_dibdrv_drv_req_v1 *records, uin
     {
         const kwfex_dibdrv_drv_req_v1 *r = records + i;
         int32_t dx = 0, dy = 0;
+        int offset_copy = 0;
         uint64_t span;
+#ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET
+        offset_copy = r->flags == KWFEX_KDF_FLAG_SOURCE_OFFSET;
+#endif
         if (r->magic != KWFEX_DIBDRV_DRV_MAGIC || r->version != KWFEX_DIBDRV_DRV_VERSION ||
             (r->op != KWFEX_KDF_OP_BITBLT && r->op != KWFEX_KDF_OP_ALPHABLEND) ||
             !r->dst_va || !r->src_va || r->w <= 0 || r->h <= 0 || r->stride <= 0 ||
@@ -279,22 +289,23 @@ static int kdf1_direct_records_valid(const kwfex_dibdrv_drv_req_v1 *records, uin
         if (r->op == KWFEX_KDF_OP_BITBLT)
         {
             if (count != 1 || r->rop != 0x00cc0020u || r->const_alpha || r->alpha_fmt ||
-                (r->flags != 0 && r->flags != KWFEX_KDF_FLAG_SELF_COPY)) return 0;
+                (r->flags != 0 && r->flags != KWFEX_KDF_FLAG_SELF_COPY && !offset_copy)) return 0;
         }
         else if (r->flags || r->rop || r->alpha_fmt > 1) return 0;
 
-        if (r->flags == KWFEX_KDF_FLAG_SELF_COPY)
+        if (r->flags == KWFEX_KDF_FLAG_SELF_COPY || offset_copy)
         {
-            if (r->dst_va != r->src_va) return 0;
+            if (!offset_copy && r->dst_va != r->src_va) return 0;
             memcpy(&dx, &r->reserved[0], sizeof(dx));
             memcpy(&dy, &r->reserved[1], sizeof(dy));
-            if ((int64_t)r->l + dx < 0 || (int64_t)r->t + dy < 0 ||
+            if ((offset_copy && !dx && !dy) || (int64_t)r->l + dx < 0 || (int64_t)r->t + dy < 0 ||
                 (int64_t)r->r + dx > r->w || (int64_t)r->b + dy > r->h) return 0;
         }
-        for (unsigned int j = r->flags == KWFEX_KDF_FLAG_SELF_COPY ? 2 : 0; j < 13; ++j)
+        for (unsigned int j = r->flags == KWFEX_KDF_FLAG_SELF_COPY || offset_copy ? 2 : 0; j < 13; ++j)
             if (r->reserved[j]) return 0;
         span = (uint64_t)(uint32_t)r->stride * (uint32_t)r->h;
         if (r->dst_va > UINT64_MAX - span || r->src_va > UINT64_MAX - span) return 0;
+        if (offset_copy && span > INT32_MAX) return 0;
         if (r->flags != KWFEX_KDF_FLAG_SELF_COPY &&
             !(r->dst_va + span <= r->src_va || r->src_va + span <= r->dst_va)) return 0;
         if (i && (r->op != first->op || r->dst_va != first->dst_va || r->src_va != first->src_va ||
