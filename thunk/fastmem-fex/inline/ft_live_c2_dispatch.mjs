@@ -45,6 +45,7 @@ export const KWFEX_FT_OP = Object.freeze({
   LOAD_OUTLINE_GLYPH: 18,
   RENDER_CURRENT_SLOT: 19,
   CHARMAP_PAGE: 20,
+  CHANGE_CHARMAP: 21,
 });
 
 export function parseKft1Request(buf) {
@@ -58,7 +59,7 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 20) {
+  if (op < 1 || op > 21) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   if (op === KWFEX_FT_OP.GET_KERNING && dv.getUint32(20, true) !== 0) {
@@ -81,6 +82,10 @@ export function parseKft1Request(buf) {
     if (dv.getUint32(20, true) !== 0 || first > 1 || (first === 1 && dv.getUint32(16, true) !== 0)) {
       return { ok: false, preAccept: true, code: 1, reason: "invalid_charmap_page" };
     }
+  }
+  if (op === KWFEX_FT_OP.CHANGE_CHARMAP &&
+      (dv.getUint32(20, true) !== 0 || dv.getUint32(12, true) > 1)) {
+    return { ok: false, preAccept: true, code: 1, reason: "invalid_charmap_change" };
   }
   return {
     ok: true,
@@ -220,6 +225,11 @@ export function createFtLiveDispatch(exports) {
           /* pixelSize selects first (1) or after (0); outHandleVa receives
            * 64 pairs of u32 character codes and glyph indices. */
           rc = exports.m2r_charmap_page(p.faceHandle, p.charCode, p.pixelSize, p.outHandleVa);
+          break;
+        case KWFEX_FT_OP.CHANGE_CHARMAP:
+          /* Mode 0 sets the face's charmap by index; mode 1 selects by
+           * FT_Encoding. charCode carries the index or encoding. */
+          rc = exports.m2r_change_charmap(p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap);
           break;
       }
       if (rc < 0) stats.postAcceptFaults++;

@@ -1613,18 +1613,58 @@ if (w64Path) {
     ok(getPage(0, 0x10ffff).length === 0, "wasm64 charmap returns an empty final page");
     const crossPageOut = VA_C + 4096n - 256n, pageSentinel = Buffer.alloc(512, 0x5a);
     writeFn(crossPageOut, pageSentinel);
-    const protectedWrites = w64Writes;
+    const protectedWrites = w64Writes, protectedPageCalls = pageCalls();
     roPages.add(VA_C + 4096n);
     const protectedPage = pageDispatch.dispatch(pageReq(1, 0, crossPageOut));
     roPages.delete(VA_C + 4096n);
-    ok(protectedPage.accepted && protectedPage.status === -5 && w64Writes === protectedWrites &&
+    ok(protectedPage.accepted && protectedPage.status === -5 && w64Writes === protectedWrites && pageCalls() === protectedPageCalls &&
        Buffer.from(readFn(crossPageOut, 512)).equals(pageSentinel),
       "wasm64 protected charmap page leaves both output halves untouched");
     const aliasedPage = pageDispatch.dispatch(pageReq(1, 0, freshFace));
-    ok(aliasedPage.accepted && aliasedPage.status < 0 && w64Writes === protectedWrites &&
+    ok(aliasedPage.accepted && aliasedPage.status < 0 && w64Writes === protectedWrites && pageCalls() === protectedPageCalls &&
        Buffer.from(readFn(freshArena, 65536)).equals(beforePagesArena) && checkMaps() &&
        [0, 1, 2, 4, 5].every(i => calls()[i] === beforePages[i]),
       "wasm64 charmap queries preserve the face, size and slot and reject arena aliases");
+
+    const changeReq = (mode, value, flags = 0) => {
+      const req = Buffer.alloc(KWFEX_FT_REQ_BYTES);
+      req.writeUInt32LE(KWFEX_FT_REQ_MAGIC, 0); req.writeUInt32LE(KWFEX_FT_REQ_VER, 4);
+      req.writeUInt32LE(KWFEX_FT_OP.CHANGE_CHARMAP, 8); req.writeUInt32LE(mode, 12);
+      req.writeUInt32LE(value, 16); req.writeUInt32LE(flags, 20);
+      req.writeBigUInt64LE(freshH, 40); req.writeBigUInt64LE(freshArena, 64); req.writeUInt32LE(65536, 72);
+      return req;
+    };
+    const changeCalls = () => w64Ex.m2r_glyph_call_count(9);
+    const macIndex = mapRecords.findIndex(r => r.record.readUInt16LE(12) === 1 && r.record.readUInt16LE(14) === 0);
+    ok(macIndex >= 0 && mapRecords[macIndex].va !== selectedVa, "wasm64 DejaVu has a distinct Mac Roman charmap");
+    const originalFace = Buffer.from(readFn(freshFace, abi.sizeof_FT_FaceRec));
+    const originalSlot = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec));
+    const selectedIs = (va) => {
+      const current = Buffer.from(readFn(freshFace, abi.sizeof_FT_FaceRec));
+      if (current.readBigUInt64LE(selectedOff) !== va) return false;
+      current.writeBigUInt64LE(selectedVa, selectedOff);
+      return current.equals(originalFace) && Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec)).equals(originalSlot) &&
+        Buffer.from(readFn(mapsVa, mapCount * 8)).equals(mapArray) &&
+        mapRecords.every(r => Buffer.from(readFn(r.va, 16)).equals(r.record));
+    };
+    const unicodePage = getPage(0, 0x7f), beforeChanges = changeCalls();
+    const badChangeFlags = pageDispatch.dispatch(changeReq(0, macIndex, 1));
+    const badChangeMode = pageDispatch.dispatch(changeReq(2, 0));
+    ok(!badChangeFlags.accepted && !badChangeMode.accepted && changeCalls() === beforeChanges,
+      "wasm64 charmap change rejects reserved flags and modes");
+    ok(pageDispatch.dispatch(changeReq(0, macIndex)).status === 0 && changeCalls() === beforeChanges + 1 &&
+       selectedIs(mapRecords[macIndex].va), "wasm64 sets the Mac Roman charmap by index");
+    const macPage = getPage(0, 0x7f);
+    ok(macPage.length > 0 && JSON.stringify(macPage) !== JSON.stringify(unicodePage),
+      "wasm64 charmap pagination follows the selected map");
+    for (const i of new Set([0, Math.floor(macPage.length / 2), macPage.length - 1])) {
+      const [code, index] = macPage[i];
+      ok(w64Ex.m2r_get_char_index(freshH, code, VA_C + 800n) === 0 && readWord(VA_C + 800n) === BigInt(index),
+        "wasm64 selected charmap page matches character lookup");
+    }
+    ok(pageDispatch.dispatch(changeReq(1, 0x756e6963)).status === 0 && changeCalls() === beforeChanges + 2 &&
+       selectedIs(selectedVa) && checkMaps() && JSON.stringify(getPage(0, 0x7f)) === JSON.stringify(unicodePage),
+      "wasm64 selects Unicode by encoding and restores pagination");
     const beforeSet = calls();
     ok(w64Ex.m2r_set_pixel_sizes(freshH, oracle.pixel_size, freshArena, 65536) === 0 &&
        calls().every((n, i) => n - beforeSet[i] === [1, 0, 0, 0, 0, 0][i]) &&
@@ -1887,6 +1927,27 @@ if (w64Path) {
     loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [1, 1, 0, 0, 0, 0], nativeA);
     ok(dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CHAR, 65)).status === 0, "wasm64 replace outline with op 13");
     rejectCurrent(nativeA.glyph_index, "replaced slot");
+    /* Failed charmap changes must preserve an already published outline and
+     * its ability to render without another load. */
+    loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [1, 1, 0, 0, 0, 0], nativeA);
+    const beforeBadChange = Buffer.from(readFn(freshArena, 65536));
+    const beforeBadChangeCalls = calls(), beforeBadChangeWrites = w64Writes;
+    const invalidIndex = pageDispatch.dispatch(changeReq(0, mapCount));
+    const invalidEncoding = pageDispatch.dispatch(changeReq(1, 0x736a6973)); /* SJIS is absent in DejaVu. */
+    ok(invalidIndex.accepted && invalidIndex.status > 0 && invalidEncoding.accepted && invalidEncoding.status > 0,
+      "wasm64 reports FreeType errors for an invalid index or unavailable encoding");
+    const beforeProtectedChange = changeCalls();
+    roPages.add(freshFace & ~PAGE_MASK);
+    const protectedChange = pageDispatch.dispatch(changeReq(0, macIndex));
+    roPages.delete(freshFace & ~PAGE_MASK);
+    ok(protectedChange.accepted && protectedChange.status === -5 && changeCalls() === beforeProtectedChange &&
+       w64Writes === beforeBadChangeWrites && calls().every((n, i) => n === beforeBadChangeCalls[i]) &&
+       Buffer.from(readFn(freshArena, 65536)).equals(beforeBadChange) && checkMaps(),
+      "wasm64 invalid or protected charmap changes preserve the face and glyph");
+    const beforePostChangeRender = calls();
+    ok(dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CURRENT_SLOT, nativeA.glyph_index)).status === 0 &&
+       calls().every((n, i) => n - beforePostChangeRender[i] === [0, 0, 1, 0, 0, 0][i]),
+      "wasm64 failed charmap changes preserve the pending outline");
     const beforeEmptyRetry = calls(), emptyRetryWrites = w64Writes;
     const loadedArena = Buffer.from(readFn(freshArena, 65536));
     ok(w64Ex.m2r_publish_new_x86_face(freshH, freshArena, 65536, VA_C + 768n, VA_C + 776n) < 0 &&

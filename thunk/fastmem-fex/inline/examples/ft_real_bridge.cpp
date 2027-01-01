@@ -170,9 +170,9 @@ struct ft_face_call_guard {
 };
 static uint64_t g_pending_generation;
 /* Set_Pixel_Sizes, Load_Char, Render_Glyph, Get_Char_Index, Load_Glyph,
- * Get_Kerning, Set_Char_Size, Set_Transform, Charmap_Page.
+ * Get_Kerning, Set_Char_Size, Set_Transform, Charmap_Page, Change_Charmap.
  * Keep the first three counters stable for existing consumers. */
-static uint32_t g_pub_ft_calls[9];
+static uint32_t g_pub_ft_calls[10];
 static inline void forget_size(ft_priv_face_wrap_t *fw) {
   fw->set_size_valid = false;
   fw->set_size_identity = nullptr;
@@ -245,7 +245,7 @@ static inline FT_Error pub_render(FT_GlyphSlot slot) {
   return FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
 }
 extern "C" uint32_t m2r_glyph_call_count(uint32_t kind) {
-  return kind < 9u ? g_pub_ft_calls[kind] : 0u;
+  return kind < 10u ? g_pub_ft_calls[kind] : 0u;
 }
 /* Call after restoring or rebuilding a forked instance, before dispatching
  * requests. Size identities are private to the old instance as well. A
@@ -1319,6 +1319,89 @@ static inline int32_t write_pub_slot_bitmap(uint64_t slot_update_va, const FT_Gl
       slot_update_va + offsetof(FT_GlyphSlotRec, bitmap_left), lt, 8);
 }
 #endif
+
+/* Change the selected charmap on a face with one complete op-12 view.
+ * FreeType owns the maps; the public view receives only the matching arena
+ * record address. No size, glyph or outline state is changed. */
+extern "C" int32_t m2r_change_charmap(
+    uint64_t face_handle, uint32_t by_encoding, uint32_t selector, uint64_t arena_va, uint32_t arena_cap) {
+#if defined(__wasm64__)
+  static_assert(sizeof(FT_CharMap) == 8u && sizeof(FT_CharMapRec) == 16u, "LP64 charmap ABI required");
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
+  ensure_init();
+  ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
+      kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
+  if (!fw || !fw->face || !fw->empty_view_published || by_encoding > 1u ||
+      !arena_va || !arena_cap || arena_va > UINT64_MAX - arena_cap) return -KWFEX_GVA_ST_PROT;
+  const ft_lmm_arena_ctx_t *view = get_pub_view(fw, arena_va, arena_cap);
+  if (!view) return -KWFEX_GVA_ST_PROT;
+  uint32_t views = 0u;
+  for (uint32_t i = 0u; i < KWFEX_FT_MAX_ARENAS; ++i)
+    if (fw->arenas[i].pub_face_va) ++views;
+  if (views != 1u || fw->face->num_charmaps < 0 || fw->face->num_charmaps > 64 ||
+      view->pub_charmap_count != static_cast<uint32_t>(fw->face->num_charmaps))
+    return -KWFEX_GVA_ST_PROT;
+  const uint32_t count = view->pub_charmap_count;
+  const auto in_arena = [arena_va, arena_cap](uint64_t va, uint64_t bytes) {
+    return va >= arena_va && va - arena_va <= arena_cap && bytes <= arena_cap - (va - arena_va);
+  };
+  if (!in_arena(view->pub_face_va, sizeof(FT_FaceRec)) ||
+      (count && (!fw->face->charmaps ||
+        !in_arena(view->pub_charmaps_va, static_cast<uint64_t>(count) * sizeof(FT_CharMap)) ||
+        !in_arena(view->pub_charmap_records_va, static_cast<uint64_t>(count) * sizeof(FT_CharMapRec)))))
+    return -KWFEX_GVA_ST_PROT;
+  const FT_CharMap previous = fw->face->charmap;
+  bool previous_bound = !previous;
+  for (uint32_t i = 0u; i < count; ++i) {
+    const FT_CharMap map = fw->face->charmaps[i];
+    if (!map || map->face != fw->face) return -KWFEX_GVA_ST_PROT;
+    if (map == previous) previous_bound = true;
+  }
+  if (!previous_bound) return -KWFEX_GVA_ST_PROT;
+  if (!by_encoding && selector >= count) return static_cast<int32_t>(FT_Err_Invalid_Argument);
+  /* All public FT_Encoding tags fit in 31 bits; avoid an out-of-range enum cast. */
+  if (by_encoding && selector > INT32_MAX) return static_cast<int32_t>(FT_Err_Invalid_Argument);
+  const uint64_t field_va = view->pub_face_va + offsetof(FT_FaceRec, charmap);
+  const uint64_t generation = g_pending_generation;
+  int32_t rc = kwfex_raw_preflight_write_span(field_va, sizeof(FT_CharMap));
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+
+  ++g_pub_ft_calls[9];
+  const FT_Error error = by_encoding ? FT_Select_Charmap(fw->face, static_cast<FT_Encoding>(selector)) :
+      FT_Set_Charmap(fw->face, fw->face->charmaps[selector]);
+  /* Both FreeType selection functions change only face->charmap. Restore
+   * that exact private pointer on any failure, including a null selection. */
+  const auto restore = [fw, previous]() { fw->face->charmap = previous; };
+  if (error) {
+    restore();
+    return static_cast<int32_t>(error);
+  }
+  uint32_t selected = count;
+  for (uint32_t i = 0u; i < count; ++i)
+    if (fw->face->charmaps[i] == fw->face->charmap) { selected = i; break; }
+  if (generation != g_pending_generation || selected == count ||
+      (!by_encoding && selected != selector) ||
+      (by_encoding && static_cast<uint32_t>(fw->face->charmap->encoding) != selector)) {
+    restore();
+    return -KWFEX_GVA_ST_PROT;
+  }
+  const uint64_t selected_va = view->pub_charmap_records_va + static_cast<uint64_t>(selected) * sizeof(FT_CharMapRec);
+  rc = kwfex_tg_write_u64_checked(field_va, selected_va);
+  if (rc != 0 || generation != g_pending_generation) {
+    restore();
+    return rc != 0 ? rc : -KWFEX_GVA_ST_PROT;
+  }
+  /* A character-keyed pending load refers to the old mapping. The current
+   * glyph and index-bound outline remain valid after changing the charmap. */
+  if (fw->face->charmap != previous) fw->pending.valid = false;
+  return 0;
+#else
+  (void)face_handle; (void)by_encoding; (void)selector; (void)arena_va; (void)arena_cap;
+  return -KWFEX_GVA_ST_UNMAPPED;
+#endif
+}
 
 /* Set the size of an already published full view. This operation never loads
  * or renders a glyph and never changes the arena plan or the public slot. */
