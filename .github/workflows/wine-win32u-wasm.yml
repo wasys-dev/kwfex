@@ -660,7 +660,7 @@ jobs:
             --export=kwfex_drv_physdev_size --export=kwfex_drv_call_count \
             --export=kwfex_drv_last_status \
             --export=kwfex_drv_alpha_blend --export=kwfex_drv_bitblt --export=kwfex_drv_patblt \
-            --export=kwfex_drv_line_to --export=kwfex_drv_rectangle \
+            --export=kwfex_drv_line_to --export=kwfex_drv_rectangle --export=kwfex_drv_composite_scene \
             --export=kwfex_drv_physdev_mem0_addr --export=kwfex_drv_kpf1_req_ptr --export=kwfex_drv_build_kpf1_req \
             "$RUNNER_TEMP/w64_audit/driver_adapter.o" "$RUNNER_TEMP/libwine_dibdrv_w64.a" \
             -o "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm"
@@ -915,6 +915,151 @@ jobs:
               raise SystemExit(f"expected 7/7 exact match with C1 #114, got diffs={diffs} missing={missing}")
           PY
           rm -rf "$C1_DIR"
+
+          # GE-Proton11-20 6-TU wasm64 LP64 audit (verifies 144B/136B layout parity w/ Wine 11.0!)
+          GE_W64_INC="$RUNNER_TEMP/ge_wasm64_stubs"
+          mkdir -p "$GE_W64_INC/sys" "$RUNNER_TEMP/ge_w64_audit"
+          cat > "$GE_W64_INC/math.h" <<'H'
+          #pragma once
+          double fabs(double); float fabsf(float);
+          double floor(double); double ceil(double); double rint(double); double round(double);
+          double sqrt(double); double sin(double); double cos(double); double tan(double);
+          double atan2(double, double); double hypot(double, double); double pow(double, double);
+          #define M_PI 3.14159265358979323846
+          #define INFINITY (__builtin_inff())
+          #define NAN (__builtin_nanf(""))
+          H
+          cat > "$GE_W64_INC/stdlib.h" <<'H'
+          #pragma once
+          #include <stddef.h>
+          void *malloc(size_t); void *calloc(size_t, size_t); void *realloc(void *, size_t); void free(void *);
+          void abort(void); void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
+          long strtol(const char *, char **, int); unsigned long strtoul(const char *, char **, int);
+          int abs(int);
+          #define EXIT_FAILURE 1
+          #define EXIT_SUCCESS 0
+          H
+          cat > "$GE_W64_INC/string.h" <<'H'
+          #pragma once
+          #include <stddef.h>
+          void *memcpy(void *, const void *, size_t); void *memmove(void *, const void *, size_t);
+          void *memset(void *, int, size_t); int memcmp(const void *, const void *, size_t);
+          size_t strlen(const char *); int strcmp(const char *, const char *);
+          int strncmp(const char *, const char *, size_t);
+          char *strcpy(char *, const char *); char *strncpy(char *, const char *, size_t);
+          char *strcat(char *, const char *); char *strncat(char *, const char *, size_t);
+          char *strchr(const char *, int); char *strrchr(const char *, int); char *strstr(const char *, const char *);
+          H
+          cat > "$GE_W64_INC/stdio.h" <<'H'
+          #pragma once
+          #include <stdarg.h>
+          #include <stddef.h>
+          typedef struct _kwfex_file FILE;
+          int snprintf(char *, size_t, const char *, ...);
+          int vsnprintf(char *, size_t, const char *, va_list);
+          int sprintf(char *, const char *, ...);
+          H
+          cat > "$GE_W64_INC/assert.h" <<'H'
+          #pragma once
+          #define assert(expr) ((void)0)
+          H
+          cat > "$GE_W64_INC/errno.h" <<'H'
+          #pragma once
+          #define ENOMEM 12
+          #define EINVAL 22
+          H
+          cat > "$GE_W64_INC/ctype.h" <<'H'
+          #pragma once
+          int isdigit(int); int isalpha(int); int isalnum(int); int isxdigit(int);
+          int isspace(int); int isprint(int); int islower(int); int isupper(int);
+          int tolower(int); int toupper(int);
+          H
+          cat > "$GE_W64_INC/time.h" <<'H'
+          #pragma once
+          typedef long time_t;
+          struct timespec { time_t tv_sec; long tv_nsec; };
+          struct tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; };
+          H
+          cat > "$GE_W64_INC/sys/types.h" <<'H'
+          #pragma once
+          #include <stddef.h>
+          #include <stdint.h>
+          typedef long ssize_t;
+          typedef int64_t off_t;
+          H
+          cat > "$GE_W64_INC/pthread.h" <<'H'
+          #pragma once
+          typedef struct { int __opaque; } pthread_mutex_t;
+          #define PTHREAD_MUTEX_INITIALIZER { 0 }
+          int pthread_mutex_lock(pthread_mutex_t *);
+          int pthread_mutex_unlock(pthread_mutex_t *);
+          H
+          gcc -std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB \
+            "${NAT_INC[@]}" "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" \
+            -o "$RUNNER_TEMP/ge_lp64_gen"
+          "$RUNNER_TEMP/ge_lp64_gen" > "$RUNNER_TEMP/dibdrv_lp64_expected.h"
+          GE_W64_FLAGS=(--target=wasm64-unknown-unknown -std=gnu11 -O2 -ferror-limit=10 \
+            -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 \
+            -ffunction-sections -fdata-sections -mno-bulk-memory -mno-simd128 -mno-atomics \
+            -I"$RUNNER_TEMP" -I"$SRC/full-tu" -I"$SRC/full-tu/syscompat" -isystem "$GE_W64_INC" \
+            -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine")
+          clang-22 "${GE_W64_FLAGS[@]}" -DKWFEX_CHECK_WASM64_EXACT \
+            -c "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" -o "$RUNNER_TEMP/ge_w64_audit/abi_check.o"
+          : > "$RUNNER_TEMP/ge_w64_audit/results.tsv"
+          for rel in \
+            "dlls/win32u/dibdrv/primitives.c" \
+            "dlls/win32u/dibdrv/bitblt.c" \
+            "dlls/win32u/dibdrv/dc.c" \
+            "dlls/win32u/dibdrv/graphics.c" \
+            "dlls/win32u/dibdrv/objects.c" \
+            "dlls/win32u/dib.c"; do
+            base="$(basename "$rel" .c)"
+            obj="$RUNNER_TEMP/ge_w64_audit/${base}.o"
+            log="$RUNNER_TEMP/ge_w64_audit/${base}.err"
+            sha="$(sha256sum "$WINE/$rel" | awk '{print $1}')"
+            if clang-22 "${GE_W64_FLAGS[@]}" -c "$WINE/$rel" -o "$obj" 2>"$log"; then
+              llvm-nm-22 --defined-only -g "$obj" > "$RUNNER_TEMP/ge_w64_audit/${base}.def.txt"
+              sz="$(wc -c < "$obj" | tr -d ' ')"
+              printf "ok\t%s\t%s\t%s\t\n" "$rel" "$sha" "$sz" >> "$RUNNER_TEMP/ge_w64_audit/results.tsv"
+            else
+              ferr="$(grep -m1 'error:' "$log" || head -n 1 "$log" || true)"
+              printf "fail\t%s\t%s\t0\t%s\n" "$rel" "$sha" "$ferr" >> "$RUNNER_TEMP/ge_w64_audit/results.tsv"
+            fi
+          done
+          python3 - "$RUNNER_TEMP/ge_w64_audit" "$RUNNER_TEMP/dibdrv_lp64_expected.h" "$OUT/ge-dibdrv-wasm64-tu-audit.json" <<'PY'
+          import json, pathlib, re, sys
+          d = pathlib.Path(sys.argv[1])
+          hdr = pathlib.Path(sys.argv[2]).read_text()
+          m_pf = re.search(r"sizeof\(primitive_funcs\)\s*==\s*(\d+)", hdr)
+          m_di = re.search(r"sizeof\(dib_info\)\s*==\s*(\d+)", hdr)
+          pf_sz = int(m_pf.group(1)) if m_pf else -1
+          di_sz = int(m_di.group(1)) if m_di else -1
+          compiled, blocked = [], []
+          dib_driver_syms = set()
+          for line in (d / "results.tsv").read_text().splitlines():
+              st, rel, sha, sz, err = line.split("\t", 4)
+              base = pathlib.Path(rel).stem
+              if st == "ok":
+                  defs = [l.split()[-1] for l in (d / f"{base}.def.txt").read_text().splitlines() if l.strip()]
+                  dib_driver_syms.update(s for s in defs if "dibdrv" in s or "dib_driver" in s)
+                  compiled.append({"file": rel, "sha256": sha, "object_bytes": int(sz), "defined_count": len(defs)})
+              else:
+                  blocked.append({"file": rel, "sha256": sha, "first_error": err})
+          audit = {
+              "schema": "kwfex.ge-proton11-20.dibdrv-wasm64-tu-audit.v1",
+              "target": "wasm64-unknown-unknown",
+              "abi": "LP64 (-D_WIN64)",
+              "lp64_sizeof_primitive_funcs": pf_sz,
+              "lp64_sizeof_dib_info": di_sz,
+              "compiled_count": len(compiled),
+              "blocked_count": len(blocked),
+              "compiled": compiled,
+              "blocked": blocked,
+              "dib_driver_symbol_count": len(dib_driver_syms),
+          }
+          pathlib.Path(sys.argv[3]).write_text(json.dumps(audit, indent=2) + "\n")
+          print(f"GE_WASM64_DIBDRV_TU_AUDIT compiled_tus={len(compiled)} blocked_tus={len(blocked)} dib_driver_syms={len(dib_driver_syms)} lp64_pf={pf_sz} lp64_dib={di_sz}")
+          PY
 
           cp "$WINE/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
           cp "$SRC/dibdrv-lib/build_dibdrv_lib.sh" "$SRC/dibdrv-lib/audit_ge_proton_patches.py" \

@@ -177,6 +177,56 @@ checks++;
 
 assert.equal(trapHits.length, 0, `Unexpected Win32u callbacks fired: ${trapHits.join(",")}`);
 
+/* 4b. M1.7 7-op composite GDI scene (PatBlt + Rectangle x2 + LineTo x2 + StretchBlt + AlphaBlend) */
+let sceneSha;
+{
+  const SW = 64, SH = 64, SST = 256, SLEN = SST * SH;
+  const sSrc = makePattern(SLEN, 0xc0ffee42);
+  const sZero = Buffer.alloc(SLEN);
+  sZero.copy(memView(), dstPtr);
+  sSrc.copy(memView(), srcPtr);
+  assert.equal(ex.kwfex_drv_composite_scene(191, 1), 7, "composite scene must return 7 ops");
+  const got = Buffer.from(memView().subarray(dstPtr, dstPtr + SLEN));
+  sceneSha = sha256(got);
+  const px = (x, y) => got.readUInt32LE(y * SST + x * 4);
+  /* 1. PatBlt background corners (RGB 0x08,0x10,0x20 -> 0x00081020) */
+  for (const [x, y] of [[0, 0], [63, 0], [0, 63], [63, 63], [3, 3]]) assert.equal(px(x, y), 0x00081020, `bg (${x},${y})`);
+  /* 2. Outer Rectangle border (RGB 0x44,0xcc,0xee -> 0x0044ccee) & interior (0x00554433) */
+  assert.equal(px(10, 4), 0x0044ccee); assert.equal(px(4, 10), 0x0044ccee); assert.equal(px(30, 59), 0x0044ccee);
+  assert.equal(px(8, 10), 0x00554433); assert.equal(px(57, 10), 0x00554433);
+  /* 3. Inner Rectangle card border (0x00ffffff) & interior (0x00aa2211) */
+  assert.equal(px(18, 12), 0x00ffffff); assert.equal(px(12, 18), 0x00ffffff); assert.equal(px(16, 15), 0x00aa2211);
+  /* 4. LineTo crossing diagonals (0x0088ff00 & 0x000088ff) */
+  for (const d of [2, 3, 4, 5]) assert.equal(px(4 + d, 4 + d), 0x0088ff00, `diag1 d=${d}`);
+  for (const d of [1, 2, 3, 4]) assert.equal(px(59 - d, 4 + d), 0x000088ff, `diag2 d=${d}`);
+  /* 5. StretchBlt strip [32..56, 16..20) (unoccluded by AlphaBlend [20..52, 20..52)) exact vs src */
+  for (let y = 16; y < 20; y++) {
+    for (let x = 32; x < 56; x++) {
+      assert.equal(px(x, y), sSrc.readUInt32LE(y * SST + x * 4), `StretchBlt (${x},${y})`);
+    }
+  }
+  /* 6. AlphaBlend region [20..52, 20..52) exact vs native x86-64 GCC oracle op=1 */
+  const preBlend = Buffer.from(got);
+  for (let y = 20; y < 52; y++) {
+    for (let x = 20; x < 52; x++) {
+      /* Build exact pre-blend base for interior strip [32..52, 20..40) which came verbatim from StretchBlt sSrc */
+      if (x >= 32 && x < 52 && y >= 20 && y < 40) preBlend.writeUInt32LE(sSrc.readUInt32LE(y * SST + x * 4), y * SST + x * 4);
+    }
+  }
+  const expSceneBl = callOracle([u32le(1), encodeBlendReq(SW, SH, SST, 191, 1), u32le(SLEN), u32le(SLEN), u32le(0), u32le(0), encodeRect(32, 20, 52, 40), sSrc, preBlend]);
+  for (let y = 20; y < 40; y++) {
+    for (let x = 32; x < 52; x++) {
+      assert.equal(px(x, y), expSceneBl.readUInt32LE(y * SST + x * 4), `Scene AlphaBlend (${x},${y})`);
+    }
+  }
+  /* Repeat determinism check */
+  sZero.copy(memView(), dstPtr); sSrc.copy(memView(), srcPtr);
+  assert.equal(ex.kwfex_drv_composite_scene(191, 1), 7);
+  assert.equal(sha256(memView().subarray(dstPtr, dstPtr + SLEN)), sceneSha, "composite scene deterministic");
+  assert.equal(trapHits.length, 0);
+  checks += 7;
+}
+
 /* 5. End-to-end Hybrid-MM split: opaque `mem0` physdev -> pure GuestVA 192B "KPF1" -> `zc_up64_c2` Linux-MM `mem1` fragmented PFNs! */
 let hybridProof;
 {
@@ -327,10 +377,11 @@ const report = {
   dibdrvPhysdevBytes: physdevSize,
   checks,
   trapHits: 0,
+  compositeSceneSha256: sceneSha,
   hybridMm: hybridProof,
   bench64x64Us: { primitiveFuncs: primUs, dibDriver: drvUs, overhead },
   importedWin32uCount: importedWin32u.length,
   importedWin32uCallbacks: importedWin32u,
 };
 writeFileSync(reportOut, JSON.stringify(report, null, 2) + "\n");
-console.log(`H3_DIBDRV_DRIVER_WASM64=PASS checks=${checks} win32u_imports=${importedWin32u.length} gdi_dc_funcs=${driverSize} physdev=${physdevSize} wasm_bytes=${wasmBytes.length} hybrid_kpf1=PASS prim64=[${primUs.solid_64},${primUs.copy_64},${primUs.blend_64}]us drv64=[${drvUs.patblt_64},${drvUs.bitblt_64},${drvUs.alphablend_64}]us`);
+console.log(`H3_DIBDRV_DRIVER_WASM64=PASS checks=${checks} win32u_imports=${importedWin32u.length} gdi_dc_funcs=${driverSize} physdev=${physdevSize} wasm_bytes=${wasmBytes.length} scene_7op=PASS hybrid_kpf1=PASS prim64=[${primUs.solid_64},${primUs.copy_64},${primUs.blend_64}]us drv64=[${drvUs.patblt_64},${drvUs.bitblt_64},${drvUs.alphablend_64}]us`);

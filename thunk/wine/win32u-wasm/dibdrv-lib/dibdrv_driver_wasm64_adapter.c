@@ -392,6 +392,72 @@ int32_t kwfex_drv_rectangle(
   return g_drv_status;
 }
 
+/* M1.7: 7-op composite GDI scene on a single 64x64 surface via unmodified Wine 11.0 dib_driver:
+ *   1. PatBlt background  (0,0,64,64)  PATCOPY  RGB(0x08,0x10,0x20)
+ *   2. Rectangle panel    (4,4,60,60)  pen=0x44ccee brush=0x554433
+ *   3. Rectangle card     (12,12,36,36) pen=0xffffff brush=0xaa2211
+ *   4. LineTo diag1       (4,4)->(59,59) pen=0x88ff00
+ *   5. LineTo diag2       (59,4)->(4,59) pen=0x0088ff
+ *   6. StretchBlt sprite  (32,16,24,24) <- src SRCCOPY
+ *   7. AlphaBlend overlay (20,20,32,32) <- src (ca, af) */
+__attribute__((visibility("default")))
+int32_t kwfex_drv_composite_scene(uint8_t ca, uint8_t af) {
+  const int32_t W = 64, H = 64, ST = 256;
+  init_dib32_pdev(&g_dst_dc, &g_dst_attr, &g_dst_pdev, g_drv_dst, W, H, ST);
+  init_dib32_pdev(&g_src_dc, &g_src_attr, &g_src_pdev, g_drv_src, W, H, ST);
+  g_dst_attr.map_mode = MM_TEXT;
+  g_dst_attr.rop_mode = R2_COPYPEN;
+  g_dst_attr.graphics_mode = GM_COMPATIBLE;
+  g_dst_attr.arc_direction = AD_COUNTERCLOCKWISE;
+  g_solid_logpen.lopnStyle = PS_SOLID;
+  g_solid_logpen.lopnWidth.x = 1;
+  g_solid_logpen.lopnWidth.y = 0;
+  g_solid_logbrush.lbStyle = BS_SOLID;
+  g_solid_logbrush.lbHatch = 0;
+
+  struct bitblt_coords dc, sc;
+  BOOL ok = TRUE;
+  g_solid_logbrush.lbColor = 0x00201008u; /* RGB(0x08,0x10,0x20) */
+  dibdrv_SelectBrush(&g_dst_pdev.dev, SOLID_BRUSH_HANDLE, NULL);
+  fill_coords(&dc, 0, 0, W, H);
+  ok = ok && dibdrv_PatBlt(&g_dst_pdev.dev, &dc, PATCOPY);
+
+  g_solid_logpen.lopnColor = 0x00eecc44u;   /* RGB(0x44,0xcc,0xee) */
+  g_solid_logbrush.lbColor = 0x00334455u;   /* RGB(0x55,0x44,0x33) */
+  dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
+  dibdrv_SelectBrush(&g_dst_pdev.dev, SOLID_BRUSH_HANDLE, NULL);
+  ok = ok && dibdrv_Rectangle(&g_dst_pdev.dev, 4, 4, 60, 60);
+
+  g_solid_logpen.lopnColor = 0x00ffffffu;
+  g_solid_logbrush.lbColor = 0x001122aau;   /* RGB(0xaa,0x22,0x11) */
+  dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
+  dibdrv_SelectBrush(&g_dst_pdev.dev, SOLID_BRUSH_HANDLE, NULL);
+  ok = ok && dibdrv_Rectangle(&g_dst_pdev.dev, 12, 12, 36, 36);
+
+  g_solid_logpen.lopnColor = 0x0000ff88u;   /* RGB(0x88,0xff,0x00) */
+  dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
+  g_dst_attr.cur_pos.x = 4; g_dst_attr.cur_pos.y = 4;
+  ok = ok && dibdrv_LineTo(&g_dst_pdev.dev, 59, 59);
+
+  g_solid_logpen.lopnColor = 0x00ff8800u;   /* RGB(0x00,0x88,0xff) */
+  dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
+  g_dst_attr.cur_pos.x = 59; g_dst_attr.cur_pos.y = 4;
+  ok = ok && dibdrv_LineTo(&g_dst_pdev.dev, 4, 59);
+
+  fill_coords(&dc, 32, 16, 24, 24);
+  fill_coords(&sc, 32, 16, 24, 24);
+  ok = ok && dibdrv_StretchBlt(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, SRCCOPY);
+
+  fill_coords(&dc, 20, 20, 32, 32);
+  fill_coords(&sc, 20, 20, 32, 32);
+  BLENDFUNCTION bf = { 0, 0, ca, af };
+  ok = ok && dibdrv_AlphaBlend(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, bf);
+
+  g_drv_calls += 7u;
+  g_drv_status = ok ? 0 : 1;
+  return ok ? 7 : -1;
+}
+
 /* Hybrid-MM proof: expose private mem0 physdev address + emit pure GuestVA 192B KPF1 req (ZERO mem0 escapes!). */
 __attribute__((visibility("default")))
 uint64_t kwfex_drv_physdev_mem0_addr(void) {
