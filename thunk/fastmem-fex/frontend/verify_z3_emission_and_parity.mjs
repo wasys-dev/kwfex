@@ -850,12 +850,21 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
     { name: "left", x: 4, y: 4, dx: 1, dy: 0 },
     { name: "packed-down", x: 0, y: 1, dx: 0, dy: -1, packed: true },
     { name: "packed-up", x: 0, y: 0, dx: 0, dy: 1, packed: true },
+    { name: "60-down-right", x: 4, y: 4, dx: -4, dy: -4, large: true },
+    { name: "60-up-left", x: 0, y: 0, dx: 4, dy: 4, large: true },
     { name: "separate", x: 4, y: 4, dx: 0, dy: 0, separate: true },
     ...[-1, 1].flatMap((dy) => ["cow", "code"].map((fault) =>
       ({ name: `${fault}-${dy}`, x: 4, y: dy < 0 ? 5 : 4, dx: 0, dy, fault }))),
+    ...[false, true].flatMap((reverse) => ["cow", "code"].map((fault) =>
+      ({ name: `60-unaligned-${reverse ? "up" : "down"}-${fault}`,
+         x: reverse ? 0 : 4, y: reverse ? 0 : 4, dx: reverse ? 4 : -4,
+         dy: reverse ? 4 : -4, large: true, bias: 12, fault }))),
   ];
   for (const contiguous of [true, false]) for (const test of cases) {
-    const rowBytes = test.packed ? stride : 224, rows = test.packed ? 63 : 56;
+    const rowBytes = test.packed ? stride : test.large ? 60 * 4 : 224;
+    const rows = test.packed ? 63 : test.large ? 60 : 56;
+    const bias = BigInt(test.bias ?? 0), surfaceDst = dst + bias;
+    const surfaceSrc = test.separate ? other + bias : surfaceDst;
     const initial = Uint8Array.from({ length }, (_, i) =>
       Math.imul(i ^ (i >>> 11), 0x9e3779b1) >>> 24);
     const source = test.separate
@@ -869,11 +878,16 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
     function run(wasm) {
       const host = new GuestMemory(layout, null, { trapOnUnmapped: false });
       const map = contiguous ? host.mapContiguousRange.bind(host) : host.mapRange.bind(host);
-      map(dst, length);
-      if (test.separate) map(other, length);
+      map(dst, length + Number(bias) + (bias ? 16 : 0));
+      if (test.separate) map(surfaceSrc, length);
       host.mapRange(rects, 16);
-      host.writeGuest(dst, initial);
-      if (test.separate) host.writeGuest(other, source);
+      const edge = new Uint8Array(Number(bias) + 16).fill(0xa7);
+      if (bias) {
+        host.writeGuest(dst, edge.subarray(0, Number(bias)));
+        host.writeGuest(surfaceDst + BigInt(length), edge.subarray(Number(bias)));
+      }
+      host.writeGuest(surfaceDst, initial);
+      if (test.separate) host.writeGuest(surfaceSrc, source);
       const rect = new Uint8Array(16), rv = new DataView(rect.buffer);
       [test.x, test.y, test.x + rowBytes / 4, test.y + rows]
         .forEach((v, i) => rv.setInt32(i * 4, v, true));
@@ -918,10 +932,10 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
         request.setUint8(offset + 55, 8); request.setUint8(offset + 56, 8);
         request.setUint8(offset + 57, 8);
       };
-      surface(64, dst); surface(128, test.separate ? other : dst);
+      surface(64, surfaceDst); surface(128, surfaceSrc);
       instance.exports.kwfex_inline_bind_tlb(host.readBase, host.writeBase, host.tlbValid);
-      host.primeRange(dst, length);
-      host.primeRange(test.separate ? other : dst, length, { read: true, write: false });
+      host.primeRange(surfaceDst, length);
+      host.primeRange(surfaceSrc, length, { read: true, write: false });
       host.primeRange(rects, 16, { read: true, write: false });
       const stats = instance.exports.kwfex_inline_stats;
       const hitsBefore = Number(stats(INLINE_STATS_PAGE_SLICE_HITS));
@@ -929,8 +943,12 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
       const status = view.getInt32(4304, true);
       const sliceHits = Number(stats(INLINE_STATS_PAGE_SLICE_HITS)) - hitsBefore;
       instance.exports.kwfex_inline_unbind_tlb();
-      if (test.separate) same(host.readGuest(other, length), source, "copy source changed");
-      return { returned, status, firstFault, sliceHits, output: host.readGuest(dst, length) };
+      if (test.separate) same(host.readGuest(surfaceSrc, length), source, "copy source changed");
+      if (bias) {
+        same(host.readGuest(dst, Number(bias)), edge.subarray(0, Number(bias)), "copy prefix changed");
+        same(host.readGuest(surfaceDst + BigInt(length), 16), edge.subarray(Number(bias)), "copy suffix changed");
+      }
+      return { returned, status, firstFault, sliceHits, output: host.readGuest(surfaceDst, length) };
     }
     const base = run(baseline), candidate = run(copyRuns);
     const label = `M1 copy-runs ${width} ${test.name} contiguous=${contiguous}`;
@@ -957,6 +975,9 @@ function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
       // them. These counters establish path entry, not a timing result.
       ensure(candidate.sliceHits < base.sliceHits,
              `${label}: run helper not observed, slices=${candidate.sliceHits}/${base.sliceHits}`);
+      if (test.large)
+        ensure(candidate.sliceHits < 32,
+               `${label}: 60x60 preflight was not reduced to page probes, slices=${candidate.sliceHits}`);
       console.log(`KWFEX_C1_M1_COPY_RUNS_SLICES width=${width} case=${test.name} baseline=${base.sliceHits} candidate=${candidate.sliceHits}`);
     }
   }

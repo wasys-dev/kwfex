@@ -357,14 +357,25 @@ static int32_t probe_region_cached(uint64_t va, uint64_t bytes, int access,
 #define C1_PROBE_REGION(va, bytes, access) probe_region((va), (bytes), (access))
 #endif
 
-#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+#if defined(KWFEX_UP_FAULT_UNWIND) && KWFEX_UP_FAULT_UNWIND
+#define C1_DEFAULT_PAGE_SKIP 1
+#else
+#define C1_DEFAULT_PAGE_SKIP 0
+#endif
+#if (defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE) || (defined(KWFEX_UP_COPY_RUNS) && KWFEX_UP_COPY_RUNS)
+#define C1_RECT_PLANE_OPTIONS
 static int32_t preflight_rect_plane_impl(uint64_t first_row_va, int32_t stride,
-                                         int32_t row_bytes, int32_t height,
-                                         int access, c1_page_cache *cache) {
+                                        int32_t row_bytes, int32_t height,
+                                        int access, int skip_page_rows
+#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+                                        , c1_page_cache *cache
+#endif
+                                        ) {
 #else
 static int32_t preflight_rect_plane(uint64_t first_row_va, int32_t stride,
                                     int32_t row_bytes, int32_t height,
                                     int access) {
+  const int skip_page_rows = C1_DEFAULT_PAGE_SKIP;
 #endif
   if (row_bytes < 0 || height < 0) return -1;
   if (row_bytes == 0 || height == 0) return 0;
@@ -385,21 +396,25 @@ static int32_t preflight_rect_plane(uint64_t first_row_va, int32_t stride,
     return C1_PROBE_REGION(low_va, length, access);
   }
 
-#if defined(KWFEX_UP_FAULT_UNWIND) && KWFEX_UP_FAULT_UNWIND
+#if (defined(KWFEX_UP_FAULT_UNWIND) && KWFEX_UP_FAULT_UNWIND) || \
+    (defined(KWFEX_UP_COPY_RUNS) && KWFEX_UP_COPY_RUNS)
   // The synchronous UP binding authorizes at 4 KiB granularity. A successful
   // write probe cannot resolve COW: a fault unwinds the request before the
   // mapping changes. No guest code or stores run between these probes.
   // For forward, nonoverlapping rows, only the previous row's final page
   // can also contain bytes in this row. Never probe the row padding.
-  int forward_disjoint = stride > 0 && stride_magnitude >= row;
+  int forward_disjoint = skip_page_rows && stride > 0 && stride_magnitude >= row;
   uint64_t last_page = 0;
+#else
+  (void)skip_page_rows;
 #endif
   for (uint64_t y = 0; y < rows; ++y) {
     int64_t delta = (int64_t)y * (int64_t)stride;
     uint64_t row_va;
     if (!add_signed_va(first_row_va, delta, &row_va)) return -1;
     uint64_t skip = 0;
-#if defined(KWFEX_UP_FAULT_UNWIND) && KWFEX_UP_FAULT_UNWIND
+#if (defined(KWFEX_UP_FAULT_UNWIND) && KWFEX_UP_FAULT_UNWIND) || \
+    (defined(KWFEX_UP_COPY_RUNS) && KWFEX_UP_COPY_RUNS)
     if (forward_disjoint && y != 0 && row_va <= UINT64_MAX - row &&
         row_va / C1_GUEST_PAGE_BYTES == last_page) {
       uint64_t page_left = C1_GUEST_PAGE_BYTES -
@@ -411,7 +426,8 @@ static int32_t preflight_rect_plane(uint64_t first_row_va, int32_t stride,
       int32_t status = C1_PROBE_REGION(row_va + skip, row - skip, access);
       if (status != 0) return status;
     }
-#if defined(KWFEX_UP_FAULT_UNWIND) && KWFEX_UP_FAULT_UNWIND
+#if (defined(KWFEX_UP_FAULT_UNWIND) && KWFEX_UP_FAULT_UNWIND) || \
+    (defined(KWFEX_UP_COPY_RUNS) && KWFEX_UP_COPY_RUNS)
     // probe_region rejects an overflowing exclusive end, including on its
     // final span. The skip path also checks that end before using it.
     if (forward_disjoint) {
@@ -438,11 +454,14 @@ static int32_t preflight_rect_plane(uint64_t first_row_va, int32_t stride,
   return 0;
 }
 #undef C1_PROBE_REGION
-#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+#ifdef C1_RECT_PLANE_OPTIONS
 static int32_t preflight_rect_plane(uint64_t va, int32_t stride,
-                                     int32_t row_bytes, int32_t height,
-                                     int access) {
-  return preflight_rect_plane_impl(va, stride, row_bytes, height, access, NULL);
+                                    int32_t row_bytes, int32_t height, int access) {
+  return preflight_rect_plane_impl(va, stride, row_bytes, height, access, C1_DEFAULT_PAGE_SKIP
+#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+                                   , NULL
+#endif
+                                   );
 }
 #endif
 
@@ -559,13 +578,13 @@ static int32_t blend_preflight(const dib_info *dst, const RECT *rect,
     // Preserve the original per-rectangle order: destination write, source
     // read, destination read. A write grant never substitutes for a read.
     int32_t status = preflight_rect_plane_impl(
-        *dst_va, dst->stride, *row_bytes, *height, C1_SPAN_WRITE, &cache->dst_write);
+        *dst_va, dst->stride, *row_bytes, *height, C1_SPAN_WRITE, C1_DEFAULT_PAGE_SKIP, &cache->dst_write);
     if (status != 0) return status < 0 ? status : -1;
     status = preflight_rect_plane_impl(
-        *src_va, src->stride, *row_bytes, *height, C1_SPAN_READ, &cache->src_read);
+        *src_va, src->stride, *row_bytes, *height, C1_SPAN_READ, C1_DEFAULT_PAGE_SKIP, &cache->src_read);
     if (status != 0) return status < 0 ? status : -1;
     status = preflight_rect_plane_impl(
-        *dst_va, dst->stride, *row_bytes, *height, C1_SPAN_READ, &cache->dst_read);
+        *dst_va, dst->stride, *row_bytes, *height, C1_SPAN_READ, C1_DEFAULT_PAGE_SKIP, &cache->dst_read);
     return status == 0 ? 1 : status < 0 ? status : -1;
   }
 #endif
@@ -877,11 +896,11 @@ static __attribute__((noinline)) int32_t solid_preflight_batch(
     if (pixel_rect_start(dst, rects[i].left, rects[i].top, &dst_va) != 0)
       return -1;
     int32_t status = preflight_rect_plane_impl(
-        dst_va, dst->stride, row_bytes, height, C1_SPAN_WRITE, &write_cache);
+        dst_va, dst->stride, row_bytes, height, C1_SPAN_WRITE, C1_DEFAULT_PAGE_SKIP, &write_cache);
     if (status != 0) return status;
     if (and_mask != 0u) {
       status = preflight_rect_plane_impl(
-          dst_va, dst->stride, row_bytes, height, C1_SPAN_READ, &read_cache);
+          dst_va, dst->stride, row_bytes, height, C1_SPAN_READ, C1_DEFAULT_PAGE_SKIP, &read_cache);
       if (status != 0) return status;
     }
   }
@@ -950,17 +969,47 @@ int32_t kwfex_c1_m1_copy_rect_8888(const dib_info *dst, const RECT *rect,
   if (pixel_rect_start(dst, rect->left, rect->top, &dst_va) != 0 ||
       pixel_rect_start(src, origin->x, origin->y, &src_va) != 0)
     return -1;
-  int32_t status = kwfex_c1_preflight_rect_rw(
-      dst_va, dst->stride, src_va, src->stride, row_bytes, height);
-  if (status != 0) return status;
 #if defined(KWFEX_UP_COPY_RUNS) && KWFEX_UP_COPY_RUNS
-  /* Use the run helper only for intersecting rectangles on the same
-   * well-formed, forward-stride surface. All spans were preflighted above. */
+  /* Match the run helper's supported shape before enabling UP page reuse.
+   * Other copy shapes and all other operations keep their normal preflight. */
   int32_t width = row_bytes / 4;
-  if (dst->bits_va == src->bits_va && dst->stride > 0 && dst->stride == src->stride &&
+  int use_copy_runs = row_bytes > 0 && height > 1 && dst->stride >= row_bytes &&
+      dst->stride <= C1_GUEST_PAGE_BYTES && dst->bits_va == src->bits_va &&
+      dst->stride == src->stride &&
       (int64_t)dst->width * 4 <= dst->stride && (int64_t)src->width * 4 <= src->stride &&
       rect->left < (int64_t)origin->x + width && origin->x < rect->right &&
-      rect->top < (int64_t)origin->y + height && origin->y < rect->bottom) {
+      rect->top < (int64_t)origin->y + height && origin->y < rect->bottom;
+  if (use_copy_runs) {
+    uint64_t extent = (uint64_t)(uint32_t)(height - 1) * (uint32_t)dst->stride +
+                      (uint32_t)row_bytes;
+    use_copy_runs = extent <= C1_MAX_SPAN_BYTES &&
+        dst_va <= UINT64_MAX - extent && src_va <= UINT64_MAX - extent;
+  }
+#endif
+  int32_t status;
+#if defined(KWFEX_UP_COPY_RUNS) && KWFEX_UP_COPY_RUNS
+  if (use_copy_runs) {
+    // Preserve the full destination-write pass before the source-read pass.
+    // UP authorization remains valid until return; a COW/code fault unwinds
+    // before any stores or mapping changes. Skip only already checked pages.
+    status = preflight_rect_plane_impl(dst_va, dst->stride, row_bytes, height, C1_SPAN_WRITE, 1
+#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+                                       , NULL
+#endif
+                                       );
+    if (status != 0) return status;
+    status = preflight_rect_plane_impl(src_va, src->stride, row_bytes, height, C1_SPAN_READ, 1
+#if defined(KWFEX_UP_MULTI_RECT_REUSE) && KWFEX_UP_MULTI_RECT_REUSE
+                                       , NULL
+#endif
+                                       );
+  } else
+#endif
+    status = kwfex_c1_preflight_rect_rw(
+        dst_va, dst->stride, src_va, src->stride, row_bytes, height);
+  if (status != 0) return status;
+#if defined(KWFEX_UP_COPY_RUNS) && KWFEX_UP_COPY_RUNS
+  if (use_copy_runs) {
     int32_t copied = kwfex_up_try_copy_runs(dst_va, src_va, dst->stride, row_bytes, height,
                                             (overlap & C1_M1_OVERLAP_BELOW) != 0);
     if (copied == 1) return 0;
