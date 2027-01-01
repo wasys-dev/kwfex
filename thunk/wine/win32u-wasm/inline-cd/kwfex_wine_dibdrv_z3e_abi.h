@@ -129,7 +129,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_VIGNETTE_32          = 84, /* vignette_radial_32_bsc: v128 4-px elliptical radial vignette toward tint_bgr, aux[0..5]=cx,cy,r0_sq,r1_sq,rxi,ryi */
   KWFEX_DIBDRV_OP_EXT_RGB_CURVES_3LUT_32   = 85, /* rgb_curves_3lut_32_bsc: 3x256B BGR curves LUT (aux_va=768B) with Q8 strength blend, aux[0]=strength_q8 */
   KWFEX_DIBDRV_OP_EXT_MOTION_BLUR_H_32     = 86, /* motion_blur_horiz_32_bsc: O(1)/px sliding-window horizontal directional blur r=1..8, Q16 recip, preserves alpha */
-  KWFEX_DIBDRV_OP_EXT_CHECKER_BACKDROP_32  = 87  /* checker_backdrop_over_32_bsc: v128 4-px checkerboard backdrop + SRC_OVER, ca=color_a, res0=color_b, aux[0]=cell_shift(2..5) */
+  KWFEX_DIBDRV_OP_EXT_CHECKER_BACKDROP_32  = 87, /* checker_backdrop_over_32_bsc: v128 4-px checkerboard backdrop + SRC_OVER, ca=color_a, res0=color_b, aux[0]=cell_shift(2..5) */
+  KWFEX_DIBDRV_OP_EXT_MOTION_BLUR_V_32     = 88, /* motion_blur_vert_32_bsc: v128 4-px vertical directional blur r=1..8, Q16 recip, preserves alpha */
+  KWFEX_DIBDRV_OP_EXT_LINEAR_GRAD_ANGLE_32 = 89  /* linear_gradient_angle_32_bsc: v128 4-px arbitrary-angle 2-stop Q16 linear gradient, ca=c0, res0=c1, aux[0..2]=t0,dx,dy */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */
