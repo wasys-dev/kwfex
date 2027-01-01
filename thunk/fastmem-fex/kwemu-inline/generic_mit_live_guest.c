@@ -402,6 +402,7 @@ int main(void)
 		const uint8_t expected = i == 0 ? 0xc3u
 			: i == 8 ? 0xb8u
 			: i == 9 ? 0x12u
+			: i >= 10 && i <= 12 ? 0u
 			: i == 13 ? 0xc3u : 0x5au;
 		if (code[i] != expected) {
 			if (code_page_bytes_verified != 0u) {
