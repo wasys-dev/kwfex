@@ -27,10 +27,10 @@ const driver = report("stats.json.driver.json");
 assert.equal(driver.label, "v_m1_kdf1_probe");
 assert.equal(driver.phase, "probe");
 const perCase = 2 * (4 + 64);
-assert.equal(driver.commits, 4 * perCase);
+assert.equal(driver.commits, 5 * perCase);
 assert.equal(stats.slotCommits.copy_rect_disjoint, 0);
 assert.equal(stats.slotCommits.copy_rect_overlap, 272);
-assert.equal(stats.slotCommits.solid_rects, 136);
+assert.equal(stats.slotCommits.solid_rects, 0);
 // Two clipped rectangles per remaining blend stay on KPF1.
 assert.equal(stats.slotCommits.blend_rects, 2 * perCase);
 assert.equal(stats.copyAccounting.pixelStagingBytes, 0);
@@ -44,7 +44,12 @@ for (const commit of commits) {
   assert.equal(commit.c1Sha256, process.env.C1_UP_SHA);
   if (commit.probePhase !== "probe") continue;
   let key;
-  if (commit.driverOp === 4) {
+  if (commit.driverOp === 1) {
+    assert.deepEqual(commit.pixelOps, [1]);
+    assert.ok(commit.dstWidth === 64 || commit.dstWidth === 256);
+    assert.equal(commit.dstHeight, commit.dstWidth);
+    key = "solid";
+  } else if (commit.driverOp === 4) {
     assert.deepEqual(commit.pixelOps, [2]);
     key = "copy";
   } else {
@@ -54,7 +59,7 @@ for (const commit of commits) {
   }
   groups.set(key, (groups.get(key) ?? 0) + 1);
 }
-assert.deepEqual(groups, new Map(["copy", "blend-220-0", "blend-255-1", "blend-200-1"].map(key => [key, perCase])));
+assert.deepEqual(groups, new Map(["solid", "copy", "blend-220-0", "blend-255-1", "blend-200-1"].map(key => [key, perCase])));
 const counters = text("v_m1_kdf1-stderr.txt").match(/Z2_VTABLE_M1_GUEST_COUNTERS .*/g) ?? [];
 let accepted = 0;
 for (const line of counters) {

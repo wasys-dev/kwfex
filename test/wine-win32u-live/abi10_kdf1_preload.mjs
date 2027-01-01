@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // The Wine provider selects the wire format before submitting each operation.
 // Once submitted, a KDF1 fault belongs to Linux, never to the KPF1 fallback.
-import { setProbeStartListener } from "./abi10_vtable_m1_preload.mjs";
+import { setProbeStartListener, startSolidProbe } from "./abi10_vtable_m1_preload.mjs";
 import { createMultiOpResidentDispatcher } from "./abi10_multiop_dispatcher.mjs";
 import { createKdf1LinuxDispatch } from "../../inputs/driver/kdf1_linux_dispatch.mjs";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -15,6 +15,9 @@ const driver = createKdf1LinuxDispatch({
   c1Sha: createHash("sha256").update(c1Bytes).digest("hex"),
   createMultiOpResidentDispatcher,
   onEvent(event, fields) {
+    if (event === "KDF1_LIVE_COMMIT" && fields.driverOp === 1) {
+      startSolidProbe(fields.dstWidth, fields.dstHeight, 0);
+    }
     process.stderr.write(event + " " + JSON.stringify({ ...fields, probePhase: phase }) + "\n");
   },
 });

@@ -449,6 +449,29 @@ function resetCountersOnly(curMetaBytes) {
   trace.copyExecution = newCopyExecution();
 }
 
+// Both dispatchers see setup work for cursor/icon DIBs. Split once on
+// the first PE PatBlt. Only the KPF1 route has already staged metadata here.
+export function startSolidProbe(width, height, curMetaBytes) {
+  if (!trace.autoSplitOnFirstBlend || width !== 64 || height !== 64) return;
+  const initStats = disp.getStats();
+  trace.processInitSnapshot = {
+    ...initStats,
+    slotCommits: { ...trace.slotCommits },
+    copyRectSizes: { ...trace.copyRectSizes },
+    copyExecution: copyExecutionReport(),
+    copyAccounting: {
+      policy: "PROTON-COUNTERS-1231-2037",
+      pixelStagingBytes: trace.pixelStagingBytes,
+      metadataCopyBytes: Math.max(0, trace.metadataCopyBytes - curMetaBytes),
+      totalHostCopiedBytes: trace.pixelStagingBytes + Math.max(0, trace.metadataCopyBytes - curMetaBytes),
+      source: "measured_copy_from_v1",
+    },
+  };
+  resetCountersOnly(curMetaBytes);
+  onProbeStart?.();
+  trace.autoSplitOnFirstBlend = false;
+}
+
 function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   void op; void a2; void a3; void a4; void a5; void resultVa;
   if (u64(a0) !== KWFEX_WINE_C2_VTABLE_MAGIC_A0) {
@@ -475,28 +498,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   }
   const rdv = rectsRes.dv;
 
-  if (trace.autoSplitOnFirstBlend && req.op === KWFEX_DIB_OP_SOLID_RECTS && req.dst.width === 64 && req.dst.height === 64) {
-    // Isolate per-process user32/win32u 32x32 cursor/icon DIB init calls before
-    // the first probe PatBlt(solid_rects) into processInitSnapshot!
-    const curMetaBytes = 192 + req.numRects * 16;
-    const initStats = disp.getStats();
-    trace.processInitSnapshot = {
-      ...initStats,
-      slotCommits: { ...trace.slotCommits },
-      copyRectSizes: { ...trace.copyRectSizes },
-      copyExecution: copyExecutionReport(),
-      copyAccounting: {
-        policy: "PROTON-COUNTERS-1231-2037",
-        pixelStagingBytes: trace.pixelStagingBytes,
-        metadataCopyBytes: Math.max(0, trace.metadataCopyBytes - curMetaBytes),
-        totalHostCopiedBytes: trace.pixelStagingBytes + Math.max(0, trace.metadataCopyBytes - curMetaBytes),
-        source: "measured_copy_from_v1",
-      },
-    };
-    resetCountersOnly(curMetaBytes);
-    onProbeStart?.();
-    trace.autoSplitOnFirstBlend = false;
-  }
+  if (trace.autoSplitOnFirstBlend && req.op === KWFEX_DIB_OP_SOLID_RECTS)
+    startSolidProbe(req.dst.width, req.dst.height, 192 + req.numRects * 16);
 
   let faultKey = null;
   let isRestart = false;

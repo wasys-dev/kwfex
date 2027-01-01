@@ -112,30 +112,40 @@ static int kdf1_canonical_surface(const kwfex_dibdrv_surface_va_v1 *s)
 static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
                                   kwfex_dibdrv_drv_req_v1 *out)
 {
+    static const kwfex_dibdrv_surface_va_v1 empty_surface = {0};
     const kwfex_dibdrv_surface_va_v1 *dst = &req->dst, *src = &req->src;
+    const int solid = req->op == KWFEX_DIB_OP_SOLID_RECTS;
     const int copy = req->op == KWFEX_DIB_OP_COPY_RECT;
     const int blend = req->op == KWFEX_DIB_OP_BLEND_RECTS;
     uint64_t bytes;
     int32_t rect[4];
 
-    /* R2_COPYPEN is the copy_rect operation for SRCCOPY. AlphaBlend
-     * requires AC_SRC_OVER, zero BlendFlags and either AlphaFormat 0 or 1.
-     * Reject unrepresentable flags, offsets and auxiliary fields first. */
-    if ((!copy && !blend) || req->fmt_id != KWFEX_DIB_FMT_8888 ||
+    /* PATCOPY is (dst & 0) ^ pixel. A canonical 8888 COLORREF can
+     * represent only the low 24 bits; retain no implicit high-byte data.
+     * R2_COPYPEN is the copy_rect operation for SRCCOPY. AlphaBlend
+     * requires AC_SRC_OVER, zero BlendFlags and either AlphaFormat 0 or 1. */
+    if ((!solid && !copy && !blend) || req->fmt_id != KWFEX_DIB_FMT_8888 ||
         req->reserved0 || req->num_rects != 1 || !req->rects_va ||
         req->offset_x || req->offset_y ||
-        req->and_mask || req->xor_mask || req->blend_op || req->blend_flags ||
+        req->and_mask || req->blend_op || req->blend_flags ||
         req->flags || req->epoch ||
+        (solid && (req->rop2 || req->const_alpha || req->alpha_fmt ||
+                   (req->xor_mask & 0xff000000u) ||
+                   memcmp(src, &empty_surface, sizeof(*src)))) ||
+        (!solid && req->xor_mask) ||
         (copy && (req->rop2 != 13 || req->const_alpha || req->alpha_fmt)) ||
         (blend && (req->rop2 || req->alpha_fmt > 1)) ||
-        !kdf1_canonical_surface(dst) || !kdf1_canonical_surface(src) ||
-        dst->width != src->width || dst->height != src->height ||
-        dst->stride != src->stride)
+        !kdf1_canonical_surface(dst))
+        return 0;
+
+    if (!solid && (!kdf1_canonical_surface(src) || dst->width != src->width ||
+                   dst->height != src->height || dst->stride != src->stride))
         return 0;
 
     bytes = (uint64_t)(uint32_t)dst->stride * (uint32_t)dst->height;
-    if (dst->bits_va > UINT64_MAX - bytes || src->bits_va > UINT64_MAX - bytes ||
-        !(dst->bits_va + bytes <= src->bits_va || src->bits_va + bytes <= dst->bits_va))
+    if (dst->bits_va > UINT64_MAX - bytes ||
+        (!solid && (src->bits_va > UINT64_MAX - bytes ||
+         !(dst->bits_va + bytes <= src->bits_va || src->bits_va + bytes <= dst->bits_va))))
         return 0;
 
     /* Copy only RECT metadata; pixel addresses remain GuestVAs. */
@@ -147,9 +157,9 @@ static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
     memset(out, 0, sizeof(*out));
     out->magic = KWFEX_DIBDRV_DRV_MAGIC;
     out->version = KWFEX_DIBDRV_DRV_VERSION;
-    out->op = copy ? KWFEX_KDF_OP_BITBLT : KWFEX_KDF_OP_ALPHABLEND;
+    out->op = solid ? KWFEX_KDF_OP_PATBLT : copy ? KWFEX_KDF_OP_BITBLT : KWFEX_KDF_OP_ALPHABLEND;
     out->dst_va = dst->bits_va;
-    out->src_va = src->bits_va;
+    out->src_va = solid ? 0 : src->bits_va;
     out->w = dst->width;
     out->h = dst->height;
     out->stride = dst->stride;
@@ -157,7 +167,15 @@ static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
     out->t = rect[1];
     out->r = rect[2];
     out->b = rect[3];
-    if (copy)
+    if (solid)
+    {
+        /* Wine's 8888 pixel is 0x00RRGGBB; Win32 COLORREF is 0x00BBGGRR.
+         * This is the inverse of colorref_to_pixel_888. */
+        uint32_t pixel = req->xor_mask;
+        out->rop = 0x00f00021u; /* PATCOPY */
+        out->brush_colorref = ((pixel & 0xffu) << 16) | (pixel & 0xff00u) | ((pixel >> 16) & 0xffu);
+    }
+    else if (copy)
         out->rop = 0x00cc0020u; /* SRCCOPY */
     else
     {
