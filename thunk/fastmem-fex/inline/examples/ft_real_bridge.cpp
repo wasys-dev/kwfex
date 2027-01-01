@@ -480,7 +480,9 @@ static int32_t publish_full_x86(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
   const auto current = fw->outline;
-  fw->outline.valid = false; /* Every attempt consumes the previous outline. */
+  /* A current-slot request can fault during output preflight. Keep its
+   * credential until the request is rejected or rendering actually starts. */
+  if (kind != FT_FULL_CURRENT) fw->outline.valid = false;
   /* The empty view must come from a genuinely fresh face. Even a failed
    * glyph load disqualifies it; do not synthesize a clean slot after use. */
   if (kind == FT_FULL_EMPTY &&
@@ -496,11 +498,18 @@ static int32_t publish_full_x86(
   const bool load_render = kind == FT_FULL_RENDER_CHAR || kind == FT_FULL_RENDER_INDEX;
   const bool load_outline = kind == FT_FULL_OUTLINE_CHAR || kind == FT_FULL_OUTLINE_INDEX;
   const bool render_current = kind == FT_FULL_CURRENT;
+  uint64_t expected_bmp_va = 0u;
+  uint32_t expected_bmp_bytes = 0u, expected_width = 0u, expected_rows = 0u;
+  int expected_pitch = 0;
   if (by_index && (fw->face->num_glyphs <= 0 ||
       static_cast<FT_ULong>(code_or_index) >= static_cast<FT_ULong>(fw->face->num_glyphs)))
     return -50 - static_cast<int32_t>(FT_Err_Invalid_Glyph_Index);
 
   if (render_current) {
+    const auto reject = [fw](int32_t error) {
+      fw->outline.valid = false;
+      return error;
+    };
     const uint32_t requested_px = !pixel_size && fw->char_size.active ? fw->char_size.ppem : pixel_size;
     if (!current.valid || current.generation != generation || current.arena_va != lmm_arena_va ||
         current.arena_cap != lmm_arena_cap || current.ppem != requested_px ||
@@ -509,26 +518,47 @@ static int32_t publish_full_x86(
         fw->face->glyph != current.slot_identity || !fw->face->glyph ||
         fw->face->glyph->face != fw->face || fw->face->glyph->glyph_index != current.glyph_index ||
         fw->face->glyph->format != FT_GLYPH_FORMAT_OUTLINE)
-      return -KWFEX_GVA_ST_PROT;
+      return reject(-KWFEX_GVA_ST_PROT);
     const ft_lmm_plan_t existing = lmm_plan(fw, lmm_arena_va, lmm_arena_cap);
     if (!existing.ctx || existing.ctx->pub_face_va != current.face_va ||
         existing.ctx->pub_slot_va != current.slot_va || !existing.ctx->pub_size_va ||
         !full_outputs_disjoint(lmm_arena_va, lmm_arena_cap, out_face_va_slot, out_slot_va_slot))
-      return -KWFEX_GVA_ST_PROT;
+      return reject(-KWFEX_GVA_ST_PROT);
     const ft_outline_buffers_t *bank = &existing.ctx->outlines[current.outline_bank];
     const FT_Outline *outline = &fw->face->glyph->outline;
     if (outline->n_points != current.n_points || outline->n_contours != current.n_contours ||
-        outline->flags != current.outline_flags) return -KWFEX_GVA_ST_PROT;
+        outline->flags != current.outline_flags) return reject(-KWFEX_GVA_ST_PROT);
     const uint32_t np = static_cast<uint32_t>(current.n_points);
     const uint32_t nc = static_cast<uint32_t>(current.n_contours);
     if ((np && (!bank->points.va || bank->points.cap < np * sizeof(FT_Vector) ||
                 !bank->tags.va || bank->tags.cap < np)) ||
         (nc && (!bank->contours.va || bank->contours.cap < nc * 2u)))
-      return -KWFEX_GVA_ST_PROT;
+      return reject(-KWFEX_GVA_ST_PROT);
     const uint32_t family_bytes = cstr_output_bytes(fw->face->family_name ? fw->face->family_name : "", 128u);
     const uint32_t style_bytes = cstr_output_bytes(fw->face->style_name ? fw->face->style_name : "", 128u);
     if (!family_bytes || !style_bytes || !existing.ctx->pub_fam_va || !existing.ctx->pub_sty_va)
-      return -KWFEX_GVA_ST_PROT;
+      return reject(-KWFEX_GVA_ST_PROT);
+    /* FT_LOAD_DEFAULT presets the normal grayscale bitmap dimensions for
+     * outlines. The renderer repeats that preset with the same mode and no
+     * origin. Plan the exact destination on a local copy, without advancing
+     * the arena or calling FreeType. Do not guess for other bitmap formats. */
+    const FT_Bitmap &preset = fw->face->glyph->bitmap;
+    if (preset.buffer || preset.pixel_mode != FT_PIXEL_MODE_GRAY || preset.num_grays != 256 ||
+        ((preset.width || preset.rows) &&
+         (!preset.width || !preset.rows || preset.pitch <= 0 ||
+          static_cast<uint64_t>(preset.pitch) < preset.width)) || preset.pitch < 0 ||
+        existing.ctx->next_bitmap >= 2u)
+      return reject(-60 - static_cast<int32_t>(FT_Err_Cannot_Render_Glyph));
+    const uint64_t bitmap_bytes = static_cast<uint64_t>(preset.rows) * static_cast<uint64_t>(preset.pitch);
+    if (bitmap_bytes > 0x7fffffffu) return reject(-KWFEX_GVA_ST_OVERFLOW);
+    expected_width = preset.width;
+    expected_rows = preset.rows;
+    expected_pitch = preset.pitch;
+    expected_bmp_bytes = static_cast<uint32_t>(bitmap_bytes);
+    ft_lmm_plan_t bitmap_plan = existing;
+    ft_guest_buffer_t bitmap_buf = existing.ctx->bitmaps[existing.ctx->next_bitmap];
+    expected_bmp_va = lmm_buffer(&bitmap_plan, &bitmap_buf, expected_bmp_bytes);
+    if (expected_bmp_bytes && !expected_bmp_va) return reject(-KWFEX_GVA_ST_OVERFLOW);
     const ft_output_span_t spans[] = {
       {current.face_va, sizeof(FT_FaceRec)}, {current.slot_va, sizeof(FT_GlyphSlotRec)},
       {existing.ctx->pub_size_va, sizeof(FT_SizeRec)},
@@ -537,11 +567,20 @@ static int32_t publish_full_x86(
       {bank->tags.va, np}, {bank->contours.va, nc * 2u},
       {existing.ctx->pub_charmaps_va, existing.ctx->pub_charmap_count * static_cast<uint32_t>(sizeof(FT_CharMap))},
       {existing.ctx->pub_charmap_records_va, existing.ctx->pub_charmap_count * static_cast<uint32_t>(sizeof(FT_CharMapRec))},
+      {expected_bmp_va, expected_bmp_bytes},
       {out_face_va_slot, 8u}, {out_slot_va_slot, 8u}
     };
     const int32_t pf = preflight_outputs(spans, sizeof(spans) / sizeof(spans[0]));
-    if (pf != 0) return pf;
-    if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+    if (pf != 0) {
+      /* A pure authorization failure has not rendered or written anything.
+       * Preserve only a still-live credential; retries recheck every span. */
+      if (generation == g_pending_generation && fw->outline.valid) size_guard.commit();
+      else fw->outline.valid = false;
+      return pf;
+    }
+    if (generation != g_pending_generation || !fw->outline.valid)
+      return reject(-KWFEX_GVA_ST_PROT);
+    fw->outline.valid = false; /* Consume immediately before the native render. */
     const FT_Error ferr = pub_render(fw->face->glyph);
     if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
   } else if (kind != FT_FULL_EMPTY) {
@@ -597,6 +636,9 @@ static int32_t publish_full_x86(
    * allocating a buffer. Publish those dimensions, but no bitmap bytes. */
   int32_t rc = load_outline ? 0 : bitmap_output_bytes(&s->bitmap, &bmp_bytes);
   if (rc != 0) return rc;
+  if (render_current && (s->bitmap.width != expected_width || s->bitmap.rows != expected_rows ||
+      s->bitmap.pitch != expected_pitch || bmp_bytes != expected_bmp_bytes))
+    return -60 - static_cast<int32_t>(FT_Err_Cannot_Render_Glyph);
   const char *family = fw->face->family_name ? fw->face->family_name : "";
   const char *style = fw->face->style_name ? fw->face->style_name : "";
   const uint32_t family_bytes = cstr_output_bytes(family, 128u);
@@ -667,6 +709,7 @@ static int32_t publish_full_x86(
   const uint64_t cnts_va = render_current ? (n_cnt ? outline_buf.contours.va : 0u) :
       lmm_buffer(&plan, &outline_buf.contours, n_cnt * 2u);
   const uint64_t bmp_va = lmm_buffer(&plan, &bitmap_buf, bmp_bytes);
+  if (render_current && bmp_va != expected_bmp_va) return -KWFEX_GVA_ST_PROT;
   if (!pub_face_va || !pub_slot_va || !pub_size_va || !fam_va || !sty_va ||
       (n_pts && (!pts_va || !tags_va)) || (n_cnt && !cnts_va) ||
       (bmp_bytes && !bmp_va)) {

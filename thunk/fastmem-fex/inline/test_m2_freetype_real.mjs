@@ -1781,6 +1781,12 @@ if (w64Path) {
     rejectCurrent(nativeG.glyph_index, "wrong glyph index");
     loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_GLYPH, nativeA.glyph_index, [1, 0, 0, 0, 1, 0], nativeA);
     const beforeCurrent = calls();
+    const slotPage = freshSlot & ~4095n, beforeRetryWrites = w64Writes;
+    roPages.add(slotPage);
+    const blockedRender = dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CURRENT_SLOT, nativeA.glyph_index));
+    roPages.delete(slotPage);
+    ok(blockedRender.status === -5 && calls().every((n,i) => n === beforeCurrent[i]) &&
+       w64Writes === beforeRetryWrites, "wasm64 slot preflight fails before consuming the outline");
     ok(dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CURRENT_SLOT, nativeA.glyph_index)).status === 0 &&
        calls().every((n, i) => n - beforeCurrent[i] === [0, 0, 1, 0, 0, 0][i]) &&
        readWord(VA_C + 768n) === freshFace && readWord(VA_C + 776n) === freshSlot && checkMaps(),
