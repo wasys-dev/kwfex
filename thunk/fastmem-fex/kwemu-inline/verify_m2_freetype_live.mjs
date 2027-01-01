@@ -662,7 +662,7 @@ assert.equal(summary.kernelResolverFaults + summary.codePageGuardRejects, restar
 const summaryModuleSha256 = summaryLine.match(
   /^KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=([0-9a-f]{64}) /)?.[1];
 assert.equal(summaryModuleSha256,
-  'ff903f43e3f866c2cb917e7f196735298f4e373302e16edd2d4f0b544daea097',
+  'ca300858628d861d8d5886714c2b25c134f3077c9a55ccec6249e396ae75a05e',
   'live FreeType module differs from the pinned Z3 LP64 artifact');
 assert.ok(BigInt(summary.pageSliceReadCalls) > 0n);
 assert.ok(BigInt(summary.pageSliceWriteCalls) > 0n);
@@ -705,10 +705,10 @@ const report = {
     nativeCombinedSha256: expectedCombinedSha256, timing: thunkTiming },
   schema: 'kwfex-c2-m2-freetype-live-linux/v2',
   source: {
-    z3Head: '12195f7e5d23d4e91d7955d8000ce61fda294408',
-    z3Run: '53159545191',
-    z3ArtifactId: '18410087070',
-    z3ArtifactSha256: '56a0c9db2f02bfe29fb1cdea71451ef2a73f096be3a2124d09bc3c25f640cd0f',
+    z3Head: 'ac0b2163ad32ddd4882261c7843e5de3d3449e41',
+    z3Run: '53160715684',
+    z3ArtifactId: '18409494048',
+    z3ArtifactSha256: 'a64176c64560a40816ef1dcd318bb8f5a09cb86b8f6eee430a54257c905cb2a8',
     moduleSha256: summaryModuleSha256,
     freetypeVersion: oracle.freetype_version,
     fairStockX86FreetypeBaseline: 'separate_bench_ft_report',

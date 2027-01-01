@@ -28,6 +28,8 @@ for (const arm of ['stock', 'thunk']) {
   assert(Number.isInteger(image.selectedIndex) && image.selectedIndex >= 0);
   assert(Number.isInteger(image.switchedEntries) && image.switchedEntries >= 100 && image.switchedEntries <= 256);
   assert.equal(h.charmapChanges, 2);
+  assert(Number.isInteger(image.sfntBytes) && image.sfntBytes > 4096);
+  assert.deepEqual([h.sfntQueries, h.sfntReads, h.sfntBytes], [3, 6, image.sfntBytes]);
   // One terminal page per map, two random seeks and the restored Unicode first page.
   assert.equal(h.charmapPages, Math.floor(image.entries / 64) + Math.floor(image.switchedEntries / 64) + 5);
   assert.equal(h.rejected, h.restartAttempts);

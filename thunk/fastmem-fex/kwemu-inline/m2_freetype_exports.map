@@ -14,6 +14,7 @@
     FT_Get_Char_Index;
     FT_Get_First_Char;
     FT_Get_Next_Char;
+    FT_Load_Sfnt_Table;
     FT_Load_Char;
     FT_Load_Glyph;
     FT_Render_Glyph;

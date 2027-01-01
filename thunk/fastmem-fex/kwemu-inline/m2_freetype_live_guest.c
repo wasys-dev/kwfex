@@ -2,6 +2,9 @@
 #define _GNU_SOURCE
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#ifdef M2_FT_FILE_CLIENT
+#include FT_TRUETYPE_TABLES_H
+#endif
 
 #include "contract.h"
 #include "sha256.h"
@@ -89,6 +92,7 @@ enum {
 	M2_FT_RENDER_OUTLINE = 19,
 	M2_FT_CHARMAP_PAGE = 20,
 	M2_FT_CHANGE_CHARMAP = 21,
+	M2_FT_LOAD_SFNT_TABLE = 22,
 #endif
 };
 
@@ -164,11 +168,30 @@ _Static_assert(offsetof(struct m2_new_face_ret_v1, epoch) == 16,
 _Static_assert(sizeof(struct m2_bitmap_meta_v1) == 40,
 	       "FreeType rendered bitmap metadata");
 
+#ifdef M2_FT_FILE_CLIENT
+/* Compare spans without forming an overflowing end address. */
+static int sfnt_spans_overlap(uintptr_t a, uint64_t an, uintptr_t b, uint64_t bn)
+{
+	return an && bn && (a <= b ? b - a < an : a - b < bn);
+}
+#endif
+
 static uint32_t m2_transport(struct m2_freetype_req_v1 *request,
 			     uint64_t packed_args_va)
 {
 	struct kwfex_ft_call_v1 envelope = {0};
 	struct kwfex_ft_copy_args_v1 args = {0};
+#ifdef M2_FT_FILE_CLIENT
+	if (request->op == M2_FT_LOAD_SFNT_TABLE) {
+		const uintptr_t out = (uintptr_t)request->out_handle_va;
+		const uint64_t size = request->font_size ? request->font_size : sizeof(uint64_t);
+		if (sfnt_spans_overlap(out, size, (uintptr_t)request, sizeof(*request)) ||
+		    sfnt_spans_overlap(out, size, (uintptr_t)&envelope, sizeof(envelope)) ||
+		    sfnt_spans_overlap(out, size, (uintptr_t)&args, sizeof(args)) ||
+		    sfnt_spans_overlap(out, size, (uintptr_t)request->status_out, sizeof(uint32_t)))
+			return UINT32_MAX;
+	}
+#endif
 	register uint64_t a __asm__("rax") = KWFEX_FT_CPUID_LEAF;
 	register uint64_t b __asm__("rbx") = KWFEX_FT_OP_VK_CMD_COPY_BUFFER;
 	register uint64_t c __asm__("rcx") = KWFEX_FT_CPUID_MAGIC;
@@ -1066,6 +1089,9 @@ struct m2_x86_owned_face {
 	void *arena;
 	uint32_t status;
 	int bound;
+#ifdef M2_FT_FILE_CLIENT
+	uint64_t font_bytes;
+#endif
 	struct m2_x86_owned_face *next;
 };
 
@@ -1360,6 +1386,93 @@ FT_Error FT_Select_Charmap(FT_Face face, FT_Encoding encoding)
 	return change_charmap(face, NULL, (uint32_t)encoding, 1);
 }
 
+/* SFNT output must not alias a published arena or any private transport
+ * record, including a different live face's receipt or library. */
+static int valid_sfnt_output(const void *output, uint64_t size)
+{
+	const uintptr_t address = (uintptr_t)output;
+	if (!output || !size || size > UINTPTR_MAX - address)
+		return 0;
+	for (struct m2_x86_library *lib = owned_libraries; lib; lib = lib->next) {
+		if (sfnt_spans_overlap(address, size, (uintptr_t)lib, sizeof(*lib)))
+			return 0;
+		for (struct m2_x86_owned_face *it = lib->faces; it; it = it->next) {
+			const struct m2_outline_receipt *r = &it->transport.outline;
+			const size_t face_bytes = r->family_bytes + r->style_bytes + r->charmap_array_bytes +
+				(r->charmap_array_bytes / sizeof(FT_CharMap)) * sizeof(FT_CharMapRec);
+			if (sfnt_spans_overlap(address, size, (uintptr_t)it, sizeof(*it)) ||
+			    sfnt_spans_overlap(address, size, (uintptr_t)it->arena, M2_FREETYPE_ARENA_BYTES) ||
+			    (r->data && sfnt_spans_overlap(address, size, (uintptr_t)r->data,
+							 r->points_bytes + r->tags_bytes + r->contours_bytes)) ||
+			    (r->face_data && sfnt_spans_overlap(address, size, (uintptr_t)r->face_data, face_bytes)))
+				return 0;
+		}
+	}
+	return 1;
+}
+
+static FT_Error sfnt_request(struct m2_x86_owned_face *owned, uint32_t tag,
+			     FT_Long offset, uint64_t length, void *output)
+{
+	const struct m2_x86_transport *ctx = &owned->transport;
+	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_LOAD_SFNT_TABLE, &owned->status);
+	request.face_handle = ctx->handle;
+	request.char_code = tag;
+	request.font_va = (uint64_t)(int64_t)offset;
+	request.font_size = length;
+	request.out_handle_va = (uint64_t)(uintptr_t)output;
+	request.arena_va = ctx->arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	owned->status = UINT32_MAX;
+	const uint32_t transport = m2_transport(&request, 0);
+	const int32_t status = (int32_t)owned->status;
+	if (transport || status < 0)
+		return FT_Err_Invalid_Stream_Operation;
+	return (FT_Error)status;
+}
+
+FT_Error FT_Load_Sfnt_Table(FT_Face face, FT_ULong tag, FT_Long offset,
+			    FT_Byte *buffer, FT_ULong *length)
+{
+	_Static_assert(sizeof(FT_ULong) == 8 && sizeof(FT_Long) == 8, "KFT1 SFNT LP64 ABI");
+	struct m2_x86_owned_face *owned = find_file_client_face(face);
+	if (!owned || !valid_file_client_face(owned))
+		return FT_Err_Invalid_Face_Handle;
+	struct m2_x86_transport *ctx = &owned->transport;
+	if (!valid_charmap_identity(ctx))
+		return FT_Err_Invalid_CharMap_Handle;
+	if (tag > UINT32_MAX || offset < 0 || (uint64_t)offset > owned->font_bytes)
+		return FT_Err_Invalid_Argument;
+	FT_ULong requested;
+	if (length) {
+		/* This code and the caller share the x86 address space. The Wasm
+		 * side writes query results through the checked guest span. */
+		if ((uintptr_t)length % _Alignof(FT_ULong) || !valid_sfnt_output(length, sizeof(*length)))
+			return FT_Err_Invalid_Argument;
+		requested = *length;
+		if (!requested)
+			return sfnt_request(owned, (uint32_t)tag, offset, 0, length);
+		if (sfnt_spans_overlap((uintptr_t)buffer, requested, (uintptr_t)length, sizeof(*length)))
+			return FT_Err_Invalid_Argument;
+	} else {
+		if (!buffer) return FT_Err_Invalid_Argument;
+		/* The wire query always returns the full table size as an LE u64. */
+		FT_ULong table_bytes = 0;
+		FT_Error error = sfnt_request(owned, (uint32_t)tag, offset, 0, &table_bytes);
+		if (error)
+			return error;
+		if (table_bytes > owned->font_bytes || (uint64_t)offset > table_bytes)
+			return FT_Err_Invalid_Argument;
+		requested = table_bytes;
+		if (!requested)
+			return 0;
+	}
+	if ((uint64_t)requested > owned->font_bytes - (uint64_t)offset ||
+	    !valid_sfnt_output(buffer, requested))
+		return FT_Err_Invalid_Argument;
+	return sfnt_request(owned, (uint32_t)tag, offset, requested, buffer);
+}
+
 FT_Error FT_Render_Glyph(FT_GlyphSlot slot, FT_Render_Mode render_mode)
 {
 	struct m2_x86_owned_face *owned = find_file_client_slot(slot);
@@ -1609,6 +1722,9 @@ FT_Error FT_New_Memory_Face(FT_Library library, const FT_Byte *font,
 	struct m2_x86_owned_face *owned = calloc(1, sizeof(*owned));
 	if (!owned)
 		return FT_Err_Out_Of_Memory;
+#ifdef M2_FT_FILE_CLIENT
+	owned->font_bytes = (uint64_t)font_size;
+#endif
 	owned->arena = mmap(NULL, M2_FREETYPE_ARENA_BYTES, PROT_READ | PROT_WRITE,
 			    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (owned->arena == MAP_FAILED) {

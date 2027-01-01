@@ -2,8 +2,12 @@
 /* One dynamically linked executable, including the same PID 1 wrapper. */
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_TRUETYPE_TABLES_H
+#include FT_TRUETYPE_TAGS_H
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 static uint64_t mix(uint64_t hash, uint32_t value)
 {
@@ -54,12 +58,116 @@ static int check_charmaps(FT_Face face, FT_ULong original_code, FT_UInt original
 	       FT_Get_Char_Index(face, code) == glyph && face->glyph == slot && face->size == size;
 }
 
+static unsigned be16(const FT_Byte *p)
+{
+	return (unsigned)p[0] << 8 | p[1];
+}
+
+static uint32_t be32(const FT_Byte *p)
+{
+	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static int read_sfnt(FT_Face face, FT_ULong tag, FT_Long offset, FT_Byte *buf,
+		     FT_ULong size, size_t *bytes)
+{
+	FT_ULong length = size;
+	if (FT_Load_Sfnt_Table(face, tag, offset, buf, &length) || length != size) return 0;
+	*bytes += (size_t)size;
+	return 1;
+}
+
+static void hash_bytes(uint64_t *hash, const FT_Byte *p, size_t n)
+{
+	for (size_t i = 0; i < n; ++i) *hash = mix(*hash, p[i]);
+}
+
+static int check_sfnt(FT_Face face, size_t *bytes, uint64_t *hash)
+{
+	FT_GlyphSlot slot = face->glyph;
+	FT_Size size = face->size;
+	if (!slot || !size) return 0;
+	FT_Bitmap bitmap = slot->bitmap;
+	FT_Glyph_Metrics metrics = slot->metrics;
+	FT_Vector advance = slot->advance;
+	FT_UInt index = slot->glyph_index;
+	int left = slot->bitmap_left, top = slot->bitmap_top;
+	unsigned x_ppem = size->metrics.x_ppem, y_ppem = size->metrics.y_ppem;
+	FT_Byte pixels[128 * 256];
+	if (!bitmap.buffer || bitmap.pixel_mode != FT_PIXEL_MODE_GRAY || bitmap.pitch <= 0 ||
+	    bitmap.width > (unsigned)bitmap.pitch || bitmap.pitch > 256 || bitmap.rows > 128)
+		return 0;
+	for (unsigned y = 0; y < bitmap.rows; ++y)
+		memcpy(pixels + y * bitmap.width, bitmap.buffer + y * bitmap.pitch, bitmap.width);
+
+	FT_ULong head_len = 0, cmap_len = 0, file_len = 0;
+	FT_Byte head[54], slice[33], raw[19], header[12], dir[12 + 16 * 128];
+	FT_Byte *cmap = NULL;
+	int ok = 0;
+	if (FT_Load_Sfnt_Table(face, TTAG_head, 0, NULL, &head_len) || head_len != sizeof(head) ||
+	    !read_sfnt(face, TTAG_head, 0, head, head_len, bytes) || be32(head + 12) != 0x5f0f3cf5 ||
+	    FT_Load_Sfnt_Table(face, TTAG_cmap, 0, NULL, &cmap_len) ||
+	    cmap_len <= 4096 || cmap_len > 65536) goto done;
+	cmap = malloc((size_t)cmap_len);
+	if (!cmap || !read_sfnt(face, TTAG_cmap, 0, cmap, cmap_len, bytes) ||
+	    be16(cmap) || !be16(cmap + 2) ||
+	    !read_sfnt(face, TTAG_cmap, 3, slice, sizeof(slice), bytes) ||
+	    memcmp(slice, cmap + 3, sizeof(slice)) ||
+	    FT_Load_Sfnt_Table(face, 0, 0, NULL, &file_len) || file_len < cmap_len ||
+	    !read_sfnt(face, 0, 0, header, sizeof(header), bytes) || be32(header) != 0x00010000)
+		goto done;
+	unsigned tables = be16(header + 4);
+	if (tables < 2 || tables > 128) goto done;
+	size_t dir_len = 12 + 16 * tables;
+	if (dir_len > file_len || !read_sfnt(face, 0, 0, dir, dir_len, bytes) ||
+	    memcmp(header, dir, sizeof(header))) goto done;
+	uint32_t head_offset = 0;
+	unsigned found = 0;
+	for (unsigned i = 0; i < tables; ++i) {
+		const FT_Byte *record = dir + 12 + 16 * i;
+		uint32_t tag = be32(record), offset = be32(record + 8), length = be32(record + 12);
+		if (offset > file_len || length > file_len - offset || (offset & 3)) goto done;
+		if (tag == TTAG_head) {
+			if (length != head_len || (found & 1)) goto done;
+			head_offset = offset;
+			found |= 1;
+		} else if (tag == TTAG_cmap) {
+			if (length != cmap_len || (found & 2)) goto done;
+			found |= 2;
+		}
+	}
+	if (found != 3 || !read_sfnt(face, 0, (FT_Long)head_offset + 1, raw, sizeof(raw), bytes) ||
+	    memcmp(raw, head + 1, sizeof(raw))) goto done;
+	if (face->glyph != slot || face->size != size || slot->glyph_index != index ||
+	    memcmp(&slot->metrics, &metrics, sizeof(metrics)) ||
+	    slot->advance.x != advance.x || slot->advance.y != advance.y ||
+	    slot->bitmap_left != left || slot->bitmap_top != top ||
+	    size->metrics.x_ppem != x_ppem || size->metrics.y_ppem != y_ppem) goto done;
+	const FT_Bitmap *after = &slot->bitmap;
+	if (after->buffer != bitmap.buffer || after->width != bitmap.width || after->rows != bitmap.rows ||
+	    after->pitch != bitmap.pitch || after->pixel_mode != bitmap.pixel_mode ||
+	    after->num_grays != bitmap.num_grays) goto done;
+	for (unsigned y = 0; y < bitmap.rows; ++y)
+		if (memcmp(after->buffer + y * after->pitch, pixels + y * bitmap.width, bitmap.width)) goto done;
+	hash_bytes(hash, head, sizeof(head));
+	hash_bytes(hash, cmap, (size_t)cmap_len);
+	hash_bytes(hash, slice, sizeof(slice));
+	hash_bytes(hash, header, sizeof(header));
+	hash_bytes(hash, dir, dir_len);
+	hash_bytes(hash, raw, sizeof(raw));
+	ok = 1;
+done:
+	free(cmap);
+	return ok;
+}
+
 int main(void)
 {
 	FT_Library lib;
 	FT_Face face = NULL;
 	FT_UInt glyph = 0;
 	unsigned entries = 0, ink = 0, switched_entries = 0;
+	size_t sfnt_bytes = 0;
 	int selected_index = -1;
 	uint64_t hash = UINT64_C(14695981039346656037);
 	uint64_t switched_hash = UINT64_C(14695981039346656037);
@@ -99,13 +207,13 @@ int main(void)
 			ink += pixel != 0;
 			hash = mix(hash, pixel);
 		}
-	if (ink) rc = 0;
+	if (ink && check_sfnt(face, &sfnt_bytes, &hash)) rc = 0;
 done:
 	if (face && FT_Done_Face(face)) rc = 1;
 	if (FT_Done_FreeType(lib)) rc = 1;
 	if (rc) fprintf(stderr, "KWFEX_FT_DSO_ERROR entries=%u ink=%u\n", entries, ink);
 	else printf("KWFEX_FT_DSO {\"entries\":%u,\"hash\":\"%016" PRIx64 "\",\"ink\":%u,"
-		    "\"switchedEntries\":%u,\"selectedIndex\":%d}\n",
-		    entries, hash, ink, switched_entries, selected_index);
+		    "\"switchedEntries\":%u,\"selectedIndex\":%d,\"sfntBytes\":%zu}\n",
+		    entries, hash, ink, switched_entries, selected_index, sfnt_bytes);
 	return rc;
 }
