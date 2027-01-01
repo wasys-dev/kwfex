@@ -2331,6 +2331,48 @@ jobs:
             console.log(`Z2_LIVE_WINE_VTABLE_M1=PASS arms=5/5 h3_class=h3_mem1_bridge_arithmetic c1_class=llvm_auto_simd_upstream_primitives_c c1_sha=${c1Pe.moduleSha256.slice(0,12)} c1_pixel_math_changes=${c1Provenance.upstreamWine?.pixel_math_changes ?? "unknown"} cases=14/14 solid=${sc.solid_rects} copy_disjoint=${sc.copy_rect_disjoint} copy_overlap=${sc.copy_rect_overlap} blend=${sc.blend_rects} multi_rect_calls=${pe.multiRectCalls} pixel_staging_bytes=0 cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} multi_pf=${cow.multiRectPreflightFaults} fault_rect=${manCowTrace.mrFault.faultRect} man_stock_x86=${manGC.mainGC.stock_x86} h3_up_accepted=${h3GC.mainGC.accepted} h3_up_stock_x86=${h3GC.mainGC.stock_x86} h3_up_fault_rect=${h3CowTrace.mrFault.faultRect} h3_up_multi_pf=${h3Cow.multiRectPreflightFaults} c1_up_accepted=${c1GC.mainGC.accepted} c1_up_stock_x86=${c1GC.mainGC.stock_x86} c1_up_pre_accept_fb=${c1GC.mainGC.pre_accept_fb} c1_up_post_accept_err=${c1GC.mainGC.post_accept_err} c1_up_fault_rect=${c1CowTrace.mrFault.faultRect} c1_up_multi_pf=${c1Cow.multiRectPreflightFaults} c1_up_cow_pf=${c1Cow.pageFaultUnwinds} c1_up_cow_restarts=${c1Cow.sameRipRestarts} c1_dir_sha=${dirPe.moduleSha256.slice(0,12)} c1_dir_accepted=${dirGC.mainGC.accepted} c1_dir_fault_rect=${dirTrace.mrFault.faultRect} c1_dir_cow_pf=${dirCow.pageFaultUnwinds} c1_dir_cow_restarts=${dirCow.sameRipRestarts} vm_halts=5/5`);
           ' | tee out/evidence-vtable-m1/summary-banner.txt
 
+      - name: Check out the driver host binding for a separate Wine VM
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 06fc39231384a0aaf409d068b4b997ac9b992594
+          persist-credentials: false
+          path: vendor/h3-driver
+          sparse-checkout: |
+            test/wine-driver-live
+            thunk/wine/win32u-wasm/dibdrv-lib
+      - name: Verify and stage the pinned Wine driver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/wasys-dev/kwfex/actions/artifacts/18395158107/zip > inputs/driver.zip
+          echo '20d253ffd6a2aa650d9093206425dc4262979ce38d50d8496003e4dbbd63d631  inputs/driver.zip' | sha256sum -c -
+          unzip -q inputs/driver.zip -d inputs/driver
+          (cd inputs/driver && sha256sum -c SHA256SUMS)
+      - name: Require Wine PE BitBlt through the Wasm driver with the same 14 image hashes
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          mkdir -p vendor/h3-driver/vendor/z2/test
+          ln -s "$PWD/test/wine-win32u-live" vendor/h3-driver/vendor/z2/test/wine-win32u-live
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -DKWFEX_WINE_KDF1_PROVIDER=1 -I inputs/driver \
+            -o inputs/kdf1-provider.so thunk/wine/win32u-thunk/wine_c2_vtable_provider.c
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          out="$PWD/out/evidence-vtable-m1"
+          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_kdf1_preload.mjs" \
+          KDF1_DRIVER_WASM="$PWD/inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm" \
+          KDF1_C1_WASM="$PWD/inputs/c1-up/wine-m1-vtable-auto-simd-up64-wp.wasm" \
+          KWFEX_WINE_VTABLE_ARM=upstream_c1 KWFEX_WINE_PROFILE=up64 \
+          KWFEX_WINE_C1_DIR="$PWD/inputs/c1-up" KWFEX_WINE_C1_WASM=wine-m1-vtable-auto-simd-up64-wp.wasm \
+          node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
+            --arm v_m1_kdf1 --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" --upstream "$RUNNER_TEMP/unkernel-vtable-m1" \
+            --work "$RUNNER_TEMP/vtable-m1-vm-work" --out "$out" \
+            --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/kdf1-provider.so" 2>&1 | tee "$out/kdf1.log"
+          node test/wine-win32u-live/check_kdf1_live.mjs "$out"
       - name: Upload live M1 vtable hook evidence
         if: always()
         uses: actions/upload-artifact@v4
