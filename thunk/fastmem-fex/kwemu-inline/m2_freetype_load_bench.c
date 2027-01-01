@@ -325,6 +325,94 @@ done:
 	return rc;
 }
 
+/* Capture only slot scalars across a size change; the bitmap storage may no
+ * longer be usable. No glyph image is read until the next successful load. */
+static void slot_scalars(FT_GlyphSlot s, int64_t out[18])
+{
+	const int64_t values[] = {
+		s->glyph_index, s->format, s->metrics.width, s->metrics.height,
+		s->metrics.horiBearingX, s->metrics.horiBearingY, s->metrics.horiAdvance,
+		s->metrics.vertBearingX, s->metrics.vertBearingY, s->metrics.vertAdvance,
+		s->advance.x, s->advance.y, s->linearHoriAdvance, s->linearVertAdvance,
+		s->lsb_delta, s->rsb_delta, s->bitmap_left, s->bitmap_top
+	};
+	_Static_assert(sizeof(values) == 18 * sizeof(int64_t), "slot scalar count");
+	memcpy(out, values, sizeof(values));
+}
+
+int m2_ft_resize(FT_Face face)
+{
+	static const FT_UInt sizes[] = {24, 48, 32};
+	uint8_t *canonical = malloc(CANONICAL_CAP);
+	size_t used = 0;
+	const char *stage = "face";
+	unsigned step = 0;
+	if (!canonical || !face || !face->size || !face->glyph ||
+	    face->size->face != face || face->glyph->face != face)
+		goto fail;
+	const FT_Size size = face->size;
+	const FT_GlyphSlot slot = face->glyph;
+	for (step = 0; step < sizeof(sizes) / sizeof(sizes[0]); ++step) {
+		int64_t before[18], after[18];
+		slot_scalars(slot, before);
+		stage = "set_size";
+		if (FT_Set_Pixel_Sizes(face, 0, sizes[step]))
+			goto fail;
+		/* Check the published size and object graph before loading a glyph. */
+		stage = "size_graph";
+		if (face->size != size || face->glyph != slot || size->face != face || slot->face != face ||
+		    size->metrics.x_ppem != sizes[step] || size->metrics.y_ppem != sizes[step])
+			goto fail;
+		slot_scalars(slot, after);
+		if (memcmp(before, after, sizeof(before)))
+			goto fail;
+		stage = "load_A";
+		if (FT_Load_Char(face, 'A', LOAD_FLAGS) || face->size != size || face->glyph != slot ||
+		    size->face != face || slot->face != face || !slot->glyph_index ||
+		    size->metrics.x_ppem != sizes[step] || size->metrics.y_ppem != sizes[step] ||
+		    slot->bitmap.pitch <= 0 || !slot->bitmap.width || !slot->bitmap.rows || !slot->bitmap.buffer)
+			goto fail;
+		stage = "canonical";
+		const FT_Size_Metrics *m = &size->metrics;
+		const int64_t metrics[] = {m->x_ppem, m->y_ppem, m->x_scale, m->y_scale,
+			m->ascender, m->descender, m->height, m->max_advance};
+		if (append_u32(canonical, &used, sizes[step]))
+			goto fail;
+		for (size_t i = 0; i < sizeof(metrics) / sizeof(metrics[0]); ++i)
+			if (append_i64(canonical, &used, metrics[i]))
+				goto fail;
+		if (append_u32(canonical, &used, slot->glyph_index) ||
+		    append_u32(canonical, &used, (uint32_t)slot->format) ||
+		    append_i64(canonical, &used, slot->linearHoriAdvance) ||
+		    append_i64(canonical, &used, slot->linearVertAdvance) ||
+		    append_i64(canonical, &used, slot->lsb_delta) || append_i64(canonical, &used, slot->rsb_delta) ||
+		    append_u32(canonical, &used, slot->bitmap.num_grays) ||
+		    append_u32(canonical, &used, slot->bitmap.palette_mode) ||
+		    append_glyph(canonical, &used, face, 'A'))
+			goto fail;
+	}
+	{
+		uint8_t digest[32];
+		char hex_digest[65];
+		static const char hex[] = "0123456789abcdef";
+		kwfex_sha256(canonical, used, digest);
+		for (unsigned i = 0; i < sizeof(digest); ++i) {
+			hex_digest[i * 2u] = hex[digest[i] >> 4];
+			hex_digest[i * 2u + 1u] = hex[digest[i] & 15u];
+		}
+		hex_digest[64] = '\0';
+		printf("KWFEX_M2_FREETYPE_RESIZE {\"sizes\":[%u,%u,%u],\"calls\":%u,\"sha256\":\"%s\"}\n",
+		       sizes[0], sizes[1], sizes[2], step, hex_digest);
+		fflush(stdout);
+	}
+	free(canonical);
+	return 0;
+fail:
+	fprintf(stderr, "KWFEX_M2_FREETYPE_RESIZE_ERROR stage=%s step=%u\n", stage, step);
+	free(canonical);
+	return 1;
+}
+
 #ifdef M2_FT_BENCH_STOCK
 /* Linux initramfs entry for a statically linked stock x86 FreeType build.
  * The same m2_ft_bench object is linked with the thunk in the other guest. */
@@ -354,6 +442,8 @@ int main(void)
 	rc = m2_ft_bench(face);
 	if (!rc)
 		rc = m2_ft_text(face);
+	if (!rc)
+		rc = m2_ft_resize(face);
 
 cleanup:
 	if (file)

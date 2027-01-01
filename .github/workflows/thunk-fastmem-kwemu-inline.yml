@@ -42,11 +42,11 @@ jobs:
       C1_GENERIC_ARTIFACT_ID: '18358149315'
       C1_GENERIC_ARTIFACT_NAME: 'guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec'
       C1_GENERIC_ARTIFACT_DIGEST: 'sha256:990ac93e45f69bcc25bafbc326daf23deec96d41ee5d3c68dc86b009b736146b'
-      M2_RUN_PIN: '53144703116'
-      M2_HEAD_PIN: 'd9f5399549cb7769230480f5d353ab375dc6f8cc'
-      M2_ARTIFACT_ID: '18403364533'
-      M2_ARTIFACT_NAME: 'kwfex-z3-m2-freetype-live-bundle-9b2336e242994d6cfa68c07b714d7615c88d38c3'
-      M2_ARTIFACT_DIGEST: 'sha256:e6f5aface016616fe74ef9939ae5afa40031613f5006541cd4761c23282fa7df'
+      M2_RUN_PIN: '53146510222'
+      M2_HEAD_PIN: '796176430e65870595e5714997c8c8e49cbb7b18'
+      M2_ARTIFACT_ID: '18403883360'
+      M2_ARTIFACT_NAME: 'kwfex-z3-m2-freetype-live-bundle-9a4821c48044caf65b28ce2a49239a307d0038af'
+      M2_ARTIFACT_DIGEST: 'sha256:43ddda7bbcc92a972cf86cc72f9de855e8b0ad3f2ea26f05171041e1ef5b6fb8'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -73,7 +73,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: wasys-dev/kwfex
-          ref: d9f5399549cb7769230480f5d353ab375dc6f8cc
+          ref: 796176430e65870595e5714997c8c8e49cbb7b18
           path: vendor/z3-m2-source
           sparse-checkout: thunk/fastmem-fex/inline
           persist-credentials: false
@@ -192,8 +192,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53144703116'
-          name: kwfex-z3-m2-freetype-live-bundle-9b2336e242994d6cfa68c07b714d7615c88d38c3
+          run-id: '53146510222'
+          name: kwfex-z3-m2-freetype-live-bundle-9a4821c48044caf65b28ce2a49239a307d0038af
           path: inputs/m2-freetype
       - name: Verify pinned kernels and transformed C/D modules
         timeout-minutes: 4
@@ -231,7 +231,7 @@ jobs:
           test -s inputs/m2-freetype/ft_live_c2_dispatch.mjs
           (cd inputs/m2-freetype && sha256sum -c SHA256SUMS)
           (cd inputs/m2-freetype && sha256sum -c <<'SUMS'
-          110cc1ae7d31af69cfcc2273d2f8b8faa4a37bafd0b9fa42a5f1dff9f02c6eb2  m2_ft_real_w64.wasm
+          a4d1b0bddf16a0a17dbd397bb7d390dfad7b439c999d48b97cf0e4f76b792478  m2_ft_real_w64.wasm
           SUMS
           )
           cp inputs/stock/kernel32.wasm results/stock-kernel32.wasm

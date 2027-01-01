@@ -12,6 +12,8 @@
 
 typedef FT_Error (*m2_x86_ft_load_render_fn)(void *context, FT_Face face,
 					    FT_ULong char_code);
+typedef FT_Error (*m2_x86_ft_set_size_fn)(void *context, FT_Face face,
+					 FT_UInt pixel_size);
 
 /* The caller owns the binding and context until unbind. No transport state is
  * stored in the public FreeType records. */
@@ -21,6 +23,8 @@ struct m2_x86_ft_binding {
 	FT_Size size;
 	void *context;
 	m2_x86_ft_load_render_fn load_render;
+	m2_x86_ft_set_size_fn set_size;
+	FT_UInt pixel_size;
 	struct m2_x86_ft_binding *next;
 };
 
@@ -28,7 +32,8 @@ struct m2_x86_ft_binding {
 extern "C" {
 #endif
 FT_Error m2_x86_ft_bind(struct m2_x86_ft_binding *binding, FT_Face face,
-			void *context, m2_x86_ft_load_render_fn load_render);
+			void *context, m2_x86_ft_load_render_fn load_render,
+			m2_x86_ft_set_size_fn set_size);
 FT_Error m2_x86_ft_unbind(struct m2_x86_ft_binding *binding);
 #ifdef __cplusplus
 }

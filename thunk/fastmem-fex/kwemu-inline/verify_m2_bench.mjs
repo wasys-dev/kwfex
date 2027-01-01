@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 const reference = JSON.parse(readFileSync('results/m2-freetype-live.json', 'utf8'));
 assert(reference.cleanHalt);
 const rows = [];
-let stockText;
+let stockText, stockResize;
 for (const stem of ['stock', 'live', 'single', 'single-ba', 'live-ba', 'stock-ba']) {
   const arm = stem.split('-')[0];
   const log = readFileSync('results/bench-ft-' + stem + '.log', 'utf8');
@@ -30,12 +30,21 @@ for (const stem of ['stock', 'live', 'single', 'single-ba', 'live-ba', 'stock-ba
   assert.match(text.sha256, /^[a-f0-9]{64}$/);
   if (stem === 'stock') stockText = text;
   assert.deepEqual(text, stockText, stem + ': rendered line differs from x86');
+  const resize = json(/KWFEX_M2_FREETYPE_RESIZE (\{.*\})/g);
+  assert.deepEqual(resize.sizes, [24, 48, 32]);
+  assert.equal(resize.calls, 3);
+  assert.match(resize.sha256, /^[a-f0-9]{64}$/);
+  if (stem === 'stock') stockResize = resize;
+  assert.deepEqual(resize, stockResize, stem + ': resized metrics or pixels differ from x86');
   if (arm === 'stock') {
+    assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_RESIZE_THUNK_PASS/);
     assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_TEXT_THUNK_PASS/);
     assert.match(log, /KWFEX_M2_FREETYPE_BENCH_STOCK_PASS/);
     assert.doesNotMatch(log, /KWFEX_M2_FREETYPE_(?:HOST_SUMMARY|BENCH_THUNK_PASS)/);
   } else {
     const single = arm === 'single';
+    const resized = [...log.matchAll(/KWFEX_M2_FREETYPE_RESIZE_THUNK_PASS set=3 op5=3 op4=(\d+)\b/g)];
+    assert.deepEqual(resized.map(match => Number(match[1])), [single ? 0 : 3]);
     assert(log.includes('KWFEX_M2_FREETYPE_TEXT_THUNK_PASS calls=16 op5=16 op4=' +
       (single ? 0 : 16) + ' total_calls=464'));
     const t = json(/KWFEX_M2_FREETYPE_BENCH_THUNK_PASS (\{.*\})/g);
@@ -44,6 +53,7 @@ for (const stem of ['stock', 'live', 'single', 'single-ba', 'live-ba', 'stock-ba
     assert(t.final_view_valid && t.faces_unbound_and_closed && t.arenas_released);
     const host = json(/KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=[a-f0-9]{64} (\{.*\}) codeFlagDirectWriteViolations=0\b/g);
     assert.equal(host.residentInstanceCreates, 1);
+    assert.equal(host.sizeUpdates, 3);
     assert(host.completed >= t.primary_op4 + t.primary_op5);
     assert.equal(host.completed + host.rejected, host.dispatches);
     assert.match(log, /KWFEX_M2_BENCH_OPEN_FACES=0\b/);
@@ -52,5 +62,5 @@ for (const stem of ['stock', 'live', 'single', 'single-ba', 'live-ba', 'stock-ba
 }
 const [a,b,c,d,e,f] = rows.map(r => r.medianNs);
 console.log(JSON.stringify({ scope: 'UP64 FT_Load_Char 64 glyphs after warmup, 5 rounds per VM, no per-call logging',
-  sha256: reference.multiGlyph.combinedSha256, halts: 6, text: stockText, rows,
+  sha256: reference.multiGlyph.combinedSha256, halts: 6, text: stockText, resize: stockResize, rows,
   stockOverSingle: [a/c, f/d], liveOverSingle: [b/c, e/d], stockOverLive: [a/b, f/e] }));

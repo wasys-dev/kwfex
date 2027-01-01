@@ -17,6 +17,9 @@ int m2_ft_bench(FT_Face face);
  * The caller supplies a live 32-pixel face. */
 int m2_ft_text(FT_Face face);
 
+/* Exercise size changes on the same live face after the text consumer. */
+int m2_ft_resize(FT_Face face);
+
 #ifdef __cplusplus
 }
 #endif

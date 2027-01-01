@@ -10,29 +10,33 @@ _Static_assert(sizeof(void *) == 8 && sizeof(FT_Long) == 8 &&
  * contains adapter state; unknown faces are rejected before dereferencing. */
 static struct m2_x86_ft_binding *bindings;
 
-static int valid_view(FT_Face face, FT_GlyphSlot slot, FT_Size size)
+static int valid_view(FT_Face face, FT_GlyphSlot slot, FT_Size size,
+		      FT_UInt pixel_size)
 {
 	return face && slot && size && face->glyph == slot && face->size == size &&
 		slot->face == face && size->face == face &&
-		size->metrics.x_ppem == M2_X86_FT_PPEM &&
-		size->metrics.y_ppem == M2_X86_FT_PPEM;
+		size->metrics.x_ppem == pixel_size &&
+		size->metrics.y_ppem == pixel_size;
 }
 
 FT_Error m2_x86_ft_bind(struct m2_x86_ft_binding *binding, FT_Face face,
-			void *context, m2_x86_ft_load_render_fn load_render)
+			void *context, m2_x86_ft_load_render_fn load_render,
+			m2_x86_ft_set_size_fn set_size)
 {
-	if (!binding || !face || !context || !load_render)
+	if (!binding || !face || !context || !load_render || !set_size)
 		return FT_Err_Invalid_Argument;
 	for (struct m2_x86_ft_binding *it = bindings; it; it = it->next)
 		if (it == binding || it->face == face)
 			return FT_Err_Invalid_Argument;
-	if (!valid_view(face, face->glyph, face->size))
+	if (!valid_view(face, face->glyph, face->size, M2_X86_FT_PPEM))
 		return FT_Err_Invalid_Face_Handle;
 	binding->face = face;
 	binding->slot = face->glyph;
 	binding->size = face->size;
 	binding->context = context;
 	binding->load_render = load_render;
+	binding->set_size = set_size;
+	binding->pixel_size = M2_X86_FT_PPEM;
 	binding->next = bindings;
 	bindings = binding;
 	return 0;
@@ -63,14 +67,39 @@ FT_Error FT_Load_Char(FT_Face face, FT_ULong char_code, FT_Int32 load_flags)
 		return FT_Err_Invalid_Argument;
 	if (char_code > UINT32_MAX)
 		return FT_Err_Invalid_Character_Code;
-	if (!valid_view(face, binding->slot, binding->size))
+	if (!valid_view(face, binding->slot, binding->size, binding->pixel_size))
 		return FT_Err_Invalid_Face_Handle;
 	FT_Error error = binding->load_render(binding->context, face, char_code);
 	if (error)
 		return error;
-	if (!valid_view(face, binding->slot, binding->size) ||
+	if (!valid_view(face, binding->slot, binding->size, binding->pixel_size) ||
 	    binding->slot->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY ||
 	    binding->slot->bitmap.num_grays != 256)
 		return FT_Err_Cannot_Render_Glyph;
+	return 0;
+}
+
+/* Only square pixel sizes are supported by the registered transport. The
+ * producer updates the existing size record; no public pointer is repaired
+ * here. Commit the requested size only after the new view is verified. */
+FT_Error FT_Set_Pixel_Sizes(FT_Face face, FT_UInt pixel_width,
+			   FT_UInt pixel_height)
+{
+	struct m2_x86_ft_binding *binding = bindings;
+	while (binding && binding->face != face)
+		binding = binding->next;
+	if (!binding)
+		return FT_Err_Invalid_Face_Handle;
+	if (!pixel_height || pixel_height > UINT16_MAX ||
+	    (pixel_width && pixel_width != pixel_height))
+		return FT_Err_Invalid_Argument;
+	if (!valid_view(face, binding->slot, binding->size, binding->pixel_size))
+		return FT_Err_Invalid_Face_Handle;
+	FT_Error error = binding->set_size(binding->context, face, pixel_height);
+	if (error)
+		return error;
+	if (!valid_view(face, binding->slot, binding->size, pixel_height))
+		return FT_Err_Invalid_Face_Handle;
+	binding->pixel_size = pixel_height;
 	return 0;
 }
