@@ -507,7 +507,8 @@ static int32_t publish_full_x86(
    * flags and the normal/mono hinting target. The old exports use DEFAULT.
    * The previous outline was consumed above, including on invalid input. */
   constexpr uint32_t allowed_outline_flags = static_cast<uint32_t>(
-      FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING | FT_LOAD_NO_AUTOHINT | FT_LOAD_TARGET_MONO);
+      FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING | FT_LOAD_NO_AUTOHINT | FT_LOAD_TARGET_MONO |
+      FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH | FT_LOAD_PEDANTIC | FT_LOAD_VERTICAL_LAYOUT);
   if (load_outline && (outline_load_flags & ~allowed_outline_flags))
     return -KWFEX_GVA_ST_PROT;
   uint64_t expected_bmp_va = 0u;
@@ -609,7 +610,12 @@ static int32_t publish_full_x86(
     const FT_Int32 flags = load_outline ? static_cast<FT_Int32>(outline_load_flags) :
         load_render ? FT_LOAD_RENDER : FT_LOAD_NO_BITMAP;
     ferr = by_index ? pub_load_glyph(fw, code_or_index, flags) : pub_load_char(fw, code_or_index, flags);
-    if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
+    if (ferr != 0) {
+      /* FreeType can leave the previous slot contents after a failed load.
+       * Never publish them or issue a current-slot credential on failure. */
+      fw->outline.valid = false;
+      return -50 - static_cast<int32_t>(ferr);
+    }
     if (!load_render && !load_outline) {
       ferr = pub_render(fw->face->glyph);
       if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
@@ -621,6 +627,10 @@ static int32_t publish_full_x86(
   if (lmm_arena_va & 15u) return -KWFEX_GVA_ST_OVERFLOW;
 
   const FT_GlyphSlot s = fw->face->glyph;
+  if (load_outline && (generation != g_pending_generation || !s || s->face != fw->face ||
+      fw->face->num_glyphs <= 0 || static_cast<FT_ULong>(s->glyph_index) >= static_cast<FT_ULong>(fw->face->num_glyphs) ||
+      (by_index && s->glyph_index != code_or_index)))
+    return -KWFEX_GVA_ST_PROT;
   if (load_outline && (!FT_IS_SCALABLE(fw->face) || !s || s->format != FT_GLYPH_FORMAT_OUTLINE ||
       s->outline.n_points < 0 || s->outline.n_contours < 0 ||
       s->bitmap.buffer ||
@@ -745,6 +755,11 @@ static int32_t publish_full_x86(
     };
     if ((rc = preflight_outputs(maps, sizeof(maps) / sizeof(maps[0]))) != 0) return rc;
   }
+  /* Preflight can enter the host. Do not publish an outline invalidated
+   * during that call, even if the native slot still has outline format. */
+  if (load_outline && (generation != g_pending_generation || fw->face->glyph != s ||
+      !fw->face->size || !size_matches(fw, fw->face->size->metrics.y_ppem)))
+    return -KWFEX_GVA_ST_PROT;
 
   guest_layout<const char *> pub_fam, pub_sty;
   pub_fam.data = 0u; pub_sty.data = 0u;

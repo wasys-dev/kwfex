@@ -24,8 +24,9 @@ export const KWFEX_FT_REQ_MAGIC = 0x3154464b; /* "KFT1" LE */
 export const KWFEX_FT_REQ_VER = 1;
 export const KWFEX_FT_REQ_BYTES = 128;
 
-/* FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP | FT_LOAD_NO_AUTOHINT | FT_LOAD_TARGET_MONO. */
-const OUTLINE_LOAD_FLAGS = 0x0002800a;
+/* FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP | FT_LOAD_NO_AUTOHINT | FT_LOAD_TARGET_MONO |
+ * FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH | FT_LOAD_PEDANTIC | FT_LOAD_VERTICAL_LAYOUT. */
+const OUTLINE_LOAD_FLAGS = 0x0002829a;
 
 export const KWFEX_FT_OP = Object.freeze({
   INIT_LIBRARY: 1,
@@ -440,6 +441,34 @@ if (process.argv.includes("--selftest")) {
   assert.equal(disp.dispatch(makeReq({ magic: 0xdeadbeef, op: 1 })).accepted, false);
   assert.equal(disp.dispatch(makeReq({ op: 99 })).accepted, false);
   assert.equal(disp.stats.preAcceptUnsupported, 2);
+
+  /* Check Wine's outline flag routing independently of the rasterizer. */
+  const routes = [];
+  const route = (name) => (...args) => { routes.push({ name, args }); return 0; };
+  const outlineDisp = createFtLiveDispatch({
+    m2r_publish_outline_char: route("char"), m2r_publish_outline_glyph: route("glyph"),
+    m2r_publish_outline_char_flags: route("char_flags"), m2r_publish_outline_glyph_flags: route("glyph_flags"),
+  });
+  const ignoreWidth = 0x200, noBitmap = 0x8, mono = 0x20000, vertical = 0x10, pedantic = 0x80;
+  const noHinting = 0x2, noAutohint = 0x8000;
+  const loadFlags = [0, ignoreWidth | noBitmap, ignoreWidth | noBitmap | mono,
+    ignoreWidth | noBitmap | vertical, ignoreWidth | noBitmap | pedantic | noHinting,
+    ignoreWidth | noBitmap | mono | vertical | pedantic | noHinting | noAutohint];
+  const outlineArgs = [11n, 32, 65, 12n, 65536, 13n, 14n];
+  for (const [op, name] of [[KWFEX_FT_OP.LOAD_OUTLINE_CHAR, "char"], [KWFEX_FT_OP.LOAD_OUTLINE_GLYPH, "glyph"]]) {
+    for (const load of loadFlags) {
+      const req = makeReq({ op, faceHandle: 11n, pixelSize: 32, charCode: 65, arenaVa: 12n, arenaCap: 65536,
+        outFaceVaSlot: 13n, outSlotVaSlot: 14n, kerningMode: load });
+      assert.equal(outlineDisp.dispatch(req).status, 0);
+      assert.deepEqual(routes.pop(), { name: load ? `${name}_flags` : name, args: load ? [...outlineArgs, load] : outlineArgs });
+    }
+    for (const load of [0x4, 0x10000, 0x30000, 0x80000000]) {
+      assert.equal(outlineDisp.dispatch(makeReq({ op, kerningMode: load })).accepted, false, "reject other load modes");
+    }
+    assert.equal(outlineDisp.dispatch(makeReq({ op, flags: 4 })).accepted, false, "reject reserved outline flags");
+  }
+  assert.equal(outlineDisp.dispatch(makeReq({ op: KWFEX_FT_OP.RENDER_CURRENT_SLOT, flags: 4 })).accepted, false);
+  assert.equal(routes.length, 0, "rejected requests never reach the outline exports");
 
   /* 2. Verify 27/27 ABI match: x86-64 guest probe ELF == wasm64 LP64 */
   const keys = [
