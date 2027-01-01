@@ -635,7 +635,15 @@ assert.ok(BigInt(summary.rawReadBytes) > 0n);
 assert.ok(BigInt(summary.rawWriteBytes) > 0n);
 assert.equal(Number(summaryLine.match(/codeFlagDirectWriteViolations=(\d+)/)?.[1]), 0);
 
+const [thunk] = parseMarker('KWFEX_M2_FREETYPE_THUNK_PASS ');
+for (const [key, expected] of Object.entries({
+  primary_calls: 64, primary_op5: 64, primary_op4: 64,
+  secondary_calls: 1, secondary_op5: 1, secondary_op4: 1,
+  pixel_mode: 'gray', pixel_size: 32, load_flags: 12,
+  unknown_face_rejected: true, unsupported_flags_rejected: true, x86_fallback: false,
+})) assert.equal(thunk[key], expected, 'FT_Load_Char: ' + key);
 const report = {
+  thunk,
   schema: 'kwfex-c2-m2-freetype-live-linux/v2',
   source: {
     z3Head: 'f74fc28baa351a8aad820ae43487bde83500cea2',

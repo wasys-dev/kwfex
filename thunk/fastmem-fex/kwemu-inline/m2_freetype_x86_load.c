@@ -1,0 +1,76 @@
+/* SPDX-License-Identifier: MIT */
+#include "m2_freetype_x86_load.h"
+#include FT_ERRORS_H
+#include <stdint.h>
+
+_Static_assert(sizeof(void *) == 8 && sizeof(FT_Long) == 8 &&
+	       sizeof(FT_Int32) == 4, "the published FreeType ABI is LP64");
+
+/* The caller serializes binding changes and loads. No public FreeType record
+ * contains adapter state; unknown faces are rejected before dereferencing. */
+static struct m2_x86_ft_binding *bindings;
+
+static int valid_view(FT_Face face, FT_GlyphSlot slot, FT_Size size)
+{
+	return face && slot && size && face->glyph == slot && face->size == size &&
+		slot->face == face && size->face == face &&
+		size->metrics.x_ppem == M2_X86_FT_PPEM &&
+		size->metrics.y_ppem == M2_X86_FT_PPEM;
+}
+
+FT_Error m2_x86_ft_bind(struct m2_x86_ft_binding *binding, FT_Face face,
+			void *context, m2_x86_ft_load_render_fn load_render)
+{
+	if (!binding || !face || !context || !load_render)
+		return FT_Err_Invalid_Argument;
+	for (struct m2_x86_ft_binding *it = bindings; it; it = it->next)
+		if (it == binding || it->face == face)
+			return FT_Err_Invalid_Argument;
+	if (!valid_view(face, face->glyph, face->size))
+		return FT_Err_Invalid_Face_Handle;
+	binding->face = face;
+	binding->slot = face->glyph;
+	binding->size = face->size;
+	binding->context = context;
+	binding->load_render = load_render;
+	binding->next = bindings;
+	bindings = binding;
+	return 0;
+}
+
+FT_Error m2_x86_ft_unbind(struct m2_x86_ft_binding *binding)
+{
+	struct m2_x86_ft_binding **link = &bindings;
+	while (*link && *link != binding)
+		link = &(*link)->next;
+	if (!*link)
+		return FT_Err_Invalid_Argument;
+	*link = binding->next;
+	*binding = (struct m2_x86_ft_binding){0};
+	return 0;
+}
+
+/* A real C ABI symbol with the original FreeType signature. This adapter
+ * supports only the registered, sized faces and the verified grayscale mode. */
+FT_Error FT_Load_Char(FT_Face face, FT_ULong char_code, FT_Int32 load_flags)
+{
+	struct m2_x86_ft_binding *binding = bindings;
+	while (binding && binding->face != face)
+		binding = binding->next;
+	if (!binding)
+		return FT_Err_Invalid_Face_Handle;
+	if (load_flags != M2_X86_FT_LOAD_FLAGS)
+		return FT_Err_Invalid_Argument;
+	if (char_code > UINT32_MAX)
+		return FT_Err_Invalid_Character_Code;
+	if (!valid_view(face, binding->slot, binding->size))
+		return FT_Err_Invalid_Face_Handle;
+	FT_Error error = binding->load_render(binding->context, face, char_code);
+	if (error)
+		return error;
+	if (!valid_view(face, binding->slot, binding->size) ||
+	    binding->slot->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY ||
+	    binding->slot->bitmap.num_grays != 256)
+		return FT_Err_Cannot_Render_Glyph;
+	return 0;
+}

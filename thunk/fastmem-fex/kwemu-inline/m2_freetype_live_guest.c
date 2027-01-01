@@ -5,6 +5,7 @@
 
 #include "contract.h"
 #include "sha256.h"
+#include "m2_freetype_x86_load.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -21,6 +22,11 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Separate translation unit built against the original FreeType headers. */
+extern FT_Error m2_freetype_x86_consumer_load_char(FT_Face face,
+						  FT_ULong char_code,
+						  FT_Int32 load_flags);
 
 #define M2_FREETYPE_COMMAND UINT64_C(0x4b57464d32465431)
 #define M2_FREETYPE_REQ_MAGIC UINT32_C(0x3154464b)
@@ -368,6 +374,135 @@ struct m2_bitmap_storage {
 	uint32_t uses;
 };
 
+/* This context is private to the x86 caller. In particular, the handle is
+ * obtained from op 2 and explicitly paired with the published full face. */
+struct m2_x86_transport {
+	struct m2_freetype_req_v1 base;
+	uint32_t *status_out;
+	uint64_t handle;
+	uint64_t arena_va;
+	const FT_FaceRec *face;
+	const FT_GlyphSlotRec *slot;
+	const FT_SizeRec *size;
+	const char *family;
+	const char *style;
+	struct m2_bitmap_meta_v1 meta;
+	uint32_t publish_calls;
+	uint32_t render_calls;
+	uint32_t successful_calls;
+	const char *last_stage;
+	uint32_t last_status;
+};
+
+static FT_Error m2_x86_transport_load_render(void *opaque, FT_Face face,
+					   FT_ULong char_code)
+{
+	struct m2_x86_transport *ctx = opaque;
+	if (face != ctx->face || char_code < M2_FREETYPE_MULTI_FIRST ||
+	    char_code >= M2_FREETYPE_MULTI_FIRST + M2_FREETYPE_MULTI_COUNT)
+		return FT_Err_Invalid_Character_Code;
+
+	struct m2_freetype_req_v1 request = ctx->base;
+	uint64_t face_va = 0, slot_va = 0;
+	request.op = M2_FT_PUBLISH_FULL_X86_SLOT;
+	request.flags = 0;
+	request.face_handle = ctx->handle;
+	request.pixel_size = M2_X86_FT_PPEM;
+	request.char_code = (uint32_t)char_code;
+	request.arena_va = ctx->arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	request.out_face_va_slot = (uint64_t)(uintptr_t)&face_va;
+	request.out_slot_va_slot = (uint64_t)(uintptr_t)&slot_va;
+	request.out_bmp_meta_va = 0;
+	request.status_out = (uint64_t)(uintptr_t)ctx->status_out;
+	*ctx->status_out = UINT32_MAX;
+	ctx->last_stage = "publish";
+	++ctx->publish_calls;
+	uint32_t status = m2_transport(&request, 0);
+	ctx->last_status = status ? status : *ctx->status_out;
+	if (ctx->last_status)
+		return FT_Err_Invalid_Slot_Handle;
+
+	/* Preserve the checks between op 5 and op 4. The returned addresses must
+	 * match the previously validated public graph, before rendering writes. */
+	ctx->last_stage = "published_view";
+	if (face_va != (uint64_t)(uintptr_t)ctx->face ||
+	    slot_va != (uint64_t)(uintptr_t)ctx->slot ||
+	    !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES,
+			    ctx->face, sizeof(*ctx->face)) ||
+	    !contains_range(ctx->arena_va, M2_FREETYPE_ARENA_BYTES,
+			    ctx->slot, sizeof(*ctx->slot)) ||
+	    face->glyph != ctx->slot || face->num_glyphs != 6253 ||
+	    face->family_name != ctx->family || face->style_name != ctx->style ||
+	    !ctx->family || strcmp(face->family_name, "DejaVu Sans") ||
+	    face->available_sizes || face->charmaps || face->generic.data ||
+	    face->generic.finalizer || face->size != ctx->size ||
+	    !valid_published_size(ctx->arena_va, M2_FREETYPE_ARENA_BYTES, face) ||
+	    face->charmap || face->driver || face->memory || face->stream ||
+	    face->extensions || face->internal || ctx->slot->library ||
+	    ctx->slot->face != face || ctx->slot->next || ctx->slot->generic.data ||
+	    ctx->slot->generic.finalizer || ctx->slot->subglyphs || ctx->slot->other ||
+	    ctx->slot->internal)
+		return FT_Err_Invalid_Slot_Handle;
+
+	ctx->meta = (struct m2_bitmap_meta_v1){0};
+	request.op = M2_FT_RENDER_GLYPH;
+	request.out_bmp_meta_va = (uint64_t)(uintptr_t)&ctx->meta;
+	*ctx->status_out = UINT32_MAX;
+	ctx->last_stage = "render";
+	++ctx->render_calls;
+	status = m2_transport(&request, 0);
+	ctx->last_status = status ? status : *ctx->status_out;
+	if (ctx->last_status)
+		return FT_Err_Cannot_Render_Glyph;
+
+	const FT_FaceRec *published_face = NULL;
+	const FT_GlyphSlotRec *published_slot = NULL;
+	ctx->last_stage = "rendered_view";
+	if (validate_published_slot(ctx->arena_va, M2_FREETYPE_ARENA_BYTES,
+				    face_va, slot_va, &ctx->meta,
+				    &published_face, &published_slot) != 0 ||
+	    published_face != ctx->face || published_slot != ctx->slot ||
+	    published_face->size != ctx->size || published_face->family_name != ctx->family ||
+	    published_face->style_name != ctx->style || !ctx->meta.byte_len)
+		return FT_Err_Invalid_Slot_Handle;
+	ctx->last_stage = "complete";
+	++ctx->successful_calls;
+	return 0;
+}
+
+static int capture_live_glyph(uint64_t arena_va, uint32_t code,
+			      uint64_t face_va, uint64_t slot_va,
+			      const struct m2_bitmap_meta_v1 *meta,
+			      struct m2_dual_glyph *result)
+{
+	const FT_FaceRec *face;
+	const FT_GlyphSlotRec *slot;
+	if (validate_published_slot(arena_va, M2_FREETYPE_ARENA_BYTES,
+				    face_va, slot_va, meta, &face, &slot) != 0 ||
+	    meta->byte_len == 0)
+		return -1;
+	const size_t cap = 65536u;
+	uint8_t *canonical = malloc(cap);
+	if (!canonical)
+		return -1;
+	size_t used = 0;
+	const int rc = append_glyph_record(canonical, cap, &used, code, slot,
+					   slot->bitmap.buffer, meta->byte_len);
+	if (rc == 0) {
+		result->face_va = face_va;
+		result->slot_va = slot_va;
+		result->family_va = (uint64_t)(uintptr_t)face->family_name;
+		result->style_va = (uint64_t)(uintptr_t)face->style_name;
+		result->bitmap_va = meta->buffer_va;
+		result->bitmap_bytes = meta->byte_len;
+		digest_hex(slot->bitmap.buffer, meta->byte_len, result->bitmap_sha256);
+		digest_hex(canonical, used, result->canonical_sha256);
+	}
+	free(canonical);
+	return rc;
+}
+
 static int read_live_glyph(const struct m2_freetype_req_v1 *base,
 			   uint32_t *status_out, uint64_t handle,
 			   uint64_t arena_va, uint32_t code,
@@ -392,29 +527,8 @@ static int read_live_glyph(const struct m2_freetype_req_v1 *base,
 	*status_out = UINT32_MAX;
 	if (m2_transport(&request, 0) != 0 || *status_out != 0)
 		return -1;
-	const struct FT_FaceRec_ *face;
-	const struct FT_GlyphSlotRec_ *slot;
-	if (validate_published_slot(arena_va, M2_FREETYPE_ARENA_BYTES,
-				    result->face_va, result->slot_va, &meta,
-				    &face, &slot) != 0 || meta.byte_len == 0)
-		return -1;
-	const size_t cap = 65536u;
-	uint8_t *canonical = malloc(cap);
-	if (!canonical)
-		return -1;
-	size_t used = 0;
-	const int rc = append_glyph_record(canonical, cap, &used, code, slot,
-					   slot->bitmap.buffer, meta.byte_len);
-	if (rc == 0) {
-		result->family_va = (uint64_t)(uintptr_t)face->family_name;
-		result->style_va = (uint64_t)(uintptr_t)face->style_name;
-		result->bitmap_va = meta.buffer_va;
-		result->bitmap_bytes = meta.byte_len;
-		digest_hex(slot->bitmap.buffer, meta.byte_len, result->bitmap_sha256);
-		digest_hex(canonical, used, result->canonical_sha256);
-	}
-	free(canonical);
-	return rc;
+	return capture_live_glyph(arena_va, code, result->face_va, result->slot_va,
+				  &meta, result);
 }
 
 static void print_dual_glyph(const char *phase, uint32_t code,
@@ -783,6 +897,43 @@ int main(void)
 	face_va = primary_probe.face_va;
 	slot_va = primary_probe.slot_va;
 	request.face_handle = face_handle;
+	request.pixel_size = M2_X86_FT_PPEM;
+	request.arena_va = arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	request.out_face_va_slot = (uint64_t)(uintptr_t)&face_va;
+	request.out_slot_va_slot = (uint64_t)(uintptr_t)&slot_va;
+
+	/* Pair each op-2 handle with its independently validated full view.
+	 * The thunk resolves only these explicit registrations. */
+	struct m2_x86_transport primary_transport = {
+		.base = request, .status_out = &status_out, .handle = face_handle,
+		.arena_va = arena_va, .face = primary_face, .slot = primary_slot,
+		.size = cached_size, .family = cached_family, .style = cached_style,
+	};
+	struct m2_x86_transport secondary_transport = {
+		.base = request, .status_out = &status_out, .handle = second_handle,
+		.arena_va = second_arena_va, .face = second_full_face,
+		.slot = second_full_slot, .size = second_size,
+		.family = second_full_face->family_name, .style = second_full_face->style_name,
+	};
+	struct m2_x86_ft_binding primary_binding = {0}, secondary_binding = {0};
+	FT_Face primary_public = (FT_Face)(uintptr_t)primary_probe.face_va;
+	FT_Face secondary_public = (FT_Face)(uintptr_t)second_probe.face_va;
+	if (m2_x86_ft_bind(&primary_binding, primary_public, &primary_transport,
+			   m2_x86_transport_load_render) != 0)
+		return stop_with_error("thunk_bind_primary", 0, 1, font, arena);
+	/* A real, live but unregistered face must be rejected without transport. */
+	const FT_Error unknown_face_error = m2_freetype_x86_consumer_load_char(
+		secondary_public, 'A', FT_LOAD_NO_BITMAP | FT_LOAD_RENDER);
+	const FT_Error flags_error = m2_freetype_x86_consumer_load_char(
+		primary_public, 'A', FT_LOAD_RENDER);
+	if (unknown_face_error != FT_Err_Invalid_Face_Handle ||
+	    flags_error != FT_Err_Invalid_Argument || primary_transport.publish_calls ||
+	    primary_transport.render_calls ||
+	    m2_x86_ft_bind(&secondary_binding, secondary_public, &secondary_transport,
+			   m2_x86_transport_load_render) != 0)
+		return stop_with_error("thunk_registration_checks", unknown_face_error,
+				       FT_Err_Invalid_Face_Handle, font, arena);
 
 	const size_t multi_cap = 1048576u;
 	uint8_t *multi_payload = malloc(multi_cap);
@@ -798,73 +949,22 @@ int main(void)
 	for (uint32_t code = M2_FREETYPE_MULTI_FIRST;
 	     code < M2_FREETYPE_MULTI_FIRST + M2_FREETYPE_MULTI_COUNT; ++code) {
 		const uint64_t glyph_started_ns = monotonic_ns();
-		request.op = M2_FT_PUBLISH_FULL_X86_SLOT;
-		request.pixel_size = 32;
-		request.char_code = code;
-		request.arena_va = arena_va;
-		request.arena_cap = M2_FREETYPE_ARENA_BYTES;
-		request.out_face_va_slot = (uint64_t)(uintptr_t)&face_va;
-		request.out_slot_va_slot = (uint64_t)(uintptr_t)&slot_va;
-		status_out = UINT32_MAX;
-		status = m2_transport(&request, 0);
-		if (status != 0 || status_out != 0 ||
-		    face_va != primary_probe.face_va || slot_va != primary_probe.slot_va) {
+		const FT_Error error = m2_freetype_x86_consumer_load_char(
+			primary_public, code, FT_LOAD_NO_BITMAP | FT_LOAD_RENDER);
+		if (error != 0) {
+			fprintf(stderr, "KWFEX_M2_FREETYPE_THUNK_ERROR stage=%s status=%u error=%d code=%u\n",
+				primary_transport.last_stage ? primary_transport.last_stage : "entry",
+				primary_transport.last_status, error, code);
 			free(multi_payload);
-			return stop_with_error("multi_publish_slot", status, code, font, arena);
-		}
-		if (!contains_range(arena_va, M2_FREETYPE_ARENA_BYTES,
-				    (const void *)(uintptr_t)face_va, sizeof(FT_FaceRec)) ||
-		    !contains_range(arena_va, M2_FREETYPE_ARENA_BYTES,
-				    (const void *)(uintptr_t)slot_va, sizeof(FT_GlyphSlotRec))) {
-			free(multi_payload);
-			return stop_with_error("multi_struct_range", face_va, arena_va,
+			return stop_with_error("multi_thunk_load_char", (uint32_t)error, code,
 					       font, arena);
 		}
-		/* Read through the pointers cached from the first full publication.
-		 * The retained 24-byte open record is a separate object. */
-		const struct FT_FaceRec_ *multi_face = primary_face;
-		const struct FT_GlyphSlotRec_ *multi_slot = primary_slot;
-		if (multi_face->glyph != multi_slot ||
-		    multi_face->num_glyphs != 6253 ||
-		    multi_face->family_name != cached_family ||
-		    multi_face->style_name != cached_style || cached_family == NULL ||
-		    strcmp(multi_face->family_name, "DejaVu Sans") != 0 ||
-		    multi_face->available_sizes || multi_face->charmaps ||
-		    multi_face->generic.data || multi_face->generic.finalizer ||
-		    multi_face->size != cached_size ||
-		    !valid_published_size(arena_va, M2_FREETYPE_ARENA_BYTES, multi_face) ||
-		    multi_face->charmap || multi_face->driver ||
-		    multi_face->memory || multi_face->stream || multi_face->extensions ||
-		    multi_face->internal || multi_slot->library || multi_slot->face != multi_face ||
-		    multi_slot->next || multi_slot->generic.data ||
-		    multi_slot->generic.finalizer || multi_slot->subglyphs ||
-		    multi_slot->other || multi_slot->internal) {
-			free(multi_payload);
-			return stop_with_error("multi_direct_graph", face_va, slot_va,
-					       font, arena);
-		}
-		struct m2_bitmap_meta_v1 multi_meta = {0};
-		request.op = M2_FT_RENDER_GLYPH;
-		request.out_bmp_meta_va = (uint64_t)(uintptr_t)&multi_meta;
-		status_out = UINT32_MAX;
-		status = m2_transport(&request, 0);
-		if (status != 0 || status_out != 0 ||
-		    validate_published_slot(arena_va, M2_FREETYPE_ARENA_BYTES, face_va,
-					    slot_va, &multi_meta, &multi_face,
-					    &multi_slot) != 0 ||
-		    multi_face != primary_face || multi_slot != primary_slot ||
-		    primary_face->size != cached_size ||
-		    primary_face->family_name != cached_family ||
-		    primary_face->style_name != cached_style) {
-			free(multi_payload);
-			return stop_with_error("multi_render_validate", status, code,
-					       font, arena);
-		}
-		multi_face = primary_face;
-		multi_slot = primary_slot;
+		/* Read the same cached public graph after the thunk returns. */
+		const FT_FaceRec *multi_face = primary_face;
+		const FT_GlyphSlotRec *multi_slot = primary_slot;
 		++cached_reads;
 		print_object_fields("multi", code, multi_face, multi_slot);
-		const uint32_t bitmap_bytes = multi_meta.byte_len;
+		const uint32_t bitmap_bytes = primary_transport.meta.byte_len;
 		const uint8_t *bitmap = multi_slot->bitmap.buffer;
 		const uint64_t bitmap_va = (uint64_t)(uintptr_t)bitmap;
 		const int64_t pitch = multi_slot->bitmap.pitch;
@@ -941,6 +1041,14 @@ int main(void)
 			(unsigned long long)glyph_elapsed_ns);
 	}
 	multi_elapsed_ns = monotonic_ns() - multi_started_ns;
+	if (primary_transport.successful_calls != M2_FREETYPE_MULTI_COUNT ||
+	    primary_transport.publish_calls != M2_FREETYPE_MULTI_COUNT ||
+	    primary_transport.render_calls != M2_FREETYPE_MULTI_COUNT ||
+	    secondary_transport.publish_calls || secondary_transport.render_calls) {
+		free(multi_payload);
+		return stop_with_error("thunk_call_counts", primary_transport.successful_calls,
+				       M2_FREETYPE_MULTI_COUNT, font, arena);
+	}
 	uint64_t bitmap_observed_capacity = 0;
 	uint32_t bitmap_peak_capacity = 0;
 	for (uint32_t i = 0; i < bitmap_addresses; ++i) {
@@ -1104,6 +1212,10 @@ int main(void)
 	}
 	fprintf(stderr,
 		"KWFEX_M2_FREETYPE_COW_PASS child_code=66 parent_face_slot_bitmap_unchanged=1 parent_size_unchanged=1 linux_cow_store_resumed=1 cow_fault_during_guest_write=1 guest_slot_repair=false transparent_object_sharing=true liveLinuxIntegration=true\n");
+	if (m2_x86_ft_unbind(&primary_binding) != 0) {
+		free(multi_payload);
+		return stop_with_error("thunk_unbind_primary", 0, 1, font, arena);
+	}
 	status_out = UINT32_MAX;
 	request.op = M2_FT_DONE_FACE;
 	status = m2_transport(&request, 0);
@@ -1127,8 +1239,11 @@ int main(void)
 				       second_probe.bitmap_va, 0, font, arena);
 	}
 	struct m2_dual_glyph after_close = {0};
-	if (read_live_glyph(&request, &status_out, second_handle, second_arena_va,
-			    'C', &after_close) != 0 ||
+	if (m2_freetype_x86_consumer_load_char(secondary_public, 'C',
+					      FT_LOAD_NO_BITMAP | FT_LOAD_RENDER) != 0 ||
+	    capture_live_glyph(second_arena_va, 'C', second_probe.face_va,
+			       second_probe.slot_va, &secondary_transport.meta,
+			       &after_close) != 0 ||
 	    after_close.face_va != second_probe.face_va ||
 	    after_close.slot_va != second_probe.slot_va ||
 	    second_full_face->size != second_size ||
@@ -1307,6 +1422,13 @@ int main(void)
 		free(multi_payload);
 		return stop_with_error("protection_unmap", errno, 0, font, arena);
 	}
+	if (secondary_transport.successful_calls != 1 ||
+	    secondary_transport.publish_calls != 1 || secondary_transport.render_calls != 1 ||
+	    m2_x86_ft_unbind(&secondary_binding) != 0) {
+		free(multi_payload);
+		return stop_with_error("thunk_unbind_secondary", secondary_transport.successful_calls,
+				       1, font, arena);
+	}
 	request.op = M2_FT_DONE_FACE;
 	request.flags = 0;
 	status_out = UINT32_MAX;
@@ -1315,6 +1437,18 @@ int main(void)
 		free(multi_payload);
 		return stop_with_error("protection_done_face", status, 0, font, arena);
 	}
+	fprintf(stderr,
+		"KWFEX_M2_FREETYPE_THUNK_PASS {\"primary_calls\":%u,\"primary_op5\":%u,"
+		"\"primary_op4\":%u,\"secondary_calls\":%u,\"secondary_op5\":%u,"
+		"\"secondary_op4\":%u,\"load_flags\":%ld,\"pixel_size\":%u,"
+		"\"pixel_mode\":\"gray\",\"unknown_face_rejected\":true,"
+		"\"unsupported_flags_rejected\":true,\"x86_fallback\":false,"
+		"\"per_glyph_timing_boundary\":\"external_consumer_FT_Load_Char+validation+object_logging+digest+canonical\","
+		"\"total_timing_boundary\":\"64_glyph_loop_including_logging\"}\n",
+		primary_transport.successful_calls, primary_transport.publish_calls,
+		primary_transport.render_calls, secondary_transport.successful_calls,
+		secondary_transport.publish_calls, secondary_transport.render_calls,
+		(long)M2_X86_FT_LOAD_FLAGS, M2_X86_FT_PPEM);
 	fprintf(stderr,
 		"KWFEX_M2_FREETYPE_DUAL_PASS {\"primary_handle\":\"0x%llx\","
 		"\"primary_record\":\"0x%llx\",\"secondary_record\":\"0x%llx\","
