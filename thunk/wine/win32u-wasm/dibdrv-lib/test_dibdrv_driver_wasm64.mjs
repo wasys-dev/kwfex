@@ -321,7 +321,6 @@ let hybridProof;
   const reqBuf = Buffer.from(memView().subarray(reqPtr, reqPtr + 192));
   assert.equal(reqBuf.readBigUInt64LE(64), DST_VA);
   assert.equal(reqBuf.readBigUInt64LE(128), SRC_VA);
-  assert.ok(reqBuf.readBigUInt64LE(64) >= mem0Bytes && reqBuf.readBigUInt64LE(128) >= mem0Bytes, "zero mem0 pointer escape");
 
   const expBlend = callOracle([u32le(1), encodeBlendReq(HW, HH, HST, 191, 1), u32le(HLEN), u32le(HLEN), u32le(0), u32le(0), encodeRect(0, 0, HW, HH), hSrc, hDst]);
   wBytes(DST_VA, hDst); wBytes(SRC_VA, hSrc); wBytes(REQ_VA, reqBuf);
@@ -359,9 +358,9 @@ let hybridProof;
     } else {
       rq.writeBigUInt64LE(0n, 32);
     }
-    /* Verify ZERO mem0 pointer escapes in req dst/src bits_va */
-    assert.ok(rq.readBigUInt64LE(64) >= mem0Bytes, "lmm req dst_va must not point into mem0");
-    if (rq.readUInt32LE(8) !== 1) assert.ok(rq.readBigUInt64LE(128) >= mem0Bytes, "lmm req src_va must not point into mem0");
+    /* Check GuestVA provenance, regardless of its numeric value in mem0. */
+    assert.equal(rq.readBigUInt64LE(64), DST_VA, "lmm destination GuestVA");
+    assert.equal(rq.readBigUInt64LE(128), rq.readUInt32LE(8) === 1 ? 0n : SRC_VA, "lmm source GuestVA");
     wBytes(REQ_VA, rq);
     const rc = zc.kwfex_dib_zc_dispatch_req(REQ_VA);
     if (rc !== 0 && !expectLmmFault) {
@@ -535,6 +534,41 @@ let hybridProof;
   setMode(lastP, 4096, { codeMarked: true });
   assert.equal(bridge.dispatch({ op: "PATBLT", dstVa: DST_VA, w: HW, h: HH, stride: HST, l: 0, t: 0, r: HW, b: HH, rop: 0x00f00021, brushColorref: 0x00112233 }), -6);
   setMode(lastP, 4096, {});
+  /* GuestVAs may have the same numeric values as private mem0 offsets.
+   * Map them in mem1 and exercise both destination and source provenance. */
+  const LOW_DST_VA = 0x1000n, LOW_SRC_VA = 0x6000n;
+  assert.ok(LOW_SRC_VA + BigInt(HLEN) <= mem0Bytes, "low GuestVAs must collide numerically with mem0");
+  mapFrag(LOW_DST_VA, HLEN + 4);
+  mapFrag(LOW_SRC_VA, HLEN);
+  for (const [op, extra] of [
+    ["PATBLT", { rop: 0x00f00021, brushColorref: 0x00563412 }],
+    ["BITBLT", { rop: 0x00cc0020 }],
+    ["ALPHABLEND", { constAlpha: 191, alphaFmt: 1 }],
+  ]) {
+    wBytes(LOW_DST_VA, kdfInit);
+    wBytes(LOW_SRC_VA, kdfSrc);
+    assert.equal(bridge.dispatch({
+      op, dstVa: LOW_DST_VA, srcVa: LOW_SRC_VA, w: HW, h: HH, stride: HST,
+      l: 4, t: 4, r: 48, b: 48, ...extra,
+    }), 0, `low GuestVA ${op}`);
+    const got = rBytes(LOW_DST_VA, HLEN);
+    kdfInit.copy(memView(), dstPtr);
+    kdfSrc.copy(memView(), srcPtr);
+    const ref = op === "PATBLT" ? ex.kwfex_drv_patblt(HW, HH, HST, 4, 4, 48, 48, extra.rop, extra.brushColorref) :
+      op === "BITBLT" ? ex.kwfex_drv_bitblt(HW, HH, HST, 4, 4, 48, 48, extra.rop) :
+        ex.kwfex_drv_alpha_blend(HW, HH, HST, 4, 4, 48, 48, extra.constAlpha, extra.alphaFmt);
+    assert.equal(ref, 0);
+    assert.equal(sha256(got), sha256(memView().subarray(dstPtr, dstPtr + HLEN)), `low GuestVA ${op} parity`);
+    assert.equal(sha256(rBytes(LOW_SRC_VA, HLEN)), sha256(kdfSrc), `low GuestVA ${op} source unchanged`);
+    checks++;
+  }
+  wBytes(LOW_DST_VA, kdfInit);
+  assert.equal(bridge.dispatch({
+    op: "BITBLT", dstVa: LOW_DST_VA, srcVa: LOW_DST_VA, w: HW, h: HH, stride: HST,
+    l: 4, t: 4, r: 48, b: 48, rop: 0x00cc0020,
+  }), 0, "same GuestVA for source and destination");
+  assert.equal(sha256(rBytes(LOW_DST_VA, HLEN)), sha256(kdfInit), "self copy leaves pixels unchanged");
+  checks++;
   const bStats = bridge.getStats();
   const bMeta = bridge.getMeta();
   assert.equal(bMeta.driverProvenance, "compiled_upstream_wine11_dibdrv_6_tus");
@@ -542,12 +576,66 @@ let hybridProof;
   assert.equal(bMeta.pixelProviderProvenance, "h3_mem1_bridge_arithmetic");
   assert.equal(bStats.pixelProviderMode, "h3_mem1_bridge_arithmetic");
   assert.equal(bStats.pixelProviderProvenance, "h3_mem1_bridge_arithmetic");
-  assert.equal(bStats.dispatches, 8);
+  assert.equal(bStats.dispatches, 12);
   assert.equal(bStats.stagingBytes, 0);
   assert.equal(bStats.trapHits, 0);
   assert.equal(bStats.mem0PointerEscapes, 0);
+  assert.equal(bStats.rejectedKpf1Requests, 0);
   assert.ok(bStats.cowRestarts >= 1 && bStats.codeFlagAborts >= 1, `expected cow/code aborts, got ${JSON.stringify(bStats)}`);
   bridge.destroy();
+
+  /* Corrupt the private KDF1 wire after the host snapshots it, but before the
+   * real driver runs. Its emitted KPF1 must never reach the provider when
+   * dst, src, or the operation disagree with the active dispatch. */
+  const NativeInstance = WebAssembly.Instance;
+  let mutateWire = null, probeBridge, probeCalls = 0, throwFromProvider = false;
+  const probeReq = {
+    op: "ALPHABLEND", dstVa: DST_VA, srcVa: SRC_VA, w: HW, h: HH, stride: HST,
+    l: 4, t: 4, r: 48, b: 48, rop: 0x00cc0020, constAlpha: 191, alphaFmt: 1,
+  };
+  try {
+    // Scope the constructor wrapper to bridge creation; execution uses the
+    // real Wasm instance and its real driver entrypoint.
+    WebAssembly.Instance = function (...args) {
+      const instance = new NativeInstance(...args);
+      const e = instance.exports;
+      return { exports: { ...e, kwfex_drv_dispatch_kdf1_lmm: (ptr) => {
+        if (mutateWire) mutateWire(new DataView(e.memory.buffer, Number(ptr), 128));
+        return e.kwfex_drv_dispatch_kdf1_lmm(ptr);
+      } } };
+    };
+    probeBridge = createKdf1DriverBridge({
+      driverWasmBytes: wasmBytes,
+      kpf1Dispatcher: { dispatch: () => {
+        probeCalls++;
+        assert.throws(() => probeBridge.dispatch(probeReq), /KDF1_BRIDGE_BUSY/);
+        if (throwFromProvider) throw new Error("PROBE_COMMIT_FAILURE");
+        return 0;
+      } },
+    });
+  } finally {
+    WebAssembly.Instance = NativeInstance;
+  }
+  for (const off of [16, 24]) {
+    mutateWire = (dv) => dv.setBigUint64(off, dv.getBigUint64(off, true) + 4n, true);
+    assert.equal(probeBridge.dispatch(probeReq), 2, `reject changed KDF1 pointer at ${off}`);
+  }
+  mutateWire = (dv) => dv.setUint32(8, 4, true); // Emit COPY_RECT for an ALPHABLEND binding.
+  assert.equal(probeBridge.dispatch(probeReq), 2, "reject mismatched KPF1 operation");
+  assert.equal(probeCalls, 0);
+  mutateWire = null;
+  assert.equal(probeBridge.dispatch(probeReq), 0);
+  throwFromProvider = true;
+  assert.throws(() => probeBridge.dispatch(probeReq), /PROBE_COMMIT_FAILURE/);
+  throwFromProvider = false;
+  const probeEx = probeBridge.getExports();
+  assert.equal(probeEx.kwfex_drv_dispatch_kdf1_lmm(probeEx.kwfex_drv_kdf1_req_ptr()), 2,
+    "raw driver calls have no active binding, including after a provider exception");
+  assert.equal(probeBridge.dispatch(probeReq), 0, "dispatch recovers after provider exception");
+  assert.equal(probeCalls, 3);
+  assert.equal(probeBridge.getStats().rejectedKpf1Requests, 4);
+  probeBridge.destroy();
+  checks += 6;
 
   /* Pluggable provider provenance pass-through + kpf1WasmBytes resident instantiation self-test */
   assert.throws(

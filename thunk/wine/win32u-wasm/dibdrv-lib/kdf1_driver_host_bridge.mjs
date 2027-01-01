@@ -7,7 +7,8 @@
  * binds all 12 irreducible `env.*` Win32u reverse callbacks to strict throwing
  * traps (`trapHits=0` expected on all 6 KDF1 ops), and routes `kwfex_lmm.kpf1_commit`
  * onto a zero-copy C2 `mem1` page-slice backend (or caller-supplied live ABI 10
- * Linux commit hook) with `stagingBytes=0` and zero `mem0` pointer escapes.
+ * Linux commit hook) with `stagingBytes=0`. GuestVAs are bound to each
+ * dispatch; their numeric values may also be offsets in private mem0.
  */
 
 export const KDF1_MAGIC = 0x4b444631; // "KDF1" LE
@@ -32,13 +33,25 @@ export const KDF1_OPS = Object.freeze({
 
 function resolveOp(op) {
   if (typeof op === "number") {
-    if (op >= 1 && op <= 6) return op >>> 0;
+    if (Number.isInteger(op) && op >= 1 && op <= 6) return op;
     throw new RangeError(`KDF1_INVALID_OP:${op}`);
   }
   const key = String(op || "").toUpperCase();
   const id = KDF1_OPS[key];
   if (!id) throw new RangeError(`KDF1_UNKNOWN_OP:${op}`);
   return id;
+}
+
+function guestVa(value) {
+  const va = BigInt(value ?? 0n);
+  if (va < 0n || va > 0xffffffffffffffffn) throw new RangeError("KDF1_INVALID_GUEST_VA");
+  return va;
+}
+
+// A source-independent ROP3 can be lowered to solid_rects even for a blit.
+function ropUsesSource(rop) {
+  const truth = (rop >>> 16) & 0xff;
+  return (truth & 0x33) !== ((truth >>> 2) & 0x33);
 }
 
 /**
@@ -139,9 +152,13 @@ export function createKdf1DriverBridge({
     fallbackCount: 0,
     lastStatus: 0,
     mem0PointerEscapes: 0,
+    rejectedKpf1Requests: 0,
   };
   const trapNames = [];
   let destroyed = false;
+  let dispatching = false;
+  let inCommit = false;
+  let binding = null;
   let ex = null;
 
   const recordStatus = (rc) => {
@@ -156,22 +173,61 @@ export function createKdf1DriverBridge({
   const importObj = {
     kwfex_lmm: {
       kpf1_commit: (reqPtr0, rectsPtr0, numRects) => {
+        const reject = (pointer = false) => {
+          stats.rejectedKpf1Requests++;
+          if (pointer) stats.mem0PointerEscapes++;
+          return 2; // KWFEX_DIB_ST_EINVAL
+        };
+        // The driver is resident and its private structs are reused. Only a
+        // synchronous callback belonging to the current dispatch may commit.
+        const current = binding;
+        if (!current || inCommit) return reject();
         const mem = new Uint8Array(ex.memory.buffer);
-        const mem0Bytes = BigInt(mem.byteLength);
         const rOff = Number(reqPtr0);
+        const rcOff = Number(rectsPtr0);
+        const n = numRects >>> 0;
+        const inMem0 = (off, size) => Number.isSafeInteger(off) && off >= 0 && off <= mem.byteLength - size;
+        if (n === 0 || n > 256 || !inMem0(rOff, KPF1_BYTES) || !inMem0(rcOff, n * 16)) return reject();
         const rq = mem.slice(rOff, rOff + KPF1_BYTES);
         const rdv = new DataView(rq.buffer, rq.byteOffset, rq.byteLength);
         const op = rdv.getUint32(8, true);
+        if (rdv.getUint32(0, true) !== 0x4b504631 || rdv.getUint32(4, true) !== 1 ||
+            rdv.getUint16(12, true) !== 0 || rdv.getUint16(14, true) !== 0 ||
+            rdv.getUint32(16, true) !== n) return reject();
+        const solid = op === 1, copy = op === 2, blend = op === 3;
+        const blit = current.op === KDF1_OPS.STRETCHBLT || current.op === KDF1_OPS.BITBLT;
+        const vector = current.op === KDF1_OPS.PATBLT || current.op === KDF1_OPS.RECTANGLE ||
+          current.op === KDF1_OPS.LINETO;
+        if (!(solid && (vector || (blit && !ropUsesSource(current.rop)))) &&
+            !(copy && blit && current.srcVa !== 0n) &&
+            !(blend && current.op === KDF1_OPS.ALPHABLEND && current.srcVa !== 0n)) {
+          return reject();
+        }
         const dstVa = rdv.getBigUint64(64, true);
         const srcVa = rdv.getBigUint64(128, true);
-        if (dstVa < mem0Bytes || (op !== 1 && srcVa < mem0Bytes)) {
-          stats.mem0PointerEscapes++;
-          return 2;
-        }
-        const n = numRects >>> 0;
-        const rcs = n > 0 ? mem.slice(Number(rectsPtr0), Number(rectsPtr0) + n * 16) : new Uint8Array(0);
+        // GuestVA and mem0 offsets occupy different address spaces. Compare
+        // against the caller's exact GuestVAs, even when their numbers alias
+        // private offsets or each other. No palette or rect pointer is supplied
+        // by the driver; rects are passed separately and installed below.
+        if (dstVa !== current.dstVa || rdv.getBigUint64(72, true) !== 0n ||
+            rdv.getBigUint64(32, true) !== 0n || rdv.getBigUint64(136, true) !== 0n ||
+            (solid ? srcVa !== 0n : srcVa !== current.srcVa)) return reject(true);
+        const matchesSurface = (off) =>
+          rdv.getInt32(off + 16, true) === current.w &&
+          rdv.getInt32(off + 20, true) === current.h &&
+          rdv.getInt32(off + 24, true) === current.stride &&
+          rdv.getUint32(off + 28, true) === 32 &&
+          rdv.getUint16(off + 58, true) === 0;
+        if (!matchesSurface(64) || (!solid && !matchesSurface(128)) ||
+            (solid && rq.subarray(128, 192).some((v) => v !== 0))) return reject();
+        const rcs = mem.slice(rcOff, rcOff + n * 16);
         stats.kpf1Commits++;
-        return commitHandler(rq, rcs, n) | 0;
+        inCommit = true;
+        try {
+          return commitHandler(rq, rcs, n) | 0;
+        } finally {
+          inCommit = false;
+        }
       },
     },
   };
@@ -196,31 +252,44 @@ export function createKdf1DriverBridge({
   return {
     dispatch(req) {
       if (destroyed) throw new Error("KDF1_BRIDGE_DESTROYED");
-      const opId = resolveOp(req.op);
-      const buf = new Uint8Array(ex.memory.buffer, kdfPtr, KDF1_BYTES);
-      buf.fill(0);
-      const dv = new DataView(ex.memory.buffer, kdfPtr, KDF1_BYTES);
-      dv.setUint32(0, KDF1_MAGIC, true);
-      dv.setUint32(4, KDF1_VERSION, true);
-      dv.setUint32(8, opId, true);
-      dv.setUint32(12, (req.flags || 0) >>> 0, true);
-      dv.setBigUint64(16, BigInt(req.dstVa || 0n), true);
-      dv.setBigUint64(24, BigInt(req.srcVa || 0n), true);
-      dv.setInt32(32, req.w | 0, true);
-      dv.setInt32(36, req.h | 0, true);
-      dv.setInt32(40, req.stride | 0, true);
-      dv.setInt32(44, req.l | 0, true);
-      dv.setInt32(48, req.t | 0, true);
-      dv.setInt32(52, req.r | 0, true);
-      dv.setInt32(56, req.b | 0, true);
-      dv.setUint32(60, (req.rop || 0) >>> 0, true);
-      dv.setUint32(64, (req.penColorref || 0) >>> 0, true);
-      dv.setUint32(68, (req.brushColorref || 0) >>> 0, true);
-      dv.setUint8(72, (req.constAlpha || 0) & 0xff);
-      dv.setUint8(73, (req.alphaFmt || 0) & 0xff);
-      stats.dispatches++;
-      const rc = ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(kdfPtr)) | 0;
-      return recordStatus(rc);
+      if (dispatching) throw new Error("KDF1_BRIDGE_BUSY");
+      dispatching = true;
+      try {
+        const opId = resolveOp(req.op);
+        const buf = new Uint8Array(ex.memory.buffer, kdfPtr, KDF1_BYTES);
+        buf.fill(0);
+        const dv = new DataView(ex.memory.buffer, kdfPtr, KDF1_BYTES);
+        dv.setUint32(0, KDF1_MAGIC, true);
+        dv.setUint32(4, KDF1_VERSION, true);
+        dv.setUint32(8, opId, true);
+        dv.setUint32(12, (req.flags || 0) >>> 0, true);
+        dv.setBigUint64(16, guestVa(req.dstVa), true);
+        dv.setBigUint64(24, guestVa(req.srcVa), true);
+        dv.setInt32(32, req.w | 0, true);
+        dv.setInt32(36, req.h | 0, true);
+        dv.setInt32(40, req.stride | 0, true);
+        dv.setInt32(44, req.l | 0, true);
+        dv.setInt32(48, req.t | 0, true);
+        dv.setInt32(52, req.r | 0, true);
+        dv.setInt32(56, req.b | 0, true);
+        dv.setUint32(60, (req.rop || 0) >>> 0, true);
+        dv.setUint32(64, (req.penColorref || 0) >>> 0, true);
+        dv.setUint32(68, (req.brushColorref || 0) >>> 0, true);
+        dv.setUint8(72, (req.constAlpha || 0) & 0xff);
+        dv.setUint8(73, (req.alphaFmt || 0) & 0xff);
+        // Snapshot the exact wire values before entering Wasm. No caller
+        // properties are read while this binding is active.
+        binding = {
+          op: opId, dstVa: dv.getBigUint64(16, true), srcVa: dv.getBigUint64(24, true),
+          w: dv.getInt32(32, true), h: dv.getInt32(36, true), stride: dv.getInt32(40, true),
+          rop: dv.getUint32(60, true),
+        };
+        stats.dispatches++;
+        return recordStatus(ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(kdfPtr)) | 0);
+      } finally {
+        binding = null;
+        dispatching = false;
+      }
     },
     getStats() {
       return {
@@ -250,6 +319,7 @@ export function createKdf1DriverBridge({
       return ex;
     },
     destroy() {
+      if (dispatching) throw new Error("KDF1_BRIDGE_BUSY");
       destroyed = true;
     },
   };
