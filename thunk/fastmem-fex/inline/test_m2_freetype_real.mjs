@@ -1545,6 +1545,86 @@ if (w64Path) {
         Buffer.from(readFn(mapsVa, mapCount * 8)).equals(mapArray) &&
         mapRecords.every(r => Buffer.from(readFn(r.va, 16)).equals(r.record));
     };
+    /* Enumerate before setting any size. A zero character is valid when its
+     * glyph index is nonzero; only a zero index ends a page. */
+    const pageOut = VA_C + 1024n;
+    const pageReq = (first, code, out = pageOut, flags = 0) => {
+      const req = Buffer.alloc(KWFEX_FT_REQ_BYTES);
+      req.writeUInt32LE(KWFEX_FT_REQ_MAGIC, 0); req.writeUInt32LE(KWFEX_FT_REQ_VER, 4);
+      req.writeUInt32LE(KWFEX_FT_OP.CHARMAP_PAGE, 8); req.writeUInt32LE(first, 12);
+      req.writeUInt32LE(code, 16); req.writeUInt32LE(flags, 20);
+      req.writeBigUInt64LE(freshH, 40); req.writeBigUInt64LE(out, 80);
+      return req;
+    };
+    const pageCalls = () => w64Ex.m2r_glyph_call_count(8);
+    const pageDispatch = createFtLiveDispatch(w64Ex);
+    const beforePages = calls(), beforePagesArena = Buffer.from(readFn(freshArena, 65536));
+    const beforePageFlags = pageCalls(), pageWrites = w64Writes;
+    for (const req of [pageReq(1, 0, pageOut, 1), pageReq(2, 0), pageReq(1, 1)]) {
+      const result = pageDispatch.dispatch(req);
+      ok(!result.accepted && result.status === 1, "wasm64 charmap rejects invalid flags or mode");
+    }
+    ok(pageCalls() === beforePageFlags && w64Writes === pageWrites && pageDispatch.stats.dispatched === 0,
+      "wasm64 invalid charmap requests do not generate a page");
+    const getPage = (first, code) => {
+      writeFn(pageOut, Buffer.alloc(512, 0xa5));
+      const before = pageCalls(), result = pageDispatch.dispatch(pageReq(first, code));
+      ok(result.accepted && result.status === 0 && pageCalls() === before + 1,
+        "wasm64 charmap generates one page");
+      const bytes = Buffer.from(readFn(pageOut, 512)), pairs = [];
+      let ended = false;
+      for (let i = 0; i < 64; i++) {
+        const charCode = bytes.readUInt32LE(i * 8), index = bytes.readUInt32LE(i * 8 + 4);
+        if (!index) ended = true;
+        if (ended) ok(charCode === 0 && index === 0, "wasm64 charmap page has a zero-filled tail");
+        else pairs.push([charCode, index]);
+      }
+      return pairs;
+    };
+    const pages = [];
+    let first = 1, cursor = 0, previous = -1, complete = false;
+    for (let page = 0; page < 4096; page++) {
+      const pairs = getPage(first, cursor);
+      for (const [code, index] of pairs) {
+        ok(code > previous && code <= 0x10ffff && index < oracle.num_glyphs,
+          "wasm64 charmap codes increase across pages");
+        previous = code;
+      }
+      for (const i of new Set([0, Math.floor(pairs.length / 2), pairs.length - 1])) {
+        if (i < 0 || i >= pairs.length) continue;
+        const [code, index] = pairs[i];
+        ok(w64Ex.m2r_get_char_index(freshH, code, VA_C + 800n) === 0 && readWord(VA_C + 800n) === BigInt(index),
+          "wasm64 charmap entry matches FT_Get_Char_Index");
+      }
+      pages.push(pairs);
+      if (pairs.length < 64) { complete = true; break; }
+      cursor = pairs[pairs.length - 1][0];
+      first = 0;
+    }
+    ok(complete && pages.length >= 2 && pages[0].length === 64 && pages[1].length > 0,
+      "wasm64 charmap reaches its final page");
+    const seek = getPage(0, pages[0][0][0]), expectedSeek = [...pages[0].slice(1), pages[1][0]];
+    ok(seek.length === 64 && seek.every(([c, g], i) => c === expectedSeek[i][0] && g === expectedSeek[i][1]),
+      "wasm64 after mode starts strictly after the supplied code");
+    const zeroSeek = getPage(0, 0);
+    const firstAfterZero = pages[0][0][0] === 0 ? pages[0][1] : pages[0][0];
+    ok(zeroSeek.length > 0 && zeroSeek[0][0] === firstAfterZero[0] && zeroSeek[0][1] === firstAfterZero[1],
+      "wasm64 first and after-zero modes handle character zero");
+    ok(getPage(0, 0x10ffff).length === 0, "wasm64 charmap returns an empty final page");
+    const crossPageOut = VA_C + 4096n - 256n, pageSentinel = Buffer.alloc(512, 0x5a);
+    writeFn(crossPageOut, pageSentinel);
+    const protectedWrites = w64Writes;
+    roPages.add(VA_C + 4096n);
+    const protectedPage = pageDispatch.dispatch(pageReq(1, 0, crossPageOut));
+    roPages.delete(VA_C + 4096n);
+    ok(protectedPage.accepted && protectedPage.status === -5 && w64Writes === protectedWrites &&
+       Buffer.from(readFn(crossPageOut, 512)).equals(pageSentinel),
+      "wasm64 protected charmap page leaves both output halves untouched");
+    const aliasedPage = pageDispatch.dispatch(pageReq(1, 0, freshFace));
+    ok(aliasedPage.accepted && aliasedPage.status < 0 && w64Writes === protectedWrites &&
+       Buffer.from(readFn(freshArena, 65536)).equals(beforePagesArena) && checkMaps() &&
+       [0, 1, 2, 4, 5].every(i => calls()[i] === beforePages[i]),
+      "wasm64 charmap queries preserve the face, size and slot and reject arena aliases");
     const beforeSet = calls();
     ok(w64Ex.m2r_set_pixel_sizes(freshH, oracle.pixel_size, freshArena, 65536) === 0 &&
        calls().every((n, i) => n - beforeSet[i] === [1, 0, 0, 0, 0, 0][i]) &&

@@ -170,9 +170,9 @@ struct ft_face_call_guard {
 };
 static uint64_t g_pending_generation;
 /* Set_Pixel_Sizes, Load_Char, Render_Glyph, Get_Char_Index, Load_Glyph,
- * Get_Kerning, Set_Char_Size, Set_Transform.
+ * Get_Kerning, Set_Char_Size, Set_Transform, Charmap_Page.
  * Keep the first three counters stable for existing consumers. */
-static uint32_t g_pub_ft_calls[8];
+static uint32_t g_pub_ft_calls[9];
 static inline void forget_size(ft_priv_face_wrap_t *fw) {
   fw->set_size_valid = false;
   fw->set_size_identity = nullptr;
@@ -245,7 +245,7 @@ static inline FT_Error pub_render(FT_GlyphSlot slot) {
   return FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
 }
 extern "C" uint32_t m2r_glyph_call_count(uint32_t kind) {
-  return kind < 8u ? g_pub_ft_calls[kind] : 0u;
+  return kind < 9u ? g_pub_ft_calls[kind] : 0u;
 }
 /* Call after restoring or rebuilding a forked instance, before dispatching
  * requests. Size identities are private to the old instance as well. A
@@ -970,6 +970,48 @@ extern "C" int32_t m2r_get_char_index(uint64_t face_handle, uint32_t char_code, 
   const FT_UInt index = FT_Get_Char_Index(fw->face, static_cast<FT_ULong>(char_code));
   /* Glyph zero is a successful mapping to .notdef. */
   rc = kwfex_tg_write_u64_checked(out_handle_va, static_cast<uint64_t>(index));
+  if (rc != 0) return rc;
+  return generation == g_pending_generation ? 0 : -KWFEX_GVA_ST_PROT;
+}
+
+/* A page contains up to 64 little-endian (character, glyph) pairs. Glyph
+ * zero terminates the page; character zero with a nonzero glyph is valid.
+ * This query leaves the current slot and its outline credential untouched. */
+extern "C" int32_t m2r_charmap_page(uint64_t face_handle, uint32_t after, uint32_t first, uint64_t out_va) {
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
+  ensure_init();
+  ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
+      kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
+  if (!fw || !fw->face || first > 1u || (first && after) || !result_outside_arenas(out_va, 512u))
+    return -KWFEX_GVA_ST_PROT;
+  const uint64_t generation = g_pending_generation;
+  int32_t rc = kwfex_raw_preflight_write_span(out_va, 512u);
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+
+  uint8_t bytes[512] = {};
+  FT_UInt glyph = 0u;
+  FT_ULong code = first ? FT_Get_First_Char(fw->face, &glyph) :
+                          FT_Get_Next_Char(fw->face, static_cast<FT_ULong>(after), &glyph);
+  uint64_t previous = after;
+  bool require_progress = !first;
+  for (uint32_t i = 0u; i < 64u && glyph; ++i) {
+    const uint64_t value = static_cast<uint64_t>(code);
+    if (value > UINT32_MAX || (require_progress && value <= previous) ||
+        fw->face->num_glyphs <= 0 || static_cast<FT_ULong>(glyph) >= static_cast<FT_ULong>(fw->face->num_glyphs))
+      return -KWFEX_GVA_ST_PROT;
+    for (uint32_t j = 0u; j < 4u; ++j) {
+      bytes[i * 8u + j] = static_cast<uint8_t>(value >> (j * 8u));
+      bytes[i * 8u + 4u + j] = static_cast<uint8_t>(static_cast<uint32_t>(glyph) >> (j * 8u));
+    }
+    previous = value;
+    require_progress = true;
+    if (i + 1u < 64u) code = FT_Get_Next_Char(fw->face, code, &glyph);
+  }
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  ++g_pub_ft_calls[8]; /* One generated page, independent of its entry count. */
+  rc = kwfex_tg_write_struct_checked(out_va, bytes, static_cast<int32_t>(sizeof(bytes)));
   if (rc != 0) return rc;
   return generation == g_pending_generation ? 0 : -KWFEX_GVA_ST_PROT;
 }

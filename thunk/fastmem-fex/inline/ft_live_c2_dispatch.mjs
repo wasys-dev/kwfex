@@ -44,6 +44,7 @@ export const KWFEX_FT_OP = Object.freeze({
   LOAD_OUTLINE_CHAR: 17,
   LOAD_OUTLINE_GLYPH: 18,
   RENDER_CURRENT_SLOT: 19,
+  CHARMAP_PAGE: 20,
 });
 
 export function parseKft1Request(buf) {
@@ -57,7 +58,7 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 19) {
+  if (op < 1 || op > 20) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   if (op === KWFEX_FT_OP.GET_KERNING && dv.getUint32(20, true) !== 0) {
@@ -74,6 +75,12 @@ export function parseKft1Request(buf) {
   if ((op === KWFEX_FT_OP.LOAD_OUTLINE_CHAR || op === KWFEX_FT_OP.LOAD_OUTLINE_GLYPH ||
        op === KWFEX_FT_OP.RENDER_CURRENT_SLOT) && dv.getUint32(20, true) !== 0) {
     return { ok: false, preAccept: true, code: 1, reason: "reserved_outline_flags" };
+  }
+  if (op === KWFEX_FT_OP.CHARMAP_PAGE) {
+    const first = dv.getUint32(12, true);
+    if (dv.getUint32(20, true) !== 0 || first > 1 || (first === 1 && dv.getUint32(16, true) !== 0)) {
+      return { ok: false, preAccept: true, code: 1, reason: "invalid_charmap_page" };
+    }
   }
   return {
     ok: true,
@@ -208,6 +215,11 @@ export function createFtLiveDispatch(exports) {
           /* charCode is the expected index of the published outline. */
           rc = exports.m2r_render_current_slot(
             p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          break;
+        case KWFEX_FT_OP.CHARMAP_PAGE:
+          /* pixelSize selects first (1) or after (0); outHandleVa receives
+           * 64 pairs of u32 character codes and glyph indices. */
+          rc = exports.m2r_charmap_page(p.faceHandle, p.charCode, p.pixelSize, p.outHandleVa);
           break;
       }
       if (rc < 0) stats.postAcceptFaults++;
