@@ -18,3 +18,8 @@
 #undef TT_CONFIG_OPTION_COLRV1
 #undef TT_CONFIG_OPTION_GX_VAR_SUPPORT
 #undef TT_CONFIG_OPTION_EMBEDDED_BITMAPS
+
+/* ftmodule.h ships SFNT/TrueType without a psnames service. Use the
+ * upstream SFNT driver's own standard-name table for the 'post' table.
+ * Keep TT_CONFIG_OPTION_POSTSCRIPT_NAMES enabled for glyph dictionaries. */
+#undef FT_CONFIG_OPTION_POSTSCRIPT_NAMES
