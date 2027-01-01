@@ -267,6 +267,14 @@ let hybridProof;
     dv.setBigUint64(Number(wr ? tlbW : tlbR) + s * 16, (wr && p.codeMarked) ? (vpn | CODE) : vpn, true);
     dv.setBigUint64(Number(wr ? tlbW : tlbR) + s * 16 + 8, (p.off - b) & 0xffffffffffffffffn, true);
   };
+  const checkWrite = (va) => {
+    const b = BigInt.asUintN(64, BigInt(va)) & ~MASK, p = pages.get(b);
+    if (!p) return 1;
+    if (p.cowRo) return 5;
+    if (p.codeMarked) return 6;
+    fillTlb(b, true);
+    return 0;
+  };
   const mapFrag = (va, len) => {
     const ps = [];
     for (let p = va & ~MASK; p <= ((va + BigInt(len) - 1n) & ~MASK); p += PAGE) ps.push(p);
@@ -302,11 +310,7 @@ let hybridProof;
       store_u8: () => { storeCalls++; return 1; }, store_u16: () => { storeCalls++; return 1; },
       store_u32: () => { storeCalls++; return 1; }, store_u64: () => { storeCalls++; return 1; },
       last_status: () => 0,
-      check_write: (va) => {
-        const b = BigInt.asUintN(64, BigInt(va)) & ~MASK, p = pages.get(b);
-        if (!p) return 1; if (p.cowRo) return 5; if (p.codeMarked) return 6;
-        fillTlb(b, true); return 0;
-      },
+      check_write: checkWrite,
     },
   }).exports;
   assert.equal(zc.kwfex_dib_zc_has_staging_buffers(), 0);
@@ -700,11 +704,7 @@ let hybridProof;
         store_u8: () => { storeCalls++; return 1; }, store_u16: () => { storeCalls++; return 1; },
         store_u32: () => { storeCalls++; return 1; }, store_u64: () => { storeCalls++; return 1; },
         last_status: () => 0,
-        check_write: (va) => {
-          const b = BigInt.asUintN(64, BigInt(va)) & ~MASK, p = pages.get(b);
-          if (!p) return 1; if (p.cowRo) return 5; if (p.codeMarked) return 6;
-          fillTlb(b, true); return 0;
-        },
+        check_write: checkWrite,
       },
     },
     writeMem1: (va, bytes) => wBytes(va, bytes),
@@ -722,17 +722,34 @@ let hybridProof;
 
   /* END-TO-END 100% COMPILED UPSTREAM WINE C COMPOSITION (#8136):
    * compiled upstream Wine 11.0 dib_driver (6/6 TUs) -> KPF1 192B -> C1 LLVM auto-FastMem
-   * wine-m1-vtable-auto-simd-up64.wasm (i16x8, pixel_math_changes=0) -> fragmented mem1 PFNs! */
+   * wine-m1-vtable-auto-simd-up64-wp.wasm (i16x8, pixel_math_changes=0) -> fragmented mem1 PFNs! */
   let c1E2e = null;
   if (c1WasmPath && c1ProvPath) {
+    /* Low GuestVAs share TLB slots with DST_VA. Start with cold write
+     * entries and require the write-probe ABI to refill them via checkWrite. */
+    const tlbView = new DataView(mem.buffer);
+    for (let page = DST_VA & ~MASK; page <= ((DST_VA + BigInt(HLEN) - 1n) & ~MASK); page += PAGE) {
+      assert.ok(pages.has(page), `missing TLB mapping for 0x${page.toString(16)}`);
+      const slot = Number((page >> 12n) & DTLB_M);
+      tlbView.setBigUint64(Number(tlbW) + slot * 16, INV, true);
+    }
     const c1Bytes = readFileSync(c1WasmPath);
     const c1WasmSha = sha256(c1Bytes);
     const c1ProvRaw = JSON.parse(readFileSync(c1ProvPath, "utf8"));
+    assert.equal(c1ProvRaw.schema, "kwfex.c1.wine-m1-vtable-live.v1");
+    assert.deepEqual(c1ProvRaw.addedImport, { module: "kwfex_guestva", name: "check_write", kind: "function" });
+    assert.equal(c1ProvRaw.options.emitWriteProbeImport, true);
+    assert.equal(c1ProvRaw.modules.up64.file, "wine-m1-vtable-auto-simd-up64-wp.wasm");
+    assert.equal(c1ProvRaw.modules.up64.sha256, c1WasmSha);
+    assert.equal(c1ProvRaw.modules.up64.functionImports, 13);
     const c1ProvLabel = `c1_llvm_auto_fastmem:wasm=${c1WasmSha}:export=kwfex_wine_dib_prim_dispatch_v1`;
     const c1Mod = new WebAssembly.Module(c1Bytes);
     const c1FnImps = WebAssembly.Module.imports(c1Mod).filter((i) => i.kind === "function");
-    assert.equal(c1FnImps.length, 12, `C1 auto-SIMD Wasm must have exact 12 imports, got ${c1FnImps.length}`);
-    let c1Status = 0, c1LoadCalls = 0, c1StoreCalls = 0;
+    const c1Names = ["tlb_r_base", "tlb_w_base", "tlb_valid", "last_status", "check_write",
+      "load_u8", "load_u16", "load_u32", "load_u64", "store_u8", "store_u16", "store_u32", "store_u64"];
+    assert.deepEqual(c1FnImps.map((i) => `${i.module}.${i.name}`).sort(),
+      c1Names.map((name) => `kwfex_guestva.${name}`).sort(), "C1 write-probe function imports");
+    let c1Status = 0, c1LoadCalls = 0, c1StoreCalls = 0, c1WriteProbes = 0;
     const readMem1Num = (va, n) => {
       const a = BigInt.asUintN(64, BigInt(va));
       const p = pages.get(a & ~MASK);
@@ -772,6 +789,7 @@ let hybridProof;
         tlb_w_base: () => tlbW,
         tlb_valid: () => 1,
         last_status: () => c1Status,
+        check_write: (va) => { c1WriteProbes++; return checkWrite(va); },
         load_u8:  (va) => { c1LoadCalls++; return Number(readMem1Num(va, 1)); },
         load_u16: (va) => { c1LoadCalls++; return Number(readMem1Num(va, 2)); },
         load_u32: (va) => { c1LoadCalls++; return Number(readMem1Num(va, 4)); },
@@ -818,6 +836,7 @@ let hybridProof;
       wBytes(DST_VA, kdfInit); wBytes(SRC_VA, kdfSrc);
       const rc = c1Bridge.dispatch({ op: opName, dstVa: DST_VA, srcVa: SRC_VA, w: HW, h: HH, stride: HST, l, t, r, b, rop, penColorref: penCr, brushColorref: brCr, constAlpha: ca, alphaFmt: af });
       assert.equal(rc, 0, `C1 E2E KDF1 ${opName} failed rc=${rc}`);
+      if (op === 1) assert.ok(c1WriteProbes > 0, "C1 cold write entries must use check_write");
       const gotC1 = rBytes(DST_VA, HLEN);
       assert.equal(sha256(Buffer.from(c1Bridge.getExports().memory.buffer, c1DstPtr0, HLEN)), sha256(zeroBuf), `C1 E2E ${opName} mem0 dst untouched`);
       /* Bit-exact SHA-256 parity vs standalone mem0 compiled upstream Wine dib_driver */
@@ -870,10 +889,10 @@ let hybridProof;
     }
     /* COW_RO (-5) & code_flag (-6) zero-mutation abort on C1 verbatim Wine primitives.c */
     const c1FaultRcs = {};
-    for (const [fName, mode] of [["cow_ro", { cowRo: true }], ["code_flag", { codeMarked: true }]]) {
+    for (const [fName, mode, expectedRc] of [["cow_ro", { cowRo: true }, -5], ["code_flag", { codeMarked: true }, -6]]) {
       wBytes(DST_VA, zeroBuf); setMode(lastP, 4096, mode); c1StoreCalls = 0;
       const frc = c1Bridge.dispatch({ op: "PATBLT", dstVa: DST_VA, w: HW, h: HH, stride: HST, l: 0, t: 0, r: HW, b: HH, rop: 0x00f00021, brushColorref: 0x00112233 });
-      assert.ok(frc < 0, `C1 ${fName} must abort < 0, got ${frc}`);
+      assert.equal(frc, expectedRc, `C1 ${fName} must report the exact fault`);
       assert.equal(c1StoreCalls, 0, `C1 ${fName} storeCalls must be 0`);
       assert.equal(sha256(rBytes(DST_VA, HLEN)), sha256(zeroBuf), `C1 ${fName} zero mutation`);
       c1FaultRcs[fName] = frc;
@@ -903,6 +922,7 @@ let hybridProof;
       faultAbortRcs: c1FaultRcs,
       bridgeStats: c1Stats,
       c1LoadCalls,
+      c1WriteProbes,
     };
   }
 

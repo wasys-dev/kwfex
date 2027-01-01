@@ -673,18 +673,18 @@ jobs:
             -o "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm"
           node --check "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs"
           ! grep -qE 'from "node:|require\(|spawnSync|child_process' "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs"
-          # Fetch & SHA-256 verify C1 #116 (e6147a74) LLVM auto-FastMem M1 vtable artifact (18385754368)
+          # Fetch & SHA-256 verify C1 #116 (b34cfce7) LLVM auto-FastMem M1 vtable artifact (18390495011)
           # to compose 100% compiled upstream Wine C: dib_driver 6/6 TUs -> KPF1 192B -> C1 i16x8 primitives.c!
           mkdir -p "$RUNNER_TEMP/c1_m1_vtable"
-          gh api "repos/wasys-dev/kwfex/actions/artifacts/18385754368/zip" > "$RUNNER_TEMP/c1_m1_vtable.zip"
-          echo "fd2d6ea1b4743c5bdb52b7cb83fd842fcb16c5485b046d83cc6777c0fa6218e8  $RUNNER_TEMP/c1_m1_vtable.zip" | sha256sum -c -
+          gh api "repos/wasys-dev/kwfex/actions/artifacts/18390495011/zip" > "$RUNNER_TEMP/c1_m1_vtable.zip"
+          echo "969d0259bf4378a07b7d7e9845443a73d50c9c46259d60016d2c8d3a5f48f214  $RUNNER_TEMP/c1_m1_vtable.zip" | sha256sum -c -
           python3 -m zipfile -e "$RUNNER_TEMP/c1_m1_vtable.zip" "$RUNNER_TEMP/c1_m1_vtable"
           rm -f "$RUNNER_TEMP/c1_m1_vtable.zip"
-          C1_M1_WASM="$(find "$RUNNER_TEMP/c1_m1_vtable" -name 'wine-m1-vtable-auto-simd-up64.wasm' | head -n 1)"
-          C1_M1_PROV="$(find "$RUNNER_TEMP/c1_m1_vtable" -name 'wine-m1-vtable-provenance.json' | head -n 1)"
+          C1_M1_WASM="$(find "$RUNNER_TEMP/c1_m1_vtable" -name 'wine-m1-vtable-auto-simd-up64-wp.wasm' | head -n 1)"
+          C1_M1_PROV="$(find "$RUNNER_TEMP/c1_m1_vtable" -name 'wine-m1-vtable-live-manifest.json' | head -n 1)"
           test -f "$C1_M1_WASM" && test -f "$C1_M1_PROV"
-          echo "43417bcd1107089437b2cbd1ef355dfffbb0f8d9d74d6ff1fde5c777b574f3d2  $C1_M1_WASM" | sha256sum -c -
-          echo "8bb491d533f6dc4e24d9bc541d1bf3e69bd470029b8694c69aa3df06d66dad37  $C1_M1_PROV" | sha256sum -c -
+          echo "aa39f15cfeda418f0c336a1ca62dd00a122e2535a6ef0026ea1b2d254c5dba88  $C1_M1_WASM" | sha256sum -c -
+          jq -e '.c1CheckoutCommit == "cee84051176c054814dd71950525498fc7dfcd47"' "$C1_M1_PROV" >/dev/null
           node --check "$SRC/dibdrv-lib/test_dibdrv_driver_wasm64.mjs"
           node "$SRC/dibdrv-lib/test_dibdrv_driver_wasm64.mjs" \
             "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm" \
