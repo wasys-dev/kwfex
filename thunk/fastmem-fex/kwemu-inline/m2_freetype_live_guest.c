@@ -283,14 +283,23 @@ static int validate_published_slot(uint64_t arena_va, uint32_t arena_cap,
 	return 0;
 }
 
-static void print_bitmap_hex(const uint8_t *bitmap, uint32_t bytes)
+static int print_bitmap_hex(const uint8_t *bitmap, uint32_t bytes)
 {
 	static const char digits[] = "0123456789abcdef";
+	if (bytes == 0)
+		return 0;
+	const size_t length = (size_t)bytes * 2u;
+	char *hex = malloc(length);
+	if (!hex)
+		return -1;
 	for (uint32_t i = 0; i < bytes; ++i) {
 		const uint8_t byte = bitmap[i];
-		putchar(digits[byte >> 4]);
-		putchar(digits[byte & 15u]);
+		hex[i * 2u] = digits[byte >> 4];
+		hex[i * 2u + 1u] = digits[byte & 15u];
 	}
+	const int ok = fwrite(hex, 1, length, stderr) == length;
+	free(hex);
+	return ok ? 0 : -1;
 }
 
 static int read_font(uint8_t **bytes_out, uint64_t *size_out)
@@ -351,7 +360,8 @@ int main(void)
 		free(font);
 		return 41;
 	}
-	memset(arena, 0, M2_FREETYPE_ARENA_BYTES);
+	/* Anonymous mappings start zeroed. Leave unused pages cold so only the
+	 * producer's actual output spans cause Linux page faults. */
 	const uint64_t arena_va = (uint64_t)(uintptr_t)arena;
 	uint64_t lib_handle = 0;
 	uint64_t face_handle = 0;
@@ -618,7 +628,11 @@ int main(void)
 			multi_slot->bitmap.pitch, multi_slot->bitmap_left,
 			multi_slot->bitmap_top, (unsigned)multi_slot->bitmap.pixel_mode,
 			bitmap_bytes, glyph_sha256);
-		print_bitmap_hex(bitmap, bitmap_bytes);
+		if (print_bitmap_hex(bitmap, bitmap_bytes) != 0) {
+			free(multi_payload);
+			return stop_with_error("multi_bitmap_hex", bitmap_bytes, 0,
+					       font, arena);
+		}
 		fprintf(stderr, "\",\"elapsed_ns\":%llu}\n",
 			(unsigned long long)glyph_elapsed_ns);
 	}
@@ -677,8 +691,8 @@ int main(void)
 		request.out_slot_va_slot = (uint64_t)(uintptr_t)&child_slot_va;
 		status_out = UINT32_MAX;
 		status = m2_transport(&request, 0);
-		if (status != 0 || status_out != 0 || child_face_va == 0 ||
-		    child_slot_va == 0)
+		if (status != 0 || status_out != 0 || child_face_va != face_va ||
+		    child_slot_va != slot_va)
 			_exit(63);
 		struct m2_bitmap_meta_v1 child_meta = {0};
 		request.op = M2_FT_RENDER_GLYPH;
@@ -760,6 +774,64 @@ int main(void)
 	if (status != 0 || status_out != 0) {
 		free(multi_payload);
 		return stop_with_error("multi_done_face", status, 0, font, arena);
+	}
+
+	/* Open a new face after fork with an untouched output page. The first
+	 * actual face publication must fault on that page, resume at the same
+	 * transport instruction, and finish without pre-touching the arena. */
+	const pid_t cold_child = fork();
+	if (cold_child < 0) {
+		free(multi_payload);
+		return stop_with_error("cold_output_fork", errno, 0, font, arena);
+	}
+	if (cold_child == 0) {
+		uint8_t *cold_page = mmap(NULL, M2_FREETYPE_PAGE_BYTES,
+					  PROT_READ | PROT_WRITE,
+					  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (cold_page == MAP_FAILED)
+			_exit(67);
+		uint64_t cold_handle = 0;
+		uint64_t cold_face_va = 0;
+		packed_args.library_handle = lib_handle;
+		packed_args.ret_va = (uint64_t)(uintptr_t)&face_ret;
+		packed_args.generic_va = (uint64_t)(uintptr_t)&generic;
+		packed_args.face_out_va = (uint64_t)(uintptr_t)&cold_face_va;
+		request.op = M2_FT_NEW_MEMORY_FACE;
+		request.flags = 0;
+		request.arena_va = (uint64_t)(uintptr_t)cold_page;
+		request.arena_cap = M2_FREETYPE_PAGE_BYTES;
+		request.out_handle_va = (uint64_t)(uintptr_t)&cold_handle;
+		request.out_face_va_slot = (uint64_t)(uintptr_t)&cold_face_va;
+		status_out = UINT32_MAX;
+		status = m2_transport(&request, (uint64_t)(uintptr_t)&packed_args);
+		if (status != 0 || status_out != 0 || cold_handle == 0 ||
+		    cold_face_va != (uint64_t)(uintptr_t)cold_page)
+			_exit(68);
+		request.op = M2_FT_DONE_FACE;
+		request.face_handle = cold_handle;
+		status_out = UINT32_MAX;
+		status = m2_transport(&request, 0);
+		if (status != 0 || status_out != 0)
+			_exit(69);
+		fprintf(stderr,
+			"KWFEX_M2_FREETYPE_COLD_OUTPUT {\"arena_va\":\"0x%llx\",\"face_va\":\"0x%llx\",\"fork_child\":true,\"untouched_before_op2\":true,\"face_closed\":true}\n",
+			(unsigned long long)(uintptr_t)cold_page,
+			(unsigned long long)cold_face_va);
+		fflush(stderr);
+		if (munmap(cold_page, M2_FREETYPE_PAGE_BYTES) != 0)
+			_exit(70);
+		_exit(0);
+	}
+	int cold_wait_status = 0;
+	pid_t cold_waited;
+	do {
+		cold_waited = waitpid(cold_child, &cold_wait_status, 0);
+	} while (cold_waited < 0 && errno == EINTR);
+	if (cold_waited != cold_child || !WIFEXITED(cold_wait_status) ||
+	    WEXITSTATUS(cold_wait_status) != 0) {
+		free(multi_payload);
+		return stop_with_error("cold_output_child", (unsigned)cold_wait_status,
+				       0, font, arena);
 	}
 
 	/* Read-only and executable-code output targets are separate negative cases.

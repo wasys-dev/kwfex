@@ -119,16 +119,16 @@ const actions = guestLog.split(/\r?\n/)
   .map((line) => JSON.parse(line.slice(actionPrefix.length)));
 const completedActions = actions.filter((item) => item.status === 0);
 const restartActions = actions.filter((item) => item.status !== 0);
-assert.ok(actions.length >= 142,
+assert.ok(actions.length >= 144,
   'expected KFT1 calls plus any genuine Linux demand-page restarts');
-assert.equal(completedActions.length, 140,
+assert.equal(completedActions.length, 142,
   'completed KFT1 lifecycle/render/protection request count changed');
 assert.deepEqual(completedActions.slice(0, 6).map((item) => item.op),
   [1, 2, 3, 5, 4, 6]);
 assert.ok(completedActions.slice(0, 6).every((item) => item.accepted),
   'the original glyph=A lifecycle changed or failed');
-assert.deepEqual(completedActions.slice(0, 6).map((item) => item.residentInstanceReuses),
-  [0, 1, 2, 3, 4, 5]);
+assert.deepEqual(actions.map((item) => item.residentInstanceReuses),
+  actions.map((_, index) => index), 'resident reuse accounting changed across restarts');
 
 assert.equal(completedActions[6].op, 2,
   'multi-glyph face was not created after glyph=A');
@@ -274,14 +274,86 @@ assert.equal(completedActions[136].status, 0,
 assert.equal(completedActions[137].op, 6);
 assert.equal(completedActions[138].op, 2);
 assert.equal(completedActions[139].op, 6);
+assert.equal(completedActions[140].op, 2);
+assert.equal(completedActions[141].op, 6);
 assert.ok(actions.every((item) => item.accepted === true),
   'a KFT1 request was rejected before ABI acceptance');
-assert.ok(restartActions.every((item) =>
-  (item.op === 2 && item.flags === 0 && item.status === 2) ||
-  (item.op === 4 && (item.flags === 1 || item.flags === 2))),
-  'a failed KFT1 dispatch was not a font demand-page restart or protected-output reject');
-assert.ok(restartActions.some((item) => item.op === 2),
-  'the live font workload did not exercise Linux demand-page restart');
+let consecutiveRestarts = 0;
+let publicationRestarts = 0;
+for (let index = 0; index < actions.length; ++index) {
+  const item = actions[index];
+  if (item.status === 0 || (item.op === 4 && item.flags !== 0)) {
+    consecutiveRestarts = 0;
+    continue;
+  }
+  assert.equal(item.flags, 0);
+  assert.ok([2, 3, 4, 5].includes(item.op) && item.status === 2 && item.requiredPageFault,
+    'a failed publication was not a Linux page fault');
+  assert.equal(item.faultAccess & 0x7fffffff, 1, 'publication fault was not a write');
+  const fault = BigInt(item.faultVa);
+  const arena = BigInt(item.arenaVa);
+  assert.ok(fault >= arena && fault < arena + BigInt(item.arenaCap),
+    'publication fault was outside the output arena');
+  const next = actions[index + 1];
+  assert.ok(next && next.op === item.op && next.flags === 0 &&
+    next.charCode === item.charCode && next.arenaVa === item.arenaVa,
+  'faulted publication did not restart the same request');
+  assert.ok(++consecutiveRestarts <= 8, 'publication exceeded eight Linux restarts');
+  assert.ok(++publicationRestarts <= 256, 'publication exceeded the total restart budget');
+}
+const newFaceActions = actions.filter((item) => item.op === 2);
+const newFaceRestarts = newFaceActions.filter((item) => item.status !== 0);
+assert.equal(newFaceActions.filter((item) => item.status === 0).length, 4);
+assert.ok(newFaceRestarts.length > 0 && newFaceRestarts.length <= 16,
+  'new-face publication did not exercise a bounded number of Linux restarts');
+for (const item of newFaceActions) {
+  const font = item.fontRead;
+  assert.ok(font && font.size > 0 && font.size <= 1048576);
+  if (item.status !== 0) {
+    assert.equal(font.bytes, 0, 'faulted op 2 recopied font data before output validation');
+    assert.equal(font.stageCopies, 0);
+    continue;
+  }
+  assert.equal(font.bytes, font.size, 'op 2 staged the font more than once');
+  assert.equal(font.calls, 1);
+  assert.equal(font.stageCopies, 1);
+  assert.equal(font.stageReuseBytes, font.size, 'op 2 did not reuse the checked font stage');
+  assert.ok(font.stageReuseCalls > 0);
+  assert.equal(font.distinctPages, font.pages, 'op 2 did not read every font page');
+}
+const faceInputMeasurements = [];
+let faceAttempts = [];
+for (const item of newFaceActions) {
+  faceAttempts.push(item);
+  if (item.status !== 0) continue;
+  const fontBytes = faceAttempts.reduce((sum, attempt) => sum + attempt.fontRead.bytes, 0);
+  assert.equal(fontBytes, item.fontRead.size, 'op 2 amplified staged font input');
+  faceInputMeasurements.push({ arenaVa: item.arenaVa, attempts: faceAttempts.length,
+    retries: faceAttempts.length - 1, fontBytes, fontSize: item.fontRead.size,
+    inputByteAmplification: fontBytes / item.fontRead.size,
+    distinctFontPages: item.fontRead.distinctPages });
+  faceAttempts = [];
+}
+assert.equal(faceAttempts.length, 0);
+const coldOutput = parseMarker('KWFEX_M2_FREETYPE_COLD_OUTPUT ')[0];
+assert.equal(coldOutput.fork_child, true);
+assert.equal(coldOutput.untouched_before_op2, true);
+assert.equal(coldOutput.face_closed, true);
+assert.equal(coldOutput.face_va, coldOutput.arena_va);
+// mmap may reuse an address from an earlier request; the child is identified
+// by the last op 2 group at its reported address before the protection face.
+const coldSuccess = newFaceActions.findLastIndex((item) =>
+  item.arenaVa === coldOutput.arena_va && item.status === 0);
+assert.ok(coldSuccess >= 0, 'forked cold output did not complete');
+let coldStart = coldSuccess;
+while (coldStart > 0 && newFaceActions[coldStart - 1].status !== 0 &&
+       newFaceActions[coldStart - 1].arenaVa === coldOutput.arena_va) --coldStart;
+assert.ok(coldStart < coldSuccess, 'forked op 2 did not fault on its untouched output page');
+assert.ok(newFaceActions.slice(coldStart, coldSuccess).some((item) =>
+  item.status !== 0 && item.requiredPageFault &&
+  (item.faultAccess & 0x7fffffff) === 1 &&
+  (BigInt(item.faultVa) >> 12n) === (BigInt(coldOutput.arena_va) >> 12n)),
+'forked op 2 did not fault on its output page');
 assert.ok(actions.every((item) => item.residentInstanceCreates === 1),
   'FreeType did not remain in one resident Wasm instance');
 assert.ok(completedActions.at(-1).residentInstanceReuses >= 64,
@@ -295,7 +367,7 @@ const summaryPayload = summaryLine.slice(summaryPrefix.length);
 const summary = JSON.parse(summaryPayload.slice(summaryPayload.indexOf('{'),
   summaryPayload.lastIndexOf('}') + 1));
 assert.equal(summary.dispatches, actions.length);
-assert.equal(summary.completed, 140);
+assert.equal(summary.completed, 142);
 assert.equal(summary.rejected, restartActions.length);
 assert.equal(summary.residentInstanceCreates, 1);
 assert.ok(summary.residentInstanceReuses >= summary.dispatches - 1,
@@ -306,8 +378,10 @@ assert.equal(summary.codePageGuardRejects, 1,
   'expected one rejection by the live code-page write guard');
 assert.equal(summary.kernelResolverFaults + summary.codePageGuardRejects, restartActions.length,
   'resolver faults and code-page guards differ from rejected dispatches');
-assert.equal(summary.moduleSha256,
-  '16a6f53e66002590cab4c700ca086cf3a94d4543058966ec4102aae41396b53b',
+const summaryModuleSha256 = summaryLine.match(
+  /^KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=([0-9a-f]{64}) /)?.[1];
+assert.equal(summaryModuleSha256,
+  'bece6cee3341eedf6f9f02013c1e4b4bc2d28e9ba0d13e19f59604f7c767d24c',
   'live FreeType module differs from the pinned Z3 LP64 artifact');
 assert.ok(BigInt(summary.pageSliceReadCalls) > 0n);
 assert.ok(BigInt(summary.pageSliceWriteCalls) > 0n);
@@ -318,11 +392,11 @@ assert.equal(Number(summaryLine.match(/codeFlagDirectWriteViolations=(\d+)/)?.[1
 const report = {
   schema: 'kwfex-c2-m2-freetype-live-linux/v2',
   source: {
-    z3Head: '92c701795e53493a25d651415268e039df71109a',
-    z3Run: '53097612222',
-    z3ArtifactId: '18385121467',
-    z3ArtifactSha256: '42b39455623fe7b484695d3310f1f69c9aa1658ff3e07f08b52e85d9e22aa98a',
-    moduleSha256: summary.moduleSha256,
+    z3Head: 'f18834bd16bfd83c993d4f1cd4a95e7ba610c65a',
+    z3Run: '53109875444',
+    z3ArtifactId: '18389158997',
+    z3ArtifactSha256: 'fb4384bc697cc9cb591568d7b3686610ebaaa769d953fc383988880b742a4ce2',
+    moduleSha256: summaryModuleSha256,
     freetypeVersion: oracle.freetype_version,
     fairStockX86FreetypeBaseline: 'pending_x86_ft_static',
   },
@@ -340,6 +414,8 @@ const report = {
     perGlyphTiming,
   },
   forkCow: { child: cowChild, parentUnchanged: true },
+  forkColdOutput: coldOutput,
+  newFaceInput: faceInputMeasurements,
   guestSlotRepair: false,
   transparentObjectSharing: true,
   protections: { readOnlyRejected: true, readOnlyChildSignal: 'SIGSEGV',
@@ -347,13 +423,13 @@ const report = {
     bytesMutated: 0, codeMarkerRetained: true },
   hostSummary: summary,
   demandPaging: {
-    fontPageRestartCount: restartActions.filter((item) => item.op === 2).length,
+    newFaceRestartCount: newFaceRestarts.length,
     restartSemantics: 'Linux same-RIP page fault restart; no adapter retry suppression',
   },
 };
 writeFileSync(tracePath, `${JSON.stringify(report, null, 2)}\n`);
 process.stdout.write(
-  `KWFEX_M2_FREETYPE_DEMAND_PAGING_PASS profile=up64 font_page_restarts=${report.demandPaging.fontPageRestartCount} semantics=linux_same_rip_restart liveLinuxIntegration=true\n`);
+  `KWFEX_M2_FREETYPE_DEMAND_PAGING_PASS profile=up64 new_face_restarts=${report.demandPaging.newFaceRestartCount} font_input_amplification=1 fork_cold_output=1 semantics=linux_same_rip_restart liveLinuxIntegration=true\n`);
 process.stdout.write(
   `KWFEX_M2_FREETYPE_MULTI_COMPARE profile=up64 codes=0x21-0x60 glyphs=64 combined_sha256=${observedCombinedSha256} guest_slot_repair=false transparent_object_sharing=true resident_creates=${summary.residentInstanceCreates} resident_reuses=${summary.residentInstanceReuses} page_slice_read_calls=${summary.pageSliceReadCalls} page_slice_write_calls=${summary.pageSliceWriteCalls} elapsed_ns=${multiPass.elapsed_ns} fairStockX86FreetypeBaseline=pending_x86_ft_static liveLinuxIntegration=true\n`);
 process.stdout.write(

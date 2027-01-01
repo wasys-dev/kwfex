@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  '16a6f53e66002590cab4c700ca086cf3a94d4543058966ec4102aae41396b53b';
+  'bece6cee3341eedf6f9f02013c1e4b4bc2d28e9ba0d13e19f59604f7c767d24c';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',
@@ -918,13 +918,30 @@ function activeM2StagePointer(length) {
 }
 
 function m2CopyGuestToStage(guestVa, length) {
+  assert.equal(active.m2PendingRead, null, 'M2 FreeType replaced an unconsumed read span');
+  // Any new stage access invalidates the previous font snapshot.
+  active.m2FontStage = null;
   const byteLength = u32(length);
   const stage = activeM2StagePointer(byteLength);
+  const va = address(guestVa);
   const status = kernelExport('kwfex_gva_copy_from_v1',
-    [active.cpu, address(guestVa), byteLength, stage]) | 0;
+    [active.cpu, va, byteLength, stage]) | 0;
   if (status !== 0) {
     active.m2RawError = status;
     m2FreeTypeCounters.kernelResolverFaults++;
+  } else if (active.m2FontRead) {
+    // Count actual kernel-to-stage copies, including preflight copies, rather
+    // than only the bytes subsequently copied into FreeType's private memory.
+    const font = active.m2FontRead;
+    const begin = va > font.base ? va : font.base;
+    const end = va + BigInt(byteLength) < font.base + font.size
+      ? va + BigInt(byteLength) : font.base + font.size;
+    if (begin < end) {
+      font.bytes += Number(end - begin);
+      font.calls++;
+      for (let page = begin >> 12n; page <= ((end - 1n) >> 12n); ++page)
+        font.pages.add(page);
+    }
   }
   return status;
 }
@@ -1004,25 +1021,53 @@ function makeM2FreeTypeImports(entry) {
     kwfex_guestva_raw: {
       preflight_read_span: (guestVa, length) => {
         const status = m2CopyGuestToStage(guestVa, length);
+        const font = active.m2FontRead;
+        if (status === 0 && font && address(guestVa) === font.base &&
+            u64(length) === font.size) {
+          active.m2FontStage = { base: font.base, size: font.size, nextVa: font.base,
+            stage: activeM2StagePointer(Number(font.size)) };
+          font.stageCopies++;
+        }
         return status;
       },
       preflight_write_span: (guestVa, length) => {
+        active.m2FontStage = null;
         return m2CheckWriteSpan(guestVa, length);
       },
       page_slice_read_span: (guestVa, maxBytes, outOffsetPointer) => {
         const va = address(guestVa);
-        const pageLeft = Number(4096n - (va & 4095n));
-        const byteLength = Math.min(u32(maxBytes), pageLeft);
-        if (byteLength === 0 || m2CopyGuestToStage(va, byteLength) !== 0) {
+        assert.equal(active.m2PendingRead, null, 'M2 FreeType replaced an unconsumed read span');
+        const cached = active.m2FontStage;
+        let byteLength;
+        let stage;
+        if (cached && va === cached.nextVa && va >= cached.base &&
+            va < cached.base + cached.size) {
+          // The whole font was checked and copied during this same synchronous
+          // op 2 dispatch. Its staged bytes remain contiguous until another
+          // stage access or write invalidates them.
+          byteLength = Math.min(u32(maxBytes), 65536,
+            Number(cached.base + cached.size - va));
+          stage = cached.stage + va - cached.base;
+          cached.nextVa += BigInt(byteLength);
+          active.m2FontRead.stageReuseCalls++;
+          active.m2FontRead.stageReuseBytes += byteLength;
+        } else {
+          const pageLeft = Number(4096n - (va & 4095n));
+          byteLength = Math.min(u32(maxBytes), pageLeft);
+          if (byteLength !== 0 && m2CopyGuestToStage(va, byteLength) === 0)
+            stage = activeM2StagePointer(byteLength);
+        }
+        if (byteLength === 0 || stage === undefined) {
           m2FreeTypeCounters.pageSliceFailures++;
           return 0;
         }
-        m2WritePrivateOffset(entry.body, outOffsetPointer,
-          activeM2StagePointer(byteLength));
+        active.m2PendingRead = { stage, byteLength };
+        m2WritePrivateOffset(entry.body, outOffsetPointer, stage);
         m2FreeTypeCounters.pageSliceReadCalls++;
         return byteLength;
       },
       page_slice_write_span: (guestVa, maxBytes, outOffsetPointer) => {
+        active.m2FontStage = null;
         const va = address(guestVa);
         const pageLeft = Number(4096n - (va & 4095n));
         const byteLength = Math.min(u32(maxBytes), pageLeft);
@@ -1047,20 +1092,21 @@ function makeM2FreeTypeImports(entry) {
         const byteLength = u32(length);
         const src = toIndex(backingSrc, 'M2 FreeType staged read source');
         const dst = toIndex(privateDst, 'M2 FreeType private read destination');
-        const stage = toIndex(activeM2StagePointer(byteLength),
-          'M2 FreeType kernel staging index');
-        assert.equal(src, stage,
-          'M2 FreeType read copy did not consume the current call staging span');
+        const pending = active.m2PendingRead;
+        assert.ok(pending && BigInt(src) === pending.stage && byteLength === pending.byteLength,
+          'M2 FreeType read copy did not consume the current validated staging span');
         const privateBytes = new Uint8Array(entry.body.exports.memory.buffer);
         const kernelBytes = new Uint8Array(active.memory.buffer);
         assert.ok(dst + byteLength <= privateBytes.length &&
           src + byteLength <= kernelBytes.length,
         'M2 FreeType read copy range exceeds an attested memory');
         privateBytes.set(kernelBytes.subarray(src, src + byteLength), dst);
+        active.m2PendingRead = null;
         m2FreeTypeCounters.rawReadCalls++;
         m2FreeTypeCounters.rawReadBytes += byteLength;
       },
       copy_p2b: (backingDst, privateSrc, length) => {
+        active.m2FontStage = null;
         const byteLength = u32(length);
         const dst = toIndex(backingDst, 'M2 FreeType staged write destination');
         const src = toIndex(privateSrc, 'M2 FreeType private write source');
@@ -1152,7 +1198,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
   active = {
     kernel, memory, backingMemory: memory, cpu,
     dLayout: null, binding: null,
-    m2RawError: 0, m2PendingWrite: null,
+    m2RawError: 0, m2PendingWrite: null, m2PendingRead: null,
+    m2FontStage: null, m2FontRead: null,
   };
   try {
     active.layout = readLayout(kernel, memory);
@@ -1170,6 +1217,14 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const requestView = new DataView(request.buffer, request.byteOffset, request.byteLength);
     const statusOut = requestView.getBigUint64(112, true);
     const parsed = m2FreeTypeDispatchApi.parseKft1Request(request);
+    if (parsed.ok && parsed.op === 2) {
+      const base = requestView.getBigUint64(48, true);
+      const size = requestView.getBigUint64(56, true);
+      assert.ok(size > 0n && size <= 1048576n && base + size < (1n << 64n),
+        'M2 FreeType font range is outside the bounded input contract');
+      active.m2FontRead = { base, size, bytes: 0, calls: 0, pages: new Set(),
+        stageCopies: 0, stageReuseCalls: 0, stageReuseBytes: 0 };
+    }
     const codePageProbe = parsed.ok && (parsed.flags & 2) !== 0;
     const readOnlyProbe = parsed.ok && (parsed.flags & 1) !== 0;
     assert.ok(!codePageProbe || parsed.op === 4,
@@ -1198,6 +1253,11 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       status = active.m2RawError;
     if (active.m2PendingWrite !== null)
       throw new Error('M2 FreeType export returned with an unconsumed write span');
+    assert.equal(active.m2PendingRead, null,
+      'M2 FreeType export returned with an unconsumed read span');
+    const requiredPageFault = kernel.kwfex_gva_required_page_fault_v1() >>> 0;
+    const faultVa = requiredPageFault ? u64(kernel.kwfex_gva_last_fault_addr_v1()) : 0n;
+    const faultAccess = requiredPageFault ? kernel.kwfex_gva_last_fault_access_v1() >>> 0 : 0;
     const pageSliceWriteDelta = m2FreeTypeCounters.pageSliceWriteCalls -
       pageSliceWritesBefore;
     const rawWriteByteDelta = m2FreeTypeCounters.rawWriteBytes - rawWriteBytesBefore;
@@ -1242,6 +1302,7 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       flags: parsed.ok ? parsed.flags : null,
       charCode: parsed.ok ? parsed.charCode : null,
       arenaVa: parsed.ok ? `0x${parsed.arenaVa.toString(16)}` : null,
+      arenaCap: parsed.ok ? parsed.arenaCap : null,
       accepted: result.accepted,
       status,
       residentInstanceCreates: m2FreeTypeCounters.residentInstanceCreates,
@@ -1255,6 +1316,19 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       pageSliceWriteCalls: m2FreeTypeCounters.pageSliceWriteCalls,
       pageSliceFailures: m2FreeTypeCounters.pageSliceFailures,
       kernelResolverFaults: m2FreeTypeCounters.kernelResolverFaults,
+      requiredPageFault: requiredPageFault === 1,
+      faultVa: requiredPageFault ? `0x${faultVa.toString(16)}` : null,
+      faultAccess,
+      fontRead: active.m2FontRead ? {
+        size: Number(active.m2FontRead.size),
+        pages: Number(((active.m2FontRead.base & 4095n) + active.m2FontRead.size + 4095n) >> 12n),
+        bytes: active.m2FontRead.bytes,
+        calls: active.m2FontRead.calls,
+        distinctPages: active.m2FontRead.pages.size,
+        stageCopies: active.m2FontRead.stageCopies,
+        stageReuseCalls: active.m2FontRead.stageReuseCalls,
+        stageReuseBytes: active.m2FontRead.stageReuseBytes,
+      } : null,
       pageSliceWriteDelta: pageSliceWriteDelta.toString(),
       rawWriteByteDelta,
       codePageGuardRejectDelta,
