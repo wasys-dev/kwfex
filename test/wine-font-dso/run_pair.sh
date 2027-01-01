@@ -46,7 +46,7 @@ for order in ab ba; do
   for arm in "${arms[@]}"; do
     run_arm "$arm" "$out" 1
   done
-  node "$tools/verify_wine_font.mjs" "$out/stock.log" "$out/thunk.log" | tee "$out/report.json"
+  node "$tools/verify_wine_font.mjs" "$out/stock.log" "$out/thunk.log" --timing | tee "$out/report.json"
 done
 node "$tools/compare_wine_timings.mjs" results/ab/{stock,thunk}.log results/ba/{thunk,stock}.log \
   | tee results/timings.json

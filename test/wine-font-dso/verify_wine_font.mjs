@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-assert.equal(process.argv.length, 4, 'usage: node verify_wine_font.mjs STOCK_LOG THUNK_LOG');
+assert(process.argv.length === 4 || (process.argv.length === 5 && process.argv[4] === '--timing'),
+  'usage: node verify_wine_font.mjs STOCK_LOG THUNK_LOG [--timing]');
+const timing = process.argv[4] === '--timing';
 const summaryMarker = 'KWFEX_M2_FREETYPE_HOST_SUMMARY';
 const openMarker = 'KWFEX_M2_BENCH_OPEN_FACES';
 
@@ -28,6 +30,15 @@ function readArm(path, arm) {
   assert(Number.isSafeInteger(image.ink) && image.ink > 0, arm + ' ink');
   assert.match(image.pixelHash, /^[a-f0-9]{16}$/, arm + ' pixels');
   assert.equal(image.face, 'DejaVu Sans', arm + ' face');
+  if (timing) {
+    assert.equal(image.dibHash, undefined, 'DIB drawing must stay outside timed runs');
+    assert.equal(image.dibInk, undefined);
+    one(log, 'KWFEX_WINE_GDI_TIMING', /KWFEX_WINE_GDI_TIMING (\{[^\r\n]*\})/);
+  } else {
+    assert.match(image.dibHash, /^[a-f0-9]{16}$/, arm + ' DIB pixels');
+    assert(Number.isSafeInteger(image.dibInk) && image.dibInk > 0 && image.dibInk < 512 * 96,
+      arm + ' DIB coverage');
+  }
 
   // The preload can also initialize in the main thread. Its zero-dispatch
   // summary is distinct from the worker that actually ran the guest.

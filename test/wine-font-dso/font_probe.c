@@ -54,6 +54,7 @@ static uint64_t hash_u32(uint64_t hash, uint32_t value)
 }
 
 #include "font_workload.h"
+#include "font_dib.h"
 
 #define FAIL(stage) do { error_stage(stage); goto cleanup; } while (0)
 #define FAIL_API(stage, api) do { DWORD e = GetLastError(); error_api(stage, api, e); goto cleanup; } while (0)
@@ -73,6 +74,8 @@ int main(int argc, char **argv)
 	const WCHAR chars[2] = {L'A', L'g'};
 	MAT2 transform = {0};
 	unsigned glyphs = 0, ink = 0;
+	unsigned dib_ink = 0;
+	uint64_t dib_hash = 0;
 	uint64_t hash = UINT64_C(14695981039346656037);
 	int rc = 1;
 
@@ -154,6 +157,7 @@ int main(int argc, char **argv)
 		bitmap = NULL;
 	}
 	if (argc == 2 && !measure_gdi_outlines(dc)) FAIL("timed_outlines");
+	if (argc == 1 && !draw_gdi_text(dc, &dib_hash, &dib_ink)) FAIL("dib_text");
 	rc = 0;
 
 cleanup:
@@ -169,7 +173,11 @@ cleanup:
 	}
 	if (file != INVALID_HANDLE_VALUE && !CloseHandle(file)) { error_api("close_font", "CloseHandle", GetLastError()); rc = 1; }
 	free(font_data);
-	if (!rc)
+	if (!rc && argc == 1)
+		printf("KWFEX_WINE_FONT_PE {\"glyphs\":%u,\"ink\":%u,\"pixelHash\":\"%016" PRIx64 "\","
+		       "\"face\":\"DejaVu Sans\",\"dibInk\":%u,\"dibHash\":\"%016" PRIx64 "\"}\n",
+		       glyphs, ink, hash, dib_ink, dib_hash);
+	else if (!rc)
 		printf("KWFEX_WINE_FONT_PE {\"glyphs\":%u,\"ink\":%u,\"pixelHash\":\"%016" PRIx64 "\","
 		       "\"face\":\"DejaVu Sans\"}\n", glyphs, ink, hash);
 	return rc;
