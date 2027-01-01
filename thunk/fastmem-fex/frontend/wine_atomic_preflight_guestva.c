@@ -9,6 +9,7 @@ typedef uint8_t __attribute__((address_space(1))) *guest_u8_ptr;
 typedef struct {
   int32_t left, top, right, bottom;
 } RECT;
+typedef const RECT __attribute__((address_space(1))) *guest_rect_ptr;
 typedef struct {
   int32_t x, y;
 } POINT;
@@ -87,6 +88,59 @@ extern void kwfex_wine_blend_565_src_alpha_200(const dib_info *, const RECT *,
 extern void kwfex_wine_solid_32(const dib_info *, const RECT *, uint32_t);
 extern void kwfex_wine_copy_rect_32(const dib_info *, const RECT *,
                                     const dib_info *, const POINT *);
+extern void kwfex_wine_m1_solid_rects_8888(const dib_info *, int32_t,
+                                           const RECT *, uint32_t, uint32_t);
+extern void kwfex_wine_m1_copy_rect_8888(const dib_info *, const RECT *,
+                                         const dib_info *, const POINT *,
+                                         int32_t, int32_t);
+extern void kwfex_wine_m1_blend_rects_8888(const dib_info *, int32_t,
+                                           const RECT *, const dib_info *,
+                                           const POINT *, uint32_t, uint32_t);
+
+enum { C1_M1_MAX_RECTS = 256, C1_M1_R2_COPYPEN = 13,
+       C1_M1_OVERLAP_BELOW = 1, C1_M1_OVERLAP_RIGHT = 2,
+       C1_M1_FALLBACK_UNSUPPORTED = 1 };
+
+/* KPF1's stable 192-byte M1 request, with its two GuestVA roots typed AS1. */
+typedef struct {
+  guest_u8_ptr bits_va;
+  guest_rgbquad_ptr color_table_va;
+  int32_t width, height, stride;
+  uint32_t bit_count, compression, red_mask, green_mask, blue_mask;
+  uint32_t color_table_size;
+  uint8_t red_shift, green_shift, blue_shift;
+  uint8_t red_len, green_len, blue_len;
+  uint16_t fmt_id;
+  uint32_t reserved;
+} c1_m1_surface_v1;
+typedef struct {
+  uint32_t magic, version, op;
+  uint16_t fmt_id, reserved0;
+  uint32_t num_rects;
+  int32_t offset_x, offset_y, rop2;
+  guest_rect_ptr rects_va;
+  uint32_t and_mask, xor_mask;
+  uint8_t blend_op, blend_flags, const_alpha, alpha_fmt;
+  uint32_t flags;
+  uint64_t epoch;
+  c1_m1_surface_v1 dst, src;
+} c1_m1_request_v1;
+_Static_assert(sizeof(c1_m1_surface_v1) == 64u, "KPF1 surface layout");
+_Static_assert(offsetof(c1_m1_surface_v1, width) == 16u,
+               "KPF1 surface width offset");
+_Static_assert(offsetof(c1_m1_surface_v1, bit_count) == 28u,
+               "KPF1 surface bit_count offset");
+_Static_assert(offsetof(c1_m1_surface_v1, fmt_id) == 58u,
+               "KPF1 surface fmt_id offset");
+_Static_assert(sizeof(c1_m1_request_v1) == 192u, "KPF1 request layout");
+_Static_assert(offsetof(c1_m1_request_v1, rects_va) == 32u, "KPF1 rects_va offset");
+_Static_assert(offsetof(c1_m1_request_v1, epoch) == 56u, "KPF1 epoch offset");
+_Static_assert(offsetof(c1_m1_request_v1, dst) == 64u, "KPF1 dst offset");
+_Static_assert(offsetof(c1_m1_request_v1, src) == 128u, "KPF1 src offset");
+enum { C1_M1_MAGIC = 0x4b504631u, C1_M1_VERSION = 1u,
+       C1_M1_OP_SOLID = 1u, C1_M1_OP_COPY = 2u, C1_M1_OP_BLEND = 3u,
+       C1_M1_FMT_8888 = 0u, C1_M1_FLAG_REQUIRE_FLAT = 1u,
+       C1_M1_FLAG_OVERLAP = 2u };
 
 static int add_signed_va(uint64_t base, int64_t delta, uint64_t *result) {
   if (delta >= 0) {
@@ -193,6 +247,15 @@ static int rect_geometry(const RECT *rect, int32_t *row_bytes,
   return shape;
 }
 
+static int region_in_dib(const dib_info *dib, int32_t x, int32_t y,
+                         int32_t width, int32_t height) {
+  if (!dib || x < 0 || y < 0 || width < 0 || height < 0 ||
+      dib->width < 0 || dib->height < 0)
+    return 0;
+  return (int64_t)x + width <= dib->width &&
+         (int64_t)y + height <= dib->height;
+}
+
 static int32_t pixel_rect_start_bytes(const dib_info *dib, int32_t x,
                                       int32_t y, int32_t pixel_bytes,
                                       uint64_t *va) {
@@ -247,8 +310,11 @@ static int32_t blend_preflight(const dib_info *dst, const RECT *rect,
   if (shape <= 0) return shape;
   if (!dst || !src || !offset) return -1;
   int32_t source_x, source_y;
+  int32_t width = *row_bytes / 4;
   if (checked_coordinate_add(rect->left, offset->x, &source_x) != 0 ||
       checked_coordinate_add(rect->top, offset->y, &source_y) != 0 ||
+      !region_in_dib(dst, rect->left, rect->top, width, *height) ||
+      !region_in_dib(src, source_x, source_y, width, *height) ||
       pixel_rect_start(dst, rect->left, rect->top, dst_va) != 0 ||
       pixel_rect_start(src, source_x, source_y, src_va) != 0)
     return -1;
@@ -495,8 +561,15 @@ int32_t kwfex_c1_atomic_copy_rect_32(const dib_info *dst, const RECT *rect,
   if (pixel_rect_start(dst, rect->left, rect->top, &dst_va) != 0 ||
       pixel_rect_start(src, origin->x, origin->y, &src_va) != 0)
     return -1;
-  int32_t status = kwfex_c1_preflight_rect_rw(
-      dst_va, dst->stride, src_va, src->stride, row_bytes, height);
+  /* Unlike blend, copy_rect must allow overlapping source/destination spans.
+   * The paired rw-span helper intentionally rejects physical aliasing, so
+   * validate the write and read planes independently before calling Wine's
+   * overlap-aware copy body. */
+  int32_t status = preflight_rect_plane(
+      dst_va, dst->stride, row_bytes, height, C1_SPAN_WRITE);
+  if (status != 0) return status;
+  status = preflight_rect_plane(
+      src_va, src->stride, row_bytes, height, C1_SPAN_READ);
   if (status != 0) return status;
   // The pinned C1 Wine wrapper selects R2_XORPEN, whose operation also reads
   // the destination pixels before writing them.
@@ -504,4 +577,194 @@ int32_t kwfex_c1_atomic_copy_rect_32(const dib_info *dst, const RECT *rect,
   if (status != 0) return status;
   kwfex_wine_copy_rect_32(dst, rect, src, origin);
   return 0;
+}
+
+/* M1 `primitive_funcs.solid_rects` for the `funcs_8888` table. The full
+ * rectangle list is checked before the unchanged upstream Wine loop starts. */
+__attribute__((visibility("default")))
+int32_t kwfex_c1_m1_solid_rects_8888(const dib_info *dst, int32_t num_rects,
+                                     const RECT *rects, uint32_t and_mask,
+                                     uint32_t xor_mask) {
+  if (num_rects < 0 || (num_rects > 0 && (!dst || !rects))) return -1;
+  if (num_rects > C1_M1_MAX_RECTS) return C1_M1_FALLBACK_UNSUPPORTED;
+  if (num_rects == 0) return 0;
+  if (dst->bit_count != 32) return C1_M1_FALLBACK_UNSUPPORTED;
+  for (int32_t i = 0; i < num_rects; ++i) {
+    int32_t row_bytes, height;
+    int32_t shape = rect_geometry(&rects[i], &row_bytes, &height);
+    if (shape < 0) return -1;
+    if (shape == 0) continue;
+    if (!region_in_dib(dst, rects[i].left, rects[i].top,
+                       row_bytes / 4, height)) return -1;
+    uint64_t dst_va;
+    if (pixel_rect_start(dst, rects[i].left, rects[i].top, &dst_va) != 0)
+      return -1;
+    int32_t status = kwfex_c1_preflight_rect_write(
+        dst_va, dst->stride, row_bytes, height);
+    if (status != 0) return status;
+    if (and_mask != 0u) {
+      status = preflight_rect_read(dst_va, dst->stride, row_bytes, height);
+      if (status != 0) return status;
+    }
+  }
+  kwfex_wine_m1_solid_rects_8888(dst, num_rects, rects, and_mask, xor_mask);
+  return 0;
+}
+
+/* M1 `primitive_funcs.copy_rect` is a single-rectangle slot. Wine's pinned
+ * R2_COPYPEN path uses memmove plus its overlap direction; unsupported ROPs
+ * are reported before any write so the caller can retain its stock path. */
+__attribute__((visibility("default")))
+int32_t kwfex_c1_m1_copy_rect_8888(const dib_info *dst, const RECT *rect,
+                                   const dib_info *src, const POINT *origin,
+                                   int32_t rop2, int32_t overlap) {
+  if (!dst || !rect || !src || !origin) return -1;
+  if (rop2 != C1_M1_R2_COPYPEN || overlap < 0 ||
+      (overlap & ~(C1_M1_OVERLAP_BELOW | C1_M1_OVERLAP_RIGHT)) != 0)
+    return C1_M1_FALLBACK_UNSUPPORTED;
+  if (dst->bit_count != 32 || src->bit_count != 32)
+    return C1_M1_FALLBACK_UNSUPPORTED;
+  int32_t row_bytes, height;
+  int32_t shape = rect_geometry(rect, &row_bytes, &height);
+  if (shape <= 0) return shape;
+  if (!region_in_dib(dst, rect->left, rect->top, row_bytes / 4, height) ||
+      !region_in_dib(src, origin->x, origin->y, row_bytes / 4, height))
+    return -1;
+  uint64_t dst_va, src_va;
+  if (pixel_rect_start(dst, rect->left, rect->top, &dst_va) != 0 ||
+      pixel_rect_start(src, origin->x, origin->y, &src_va) != 0)
+    return -1;
+  int32_t status = kwfex_c1_preflight_rect_rw(
+      dst_va, dst->stride, src_va, src->stride, row_bytes, height);
+  if (status != 0) return status;
+  kwfex_wine_m1_copy_rect_8888(dst, rect, src, origin, rop2, overlap);
+  return 0;
+}
+
+/* M1 `primitive_funcs.blend_rects` accepts runtime constant/source alpha.
+ * Every destination and source span for every rect is proven first, so a
+ * later COW/code-guard rejection cannot replay an earlier non-idempotent
+ * AlphaBlend rectangle after a Linux COW restart. */
+__attribute__((visibility("default")))
+int32_t kwfex_c1_m1_blend_rects_8888(
+    const dib_info *dst, int32_t num_rects, const RECT *rects,
+    const dib_info *src, const POINT *offset, uint32_t source_alpha,
+    uint32_t alpha_format) {
+  if (num_rects < 0 || (num_rects > 0 &&
+      (!dst || !rects || !src || !offset))) return -1;
+  if (num_rects > C1_M1_MAX_RECTS || source_alpha > 255u || alpha_format > 1u)
+    return C1_M1_FALLBACK_UNSUPPORTED;
+  if (num_rects == 0) return 0;
+  if (dst->bit_count != 32 || src->bit_count != 32)
+    return C1_M1_FALLBACK_UNSUPPORTED;
+  for (int32_t i = 0; i < num_rects; ++i) {
+    int32_t row_bytes, height;
+    uint64_t dst_va, src_va;
+    int32_t status = blend_preflight(dst, &rects[i], src, offset,
+                                     &row_bytes, &height, &dst_va, &src_va);
+    if (status < 0) return status;
+  }
+  kwfex_wine_m1_blend_rects_8888(dst, num_rects, rects, src, offset,
+                                  source_alpha, alpha_format);
+  return 0;
+}
+
+static void c1_m1_surface_to_dib(dib_info *out,
+                                 const c1_m1_surface_v1 *in) {
+  out->bits_va = in->bits_va;
+  out->color_table_va = in->color_table_va;
+  out->bit_count = (int32_t)in->bit_count;
+  out->width = in->width;
+  out->height = in->height;
+  out->stride = in->stride;
+  out->compression = in->compression;
+  out->red_mask = in->red_mask;
+  out->green_mask = in->green_mask;
+  out->blue_mask = in->blue_mask;
+  out->red_shift = (int32_t)in->red_shift;
+  out->green_shift = (int32_t)in->green_shift;
+  out->blue_shift = (int32_t)in->blue_shift;
+  out->red_len = (int32_t)in->red_len;
+  out->green_len = (int32_t)in->green_len;
+  out->blue_len = (int32_t)in->blue_len;
+  out->access_perms = 3u;
+  out->reserved = 0u;
+}
+
+/* KPF1-compatible dispatch entry for Z2's M1 bridge. The request itself is
+ * private Wasm data; rects_va and surface GuestVA fields remain typed AS1.
+ * All rectangle records are copied from GuestVA before any destination write. */
+__attribute__((visibility("default")))
+int32_t kwfex_wine_dib_prim_dispatch_v1(const void *request_ptr,
+                                        int32_t *status_out) {
+  if (!request_ptr || !status_out) return -1;
+  const c1_m1_request_v1 *request = (const c1_m1_request_v1 *)request_ptr;
+  int32_t status = C1_M1_FALLBACK_UNSUPPORTED;
+  if (request->magic != C1_M1_MAGIC || request->version != C1_M1_VERSION ||
+      request->reserved0 != 0u || request->fmt_id != C1_M1_FMT_8888 ||
+      request->dst.fmt_id != C1_M1_FMT_8888 ||
+      request->src.fmt_id != C1_M1_FMT_8888 ||
+      request->dst.reserved != 0u || request->src.reserved != 0u ||
+      (request->flags & ~(C1_M1_FLAG_REQUIRE_FLAT | C1_M1_FLAG_OVERLAP)) != 0u) {
+    *status_out = status;
+    return -1;
+  }
+  if (request->num_rects > C1_M1_MAX_RECTS) {
+    *status_out = status;
+    return -1;
+  }
+  if (request->num_rects != 0u && !request->rects_va) {
+    *status_out = -1;
+    return -1;
+  }
+
+  RECT rects[C1_M1_MAX_RECTS];
+  for (uint32_t i = 0; i < request->num_rects; ++i) {
+    rects[i].left = request->rects_va[i].left;
+    rects[i].top = request->rects_va[i].top;
+    rects[i].right = request->rects_va[i].right;
+    rects[i].bottom = request->rects_va[i].bottom;
+  }
+  dib_info dst, src;
+  c1_m1_surface_to_dib(&dst, &request->dst);
+  c1_m1_surface_to_dib(&src, &request->src);
+  if (request->op == C1_M1_OP_SOLID) {
+    status = kwfex_c1_m1_solid_rects_8888(
+        &dst, (int32_t)request->num_rects, rects,
+        request->and_mask, request->xor_mask);
+  } else if (request->op == C1_M1_OP_BLEND) {
+    if (request->blend_op != 0u || request->blend_flags != 0u ||
+        request->alpha_fmt > 1u) {
+      status = C1_M1_FALLBACK_UNSUPPORTED;
+    } else {
+      POINT offset = { request->offset_x, request->offset_y };
+      status = kwfex_c1_m1_blend_rects_8888(
+          &dst, (int32_t)request->num_rects, rects, &src, &offset,
+          request->const_alpha, request->alpha_fmt);
+    }
+  } else if (request->op == C1_M1_OP_COPY) {
+    if (request->num_rects != 1u) {
+      status = C1_M1_FALLBACK_UNSUPPORTED;
+    } else {
+      int32_t origin_x, origin_y;
+      if (checked_coordinate_add(rects[0].left, request->offset_x,
+                                 &origin_x) != 0 ||
+          checked_coordinate_add(rects[0].top, request->offset_y,
+                                 &origin_y) != 0) {
+        status = -1;
+      } else {
+        int32_t overlap = 0;
+        if ((request->flags & C1_M1_FLAG_OVERLAP) != 0u ||
+            request->dst.bits_va == request->src.bits_va) {
+          if (request->offset_y < 0) overlap |= C1_M1_OVERLAP_BELOW;
+          if (request->offset_x < 0) overlap |= C1_M1_OVERLAP_RIGHT;
+        }
+        POINT origin = { origin_x, origin_y };
+        status = kwfex_c1_m1_copy_rect_8888(
+            &dst, &rects[0], &src, &origin, request->rop2, overlap);
+      }
+    }
+  }
+  *status_out = status;
+  return status == 0 ? 0 : -1;
 }

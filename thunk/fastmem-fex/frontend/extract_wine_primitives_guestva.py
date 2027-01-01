@@ -366,6 +366,32 @@ void kwfex_wine_copy_rect_32(const dib_info *dst, const RECT *rect,
                              const dib_info *src, const POINT *origin) {
   copy_rect_32(dst, rect, src, origin, R2_XORPEN, 0);
 }
+
+/* M1 `funcs_8888` slot adapters: upstream Wine bodies and pixel expressions
+ * remain unchanged. These raw adapters are used as Mode C references; the
+ * `kwfex_c1_m1_*` exports add request-wide preflight before calling them. */
+__attribute__((visibility("default")))
+void kwfex_wine_m1_solid_rects_8888(const dib_info *dst, int32_t num_rects,
+                                    const RECT *rects, uint32_t and_mask,
+                                    uint32_t xor_mask) {
+  solid_rects_32(dst, num_rects, rects, and_mask, xor_mask);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_m1_copy_rect_8888(const dib_info *dst, const RECT *rect,
+                                  const dib_info *src, const POINT *origin,
+                                  int32_t rop2, int32_t overlap) {
+  copy_rect_32(dst, rect, src, origin, rop2, overlap);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_m1_blend_rects_8888(const dib_info *dst, int32_t num_rects,
+                                    const RECT *rects, const dib_info *src,
+                                    const POINT *offset, uint32_t source_alpha,
+                                    uint32_t alpha_format) {
+  const BLENDFUNCTION blend = {
+    0, 0, (BYTE)source_alpha, (BYTE)alpha_format
+  };
+  blend_rects_8888(dst, num_rects, rects, src, offset, blend);
+}
 ''')
 
     output_text = "".join(output)

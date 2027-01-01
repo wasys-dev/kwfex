@@ -116,6 +116,13 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
       "kwfex_c1_atomic_blend_32_src_alpha_200",
       "kwfex_c1_atomic_solid_32",
       "kwfex_c1_atomic_copy_rect_32",
+      "kwfex_wine_m1_solid_rects_8888",
+      "kwfex_wine_m1_copy_rect_8888",
+      "kwfex_wine_m1_blend_rects_8888",
+      "kwfex_c1_m1_solid_rects_8888",
+      "kwfex_c1_m1_copy_rect_8888",
+      "kwfex_c1_m1_blend_rects_8888",
+      "kwfex_wine_dib_prim_dispatch_v1",
     ];
     for (const [label, bytes] of [["UP64", d64.wasm], ["UP32", d32.wasm]]) {
       const module = new WebAssembly.Module(bytes);
@@ -1392,6 +1399,527 @@ function verifyC1AtomicWinePreflight(scalar, simd) {
   console.log("KWFEX_C1_WINE_AC_SRC_ALPHA=PASS modes=const_alpha,src_alpha_255,src_alpha_const widths=UP32,UP64 atomic_preflight=1 bytes_mutated=0 extract_lane=0 replace_lane=0 imports=12 pixel_math_changes=0 liveLinuxIntegration=false");
   console.log("KWFEX_C1_ATOMIC_WINE_PREFLIGHT_SPANS=PASS rect=256x256 pages=64 rw_probes_le_8=1 write_probes_le_4=1 max_span_pages=16");
   return report;
+}
+
+function verifyC1M1Vtable(scalar, simd) {
+  const variants = [
+    ["scalar", up64Layout, scalar.c, scalar.d64],
+    ["scalar", up32Layout, scalar.c32, scalar.d32],
+    ["simd", up64Layout, simd.c, simd.d64],
+    ["simd", up32Layout, simd.c32, simd.d32],
+  ];
+  const bindAndPrime = (host, instance, fixture) => {
+    const bind = instance.exports.kwfex_inline_bind_tlb;
+    const unbind = instance.exports.kwfex_inline_unbind_tlb;
+    ensure(typeof bind === "function" && typeof unbind === "function",
+           "M1 Group E module lacks bind/unbind TLB exports");
+    bind(host.readBase, host.writeBase, host.tlbValid);
+    host.bindCalls = 0;
+    host.primeRange(fixture.srcBase, fixture.srcLength,
+                    { read: true, write: false });
+    host.primeRange(fixture.dstBase, fixture.dstLength,
+                    { read: true, write: true });
+    for (const range of fixture.extraReadRanges ?? [])
+      host.primeRange(range.va, range.length, { read: true, write: false });
+    return unbind;
+  };
+  const makeRectsFixture = (host, instance) => {
+    const srcBase = 0x97_0000_0000n;
+    const dstBase = 0x97_0001_0000n;
+    const length = 8192;
+    host.mapRange(srcBase, length);
+    host.mapRange(dstBase, length);
+    const srcBytes = Uint8Array.from({ length }, (_, i) => (i * 29 + 17) & 0xff);
+    const dstBytes = Uint8Array.from({ length }, (_, i) => (i * 11 + 93) & 0xff);
+    host.writeGuest(srcBase, srcBytes);
+    host.writeGuest(dstBase, dstBytes);
+    const view = privateView(instance);
+    putDib(view, 2048, srcBase, 0n, 4096, 32, [16, 8, 0], [8, 8, 8], 1, 2);
+    putDib(view, 2176, dstBase, 0n, 4096, 32, [16, 8, 0], [8, 8, 8], 1, 2);
+    const rects = new DataView(view.buffer, 2304, 32);
+    rects.setInt32(0, 0, true); rects.setInt32(4, 0, true);
+    rects.setInt32(8, 1, true); rects.setInt32(12, 1, true);
+    rects.setInt32(16, 0, true); rects.setInt32(20, 1, true);
+    rects.setInt32(24, 1, true); rects.setInt32(28, 2, true);
+    const point = new DataView(view.buffer, 2384, 8);
+    point.setInt32(0, 0, true); point.setInt32(4, 0, true);
+    return { srcBase, dstBase, srcLength: length, dstLength: length,
+      dibSrc: 2048n, dibDst: 2176n, rects: 2304n, point: 2384n,
+      output: () => host.readGuest(dstBase, length) };
+  };
+  const makeCopyFixture = (host, instance, shape) => {
+    const dstBase = 0x98_0000_0000n;
+    const srcBase = shape === "disjoint" ? 0x98_0001_0000n : dstBase;
+    host.mapRange(dstBase, 4096);
+    if (srcBase !== dstBase) host.mapRange(srcBase, 4096);
+    const dstBytes = Uint8Array.from({ length: 4096 }, (_, i) => (i * 17 + 41) & 0xff);
+    const srcBytes = Uint8Array.from({ length: 4096 }, (_, i) => (i * 23 + 7) & 0xff);
+    host.writeGuest(dstBase, dstBytes);
+    if (srcBase !== dstBase) host.writeGuest(srcBase, srcBytes);
+    const view = privateView(instance);
+    putDib(view, 2048, srcBase, 0n, 32, 32, [16, 8, 0], [8, 8, 8], 8, 2);
+    putDib(view, 2176, dstBase, 0n, 32, 32, [16, 8, 0], [8, 8, 8], 8, 2);
+    const rect = new DataView(view.buffer, 2304, 16);
+    const point = new DataView(view.buffer, 2384, 8);
+    let overlap = 0;
+    if (shape === "disjoint") {
+      rect.setInt32(0, 0, true); rect.setInt32(4, 0, true);
+      rect.setInt32(8, 4, true); rect.setInt32(12, 2, true);
+      point.setInt32(0, 0, true); point.setInt32(4, 0, true);
+    } else if (shape === "overlap-right") {
+      rect.setInt32(0, 1, true); rect.setInt32(4, 0, true);
+      rect.setInt32(8, 8, true); rect.setInt32(12, 1, true);
+      point.setInt32(0, 0, true); point.setInt32(4, 0, true);
+      overlap = 2;
+    } else {
+      rect.setInt32(0, 0, true); rect.setInt32(4, 1, true);
+      rect.setInt32(8, 4, true); rect.setInt32(12, 2, true);
+      point.setInt32(0, 0, true); point.setInt32(4, 0, true);
+      overlap = 1;
+    }
+    return { srcBase, dstBase, srcLength: 4096, dstLength: 4096,
+      dibSrc: 2048n, dibDst: 2176n, rect: 2304n, point: 2384n, overlap,
+      output: () => host.readGuest(dstBase, 4096) };
+  };
+  const putM1Surface = (view, offset, bits, stride) => {
+    view.setBigUint64(offset + 0, bits, true);
+    view.setBigUint64(offset + 8, 0n, true);
+    view.setInt32(offset + 16, 8, true);
+    view.setInt32(offset + 20, 2, true);
+    view.setInt32(offset + 24, stride, true);
+    view.setUint32(offset + 28, 32, true);
+    view.setUint32(offset + 32, 0, true);
+    view.setUint32(offset + 36, 0, true);
+    view.setUint32(offset + 40, 0, true);
+    view.setUint32(offset + 44, 0, true);
+    view.setUint32(offset + 48, 0, true);
+    view.setUint8(offset + 52, 16);
+    view.setUint8(offset + 53, 8);
+    view.setUint8(offset + 54, 0);
+    view.setUint8(offset + 55, 8);
+    view.setUint8(offset + 56, 8);
+    view.setUint8(offset + 57, 8);
+    view.setUint16(offset + 58, 0, true);
+    view.setUint32(offset + 60, 0, true);
+  };
+  const makeKpf1Fixture = (host, instance, alpha, alphaFormat, op = 3) => {
+    const srcBase = 0x99_0000_0000n;
+    const dstBase = 0x99_0001_0000n;
+    const rectsVa = 0x99_0002_0000n;
+    const length = 8192;
+    host.mapRange(srcBase, length);
+    host.mapRange(dstBase, length);
+    host.mapRange(rectsVa, PAGE);
+    host.writeGuest(srcBase,
+      Uint8Array.from({ length }, (_, i) => (i * 29 + 17) & 0xff));
+    host.writeGuest(dstBase,
+      Uint8Array.from({ length }, (_, i) => (i * 11 + 93) & 0xff));
+    const rectBytes = new Uint8Array(32);
+    const rectView = new DataView(rectBytes.buffer);
+    rectView.setInt32(0, 0, true); rectView.setInt32(4, 0, true);
+    rectView.setInt32(8, 1, true); rectView.setInt32(12, 1, true);
+    rectView.setInt32(16, 0, true); rectView.setInt32(20, 1, true);
+    rectView.setInt32(24, 1, true); rectView.setInt32(28, 2, true);
+    host.writeGuest(rectsVa, rectBytes);
+
+    const requestPtr = 4096n;
+    const statusPtr = 4304n;
+    const view = privateView(instance);
+    const request = new DataView(view.buffer, Number(requestPtr), 192);
+    request.setUint32(0, 0x4b504631, true);
+    request.setUint32(4, 1, true);
+    request.setUint32(8, op, true);
+    request.setUint16(12, 0, true);
+    request.setUint16(14, 0, true);
+    request.setUint32(16, 2, true);
+    request.setInt32(20, 0, true);
+    request.setInt32(24, 0, true);
+    request.setInt32(28, 13, true);
+    request.setBigUint64(32, rectsVa, true);
+    request.setUint32(40, 0, true);
+    request.setUint32(44, 0x7f31a5c9, true);
+    request.setUint8(48, 0);
+    request.setUint8(49, 0);
+    request.setUint8(50, alpha);
+    request.setUint8(51, alphaFormat);
+    request.setUint32(52, 0, true);
+    request.setBigUint64(56, 0n, true);
+    putM1Surface(view, 64, dstBase, 4096);
+    putM1Surface(view, 128, srcBase, 4096);
+    view.setInt32(Number(statusPtr), 0x7fffffff, true);
+    return { srcBase, dstBase, srcLength: length, dstLength: length,
+      extraReadRanges: [{ va: rectsVa, length: 32 }], requestPtr, statusPtr,
+      alpha, alphaFormat, output: () => host.readGuest(dstBase, length) };
+  };
+  const rawRun = (wasm, layout, makeFixture, exportName, argsFor) => {
+    const host = new GuestMemory(layout);
+    const instance = instantiate(wasm, host, false);
+    const fixture = makeFixture(host, instance);
+    instance.exports[exportName](...argsFor(fixture));
+    return fixture.output();
+  };
+  const checkedRun = (wasm, layout, makeFixture, exportName, argsFor,
+                      { fault = null, retryCow = false } = {}) => {
+    const host = new GuestMemory(layout, null, { trapOnUnmapped: false });
+    const instance = instantiate(wasm, host, true);
+    const fixture = makeFixture(host, instance);
+    const faultPage = fixture.dstBase + PAGE;
+    if (fault === "cow-ro") host.setWritable(faultPage, false);
+    if (fault === "code-flag") host.markCodePage(faultPage);
+    const unbind = bindAndPrime(host, instance, fixture);
+    const before = fixture.output();
+    const loadsBefore = host.loadCalls;
+    const storesBefore = host.storeCalls;
+    const firstStatus = instance.exports[exportName](...argsFor(fixture));
+    const firstLoadDelta = host.loadCalls - loadsBefore;
+    const firstStoreDelta = host.storeCalls - storesBefore;
+    const afterFirst = fixture.output();
+    if (fault) same(afterFirst, before,
+      `M1 ${exportName} ${fault} on rect[1] mutated rect[0] or destination bytes`);
+    let retryStatus = null;
+    let retryCallbacks = null;
+    if (retryCow) {
+      host.setWritable(faultPage, true);
+      host.primeRange(faultPage, Number(PAGE), { read: true, write: true });
+      const retryLoads = host.loadCalls + host.storeCalls;
+      retryStatus = instance.exports[exportName](...argsFor(fixture));
+      retryCallbacks = host.loadCalls + host.storeCalls - retryLoads;
+    }
+    const bytes = fixture.output();
+    unbind();
+    return { firstStatus, firstLoadDelta, firstStoreDelta, afterFirst,
+      retryStatus, retryCallbacks, bytes };
+  };
+  const makeKpf1CopyFixture = (host, instance, shape) => {
+    const dstBase = 0x98_0000_0000n;
+    const srcBase = shape === "disjoint" ? 0x98_0001_0000n : dstBase;
+    const rectsVa = 0x98_0002_0000n;
+    host.mapRange(dstBase, 4096);
+    if (srcBase !== dstBase) host.mapRange(srcBase, 4096);
+    host.mapRange(rectsVa, PAGE);
+    const dstBytes = Uint8Array.from({ length: 4096 }, (_, i) => (i * 17 + 41) & 0xff);
+    const srcBytes = Uint8Array.from({ length: 4096 }, (_, i) => (i * 23 + 7) & 0xff);
+    host.writeGuest(dstBase, dstBytes);
+    if (srcBase !== dstBase) host.writeGuest(srcBase, srcBytes);
+    let left = 0, top = 0, right = 4, bottom = 2;
+    let offsetX = 0, offsetY = 0, flags = 0;
+    if (shape === "overlap-right") {
+      left = 1; top = 0; right = 8; bottom = 1;
+      offsetX = -1; flags = 2;
+    } else if (shape === "overlap-below") {
+      left = 0; top = 1; right = 4; bottom = 2;
+      offsetY = -1; flags = 2;
+    }
+    const rectBytes = new Uint8Array(16);
+    const rectView = new DataView(rectBytes.buffer);
+    rectView.setInt32(0, left, true); rectView.setInt32(4, top, true);
+    rectView.setInt32(8, right, true); rectView.setInt32(12, bottom, true);
+    host.writeGuest(rectsVa, rectBytes);
+    const requestPtr = 4096n;
+    const statusPtr = 4304n;
+    const view = privateView(instance);
+    const request = new DataView(view.buffer, Number(requestPtr), 192);
+    request.setUint32(0, 0x4b504631, true);
+    request.setUint32(4, 1, true);
+    request.setUint32(8, 2, true);
+    request.setUint16(12, 0, true);
+    request.setUint16(14, 0, true);
+    request.setUint32(16, 1, true);
+    request.setInt32(20, offsetX, true);
+    request.setInt32(24, offsetY, true);
+    request.setInt32(28, 13, true);
+    request.setBigUint64(32, rectsVa, true);
+    request.setUint32(40, 0, true);
+    request.setUint32(44, 0, true);
+    request.setUint8(48, 0); request.setUint8(49, 0);
+    request.setUint8(50, 255); request.setUint8(51, 0);
+    request.setUint32(52, flags, true);
+    request.setBigUint64(56, 0n, true);
+    putM1Surface(view, 64, dstBase, 32);
+    putM1Surface(view, 128, srcBase, 32);
+    view.setInt32(Number(statusPtr), 0x7fffffff, true);
+    return { srcBase, dstBase, srcLength: 4096, dstLength: 4096,
+      extraReadRanges: [{ va: rectsVa, length: 16 }], requestPtr, statusPtr,
+      output: () => host.readGuest(dstBase, 4096) };
+  };
+  const dispatchRun = (wasm, layout, alpha, alphaFormat,
+                       { fault = null, retryCow = false, op = 3,
+                         fixtureMaker = (host, instance) =>
+                           makeKpf1Fixture(host, instance, alpha, alphaFormat, op) } = {}) => {
+    const host = new GuestMemory(layout, null, { trapOnUnmapped: false });
+    const instance = instantiate(wasm, host, true);
+    const fixture = fixtureMaker(host, instance);
+    const faultPage = fixture.dstBase + PAGE;
+    if (fault === "cow-ro") host.setWritable(faultPage, false);
+    if (fault === "code-flag") host.markCodePage(faultPage);
+    const unbind = bindAndPrime(host, instance, fixture);
+    const before = fixture.output();
+    const loadsBefore = host.loadCalls;
+    const storesBefore = host.storeCalls;
+    const returned = instance.exports.kwfex_wine_dib_prim_dispatch_v1(
+      fixture.requestPtr, fixture.statusPtr);
+    const firstLoadDelta = host.loadCalls - loadsBefore;
+    const firstStoreDelta = host.storeCalls - storesBefore;
+    const firstCalls = firstLoadDelta + firstStoreDelta;
+    const status = privateView(instance).getInt32(Number(fixture.statusPtr), true);
+    const afterFirst = fixture.output();
+    if (fault) same(afterFirst, before,
+      `KPF1 ${fault} on rect[1] mutated rect[0] or destination bytes`);
+    let retryStatus = null;
+    let retryCalls = null;
+    if (retryCow) {
+      host.setWritable(faultPage, true);
+      host.primeRange(faultPage, Number(PAGE), { read: true, write: true });
+      const retryBefore = host.loadCalls + host.storeCalls;
+      const retryReturn = instance.exports.kwfex_wine_dib_prim_dispatch_v1(
+        fixture.requestPtr, fixture.statusPtr);
+      retryCalls = host.loadCalls + host.storeCalls - retryBefore;
+      retryStatus = {
+        returned: retryReturn,
+        status: privateView(instance).getInt32(Number(fixture.statusPtr), true),
+      };
+    }
+    const bytes = fixture.output();
+    const bindCallDelta = host.bindCalls;
+    unbind();
+    return { returned, status, firstCalls, firstLoadDelta, firstStoreDelta,
+      afterFirst, retryStatus, retryCalls, bindCallDelta, bytes };
+  };
+
+  const successRows = [];
+  const faultRows = [];
+  const alphaCases = [
+    { name: "const_alpha", alpha: 173, alphaFormat: 0 },
+    { name: "src_alpha_255", alpha: 255, alphaFormat: 1 },
+    { name: "src_alpha", alpha: 137, alphaFormat: 1 },
+  ];
+  const rectCalls = [
+    { slot: "solid_rects_8888", raw: "kwfex_wine_m1_solid_rects_8888",
+      checked: "kwfex_c1_m1_solid_rects_8888",
+      args: (f) => [f.dibDst, 2, f.rects, 0, 0x7f31a5c9] },
+    { slot: "blend_rects_8888", raw: "kwfex_wine_m1_blend_rects_8888",
+      checked: "kwfex_c1_m1_blend_rects_8888", alpha: true,
+      args: (f, alpha) => [f.dibDst, 2, f.rects, f.dibSrc, f.point,
+                           alpha.alpha, alpha.alphaFormat] },
+  ];
+  for (const [variant, layout, cWasm, dWasm] of variants) {
+    const widthLabel = layout.backingMemType === "memory64" ? "UP64" : "UP32";
+    for (const call of rectCalls) {
+      const modes = call.alpha ? alphaCases : [null];
+      for (const mode of modes) {
+        const argsFor = (fixture) => call.alpha
+          ? call.args(fixture, mode) : call.args(fixture);
+        const expected = rawRun(cWasm, layout, makeRectsFixture,
+                                call.raw, argsFor);
+        const checked = checkedRun(dWasm, layout, makeRectsFixture,
+                                   call.checked, argsFor);
+        same(expected, checked.bytes,
+          `M1 ${variant} ${widthLabel} ${call.slot} ${mode?.name ?? "fill"} two-rect parity`);
+        ensure(checked.firstStatus === 0 && checked.firstStoreDelta === 0 &&
+               checked.firstLoadDelta === 0,
+          `M1 ${variant} ${widthLabel} ${call.slot} ${mode?.name ?? "fill"} status=${checked.firstStatus} callbacks=${checked.firstLoadDelta + checked.firstStoreDelta}`);
+        successRows.push({ variant, width: widthLabel, slot: call.slot,
+          mode: mode?.name ?? "fill", rects: 2,
+          sha256: sha256(checked.bytes), warm_0_c_calls: true });
+      }
+    }
+    for (const shape of ["disjoint", "overlap-right", "overlap-below"]) {
+      const argsFor = (f) => [f.dibDst, f.rect, f.dibSrc, f.point, 13, f.overlap];
+      const expected = rawRun(cWasm, layout,
+        (host, instance) => makeCopyFixture(host, instance, shape),
+        "kwfex_wine_m1_copy_rect_8888", argsFor);
+      const checked = checkedRun(dWasm, layout,
+        (host, instance) => makeCopyFixture(host, instance, shape),
+        "kwfex_c1_m1_copy_rect_8888", argsFor);
+      same(expected, checked.bytes,
+        `M1 ${variant} ${widthLabel} copy_rect_8888 ${shape} parity`);
+      ensure(checked.firstStatus === 0 && checked.firstStoreDelta === 0 &&
+             checked.firstLoadDelta === 0,
+        `M1 ${variant} ${widthLabel} copy_rect_8888 ${shape} status=${checked.firstStatus} callbacks=${checked.firstLoadDelta + checked.firstStoreDelta}`);
+      successRows.push({ variant, width: widthLabel, slot: "copy_rect_8888",
+        mode: shape, rects: 1, sha256: sha256(checked.bytes),
+        warm_0_c_calls: true });
+    }
+
+    for (const call of [
+      { slot: "solid_rects_8888", name: "kwfex_c1_m1_solid_rects_8888",
+        args: (f) => [f.dibDst, 2, f.rects, 0, 0x7f31a5c9] },
+      { slot: "blend_rects_8888", name: "kwfex_c1_m1_blend_rects_8888",
+        args: (f) => [f.dibDst, 2, f.rects, f.dibSrc, f.point, 255, 1] },
+    ]) {
+      for (const fault of ["cow-ro", "code-flag"]) {
+        const retryCow = fault === "cow-ro";
+        const checked = checkedRun(dWasm, layout, makeRectsFixture,
+          call.name, call.args, { fault, retryCow });
+        const expectedStatus = fault === "cow-ro" ? -5 : -6;
+        ensure(checked.firstStatus === expectedStatus &&
+               checked.firstStoreDelta === 0 && checked.firstLoadDelta <= 1,
+          `M1 ${variant} ${widthLabel} ${call.slot} rect[1] ${fault}: status=${checked.firstStatus} expected=${expectedStatus} loads=${checked.firstLoadDelta} stores=${checked.firstStoreDelta}`);
+        let retryExact = false;
+        if (retryCow) {
+          const expected = rawRun(cWasm, layout, makeRectsFixture,
+            call.slot === "solid_rects_8888"
+              ? "kwfex_wine_m1_solid_rects_8888"
+              : "kwfex_wine_m1_blend_rects_8888",
+            call.slot === "solid_rects_8888"
+              ? (f) => [f.dibDst, 2, f.rects, 0, 0x7f31a5c9]
+              : (f) => [f.dibDst, 2, f.rects, f.dibSrc, f.point, 255, 1]);
+          same(expected, checked.bytes,
+            `M1 ${variant} ${widthLabel} ${call.slot} COW retry single-pass parity`);
+          ensure(checked.retryStatus === 0 && checked.retryCallbacks === 0,
+            `M1 ${variant} ${widthLabel} ${call.slot} COW retry status=${checked.retryStatus} callbacks=${checked.retryCallbacks}`);
+          retryExact = true;
+        }
+        faultRows.push({ variant, width: widthLabel, slot: call.slot,
+          fault, status: checked.firstStatus, rect0_bytes_mutated: 0,
+          destination_bytes_mutated: 0, dummy_writes: checked.firstStoreDelta,
+          cow_retry_single_pass_exact: retryExact });
+      }
+    }
+
+    const capHost = new GuestMemory(layout, null, { trapOnUnmapped: false });
+    const capInstance = instantiate(dWasm, capHost, true);
+    const capFixture = makeRectsFixture(capHost, capInstance);
+    const capBefore = capFixture.output();
+    const capStatus = capInstance.exports.kwfex_c1_m1_blend_rects_8888(
+      capFixture.dibDst, 257, capFixture.rects, capFixture.dibSrc,
+      capFixture.point, 255, 1);
+    same(capBefore, capFixture.output(),
+      `M1 ${variant} ${widthLabel} 257-rect request changed bytes`);
+    ensure(capStatus === 1,
+      `M1 ${variant} ${widthLabel} 257-rect request returned ${capStatus}, expected unsupported fallback 1`);
+
+    const kpf1Cases = [
+      { name: "solid", op: 1, alpha: 0, alphaFormat: 0,
+        rawName: "kwfex_wine_m1_solid_rects_8888",
+        rawArgs: (f) => [f.dibDst, 2, f.rects, 0, 0x7f31a5c9] },
+      ...alphaCases.map((mode) => ({ name: mode.name, op: 3,
+        alpha: mode.alpha, alphaFormat: mode.alphaFormat,
+        rawName: "kwfex_wine_m1_blend_rects_8888",
+        rawArgs: (f) => [f.dibDst, 2, f.rects, f.dibSrc, f.point,
+                         mode.alpha, mode.alphaFormat] })),
+    ];
+    for (const mode of kpf1Cases) {
+      const expected = rawRun(cWasm, layout, makeRectsFixture,
+        mode.rawName, mode.rawArgs);
+      const dispatched = dispatchRun(dWasm, layout, mode.alpha,
+                                     mode.alphaFormat, { op: mode.op });
+      same(expected, dispatched.bytes,
+        `KPF1 ${variant} ${widthLabel} ${mode.name} dispatch parity`);
+      ensure(dispatched.returned === 0 && dispatched.status === 0 &&
+             dispatched.firstLoadDelta === 0 &&
+             dispatched.firstStoreDelta === 0 && dispatched.bindCallDelta === 0,
+        `KPF1 ${variant} ${widthLabel} ${mode.name} dispatch returned=${dispatched.returned} status=${dispatched.status} callbacks=${dispatched.firstCalls}`);
+      successRows.push({ variant, width: widthLabel,
+        slot: "kwfex_wine_dib_prim_dispatch_v1", mode: mode.name, rects: 2,
+        sha256: sha256(dispatched.bytes), warm_0_c_calls: true });
+    }
+    for (const shape of ["disjoint", "overlap-right", "overlap-below"]) {
+      const expected = rawRun(cWasm, layout,
+        (host, instance) => makeCopyFixture(host, instance, shape),
+        "kwfex_wine_m1_copy_rect_8888",
+        (f) => [f.dibDst, f.rect, f.dibSrc, f.point, 13, f.overlap]);
+      const dispatched = dispatchRun(dWasm, layout, 255, 0, {
+        op: 2, fixtureMaker: (host, instance) =>
+          makeKpf1CopyFixture(host, instance, shape),
+      });
+      same(expected, dispatched.bytes,
+        `KPF1 ${variant} ${widthLabel} copy ${shape} dispatch parity`);
+      ensure(dispatched.returned === 0 && dispatched.status === 0 &&
+             dispatched.firstLoadDelta === 0 &&
+             dispatched.firstStoreDelta === 0 && dispatched.bindCallDelta === 0,
+        `KPF1 ${variant} ${widthLabel} copy ${shape} returned=${dispatched.returned} status=${dispatched.status} callbacks=${dispatched.firstCalls}`);
+      successRows.push({ variant, width: widthLabel,
+        slot: "kwfex_wine_dib_prim_dispatch_v1", mode: `copy-${shape}`,
+        rects: 1, sha256: sha256(dispatched.bytes), warm_0_c_calls: true });
+    }
+    for (const mode of [
+      { name: "solid", op: 1, alpha: 0, alphaFormat: 0,
+        rawName: "kwfex_wine_m1_solid_rects_8888",
+        rawArgs: (f) => [f.dibDst, 2, f.rects, 0, 0x7f31a5c9] },
+      { name: "blend", op: 3, alpha: 255, alphaFormat: 1,
+        rawName: "kwfex_wine_m1_blend_rects_8888",
+        rawArgs: (f) => [f.dibDst, 2, f.rects, f.dibSrc, f.point, 255, 1] },
+    ]) {
+      for (const fault of ["cow-ro", "code-flag"]) {
+        const retryCow = fault === "cow-ro";
+        const dispatched = dispatchRun(dWasm, layout, mode.alpha,
+          mode.alphaFormat, { fault, retryCow, op: mode.op });
+        const expectedStatus = fault === "cow-ro" ? -5 : -6;
+        ensure(dispatched.returned === -1 &&
+               dispatched.status === expectedStatus &&
+               dispatched.firstLoadDelta <= 1 && dispatched.firstStoreDelta === 0,
+          `KPF1 ${variant} ${widthLabel} ${mode.name} rect[1] ${fault}: return=${dispatched.returned} status=${dispatched.status} callbacks=${dispatched.firstCalls}`);
+        if (retryCow) {
+          const expected = rawRun(cWasm, layout, makeRectsFixture,
+            mode.rawName, mode.rawArgs);
+          same(expected, dispatched.bytes,
+            `KPF1 ${variant} ${widthLabel} ${mode.name} COW retry single-pass parity`);
+          ensure(dispatched.retryStatus?.returned === 0 &&
+                 dispatched.retryStatus?.status === 0 &&
+                 dispatched.retryCalls === 0,
+            `KPF1 ${variant} ${widthLabel} ${mode.name} COW retry returned=${dispatched.retryStatus?.returned} status=${dispatched.retryStatus?.status} callbacks=${dispatched.retryCalls}`);
+        }
+        faultRows.push({ variant, width: widthLabel,
+          slot: "kwfex_wine_dib_prim_dispatch_v1", mode: mode.name, fault,
+          status: dispatched.status, rect0_bytes_mutated: 0,
+          destination_bytes_mutated: 0,
+          dummy_writes: dispatched.firstStoreDelta,
+          read_status_callbacks: dispatched.firstLoadDelta,
+          cow_retry_single_pass_exact: retryCow });
+      }
+    }
+  }
+
+  const artifactBytes = {
+    "wine-m1-vtable-scalar-up64.wasm": scalar.d64.wasm,
+    "wine-m1-vtable-scalar-up32.wasm": scalar.d32.wasm,
+    "wine-m1-vtable-auto-simd-up64.wasm": simd.d64.wasm,
+    "wine-m1-vtable-auto-simd-up32.wasm": simd.d32.wasm,
+  };
+  const outputSha256 = {};
+  for (const [file, bytes] of Object.entries(artifactBytes)) {
+    const module = new WebAssembly.Module(bytes);
+    const imports = WebAssembly.Module.imports(module)
+      .filter((item) => item.kind === "function");
+    ensure(imports.length === 12,
+      `M1 artifact ${file} import count ${imports.length}, expected 12`);
+    writeFileSync(`${outDir}/${file}`, bytes);
+    outputSha256[file] = sha256(bytes);
+  }
+  const manifest = {
+    schema: "kwfex.c1.wine-m1-vtable-artifact.v1",
+    evidenceLabel: "generated_code_and_mock_tlb_parity_only",
+    liveLinuxIntegration: false,
+    upstreamWine: {
+      commit: "db11d0fe6a169c457e23d007e20404643d067aa8",
+      file: "dlls/win32u/dibdrv/primitives.c",
+      pixel_math_changes: 0,
+    },
+    slots: [
+      { slot: "solid_rects_8888", export: "kwfex_c1_m1_solid_rects_8888",
+        max_rects: 256, request_wide_preflight: true },
+      { slot: "copy_rect_8888", export: "kwfex_c1_m1_copy_rect_8888",
+        overlap_modes: ["disjoint", "right", "below"], request_wide_preflight: true },
+      { slot: "blend_rects_8888", export: "kwfex_c1_m1_blend_rects_8888",
+        max_rects: 256, runtime_source_alpha: true, runtime_alpha_format: true,
+        request_wide_preflight: true },
+    ],
+    dispatcher: { contract: "KPF1", export: "kwfex_wine_dib_prim_dispatch_v1",
+      request_bytes: 192, guestva_rects: true, request_wide_preflight: true },
+    scalar_control_and_auto_simd: outputSha256,
+    default_function_imports_per_module: 12,
+    success_cases: successRows.length,
+    rect1_fault_cases: faultRows.length,
+    rect0_bytes_mutated_on_fault: 0,
+    cow_retry_single_pass_exact: true,
+  };
+  writeFileSync(`${outDir}/wine-m1-vtable-artifact-manifest.json`,
+                `${JSON.stringify(manifest, null, 2)}\n`);
+  console.log(`KWFEX_C1_M1_VTABLE_SLOTS=PASS slots=solid_rects_8888,copy_rect_8888,blend_rects_8888 variants=scalar,simd widths=UP32,UP64 blend_alpha=runtime max_rects=256 copy_overlap=disjoint,right,below kpf1_dispatch=1 imports=12 pixel_math_changes=0 liveLinuxIntegration=false`);
+  console.log(`KWFEX_C1_M1_WHOLE_REQUEST_PREFLIGHT=PASS kernels=solid_rects_8888,blend_rects_8888 rects=2 rect1_faults=cow_ro,code_flag rect0_bytes_mutated=0 cow_retry_single_pass_exact=1 fault_cases=${faultRows.length} dummy_writes=0`);
+  console.log(`KWFEX_C1_M1_ARTIFACT_MANIFEST=PASS files=${Object.keys(artifactBytes).length} up64=1 up32=1 scalar_control=1 auto_simd=1 exact_sha256=1 imports=12`);
+  return manifest;
 }
 
 function verifyC1WineRuntimeAlpha(scalar, simd) {
@@ -3650,6 +4178,7 @@ const autoHoistParity = autoHoistParityFor(autoHoistD0, autoHoistE);
 const c1GuestVaAtomics = verifyC1GuestVaAtomics(atomicRawPath);
 const c1AtomicWinePreflight = verifyC1AtomicWinePreflight(wineAuto, wineAutoSimd);
 const c1WineRuntimeAlpha = verifyC1WineRuntimeAlpha(wineAuto, wineAutoSimd);
+const c1M1Vtable = verifyC1M1Vtable(wineAuto, wineAutoSimd);
 const mitLibsParity = verifyMitCorpus(mitLibsD0, mitLibsAutoSimd);
 const mitReductionsParity = verifyC1ReductionAndF64(mitReductionsD0,
                                                     mitReductionsAutoSimd);
@@ -3816,6 +4345,7 @@ const report = {
     liveLinuxIntegration: false,
   },
   wine_atomic_preflight: c1AtomicWinePreflight,
+  wine_m1_vtable: c1M1Vtable,
   portable_over_auto_hoist_simd: {
     source: "guestva_portable_over_case.c",
     source_sha256: sha256(readFileSync(new URL("./guestva_portable_over_case.c", import.meta.url))),
