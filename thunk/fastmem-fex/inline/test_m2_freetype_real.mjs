@@ -1032,17 +1032,17 @@ if (w64Path) {
     const protectedSize = Buffer.from(readFn(otherSize, abi.sizeof_FT_SizeRec));
     const protectedSlot = Buffer.from(readFn(otherSlot, abi.sizeof_FT_GlyphSlotRec));
     const protectedUsed = w64Ex.m2r_lmm_arena_used(), protectedWrites = w64Writes;
-    let sizeBefore = otherCalls();
+    let otherCallsBefore = otherCalls();
     roPages.add(otherSize & ~PAGE_MASK);
     ok(publishOther(32) === -5, "wasm64 size cache hit rejects protected size");
     roPages.delete(otherSize & ~PAGE_MASK);
-    ok(otherCalls().every((n, i) => n - sizeBefore[i] === [0, 1, 1][i]) &&
+    ok(otherCalls().every((n, i) => n - otherCallsBefore[i] === [0, 1, 1][i]) &&
        w64Writes === protectedWrites && w64Ex.m2r_lmm_arena_used() === protectedUsed &&
        Buffer.from(readFn(otherSize, abi.sizeof_FT_SizeRec)).equals(protectedSize) &&
        Buffer.from(readFn(otherSlot, abi.sizeof_FT_GlyphSlotRec)).equals(protectedSlot),
       "wasm64 protected size hit leaves published state unchanged");
-    sizeBefore = otherCalls();
-    ok(publishOther(32) === 0 && otherCalls().every((n, i) => n - sizeBefore[i] === 1),
+    otherCallsBefore = otherCalls();
+    ok(publishOther(32) === 0 && otherCalls().every((n, i) => n - otherCallsBefore[i] === 1),
       "wasm64 failed publication forgets the size cache");
     checkOther(32);
     ok(w64Ex.m2r_done_face(otherH) === 0, "wasm64 second size face close");
