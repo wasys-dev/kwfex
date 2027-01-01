@@ -140,6 +140,66 @@ double hypot(double x, double y) {
   return x * __builtin_sqrt(1.0 + r * r);
 }
 
+/* Freestanding private mem0 arena allocator (malloc/calloc/realloc/free) —
+ * strictly confined to Wasm private mem0 (ZERO escape into Linux-MM!). */
+#define DRV_HEAP_BYTES 65536u
+typedef struct drv_blk_hdr {
+  size_t size;
+  size_t used;
+} drv_blk_hdr;
+static _Alignas(16) uint8_t g_drv_heap[DRV_HEAP_BYTES];
+static size_t g_drv_heap_off = 0u;
+
+__attribute__((used))
+void *malloc(size_t n) {
+  if (n == 0u) n = 16u;
+  const size_t align_n = (n + 15u) & ~(size_t)15u;
+  const size_t need = sizeof(drv_blk_hdr) + align_n;
+  if (need < align_n || g_drv_heap_off + need > DRV_HEAP_BYTES) return NULL;
+  drv_blk_hdr *h = (drv_blk_hdr *)(g_drv_heap + g_drv_heap_off);
+  h->size = align_n;
+  h->used = 1u;
+  g_drv_heap_off += need;
+  return (void *)(h + 1);
+}
+
+__attribute__((used))
+void *calloc(size_t nmemb, size_t sz) {
+  if (sz != 0u && nmemb > DRV_HEAP_BYTES / sz) return NULL;
+  const size_t total = nmemb * sz;
+  void *p = malloc(total);
+  if (p) memset(p, 0, total);
+  return p;
+}
+
+__attribute__((used))
+void free(void *p) {
+  if (!p) return;
+  uint8_t *bp = (uint8_t *)p;
+  if (bp >= g_drv_heap + sizeof(drv_blk_hdr) && bp < g_drv_heap + DRV_HEAP_BYTES) {
+    drv_blk_hdr *h = ((drv_blk_hdr *)bp) - 1;
+    h->used = 0u;
+    if ((size_t)(bp - g_drv_heap) + h->size == g_drv_heap_off) {
+      g_drv_heap_off = (size_t)((uint8_t *)h - g_drv_heap);
+    }
+    return;
+  }
+  __builtin_trap();
+}
+
+__attribute__((used))
+void *realloc(void *p, size_t n) {
+  if (!p) return malloc(n);
+  if (n == 0u) { free(p); return NULL; }
+  drv_blk_hdr *h = ((drv_blk_hdr *)p) - 1;
+  if (n <= h->size) return p;
+  void *np = malloc(n);
+  if (!np) return NULL;
+  memcpy(np, p, h->size);
+  free(p);
+  return np;
+}
+
 void free_heap_bits(struct gdi_image_bits *bits) {
   if (bits && bits->is_copy) __builtin_trap();
 }
