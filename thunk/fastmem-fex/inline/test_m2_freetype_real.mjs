@@ -2239,7 +2239,8 @@ if (w64Path) {
     const bitmap = (dst) => {
       const b = Buffer.alloc(40); /* LP64 FT_Bitmap */
       b.writeUInt32LE(4, 0); b.writeUInt32LE(4, 4); b.writeInt32LE(6, 8);
-      b.writeBigUInt64LE(dst, 16); b.writeUInt16LE(256, 24); b[26] = 2; /* FT_PIXEL_MODE_GRAY */
+      // Wine leaves the grayscale target's unused fields unspecified.
+      b.writeBigUInt64LE(dst, 16); b.fill(0xa5, 24); b[26] = 2; /* FT_PIXEL_MODE_GRAY */
       return b;
     };
     const bitmapReq = (dst) => {

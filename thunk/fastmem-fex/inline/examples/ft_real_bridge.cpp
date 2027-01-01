@@ -1435,12 +1435,12 @@ extern "C" int32_t m2r_outline_bitmap(
   constexpr uint32_t allowed_flags = FT_OUTLINE_OWNER | FT_OUTLINE_EVEN_ODD_FILL | FT_OUTLINE_REVERSE_FILL |
       FT_OUTLINE_IGNORE_DROPOUTS | FT_OUTLINE_SMART_DROPOUTS | FT_OUTLINE_INCLUDE_STUBS |
       FT_OUTLINE_OVERLAP | FT_OUTLINE_HIGH_PRECISION | FT_OUTLINE_SINGLE_PASS;
+  // Wine's grayscale driver supplies only geometry, pixel mode and buffer.
+  // Never propagate or interpret its unused palette fields or num_grays.
   if (!nc || nc > 1024u || !np || np > 4096u || nc > np || (flags & ~allowed_flags) ||
       !rows || !width || !pitch || pitch > INT32_MAX || width > pitch ||
       static_cast<uint64_t>(rows) * pitch != bytes || buffer_va != out_va ||
-      outline_wire_u16(bh + offsetof(FT_Bitmap, num_grays)) != 256u ||
-      bh[offsetof(FT_Bitmap, pixel_mode)] != FT_PIXEL_MODE_GRAY ||
-      bh[offsetof(FT_Bitmap, palette_mode)] || outline_wire_u64(bh + offsetof(FT_Bitmap, palette)))
+      bh[offsetof(FT_Bitmap, pixel_mode)] != FT_PIXEL_MODE_GRAY)
     return -KWFEX_GVA_ST_PROT;
   const uint32_t point_bytes = np * static_cast<uint32_t>(sizeof(FT_Vector));
   const uint32_t contour_bytes = nc * static_cast<uint32_t>(sizeof(FT_UShort));
@@ -1476,7 +1476,8 @@ extern "C" int32_t m2r_outline_bitmap(
       (rc = kwfex_tg_read_struct_checked(contours_va, outline.contours, static_cast<int32_t>(contour_bytes))) != 0 ||
       (rc = kwfex_tg_read_struct_checked(out_va, pixels, static_cast<int32_t>(bytes))) != 0)
     return finish(rc);
-  if (generation != g_pending_generation || !valid_raster_outline(outline)) return finish(-KWFEX_GVA_ST_PROT);
+  if (generation != g_pending_generation) return finish(-KWFEX_GVA_ST_PROT);
+  if (!valid_raster_outline(outline)) return finish(FT_Err_Invalid_Outline);
   FT_Error error = FT_Outline_Check(&outline);
   if (error) return finish(static_cast<int32_t>(error));
   FT_Bitmap bitmap = {};
