@@ -480,17 +480,53 @@ jobs:
             -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine" \
             -c "$WINE/dlls/win32u/dibdrv/primitives.c" -o "$RUNNER_TEMP/primitives_wasm64.o" 2>"$RUNNER_TEMP/primitives_wasm64.err"; then
             echo "WASM64_PRIMITIVES_TU=OK bytes=$(wc -c < "$RUNNER_TEMP/primitives_wasm64.o" | tr -d ' ')"
+            # Full real wasm64 LP64 link + Node 26 V8 memory64 execution parity (imports=0, sizeof(primitive_funcs)=144)!
+            W64_FLAGS=(--target=wasm64-unknown-unknown -std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 -ffunction-sections -fdata-sections -mno-bulk-memory -mno-simd128 -mno-atomics -I"$SRC/full-tu" -I"$SRC/full-tu/syscompat" -isystem "$W64_INC" -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine")
+            clang-22 "${W64_FLAGS[@]}" -c "$WINE/dlls/win32u/dibdrv/objects.c" -o "$RUNNER_TEMP/objects_wasm64.o"
+            clang-22 "${W64_FLAGS[@]}" -c "$WINE/dlls/win32u/dib.c" -o "$RUNNER_TEMP/dib_wasm64.o"
+            clang-22 "${W64_FLAGS[@]}" -I"$SRC" -DKWFEX_HAS_REAL_COLOR_TABLE -c "$SRC/dibdrv-lib/dibdrv_full_prims_adapter.c" -o "$RUNNER_TEMP/adapter_wasm64.o"
+            llvm-ar-22 rcs "$RUNNER_TEMP/libwine_dibdrv_wasm64.a" "$RUNNER_TEMP/primitives_wasm64.o" "$RUNNER_TEMP/objects_wasm64.o" "$RUNNER_TEMP/dib_wasm64.o"
+            wasm-ld-22 -mwasm64 --no-entry --gc-sections --export-memory \
+              -z stack-size=65536 --initial-memory=2621440 \
+              --export=kwfex_dib_src_ptr --export=kwfex_dib_dst_ptr --export=kwfex_dib_rects_ptr \
+              --export=kwfex_dib_req_ptr --export=kwfex_dib_rop_out_ptr \
+              --export=kwfex_dib_call_count --export=kwfex_dib_last_status \
+              --export=kwfex_dib_table_count --export=kwfex_dib_struct_size \
+              --export=kwfex_dib_funcs_table_ptr \
+              --export=kwfex_dib_funcs_8888_ptr --export=kwfex_dib_funcs_32_ptr \
+              --export=kwfex_dib_funcs_24_ptr --export=kwfex_dib_funcs_555_ptr \
+              --export=kwfex_dib_funcs_16_ptr --export=kwfex_dib_funcs_8_ptr \
+              --export=kwfex_dib_funcs_4_ptr --export=kwfex_dib_funcs_1_ptr \
+              --export=kwfex_dib_fp_solid_rects --export=kwfex_dib_fp_copy_rect \
+              --export=kwfex_dib_fp_blend_rects --export=kwfex_dib_fp_get_rop_codes \
+              --export=kwfex_dib_fp_get_default_color_table \
+              "$RUNNER_TEMP/adapter_wasm64.o" "$RUNNER_TEMP/libwine_dibdrv_wasm64.a" \
+              -o "$OUT/kwfex_wine_dibdrv_full_prims_wasm64.wasm"
+            wasm-validate --enable-memory64 "$OUT/kwfex_wine_dibdrv_full_prims_wasm64.wasm"
+            node --check "$SRC/dibdrv-lib/test_dibdrv_full_prims_wasm64.mjs"
+            node "$SRC/dibdrv-lib/test_dibdrv_full_prims_wasm64.mjs" \
+              "$OUT/kwfex_wine_dibdrv_full_prims_wasm64.wasm" \
+              "$RUNNER_TEMP/dibdrv_oracle_gcc" \
+              "$OUT/dibdrv-full-prims-wasm64.json"
+            node --check "$SRC/dibdrv-lib/bench_dibdrv_private_mem.mjs"
+            node "$SRC/dibdrv-lib/bench_dibdrv_private_mem.mjs" \
+              "$OUT/kwfex_wine_win32u_dibdrv_full_prims.wasm" \
+              "$OUT/kwfex_wine_dibdrv_full_prims_wasm64.wasm" \
+              "$OUT/dibdrv-private-mem-bench.json"
           else
             echo "WASM64_PRIMITIVES_TU=BLOCKED first_err=$(grep -m1 'error:' "$RUNNER_TEMP/primitives_wasm64.err" || head -n 1 "$RUNNER_TEMP/primitives_wasm64.err")"
+            exit 1
           fi
 
           # Zero-copy Linux-MM FastMem bridge (multi-memory C2 UP64 + UP32, ZERO g_fp_src/dst staging buffers!)
           clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 \
-            -mno-simd128 -mno-atomics -Wall -Wextra -Werror \
+            -mno-simd128 -mno-atomics -Wall -Wextra -Werror -I"$SRC/dibdrv-lib" \
             -c "$SRC/dibdrv-lib/dibdrv_full_prims_fastmem.c" -o "$RUNNER_TEMP/dibdrv_zc.o"
           wasm-ld-22 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_dib_zc_solid_8888 \
             --export=kwfex_dib_zc_copy_8888 \
+            --export=kwfex_dib_zc_blend_8888 \
+            --export=kwfex_dib_zc_dispatch_req \
             --export=kwfex_dib_zc_has_staging_buffers \
             "$RUNNER_TEMP/dibdrv_zc.o" -o "$OUT/kwfex_dibdrv_zc_raw.wasm"
           # Fetch exact pinned SHA-256-verified Z3 #115 emitter artifact (18363321506) matching wine-win32u-inline-cd
@@ -526,6 +562,7 @@ jobs:
              "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" \
              "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" \
              "$SRC/dibdrv-lib/test_dibdrv_full_prims_parity.mjs" "$SRC/dibdrv-lib/test_dibdrv_full_prims_fastmem.mjs" \
+             "$SRC/dibdrv-lib/test_dibdrv_full_prims_wasm64.mjs" "$SRC/dibdrv-lib/bench_dibdrv_private_mem.mjs" \
              "$SRC/dibdrv-lib/dibdrv_native_oracle.c" "$SRC/dibdrv-lib/config_native/config.h" "$OUT/"
           (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
 

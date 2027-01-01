@@ -16,8 +16,8 @@
 #include "dibdrv.h"
 #include "kwfex_wine_win32u_abi.h"
 
-#if !defined(__wasm32__)
-#error "dibdrv_full_prims_adapter.c is freestanding wasm32-only"
+#if !defined(__wasm32__) && !defined(__wasm64__)
+#error "dibdrv_full_prims_adapter.c is freestanding wasm32/wasm64-only"
 #endif
 
 static _Alignas(16) uint8_t g_fp_src[KWFEX_WINE_WB_SRC_CAP];

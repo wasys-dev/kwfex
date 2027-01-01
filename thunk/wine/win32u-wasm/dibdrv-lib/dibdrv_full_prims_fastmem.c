@@ -21,6 +21,7 @@
  */
 #include <stddef.h>
 #include <stdint.h>
+#include "kwfex_dibdrv_prim_contract_v1.h"
 
 #ifdef KWFEX_SINGLE_MEM_DIRECT
 #  include "ntgdi_private.h"
@@ -163,6 +164,133 @@ int32_t kwfex_dib_zc_copy_8888(
 __attribute__((visibility("default")))
 int32_t kwfex_dib_zc_has_staging_buffers(void) {
   return 0;
+}
+
+/* Exact Wine 11.0 rounding & `|` carry recombination (NO const_alpha==255 shortcut!). */
+static inline uint32_t zc_div255_round(uint32_t x) {
+  const uint32_t t = x + 127u;
+  return ((t + 1u) + (t >> 8)) >> 8;
+}
+
+static inline uint32_t zc_pack_wine_or(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+  const uint32_t lo = (r0 & 0xffu) | ((r1 & 0xffu) << 8) | ((r2 & 0xffu) << 16) | ((r3 & 0xffu) << 24);
+  const uint32_t hi = (r0 >> 8) | ((r1 >> 8) << 8) | ((r2 >> 8) << 16) | ((r3 >> 8) << 24);
+  return lo | (hi << 8);
+}
+
+static inline uint32_t zc_blend_8888_px(
+    uint32_t dpx, uint32_t spx, uint8_t const_alpha, uint8_t alpha_fmt, uint32_t src_comp) {
+  const uint32_t ca = (uint32_t)const_alpha, ica = 255u - ca;
+  const uint32_t d0 = dpx & 0xffu, d1 = (dpx >> 8) & 0xffu, d2 = (dpx >> 16) & 0xffu, d3 = dpx >> 24;
+  const uint32_t s0 = spx & 0xffu, s1 = (spx >> 8) & 0xffu, s2 = (spx >> 16) & 0xffu, s3 = spx >> 24;
+  if (alpha_fmt & 1u) {
+    const uint32_t sc0 = zc_div255_round(s0 * ca), sc1 = zc_div255_round(s1 * ca);
+    const uint32_t sc2 = zc_div255_round(s2 * ca), sc3 = zc_div255_round(s3 * ca);
+    const uint32_t ia = 255u - sc3;
+    return zc_pack_wine_or(
+        sc0 + zc_div255_round(d0 * ia), sc1 + zc_div255_round(d1 * ia),
+        sc2 + zc_div255_round(d2 * ia), sc3 + zc_div255_round(d3 * ia));
+  }
+  const uint32_t sa3 = (src_comp == 0u) ? s3 : 255u;
+  return zc_div255_round(s0 * ca + d0 * ica)
+       | (zc_div255_round(s1 * ca + d1 * ica) << 8)
+       | (zc_div255_round(s2 * ca + d2 * ica) << 16)
+       | (zc_div255_round(sa3 * ca + d3 * ica) << 24);
+}
+
+/* Zero-copy mem1 blend_rects_8888 (M1 3rd vtable slot; fragmented-PFN safe!). */
+__attribute__((visibility("default")))
+int32_t kwfex_dib_zc_blend_8888(
+    uint64_t dst_va_row0, int32_t d_stride,
+    uint64_t src_va_row0, int32_t s_stride,
+    int32_t w, int32_t h,
+    uint8_t const_alpha, uint8_t alpha_fmt, uint32_t src_comp) {
+  if (w <= 0 || h <= 0 || (d_stride & 3) != 0 || (s_stride & 3) != 0) return 2;
+  const int64_t rb64 = (int64_t)w * 4;
+  if (rb64 > INT32_MAX) return 2;
+  const int32_t rb = (int32_t)rb64;
+  uint64_t d_min = 0u, d_span = 0u, s_min = 0u, s_span = 0u;
+  if (!zc_rect_bounds(dst_va_row0, d_stride, rb, h, &d_min, &d_span)) return -3;
+  if (!zc_rect_bounds(src_va_row0, s_stride, rb, h, &s_min, &s_span)) return -3;
+  int32_t prc = gva_preflight_write_span(d_min, d_span);
+  if (prc < 0) return prc;
+  prc = gva_preflight_read_span(s_min, s_span);
+  if (prc < 0) return prc;
+  if (zc_ranges_overlap(d_min, d_span, s_min, s_span)) return 1;
+
+  for (int32_t y = 0; y < h; ++y) {
+    uint64_t d_va = dst_va_row0 + (uint64_t)((int64_t)y * (int64_t)d_stride);
+    uint64_t s_va = src_va_row0 + (uint64_t)((int64_t)y * (int64_t)s_stride);
+    int32_t rem = rb;
+    while (rem > 0) {
+      uint64_t d_off = 0u, s_off = 0u;
+      const int32_t dn = gva_ps_write_span(d_va, rem, &d_off);
+      if (dn < 4) return (dn < 0) ? dn : 1;
+      const int32_t sn = gva_ps_read_span(s_va, rem, &s_off);
+      if (sn < 4) return (sn < 0) ? sn : 1;
+      const int32_t chunk = ((dn < sn) ? dn : sn) & ~3;
+      if (chunk < 4) return 1;
+      if (d_off + (uint64_t)(uint32_t)chunk > s_off && s_off + (uint64_t)(uint32_t)chunk > d_off) return 1;
+      for (int32_t i = 0; i < chunk; i += 4) {
+        const uint64_t da = d_off + (uint64_t)i, sa = s_off + (uint64_t)i;
+        back_store_u32(da, zc_blend_8888_px(back_load_u32(da), back_load_u32(sa), const_alpha, alpha_fmt, src_comp));
+      }
+      d_va += (uint64_t)(uint32_t)chunk;
+      s_va += (uint64_t)(uint32_t)chunk;
+      rem -= chunk;
+    }
+  }
+  return 0;
+}
+
+static inline uint32_t zc_read_u32_mem1(uint64_t base_off, uint32_t off) {
+  return back_load_u32(base_off + (uint64_t)off);
+}
+
+static inline uint64_t zc_read_u64_mem1(uint64_t base_off, uint32_t off) {
+  const uint64_t lo = (uint64_t)back_load_u32(base_off + (uint64_t)off);
+  const uint64_t hi = (uint64_t)back_load_u32(base_off + (uint64_t)(off + 4u));
+  return lo | (hi << 32);
+}
+
+/* M1 wire-contract entrypoint reading kwfex_dibdrv_prim_req_v1 (192 B) directly from mem1! */
+__attribute__((visibility("default")))
+int32_t kwfex_dib_zc_dispatch_req(uint64_t req_va) {
+  const int32_t prc = gva_preflight_read_span(req_va, sizeof(kwfex_dibdrv_prim_req_v1));
+  if (prc < 0) return prc;
+  uint64_t r_off = 0u;
+  if (gva_ps_read_span(req_va, (int32_t)sizeof(kwfex_dibdrv_prim_req_v1), &r_off) < (int32_t)sizeof(kwfex_dibdrv_prim_req_v1)) {
+    return 1;
+  }
+  const uint32_t magic = zc_read_u32_mem1(r_off, 0u);
+  const uint32_t ver   = zc_read_u32_mem1(r_off, 4u);
+  const uint32_t op    = zc_read_u32_mem1(r_off, 8u);
+  const uint32_t fmt_res = zc_read_u32_mem1(r_off, 12u);
+  if (magic != KWFEX_DIBDRV_PRIM_MAGIC || ver != KWFEX_DIBDRV_PRIM_VERSION || (fmt_res & 0xffffu) != KWFEX_DIB_FMT_8888) {
+    return KWFEX_DIB_ST_EINVAL;
+  }
+  const uint32_t and_m = zc_read_u32_mem1(r_off, 40u);
+  const uint32_t xor_m = zc_read_u32_mem1(r_off, 44u);
+  const uint32_t bf_w  = zc_read_u32_mem1(r_off, 48u);
+  const uint8_t  ca    = (uint8_t)((bf_w >> 16) & 0xffu);
+  const uint8_t  af    = (uint8_t)((bf_w >> 24) & 0xffu);
+  const uint64_t d_va  = zc_read_u64_mem1(r_off, 64u);
+  const int32_t  d_w   = (int32_t)zc_read_u32_mem1(r_off, 80u);
+  const int32_t  d_h   = (int32_t)zc_read_u32_mem1(r_off, 84u);
+  const int32_t  d_st  = (int32_t)zc_read_u32_mem1(r_off, 88u);
+  const uint64_t s_va  = zc_read_u64_mem1(r_off, 128u);
+  const int32_t  s_st  = (int32_t)zc_read_u32_mem1(r_off, 152u);
+  const uint32_t s_cmp = zc_read_u32_mem1(r_off, 160u);
+  if (op == KWFEX_DIB_OP_SOLID_RECTS) {
+    return kwfex_dib_zc_solid_8888(d_va, d_w, d_h, d_st, and_m, xor_m);
+  }
+  if (op == KWFEX_DIB_OP_COPY_RECT) {
+    return kwfex_dib_zc_copy_8888(d_va, d_st, s_va, s_st, d_w, d_h);
+  }
+  if (op == KWFEX_DIB_OP_BLEND_RECTS) {
+    return kwfex_dib_zc_blend_8888(d_va, d_st, s_va, s_st, d_w, d_h, ca, af, s_cmp);
+  }
+  return KWFEX_DIB_ST_FALLBACK;
 }
 
 #ifdef KWFEX_SINGLE_MEM_DIRECT
