@@ -127,7 +127,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_BCS_ADJUST_32        = 82, /* bcs_adjust_32_bsc: v128 4-px brightness/contrast/saturation Q8 BGRA32, aux[0..2]=bright,con_q8,sat_q8 */
   KWFEX_DIBDRV_OP_EXT_TILE_BRUSH_32        = 83, /* tile_brush_blt_32_bsc: v128 4-px tw*th (1..64) tiled bitmap brush, aux[0..2]=org_x,org_y,mode(0..2) */
   KWFEX_DIBDRV_OP_EXT_VIGNETTE_32          = 84, /* vignette_radial_32_bsc: v128 4-px elliptical radial vignette toward tint_bgr, aux[0..5]=cx,cy,r0_sq,r1_sq,rxi,ryi */
-  KWFEX_DIBDRV_OP_EXT_RGB_CURVES_3LUT_32   = 85  /* rgb_curves_3lut_32_bsc: 3x256B BGR curves LUT (aux_va=768B) with Q8 strength blend, aux[0]=strength_q8 */
+  KWFEX_DIBDRV_OP_EXT_RGB_CURVES_3LUT_32   = 85, /* rgb_curves_3lut_32_bsc: 3x256B BGR curves LUT (aux_va=768B) with Q8 strength blend, aux[0]=strength_q8 */
+  KWFEX_DIBDRV_OP_EXT_MOTION_BLUR_H_32     = 86, /* motion_blur_horiz_32_bsc: O(1)/px sliding-window horizontal directional blur r=1..8, Q16 recip, preserves alpha */
+  KWFEX_DIBDRV_OP_EXT_CHECKER_BACKDROP_32  = 87  /* checker_backdrop_over_32_bsc: v128 4-px checkerboard backdrop + SRC_OVER, ca=color_a, res0=color_b, aux[0]=cell_shift(2..5) */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */

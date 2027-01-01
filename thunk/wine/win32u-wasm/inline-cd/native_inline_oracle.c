@@ -2828,6 +2828,70 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 77u && req.num_rects == 1u) {
+    /* Exact horizontal directional motion blur r=1..8 oracle
+     * (matching motion_blur_horiz_32_bsc / op 86): dst.red_mask=radius. */
+    const int w = req.dst.width, h = req.dst.height;
+    const int r = (int)req.dst.red_mask;
+    if (w <= 0 || h <= 0 || r < 1 || r > 8) {
+      rc = 1u;
+    } else {
+      const uint32_t k = (uint32_t)(r * 2 + 1);
+      const uint32_t recip_q16 = (65536u + (k >> 1)) / k;
+      for (int y = 0; y < h; ++y) {
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          uint32_t sb = 0u, sg = 0u, sr = 0u;
+          for (int dx = -r; dx <= r; ++dx) {
+            int sx = x + dx;
+            if (sx < 0) sx = 0;
+            else if (sx >= w) sx = w - 1;
+            const uint32_t p = s32[sx];
+            sb += p & 0xffu;
+            sg += (p >> 8) & 0xffu;
+            sr += (p >> 16) & 0xffu;
+          }
+          uint32_t ob = (sb * recip_q16 + 32768u) >> 16;
+          uint32_t og = (sg * recip_q16 + 32768u) >> 16;
+          uint32_t or_ = (sr * recip_q16 + 32768u) >> 16;
+          if (ob > 255u) ob = 255u;
+          if (og > 255u) og = 255u;
+          if (or_ > 255u) or_ = 255u;
+          d32[x] = (s32[x] & 0xff000000u) | ob | (og << 8) | (or_ << 16);
+        }
+      }
+    }
+  }
+  else if (req.variant == 78u && req.num_rects == 1u) {
+    /* Exact transparency checkerboard backdrop + SRC_OVER oracle
+     * (matching checker_backdrop_over_32_bsc / op 87):
+     *   dst.red_mask=color_a, dst.green_mask=color_b, dst.blue_mask=cell_shift(2..5). */
+    const int w = req.dst.width, h = req.dst.height;
+    const uint32_t color_a = req.dst.red_mask;
+    const uint32_t color_b = req.dst.green_mask;
+    const int cell_shift = (int)req.dst.blue_mask;
+    if (w <= 0 || h <= 0 || cell_shift < 2 || cell_shift > 5) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        const int y_sh = (y >> cell_shift) & 1;
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t bg = ((((x >> cell_shift) ^ y_sh) & 1) ? color_b : color_a);
+          const uint32_t sp = s32[x];
+          const uint32_t ea = (sp >> 24) & 0xffu;
+          const uint32_t ia = 255u - ea;
+          const uint32_t ob = ((sp & 0xffu) * ea + (bg & 0xffu) * ia + 127u) / 255u;
+          const uint32_t og = (((sp >> 8) & 0xffu) * ea + ((bg >> 8) & 0xffu) * ia + 127u) / 255u;
+          const uint32_t or_ = (((sp >> 16) & 0xffu) * ea + ((bg >> 16) & 0xffu) * ia + 127u) / 255u;
+          const uint32_t oa = (255u * ea + ((bg >> 24) & 0xffu) * ia + 127u) / 255u;
+          d32[x] = ob | (og << 8) | (or_ << 16) | (oa << 24);
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
