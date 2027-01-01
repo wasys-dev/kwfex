@@ -108,6 +108,10 @@ static inline guest_u16_ptr get_pixel_ptr_16(const dib_info *dib, int x, int y) 
 
 typedef uint64_t __attribute__((address_space(1), aligned(1), may_alias)) guest_unaligned_u64;
 typedef const uint64_t __attribute__((address_space(1), aligned(1), may_alias)) guest_const_unaligned_u64;
+/* Compiler intrinsic: GuestVaFrontendPass checks both backing spans and their
+ * ordering. It returns false when it cannot prove a wide copy is safe. */
+extern __attribute__((visibility("default"))) int
+__kwfex_guestva_can_copy_wide(guest_u8_ptr, guest_const_u8_ptr, uint64_t);
 
 static inline void copy_guest_16_forward(guest_u8_ptr dst, guest_const_u8_ptr src) {
   *(guest_unaligned_u64 *)dst = *(guest_const_unaligned_u64 *)src;
@@ -125,18 +129,21 @@ static inline guest_u32_ptr memmove(guest_u32_ptr dst,
   guest_u32_ptr result = dst;
   guest_u8_ptr dst_bytes = (guest_u8_ptr)dst;
   guest_const_u8_ptr src_bytes = (guest_const_u8_ptr)src;
-  /* Keep the original typed GuestVA ordering. Each wide access is lowered
-   * through the normal checked GuestVA path, including page crossings. */
-  if (dst < (guest_u32_ptr)src) {
-    while (bytes >= 16u) {
+  if (dst == (guest_u32_ptr)src) return result;
+  int forward = dst < (guest_u32_ptr)src;
+  /* Preflight checks permissions, not physical alias ordering. Use wide
+   * accesses only when the compiler's span guard proves the order safe. */
+  int wide = bytes >= 16u && __kwfex_guestva_can_copy_wide(dst_bytes, src_bytes, bytes);
+  if (forward) {
+    if (wide) while (bytes >= 16u) {
       copy_guest_16_forward(dst_bytes, src_bytes);
       dst_bytes += 16; src_bytes += 16; bytes -= 16u;
     }
     while (bytes--) *dst_bytes++ = *src_bytes++;
-  } else if (dst > (guest_u32_ptr)src) {
+  } else {
     dst_bytes += bytes;
     src_bytes += bytes;
-    while (bytes >= 16u) {
+    if (wide) while (bytes >= 16u) {
       dst_bytes -= 16; src_bytes -= 16; bytes -= 16u;
       copy_guest_16_backward(dst_bytes, src_bytes);
     }

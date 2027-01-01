@@ -24,6 +24,7 @@
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/KnownBits.h"
+#include "llvm/Support/ModRef.h"
 #include "llvm/Support/TypeSize.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -3430,6 +3431,124 @@ public:
   }
 };
 
+// Expand the optional generic wide-copy guard after the input provenance scan.
+// The two permissions are checked separately because memmove may overlap.
+// A wide access is safe only when the entire span is contiguous and physical
+// overlap agrees with the direction chosen from the original guest pointers.
+void defineGuestWideCopyGuard(Module &M) {
+  GlobalValue *Named = M.getNamedValue("__kwfex_guestva_can_copy_wide");
+  if (!Named) return;
+  Function *F = dyn_cast<Function>(Named);
+  auto ValidValueAttrs = [](AttributeSet Attrs) {
+    for (Attribute A : Attrs)
+      if (!A.isEnumAttribute() || A.getKindAsEnum() != Attribute::NoUndef)
+        return false;
+    return true;
+  };
+  if (!F || !F->isDeclaration() || !F->hasExternalLinkage() ||
+      !F->hasDefaultVisibility() || F->getAddressSpace() != 0 ||
+      F->getDLLStorageClass() != GlobalValue::DefaultStorageClass ||
+      F->getCallingConv() != CallingConv::C || F->isVarArg() || F->arg_size() != 3 ||
+      !F->getReturnType()->isIntegerTy(32) || pointerAS(F->getArg(0)) != 1 ||
+      pointerAS(F->getArg(1)) != 1 || !F->getArg(2)->getType()->isIntegerTy(64) ||
+      F->hasFnAttribute("wasm-import-module") || F->hasFnAttribute("wasm-import-name") ||
+      F->getMemoryEffects() != MemoryEffects::unknown() ||
+      F->hasFnAttribute(Attribute::Speculatable) || F->hasFnAttribute(Attribute::NoReturn) ||
+      F->hasFnAttribute(Attribute::ReturnsTwice) ||
+      !ValidValueAttrs(F->getAttributes().getRetAttrs()))
+    reject(nullptr, "INVALID_GUEST_WIDE_COPY_GUARD_SIGNATURE");
+  for (unsigned I = 0; I < F->arg_size(); ++I)
+    if (!ValidValueAttrs(F->getAttributes().getParamAttrs(I)))
+      reject(nullptr, "INVALID_GUEST_WIDE_COPY_GUARD_ARGUMENT_ATTRIBUTES");
+  for (const Use &U : F->uses()) {
+    auto *Call = dyn_cast<CallInst>(U.getUser());
+    if (!Call || !Call->isCallee(&U) || Call->getFunctionType() != F->getFunctionType() ||
+        Call->getCallingConv() != CallingConv::C || Call->isMustTailCall() ||
+        Call->hasOperandBundles() || Call->getMemoryEffects() != MemoryEffects::unknown() ||
+        Call->hasFnAttr(Attribute::Speculatable) || Call->hasFnAttr(Attribute::NoReturn) ||
+        Call->hasFnAttr(Attribute::ReturnsTwice) ||
+        !ValidValueAttrs(Call->getAttributes().getRetAttrs()))
+      reject(Call, "INVALID_GUEST_WIDE_COPY_GUARD_USE");
+    for (unsigned I = 0; I < Call->arg_size(); ++I)
+      if (!ValidValueAttrs(Call->getAttributes().getParamAttrs(I)))
+        reject(Call, "INVALID_GUEST_WIDE_COPY_GUARD_ARGUMENT_ATTRIBUTES");
+  }
+  if (F->use_empty()) {
+    F->eraseFromParent();
+    return;
+  }
+
+  LLVMContext &C = M.getContext();
+  Type *I32 = Type::getInt32Ty(C), *I64 = Type::getInt64Ty(C);
+  FunctionType *SliceTy = FunctionType::get(I32, {I64, I32, I32}, false);
+  auto CheckSliceSymbol = [&](StringRef Name, StringRef Import) {
+    GlobalValue *V = M.getNamedValue(Name);
+    if (!V) return;
+    auto *Decl = dyn_cast<Function>(V);
+    if (!Decl || !Decl->isDeclaration() || !Decl->hasExternalLinkage() ||
+        !Decl->hasDefaultVisibility() || Decl->getAddressSpace() != 0 ||
+        Decl->getDLLStorageClass() != GlobalValue::DefaultStorageClass ||
+        Decl->getFunctionType() != SliceTy || Decl->getCallingConv() != CallingConv::C ||
+        Decl->getMemoryEffects() != MemoryEffects::unknown() ||
+        Decl->hasFnAttribute(Attribute::Speculatable) || Decl->hasFnAttribute(Attribute::NoReturn) ||
+        Decl->hasFnAttribute(Attribute::ReturnsTwice) ||
+        !ValidValueAttrs(Decl->getAttributes().getRetAttrs()) ||
+        !Decl->hasFnAttribute("wasm-import-module") || !Decl->hasFnAttribute("wasm-import-name") ||
+        Decl->getFnAttribute("wasm-import-module").getValueAsString() != "kwfex_guestva_raw" ||
+        Decl->getFnAttribute("wasm-import-name").getValueAsString() != Import)
+      reject(nullptr, "INVALID_GUEST_WIDE_COPY_SLICE_IMPORT");
+    for (unsigned I = 0; I < Decl->arg_size(); ++I)
+      if (!ValidValueAttrs(Decl->getAttributes().getParamAttrs(I)))
+        reject(nullptr, "INVALID_GUEST_WIDE_COPY_SLICE_IMPORT_ATTRIBUTES");
+  };
+  CheckSliceSymbol("__kwfex_auto_page_slice_read_span", "page_slice_read_span");
+  CheckSliceSymbol("__kwfex_auto_page_slice_write_span", "page_slice_write_span");
+  FunctionCallee Read = addWasmImport(M, "__kwfex_auto_page_slice_read_span",
+      "kwfex_guestva_raw", "page_slice_read_span", SliceTy);
+  FunctionCallee Write = addWasmImport(M, "__kwfex_auto_page_slice_write_span",
+      "kwfex_guestva_raw", "page_slice_write_span", SliceTy);
+  F->setLinkage(GlobalValue::InternalLinkage);
+  F->setDSOLocal(true);
+  F->setAttributes(AttributeList());
+  BasicBlock *Entry = BasicBlock::Create(C, "entry", F);
+  BasicBlock *ReadCheck = BasicBlock::Create(C, "read.check", F);
+  BasicBlock *WriteCheck = BasicBlock::Create(C, "write.check", F);
+  BasicBlock *ReadAgain = BasicBlock::Create(C, "read.again", F);
+  BasicBlock *OrderCheck = BasicBlock::Create(C, "order.check", F);
+  BasicBlock *Miss = BasicBlock::Create(C, "fallback", F);
+  IRBuilder<> B(Entry);
+  Value *Dst = F->getArg(0), *Src = F->getArg(1), *Len = F->getArg(2);
+  Value *DstSlot = B.CreateAlloca(I64, nullptr, "dst.backing");
+  Value *SrcSlot = B.CreateAlloca(I64, nullptr, "src.backing");
+  Value *InRange = B.CreateAnd(B.CreateICmpUGE(Len, ConstantInt::get(I64, 16)),
+      B.CreateICmpULE(Len, ConstantInt::get(I64, 32768)));
+  B.CreateCondBr(InRange, ReadCheck, Miss);
+  B.SetInsertPoint(ReadCheck);
+  // These conversions are generated only after the input has passed the
+  // provenance scan. All data accesses still use normal checked GuestVA ops.
+  Value *DstVA = B.CreatePtrToInt(Dst, I64, "dst.va");
+  Value *SrcVA = B.CreatePtrToInt(Src, I64, "src.va");
+  Value *N = B.CreateTrunc(Len, I32, "length");
+  Value *DstOut = B.CreatePtrToInt(DstSlot, I32, "dst.out");
+  Value *SrcOut = B.CreatePtrToInt(SrcSlot, I32, "src.out");
+  B.CreateCondBr(B.CreateICmpEQ(B.CreateCall(Read, {SrcVA, N, SrcOut}), N), WriteCheck, Miss);
+  B.SetInsertPoint(WriteCheck);
+  B.CreateCondBr(B.CreateICmpEQ(B.CreateCall(Write, {DstVA, N, DstOut}), N), ReadAgain, Miss);
+  B.SetInsertPoint(ReadAgain);
+  // A write probe can resolve COW and change the source mapping.
+  B.CreateCondBr(B.CreateICmpEQ(B.CreateCall(Read, {SrcVA, N, SrcOut}), N), OrderCheck, Miss);
+  B.SetInsertPoint(OrderCheck);
+  Value *D = B.CreateLoad(I64, DstSlot), *S = B.CreateLoad(I64, SrcSlot);
+  Value *Forward = B.CreateICmpULT(DstVA, SrcVA);
+  Value *DstAfter = B.CreateICmpUGT(D, S), *SrcAfter = B.CreateICmpUGT(S, D);
+  Value *Distance = B.CreateSelect(DstAfter, B.CreateSub(D, S), B.CreateSub(S, D));
+  Value *WrongOrder = B.CreateSelect(Forward, DstAfter, SrcAfter);
+  Value *Unsafe = B.CreateAnd(WrongOrder, B.CreateICmpULT(Distance, Len));
+  B.CreateRet(B.CreateZExt(B.CreateNot(Unsafe), I32));
+  B.SetInsertPoint(Miss);
+  B.CreateRet(ConstantInt::get(I32, 0));
+}
+
 class GuestVaFrontendPass : public PassInfoMixin<GuestVaFrontendPass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
@@ -3748,6 +3867,8 @@ public:
       }
       Stats.push_back(std::move(FS));
     }
+
+    defineGuestWideCopyGuard(M);
 
     LLVMContext &C = M.getContext();
     Type *I32 = Type::getInt32Ty(C);
