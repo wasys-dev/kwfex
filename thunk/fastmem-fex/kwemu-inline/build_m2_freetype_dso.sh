@@ -34,7 +34,7 @@ for v in 'MAJOR 2' 'MINOR 13' 'PATCH 3'; do
 done
 for f in "$config/freetype/config/ftmodule.h" "$config/freetype/config/ftoption.h" \
          "$mm/contract.h" "$mm/sha256.h" "$here/m2_freetype_exports.map" \
-         "$ft/src/base/ftcalc.c" "$ft/src/base/fttrigon.c"; do
+         "$ft/src/base/ftcalc.c" "$ft/src/base/fttrigon.c" "$ft/src/base/ftoutln.c"; do
   [[ -f $f ]] || { echo "missing input: $f" >&2; exit 2; }
 done
 
@@ -46,21 +46,27 @@ common=(-O2 -fPIC -shared -DFT2_BUILD_LIBRARY -I "$config" -I "$ft/include" \
 gcc "${common[@]}" \
   "$ft"/src/{base/{ftsystem,ftinit,ftbase,ftdebug},sfnt/sfnt,truetype/truetype,smooth/smooth}.c \
   -o "$out/stock/libfreetype.so.6" -lm
-# Compile only the upstream arithmetic and trigonometry units for the thunk.
+# Compile only the upstream arithmetic, trigonometry, and outline units for the thunk.
 # Section GC and the export map retain the public math functions and their
 # dependencies, without bringing in font objects or rendering code.
-for unit in ftcalc fttrigon; do
+for unit in ftcalc fttrigon ftoutln; do
+  # The DSO supplies its own GVA-aware FT_Outline_Get_Bitmap. The private
+  # alias has no caller or export, so section GC discards the stock raster path.
+  extra=()
+  if [[ $unit == ftoutln ]]; then
+    extra=(-DFT_Outline_Get_Bitmap=m2_unused_outline_get_bitmap)
+  fi
   gcc -O2 -fPIC -DFT2_BUILD_LIBRARY -ffunction-sections -fdata-sections \
-    -I "$config" -I "$ft/include" -c "$ft/src/base/$unit.c" -o "$out/thunk/$unit.o"
+    "${extra[@]}" -I "$config" -I "$ft/include" -c "$ft/src/base/$unit.c" -o "$out/thunk/$unit.o"
 done
 gcc "${common[@]}" -Wall -Wextra -Werror -I "$mm" \
   -ffunction-sections -fdata-sections -Wl,--gc-sections \
   -DM2_FT_FILE_CLIENT=1 -DM2_FT_SINGLE_PUBLISH=1 \
   -Wl,-Bsymbolic-functions -Wl,--version-script="$here/m2_freetype_exports.map" \
   "$here"/m2_freetype_{live_guest,file,x86_load}.c \
-  "$out/thunk/ftcalc.o" "$out/thunk/fttrigon.o" \
+  "$out/thunk/ftcalc.o" "$out/thunk/fttrigon.o" "$out/thunk/ftoutln.o" \
   -o "$out/thunk/libfreetype.so.6" -lm
-rm -- "$out/thunk/ftcalc.o" "$out/thunk/fttrigon.o"
+rm -- "$out/thunk/ftcalc.o" "$out/thunk/fttrigon.o" "$out/thunk/ftoutln.o"
 
 check_elf() {
   local file=$1 header
@@ -90,13 +96,20 @@ api=(FT_Init_FreeType FT_Done_FreeType FT_New_Face FT_New_Memory_Face FT_Done_Fa
      FT_Set_Charmap FT_Select_Charmap FT_Get_First_Char FT_Get_Next_Char FT_Load_Sfnt_Table FT_Get_Sfnt_Table FT_Sfnt_Table_Info \
      FT_Get_Sfnt_Name_Count FT_Get_Sfnt_Name \
      FT_MulDiv FT_MulFix FT_Matrix_Multiply FT_Vector_Length FT_Vector_Unit \
+     FT_Outline_Get_CBox FT_Outline_Translate FT_Outline_Transform FT_Outline_Embolden FT_Vector_Transform \
+     FT_Outline_Get_Bitmap FT_Library_Version FT_Get_TrueType_Engine_Type \
      FT_Load_Char FT_Load_Glyph FT_Render_Glyph FT_Get_Kerning)
 stock_exports=$(exports "$out/stock/libfreetype.so.6")
-for sym in "${api[@]}" FT_Library_Version FT_Outline_Check; do
+for sym in "${api[@]}" FT_Outline_Check; do
   grep -Fxq "$sym" <<< "$stock_exports" || { echo "stock missing $sym" >&2; exit 1; }
 done
 expected=$(printf '%s\n' "${api[@]}" | sort -u)
 actual=$(exports "$out/thunk/libfreetype.so.6")
+symbols=$(nm --defined-only "$out/thunk/libfreetype.so.6" | awk '{print $3}')
+if grep -Exq 'm2_unused_outline_get_bitmap|FT_Outline_Render|FT_Render_Glyph_Internal|ft_smooth_render' <<< "$symbols"; then
+  echo "unexpected x86 raster path in the thunk DSO" >&2
+  exit 1
+fi
 [[ $actual == "$expected" ]] || { echo "thunk export mismatch" >&2; diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true; exit 1; }
 undefined=$(nm -D --undefined-only "$out/thunk/libfreetype.so.6")
 [[ ! $undefined =~ [[:space:]](FT_|m2_|kwfex_) ]] || { echo "thunk has unresolved project/FreeType symbols" >&2; exit 1; }

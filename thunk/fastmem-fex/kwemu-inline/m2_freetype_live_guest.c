@@ -5,6 +5,7 @@
 #ifdef M2_FT_FILE_CLIENT
 #include FT_TRUETYPE_TABLES_H
 #include FT_SFNT_NAMES_H
+#include FT_OUTLINE_H
 #endif
 
 #include "contract.h"
@@ -97,6 +98,8 @@ enum {
 	M2_FT_SFNT_TABLE_INFO = 23,
 	M2_FT_SFNT_NAME = 24,
 	M2_FT_SFNT_TABLES = 25,
+	M2_FT_OUTLINE_BITMAP = 26,
+	M2_FT_LIBRARY_INFO = 27,
 #endif
 };
 
@@ -187,9 +190,12 @@ static uint32_t m2_transport(struct m2_freetype_req_v1 *request,
 	struct kwfex_ft_copy_args_v1 args = {0};
 #ifdef M2_FT_FILE_CLIENT
 	if (request->op == M2_FT_LOAD_SFNT_TABLE || request->op == M2_FT_SFNT_TABLE_INFO ||
-	    request->op == M2_FT_SFNT_NAME || request->op == M2_FT_SFNT_TABLES) {
+	    request->op == M2_FT_SFNT_NAME || request->op == M2_FT_SFNT_TABLES ||
+	    request->op == M2_FT_OUTLINE_BITMAP || request->op == M2_FT_LIBRARY_INFO) {
 		const uintptr_t out = (uintptr_t)request->out_handle_va;
-		const uint64_t size = request->op == M2_FT_SFNT_TABLES ? 1808u :
+		const uint64_t size = request->op == M2_FT_OUTLINE_BITMAP ? request->arena_cap :
+			request->op == M2_FT_LIBRARY_INFO ? 16u :
+			request->op == M2_FT_SFNT_TABLES ? 1808u :
 			request->op == M2_FT_SFNT_NAME ?
 			(request->pixel_size ? 16u : 16u + 65535u) :
 			request->op == M2_FT_SFNT_TABLE_INFO ? 16u :
@@ -1139,6 +1145,10 @@ struct m2_x86_owned_face {
 struct m2_x86_library {
 	uint64_t handle;
 	struct m2_x86_owned_face *faces;
+#ifdef M2_FT_FILE_CLIENT
+	uint32_t library_info[4];
+	int library_info_known;
+#endif
 	struct m2_x86_library *next;
 };
 
@@ -1427,9 +1437,9 @@ FT_Error FT_Select_Charmap(FT_Face face, FT_Encoding encoding)
 	return change_charmap(face, NULL, (uint32_t)encoding, 1);
 }
 
-/* SFNT output must not alias a published arena or any private transport
- * record, including a different live face's receipt or library. */
-static int valid_sfnt_output(const void *output, uint64_t size)
+/* Guest spans must avoid private transport storage. Only read inputs may
+ * refer to a published arena. */
+static int valid_guest_span(const void *output, uint64_t size, int allow_arena)
 {
 	const uintptr_t address = (uintptr_t)output;
 	if (!output || !size || size > UINTPTR_MAX - address)
@@ -1442,7 +1452,8 @@ static int valid_sfnt_output(const void *output, uint64_t size)
 			const size_t face_bytes = r->family_bytes + r->style_bytes + r->charmap_array_bytes +
 				(r->charmap_array_bytes / sizeof(FT_CharMap)) * sizeof(FT_CharMapRec);
 			if (sfnt_spans_overlap(address, size, (uintptr_t)it, sizeof(*it)) ||
-			    sfnt_spans_overlap(address, size, (uintptr_t)it->arena, M2_FREETYPE_ARENA_BYTES) ||
+			    (!allow_arena && sfnt_spans_overlap(address, size, (uintptr_t)it->arena,
+							 M2_FREETYPE_ARENA_BYTES)) ||
 			    (r->data && sfnt_spans_overlap(address, size, (uintptr_t)r->data,
 							 r->points_bytes + r->tags_bytes + r->contours_bytes)) ||
 			    (r->face_data && sfnt_spans_overlap(address, size, (uintptr_t)r->face_data, face_bytes)))
@@ -1462,6 +1473,77 @@ static int valid_sfnt_output(const void *output, uint64_t size)
 		}
 	}
 	return 1;
+}
+
+static int valid_sfnt_output(const void *output, uint64_t size)
+{
+	return valid_guest_span(output, size, 0);
+}
+
+FT_Error FT_Outline_Get_Bitmap(FT_Library library, FT_Outline *outline, const FT_Bitmap *bitmap)
+{
+	_Static_assert(sizeof(FT_Vector) == 16 && sizeof(FT_Outline) == 40 && sizeof(FT_Bitmap) == 40 &&
+		       offsetof(FT_Outline, points) == 8 && offsetof(FT_Outline, tags) == 16 &&
+		       offsetof(FT_Outline, contours) == 24 && offsetof(FT_Outline, flags) == 32 &&
+		       offsetof(FT_Bitmap, buffer) == 16 && offsetof(FT_Bitmap, num_grays) == 24 &&
+		       offsetof(FT_Bitmap, pixel_mode) == 26 && offsetof(FT_Bitmap, palette) == 32,
+		       "KFT1 outline bitmap LP64 ABI");
+	struct m2_x86_library *lib = find_library(library);
+	if (!lib)
+		return FT_Err_Invalid_Library_Handle;
+	if (!outline || (uintptr_t)outline % _Alignof(FT_Outline) ||
+	    !valid_guest_span(outline, sizeof(*outline), 1))
+		return FT_Err_Invalid_Outline;
+	if (!bitmap || (uintptr_t)bitmap % _Alignof(FT_Bitmap) ||
+	    !valid_guest_span(bitmap, sizeof(*bitmap), 1))
+		return FT_Err_Invalid_Argument;
+	if (outline->n_points < 1 || outline->n_points > 4096 ||
+	    outline->n_contours < 1 || outline->n_contours > 1024 ||
+	    outline->n_contours > outline->n_points)
+		return FT_Err_Invalid_Outline;
+	const unsigned allowed_flags = FT_OUTLINE_OWNER | FT_OUTLINE_EVEN_ODD_FILL |
+		FT_OUTLINE_REVERSE_FILL | FT_OUTLINE_IGNORE_DROPOUTS | FT_OUTLINE_SMART_DROPOUTS |
+		FT_OUTLINE_INCLUDE_STUBS | FT_OUTLINE_OVERLAP | FT_OUTLINE_HIGH_PRECISION | FT_OUTLINE_SINGLE_PASS;
+	if ((unsigned)outline->flags & ~allowed_flags)
+		return FT_Err_Invalid_Outline;
+	const uint64_t points_bytes = (uint64_t)outline->n_points * sizeof(FT_Vector);
+	const uint64_t tags_bytes = (uint64_t)outline->n_points;
+	const uint64_t contours_bytes = (uint64_t)outline->n_contours * sizeof(short);
+	if ((uintptr_t)outline->points % _Alignof(FT_Vector) ||
+	    (uintptr_t)outline->contours % _Alignof(short) ||
+	    !valid_guest_span(outline->points, points_bytes, 1) ||
+	    !valid_guest_span(outline->tags, tags_bytes, 1) ||
+	    !valid_guest_span(outline->contours, contours_bytes, 1))
+		return FT_Err_Invalid_Outline;
+	/* Validate curve data once on the Wasm snapshot. Wine leaves num_grays
+	 * and the palette uninitialized on the grayscale destination. */
+	if (bitmap->pixel_mode != FT_PIXEL_MODE_GRAY ||
+	    !bitmap->width || !bitmap->rows || bitmap->pitch <= 0 ||
+	    (unsigned)bitmap->pitch < bitmap->width)
+		return FT_Err_Invalid_Argument;
+	const uint64_t bytes = (uint64_t)(unsigned)bitmap->pitch * bitmap->rows;
+	const uintptr_t output = (uintptr_t)bitmap->buffer;
+	/* The raster may read all input arrays, so none may alias its target.
+	 * Active face arenas are valid inputs but never raster destinations. */
+	if (bytes > 1048576u || !valid_sfnt_output(bitmap->buffer, bytes) ||
+	    sfnt_spans_overlap(output, bytes, (uintptr_t)outline, sizeof(*outline)) ||
+	    sfnt_spans_overlap(output, bytes, (uintptr_t)bitmap, sizeof(*bitmap)) ||
+	    sfnt_spans_overlap(output, bytes, (uintptr_t)outline->points, points_bytes) ||
+	    sfnt_spans_overlap(output, bytes, (uintptr_t)outline->tags, tags_bytes) ||
+	    sfnt_spans_overlap(output, bytes, (uintptr_t)outline->contours, contours_bytes))
+		return FT_Err_Invalid_Argument;
+
+	uint32_t status = UINT32_MAX;
+	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_OUTLINE_BITMAP, &status);
+	request.lib_handle = lib->handle;
+	request.font_va = (uint64_t)(uintptr_t)outline;
+	request.out_bmp_meta_va = (uint64_t)(uintptr_t)bitmap;
+	request.out_handle_va = (uint64_t)output;
+	request.arena_cap = (uint32_t)bytes;
+	const uint32_t transport = m2_transport(&request, 0);
+	if (transport || (int32_t)status < 0)
+		return FT_Err_Invalid_Stream_Operation;
+	return (FT_Error)status;
 }
 
 static FT_Error sfnt_request(struct m2_x86_owned_face *owned, uint32_t tag,
@@ -1938,6 +2020,10 @@ void FT_Set_Transform(FT_Face face, FT_Matrix *matrix, FT_Vector *delta)
 	/* A successful absolute transform makes this face usable again. */
 	ctx->transform_failed = 0;
 }
+#endif
+
+#ifdef M2_FT_FILE_CLIENT
+#include "m2_freetype_library_info.inc"
 #endif
 
 FT_Error FT_Init_FreeType(FT_Library *library)

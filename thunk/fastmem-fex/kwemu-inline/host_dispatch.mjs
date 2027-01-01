@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  '678d76b915935f28cdde10b83c200d1c5a3525dcbecec23af2a36deea85874a0';
+  '6549f7e0b337c60cd65daa9628ea118c81aafd1413997db1884ca5046f2c232b';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',
@@ -429,6 +429,10 @@ const m2FreeTypeCounters = {
   sfntNameRecords: 0,
   sfntNameBytes: 0,
   sfntTableSnapshots: 0,
+  outlineBitmaps: 0,
+  outlineBitmapBytes: 0,
+  outlineStagedReadBytes: 0,
+  libraryInfoQueries: 0,
   charIndexQueries: 0,
   indexedLoads: 0,
   kerningQueries: 0,
@@ -965,8 +969,8 @@ function m2RecordFault(kind, va, bytes) {
 
 function m2CopyGuestToStage(guestVa, length) {
   assert.equal(active.m2PendingRead, null, 'M2 FreeType replaced an unconsumed read span');
-  // Any new stage access invalidates the previous font snapshot.
-  active.m2FontStage = null;
+  // Any new stage access invalidates the previous checked read.
+  active.m2ReadStage = null;
   const byteLength = u32(length);
   const stage = activeM2StagePointer(byteLength);
   const va = address(guestVa);
@@ -1078,20 +1082,26 @@ function makeM2FreeTypeImports(entry) {
         const font = active.m2FontRead;
         if (status === 0 && font && address(guestVa) === font.base &&
             u64(length) === font.size) {
-          active.m2FontStage = { base: font.base, size: font.size, nextVa: font.base,
+          active.m2ReadStage = { base: font.base, size: font.size, nextVa: font.base,
             stage: activeM2StagePointer(Number(font.size)) };
           font.stageCopies++;
+        } else if (status === 0 && active.m2BitmapRead) {
+          // The kernel already copied the entire span to private staging in
+          // this synchronous UP operation. Consume it before any other access.
+          const base = address(guestVa);
+          active.m2ReadStage = { base, size: u64(length), nextVa: base,
+            stage: activeM2StagePointer(u32(length)) };
         }
         return status;
       },
       preflight_write_span: (guestVa, length) => {
-        active.m2FontStage = null;
+        active.m2ReadStage = null;
         return m2CheckWriteSpan(guestVa, length);
       },
       page_slice_read_span: (guestVa, maxBytes, outOffsetPointer) => {
         const va = address(guestVa);
         assert.equal(active.m2PendingRead, null, 'M2 FreeType replaced an unconsumed read span');
-        const cached = active.m2FontStage;
+        const cached = active.m2ReadStage;
         let byteLength;
         let stage;
         if (cached && va === cached.nextVa && va >= cached.base &&
@@ -1103,8 +1113,12 @@ function makeM2FreeTypeImports(entry) {
             Number(cached.base + cached.size - va));
           stage = cached.stage + va - cached.base;
           cached.nextVa += BigInt(byteLength);
-          active.m2FontRead.stageReuseCalls++;
-          active.m2FontRead.stageReuseBytes += byteLength;
+          if (active.m2BitmapRead) {
+            m2FreeTypeCounters.outlineStagedReadBytes += byteLength;
+          } else {
+            active.m2FontRead.stageReuseCalls++;
+            active.m2FontRead.stageReuseBytes += byteLength;
+          }
         } else {
           const pageLeft = Number(4096n - (va & 4095n));
           byteLength = Math.min(u32(maxBytes), pageLeft);
@@ -1121,7 +1135,7 @@ function makeM2FreeTypeImports(entry) {
         return byteLength;
       },
       page_slice_write_span: (guestVa, maxBytes, outOffsetPointer) => {
-        active.m2FontStage = null;
+        active.m2ReadStage = null;
         const va = address(guestVa);
         const pageLeft = Number(4096n - (va & 4095n));
         const byteLength = Math.min(u32(maxBytes), pageLeft);
@@ -1160,7 +1174,7 @@ function makeM2FreeTypeImports(entry) {
         m2FreeTypeCounters.rawReadBytes += byteLength;
       },
       copy_p2b: (backingDst, privateSrc, length) => {
-        active.m2FontStage = null;
+        active.m2ReadStage = null;
         const byteLength = u32(length);
         const dst = toIndex(backingDst, 'M2 FreeType staged write destination');
         const src = toIndex(privateSrc, 'M2 FreeType private write source');
@@ -1250,7 +1264,7 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
     'm2r_publish_new_x86_face', 'm2r_publish_render_char', 'm2r_publish_render_glyph',
     'm2r_publish_outline_char', 'm2r_publish_outline_glyph', 'm2r_render_current_slot', 'm2r_charmap_page',
     'm2r_change_charmap', 'm2r_load_sfnt_table', 'm2r_sfnt_table_info', 'm2r_sfnt_name',
-    'm2r_sfnt_tables',
+    'm2r_sfnt_tables', 'm2r_outline_bitmap', 'm2r_library_info',
     'm2r_glyph_call_count'])
     assert.equal(typeof body.exports[name], 'function',
       `M2 FreeType module lacks ${name}`);
@@ -1272,7 +1286,7 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     kernel, memory, backingMemory: memory, cpu,
     dLayout: null, binding: null,
     m2RawError: 0, m2PendingWrite: null, m2PendingRead: null,
-    m2FontStage: null, m2FontRead: null,
+    m2ReadStage: null, m2FontRead: null, m2BitmapRead: false,
     m2FaultSpan: null, m2InputSpans: null, m2FaceOutputs: null,
     m2PackedArgsVa: address(packedArgsVaValue),
   };
@@ -1351,8 +1365,16 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const beforeInfo = parsed.ok && parsed.op === 23 ? entry.body.exports.m2r_glyph_call_count(11) : null;
     const beforeName = parsed.ok && parsed.op === 24 ? entry.body.exports.m2r_glyph_call_count(12) : null;
     const beforeTables = parsed.ok && parsed.op === 25 ? entry.body.exports.m2r_glyph_call_count(13) : null;
-    const result = entry.dispatcher.dispatch(request,
-      { packedArgsVa: address(packedArgsVaValue) });
+    const bitmap = parsed.ok && parsed.op === 26;
+    active.m2BitmapRead = bitmap;
+    const info = parsed.ok && parsed.op === 27;
+    const beforeBitmap = bitmap ? entry.body.exports.m2r_glyph_call_count(14) : null;
+    const beforeInfoQuery = info ? entry.body.exports.m2r_glyph_call_count(15) : null;
+    // Rendering adds coverage to the existing bitmap. Fault in the completion
+    // word first, so a retry never composites the same outline twice.
+    const statusCheck = bitmap && statusOut !== 0n ? m2CheckWriteSpan(statusOut, 4) : 0;
+    const result = statusCheck !== 0 ? { accepted: false, status: statusCheck } :
+      entry.dispatcher.dispatch(request, { packedArgsVa: address(packedArgsVaValue) });
     let status = result.status | 0;
     if (active.m2RawError !== 0)
       status = active.m2RawError;
@@ -1389,7 +1411,7 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
         `tag=0x${BigInt(codeMarkerAfter.tag).toString(16)} ` +
         `entryHex=${codeMarkerAfter.entryHex} tlbValid=${codeMarkerAfter.valid}`);
     }
-    if (parsed.ok && statusOut !== 0n) {
+    if (parsed.ok && statusOut !== 0n && statusCheck === 0) {
       const statusWrite = kernelExport('kwfex_gva_store_u32_v1',
         [cpu, statusOut, status >>> 0]) | 0;
       if (statusWrite !== 0) {
@@ -1445,6 +1467,19 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
         'FT_Set_Pixel_Sizes must not load or render a glyph');
       assert(rawWriteByteDelta > 0, 'FT_Set_Pixel_Sizes did not publish the size');
       m2FreeTypeCounters.sizeUpdates++;
+    }
+    if (bitmap) {
+      assert.equal(entry.body.exports.m2r_glyph_call_count(14) - beforeBitmap, status === 0 ? 1 : 0);
+      assert.equal(rawWriteByteDelta, status === 0 ? parsed.arenaCap : 0);
+      if (status === 0) {
+        m2FreeTypeCounters.outlineBitmaps++;
+        m2FreeTypeCounters.outlineBitmapBytes += rawWriteByteDelta;
+      }
+    }
+    if (info && status === 0) {
+      assert.equal(entry.body.exports.m2r_glyph_call_count(15) - beforeInfoQuery, 1);
+      assert.equal(rawWriteByteDelta, 16);
+      m2FreeTypeCounters.libraryInfoQueries++;
     }
     if (beforeTables !== null && status === 0) {
       assert.equal(entry.body.exports.m2r_glyph_call_count(13) - beforeTables, 1);
