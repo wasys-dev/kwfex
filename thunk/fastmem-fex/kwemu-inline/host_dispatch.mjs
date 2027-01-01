@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  'bcfc3be145fb3e42930cab1f6f96cb798f110efdae4d713021dfe3c1b3cb138c';
+  'b8f342990327c7d21a135e1a548c0e8a89e8c4d6fb810475e4bb5d311e93b5db';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',
@@ -1326,7 +1326,7 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu, cookie, initializing) {
     'm2r_publish_full_x86_glyph', 'm2r_get_kerning', 'm2r_done_library',
     'm2r_publish_new_x86_face', 'm2r_publish_render_char', 'm2r_publish_render_glyph',
     'm2r_publish_outline_char_flags', 'm2r_publish_outline_glyph_flags',
-    'm2r_publish_outline_char', 'm2r_publish_outline_glyph', 'm2r_render_current_slot', 'm2r_charmap_page',
+    'm2r_publish_outline_char', 'm2r_publish_outline_glyph', 'm2r_render_current_slot', 'm2r_render_current_slot_mode', 'm2r_charmap_page',
     'm2r_change_charmap', 'm2r_load_sfnt_table', 'm2r_sfnt_table_info', 'm2r_sfnt_name',
     'm2r_sfnt_tables', 'm2r_outline_bitmap', 'm2r_library_info',
     'm2r_set_library_property', 'm2r_get_tt_version', 'm2r_winfnt_header',

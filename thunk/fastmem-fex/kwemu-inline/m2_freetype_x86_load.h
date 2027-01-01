@@ -14,8 +14,12 @@
 /* Only these flags can be carried by the outline operations. */
 static inline int m2_ft_outline_flags(FT_Int32 flags)
 {
+	const FT_Render_Mode target = FT_LOAD_TARGET_MODE(flags);
+	if (target != FT_RENDER_MODE_NORMAL && target != FT_RENDER_MODE_MONO &&
+	    target != FT_RENDER_MODE_LCD && target != FT_RENDER_MODE_LCD_V)
+		return 0;
 	return (flags & ~(FT_Int32)(FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING |
-				    FT_LOAD_NO_AUTOHINT | FT_LOAD_TARGET_MONO |
+				    FT_LOAD_NO_AUTOHINT | 0x000f0000L |
 				    FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH | FT_LOAD_PEDANTIC |
 				    FT_LOAD_VERTICAL_LAYOUT)) == 0;
 }

@@ -42,11 +42,11 @@ jobs:
       C1_GENERIC_ARTIFACT_ID: '18358149315'
       C1_GENERIC_ARTIFACT_NAME: 'guestva-marked-frontend-616258ab70e414c0a48c55a4c000926a2d64cdec'
       C1_GENERIC_ARTIFACT_DIGEST: 'sha256:990ac93e45f69bcc25bafbc326daf23deec96d41ee5d3c68dc86b009b736146b'
-      M2_RUN_PIN: '53196789083'
-      M2_HEAD_PIN: '4c68b8baa6cfcce16967badffdfbd3a554c26ac6'
-      M2_ARTIFACT_ID: '18424607853'
-      M2_ARTIFACT_NAME: 'kwfex-z3-m2-freetype-live-bundle-3e0540947e2a04b4f7928c53f803a8c53e57a218'
-      M2_ARTIFACT_DIGEST: 'sha256:c4fca6a28509692c698fb8d729548a4bd83660a19cfd2986dd9b31607e919788'
+      M2_RUN_PIN: '53206190151'
+      M2_HEAD_PIN: 'a1c16c64c11294c18923a8ffd4fd0a657cc66399'
+      M2_ARTIFACT_ID: '18428675362'
+      M2_ARTIFACT_NAME: 'kwfex-z3-m2-freetype-live-bundle-b5345391d03288ffefed12f0dd7485e2b54f22d6'
+      M2_ARTIFACT_DIGEST: 'sha256:a80abba1d774ed96dca8f9d1597765dc86162c5da411bbd37decc432752a14e3'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -75,7 +75,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: wasys-dev/kwfex
-          ref: 4c68b8baa6cfcce16967badffdfbd3a554c26ac6
+          ref: a1c16c64c11294c18923a8ffd4fd0a657cc66399
           path: vendor/z3-m2-source
           sparse-checkout: thunk/fastmem-fex/inline
           persist-credentials: false
@@ -194,8 +194,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53196789083'
-          name: kwfex-z3-m2-freetype-live-bundle-3e0540947e2a04b4f7928c53f803a8c53e57a218
+          run-id: '53206190151'
+          name: kwfex-z3-m2-freetype-live-bundle-b5345391d03288ffefed12f0dd7485e2b54f22d6
           path: inputs/m2-freetype
       - name: Verify pinned kernels and transformed C/D modules
         timeout-minutes: 4
@@ -233,7 +233,7 @@ jobs:
           test -s inputs/m2-freetype/ft_live_c2_dispatch.mjs
           (cd inputs/m2-freetype && sha256sum -c SHA256SUMS)
           (cd inputs/m2-freetype && sha256sum -c <<'SUMS'
-          bcfc3be145fb3e42930cab1f6f96cb798f110efdae4d713021dfe3c1b3cb138c  m2_ft_real_w64.wasm
+          b8f342990327c7d21a135e1a548c0e8a89e8c4d6fb810475e4bb5d311e93b5db  m2_ft_real_w64.wasm
           SUMS
           )
           cp inputs/stock/kernel32.wasm results/stock-kernel32.wasm
@@ -466,6 +466,9 @@ jobs:
           bash "$ft_dir/build_m2_wine_font.sh" "$ft_root" "$dso" "$RUNNER_TEMP/ft-wine"
           install -m755 "$RUNNER_TEMP/ft-wine/wine-font-client" "$dso/runtime/init"
           package_ft_pair wine
+          bash "$ft_dir/build_m2_wine_subpixel.sh" "$ft_root" "$dso" "$RUNNER_TEMP/ft-wine"
+          install -m755 "$RUNNER_TEMP/ft-wine/wine-subpixel-client" "$dso/runtime/init"
+          package_ft_pair subpixel
           "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
             -c "$ft_dir/m2_freetype_geometry_client.c" -o "$RUNNER_TEMP/geometry_client.o"
           "${cc[@]}" -no-pie "$RUNNER_TEMP"/{geometry_client,file_init}.o -L"$dso/stock" \
@@ -494,6 +497,11 @@ jobs:
           "${cc[@]}" -no-pie "$RUNNER_TEMP"/{advances_client,file_init}.o -L"$dso/stock" \
             -l:libfreetype.so.6 -Wl,-rpath,/lib -o "$dso/runtime/init"
           package_ft_pair advances
+          "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
+            -c "$ft_dir/m2_freetype_lcd_client.c" -o "$RUNNER_TEMP/lcd_client.o"
+          "${cc[@]}" -no-pie "$RUNNER_TEMP"/{lcd_client,file_init}.o -L"$dso/stock" \
+            -l:libfreetype.so.6 -Wl,-rpath,/lib -o "$dso/runtime/init"
+          package_ft_pair lcd
           /usr/bin/python3 "$ft_dir/build_m2_collection.py" "$dso/runtime/Faces.ttc" \
             | tee results/ft-collection-inputs.txt
           "${cc[@]}" -Wall -Wextra -Werror -Dmain=file_client_main \
@@ -1227,16 +1235,16 @@ jobs:
               --kernel "$OUT/up/kernel64.wasm" --cpus 1 --initrd "$RUNNER_TEMP/bench-ft-$image.cpio" \
               --distro none --timeout 210 --append "$cmdline" \
               </dev/null >"$log" 2>&1 || { tail -n 40 "$log"; failed=1; }
-            grep -E 'KWFEX_M2_FREETYPE_BENCH|KWFEX_FT_FILE_LINE|KWFEX_FT_EXAMPLE|KWFEX_FT_OUTLINE|KWFEX_FT_DSO|KWFEX_FT_EXEC|KWFEX_FT_HB|KWFEX_FT_WINE|KWFEX_FT_GEOMETRY|KWFEX_FT_SETTINGS|KWFEX_FT_FLAGS|KWFEX_FT_LOADER|KWFEX_FT_COLLECTION|KWFEX_FT_ADVANCES|KWFEX_FT_SCOPES|KWFEX_FT_INDEX|KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES|kernel exited: halt' "$log" || failed=1
+            grep -E 'KWFEX_M2_FREETYPE_BENCH|KWFEX_FT_FILE_LINE|KWFEX_FT_EXAMPLE|KWFEX_FT_OUTLINE|KWFEX_FT_DSO|KWFEX_FT_EXEC|KWFEX_FT_HB|KWFEX_FT_WINE|KWFEX_FT_GEOMETRY|KWFEX_FT_SETTINGS|KWFEX_FT_FLAGS|KWFEX_FT_LOADER|KWFEX_FT_COLLECTION|KWFEX_FT_ADVANCES|KWFEX_FT_LCD|KWFEX_WINE_SUBPIXEL|KWFEX_FT_SCOPES|KWFEX_FT_INDEX|KWFEX_M2_FREETYPE_HOST_SUMMARY|KWFEX_M2_BENCH_OPEN_FACES|kernel exited: halt' "$log" || failed=1
           }
-          for stem in stock live single single-ba live-ba stock-ba file-stock file-thunk example-stock example-thunk outline-stock outline-thunk exec-stock exec-thunk dso-stock dso-thunk wine-stock wine-thunk geometry-stock geometry-thunk settings-stock settings-thunk flags-stock flags-thunk loader-stock loader-thunk collection-stock collection-thunk scopes-stock scopes-thunk advances-stock advances-thunk advances-window; do
+          for stem in stock live single single-ba live-ba stock-ba file-stock file-thunk example-stock example-thunk outline-stock outline-thunk exec-stock exec-thunk dso-stock dso-thunk wine-stock wine-thunk geometry-stock geometry-thunk settings-stock settings-thunk flags-stock flags-thunk loader-stock loader-thunk collection-stock collection-thunk scopes-stock scopes-thunk advances-stock advances-thunk advances-window lcd-stock lcd-thunk subpixel-stock subpixel-thunk; do
             boot_ft "$stem"
           done
           boot_ft collection-stream
           for provider in stock paged memo probe catalog; do
             boot_ft "index-$provider"
           done
-          for client in bench file example outline dso exec wine geometry settings flags loader collection scopes index advances; do
+          for client in bench file example outline dso exec wine geometry settings flags loader collection scopes index advances lcd subpixel; do
             report="$client"
             if [[ "$client" == bench ]]; then report=report; fi
             verifier="$client"
