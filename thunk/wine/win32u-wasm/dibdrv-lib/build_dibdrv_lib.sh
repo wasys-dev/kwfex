@@ -190,6 +190,87 @@ wasm-objdump -x "$OUT_DIR/$WASM_NAME" > "$OUT_DIR/dibdrv_objdump.txt"
 echo "=== DIBDRV WASM IMPORTS ==="
 awk '/^Import\[/{f=1} f{print} /^Function\[/{f=0}' "$OUT_DIR/dibdrv_objdump.txt" || true
 
+# Build full upstream `primitive_funcs` vtable component (all 8 tables: 8888, 32, 24, 555, 16, 8, 4, 1) — ZERO imports!
+FULL_PRIMS_WASM_NAME="${WASM_NAME%.wasm}_full_prims.wasm"
+"$CLANG" --target=wasm32-unknown-unknown -std=gnu11 -O2 -ferror-limit=30 \
+  -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D__wasi__ \
+  -ffunction-sections -fdata-sections \
+  -mno-bulk-memory -mno-simd128 -mno-atomics \
+  "${INC_FLAGS[@]}" -I"$SCRIPT_DIR/.." "${ADAPTER_EXTRA[@]}" \
+  -c "$SCRIPT_DIR/dibdrv_full_prims_adapter.c" -o "$OUT_DIR/obj/dibdrv_full_prims_adapter.o"
+"$WASM_LD" --no-entry --gc-sections --export-memory \
+  -z stack-size=65536 --initial-memory=2621440 \
+  --export=kwfex_dib_src_ptr \
+  --export=kwfex_dib_dst_ptr \
+  --export=kwfex_dib_rects_ptr \
+  --export=kwfex_dib_req_ptr \
+  --export=kwfex_dib_rop_out_ptr \
+  --export=kwfex_dib_call_count \
+  --export=kwfex_dib_last_status \
+  --export=kwfex_dib_table_count \
+  --export=kwfex_dib_struct_size \
+  --export=kwfex_dib_funcs_table_ptr \
+  --export=kwfex_dib_funcs_8888_ptr \
+  --export=kwfex_dib_funcs_32_ptr \
+  --export=kwfex_dib_funcs_24_ptr \
+  --export=kwfex_dib_funcs_555_ptr \
+  --export=kwfex_dib_funcs_16_ptr \
+  --export=kwfex_dib_funcs_8_ptr \
+  --export=kwfex_dib_funcs_4_ptr \
+  --export=kwfex_dib_funcs_1_ptr \
+  --export=kwfex_dib_fp_solid_rects \
+  --export=kwfex_dib_fp_copy_rect \
+  --export=kwfex_dib_fp_blend_rects \
+  --export=kwfex_dib_fp_get_rop_codes \
+  --export=kwfex_dib_fp_get_default_color_table \
+  "$OUT_DIR/obj/dibdrv_full_prims_adapter.o" "$OUT_DIR/$ARCHIVE_NAME" \
+  -o "$OUT_DIR/$FULL_PRIMS_WASM_NAME"
+wasm-validate "$OUT_DIR/$FULL_PRIMS_WASM_NAME"
+wasm-objdump -x "$OUT_DIR/$FULL_PRIMS_WASM_NAME" > "$OUT_DIR/dibdrv_full_prims_objdump.txt"
+
+# Audit --gc-sections retained vs dropped functions + exact dibdrv.h primitive_funcs members + dc.c deps!
+python3 - "$OUT_DIR" "$WINE_SRC_DIR" "$WASM_NAME" "$FULL_PRIMS_WASM_NAME" <<'PY'
+import json, pathlib, re, sys
+out_dir, wine_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+def parse_objdump(p):
+    txt = p.read_text()
+    imps, funcs = [], []
+    in_i = in_c = False
+    for line in txt.splitlines():
+        if line.startswith("Import["): in_i = True; continue
+        if in_i:
+            if line.startswith(" - "): imps.append(line[3:].strip())
+            elif line and not line.startswith(" "): in_i = False
+        if line.startswith("Code["): in_c = True; continue
+        if in_c:
+            if line.startswith(" - func["):
+                m = re.search(r"<([^>]+)>", line)
+                funcs.append(m.group(1) if m else line.strip())
+            elif line and not line.startswith(" "): in_c = False
+    return imps, funcs
+d_imps, d_funcs = parse_objdump(out_dir / "dibdrv_objdump.txt")
+f_imps, f_funcs = parse_objdump(out_dir / "dibdrv_full_prims_objdump.txt")
+assert len(f_imps) == 0, f"full_prims.wasm must have 0 imports, got {f_imps}"
+prim_globals = [l.split()[-1] for l in (out_dir / "obj/primitives.globals.txt").read_text().splitlines() if l.strip()]
+dc_undefs = [l.split()[-1] for l in (out_dir / "obj/dc.undef.txt").read_text().splitlines() if l.strip()]
+dibdrv_h = (wine_dir / "dlls/win32u/dibdrv/dibdrv.h").read_text()
+m_pf = re.search(r"typedef struct\s*\{([^}]+)\}\s*primitive_funcs\s*;", dibdrv_h, re.S)
+pf_fields = [l.strip() for l in m_pf.group(1).splitlines() if l.strip() and not l.strip().startswith("/*")] if m_pf else []
+audit = {
+    "schema": "kwfex.dibdrv-gc-audit.v1",
+    "demo_wasm": {"file": sys.argv[3], "bytes": (out_dir / sys.argv[3]).stat().st_size, "retained_funcs": len(d_funcs), "imports": len(d_imps)},
+    "full_prims_wasm": {"file": sys.argv[4], "bytes": (out_dir / sys.argv[4]).stat().st_size, "retained_funcs": len(f_funcs), "imports": len(f_imps)},
+    "retained_delta": len(f_funcs) - len(d_funcs),
+    "primitives_globals": prim_globals,
+    "primitive_funcs_fields": pf_fields,
+    "dc_undef_count": len(dc_undefs),
+    "dc_undefs": dc_undefs,
+    "added_in_full_prims": sorted(set(f_funcs) - set(d_funcs)),
+}
+(out_dir / "dibdrv-gc-audit.json").write_text(json.dumps(audit, indent=2) + "\n")
+print(f"DIBDRV_GC_AUDIT demo_funcs={len(d_funcs)} full_prims_funcs={len(f_funcs)} delta=+{len(f_funcs)-len(d_funcs)} demo_bytes={audit['demo_wasm']['bytes']} full_prims_bytes={audit['full_prims_wasm']['bytes']} imports={len(f_imps)} pf_fields={len(pf_fields)} dc_undefs={len(dc_undefs)}")
+PY
+
 # Write truthful multi-TU report JSON.
 python3 - "$OUT_DIR" "$WINE_COMMIT" "$WINNT_ORIG_SHA" "$WINNT_PATCHED_SHA" "$ARCHIVE_NAME" "$WASM_NAME" <<'PY'
 import json, pathlib, re, sys

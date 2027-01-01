@@ -366,6 +366,10 @@ jobs:
             "$OUT/kwfex_wine_win32u_dibdrv.wasm" \
             "$RUNNER_TEMP/dibdrv_oracle_clang" \
             "$OUT/dibdrv-parity-clang.json"
+          node "$SRC/dibdrv-lib/test_dibdrv_full_prims_parity.mjs" \
+            "$OUT/kwfex_wine_win32u_dibdrv_full_prims.wasm" \
+            "$RUNNER_TEMP/dibdrv_oracle_gcc" \
+            "$OUT/dibdrv-full-prims-parity.json"
 
           cp "$WINE/COPYING.LIB" "$OUT/license/WINE-COPYING.LIB"
           cp "$SRC/dibdrv-lib/build_dibdrv_lib.sh" "$SRC/dibdrv-lib/dibdrv_wasm_adapter.c" \
@@ -503,6 +507,10 @@ jobs:
             "$RUNNER_TEMP/ge_dibdrv_oracle_clang" \
             "$OUT/ge-dibdrv-parity-clang.json" \
             "$WINE_COMMIT"
+          node "$SRC/dibdrv-lib/test_dibdrv_full_prims_parity.mjs" \
+            "$OUT/kwfex_ge_proton11_20_win32u_dibdrv_full_prims.wasm" \
+            "$RUNNER_TEMP/ge_dibdrv_oracle_gcc" \
+            "$OUT/ge-dibdrv-full-prims-parity.json"
 
           # Confirm browser ES loaders remain clean
           ! grep -qE 'from "node:|require\(|spawnSync|child_process' \
