@@ -41,6 +41,26 @@ run_arm() {
     "$out/$arm.log"
 }
 failed=0
+case ${KWFEX_FONT_CLEARTYPE:-0} in
+  0|1) ;;
+  *) echo 'KWFEX_FONT_CLEARTYPE must be 0 or 1' >&2; exit 1 ;;
+esac
+if [[ ${KWFEX_FONT_CLEARTYPE:-0} == 1 ]]; then
+  if [[ ${KWFEX_WINE_GDI_TIMING:-0} == 1 || ${KWFEX_FONT_INDICES:-0} == 1 || ${KWFEX_FONT_COMPOSITE:-0} == 1 ]]; then
+    echo 'cleartype, timing, indices and composite experiments must run separately' >&2
+    exit 1
+  fi
+  # Preserve failed runs and their VM diagnostics rather than mixing results.
+  mkdir -p results
+  mkdir results/cleartype || { echo 'results/cleartype already exists; use a fresh output directory' >&2; exit 1; }
+  for arm in stock thunk; do
+    run_arm "$arm" results/cleartype 0 || failed=1
+  done
+  if ! node "$tools/verify_wine_font.mjs" results/cleartype/stock.log results/cleartype/thunk.log --cleartype | tee results/cleartype/report.json; then
+    failed=1
+  fi
+  exit "$failed"
+fi
 if [[ ${KWFEX_FONT_INDICES:-0} == 1 ]]; then
   if [[ ${KWFEX_FONT_COMPOSITE:-0} == 1 ]]; then
     echo 'indices and composite experiments must run separately' >&2

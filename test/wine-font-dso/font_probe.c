@@ -57,6 +57,7 @@ static uint64_t hash_u32(uint64_t hash, uint32_t value)
 #include "font_dib.h"
 #include "font_indices.h"
 #include "font_layout.h"
+#include "font_cleartype.h"
 
 #define FAIL(stage) do { error_stage(stage); goto cleanup; } while (0)
 #define FAIL_API(stage, api) do { DWORD e = GetLastError(); error_api(stage, api, e); goto cleanup; } while (0)
@@ -66,7 +67,8 @@ int main(int argc, char **argv)
 	const int composite = argc == 2 && !strcmp(argv[1], "--composite");
 	const int timing = argc == 2 && !strcmp(argv[1], "--bench");
 	const int scan = argc == 2 && !strcmp(argv[1], "--indices");
-	if (argc != 1 && !timing && !composite && !scan) return 2;
+	const int cleartype = argc == 2 && !strcmp(argv[1], "--cleartype");
+	if (argc != 1 && !timing && !composite && !scan && !cleartype) return 2;
 	HANDLE file = INVALID_HANDLE_VALUE, resource = NULL;
 	HDC dc = NULL;
 	HFONT font = NULL;
@@ -86,6 +88,8 @@ int main(int argc, char **argv)
 	uint64_t mixed_hash = 0, mixed_ns[INDEX_ROUNDS] = {0};
 	uint64_t layout_hash = 0, layout_ns[INDEX_ROUNDS] = {0};
 	unsigned layout_ink = 0, layout_height = 0;
+	uint64_t ct_hash = 0;
+	unsigned ct_ink = 0, ct_color = 0;
 	unsigned missing = 0;
 	uint64_t hash = UINT64_C(14695981039346656037);
 	int rc = 1;
@@ -174,6 +178,8 @@ int main(int argc, char **argv)
 	                              composite ? &blend_hash : NULL, composite ? &blend_ink : NULL,
 	                              composite ? composite_ns : NULL))
 		FAIL("dib_text");
+	if (cleartype && !measure_gdi_cleartype(dc, &ct_hash, &ct_ink, &ct_color))
+		FAIL("cleartype");
 	/* Keep this separate from the per-character timings above. */
 	if (scan && !measure_gdi_layout(dc, &layout_hash, &layout_ink, &layout_height, layout_ns))
 		FAIL("draw_text_layout");
@@ -196,6 +202,8 @@ cleanup:
 		printf("KWFEX_WINE_FONT_PE {\"glyphs\":%u,\"ink\":%u,\"pixelHash\":\"%016" PRIx64 "\","
 		       "\"face\":\"DejaVu Sans\"", glyphs, ink, hash);
 		if (!timing) printf(",\"dibInk\":%u,\"dibHash\":\"%016" PRIx64 "\"", dib_ink, dib_hash);
+		if (cleartype)
+			printf(",\"ctHash\":\"%016" PRIx64 "\",\"ctInk\":%u,\"ctColor\":%u", ct_hash, ct_ink, ct_color);
 		if (scan) {
 			printf(",\"missing\":%u,\"indexHash\":\"%016" PRIx64 "\",\"indexNs\":[",
 			       missing, index_hash);

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
-// Usage: node verify_wine_font.mjs STOCK_LOG THUNK_LOG
+// Usage: node verify_wine_font.mjs STOCK_LOG THUNK_LOG [--timing|--cleartype]
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-assert(process.argv.length === 4 || (process.argv.length === 5 && process.argv[4] === '--timing'),
-  'usage: node verify_wine_font.mjs STOCK_LOG THUNK_LOG [--timing]');
+assert(process.argv.length === 4 || (process.argv.length === 5 && ['--timing', '--cleartype'].includes(process.argv[4])),
+  'usage: node verify_wine_font.mjs STOCK_LOG THUNK_LOG [--timing|--cleartype]');
 const timing = process.argv[4] === '--timing';
+const cleartype = process.argv[4] === '--cleartype';
 const summaryMarker = 'KWFEX_M2_FREETYPE_HOST_SUMMARY';
 const openMarker = 'KWFEX_M2_BENCH_OPEN_FACES';
 
@@ -30,6 +31,12 @@ function readArm(path, arm) {
   assert(Number.isSafeInteger(image.ink) && image.ink > 0, arm + ' ink');
   assert.match(image.pixelHash, /^[a-f0-9]{16}$/, arm + ' pixels');
   assert.equal(image.face, 'DejaVu Sans', arm + ' face');
+  if (cleartype) {
+    assert.match(image.ctHash, /^[a-f0-9]{16}$/, arm + ' ClearType pixels');
+    assert(Number.isSafeInteger(image.ctInk) && image.ctInk > 0, arm + ' ClearType ink');
+    assert(Number.isSafeInteger(image.ctColor) && image.ctColor > 0 && image.ctColor <= image.ctInk,
+      arm + ' ClearType color coverage');
+  }
   if (timing) {
     assert.equal(image.dibHash, undefined, 'DIB drawing must stay outside timed runs');
     assert.equal(image.dibInk, undefined);
@@ -111,7 +118,12 @@ assert(h.libraryCreates > 0 && h.libraryReleases <= h.libraryCreates && h.unload
 assert(openFaces <= h.unloadedViews, 'more open faces than published views');
 assert(h.outlineChars + h.outlineGlyphs >= thunk.image.glyphs && h.outlineBitmaps >= thunk.image.glyphs &&
   h.outlineBitmapBytes > 0 && h.outlineStagedReadBytes > 0, 'missing outline load or bitmap');
-assert.deepEqual([h.renderedChars, h.renderedGlyphs, h.slotRenders], [0, 0, 0], 'unexpected render fallback');
+assert.deepEqual([h.renderedChars, h.renderedGlyphs], [0, 0], 'unexpected render fallback');
+if (cleartype) {
+  assert(Number.isSafeInteger(h.slotLcdRenders) && h.slotLcdRenders > 0 &&
+    Number.isSafeInteger(h.slotLcdVRenders) && h.slotLcdVRenders >= 0 && h.slotRenders > 0 &&
+    h.slotLcdRenders + h.slotLcdVRenders === h.slotRenders, 'invalid ClearType slot renders');
+} else assert.equal(h.slotRenders, 0, 'unexpected slot render fallback');
 assert.equal(h.scopedResidents, h.residentInstanceCreates, 'process scoped residents');
 assert(h.residentInstanceCreates >= h.scopedAddressSpaces && h.scopedAddressSpaces >= 1,
   'invalid process scoped address spaces');
@@ -137,6 +149,7 @@ assert.equal(h.shutdownFaces, openFaces, 'VM shutdown must release all remaining
 assert.equal(h.shutdownLibraries, openLibraries, 'VM shutdown must release all remaining libraries');
 assert.equal(h.shutdownFailures, 0, 'VM shutdown failures');
 console.log(JSON.stringify({ scope: 'Wine FreeType DSO', parity: true, image: thunk.image,
+  ...(cleartype ? { cleartype: { slotRenders: h.slotRenders, lcd: h.slotLcdRenders, lcdV: h.slotLcdVRenders } } : {}),
   resources: {
     preShutdown: { clean: preShutdownClean, openFaces, openLibraries, activeResidents },
     residents: { created: h.residentInstanceCreates, reused: h.residentInstanceReuses,

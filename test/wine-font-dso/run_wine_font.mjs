@@ -32,6 +32,11 @@ if (!["", "0", "1"].includes(compositeOption)) throw new Error("KWFEX_FONT_COMPO
 const indicesOption = process.env.KWFEX_FONT_INDICES ?? "";
 if (!["", "0", "1"].includes(indicesOption)) throw new Error("KWFEX_FONT_INDICES must be 0 or 1");
 const indices = indicesOption === "1";
+const cleartypeOption = process.env.KWFEX_FONT_CLEARTYPE ?? "";
+if (!["", "0", "1"].includes(cleartypeOption)) throw new Error("KWFEX_FONT_CLEARTYPE must be 0 or 1");
+const cleartype = cleartypeOption === "1";
+if (cleartype && (timing || indices || compositeOption === "1"))
+  throw new Error("KWFEX_FONT_CLEARTYPE cannot be combined with timing, indices or composite mode");
 if (indices && (timing || compositeOption === "1"))
   throw new Error("KWFEX_FONT_INDICES cannot be combined with timing or composite mode");
 const variant = options.get("variant");
@@ -123,7 +128,7 @@ function capture() {
     if (/KWFEX_M2_FREETYPE_(?:SCOPE_ERROR|UNLOAD_ERROR|TRANSFORM_ERROR|FAIL)/.test(line)) {
       dsoError = true;
       remember(stages);
-    } else if (/KWFEX_WINE_(?:FONT_PE_ERROR|GDI_TIMING_ERROR)/.test(diagnostic)) remember(stages);
+    } else if (/KWFEX_WINE_(?:FONT_PE_ERROR|GDI_TIMING_ERROR|CLEARTYPE_ERROR)/.test(diagnostic)) remember(stages);
     else if (/(?:^|:)err:font:|warn:font:.*(?:fail|cannot|could not|not found|missing|invalid)|wine:.*(?:font|freetype)|Wine cannot find.*FreeType|KWFEX_WINE_FONT_DSO_NOT_LOADED|KWFEX_M2_FREETYPE_(?:FAIL|\w*ERROR)/i.test(diagnostic))
       remember(fontErrors);
   }
@@ -224,12 +229,20 @@ try {
     "cp /mnt/ft/libfreetype.so.6 \"$d/libfreetype.so.6\"",
     "test \"$(sha256sum \"$d/libfreetype.so.6\" | cut -d' ' -f1)\" = " + dsoHash,
     "if [ -d \"$HOME/.kw-wine/wow64\" ] && [ ! -e \"$WINEPREFIX\" ]; then cp -a \"$HOME/.kw-wine/wow64\" \"$WINEPREFIX\"; fi",
+    // Wine defaults to grayscale even with CLEARTYPE_QUALITY when the
+    // prefix has no display orientation. Set RGB on each disposable copy,
+    // before starting the application with the selected FreeType provider.
+    ...(cleartype ? [
+      "WINEDEBUG=-all wine reg add 'HKCU\\Control Panel\\Desktop' /v FontSmoothingOrientation /t REG_DWORD /d 1 /f",
+      "wineserver -k >/dev/null 2>&1 || true",
+      "wineserver -w",
+    ] : []),
     /* Scope the loader settings to Wine. The loader trace proves the chosen
      * DSO was actually loaded, rather than silently using a system copy. */
     "if env KWFEX_FT_SCOPED=1 LD_LIBRARY_PATH=\"$d\" LD_DEBUG=files LD_DEBUG_OUTPUT=\"$d/loader\" WINEDEBUG=" +
-      (timing || composite || indices ? "-all" : "+font") +
+      (timing || composite || indices || cleartype ? "-all" : "+font") +
       (composite && arm === "thunk" ? " KWFEX_WINE_DIB_VTABLE_THUNK=1 KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/kwfex-wine-font-composite/provider.so KWFEX_WINE_KPF1_TWO_STRIDES=1" : "") +
-      " wine /mnt/ft/font_probe.exe" + (timing ? " --bench" : composite ? " --composite" : indices ? " --indices" : "") +
+      " wine /mnt/ft/font_probe.exe" + (timing ? " --bench" : composite ? " --composite" : indices ? " --indices" : cleartype ? " --cleartype" : "") +
       "; then rc=0; else rc=$?; fi",
     "wineserver -k >/dev/null 2>&1 || true",
     "shopt -s nullglob",
@@ -296,6 +309,10 @@ try {
   if (composite && (!/^[a-f0-9]{16}$/.test(json.blendHash ?? "") ||
       !Number.isSafeInteger(json.blendInk) || json.blendInk <= 0))
     fail("missing or invalid composite blend result");
+  if (cleartype && (!/^[a-f0-9]{16}$/.test(json.ctHash ?? "") ||
+      !Number.isSafeInteger(json.ctInk) || json.ctInk <= 0 ||
+      !Number.isSafeInteger(json.ctColor) || json.ctColor <= 0))
+    fail("missing or invalid ClearType result");
   if (indices && (!/^[a-f0-9]{16}$/.test(json.indexHash ?? "") ||
       !/^[a-f0-9]{16}$/.test(json.mixedHash ?? "") || !/^[a-f0-9]{16}$/.test(json.layoutHash ?? "") ||
       !Number.isSafeInteger(json.missing) || json.missing < 0 ||
