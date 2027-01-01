@@ -41,6 +41,9 @@ export const KWFEX_FT_OP = Object.freeze({
   RENDER_GLYPH: 14,
   SET_CHAR_SIZE: 15,
   SET_TRANSFORM: 16,
+  LOAD_OUTLINE_CHAR: 17,
+  LOAD_OUTLINE_GLYPH: 18,
+  RENDER_CURRENT_SLOT: 19,
 });
 
 export function parseKft1Request(buf) {
@@ -54,7 +57,7 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 16) {
+  if (op < 1 || op > 19) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   if (op === KWFEX_FT_OP.GET_KERNING && dv.getUint32(20, true) !== 0) {
@@ -67,6 +70,10 @@ export function parseKft1Request(buf) {
   if ((op === KWFEX_FT_OP.SET_CHAR_SIZE || op === KWFEX_FT_OP.SET_TRANSFORM) &&
       dv.getUint32(20, true) !== 0) {
     return { ok: false, preAccept: true, code: 1, reason: "reserved_setter_flags" };
+  }
+  if ((op === KWFEX_FT_OP.LOAD_OUTLINE_CHAR || op === KWFEX_FT_OP.LOAD_OUTLINE_GLYPH ||
+       op === KWFEX_FT_OP.RENDER_CURRENT_SLOT) && dv.getUint32(20, true) !== 0) {
+    return { ok: false, preAccept: true, code: 1, reason: "reserved_outline_flags" };
   }
   return {
     ok: true,
@@ -186,6 +193,21 @@ export function createFtLiveDispatch(exports) {
         case KWFEX_FT_OP.SET_TRANSFORM:
           /* These six words are signed matrix/delta values, not pointers. */
           rc = exports.m2r_set_transform(p.faceHandle, ...p.transform);
+          break;
+        case KWFEX_FT_OP.LOAD_OUTLINE_CHAR:
+          /* Publish the unrendered FT_LOAD_DEFAULT outline by character. */
+          rc = exports.m2r_publish_outline_char(
+            p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          break;
+        case KWFEX_FT_OP.LOAD_OUTLINE_GLYPH:
+          /* charCode carries a glyph index. */
+          rc = exports.m2r_publish_outline_glyph(
+            p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
+          break;
+        case KWFEX_FT_OP.RENDER_CURRENT_SLOT:
+          /* charCode is the expected index of the published outline. */
+          rc = exports.m2r_render_current_slot(
+            p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
           break;
       }
       if (rc < 0) stats.postAcceptFaults++;

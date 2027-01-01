@@ -1723,6 +1723,84 @@ if (w64Path) {
        restored.readInt32LE(left) === loaded.readInt32LE(left) && restored.readInt32LE(top) === loaded.readInt32LE(top) &&
        Buffer.from(readFn(restoredBitmap, nativeA.bitmap.rows * Math.abs(nativeA.bitmap.pitch))).equals(charPixels) &&
        checkMaps(), "wasm64 identity restores the original glyph and charmap graph");
+
+    /* Outline loads publish geometry without rendering. The subsequent render
+     * must use that exact slot once, and match the single-call op 13 bitmap. */
+    const nativeG = oracle.glyphs.find(g => g.code === 103);
+    const outlineReq = (op, code, flags = 0) => renderReq(op, code, flags);
+    const checkOutline = (glyph, label) => {
+      const s = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec));
+      const ol = abi.off_slot_outline;
+      const nPts = s.readInt16LE(ol + abi.off_outline_n_points), nCnt = s.readInt16LE(ol + abi.off_outline_n_contours);
+      const pts = s.readBigUInt64LE(ol + abi.off_outline_points), tags = s.readBigUInt64LE(ol + abi.off_outline_tags);
+      const cnts = s.readBigUInt64LE(ol + abi.off_outline_contours);
+      const inFresh = (va, len) => va >= freshArena && va + BigInt(len) <= freshArena + 65536n;
+      ok(readWord(VA_C + 768n) === freshFace && readWord(VA_C + 776n) === freshSlot &&
+         s.readBigUInt64LE(abi.off_slot_face) === freshFace && s.readUInt32LE(abi.off_slot_glyph_index) === glyph.glyph_index &&
+         s.readUInt32LE(abi.off_slot_format) === 0x6f75746c &&
+         s.readBigUInt64LE(bm + abi.off_bitmap_buffer) === 0n &&
+         s.readUInt32LE(bm + abi.off_bitmap_rows) === glyph.bitmap.rows && s.readUInt32LE(bm + abi.off_bitmap_width) === glyph.bitmap.width &&
+         nPts > 0 && nCnt > 0 && nPts === glyph.outline.n_points && nCnt === glyph.outline.n_contours &&
+         s.readInt32LE(ol + abi.off_outline_flags) === glyph.outline.flags &&
+         inFresh(pts, nPts * 16) && inFresh(tags, nPts) && inFresh(cnts, nCnt * 2),
+        `${label} publishes an unrendered outline in the stable slot`);
+      ok(fnv1a32(2166136261, readFn(pts, nPts * 16)) === glyph.outline.points_fnv32 &&
+         fnv1a32(2166136261, readFn(tags, nPts)) === glyph.outline.tags_fnv32 &&
+         fnv1a32(2166136261, readFn(cnts, nCnt * 2)) === glyph.outline.contours_fnv32 && checkMaps(),
+        `${label} outline geometry matches native`);
+      verifyFullScalars(readFn, oracle, freshFace, freshSlot, glyph, label);
+    };
+    const beforeOutlineFlags = calls(), outlineFlagWrites = w64Writes;
+    const beforeOutlineArena = Buffer.from(readFn(freshArena, 65536));
+    const beforeOutlineDispatches = dispatch.stats.dispatched;
+    for (const op of [KWFEX_FT_OP.LOAD_OUTLINE_CHAR, KWFEX_FT_OP.LOAD_OUTLINE_GLYPH, KWFEX_FT_OP.RENDER_CURRENT_SLOT]) {
+      const result = dispatch.dispatch(outlineReq(op, nativeA.glyph_index, 1));
+      ok(!result.accepted && result.status === 1, `wasm64 outline op ${op} rejects flags`);
+    }
+    ok(dispatch.stats.dispatched === beforeOutlineDispatches && w64Writes === outlineFlagWrites &&
+       calls().every((n, i) => n === beforeOutlineFlags[i]) &&
+       Buffer.from(readFn(freshArena, 65536)).equals(beforeOutlineArena),
+      "wasm64 rejected outline flags have no effects");
+    const loadOutline = (op, code, delta, glyph) => {
+      const before = calls();
+      const result = dispatch.dispatch(outlineReq(op, code));
+      ok(result.accepted && result.status === 0 && calls().every((n, i) => n - before[i] === delta[i]),
+        `wasm64 outline op ${op} loads once without rendering`);
+      checkOutline(glyph, `wasm64 outline op ${op}`);
+    };
+    const rejectCurrent = (index, label) => {
+      const before = calls(), writes = w64Writes, arena = Buffer.from(readFn(freshArena, 65536));
+      const outputs = Buffer.from(readFn(VA_C + 768n, 16));
+      const result = dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CURRENT_SLOT, index));
+      ok(result.accepted && result.status < 0 && calls().every((n, i) => n === before[i]) && w64Writes === writes &&
+         Buffer.from(readFn(freshArena, 65536)).equals(arena) && Buffer.from(readFn(VA_C + 768n, 16)).equals(outputs),
+        `wasm64 ${label} rejects without rendering or writing`);
+    };
+    ok(nativeG && nativeG.glyph_index !== nativeA.glyph_index, "wasm64 outline uses distinct glyph indices");
+    loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [0, 1, 0, 0, 0, 0], nativeA);
+    rejectCurrent(nativeG.glyph_index, "wrong glyph index");
+    loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_GLYPH, nativeA.glyph_index, [1, 0, 0, 0, 1, 0], nativeA);
+    const beforeCurrent = calls();
+    ok(dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CURRENT_SLOT, nativeA.glyph_index)).status === 0 &&
+       calls().every((n, i) => n - beforeCurrent[i] === [0, 0, 1, 0, 0, 0][i]) &&
+       readWord(VA_C + 768n) === freshFace && readWord(VA_C + 776n) === freshSlot && checkMaps(),
+      "wasm64 current slot renders once without reloading");
+    const current = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec));
+    const currentBitmap = current.readBigUInt64LE(bm + abi.off_bitmap_buffer);
+    ok(current.readUInt32LE(abi.off_slot_format) === restored.readUInt32LE(abi.off_slot_format) &&
+       current.subarray(abi.off_slot_metrics, abi.off_slot_metrics + 64).equals(restored.subarray(abi.off_slot_metrics, abi.off_slot_metrics + 64)) &&
+       current.subarray(abi.off_slot_advance, abi.off_slot_advance + 16).equals(restored.subarray(abi.off_slot_advance, abi.off_slot_advance + 16)) &&
+       current.readUInt32LE(bm + abi.off_bitmap_width) === nativeA.bitmap.width &&
+       current.readUInt32LE(bm + abi.off_bitmap_rows) === nativeA.bitmap.rows &&
+       current.readInt32LE(bm + abi.off_bitmap_pitch) === nativeA.bitmap.pitch &&
+       current.readInt32LE(abi.off_slot_bitmap_left) === nativeA.bitmap.bitmap_left &&
+       current.readInt32LE(abi.off_slot_bitmap_top) === nativeA.bitmap.bitmap_top &&
+       Buffer.from(readFn(currentBitmap, nativeA.bitmap.rows * Math.abs(nativeA.bitmap.pitch))).equals(charPixels),
+      "wasm64 current slot matches op 13 rendering");
+    rejectCurrent(nativeA.glyph_index, "consumed slot");
+    loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [1, 1, 0, 0, 0, 0], nativeA);
+    ok(dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CHAR, 65)).status === 0, "wasm64 replace outline with op 13");
+    rejectCurrent(nativeA.glyph_index, "replaced slot");
     const beforeEmptyRetry = calls(), emptyRetryWrites = w64Writes;
     const loadedArena = Buffer.from(readFn(freshArena, 65536));
     ok(w64Ex.m2r_publish_new_x86_face(freshH, freshArena, 65536, VA_C + 768n, VA_C + 776n) < 0 &&

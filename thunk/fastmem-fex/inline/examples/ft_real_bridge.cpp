@@ -145,6 +145,17 @@ struct ft_priv_face_wrap_t {
     bool valid;
     bool rendered;
   } pending;
+  /* One use, bound to the private slot and size that produced the public
+   * outline. Guest addresses are logical identities, never write grants. */
+  struct {
+    uint64_t arena_va, face_va, slot_va, generation;
+    uint32_t arena_cap, ppem, glyph_index, outline_bank;
+    FT_Short n_points, n_contours;
+    FT_Int outline_flags;
+    FT_GlyphSlot slot_identity;
+    FT_Size size_identity;
+    bool valid;
+  } outline;
   ft_lmm_arena_ctx_t arenas[KWFEX_FT_MAX_ARENAS];
 };
 static ft_priv_face_wrap_t g_ft_faces[KWFEX_FT_MAX_FACES];
@@ -215,6 +226,7 @@ struct ft_size_result_guard {
 };
 static inline FT_Error pub_load_char(
     ft_priv_face_wrap_t *fw, uint32_t code, FT_Int32 flags = FT_LOAD_NO_BITMAP) {
+  fw->outline.valid = false;
   fw->glyph_started = true;
   ++g_pub_ft_calls[1];
   return FT_Load_Char(fw->face, static_cast<FT_ULong>(code), flags);
@@ -222,6 +234,7 @@ static inline FT_Error pub_load_char(
 #if defined(__wasm64__)
 static inline FT_Error pub_load_glyph(
     ft_priv_face_wrap_t *fw, uint32_t index, FT_Int32 flags = FT_LOAD_NO_BITMAP) {
+  fw->outline.valid = false;
   fw->glyph_started = true;
   ++g_pub_ft_calls[4];
   return FT_Load_Glyph(fw->face, static_cast<FT_UInt>(index), flags);
@@ -242,6 +255,7 @@ extern "C" void m2r_invalidate_pending_glyphs(void) {
   ++g_pending_generation;
   for (uint32_t i = 0u; i < KWFEX_FT_MAX_FACES; ++i) {
     g_ft_faces[i].pending.valid = false;
+    g_ft_faces[i].outline.valid = false;
     forget_size(&g_ft_faces[i]);
   }
 }
@@ -446,7 +460,10 @@ extern "C" int32_t m2r_query_abi_lp64(uint64_t out_va) {
 #endif
 }
 
-enum ft_full_kind { FT_FULL_CHAR, FT_FULL_INDEX, FT_FULL_EMPTY, FT_FULL_RENDER_CHAR, FT_FULL_RENDER_INDEX };
+enum ft_full_kind {
+  FT_FULL_CHAR, FT_FULL_INDEX, FT_FULL_EMPTY, FT_FULL_RENDER_CHAR, FT_FULL_RENDER_INDEX,
+  FT_FULL_OUTLINE_CHAR, FT_FULL_OUTLINE_INDEX, FT_FULL_CURRENT
+};
 
 /* Publish real full-size x86-64 FT_FaceRec + FT_GlyphSlotRec into Linux-MM via
  * the public arena, with EVERY internal pointer strictly zeroed so ZERO
@@ -462,6 +479,8 @@ static int32_t publish_full_x86(
   ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
+  const auto current = fw->outline;
+  fw->outline.valid = false; /* Every attempt consumes the previous outline. */
   /* The empty view must come from a genuinely fresh face. Even a failed
    * glyph load disqualifies it; do not synthesize a clean slot after use. */
   if (kind == FT_FULL_EMPTY &&
@@ -473,27 +492,73 @@ static int32_t publish_full_x86(
   fw->pending.valid = false;
   ft_size_result_guard size_guard(fw);
   const uint64_t generation = g_pending_generation;
-  const bool by_index = kind == FT_FULL_INDEX || kind == FT_FULL_RENDER_INDEX;
+  const bool by_index = kind == FT_FULL_INDEX || kind == FT_FULL_RENDER_INDEX || kind == FT_FULL_OUTLINE_INDEX;
   const bool load_render = kind == FT_FULL_RENDER_CHAR || kind == FT_FULL_RENDER_INDEX;
+  const bool load_outline = kind == FT_FULL_OUTLINE_CHAR || kind == FT_FULL_OUTLINE_INDEX;
+  const bool render_current = kind == FT_FULL_CURRENT;
   if (by_index && (fw->face->num_glyphs <= 0 ||
       static_cast<FT_ULong>(code_or_index) >= static_cast<FT_ULong>(fw->face->num_glyphs)))
     return -50 - static_cast<int32_t>(FT_Err_Invalid_Glyph_Index);
 
-  if (kind != FT_FULL_EMPTY) {
+  if (render_current) {
+    const uint32_t requested_px = !pixel_size && fw->char_size.active ? fw->char_size.ppem : pixel_size;
+    if (!current.valid || current.generation != generation || current.arena_va != lmm_arena_va ||
+        current.arena_cap != lmm_arena_cap || current.ppem != requested_px ||
+        current.glyph_index != code_or_index || current.outline_bank >= 2u ||
+        !size_matches(fw, current.ppem) || fw->face->size != current.size_identity ||
+        fw->face->glyph != current.slot_identity || !fw->face->glyph ||
+        fw->face->glyph->face != fw->face || fw->face->glyph->glyph_index != current.glyph_index ||
+        fw->face->glyph->format != FT_GLYPH_FORMAT_OUTLINE)
+      return -KWFEX_GVA_ST_PROT;
+    const ft_lmm_plan_t existing = lmm_plan(fw, lmm_arena_va, lmm_arena_cap);
+    if (!existing.ctx || existing.ctx->pub_face_va != current.face_va ||
+        existing.ctx->pub_slot_va != current.slot_va || !existing.ctx->pub_size_va ||
+        !full_outputs_disjoint(lmm_arena_va, lmm_arena_cap, out_face_va_slot, out_slot_va_slot))
+      return -KWFEX_GVA_ST_PROT;
+    const ft_outline_buffers_t *bank = &existing.ctx->outlines[current.outline_bank];
+    const FT_Outline *outline = &fw->face->glyph->outline;
+    if (outline->n_points != current.n_points || outline->n_contours != current.n_contours ||
+        outline->flags != current.outline_flags) return -KWFEX_GVA_ST_PROT;
+    const uint32_t np = static_cast<uint32_t>(current.n_points);
+    const uint32_t nc = static_cast<uint32_t>(current.n_contours);
+    if ((np && (!bank->points.va || bank->points.cap < np * sizeof(FT_Vector) ||
+                !bank->tags.va || bank->tags.cap < np)) ||
+        (nc && (!bank->contours.va || bank->contours.cap < nc * 2u)))
+      return -KWFEX_GVA_ST_PROT;
+    const uint32_t family_bytes = cstr_output_bytes(fw->face->family_name ? fw->face->family_name : "", 128u);
+    const uint32_t style_bytes = cstr_output_bytes(fw->face->style_name ? fw->face->style_name : "", 128u);
+    if (!family_bytes || !style_bytes || !existing.ctx->pub_fam_va || !existing.ctx->pub_sty_va)
+      return -KWFEX_GVA_ST_PROT;
+    const ft_output_span_t spans[] = {
+      {current.face_va, sizeof(FT_FaceRec)}, {current.slot_va, sizeof(FT_GlyphSlotRec)},
+      {existing.ctx->pub_size_va, sizeof(FT_SizeRec)},
+      {existing.ctx->pub_fam_va, family_bytes}, {existing.ctx->pub_sty_va, style_bytes},
+      {bank->points.va, np * static_cast<uint32_t>(sizeof(FT_Vector))},
+      {bank->tags.va, np}, {bank->contours.va, nc * 2u},
+      {existing.ctx->pub_charmaps_va, existing.ctx->pub_charmap_count * static_cast<uint32_t>(sizeof(FT_CharMap))},
+      {existing.ctx->pub_charmap_records_va, existing.ctx->pub_charmap_count * static_cast<uint32_t>(sizeof(FT_CharMapRec))},
+      {out_face_va_slot, 8u}, {out_slot_va_slot, 8u}
+    };
+    const int32_t pf = preflight_outputs(spans, sizeof(spans) / sizeof(spans[0]));
+    if (pf != 0) return pf;
+    if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+    const FT_Error ferr = pub_render(fw->face->glyph);
+    if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
+  } else if (kind != FT_FULL_EMPTY) {
     /* A point-sized face retains its fractional scale. The render-load
      * request may name its rounded ppem (or zero for current size), but
      * cannot silently replace it with a pixel size. Use op 7 to override. */
-    if (load_render && fw->char_size.active && pixel_size && pixel_size != fw->char_size.ppem)
+    if ((load_render || load_outline) && fw->char_size.active && pixel_size && pixel_size != fw->char_size.ppem)
       return -KWFEX_GVA_ST_PROT;
-    const uint32_t load_px = load_render && fw->char_size.active ? fw->char_size.ppem : pixel_size;
+    const uint32_t load_px = (load_render || load_outline) && fw->char_size.active ? fw->char_size.ppem : pixel_size;
     FT_Error ferr = pub_set_size(fw, load_px);
     if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
     /* FT_LOAD_RENDER is the standard load flag. It deliberately permits
      * embedded bitmaps; do not add FT_LOAD_NO_BITMAP to this path. */
-    const FT_Int32 flags = load_render ? FT_LOAD_RENDER : FT_LOAD_NO_BITMAP;
+    const FT_Int32 flags = load_outline ? FT_LOAD_DEFAULT : load_render ? FT_LOAD_RENDER : FT_LOAD_NO_BITMAP;
     ferr = by_index ? pub_load_glyph(fw, code_or_index, flags) : pub_load_char(fw, code_or_index, flags);
     if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
-    if (!load_render) {
+    if (!load_render && !load_outline) {
       ferr = pub_render(fw->face->glyph);
       if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
     }
@@ -504,7 +569,13 @@ static int32_t publish_full_x86(
   if (lmm_arena_va & 15u) return -KWFEX_GVA_ST_OVERFLOW;
 
   const FT_GlyphSlot s = fw->face->glyph;
-  if (load_render) {
+  if (load_outline && (!FT_IS_SCALABLE(fw->face) || !s || s->format != FT_GLYPH_FORMAT_OUTLINE ||
+      s->outline.n_points < 0 || s->outline.n_contours < 0 ||
+      s->bitmap.buffer ||
+      (s->outline.n_points && (!s->outline.points || !s->outline.tags)) ||
+      (s->outline.n_contours && !s->outline.contours)))
+    return -50 - static_cast<int32_t>(FT_Err_Invalid_Glyph_Format);
+  if (load_render || render_current) {
     /* The public bitmap contract is 8-bit grayscale only. Reject other
      * strikes and formats before authorizing or writing any guest output. */
     if (!s || s->format != FT_GLYPH_FORMAT_BITMAP ||
@@ -515,10 +586,16 @@ static int32_t publish_full_x86(
       return -60 - static_cast<int32_t>(FT_Err_Cannot_Render_Glyph);
   }
   const FT_Outline *ol = &s->outline;
-  const uint32_t n_pts = ol->n_points > 0 ? static_cast<uint32_t>(ol->n_points) : 0u;
-  const uint32_t n_cnt = ol->n_contours > 0 ? static_cast<uint32_t>(ol->n_contours) : 0u;
+  /* The bitmap slot's outline is not defined by the FreeType API. Keep the
+   * already published outline image and metadata for current-slot rendering. */
+  const uint32_t n_pts = render_current ? static_cast<uint32_t>(current.n_points) :
+      ol->n_points > 0 ? static_cast<uint32_t>(ol->n_points) : 0u;
+  const uint32_t n_cnt = render_current ? static_cast<uint32_t>(current.n_contours) :
+      ol->n_contours > 0 ? static_cast<uint32_t>(ol->n_contours) : 0u;
   uint32_t bmp_bytes = 0u;
-  int32_t rc = bitmap_output_bytes(&s->bitmap, &bmp_bytes);
+  /* FT_LOAD_DEFAULT can preset bitmap dimensions for an outline without
+   * allocating a buffer. Publish those dimensions, but no bitmap bytes. */
+  int32_t rc = load_outline ? 0 : bitmap_output_bytes(&s->bitmap, &bmp_bytes);
   if (rc != 0) return rc;
   const char *family = fw->face->family_name ? fw->face->family_name : "";
   const char *style = fw->face->style_name ? fw->face->style_name : "";
@@ -579,13 +656,16 @@ static int32_t publish_full_x86(
     }
     if (fw->face->charmap && !selected_charmap_va) return -KWFEX_GVA_ST_PROT;
   }
-  const uint32_t oi = plan.ctx->next_outline;
+  const uint32_t oi = render_current ? current.outline_bank : plan.ctx->next_outline;
   const uint32_t bi = plan.ctx->next_bitmap;
   ft_outline_buffers_t outline_buf = plan.ctx->outlines[oi];
   ft_guest_buffer_t bitmap_buf = plan.ctx->bitmaps[bi];
-  const uint64_t pts_va = lmm_buffer(&plan, &outline_buf.points, n_pts * static_cast<uint32_t>(sizeof(FT_Vector)));
-  const uint64_t tags_va = lmm_buffer(&plan, &outline_buf.tags, n_pts);
-  const uint64_t cnts_va = lmm_buffer(&plan, &outline_buf.contours, n_cnt * 2u);
+  const uint64_t pts_va = render_current ? (n_pts ? outline_buf.points.va : 0u) :
+      lmm_buffer(&plan, &outline_buf.points, n_pts * static_cast<uint32_t>(sizeof(FT_Vector)));
+  const uint64_t tags_va = render_current ? (n_pts ? outline_buf.tags.va : 0u) :
+      lmm_buffer(&plan, &outline_buf.tags, n_pts);
+  const uint64_t cnts_va = render_current ? (n_cnt ? outline_buf.contours.va : 0u) :
+      lmm_buffer(&plan, &outline_buf.contours, n_cnt * 2u);
   const uint64_t bmp_va = lmm_buffer(&plan, &bitmap_buf, bmp_bytes);
   if (!pub_face_va || !pub_slot_va || !pub_size_va || !fam_va || !sty_va ||
       (n_pts && (!pts_va || !tags_va)) || (n_cnt && !cnts_va) ||
@@ -620,11 +700,11 @@ static int32_t publish_full_x86(
     if ((rc = kwfex_tg_write_struct_checked(charmaps_va, charmap_ptrs,
             static_cast<int32_t>(charmap_count * sizeof(FT_CharMap)))) != 0) return rc;
   }
-  if (n_pts) {
+  if (n_pts && !render_current) {
     if ((rc = kwfex_tg_write_struct_checked(pts_va, ol->points, static_cast<int32_t>(n_pts * sizeof(FT_Vector)))) != 0) return rc;
     if ((rc = kwfex_tg_write_struct_checked(tags_va, ol->tags, static_cast<int32_t>(n_pts))) != 0) return rc;
   }
-  if (n_cnt) {
+  if (n_cnt && !render_current) {
     if ((rc = kwfex_tg_write_struct_checked(cnts_va, ol->contours, static_cast<int32_t>(n_cnt * 2u))) != 0) return rc;
   }
   if (bmp_va) {
@@ -683,12 +763,12 @@ static int32_t publish_full_x86(
   spub.bitmap.palette = nullptr;
   spub.bitmap_left = s->bitmap_left;
   spub.bitmap_top = s->bitmap_top;
-  spub.outline.n_contours = ol->n_contours;
-  spub.outline.n_points = ol->n_points;
+  spub.outline.n_contours = render_current ? current.n_contours : ol->n_contours;
+  spub.outline.n_points = render_current ? current.n_points : ol->n_points;
   spub.outline.points = reinterpret_cast<decltype(spub.outline.points)>(static_cast<uintptr_t>(pts_va));
   spub.outline.tags = reinterpret_cast<decltype(spub.outline.tags)>(static_cast<uintptr_t>(tags_va));
   spub.outline.contours = reinterpret_cast<decltype(spub.outline.contours)>(static_cast<uintptr_t>(cnts_va));
-  spub.outline.flags = ol->flags;
+  spub.outline.flags = render_current ? current.outline_flags : ol->flags;
   if ((rc = kwfex_tg_write_struct_checked(pub_slot_va, &spub, static_cast<int32_t>(sizeof(spub)))) != 0) return rc;
   if ((rc = kwfex_tg_write_u64_checked(out_face_va_slot, pub_face_va)) != 0) return rc;
   if ((rc = kwfex_tg_write_u64_checked(out_slot_va_slot, pub_slot_va)) != 0) return rc;
@@ -716,6 +796,24 @@ static int32_t publish_full_x86(
   /* A glyph index is not a character code, even if their values coincide.
    * Never offer an index publication to the character-keyed op 4 cache. */
   if (kind == FT_FULL_EMPTY) fw->empty_view_published = true;
+  if (load_outline) {
+    const uint32_t ppem = fw->face->size->metrics.y_ppem;
+    if (generation != g_pending_generation || !size_matches(fw, ppem)) return -KWFEX_GVA_ST_PROT;
+    fw->outline.arena_va = lmm_arena_va;
+    fw->outline.arena_cap = lmm_arena_cap;
+    fw->outline.face_va = pub_face_va;
+    fw->outline.slot_va = pub_slot_va;
+    fw->outline.generation = generation;
+    fw->outline.ppem = ppem;
+    fw->outline.glyph_index = s->glyph_index;
+    fw->outline.outline_bank = oi;
+    fw->outline.n_points = ol->n_points;
+    fw->outline.n_contours = ol->n_contours;
+    fw->outline.outline_flags = ol->flags;
+    fw->outline.slot_identity = s;
+    fw->outline.size_identity = fw->face->size;
+    fw->outline.valid = true;
+  }
   if (kind == FT_FULL_CHAR && generation == g_pending_generation && s->format == FT_GLYPH_FORMAT_BITMAP) {
     fw->pending.arena_va = lmm_arena_va;
     fw->pending.arena_cap = lmm_arena_cap;
@@ -763,6 +861,29 @@ extern "C" int32_t m2r_publish_render_glyph(
     uint64_t face_handle, uint32_t pixel_size, uint32_t glyph_index,
     uint64_t arena_va, uint32_t arena_cap, uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
   return publish_full_x86(face_handle, pixel_size, glyph_index, FT_FULL_RENDER_INDEX, arena_va, arena_cap,
+                          out_face_va_slot, out_slot_va_slot);
+}
+
+/* FT_LOAD_DEFAULT publishes an unrendered outline. The current-slot operation
+ * consumes that successful publication once and never calls a load function. */
+extern "C" int32_t m2r_publish_outline_char(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t char_code,
+    uint64_t arena_va, uint32_t arena_cap, uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
+  return publish_full_x86(face_handle, pixel_size, char_code, FT_FULL_OUTLINE_CHAR, arena_va, arena_cap,
+                          out_face_va_slot, out_slot_va_slot);
+}
+
+extern "C" int32_t m2r_publish_outline_glyph(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t glyph_index,
+    uint64_t arena_va, uint32_t arena_cap, uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
+  return publish_full_x86(face_handle, pixel_size, glyph_index, FT_FULL_OUTLINE_INDEX, arena_va, arena_cap,
+                          out_face_va_slot, out_slot_va_slot);
+}
+
+extern "C" int32_t m2r_render_current_slot(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t glyph_index,
+    uint64_t arena_va, uint32_t arena_cap, uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
+  return publish_full_x86(face_handle, pixel_size, glyph_index, FT_FULL_CURRENT, arena_va, arena_cap,
                           out_face_va_slot, out_slot_va_slot);
 }
 
@@ -1034,6 +1155,7 @@ extern "C" int32_t m2r_new_memory_face(
   fw->glyph_started = false;
   fw->empty_view_published = false;
   fw->char_size = {};
+  fw->outline = {};
   fw->face_va = face_va;
   lmm_commit(&plan);
   return KWFEX_GVA_ST_OK;
@@ -1131,6 +1253,7 @@ extern "C" int32_t m2r_set_pixel_sizes(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
   fw->pending.valid = false;
+  fw->outline.valid = false;
   ft_size_result_guard size_guard(fw);
   if (!pixel_size || pixel_size > 65535u) return -KWFEX_GVA_ST_PROT;
   const ft_lmm_arena_ctx_t *view = get_pub_view(fw, arena_va, arena_cap);
@@ -1172,6 +1295,7 @@ extern "C" int32_t m2r_set_char_size(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
   fw->pending.valid = false;
+  fw->outline.valid = false;
   ft_size_result_guard size_guard(fw);
   /* Mirror FreeType's zero defaults and minimum point size to check the
    * supported square subset. Pass the original request to FreeType. */
@@ -1234,6 +1358,7 @@ extern "C" int32_t m2r_set_transform(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
   fw->pending.valid = false;
+  fw->outline.valid = false;
   const int64_t values[] = {xx, xy, yx, yy, dx, dy};
   for (unsigned i = 0u; i < sizeof(values) / sizeof(values[0]); ++i)
     if (values[i] < INT32_MIN || values[i] > INT32_MAX) return -KWFEX_GVA_ST_PROT;
@@ -1259,6 +1384,7 @@ extern "C" int32_t m2r_load_char_publish(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
   fw->pending.valid = false;
+  fw->outline.valid = false;
   ft_size_result_guard size_guard(fw);
   const uint64_t generation = g_pending_generation;
 
@@ -1396,6 +1522,7 @@ extern "C" int32_t m2r_get_family_name_gen(uint64_t face_handle, uint64_t packed
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
   fw->pending.valid = false;
+  fw->outline.valid = false;
   kwfex_tg_args_FT_Get_Family_Name_lp64 args;
   return kwfex_tg_validate_FT_Get_Family_Name(
       packed_args_va, &args, &g_ft_handles, fw->face->family_name ? fw->face->family_name : "");
@@ -1409,6 +1536,7 @@ extern "C" int32_t m2r_done_face(uint64_t face_handle) {
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
   fw->pending.valid = false;
+  fw->outline.valid = false;
   forget_size(fw);
   uint8_t zeros[sizeof(kwfex_ft_face_min_lp64)];
   volatile uint8_t *vz = zeros;
@@ -1446,6 +1574,7 @@ extern "C" int32_t m2r_render_glyph_publish(
   ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
+  fw->outline.valid = false;
   ft_size_result_guard size_guard(fw);
   const bool reuse = size_matches(fw, pixel_size) && fw->pending.valid && fw->pending.arena_va == lmm_arena_va &&
       fw->pending.arena_cap == lmm_arena_cap && fw->pending.pixel_size == pixel_size &&
@@ -1538,6 +1667,7 @@ extern "C" int32_t m2r_bench_render_batch(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
   fw->pending.valid = false;
+  fw->outline.valid = false;
   /* This benchmark calls FreeType directly rather than using pub_set_size. */
   forget_size(fw);
   FT_Error ferr = FT_Set_Pixel_Sizes(fw->face, 0u, pixel_size);
