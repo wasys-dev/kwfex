@@ -470,3 +470,100 @@ extern "C" int32_t m2r_done_face(uint64_t face_handle) {
   g_lmm_ctx.top = 0u;
   return kwfex_tg_handle_free(&g_ft_handles, face_handle, 2u);
 }
+
+struct __attribute__((packed)) ft_real_bmp_meta_lp64 {
+  uint32_t width;            /* @0 */
+  uint32_t rows;             /* @4 */
+  int32_t  pitch;            /* @8 */
+  int32_t  bitmap_left;      /* @12 */
+  int32_t  bitmap_top;       /* @16 */
+  uint32_t pixel_mode;       /* @20 */
+  guest_layout<uint8_t *> buffer; /* @24 */
+  uint32_t byte_len;         /* @32 */
+  uint32_t pad;              /* @36 */
+};
+static_assert(sizeof(ft_real_bmp_meta_lp64) == 40u, "ft_real_bmp_meta_lp64 == 40");
+
+/* Real upstream FT_Render_Glyph(FT_RENDER_MODE_NORMAL) writing 8-bit grayscale
+ * bitmap directly into Linux-MM via validated FastMem spans (COW_RO=-5,
+ * code_flag=-6, unmapped=-1; ZERO mem0 pointer escape!). */
+extern "C" int32_t m2r_render_glyph_publish(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t char_code,
+    uint64_t lmm_arena_va, uint32_t lmm_arena_cap, uint64_t out_bmp_meta_va) {
+  ensure_init();
+  ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
+      kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
+  if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
+
+  FT_Error ferr = FT_Set_Pixel_Sizes(fw->face, 0u, pixel_size);
+  if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+  ferr = FT_Load_Char(fw->face, static_cast<FT_ULong>(char_code), FT_LOAD_NO_BITMAP);
+  if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
+  ferr = FT_Render_Glyph(fw->face->glyph, FT_RENDER_MODE_NORMAL);
+  if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
+
+  /* Strict preflight on BOTH target arena & metadata output before mutating! */
+  int32_t rc = 0;
+  if ((rc = kwfex_raw_preflight_write_span(lmm_arena_va, lmm_arena_cap)) != 0) return rc;
+  if ((rc = kwfex_raw_preflight_write_span(out_bmp_meta_va, sizeof(ft_real_bmp_meta_lp64))) != 0) return rc;
+
+  const FT_GlyphSlot s = fw->face->glyph;
+  const uint32_t abs_pitch = s->bitmap.pitch < 0
+      ? static_cast<uint32_t>(-s->bitmap.pitch)
+      : static_cast<uint32_t>(s->bitmap.pitch);
+  const uint32_t byte_len = s->bitmap.rows * abs_pitch;
+  uint64_t buf_va = 0u;
+  if (byte_len > 0u && s->bitmap.buffer) {
+    buf_va = lmm_alloc(lmm_arena_va, lmm_arena_cap, byte_len);
+    if (!buf_va) return -KWFEX_GVA_ST_OVERFLOW;
+    if ((rc = kwfex_tg_write_struct_checked(
+            buf_va, s->bitmap.buffer, static_cast<int32_t>(byte_len))) != 0) {
+      return rc;
+    }
+  }
+
+  ft_real_bmp_meta_lp64 meta;
+  meta.width = s->bitmap.width;
+  meta.rows = s->bitmap.rows;
+  meta.pitch = s->bitmap.pitch;
+  meta.bitmap_left = s->bitmap_left;
+  meta.bitmap_top = s->bitmap_top;
+  meta.pixel_mode = s->bitmap.pixel_mode;
+  meta.buffer.data = buf_va;
+  meta.byte_len = byte_len;
+  meta.pad = 0u;
+  return kwfex_tg_write_struct_checked(out_bmp_meta_va, &meta, sizeof(meta));
+}
+
+/* Matched 64-glyph load + anti-aliased render benchmark writing rendered bitmap
+ * buffers into a reusable Linux-MM scratch arena via validated FastMem spans. */
+extern "C" int32_t m2r_bench_render_batch(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t start_code, uint32_t count,
+    uint64_t scratch_va, uint32_t scratch_cap) {
+  ensure_init();
+  ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
+      kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
+  if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
+  FT_Error ferr = FT_Set_Pixel_Sizes(fw->face, 0u, pixel_size);
+  if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+  int32_t total_bytes = 0;
+  for (uint32_t i = 0u; i < count; ++i) {
+    ferr = FT_Load_Char(fw->face, static_cast<FT_ULong>(start_code + i), FT_LOAD_NO_BITMAP);
+    if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
+    const FT_GlyphSlot s = fw->face->glyph;
+    ferr = FT_Render_Glyph(s, FT_RENDER_MODE_NORMAL);
+    if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
+    const uint32_t abs_pitch = s->bitmap.pitch < 0
+        ? static_cast<uint32_t>(-s->bitmap.pitch)
+        : static_cast<uint32_t>(s->bitmap.pitch);
+    const uint32_t byte_len = s->bitmap.rows * abs_pitch;
+    if (byte_len > scratch_cap) return -KWFEX_GVA_ST_OVERFLOW;
+    if (byte_len > 0u && s->bitmap.buffer) {
+      const int32_t rc = kwfex_tg_write_struct_checked(
+          scratch_va, s->bitmap.buffer, static_cast<int32_t>(byte_len));
+      if (rc != 0) return rc;
+      total_bytes += static_cast<int32_t>(byte_len);
+    }
+  }
+  return total_bytes;
+}

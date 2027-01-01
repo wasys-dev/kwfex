@@ -111,8 +111,19 @@ int main(int argc, char **argv) {
            (long long)s->metrics.vertBearingY, (long long)s->metrics.vertAdvance);
     printf("      \"advance_x\": %lld, \"advance_y\": %lld,\n",
            (long long)s->advance.x, (long long)s->advance.y);
-    printf("      \"outline\": {\"n_contours\": %d, \"n_points\": %d, \"flags\": %d, \"points_fnv32\": %u, \"tags_fnv32\": %u, \"contours_fnv32\": %u}\n",
+    printf("      \"outline\": {\"n_contours\": %d, \"n_points\": %d, \"flags\": %d, \"points_fnv32\": %u, \"tags_fnv32\": %u, \"contours_fnv32\": %u},\n",
            (int)ol->n_contours, (int)ol->n_points, (int)ol->flags, ph, th, ch);
+    if (FT_Render_Glyph(s, FT_RENDER_MODE_NORMAL) != 0) return 1;
+    const unsigned int pitch = s->bitmap.pitch < 0 ? (unsigned int)(-s->bitmap.pitch) : (unsigned int)s->bitmap.pitch;
+    const unsigned int bbytes = s->bitmap.rows * pitch;
+    printf("      \"bitmap\": {\"width\": %u, \"rows\": %u, \"pitch\": %d, \"bitmap_left\": %d, \"bitmap_top\": %d, \"pixel_mode\": %u, \"hex\": \"",
+           (unsigned int)s->bitmap.width, (unsigned int)s->bitmap.rows,
+           (int)s->bitmap.pitch, (int)s->bitmap_left, (int)s->bitmap_top,
+           (unsigned int)s->bitmap.pixel_mode);
+    if (s->bitmap.buffer && bbytes > 0) {
+      for (unsigned int bi = 0; bi < bbytes; ++bi) printf("%02x", (unsigned int)s->bitmap.buffer[bi]);
+    }
+    printf("\"}\n");
     printf("    }%s\n", i == 4 ? "" : ",");
   }
   printf("  ]\n}\n");

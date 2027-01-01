@@ -26,7 +26,9 @@
  * Strictly labeled: v8_mock_tlb_only (liveLinuxIntegration: false).
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { performance } from "node:perf_hooks";
 import { dirname } from "node:path";
 import {
   BACKING_RAW_MODULE,
@@ -180,6 +182,46 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
     const ch = fnv1a32(2166136261, readFn(cntsVa, nCnt * 2));
     ok(ph === g.outline.points_fnv32 && th === g.outline.tags_fnv32 && ch === g.outline.contours_fnv32,
       `${label} '${g.char}' outline geometry FNV-1a exact parity (p=${ph}/${g.outline.points_fnv32} t=${th}/${g.outline.tags_fnv32} c=${ch}/${g.outline.contours_fnv32})`);
+
+    if (g.bitmap) {
+      const rrc = ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, g.code, VA_ARENA, ARENA_CAP, VA_OUT + 176n);
+      ok(rrc === 0, `${label} render_glyph('${g.char}') ok (rc=${rrc})`);
+      const mb = Buffer.from(readFn(VA_OUT + 176n, 40));
+      const bw = mb.readUInt32LE(0);
+      const br = mb.readUInt32LE(4);
+      const bp = mb.readInt32LE(8);
+      const bl = mb.readInt32LE(12);
+      const bt = mb.readInt32LE(16);
+      const bm = mb.readUInt32LE(20);
+      const bva = mb.readBigUInt64LE(24);
+      const blen = mb.readUInt32LE(32);
+      ok(bw === g.bitmap.width && br === g.bitmap.rows && bp === g.bitmap.pitch &&
+         bl === g.bitmap.bitmap_left && bt === g.bitmap.bitmap_top && bm === g.bitmap.pixel_mode,
+        `${label} '${g.char}' bitmap metadata exact match oracle`);
+      const expRaw = Buffer.from(g.bitmap.hex, "hex");
+      ok(blen === expRaw.length, `${label} '${g.char}' bitmap len=${blen} == ${expRaw.length}`);
+      const expSha = createHash("sha256").update(expRaw).digest("hex");
+      const gotRaw = blen > 0 ? Buffer.from(readFn(bva, blen)) : Buffer.alloc(0);
+      if (blen > 0) ok(inArena(bva), `${label} '${g.char}' bitmap buffer strictly inside Linux-MM arena`);
+      const gotSha = createHash("sha256").update(gotRaw).digest("hex");
+      ok(gotSha === expSha, `${label} '${g.char}' bitmap SHA-256 exact parity (${gotSha.slice(0, 12)})`);
+    }
+  }
+
+  /* Fault-guard checks on real FT_Render_Glyph Linux-MM writes (wasm32 MockHost) */
+  if (dummyWritesFn) {
+    const VA_RO = 0x80_a500_0000n;
+    const VA_CODE = 0x80_a510_0000n;
+    const VA_UNMAP = 0x80_a520_0000n;
+    mapFn(VA_RO, 4096, { write: false, code: false });
+    mapFn(VA_CODE, 4096, { write: true, code: true });
+    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_RO, 4096, VA_OUT + 176n) === -5,
+      `${label} render_glyph COW_RO=-5`);
+    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_CODE, 4096, VA_OUT + 176n) === -6,
+      `${label} render_glyph code_flag=-6`);
+    ok(ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_UNMAP, 4096, VA_OUT + 176n) === -1,
+      `${label} render_glyph unmapped=-1`);
+    ok(dummyWritesFn() === 0, `${label} fault guards zero dummy writes`);
   }
 
   const privAllocs = ex.m2r_priv_alloc_count();
@@ -254,12 +296,32 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
       "wasm64 full FT_Outline raw x86-64 offsetof geometry exact parity");
   }
 
+  /* Matched 64-glyph load + anti-aliased render benchmark (' '..'_') */
+  const VA_BENCH = 0x80_a400_0000n;
+  mapFn(VA_BENCH, 16384);
+  const benchBytes = ex.m2r_bench_render_batch(faceH, 32, 32, 64, VA_BENCH, 16384);
+  ok(benchBytes > 0, `${label} bench_render_batch 64 glyphs rendered ${benchBytes} bytes`);
+  let benchMedianMs = null;
+  if (label === "up64" || label === "wasm64") {
+    for (let w = 0; w < 3; w++) ex.m2r_bench_render_batch(faceH, 32, 32, 64, VA_BENCH, 16384);
+    const samples = [];
+    for (let r = 0; r < 15; r++) {
+      const t0 = performance.now();
+      const b = ex.m2r_bench_render_batch(faceH, 32, 32, 64, VA_BENCH, 16384);
+      const dt = performance.now() - t0;
+      ok(b === benchBytes, `${label} bench deterministic byte total`);
+      samples.push(dt);
+    }
+    samples.sort((a, b) => a - b);
+    benchMedianMs = Number(samples[Math.floor(samples.length / 2)].toFixed(3));
+  }
+
   ok(ex.m2r_done_face(faceH) === 0, `${label} done_face ok`);
   ok(readFn(faceVa, 24).every((v) => v === 0), `${label} Linux-MM face zeroed`);
   ok(ex.m2r_load_char_publish(faceH, oracle.pixel_size, 65, VA_ARENA, ARENA_CAP, VA_OUT + 16n) === -2,
     `${label} post-free UAF rejected=-2`);
   if (dummyWritesFn) ok(dummyWritesFn() === 0, `${label} zero dummy writes`);
-  return { ok: true, privAllocs, lmmAllocs, lmmUsed };
+  return { ok: true, privAllocs, lmmAllocs, lmmUsed, benchBytes, benchMedianMs };
 }
 
 class MockHost {
@@ -282,24 +344,30 @@ class MockHost {
   }
   bytes() { return new Uint8Array(this.mem.buffer); }
   dv() { return new DataView(this.mem.buffer); }
-  mapRange(va, len) {
+  mapRange(va, len, { write = true, code = false } = {}) {
     const base = va & ~PAGE_MASK;
     const nPages = Math.ceil(len / 4096);
     const startOff = this.nextFrame;
     this.nextFrame += BigInt(nPages * 4096);
     this.bytes().fill(0, Number(startOff), Number(startOff) + nPages * 4096);
     const dv = this.dv();
+    const CODE_FLAG = 1n << 63n;
     for (let i = 0; i < nPages; i++) {
       const pva = base + BigInt(i * 4096);
       const off = startOff + BigInt(i * 4096);
-      this.pages.set(pva, { off, write: true });
+      this.pages.set(pva, { off, write, code });
       const vpn = pva >> 12n;
       const slot = Number(vpn & DTLB_MASK);
       const add = (off - pva) & 0xffffffffffffffffn;
       dv.setBigUint64(Number(this.tlbR) + slot * 16, vpn, true);
       dv.setBigUint64(Number(this.tlbR) + slot * 16 + 8, add, true);
-      dv.setBigUint64(Number(this.tlbW) + slot * 16, vpn, true);
-      dv.setBigUint64(Number(this.tlbW) + slot * 16 + 8, add, true);
+      if (write) {
+        dv.setBigUint64(Number(this.tlbW) + slot * 16, vpn, true);
+        dv.setBigUint64(Number(this.tlbW) + slot * 16 + 8, code ? (add | CODE_FLAG) : add, true);
+      } else {
+        dv.setBigUint64(Number(this.tlbW) + slot * 16, INVALID_TAG, true);
+        dv.setBigUint64(Number(this.tlbW) + slot * 16 + 8, 0n, true);
+      }
     }
   }
   writeBytes(va, data) {
@@ -366,7 +434,7 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const ex = new WebAssembly.Instance(mod, h.imports()).exports;
   ok(ex.m2r_ptr_size() === 4 && ex.m2r_long_size() === 4, `${label} wasm32 ABI ptr=4 long=4`);
   const res = verifyParity(label, ex, (v, n) => h.readBytes(v, n), (v, b) => h.writeBytes(v, b),
-    (v, n) => h.mapRange(v, n), () => h.dummyWrites);
+    (v, n, opts) => h.mapRange(v, n, opts), () => h.dummyWrites);
   summary[label] = { ...res, imports: fnImports.length, dummyWrites: h.dummyWrites };
 }
 
@@ -434,8 +502,11 @@ if (w64Path) {
   const w64Ex = w64Inst.exports;
   ok(w64Ex.m2r_ptr_size() === 8 && w64Ex.m2r_long_size() === 8,
     `wasm64 LP64 runtime ptr=${w64Ex.m2r_ptr_size()} long=${w64Ex.m2r_long_size()}`);
-  verifyParity("wasm64", w64Ex, readFn, writeFn, mapRange, null);
-  wasm64Exec = `PASS(imports=${w64Imports.length},ptr=8,long=8,native_parity=exact,full_x86_abi=exact,dual_heap=true)`;
+  const w64Res = verifyParity("wasm64", w64Ex, readFn, writeFn, mapRange, null);
+  ok(w64Res.benchBytes === summary.up64.benchBytes,
+    `wasm64 benchBytes=${w64Res.benchBytes} == up64 ${summary.up64.benchBytes}`);
+  summary.wasm64_bench = { benchBytes: w64Res.benchBytes, benchMedianMs: w64Res.benchMedianMs, note: "raw_memory64_js_stub_fastmem" };
+  wasm64Exec = `PASS(imports=${w64Imports.length},ptr=8,long=8,native_parity=exact,full_x86_abi=exact,dual_heap=true,smooth_sha256=exact)`;
 }
 
 const report = {
@@ -448,10 +519,19 @@ const report = {
   glyphsChecked: oracle.glyphs.map((g) => g.char),
   checks,
   variants: summary,
+  bench: {
+    glyphs: 64,
+    pixelSize: 32,
+    range: "ASCII 32..95",
+    totalBytes: summary.up64.benchBytes,
+    w32_up64_dtlb_ms: summary.up64.benchMedianMs,
+    w64_raw_lp64_stub_ms: summary.wasm64_bench ? summary.wasm64_bench.benchMedianMs : null,
+    note: "w32 runs lowered Z3 DTLB+page-slice FastMem; w64 runs raw memory64 w/ JS FastMem stub (v8_mock_tlb_only)",
+  },
   wasm64Exec,
 };
 if (reportOut) {
   mkdirSync(dirname(reportOut), { recursive: true });
   writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
 }
-console.log(`PASS [Z3_M2_FREETYPE_REAL_CHECK] ft=${oracle.freetype_version} font='${oracle.family_name}' num_glyphs=${oracle.num_glyphs} glyphs=${oracle.glyphs.map((g) => g.char).join("")} checks=${checks} variants=up64,up64_shared,up32,up32_shared imports=12 dummy_writes=0 native_x86_64_parity=exact zero_mem0_escape=true wasm64_exec=${wasm64Exec}`);
+console.log(`PASS [Z3_M2_FREETYPE_REAL_CHECK] ft=${oracle.freetype_version} font='${oracle.family_name}' num_glyphs=${oracle.num_glyphs} glyphs=${oracle.glyphs.map((g) => g.char).join("")} smooth_sha256=exact checks=${checks} variants=up64,up64_shared,up32,up32_shared imports=12 dummy_writes=0 native_x86_64_parity=exact zero_mem0_escape=true bench64_bytes=${summary.up64.benchBytes} w32_up64_ms=${summary.up64.benchMedianMs} w64_lp64_stub_ms=${summary.wasm64_bench ? summary.wasm64_bench.benchMedianMs : "skip"} wasm64_exec=${wasm64Exec}`);
