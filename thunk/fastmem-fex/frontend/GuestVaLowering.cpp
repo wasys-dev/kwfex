@@ -1470,7 +1470,7 @@ NestedPageSliceLoop::GuestStream guestStreamForAccess(
 
 bool hasPackedByteChannelDivisionPattern(const NestedPageSliceLoop &Shape) {
   if (Shape.Dst.ElementBytes != 4 || !Shape.Src.valid() ||
-      Shape.Src.ElementBytes != 4 || !Shape.ReadWrite)
+      Shape.Src.ElementBytes != 4 || Shape.ReadOnly)
     return false;
 
   bool HasDiv255 = false;
