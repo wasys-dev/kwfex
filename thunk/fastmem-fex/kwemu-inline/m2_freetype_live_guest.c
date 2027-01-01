@@ -193,13 +193,17 @@ static int m2_ft_scoped_enabled;
 static _Atomic pid_t m2_ft_cookie_pid;
 static _Atomic uint64_t m2_ft_cookie;
 
-static uint64_t m2_ft_scope_cookie(void)
+static uint64_t m2_ft_scope_cookie(int create)
 {
 	const pid_t pid = getpid();
 	pid_t state = atomic_load_explicit(&m2_ft_cookie_pid, memory_order_acquire);
 	for (;;) {
 		if (state == pid)
 			return atomic_load_explicit(&m2_ft_cookie, memory_order_relaxed);
+		/* A non-init request must never acquire a new process's scope for
+		 * an inherited handle, including after direct clone without atfork. */
+		if (!create)
+			return 0;
 		if (state == -pid) {
 			sched_yield();
 			state = atomic_load_explicit(&m2_ft_cookie_pid, memory_order_acquire);
@@ -241,7 +245,7 @@ __attribute__((constructor)) static void m2_ft_scope_init(void)
 	const char *mode = getenv("KWFEX_FT_SCOPED");
 	m2_ft_scoped_enabled = mode && !strcmp(mode, "1");
 	if (m2_ft_scoped_enabled)
-		(void)m2_ft_scope_cookie();
+		(void)m2_ft_scope_cookie(1);
 }
 #endif
 
@@ -259,7 +263,7 @@ static uint32_t m2_transport(struct m2_freetype_req_v1 *request,
 	request->reserved1 = 0;
 #ifdef M2_FT_DSO_UNLOAD
 	if (m2_ft_scoped_enabled) {
-		request->reserved1 = m2_ft_scope_cookie();
+		request->reserved1 = m2_ft_scope_cookie(request->op == M2_FT_INIT_LIBRARY);
 		if (!request->reserved1)
 			return UINT32_MAX;
 	}
@@ -1255,6 +1259,7 @@ struct m2_x86_library {
 	uint64_t handle;
 #ifdef M2_FT_DSO_UNLOAD
 	pid_t owner_pid;
+	uint64_t owner_cookie;
 #endif
 	struct m2_x86_owned_face *faces;
 #ifdef M2_FT_FILE_CLIENT
@@ -1269,7 +1274,9 @@ static struct m2_x86_library *owned_libraries;
 static int m2_ft_library_current(const struct m2_x86_library *lib)
 {
 #ifdef M2_FT_DSO_UNLOAD
-	return !m2_ft_scoped_enabled || lib->owner_pid == getpid();
+	/* A fork child can query cached fields before its first transport. */
+	return !m2_ft_scoped_enabled || (lib->owner_pid == getpid() && lib->owner_cookie &&
+		lib->owner_cookie == atomic_load_explicit(&m2_ft_cookie, memory_order_acquire));
 #else
 	(void)lib;
 	return 1;
@@ -2182,7 +2189,9 @@ FT_Error FT_Init_FreeType(FT_Library *library)
 		return FT_Err_Cannot_Open_Resource;
 	}
 #ifdef M2_FT_DSO_UNLOAD
-	lib->owner_pid = getpid();
+	lib->owner_pid = m2_ft_scoped_enabled
+		? atomic_load_explicit(&m2_ft_cookie_pid, memory_order_acquire) : getpid();
+	lib->owner_cookie = request.reserved1;
 #endif
 	lib->next = owned_libraries;
 	owned_libraries = lib;
@@ -2253,6 +2262,19 @@ FT_Error FT_Done_FreeType(FT_Library library)
 	if (lifecycle_call(&request, 0))
 		return FT_Err_Invalid_Library_Handle;
 	*link = lib->next;
+#ifdef M2_FT_DSO_UNLOAD
+	/* The host can reclaim an empty scope. Keep the old random value only
+	 * to exclude it from the next initialization, and require a fresh
+	 * scope before any further transport. Lifecycle operations serialize. */
+	const uint64_t cookie = lib->owner_cookie;
+	if (m2_ft_scoped_enabled && cookie) {
+		struct m2_x86_library *it = owned_libraries;
+		while (it && it->owner_cookie != cookie)
+			it = it->next;
+		if (!it && atomic_load_explicit(&m2_ft_cookie, memory_order_acquire) == cookie)
+			atomic_store_explicit(&m2_ft_cookie_pid, 0, memory_order_release);
+	}
+#endif
 	free(lib);
 	return 0;
 }
@@ -2269,7 +2291,7 @@ __attribute__((destructor)) static void m2_ft_dso_unload(void)
 		/* A successful close frees lib; a failed close leaves it owned.
 		 * Either way visit each entry once and never retry indefinitely. */
 		struct m2_x86_library *next = lib->next;
-		if (lib->owner_pid == pid) {
+		if (lib->owner_pid == pid && m2_ft_library_current(lib)) {
 			const uint64_t handle = lib->handle;
 			const FT_Error error = FT_Done_FreeType((FT_Library)lib);
 			if (error)

@@ -45,8 +45,16 @@ function readArm(path, arm) {
   assert(summaries.every(s => s.module === active[0].module), path + ': module mismatch');
   const h = active[0].counters;
   assert(Number.isSafeInteger(h.outlineBitmaps) && h.outlineBitmaps >= 0, path + ': outlineBitmaps');
+  for (const key of ['residentInstanceCreates', 'residentRetires', 'residentPeak'])
+    assert(Number.isSafeInteger(h[key]) && h[key] >= 0, path + ': ' + key);
+  assert(h.residentPeak > 0 && h.residentPeak <= 16 && h.residentPeak <= h.residentInstanceCreates &&
+    h.residentRetires <= h.residentInstanceCreates &&
+    h.residentInstanceCreates - h.residentRetires <= h.residentPeak, path + ': resident lifetime');
   const expectedFloor = 2 + timing.glyphs * (timing.warmups + timing.rounds);
   return { timing, host: { moduleSha256: active[0].module, outlineBitmaps: h.outlineBitmaps,
+    counterScope: 'process lifetime, including setup, validation and warmup',
+    residentInstanceCreates: h.residentInstanceCreates, residentRetires: h.residentRetires,
+    residentPeak: h.residentPeak,
     expectedFloor, floorMet: h.outlineBitmaps >= expectedFloor,
     evidence: h.outlineBitmaps >= expectedFloor ? 'process total meets floor; timed calls not individually attributed' :
       'GDI caching or insufficient evidence of Wasm bitmap calls' } };

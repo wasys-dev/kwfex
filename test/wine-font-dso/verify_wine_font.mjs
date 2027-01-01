@@ -72,7 +72,7 @@ for (const key of ['libraryCreates', 'libraryReleases', 'unloadedViews', 'outlin
   'outlineBitmaps', 'outlineBitmapBytes', 'outlineStagedReadBytes', 'renderedChars', 'renderedGlyphs',
   'slotRenders', 'residentInstanceCreates', 'residentInstanceReuses', 'completed', 'rejected',
   'restartAttempts', 'resumedAttempts', 'requestBytes', 'libraryErrors', 'scopedResidents',
-  'scopedAddressSpaces', 'shutdownFaces', 'shutdownLibraries', 'shutdownFailures'])
+  'scopedAddressSpaces', 'residentRetires', 'residentPeak', 'shutdownFaces', 'shutdownLibraries', 'shutdownFailures'])
   assert(Number.isSafeInteger(h[key]) && h[key] >= 0, 'missing or invalid ' + key);
 assert(h.libraryCreates > 0 && h.libraryReleases <= h.libraryCreates && h.unloadedViews > 0,
   'invalid FreeType lifecycle');
@@ -84,12 +84,20 @@ assert.equal(h.scopedResidents, h.residentInstanceCreates, 'process scoped resid
 assert(h.residentInstanceCreates >= h.scopedAddressSpaces && h.scopedAddressSpaces >= 1,
   'invalid process scoped address spaces');
 assert(h.residentInstanceReuses > 0, 'resident FreeType reuse');
+assert(h.residentPeak > 0 && h.residentPeak <= 16 && h.residentPeak <= h.residentInstanceCreates,
+  'invalid resident instance peak');
+assert(h.residentRetires <= h.residentInstanceCreates, 'too many resident retirements');
 assert.equal(h.rejected, h.restartAttempts, 'rejected operations');
 assert.equal(h.restartAttempts, h.resumedAttempts, 'unresumed faults');
 assert.equal(h.completed + h.rejected, h.dispatches, 'dispatch accounting');
 assert.equal(h.requestBytes, h.dispatches * 128, 'request accounting');
 
 const openLibraries = h.libraryCreates - h.libraryReleases;
+const activeResidents = h.residentInstanceCreates - h.residentRetires;
+// Each remaining scoped instance owns at least one open library. Multiple
+// libraries may share an instance, so the counts need not be equal.
+assert(activeResidents <= h.residentPeak && activeResidents <= openLibraries &&
+  (activeResidents === 0) === (openLibraries === 0), 'resident/library lifetime mismatch');
 // OPEN_FACES is measured before VM shutdown. Releases above are only the
 // Linux client's explicit releases; VM teardown must account for the rest.
 const preShutdownClean = openFaces === 0 && openLibraries === 0;
@@ -98,7 +106,9 @@ assert.equal(h.shutdownLibraries, openLibraries, 'VM shutdown must release all r
 assert.equal(h.shutdownFailures, 0, 'VM shutdown failures');
 console.log(JSON.stringify({ scope: 'Wine FreeType DSO', parity: true, image: thunk.image,
   resources: {
-    preShutdown: { clean: preShutdownClean, openFaces, openLibraries },
+    preShutdown: { clean: preShutdownClean, openFaces, openLibraries, activeResidents },
+    residents: { created: h.residentInstanceCreates, reused: h.residentInstanceReuses,
+      retired: h.residentRetires, peak: h.residentPeak },
     vmShutdown: { facesReleased: h.shutdownFaces, librariesReleased: h.shutdownLibraries,
       failures: h.shutdownFailures, remainingFaces: openFaces - h.shutdownFaces,
       remainingLibraries: openLibraries - h.shutdownLibraries },

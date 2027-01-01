@@ -409,6 +409,8 @@ const genericMitCounters = {
 const m2FreeTypeCounters = {
   scopedResidents: 0,
   scopedAddressSpaces: 0,
+  residentRetires: 0,
+  residentPeak: 0,
   shutdownFaces: 0,
   shutdownLibraries: 0,
   shutdownFailures: 0,
@@ -1243,7 +1245,7 @@ function makeM2FreeTypeImports(entry) {
   };
 }
 
-function m2FreeTypeBodyForDispatch(kernel, memory, cpu, cookie) {
+function m2FreeTypeBodyForDispatch(kernel, memory, cpu, cookie, initializing) {
   assert.ok(m2FreeTypeModule && m2FreeTypeDispatchApi,
     'M2 FreeType KFT1 module is not configured');
   // submit(s: c.St) passes &s, a borrowed stack address that can differ
@@ -1286,9 +1288,10 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu, cookie) {
     return entry;
   }
 
+  if (ftScoped && !initializing) return null;
   assert(ftResidents.size < 16, 'Wine resident DSO limit reached');
   const entry = {
-    kernel, memory, cpuBase,
+    kernel, memory, cpuBase, key,
     faces: new Map(), pendingRestart: null, growthPages: 0, libraries: 0,
     backingBuffer: memory.buffer,
     moduleSha256: m2FreeTypeModuleSha256,
@@ -1324,7 +1327,10 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu, cookie) {
   entry.initialBytes = entry.privateMemory.buffer.byteLength;
   entry.dispatcher = m2FreeTypeDispatchApi.createFtLiveDispatch(body.exports);
   ftResidents.set(key, entry);
-  if (ftScoped) m2FreeTypeCounters.scopedResidents++;
+  if (ftScoped) {
+    m2FreeTypeCounters.scopedResidents++;
+    m2FreeTypeCounters.residentPeak = Math.max(m2FreeTypeCounters.residentPeak, ftResidents.size);
+  }
   m2FreeTypeCounters.residentInstanceCreates++;
   return entry;
 }
@@ -1359,10 +1365,12 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const requestView = new DataView(request.buffer, request.byteOffset, request.byteLength);
     const cookie = ftScoped ? requestView.getBigUint64(120, true) : 0n;
     if (ftScoped) requestView.setBigUint64(120, 0n, true);
-    const entry = m2FreeTypeBodyForDispatch(kernel, memory, cpu, cookie);
+    const parsed = m2FreeTypeDispatchApi.parseKft1Request(request);
+    const initializing = parsed.ok && parsed.op === 1;
+    const entry = m2FreeTypeBodyForDispatch(kernel, memory, cpu, cookie, initializing);
+    if (!entry) throw new Error('no active FreeType scope for this address space');
     const m2FreeTypeFaces = entry.faces;
     const statusOut = requestView.getBigUint64(112, true);
-    const parsed = m2FreeTypeDispatchApi.parseKft1Request(request);
     if (m2Bench && entry.pendingRestart) {
       const p = entry.pendingRestart;
       assert(p.cpuBase === entry.cpuBase && p.kernel === kernel && p.requestVa === requestVa &&
@@ -1434,7 +1442,8 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const beforeHeader = parsed.ok && parsed.op === 30 ? entry.body.exports.m2r_glyph_call_count(16) : null;
     // Rendering and property updates have side effects. Fault in the completion
     // word first, so a retry never composites the same outline twice.
-    const statusCheck = (bitmap || libraryCall || newFace) && statusOut !== 0n
+    const lifecycle = ftScoped && parsed.ok && [1, 6, 11].includes(parsed.op);
+    const statusCheck = (bitmap || libraryCall || newFace || lifecycle) && statusOut !== 0n
       ? m2CheckWriteSpan(statusOut, 4) : 0;
     const result = statusCheck !== 0 ? { accepted: false, status: statusCheck } :
       entry.dispatcher.dispatch(request, { packedArgsVa: address(packedArgsVaValue) });
@@ -1543,6 +1552,17 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
       assert(entry.libraries > 0, 'released a FreeType library outside its DSO');
       entry.libraries--;
       m2FreeTypeCounters.libraryReleases++;
+    }
+    // Never keep the instance or its linear memory alive across dlclose.
+    // A faulted Init still owns a retry, so retire only terminal requests.
+    if (ftScoped && !requiredPageFault && entry.libraries === 0 &&
+        (initializing || (parsed.ok && parsed.op === 11 && status === 0))) {
+      assert(!entry.pendingRestart && entry.faces.size === 0);
+      assert.equal(entry.body.exports.m2r_dispose_private(), 0, 'hidden live objects at last close');
+      assert.equal(entry.body.exports.m2r_priv_bytes_live(), 0, 'live heap at last close');
+      assert.equal(entry.body.exports.m2r_lmm_arena_used(), 0, 'live arenas at last close');
+      assert(ftResidents.delete(entry.key));
+      m2FreeTypeCounters.residentRetires++;
     }
     if (ftScoped && status !== 0 && !requiredPageFault) {
       const reason = [parsed.op, status, active.m2RawError, entry.faces.size,
