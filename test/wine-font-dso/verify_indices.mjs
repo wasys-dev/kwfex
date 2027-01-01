@@ -23,11 +23,13 @@ function readArm(dir, name) {
   const halt = one('KWFEX_WINE_FONT_HALT', /KWFEX_WINE_FONT_HALT arm=(stock|thunk) code=(\d+)\b/);
   assert.deepEqual([halt[1], Number(halt[2])], [name === 'stock' ? 'stock' : 'thunk', 0], path + ': halt');
   const pe = one('KWFEX_WINE_FONT_PE', /KWFEX_WINE_FONT_PE (\{[^\r\n]*\})/);
-  const { indexNs, ...image } = JSON.parse(pe[1]);
+  const { indexNs, mixedNs, ...image } = JSON.parse(pe[1]);
   assert.match(image.indexHash, /^[a-f0-9]{16}$/, path + ': index hash');
+  assert.match(image.mixedHash, /^[a-f0-9]{16}$/, path + ': mixed hash');
   assert(Number.isSafeInteger(image.missing) && image.missing > 0 && image.missing < 2048, path + ': missing');
-  assert(Array.isArray(indexNs) && indexNs.length === 5 &&
-    indexNs.every(n => Number.isSafeInteger(n) && n > 0), path + ': index timings');
+  for (const [key, samples] of Object.entries({ indexNs, mixedNs }))
+    assert(Array.isArray(samples) && samples.length === 5 &&
+      samples.every(n => Number.isSafeInteger(n) && n > 0), path + ': ' + key);
   if (reference) assert.deepEqual(image, reference, path + ': image/index parity');
   else reference = image;
   const wall = one('KWFEX_WINE_INDEX_WALL_NS', /^KWFEX_WINE_INDEX_WALL_NS=(\d+)\r?$/m);
@@ -55,15 +57,25 @@ function readArm(dir, name) {
     assert(summaries.every(s => s.module === active[0].module), path + ': module mismatch');
     const { dispatches, charIndexQueries, charmapPages } = active[0].h;
     if (name === 'thunk') assert(charIndexQueries > 0, path + ': missing scalar index queries');
-    if (name === 'paged') assert(charmapPages > 0, path + ': missing paged charmap reads');
+    if (name === 'paged' || name === 'fast') assert(charmapPages > 0, path + ': missing paged charmap reads');
     host = { dispatches, charIndexQueries, charmapPages };
   }
-  return { indexNs, indexMedianNs: median(indexNs), wallNs, host };
+  return { indexNs, mixedNs, indexMedianNs: median(indexNs), mixedMedianNs: median(mixedNs), wallNs, host };
 }
 
-const groups = Object.fromEntries(dirs.map((dir, i) => [i ? 'BA' : 'AB', {
-  stock: readArm(dir, 'stock'), scalar: readArm(dir, 'thunk'), paged: readArm(dir, 'paged'),
-}]));
-console.log(JSON.stringify({ scope: 'Wine GetGlyphIndicesW (2048 characters)', parity: true,
-  indexHash: reference.indexHash, missing: reference.missing, moduleSha256,
+function ratios(arms, metric) {
+  const ns = name => arms[name][metric];
+  return { stockOverScalar: ns('stock') / ns('scalar'), stockOverPaged: ns('stock') / ns('paged'),
+    stockOverFast: ns('stock') / ns('fast'), scalarOverPaged: ns('scalar') / ns('paged'),
+    scalarOverFast: ns('scalar') / ns('fast'), pagedOverFast: ns('paged') / ns('fast') };
+}
+const groups = Object.fromEntries(dirs.map((dir, i) => {
+  const order = i ? ['fast', 'paged', 'thunk', 'stock'] : ['stock', 'thunk', 'paged', 'fast'];
+  const arms = Object.fromEntries(order.map(name => [name === 'thunk' ? 'scalar' : name, readArm(dir, name)]));
+  return [i ? 'BA' : 'AB', { order, arms, ratios: {
+    ordered: ratios(arms, 'indexMedianNs'), mixed: ratios(arms, 'mixedMedianNs'), wall: ratios(arms, 'wallNs'),
+  } }];
+}));
+console.log(JSON.stringify({ scope: 'Wine GetGlyphIndicesW (2048 characters, ordered and mixed)', parity: true,
+  indexHash: reference.indexHash, mixedHash: reference.mixedHash, missing: reference.missing, moduleSha256,
   wallScope: 'guest shell command including Wine setup, shutdown and loader proof', groups }));

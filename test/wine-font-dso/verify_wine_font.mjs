@@ -71,8 +71,14 @@ function readArm(path, arm) {
   if (process.env.KWFEX_FONT_INDICES === '1') {
     assert(!timing && Array.isArray(image.indexNs) && image.indexNs.length === 5 &&
       image.indexNs.every(n => Number.isSafeInteger(n) && n > 0), arm + ' missing index timings');
+    assert(Array.isArray(image.mixedNs) && image.mixedNs.length === 5 &&
+      image.mixedNs.every(n => Number.isSafeInteger(n) && n > 0), arm + ' missing mixed index timings');
     delete image.indexNs;
-  } else assert.equal(image.indexNs, undefined, arm + ' unexpected index timings');
+    delete image.mixedNs;
+  } else {
+    assert.equal(image.indexNs, undefined, arm + ' unexpected index timings');
+    assert.equal(image.mixedNs, undefined, arm + ' unexpected mixed index timings');
+  }
   return { image, summaries, opens };
 }
 

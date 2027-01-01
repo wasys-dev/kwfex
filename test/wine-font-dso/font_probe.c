@@ -82,6 +82,7 @@ int main(int argc, char **argv)
 	uint64_t dib_hash = 0, blend_hash = 0;
 	uint64_t composite_ns[COMPOSITE_ROUNDS] = {0};
 	uint64_t index_hash = 0, index_ns[INDEX_ROUNDS] = {0};
+	uint64_t mixed_hash = 0, mixed_ns[INDEX_ROUNDS] = {0};
 	unsigned missing = 0;
 	uint64_t hash = UINT64_C(14695981039346656037);
 	int rc = 1;
@@ -164,7 +165,8 @@ int main(int argc, char **argv)
 		bitmap = NULL;
 	}
 	if (timing && !measure_gdi_outlines(dc)) FAIL("timed_outlines");
-	if (scan && !measure_gdi_indices(dc, &index_hash, &missing, index_ns)) FAIL("character_indices");
+	if (scan && !measure_gdi_indices(dc, &index_hash, &missing, index_ns, &mixed_hash, mixed_ns))
+		FAIL("character_indices");
 	if (!timing && !draw_gdi_text(dc, &dib_hash, &dib_ink,
 	                              composite ? &blend_hash : NULL, composite ? &blend_ink : NULL,
 	                              composite ? composite_ns : NULL))
@@ -193,6 +195,9 @@ cleanup:
 			       missing, index_hash);
 			for (unsigned i = 0; i < INDEX_ROUNDS; ++i)
 				printf("%s%" PRIu64, i ? "," : "", index_ns[i]);
+			printf("],\"mixedHash\":\"%016" PRIx64 "\",\"mixedNs\":[", mixed_hash);
+			for (unsigned i = 0; i < INDEX_ROUNDS; ++i)
+				printf("%s%" PRIu64, i ? "," : "", mixed_ns[i]);
 			putchar(']');
 		}
 		if (composite) {

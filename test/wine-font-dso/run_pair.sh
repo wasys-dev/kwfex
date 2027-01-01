@@ -43,13 +43,13 @@ if [[ ${KWFEX_FONT_INDICES:-0} == 1 ]]; then
     exit 1
   fi
   for order in ab ba; do
-    variants=(stock thunk paged)
-    if [[ "$order" == ba ]]; then variants=(paged thunk stock); fi
+    variants=(stock thunk paged fast)
+    if [[ "$order" == ba ]]; then variants=(fast paged thunk stock); fi
     out="results/indices/$order"
     for variant in "${variants[@]}"; do
-      if [[ "$variant" == paged ]]; then
-        run_arm thunk "$out/paged" 0 paged || failed=1
-        cp "$out/paged/thunk.log" "$out/paged.log" || failed=1
+      if [[ "$variant" == paged || "$variant" == fast ]]; then
+        run_arm thunk "$out/$variant" 0 "$variant" || failed=1
+        cp "$out/$variant/thunk.log" "$out/$variant.log" || failed=1
       else
         run_arm "$variant" "$out" 0 || failed=1
       fi
@@ -58,6 +58,9 @@ if [[ ${KWFEX_FONT_INDICES:-0} == 1 ]]; then
       failed=1
     fi
     if ! node "$tools/verify_wine_font.mjs" "$out/stock.log" "$out/paged/thunk.log" | tee "$out/paged-report.json"; then
+      failed=1
+    fi
+    if ! node "$tools/verify_wine_font.mjs" "$out/stock.log" "$out/fast/thunk.log" | tee "$out/fast-report.json"; then
       failed=1
     fi
   done
