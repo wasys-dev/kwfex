@@ -233,13 +233,63 @@ export function createMultiOpResidentDispatcher({
     return null;
   }
 
-  function dispatchOp({ kernel, memory, cpu, opId, args }) {
+  // Reuse the values already read for per-op statistics. Copy buckets are
+  // allocated once per size by the caller, never per dispatch.
+  function addInlineCopyStats(c, rh, wh, ph, pm) {
+    c.inlineReadHits += rh; c.inlineWriteHits += wh;
+    c.pageSliceHits += ph; c.pageSliceMisses += pm;
+  }
+
+  function collectInlineStats(ex, st, bucket) {
+    if (!cachedHasStats) return;
+    const rh = u64(ex.kwfex_inline_stats(0)), wh = u64(ex.kwfex_inline_stats(1));
+    st.inlineReadHits += rh; st.inlineWriteHits += wh;
+    const ph = u64(ex.kwfex_inline_stats(8)), pm = u64(ex.kwfex_inline_stats(9));
+    if (cachedStatsLen >= 10 || ph > 0n || pm > 0n) {
+      pageSliceStatsSupported = true;
+      st.pageSliceHits += ph; st.pageSliceMisses += pm;
+      if (bucket) {
+        addInlineCopyStats(bucket.counters, rh, wh, ph, pm);
+      }
+    } else if (bucket) {
+      addInlineCopyStats(bucket.counters, rh, wh, 0n, 0n);
+    }
+  }
+
+  function addCopyDispatch(c, hasStats, hasRaw, probes, rc, wc, rb, wb, success) {
+    c.dispatchCalls++;
+    if (!hasStats || !pageSliceStatsSupported || !hasRaw) c.dispatchesWithoutStats++;
+    c.writePermissionProbes += probes;
+    if (!hasRaw) return;
+    c.rawReadCalls += rc; c.rawWriteCallsIncludingProbes += wc;
+    c.rawReadBytes += rb; c.rawWriteBytes += wb;
+    if (success && wc >= probes) {
+      c.successfulRawStoreCalls += wc - probes;
+      c.successfulRawStoreBytes += wb;
+    }
+  }
+
+  function finishCopyDispatch(bucket, kernel, probeStart, success, hasStats) {
+    if (!bucket) return;
+    const hasRaw = typeof kernel.kwfex_gva_read_calls_v1 === "function" &&
+      typeof kernel.kwfex_gva_write_calls_v1 === "function" &&
+      typeof kernel.kwfex_gva_read_bytes_v1 === "function" && typeof kernel.kwfex_gva_write_bytes_v1 === "function";
+    const probes = BigInt(writeProbeCalls - probeStart);
+    const rc = hasRaw ? u64(kernel.kwfex_gva_read_calls_v1()) : 0n;
+    const wc = hasRaw ? u64(kernel.kwfex_gva_write_calls_v1()) : 0n;
+    const rb = hasRaw ? u64(kernel.kwfex_gva_read_bytes_v1()) : 0n;
+    const wb = hasRaw ? u64(kernel.kwfex_gva_write_bytes_v1()) : 0n;
+    addCopyDispatch(bucket.counters, hasStats, hasRaw, probes, rc, wc, rb, wb, success);
+  }
+
+  function dispatchOp({ kernel, memory, cpu, opId, args }, copyBucket = null) {
     assert.equal(inFlight, false, "reentrant multi-op dispatch forbidden");
     inFlight = true;
     currentActive = { kernel, memory, cpu };
     hostDispatchCalls++;
     const st = opStats(opId);
     st.calls++;
+    const probeStart = copyBucket ? writeProbeCalls : 0;
     try {
       const curMemBuf = memory.buffer;
       const curByteLen = curMemBuf.byteLength;
@@ -257,6 +307,7 @@ export function createMultiOpResidentDispatcher({
       const ex = cachedExports;
       const fn = cachedResolved[opId];
       if (!fn) {
+        finishCopyDispatch(copyBucket, kernel, probeStart, false, false);
         return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, requiredPageFault: false };
       }
       if (cachedHasResetFault) ex.kwfex_guestva_reset_fault();
@@ -279,24 +330,10 @@ export function createMultiOpResidentDispatcher({
         st.wasmMs += performance.now() - t0;
       }
 
-      if (cachedHasStats) {
-        st.inlineReadHits += u64(ex.kwfex_inline_stats(0));
-        st.inlineWriteHits += u64(ex.kwfex_inline_stats(1));
-        if (cachedStatsLen >= 10) {
-          st.pageSliceHits += u64(ex.kwfex_inline_stats(8));
-          st.pageSliceMisses += u64(ex.kwfex_inline_stats(9));
-        } else {
-          const ph = u64(ex.kwfex_inline_stats(8));
-          const pm = u64(ex.kwfex_inline_stats(9));
-          if (ph > 0n || pm > 0n) {
-            pageSliceStatsSupported = true;
-            st.pageSliceHits += ph;
-            st.pageSliceMisses += pm;
-          }
-        }
-      }
-
-      if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+      collectInlineStats(ex, st, copyBucket);
+      const requiredPageFault = (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1;
+      finishCopyDispatch(copyBucket, kernel, probeStart, !requiredPageFault && rc === KWFEX_WINE_BLEND_OK, cachedHasStats);
+      if (requiredPageFault) {
         return { status: KWFEX_WINE_BLEND_ERR_GUEST_FAULT, requiredPageFault: true };
       }
       if (rc === KWFEX_WINE_BLEND_OK) st.commits++;
@@ -311,13 +348,14 @@ export function createMultiOpResidentDispatcher({
   let cachedPrivU8 = null;
   let cachedPrivDv = null;
 
-  function dispatchC1Kpf1({ kernel, memory, cpu, reqBytes, reqPtr = 4096n, statusPtr = 4304n }) {
+  function dispatchC1Kpf1({ kernel, memory, cpu, reqBytes, reqPtr = 4096n, statusPtr = 4304n }, copyBucket = null) {
     assert.equal(inFlight, false, "reentrant multi-op dispatch forbidden");
     inFlight = true;
     currentActive = { kernel, memory, cpu };
     hostDispatchCalls++;
     const st = opStats(39);
     st.calls++;
+    const probeStart = copyBucket ? writeProbeCalls : 0;
     try {
       const curMemBuf = memory.buffer;
       const curByteLen = curMemBuf.byteLength;
@@ -335,6 +373,7 @@ export function createMultiOpResidentDispatcher({
       const ex = cachedExports;
       const fn = cachedResolved[39];
       if (!fn || !(ex.memory instanceof WebAssembly.Memory)) {
+        finishCopyDispatch(copyBucket, kernel, probeStart, false, false);
         return { status: KWFEX_WINE_BLEND_FALLBACK_UNSUPPORTED, requiredPageFault: false, returned: -1 };
       }
       assert.equal(typeof ex.kwfex_guestva_fault_code, "function",
@@ -370,23 +409,10 @@ export function createMultiOpResidentDispatcher({
       const wasmFault = ex.kwfex_guestva_fault_code() >>> 0;
       if (wasmFault !== 0) status = -wasmFault;
       if (returned !== 0 && status === KWFEX_WINE_BLEND_OK) status = -1;
-      if (cachedHasStats) {
-        st.inlineReadHits += u64(ex.kwfex_inline_stats(0));
-        st.inlineWriteHits += u64(ex.kwfex_inline_stats(1));
-        if (cachedStatsLen >= 10) {
-          st.pageSliceHits += u64(ex.kwfex_inline_stats(8));
-          st.pageSliceMisses += u64(ex.kwfex_inline_stats(9));
-        } else {
-          const ph = u64(ex.kwfex_inline_stats(8));
-          const pm = u64(ex.kwfex_inline_stats(9));
-          if (ph > 0n || pm > 0n) {
-            pageSliceStatsSupported = true;
-            st.pageSliceHits += ph;
-            st.pageSliceMisses += pm;
-          }
-        }
-      }
-      if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+      collectInlineStats(ex, st, copyBucket);
+      const requiredPageFault = (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1;
+      finishCopyDispatch(copyBucket, kernel, probeStart, !requiredPageFault && status === KWFEX_WINE_BLEND_OK, cachedHasStats);
+      if (requiredPageFault) {
         return { status: KWFEX_WINE_BLEND_ERR_GUEST_FAULT, requiredPageFault: true, returned };
       }
       let guardReason = null;
