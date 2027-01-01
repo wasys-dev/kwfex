@@ -907,6 +907,7 @@ if (w64Path) {
   const w64Ex = w64Inst.exports;
   ok(w64Ex.m2r_ptr_size() === 8 && w64Ex.m2r_long_size() === 8,
     `wasm64 LP64 runtime ptr=${w64Ex.m2r_ptr_size()} long=${w64Ex.m2r_long_size()}`);
+  ok(typeof w64Ex.m2r_get_advances === "function", "wasm64 exports fast advances");
   const w64Res = verifyParity("wasm64", w64Ex, readFn, writeFn, mapRange, null, () => {
     forbidGuestWrites = true;
     return () => { forbidGuestWrites = false; };
@@ -1256,6 +1257,70 @@ if (w64Path) {
     const indexedA = readSlotBmp(otherSlot);
     ok(Buffer.from(readFn(indexedA.buffer, indexedA.rows * Math.abs(indexedA.pitch))).equals(oldPixels),
       "wasm64 indexed A pixels match the character publication");
+
+    /* Fast advances use the current size without publishing a glyph. The
+     * public ABI stores each FT_Fixed as an eight-byte LP64 signed value. */
+    const advanceOut = VA_C + 2048n, singleOut = VA_C + 1536n;
+    const advanceCalls = () => w64Ex.m2r_glyph_call_count(17);
+    const advances = (start, count, flags, out) => w64Ex.m2r_get_advances(otherH, start, count, flags, out);
+    const advanceSlot = Buffer.from(readFn(otherSlot, abi.sizeof_FT_GlyphSlotRec));
+    const advanceArena = Buffer.from(readFn(VA_OTHER, 65536));
+    const beforeAdvances = advanceCalls();
+    writeFn(advanceOut, Buffer.alloc(256 * 8, 0xa5));
+    ok(advances(indexA, 256, 2 /* FT_LOAD_NO_HINTING */, advanceOut) === 0 &&
+       advanceCalls() === beforeAdvances + 1, "wasm64 fast advances accepts 256 glyphs");
+    const batch = Buffer.from(readFn(advanceOut, 256 * 8));
+    ok(batch.readBigInt64LE(0) === BigInt(nativeA.linearHoriAdvance),
+      "wasm64 fast advance A matches native linear advance");
+    for (let i = 0; i < 256; ++i) {
+      writeFn(singleOut, Buffer.alloc(16, 0xa5));
+      const status = advances(indexA + i, 1, 2, singleOut);
+      const single = Buffer.from(readFn(singleOut, 16));
+      ok(status === 0 && single.readBigInt64LE(0) === batch.readBigInt64LE(i * 8) &&
+         single.subarray(8).equals(Buffer.alloc(8, 0xa5)),
+        `wasm64 fast advance ${i} matches the batch`);
+    }
+    ok(advanceCalls() === beforeAdvances + 257 &&
+       Buffer.from(readFn(otherSlot, abi.sizeof_FT_GlyphSlotRec)).equals(advanceSlot) &&
+       Buffer.from(readFn(VA_OTHER, 65536)).equals(advanceArena),
+      "wasm64 fast advances count native calls and preserve the published slot");
+
+    const advanceSentinel = Buffer.alloc(32, 0x5a);
+    writeFn(advanceOut, advanceSentinel);
+    const invalidAdvanceBefore = advanceCalls();
+    for (const [start, count, flags] of [[indexA, 0, 2], [indexA, 257, 2],
+      [indexA, 4, 4], [indexA, 4, 0x80000000]]) {
+      ok(advances(start, count, flags, advanceOut) !== 0 &&
+         Buffer.from(readFn(advanceOut, 32)).equals(advanceSentinel),
+        "wasm64 rejects invalid advances without writing");
+    }
+    ok(advances(indexA, 4, 2, advanceOut + 1n) !== 0 &&
+       advanceCalls() === invalidAdvanceBefore &&
+       Buffer.from(readFn(advanceOut, 32)).equals(advanceSentinel),
+      "wasm64 rejects invalid advances before calling FreeType");
+    ok(advances(0xffffffff, 2, 2, advanceOut) !== 0 &&
+       advanceCalls() === invalidAdvanceBefore + 1 &&
+       Buffer.from(readFn(advanceOut, 32)).equals(advanceSentinel),
+      "wasm64 native invalid glyph range leaves output unchanged");
+    const advanceBefore = advanceCalls();
+    ok(advances(indexA, 4, 0 /* FT_LOAD_DEFAULT */, advanceOut) === 7 /* FT_Err_Unimplemented_Feature */ &&
+       advanceCalls() === advanceBefore + 1 &&
+       Buffer.from(readFn(advanceOut, 32)).equals(advanceSentinel) &&
+       Buffer.from(readFn(otherSlot, abi.sizeof_FT_GlyphSlotRec)).equals(advanceSlot) &&
+       Buffer.from(readFn(VA_OTHER, 65536)).equals(advanceArena),
+      "wasm64 default advances returns the native fast-only error without modifying the slot");
+
+    const crossAdvance = VA_C + 4096n - 16n;
+    writeFn(crossAdvance, advanceSentinel);
+    const advanceWrites = w64Writes, faultAdvanceBefore = advanceCalls();
+    roPages.add(VA_C + 4096n);
+    const advanceFault = advances(indexA, 4, 2, crossAdvance);
+    roPages.delete(VA_C + 4096n);
+    ok(advanceFault === -5 && w64Writes === advanceWrites && advanceCalls() === faultAdvanceBefore &&
+       Buffer.from(readFn(crossAdvance, 32)).equals(advanceSentinel) &&
+       Buffer.from(readFn(otherSlot, abi.sizeof_FT_GlyphSlotRec)).equals(advanceSlot) &&
+       Buffer.from(readFn(VA_OTHER, 65536)).equals(advanceArena),
+      "wasm64 protected second advances page leaves output and slot unchanged");
 
     /* The same numeric value is now a character code. It must load the
      * mapped character, rather than reuse the indexed A bitmap for op 4. */

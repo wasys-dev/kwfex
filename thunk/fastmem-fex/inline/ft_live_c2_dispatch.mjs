@@ -27,6 +27,8 @@ export const KWFEX_FT_REQ_BYTES = 128;
 /* FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP | FT_LOAD_NO_AUTOHINT | FT_LOAD_TARGET_MONO |
  * FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH | FT_LOAD_PEDANTIC | FT_LOAD_VERTICAL_LAYOUT. */
 const OUTLINE_LOAD_FLAGS = 0x0002829a;
+/* FT_Get_Advances load flags supported by the LP64 result publisher. */
+const ADVANCE_LOAD_FLAGS = 0x200f0a1b;
 
 export const KWFEX_FT_OP = Object.freeze({
   INIT_LIBRARY: 1,
@@ -60,6 +62,7 @@ export const KWFEX_FT_OP = Object.freeze({
   GET_TT_VERSION: 29,
   WINFNT_HEADER: 30,
   NEW_MEMORY_FACE_INDEXED: 31,
+  GET_ADVANCES: 32,
 });
 
 export function parseKft1Request(buf) {
@@ -73,7 +76,7 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 31) {
+  if (op < 1 || op > KWFEX_FT_OP.GET_ADVANCES) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   if (op === KWFEX_FT_OP.NEW_MEMORY_FACE_INDEXED &&
@@ -140,6 +143,16 @@ export function parseKft1Request(buf) {
   if (op === KWFEX_FT_OP.WINFNT_HEADER &&
       (dv.getUint32(12, true) !== 0 || dv.getUint32(16, true) !== 0 || dv.getUint32(20, true) !== 0)) {
     return { ok: false, preAccept: true, code: 1, reason: "reserved_winfnt_header_fields" };
+  }
+  if (op === KWFEX_FT_OP.GET_ADVANCES) {
+    const count = dv.getUint32(12, true);
+    const flags = dv.getUint32(20, true);
+    const out = dv.getBigUint64(80, true);
+    if (count < 1 || count > 256 || (flags & ~ADVANCE_LOAD_FLAGS) !== 0 ||
+        out === 0n || (out & 7n) !== 0n ||
+        out > 0xffffffffffffffffn - BigInt(count * 8 - 1)) {
+      return { ok: false, preAccept: true, code: 1, reason: "invalid_advances" };
+    }
   }
   return {
     ok: true,
@@ -338,6 +351,11 @@ export function createFtLiveDispatch(exports) {
         case KWFEX_FT_OP.WINFNT_HEADER:
           rc = exports.m2r_winfnt_header(p.faceHandle, p.outHandleVa);
           break;
+        case KWFEX_FT_OP.GET_ADVANCES:
+          /* pixelSize is the glyph count; charCode is the first glyph index.
+           * The output holds count LP64 FT_Fixed values. Preserve FT_Error. */
+          rc = exports.m2r_get_advances(p.faceHandle, p.charCode, p.pixelSize, p.flags, p.outHandleVa);
+          break;
       }
       if (rc < 0) stats.postAcceptFaults++;
       return { accepted: true, status: rc, op: p.op };
@@ -495,6 +513,30 @@ if (process.argv.includes("--selftest")) {
   }
   assert.equal(outlineDisp.dispatch(makeReq({ op: KWFEX_FT_OP.RENDER_CURRENT_SLOT, flags: 4 })).accepted, false);
   assert.equal(routes.length, 0, "rejected requests never reach the outline exports");
+
+  /* GET_ADVANCES returns a positive FreeType error unchanged, and rejects
+   * malformed output ranges and flags before calling the publisher. */
+  const advanceDisp = createFtLiveDispatch({
+    m2r_get_advances: (...args) => { routes.push({ name: "advances", args }); return 0x10; },
+  });
+  for (const [count, flags, out] of [[1, 0, VA_OUT], [256, ADVANCE_LOAD_FLAGS, VA_OUT],
+    [1, 2, 0xfffffffffffffff8n]]) {
+    const result = advanceDisp.dispatch(makeReq({ op: KWFEX_FT_OP.GET_ADVANCES,
+      faceHandle: 11n, pixelSize: count, charCode: 0xffffff00, flags, outHandleVa: out }));
+    assert.deepEqual(result, { accepted: true, status: 0x10, op: KWFEX_FT_OP.GET_ADVANCES });
+    assert.deepEqual(routes.pop(), { name: "advances", args: [11n, 0xffffff00, count, flags, out] });
+  }
+  for (const fields of [
+    { pixelSize: 0 }, { pixelSize: 257 }, { pixelSize: 0xffffffff },
+    { flags: 4 }, { flags: 0x80000000 }, { outHandleVa: 0n },
+    { outHandleVa: VA_OUT + 1n }, { pixelSize: 2, outHandleVa: 0xfffffffffffffff8n },
+  ]) {
+    const result = advanceDisp.dispatch(makeReq({ op: KWFEX_FT_OP.GET_ADVANCES,
+      pixelSize: 1, outHandleVa: VA_OUT, ...fields }));
+    assert.deepEqual(result, { accepted: false, status: 1, reason: "invalid_advances" });
+  }
+  assert.equal(advanceDisp.dispatch(makeReq({ op: 33 })).accepted, false);
+  assert.equal(routes.length, 0, "malformed advances never reach the publisher");
 
   /* 2. Verify 27/27 ABI match: x86-64 guest probe ELF == wasm64 LP64 */
   const keys = [
