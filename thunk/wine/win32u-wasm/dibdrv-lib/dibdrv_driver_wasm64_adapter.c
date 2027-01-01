@@ -673,6 +673,21 @@ static void lmm_blend_rects(const dib_info *dst, int num, const RECT *rc, const 
   lmm_submit_batch(&q, rc, num);
 }
 
+/* The table contains only fixed function pointers. LMM entrypoints share the
+ * same overrides for the lifetime of this Wasm instance; per-call DC, fault
+ * and drawing state remains separate from the table. Like the existing LMM
+ * globals, initialization requires the instance's synchronous dispatch. */
+static void init_lmm_funcs_8888(void) {
+  static int initialized;
+  if (initialized) return;
+  g_lmm_funcs_8888 = funcs_8888;
+  g_lmm_funcs_8888.solid_rects = lmm_solid_rects;
+  g_lmm_funcs_8888.solid_line  = lmm_solid_line;
+  g_lmm_funcs_8888.copy_rect   = lmm_copy_rect;
+  g_lmm_funcs_8888.blend_rects = lmm_blend_rects;
+  initialized = 1;
+}
+
 __attribute__((visibility("default")))
 uint32_t kwfex_drv_lmm_commits(void) { return g_lmm_commits; }
 
@@ -686,11 +701,7 @@ int32_t kwfex_drv_lmm_step(void) { return g_lmm_step; }
 __attribute__((visibility("default")))
 int32_t kwfex_drv_composite_scene_lmm(uint64_t dst_va, uint64_t src_va, uint8_t ca, uint8_t af) {
   const int32_t W = 64, H = 64, ST = 256;
-  g_lmm_funcs_8888 = funcs_8888;
-  g_lmm_funcs_8888.solid_rects = lmm_solid_rects;
-  g_lmm_funcs_8888.solid_line  = lmm_solid_line;
-  g_lmm_funcs_8888.copy_rect   = lmm_copy_rect;
-  g_lmm_funcs_8888.blend_rects = lmm_blend_rects;
+  init_lmm_funcs_8888();
   g_lmm_fault = 0;
   g_lmm_commits = 0u;
   g_lmm_step = 0;
@@ -836,11 +847,7 @@ int32_t kwfex_drv_dispatch_kdf1_lmm(const kwfex_dibdrv_drv_req_v1 *req) {
                             req->op == KWFEX_KDF_OP_BITBLT);
   if (need_src && req->src_va == 0u) return KWFEX_DIB_ST_EINVAL;
 
-  g_lmm_funcs_8888 = funcs_8888;
-  g_lmm_funcs_8888.solid_rects = lmm_solid_rects;
-  g_lmm_funcs_8888.solid_line  = lmm_solid_line;
-  g_lmm_funcs_8888.copy_rect   = lmm_copy_rect;
-  g_lmm_funcs_8888.blend_rects = lmm_blend_rects;
+  init_lmm_funcs_8888();
   g_lmm_fault = 0;
   g_lmm_commits = 0u;
   g_lmm_step = (int32_t)req->op;
@@ -937,11 +944,7 @@ int32_t kwfex_drv_bitblt_overlap_lmm(
     int32_t dx, int32_t dy, int32_t sx, int32_t sy,
     int32_t bw, int32_t bh, uint32_t rop) {
   if (dst_va == 0u || w <= 0 || h <= 0 || stride <= 0 || (stride & 3) != 0 || bw <= 0 || bh <= 0) return 2;
-  g_lmm_funcs_8888 = funcs_8888;
-  g_lmm_funcs_8888.solid_rects = lmm_solid_rects;
-  g_lmm_funcs_8888.solid_line  = lmm_solid_line;
-  g_lmm_funcs_8888.copy_rect   = lmm_copy_rect;
-  g_lmm_funcs_8888.blend_rects = lmm_blend_rects;
+  init_lmm_funcs_8888();
   g_lmm_fault = 0;
   g_lmm_commits = 0u;
   g_lmm_step = KWFEX_KDF_OP_BITBLT;

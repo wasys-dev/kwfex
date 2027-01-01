@@ -4,6 +4,8 @@ import { KDF1_BYTES } from "./kdf1_driver_host_bridge.mjs";
 // kwfex_gva_* keeps status and fault information in kernel globals. Do not
 // overlap reads through different adapters for the same kernel exports object.
 const activeKernels = new WeakSet();
+const LAST_REQUEST_OFFSET = 0xffffffffffffffffn - BigInt(KDF1_BYTES - 1);
+const REQUEST_BYTES = BigInt(KDF1_BYTES);
 
 function u32(value) {
   if (typeof value !== "number" || !Number.isInteger(value) ||
@@ -65,23 +67,30 @@ export function createKdf1LinuxReader({
   if (cpuAddress === 0n || stageAddress === 0n) {
     throw new RangeError("KDF1_LINUX_NULL_POINTER");
   }
-  const pointerArg = (address) => pointerBits === 32 ? Number(address) : address;
+  const cpuPtr = pointerBits === 32 ? Number(cpuAddress) : cpuAddress;
+  const stagePtr = pointerBits === 32 ? Number(stageAddress) : stageAddress;
+  const stageEnd = stageAddress + BigInt(stageCapacity);
+  const stageOffset = Number(stageAddress);
 
   // Reacquire the buffer after every kernel call: memory.grow may detach it.
-  function stageView() {
+  // Keep only addresses in the binding, never a view or a guest snapshot.
+  function stageBuffer() {
     const buffer = memory.buffer;
     const limit = BigInt(buffer.byteLength);
-    if (cpuAddress >= limit || stageAddress + BigInt(stageCapacity) > limit) {
+    if (cpuAddress >= limit || stageEnd > limit) {
       throw new RangeError("KDF1_LINUX_STAGE_RANGE");
     }
-    return new Uint8Array(buffer, Number(stageAddress), KDF1_BYTES);
+    return buffer;
   }
-  stageView();
+  function stageView() {
+    return new Uint8Array(stageBuffer(), stageOffset, KDF1_BYTES);
+  }
+  stageBuffer();
 
   return {
     readSpan(guestVa, length) {
       if (typeof guestVa !== "bigint" || guestVa < 0n ||
-          guestVa > 0xffffffffffffffffn - BigInt(KDF1_BYTES - 1)) {
+          guestVa > LAST_REQUEST_OFFSET) {
         throw new RangeError("KDF1_LINUX_GUEST_RANGE");
       }
       if (length !== KDF1_BYTES) throw new RangeError("KDF1_LINUX_LENGTH");
@@ -89,13 +98,13 @@ export function createKdf1LinuxReader({
       activeKernels.add(kernel);
       let touchedStage = false;
       try {
-        stageView();
+        stageBuffer();
         const previous = u32(kernel.kwfex_gva_last_status_v1());
         if (previous !== 0) throw readError("KDF1_LINUX_RESET_REQUIRED", previous);
 
         touchedStage = true;
         const status = u32(kernel.kwfex_gva_copy_from_v1(
-          pointerArg(cpuAddress), guestVa, KDF1_BYTES, pointerArg(stageAddress),
+          cpuPtr, guestVa, KDF1_BYTES, stagePtr,
         ));
         if (status === 0) return { status, bytes: new Uint8Array(stageView()) };
 
@@ -113,7 +122,7 @@ export function createKdf1LinuxReader({
         }
         if (last === status && (status === 1 || status === 2) &&
             required === 1 && faultAccess === 0 &&
-            faultVa >= guestVa && faultVa < guestVa + BigInt(KDF1_BYTES)) {
+            faultVa >= guestVa && faultVa < guestVa + REQUEST_BYTES) {
           return { status, faultVa, faultKind: "page_fault" };
         }
         throw readError("KDF1_LINUX_READ_ERROR", status, {

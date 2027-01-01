@@ -52,16 +52,8 @@ function requireClean(ctx) {
   if (status !== 0) throw new Error(`KDF1_LIVE_STICKY_STATUS:${status}`);
 }
 
-function stagePointer(ctx) {
-  const bits = Number(ctx.kernel.kwfex_inline_layout_value_v1(0));
-  const raw = ctx.kernel.kwfex_gva_external_stage_v1();
-  if (bits === 32 && typeof raw === "number") return raw >>> 0;
-  if (bits === 64 && typeof raw === "bigint") return BigInt.asUintN(64, raw);
-  throw new Error("KDF1_LIVE_STAGE_POINTER_WIDTH");
-}
-
 function stageView(ctx, length) {
-  const ptr = stagePointer(ctx);
+  const ptr = ctx.stage;
   const offset = Number(ptr);
   const buffer = ctx.memory.buffer;
   if (!Number.isSafeInteger(offset) || offset <= 0 ||
@@ -279,6 +271,24 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
   });
 
   let active = null;
+  // One immutable binding only. A kernel's exported layout describes its
+  // pointer ABI; a changed export or kernel forces a fresh layout query.
+  let lastReaderBinding = null;
+  function readerBinding(kernel, memory, cpu) {
+    // The stage can change between requests, even with the same kernel.
+    const stage = kernel.kwfex_gva_external_stage_v1();
+    const layout = kernel.kwfex_inline_layout_value_v1;
+    const last = lastReaderBinding;
+    const sameLayout = last && last.kernel === kernel && last.layout === layout;
+    const pointerBits = sameLayout ? last.pointerBits : Number(kernel.kwfex_inline_layout_value_v1(0));
+    if (sameLayout && last.memory === memory && last.cpu === cpu &&
+        last.stage === stage && last.pointerBits === pointerBits) return last;
+    const reader = createKdf1LinuxReader({
+      kernel, memory, cpu, stage, stageCapacity: SCRATCH_BYTES, pointerBits,
+    });
+    const stagePtr = pointerBits === 32 ? stage >>> 0 : BigInt.asUintN(64, stage);
+    return lastReaderBinding = { kernel, memory, cpu, stage, stagePtr, layout, pointerBits, reader };
+  }
   // Collect compact KPF1 metadata first. A driver operation can submit several
   // batches; no pixel stores may precede a later batch's fault preflight.
   const bridge = createKdf1DriverBridge({
@@ -329,11 +339,9 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
     try {
       // Never clear a fault owned by an earlier operation.
       requireClean(ctx);
-      const pointerBits = Number(kernel.kwfex_inline_layout_value_v1(0));
-      const reader = createKdf1LinuxReader({
-        kernel, memory, cpu, stage: kernel.kwfex_gva_external_stage_v1(),
-        stageCapacity: SCRATCH_BYTES, pointerBits,
-      });
+      const binding = readerBinding(kernel, memory, cpu);
+      ctx.stage = binding.stagePtr;
+      const { reader } = binding;
       let requestInfo;
       const plans = [];
       if (!ctx.grouped) {

@@ -153,6 +153,19 @@ function ropUsesSource(rop) {
   return (truth & 0x33) !== ((truth >>> 2) & 0x33);
 }
 
+function matchesSurface(dv, off, current) {
+  return dv.getInt32(off + 16, true) === current.w &&
+    dv.getInt32(off + 20, true) === current.h &&
+    dv.getInt32(off + 24, true) === current.stride &&
+    dv.getUint32(off + 28, true) === 32 &&
+    dv.getUint16(off + 58, true) === 0;
+}
+
+function allZero(dv, start, end) {
+  for (let i = start; i < end; ++i) if (dv.getUint8(i) !== 0) return false;
+  return true;
+}
+
 /**
  * Create a resident KDF1 Phase 2 `dib_driver` bridge.
  *
@@ -276,6 +289,22 @@ export function createKdf1DriverBridge({
   let inCommit = false;
   let binding = null;
   let ex = null;
+  let mem0Views = null;
+
+  // Views only: memory.grow() can replace/detach the buffer. Check identity at
+  // every use, including callbacks after a provider may have grown memory.
+  const currentMem0Views = () => {
+    const buffer = ex.memory.buffer;
+    if (!mem0Views || mem0Views.buffer !== buffer) {
+      mem0Views = {
+        buffer,
+        bytes: new Uint8Array(buffer),
+        request: new Uint8Array(buffer, kdfPtr, KDF1_BYTES),
+        requestView: new DataView(buffer, kdfPtr, KDF1_BYTES),
+      };
+    }
+    return mem0Views;
+  };
 
   const recordStatus = (rc) => {
     stats.lastStatus = rc | 0;
@@ -299,7 +328,7 @@ export function createKdf1DriverBridge({
         // synchronous callback belonging to the current dispatch may commit.
         const current = binding;
         if (!current || inCommit) return reject();
-        const mem = new Uint8Array(ex.memory.buffer);
+        const mem = currentMem0Views().bytes;
         const rOff = Number(reqPtr0);
         const rcOff = Number(rectsPtr0);
         const n = numRects >>> 0;
@@ -329,14 +358,8 @@ export function createKdf1DriverBridge({
         if (dstVa !== current.dstVa || rdv.getBigUint64(72, true) !== 0n ||
             rdv.getBigUint64(32, true) !== 0n || rdv.getBigUint64(136, true) !== 0n ||
             (solid ? srcVa !== 0n : srcVa !== current.srcVa)) return reject(true);
-        const matchesSurface = (off) =>
-          rdv.getInt32(off + 16, true) === current.w &&
-          rdv.getInt32(off + 20, true) === current.h &&
-          rdv.getInt32(off + 24, true) === current.stride &&
-          rdv.getUint32(off + 28, true) === 32 &&
-          rdv.getUint16(off + 58, true) === 0;
-        if (!matchesSurface(64) || (!solid && !matchesSurface(128)) ||
-            (solid && rq.subarray(128, 192).some((v) => v !== 0))) return reject();
+        if (!matchesSurface(rdv, 64, current) || (!solid && !matchesSurface(rdv, 128, current)) ||
+            (solid && !allZero(rdv, 128, 192))) return reject();
         const rcs = mem.slice(rcOff, rcOff + n * 16);
         if (current.selfCopy) {
           const self = current.selfCopy;
@@ -388,9 +411,8 @@ export function createKdf1DriverBridge({
       // metadata; typedArraySet also handles a packet overlapping the target.
       const bytes = prepare();
       if (bytes === null) return recordStatus(KDF1_GUEST_READ_FAULT);
-      const target = new Uint8Array(ex.memory.buffer, kdfPtr, KDF1_BYTES);
+      const { request: target, requestView: dv } = currentMem0Views();
       typedArraySet.call(target, bytes);
-      const dv = new DataView(target.buffer, target.byteOffset, KDF1_BYTES);
       const op = dv.getUint32(8, true);
       const flags = dv.getUint32(12, true);
       if (!validKdf1(dv, flags)) return recordStatus(2);
