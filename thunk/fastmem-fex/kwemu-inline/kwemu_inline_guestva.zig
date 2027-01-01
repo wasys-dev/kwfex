@@ -114,14 +114,19 @@ export fn kwfex_gva_copy_from_v1(
     const status = preflight(cpu_state, guest_va, length, false);
     if (status != 0) return status;
 
-    // Complete validation precedes the first private copy. Each temporary
-    // translation is consumed before this function returns.
+    // Complete validation precedes the first private copy. The destination
+    // is private staging storage, disjoint from guest RAM. Never assume that
+    // adjacent virtual pages have adjacent physical backing.
     var i: u32 = 0;
-    while (i < length) : (i += 1) {
-        const ptr = cpu_state.m.readPtr(u8, guest_va + @as(u64, i)) catch |err| {
+    while (i < length) {
+        const cursor = guest_va + i;
+        const n: u32 = @intCast(@min(@as(u64, length - i), page_size - (cursor & page_mask)));
+        const ptr = cpu_state.m.readPtr(u8, cursor) catch |err| {
             return failed(cpu_state, 1, err == error.PageFault, saved_addr, saved_access);
         };
-        private_dst[i] = ptr.*;
+        const src: [*]allowzero const u8 = @ptrCast(ptr);
+        @memcpy(private_dst[i..][0..n], src[0..n]);
+        i += n;
     }
     gva_read_bytes +|= length;
     return 0;
