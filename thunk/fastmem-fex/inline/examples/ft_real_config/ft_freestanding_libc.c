@@ -271,3 +271,13 @@ void *kwfex_ft_priv_realloc(void *ptr, size_t new_size) {
 uint32_t kwfex_ft_priv_alloc_count(void) { return g_ft_alloc_count; }
 uint32_t kwfex_ft_priv_free_count(void) { return g_ft_free_count; }
 uint32_t kwfex_ft_priv_bytes_live(void) { return (uint32_t)g_ft_bytes_live; }
+
+/* Minimal ftsystem.c symbol stubs referenced by ftinit.c / ftobjs.c (we always
+ * initialize via FT_New_Library + FT_New_Memory_Face, never path-based IO). */
+void *FT_New_Memory(void) { return NULL; }
+void  FT_Done_Memory(void *memory) { (void)memory; }
+int   FT_Stream_Open(void *stream, const char *filepathname) {
+  (void)stream;
+  (void)filepathname;
+  return 0x07; /* FT_Err_Unimplemented_Feature */
+}

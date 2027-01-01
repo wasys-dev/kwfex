@@ -699,8 +699,9 @@ jobs:
           tar -xzf "$FT_TAR" -C out/ft-src
           FT_ROOT="out/ft-src/freetype-2.13.3"
           cp thunk/fastmem-fex/inline/examples/ft_real_config/freetype/config/ftmodule.h out/ft_native_cfg/freetype/config/ftmodule.h
+          cp thunk/fastmem-fex/inline/examples/ft_real_config/freetype/config/ftoption.h out/ft_native_cfg/freetype/config/ftoption.h
 
-          # 1. Native x86-64 oracle using stock upstream ftoption.h/ftstdlib.h/ftsystem.c
+          # 1. Native x86-64 oracle using identical minimal ftoption.h/ftmodule.h + stock upstream ftstdlib.h/ftsystem.c
           clang -std=c99 -O2 -DFT2_BUILD_LIBRARY \
             -I out/ft_native_cfg -I "$FT_ROOT/include" \
             thunk/fastmem-fex/inline/examples/ft_real_native_oracle.c \
@@ -754,6 +755,13 @@ jobs:
             out/ft_w64/*.o -o out/m2_ft_real_w64.wasm
 
           ls -lh out/m2_ft_real_w32.wasm out/m2_ft_real_w64.wasm
+          node -e '
+            const fs = require("node:fs");
+            for (const f of ["out/m2_ft_real_w32.wasm", "out/m2_ft_real_w64.wasm"]) {
+              const m = new WebAssembly.Module(fs.readFileSync(f));
+              console.log("IMPORTS", f, WebAssembly.Module.imports(m).map(i => `${i.module}.${i.name}(${i.kind})`).join(", "));
+            }
+          '
           node --check thunk/fastmem-fex/inline/test_m2_freetype_real.mjs
           node thunk/fastmem-fex/inline/test_m2_freetype_real.mjs \
             --w32 out/m2_ft_real_w32.wasm \
