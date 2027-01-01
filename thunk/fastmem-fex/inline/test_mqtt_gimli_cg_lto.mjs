@@ -343,13 +343,15 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
     `${label} mqtt COW_RO=-5 code_flag=-6 zero mutation`);
 
   /* 2. Gimli-24 official Hash KATs + 64 KiB Gimli-Cipher AEAD */
-  ok(ex.portable_gimli24_aead_guestva(VA_GO, VA_GP, 0, VA_GK, VA_GA, 0, 2) === 0 &&
-     Buffer.from(h.readBytes(VA_GO, 32)).equals(gmEmptyExp),
-    `${label} gimli-hash "" official kat exact`);
+  const gmEmptyRc = ex.portable_gimli24_aead_guestva(VA_GO, VA_GP, 0, VA_GK, VA_GA, 0, 2);
+  const gmEmptyGot = Buffer.from(h.readBytes(VA_GO, 32));
+  ok(gmEmptyRc === 0 && gmEmptyGot.equals(gmEmptyExp),
+    `${label} gimli-hash "" official kat exact (got=${gmEmptyGot.toString("hex")})`);
   h.writeBytes(VA_GO, gmQuote);
-  ok(ex.portable_gimli24_aead_guestva(VA_GC, VA_GO, gmQuote.length, VA_GK, VA_GA, 0, 2) === 0 &&
-     Buffer.from(h.readBytes(VA_GC, 32)).equals(gmQuoteExp),
-    `${label} gimli-hash dwarf quote official kat exact`);
+  const gmQuoteRc = ex.portable_gimli24_aead_guestva(VA_GC, VA_GO, gmQuote.length, VA_GK, VA_GA, 0, 2);
+  const gmQuoteGot = Buffer.from(h.readBytes(VA_GC, 32));
+  ok(gmQuoteRc === 0 && gmQuoteGot.equals(gmQuoteExp),
+    `${label} gimli-hash dwarf quote official kat exact (got=${gmQuoteGot.toString("hex")})`);
   h.loadU8Calls = 0;
   ex.kwfex_inline_reset_stats();
   ok(ex.portable_gimli24_aead_guestva(VA_GC, VA_GP, gmBigPt.length, VA_GK, VA_GA, gmAd.length, 0) === 0 &&

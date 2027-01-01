@@ -31300,7 +31300,7 @@ int32_t portable_gimli24_aead_guestva(
     int32_t rem = src_len - p;
     for (int32_t i = 0; i < rem; i++) sb[i] ^= z3_mp_in[p + i];
     sb[rem] ^= 0x1fu;
-    sb[47] ^= 0x80u;
+    sb[15] ^= 0x80u;
     z3_gimli_permute_bytes(sb);
     for (int32_t i = 0; i < 16; i++) z3_mp_out[i] = sb[i];
     z3_gimli_permute_bytes(sb);
