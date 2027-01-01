@@ -802,12 +802,17 @@ if (w64Path) {
   const w64Mod = new WebAssembly.Module(rawW64);
   const w64Imports = WebAssembly.Module.imports(w64Mod);
   const lmm = new Map();
+  const backingPages = new Map();
   const roPages = new Set();
   const backBuf = new Uint8Array(4 * 1024 * 1024);
   let nextOff = 0n;
   const ensurePage = (va) => {
     const pva = BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK;
-    if (!lmm.has(pva)) { lmm.set(pva, nextOff); nextOff += 4096n; }
+    if (!lmm.has(pva)) {
+      lmm.set(pva, nextOff);
+      backingPages.set(nextOff, pva);
+      nextOff += 4096n;
+    }
     return lmm.get(pva);
   };
   const checkSpanWritable = (va, len) => {
@@ -843,6 +848,12 @@ if (w64Path) {
   };
   let w64Inst;
   let w64Reads = 0, w64Writes = 0, forbidGuestWrites = false;
+  // Enabled only around selected synchronous calls. Track exact guest spans,
+  // including actual backing writes, without treating a shared page as one span.
+  let writeTrace = null;
+  const traceWrite = (kind, va, bytes, status = 0) => {
+    if (writeTrace && bytes > 0) writeTrace.push({ kind, va: BigInt.asUintN(64, BigInt(va)), bytes: Number(bytes), status });
+  };
   let onWritePreflight = null;
   let watchedFontBase = 0n, watchedFontBytes = 0, watchedFontPreflights = 0;
   let watchedDescriptorBase = 0n, watchedDescriptorReads = 0;
@@ -855,7 +866,9 @@ if (w64Path) {
       preflight_write_span: (va, len) => {
         if (forbidGuestWrites) throw new Error("guest write preflight during disposal");
         if (onWritePreflight) { const cb = onWritePreflight; onWritePreflight = null; cb(); }
-        return checkSpanWritable(va, len);
+        const status = checkSpanWritable(va, len);
+        traceWrite("preflight", va, len, status);
+        return status;
       },
       page_slice_read_span: (va, maxB, outOffPtr) => {
         w64Reads++;
@@ -884,11 +897,13 @@ if (w64Path) {
       page_slice_write_span: (va, maxB, outOffPtr) => {
         if (forbidGuestWrites) throw new Error("guest write slice during disposal");
         const cur = BigInt.asUintN(64, BigInt(va));
-        if (roPages.has(cur & ~PAGE_MASK)) return -5;
+        if (roPages.has(cur & ~PAGE_MASK)) { traceWrite("slice", cur, 1, -5); return -5; }
         w64Writes++;
         const off = ensurePage(cur & ~PAGE_MASK) + (cur & PAGE_MASK);
         new DataView(w64Inst.exports.memory.buffer).setBigUint64(Number(outOffPtr), off, true);
-        return Math.min(Number(maxB), 4096 - Number(cur & PAGE_MASK));
+        const bytes = Math.min(Number(maxB), 4096 - Number(cur & PAGE_MASK));
+        traceWrite("slice", cur, bytes);
+        return bytes;
       },
     },
     kwfex_backing_raw: {
@@ -898,6 +913,16 @@ if (w64Path) {
       },
       copy_p2b: (dstOff, src, n) => {
         if (forbidGuestWrites) throw new Error("guest write during disposal");
+        if (writeTrace) {
+          let off = BigInt(dstOff), remaining = Number(n);
+          while (remaining > 0) {
+            const page = off & ~PAGE_MASK, va = backingPages.get(page);
+            assert.notEqual(va, undefined, "write trace: unmapped backing page");
+            const bytes = Math.min(remaining, 4096 - Number(off & PAGE_MASK));
+            traceWrite("copy", va + (off & PAGE_MASK), bytes);
+            off += BigInt(bytes); remaining -= bytes;
+          }
+        }
         backBuf.set(new Uint8Array(w64Inst.exports.memory.buffer)
           .subarray(Number(src), Number(src) + Number(n)), Number(dstOff));
       },
@@ -2137,23 +2162,63 @@ if (w64Path) {
         `${label} publishes a valid subpixel bitmap and stable receipt`);
       const bitmap = Buffer.from(readFn(pixels, bytes));
       let coverage = false;
-      for (let y = 0; y < rows && !coverage; ++y)
-        coverage = bitmap.subarray(y * pitch, y * pitch + width).some(b => b !== 0);
+      for (let y = 0; y < rows; ++y) {
+        coverage ||= bitmap.subarray(y * pitch, y * pitch + width).some(b => b !== 0);
+        ok(bitmap.subarray(y * pitch + width, (y + 1) * pitch).every(b => b === 0),
+          `${label} row ${y} padding is zero`);
+      }
       ok(coverage, `${label} has nonzero glyph coverage`);
       return { width, rows, pitch, left: s.readInt32LE(abi.off_slot_bitmap_left),
-        top: s.readInt32LE(abi.off_slot_bitmap_top), bitmap,
+        top: s.readInt32LE(abi.off_slot_bitmap_top), bitmap, pixels,
         metrics: s.subarray(abi.off_slot_metrics, abi.off_slot_metrics + 64),
         advance: s.subarray(abi.off_slot_advance, abi.off_slot_advance + 16) };
+    };
+    const outlineSpans = () => {
+      const s = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec)), ol = abi.off_slot_outline;
+      const np = s.readInt16LE(ol + abi.off_outline_n_points), nc = s.readInt16LE(ol + abi.off_outline_n_contours);
+      ok(np > 0 && nc > 0, "wasm64 LCD has published outline spans");
+      return [
+        { va: s.readBigUInt64LE(ol + abi.off_outline_points), bytes: np * 16 },
+        { va: s.readBigUInt64LE(ol + abi.off_outline_tags), bytes: np },
+        { va: s.readBigUInt64LE(ol + abi.off_outline_contours), bytes: nc * 2 },
+      ];
+    };
+    const checkSubpixelTrace = (trace, spans, rendered, label) => {
+      const end = span => span.va + BigInt(span.bytes);
+      for (const span of spans) {
+        ok(span.va >= freshArena && end(span) <= freshArena + 65536n, `${label} outline span is in the arena`);
+        ok(trace.every(t => t.status === 0 && (end(t) <= span.va || t.va >= end(span))),
+          `${label} never authorizes or writes published outline bytes`);
+      }
+      ok(trace.some(t => t.kind === "preflight") && trace.some(t => t.kind === "slice") &&
+         trace.some(t => t.kind === "copy"), `${label} observes authorization and actual writes`);
+      const bitmapEnd = rendered.pixels + BigInt(rendered.bitmap.length);
+      const copies = trace.filter(t => t.kind === "copy" && end(t) > rendered.pixels && t.va < bitmapEnd)
+        .sort((a, b) => a.va < b.va ? -1 : a.va > b.va ? 1 : 0);
+      let cursor = rendered.pixels;
+      for (const copy of copies) {
+        const pageEnd = (cursor & ~PAGE_MASK) + 4096n;
+        ok(copy.va === cursor && end(copy) === (pageEnd < bitmapEnd ? pageEnd : bitmapEnd),
+          `${label} publishes one contiguous bitmap slice per backing page`);
+        cursor = end(copy);
+      }
+      ok(cursor === bitmapEnd, `${label} publishes the entire bitmap including row padding`);
     };
     for (const mode of [3, 4]) {
       const label = `wasm64 current ${mode === 3 ? "LCD" : "LCD_V"}`;
       const renderMode = () => {
         const before = calls();
-        const result = dispatch.dispatch(currentModeReq(mode));
+        const spans = outlineSpans(), trace = [];
+        let result;
+        writeTrace = trace;
+        try { result = dispatch.dispatch(currentModeReq(mode)); }
+        finally { writeTrace = null; }
         ok(result.accepted && result.status === 0 &&
            calls().every((n, i) => n - before[i] === [0, 0, 1, 0, 0, 0][i]),
           `${label} renders the loaded outline exactly once`);
-        return checkSubpixel(mode, label);
+        const rendered = checkSubpixel(mode, label);
+        checkSubpixelTrace(trace, spans, rendered, label);
+        return rendered;
       };
       // The consumed-slot rejection above invalidates the cached pixel size.
       loadOutline(KWFEX_FT_OP.LOAD_OUTLINE_CHAR, 65, [1, 1, 0, 0, 0, 0], nativeA);

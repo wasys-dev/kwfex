@@ -27,6 +27,9 @@
 #include FT_TRUETYPE_TABLES_H
 #include FT_SYSTEM_H
 #include FT_MODULE_H
+#if defined(__wasm64__)
+#include <freetype/internal/ftobjs.h> /* renderer bitmap ownership and preset */
+#endif
 
 #include "gen_freetype_core.hpp"
 
@@ -474,10 +477,6 @@ enum ft_full_kind {
 };
 
 #if defined(__wasm64__)
-/* FreeType 2.13.3 uses this same preset in its smooth renderer. A shallow
- * slot copy lets us plan the exact output without altering the live slot. */
-extern "C" FT_Bool ft_glyphslot_preset_bitmap(FT_GlyphSlot, FT_Render_Mode, const FT_Vector *);
-
 /* Compare the immutable public outline fields with the private original. */
 static int32_t outline_bytes_match(uint64_t va, const void *data, uint32_t bytes, bool *matches) {
   if (!bytes) return 0;
@@ -666,6 +665,7 @@ static int32_t publish_full_x86(
         (!render_lcd && current.load_target == FT_RENDER_MODE_MONO) || existing.ctx->next_bitmap >= 2u)
       return reject(-60 - static_cast<int32_t>(FT_Err_Cannot_Render_Glyph));
     const FT_Render_Mode mode = render_lcd ? static_cast<FT_Render_Mode>(render_mode) : FT_RENDER_MODE_NORMAL;
+    /* Use the smooth renderer's preset on a copy before touching the live slot. */
     FT_GlyphSlotRec preset_slot = *fw->face->glyph;
     if (render_lcd && np) preset_slot.outline.points = staged.data;
     if (ft_glyphslot_preset_bitmap(&preset_slot, mode, nullptr))
@@ -693,8 +693,9 @@ static int32_t publish_full_x86(
       {current.face_va, sizeof(FT_FaceRec)}, {current.slot_va, sizeof(FT_GlyphSlotRec)},
       {existing.ctx->pub_size_va, sizeof(FT_SizeRec)},
       {existing.ctx->pub_fam_va, family_bytes}, {existing.ctx->pub_sty_va, style_bytes},
-      {bank->points.va, np * static_cast<uint32_t>(sizeof(FT_Vector))},
-      {bank->tags.va, np}, {bank->contours.va, nc * 2u},
+      /* LCD already read these banks; the current-slot path never writes them. */
+      {bank->points.va, render_lcd ? 0u : np * static_cast<uint32_t>(sizeof(FT_Vector))},
+      {bank->tags.va, render_lcd ? 0u : np}, {bank->contours.va, render_lcd ? 0u : nc * 2u},
       {existing.ctx->pub_charmaps_va, existing.ctx->pub_charmap_count * static_cast<uint32_t>(sizeof(FT_CharMap))},
       {existing.ctx->pub_charmap_records_va, existing.ctx->pub_charmap_count * static_cast<uint32_t>(sizeof(FT_CharMapRec))},
       {expected_bmp_va, expected_bmp_bytes},
@@ -780,6 +781,11 @@ static int32_t publish_full_x86(
    * allocating a buffer. Publish those dimensions, but no bitmap bytes. */
   int32_t rc = load_outline ? 0 : bitmap_output_bytes(&s->bitmap, &bmp_bytes);
   if (rc != 0) return rc;
+  /* Only an owned bitmap produced from the checked current outline may be
+   * sanitized in place. Smooth LCD rendering allocates it and sets this flag. */
+  if (render_lcd && (s != current.slot_identity || s->face != fw->face ||
+      (bmp_bytes && (!s->internal || !(s->internal->flags & FT_GLYPH_OWN_BITMAP)))))
+    return -60 - static_cast<int32_t>(FT_Err_Cannot_Render_Glyph);
   if (render_current && (s->bitmap.width != expected_width || s->bitmap.rows != expected_rows ||
       s->bitmap.pitch != expected_pitch || bmp_bytes != expected_bmp_bytes ||
       s->bitmap_left != expected_left || s->bitmap_top != expected_top))
@@ -865,8 +871,8 @@ static int32_t publish_full_x86(
   const ft_output_span_t outputs[] = {
     {pub_face_va, sizeof(FT_FaceRec)}, {pub_slot_va, sizeof(FT_GlyphSlotRec)}, {pub_size_va, sizeof(FT_SizeRec)},
     {fam_va, family_bytes}, {sty_va, style_bytes},
-    {pts_va, n_pts * static_cast<uint32_t>(sizeof(FT_Vector))},
-    {tags_va, n_pts}, {cnts_va, n_cnt * 2u}, {bmp_va, bmp_bytes},
+    {pts_va, render_lcd ? 0u : n_pts * static_cast<uint32_t>(sizeof(FT_Vector))},
+    {tags_va, render_lcd ? 0u : n_pts}, {cnts_va, render_lcd ? 0u : n_cnt * 2u}, {bmp_va, bmp_bytes},
     {out_face_va_slot, 8u}, {out_slot_va_slot, 8u},
   };
   if ((rc = preflight_outputs(outputs, sizeof(outputs) / sizeof(outputs[0]))) != 0) return rc;
@@ -902,19 +908,18 @@ static int32_t publish_full_x86(
   }
   if (bmp_va) {
     if (render_lcd) {
-      /* The renderer need not initialize pitch padding. Publish the pixels
-       * and zero padding instead of exposing private allocation contents. */
+      /* The checked positive LCD pitch has at most three padding bytes.
+       * Clear them in the owned private bitmap before a single publication. */
       const uint32_t pitch = static_cast<uint32_t>(s->bitmap.pitch);
       const uint32_t width = s->bitmap.width;
-      const uint8_t zeros[3] = {};
-      for (uint32_t row = 0u; row < s->bitmap.rows; ++row) {
-        const uint32_t off = row * pitch;
-        if ((rc = kwfex_tg_write_struct_checked(bmp_va + off, s->bitmap.buffer + off,
-                static_cast<int32_t>(width))) != 0) return rc;
-        if (pitch > width && (rc = kwfex_tg_write_struct_checked(bmp_va + off + width, zeros,
-                static_cast<int32_t>(pitch - width))) != 0) return rc;
+      if (pitch > width) {
+        for (uint32_t row = 0u; row < s->bitmap.rows; ++row) {
+          const uint32_t off = row * pitch;
+          for (uint32_t col = width; col < pitch; ++col) s->bitmap.buffer[off + col] = 0u;
+        }
       }
-    } else if ((rc = kwfex_tg_write_struct_checked(bmp_va, s->bitmap.buffer, static_cast<int32_t>(bmp_bytes))) != 0) return rc;
+    }
+    if ((rc = kwfex_tg_write_struct_checked(bmp_va, s->bitmap.buffer, static_cast<int32_t>(bmp_bytes))) != 0) return rc;
   }
 
   /* Zero entire structs via volatile so ZERO mem0 pointers can ever leak! */
