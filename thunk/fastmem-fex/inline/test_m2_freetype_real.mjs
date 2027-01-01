@@ -224,9 +224,10 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
 
     /* Strict 2-page atomic COW-RO & CODE_FLAG restart proof (page 0 writable,
      * page 1 COW-RO or CODE_FLAG -> ZERO bytes mutated in page 0 on fault,
-     * exact idempotent retry after resolving page 1!). */
-    const VA_2P = 0x80_a600_0000n;
-    const VA_2PC = 0x80_a620_0000n;
+     * exact idempotent retry after resolving page 1!).
+     * Placed outside VA_ARENA's 64 MiB direct-mapped DTLB alias slot! */
+    const VA_2P = 0x80_a530_0000n;
+    const VA_2PC = 0x80_a540_0000n;
     const sentinel = Buffer.alloc(4096, 0x5a);
     mapFn(VA_2P, 4096, { write: true, code: false });
     mapFn(VA_2P + 4096n, 4096, { write: false, code: false });
@@ -329,7 +330,7 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
   }
 
   /* Matched 64-glyph load + anti-aliased render benchmark (' '..'_') */
-  const VA_BENCH = 0x80_a400_0000n;
+  const VA_BENCH = 0x80_a300_0000n;
   mapFn(VA_BENCH, 16384);
   const benchBytes = ex.m2r_bench_render_batch(faceH, 32, 32, 64, VA_BENCH, 16384);
   ok(benchBytes > 0, `${label} bench_render_batch 64 glyphs rendered ${benchBytes} bytes`);
@@ -348,7 +349,8 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
     benchMedianMs = Number(samples[Math.floor(samples.length / 2)].toFixed(3));
   }
 
-  ok(ex.m2r_done_face(faceH) === 0, `${label} done_face ok`);
+  const doneRc = ex.m2r_done_face(faceH);
+  ok(doneRc === 0, `${label} done_face ok (rc=${doneRc})`);
   ok(readFn(faceVa, 24).every((v) => v === 0), `${label} Linux-MM face zeroed`);
   ok(ex.m2r_load_char_publish(faceH, oracle.pixel_size, 65, VA_ARENA, ARENA_CAP, VA_OUT + 16n) === -2,
     `${label} post-free UAF rejected=-2`);
