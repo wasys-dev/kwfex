@@ -49,7 +49,7 @@ assert.ok(moduleDir, isUpstreamC1 ? "KWFEX_WINE_C1_DIR (or KWFEX_WINE_H3_DIR) is
 const implementationClass = isUpstreamC1
   ? "llvm_auto_simd_upstream_primitives_c"
   : isUpstreamH3
-    ? "z3_lowered_upstream_primitives_c"
+    ? "h3_mem1_bridge_arithmetic"
     : "manual_simd_v128";
 
 const wasmFile = isUpstreamC1

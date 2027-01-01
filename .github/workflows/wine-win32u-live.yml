@@ -1999,9 +1999,9 @@ jobs:
             const h3LayoutChecks = (h3Startup.hostOverhead?.layoutChecksPerformed ?? 0) + (h3Pe.processInitStats?.hostOverhead?.layoutChecksPerformed ?? 0) + (h3Pe.hostOverhead?.layoutChecksPerformed ?? 0);
             const h3LayoutCached = (h3Startup.hostOverhead?.layoutChecksCached ?? 0) + (h3Pe.processInitStats?.hostOverhead?.layoutChecksCached ?? 0) + (h3Pe.hostOverhead?.layoutChecksCached ?? 0);
 
-            const summary = { schema: "z2.abi10.live_wine_vtable_m1.summary.v4", policy: "M1-FAULT-RECT-0101-1250", contract: "kwfex_dibdrv_prim_contract_v1 (KPF1 192B)", m1LiveRoute: "multi_mem_c2_mem1_page_slice", c2KernelArtifact: 18316168022, h3ManualArtifact: 18370094464, h3UpstreamRun: 53089958974, h3UpstreamArtifact: 18381164727, armModuleSha256: { v_m1_vtable: pe.moduleSha256, v_m1_upstream_h3: h3Pe.moduleSha256 }, cases: 14, rows, slotCommits: sc, multiRectCalls: pe.multiRectCalls, guestCounters: manGC.lines, mainGuestCounter: manGC.mainGC, copyRectSizes: ps, hostOverhead: { totalLayoutChecks, totalLayoutCached, probe: pe.hostOverhead }, orderedMultiRectCow: { faultIdx: manCowTrace.faultIdx, commitIdx: manCowTrace.commitIdx, faultRect: manCowTrace.mrFault.faultRect }, startupStats: startup, peStats: pe, cowStats: cow, upstreamH3: { slotCommits: h3sc, multiRectCalls: h3Pe.multiRectCalls, preAcceptUnsupportedCalls: h3Pe.preAcceptUnsupportedCalls, postAcceptFaultCalls: h3Pe.postAcceptFaultCalls, guestCounters: h3GC.lines, mainGuestCounter: h3GC.mainGC, copyRectSizes: h3ps, hostOverhead: { totalLayoutChecks: h3LayoutChecks, totalLayoutCached: h3LayoutCached, probe: h3Pe.hostOverhead }, orderedMultiRectCow: { faultIdx: h3CowTrace.faultIdx, commitIdx: h3CowTrace.commitIdx, faultRect: h3CowTrace.mrFault.faultRect }, startupStats: h3Startup, peStats: h3Pe, cowStats: h3Cow } };
+            const summary = { schema: "z2.abi10.live_wine_vtable_m1.summary.v5", policy: "M1-FAULT-RECT-0101-1250+M1-PROVENANCE-0101-1347", contract: "kwfex_dibdrv_prim_contract_v1 (KPF1 192B)", m1LiveRoute: "multi_mem_c2_mem1_page_slice", c2KernelArtifact: 18316168022, h3ManualArtifact: 18370094464, h3UpstreamRun: 53089958974, h3UpstreamArtifact: 18381164727, armImplementationClass: { v_m1_vtable: "manual_simd_v128", v_m1_upstream_h3: "h3_mem1_bridge_arithmetic" }, upstreamWineAutoFastmemStatus: "pending_c1_upstream_c1_arm", armModuleSha256: { v_m1_vtable: pe.moduleSha256, v_m1_upstream_h3: h3Pe.moduleSha256 }, cases: 14, rows, slotCommits: sc, multiRectCalls: pe.multiRectCalls, guestCounters: manGC.lines, mainGuestCounter: manGC.mainGC, copyRectSizes: ps, hostOverhead: { totalLayoutChecks, totalLayoutCached, probe: pe.hostOverhead }, orderedMultiRectCow: { faultIdx: manCowTrace.faultIdx, commitIdx: manCowTrace.commitIdx, faultRect: manCowTrace.mrFault.faultRect }, startupStats: startup, peStats: pe, cowStats: cow, upstreamH3: { implementationClass: "h3_mem1_bridge_arithmetic", slotCommits: h3sc, multiRectCalls: h3Pe.multiRectCalls, preAcceptUnsupportedCalls: h3Pe.preAcceptUnsupportedCalls, postAcceptFaultCalls: h3Pe.postAcceptFaultCalls, guestCounters: h3GC.lines, mainGuestCounter: h3GC.mainGC, copyRectSizes: h3ps, hostOverhead: { totalLayoutChecks: h3LayoutChecks, totalLayoutCached: h3LayoutCached, probe: h3Pe.hostOverhead }, orderedMultiRectCow: { faultIdx: h3CowTrace.faultIdx, commitIdx: h3CowTrace.commitIdx, faultRect: h3CowTrace.mrFault.faultRect }, startupStats: h3Startup, peStats: h3Pe, cowStats: h3Cow } };
             fs.writeFileSync("out/evidence-vtable-m1/live-wine-vtable-m1-summary.json", JSON.stringify(summary, null, 2) + "\n");
-            console.log(`Z2_LIVE_WINE_VTABLE_M1=PASS arms=3/3 cases=14/14 solid=${sc.solid_rects} copy_disjoint=${sc.copy_rect_disjoint} copy_overlap=${sc.copy_rect_overlap} blend=${sc.blend_rects} multi_rect_calls=${pe.multiRectCalls} layout_checks=${totalLayoutChecks} layout_cached=${totalLayoutCached} pixel_staging_bytes=0 metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} multi_pf=${cow.multiRectPreflightFaults} fault_rect=${manCowTrace.mrFault.faultRect} man_stock_x86=${manGC.mainGC.stock_x86} h3_up_accepted=${h3GC.mainGC.accepted} h3_up_stock_x86=${h3GC.mainGC.stock_x86} h3_up_pre_accept_fb=${h3GC.mainGC.pre_accept_fb} h3_up_post_accept_err=${h3GC.mainGC.post_accept_err} h3_up_fault_rect=${h3CowTrace.mrFault.faultRect} h3_up_multi_pf=${h3Cow.multiRectPreflightFaults} h3_up_cow_pf=${h3Cow.pageFaultUnwinds} h3_up_cow_restarts=${h3Cow.sameRipRestarts} vm_halts=3/3`);
+            console.log(`Z2_LIVE_WINE_VTABLE_M1=PASS arms=3/3 h3_class=h3_mem1_bridge_arithmetic upstream_c1_status=pending cases=14/14 solid=${sc.solid_rects} copy_disjoint=${sc.copy_rect_disjoint} copy_overlap=${sc.copy_rect_overlap} blend=${sc.blend_rects} multi_rect_calls=${pe.multiRectCalls} layout_checks=${totalLayoutChecks} layout_cached=${totalLayoutCached} pixel_staging_bytes=0 metadata_copy_bytes=${pe.copyAccounting.metadataCopyBytes} cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} multi_pf=${cow.multiRectPreflightFaults} fault_rect=${manCowTrace.mrFault.faultRect} man_stock_x86=${manGC.mainGC.stock_x86} h3_up_accepted=${h3GC.mainGC.accepted} h3_up_stock_x86=${h3GC.mainGC.stock_x86} h3_up_pre_accept_fb=${h3GC.mainGC.pre_accept_fb} h3_up_post_accept_err=${h3GC.mainGC.post_accept_err} h3_up_fault_rect=${h3CowTrace.mrFault.faultRect} h3_up_multi_pf=${h3Cow.multiRectPreflightFaults} h3_up_cow_pf=${h3Cow.pageFaultUnwinds} h3_up_cow_restarts=${h3Cow.sameRipRestarts} vm_halts=3/3`);
           ' | tee out/evidence-vtable-m1/summary-banner.txt
 
       - name: Upload live M1 vtable hook evidence
@@ -2139,19 +2139,31 @@ jobs:
           echo "GE_PROTON_POST_PREP_PRIMITIVES_SHA256=$GE_PRIM_SHA"
           git -C "$GE_SRC/wine" apply --recount --check "$PWD/thunk/wine/win32u-thunk/win32u-dib-vtable-m1-hook.patch"
           git -C "$GE_SRC/wine" apply --recount "$PWD/thunk/wine/win32u-thunk/win32u-dib-vtable-m1-hook.patch"
-          if [ ! -f "$GE_SRC/wine/include/wine/vulkan.h" ]; then
-            mkdir -p "$GE_SRC/wine/include/wine"
-            GEN_VK="$(find "$RUNNER_TEMP/c1-ge" -path '*/include/wine/vulkan.h' | head -n 1 || true)"
-            if [ -n "$GEN_VK" ]; then
-              echo "Copying GE-Proton generated vulkan.h from c1-ge: $GEN_VK"
-              cp "$GEN_VK" "$GE_SRC/wine/include/wine/vulkan.h"
+          echo "=== c1-ge generated headers inventory ==="
+          find "$RUNNER_TEMP/c1-ge" -name '*.h' | head -n 40 || true
+          stage_ge_hdr() {
+            local rel="$1"
+            local base
+            base="$(basename "$rel")"
+            if [ -f "$GE_SRC/wine/$rel" ]; then return 0; fi
+            mkdir -p "$(dirname "$GE_SRC/wine/$rel")"
+            local found
+            found="$(find "$RUNNER_TEMP/c1-ge" -type f -name "$base" | head -n 1 || true)"
+            if [ -n "$found" ]; then
+              echo "GE_HDR_STAGE rel=$rel src=c1-ge path=$found"
+              cp "$found" "$GE_SRC/wine/$rel"
             else
-              echo "Copying fallback vulkan.h from pinned wine-mirror db11d0fe"
+              echo "GE_HDR_STAGE rel=$rel src=wine-mirror-db11d0fe"
               curl -fsSL --max-time 60 \
-                "https://raw.githubusercontent.com/wine-mirror/wine/db11d0fe6a169c457e23d007e20404643d067aa8/include/wine/vulkan.h" \
-                -o "$GE_SRC/wine/include/wine/vulkan.h"
+                "https://raw.githubusercontent.com/wine-mirror/wine/db11d0fe6a169c457e23d007e20404643d067aa8/$rel" \
+                -o "$GE_SRC/wine/$rel"
             fi
-          fi
+          }
+          stage_ge_hdr "include/wine/vulkan.h"
+          stage_ge_hdr "dlls/ntdll/ntsyscalls.h"
+          stage_ge_hdr "dlls/win32u/win32syscalls.h"
+          stage_ge_hdr "server/request_handlers.h"
+          stage_ge_hdr "server/request_trace.h"
           cd "$GE_BLD"
           "$GE_SRC/wine/configure" \
             --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
@@ -2323,18 +2335,20 @@ jobs:
               wineCommit: "1d4d61c60193012ae453001e4fe90708e13cbd49",
               stagingCommit: "6cc805ea57132eeaf44764e9213823c9b8d0d300",
               zeroBitbltPatch: true,
-              policy: "M1-FAULT-RECT-0101-1250",
+              policy: "M1-FAULT-RECT-0101-1250+M1-PROVENANCE-0101-1347",
               c2KernelArtifact: 18316168022,
               h3ManualArtifact: 18370094464,
               h3UpstreamRun: 53089958974,
               h3UpstreamArtifact: 18381164727,
+              armImplementationClass: { ge_v_m1_vtable: "manual_simd_v128", ge_v_m1_upstream_h3: "h3_mem1_bridge_arithmetic" },
+              upstreamWineAutoFastmemStatus: "pending_c1_upstream_c1_arm",
               armModuleSha256: { ge_v_m1_vtable: pe.moduleSha256, ge_v_m1_upstream_h3: h3Pe.moduleSha256 },
               cases: 14, rows,
               manual: { slotCommits: pe.slotCommits, multiRectCalls: pe.multiRectCalls, mainGuestCounter: manGC.mainGC, orderedMultiRectCow: { faultIdx: manTrace.faultIdx, commitIdx: manTrace.commitIdx, faultRect: manTrace.mrFault.faultRect } },
-              upstreamH3: { slotCommits: h3Pe.slotCommits, multiRectCalls: h3Pe.multiRectCalls, mainGuestCounter: h3GC.mainGC, orderedMultiRectCow: { faultIdx: h3Trace.faultIdx, commitIdx: h3Trace.commitIdx, faultRect: h3Trace.mrFault.faultRect } },
+              upstreamH3: { implementationClass: "h3_mem1_bridge_arithmetic", slotCommits: h3Pe.slotCommits, multiRectCalls: h3Pe.multiRectCalls, mainGuestCounter: h3GC.mainGC, orderedMultiRectCow: { faultIdx: h3Trace.faultIdx, commitIdx: h3Trace.commitIdx, faultRect: h3Trace.mrFault.faultRect } },
             };
             fs.writeFileSync("out/evidence-ge-vtable-m1/ge-proton-vtable-m1-summary.json", JSON.stringify(summary, null, 2) + "\n");
-            console.log(`Z2_GE_PROTON11_20_VTABLE_M1=PASS zero_bitblt_patch=1 arms=3/3 cases=14/14 solid=136 copy_disjoint=136 copy_overlap=272 blend=680 pixel_staging_bytes=0 man_accepted=${manGC.mainGC.accepted} man_stock_x86=${manGC.mainGC.stock_x86} man_fault_rect=${manTrace.mrFault.faultRect} man_multi_pf=${cow.multiRectPreflightFaults} h3_up_accepted=${h3GC.mainGC.accepted} h3_up_stock_x86=${h3GC.mainGC.stock_x86} h3_up_post_accept_err=${h3GC.mainGC.post_accept_err} h3_up_fault_rect=${h3Trace.mrFault.faultRect} h3_up_multi_pf=${h3Cow.multiRectPreflightFaults} vm_halts=3/3`);
+            console.log(`Z2_GE_PROTON11_20_VTABLE_M1=PASS zero_bitblt_patch=1 h3_class=h3_mem1_bridge_arithmetic upstream_c1_status=pending arms=3/3 cases=14/14 solid=136 copy_disjoint=136 copy_overlap=272 blend=680 pixel_staging_bytes=0 man_accepted=${manGC.mainGC.accepted} man_stock_x86=${manGC.mainGC.stock_x86} man_fault_rect=${manTrace.mrFault.faultRect} man_multi_pf=${cow.multiRectPreflightFaults} h3_up_accepted=${h3GC.mainGC.accepted} h3_up_stock_x86=${h3GC.mainGC.stock_x86} h3_up_post_accept_err=${h3GC.mainGC.post_accept_err} h3_up_fault_rect=${h3Trace.mrFault.faultRect} h3_up_multi_pf=${h3Cow.multiRectPreflightFaults} vm_halts=3/3`);
           ' | tee out/evidence-ge-vtable-m1/summary-banner.txt
 
       - name: Upload GE-Proton11-20 M1 vtable hook evidence
