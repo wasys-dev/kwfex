@@ -118,9 +118,49 @@ struct ft_priv_face_wrap_t {
   FT_Face face;
   uint8_t *font_buf; /* FT_New_Memory_Face retains this private allocation. */
   uint64_t face_va;
+  struct {
+    uint64_t arena_va;
+    uint32_t arena_cap, pixel_size, char_code;
+    FT_Int32 flags;
+    bool valid;
+    bool rendered;
+  } pending;
   ft_lmm_arena_ctx_t arenas[KWFEX_FT_MAX_ARENAS];
 };
 static ft_priv_face_wrap_t g_ft_faces[KWFEX_FT_MAX_FACES];
+/* Guest writes may call into the host. Reject recursive face operations while
+ * a publication is in progress, including close and operations on other faces
+ * that could race the arena plan. This module is built without Wasm atomics. */
+static bool g_face_call_busy;
+struct ft_face_call_guard {
+  bool acquired;
+  ft_face_call_guard() : acquired(!g_face_call_busy) { if (acquired) g_face_call_busy = true; }
+  ~ft_face_call_guard() { if (acquired) g_face_call_busy = false; }
+};
+static uint64_t g_pending_generation;
+static uint32_t g_pub_ft_calls[3]; /* Set_Pixel_Sizes, Load_Char, Render_Glyph */
+static inline FT_Error pub_set_size(FT_Face face, uint32_t px) {
+  ++g_pub_ft_calls[0];
+  return FT_Set_Pixel_Sizes(face, 0u, px);
+}
+static inline FT_Error pub_load_char(FT_Face face, uint32_t code) {
+  ++g_pub_ft_calls[1];
+  return FT_Load_Char(face, static_cast<FT_ULong>(code), FT_LOAD_NO_BITMAP);
+}
+static inline FT_Error pub_render(FT_GlyphSlot slot) {
+  ++g_pub_ft_calls[2];
+  return FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
+}
+extern "C" uint32_t m2r_glyph_call_count(uint32_t kind) {
+  return kind < 3u ? g_pub_ft_calls[kind] : 0u;
+}
+/* Call after restoring or rebuilding a forked instance, before dispatching
+ * requests. A generation change also prevents an in-flight publication from
+ * recreating a pending glyph after a host callback invalidated it. */
+extern "C" void m2r_invalidate_pending_glyphs(void) {
+  ++g_pending_generation;
+  for (uint32_t i = 0u; i < KWFEX_FT_MAX_FACES; ++i) g_ft_faces[i].pending.valid = false;
+}
 static uint32_t g_lmm_alloc_count;
 static struct FT_MemoryRec_ g_ft_mem;     /* Heap 1: private mem0 (opaque internals) */
 static kwfex_tg_handle_table_t g_ft_handles;
@@ -312,16 +352,20 @@ extern "C" int32_t m2r_publish_full_x86_slot(
     uint64_t lmm_arena_va, uint32_t lmm_arena_cap,
     uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
 #if defined(__wasm64__)
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
   ensure_init();
   ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
+  fw->pending.valid = false;
+  const uint64_t generation = g_pending_generation;
 
-  FT_Error ferr = FT_Set_Pixel_Sizes(fw->face, 0u, pixel_size);
+  FT_Error ferr = pub_set_size(fw->face, pixel_size);
   if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
-  ferr = FT_Load_Char(fw->face, static_cast<FT_ULong>(char_code), FT_LOAD_NO_BITMAP);
+  ferr = pub_load_char(fw->face, char_code);
   if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
-  ferr = FT_Render_Glyph(fw->face->glyph, FT_RENDER_MODE_NORMAL);
+  ferr = pub_render(fw->face->glyph);
   if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
   if (!fw->face->size) return -KWFEX_GVA_ST_PROT;
   static_assert(alignof(FT_FaceRec) <= 16u && alignof(FT_GlyphSlotRec) <= 16u &&
@@ -456,6 +500,17 @@ extern "C" int32_t m2r_publish_full_x86_slot(
     plan.ctx->bitmaps[bi] = bitmap_buf;
     plan.ctx->next_bitmap = bi ^ 1u;
   }
+  /* The private bitmap remains available until the next face operation.
+   * A later render publication still authorizes and copies every output. */
+  if (generation == g_pending_generation && s->format == FT_GLYPH_FORMAT_BITMAP) {
+    fw->pending.arena_va = lmm_arena_va;
+    fw->pending.arena_cap = lmm_arena_cap;
+    fw->pending.pixel_size = pixel_size;
+    fw->pending.char_code = char_code;
+    fw->pending.flags = FT_LOAD_NO_BITMAP;
+    fw->pending.rendered = true;
+    fw->pending.valid = true;
+  }
   return 0;
 #else
   (void)face_handle; (void)pixel_size; (void)char_code;
@@ -465,6 +520,8 @@ extern "C" int32_t m2r_publish_full_x86_slot(
 }
 
 extern "C" int32_t m2r_init_library(uint64_t out_lib_handle_va) {
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
   ensure_init();
   const int32_t pf = preflight_output(out_lib_handle_va, 8u);
   if (pf != 0) return pf;
@@ -487,6 +544,8 @@ extern "C" int32_t m2r_new_memory_face(
     uint64_t packed_args_va, uint64_t live_epoch,
     uint64_t lmm_arena_va, uint32_t lmm_arena_cap,
     uint64_t out_face_handle_va, uint64_t out_face_va_slot) {
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
   ensure_init();
   kwfex_tg_args_FT_New_Memory_Face_lp64 args;
   kwfex_ft_face_min_lp64 caller_face;
@@ -603,6 +662,7 @@ extern "C" int32_t m2r_new_memory_face(
   if ((rc = kwfex_tg_write_u64_checked(out_face_handle_va, fh)) != 0) return discard(rc);
   if ((rc = kwfex_tg_write_u64_checked(out_face_va_slot, face_va)) != 0) return discard(rc);
   fw->face = face;
+  fw->pending.valid = false;
   fw->font_buf = font_buf;
   fw->face_va = face_va;
   lmm_commit(&plan);
@@ -686,14 +746,18 @@ static inline int32_t write_pub_slot_bitmap(uint64_t slot_update_va, const FT_Gl
 extern "C" int32_t m2r_load_char_publish(
     uint64_t face_handle, uint32_t pixel_size, uint32_t char_code,
     uint64_t lmm_arena_va, uint32_t lmm_arena_cap, uint64_t out_slot_va_slot) {
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
   ensure_init();
   ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
+  fw->pending.valid = false;
+  const uint64_t generation = g_pending_generation;
 
-  FT_Error ferr = FT_Set_Pixel_Sizes(fw->face, 0u, pixel_size);
+  FT_Error ferr = pub_set_size(fw->face, pixel_size);
   if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
-  ferr = FT_Load_Char(fw->face, static_cast<FT_ULong>(char_code), FT_LOAD_NO_BITMAP);
+  ferr = pub_load_char(fw->face, char_code);
   if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
 
   const FT_GlyphSlot s = fw->face->glyph;
@@ -802,24 +866,41 @@ extern "C" int32_t m2r_load_char_publish(
   lmm_commit(&plan);
   plan.ctx->compact[ci] = compact;
   plan.ctx->next_compact = ci ^ 1u;
+  /* The guest receives copies, never the private outline. Render continues
+   * to use the private glyph even if the guest edits its published copy. */
+  if (generation == g_pending_generation && s->format == FT_GLYPH_FORMAT_OUTLINE) {
+    fw->pending.arena_va = lmm_arena_va;
+    fw->pending.arena_cap = lmm_arena_cap;
+    fw->pending.pixel_size = pixel_size;
+    fw->pending.char_code = char_code;
+    fw->pending.flags = FT_LOAD_NO_BITMAP;
+    fw->pending.rendered = false;
+    fw->pending.valid = true;
+  }
   return 0;
 }
 
 extern "C" int32_t m2r_get_family_name_gen(uint64_t face_handle, uint64_t packed_args_va) {
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
   ensure_init();
   ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
+  fw->pending.valid = false;
   kwfex_tg_args_FT_Get_Family_Name_lp64 args;
   return kwfex_tg_validate_FT_Get_Family_Name(
       packed_args_va, &args, &g_ft_handles, fw->face->family_name ? fw->face->family_name : "");
 }
 
 extern "C" int32_t m2r_done_face(uint64_t face_handle) {
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
   ensure_init();
   ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
+  fw->pending.valid = false;
   uint8_t zeros[sizeof(kwfex_ft_face_min_lp64)];
   volatile uint8_t *vz = zeros;
   for (uint32_t i = 0u; i < sizeof(zeros); ++i) vz[i] = 0u;
@@ -850,17 +931,30 @@ static_assert(sizeof(ft_real_bmp_meta_lp64) == 40u, "ft_real_bmp_meta_lp64 == 40
 extern "C" int32_t m2r_render_glyph_publish(
     uint64_t face_handle, uint32_t pixel_size, uint32_t char_code,
     uint64_t lmm_arena_va, uint32_t lmm_arena_cap, uint64_t out_bmp_meta_va) {
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
   ensure_init();
   ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
-
-  FT_Error ferr = FT_Set_Pixel_Sizes(fw->face, 0u, pixel_size);
-  if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
-  ferr = FT_Load_Char(fw->face, static_cast<FT_ULong>(char_code), FT_LOAD_NO_BITMAP);
-  if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
-  ferr = FT_Render_Glyph(fw->face->glyph, FT_RENDER_MODE_NORMAL);
-  if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
+  const bool reuse = fw->pending.valid && fw->pending.arena_va == lmm_arena_va &&
+      fw->pending.arena_cap == lmm_arena_cap && fw->pending.pixel_size == pixel_size &&
+      fw->pending.char_code == char_code && fw->pending.flags == FT_LOAD_NO_BITMAP &&
+      fw->face->glyph && fw->face->glyph->format ==
+          (fw->pending.rendered ? FT_GLYPH_FORMAT_BITMAP : FT_GLYPH_FORMAT_OUTLINE);
+  const bool already_rendered = reuse && fw->pending.rendered;
+  fw->pending.valid = false; /* One use, including on render or output failure. */
+  FT_Error ferr = 0;
+  if (!reuse) {
+    ferr = pub_set_size(fw->face, pixel_size);
+    if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+    ferr = pub_load_char(fw->face, char_code);
+    if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
+  }
+  if (!already_rendered) {
+    ferr = pub_render(fw->face->glyph);
+    if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
+  }
 
   const FT_GlyphSlot s = fw->face->glyph;
   uint32_t byte_len = 0u;
@@ -926,10 +1020,13 @@ extern "C" int32_t m2r_render_glyph_publish(
 extern "C" int32_t m2r_bench_render_batch(
     uint64_t face_handle, uint32_t pixel_size, uint32_t start_code, uint32_t count,
     uint64_t scratch_va, uint32_t scratch_cap) {
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
   ensure_init();
   ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
+  fw->pending.valid = false;
   FT_Error ferr = FT_Set_Pixel_Sizes(fw->face, 0u, pixel_size);
   if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
   /* Whole-batch atomic pre-write preflight BEFORE rendering/writing glyph 0! */

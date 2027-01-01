@@ -533,6 +533,99 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
   }
   verifyFirstFace("four face reuse");
 
+  /* Count actual publication calls into FreeType, not elapsed time. Guest
+   * edits affect only the published copy, never the private loaded outline. */
+  const calls = () => [0, 1, 2].map(k => ex.m2r_glyph_call_count(k));
+  const delta = (before, expected, why) => {
+    const after = calls();
+    ok(after.every((n, i) => n - before[i] === expected[i]), `${label} ${why} FT call counts`);
+  };
+  const load = (px = oracle.pixel_size, code = 65, out = VA_OUT + 16n) =>
+    ex.m2r_load_char_publish(faceH, px, code, VA_ARENA, ARENA_CAP, out);
+  const render = (px = oracle.pixel_size, code = 65, arena = VA_ARENA) =>
+    ex.m2r_render_glyph_publish(faceH, px, code, arena, ARENA_CAP, VA_OUT + 176n);
+  const aGlyph = oracle.glyphs.find(g => g.code === 65);
+  let before = calls();
+  ok(load() === 0, `${label} reusable load`);
+  const compact = Buffer.from(readFn(VA_OUT + 16n, 8)).readBigUInt64LE(0);
+  const outline = Buffer.from(readFn(compact + 80n, 8)).readBigUInt64LE(0);
+  const points = Buffer.from(readFn(outline + 8n, 8)).readBigUInt64LE(0);
+  ok(points !== 0n, `${label} published A outline`);
+  const editedPoint = Buffer.from(readFn(points, 16));
+  editedPoint.writeBigInt64LE(12345678n, 0);
+  writeFn(points, editedPoint);
+  ok(render() === 0, `${label} render private glyph after guest edit`);
+  delta(before, [1, 1, 1], "matching load/render");
+  const rendered = Buffer.from(readFn(VA_OUT + 176n, 40));
+  ok(Buffer.from(readFn(rendered.readBigUInt64LE(24), rendered.readUInt32LE(32)))
+    .equals(Buffer.from(aGlyph.bitmap.hex, "hex")), `${label} guest outline edit cannot change native bitmap`);
+  before = calls();
+  ok(render() === 0, `${label} render again`);
+  delta(before, [1, 1, 1], "one use only");
+  before = calls();
+  ok(load() === 0 && ex.m2r_new_memory_face(VA_ARGS, 42n, VA_SECOND, 65536, VA_OUT + 256n, VA_OUT + 264n) === 0,
+    `${label} second face for independent pending glyphs`);
+  const otherH = Buffer.from(readFn(VA_OUT + 256n, 8)).readBigUInt64LE(0);
+  ok(ex.m2r_load_char_publish(otherH, oracle.pixel_size, 103, VA_SECOND, 65536, VA_OUT + 272n) === 0 &&
+     render() === 0 && ex.m2r_render_glyph_publish(otherH, oracle.pixel_size, 103, VA_SECOND, 65536, VA_OUT + 304n) === 0,
+    `${label} independent faces render their own pending glyphs`);
+  delta(before, [2, 2, 2], "pending glyphs belong to each face");
+  ok(ex.m2r_done_face(otherH) === 0, `${label} close independent pending face`);
+  for (const [px, code, arena] of [
+    [oracle.pixel_size, oracle.glyphs[1].code, VA_ARENA],
+    [oracle.alternate_pixel_size, 65, VA_ARENA],
+    [oracle.pixel_size, 65, VA_SECOND],
+  ]) {
+    before = calls();
+    ok(load() === 0 && render(px, code, arena) === 0, `${label} mismatched render`);
+    delta(before, [2, 2, 1], "mismatched key reloads");
+  }
+  before = calls();
+  ok(load() === 0, `${label} load before failed publication`);
+  ok(load(oracle.pixel_size, 65, 0n) < 0, `${label} failed load publication`);
+  ok(render() === 0, `${label} render after failed publication`);
+  delta(before, [3, 3, 1], "failed load invalidates");
+  before = calls();
+  ok(load() === 0 && ex.m2r_render_glyph_publish(faceH, oracle.pixel_size, 65, VA_ARENA, ARENA_CAP, 0n) < 0 && render() === 0,
+    `${label} render after failed output`);
+  delta(before, [2, 2, 2], "failed render consumes pending glyph");
+  before = calls();
+  ok(load() === 0, `${label} load before fork reset`);
+  ex.m2r_invalidate_pending_glyphs();
+  ok(render() === 0, `${label} render after fork reset`);
+  delta(before, [2, 2, 1], "fork reset invalidates");
+  before = calls();
+  ok(load() === 0 && ex.m2r_bench_render_batch(faceH, oracle.pixel_size, 103, 1, VA_BENCH, 16384) >= 0 && render() === 0,
+    `${label} render after batch`);
+  delta(before, [2, 2, 1], "batch invalidates");
+  if (ex.m2r_ptr_size() === 8) {
+    const full = (code = 65, faceOut = VA_OUT + 160n) =>
+      ex.m2r_publish_full_x86_slot(faceH, oracle.pixel_size, code, VA_ARENA, ARENA_CAP, faceOut, VA_OUT + 168n);
+    before = calls();
+    ok(full() === 0, `${label} publish rendered full glyph`);
+    const fullSlot = Buffer.from(readFn(VA_OUT + 168n, 8)).readBigUInt64LE(0);
+    const abi = oracle.abi_x86_64;
+    const fullBitmap = Buffer.from(readFn(fullSlot, abi.sizeof_FT_GlyphSlotRec))
+      .readBigUInt64LE(abi.off_slot_bitmap + abi.off_bitmap_buffer);
+    ok(fullBitmap !== 0n, `${label} full bitmap available`);
+    const editedByte = readFn(fullBitmap, 1)[0] ^ 255;
+    writeFn(fullBitmap, Uint8Array.of(editedByte));
+    ok(render() === 0, `${label} render after full publication`);
+    delta(before, [1, 1, 1], "full then render reuses private bitmap");
+    const meta = Buffer.from(readFn(VA_OUT + 176n, 40));
+    ok(Buffer.from(readFn(meta.readBigUInt64LE(24), meta.readUInt32LE(32)))
+      .equals(Buffer.from(aGlyph.bitmap.hex, "hex")), `${label} reused bitmap matches native after guest edit`);
+    before = calls();
+    ok(render() === 0, `${label} render full glyph again`);
+    delta(before, [1, 1, 1], "rendered reuse is one use only");
+    before = calls();
+    ok(full(65, 0n) < 0 && render() === 0, `${label} render after failed full publication`);
+    delta(before, [2, 2, 2], "failed full publication cannot be reused");
+    before = calls();
+    ok(load() === 0 && full(103) === 0 && render() === 0, `${label} render after different full publication`);
+    delta(before, [3, 3, 2], "rendered full publication invalidates");
+  }
+
   const doneRc = ex.m2r_done_face(faceH);
   ok(doneRc === 0, `${label} done_face ok (rc=${doneRc})`);
   ok(readFn(faceVa, 24).every((v) => v === 0), `${label} Linux-MM face zeroed`);
@@ -703,6 +796,7 @@ if (w64Path) {
   };
   let w64Inst;
   let w64Reads = 0, w64Writes = 0;
+  let onWritePreflight = null;
   let watchedFontBase = 0n, watchedFontBytes = 0, watchedFontPreflights = 0;
   let watchedDescriptorBase = 0n, watchedDescriptorReads = 0;
   const stubImp = {
@@ -711,7 +805,10 @@ if (w64Path) {
         if (watchedFontBase && BigInt.asUintN(64, BigInt(va)) === watchedFontBase) watchedFontPreflights++;
         return 0;
       },
-      preflight_write_span: (va, len) => checkSpanWritable(va, len),
+      preflight_write_span: (va, len) => {
+        if (onWritePreflight) { const cb = onWritePreflight; onWritePreflight = null; cb(); }
+        return checkSpanWritable(va, len);
+      },
       page_slice_read_span: (va, maxB, outOffPtr) => {
         w64Reads++;
         const cur = BigInt.asUintN(64, BigInt(va));
@@ -872,6 +969,24 @@ if (w64Path) {
     ok(w64Ex.m2r_render_glyph_publish(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 240n) === 0 &&
        verifyFullSize(readFn, oracle, seqFaceVa, oracle.size_metrics, "wasm64 render size") === seqSizeVa,
       "wasm64 render updates stable size");
+    /* The host can reenter on a preflight import. A nested operation must
+     * neither render nor close the face while the outer load is publishing. */
+    const pubCalls = () => [0, 1, 2].map(k => w64Ex.m2r_glyph_call_count(k));
+    let nestedRc;
+    let countBefore = pubCalls();
+    onWritePreflight = () => {
+      nestedRc = w64Ex.m2r_render_glyph_publish(fH2, oracle.pixel_size, 103, VA_SEQ, SEQ_CAP, VA_C + 240n);
+    };
+    ok(w64Ex.m2r_load_char_publish(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 216n) === 0 &&
+       nestedRc === -2 && w64Ex.m2r_render_glyph_publish(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 240n) === 0,
+      "wasm64 reentrant render rejected");
+    ok(pubCalls().every((n, i) => n - countBefore[i] === [1, 1, 1][i]), "wasm64 reentry does not change glyph");
+    countBefore = pubCalls();
+    onWritePreflight = () => w64Ex.m2r_invalidate_pending_glyphs();
+    ok(w64Ex.m2r_load_char_publish(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 216n) === 0 &&
+       w64Ex.m2r_render_glyph_publish(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 240n) === 0,
+      "wasm64 reset during publication");
+    ok(pubCalls().every((n, i) => n - countBefore[i] === [2, 2, 1][i]), "wasm64 reset prevents pending publication");
     const faceBytes = () => Buffer.from(readFn(seqFaceVa, abi.sizeof_FT_FaceRec));
     const faceBefore = faceBytes();
     const famVa = faceBefore.readBigUInt64LE(abi.off_face_family_name);
