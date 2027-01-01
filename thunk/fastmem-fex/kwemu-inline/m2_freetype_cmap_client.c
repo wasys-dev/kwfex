@@ -82,7 +82,7 @@ static void hash_bytes(uint64_t *hash, const FT_Byte *p, size_t n)
 	for (size_t i = 0; i < n; ++i) *hash = mix(*hash, p[i]);
 }
 
-static int check_sfnt(FT_Face face, size_t *bytes, uint64_t *hash)
+static int check_sfnt(FT_Face face, size_t *bytes, unsigned *info_calls, uint64_t *hash)
 {
 	FT_GlyphSlot slot = face->glyph;
 	FT_Size size = face->size;
@@ -138,6 +138,17 @@ static int check_sfnt(FT_Face face, size_t *bytes, uint64_t *hash)
 	}
 	if (found != 3 || !read_sfnt(face, 0, (FT_Long)head_offset + 1, raw, sizeof(raw), bytes) ||
 	    memcmp(raw, head + 1, sizeof(raw))) goto done;
+	FT_ULong count = 0;
+	if (FT_Sfnt_Table_Info(face, 0, NULL, &count) || count != tables) goto done;
+	++*info_calls;
+	for (unsigned i = 0; i < tables; ++i) {
+		FT_ULong tag = 0, length = 0;
+		const FT_Byte *record = dir + 12 + 16 * i;
+		if (FT_Sfnt_Table_Info(face, i, &tag, &length) ||
+		    tag != be32(record) || length != be32(record + 12)) goto done;
+		++*info_calls;
+		*hash = mix(mix(*hash, (uint32_t)tag), (uint32_t)length);
+	}
 	if (face->glyph != slot || face->size != size || slot->glyph_index != index ||
 	    memcmp(&slot->metrics, &metrics, sizeof(metrics)) ||
 	    slot->advance.x != advance.x || slot->advance.y != advance.y ||
@@ -166,7 +177,7 @@ int main(void)
 	FT_Library lib;
 	FT_Face face = NULL;
 	FT_UInt glyph = 0;
-	unsigned entries = 0, ink = 0, switched_entries = 0;
+	unsigned entries = 0, ink = 0, switched_entries = 0, info_calls = 0;
 	size_t sfnt_bytes = 0;
 	int selected_index = -1;
 	uint64_t hash = UINT64_C(14695981039346656037);
@@ -207,13 +218,13 @@ int main(void)
 			ink += pixel != 0;
 			hash = mix(hash, pixel);
 		}
-	if (ink && check_sfnt(face, &sfnt_bytes, &hash)) rc = 0;
+	if (ink && check_sfnt(face, &sfnt_bytes, &info_calls, &hash)) rc = 0;
 done:
 	if (face && FT_Done_Face(face)) rc = 1;
 	if (FT_Done_FreeType(lib)) rc = 1;
 	if (rc) fprintf(stderr, "KWFEX_FT_DSO_ERROR entries=%u ink=%u\n", entries, ink);
 	else printf("KWFEX_FT_DSO {\"entries\":%u,\"hash\":\"%016" PRIx64 "\",\"ink\":%u,"
-		    "\"switchedEntries\":%u,\"selectedIndex\":%d,\"sfntBytes\":%zu}\n",
-		    entries, hash, ink, switched_entries, selected_index, sfnt_bytes);
+		    "\"switchedEntries\":%u,\"selectedIndex\":%d,\"sfntBytes\":%zu,\"sfntInfoCalls\":%u}\n",
+		    entries, hash, ink, switched_entries, selected_index, sfnt_bytes, info_calls);
 	return rc;
 }

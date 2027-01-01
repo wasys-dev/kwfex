@@ -93,6 +93,7 @@ enum {
 	M2_FT_CHARMAP_PAGE = 20,
 	M2_FT_CHANGE_CHARMAP = 21,
 	M2_FT_LOAD_SFNT_TABLE = 22,
+	M2_FT_SFNT_TABLE_INFO = 23,
 #endif
 };
 
@@ -182,9 +183,10 @@ static uint32_t m2_transport(struct m2_freetype_req_v1 *request,
 	struct kwfex_ft_call_v1 envelope = {0};
 	struct kwfex_ft_copy_args_v1 args = {0};
 #ifdef M2_FT_FILE_CLIENT
-	if (request->op == M2_FT_LOAD_SFNT_TABLE) {
+	if (request->op == M2_FT_LOAD_SFNT_TABLE || request->op == M2_FT_SFNT_TABLE_INFO) {
 		const uintptr_t out = (uintptr_t)request->out_handle_va;
-		const uint64_t size = request->font_size ? request->font_size : sizeof(uint64_t);
+		const uint64_t size = request->op == M2_FT_SFNT_TABLE_INFO ? 16u :
+			(request->font_size ? request->font_size : sizeof(uint64_t));
 		if (sfnt_spans_overlap(out, size, (uintptr_t)request, sizeof(*request)) ||
 		    sfnt_spans_overlap(out, size, (uintptr_t)&envelope, sizeof(envelope)) ||
 		    sfnt_spans_overlap(out, size, (uintptr_t)&args, sizeof(args)) ||
@@ -1471,6 +1473,58 @@ FT_Error FT_Load_Sfnt_Table(FT_Face face, FT_ULong tag, FT_Long offset,
 	    !valid_sfnt_output(buffer, requested))
 		return FT_Err_Invalid_Argument;
 	return sfnt_request(owned, (uint32_t)tag, offset, requested, buffer);
+}
+
+static uint64_t sfnt_read_le64(const uint8_t *bytes)
+{
+	uint64_t value = 0;
+	for (unsigned i = 0; i < 8; ++i)
+		value |= (uint64_t)bytes[i] << (8u * i);
+	return value;
+}
+
+FT_Error FT_Sfnt_Table_Info(FT_Face face, FT_UInt table_index, FT_ULong *tag, FT_ULong *length)
+{
+	_Static_assert(sizeof(FT_ULong) == 8 && sizeof(FT_UInt) == 4, "KFT1 SFNT info LP64 ABI");
+	struct m2_x86_owned_face *owned = find_file_client_face(face);
+	if (!owned || !valid_file_client_face(owned))
+		return FT_Err_Invalid_Face_Handle;
+	struct m2_x86_transport *ctx = &owned->transport;
+	if (!valid_charmap_identity(ctx))
+		return FT_Err_Invalid_CharMap_Handle;
+	if (!length || (uintptr_t)length % _Alignof(FT_ULong) ||
+	    !valid_sfnt_output(length, sizeof(*length)) ||
+	    (tag && ((uintptr_t)tag % _Alignof(FT_ULong) || !valid_sfnt_output(tag, sizeof(*tag)) ||
+		     sfnt_spans_overlap((uintptr_t)tag, sizeof(*tag), (uintptr_t)length, sizeof(*length)))))
+		return FT_Err_Invalid_Argument;
+
+	/* The producer returns both values in one checked span. Caller outputs
+	 * remain untouched on transport, FreeType, or response validation errors. */
+	_Alignas(uint64_t) uint8_t result[16];
+	memset(result, 0xff, sizeof(result));
+	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_SFNT_TABLE_INFO, &owned->status);
+	request.face_handle = ctx->handle;
+	request.pixel_size = tag ? 0u : 1u;
+	request.char_code = table_index;
+	request.arena_va = ctx->arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	request.out_handle_va = (uint64_t)(uintptr_t)result;
+	owned->status = UINT32_MAX;
+	const uint32_t transport = m2_transport(&request, 0);
+	const int32_t status = (int32_t)owned->status;
+	if (transport || status < 0)
+		return FT_Err_Invalid_Stream_Operation;
+	if (status)
+		return (FT_Error)status;
+	const uint64_t result_tag = sfnt_read_le64(result);
+	const uint64_t result_length = sfnt_read_le64(result + 8);
+	if (result_tag > UINT32_MAX || (tag ? result_length > UINT32_MAX :
+				       (result_tag != 0 || result_length > UINT16_MAX)))
+		return FT_Err_Invalid_Stream_Operation;
+	if (tag)
+		*tag = (FT_ULong)result_tag;
+	*length = (FT_ULong)result_length;
+	return 0;
 }
 
 FT_Error FT_Render_Glyph(FT_GlyphSlot slot, FT_Render_Mode render_mode)

@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  'ca300858628d861d8d5886714c2b25c134f3077c9a55ccec6249e396ae75a05e';
+  '9782a6891f232fae47d953142437a2b9f13ab3eefafc9f52c6af819f3921a389';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',
@@ -424,6 +424,7 @@ const m2FreeTypeCounters = {
   sfntQueries: 0,
   sfntReads: 0,
   sfntBytes: 0,
+  sfntInfoCalls: 0,
   charIndexQueries: 0,
   indexedLoads: 0,
   kerningQueries: 0,
@@ -1244,7 +1245,7 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
     'm2r_publish_full_x86_glyph', 'm2r_get_kerning', 'm2r_done_library',
     'm2r_publish_new_x86_face', 'm2r_publish_render_char', 'm2r_publish_render_glyph',
     'm2r_publish_outline_char', 'm2r_publish_outline_glyph', 'm2r_render_current_slot', 'm2r_charmap_page',
-    'm2r_change_charmap', 'm2r_load_sfnt_table',
+    'm2r_change_charmap', 'm2r_load_sfnt_table', 'm2r_sfnt_table_info',
     'm2r_glyph_call_count'])
     assert.equal(typeof body.exports[name], 'function',
       `M2 FreeType module lacks ${name}`);
@@ -1342,6 +1343,7 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const beforePage = parsed.ok && (parsed.op === 20 || parsed.op === 21)
       ? [1, 2, 4, 8, 9].map(i => entry.body.exports.m2r_glyph_call_count(i)) : null;
     const beforeSfnt = parsed.ok && parsed.op === 22 ? entry.body.exports.m2r_glyph_call_count(10) : null;
+    const beforeInfo = parsed.ok && parsed.op === 23 ? entry.body.exports.m2r_glyph_call_count(11) : null;
     const result = entry.dispatcher.dispatch(request,
       { packedArgsVa: address(packedArgsVaValue) });
     let status = result.status | 0;
@@ -1436,6 +1438,11 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
         'FT_Set_Pixel_Sizes must not load or render a glyph');
       assert(rawWriteByteDelta > 0, 'FT_Set_Pixel_Sizes did not publish the size');
       m2FreeTypeCounters.sizeUpdates++;
+    }
+    if (beforeInfo !== null && status === 0) {
+      assert.equal(entry.body.exports.m2r_glyph_call_count(11) - beforeInfo, 1);
+      assert.equal(rawWriteByteDelta, 16);
+      m2FreeTypeCounters.sfntInfoCalls++;
     }
     if (beforeSfnt !== null && status === 0) {
       assert.equal(entry.body.exports.m2r_glyph_call_count(10) - beforeSfnt, 1);
