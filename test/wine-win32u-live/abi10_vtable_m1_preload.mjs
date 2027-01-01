@@ -174,6 +174,8 @@ let cachedStageIdx = -1;
 let cachedReqView = null;
 let cachedReqU8 = null;
 let cachedRectsView = null;
+const cachedC1ReqCopy = new Uint8Array(192);
+let c1GuardLogs = 0;
 
 function readGuestView(kernel, memory, cpu, va, len) {
   if (len === 0) return { ok: true, dv: null };
@@ -347,6 +349,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     trace.preAcceptUnsupportedCalls++;
     return BigInt(KWFEX_WINE_BLEND_ERR_INVALID_ARG);
   }
+  // Snapshot 192B KPF1 request BEFORE readGuestView(rects) reuses external_stage_v1!
+  if (isUpstreamC1) cachedC1ReqCopy.set(reqRes.u8);
   const rectsRes = readGuestView(kernel, memory, cpu, req.rectsVa, req.numRects * 16);
   if (!rectsRes.ok) {
     if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) trace.pageFaultUnwinds++;
@@ -396,7 +400,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     // first pixel store, returning -5/-6/-1 (fault) or 1 (pre-accept unsupported).
     if (req.numRects > 1) trace.multiRectCalls++;
     const r = isUpstreamC1
-      ? disp.dispatchC1Kpf1({ kernel, memory, cpu, reqBytes: reqRes.u8 })
+      ? disp.dispatchC1Kpf1({ kernel, memory, cpu, reqBytes: cachedC1ReqCopy })
       : disp.dispatchOp({ kernel, memory, cpu, opId: 38, args: [u64(a1)] });
     if (r.requiredPageFault) {
       trace.pageFaultUnwinds++;
@@ -462,6 +466,10 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
       return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
     }
     if (r.status === 1 || r.status === 2) {
+      if (isUpstreamC1 && c1GuardLogs < 5) {
+        c1GuardLogs++;
+        console.error(`Z2_VTABLE_M1_C1_GUARD_FALLBACK op=${req.op} numRects=${req.numRects} status=${r.status} returned=${r.returned} guardReason=${r.guardReason}`);
+      }
       trace.preAcceptUnsupportedCalls++;
       finalStatus = r.status;
     } else if (r.status === KWFEX_WINE_BLEND_OK) {
