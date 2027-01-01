@@ -118,6 +118,9 @@ struct ft_lmm_arena_ctx_t {
 struct ft_priv_face_wrap_t {
   FT_Face face;
   uint8_t *font_buf; /* FT_New_Memory_Face retains this private allocation. */
+  uint64_t lib_handle; /* The particular library handle that opened this face. */
+  bool glyph_started;
+  bool empty_view_published;
   uint64_t face_va;
   /* Private FreeType identity only; never a guest address or permission. */
   FT_Size set_size_identity;
@@ -180,14 +183,16 @@ struct ft_size_result_guard {
   ~ft_size_result_guard() { if (!success) forget_size(fw); }
   void commit() { success = true; }
 };
-static inline FT_Error pub_load_char(FT_Face face, uint32_t code) {
+static inline FT_Error pub_load_char(ft_priv_face_wrap_t *fw, uint32_t code) {
+  fw->glyph_started = true;
   ++g_pub_ft_calls[1];
-  return FT_Load_Char(face, static_cast<FT_ULong>(code), FT_LOAD_NO_BITMAP);
+  return FT_Load_Char(fw->face, static_cast<FT_ULong>(code), FT_LOAD_NO_BITMAP);
 }
 #if defined(__wasm64__)
-static inline FT_Error pub_load_glyph(FT_Face face, uint32_t index) {
+static inline FT_Error pub_load_glyph(ft_priv_face_wrap_t *fw, uint32_t index) {
+  fw->glyph_started = true;
   ++g_pub_ft_calls[4];
-  return FT_Load_Glyph(face, static_cast<FT_UInt>(index), FT_LOAD_NO_BITMAP);
+  return FT_Load_Glyph(fw->face, static_cast<FT_UInt>(index), FT_LOAD_NO_BITMAP);
 }
 #endif
 static inline FT_Error pub_render(FT_GlyphSlot slot) {
@@ -409,11 +414,13 @@ extern "C" int32_t m2r_query_abi_lp64(uint64_t out_va) {
 #endif
 }
 
+enum ft_full_kind { FT_FULL_CHAR, FT_FULL_INDEX, FT_FULL_EMPTY };
+
 /* Publish real full-size x86-64 FT_FaceRec + FT_GlyphSlotRec into Linux-MM via
  * the public arena, with EVERY internal pointer strictly zeroed so ZERO
  * mem0 pointers ever escape to x86! */
 static int32_t publish_full_x86(
-    uint64_t face_handle, uint32_t pixel_size, uint32_t code_or_index, bool by_index,
+    uint64_t face_handle, uint32_t pixel_size, uint32_t code_or_index, ft_full_kind kind,
     uint64_t lmm_arena_va, uint32_t lmm_arena_cap,
     uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
 #if defined(__wasm64__)
@@ -423,19 +430,29 @@ static int32_t publish_full_x86(
   ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
   if (!fw || !fw->face) return -KWFEX_GVA_ST_PROT;
+  /* The empty view must come from a genuinely fresh face. Even a failed
+   * glyph load disqualifies it; do not synthesize a clean slot after use. */
+  if (kind == FT_FULL_EMPTY &&
+      (fw->glyph_started || fw->empty_view_published || !fw->face->size ||
+       fw->face->size->face != fw->face || fw->face->size->metrics.x_ppem ||
+       fw->face->size->metrics.y_ppem || !fw->face->glyph ||
+       fw->face->glyph->face != fw->face || fw->face->glyph->format != FT_GLYPH_FORMAT_NONE))
+    return -KWFEX_GVA_ST_PROT;
   fw->pending.valid = false;
   ft_size_result_guard size_guard(fw);
   const uint64_t generation = g_pending_generation;
-  if (by_index && (fw->face->num_glyphs <= 0 ||
+  if (kind == FT_FULL_INDEX && (fw->face->num_glyphs <= 0 ||
       static_cast<FT_ULong>(code_or_index) >= static_cast<FT_ULong>(fw->face->num_glyphs)))
     return -50 - static_cast<int32_t>(FT_Err_Invalid_Glyph_Index);
 
-  FT_Error ferr = pub_set_size(fw, pixel_size);
-  if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
-  ferr = by_index ? pub_load_glyph(fw->face, code_or_index) : pub_load_char(fw->face, code_or_index);
-  if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
-  ferr = pub_render(fw->face->glyph);
-  if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
+  if (kind != FT_FULL_EMPTY) {
+    FT_Error ferr = pub_set_size(fw, pixel_size);
+    if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+    ferr = kind == FT_FULL_INDEX ? pub_load_glyph(fw, code_or_index) : pub_load_char(fw, code_or_index);
+    if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
+    ferr = pub_render(fw->face->glyph);
+    if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
+  }
   if (!fw->face->size) return -KWFEX_GVA_ST_PROT;
   static_assert(alignof(FT_FaceRec) <= 16u && alignof(FT_GlyphSlotRec) <= 16u &&
                 alignof(FT_SizeRec) <= 16u, "arena alignment must cover public records");
@@ -575,7 +592,8 @@ static int32_t publish_full_x86(
    * A later render publication still authorizes and copies every output. */
   /* A glyph index is not a character code, even if their values coincide.
    * Never offer an index publication to the character-keyed op 4 cache. */
-  if (!by_index && generation == g_pending_generation && s->format == FT_GLYPH_FORMAT_BITMAP) {
+  if (kind == FT_FULL_EMPTY) fw->empty_view_published = true;
+  if (kind == FT_FULL_CHAR && generation == g_pending_generation && s->format == FT_GLYPH_FORMAT_BITMAP) {
     fw->pending.arena_va = lmm_arena_va;
     fw->pending.arena_cap = lmm_arena_cap;
     fw->pending.pixel_size = pixel_size;
@@ -587,7 +605,7 @@ static int32_t publish_full_x86(
   size_guard.commit();
   return 0;
 #else
-  (void)face_handle; (void)pixel_size; (void)code_or_index; (void)by_index;
+  (void)face_handle; (void)pixel_size; (void)code_or_index; (void)kind;
   (void)lmm_arena_va; (void)lmm_arena_cap; (void)out_face_va_slot; (void)out_slot_va_slot;
   return -KWFEX_GVA_ST_UNMAPPED;
 #endif
@@ -596,14 +614,21 @@ static int32_t publish_full_x86(
 extern "C" int32_t m2r_publish_full_x86_slot(
     uint64_t face_handle, uint32_t pixel_size, uint32_t char_code,
     uint64_t arena_va, uint32_t arena_cap, uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
-  return publish_full_x86(face_handle, pixel_size, char_code, false, arena_va, arena_cap,
+  return publish_full_x86(face_handle, pixel_size, char_code, FT_FULL_CHAR, arena_va, arena_cap,
                           out_face_va_slot, out_slot_va_slot);
 }
 
 extern "C" int32_t m2r_publish_full_x86_glyph(
     uint64_t face_handle, uint32_t pixel_size, uint32_t glyph_index,
     uint64_t arena_va, uint32_t arena_cap, uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
-  return publish_full_x86(face_handle, pixel_size, glyph_index, true, arena_va, arena_cap,
+  return publish_full_x86(face_handle, pixel_size, glyph_index, FT_FULL_INDEX, arena_va, arena_cap,
+                          out_face_va_slot, out_slot_va_slot);
+}
+
+extern "C" int32_t m2r_publish_new_x86_face(
+    uint64_t face_handle, uint64_t arena_va, uint32_t arena_cap,
+    uint64_t out_face_va_slot, uint64_t out_slot_va_slot) {
+  return publish_full_x86(face_handle, 0u, 0u, FT_FULL_EMPTY, arena_va, arena_cap,
                           out_face_va_slot, out_slot_va_slot);
 }
 
@@ -686,19 +711,57 @@ extern "C" int32_t m2r_init_library(uint64_t out_lib_handle_va) {
   ensure_init();
   const int32_t pf = preflight_output(out_lib_handle_va, 8u);
   if (pf != 0) return pf;
-  if (!g_ft_lib) {
+  const bool created = !g_ft_lib;
+  if (created) {
     if (FT_New_Library(&g_ft_mem, &g_ft_lib) != 0) return -20;
     FT_Add_Default_Modules(g_ft_lib);
   }
+  auto discard_created = [created]() {
+    if (created && g_ft_lib && FT_Done_Library(g_ft_lib) == 0) g_ft_lib = nullptr;
+  };
   const uint64_t h = kwfex_tg_handle_alloc(&g_ft_handles, g_ft_lib, 1u);
-  if (h == 0u) return -KWFEX_GVA_ST_OVERFLOW;
+  if (h == 0u) {
+    discard_created();
+    return -KWFEX_GVA_ST_OVERFLOW;
+  }
   if (h == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_ft_lib))) {
     kwfex_tg_handle_free(&g_ft_handles, h, 1u);
+    discard_created();
     return -11;
   }
   const int32_t rc = kwfex_tg_write_u64_checked(out_lib_handle_va, h);
-  if (rc != 0) kwfex_tg_handle_free(&g_ft_handles, h, 1u);
+  if (rc != 0) {
+    kwfex_tg_handle_free(&g_ft_handles, h, 1u);
+    discard_created();
+  }
   return rc;
+}
+
+extern "C" int32_t m2r_done_library(uint64_t lib_handle) {
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
+  ensure_init();
+  FT_Library lib = static_cast<FT_Library>(kwfex_tg_handle_resolve(&g_ft_handles, lib_handle, 1u));
+  if (!lib || lib != g_ft_lib) return -KWFEX_GVA_ST_PROT;
+  for (uint32_t i = 0u; i < KWFEX_FT_MAX_FACES; ++i)
+    if (g_ft_faces[i].face && g_ft_faces[i].lib_handle == lib_handle)
+      return -KWFEX_GVA_ST_PROT;
+  uint32_t references = 0u;
+  for (uint32_t i = 0u; i < KWFEX_TG_MAX_HANDLES; ++i) {
+    const kwfex_tg_handle_slot_t *slot = &g_ft_handles.slots[i];
+    if (slot->used && slot->kind == 1u && slot->ptr == lib) ++references;
+  }
+  if (!references) return -KWFEX_GVA_ST_PROT;
+  if (references == 1u) {
+    /* FT_Done_Library also destroys its faces. Never let it release a face
+     * owned by another handle, even if an ownership invariant was broken. */
+    for (uint32_t i = 0u; i < KWFEX_FT_MAX_FACES; ++i)
+      if (g_ft_faces[i].face) return -KWFEX_GVA_ST_PROT;
+    const FT_Error error = FT_Done_Library(lib);
+    if (error) return -80 - static_cast<int32_t>(error);
+    g_ft_lib = nullptr;
+  }
+  return kwfex_tg_handle_free(&g_ft_handles, lib_handle, 1u);
 }
 
 extern "C" int32_t m2r_new_memory_face(
@@ -826,6 +889,9 @@ extern "C" int32_t m2r_new_memory_face(
   forget_size(fw);
   fw->pending.valid = false;
   fw->font_buf = font_buf;
+  fw->lib_handle = args.lib_handle;
+  fw->glyph_started = false;
+  fw->empty_view_published = false;
   fw->face_va = face_va;
   lmm_commit(&plan);
   return KWFEX_GVA_ST_OK;
@@ -962,7 +1028,7 @@ extern "C" int32_t m2r_load_char_publish(
 
   FT_Error ferr = pub_set_size(fw, pixel_size);
   if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
-  ferr = pub_load_char(fw->face, char_code);
+  ferr = pub_load_char(fw, char_code);
   if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
 
   const FT_GlyphSlot s = fw->face->glyph;
@@ -1156,7 +1222,7 @@ extern "C" int32_t m2r_render_glyph_publish(
   if (!reuse) {
     ferr = pub_set_size(fw, pixel_size);
     if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
-    ferr = pub_load_char(fw->face, char_code);
+    ferr = pub_load_char(fw, char_code);
     if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
   }
   if (!already_rendered) {
@@ -1245,6 +1311,7 @@ extern "C" int32_t m2r_bench_render_batch(
   if (pre_rc != 0) return pre_rc;
   int32_t total_bytes = 0;
   for (uint32_t i = 0u; i < count; ++i) {
+    fw->glyph_started = true;
     ferr = FT_Load_Char(fw->face, static_cast<FT_ULong>(start_code + i), FT_LOAD_NO_BITMAP);
     if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
     const FT_GlyphSlot s = fw->face->glyph;

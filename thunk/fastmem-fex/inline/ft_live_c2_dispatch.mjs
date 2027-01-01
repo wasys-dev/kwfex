@@ -35,6 +35,8 @@ export const KWFEX_FT_OP = Object.freeze({
   GET_CHAR_INDEX: 8,
   LOAD_GLYPH_PUBLISH: 9,
   GET_KERNING: 10,
+  DONE_LIBRARY: 11,
+  PUBLISH_NEW_X86_FACE: 12,
 });
 
 export function parseKft1Request(buf) {
@@ -48,7 +50,7 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 10) {
+  if (op < 1 || op > 12) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   if (op === KWFEX_FT_OP.GET_KERNING && dv.getUint32(20, true) !== 0) {
@@ -139,6 +141,15 @@ export function createFtLiveDispatch(exports) {
           /* charCode and pixelSize hold the left and right glyph indices;
            * reserved0 holds FT_Kerning_Mode. The output is two signed i64s. */
           rc = exports.m2r_get_kerning(p.faceHandle, p.charCode, p.pixelSize, p.kerningMode, p.outHandleVa);
+          break;
+        case KWFEX_FT_OP.DONE_LIBRARY:
+          /* The library handle is the one supplied at offset 32. */
+          rc = exports.m2r_done_library(p.libHandle);
+          break;
+        case KWFEX_FT_OP.PUBLISH_NEW_X86_FACE:
+          /* Publish the untouched size and empty slot of a new LP64 face. */
+          rc = exports.m2r_publish_new_x86_face(
+            p.faceHandle, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
           break;
       }
       if (rc < 0) stats.postAcceptFaults++;

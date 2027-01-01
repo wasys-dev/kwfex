@@ -636,6 +636,10 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
   ok(readFn(faceVa, 24).every((v) => v === 0), `${label} Linux-MM face zeroed`);
   ok(ex.m2r_load_char_publish(faceH, oracle.pixel_size, 65, VA_ARENA, ARENA_CAP, VA_OUT + 16n) === -2,
     `${label} post-free UAF rejected=-2`);
+  if (label === "wasm64") {
+    ok(ex.m2r_done_library(libH) === 0 && ex.m2r_done_library(libH) < 0,
+      "wasm64 parity library closes and its old handle is rejected");
+  }
   if (dummyWritesFn) ok(dummyWritesFn() === 0, `${label} zero dummy writes`);
   return { ok: true, privAllocs, lmmAllocs, lmmUsed, benchBytes, benchMedianMs };
 }
@@ -1476,6 +1480,80 @@ if (w64Path) {
   }
 
   ok(w64Ex.m2r_done_face(fH2) === 0, "wasm64 slice-count done_face ok");
+  if (oracle.abi_x86_64 && oracle.abi_x86_64.off_slot_bitmap !== undefined) {
+    const abi = oracle.abi_x86_64, freshArena = 0x80_a830_0000n;
+    mapRange(freshArena, 65536);
+    const calls = () => [0, 1, 2, 3, 4, 5].map(k => w64Ex.m2r_glyph_call_count(k));
+    const readWord = (va) => Buffer.from(readFn(va, 8)).readBigUInt64LE(0);
+    const openFace = (lib) => {
+      const args = Buffer.from(a2);
+      args.writeBigUInt64LE(lib, 0);
+      writeFn(VA_C + 160n, args);
+      ok(w64Ex.m2r_new_memory_face(VA_C + 160n, 1n, freshArena, 65536, VA_C + 752n, VA_C + 760n) === 0,
+        "wasm64 open lifecycle face");
+      return readWord(VA_C + 752n);
+    };
+    const freshH = openFace(libH2);
+    ok(w64Ex.m2r_done_library(libH2) < 0, "wasm64 library refuses close with a live face");
+    const beforePublish = calls();
+    ok(w64Ex.m2r_publish_new_x86_face(freshH, freshArena, 65536, VA_C + 768n, VA_C + 776n) === 0 &&
+       calls().every((n, i) => n === beforePublish[i]),
+      "wasm64 publish new face without setting size, loading or rendering");
+    const freshFace = readWord(VA_C + 768n), freshSlot = readWord(VA_C + 776n);
+    const face = Buffer.from(readFn(freshFace, abi.sizeof_FT_FaceRec));
+    const freshSize = face.readBigUInt64LE(abi.off_face_size);
+    const slot = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec));
+    const size = Buffer.from(readFn(freshSize, abi.sizeof_FT_SizeRec));
+    const bm = abi.off_slot_bitmap;
+    ok(freshFace >= freshArena && freshFace < freshArena + 65536n &&
+       freshSlot >= freshArena && freshSlot < freshArena + 65536n &&
+       freshSize >= freshArena && freshSize < freshArena + 65536n &&
+       face.readBigUInt64LE(abi.off_face_glyph) === freshSlot &&
+       slot.readBigUInt64LE(abi.off_slot_face) === freshFace &&
+       size.readBigUInt64LE(abi.off_size_face) === freshFace &&
+       size.readUInt16LE(abi.off_size_metrics + abi.off_size_x_ppem) === 0 &&
+       size.readUInt16LE(abi.off_size_metrics + abi.off_size_y_ppem) === 0 &&
+       slot.readUInt32LE(abi.off_slot_glyph_index) === 0 && slot.readUInt32LE(abi.off_slot_format) === 0 &&
+       slot.readUInt32LE(bm + abi.off_bitmap_rows) === 0 && slot.readUInt32LE(bm + abi.off_bitmap_width) === 0 &&
+       slot.readBigUInt64LE(bm + abi.off_bitmap_buffer) === 0n,
+      "wasm64 new face publishes empty linked face, size and slot");
+    const beforeSet = calls();
+    ok(w64Ex.m2r_set_pixel_sizes(freshH, oracle.pixel_size, freshArena, 65536) === 0 &&
+       calls().every((n, i) => n - beforeSet[i] === [1, 0, 0, 0, 0, 0][i]) &&
+       verifyFullSize(readFn, oracle, freshFace, oracle.size_metrics, "wasm64 fresh size") === freshSize,
+      "wasm64 size setter preserves the new face size address");
+    const nativeA = oracle.glyphs.find(g => g.code === 65);
+    const beforeGlyph = calls();
+    ok(w64Ex.m2r_publish_full_x86_glyph(freshH, oracle.pixel_size, nativeA.glyph_index, freshArena, 65536,
+      VA_C + 768n, VA_C + 776n) === 0 &&
+       calls().every((n, i) => n - beforeGlyph[i] === [0, 0, 1, 0, 1, 0][i]) &&
+       readWord(VA_C + 768n) === freshFace && readWord(VA_C + 776n) === freshSlot &&
+       verifyFullSize(readFn, oracle, freshFace, oracle.size_metrics, "wasm64 fresh loaded size") === freshSize,
+      "wasm64 indexed load keeps the face, size and slot addresses");
+    verifyFullScalars(readFn, oracle, freshFace, freshSlot, nativeA, "wasm64 fresh loaded A");
+    const loaded = Buffer.from(readFn(freshSlot, abi.sizeof_FT_GlyphSlotRec));
+    const loadedBitmap = loaded.readBigUInt64LE(bm + abi.off_bitmap_buffer);
+    ok(Buffer.from(readFn(loadedBitmap, nativeA.bitmap.rows * Math.abs(nativeA.bitmap.pitch))).equals(
+      Buffer.from(nativeA.bitmap.hex, "hex")), "wasm64 fresh loaded A pixels match native");
+    const beforeEmptyRetry = calls(), emptyRetryWrites = w64Writes;
+    const loadedArena = Buffer.from(readFn(freshArena, 65536));
+    ok(w64Ex.m2r_publish_new_x86_face(freshH, freshArena, 65536, VA_C + 768n, VA_C + 776n) < 0 &&
+       calls().every((n, i) => n === beforeEmptyRetry[i]) && w64Writes === emptyRetryWrites &&
+       Buffer.from(readFn(freshArena, 65536)).equals(loadedArena),
+      "wasm64 loaded face cannot be republished as empty");
+    ok(w64Ex.m2r_done_face(freshH) === 0 && w64Ex.m2r_set_pixel_sizes(freshH, oracle.pixel_size, freshArena, 65536) < 0 &&
+       w64Ex.m2r_done_library(libH2) === 0 && w64Ex.m2r_done_library(libH2) < 0,
+      "wasm64 close face then library rejects stale handles");
+    ok(w64Ex.m2r_init_library(VA_C + 784n) === 0, "wasm64 reopen library");
+    const reopenedLib = readWord(VA_C + 784n);
+    const oldOutput = Buffer.from(readFn(VA_C + 752n, 16));
+    ok(reopenedLib !== libH2 && w64Ex.m2r_new_memory_face(VA_C + 160n, 1n, freshArena, 65536,
+      VA_C + 752n, VA_C + 760n) < 0 && Buffer.from(readFn(VA_C + 752n, 16)).equals(oldOutput),
+      "wasm64 reopened library rejects the old library handle");
+    const reopenedFace = openFace(reopenedLib);
+    ok(w64Ex.m2r_done_library(reopenedLib) < 0 && w64Ex.m2r_done_face(reopenedFace) === 0 &&
+       w64Ex.m2r_done_library(reopenedLib) === 0, "wasm64 reopened library owns and closes its face");
+  }
   console.log(`M2_FT_SLICE_COSTS cold_face_read_slices_4k_baseline=191 cold_face_read_slices_64k_span=${coldFaceReads} warm_batch64_read_slices=${warm64Reads} warm_batch64_write_slices=${warm64Writes} writes_per_glyph=${(warm64Writes / 64).toFixed(2)}`);
   ok(w64Res.benchBytes === summary.up64.benchBytes,
     `wasm64 benchBytes=${w64Res.benchBytes} == up64 ${summary.up64.benchBytes}`);
