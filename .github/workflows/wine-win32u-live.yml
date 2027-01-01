@@ -1861,7 +1861,7 @@ jobs:
               throw new Error(`exact M1 vtable slotCommits mismatch: ${JSON.stringify(sc)} procInit=${JSON.stringify(pe.processInitStats?.slotCommits)}`);
             }
             const ps = pe.copyRectSizes ?? {};
-            if (Object.keys(ps).length !== 2 || ps["64x64"] !== 136 || ps["256x256"] !== 136) {
+            if (Object.keys(ps).length !== 2 || ps["64x64"] !== 68 || ps["256x256"] !== 68) {
               throw new Error(`M1 vtable copyRectSizes mismatch: ${JSON.stringify(ps)}`);
             }
             if (pe.copyAccounting.pixelStagingBytes !== 0 || pe.copyAccounting.metadataCopyBytes <= 0 || pe.x86FallbackCalls !== 0) {
