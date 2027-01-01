@@ -467,6 +467,9 @@ jobs:
             --export=portable_sqlite_btree_varint_guestva \
             --export=portable_camellia128_ctr_guestva \
             --export=portable_bilateral_3x3_f32x4_guestva \
+            --export=portable_dns_wire_codec_guestva \
+            --export=portable_sha3_256_keccak_guestva \
+            --export=portable_sgemm_4x4_f32x4_guestva \
             out/portable_group_e_consumer.o \
             -o out/portable_group_e_consumer.wasm
           node --check thunk/fastmem-fex/inline/test_header_consumer_example.mjs
@@ -1170,6 +1173,12 @@ jobs:
             --input out/portable_group_e_consumer.wasm \
             --report out/sqlite-camellia-bilateral-lto-report.json | tee out/sqlite-camellia-bilateral-lto-summary.txt
           cat out/sqlite-camellia-bilateral-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+          node --check thunk/fastmem-fex/inline/test_dnswire_sha3_sgemm_lto.mjs
+          node thunk/fastmem-fex/inline/test_dnswire_sha3_sgemm_lto.mjs \
+            --input out/portable_group_e_consumer.wasm \
+            --report out/dnswire-sha3-sgemm-lto-report.json | tee out/dnswire-sha3-sgemm-lto-summary.txt
+          cat out/dnswire-sha3-sgemm-lto-summary.txt >> "$GITHUB_STEP_SUMMARY"
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_c.wasm > out/pr92_mode_c.wat
           wasm2wat --enable-memory64 --enable-multi-memory out/pr92_mode_d_up64.wasm > out/pr92_mode_d_up64.wat
           wasm2wat --enable-multi-memory out/pr92_mode_d_up32.wasm > out/pr92_mode_d_up32.wat
