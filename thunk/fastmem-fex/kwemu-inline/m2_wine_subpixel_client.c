@@ -108,11 +108,20 @@ static int metrics_box(const FT_Glyph_Metrics *m, const FT_Matrix *matrices,
 	return 1;
 }
 
+/* Keep Wine's mutable pixel cursors out of the setjmp frame. A failed
+ * renderer escapes the whole call, so none of those locals are reused. */
+__attribute__((noinline, noclone))
+static DWORD invoke_wine(FT_GlyphSlot glyph, FT_BBox box, UINT format,
+			 const FT_Matrix *matrices, GLYPHMETRICS *gm, DWORD bytes, BYTE *out)
+{
+	return get_subpixel_glyph_bitmap(glyph, box, format, 0, matrices, gm, bytes, out);
+}
+
 static DWORD render_wine(FT_GlyphSlot glyph, FT_BBox box, UINT format,
 			 const FT_Matrix *matrices, GLYPHMETRICS *gm, DWORD bytes, BYTE *out)
 {
 	if (setjmp(render_jump)) return GDI_ERROR;
-	return get_subpixel_glyph_bitmap(glyph, box, format, 0, matrices, gm, bytes, out);
+	return invoke_wine(glyph, box, format, matrices, gm, bytes, out);
 }
 
 static int guards_ok(const BYTE *storage, DWORD bytes)
