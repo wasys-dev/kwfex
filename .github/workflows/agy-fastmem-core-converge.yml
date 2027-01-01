@@ -1,0 +1,134 @@
+name: AGY FastMem Core Converge (single-tree source-to-source)
+
+on:
+  pull_request:
+    paths:
+      - "core/**"
+      - "docs/CONVERGENCE_MAP.md"
+      - ".github/workflows/agy-fastmem-core-converge.yml"
+  push:
+    branches:
+      - "agy/fastmem-core-converge"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core-source-to-source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - name: Install clang-22 / lld-22 / llvm-22-dev / wabt / gcc
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc >/dev/null
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22-dev >/dev/null
+          clang-22 --version | head -n 1
+          opt-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+          node -v
+
+      - name: Verify core/contracts headers (x86-64, wasm64 LP64, wasm32)
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          for h in \
+            core/contracts/kwfex_dibdrv_prim_contract_v1.h \
+            core/contracts/kwfex_dibdrv_driver_contract_v1.h \
+            core/contracts/kwfex_fastmem_tlb_contract_v1.h; do
+            gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c "$h"
+            clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -Wall -Wextra -Werror -fsyntax-only -x c "$h"
+            clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -Wall -Wextra -Werror -fsyntax-only -x c "$h"
+          done
+          echo "CORE_CONTRACTS_OK=3"
+
+      - name: Build GuestVaLowering.so + compile E2E kernel + lower + verify UP64 & UP32 (ZERO cross-PR artifacts)
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/core_converge_out"
+          mkdir -p "$OUT"
+
+          # 1. Build LLVM 22 GuestVA pass directly from source
+          chmod +x core/guestva-llvm/build_pass.sh
+          core/guestva-llvm/build_pass.sh "$OUT/libKwfexGuestVaFrontend.so"
+
+          # 2. Syntax-check pure JS core tools & enforce zero node:* deps on host_tlb_runtime.mjs
+          node --check core/guestva-llvm/build_raw_guestva_hoisted.mjs
+          node --check core/fastmem-runtime/guestva_rewriter.mjs
+          node --check core/fastmem-runtime/guestva_inline_emitter.mjs
+          node --check core/fastmem-runtime/host_tlb_runtime.mjs
+          node --check core/fastmem-runtime/test_core_e2e.mjs
+          ! grep -qE 'from "node:|require\(|spawnSync|child_process' core/fastmem-runtime/host_tlb_runtime.mjs
+          echo "HOST_TLB_RUNTIME_PURE_ESM_OK=1"
+
+          # 3. Compile ordinary addrspace(1) C kernel through freshly-built LLVM pass
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -O1 -fno-vectorize -fno-slp-vectorize -fno-discard-value-names \
+            -Wall -Wextra -Werror -S -emit-llvm \
+            core/fastmem-runtime/e2e_kernel.c -o "$OUT/e2e.ll"
+          KWFEX_GUESTVA_REPORT="$OUT/e2e-llvm-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice,kwfex-guestva-lower' \
+            -S "$OUT/e2e.ll" -o "$OUT/e2e-lowered.ll" 2>"$OUT/e2e-lowering.log"
+          cat "$OUT/e2e-lowering.log"
+          grep -Eq 'KWFEX_GUESTVA_LOWERED .*guest_pointer_bits=64' "$OUT/e2e-lowering.log"
+
+          clang-22 --target=wasm64-unknown-unknown -c "$OUT/e2e-lowered.ll" -o "$OUT/e2e.o"
+          wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+            --export=kwfex_core_fill_u32 \
+            --export=kwfex_core_fill_ptr_u32 \
+            --export=kwfex_core_copy_xor_u32 \
+            --export=kwfex_core_atomic_fill_u32 \
+            "$OUT/e2e.o" -o "$OUT/e2e-placeholders.wasm"
+
+          # 4. Convert __kwfex_gva_raw_* imports -> multi-memory kwfex_guestva_raw.mem module
+          node core/guestva-llvm/build_raw_guestva_hoisted.mjs \
+            core/fastmem-runtime/guestva_rewriter.mjs \
+            "$OUT/e2e-placeholders.wasm" "$OUT/e2e-marked.wasm"
+
+          # 5. Lower through freshly-built FastMem emitter for BOTH UP64 & UP32
+          node core/fastmem-runtime/guestva_inline_emitter.mjs "$OUT/e2e-marked.wasm" \
+            --tlb-layout core/contracts/tlb_layout_v1.json \
+            --max-span-pages=16 --emit-page-slice --emit-write-probe-import --counters \
+            --backing-min-pages 46 --backing-max-pages 32768 \
+            --out-d "$OUT/e2e-up64.wasm" --report "$OUT/emit-report-up64.json"
+          node core/fastmem-runtime/guestva_inline_emitter.mjs "$OUT/e2e-marked.wasm" \
+            --tlb-layout core/contracts/tlb_layout_up32_v1.json \
+            --max-span-pages=16 --emit-page-slice --emit-write-probe-import --counters \
+            --backing-min-pages 46 --backing-max-pages 32768 \
+            --out-d "$OUT/e2e-up32.wasm" --report "$OUT/emit-report-up32.json"
+
+          # Validate with Node 26 WebAssembly.validate (supports memory64 + table64 + multi-memory)
+          wasm-validate --enable-multi-memory "$OUT/e2e-up32.wasm"
+          node -e 'const fs=require("node:fs"); for (const p of process.argv.slice(1)) { const b=fs.readFileSync(p); if (!WebAssembly.validate(b)) throw new Error("validate failed: "+p); console.log("CORE_VALIDATE_OK", p, b.length); }' \
+            "$OUT/e2e-up64.wasm" "$OUT/e2e-up32.wasm"
+
+          # 6. Execute full parity + fragmented PFN + COW/RO/code-page zero-mutation test
+          node core/fastmem-runtime/test_core_e2e.mjs \
+            "$OUT/e2e-up64.wasm" "$OUT/e2e-up32.wasm" "$OUT/core-converge-e2e.json"
+
+          (cd "$OUT" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+
+      - name: Upload converged core bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agy-fastmem-core-converge-${{ github.sha }}
+          path: ${{ runner.temp }}/core_converge_out/
+          retention-days: 14
+          if-no-files-found: warn
