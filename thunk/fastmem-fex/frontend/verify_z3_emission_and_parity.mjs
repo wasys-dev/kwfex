@@ -190,8 +190,8 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
            d64Report: d64.report, d32Report: d32.report };
 }
 
-// Keep the 12-import mock artifacts above intact. The Linux input uses the
-// same Wine objects but a separately compiled UP fault-unwind preflight shim.
+// Keep the default WP and mock artifacts intact. The optional rows experiment
+// uses the same Wine objects with a separately compiled preflight shim.
 function generateC1M1WriteProbe(rawPath, base) {
   const c1CheckoutCommit = process.env.KWFEX_C1_CHECKOUT_COMMIT;
   ensure(/^[0-9a-f]{40}$/.test(c1CheckoutCommit ?? ""),
@@ -199,79 +199,96 @@ function generateC1M1WriteProbe(rawPath, base) {
   const raw = new Uint8Array(readFileSync(rawPath));
   ensure(sha256(raw) === base.rawSha256,
          "M1 write-probe input differs from the mock SIMD input");
-  const liveRawPath = `${outDir}/wine-auto-hoist-simd-up-fault-unwind-guestva-marked.wasm`;
-  const liveRaw = new Uint8Array(readFileSync(liveRawPath));
-  ensure(sha256(liveRaw) !== base.rawSha256,
-         "M1 write-probe input must contain the UP fault-unwind shim");
+  const rowsRawPath = `${outDir}/wine-auto-hoist-simd-up-fault-unwind-rows-guestva-marked.wasm`;
+  const rowsRaw = new Uint8Array(readFileSync(rowsRawPath));
+  ensure(sha256(rowsRaw) !== base.rawSha256,
+         "M1 rows experiment must contain a distinct preflight shim");
   const imports = (module) => WebAssembly.Module.imports(module)
     .map(({ module: mod, name, kind }) => JSON.stringify([mod, name, kind])).sort();
   const exports = (module) => WebAssembly.Module.exports(module)
     .map(({ name, kind }) => JSON.stringify([name, kind])).sort();
   const checkWrite = JSON.stringify(["kwfex_guestva", "check_write", "function"]);
-  const modules = {};
-  for (const [width, layout, baseBytes, baseReport] of [
-    ["up64", up64Layout, base.d64, base.d64Report],
-    ["up32", up32Layout, base.d32, base.d32Report],
-  ]) {
-    ensure(baseReport.mode === "D" && baseReport.verification.ok &&
-           baseReport.emitPageSliceHelpers && baseReport.maxSpanPages === 16 &&
-           !baseReport.emitWriteProbeImport,
-           `M1 ${width}: unexpected mock emission profile`);
-    const baseFile = `wine-m1-vtable-auto-simd-${width}.wasm`;
-    same(readFileSync(`${outDir}/${baseFile}`), baseBytes,
-         `M1 ${width}: mock artifact differs from its emitted bytes`);
-    const live = z3.emitGuestVAVariants(liveRaw, {
-      tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true,
-      maxSpanPages: 16, emitWriteProbeImport: true,
-    }).d;
-    ensure(live.report.mode === "D" && live.report.verification.ok &&
-           live.report.emitWriteProbeImport && live.report.emitPageSliceHelpers &&
-           live.report.maxSpanPages === 16 && live.report.backingShared === false,
-           `M1 ${width}: write-probe emission verification failed`);
-    const baseModule = new WebAssembly.Module(baseBytes);
-    const liveModule = new WebAssembly.Module(live.wasm);
-    const baseImports = WebAssembly.Module.imports(baseModule);
-    const liveImports = WebAssembly.Module.imports(liveModule);
-    ensure(baseImports.filter((item) => item.kind === "function").length === 12 &&
-           liveImports.filter((item) => item.kind === "function").length === 13,
-           `M1 ${width}: expected 12 mock and 13 write-probe function imports`);
-    assert.deepEqual(imports(liveModule), [...imports(baseModule), checkWrite].sort(),
-                     `M1 ${width}: write probe must add only check_write`);
-    assert.deepEqual(exports(liveModule), exports(baseModule),
-                     `M1 ${width}: write probe changed the exported ABI`);
-    const file = `wine-m1-vtable-auto-simd-${width}-wp.wasm`;
-    writeFileSync(`${outDir}/${file}`, live.wasm);
-    modules[width] = { file, sha256: sha256(live.wasm), baseFile,
-      baseSha256: sha256(baseBytes), functionImports: 13 };
+  const profiles = [
+    { rows: false, path: rawPath, bytes: raw },
+    { rows: true, path: rowsRawPath, bytes: rowsRaw },
+  ];
+  let baseline, baselineModules;
+  for (const profile of profiles) {
+    const modules = {};
+    for (const [width, layout, baseBytes, baseReport] of [
+      ["up64", up64Layout, base.d64, base.d64Report],
+      ["up32", up32Layout, base.d32, base.d32Report],
+    ]) {
+      ensure(baseReport.mode === "D" && baseReport.verification.ok &&
+             baseReport.emitPageSliceHelpers && baseReport.maxSpanPages === 16 &&
+             !baseReport.emitWriteProbeImport,
+             `M1 ${width}: unexpected mock emission profile`);
+      const baseFile = `wine-m1-vtable-auto-simd-${width}.wasm`;
+      same(readFileSync(`${outDir}/${baseFile}`), baseBytes,
+           `M1 ${width}: mock artifact differs from its emitted bytes`);
+      const live = z3.emitGuestVAVariants(profile.bytes, {
+        tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true,
+        maxSpanPages: 16, emitWriteProbeImport: true,
+      }).d;
+      ensure(live.report.mode === "D" && live.report.verification.ok &&
+             live.report.emitWriteProbeImport && live.report.emitPageSliceHelpers &&
+             live.report.maxSpanPages === 16 && live.report.backingShared === false,
+             `M1 ${width}: write-probe emission verification failed`);
+      const baseModule = new WebAssembly.Module(baseBytes);
+      const liveModule = new WebAssembly.Module(live.wasm);
+      const baseImports = WebAssembly.Module.imports(baseModule);
+      const liveImports = WebAssembly.Module.imports(liveModule);
+      ensure(baseImports.filter((item) => item.kind === "function").length === 12 &&
+             liveImports.filter((item) => item.kind === "function").length === 13,
+             `M1 ${width}: expected 12 mock and 13 write-probe function imports`);
+      assert.deepEqual(imports(liveModule), [...imports(baseModule), checkWrite].sort(),
+                       `M1 ${width}: write probe must add only check_write`);
+      assert.deepEqual(exports(liveModule), exports(baseModule),
+                       `M1 ${width}: write probe changed the exported ABI`);
+      const file = `wine-m1-vtable-auto-simd-${width}-wp${profile.rows ? "-rows" : ""}.wasm`;
+      writeFileSync(`${outDir}/${file}`, live.wasm);
+      modules[width] = { file, sha256: sha256(live.wasm), baseFile,
+        baseSha256: sha256(baseBytes), functionImports: 13 };
+      if (profile.rows) {
+        modules[width].baselineFile = baselineModules[width].file;
+        modules[width].baselineSha256 = baselineModules[width].sha256;
+      }
+    }
+    const manifest = {
+      schema: profile.rows ? "kwfex.c1.wine-m1-vtable-live-rows.v1" : "kwfex.c1.wine-m1-vtable-live.v1",
+      evidenceLabel: "write_probe_enabled_generated_code_only",
+      liveLinuxIntegration: false,
+      c1CheckoutCommit,
+      raw: { file: basename(profile.path), sha256: sha256(profile.bytes) },
+      ...(profile.rows ? {
+        baseRaw: { file: basename(rawPath), sha256: sha256(raw) },
+        preflightProfile: "up-fault-unwind-rows", baselineManifest: baseline,
+      } : {}),
+      emitter: { pr: 115, commit: "cab9dcb72203d8d272fdd285e645e56ad4e88662",
+        artifactId: 18356069211,
+        artifactDigest: "sha256:d818533cab969c15b1ca9856c0bd8c7178bb2e68ae42d6e68f131f07f89c33a1",
+        sourceSha256: sha256(readFileSync(emitterPath)) },
+      layouts: {
+        up64: { file: basename(up64LayoutPath), sha256: sha256(readFileSync(up64LayoutPath)) },
+        up32: { file: basename(up32LayoutPath), sha256: sha256(readFileSync(up32LayoutPath)) },
+      },
+      options: { emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16,
+        emitWriteProbeImport: true },
+      addedImport: { module: "kwfex_guestva", name: "check_write", kind: "function" },
+      dispatcher: { contract: "KPF1", export: "kwfex_wine_dib_prim_dispatch_v1",
+        requestBytes: 192 },
+      modules,
+    };
+    const file = profile.rows ? "wine-m1-vtable-live-rows-manifest.json" : "wine-m1-vtable-live-manifest.json";
+    const json = `${JSON.stringify(manifest, null, 2)}\n`;
+    writeFileSync(`${outDir}/${file}`, json);
+    if (!profile.rows) {
+      baseline = { file, sha256: sha256(json) };
+      baselineModules = modules;
+    }
   }
-  const manifest = {
-    schema: "kwfex.c1.wine-m1-vtable-live.v1",
-    evidenceLabel: "write_probe_enabled_generated_code_only",
-    liveLinuxIntegration: false,
-    c1CheckoutCommit,
-    raw: { file: basename(liveRawPath), sha256: sha256(liveRaw) },
-    baseRaw: { file: basename(rawPath), sha256: sha256(raw) },
-    preflightProfile: "up-fault-unwind",
-    emitter: { pr: 115, commit: "cab9dcb72203d8d272fdd285e645e56ad4e88662",
-      artifactId: 18356069211,
-      artifactDigest: "sha256:d818533cab969c15b1ca9856c0bd8c7178bb2e68ae42d6e68f131f07f89c33a1",
-      sourceSha256: sha256(readFileSync(emitterPath)) },
-    layouts: {
-      up64: { file: basename(up64LayoutPath), sha256: sha256(readFileSync(up64LayoutPath)) },
-      up32: { file: basename(up32LayoutPath), sha256: sha256(readFileSync(up32LayoutPath)) },
-    },
-    options: { emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16,
-      emitWriteProbeImport: true },
-    addedImport: { module: "kwfex_guestva", name: "check_write", kind: "function" },
-    dispatcher: { contract: "KPF1", export: "kwfex_wine_dib_prim_dispatch_v1",
-      requestBytes: 192 },
-    modules,
-  };
-  const file = "wine-m1-vtable-live-manifest.json";
-  const json = `${JSON.stringify(manifest, null, 2)}\n`;
-  writeFileSync(`${outDir}/${file}`, json);
   console.log("KWFEX_C1_M1_WRITE_PROBE=PASS widths=UP32,UP64 base_imports=12 live_imports=13 added=kwfex_guestva.check_write liveLinuxIntegration=false");
-  return { file, sha256: sha256(json) };
+  return baseline;
 }
 
 function generateC2WineModeD(rawPath, variant = "scalar") {

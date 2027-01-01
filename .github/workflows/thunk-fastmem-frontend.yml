@@ -892,7 +892,7 @@ jobs:
           node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
             "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
             "$RUNNER_TEMP/wine-auto-hoist-simd-up-fault-unwind-placeholders.wasm" \
-            "$out/wine-auto-hoist-simd-up-fault-unwind-guestva-marked.wasm"
+            "$out/wine-auto-hoist-simd-up-fault-unwind-rows-guestva-marked.wasm"
           node --input-type=module - "$out/wine-auto-hoist-guestva-marked.wasm" <<'NODE'
           import { readFileSync } from "node:fs";
           try { new WebAssembly.Module(readFileSync(process.argv[2])); }
@@ -1242,10 +1242,8 @@ jobs:
             --arg layout64_sha "$layout64_sha" '
             .schema == "kwfex.c1.wine-m1-vtable-live.v1" and
             .c1CheckoutCommit == $commit and .liveLinuxIntegration == false and
-            .raw.file == "wine-auto-hoist-simd-up-fault-unwind-guestva-marked.wasm" and
-            .baseRaw.file == "wine-auto-hoist-simd-guestva-marked.wasm" and
-            .preflightProfile == "up-fault-unwind" and
-            .raw.sha256 != .baseRaw.sha256 and
+            .raw.file == "wine-auto-hoist-simd-guestva-marked.wasm" and
+            .baseRaw == null and .preflightProfile == null and
             .emitter.commit == "cab9dcb72203d8d272fdd285e645e56ad4e88662" and
             .emitter.artifactId == 18356069211 and
             .emitter.artifactDigest == "sha256:d818533cab969c15b1ca9856c0bd8c7178bb2e68ae42d6e68f131f07f89c33a1" and
@@ -1261,14 +1259,12 @@ jobs:
             .modules.up32.baseFile == "wine-m1-vtable-auto-simd-up32.wasm" and
             all(.modules[]; .functionImports == 13 and
               (.sha256 | test("^[0-9a-f]{64}$")) and (.baseSha256 | test("^[0-9a-f]{64}$"))) and
-            (.raw.sha256 | test("^[0-9a-f]{64}$")) and
-            (.baseRaw.sha256 | test("^[0-9a-f]{64}$"))
+            (.raw.sha256 | test("^[0-9a-f]{64}$"))
           ' "$live_manifest" >/dev/null
           (
             cd "$out"
             {
               jq -r '.raw | "\(.sha256)  \(.file)"' "$live_manifest"
-              jq -r '.baseRaw | "\(.sha256)  \(.file)"' "$live_manifest"
               jq -r '.modules[] | "\(.sha256)  \(.file)\n\(.baseSha256)  \(.baseFile)"' "$live_manifest"
             } | sha256sum -c -
           )
@@ -1276,6 +1272,44 @@ jobs:
             wasm-validate --enable-all "$out/wine-m1-vtable-auto-simd-${width}-wp.wasm"
           done
           echo 'KWFEX_C1_M1_WRITE_PROBE_MANIFEST=PASS widths=UP64,UP32 imports=13 raw_and_output_hashes=verified emitter=115 liveLinuxIntegration=false'
+          rows_manifest="$out/wine-m1-vtable-live-rows-manifest.json"
+          live_manifest_sha="$(sha256sum "$live_manifest" | awk '{print $1}')"
+          jq -e \
+            --slurpfile baseline "$live_manifest" \
+            --arg baseline_sha "$live_manifest_sha" '
+            .schema == "kwfex.c1.wine-m1-vtable-live-rows.v1" and
+            .c1CheckoutCommit == $baseline[0].c1CheckoutCommit and
+            .liveLinuxIntegration == false and .preflightProfile == "up-fault-unwind-rows" and
+            .raw.file == "wine-auto-hoist-simd-up-fault-unwind-rows-guestva-marked.wasm" and
+            .baseRaw == $baseline[0].raw and .raw.sha256 != .baseRaw.sha256 and
+            .baselineManifest == {file:"wine-m1-vtable-live-manifest.json", sha256:$baseline_sha} and
+            .emitter == $baseline[0].emitter and .layouts == $baseline[0].layouts and
+            .options == $baseline[0].options and .addedImport == $baseline[0].addedImport and
+            .dispatcher == $baseline[0].dispatcher and
+            .modules.up64.file == "wine-m1-vtable-auto-simd-up64-wp-rows.wasm" and
+            .modules.up32.file == "wine-m1-vtable-auto-simd-up32-wp-rows.wasm" and
+            .modules.up64.baseFile == $baseline[0].modules.up64.baseFile and
+            .modules.up32.baseFile == $baseline[0].modules.up32.baseFile and
+            .modules.up64.baseSha256 == $baseline[0].modules.up64.baseSha256 and
+            .modules.up32.baseSha256 == $baseline[0].modules.up32.baseSha256 and
+            (.modules.up64.baselineFile == $baseline[0].modules.up64.file) and
+            (.modules.up32.baselineFile == $baseline[0].modules.up32.file) and
+            (.modules.up64.baselineSha256 == $baseline[0].modules.up64.sha256) and
+            (.modules.up32.baselineSha256 == $baseline[0].modules.up32.sha256) and
+            all(.modules[]; .functionImports == 13 and (.sha256 | test("^[0-9a-f]{64}$"))) and
+            (.raw.sha256 | test("^[0-9a-f]{64}$"))
+          ' "$rows_manifest" >/dev/null
+          (
+            cd "$out"
+            {
+              jq -r '(.raw, .baseRaw, .baselineManifest) | "\(.sha256)  \(.file)"' "$rows_manifest"
+              jq -r '.modules[] | "\(.sha256)  \(.file)\n\(.baseSha256)  \(.baseFile)\n\(.baselineSha256)  \(.baselineFile)"' "$rows_manifest"
+            } | sha256sum -c -
+          )
+          for width in up64 up32; do
+            wasm-validate --enable-all "$out/wine-m1-vtable-auto-simd-${width}-wp-rows.wasm"
+          done
+          echo 'KWFEX_C1_M1_WRITE_PROBE_ROWS_MANIFEST=PASS widths=UP64,UP32 baseline_and_rows_hashes=verified'
           c1_checkout_commit="$(git rev-parse HEAD)"
           wine_adapter_sha256="$(sha256sum thunk/fastmem-fex/frontend/extract_wine_primitives_guestva.py | awk '{print $1}')"
           wine_wrapper_sha256="$(sha256sum "$out/wine-primitives-guestva.c" | awk '{print $1}')"
