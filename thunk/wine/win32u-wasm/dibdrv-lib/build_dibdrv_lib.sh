@@ -251,16 +251,21 @@ def parse_objdump(p):
 d_imps, d_funcs = parse_objdump(out_dir / "dibdrv_objdump.txt")
 f_imps, f_funcs = parse_objdump(out_dir / "dibdrv_full_prims_objdump.txt")
 assert len(f_imps) == 0, f"full_prims.wasm must have 0 imports, got {f_imps}"
-prim_globals = [l.split()[-1] for l in (out_dir / "obj/primitives.globals.txt").read_text().splitlines() if l.strip()]
-dc_undefs = [l.split()[-1] for l in (out_dir / "obj/dc.undef.txt").read_text().splitlines() if l.strip()]
+prim_globals_p = out_dir / "obj/primitives.globals.txt"
+prim_globals = [l.split()[-1] for l in prim_globals_p.read_text().splitlines() if l.strip()] if prim_globals_p.exists() else []
+dc_undef_p = out_dir / "obj/dc.undef.txt"
+dc_undefs = [l.split()[-1] for l in dc_undef_p.read_text().splitlines() if l.strip()] if dc_undef_p.exists() else []
 dibdrv_h = (wine_dir / "dlls/win32u/dibdrv/dibdrv.h").read_text()
-m_pf = re.search(r"typedef struct\s*\{([^}]+)\}\s*primitive_funcs\s*;", dibdrv_h, re.S)
+m_pf = re.search(r"typedef\s+struct(?:\s+\w+)?\s*\{([^}]+)\}\s*primitive_funcs\s*;", dibdrv_h, re.S)
+if not m_pf:
+    m_pf = re.search(r"\bstruct\s+primitive_funcs\s*\{([^}]+)\}\s*;", dibdrv_h, re.S)
 pf_fields = [l.strip() for l in m_pf.group(1).splitlines() if l.strip() and not l.strip().startswith("/*")] if m_pf else []
 audit = {
     "schema": "kwfex.dibdrv-gc-audit.v1",
     "demo_wasm": {"file": sys.argv[3], "bytes": (out_dir / sys.argv[3]).stat().st_size, "retained_funcs": len(d_funcs), "imports": len(d_imps)},
     "full_prims_wasm": {"file": sys.argv[4], "bytes": (out_dir / sys.argv[4]).stat().st_size, "retained_funcs": len(f_funcs), "imports": len(f_imps)},
     "retained_delta": len(f_funcs) - len(d_funcs),
+    "dc_compiled": dc_undef_p.exists(),
     "primitives_globals": prim_globals,
     "primitive_funcs_fields": pf_fields,
     "dc_undef_count": len(dc_undefs),
