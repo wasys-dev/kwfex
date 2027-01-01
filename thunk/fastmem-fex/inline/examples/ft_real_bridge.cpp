@@ -101,6 +101,7 @@ static kwfex_tg_handle_table_t g_ft_handles;
 static uint32_t g_init_done = 0u;
 static FT_Library g_ft_lib = nullptr;
 static ft_priv_face_wrap_t g_ft_face_wrap;
+static uint64_t g_last_pub_slot_va = 0u;
 
 /* Dual-heap FT_Memory callbacks for Heap 2 (Linux-MM GuestVA bump allocator).
  * Full 64-bit GuestVA is stored in g_lmm_ctx.last_va so wasm32 (32-bit void*)
@@ -224,11 +225,17 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
   ferr = FT_Load_Char(fw->face, static_cast<FT_ULong>(char_code), FT_LOAD_NO_BITMAP);
   if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
+  ferr = FT_Render_Glyph(fw->face->glyph, FT_RENDER_MODE_NORMAL);
+  if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
 
   const FT_GlyphSlot s = fw->face->glyph;
   const FT_Outline *ol = &s->outline;
   const uint32_t n_pts = ol->n_points > 0 ? static_cast<uint32_t>(ol->n_points) : 0u;
   const uint32_t n_cnt = ol->n_contours > 0 ? static_cast<uint32_t>(ol->n_contours) : 0u;
+  const uint32_t abs_pitch = s->bitmap.pitch < 0
+      ? static_cast<uint32_t>(-s->bitmap.pitch)
+      : static_cast<uint32_t>(s->bitmap.pitch);
+  const uint32_t bmp_bytes = s->bitmap.rows * abs_pitch;
 
   /* Whole-request atomic pre-write preflight BEFORE any lmm_alloc or guest store! */
   int32_t rc = 0;
@@ -243,7 +250,10 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   const uint64_t pts_va = n_pts ? lmm_alloc(lmm_arena_va, lmm_arena_cap, n_pts * static_cast<uint32_t>(sizeof(FT_Vector))) : 0u;
   const uint64_t tags_va = n_pts ? lmm_alloc(lmm_arena_va, lmm_arena_cap, n_pts) : 0u;
   const uint64_t cnts_va = n_cnt ? lmm_alloc(lmm_arena_va, lmm_arena_cap, n_cnt * 2u) : 0u;
-  if (!pub_face_va || !pub_slot_va || !fam_va || !sty_va || (n_pts && (!pts_va || !tags_va)) || (n_cnt && !cnts_va)) {
+  const uint64_t bmp_va = (bmp_bytes > 0u && s->bitmap.buffer) ? lmm_alloc(lmm_arena_va, lmm_arena_cap, bmp_bytes) : 0u;
+  if (!pub_face_va || !pub_slot_va || !fam_va || !sty_va ||
+      (n_pts && (!pts_va || !tags_va)) || (n_cnt && !cnts_va) ||
+      (bmp_bytes > 0u && s->bitmap.buffer && !bmp_va)) {
     return -KWFEX_GVA_ST_OVERFLOW;
   }
 
@@ -257,6 +267,9 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   }
   if (n_cnt) {
     if ((rc = kwfex_tg_write_struct_checked(cnts_va, ol->contours, static_cast<int32_t>(n_cnt * 2u))) != 0) return rc;
+  }
+  if (bmp_va) {
+    if ((rc = kwfex_tg_write_struct_checked(bmp_va, s->bitmap.buffer, static_cast<int32_t>(bmp_bytes))) != 0) return rc;
   }
 
   /* Zero entire structs via volatile so ZERO mem0 pointers can ever leak! */
@@ -275,6 +288,18 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   spub.metrics = s->metrics;
   spub.advance = s->advance;
   spub.format = s->format;
+  /* Populate ALL FT_Bitmap + bitmap_left/top directly in producer so x86
+   * consumers are 100% read-only with ZERO slot repair/backfill! */
+  spub.bitmap.rows = s->bitmap.rows;
+  spub.bitmap.width = s->bitmap.width;
+  spub.bitmap.pitch = s->bitmap.pitch;
+  spub.bitmap.buffer = reinterpret_cast<decltype(spub.bitmap.buffer)>(static_cast<uintptr_t>(bmp_va));
+  spub.bitmap.num_grays = s->bitmap.num_grays;
+  spub.bitmap.pixel_mode = s->bitmap.pixel_mode;
+  spub.bitmap.palette_mode = s->bitmap.palette_mode;
+  spub.bitmap.palette = nullptr;
+  spub.bitmap_left = s->bitmap_left;
+  spub.bitmap_top = s->bitmap_top;
   spub.outline.n_contours = ol->n_contours;
   spub.outline.n_points = ol->n_points;
   spub.outline.points = reinterpret_cast<decltype(spub.outline.points)>(static_cast<uintptr_t>(pts_va));
@@ -282,6 +307,7 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   spub.outline.contours = reinterpret_cast<decltype(spub.outline.contours)>(static_cast<uintptr_t>(cnts_va));
   spub.outline.flags = ol->flags;
   if ((rc = kwfex_tg_write_struct_checked(pub_slot_va, &spub, static_cast<int32_t>(sizeof(spub)))) != 0) return rc;
+  g_last_pub_slot_va = pub_slot_va;
 
   if ((rc = kwfex_tg_write_u64_checked(out_face_va_slot, pub_face_va)) != 0) return rc;
   return kwfex_tg_write_u64_checked(out_slot_va_slot, pub_slot_va);
@@ -493,6 +519,7 @@ extern "C" int32_t m2r_done_face(uint64_t face_handle) {
   FT_Done_Face(fw->face);
   fw->face = nullptr;
   fw->face_va = 0u;
+  g_last_pub_slot_va = 0u;
   g_lmm_ctx.top = 0u;
   return kwfex_tg_handle_free(&g_ft_handles, face_handle, 2u);
 }
@@ -528,10 +555,24 @@ extern "C" int32_t m2r_render_glyph_publish(
   ferr = FT_Render_Glyph(fw->face->glyph, FT_RENDER_MODE_NORMAL);
   if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
 
-  /* Strict preflight on BOTH target arena & metadata output before mutating! */
+  /* Strict preflight on ALL write targets (arena, meta, & live published slot->bitmap) BEFORE mutating! */
   int32_t rc = 0;
   if ((rc = kwfex_raw_preflight_write_span(lmm_arena_va, lmm_arena_cap)) != 0) return rc;
   if ((rc = kwfex_raw_preflight_write_span(out_bmp_meta_va, sizeof(ft_real_bmp_meta_lp64))) != 0) return rc;
+#if defined(__wasm64__)
+  const uint64_t slot_update_va = (g_last_pub_slot_va >= lmm_arena_va &&
+      g_last_pub_slot_va + sizeof(FT_GlyphSlotRec) <= lmm_arena_va + lmm_arena_cap)
+      ? g_last_pub_slot_va : 0u;
+  if (slot_update_va) {
+    static_assert(
+        offsetof(FT_GlyphSlotRec, bitmap_top) == offsetof(FT_GlyphSlotRec, bitmap_left) + 4u,
+        "FT_GlyphSlotRec bitmap_left/bitmap_top must be contiguous 32-bit ints");
+    if ((rc = kwfex_raw_preflight_write_span(
+            slot_update_va + offsetof(FT_GlyphSlotRec, bitmap), sizeof(FT_Bitmap))) != 0) return rc;
+    if ((rc = kwfex_raw_preflight_write_span(
+            slot_update_va + offsetof(FT_GlyphSlotRec, bitmap_left), 8u)) != 0) return rc;
+  }
+#endif
 
   const FT_GlyphSlot s = fw->face->glyph;
   const uint32_t abs_pitch = s->bitmap.pitch < 0
@@ -547,6 +588,27 @@ extern "C" int32_t m2r_render_glyph_publish(
       return rc;
     }
   }
+
+#if defined(__wasm64__)
+  if (slot_update_va) {
+    FT_Bitmap bmp;
+    volatile uint8_t *vb = reinterpret_cast<volatile uint8_t *>(&bmp);
+    for (size_t i = 0u; i < sizeof(bmp); ++i) vb[i] = 0u;
+    bmp.rows = s->bitmap.rows;
+    bmp.width = s->bitmap.width;
+    bmp.pitch = s->bitmap.pitch;
+    bmp.buffer = reinterpret_cast<decltype(bmp.buffer)>(static_cast<uintptr_t>(buf_va));
+    bmp.num_grays = s->bitmap.num_grays;
+    bmp.pixel_mode = s->bitmap.pixel_mode;
+    bmp.palette_mode = s->bitmap.palette_mode;
+    bmp.palette = nullptr;
+    if ((rc = kwfex_tg_write_struct_checked(
+            slot_update_va + offsetof(FT_GlyphSlotRec, bitmap), &bmp, static_cast<int32_t>(sizeof(bmp)))) != 0) return rc;
+    const int32_t lt[2] = { s->bitmap_left, s->bitmap_top };
+    if ((rc = kwfex_tg_write_struct_checked(
+            slot_update_va + offsetof(FT_GlyphSlotRec, bitmap_left), lt, 8)) != 0) return rc;
+  }
+#endif
 
   ft_real_bmp_meta_lp64 meta;
   meta.width = s->bitmap.width;

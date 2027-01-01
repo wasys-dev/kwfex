@@ -327,6 +327,34 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
        fnv1a32(2166136261, readFn(tagsP, nPts)) === gA.outline.tags_fnv32 &&
        fnv1a32(2166136261, readFn(cntsP, nCnt * 2)) === gA.outline.contours_fnv32,
       "wasm64 full FT_Outline raw x86-64 offsetof geometry exact parity");
+
+    /* Read-only transparent x86 consumer check: read ALL FT_GlyphSlotRec.bitmap
+     * fields directly from slot_va using raw x86-64 offsetof with ZERO backfill! */
+    if (gA.bitmap && abi.off_slot_bitmap !== undefined) {
+      const bmBase = abi.off_slot_bitmap;
+      const bmRows = sRec.readUInt32LE(bmBase + abi.off_bitmap_rows);
+      const bmWidth = sRec.readUInt32LE(bmBase + abi.off_bitmap_width);
+      const bmPitch = sRec.readInt32LE(bmBase + abi.off_bitmap_pitch);
+      const bmBufVa = sRec.readBigUInt64LE(bmBase + abi.off_bitmap_buffer);
+      const bmGrays = sRec.readUInt16LE(bmBase + abi.off_bitmap_num_grays);
+      const bmMode = sRec.readUInt8(bmBase + abi.off_bitmap_pixel_mode);
+      const bmPalMode = sRec.readUInt8(bmBase + abi.off_bitmap_palette_mode);
+      const bmPal = sRec.readBigUInt64LE(bmBase + abi.off_bitmap_palette);
+      const bmLeft = sRec.readInt32LE(abi.off_slot_bitmap_left);
+      const bmTop = sRec.readInt32LE(abi.off_slot_bitmap_top);
+      ok(bmPal === 0n, "wasm64 slot->bitmap.palette MUST be 0 (no mem0 escape)");
+      ok(inArena(bmBufVa), "wasm64 slot->bitmap.buffer strictly inside Linux-MM arena (ZERO backfill!)");
+      ok(bmRows === gA.bitmap.rows && bmWidth === gA.bitmap.width && bmPitch === gA.bitmap.pitch &&
+         bmLeft === gA.bitmap.bitmap_left && bmTop === gA.bitmap.bitmap_top &&
+         bmGrays === gA.bitmap.num_grays && bmMode === gA.bitmap.pixel_mode &&
+         bmPalMode === gA.bitmap.palette_mode,
+        "wasm64 read-only slot->bitmap fields exact match oracle (zero guest repair)");
+      const expBmp = Buffer.from(gA.bitmap.hex, "hex");
+      const gotBmpSha = createHash("sha256").update(readFn(bmBufVa, expBmp.length)).digest("hex");
+      const expBmpSha = createHash("sha256").update(expBmp).digest("hex");
+      ok(gotBmpSha === expBmpSha,
+        `wasm64 read-only slot->bitmap.buffer SHA-256 exact parity (${gotBmpSha.slice(0, 12)})`);
+    }
   }
 
   /* Matched 64-glyph load + anti-aliased render benchmark (' '..'_') */

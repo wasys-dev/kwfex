@@ -81,11 +81,16 @@ int main(int argc, char **argv) {
          offsetof(FT_FaceRec, driver), offsetof(FT_FaceRec, memory),
          offsetof(FT_FaceRec, stream), offsetof(FT_FaceRec, extensions),
          offsetof(FT_FaceRec, internal));
-  printf("    \"slot_internal_ptrs\": [%zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu]\n",
+  printf("    \"slot_internal_ptrs\": [%zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu],\n",
          offsetof(FT_GlyphSlotRec, library), offsetof(FT_GlyphSlotRec, face),
          offsetof(FT_GlyphSlotRec, next), offsetof(FT_GlyphSlotRec, generic.data),
          offsetof(FT_GlyphSlotRec, generic.finalizer), offsetof(FT_GlyphSlotRec, subglyphs),
          offsetof(FT_GlyphSlotRec, other), offsetof(FT_GlyphSlotRec, internal));
+  printf("    \"sizeof_FT_Bitmap\": %zu, \"off_slot_bitmap\": %zu, \"off_slot_bitmap_left\": %zu, \"off_slot_bitmap_top\": %zu,\n",
+         sizeof(FT_Bitmap), offsetof(FT_GlyphSlotRec, bitmap), offsetof(FT_GlyphSlotRec, bitmap_left), offsetof(FT_GlyphSlotRec, bitmap_top));
+  printf("    \"off_bitmap_rows\": %zu, \"off_bitmap_width\": %zu, \"off_bitmap_pitch\": %zu, \"off_bitmap_buffer\": %zu, \"off_bitmap_num_grays\": %zu, \"off_bitmap_pixel_mode\": %zu, \"off_bitmap_palette_mode\": %zu, \"off_bitmap_palette\": %zu\n",
+         offsetof(FT_Bitmap, rows), offsetof(FT_Bitmap, width), offsetof(FT_Bitmap, pitch), offsetof(FT_Bitmap, buffer),
+         offsetof(FT_Bitmap, num_grays), offsetof(FT_Bitmap, pixel_mode), offsetof(FT_Bitmap, palette_mode), offsetof(FT_Bitmap, palette));
   printf("  },\n");
   printf("  \"glyphs\": [\n");
   for (int i = 0; i < 5; ++i) {
@@ -120,10 +125,11 @@ int main(int argc, char **argv) {
     if (FT_Render_Glyph(s, FT_RENDER_MODE_NORMAL) != 0) return 1;
     const unsigned int pitch = s->bitmap.pitch < 0 ? (unsigned int)(-s->bitmap.pitch) : (unsigned int)s->bitmap.pitch;
     const unsigned int bbytes = s->bitmap.rows * pitch;
-    printf("      \"bitmap\": {\"width\": %u, \"rows\": %u, \"pitch\": %d, \"bitmap_left\": %d, \"bitmap_top\": %d, \"pixel_mode\": %u, \"hex\": \"",
+    printf("      \"bitmap\": {\"width\": %u, \"rows\": %u, \"pitch\": %d, \"bitmap_left\": %d, \"bitmap_top\": %d, \"num_grays\": %u, \"pixel_mode\": %u, \"palette_mode\": %u, \"hex\": \"",
            (unsigned int)s->bitmap.width, (unsigned int)s->bitmap.rows,
            (int)s->bitmap.pitch, (int)s->bitmap_left, (int)s->bitmap_top,
-           (unsigned int)s->bitmap.pixel_mode);
+           (unsigned int)s->bitmap.num_grays, (unsigned int)s->bitmap.pixel_mode,
+           (unsigned int)s->bitmap.palette_mode);
     if (s->bitmap.buffer && bbytes > 0) {
       for (unsigned int bi = 0; bi < bbytes; ++bi) printf("%02x", (unsigned int)s->bitmap.buffer[bi]);
     }

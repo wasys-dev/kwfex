@@ -256,6 +256,26 @@ if (process.argv.includes("--selftest")) {
     op: KWFEX_FT_OP.PUBLISH_FULL_X86_SLOT, faceHandle: faceH, pixelSize: 32, charCode: 65,
     arenaVa: VA_ARENA, arenaCap: 65536, outFaceVaSlot: VA_OUT + 16n, outSlotVaSlot: VA_OUT + 24n,
   })).status, 0);
+  /* Read-only consumer proof (ZERO guest backfill!): read slot->bitmap.* directly from slot_va */
+  const pubSlotVa = Buffer.from(readFn(VA_OUT + 24n, 8)).readBigUInt64LE(0);
+  const gA = oracle.glyphs[0];
+  const expSha = createHash("sha256").update(Buffer.from(gA.bitmap.hex, "hex")).digest("hex");
+  const slotBuf0 = Buffer.from(readFn(pubSlotVa, probeAbi.sizeof_FT_GlyphSlotRec));
+  const bmBase = probeAbi.off_slot_bitmap;
+  assert.equal(slotBuf0.readBigUInt64LE(bmBase + probeAbi.off_bitmap_palette), 0n, "slot->bitmap.palette must be 0");
+  assert.equal(slotBuf0.readUInt32LE(bmBase + probeAbi.off_bitmap_rows), gA.bitmap.rows, "slot->bitmap.rows");
+  assert.equal(slotBuf0.readUInt32LE(bmBase + probeAbi.off_bitmap_width), gA.bitmap.width, "slot->bitmap.width");
+  assert.equal(slotBuf0.readInt32LE(bmBase + probeAbi.off_bitmap_pitch), gA.bitmap.pitch, "slot->bitmap.pitch");
+  assert.equal(slotBuf0.readUInt16LE(bmBase + probeAbi.off_bitmap_num_grays), gA.bitmap.num_grays, "slot->bitmap.num_grays");
+  assert.equal(slotBuf0.readUInt8(bmBase + probeAbi.off_bitmap_pixel_mode), gA.bitmap.pixel_mode, "slot->bitmap.pixel_mode");
+  assert.equal(slotBuf0.readUInt8(bmBase + probeAbi.off_bitmap_palette_mode), gA.bitmap.palette_mode, "slot->bitmap.palette_mode");
+  assert.equal(slotBuf0.readInt32LE(probeAbi.off_slot_bitmap_left), gA.bitmap.bitmap_left, "slot->bitmap_left");
+  assert.equal(slotBuf0.readInt32LE(probeAbi.off_slot_bitmap_top), gA.bitmap.bitmap_top, "slot->bitmap_top");
+  const slotBmVa0 = slotBuf0.readBigUInt64LE(bmBase + probeAbi.off_bitmap_buffer);
+  assert.ok(slotBmVa0 >= VA_ARENA && slotBmVa0 < VA_ARENA + 65536n, "slot->bitmap.buffer inside arena");
+  const slotBmSha0 = createHash("sha256").update(readFn(slotBmVa0, gA.bitmap.hex.length / 2)).digest("hex");
+  assert.equal(slotBmSha0, expSha, "read-only slot->bitmap.buffer SHA-256 exact match (zero backfill!)");
+
   assert.equal(disp.dispatch(makeReq({
     op: KWFEX_FT_OP.RENDER_GLYPH_PUBLISH, faceHandle: faceH, pixelSize: 32, charCode: 65,
     arenaVa: VA_ARENA, arenaCap: 65536, outBmpMetaVa: VA_OUT + 32n,
@@ -264,8 +284,11 @@ if (process.argv.includes("--selftest")) {
   const bva = mb.readBigUInt64LE(24);
   const blen = mb.readUInt32LE(32);
   const gotSha = createHash("sha256").update(readFn(bva, blen)).digest("hex");
-  const expSha = createHash("sha256").update(Buffer.from(oracle.glyphs[0].bitmap.hex, "hex")).digest("hex");
   assert.equal(gotSha, expSha, "KFT1 dispatch render SHA-256 exact match");
+  /* Confirm RENDER_GLYPH_PUBLISH also kept slot->bitmap in sync directly in GuestVA */
+  const slotBuf1 = Buffer.from(readFn(pubSlotVa, probeAbi.sizeof_FT_GlyphSlotRec));
+  assert.equal(slotBuf1.readBigUInt64LE(bmBase + probeAbi.off_bitmap_buffer), bva, "slot->bitmap.buffer synced with render");
+  assert.equal(slotBuf1.readBigUInt64LE(bmBase + probeAbi.off_bitmap_palette), 0n, "slot->bitmap.palette remains 0");
   assert.equal(disp.dispatch(makeReq({ op: KWFEX_FT_OP.DONE_FACE, faceHandle: faceH })).status, 0);
 
   const w32Sha = createHash("sha256").update(readFileSync(w32Path)).digest("hex");
@@ -276,6 +299,7 @@ if (process.argv.includes("--selftest")) {
     liveLinuxIntegration: false,
     reqContract: "KFT1/128B",
     guestProbeAbiMatched: keys.length,
+    slotBitmapReadOnlyZeroBackfill: true,
     w32Up64Sha256: w32Sha,
     w64Sha256: w64Sha,
     bitmapASha256: gotSha,
@@ -285,5 +309,5 @@ if (process.argv.includes("--selftest")) {
     mkdirSync(dirname(reportOut), { recursive: true });
     writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);
   }
-  console.log(`PASS [Z3_M2_FT_LIVE_DISPATCH_SELFTEST] req=KFT1/128B guest_probe_abi=${keys.length}/27 pre_accept_fb=${disp.stats.preAcceptUnsupported} dispatched=${disp.stats.dispatched} post_accept_faults=${disp.stats.postAcceptFaults} bmp_A_sha=${gotSha.slice(0, 12)} w32_up64_sha=${w32Sha.slice(0, 12)} w64_sha=${w64Sha.slice(0, 12)} liveLinuxIntegration=false`);
+  console.log(`PASS [Z3_M2_FT_LIVE_DISPATCH_SELFTEST] req=KFT1/128B guest_probe_abi=${keys.length}/27 slot_bitmap_ro=true pre_accept_fb=${disp.stats.preAcceptUnsupported} dispatched=${disp.stats.dispatched} post_accept_faults=${disp.stats.postAcceptFaults} bmp_A_sha=${gotSha.slice(0, 12)} w32_up64_sha=${w32Sha.slice(0, 12)} w64_sha=${w64Sha.slice(0, 12)} liveLinuxIntegration=false`);
 }

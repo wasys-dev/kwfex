@@ -93,6 +93,7 @@ static int verify_guest_face_no_escape(const FT_FaceRec *face, uintptr_t arena_l
   if (s->outline.n_contours > 0 && (cnts < arena_lo || cnts >= arena_hi)) {
     return -8;
   }
+  if (s->bitmap.palette) return -10;
   if (s->bitmap.buffer) {
     uintptr_t buf = (uintptr_t)s->bitmap.buffer;
     if (buf < arena_lo || buf >= arena_hi) return -9;
@@ -132,7 +133,19 @@ static void emit_abi_json(void) {
   printf("  \"off_metrics_horiAdvance\": %zu,\n", offsetof(FT_Glyph_Metrics, horiAdvance));
   printf("  \"off_metrics_vertBearingX\": %zu,\n", offsetof(FT_Glyph_Metrics, vertBearingX));
   printf("  \"off_metrics_vertBearingY\": %zu,\n", offsetof(FT_Glyph_Metrics, vertBearingY));
-  printf("  \"off_metrics_vertAdvance\": %zu\n", offsetof(FT_Glyph_Metrics, vertAdvance));
+  printf("  \"off_metrics_vertAdvance\": %zu,\n", offsetof(FT_Glyph_Metrics, vertAdvance));
+  printf("  \"sizeof_FT_Bitmap\": %zu,\n", sizeof(FT_Bitmap));
+  printf("  \"off_slot_bitmap\": %zu,\n", offsetof(FT_GlyphSlotRec, bitmap));
+  printf("  \"off_slot_bitmap_left\": %zu,\n", offsetof(FT_GlyphSlotRec, bitmap_left));
+  printf("  \"off_slot_bitmap_top\": %zu,\n", offsetof(FT_GlyphSlotRec, bitmap_top));
+  printf("  \"off_bitmap_rows\": %zu,\n", offsetof(FT_Bitmap, rows));
+  printf("  \"off_bitmap_width\": %zu,\n", offsetof(FT_Bitmap, width));
+  printf("  \"off_bitmap_pitch\": %zu,\n", offsetof(FT_Bitmap, pitch));
+  printf("  \"off_bitmap_buffer\": %zu,\n", offsetof(FT_Bitmap, buffer));
+  printf("  \"off_bitmap_num_grays\": %zu,\n", offsetof(FT_Bitmap, num_grays));
+  printf("  \"off_bitmap_pixel_mode\": %zu,\n", offsetof(FT_Bitmap, pixel_mode));
+  printf("  \"off_bitmap_palette_mode\": %zu,\n", offsetof(FT_Bitmap, palette_mode));
+  printf("  \"off_bitmap_palette\": %zu\n", offsetof(FT_Bitmap, palette));
   printf("}\n");
 }
 
