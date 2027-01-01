@@ -226,10 +226,7 @@ bool computeUnsignedUpperBound(Value *V, Instruction *At,
 
   bool HaveStructuralBound = false;
   APInt StructuralBound(Width, 0);
-  if (Width <= 16) {
-    StructuralBound = APInt::getMaxValue(Width);
-    HaveStructuralBound = true;
-  } else if (auto *ZExt = dyn_cast<ZExtInst>(V)) {
+  if (auto *ZExt = dyn_cast<ZExtInst>(V)) {
     APInt SourceMax(ZExt->getSrcTy()->getIntegerBitWidth(), 0);
     if (computeUnsignedUpperBound(ZExt->getOperand(0), At, DL, SourceMax,
                                   Depth + 1)) {
@@ -286,6 +283,11 @@ bool computeUnsignedUpperBound(Value *V, Instruction *At,
                  BO->hasNoUnsignedWrap()) {
         StructuralBound = LHSMax;
         HaveStructuralBound = true;
+      } else if (HaveLHS && RHSConstant &&
+                 BO->getOpcode() == Instruction::UDiv &&
+                 !RHSConstant->isZero()) {
+        StructuralBound = LHSMax.udiv(RHSConstant->getValue());
+        HaveStructuralBound = true;
       } else if (auto *LHSConstant =
                      dyn_cast<ConstantInt>(BO->getOperand(0));
                  LHSConstant && HaveRHS &&
@@ -295,6 +297,12 @@ bool computeUnsignedUpperBound(Value *V, Instruction *At,
         HaveStructuralBound = true;
       }
     }
+  } else if (Width <= 16) {
+    // Keep the ordinary type bound for leaves such as arguments and PHIs.
+    // For arithmetic nodes above, propagate operand ranges first so a
+    // proven i16 chain does not lose its tighter bound at each operation.
+    StructuralBound = APInt::getMaxValue(Width);
+    HaveStructuralBound = true;
   }
 
   KnownBits Bits = computeKnownBits(V, DL, nullptr, At);
@@ -418,72 +426,229 @@ public:
   }
 };
 
-class GuestVaNarrowU16ProductPass
-    : public PassInfoMixin<GuestVaNarrowU16ProductPass> {
+class GuestVaNarrowU16ChainPass
+    : public PassInfoMixin<GuestVaNarrowU16ChainPass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
     uint64_t Rewritten = 0;
     uint64_t RangeRejected = 0;
+    uint64_t MulRewritten = 0;
+    uint64_t AddRewritten = 0;
+    uint64_t SubRewritten = 0;
+    uint64_t ShiftRewritten = 0;
+    uint64_t DivRewritten = 0;
+    uint64_t AndRewritten = 0;
+    uint64_t SelectRewritten = 0;
+    uint64_t UMinRewritten = 0;
     const DataLayout &DL = M.getDataLayout();
 
     for (Function &F : M) {
       if (F.isDeclaration()) continue;
-      SmallVector<BinaryOperator *, 32> Candidates;
+      SmallVector<Instruction *, 64> Candidates;
       for (Instruction &I : instructions(F)) {
-        auto *Mul = dyn_cast<BinaryOperator>(&I);
-        if (Mul && Mul->getOpcode() == Instruction::Mul &&
-            Mul->getType()->isIntegerTy(32))
-          Candidates.push_back(Mul);
+        auto *BO = dyn_cast<BinaryOperator>(&I);
+        if (BO && BO->getType()->isIntegerTy(32) &&
+            (BO->getOpcode() == Instruction::Add ||
+             BO->getOpcode() == Instruction::Sub ||
+             BO->getOpcode() == Instruction::Mul ||
+             BO->getOpcode() == Instruction::LShr ||
+             BO->getOpcode() == Instruction::UDiv ||
+             BO->getOpcode() == Instruction::And)) {
+          Candidates.push_back(BO);
+          continue;
+        }
+        if (auto *SI = dyn_cast<SelectInst>(&I);
+            SI && SI->getType()->isIntegerTy(32)) {
+          Candidates.push_back(SI);
+          continue;
+        }
+        auto *Call = dyn_cast<CallInst>(&I);
+        Function *Callee = Call ? Call->getCalledFunction() : nullptr;
+        if (Call && Call->getType()->isIntegerTy(32) && Callee &&
+            Callee->getName() == "llvm.umin.i32" && Call->arg_size() == 2)
+          Candidates.push_back(Call);
       }
 
-      for (BinaryOperator *Mul : Candidates) {
-        if (!Mul->getParent()) continue;
-        APInt LHSMax(32, 0), RHSMax(32, 0);
-        if (!computeUnsignedUpperBound(Mul->getOperand(0), Mul, DL, LHSMax) ||
-            !computeUnsignedUpperBound(Mul->getOperand(1), Mul, DL, RHSMax) ||
-            LHSMax.ugt(APInt(32, 255)) || RHSMax.ugt(APInt(32, 255))) {
+      for (Instruction *I : Candidates) {
+        if (!I->getParent()) continue;
+
+        enum class NarrowKind { Add, Sub, Mul, LShr, UDiv, And, Select, UMin };
+        NarrowKind Kind = NarrowKind::Add;
+        Value *LHS = nullptr;
+        Value *RHS = nullptr;
+        Value *Condition = nullptr;
+        if (auto *BO = dyn_cast<BinaryOperator>(I)) {
+          LHS = BO->getOperand(0);
+          RHS = BO->getOperand(1);
+          switch (BO->getOpcode()) {
+          case Instruction::Add: Kind = NarrowKind::Add; break;
+          case Instruction::Sub: Kind = NarrowKind::Sub; break;
+          case Instruction::Mul: Kind = NarrowKind::Mul; break;
+          case Instruction::LShr: Kind = NarrowKind::LShr; break;
+          case Instruction::UDiv: Kind = NarrowKind::UDiv; break;
+          case Instruction::And: Kind = NarrowKind::And; break;
+          default: llvm_unreachable("unexpected u16 chain binary operation");
+          }
+        } else if (auto *SI = dyn_cast<SelectInst>(I)) {
+          Kind = NarrowKind::Select;
+          LHS = SI->getTrueValue();
+          RHS = SI->getFalseValue();
+          Condition = SI->getCondition();
+        } else {
+          auto *Call = cast<CallInst>(I);
+          Kind = NarrowKind::UMin;
+          LHS = Call->getArgOperand(0);
+          RHS = Call->getArgOperand(1);
+        }
+
+        // Every narrowed result is zero-extended back to the original i32
+        // type.  Except for an AND with a <=16-bit constant mask, both
+        // operands must independently fit u16; result-only bounds are not
+        // enough (e.g. truncating a wide operand before umin changes it).
+        APInt ResultMax(32, 0), LHSMax(32, 0), RHSMax(32, 0);
+        bool RangeProven = false;
+        if (Kind == NarrowKind::UMin) {
+          RangeProven = computeUnsignedUpperBound(LHS, I, DL, LHSMax) &&
+                        computeUnsignedUpperBound(RHS, I, DL, RHSMax) &&
+                        LHSMax.ule(APInt(32, 65535)) &&
+                        RHSMax.ule(APInt(32, 65535));
+          if (RangeProven)
+            ResultMax = LHSMax.ugt(RHSMax) ? RHSMax : LHSMax;
+        } else {
+          RangeProven = computeUnsignedUpperBound(I, I, DL, ResultMax);
+          if (Kind == NarrowKind::And) {
+            auto *Mask = dyn_cast<ConstantInt>(RHS);
+            RangeProven = RangeProven && Mask &&
+                          Mask->getValue().ule(APInt(32, 65535));
+            if (RangeProven) ResultMax = Mask->getValue();
+          } else {
+            RangeProven = RangeProven &&
+                          computeUnsignedUpperBound(LHS, I, DL, LHSMax) &&
+                          computeUnsignedUpperBound(RHS, I, DL, RHSMax) &&
+                          LHSMax.ule(APInt(32, 65535)) &&
+                          RHSMax.ule(APInt(32, 65535));
+          }
+        }
+
+        if (Kind == NarrowKind::LShr) {
+          auto *Shift = dyn_cast<ConstantInt>(RHS);
+          RangeProven = RangeProven && Shift && Shift->getZExtValue() < 16;
+        }
+        if (Kind == NarrowKind::UDiv) {
+          auto *Divisor = dyn_cast<ConstantInt>(RHS);
+          RangeProven = RangeProven && Divisor && !Divisor->isZero() &&
+                        Divisor->getValue().ule(APInt(32, 65535));
+        }
+        if (Kind == NarrowKind::Sub) {
+          auto *Sub = cast<BinaryOperator>(I);
+          auto *ConstantLHS = dyn_cast<ConstantInt>(LHS);
+          const bool NoUnderflow =
+              Sub->hasNoUnsignedWrap() ||
+              (ConstantLHS && RHSMax.ule(ConstantLHS->getValue()));
+          RangeProven = RangeProven && NoUnderflow;
+        }
+        if (!RangeProven || ResultMax.ugt(APInt(32, 65535))) {
           ++RangeRejected;
           continue;
         }
 
-        bool ProductOverflow = false;
-        APInt ProductMax = LHSMax.umul_ov(RHSMax, ProductOverflow);
-        if (ProductOverflow || ProductMax.ugt(APInt(32, 65535))) {
-          ++RangeRejected;
-          continue;
-        }
-
-        IRBuilder<> B(Mul);
-        B.SetCurrentDebugLocation(Mul->getDebugLoc());
+        IRBuilder<> B(I);
+        B.SetCurrentDebugLocation(I->getDebugLoc());
         Type *I16 = Type::getInt16Ty(M.getContext());
         Type *I32 = Type::getInt32Ty(M.getContext());
-        Value *LHS16 = B.CreateTrunc(Mul->getOperand(0), I16,
-                                     "kwfex.u16mul.lhs");
-        Value *RHS16 = B.CreateTrunc(Mul->getOperand(1), I16,
-                                     "kwfex.u16mul.rhs");
-        auto *Product16 = cast<BinaryOperator>(
-            B.CreateMul(LHS16, RHS16, "kwfex.u16mul.product"));
-        // The independent range proofs above bound the product by 255*255,
-        // so this i16 multiplication cannot wrap in the unsigned domain.
-        Product16->setHasNoUnsignedWrap();
-        Value *Product32 = B.CreateZExt(Product16, I32,
-                                        "kwfex.u16mul.wide");
-        Mul->replaceAllUsesWith(Product32);
-        Mul->eraseFromParent();
+        Value *LHS16 = B.CreateTrunc(LHS, I16, "kwfex.u16chain.lhs");
+        Value *NarrowValue = nullptr;
+        StringRef OpName;
+        switch (Kind) {
+        case NarrowKind::Add:
+        case NarrowKind::Sub:
+        case NarrowKind::Mul: {
+          Value *RHS16 = B.CreateTrunc(RHS, I16, "kwfex.u16chain.rhs");
+          BinaryOperator *NarrowBO = nullptr;
+          if (Kind == NarrowKind::Add) {
+            OpName = "add";
+            NarrowValue = B.CreateAdd(LHS16, RHS16,
+                                      "kwfex.u16chain.value");
+            NarrowBO = dyn_cast<BinaryOperator>(NarrowValue);
+          } else if (Kind == NarrowKind::Sub) {
+            OpName = "sub";
+            NarrowValue = B.CreateSub(LHS16, RHS16,
+                                      "kwfex.u16chain.value");
+            NarrowBO = dyn_cast<BinaryOperator>(NarrowValue);
+          } else {
+            OpName = "mul";
+            NarrowValue = B.CreateMul(LHS16, RHS16,
+                                      "kwfex.u16chain.value");
+            NarrowBO = dyn_cast<BinaryOperator>(NarrowValue);
+          }
+          if (NarrowBO) NarrowBO->setHasNoUnsignedWrap();
+          break;
+        }
+        case NarrowKind::LShr: {
+          auto *Shift = cast<ConstantInt>(RHS);
+          OpName = "lshr";
+          NarrowValue = B.CreateLShr(
+              LHS16, ConstantInt::get(I16, Shift->getZExtValue()),
+              "kwfex.u16chain.value");
+          break;
+        }
+        case NarrowKind::UDiv:
+          OpName = "udiv";
+          NarrowValue = B.CreateUDiv(
+              LHS16, B.CreateTrunc(RHS, I16, "kwfex.u16chain.divisor"),
+              "kwfex.u16chain.value");
+          break;
+        case NarrowKind::And:
+          OpName = "and";
+          NarrowValue = B.CreateAnd(
+              LHS16, B.CreateTrunc(RHS, I16, "kwfex.u16chain.mask"),
+              "kwfex.u16chain.value");
+          break;
+        case NarrowKind::Select:
+          OpName = "select";
+          NarrowValue = B.CreateSelect(
+              Condition, LHS16,
+              B.CreateTrunc(RHS, I16, "kwfex.u16chain.rhs"),
+              "kwfex.u16chain.value");
+          break;
+        case NarrowKind::UMin: {
+          OpName = "umin";
+          Value *RHS16 = B.CreateTrunc(RHS, I16, "kwfex.u16chain.rhs");
+          Value *TakeLHS = B.CreateICmpULT(LHS16, RHS16,
+                                           "kwfex.u16chain.umin.cmp");
+          NarrowValue = B.CreateSelect(TakeLHS, LHS16, RHS16,
+                                       "kwfex.u16chain.value");
+          break;
+        }
+        }
+        Value *WideValue = B.CreateZExt(NarrowValue, I32,
+                                        "kwfex.u16chain.wide");
+        I->replaceAllUsesWith(WideValue);
+        I->eraseFromParent();
         ++Rewritten;
+        switch (Kind) {
+        case NarrowKind::Add: ++AddRewritten; break;
+        case NarrowKind::Sub: ++SubRewritten; break;
+        case NarrowKind::Mul: ++MulRewritten; break;
+        case NarrowKind::LShr: ++ShiftRewritten; break;
+        case NarrowKind::UDiv: ++DivRewritten; break;
+        case NarrowKind::And: ++AndRewritten; break;
+        case NarrowKind::Select: ++SelectRewritten; break;
+        case NarrowKind::UMin: ++UMinRewritten; break;
+        }
 
-        errs() << "KWFEX_NARROW_U16_MUL_REWRITE fn=" << F.getName()
-               << " lhs_max=";
-        LHSMax.print(errs(), false);
-        errs() << " rhs_max=";
-        RHSMax.print(errs(), false);
-        errs() << " product_max=";
-        ProductMax.print(errs(), false);
+        errs() << "KWFEX_NARROW_U16_CHAIN_REWRITE fn=" << F.getName()
+               << " op=" << OpName << " result_max=";
+        ResultMax.print(errs(), false);
         errs() << "\n";
       }
     }
 
-    errs() << "KWFEX_NARROW_U16_MUL_SUMMARY rewritten=" << Rewritten
+    errs() << "KWFEX_NARROW_U16_CHAIN_SUMMARY rewritten=" << Rewritten
+           << " mul=" << MulRewritten << " add=" << AddRewritten
+           << " sub=" << SubRewritten << " lshr=" << ShiftRewritten
+           << " udiv=" << DivRewritten << " and=" << AndRewritten
+           << " select=" << SelectRewritten << " umin=" << UMinRewritten
            << " range_rejected=" << RangeRejected << "\n";
     return Rewritten ? PreservedAnalyses::none() : PreservedAnalyses::all();
   }
@@ -4076,8 +4241,8 @@ extern "C" LLVM_ATTRIBUTE_WEAK KwfexPassPluginLibraryInfo llvmGetPassPluginInfo(
                     MPM.addPass(GuestVaNarrowDiv255Pass());
                     return true;
                   }
-                  if (Name == "kwfex-narrow-u16-mul") {
-                    MPM.addPass(GuestVaNarrowU16ProductPass());
+                  if (Name == "kwfex-narrow-u16-chain") {
+                    MPM.addPass(GuestVaNarrowU16ChainPass());
                     return true;
                   }
                   return false;

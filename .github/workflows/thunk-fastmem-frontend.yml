@@ -133,19 +133,51 @@ jobs:
             "$out/div255-narrow.log"
           echo 'KWFEX_NARROW_DIV255_TEST=PASS u16_and_src_alpha_exact=5 upper_bound_131071_rejected=1'
           opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
-            -passes=kwfex-narrow-u16-mul -S \
+            -passes=kwfex-narrow-u16-chain -S \
             thunk/fastmem-fex/frontend/guestva_u16_product_narrow.ll \
             -o "$out/u16-product-narrowed.ll" 2>"$out/u16-product-narrow.log"
           cat "$out/u16-product-narrow.log"
-          grep -Fq 'KWFEX_NARROW_U16_MUL_REWRITE fn=bounded_byte_product lhs_max=255 rhs_max=255 product_max=65025' \
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_byte_product op=mul result_max=65025' \
             "$out/u16-product-narrow.log"
-          grep -Fq 'KWFEX_NARROW_U16_MUL_REWRITE fn=bounded_masked_product lhs_max=255 rhs_max=255 product_max=65025' \
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_masked_product op=and result_max=255' \
             "$out/u16-product-narrow.log"
-          grep -Fq 'KWFEX_NARROW_U16_MUL_SUMMARY rewritten=2 range_rejected=1' \
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_masked_product op=mul result_max=65025' \
             "$out/u16-product-narrow.log"
-          test "$(grep -Fc 'mul nuw i16' "$out/u16-product-narrowed.ll")" -eq 2
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_channel_div255_chain op=add result_max=65025' \
+            "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_channel_div255_chain op=lshr result_max=254' \
+            "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_channel_div255_chain op=add result_max=65407' \
+            "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_clamp_select op=select result_max=65535' \
+            "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_umin op=umin result_max=65535' \
+            "$out/u16-product-narrow.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_SUMMARY rewritten=13 mul=4 add=4 sub=0 lshr=2 udiv=0 and=1 select=1 umin=1 range_rejected=3' \
+            "$out/u16-product-narrow.log"
+          test "$(grep -Fc 'mul nuw i16' "$out/u16-product-narrowed.ll")" -eq 4
+          test "$(grep -Fc 'add nuw i16' "$out/u16-product-narrowed.ll")" -eq 4
+          test "$(grep -Fc 'lshr i16' "$out/u16-product-narrowed.ll")" -eq 2
+          test "$(grep -Fc 'and i16' "$out/u16-product-narrowed.ll")" -eq 1
           test "$(grep -Fc 'mul i32 %a32, %b32' "$out/u16-product-narrowed.ll")" -eq 1
-          echo 'KWFEX_NARROW_U16_MUL_TEST=PASS byte_product_max=65025 wide_i16_domain_rejected=1'
+          grep -Fq 'add i32 %x32, 1' "$out/u16-product-narrowed.ll"
+          grep -Fq 'call i32 @llvm.umin.i32(i32 %wide, i32 %narrow32)' \
+            "$out/u16-product-narrowed.ll"
+          grep -Fq 'icmp ult i16' "$out/u16-product-narrowed.ll"
+          echo 'KWFEX_NARROW_U16_CHAIN_TEST=PASS div255_add_shift_clamp_umin=exact wide_mul_add_umin_rejected=1'
+          opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes='kwfex-narrow-div255,kwfex-narrow-u16-chain' -S \
+            thunk/fastmem-fex/frontend/guestva_div255_narrow.ll \
+            -o "$out/div255-u16-chain.ll" 2>"$out/div255-u16-chain.log"
+          cat "$out/div255-u16-chain.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_wine_channel op=add result_max=65025' \
+            "$out/div255-u16-chain.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_wine_channel op=add result_max=65407' \
+            "$out/div255-u16-chain.log"
+          grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=bounded_src_alpha op=add' \
+            "$out/div255-u16-chain.log"
+          grep -Fq 'lshr i32 %bounded_input, 8' "$out/div255-u16-chain.ll"
+          echo 'KWFEX_NARROW_U16_DIV255_CHAIN=PASS bounded_channel_u16=1 source_alpha_130177_wide_shift_retained=1'
       - name: Reject ambiguous private/GuestVA pointer merge
         timeout-minutes: 3
         run: |
@@ -421,20 +453,20 @@ jobs:
             -pass-remarks-missed=loop-vectorize \
             -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
             -mattr=+simd128 \
-            -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-mul,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine<no-verify-fixpoint>)' \
+            -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine<no-verify-fixpoint>)' \
             -S "$out/wine-primitives.ll" -o "$out/wine-auto-hoist-simd-backing.ll" \
             2>"$out/wine-auto-hoist-simd.log" || opt_status=$?
           cat "$out/wine-auto-hoist-simd.log" >&2
           test "$opt_status" -eq 0
-          if ! grep -Fq 'KWFEX_NARROW_U16_MUL_REWRITE fn=blend_rects_8888' \
+          if ! grep -Fq 'KWFEX_NARROW_U16_CHAIN_REWRITE fn=blend_rects_8888 op=mul' \
               "$out/wine-auto-hoist-simd.log" || \
-             ! grep -Eq '^KWFEX_NARROW_U16_MUL_SUMMARY rewritten=[1-9][0-9]* range_rejected=[0-9]+$' \
+             ! grep -Eq '^KWFEX_NARROW_U16_CHAIN_SUMMARY rewritten=[1-9][0-9]* mul=[0-9]+ add=[0-9]+ sub=[0-9]+ lshr=[0-9]+ udiv=[0-9]+ and=[0-9]+ select=[0-9]+ umin=[0-9]+ range_rejected=[0-9]+$' \
               "$out/wine-auto-hoist-simd.log"; then
-            echo 'WINE_U16_CHANNEL_PRODUCT_NARROW=FAIL no range-proven u16 product in blend_rects_8888' >&2
+            echo 'WINE_U16_CHANNEL_CHAIN_NARROW=FAIL no range-proven u16 channel chain in blend_rects_8888' >&2
             cat "$out/wine-auto-hoist-simd.log" >&2
             exit 1
           fi
-          echo 'WINE_U16_CHANNEL_PRODUCT_NARROW=PASS product_max=65025 source_alpha_numerator_max=130177 wide_sum_kept_i32=1'
+          echo 'WINE_U16_CHANNEL_CHAIN_NARROW=PASS product_max=65025 div255_chain_max=65407 source_alpha_numerator_max=130177 wide_shift_kept_i32=1'
           for fn in blend_rects_8888 blend_rects_32; do
             if ! grep -Eq "KWFEX_NARROW_DIV255_REWRITE fn=${fn}(\\.[^ ]*)? " \
                 "$out/wine-auto-hoist-simd.log"; then
@@ -823,7 +855,7 @@ jobs:
           opt-22 -verify-each -pass-remarks=loop-vectorize \
             -pass-remarks-missed=loop-vectorize -load-pass-plugin "$plugin" \
             -mattr=+simd128 \
-            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-mul,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine<no-verify-fixpoint>)' \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine<no-verify-fixpoint>)' \
             -S "$out/portable-over.ll" -o "$out/portable-over-simd-backing.ll" \
             2>"$out/portable-over-simd.log" || opt_status=$?
           cat "$out/portable-over-simd.log" >&2
@@ -900,7 +932,7 @@ jobs:
             opt-22 -verify-each -pass-remarks=loop-vectorize \
             -pass-remarks-missed=loop-vectorize -load-pass-plugin "$plugin" \
             -mattr=+simd128 \
-            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-mul,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine<no-verify-fixpoint>)' \
+            -passes='function(loop-simplify),kwfex-guestva-hoist-page-slice-vector,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,slp-vectorizer,instcombine<no-verify-fixpoint>)' \
             -S "$out/mit-libs.ll" -o "$out/mit-libs-auto-simd-backing.ll" \
             2>"$out/mit-libs-auto-simd.log" || opt_status=$?
           cat "$out/mit-libs-auto-simd.log" >&2
@@ -1237,13 +1269,22 @@ jobs:
               all(.rows[];
                 .extract_lane == 0 and .replace_lane == 0 and .simd_ops > 0 and
                 (.i16x8_ops | type == "number") and (.i32x4_ops | type == "number")) and
+              ([.rows[] | select(
+                    .export == "kwfex_wine_blend_8888" or
+                    .export == "kwfex_wine_blend_8888_runtime_alpha" or
+                    .export == "kwfex_wine_blend_8888_src_alpha_255" or
+                    .export == "kwfex_wine_blend_8888_src_alpha_200")] | length == 4) and
               all(.rows[] | select(
                     .export == "kwfex_wine_blend_8888" or
                     .export == "kwfex_wine_blend_8888_runtime_alpha" or
                     .export == "kwfex_wine_blend_32");
                 .i32x4_ops > 0) and
-              any(.rows[]; .export == "kwfex_wine_blend_8888_runtime_alpha" and .i16x8_ops > 0) and
-              any(.rows[]; .export == "kwfex_wine_blend_8888_src_alpha_200" and .i16x8_ops > 0) and
+              all(.rows[] | select(
+                    .export == "kwfex_wine_blend_8888" or
+                    .export == "kwfex_wine_blend_8888_runtime_alpha" or
+                    .export == "kwfex_wine_blend_8888_src_alpha_255" or
+                    .export == "kwfex_wine_blend_8888_src_alpha_200");
+                .i16x8_ops > 62 and .i32x4_ops < 329) and
               all(.rows[] | select(
                     .export == "kwfex_wine_blend_8888" or
                     .export == "kwfex_wine_blend_8888_runtime_alpha" or
@@ -1269,6 +1310,7 @@ jobs:
               exit 1
             }
             echo "WINE_AUTO_E_SIMD_FUNCTION_WAT_AUDIT=PASS width=$width functions=15 extract_lane=0 replace_lane=0"
+            echo "WINE_U16_CHANNEL_CHAIN_SIMD=PASS width=$width exports=4 i16x8_ops_min=63 i32x4_ops_max=328"
           done
           wasm2wat --enable-all --generate-names \
             "$out/portable-over-auto-simd-mode-d-up64.wasm" \
