@@ -70,7 +70,7 @@ jobs:
             clang "${FT_W64_FLAGS[@]}" -Wno-unused-function -Wno-unused-parameter -c "$FT_ROOT/$src" -o "out/ft_w64/$(basename "$src" .c).o"
           done
           clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
-            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics -Wall -Wextra -Werror \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -msimd128 -mno-atomics -Wall -Wextra -Werror \
             -I "$FT_CFG" -isystem "$FT_ROOT/include" \
             -I thunk/coarse-pipelines/common -I thunk/coarse-pipelines/ktx1_text_run \
             -c thunk/coarse-pipelines/ktx1_text_run/ktx1_text_run_wasm.cpp -o out/ft_w64/ktx1_text_run_wasm.o
@@ -81,6 +81,11 @@ jobs:
             --export=ktx1_reset_cache --export=ktx1_init --export=ktx1_load_font_mem \
             --export=ktx1_done_face --export=ktx1_render_text_run --export=ktx1_render_single_glyph_fine \
             out/ft_w64/*.o -o out/ktx1_text_run_w64.wasm
+          wasm2wat --enable-memory64 out/ktx1_text_run_w64.wasm > out/ktx1.wat
+          for tok in 'i16x8\.mul' 'i16x8\.add' 'i16x8\.shr_u' 'i8x16\.narrow_i16x8_u'; do
+            grep -qE "$tok" out/ktx1.wat || { echo "FAIL: missing SIMD128 opcode $tok in ktx1.wat"; exit 1; }
+          done
+          echo "KTX1_SIMD128_OPCODES_OK=i16x8.mul,i16x8.add,i16x8.shr_u,i8x16.narrow_i16x8_u"
 
           # --- Fetch & verify upstream zlib 1.3.1 + libpng 1.6.44 ---
           Z_TAR="out/zlib-src/zlib-1.3.1.tar.gz"
@@ -205,6 +210,12 @@ jobs:
             --kbt-oracle-frame out/kbt1_oracle_frame.bgra \
             --report out/coarse_pipelines_report.json \
             --summary-md out/coarse_pipelines_summary.md | tee out/coarse-pipelines-summary.txt
+          node --check thunk/coarse-pipelines/emit_coarse_manifest.mjs
+          node thunk/coarse-pipelines/emit_coarse_manifest.mjs \
+            --ktx-w64 out/ktx1_text_run_w64.wasm \
+            --kad-w64 out/kad1_asset_decode_w64.wasm \
+            --kbt-w64 out/kbt1_sprite_batch_w64.wasm \
+            --out out/coarse-manifest.json
           cat out/coarse_pipelines_summary.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coarse pipeline wasm64 bundles & report
@@ -215,6 +226,7 @@ jobs:
             out/ktx1_text_run_w64.wasm
             out/kad1_asset_decode_w64.wasm
             out/kbt1_sprite_batch_w64.wasm
+            out/coarse-manifest.json
             out/coarse_pipelines_report.json
             out/coarse_pipelines_summary.md
             out/coarse-pipelines-summary.txt

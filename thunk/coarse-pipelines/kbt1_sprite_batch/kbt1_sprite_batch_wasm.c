@@ -137,9 +137,12 @@ static void blend_row(
     const v128_t v255 = wasm_i16x8_splat(255);
     const v128_t v_ca = wasm_i16x8_splat((int16_t)(const_a & 0xffu));
     const v128_t a_mask = wasm_i16x8_make(0, 0, 0, -1, 0, 0, 0, -1);
+    const v128_t a_byte_mask = wasm_i32x4_splat((int32_t)0xff000000u);
     const int swap_rb = (dst_fmt != src_fmt);
     for (; i + 4u <= count; i += 4u) {
       v128_t sv = wasm_v128_load(src + i * 4u);
+      /* 2-instruction skip for fully transparent 4-pixel sprite spans! */
+      if (!wasm_v128_any_true(wasm_v128_and(sv, a_byte_mask))) continue;
       if (swap_rb) {
         sv = wasm_i8x16_shuffle(sv, sv, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
       }

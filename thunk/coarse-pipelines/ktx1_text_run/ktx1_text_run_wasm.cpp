@@ -13,6 +13,9 @@
  */
 #include <stddef.h>
 #include <stdint.h>
+#ifdef __wasm_simd128__
+#include <wasm_simd128.h>
+#endif
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -258,6 +261,26 @@ static int32_t cache_lookup_or_raster(
   return KWFEX_CF_ST_OK;
 }
 
+#ifdef __wasm_simd128__
+/* Bit-exact (x + 127) / 255 for all x in [0, 65025] using zero division. */
+static inline v128_t ktx1_div255_round_u16x8(v128_t x) {
+  const v128_t n = wasm_i16x8_add(x, wasm_i16x8_splat(127));
+  const v128_t t = wasm_i16x8_add(wasm_i16x8_add(n, wasm_i16x8_splat(1)), wasm_u16x8_shr(n, 8));
+  return wasm_u16x8_shr(t, 8);
+}
+
+static inline v128_t ktx1_blend_pair_u16x8(
+    v128_t d16, v128_t fg16, v128_t a_ch, v128_t a_dst, v128_t v255, v128_t alpha_mask) {
+  const v128_t inv_ch = wasm_i16x8_sub(v255, a_ch);
+  const v128_t inv_dst = wasm_i16x8_sub(v255, a_dst);
+  const v128_t rgb = ktx1_div255_round_u16x8(
+      wasm_i16x8_add(wasm_i16x8_mul(fg16, a_ch), wasm_i16x8_mul(d16, inv_ch)));
+  const v128_t a_out = wasm_i16x8_add(
+      a_dst, ktx1_div255_round_u16x8(wasm_i16x8_mul(d16, inv_dst)));
+  return wasm_v128_bitselect(a_out, rgb, alpha_mask);
+}
+#endif
+
 static uint32_t blend_glyph_into_buf(
     uint8_t *buf, uint32_t buf_y0, uint32_t buf_h, uint32_t dst_stride, uint32_t dst_fmt,
     int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1,
@@ -284,6 +307,14 @@ static uint32_t blend_glyph_into_buf(
   const uint32_t r_i = (dst_fmt == KTX1_FMT_BGRA) ? 2u : 0u;
   const uint32_t b_i = (dst_fmt == KTX1_FMT_BGRA) ? 0u : 2u;
 
+#ifdef __wasm_simd128__
+  const v128_t v255 = wasm_i16x8_splat(255);
+  const v128_t a_mask = wasm_i16x8_make(0, 0, 0, -1, 0, 0, 0, -1);
+  const int16_t c0 = (dst_fmt == KTX1_FMT_BGRA) ? fg_b : fg_r;
+  const int16_t c2 = (dst_fmt == KTX1_FMT_BGRA) ? fg_r : fg_b;
+  const v128_t fg16 = wasm_i16x8_make(c0, fg_g, c2, 0, c0, fg_g, c2, 0);
+#endif
+
   uint32_t pixels_hit = 0u;
   for (int32_t dy = y_lo; dy < y_hi; ++dy) {
     const uint32_t src_r = static_cast<uint32_t>(dy - gy0);
@@ -291,7 +322,66 @@ static uint32_t blend_glyph_into_buf(
         ? (g->pixels + src_r * abs_pitch)
         : (g->pixels + (g->rows - 1u - src_r) * abs_pitch);
     uint8_t *drow = buf + static_cast<uint32_t>(dy - static_cast<int32_t>(buf_y0)) * dst_stride;
-    for (int32_t dx = x_lo; dx < x_hi; ++dx) {
+    int32_t dx = x_lo;
+#ifdef __wasm_simd128__
+    if (is_lcd) {
+      for (; dx + 4 <= x_hi; dx += 4) {
+        const uint32_t sc = static_cast<uint32_t>(dx - gx0) * 3u;
+        const uint8_t *sp = srow + sc;
+        const uint32_t ar0 = (static_cast<uint32_t>(sp[0])  * fg_a + 127u) / 255u;
+        const uint32_t ag0 = (static_cast<uint32_t>(sp[1])  * fg_a + 127u) / 255u;
+        const uint32_t ab0 = (static_cast<uint32_t>(sp[2])  * fg_a + 127u) / 255u;
+        const uint32_t ar1 = (static_cast<uint32_t>(sp[3])  * fg_a + 127u) / 255u;
+        const uint32_t ag1 = (static_cast<uint32_t>(sp[4])  * fg_a + 127u) / 255u;
+        const uint32_t ab1 = (static_cast<uint32_t>(sp[5])  * fg_a + 127u) / 255u;
+        const uint32_t ar2 = (static_cast<uint32_t>(sp[6])  * fg_a + 127u) / 255u;
+        const uint32_t ag2 = (static_cast<uint32_t>(sp[7])  * fg_a + 127u) / 255u;
+        const uint32_t ab2 = (static_cast<uint32_t>(sp[8])  * fg_a + 127u) / 255u;
+        const uint32_t ar3 = (static_cast<uint32_t>(sp[9])  * fg_a + 127u) / 255u;
+        const uint32_t ag3 = (static_cast<uint32_t>(sp[10]) * fg_a + 127u) / 255u;
+        const uint32_t ab3 = (static_cast<uint32_t>(sp[11]) * fg_a + 127u) / 255u;
+        const uint32_t am0 = ar0 > ag0 ? (ar0 > ab0 ? ar0 : ab0) : (ag0 > ab0 ? ag0 : ab0);
+        const uint32_t am1 = ar1 > ag1 ? (ar1 > ab1 ? ar1 : ab1) : (ag1 > ab1 ? ag1 : ab1);
+        const uint32_t am2 = ar2 > ag2 ? (ar2 > ab2 ? ar2 : ab2) : (ag2 > ab2 ? ag2 : ab2);
+        const uint32_t am3 = ar3 > ag3 ? (ar3 > ab3 ? ar3 : ab3) : (ag3 > ab3 ? ag3 : ab3);
+        if ((am0 | am1 | am2 | am3) == 0u) continue;
+        pixels_hit += (am0 != 0u) + (am1 != 0u) + (am2 != 0u) + (am3 != 0u);
+        uint8_t *dp = drow + static_cast<uint32_t>(dx) * 4u;
+        const v128_t dv = wasm_v128_load(dp);
+        const v128_t ch_lo = (dst_fmt == KTX1_FMT_BGRA)
+            ? wasm_i16x8_make(ab0, ag0, ar0, 0, ab1, ag1, ar1, 0)
+            : wasm_i16x8_make(ar0, ag0, ab0, 0, ar1, ag1, ab1, 0);
+        const v128_t ch_hi = (dst_fmt == KTX1_FMT_BGRA)
+            ? wasm_i16x8_make(ab2, ag2, ar2, 0, ab3, ag3, ar3, 0)
+            : wasm_i16x8_make(ar2, ag2, ab2, 0, ar3, ag3, ab3, 0);
+        const v128_t da_lo = wasm_i16x8_make(0, 0, 0, am0, 0, 0, 0, am1);
+        const v128_t da_hi = wasm_i16x8_make(0, 0, 0, am2, 0, 0, 0, am3);
+        const v128_t lo = ktx1_blend_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), fg16, ch_lo, da_lo, v255, a_mask);
+        const v128_t hi = ktx1_blend_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), fg16, ch_hi, da_hi, v255, a_mask);
+        wasm_v128_store(dp, wasm_u8x16_narrow_i16x8(lo, hi));
+      }
+    } else {
+      for (; dx + 4 <= x_hi; dx += 4) {
+        const uint8_t *sp = srow + static_cast<uint32_t>(dx - gx0);
+        const uint32_t c_or = static_cast<uint32_t>(sp[0]) | sp[1] | sp[2] | sp[3];
+        if (c_or == 0u) continue;
+        const uint32_t ea0 = (static_cast<uint32_t>(sp[0]) * fg_a + 127u) / 255u;
+        const uint32_t ea1 = (static_cast<uint32_t>(sp[1]) * fg_a + 127u) / 255u;
+        const uint32_t ea2 = (static_cast<uint32_t>(sp[2]) * fg_a + 127u) / 255u;
+        const uint32_t ea3 = (static_cast<uint32_t>(sp[3]) * fg_a + 127u) / 255u;
+        if ((ea0 | ea1 | ea2 | ea3) == 0u) continue;
+        pixels_hit += (ea0 != 0u) + (ea1 != 0u) + (ea2 != 0u) + (ea3 != 0u);
+        uint8_t *dp = drow + static_cast<uint32_t>(dx) * 4u;
+        const v128_t dv = wasm_v128_load(dp);
+        const v128_t a_lo = wasm_i16x8_make(ea0, ea0, ea0, ea0, ea1, ea1, ea1, ea1);
+        const v128_t a_hi = wasm_i16x8_make(ea2, ea2, ea2, ea2, ea3, ea3, ea3, ea3);
+        const v128_t lo = ktx1_blend_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), fg16, a_lo, a_lo, v255, a_mask);
+        const v128_t hi = ktx1_blend_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), fg16, a_hi, a_hi, v255, a_mask);
+        wasm_v128_store(dp, wasm_u8x16_narrow_i16x8(lo, hi));
+      }
+    }
+#endif
+    for (; dx < x_hi; ++dx) {
       const uint32_t sc = static_cast<uint32_t>(dx - gx0);
       uint8_t *px = drow + static_cast<uint32_t>(dx) * 4u;
       if (is_lcd) {
