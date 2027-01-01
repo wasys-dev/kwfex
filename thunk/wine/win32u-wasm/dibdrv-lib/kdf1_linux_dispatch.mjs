@@ -251,6 +251,7 @@ export function createKdf1LinuxDispatch({ driverBytes, c1Bytes, c1Sha, createMul
           scratchVa: `0x${scratch.toString(16)}`,
           pixelProvider: "c1_llvm_auto_fastmem", c1Sha256: c1Sha,
           driverOp, pixelOps: plans.map((plan) => plan.op),
+          dstWidth: plans[0]?.dst.width ?? null, dstHeight: plans[0]?.dst.height ?? null,
           constAlpha: blend ? constAlpha : null, alphaFormat: blend ? alphaFormat : null,
         });
       }

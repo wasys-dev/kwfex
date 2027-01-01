@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Static x86-64 /init for live KDF1 BitBlt and AlphaBlend fork/COW checks. */
+/* Static x86-64 /init for live KDF1 BitBlt, AlphaBlend and PatBlt checks. */
 #define _GNU_SOURCE
 #include "kwfex_dibdrv_driver_contract_v1.h"
 
@@ -24,6 +24,9 @@ enum {
     SRCCOPY_ROP = 0x00cc0020,
     BLEND_ALPHA = 128, BLEND_DST_SEED = 0x123456, BLEND_SRC_SEED = 0xabcdef,
     CONST_DST_SEED = 0x223344, CONST_SRC_SEED = 0x556677,
+    PAT_LEFT = 7, PAT_TOP = 9, PAT_RIGHT = 37, PAT_BOTTOM = 39,
+    PATCOPY_ROP = 0x00f00021, PAT_BRUSH_COLORREF = 0x0056a2e3,
+    PAT_PIXEL = 0x00e3a256, PAT_DST_SEED = 0x778899,
     WITNESS_OFFSET = SURFACE_PAD + TOP * STRIDE + LEFT * 4,
 };
 
@@ -335,6 +338,68 @@ static int exercise_const_blend(unsigned char *scratch)
     return 0;
 }
 
+static int check_patcopy_region(const unsigned char *dst)
+{
+    for (size_t i = 0; i < SURFACE_PAGES * PAGE_BYTES; ++i) {
+        unsigned char expected = pattern(i, PAT_DST_SEED);
+        if (i >= SURFACE_PAD && i < SURFACE_PAD + STRIDE * HEIGHT) {
+            size_t offset = i - SURFACE_PAD;
+            size_t y = offset / STRIDE, x_byte = offset % STRIDE;
+            if (y >= PAT_TOP && y < PAT_BOTTOM && x_byte >= PAT_LEFT * 4 && x_byte < PAT_RIGHT * 4)
+                expected = (unsigned char)((uint32_t)PAT_PIXEL >> (8 * (x_byte % 4)));
+        }
+        if (dst[i] != expected) {
+            fprintf(stderr, "KDF1_LIVE_PATCOPY_PIXEL_FAIL offset=%zu got=%u expected=%u\n",
+                    i, (unsigned)dst[i], (unsigned)expected);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* The native Wine solid brush and PATCOPY lower to KPF1 solid_rects. */
+static int exercise_patcopy(unsigned char *scratch)
+{
+    unsigned char *dst = guarded_pages(SURFACE_PAGES, 0);
+    unsigned char *request_pages = guarded_pages(2, 0);
+    if (!dst || !request_pages) return 34;
+    fill_region(dst, PAT_DST_SEED);
+
+    kwfex_dibdrv_drv_req_v1 wire = {0};
+    wire.magic = KWFEX_DIBDRV_DRV_MAGIC;
+    wire.version = KWFEX_DIBDRV_DRV_VERSION;
+    wire.op = KWFEX_KDF_OP_PATBLT;
+    wire.dst_va = (uintptr_t)(dst + SURFACE_PAD);
+    wire.src_va = 0; /* PATCOPY has no source surface. */
+    wire.w = WIDTH; wire.h = HEIGHT; wire.stride = STRIDE;
+    wire.l = PAT_LEFT; wire.t = PAT_TOP; wire.r = PAT_RIGHT; wire.b = PAT_BOTTOM;
+    wire.rop = PATCOPY_ROP;
+    wire.brush_colorref = PAT_BRUSH_COLORREF;
+    unsigned char *req_bytes = request_pages + PAGE_BYTES - sizeof(wire) / 2;
+    memcpy(req_bytes, &wire, sizeof(wire));
+    memcpy(blend_request_image, request_pages, sizeof(blend_request_image));
+    if (mprotect(request_pages, 2 * PAGE_BYTES, PROT_READ) != 0) {
+        perror("KDF1_LIVE_PATCOPY_readonly");
+        return 35;
+    }
+    const kwfex_dibdrv_drv_req_v1 *req = (const void *)req_bytes;
+    memset(scratch, 0, PAGE_BYTES);
+    int32_t rc = submit_kdf1(req, scratch);
+    if (rc != 0) {
+        fprintf(stderr, "KDF1_LIVE_PATCOPY_DISPATCH_FAIL status=%d\n", rc);
+        return 36;
+    }
+    if (memcmp(request_pages, blend_request_image, sizeof(blend_request_image)) != 0 ||
+        !check_patcopy_region(dst)) {
+        fprintf(stderr, "KDF1_LIVE_PATCOPY_VERIFY_FAIL\n");
+        return 37;
+    }
+    printf("KDF1_LIVE_PATCOPY_PASS requestVa=0x%llx brushColorref=0x%08x pixel=0x%08x rop=0x%08x\n",
+           (unsigned long long)(uintptr_t)req, (unsigned)PAT_BRUSH_COLORREF,
+           (unsigned)PAT_PIXEL, (unsigned)PATCOPY_ROP);
+    return 0;
+}
+
 int main(void)
 {
     if (sysconf(_SC_PAGESIZE) != PAGE_BYTES) {
@@ -398,6 +463,8 @@ int main(void)
     if (blend_status != 0) return blend_status;
     int const_status = exercise_const_blend(scratch);
     if (const_status != 0) return const_status;
+    int pat_status = exercise_patcopy(scratch);
+    if (pat_status != 0) return pat_status;
     puts("KDF1_LIVE_GUEST_PASS");
     if (fflush(stdout) != 0) { perror("KDF1_LIVE_flush"); return 19; }
     if (reboot(RB_POWER_OFF) != 0) { perror("KDF1_LIVE_reboot"); return 20; }
