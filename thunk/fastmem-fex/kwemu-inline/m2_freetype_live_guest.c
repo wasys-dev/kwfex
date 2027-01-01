@@ -755,14 +755,20 @@ struct m2_outline_receipt {
 	FT_GlyphSlotRec slot;
 	uint8_t *data;
 	uint8_t *face_data;
+	/* Non-NULL only for an oversized or reentrant one-shot allocation. */
+	uint8_t *allocation;
+	size_t allocation_bytes;
 	size_t points_bytes;
 	size_t tags_bytes;
 	size_t contours_bytes;
 	size_t family_bytes;
 	size_t style_bytes;
 	size_t charmap_array_bytes;
+	int uses_scratch;
 	int valid;
 };
+
+enum { M2_OUTLINE_SCRATCH_INITIAL = 4096, M2_OUTLINE_SCRATCH_MAX = 65536 };
 #endif
 
 /* Sparse scripts often alternate between far-apart glyph indices. Keep
@@ -805,6 +811,14 @@ struct m2_x86_transport {
 	struct m2_advance_page advance_pages[M2_ADVANCE_PAGES];
 #endif
 	struct m2_outline_receipt outline;
+	/* Separate heap storage stays put while a receipt is outstanding, even
+	 * when that receipt is moved to the rendering call's local variable. */
+	uint8_t *outline_scratch;
+	size_t outline_scratch_capacity;
+	int outline_scratch_busy;
+	int outline_render_active;
+	uint8_t *rendering_allocation;
+	size_t rendering_allocation_bytes;
 	struct m2_charmap_page charmap;
 #ifdef M2_FT_STREAM
 	FT_Stream guest_stream;
@@ -884,16 +898,19 @@ static void m2_ft_index_memo_store(struct m2_x86_transport *ctx, uint32_t code, 
 #endif
 #endif
 
-static void release_outline_receipt(struct m2_outline_receipt *receipt)
+static void release_outline_receipt(struct m2_x86_transport *ctx,
+				    struct m2_outline_receipt *receipt)
 {
-	free(receipt->data);
-	free(receipt->face_data);
+	if (receipt->uses_scratch)
+		ctx->outline_scratch_busy = 0;
+	if (receipt->allocation)
+		free(receipt->allocation);
 	*receipt = (struct m2_outline_receipt){0};
 }
 
 static void clear_outline_receipt(struct m2_x86_transport *ctx)
 {
-	release_outline_receipt(&ctx->outline);
+	release_outline_receipt(ctx, &ctx->outline);
 }
 
 /* Capture the complete public records and the actual outline arrays. A
@@ -955,14 +972,38 @@ static FT_Error capture_outline_receipt(struct m2_x86_transport *ctx, FT_Int32 l
 	const size_t sb = face->style_name ? strlen(face->style_name) + 1 : 0;
 	const size_t cm = face->charmaps ? (size_t)face->num_charmaps * sizeof(*face->charmaps) : 0;
 	const size_t cr = face->charmaps ? (size_t)face->num_charmaps * sizeof(FT_CharMapRec) : 0;
-	uint8_t *copy = pb + tb + cb ? malloc(pb + tb + cb) : NULL;
-	if (pb + tb + cb && !copy)
+	/* Every component is bounded by the validated arena, except the map
+	 * records, whose count is bounded by the validated pointer array. */
+	const uint64_t total64 = (uint64_t)pb + tb + cb + fb + sb + cm + cr;
+#if SIZE_MAX < UINT64_MAX
+	if (total64 > SIZE_MAX)
 		return FT_Err_Out_Of_Memory;
-	uint8_t *face_copy = fb + sb + cm + cr ? malloc(fb + sb + cm + cr) : NULL;
-	if (fb + sb + cm + cr && !face_copy) {
-		free(copy);
-		return FT_Err_Out_Of_Memory;
+#endif
+	const size_t total = (size_t)total64;
+	uint8_t *storage = NULL, *allocation = NULL;
+	int uses_scratch = 0;
+	if (total && total <= M2_OUTLINE_SCRATCH_MAX && !ctx->outline_scratch_busy) {
+		if (total > ctx->outline_scratch_capacity) {
+			size_t capacity = ctx->outline_scratch_capacity ? ctx->outline_scratch_capacity :
+				M2_OUTLINE_SCRATCH_INITIAL;
+			while (capacity < total)
+				capacity *= 2;
+			uint8_t *grown = realloc(ctx->outline_scratch, capacity);
+			if (!grown)
+				return FT_Err_Out_Of_Memory;
+			ctx->outline_scratch = grown;
+			ctx->outline_scratch_capacity = capacity;
+		}
+		storage = ctx->outline_scratch;
+		ctx->outline_scratch_busy = 1;
+		uses_scratch = 1;
+	} else if (total) {
+		storage = allocation = malloc(total);
+		if (!storage)
+			return FT_Err_Out_Of_Memory;
 	}
+	uint8_t *copy = pb + tb + cb ? storage : NULL;
+	uint8_t *face_copy = fb + sb + cm + cr ? storage + pb + tb + cb : NULL;
 	size_t offset = 0;
 	if (fb) { memcpy(face_copy + offset, face->family_name, fb); offset += fb; }
 	if (sb) { memcpy(face_copy + offset, face->style_name, sb); offset += sb; }
@@ -980,6 +1021,9 @@ static FT_Error capture_outline_receipt(struct m2_x86_transport *ctx, FT_Int32 l
 	memcpy(&r->slot, slot, sizeof(r->slot));
 	r->data = copy;
 	r->face_data = face_copy;
+	r->allocation = allocation;
+	r->allocation_bytes = allocation ? total : 0;
+	r->uses_scratch = uses_scratch;
 	r->points_bytes = pb;
 	r->tags_bytes = tb;
 	r->contours_bytes = cb;
@@ -2165,9 +2209,8 @@ static int valid_guest_span(const void *output, uint64_t size, int allow_arena)
 		if (sfnt_spans_overlap(address, size, (uintptr_t)lib, sizeof(*lib)))
 			return 0;
 		for (struct m2_x86_owned_face *it = lib->faces; it; it = it->next) {
-			const struct m2_outline_receipt *r = &it->transport.outline;
-			const size_t face_bytes = r->family_bytes + r->style_bytes + r->charmap_array_bytes +
-				(r->charmap_array_bytes / sizeof(FT_CharMap)) * sizeof(FT_CharMapRec);
+			const struct m2_x86_transport *ctx = &it->transport;
+			const struct m2_outline_receipt *r = &ctx->outline;
 			if (sfnt_spans_overlap(address, size, (uintptr_t)it, sizeof(*it)) ||
 			    (!allow_arena && sfnt_spans_overlap(address, size, (uintptr_t)it->arena,
 							 M2_FREETYPE_ARENA_BYTES)) ||
@@ -2175,9 +2218,12 @@ static int valid_guest_span(const void *output, uint64_t size, int allow_arena)
 			    (it->transport.stream_bytes && sfnt_spans_overlap(address, size,
 						 (uintptr_t)it->transport.stream_bytes, it->font_bytes)) ||
 #endif
-			    (r->data && sfnt_spans_overlap(address, size, (uintptr_t)r->data,
-							 r->points_bytes + r->tags_bytes + r->contours_bytes)) ||
-			    (r->face_data && sfnt_spans_overlap(address, size, (uintptr_t)r->face_data, face_bytes)))
+			    (ctx->outline_scratch && sfnt_spans_overlap(address, size,
+				(uintptr_t)ctx->outline_scratch, ctx->outline_scratch_capacity)) ||
+			    (r->allocation && sfnt_spans_overlap(address, size,
+				(uintptr_t)r->allocation, r->allocation_bytes)) ||
+			    (ctx->rendering_allocation && sfnt_spans_overlap(address, size,
+				(uintptr_t)ctx->rendering_allocation, ctx->rendering_allocation_bytes)))
 				return 0;
 			const struct m2_sfnt_names *names = &it->names;
 			if (names->entries && sfnt_spans_overlap(address, size, (uintptr_t)names->entries,
@@ -2604,6 +2650,8 @@ FT_Error FT_Render_Glyph(FT_GlyphSlot slot, FT_Render_Mode render_mode)
 	if (!owned)
 		return FT_Err_Invalid_Slot_Handle;
 	struct m2_x86_transport *ctx = &owned->transport;
+	if (ctx->outline_render_active)
+		return FT_Err_Invalid_Slot_Handle;
 	const int supported_mode = render_mode == FT_RENDER_MODE_NORMAL ||
 		render_mode == FT_RENDER_MODE_LCD || render_mode == FT_RENDER_MODE_LCD_V;
 	const int allow_transform = render_mode == FT_RENDER_MODE_LCD || render_mode == FT_RENDER_MODE_LCD_V;
@@ -2620,6 +2668,9 @@ FT_Error FT_Render_Glyph(FT_GlyphSlot slot, FT_Render_Mode render_mode)
 	if (allow_transform && receipt.points_bytes)
 		memcpy(receipt.data, slot->outline.points, receipt.points_bytes);
 	ctx->outline = (struct m2_outline_receipt){0};
+	ctx->outline_render_active = 1;
+	ctx->rendering_allocation = receipt.allocation;
+	ctx->rendering_allocation_bytes = receipt.allocation_bytes;
 	FT_Error error = FT_Err_Cannot_Render_Glyph;
 	uint64_t face_va = 0, slot_va = 0;
 	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_RENDER_OUTLINE, &owned->status);
@@ -2674,7 +2725,10 @@ FT_Error FT_Render_Glyph(FT_GlyphSlot slot, FT_Render_Mode render_mode)
 	ctx->meta = meta;
 	error = 0;
 done:
-	release_outline_receipt(&receipt);
+	ctx->rendering_allocation = NULL;
+	ctx->rendering_allocation_bytes = 0;
+	release_outline_receipt(ctx, &receipt);
+	ctx->outline_render_active = 0;
 	return error;
 }
 
@@ -2820,6 +2874,9 @@ static FT_Error close_owned_face(struct m2_x86_library *lib,
 	if (!*link)
 		return FT_Err_Invalid_Face_Handle;
 #ifdef M2_FT_FILE_CLIENT
+	/* A synchronous render may still hold the detached receipt and transport. */
+	if (owned->transport.outline_render_active)
+		return FT_Err_Invalid_Face_Handle;
 	clear_outline_receipt(&owned->transport);
 #endif
 	if (owned->transport.handle) {
@@ -2835,6 +2892,7 @@ static FT_Error close_owned_face(struct m2_x86_library *lib,
 	*link = owned->next;
 #ifdef M2_FT_FILE_CLIENT
 	free_sfnt_names(&owned->names);
+	free(owned->transport.outline_scratch);
 #endif
 #ifdef M2_FT_STREAM
 	free(owned->transport.stream_bytes);
