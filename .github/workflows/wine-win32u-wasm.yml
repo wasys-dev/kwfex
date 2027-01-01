@@ -211,16 +211,24 @@ jobs:
           clang-22 --version | head -n 1
           wasm-ld-22 --version | head -n 1
 
-      - name: Sparse-checkout pinned Wine 11.0 (db11d0fe) include/ + dlls/win32u/ + COPYING.LIB
+      - name: Fetch only the pinned Wine 11.0 revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: wine-mirror/wine
+          ref: db11d0fe6a169c457e23d007e20404643d067aa8
+          path: vendor/wine
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            include
+            dlls/win32u
+      - name: Verify and stage the pinned Wine tree
         timeout-minutes: 5
         run: |
           set -euo pipefail
-          WINE_SHA="db11d0fe6a169c457e23d007e20404643d067aa8"
           WINE_DIR="$RUNNER_TEMP/wine_full"
-          git clone --filter=blob:none --no-checkout https://github.com/wine-mirror/wine.git "$WINE_DIR"
-          git -C "$WINE_DIR" sparse-checkout init --cone
-          git -C "$WINE_DIR" sparse-checkout set include dlls/win32u
-          git -C "$WINE_DIR" checkout --detach "$WINE_SHA"
+          test "$(git -C vendor/wine rev-parse HEAD)" = db11d0fe6a169c457e23d007e20404643d067aa8
+          mv vendor/wine "$WINE_DIR"
           test -f "$WINE_DIR/dlls/win32u/dibdrv/primitives.c"
           test -f "$WINE_DIR/COPYING.LIB"
           echo "WINE_SPARSE_OK=1"
@@ -319,16 +327,24 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22
 
-      - name: Sparse-checkout pinned Wine 11.0 (db11d0fe) + wasi-sysroot-25.0
+      - name: Fetch only the pinned Wine 11.0 revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: wine-mirror/wine
+          ref: db11d0fe6a169c457e23d007e20404643d067aa8
+          path: vendor/wine
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            include
+            dlls/win32u
+      - name: Verify and stage the pinned Wine tree and wasi-sysroot-25.0
         timeout-minutes: 5
         run: |
           set -euo pipefail
-          WINE_SHA="db11d0fe6a169c457e23d007e20404643d067aa8"
           WINE_DIR="$RUNNER_TEMP/wine_dibdrv"
-          git clone --filter=blob:none --no-checkout https://github.com/wine-mirror/wine.git "$WINE_DIR"
-          git -C "$WINE_DIR" sparse-checkout init --cone
-          git -C "$WINE_DIR" sparse-checkout set include dlls/win32u
-          git -C "$WINE_DIR" checkout --detach "$WINE_SHA"
+          test "$(git -C vendor/wine rev-parse HEAD)" = db11d0fe6a169c457e23d007e20404643d067aa8
+          mv vendor/wine "$WINE_DIR"
 
           curl -fsSL --max-time 120 \
             "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sysroot-25.0.tar.gz" \
