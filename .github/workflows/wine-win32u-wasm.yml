@@ -667,9 +667,12 @@ jobs:
             --export=kwfex_drv_composite_scene_lmm --export=kwfex_drv_lmm_commits --export=kwfex_drv_lmm_fault --export=kwfex_drv_lmm_step \
             --export=kwfex_drv_test_mit_helpers \
             --export=kwfex_drv_kdf1_req_ptr --export=kwfex_drv_dispatch_kdf1_lmm \
+            --export=kwfex_drv_stretchblt_mem0 --export=kwfex_drv_bitblt_overlap_lmm \
             --export=kwfex_drv_physdev_mem0_addr --export=kwfex_drv_kpf1_req_ptr --export=kwfex_drv_build_kpf1_req \
             "$RUNNER_TEMP/w64_audit/driver_adapter.o" "$RUNNER_TEMP/libwine_dibdrv_w64.a" \
             -o "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm"
+          node --check "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs"
+          ! grep -qE 'from "node:|require\(|spawnSync|child_process' "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs"
           node --check "$SRC/dibdrv-lib/test_dibdrv_driver_wasm64.mjs"
           node "$SRC/dibdrv-lib/test_dibdrv_driver_wasm64.mjs" \
             "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm" \
@@ -716,6 +719,7 @@ jobs:
              "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" \
              "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" \
              "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h" \
+             "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs" \
              "$SRC/dibdrv-lib/test_dibdrv_full_prims_parity.mjs" "$SRC/dibdrv-lib/test_dibdrv_full_prims_fastmem.mjs" \
              "$SRC/dibdrv-lib/test_dibdrv_full_prims_wasm64.mjs" "$SRC/dibdrv-lib/bench_dibdrv_private_mem.mjs" \
              "$SRC/dibdrv-lib/dibdrv_driver_wasm64_adapter.c" "$SRC/dibdrv-lib/test_dibdrv_driver_wasm64.mjs" \
@@ -743,6 +747,7 @@ jobs:
           cp "$SRC/dibdrv-lib/kwfex_dibdrv_12cb_contract_v1.json" "$DRV_BUNDLE/"
           cp "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h" "$DRV_BUNDLE/"
           cp "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" "$DRV_BUNDLE/"
+          cp "$SRC/dibdrv-lib/kdf1_driver_host_bridge.mjs" "$DRV_BUNDLE/"
           cp "$OUT/dibdrv-driver-wasm64.json" "$DRV_BUNDLE/"
           cp "$OUT/dibdrv-driver-import-classification.json" "$DRV_BUNDLE/"
           (cd "$DRV_BUNDLE" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
@@ -1052,6 +1057,27 @@ jobs:
             -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine")
           clang-22 "${GE_W64_FLAGS[@]}" -DKWFEX_CHECK_WASM64_EXACT \
             -c "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" -o "$RUNNER_TEMP/ge_w64_audit/abi_check.o"
+          # GE-Proton11-20 dc.c:321 calls window_surface_add_app_paint_rect (declared in GE's
+          # patched include/wine/gdi_driver.h, not in ValveSoftware/wine base header). Inject the
+          # exact 2 Proton declarations solely for GE-Proton's wasm64 TU audit (Wine 11.0 untouched!).
+          python3 - "$WINE/include/wine/gdi_driver.h" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          txt = p.read_text()
+          if "window_surface_add_app_paint_rect" not in txt:
+              anchor = "W32KAPI void window_surface_flush( struct window_surface *surface );"
+              if anchor not in txt:
+                  raise SystemExit("anchor window_surface_flush not found in gdi_driver.h")
+              extra = (
+                  anchor + "\n"
+                  "W32KAPI void window_surface_add_app_paint_rect( struct window_surface *surface, const RECT *rect );\n"
+                  "W32KAPI void window_surface_add_gdi_over_paint_rect( struct window_surface *surface, const RECT *rect );"
+              )
+              p.write_text(txt.replace(anchor, extra, 1))
+              print("GE_GDI_DRIVER_HEADER_SHIM=APPLIED (2 Proton decls)")
+          else:
+              print("GE_GDI_DRIVER_HEADER_SHIM=ALREADY_PRESENT")
+          PY
           : > "$RUNNER_TEMP/ge_w64_audit/results.tsv"
           for rel in \
             "dlls/win32u/dibdrv/primitives.c" \

@@ -19,6 +19,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
+import { createKdf1DriverBridge } from "./kdf1_driver_host_bridge.mjs";
 
 const [wasmPath, primsWasmPath, zcUp64Path, contractPath, nativeOraclePath, reportOut] = process.argv.slice(2);
 if (!reportOut) {
@@ -452,7 +453,100 @@ let hybridProof;
   assert.equal(trapHits.length, 0);
   checks++;
 
-  hybridProof = { physdevInMem0: true, physdevMem0Addr: `0x${pdevAddr.toString(16)}`, zeroMem0PointerEscape: true, kpf1Bytes: 192, kdf1Bytes: 128, kdf1OpsVerified: kdfOpResults, fragmentedPfn: true, stagingBuffers: 0, scene7opLmmCommits: lmmCommits, scene7opLmmShaExact: true, mem0DstZeroed: true, faultGuards: ["COW_RO=-5", "code_flag=-6"] };
+  /* Phase 2 self-overlapping `dibdrv_BitBlt` (dst==src in fragmented mem1, down-right & up-left!) */
+  const selfCopyRef = (buf, st, dx, dy, sx, sy, bw, bh) => {
+    const out = Buffer.from(buf);
+    for (let y = 0; y < bh; y++) {
+      for (let x = 0; x < bw; x++) {
+        out.writeUInt32LE(buf.readUInt32LE((sy + y) * st + (sx + x) * 4), (dy + y) * st + (dx + x) * 4);
+      }
+    }
+    return out;
+  };
+  expectLmmFault = false;
+  for (const [dir, dx, dy, sx, sy, bw, bh] of [
+    ["down_right", 4, 4, 0, 0, 48, 32],
+    ["up_left",    0, 0, 4, 4, 48, 32],
+  ]) {
+    zeroBuf.copy(memView(), dstPtr);
+    wBytes(DST_VA, kdfInit);
+    assert.equal(ex.kwfex_drv_bitblt_overlap_lmm(DST_VA, HW, HH, HST, dx, dy, sx, sy, bw, bh, 0x00cc0020), 0, `overlap BitBlt ${dir}`);
+    assert.equal(sha256(memView().subarray(dstPtr, dstPtr + HLEN)), sha256(zeroBuf), `overlap BitBlt ${dir} mem0 dst untouched`);
+    assert.equal(sha256(rBytes(DST_VA, HLEN)), sha256(selfCopyRef(kdfInit, HST, dx, dy, sx, sy, bw, bh)), `overlap BitBlt ${dir} parity`);
+    checks++;
+  }
+
+  /* Phase 2 `StretchBlt` scale-up (16x16 -> 32x32) & scale-down (32x32 -> 16x16) on standalone mem0 */
+  const scaleCheck = (name, sw, sh, dw, dh) => {
+    kdfInit.copy(memView(), dstPtr);
+    kdfSrc.copy(memView(), srcPtr);
+    assert.equal(ex.kwfex_drv_stretchblt_mem0(HW, HH, HST, 0, 0, dw, dh, 0, 0, sw, sh, 0x00cc0020), 0, `StretchBlt ${name}`);
+    const out = Buffer.from(memView().subarray(dstPtr, dstPtr + HLEN));
+    /* Verify scaled corners & unscaled margin stay intact */
+    assert.equal(out.readUInt32LE(0), kdfSrc.readUInt32LE(0), `StretchBlt ${name} top-left`);
+    assert.equal(out.readUInt32LE((dh - 1) * HST + (dw - 1) * 4), kdfSrc.readUInt32LE((sh - 1) * HST + (sw - 1) * 4), `StretchBlt ${name} bot-right`);
+    assert.equal(out.readUInt32LE((HH - 1) * HST + (HW - 1) * 4), kdfInit.readUInt32LE((HH - 1) * HST + (HW - 1) * 4), `StretchBlt ${name} margin untouched`);
+    checks++;
+  };
+  scaleCheck("up_16to32", 16, 16, 32, 32);
+  scaleCheck("down_32to16", 32, 32, 16, 16);
+
+  /* Phase 2 drop-in `kdf1_driver_host_bridge.mjs` resident instance verification:
+   * all 6 KDF1 ops + multi-rect clipped region + COW_RO=-5 + code_flag=-6 counters! */
+  const bridge = createKdf1DriverBridge({
+    driverWasmBytes: wasmBytes,
+    zcDispatchReq: (va) => zc.kwfex_dib_zc_dispatch_req(va),
+    writeMem1: (va, bytes) => wBytes(va, bytes),
+    reqScratchVa: REQ_VA,
+    rectsScratchVa: RECTS_VA,
+  });
+  const bDstPtr = bridge.getMeta().mem0DstPtr;
+  wBytes(DST_VA, kdfInit); wBytes(SRC_VA, kdfSrc);
+  for (const [opName, extra] of [
+    ["PATBLT",     { l: 2, t: 2, r: 20, b: 18, rop: 0x00f00021, brushColorref: 0x00563412 }],
+    ["RECTANGLE",  { l: 24, t: 2, r: 44, b: 18, penColorref: 0x00332211, brushColorref: 0x00ccbbaa }],
+    ["LINETO",     { l: 2, t: 24, r: 40, b: 40, penColorref: 0x001122ee }],
+    ["STRETCHBLT", { l: 4, t: 36, r: 28, b: 56, rop: 0x00cc0020 }],
+    ["BITBLT",     { l: 32, t: 36, r: 56, b: 56, rop: 0x00cc0020 }],
+    ["ALPHABLEND", { l: 12, t: 12, r: 44, b: 44, constAlpha: 191, alphaFmt: 1 }],
+  ]) {
+    assert.equal(bridge.dispatch({ op: opName, dstVa: DST_VA, srcVa: SRC_VA, w: HW, h: HH, stride: HST, ...extra }), 0, `bridge ${opName}`);
+  }
+  assert.equal(sha256(Buffer.from(bridge.getExports().memory.buffer, bDstPtr, HLEN)), sha256(zeroBuf), "bridge mem0 dst stays all-zero");
+  /* Multi-rect clipped 3-rect KPF1 fill through the exact same mem1 backend (margins untouched!) */
+  const clipRects = new Uint8Array(48), clipDv = new DataView(clipRects.buffer);
+  [[2, 2, 14, 14], [20, 4, 34, 16], [40, 20, 58, 36]].forEach(([cl, ct, cr, cb], i) => {
+    clipDv.setInt32(i * 16, cl, true); clipDv.setInt32(i * 16 + 4, ct, true);
+    clipDv.setInt32(i * 16 + 8, cr, true); clipDv.setInt32(i * 16 + 12, cb, true);
+  });
+  const clipReq = new Uint8Array(192), crDv = new DataView(clipReq.buffer);
+  crDv.setUint32(0, 0x4b504631, true); crDv.setUint32(4, 1, true); crDv.setUint32(8, 1, true);
+  crDv.setUint32(16, 3, true); crDv.setBigUint64(32, RECTS_VA, true); crDv.setUint32(44, 0x00abcdef, true);
+  crDv.setBigUint64(64, DST_VA, true); crDv.setInt32(80, HW, true); crDv.setInt32(84, HH, true); crDv.setInt32(88, HST, true);
+  wBytes(DST_VA, kdfInit); wBytes(RECTS_VA, clipRects); wBytes(REQ_VA, clipReq);
+  assert.equal(zc.kwfex_dib_zc_dispatch_req(REQ_VA), 0, "clipped 3-rect KPF1 fill");
+  const clippedOut = rBytes(DST_VA, HLEN);
+  assert.equal(clippedOut.readUInt32LE(3 * HST + 3 * 4), 0x00abcdef);
+  assert.equal(clippedOut.readUInt32LE(6 * HST + 22 * 4), 0x00abcdef);
+  assert.equal(clippedOut.readUInt32LE(24 * HST + 44 * 4), 0x00abcdef);
+  assert.equal(clippedOut.readUInt32LE(0), kdfInit.readUInt32LE(0), "clipped margin (0,0) untouched");
+  assert.equal(clippedOut.readUInt32LE(60 * HST + 60 * 4), kdfInit.readUInt32LE(60 * HST + 60 * 4), "clipped margin (60,60) untouched");
+  /* Trigger COW_RO=-5 and code_flag=-6 counters on resident bridge */
+  setMode(lastP, 4096, { cowRo: true });
+  assert.equal(bridge.dispatch({ op: "PATBLT", dstVa: DST_VA, w: HW, h: HH, stride: HST, l: 0, t: 0, r: HW, b: HH, rop: 0x00f00021, brushColorref: 0x00112233 }), -5);
+  setMode(lastP, 4096, { codeMarked: true });
+  assert.equal(bridge.dispatch({ op: "PATBLT", dstVa: DST_VA, w: HW, h: HH, stride: HST, l: 0, t: 0, r: HW, b: HH, rop: 0x00f00021, brushColorref: 0x00112233 }), -6);
+  setMode(lastP, 4096, {});
+  const bStats = bridge.getStats();
+  assert.equal(bStats.dispatches, 8);
+  assert.equal(bStats.stagingBytes, 0);
+  assert.equal(bStats.trapHits, 0);
+  assert.equal(bStats.mem0PointerEscapes, 0);
+  assert.ok(bStats.cowRestarts >= 1 && bStats.codeFlagAborts >= 1, `expected cow/code aborts, got ${JSON.stringify(bStats)}`);
+  bridge.destroy();
+  checks += 3;
+
+  hybridProof = { physdevInMem0: true, physdevMem0Addr: `0x${pdevAddr.toString(16)}`, zeroMem0PointerEscape: true, kpf1Bytes: 192, kdf1Bytes: 128, kdf1OpsVerified: kdfOpResults, kdf1BridgeStats: bStats, overlapBitBltDirs: ["down_right", "up_left"], stretchBltScales: ["up_16to32", "down_32to16"], clipped3RectKpf1: true, fragmentedPfn: true, stagingBuffers: 0, scene7opLmmCommits: lmmCommits, scene7opLmmShaExact: true, mem0DstZeroed: true, faultGuards: ["COW_RO=-5", "code_flag=-6"] };
 }
 
 /* 6. Compact 64x64 dispatch-overhead benchmark: `dib_driver` vs `primitive_funcs` (`wasm64` LP64) */

@@ -878,6 +878,59 @@ int32_t kwfex_drv_dispatch_kdf1_lmm(const kwfex_dibdrv_drv_req_v1 *req) {
   return g_drv_status;
 }
 
+/* Phase 2: Real unmodified Wine 11.0 `dibdrv_StretchBlt` with arbitrary src/dst rects
+ * (covers scale-up & scale-down on standalone mem0 where pixel ops stay inside mem0). */
+__attribute__((visibility("default")))
+int32_t kwfex_drv_stretchblt_mem0(
+    int32_t w, int32_t h, int32_t stride,
+    int32_t dx, int32_t dy, int32_t dw, int32_t dh,
+    int32_t sx, int32_t sy, int32_t sw, int32_t sh, uint32_t rop) {
+  if (w <= 0 || h <= 0 || stride <= 0 || (uint64_t)stride * (uint64_t)h > DRV_BUF_BYTES) return 2;
+  if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return 2;
+  init_dib32_pdev(&g_dst_dc, &g_dst_attr, &g_dst_pdev, g_drv_dst, w, h, stride);
+  init_dib32_pdev(&g_src_dc, &g_src_attr, &g_src_pdev, g_drv_src, w, h, stride);
+  struct bitblt_coords dc, sc;
+  fill_coords(&dc, dx, dy, dw, dh);
+  fill_coords(&sc, sx, sy, sw, sh);
+  g_drv_calls++;
+  BOOL ok = dibdrv_StretchBlt(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, rop);
+  g_drv_status = ok ? 0 : 1;
+  return g_drv_status;
+}
+
+/* Phase 2: 1:1 self-overlapping `dibdrv_StretchBlt` (`dst_va == src_va`) directly into
+ * fragmented Linux-MM `mem1` PFNs via `KPF1` directional copy_rect (`staging=0`). */
+__attribute__((visibility("default")))
+int32_t kwfex_drv_bitblt_overlap_lmm(
+    uint64_t dst_va, int32_t w, int32_t h, int32_t stride,
+    int32_t dx, int32_t dy, int32_t sx, int32_t sy,
+    int32_t bw, int32_t bh, uint32_t rop) {
+  if (dst_va == 0u || w <= 0 || h <= 0 || stride <= 0 || (stride & 3) != 0 || bw <= 0 || bh <= 0) return 2;
+  g_lmm_funcs_8888 = funcs_8888;
+  g_lmm_funcs_8888.solid_rects = lmm_solid_rects;
+  g_lmm_funcs_8888.solid_line  = lmm_solid_line;
+  g_lmm_funcs_8888.copy_rect   = lmm_copy_rect;
+  g_lmm_funcs_8888.blend_rects = lmm_blend_rects;
+  g_lmm_fault = 0;
+  g_lmm_commits = 0u;
+  g_lmm_step = KWFEX_KDF_OP_BITBLT;
+  init_dib32_pdev(&g_dst_dc, &g_dst_attr, &g_dst_pdev, (uint8_t *)(uintptr_t)dst_va, w, h, stride);
+  g_dst_pdev.dib.funcs = &g_lmm_funcs_8888;
+  g_dst_attr.map_mode = MM_TEXT;
+  g_dst_attr.rop_mode = R2_COPYPEN;
+  struct bitblt_coords dc, sc;
+  fill_coords(&dc, dx, dy, bw, bh);
+  fill_coords(&sc, sx, sy, bw, bh);
+  g_drv_calls++;
+  BOOL ok = dibdrv_StretchBlt(&g_dst_pdev.dev, &dc, &g_dst_pdev.dev, &sc, rop);
+  if (g_lmm_fault != 0) {
+    g_drv_status = g_lmm_fault;
+    return g_lmm_fault;
+  }
+  g_drv_status = ok ? 0 : -(100 + KWFEX_KDF_OP_BITBLT);
+  return g_drv_status;
+}
+
 __attribute__((visibility("default")))
 uint32_t kwfex_drv_build_kpf1_req(
     uint32_t op, int32_t w, int32_t h, int32_t stride,
