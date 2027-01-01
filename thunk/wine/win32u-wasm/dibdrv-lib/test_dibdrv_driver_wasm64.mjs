@@ -391,7 +391,68 @@ let hybridProof;
     setMode(lastP, 4096, {});
     checks++;
   }
-  hybridProof = { physdevInMem0: true, physdevMem0Addr: `0x${pdevAddr.toString(16)}`, zeroMem0PointerEscape: true, kpf1Bytes: 192, fragmentedPfn: true, stagingBuffers: 0, scene7opLmmCommits: lmmCommits, scene7opLmmShaExact: true, mem0DstZeroed: true, faultGuards: ["COW_RO=-5", "code_flag=-6"] };
+
+  /* Phase 2 KDF1 (128 B) driver-level dispatch across ALL 6 ops into fragmented mem1 PFNs! */
+  const kdfPtr = Number(ex.kwfex_drv_kdf1_req_ptr());
+  const writeKdf1 = (op, dstVa, srcVa, w, h, st, l, t, r, b, rop = 0, penCr = 0, brCr = 0, ca = 0, af = 0) => {
+    const dv = new DataView(ex.memory.buffer, kdfPtr, 128);
+    new Uint8Array(ex.memory.buffer, kdfPtr, 128).fill(0);
+    dv.setUint32(0, 0x4b444631, true); /* "KDF1" */
+    dv.setUint32(4, 1, true);          /* version */
+    dv.setUint32(8, op, true);
+    dv.setBigUint64(16, dstVa, true);
+    dv.setBigUint64(24, srcVa, true);
+    dv.setInt32(32, w, true); dv.setInt32(36, h, true); dv.setInt32(40, st, true);
+    dv.setInt32(44, l, true); dv.setInt32(48, t, true); dv.setInt32(52, r, true); dv.setInt32(56, b, true);
+    dv.setUint32(60, rop >>> 0, true);
+    dv.setUint32(64, penCr >>> 0, true);
+    dv.setUint32(68, brCr >>> 0, true);
+    dv.setUint8(72, ca & 0xff); dv.setUint8(73, af & 0xff);
+    return kdfPtr;
+  };
+  expectLmmFault = false;
+  const kdfInit = makePattern(HLEN, 0x314159);
+  const kdfSrc = makePattern(HLEN, 0x271828);
+  const kdfOpResults = [];
+  for (const [opName, op, l, t, r, b, rop, penCr, brCr, ca, af] of [
+    ["PATBLT",     1,  4,  4, 60, 52, 0x00f00021, 0,          0x00563412, 0,   0],
+    ["ALPHABLEND", 2,  8,  8, 56, 48, 0,          0,          0,          191, 1],
+    ["STRETCHBLT", 3, 12,  8, 52, 44, 0x00cc0020, 0,          0,          0,   0],
+    ["BITBLT",     4,  4, 12, 48, 56, 0x00cc0020, 0,          0,          0,   0],
+    ["RECTANGLE",  5,  6,  6, 54, 46, 0,          0x00332211, 0x00ccbbaa, 0,   0],
+    ["LINETO",     6,  4,  4, 58, 58, 0,          0x001122ee, 0,          0,   0],
+  ]) {
+    zeroBuf.copy(memView(), dstPtr);
+    kdfInit.copy(memView(), srcPtr);
+    wBytes(DST_VA, kdfInit); wBytes(SRC_VA, kdfSrc);
+    assert.equal(ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(writeKdf1(op, DST_VA, SRC_VA, HW, HH, HST, l, t, r, b, rop, penCr, brCr, ca, af))), 0, `KDF1 ${opName} rc`);
+    const gotLmm = rBytes(DST_VA, HLEN);
+    assert.equal(sha256(memView().subarray(dstPtr, dstPtr + HLEN)), sha256(zeroBuf), `KDF1 ${opName} mem0 dst untouched`);
+    /* Compare bit-exact against unmodified standalone mem0 dib_driver entrypoint */
+    kdfInit.copy(memView(), dstPtr);
+    kdfSrc.copy(memView(), srcPtr);
+    let refRc = 0;
+    if (op === 1) refRc = ex.kwfex_drv_patblt(HW, HH, HST, l, t, r, b, rop, brCr);
+    else if (op === 2) refRc = ex.kwfex_drv_alpha_blend(HW, HH, HST, l, t, r, b, ca, af);
+    else if (op === 3 || op === 4) refRc = ex.kwfex_drv_bitblt(HW, HH, HST, l, t, r, b, rop);
+    else if (op === 5) refRc = ex.kwfex_drv_rectangle(HW, HH, HST, l, t, r, b, penCr, brCr);
+    else if (op === 6) refRc = ex.kwfex_drv_line_to(HW, HH, HST, l, t, r, b, penCr);
+    assert.equal(refRc, 0, `KDF1 ${opName} standalone ref rc`);
+    assert.equal(sha256(gotLmm), sha256(memView().subarray(dstPtr, dstPtr + HLEN)), `KDF1 ${opName} bit-exact parity`);
+    kdfOpResults.push(opName);
+    checks++;
+  }
+  /* KDF1 COW_RO=-5 zero-mutation abort */
+  expectLmmFault = true;
+  wBytes(DST_VA, zeroBuf); setMode(lastP, 4096, { cowRo: true }); storeCalls = 0;
+  assert.equal(ex.kwfex_drv_dispatch_kdf1_lmm(BigInt(writeKdf1(1, DST_VA, 0n, HW, HH, HST, 0, 0, HW, HH, 0x00f00021, 0, 0x00112233, 0, 0))), -5, "KDF1 PATBLT COW_RO=-5");
+  assert.equal(storeCalls, 0);
+  assert.equal(sha256(rBytes(DST_VA, HLEN)), sha256(zeroBuf));
+  setMode(lastP, 4096, {});
+  assert.equal(trapHits.length, 0);
+  checks++;
+
+  hybridProof = { physdevInMem0: true, physdevMem0Addr: `0x${pdevAddr.toString(16)}`, zeroMem0PointerEscape: true, kpf1Bytes: 192, kdf1Bytes: 128, kdf1OpsVerified: kdfOpResults, fragmentedPfn: true, stagingBuffers: 0, scene7opLmmCommits: lmmCommits, scene7opLmmShaExact: true, mem0DstZeroed: true, faultGuards: ["COW_RO=-5", "code_flag=-6"] };
 }
 
 /* 6. Compact 64x64 dispatch-overhead benchmark: `dib_driver` vs `primitive_funcs` (`wasm64` LP64) */

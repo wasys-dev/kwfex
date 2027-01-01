@@ -30,11 +30,13 @@
 #include "ntgdi_private.h"
 #include "dibdrv.h"
 #include "kwfex_dibdrv_prim_contract_v1.h"
+#include "kwfex_dibdrv_driver_contract_v1.h"
 
 #define DRV_BUF_BYTES (64u * 64u * 4u)
 static _Alignas(16) uint8_t g_drv_dst[DRV_BUF_BYTES];
 static _Alignas(16) uint8_t g_drv_src[DRV_BUF_BYTES];
 static _Alignas(16) uint8_t g_drv_kpf1_req[sizeof(kwfex_dibdrv_prim_req_v1)];
+static _Alignas(16) uint8_t g_drv_kdf1_req[sizeof(kwfex_dibdrv_drv_req_v1)];
 static uint32_t g_drv_calls = 0u;
 static int32_t  g_drv_status = 0;
 
@@ -779,6 +781,101 @@ uint64_t kwfex_drv_physdev_mem0_addr(void) {
 __attribute__((visibility("default")))
 uint8_t *kwfex_drv_kpf1_req_ptr(void) {
   return g_drv_kpf1_req;
+}
+
+__attribute__((visibility("default")))
+uint8_t *kwfex_drv_kdf1_req_ptr(void) {
+  return g_drv_kdf1_req;
+}
+
+/* Phase 2 KDF1 (128 B) driver-level dispatch entrypoint: routes all 6 ops
+ * (PATBLT, ALPHABLEND, STRETCHBLT, BITBLT, RECTANGLE, LINETO) through unmodified
+ * Wine 11.0 `dib_driver` into fragmented Linux-MM `mem1` PFNs via `KPF1` (`staging=0`). */
+__attribute__((visibility("default")))
+int32_t kwfex_drv_dispatch_kdf1_lmm(const kwfex_dibdrv_drv_req_v1 *req) {
+  if (!req || req->magic != KWFEX_DIBDRV_DRV_MAGIC || req->version != KWFEX_DIBDRV_DRV_VERSION) {
+    return KWFEX_DIB_ST_EINVAL;
+  }
+  if (req->w <= 0 || req->h <= 0 || req->stride <= 0 || (req->stride & 3) != 0 ||
+      (int64_t)req->w * 4 > (int64_t)req->stride || req->dst_va == 0u) {
+    return KWFEX_DIB_ST_EINVAL;
+  }
+  const int32_t need_src = (req->op == KWFEX_KDF_OP_ALPHABLEND ||
+                            req->op == KWFEX_KDF_OP_STRETCHBLT ||
+                            req->op == KWFEX_KDF_OP_BITBLT);
+  if (need_src && req->src_va == 0u) return KWFEX_DIB_ST_EINVAL;
+
+  g_lmm_funcs_8888 = funcs_8888;
+  g_lmm_funcs_8888.solid_rects = lmm_solid_rects;
+  g_lmm_funcs_8888.solid_line  = lmm_solid_line;
+  g_lmm_funcs_8888.copy_rect   = lmm_copy_rect;
+  g_lmm_funcs_8888.blend_rects = lmm_blend_rects;
+  g_lmm_fault = 0;
+  g_lmm_commits = 0u;
+  g_lmm_step = (int32_t)req->op;
+
+  init_dib32_pdev(&g_dst_dc, &g_dst_attr, &g_dst_pdev, (uint8_t *)(uintptr_t)req->dst_va, req->w, req->h, req->stride);
+  init_dib32_pdev(&g_src_dc, &g_src_attr, &g_src_pdev, (uint8_t *)(uintptr_t)req->src_va, req->w, req->h, req->stride);
+  /* Override ONLY dst vtable: keep src->funcs == &funcs_8888 for Wine bitblt.c:836 BI_RGB! */
+  g_dst_pdev.dib.funcs = &g_lmm_funcs_8888;
+  g_dst_attr.map_mode = MM_TEXT;
+  g_dst_attr.rop_mode = R2_COPYPEN;
+  g_dst_attr.graphics_mode = GM_COMPATIBLE;
+  g_dst_attr.arc_direction = AD_COUNTERCLOCKWISE;
+  g_solid_logpen.lopnStyle = PS_SOLID;
+  g_solid_logpen.lopnWidth.x = 1;
+  g_solid_logpen.lopnWidth.y = 0;
+  g_solid_logpen.lopnColor = req->pen_colorref;
+  g_solid_logbrush.lbStyle = BS_SOLID;
+  g_solid_logbrush.lbColor = req->brush_colorref;
+  g_solid_logbrush.lbHatch = 0;
+
+  struct bitblt_coords dc, sc;
+  BOOL ok = FALSE;
+  g_drv_calls++;
+  switch (req->op) {
+    case KWFEX_KDF_OP_PATBLT:
+      if (req->l >= req->r || req->t >= req->b) return KWFEX_DIB_ST_EINVAL;
+      dibdrv_SelectBrush(&g_dst_pdev.dev, SOLID_BRUSH_HANDLE, NULL);
+      fill_coords(&dc, req->l, req->t, req->r - req->l, req->b - req->t);
+      ok = dibdrv_PatBlt(&g_dst_pdev.dev, &dc, req->rop);
+      break;
+    case KWFEX_KDF_OP_ALPHABLEND: {
+      if (req->l >= req->r || req->t >= req->b) return KWFEX_DIB_ST_EINVAL;
+      fill_coords(&dc, req->l, req->t, req->r - req->l, req->b - req->t);
+      fill_coords(&sc, req->l, req->t, req->r - req->l, req->b - req->t);
+      BLENDFUNCTION bf = { 0, 0, req->const_alpha, req->alpha_fmt };
+      ok = dibdrv_AlphaBlend(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, bf);
+      break;
+    }
+    case KWFEX_KDF_OP_STRETCHBLT:
+    case KWFEX_KDF_OP_BITBLT:
+      if (req->l >= req->r || req->t >= req->b) return KWFEX_DIB_ST_EINVAL;
+      fill_coords(&dc, req->l, req->t, req->r - req->l, req->b - req->t);
+      fill_coords(&sc, req->l, req->t, req->r - req->l, req->b - req->t);
+      ok = dibdrv_StretchBlt(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, req->rop);
+      break;
+    case KWFEX_KDF_OP_RECTANGLE:
+      if (req->l >= req->r || req->t >= req->b) return KWFEX_DIB_ST_EINVAL;
+      dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
+      dibdrv_SelectBrush(&g_dst_pdev.dev, SOLID_BRUSH_HANDLE, NULL);
+      ok = dibdrv_Rectangle(&g_dst_pdev.dev, req->l, req->t, req->r, req->b);
+      break;
+    case KWFEX_KDF_OP_LINETO:
+      dibdrv_SelectPen(&g_dst_pdev.dev, SOLID_PEN_HANDLE, NULL);
+      g_dst_attr.cur_pos.x = req->l;
+      g_dst_attr.cur_pos.y = req->t;
+      ok = dibdrv_LineTo(&g_dst_pdev.dev, req->r, req->b);
+      break;
+    default:
+      return KWFEX_DIB_ST_EINVAL;
+  }
+  if (g_lmm_fault != 0) {
+    g_drv_status = g_lmm_fault;
+    return g_lmm_fault;
+  }
+  g_drv_status = ok ? 0 : -(100 + (int32_t)req->op);
+  return g_drv_status;
 }
 
 __attribute__((visibility("default")))

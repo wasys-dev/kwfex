@@ -522,6 +522,75 @@ function runVariant(wasmPath, isMem64, label) {
   assert.equal(sha256(host.readBytes(DST_VA, LEN)), sha256(selfCopyRef(ovBuf, 256, 4, 4, 4, 0, 0, 52, 32)));
   checks += 4;
 
+  /* 9. Phase 2 multi-format KPF1 auto-inference (fmt_id=0 + bit_count/compression/masks,
+   *    zero precomputed shift/len!) + multi-rect atomic COW_RO=-5 / code_flag=-6 abort
+   *    across fmt=1 (32), fmt=3 (555), and fmt=4 (565) with bit-exact oracle parity! */
+  const mkAutoFmtReq = (op, fmtId, numRects, rectsVa, w, h, dSt, sSt, dstFmt, ca = 191, af = 1, andM = 0, xorM = 0x5a3c, useMasksOnly = false) => {
+    const b = new Uint8Array(192), dv = new DataView(b.buffer);
+    dv.setUint32(0, 0x4b504631, true); dv.setUint32(4, 1, true); dv.setUint32(8, op, true);
+    dv.setUint16(12, fmtId, true); dv.setUint32(16, numRects, true);
+    dv.setBigUint64(32, rectsVa, true);
+    dv.setUint32(40, andM, true); dv.setUint32(44, xorM, true);
+    dv.setUint8(50, ca); dv.setUint8(51, af);
+    dv.setBigUint64(64, DST_VA, true); dv.setInt32(80, w, true); dv.setInt32(84, h, true); dv.setInt32(88, dSt, true);
+    dv.setUint32(92, dstFmt.bitCount, true); dv.setUint32(96, dstFmt.compression, true);
+    dv.setUint32(100, dstFmt.redMask, true); dv.setUint32(104, dstFmt.greenMask, true); dv.setUint32(108, dstFmt.blueMask, true);
+    if (!useMasksOnly) {
+      dv.setUint8(116, dstFmt.redShift); dv.setUint8(117, dstFmt.greenShift); dv.setUint8(118, dstFmt.blueShift);
+      dv.setUint8(119, dstFmt.redLen); dv.setUint8(120, dstFmt.greenLen); dv.setUint8(121, dstFmt.blueLen);
+    }
+    dv.setBigUint64(128, SRC_VA, true); dv.setInt32(144, w, true); dv.setInt32(148, h, true); dv.setInt32(152, sSt, true);
+    return b;
+  };
+  /* 9a. Auto-inference fmt_id=0 + bit_count/masks (shift/len left zero!) -> exact parity */
+  for (const [aName, oracleVar, w, h, dSt, dInit, dstFmt, ca, af] of [
+    ["auto_32_rgba", 2, 64, 64, 256, ovBuf, RGBA8, 191, 1],
+    ["auto_555", 4, W16, H16, D16_ST, d16Init, RGB555, 199, 1],
+    ["auto_565", 5, W16, H16, D16_ST, d16Init, RGB565, 177, 1],
+  ]) {
+    const dLen = dSt * h;
+    const expAuto = callOracle([u32le(1), encodeOracleReq(oracleVar, w, h, dSt, 256, dstFmt, ca, af), u32le(LEN), u32le(dLen), u32le(0), u32le(0), encodeRect1(w, h), Buffer.from(srcBuf), Buffer.from(dInit)]);
+    host.writeBytes(DST_VA, dInit); host.writeBytes(SRC_VA, srcBuf);
+    host.writeBytes(REQ_VA, mkAutoFmtReq(3, 0, 0, 0n, w, h, dSt, 256, dstFmt, ca, af, 0, 0, true));
+    assert.equal(ex.kwfex_dib_zc_dispatch_req(REQ_VA), 0, `${label} ${aName}`);
+    assert.equal(sha256(host.readBytes(DST_VA, dLen)), sha256(expAuto), `${label} ${aName} parity`);
+    checks++;
+  }
+  /* 9b. Multi-rect atomic COW_RO=-5 / code_flag=-6 zero-mutation regression on fmt=1 (32), fmt=3 (555), fmt=4 (565) */
+  for (const [fmtId, oracleVar, dSt, fPageOff, dInit, dstFmt, mrName] of [
+    [1, 2, 256, 8192n, ovBuf, RGBA8, "fmt32"],
+    [3, 4, 128, 4096n, d16Init, RGB555, "fmt555"],
+    [4, 5, 128, 4096n, d16Init, RGB565, "fmt565"],
+  ]) {
+    const dLen = dSt * 64;
+    const mrW = dSt === 128 ? 63 : 64;
+    const rcMr = new Uint8Array(32), rcMrDv = new DataView(rcMr.buffer);
+    rcMrDv.setInt32(0, 0, true); rcMrDv.setInt32(4, 0, true); rcMrDv.setInt32(8, mrW, true); rcMrDv.setInt32(12, 16, true);
+    rcMrDv.setInt32(16, 0, true); rcMrDv.setInt32(20, 32, true); rcMrDv.setInt32(24, mrW, true); rcMrDv.setInt32(28, 48, true);
+    host.writeBytes(RECTS_VA, rcMr);
+    const fPage = DST_VA + fPageOff;
+    for (const [fName, expRc, mode] of [["cow_ro", -5, { cowRo: true }], ["code_flag", -6, { codeMarked: true }]]) {
+      host.writeBytes(DST_VA, dInit); host.writeBytes(SRC_VA, srcBuf);
+      host.setMode(fPage, 4096, mode);
+      host.writeBytes(REQ_VA, mkAutoFmtReq(3, fmtId, 2, RECTS_VA, mrW, 64, dSt, 256, dstFmt, 191, 1, 0, 0, true));
+      host.storeCalls = 0;
+      assert.equal(ex.kwfex_dib_zc_dispatch_req(REQ_VA), expRc, `${label} ${mrName} multirect ${fName}`);
+      assert.equal(host.storeCalls, 0, `${label} ${mrName} multirect ${fName} storeCalls=0`);
+      assert.equal(sha256(host.readBytes(DST_VA, 2048)), sha256(dInit.subarray(0, 2048)), `${label} ${mrName} rect0 untouched`);
+      host.setMode(fPage, 4096, {});
+      checks++;
+    }
+    /* Retry after fault clear -> exact oracle parity on both rects */
+    const mrOracle = encodeOracleReq(oracleVar, mrW, 64, dSt, 256, dstFmt, 191, 1);
+    mrOracle.writeUInt32LE(2, 12);
+    const expMr = callOracle([u32le(1), mrOracle, u32le(LEN), u32le(dLen), u32le(0), u32le(0), Buffer.from(rcMr), Buffer.from(srcBuf), Buffer.from(dInit)]);
+    host.writeBytes(DST_VA, dInit); host.writeBytes(SRC_VA, srcBuf);
+    host.writeBytes(REQ_VA, mkAutoFmtReq(3, fmtId, 2, RECTS_VA, mrW, 64, dSt, 256, dstFmt, 191, 1, 0, 0, true));
+    assert.equal(ex.kwfex_dib_zc_dispatch_req(REQ_VA), 0, `${label} ${mrName} multirect retry`);
+    assert.equal(sha256(host.readBytes(DST_VA, dLen)), sha256(expMr), `${label} ${mrName} multirect parity`);
+    checks++;
+  }
+
   return { variant: label, imports: fnImps.length, stagingBuffers: 0, checks };
 }
 

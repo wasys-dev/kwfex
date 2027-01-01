@@ -467,10 +467,13 @@ jobs:
             -I"$RUNNER_TEMP" -I"$SRC/full-tu" -I"$SRC/full-tu/syscompat" -isystem "$W64_INC" \
             -I"$WINE/dlls/win32u" -I"$WINE/dlls/win32u/dibdrv" -I"$WINE/include" -I"$WINE/include/wine" \
             -c "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" -o "$RUNNER_TEMP/dibdrv_lp64_abi_check_wasm64.o"
-          # Verify pure-MIT M1 wire contract header compiles cleanly on x86-64, wasm64 LP64, and wasm32!
+          # Verify pure-MIT M1 (KPF1) and Phase 2 (KDF1) wire contract headers compile cleanly on x86-64, wasm64 LP64, and wasm32!
           gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h"
           clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -Wall -Wextra -Werror -fsyntax-only -x c "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h"
           clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -Wall -Wextra -Werror -fsyntax-only -x c "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h"
+          gcc -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h"
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -Wall -Wextra -Werror -fsyntax-only -x c "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h"
+          clang-22 --target=wasm32-unknown-unknown -std=c11 -ffreestanding -Wall -Wextra -Werror -fsyntax-only -x c "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h"
           echo "DIBDRV_WASM64_LP64_ABI_OK=1"
           # Non-fatal diagnostic probe of unmodified primitives.c under wasm64 LP64!
           if clang-22 --target=wasm64-unknown-unknown -std=gnu11 -O2 -ferror-limit=10 \
@@ -663,6 +666,7 @@ jobs:
             --export=kwfex_drv_line_to --export=kwfex_drv_rectangle --export=kwfex_drv_composite_scene \
             --export=kwfex_drv_composite_scene_lmm --export=kwfex_drv_lmm_commits --export=kwfex_drv_lmm_fault --export=kwfex_drv_lmm_step \
             --export=kwfex_drv_test_mit_helpers \
+            --export=kwfex_drv_kdf1_req_ptr --export=kwfex_drv_dispatch_kdf1_lmm \
             --export=kwfex_drv_physdev_mem0_addr --export=kwfex_drv_kpf1_req_ptr --export=kwfex_drv_build_kpf1_req \
             "$RUNNER_TEMP/w64_audit/driver_adapter.o" "$RUNNER_TEMP/libwine_dibdrv_w64.a" \
             -o "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm"
@@ -711,6 +715,7 @@ jobs:
              "$SRC/dibdrv-lib/dibdrv_full_prims_adapter.c" "$SRC/dibdrv-lib/dibdrv_full_prims_fastmem.c" \
              "$SRC/dibdrv-lib/dibdrv_lp64_abi_check.c" \
              "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" \
+             "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h" \
              "$SRC/dibdrv-lib/test_dibdrv_full_prims_parity.mjs" "$SRC/dibdrv-lib/test_dibdrv_full_prims_fastmem.mjs" \
              "$SRC/dibdrv-lib/test_dibdrv_full_prims_wasm64.mjs" "$SRC/dibdrv-lib/bench_dibdrv_private_mem.mjs" \
              "$SRC/dibdrv-lib/dibdrv_driver_wasm64_adapter.c" "$SRC/dibdrv-lib/test_dibdrv_driver_wasm64.mjs" \
@@ -731,6 +736,18 @@ jobs:
           (cd "$BUNDLE" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
           ls -la "$BUNDLE"
 
+          # Package dedicated Phase 2 dib_driver wasm64 consumable bundle for Z2 ABI 10 Linux (#8107)
+          DRV_BUNDLE="$RUNNER_TEMP/driver_wasm64_bundle"
+          rm -rf "$DRV_BUNDLE" && mkdir -p "$DRV_BUNDLE"
+          cp "$OUT/kwfex_wine_dibdrv_driver_wasm64.wasm" "$DRV_BUNDLE/"
+          cp "$SRC/dibdrv-lib/kwfex_dibdrv_12cb_contract_v1.json" "$DRV_BUNDLE/"
+          cp "$SRC/dibdrv-lib/kwfex_dibdrv_driver_contract_v1.h" "$DRV_BUNDLE/"
+          cp "$SRC/dibdrv-lib/kwfex_dibdrv_prim_contract_v1.h" "$DRV_BUNDLE/"
+          cp "$OUT/dibdrv-driver-wasm64.json" "$DRV_BUNDLE/"
+          cp "$OUT/dibdrv-driver-import-classification.json" "$DRV_BUNDLE/"
+          (cd "$DRV_BUNDLE" && find . -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
+          ls -la "$DRV_BUNDLE"
+
       - name: Upload reusable multi-TU libwine_dibdrv.a + Wasm artifact
         if: always()
         uses: actions/upload-artifact@v4
@@ -746,6 +763,14 @@ jobs:
         with:
           name: kwfex-h3-dibdrv-kpf1-live-bundle-${{ github.sha }}
           path: ${{ runner.temp }}/kpf1_live_bundle/
+          retention-days: 14
+
+      - name: Upload dedicated Phase 2 dib_driver wasm64 bundle for Z2 ABI 10 Linux
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-h3-dibdrv-driver-wasm64-bundle-${{ github.sha }}
+          path: ${{ runner.temp }}/driver_wasm64_bundle/
           retention-days: 14
 
   proton-ge11-20-dibdrv-lib:

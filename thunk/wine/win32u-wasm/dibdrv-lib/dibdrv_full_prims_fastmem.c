@@ -681,9 +681,23 @@ static int32_t zc_dryrun_phys_alias(
   return 0;
 }
 
+static int32_t zc_mask_to_shift_len(uint32_t mask, int32_t *out_sh, int32_t *out_len) {
+  if (mask == 0u) return 0;
+  int32_t sh = __builtin_ctz(mask);
+  uint32_t m = mask >> sh;
+  if ((m & (m + 1u)) != 0u) return 0; /* non-contiguous mask */
+  int32_t len = __builtin_popcount(m);
+  if (len <= 0 || len > 8) return 0;
+  *out_sh = sh;
+  *out_len = len;
+  return 1;
+}
+
 /* M1 wire-contract entrypoint reading kwfex_dibdrv_prim_req_v1 (192 B) directly from mem1!
  * Supports single full-surface (num_rects==0) AND multi-rect (1..256) with WHOLE-REQUEST
- * atomic preflight across ALL 0..num_rects-1 rects BEFORE the first pixel store! */
+ * atomic preflight across ALL 0..num_rects-1 rects BEFORE the first pixel store!
+ * Backwards-compatible with funcs_8888 requests (fmt_id=0, BI_RGB/unspecified), and also
+ * infers funcs_32/funcs_555/funcs_565 when fmt_id==0 with dst.bit_count/compression/masks. */
 __attribute__((visibility("default")))
 int32_t kwfex_dib_zc_dispatch_req(uint64_t req_va) {
   const int32_t prc = gva_preflight_read_span(req_va, sizeof(kwfex_dibdrv_prim_req_v1));
@@ -695,7 +709,7 @@ int32_t kwfex_dib_zc_dispatch_req(uint64_t req_va) {
   const uint32_t magic     = zc_read_u32_mem1(r_off, 0u);
   const uint32_t ver       = zc_read_u32_mem1(r_off, 4u);
   const uint32_t op        = zc_read_u32_mem1(r_off, 8u);
-  const uint16_t fmt       = (uint16_t)(zc_read_u32_mem1(r_off, 12u) & 0xffffu);
+  uint16_t       fmt       = (uint16_t)(zc_read_u32_mem1(r_off, 12u) & 0xffffu);
   const uint32_t num_rects = zc_read_u32_mem1(r_off, 16u);
   const int32_t  off_x     = (int32_t)zc_read_u32_mem1(r_off, 20u);
   const int32_t  off_y     = (int32_t)zc_read_u32_mem1(r_off, 24u);
@@ -705,6 +719,21 @@ int32_t kwfex_dib_zc_dispatch_req(uint64_t req_va) {
   }
   if (op != KWFEX_DIB_OP_SOLID_RECTS && op != KWFEX_DIB_OP_COPY_RECT && op != KWFEX_DIB_OP_BLEND_RECTS) {
     return KWFEX_DIB_ST_FALLBACK;
+  }
+  const uint32_t d_bc  = zc_read_u32_mem1(r_off, 92u);
+  const uint32_t d_cmp = zc_read_u32_mem1(r_off, 96u);
+  const uint32_t d_rm  = zc_read_u32_mem1(r_off, 100u);
+  const uint32_t d_gm  = zc_read_u32_mem1(r_off, 104u);
+  const uint32_t d_bm  = zc_read_u32_mem1(r_off, 108u);
+  if (fmt == KWFEX_DIB_FMT_8888) {
+    if (d_bc == 16u) {
+      if (d_cmp == 0u) fmt = KWFEX_DIB_FMT_555;
+      else if (d_cmp == 3u) fmt = KWFEX_DIB_FMT_16;
+      else return KWFEX_DIB_ST_FALLBACK;
+    } else if (d_bc == 32u && d_cmp == 3u) {
+      if (d_rm == 0u || d_gm == 0u || d_bm == 0u) return KWFEX_DIB_ST_FALLBACK;
+      fmt = KWFEX_DIB_FMT_32;
+    }
   }
   if (fmt != KWFEX_DIB_FMT_8888 && fmt != KWFEX_DIB_FMT_32 &&
       fmt != KWFEX_DIB_FMT_555 && fmt != KWFEX_DIB_FMT_16) {
@@ -723,12 +752,20 @@ int32_t kwfex_dib_zc_dispatch_req(uint64_t req_va) {
   const int32_t  d_st  = (int32_t)zc_read_u32_mem1(r_off, 88u);
   const uint32_t d_sh0 = zc_read_u32_mem1(r_off, 116u);
   const uint32_t d_sh1 = zc_read_u32_mem1(r_off, 120u);
-  const int32_t  r_sh  = (int32_t)(d_sh0 & 0xffu);
-  const int32_t  g_sh  = (int32_t)((d_sh0 >> 8) & 0xffu);
-  const int32_t  b_sh  = (int32_t)((d_sh0 >> 16) & 0xffu);
-  const int32_t  r_len = (int32_t)((d_sh0 >> 24) & 0xffu);
-  const int32_t  g_len = (int32_t)(d_sh1 & 0xffu);
-  const int32_t  b_len = (int32_t)((d_sh1 >> 8) & 0xffu);
+  int32_t        r_sh  = (int32_t)(d_sh0 & 0xffu);
+  int32_t        g_sh  = (int32_t)((d_sh0 >> 8) & 0xffu);
+  int32_t        b_sh  = (int32_t)((d_sh0 >> 16) & 0xffu);
+  int32_t        r_len = (int32_t)((d_sh0 >> 24) & 0xffu);
+  int32_t        g_len = (int32_t)(d_sh1 & 0xffu);
+  int32_t        b_len = (int32_t)((d_sh1 >> 8) & 0xffu);
+  if ((fmt == KWFEX_DIB_FMT_32 || fmt == KWFEX_DIB_FMT_16) &&
+      r_len == 0 && g_len == 0 && b_len == 0 && (d_rm | d_gm | d_bm) != 0u) {
+    if (!zc_mask_to_shift_len(d_rm, &r_sh, &r_len) ||
+        !zc_mask_to_shift_len(d_gm, &g_sh, &g_len) ||
+        !zc_mask_to_shift_len(d_bm, &b_sh, &b_len)) {
+      return KWFEX_DIB_ST_FALLBACK;
+    }
+  }
   const uint64_t s_va  = zc_read_u64_mem1(r_off, 128u);
   const int32_t  s_w   = (int32_t)zc_read_u32_mem1(r_off, 144u);
   const int32_t  s_h   = (int32_t)zc_read_u32_mem1(r_off, 148u);
