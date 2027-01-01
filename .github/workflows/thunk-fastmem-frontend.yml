@@ -768,6 +768,19 @@ jobs:
           clang-22 --target=wasm64-unknown-unknown -O2 -Wall -Wextra -Werror -c \
             "$out/wine-preflight-fused-markers.ll" \
             -o "$RUNNER_TEMP/wine-preflight-fused.o"
+          # Only the Linux UP write-probed artifact may reuse a page's
+          # authorization across rows. Other artifacts keep the original shim.
+          clang-22 --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
+            -DKWFEX_UP_FAULT_UNWIND=1 -O2 -Wall -Wextra -Werror -S -emit-llvm \
+            thunk/fastmem-fex/frontend/wine_atomic_preflight_guestva.c \
+            -o "$out/wine-preflight-up-fault-unwind.ll"
+          KWFEX_GUESTVA_REPORT="$out/wine-preflight-up-fault-unwind-provenance.json" \
+            opt-22 -verify-each -load-pass-plugin "$RUNNER_TEMP/libKwfexGuestVaFrontend.so" \
+            -passes=kwfex-guestva-lower -S "$out/wine-preflight-up-fault-unwind.ll" \
+            -o "$out/wine-preflight-up-fault-unwind-markers.ll"
+          clang-22 --target=wasm64-unknown-unknown -O2 -Wall -Wextra -Werror -c \
+            "$out/wine-preflight-up-fault-unwind-markers.ll" \
+            -o "$RUNNER_TEMP/wine-preflight-up-fault-unwind.o"
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
             --export=kwfex_wine_blend_8888_runtime_alpha \
@@ -823,6 +836,7 @@ jobs:
             --export=kwfex_c1_m1_dispatch_guard_v1 \
             "$RUNNER_TEMP/wine-auto-hoist-lowered.o" \
             "$RUNNER_TEMP/wine-preflight-fused.o" -o "$RUNNER_TEMP/wine-auto-hoist-placeholders.wasm"
+          link_wine_simd() {
           wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
             --export=kwfex_wine_blend_8888 --export=kwfex_wine_blend_555 \
             --export=kwfex_wine_blend_8888_runtime_alpha \
@@ -859,8 +873,12 @@ jobs:
             --export=kwfex_wine_dib_prim_dispatch_v1 \
             --export=kwfex_c1_m1_dispatch_guard_v1 \
             "$RUNNER_TEMP/wine-auto-hoist-simd-lowered.o" \
-            "$RUNNER_TEMP/wine-preflight-fused.o" \
-            -o "$RUNNER_TEMP/wine-auto-hoist-simd-placeholders.wasm"
+            "$1" -o "$2"
+          }
+          link_wine_simd "$RUNNER_TEMP/wine-preflight-fused.o" \
+            "$RUNNER_TEMP/wine-auto-hoist-simd-placeholders.wasm"
+          link_wine_simd "$RUNNER_TEMP/wine-preflight-up-fault-unwind.o" \
+            "$RUNNER_TEMP/wine-auto-hoist-simd-up-fault-unwind-placeholders.wasm"
           node "$RUNNER_TEMP/pinned92/build_raw_guestva_module.mjs" \
             "$RUNNER_TEMP/wine-guestva-placeholders.wasm" "$out/wine-guestva-marked.wasm"
           node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
@@ -871,6 +889,10 @@ jobs:
             "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
             "$RUNNER_TEMP/wine-auto-hoist-simd-placeholders.wasm" \
             "$out/wine-auto-hoist-simd-guestva-marked.wasm"
+          node thunk/fastmem-fex/frontend/build_raw_guestva_hoisted.mjs \
+            "$RUNNER_TEMP/pinned92/guestva_rewriter.mjs" \
+            "$RUNNER_TEMP/wine-auto-hoist-simd-up-fault-unwind-placeholders.wasm" \
+            "$out/wine-auto-hoist-simd-up-fault-unwind-guestva-marked.wasm"
           node --input-type=module - "$out/wine-auto-hoist-guestva-marked.wasm" <<'NODE'
           import { readFileSync } from "node:fs";
           try { new WebAssembly.Module(readFileSync(process.argv[2])); }
@@ -1220,7 +1242,10 @@ jobs:
             --arg layout64_sha "$layout64_sha" '
             .schema == "kwfex.c1.wine-m1-vtable-live.v1" and
             .c1CheckoutCommit == $commit and .liveLinuxIntegration == false and
-            .raw.file == "wine-auto-hoist-simd-guestva-marked.wasm" and
+            .raw.file == "wine-auto-hoist-simd-up-fault-unwind-guestva-marked.wasm" and
+            .baseRaw.file == "wine-auto-hoist-simd-guestva-marked.wasm" and
+            .preflightProfile == "up-fault-unwind" and
+            .raw.sha256 != .baseRaw.sha256 and
             .emitter.commit == "cab9dcb72203d8d272fdd285e645e56ad4e88662" and
             .emitter.artifactId == 18356069211 and
             .emitter.artifactDigest == "sha256:d818533cab969c15b1ca9856c0bd8c7178bb2e68ae42d6e68f131f07f89c33a1" and
@@ -1236,12 +1261,14 @@ jobs:
             .modules.up32.baseFile == "wine-m1-vtable-auto-simd-up32.wasm" and
             all(.modules[]; .functionImports == 13 and
               (.sha256 | test("^[0-9a-f]{64}$")) and (.baseSha256 | test("^[0-9a-f]{64}$"))) and
-            (.raw.sha256 | test("^[0-9a-f]{64}$"))
+            (.raw.sha256 | test("^[0-9a-f]{64}$")) and
+            (.baseRaw.sha256 | test("^[0-9a-f]{64}$"))
           ' "$live_manifest" >/dev/null
           (
             cd "$out"
             {
               jq -r '.raw | "\(.sha256)  \(.file)"' "$live_manifest"
+              jq -r '.baseRaw | "\(.sha256)  \(.file)"' "$live_manifest"
               jq -r '.modules[] | "\(.sha256)  \(.file)\n\(.baseSha256)  \(.baseFile)"' "$live_manifest"
             } | sha256sum -c -
           )
@@ -1256,6 +1283,7 @@ jobs:
           wine_scalar_object_sha256="$(sha256sum "$RUNNER_TEMP/wine-auto-hoist-lowered.o" | awk '{print $1}')"
           wine_simd_object_sha256="$(sha256sum "$RUNNER_TEMP/wine-auto-hoist-simd-lowered.o" | awk '{print $1}')"
           wine_preflight_object_sha256="$(sha256sum "$RUNNER_TEMP/wine-preflight-fused.o" | awk '{print $1}')"
+          wine_up_preflight_object_sha256="$(sha256sum "$RUNNER_TEMP/wine-preflight-up-fault-unwind.o" | awk '{print $1}')"
           jq -n \
             --slurpfile source "$out/wine-source-provenance.json" \
             --slurpfile artifact "$out/wine-m1-vtable-artifact-manifest.json" \
@@ -1266,6 +1294,7 @@ jobs:
             --arg wine_scalar_object_sha256 "$wine_scalar_object_sha256" \
             --arg wine_simd_object_sha256 "$wine_simd_object_sha256" \
             --arg wine_preflight_object_sha256 "$wine_preflight_object_sha256" \
+            --arg wine_up_preflight_object_sha256 "$wine_up_preflight_object_sha256" \
             '{
               schema: "kwfex.c1.wine-m1-provenance.v1",
               evidenceLabel: "generated_code_and_mock_tlb_parity_only",
@@ -1297,7 +1326,8 @@ jobs:
               objects: {
                 scalarWine: { file: "wine-auto-hoist-lowered.o", sha256: $wine_scalar_object_sha256 },
                 simdWine: { file: "wine-auto-hoist-simd-lowered.o", sha256: $wine_simd_object_sha256 },
-                preflightShim: { file: "wine-preflight-fused.o", sha256: $wine_preflight_object_sha256 }
+                preflightShim: { file: "wine-preflight-fused.o", sha256: $wine_preflight_object_sha256 },
+                preflightShimUpFaultUnwind: { file: "wine-preflight-up-fault-unwind.o", sha256: $wine_up_preflight_object_sha256 }
               },
               finalWasmSha256: $artifact[0].scalar_control_and_auto_simd,
               dispatcher: {

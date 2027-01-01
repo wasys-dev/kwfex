@@ -232,7 +232,8 @@ static int add_signed_va(uint64_t base, int64_t delta, uint64_t *result) {
   return 1;
 }
 
-enum { C1_SPAN_READ = 0, C1_SPAN_WRITE = 1, C1_MAX_SPAN_BYTES = 65536 };
+enum { C1_SPAN_READ = 0, C1_SPAN_WRITE = 1, C1_MAX_SPAN_BYTES = 65536,
+       C1_GUEST_PAGE_BYTES = 4096 };
 
 static uint32_t private_offset_pointer(uint64_t *offset) {
   return (uint32_t)(uintptr_t)offset;
@@ -292,12 +293,37 @@ static int32_t preflight_rect_plane(uint64_t first_row_va, int32_t stride,
     return probe_region(low_va, length, access);
   }
 
+#if defined(KWFEX_UP_FAULT_UNWIND) && KWFEX_UP_FAULT_UNWIND
+  // The synchronous UP binding authorizes at 4 KiB granularity. A successful
+  // write probe cannot resolve COW: a fault unwinds the request before the
+  // mapping changes. No guest code or stores run between these probes.
+  // For forward, nonoverlapping rows, only the previous row's final page
+  // can also contain bytes in this row. Never probe the row padding.
+  int forward_disjoint = stride > 0 && stride_magnitude >= row;
+  uint64_t last_page = 0;
+#endif
   for (uint64_t y = 0; y < rows; ++y) {
     int64_t delta = (int64_t)y * (int64_t)stride;
     uint64_t row_va;
     if (!add_signed_va(first_row_va, delta, &row_va)) return -1;
-    int32_t status = probe_region(row_va, row, access);
-    if (status != 0) return status;
+    uint64_t skip = 0;
+#if defined(KWFEX_UP_FAULT_UNWIND) && KWFEX_UP_FAULT_UNWIND
+    if (forward_disjoint && y != 0 && row_va <= UINT64_MAX - row &&
+        row_va / C1_GUEST_PAGE_BYTES == last_page) {
+      uint64_t page_left = C1_GUEST_PAGE_BYTES -
+          (row_va & (C1_GUEST_PAGE_BYTES - 1u));
+      skip = row < page_left ? row : page_left;
+    }
+#endif
+    if (skip != row) {
+      int32_t status = probe_region(row_va + skip, row - skip, access);
+      if (status != 0) return status;
+    }
+#if defined(KWFEX_UP_FAULT_UNWIND) && KWFEX_UP_FAULT_UNWIND
+    // probe_region rejects an overflowing exclusive end, including on its
+    // final span. The skip path also checks that end before using it.
+    if (forward_disjoint) last_page = (row_va + (row - 1u)) / C1_GUEST_PAGE_BYTES;
+#endif
   }
   return 0;
 }

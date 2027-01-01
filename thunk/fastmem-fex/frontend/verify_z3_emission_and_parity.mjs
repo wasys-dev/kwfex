@@ -190,8 +190,8 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
            d64Report: d64.report, d32Report: d32.report };
 }
 
-// Keep the 12-import mock artifacts above intact. Re-emit the identical
-// marked input with Z3's non-mutating write probe for Linux integration.
+// Keep the 12-import mock artifacts above intact. The Linux input uses the
+// same Wine objects but a separately compiled UP fault-unwind preflight shim.
 function generateC1M1WriteProbe(rawPath, base) {
   const c1CheckoutCommit = process.env.KWFEX_C1_CHECKOUT_COMMIT;
   ensure(/^[0-9a-f]{40}$/.test(c1CheckoutCommit ?? ""),
@@ -199,6 +199,10 @@ function generateC1M1WriteProbe(rawPath, base) {
   const raw = new Uint8Array(readFileSync(rawPath));
   ensure(sha256(raw) === base.rawSha256,
          "M1 write-probe input differs from the mock SIMD input");
+  const liveRawPath = `${outDir}/wine-auto-hoist-simd-up-fault-unwind-guestva-marked.wasm`;
+  const liveRaw = new Uint8Array(readFileSync(liveRawPath));
+  ensure(sha256(liveRaw) !== base.rawSha256,
+         "M1 write-probe input must contain the UP fault-unwind shim");
   const imports = (module) => WebAssembly.Module.imports(module)
     .map(({ module: mod, name, kind }) => JSON.stringify([mod, name, kind])).sort();
   const exports = (module) => WebAssembly.Module.exports(module)
@@ -216,7 +220,7 @@ function generateC1M1WriteProbe(rawPath, base) {
     const baseFile = `wine-m1-vtable-auto-simd-${width}.wasm`;
     same(readFileSync(`${outDir}/${baseFile}`), baseBytes,
          `M1 ${width}: mock artifact differs from its emitted bytes`);
-    const live = z3.emitGuestVAVariants(raw, {
+    const live = z3.emitGuestVAVariants(liveRaw, {
       tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true,
       maxSpanPages: 16, emitWriteProbeImport: true,
     }).d;
@@ -245,7 +249,9 @@ function generateC1M1WriteProbe(rawPath, base) {
     evidenceLabel: "write_probe_enabled_generated_code_only",
     liveLinuxIntegration: false,
     c1CheckoutCommit,
-    raw: { file: basename(rawPath), sha256: sha256(raw) },
+    raw: { file: basename(liveRawPath), sha256: sha256(liveRaw) },
+    baseRaw: { file: basename(rawPath), sha256: sha256(raw) },
+    preflightProfile: "up-fault-unwind",
     emitter: { pr: 115, commit: "cab9dcb72203d8d272fdd285e645e56ad4e88662",
       artifactId: 18356069211,
       artifactDigest: "sha256:d818533cab969c15b1ca9856c0bd8c7178bb2e68ae42d6e68f131f07f89c33a1",
