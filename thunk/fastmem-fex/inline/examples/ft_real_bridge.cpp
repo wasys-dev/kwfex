@@ -22,6 +22,7 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_ERRORS_H
+#include FT_OUTLINE_H
 #include FT_SFNT_NAMES_H
 #include FT_TRUETYPE_TABLES_H
 #include FT_SYSTEM_H
@@ -174,9 +175,9 @@ struct ft_face_call_guard {
 static uint64_t g_pending_generation;
 /* Set_Pixel_Sizes, Load_Char, Render_Glyph, Get_Char_Index, Load_Glyph,
  * Get_Kerning, Set_Char_Size, Set_Transform, Charmap_Page, Change_Charmap,
- * Sfnt_Table, Sfnt_Table_Info, Sfnt_Name, Sfnt_Tables.
+ * Sfnt_Table, Sfnt_Table_Info, Sfnt_Name, Sfnt_Tables, Outline_Bitmap, Library_Info.
  * Keep the first three counters stable for existing consumers. */
-static uint32_t g_pub_ft_calls[14];
+static uint32_t g_pub_ft_calls[16];
 static inline void forget_size(ft_priv_face_wrap_t *fw) {
   fw->set_size_valid = false;
   fw->set_size_identity = nullptr;
@@ -249,7 +250,7 @@ static inline FT_Error pub_render(FT_GlyphSlot slot) {
   return FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
 }
 extern "C" uint32_t m2r_glyph_call_count(uint32_t kind) {
-  return kind < 14u ? g_pub_ft_calls[kind] : 0u;
+  return kind < 16u ? g_pub_ft_calls[kind] : 0u;
 }
 /* Call after restoring or rebuilding a forked instance, before dispatching
  * requests. Size identities are private to the old instance as well. A
@@ -1334,6 +1335,173 @@ extern "C" int32_t m2r_get_kerning(
   return generation == g_pending_generation ? 0 : -KWFEX_GVA_ST_PROT;
 }
 
+#if defined(__wasm64__)
+static inline uint16_t outline_wire_u16(const uint8_t *p) {
+  return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8u));
+}
+static inline uint32_t outline_wire_u32(const uint8_t *p) {
+  uint32_t v = 0u;
+  for (uint32_t i = 0u; i < 4u; ++i) v |= static_cast<uint32_t>(p[i]) << (i * 8u);
+  return v;
+}
+static inline uint64_t outline_wire_u64(const uint8_t *p) {
+  uint64_t v = 0u;
+  for (uint32_t i = 0u; i < 8u; ++i) v |= static_cast<uint64_t>(p[i]) << (i * 8u);
+  return v;
+}
+
+/* Match FreeType's contour decomposition: conic controls may be consecutive,
+ * while cubic controls occur in pairs followed by an on-curve point or close
+ * the contour. High tag bits are retained for the native rasterizer. */
+static bool valid_raster_outline(const FT_Outline &outline) {
+  constexpr FT_Pos coord_limit = static_cast<FT_Pos>(1) << 26;
+  for (int i = 0; i < outline.n_points; ++i) {
+    const FT_Vector &p = outline.points[i];
+    if (p.x < -coord_limit || p.x > coord_limit || p.y < -coord_limit || p.y > coord_limit ||
+        FT_CURVE_TAG(static_cast<uint8_t>(outline.tags[i])) == 3) return false;
+  }
+  int first = 0;
+  for (int c = 0; c < outline.n_contours; ++c) {
+    const int last = outline.contours[c];
+    if (last < first || last >= outline.n_points) return false;
+    int limit = last;
+    const auto tag_at = [&outline](int i) { return FT_CURVE_TAG(static_cast<uint8_t>(outline.tags[i])); };
+    const int initial = tag_at(first);
+    if (initial == FT_CURVE_TAG_CUBIC) return false;
+    int i = first + 1;
+    if (initial == FT_CURVE_TAG_CONIC) {
+      const int end_tag = tag_at(last);
+      if (end_tag == FT_CURVE_TAG_ON) --limit;
+      else if (end_tag != FT_CURVE_TAG_CONIC) return false;
+      i = first;
+    }
+    while (i <= limit) {
+      const int tag = tag_at(i++);
+      if (tag == FT_CURVE_TAG_ON) continue;
+      if (tag == FT_CURVE_TAG_CONIC) {
+        if (i <= limit && tag_at(i) != FT_CURVE_TAG_ON && tag_at(i) != FT_CURVE_TAG_CONIC) return false;
+        if (i <= limit && tag_at(i) == FT_CURVE_TAG_ON) ++i;
+      } else {
+        if (i > limit || tag_at(i) != FT_CURVE_TAG_CUBIC) return false;
+        ++i;
+        if (i <= limit && tag_at(i++) != FT_CURVE_TAG_ON) return false;
+      }
+    }
+    first = last + 1;
+  }
+  return first == outline.n_points;
+}
+#endif
+
+/* Rasterize an x86 LP64 outline into its existing grayscale bitmap. All
+ * guest pointers are copied and validated; FreeType sees only private data. */
+extern "C" int32_t m2r_outline_bitmap(
+    uint64_t lib_handle, uint64_t outline_va, uint64_t bitmap_va, uint64_t out_va, uint32_t bytes) {
+#if defined(__wasm64__)
+  static_assert(sizeof(void *) == 8u && sizeof(long) == 8u &&
+      sizeof(FT_Vector) == 16u && offsetof(FT_Vector, y) == 8u &&
+      sizeof(FT_Outline) == 40u && offsetof(FT_Outline, points) == 8u &&
+      offsetof(FT_Outline, tags) == 16u && offsetof(FT_Outline, contours) == 24u &&
+      offsetof(FT_Outline, flags) == 32u && sizeof(FT_Bitmap) == 40u &&
+      offsetof(FT_Bitmap, buffer) == 16u && offsetof(FT_Bitmap, num_grays) == 24u &&
+      offsetof(FT_Bitmap, pixel_mode) == 26u && offsetof(FT_Bitmap, palette) == 32u,
+      "LP64 outline and bitmap ABI required");
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
+  ensure_init();
+  FT_Library lib = static_cast<FT_Library>(kwfex_tg_handle_resolve(&g_ft_handles, lib_handle, 1u));
+  const auto valid_span = [](uint64_t va, uint64_t len) {
+    return va && len && va <= UINT64_MAX - len;
+  };
+  if (!lib || !valid_span(outline_va, sizeof(FT_Outline)) || !valid_span(bitmap_va, sizeof(FT_Bitmap)) ||
+      !bytes || bytes > KWFEX_FT_MAX_FONT_BYTES || !result_outside_arenas(out_va, bytes))
+    return -KWFEX_GVA_ST_PROT;
+  const uint64_t generation = g_pending_generation;
+  uint8_t oh[sizeof(FT_Outline)], bh[sizeof(FT_Bitmap)];
+  int32_t rc = kwfex_tg_read_struct_checked(outline_va, oh, sizeof(oh));
+  if (rc != 0) return rc;
+  rc = kwfex_tg_read_struct_checked(bitmap_va, bh, sizeof(bh));
+  if (rc != 0) return rc;
+  const uint32_t nc = outline_wire_u16(oh + offsetof(FT_Outline, n_contours));
+  const uint32_t np = outline_wire_u16(oh + offsetof(FT_Outline, n_points));
+  const uint64_t points_va = outline_wire_u64(oh + offsetof(FT_Outline, points));
+  const uint64_t tags_va = outline_wire_u64(oh + offsetof(FT_Outline, tags));
+  const uint64_t contours_va = outline_wire_u64(oh + offsetof(FT_Outline, contours));
+  const uint32_t flags = outline_wire_u32(oh + offsetof(FT_Outline, flags));
+  const uint32_t rows = outline_wire_u32(bh + offsetof(FT_Bitmap, rows));
+  const uint32_t width = outline_wire_u32(bh + offsetof(FT_Bitmap, width));
+  const uint32_t pitch = outline_wire_u32(bh + offsetof(FT_Bitmap, pitch));
+  const uint64_t buffer_va = outline_wire_u64(bh + offsetof(FT_Bitmap, buffer));
+  constexpr uint32_t allowed_flags = FT_OUTLINE_OWNER | FT_OUTLINE_EVEN_ODD_FILL | FT_OUTLINE_REVERSE_FILL |
+      FT_OUTLINE_IGNORE_DROPOUTS | FT_OUTLINE_SMART_DROPOUTS | FT_OUTLINE_INCLUDE_STUBS |
+      FT_OUTLINE_OVERLAP | FT_OUTLINE_HIGH_PRECISION | FT_OUTLINE_SINGLE_PASS;
+  if (!nc || nc > 1024u || !np || np > 4096u || nc > np || (flags & ~allowed_flags) ||
+      !rows || !width || !pitch || pitch > INT32_MAX || width > pitch ||
+      static_cast<uint64_t>(rows) * pitch != bytes || buffer_va != out_va ||
+      outline_wire_u16(bh + offsetof(FT_Bitmap, num_grays)) != 256u ||
+      bh[offsetof(FT_Bitmap, pixel_mode)] != FT_PIXEL_MODE_GRAY ||
+      bh[offsetof(FT_Bitmap, palette_mode)] || outline_wire_u64(bh + offsetof(FT_Bitmap, palette)))
+    return -KWFEX_GVA_ST_PROT;
+  const uint32_t point_bytes = np * static_cast<uint32_t>(sizeof(FT_Vector));
+  const uint32_t contour_bytes = nc * static_cast<uint32_t>(sizeof(FT_UShort));
+  const ft_output_span_t inputs[] = {
+    {outline_va, sizeof(oh)}, {bitmap_va, sizeof(bh)}, {points_va, point_bytes},
+    {tags_va, np}, {contours_va, contour_bytes}
+  };
+  for (size_t i = 0u; i < sizeof(inputs) / sizeof(inputs[0]); ++i) {
+    if (!valid_span(inputs[i].va, inputs[i].bytes) ||
+        spans_overlap(out_va, bytes, inputs[i].va, inputs[i].bytes)) return -KWFEX_GVA_ST_PROT;
+  }
+  rc = kwfex_raw_preflight_write_span(out_va, bytes);
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  /* One aligned private allocation holds both the copied outline and the
+   * original bitmap, including row padding. */
+  const size_t contour_off = (static_cast<size_t>(point_bytes) + np + alignof(FT_UShort) - 1u) &
+      ~(static_cast<size_t>(alignof(FT_UShort)) - 1u);
+  const size_t pixel_off = contour_off + contour_bytes;
+  uint8_t *storage = static_cast<uint8_t *>(kwfex_ft_priv_alloc(pixel_off + bytes));
+  if (!storage) return -KWFEX_GVA_ST_OVERFLOW;
+  const auto finish = [storage](int32_t status) { kwfex_ft_priv_free(storage); return status; };
+  FT_Outline outline = {};
+  outline.n_contours = static_cast<FT_UShort>(nc);
+  outline.n_points = static_cast<FT_UShort>(np);
+  outline.points = reinterpret_cast<FT_Vector *>(storage);
+  outline.tags = storage + point_bytes;
+  outline.contours = reinterpret_cast<FT_UShort *>(storage + contour_off);
+  outline.flags = static_cast<int>(flags & ~static_cast<uint32_t>(FT_OUTLINE_OWNER));
+  uint8_t *pixels = storage + pixel_off;
+  if ((rc = kwfex_tg_read_struct_checked(points_va, outline.points, static_cast<int32_t>(point_bytes))) != 0 ||
+      (rc = kwfex_tg_read_struct_checked(tags_va, outline.tags, static_cast<int32_t>(np))) != 0 ||
+      (rc = kwfex_tg_read_struct_checked(contours_va, outline.contours, static_cast<int32_t>(contour_bytes))) != 0 ||
+      (rc = kwfex_tg_read_struct_checked(out_va, pixels, static_cast<int32_t>(bytes))) != 0)
+    return finish(rc);
+  if (generation != g_pending_generation || !valid_raster_outline(outline)) return finish(-KWFEX_GVA_ST_PROT);
+  FT_Error error = FT_Outline_Check(&outline);
+  if (error) return finish(static_cast<int32_t>(error));
+  FT_Bitmap bitmap = {};
+  bitmap.rows = rows;
+  bitmap.width = width;
+  bitmap.pitch = static_cast<int>(pitch);
+  bitmap.buffer = pixels;
+  bitmap.num_grays = 256u;
+  bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
+  error = FT_Outline_Get_Bitmap(lib, &outline, &bitmap);
+  if (error) return finish(static_cast<int32_t>(error));
+  if (generation != g_pending_generation) return finish(-KWFEX_GVA_ST_PROT);
+  rc = kwfex_tg_write_struct_checked(out_va, pixels, static_cast<int32_t>(bytes));
+  kwfex_ft_priv_free(storage);
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  ++g_pub_ft_calls[14];
+  return 0;
+#else
+  (void)lib_handle; (void)outline_va; (void)bitmap_va; (void)out_va; (void)bytes;
+  return -KWFEX_GVA_ST_UNMAPPED;
+#endif
+}
+
+#include "ft_library_info.inc"
 extern "C" int32_t m2r_init_library(uint64_t out_lib_handle_va) {
   ft_face_call_guard guard;
   if (!guard.acquired) return -KWFEX_GVA_ST_PROT;

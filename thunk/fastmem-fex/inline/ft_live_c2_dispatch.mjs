@@ -50,6 +50,8 @@ export const KWFEX_FT_OP = Object.freeze({
   SFNT_TABLE_INFO: 23,
   SFNT_NAME: 24,
   SFNT_TABLES: 25,
+  OUTLINE_BITMAP: 26,
+  LIBRARY_INFO: 27,
 });
 
 export function parseKft1Request(buf) {
@@ -63,7 +65,7 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 25) {
+  if (op < 1 || op > 27) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   if (op === KWFEX_FT_OP.GET_KERNING && dv.getUint32(20, true) !== 0) {
@@ -103,6 +105,14 @@ export function parseKft1Request(buf) {
   if (op === KWFEX_FT_OP.SFNT_TABLES &&
       (dv.getUint32(12, true) !== 0 || dv.getUint32(16, true) !== 0 || dv.getUint32(20, true) !== 0)) {
     return { ok: false, preAccept: true, code: 1, reason: "reserved_sfnt_tables_fields" };
+  }
+  if (op === KWFEX_FT_OP.OUTLINE_BITMAP &&
+      (dv.getUint32(12, true) !== 0 || dv.getUint32(16, true) !== 0 || dv.getUint32(20, true) !== 0)) {
+    return { ok: false, preAccept: true, code: 1, reason: "reserved_outline_bitmap_fields" };
+  }
+  if (op === KWFEX_FT_OP.LIBRARY_INFO &&
+      (dv.getUint32(12, true) !== 0 || dv.getUint32(16, true) !== 0 || dv.getUint32(20, true) !== 0)) {
+    return { ok: false, preAccept: true, code: 1, reason: "reserved_library_info_fields" };
   }
   return {
     ok: true,
@@ -267,6 +277,14 @@ export function createFtLiveDispatch(exports) {
         case KWFEX_FT_OP.SFNT_TABLES:
           /* The output is the fixed LP64 snapshot of all seven parsed tables. */
           rc = exports.m2r_sfnt_tables(p.faceHandle, p.outHandleVa);
+          break;
+        case KWFEX_FT_OP.OUTLINE_BITMAP:
+          /* fontVa points to an LP64 FT_Outline; outBmpMetaVa points to an
+           * FT_Bitmap whose buffer is outHandleVa and holds arenaCap bytes. */
+          rc = exports.m2r_outline_bitmap(p.libHandle, p.fontVa, p.outBmpMetaVa, p.outHandleVa, p.arenaCap);
+          break;
+        case KWFEX_FT_OP.LIBRARY_INFO:
+          rc = exports.m2r_library_info(p.libHandle, p.outHandleVa);
           break;
       }
       if (rc < 0) stats.postAcceptFaults++;

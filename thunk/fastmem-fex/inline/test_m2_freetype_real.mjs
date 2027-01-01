@@ -2222,6 +2222,62 @@ if (w64Path) {
        Buffer.from(readFn(freshArena, 65536)).equals(beforeBadChange) && checkMaps() &&
        calls().every((n, i) => n === beforeBadChangeCalls[i]),
       "wasm64 SFNT snapshot faults preserve both pages, face and pending glyph");
+
+    /* Rasterize a 4x4 square through guest pointers. The two padding bytes
+     * per row must survive, including when the destination crosses a page. */
+    const olVa = nameScratch + 32768n, ptsVa = olVa + 64n, tagsVa = olVa + 128n;
+    const contoursVa = olVa + 136n, bmpVa = olVa + 160n, pixelsVa = olVa + 256n;
+    const crossPixels = nameScratch + 36864n - 12n;
+    const ol = Buffer.alloc(40), pts = Buffer.alloc(64), contours = Buffer.alloc(2);
+    ol.writeInt16LE(1, 0); ol.writeInt16LE(4, 2);
+    ol.writeBigUInt64LE(ptsVa, 8); ol.writeBigUInt64LE(tagsVa, 16); ol.writeBigUInt64LE(contoursVa, 24);
+    for (const [i, [x, y]] of [[0, 0], [256, 0], [256, 256], [0, 256]].entries()) {
+      pts.writeBigInt64LE(BigInt(x), i * 16); pts.writeBigInt64LE(BigInt(y), i * 16 + 8);
+    }
+    contours.writeInt16LE(3, 0);
+    writeFn(olVa, ol); writeFn(ptsVa, pts); writeFn(tagsVa, Buffer.alloc(4, 1)); writeFn(contoursVa, contours);
+    const bitmap = (dst) => {
+      const b = Buffer.alloc(40); /* LP64 FT_Bitmap */
+      b.writeUInt32LE(4, 0); b.writeUInt32LE(4, 4); b.writeInt32LE(6, 8);
+      b.writeBigUInt64LE(dst, 16); b.writeUInt16LE(256, 24); b[26] = 2; /* FT_PIXEL_MODE_GRAY */
+      return b;
+    };
+    const bitmapReq = (dst) => {
+      const req = Buffer.alloc(KWFEX_FT_REQ_BYTES);
+      req.writeUInt32LE(KWFEX_FT_REQ_MAGIC, 0); req.writeUInt32LE(KWFEX_FT_REQ_VER, 4);
+      req.writeUInt32LE(KWFEX_FT_OP.OUTLINE_BITMAP, 8); req.writeBigUInt64LE(libH2, 32);
+      req.writeBigUInt64LE(olVa, 48); req.writeUInt32LE(24, 72);
+      req.writeBigUInt64LE(dst, 80); req.writeBigUInt64LE(bmpVa, 104);
+      return req;
+    };
+    const bitmapCalls = () => w64Ex.m2r_glyph_call_count(14);
+    const pixelInit = Buffer.alloc(24);
+    for (let row = 0; row < 4; row++) pixelInit.fill(0x7b, row * 6 + 4, row * 6 + 6);
+    writeFn(bmpVa, bitmap(pixelsVa)); writeFn(pixelsVa, pixelInit);
+    const beforeBitmap = bitmapCalls(), rendered = pageDispatch.dispatch(bitmapReq(pixelsVa));
+    const pixels = Buffer.from(readFn(pixelsVa, 24));
+    ok(rendered.accepted && rendered.status === 0 && bitmapCalls() === beforeBitmap + 1 &&
+       [0, 1, 2, 3].every(row => pixels.subarray(row * 6, row * 6 + 4).some(b => b !== 0) &&
+         pixels[row * 6 + 4] === 0x7b && pixels[row * 6 + 5] === 0x7b) &&
+       Buffer.from(readFn(bmpVa, 40)).equals(bitmap(pixelsVa)),
+      "wasm64 outline bitmap renders gray pixels and preserves row padding");
+    const badBitmapReqs = [12, 16, 20].map(off => {
+      const req = bitmapReq(pixelsVa); req.writeUInt32LE(1, off); return req;
+    });
+    const beforeBitmapFault = bitmapCalls(), bitmapWrites = w64Writes;
+    for (const req of badBitmapReqs) {
+      const result = pageDispatch.dispatch(req);
+      ok(!result.accepted && result.status === 1, "wasm64 outline bitmap rejects reserved fields");
+    }
+    writeFn(bmpVa, bitmap(crossPixels)); writeFn(crossPixels, pixelInit);
+    roPages.add(nameScratch + 36864n);
+    const bitmapFault = pageDispatch.dispatch(bitmapReq(crossPixels));
+    roPages.delete(nameScratch + 36864n);
+    ok(bitmapFault.accepted && bitmapFault.status === -5 && bitmapCalls() === beforeBitmapFault && w64Writes === bitmapWrites &&
+       Buffer.from(readFn(crossPixels, 24)).equals(pixelInit) &&
+       Buffer.from(readFn(bmpVa, 40)).equals(bitmap(crossPixels)) && Buffer.from(readFn(olVa, 40)).equals(ol) &&
+       Buffer.from(readFn(ptsVa, 64)).equals(pts),
+      "wasm64 protected outline bitmap destination has no partial writes");
     const beforePostChangeRender = calls();
     ok(dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CURRENT_SLOT, nativeA.glyph_index)).status === 0 &&
        calls().every((n, i) => n - beforePostChangeRender[i] === [0, 0, 1, 0, 0, 0][i]),
