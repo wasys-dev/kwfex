@@ -15,29 +15,11 @@
 
 #define M2_FT_FILE_MAX_BYTES UINT32_C(1048576)
 
-/* Serialized with the FreeType lifecycle. A distinct allocation is retained
- * for each face, including repeated opens of the same path. */
-struct m2_ft_file_face {
-	FT_Face face;
-	struct m2_ft_file_face *next;
-	FT_Byte bytes[];
-};
-
-static struct m2_ft_file_face *file_faces;
-
-/* Called by the face owner after a successful Done_Face. The face is used
- * only as an identity and is never dereferenced here. */
-void m2_ft_file_release(FT_Face face)
-{
-	struct m2_ft_file_face **link = &file_faces;
-	while (*link && (*link)->face != face)
-		link = &(*link)->next;
-	if (*link) {
-		struct m2_ft_file_face *entry = *link;
-		*link = entry->next;
-		free(entry);
-	}
-}
+/* This internal open copies the bytes into the private font snapshot before
+ * returning. It never retains the caller's buffer. */
+extern FT_Error m2_ft_open_snapshot(FT_Library library, const FT_Byte *bytes,
+				    FT_Long length, FT_Long face_index,
+				    FT_Face *face);
 
 FT_Error FT_New_Face(FT_Library library, const char *path, FT_Long face_index,
 		     FT_Face *face)
@@ -68,19 +50,19 @@ FT_Error FT_New_Face(FT_Library library, const char *path, FT_Long face_index,
 		return FT_Err_Cannot_Open_Resource;
 	}
 	const size_t length = (size_t)st.st_size;
-	struct m2_ft_file_face *entry = malloc(sizeof(*entry) + length);
-	if (!entry) {
+	FT_Byte *bytes = malloc(length);
+	if (!bytes) {
 		(void)close(fd);
 		return FT_Err_Out_Of_Memory;
 	}
 	size_t used = 0;
 	while (used < length) {
-		const ssize_t n = read(fd, entry->bytes + used, length - used);
+		const ssize_t n = read(fd, bytes + used, length - used);
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n <= 0) {
 			(void)close(fd);
-			free(entry);
+			free(bytes);
 			return FT_Err_Cannot_Open_Resource;
 		}
 		used += (size_t)n;
@@ -88,15 +70,11 @@ FT_Error FT_New_Face(FT_Library library, const char *path, FT_Long face_index,
 	/* On Linux close must not be retried after EINTR. */
 	(void)close(fd);
 
-	entry->face = NULL;
-	FT_Error error = FT_New_Memory_Face(library, entry->bytes, (FT_Long)length,
-					   face_index, &entry->face);
-	if (error) {
-		free(entry);
-		return error;
-	}
-	entry->next = file_faces;
-	file_faces = entry;
-	*face = entry->face;
-	return 0;
+	FT_Face opened = NULL;
+	FT_Error error = m2_ft_open_snapshot(library, bytes, (FT_Long)length,
+					    face_index, &opened);
+	free(bytes);
+	if (!error)
+		*face = opened;
+	return error;
 }

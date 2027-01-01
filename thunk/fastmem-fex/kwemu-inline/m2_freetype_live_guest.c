@@ -35,10 +35,6 @@
 #include <sys/random.h>
 #endif
 
-#ifdef M2_FT_FILE_CLIENT
-extern void m2_ft_file_release(FT_Face face);
-#endif
-
 /* Separate translation unit built against the original FreeType headers. */
 extern FT_Error m2_freetype_x86_consumer_load_char(FT_Face face,
 						  FT_ULong char_code,
@@ -2204,7 +2200,6 @@ static FT_Error close_owned_face(struct m2_x86_library *lib,
 	if (!*link)
 		return FT_Err_Invalid_Face_Handle;
 #ifdef M2_FT_FILE_CLIENT
-	FT_Face file_face = owned->bound ? (FT_Face)owned->transport.face : NULL;
 	clear_outline_receipt(&owned->transport);
 #endif
 	if (owned->transport.handle) {
@@ -2220,8 +2215,6 @@ static FT_Error close_owned_face(struct m2_x86_library *lib,
 	*link = owned->next;
 #ifdef M2_FT_FILE_CLIENT
 	free_sfnt_names(&owned->names);
-	if (file_face)
-		m2_ft_file_release(file_face);
 #endif
 	if (munmap(owned->arena, M2_FREETYPE_ARENA_BYTES) && !error)
 		error = FT_Err_Invalid_Argument;
@@ -2288,8 +2281,11 @@ __attribute__((destructor)) static void m2_ft_dso_unload(void)
 }
 #endif
 
-FT_Error FT_New_Memory_Face(FT_Library library, const FT_Byte *font,
-			    FT_Long font_size, FT_Long face_index, FT_Face *face)
+/* The provider takes its own copy before publishing a handle. No later
+ * request refers to the caller's font bytes, only the validated length. */
+__attribute__((visibility("hidden")))
+FT_Error m2_ft_open_snapshot(FT_Library library, const FT_Byte *font,
+			     FT_Long font_size, FT_Long face_index, FT_Face *face)
 {
 	if (!face)
 		return FT_Err_Invalid_Argument;
@@ -2424,6 +2420,12 @@ FT_Error FT_New_Memory_Face(FT_Library library, const FT_Byte *font,
 	slot->library = ctx->public_library;
 	*face = published;
 	return 0;
+}
+
+FT_Error FT_New_Memory_Face(FT_Library library, const FT_Byte *font,
+			    FT_Long font_size, FT_Long face_index, FT_Face *face)
+{
+	return m2_ft_open_snapshot(library, font, font_size, face_index, face);
 }
 #endif
 
