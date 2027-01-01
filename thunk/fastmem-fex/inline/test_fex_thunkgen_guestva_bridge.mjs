@@ -388,12 +388,13 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_STR, 8, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 1) === -3,
     `${label} pattern C .rodata small cap=-3`);
   ex.kwfex_guestva_reset_fault();
-  ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_COW, 64, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 1) === -5 &&
-     h.readBytes(VA_COW, 64).every((v) => v === 0x33),
-    `${label} pattern C .rodata COW_RO=-5`);
-  ok(ex.fex_tg_pattern_c_hybrid_mm_edges(VA_CODE, 64, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 1) === -6 &&
-     h.readBytes(VA_CODE, 64).every((v) => v === 0x44),
-    `${label} pattern C .rodata code_flag=-6`);
+  /* Target page 3 (+12288), which is the COW_RO / code_flag fault page of VA_COW / VA_CODE. */
+  const cCowRc = ex.fex_tg_pattern_c_hybrid_mm_edges(VA_COW + 12288n, 64, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 1);
+  ok(cCowRc === -5 && h.readBytes(VA_COW + 12288n, 64).every((v) => v === 0x33),
+    `${label} pattern C .rodata COW_RO=-5 (rc=${cCowRc})`);
+  const cCodeRc = ex.fex_tg_pattern_c_hybrid_mm_edges(VA_CODE + 12288n, 64, VA_GEN, VA_RET, 5n, VA_OL, VA_OSUM, 1);
+  ok(cCodeRc === -6 && h.readBytes(VA_CODE + 12288n, 64).every((v) => v === 0x44),
+    `${label} pattern C .rodata code_flag=-6 (rc=${cCodeRc})`);
   /* 2: (b) FT_Generic.finalizer reverse-callback boundary (-9, no fault latch) */
   const genBuf = Buffer.alloc(16);
   genBuf.writeBigUInt64LE(0x1234n, 0); genBuf.writeBigUInt64LE(0n, 8);
