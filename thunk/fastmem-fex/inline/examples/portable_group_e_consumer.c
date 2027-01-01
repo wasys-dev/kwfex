@@ -25337,6 +25337,10 @@ static z3_hpack_dyn_t z3_hp_dyn;
 static void z3_hp_dyn_insert(const uint8_t *name, int32_t nl, const uint8_t *val, int32_t vl) {
   if (nl > 64 || vl > 128) return;
   int32_t esz = nl + vl + 32;
+  /* Copy before shifting so nm/va pointing into z3_hp_dyn never alias! */
+  uint8_t ntmp[64], vtmp[128];
+  for (int32_t k = 0; k < nl; k++) ntmp[k] = name[k];
+  for (int32_t k = 0; k < vl; k++) vtmp[k] = val[k];
   while (z3_hp_dyn.count > 0 && (z3_hp_dyn.bytes + esz > 4096 || z3_hp_dyn.count >= 128)) {
     int32_t tail = z3_hp_dyn.count - 1;
     z3_hp_dyn.bytes -= (int32_t)z3_hp_dyn.nlen[tail] + (int32_t)z3_hp_dyn.vlen[tail] + 32;
@@ -25349,8 +25353,8 @@ static void z3_hp_dyn_insert(const uint8_t *name, int32_t nl, const uint8_t *val
     for (int32_t k = 0; k < pv; k++) z3_hp_dyn.vals[i][k] = z3_hp_dyn.vals[i - 1][k];
     z3_hp_dyn.nlen[i] = (uint8_t)pn; z3_hp_dyn.vlen[i] = (uint8_t)pv;
   }
-  for (int32_t k = 0; k < nl; k++) z3_hp_dyn.names[0][k] = name[k];
-  for (int32_t k = 0; k < vl; k++) z3_hp_dyn.vals[0][k] = val[k];
+  for (int32_t k = 0; k < nl; k++) z3_hp_dyn.names[0][k] = ntmp[k];
+  for (int32_t k = 0; k < vl; k++) z3_hp_dyn.vals[0][k] = vtmp[k];
   z3_hp_dyn.nlen[0] = (uint8_t)nl; z3_hp_dyn.vlen[0] = (uint8_t)vl;
   z3_hp_dyn.count++; z3_hp_dyn.bytes += esz;
 }
@@ -25505,7 +25509,17 @@ int32_t portable_http2_hpack_guestva(
         if (sp >= src_len || (z3_mp_in[sp] & 0x80u) != 0u) return -KWFEX_GVA_ST_PROT;
         if (z3_hp_read_int(z3_mp_in, src_len, &sp, 7, &strl) != 0 || strl > (uint32_t)(src_len - sp)) return -KWFEX_GVA_ST_PROT;
         va = z3_mp_in + sp; vl = (int32_t)strl; sp += vl;
+        if (mode == 2) {
+          if (op + 4 + nl + vl > dst_cap) return -KWFEX_GVA_ST_OVERFLOW;
+          z3_put_le16_u8(z3_mp_out + op, (uint16_t)nl);
+          z3_put_le16_u8(z3_mp_out + op + 2, (uint16_t)vl);
+          op += 4;
+          for (int32_t k = 0; k < nl; k++) z3_mp_out[op++] = nm[k];
+          for (int32_t k = 0; k < vl; k++) z3_mp_out[op++] = va[k];
+        }
         z3_hp_dyn_insert(nm, nl, va, vl);
+        count++;
+        continue;
       } else {
         return -KWFEX_GVA_ST_PROT;
       }
