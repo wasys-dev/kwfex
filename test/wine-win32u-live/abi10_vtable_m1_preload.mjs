@@ -461,6 +461,13 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
         }
       } else {
         trace.postAcceptFaultCalls++;
+        if (c1GuardLogs < 5) {
+          c1GuardLogs++;
+          const r0 = rdv && req.numRects > 0
+            ? [rdv.getInt32(0, true), rdv.getInt32(4, true), rdv.getInt32(8, true), rdv.getInt32(12, true)]
+            : null;
+          console.error(`Z2_VTABLE_M1_NEG1_REQ arm=${vtableArm} op=${req.op} numRects=${req.numRects} offset=(${req.offsetX},${req.offsetY}) rop2=${req.rop2} flags=${req.flags} status=${r.status} returned=${r.returned ?? null} guardReason=${r.guardReason ?? null} rect0=${JSON.stringify(r0)} dst={va:0x${req.dst.bitsVa.toString(16)},w:${req.dst.width},h:${req.dst.height},stride:${req.dst.stride},bc:${req.dst.bitCount}} src={va:0x${req.src.bitsVa.toString(16)},w:${req.src.width},h:${req.src.height},stride:${req.src.stride},bc:${req.src.bitCount}} faultVa=0x${u64(kernel.kwfex_gva_last_fault_addr_v1()).toString(16)} gvaStatus=${kernel.kwfex_gva_last_status_v1() >>> 0} reqPf=${kernel.kwfex_gva_required_page_fault_v1() >>> 0}`);
+        }
       }
       trace.totalDispatchMs += performance.now() - t0;
       return BigInt(KWFEX_WINE_BLEND_ERR_GUEST_FAULT);
