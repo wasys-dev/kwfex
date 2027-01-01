@@ -2113,7 +2113,7 @@ jobs:
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
-            flex bison gcc make pkg-config git patch rsync zstd libvulkan-dev
+            flex bison gcc make pkg-config git patch rsync zstd
           GE_SRC="/tmp/ge-vt-src"
           GE_BLD="/tmp/ge-vt-build"
           rm -rf "$GE_SRC" "$GE_BLD"
@@ -2159,18 +2159,22 @@ jobs:
                 -o "$GE_SRC/wine/$rel"
             fi
           }
-          stage_ge_hdr "include/wine/vulkan.h"
+          # ValveSoftware/wine @ 1d4d61c6 omits include/wine/vulkan.h; c1-ge's
+          # generated vulkan.h references NVIDIA vulkan_sci.h (absent on u2404),
+          # so use self-contained pinned wine-mirror db11d0fe vulkan.h for
+          # --without-vulkan makedep while keeping c1-ge's exact GE-Proton
+          # syscall & server headers first!
+          mkdir -p "$GE_SRC/wine/include/wine"
+          echo "GE_HDR_STAGE rel=include/wine/vulkan.h src=wine-mirror-db11d0fe (self-contained for --without-vulkan)"
+          curl -fsSL --max-time 60 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/db11d0fe6a169c457e23d007e20404643d067aa8/include/wine/vulkan.h" \
+            -o "$GE_SRC/wine/include/wine/vulkan.h"
           stage_ge_hdr "dlls/ntdll/ntsyscalls.h"
           stage_ge_hdr "dlls/win32u/win32syscalls.h"
           stage_ge_hdr "server/request_handlers.h"
           stage_ge_hdr "server/request_trace.h"
-          if grep -q 'vk_platform\.h' "$GE_SRC/wine/include/wine/vulkan.h" && [ ! -f "$GE_SRC/wine/include/wine/vk_platform.h" ]; then
-            echo "GE_HDR_STAGE staging Khronos vulkan headers from /usr/include/vulkan into include/wine/"
-            cp -n /usr/include/vulkan/*.h "$GE_SRC/wine/include/wine/" || true
-          fi
-          head -n 25 "$GE_SRC/wine/include/wine/vulkan.h" || true
           cd "$GE_BLD"
-          CPPFLAGS="-I/usr/include/vulkan" "$GE_SRC/wine/configure" \
+          "$GE_SRC/wine/configure" \
             --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
             --without-alsa --without-pulse --without-dbus --without-gnutls --without-cups \
             --without-sane --without-gphoto --without-usb --without-opencl --without-v4l2 \
