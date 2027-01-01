@@ -1434,8 +1434,8 @@ function verifyC1M1Vtable(scalar, simd) {
     host.writeGuest(srcBase, srcBytes);
     host.writeGuest(dstBase, dstBytes);
     const view = privateView(instance);
-    putDib(view, 2048, srcBase, 0n, 4096, 32, [16, 8, 0], [8, 8, 8], 1, 2);
-    putDib(view, 2176, dstBase, 0n, 4096, 32, [16, 8, 0], [8, 8, 8], 1, 2);
+    putDib(view, 2048, srcBase, 0n, 4096, 32, [16, 8, 0], [8, 8, 8], 8, 2);
+    putDib(view, 2176, dstBase, 0n, 4096, 32, [16, 8, 0], [8, 8, 8], 8, 2);
     const rects = new DataView(view.buffer, 2304, 32);
     rects.setInt32(0, 0, true); rects.setInt32(4, 0, true);
     rects.setInt32(8, 1, true); rects.setInt32(12, 1, true);
