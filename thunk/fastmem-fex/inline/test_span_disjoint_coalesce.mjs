@@ -522,23 +522,33 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   ok(rrc === -3, `${label} rect_rw3 active underflow=-3 (rc=${rrc})`); reset();
 
   /* --- 5. Matched Span-Layer Overhead Micro-Ablation (per-row vs coalesced) --- */
-  const measureArm = (fn, dst, src, rb, ht, warmup, iters, batches) => {
-    for (let i = 0; i < warmup; i++) assert.equal(fn(dst, src, rb, ht), 0);
-    const samples = [];
-    let hits = 0, misses = 0, slow = 0;
-    for (let b = 0; b < batches; b++) {
-      ex.kwfex_inline_reset_stats();
-      const t0 = performance.now();
-      for (let i = 0; i < iters; i++) fn(dst, src, rb, ht);
-      const dt = performance.now() - t0;
-      samples.push((dt * 1000) / iters);
-      if (b === batches - 1) {
-        hits = Number(ex.kwfex_inline_stats(PS_H)) / iters;
-        misses = Number(ex.kwfex_inline_stats(PS_M)) / iters;
-        slow = Number(ex.kwfex_inline_stats(SF_C)) / iters;
+  const measurePair = (dst, src, rb, ht, iters) => {
+    // Interleave the two implementations on the same warmed surfaces.
+    // Each sample combines both run orders, so neither pays first every time.
+    const arms = [ex.arm_per_row, ex.arm_coalesced];
+    const rows = arms.map(() => ({ samples: [] }));
+    for (let i = 0; i < 100; i++)
+      for (const fn of arms) assert.equal(fn(dst, src, rb, ht), 0);
+    for (let pair = 0; pair < 7; pair++) {
+      const times = [0, 0];
+      for (const index of [0, 1, 1, 0]) {
+        const fn = arms[index];
+        const row = rows[index];
+        let rc = 0;
+        ex.kwfex_inline_reset_stats();
+        const t0 = performance.now();
+        for (let i = 0; i < iters; i++) rc |= fn(dst, src, rb, ht);
+        times[index] += performance.now() - t0;
+        assert.equal(rc, 0);
+        const hits = Number(ex.kwfex_inline_stats(PS_H)) / iters;
+        const misses = Number(ex.kwfex_inline_stats(PS_M)) / iters;
+        const slow = Number(ex.kwfex_inline_stats(SF_C)) / iters;
+        if (row.hits === undefined) Object.assign(row, { hits, misses, slow });
+        else assert.deepEqual([hits, misses, slow], [row.hits, row.misses, row.slow]);
       }
+      rows.forEach((row, i) => row.samples.push(times[i] * 1000 / (iters * 2)));
     }
-    return { medianUs: median(samples), hits, misses, slow };
+    return rows.map(row => ({ ...row, medianUs: median(row.samples) }));
   };
   /* Byte parity + fault parity first (contiguous + fragmented + COW_RO + code_flag) */
   ok(ex.arm_per_row(VA_BIG_D, VA_BIG_S, 256, 64) === 0 && sha256(h.readBytes(VA_BIG_D, 16384)) === pat64Hash, `${label} per_row 64x64 sha256`);
@@ -551,10 +561,8 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   ok(ex.arm_per_row(VA_CODE, VA_SRC, 4096, 4) === -6 && ex.arm_coalesced(VA_CODE, VA_SRC, 4096, 4) === -6 &&
      h.readBytes(VA_CODE, 16384).every((v) => v === 0x44), `${label} fault parity code_flag=-6 0 bytes mutated`);
 
-  const b64Row = measureArm(ex.arm_per_row, VA_BIG_D, VA_BIG_S, 256, 64, 20, 200, 5);
-  const b64Coal = measureArm(ex.arm_coalesced, VA_BIG_D, VA_BIG_S, 256, 64, 20, 200, 5);
-  const b256Row = measureArm(ex.arm_per_row, VA_BIG_D, VA_BIG_S, 1024, 256, 10, 50, 5);
-  const b256Coal = measureArm(ex.arm_coalesced, VA_BIG_D, VA_BIG_S, 1024, 256, 10, 50, 5);
+  const [b64Row, b64Coal] = measurePair(VA_BIG_D, VA_BIG_S, 256, 64, 400);
+  const [b256Row, b256Coal] = measurePair(VA_BIG_D, VA_BIG_S, 1024, 256, 100);
   ok(b64Coal.hits === 1 && b64Row.hits === 64 && b64Coal.misses === 0 && b64Coal.slow === 0,
     `${label} 64x64 hits coal=${b64Coal.hits} row=${b64Row.hits} misses=${b64Coal.misses} slow=${b64Coal.slow}`);
   ok(b256Coal.hits === 4 && b256Row.hits === 256 && b256Coal.misses === 0 && b256Coal.slow === 0,
