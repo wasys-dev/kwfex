@@ -1,34 +1,31 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
 /*
- * Pure-JS Wasm SIMD hot-loop codegen auditor (memory64/table64/multi-memory/simd128 safe;
- * zero external `wabt` dependency).
+ * Pure-JS Wasm SIMD hot-loop codegen auditor + optional V8 micro-compute bench
+ * (memory64/table64/multi-memory/simd128 safe; zero external `wabt` dependency).
  *
- * Audits every function body in each input `.wasm` and prints exact per-module /
- * per-loop instruction counts:
- *   v128_load, v128_store, i8x16_ops, i16x8_ops, i32x4_ops, extract_lane,
- *   replace_lane, shuffle_swizzle, calls_in_loops, local_get, local_set,
- *   total_ops, max_loop_depth.
+ * Classifies every `call`/`call_indirect` inside a loop into:
+ *   - `calls_in_vector_loops`: innermost enclosing loop contains SIMD ops
+ *   - `calls_in_scalar_or_preflight_loops`: enclosing loop has NO SIMD ops
+ * Resolves callee indices to exact import names (`kwfex_guestva.*`) or `func#<idx>`.
  *
- * Optionally runs a matched `v8_mock_tlb_only` compute timing A/B comparison
- * (`liveLinuxIntegration: false`).
+ * Honest label: `v8_mock_tlb_only`, `liveLinuxIntegration: false`.
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const args = process.argv.slice(2);
-const outIdx = args.indexOf("--out");
 let outJson = null;
+let doBench = false;
 const wasmPaths = [];
 for (let i = 0; i < args.length; i++) {
-  if (i === outIdx) {
-    outJson = args[++i];
-  } else {
-    wasmPaths.push(args[i]);
-  }
+  if (args[i] === "--out") outJson = args[++i];
+  else if (args[i] === "--bench") doBench = true;
+  else wasmPaths.push(args[i]);
 }
 if (wasmPaths.length === 0 || !outJson) {
-  throw new Error("usage: audit_simd_loop_codegen.mjs <a.wasm> [b.wasm ...] --out <report.json>");
+  throw new Error("usage: audit_simd_loop_codegen.mjs [--bench] <a.wasm> [b.wasm ...] --out <report.json>");
 }
 
 function readUleb(b, pos) {
@@ -56,17 +53,71 @@ function readSleb(b, pos) {
 function skipMemarg(b, p) {
   const [align, p1] = readUleb(b, p);
   let p2 = p1;
-  if (align & 0x40) {
-    // multi-memory memidx
-    [, p2] = readUleb(b, p2);
-  }
-  // offset can be u64 on memory64, skip via uleb
-  while (b[p2++] & 0x80) { /* continue */ }
+  if (align & 0x40) [, p2] = readUleb(b, p2);
+  while (b[p2++] & 0x80) { /* u64 offset */ }
   return p2;
+}
+
+function parseMeta(b) {
+  const dec = new TextDecoder();
+  const importNames = [];
+  const exportMap = new Map();
+  let p = 8;
+  while (p < b.length) {
+    const id = b[p++];
+    const [sz, pStart] = readUleb(b, p);
+    const pEnd = pStart + sz;
+    if (id === 2) {
+      const [cnt, q0] = readUleb(b, pStart);
+      let q = q0;
+      for (let i = 0; i < cnt; i++) {
+        const [ml, q1] = readUleb(b, q);
+        const mod = dec.decode(b.subarray(q1, q1 + ml));
+        q = q1 + ml;
+        const [nl, q2] = readUleb(b, q);
+        const nm = dec.decode(b.subarray(q2, q2 + nl));
+        q = q2 + nl;
+        const kind = b[q++];
+        if (kind === 0) { [, q] = readUleb(b, q); importNames.push(`${mod}.${nm}`); }
+        else if (kind === 1) { q++; const [lf, ql] = readUleb(b, q); q = ql; [, q] = readUleb(b, q); if (lf & 1) [, q] = readUleb(b, q); }
+        else if (kind === 2) { const [lf, ql] = readUleb(b, q); q = ql; while (b[q++] & 0x80) {} if (lf & 1) while (b[q++] & 0x80) {} }
+        else if (kind === 3) { q += 2; }
+        else if (kind === 4) { q++; [, q] = readUleb(b, q); }
+      }
+    } else if (id === 7) {
+      const [cnt, q0] = readUleb(b, pStart);
+      let q = q0;
+      for (let i = 0; i < cnt; i++) {
+        const [nl, q1] = readUleb(b, q);
+        const nm = dec.decode(b.subarray(q1, q1 + nl));
+        q = q1 + nl;
+        const kind = b[q++];
+        const [idx, q2] = readUleb(b, q);
+        q = q2;
+        if (kind === 0 && !exportMap.has(idx)) exportMap.set(idx, nm);
+      }
+    }
+    p = pEnd;
+  }
+  const resolveFunc = (idx) =>
+    idx < importNames.length ? importNames[idx] : (exportMap.get(idx) || `func#${idx}`);
+  return { numImports: importNames.length, resolveFunc };
+}
+
+function addCount(map, key) {
+  map.set(key, (map.get(key) || 0) + 1);
+}
+
+function topEntries(map, limit = 6) {
+  return [...map.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([name, count]) => ({ name, count }));
 }
 
 function auditModule(path) {
   const b = readFileSync(path);
+  const meta = parseMeta(b);
   let p = 8;
   const totals = {
     bytes: b.length,
@@ -80,11 +131,15 @@ function auditModule(path) {
     replace_lane: 0,
     shuffle_swizzle: 0,
     calls_in_loops: 0,
+    calls_in_vector_loops: 0,
+    calls_in_scalar_or_preflight_loops: 0,
     local_get: 0,
     local_set: 0,
     total_ops: 0,
     max_loop_depth: 0,
   };
+  const vecCallees = new Map();
+  const scalarCallees = new Map();
   let loopFunctions = 0;
   let simdFunctions = 0;
 
@@ -93,7 +148,6 @@ function auditModule(path) {
     const [sz, pStart] = readUleb(b, p);
     const pEnd = pStart + sz;
     if (id === 10) {
-      // Code section
       const [fnCount, pBodies0] = readUleb(b, pStart);
       totals.functions = fnCount;
       let pb = pBodies0;
@@ -105,30 +159,43 @@ function auditModule(path) {
         q = q1;
         for (let g = 0; g < localGroups; g++) {
           const [, q2] = readUleb(b, q);
-          q = q2 + 1; // count + valtype
+          q = q2 + 1;
         }
         const blockStack = [];
         let loopDepth = 0;
         let fnHasLoop = false;
         let fnHasSimd = false;
+        const findInnermostLoop = () => {
+          for (let k = blockStack.length - 1; k >= 0; k--) {
+            if (blockStack[k].isLoop) return blockStack[k];
+          }
+          return null;
+        };
         while (q < pbEnd) {
           const op = b[q++];
           totals.total_ops++;
           if (op === 0x02 || op === 0x03 || op === 0x04) {
-            // block / loop / if
             const [, qn] = readSleb(b, q);
             q = qn;
             const isLoop = op === 0x03;
-            blockStack.push(isLoop);
+            blockStack.push({ isLoop, hasSimd: false, calls: [] });
             if (isLoop) {
               loopDepth++;
               fnHasLoop = true;
               if (loopDepth > totals.max_loop_depth) totals.max_loop_depth = loopDepth;
             }
           } else if (op === 0x0b) {
-            // end
             const popped = blockStack.pop();
-            if (popped) loopDepth = Math.max(0, loopDepth - 1);
+            if (popped && popped.isLoop) {
+              loopDepth = Math.max(0, loopDepth - 1);
+              if (popped.hasSimd) {
+                totals.calls_in_vector_loops += popped.calls.length;
+                for (const c of popped.calls) addCount(vecCallees, c);
+              } else {
+                totals.calls_in_scalar_or_preflight_loops += popped.calls.length;
+                for (const c of popped.calls) addCount(scalarCallees, c);
+              }
+            }
           } else if (op === 0x0c || op === 0x0d) {
             [, q] = readUleb(b, q);
           } else if (op === 0x0e) {
@@ -136,12 +203,21 @@ function auditModule(path) {
             q = qn;
             for (let k = 0; k <= cnt; k++) [, q] = readUleb(b, q);
           } else if (op === 0x10) {
-            [, q] = readUleb(b, q);
-            if (loopDepth > 0) totals.calls_in_loops++;
+            let fnIdx;
+            [fnIdx, q] = readUleb(b, q);
+            if (loopDepth > 0) {
+              totals.calls_in_loops++;
+              const lp = findInnermostLoop();
+              if (lp) lp.calls.push(meta.resolveFunc(fnIdx));
+            }
           } else if (op === 0x11) {
             [, q] = readUleb(b, q);
             [, q] = readUleb(b, q);
-            if (loopDepth > 0) totals.calls_in_loops++;
+            if (loopDepth > 0) {
+              totals.calls_in_loops++;
+              const lp = findInnermostLoop();
+              if (lp) lp.calls.push("call_indirect");
+            }
           } else if (op === 0x20) {
             totals.local_get++;
             [, q] = readUleb(b, q);
@@ -155,7 +231,7 @@ function auditModule(path) {
           } else if (op === 0x3f || op === 0x40) {
             [, q] = readUleb(b, q);
           } else if (op === 0x41 || op === 0x42) {
-            while (b[q++] & 0x80) { /* sleb skip */ }
+            while (b[q++] & 0x80) {}
           } else if (op === 0x43) {
             q += 4;
           } else if (op === 0x44) {
@@ -163,45 +239,23 @@ function auditModule(path) {
           } else if (op === 0xfc) {
             const [sub, qn] = readUleb(b, q);
             q = qn;
-            if (sub === 8) { [, q] = readUleb(b, q); [, q] = readUleb(b, q); }
-            else if (sub === 9 || sub === 13) { [, q] = readUleb(b, q); }
-            else if (sub === 10) { [, q] = readUleb(b, q); [, q] = readUleb(b, q); }
-            else if (sub === 11) { [, q] = readUleb(b, q); }
-            else if (sub === 12 || sub === 14) { [, q] = readUleb(b, q); [, q] = readUleb(b, q); }
+            if (sub === 8 || sub === 10 || sub === 12 || sub === 14) { [, q] = readUleb(b, q); [, q] = readUleb(b, q); }
+            else if (sub === 9 || sub === 11 || sub === 13) { [, q] = readUleb(b, q); }
           } else if (op === 0xfd) {
             fnHasSimd = true;
+            const lp = findInnermostLoop();
+            if (lp) lp.hasSimd = true;
             const [sub, qn] = readUleb(b, q);
             q = qn;
-            if (sub <= 10 || (sub >= 92 && sub <= 95)) {
-              q = skipMemarg(b, q);
-              totals.v128_load++;
-            } else if (sub === 11) {
-              q = skipMemarg(b, q);
-              totals.v128_store++;
-            } else if (sub === 12 || sub === 13) {
-              q += 16; // v128.const / i8x16.shuffle
-              if (sub === 13) totals.shuffle_swizzle++;
-            } else if (sub === 14) {
-              totals.shuffle_swizzle++;
-            } else if ((sub >= 21 && sub <= 34)) {
-              // extract_lane / replace_lane (each carries 1-byte lane idx)
-              q += 1;
-              if (sub % 2 === 1) totals.extract_lane++;
-              else totals.replace_lane++;
-            } else if (sub >= 84 && sub <= 91) {
-              q = skipMemarg(b, q);
-              q += 1; // load*_lane + lane idx
-              totals.v128_load++;
-            } else if (sub >= 92 && sub <= 95) {
-              q = skipMemarg(b, q);
-              totals.v128_load++;
-            } else if (sub >= 96 && sub <= 123) {
-              totals.i8x16_ops++;
-            } else if (sub >= 124 && sub <= 159) {
-              totals.i16x8_ops++;
-            } else if (sub >= 160 && sub <= 191) {
-              totals.i32x4_ops++;
-            }
+            if (sub <= 10 || (sub >= 92 && sub <= 95)) { q = skipMemarg(b, q); totals.v128_load++; }
+            else if (sub === 11) { q = skipMemarg(b, q); totals.v128_store++; }
+            else if (sub === 12 || sub === 13) { q += 16; if (sub === 13) totals.shuffle_swizzle++; }
+            else if (sub === 14) { totals.shuffle_swizzle++; }
+            else if (sub >= 21 && sub <= 34) { q += 1; if (sub % 2 === 1) totals.extract_lane++; else totals.replace_lane++; }
+            else if (sub >= 84 && sub <= 91) { q = skipMemarg(b, q); q += 1; totals.v128_load++; }
+            else if (sub >= 96 && sub <= 123) totals.i8x16_ops++;
+            else if (sub >= 124 && sub <= 159) totals.i16x8_ops++;
+            else if (sub >= 160 && sub <= 191) totals.i32x4_ops++;
           }
         }
         if (fnHasLoop) loopFunctions++;
@@ -218,19 +272,97 @@ function auditModule(path) {
     loopFunctions,
     simdFunctions,
     ...totals,
+    top_vector_loop_callees: topEntries(vecCallees),
+    top_scalar_loop_callees: topEntries(scalarCallees),
   };
 }
 
+async function runMicroBench(paths) {
+  const { createPagedTlbHost } = await import(
+    pathToFileURL(new URL("../fastmem-runtime/host_tlb_runtime.mjs", import.meta.url).pathname).href
+  );
+  const { createResidentThunkDispatcher } = await import(
+    pathToFileURL(new URL("../wine-thunk/resident_thunk_dispatcher.mjs", import.meta.url).pathname).href
+  );
+  const benchMedianMs = (fn, warm = 5, reps = 7, iters = 10) => {
+    for (let i = 0; i < warm; i++) fn();
+    const s = [];
+    for (let r = 0; r < reps; r++) {
+      const t0 = performance.now();
+      for (let i = 0; i < iters; i++) fn();
+      s.push((performance.now() - t0) / iters);
+    }
+    s.sort((a, b) => a - b);
+    return Number(s[Math.floor(s.length / 2)].toFixed(4));
+  };
+  const W = 256, H = 256, ST = 1024, LEN = ST * H, COUNT = W * H;
+  const DST_VA = 0x00007ffff0000000n, SRC_VA = 0x0000555500400000n, RECTS_VA = 0x0000555501800000n;
+  const out = {};
+  for (const p of paths) {
+    const nm = basename(p);
+    const bytes = readFileSync(p);
+    if (nm.startsWith("e2e-up64")) {
+      const host = createPagedTlbHost({ isMem64: true, initialPages: 1024, maxPages: 32768 });
+      host.mapContig(DST_VA, LEN);
+      host.mapContig(SRC_VA, LEN);
+      const ex = new WebAssembly.Instance(new WebAssembly.Module(bytes), host.wasmImports()).exports;
+      out[nm] = {
+        fill_256x256_ms: benchMedianMs(() => ex.kwfex_core_fill_u32(DST_VA, COUNT, 0x12345678)),
+        copy_xor_256x256_ms: benchMedianMs(() => ex.kwfex_core_copy_xor_u32(DST_VA, SRC_VA, COUNT, 0xa55a5aa5)),
+      };
+    } else if (nm.includes("wine-kpf1-core")) {
+      const disp = createResidentThunkDispatcher({ wasmBytes: bytes, contract: "KPF1" });
+      disp.host.mapContig(DST_VA, LEN);
+      disp.host.mapContig(SRC_VA, LEN);
+      disp.host.mapContig(RECTS_VA, 4096);
+      const rcs = new Uint8Array(16);
+      const rdv = new DataView(rcs.buffer);
+      rdv.setInt32(8, W, true); rdv.setInt32(12, H, true);
+      const mk = (op, srcVa = 0n, rop2 = 0, xorM = 0, ca = 191, af = 1) => {
+        const q = new Uint8Array(192);
+        const qv = new DataView(q.buffer);
+        qv.setUint32(0, 0x4b504631, true); qv.setUint32(4, 1, true); qv.setUint32(8, op, true);
+        qv.setUint32(16, 1, true); qv.setInt32(28, rop2, true); qv.setUint32(44, xorM, true);
+        qv.setUint8(50, ca); qv.setUint8(51, af);
+        qv.setBigUint64(64, DST_VA, true); qv.setInt32(80, W, true); qv.setInt32(84, H, true);
+        qv.setInt32(88, ST, true); qv.setUint32(92, 32, true);
+        if (srcVa) {
+          qv.setBigUint64(128, srcVa, true); qv.setInt32(144, W, true); qv.setInt32(148, H, true);
+          qv.setInt32(152, ST, true); qv.setUint32(156, 32, true);
+        }
+        return q;
+      };
+      const qSol = mk(1, 0n, 0, 0x00112233);
+      const qCp = mk(2, SRC_VA, 13);
+      const qBl = mk(3, SRC_VA, 0, 0, 191, 1);
+      out[nm] = {
+        solid_256x256_ms: benchMedianMs(() => disp.dispatch({ requestBytes: qSol, rectsBytes: rcs, rectsVa: RECTS_VA })),
+        copy_256x256_ms: benchMedianMs(() => disp.dispatch({ requestBytes: qCp, rectsBytes: rcs, rectsVa: RECTS_VA })),
+        blend_256x256_ms: benchMedianMs(() => disp.dispatch({ requestBytes: qBl, rectsBytes: rcs, rectsVa: RECTS_VA })),
+      };
+      disp.destroy();
+    }
+  }
+  return out;
+}
+
 const results = wasmPaths.map(auditModule);
+const microBench256 = doBench ? await runMicroBench(wasmPaths) : null;
 const report = {
-  schema: "kwfex.simd-loop-codegen-audit.v1",
+  schema: "kwfex.simd-loop-codegen-audit.v2",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
   modules: results,
+  microBench256Ms: microBench256,
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 for (const r of results) {
+  const vc = r.top_vector_loop_callees.map((c) => `${c.name}:${c.count}`).join(",") || "none";
+  const sc = r.top_scalar_loop_callees.map((c) => `${c.name}:${c.count}`).join(",") || "none";
   console.log(
-    `SIMD_AUDIT ${r.module} bytes=${r.bytes} v128_ld=${r.v128_load} v128_st=${r.v128_store} i8x16=${r.i8x16_ops} i16x8=${r.i16x8_ops} i32x4=${r.i32x4_ops} ext_lane=${r.extract_lane} rep_lane=${r.replace_lane} shuf=${r.shuffle_swizzle} calls_in_loops=${r.calls_in_loops} lget=${r.local_get} lset=${r.local_set} ops=${r.total_ops}`
+    `SIMD_AUDIT ${r.module} bytes=${r.bytes} v128_ld=${r.v128_load} v128_st=${r.v128_store} i16x8=${r.i16x8_ops} i32x4=${r.i32x4_ops} vec_calls=${r.calls_in_vector_loops} scalar_calls=${r.calls_in_scalar_or_preflight_loops} lget=${r.local_get} lset=${r.local_set} ops=${r.total_ops} top_vec=[${vc}] top_scalar=[${sc}]`
   );
+}
+if (microBench256) {
+  console.log(`SIMD_BENCH_256 ${JSON.stringify(microBench256)}`);
 }

@@ -90,7 +90,7 @@ node "${SCRIPT_DIR}/fastmem-runtime/guestva_inline_emitter.mjs" "$OUT/e2e-simd-m
   --max-span-pages=16 --emit-page-slice --emit-write-probe-import --counters \
   --backing-min-pages 46 --backing-max-pages 32768 \
   --out-d "$OUT/e2e-up64-simd.wasm" --report "$OUT/emit-report-up64-simd.json"
-node "${SCRIPT_DIR}/guestva-llvm/audit_simd_loop_codegen.mjs" \
+node "${SCRIPT_DIR}/guestva-llvm/audit_simd_loop_codegen.mjs" --bench \
   "$OUT/e2e-up64.wasm" "$OUT/e2e-up64-simd.wasm" "$OUT/wine_kpf1/wine-kpf1-core-up64.wasm" \
   --out "$OUT/simd-loop-codegen-audit.json"
 

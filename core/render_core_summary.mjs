@@ -61,14 +61,29 @@ lines.push("");
 
 if (simd && Array.isArray(simd.modules)) {
   lines.push("### SIMD Hot-Loop Codegen Audit");
-  lines.push("| Module | Bytes | `v128.ld` | `v128.st` | `i8x16` | `i16x8` | `i32x4` | `ext_lane` | `rep_lane` | `shuf` | `calls_in_loops` | `lget` | `lset` | Total Ops |");
-  lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+  lines.push("| Module | Bytes | `v128.ld` | `v128.st` | `i16x8` | `i32x4` | `vec_calls` | `scalar_calls` | `lget` | `lset` | Total Ops | Top Vector Callees |");
+  lines.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|");
   for (const m of simd.modules) {
+    const vc = m.calls_in_vector_loops ?? 0;
+    const sc = m.calls_in_scalar_or_preflight_loops ?? m.calls_in_loops ?? 0;
+    const topVec = Array.isArray(m.top_vector_loop_callees) && m.top_vector_loop_callees.length
+      ? m.top_vector_loop_callees.slice(0, 3).map((c) => `\`${c.name}:${c.count}\``).join(", ")
+      : "none";
     lines.push(
-      `| \`${m.module}\` | ${m.bytes} | ${m.v128_load} | ${m.v128_store} | ${m.i8x16_ops} | ${m.i16x8_ops} | ${m.i32x4_ops} | ${m.extract_lane} | ${m.replace_lane} | ${m.shuffle_swizzle} | ${m.calls_in_loops} | ${m.local_get} | ${m.local_set} | ${m.total_ops} |`
+      `| \`${m.module}\` | ${m.bytes} | ${m.v128_load} | ${m.v128_store} | ${m.i16x8_ops} | ${m.i32x4_ops} | ${vc} | ${sc} | ${m.local_get} | ${m.local_set} | ${m.total_ops} | ${topVec} |`
     );
   }
   lines.push("");
+  if (simd.microBench256Ms && typeof simd.microBench256Ms === "object") {
+    lines.push("### Micro-Compute 256x256 Median (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)");
+    lines.push("| Module | Metrics (ms) |");
+    lines.push("|---|---|");
+    for (const [mod, metrics] of Object.entries(simd.microBench256Ms)) {
+      const mStr = Object.entries(metrics).map(([k, v]) => `\`${k}=${v}\``).join(", ");
+      lines.push(`| \`${mod}\` | ${mStr} |`);
+    }
+    lines.push("");
+  }
 }
 
 const md = lines.join("\n") + "\n";
