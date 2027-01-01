@@ -4745,7 +4745,9 @@ for (const [profile, wasmPath, isMem64] of [["up64", up64Path, true], ["up32", u
       fx.kwfex_inline_reset_stats();
       fx.kwfex_inline_bind_tlb(fh.tlbRBase, fh.tlbWBase, 1);
       assert.equal(fx.kwfex_z3e_dibdrv_dispatch_batch_v2(FRAG_DESC, 1, 0n), 0);
-      assert.ok(Number(fx.kwfex_inline_stats(8)) <= Math.ceil((FPAGES * 4 + 12) * 1.5), `${profile} frag op74 m=${mat} w=${nw} hits`);
+      const h74 = Number(fx.kwfex_inline_stats(8));
+      const b74 = Math.ceil((FPAGES * 4 + 12) * 1.5);
+      assert.ok(h74 <= b74, `${profile} frag op74 m=${mat} w=${nw} hits=${h74} > ${b74}`);
       diffChecks++;
     }
     for (const mode of [0, 1, 2, 5, 6]) {

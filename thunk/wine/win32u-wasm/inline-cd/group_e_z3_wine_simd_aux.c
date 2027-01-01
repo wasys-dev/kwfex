@@ -7151,15 +7151,17 @@ static inline v128_t nv12_avg_2x2_ch_i32x4(v128_t c0, v128_t c1, v128_t c2, v128
 
 __attribute__((noinline))
 static uint32_t nv12_uv_pair_scalar(
-    gva_span_cache_t *s_sc, uint64_t r0, uint64_t r1, int32_t px_x, int32_t mat) {
+    gva_span_cache_t *s0_sc, gva_span_cache_t *s1_sc,
+    uint64_t r0, uint64_t r1, int32_t px_x, int32_t mat) {
   uint32_t rs = 0u, gs = 0u, bs = 0u;
   #pragma clang loop vectorize(disable) unroll(disable)
   for (int32_t dy = 0; dy < 2; ++dy) {
+    gva_span_cache_t *sc = dy ? s1_sc : s0_sc;
     const uint64_t rv = dy ? r1 : r0;
     #pragma clang loop vectorize(disable) unroll(disable)
     for (int32_t dx = 0; dx < 2; ++dx) {
       uint64_t so = 0;
-      if (gva_sc_read(s_sc, rv + (uint64_t)((px_x + dx) * 4), 4, &so) < 4) return 0u;
+      if (gva_sc_read(sc, rv + (uint64_t)((px_x + dx) * 4), 4, &so) < 4) return 0u;
       const uint32_t p = back_load_u32(so);
       bs += p & 0xffu;
       gs += (p >> 8) & 0xffu;
@@ -7309,7 +7311,7 @@ static int32_t convert_bgra32_to_nv12_bsc(
           continue;
         }
       }
-      const uint32_t uv16 = nv12_uv_pair_scalar(&s0_sc, r0, r1, px_x, matrix_mode);
+      const uint32_t uv16 = nv12_uv_pair_scalar(&s0_sc, &s1_sc, r0, r1, px_x, matrix_mode);
       uint64_t uo0 = 0, uo1 = 0;
       if (gva_sc_write(&uv_sc, ud_row + (uint64_t)(ux * 2), 1, &uo0) < 1) return -1;
       back_store_u8(uo0, (uint8_t)(uv16 & 0xffu));
@@ -7471,7 +7473,7 @@ static int32_t convert_bgra32_to_i420_bsc(
           continue;
         }
       }
-      const uint32_t uv16 = nv12_uv_pair_scalar(&s0_sc, r0, r1, px_x, matrix_mode);
+      const uint32_t uv16 = nv12_uv_pair_scalar(&s0_sc, &s1_sc, r0, r1, px_x, matrix_mode);
       uint64_t uo = 0, vo = 0;
       if (gva_sc_write(&u_sc, ud_row + (uint64_t)ux, 1, &uo) < 1) return -1;
       back_store_u8(uo, (uint8_t)(uv16 & 0xffu));
