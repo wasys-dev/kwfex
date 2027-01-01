@@ -113,7 +113,9 @@ enum kwfex_dibdrv_op_id_v2 {
   KWFEX_DIBDRV_OP_EXT_UNSHARP_MASK_32    = 68, /* unsharp_mask_32_bsc: v128 3x3 Unsharp Mask BGRA32, 3-row ring, aux[0]=amount_q8(0..1024), aux[1]=threshold(0..255) */
   KWFEX_DIBDRV_OP_EXT_CONVERT_32_TO_1_MONO = 69, /* convert_32_to_1_mono_bsc: v128 8-px i8x16.bitmask BGRA32->1bpp MSB-first, aux[0]=mode(0=thr,1=Bayer4x4), aux[1]=threshold */
   KWFEX_DIBDRV_OP_EXT_CONVERT_32_TO_8_PAL  = 70, /* convert_32_to_8_pal_bsc: v128 16-px BGRA32->8bpp 6x6x6 RGB cube palette, aux[0]=dither(0=nearest,1=Bayer2x2) */
-  KWFEX_DIBDRV_OP_EXT_MORPH_ERODE_DILATE_32 = 71 /* morph_erode_dilate_32_bsc: v128 3x3 bytewise u8x16.min/max erode/dilate BGRA32, aux[0]=mode(0=erode,1=dilate) */
+  KWFEX_DIBDRV_OP_EXT_MORPH_ERODE_DILATE_32 = 71, /* morph_erode_dilate_32_bsc: v128 3x3 bytewise u8x16.min/max erode/dilate BGRA32, aux[0]=mode(0=erode,1=dilate) */
+  KWFEX_DIBDRV_OP_EXT_CHROMA_KEY_32        = 72, /* chroma_key_blend_32_bsc: v128 4-px Manhattan RGB tolerance chroma-key SRC_OVER, ca=key_rgb, aux[0..1]=tol_lo,tol_hi */
+  KWFEX_DIBDRV_OP_EXT_BGRA32_TO_NV12       = 73  /* convert_bgra32_to_nv12_bsc: v128 BGRA32->2-plane NV12 (dst=Y, mask=UV, m_str=uv_str), aux[0]=matrix(0:601,1:709) */
 };
 
 /* Wasm-internal command-stream batch entrypoint (101st export in multi_z3e_v128). */

@@ -2287,6 +2287,92 @@ int main(void) {
       }
     }
   }
+  else if (req.variant == 63u && req.num_rects == 1u) {
+    /* Exact Manhattan RGB tolerance chroma-key SRC_OVER oracle
+     * (matching chroma_key_blend_32_bsc / op 72):
+     *   dst.red_mask=key_rgb, offset_x=tol_lo, offset_y=tol_hi. */
+    const int w = req.dst.width, h = req.dst.height;
+    const uint32_t key = req.dst.red_mask;
+    const int32_t tol_lo = req.offset_x, tol_hi = req.offset_y;
+    if (w <= 0 || h <= 0 || tol_lo < 0 || tol_hi < tol_lo || tol_hi > 765) {
+      rc = 1u;
+    } else {
+      const int32_t span = tol_hi - tol_lo;
+      const int32_t scale_q8 = (span > 0) ? (int32_t)((255u * 256u + ((uint32_t)span >> 1)) / (uint32_t)span) : 0;
+      const int32_t kb = (int32_t)(key & 0xffu);
+      const int32_t kg = (int32_t)((key >> 8) & 0xffu);
+      const int32_t kr = (int32_t)((key >> 16) & 0xffu);
+      for (int y = 0; y < h; ++y) {
+        uint32_t *d32 = (uint32_t *)(dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride);
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t dp = d32[x], sp = s32[x];
+          const int32_t sb = (int32_t)(sp & 0xffu), sg = (int32_t)((sp >> 8) & 0xffu), sr = (int32_t)((sp >> 16) & 0xffu);
+          const int32_t db = sb - kb, dg = sg - kg, dr = sr - kr;
+          const int32_t dist = (db < 0 ? -db : db) + (dg < 0 ? -dg : dg) + (dr < 0 ? -dr : dr);
+          uint32_t a = 0u;
+          if (dist >= tol_hi) { a = 255u; }
+          else if (dist > tol_lo) {
+            a = (uint32_t)(((dist - tol_lo) * scale_q8) >> 8);
+            if (a > 255u) { a = 255u; }
+          }
+          const uint32_t ia = 255u - a;
+          const uint32_t ob = ((uint32_t)sb * a + (dp & 0xffu) * ia + 127u) / 255u;
+          const uint32_t og = ((uint32_t)sg * a + ((dp >> 8) & 0xffu) * ia + 127u) / 255u;
+          const uint32_t or_ = ((uint32_t)sr * a + ((dp >> 16) & 0xffu) * ia + 127u) / 255u;
+          const uint32_t oa = (255u * a + ((dp >> 24) & 0xffu) * ia + 127u) / 255u;
+          d32[x] = ob | (og << 8) | (or_ << 16) | (oa << 24);
+        }
+      }
+    }
+  }
+  else if (req.variant == 64u && req.num_rects == 1u) {
+    /* Exact BGRA32 -> 2-plane NV12 oracle (matching convert_bgra32_to_nv12_bsc / op 73):
+     *   offset_x=matrix(0=BT.601, 1=BT.709), dst_buf holds Y[h*y_stride] || UV[(h/2)*uv_stride],
+     *   dst.red_mask=uv_stride (unsigned), dst.green_mask=uv_base_offset. */
+    const int w = req.dst.width, h = req.dst.height;
+    const int mat = req.offset_x;
+    const int32_t uv_str = (int32_t)req.dst.red_mask;
+    const uint32_t uv_base = req.dst.green_mask;
+    if (w <= 0 || h <= 0 || (w & 1) != 0 || (h & 1) != 0 || (mat != 0 && mat != 1)) {
+      rc = 1u;
+    } else {
+      for (int y = 0; y < h; ++y) {
+        const uint32_t *s32 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)y * req.src.stride);
+        uint8_t *dy = dst_buf + dst_row0 + (ptrdiff_t)y * req.dst.stride;
+        for (int x = 0; x < w; ++x) {
+          const uint32_t p = s32[x];
+          const int32_t b = (int32_t)(p & 0xffu), g = (int32_t)((p >> 8) & 0xffu), r = (int32_t)((p >> 16) & 0xffu);
+          int32_t luma = mat ? (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16)
+                             : (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+          if (luma < 0) { luma = 0; } if (luma > 255) { luma = 255; }
+          dy[x] = (uint8_t)luma;
+        }
+      }
+      for (int uy = 0; uy < (h >> 1); ++uy) {
+        const uint32_t *r0 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)(uy * 2) * req.src.stride);
+        const uint32_t *r1 = (const uint32_t *)(src_buf + src_row0 + (ptrdiff_t)(uy * 2 + 1) * req.src.stride);
+        uint8_t *duv = dst_buf + uv_base + (ptrdiff_t)uy * uv_str;
+        for (int ux = 0; ux < (w >> 1); ++ux) {
+          const int x = ux * 2;
+          const uint32_t ps[4] = { r0[x], r0[x + 1], r1[x], r1[x + 1] };
+          uint32_t bs = 0, gs = 0, rs = 0;
+          for (int k = 0; k < 4; ++k) {
+            bs += ps[k] & 0xffu; gs += (ps[k] >> 8) & 0xffu; rs += (ps[k] >> 16) & 0xffu;
+          }
+          const int32_t b = (int32_t)((bs + 2u) >> 2), g = (int32_t)((gs + 2u) >> 2), r = (int32_t)((rs + 2u) >> 2);
+          int32_t u = mat ? (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128)
+                          : (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+          int32_t v = mat ? (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128)
+                          : (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+          if (u < 0) { u = 0; } if (u > 255) { u = 255; }
+          if (v < 0) { v = 0; } if (v > 255) { v = 255; }
+          duv[x] = (uint8_t)u;
+          duv[x + 1] = (uint8_t)v;
+        }
+      }
+    }
+  }
   else rc = 1u;
 
   if (fwrite(&rc, 4, 1, stdout) != 1) return 9;
