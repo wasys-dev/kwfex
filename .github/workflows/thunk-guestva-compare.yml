@@ -520,16 +520,16 @@ jobs:
             .h3CenturyUiEvidence.protonDibdrvDiff.checks == 625 and
             .h3CenturyUiEvidence.protonDibdrvDiff.imports == 0
           ' "$RUNNER_TEMP/guestva-compare-report/report.json"
-          jq -e '
+          if ! jq -e '
             .z2WineMultiOp.liveLinuxIntegration == true and
             .z2WineMultiOp.artifactId == "18374956989" and
             .z2WineMultiOp.operationCount == 25 and
             .z2WineMultiOp.parityCases == 50 and
-            .z2WineMultiOp.producerSchema == "z2.abi10.live_wine_multiop.summary.v6" and
-            .z2WineMultiOp.hostOverhead.totalLayoutChecks == 1 and
-            .z2WineMultiOp.hostOverhead.totalLayoutCached == 3773 and
-            .z2WineMultiOp.hostOverhead.startup.stagePtrLookups == 1 and
-            .z2WineMultiOp.hostOverhead.probe.stagePtrLookups == 0 and
+            .z2MultiOpPhaseAttribution.producerSchema == "z2.abi10.live_wine_multiop.summary.v6" and
+            .z2MultiOpPhaseAttribution.hostOverhead.totalLayoutChecks == 1 and
+            .z2MultiOpPhaseAttribution.hostOverhead.totalLayoutCached == 3773 and
+            .z2MultiOpPhaseAttribution.hostOverhead.startup.stagePtrLookups == 1 and
+            .z2MultiOpPhaseAttribution.hostOverhead.probe.stagePtrLookups == 0 and
             .z2WineMultiOpReference.artifactId == "18370169450" and
             .z2WineMultiOpIntermediate.artifactId == "18372567123" and
             .z2SmallRectRegression.schema == "c3.z2-small-rect-regression.v1" and
@@ -593,8 +593,69 @@ jobs:
             .fiveWayAttributionMatrix.liveTimingC1Provenance.newerC1I16x8NarrowingRevisionsNotRepresented == ["bdde9f0b", "3e408b43", "d579c81f"] and
             .matchedStageCostAblation.structuralAblation.rowCoalescing.liveLinuxIntegration == false and
             .matchedStageCostAblation.structuralAblation.packedChannelSimd.h3ManualSimd.liveLinuxIntegration == false
-          ' "$RUNNER_TEMP/guestva-compare-report/report.json"
-          jq -e '
+          ' "$RUNNER_TEMP/guestva-compare-report/report.json"; then
+            echo '::error::GuestVA assertion block 4 failed; report subobjects follow.'
+            jq -c '{
+              z2WineMultiOp: {
+                liveLinuxIntegration: .z2WineMultiOp.liveLinuxIntegration,
+                artifactId: .z2WineMultiOp.artifactId,
+                operationCount: .z2WineMultiOp.operationCount,
+                parityCases: .z2WineMultiOp.parityCases,
+                producerSchema: .z2WineMultiOp.producerSchema,
+                hostOverhead: .z2WineMultiOp.hostOverhead
+              },
+              z2MultiOpPhaseAttribution: {
+                producerSchema: .z2MultiOpPhaseAttribution.producerSchema,
+                hostOverhead: .z2MultiOpPhaseAttribution.hostOverhead
+              },
+              z2WineMultiOpReference: { artifactId: .z2WineMultiOpReference.artifactId },
+              z2WineMultiOpIntermediate: { artifactId: .z2WineMultiOpIntermediate.artifactId },
+              z2SmallRectRegression: {
+                schema: .z2SmallRectRegression.schema,
+                liveLinuxIntegration: .z2SmallRectRegression.liveLinuxIntegration,
+                sharedOperationCount: .z2SmallRectRegression.sharedOperationCount,
+                currentOperationCount: .z2SmallRectRegression.currentOperationCount,
+                comparisonOperationCount: .z2SmallRectRegression.comparisonOperationCount,
+                outputDigestMatchesAcrossSnapshotsCount: .z2SmallRectRegression.outputDigestMatchesAcrossSnapshotsCount,
+                priorSlowerOperationCount: .z2SmallRectRegression.priorSlowerOperationCount,
+                priorSlowerOperations: .z2SmallRectRegression.priorSlowerOperations,
+                currentSlowerOperationCount: .z2SmallRectRegression.currentSlowerOperationCount,
+                currentOnlyOperationCount: .z2SmallRectRegression.currentOnlyOperationCount,
+                currentOnlySlowerOperationCount: .z2SmallRectRegression.currentOnlySlowerOperationCount,
+                currentOnlySlowerOperations: .z2SmallRectRegression.currentOnlySlowerOperations,
+                crossRunPoolingAllowed: .z2SmallRectRegression.crossRunPoolingAllowed
+              },
+              z2SmallRectLatestRegression: {
+                liveLinuxIntegration: .z2SmallRectLatestRegression.liveLinuxIntegration,
+                sharedOperationCount: .z2SmallRectLatestRegression.sharedOperationCount,
+                comparisonOperationCount: .z2SmallRectLatestRegression.comparisonOperationCount,
+                snapshots: .z2SmallRectLatestRegression.snapshots,
+                crossRunPoolingAllowed: .z2SmallRectLatestRegression.crossRunPoolingAllowed
+              },
+              matchedStageCostAblation: {
+                schema: .matchedStageCostAblation.schema,
+                provenance: .matchedStageCostAblation.provenance,
+                stageWindows: {
+                  repeatedProbe: .matchedStageCostAblation.stageWindows.repeatedProbe,
+                  peSmoke: .matchedStageCostAblation.stageWindows.peSmoke
+                },
+                counterWindows: { fairWineRepeat: .matchedStageCostAblation.counterWindows.fairWineRepeat },
+                structuralAblation: .matchedStageCostAblation.structuralAblation
+              },
+              fiveWayAttributionMatrix: {
+                rows: [.fiveWayAttributionMatrix.rows[] | { id, evidenceClass, liveLinuxIntegration, liveM1Status }],
+                crossScopeRatiosAllowed: .fiveWayAttributionMatrix.crossScopeRatiosAllowed,
+                liveTimingC1Provenance: .fiveWayAttributionMatrix.liveTimingC1Provenance
+              },
+              h3DibdrvStageAttribution: {
+                artifactId: .h3DibdrvStageAttribution.artifactId,
+                liveLinuxIntegration: .h3DibdrvStageAttribution.liveLinuxIntegration,
+                fastMemStructuralBaseline: .h3DibdrvStageAttribution.fastMemStructuralBaseline
+              }
+            }' "$RUNNER_TEMP/guestva-compare-report/report.json"
+            exit 1
+          fi
+          if ! jq -e '
             .z2LiveWine.hostOverhead.status == "observed" and
             .z2LiveWine.hostOverhead.counterWindow == "repeat_ab host aggregate, 136 calls across both sizes including warmups; not a per-size QPC join" and
             (.z2LiveWine.hostOverhead.arms | keys) == ["c", "d0", "e_auto", "e_auto_simd", "z3e", "z3e_v128", "z3e_wp"] and
@@ -605,7 +666,16 @@ jobs:
               (.stagePtrCached | type) == "number" and
               .layoutChecksPerformed >= 0 and .layoutChecksCached >= 0 and
               .stagePtrLookups >= 0 and .stagePtrCached >= 0)
-          ' "$RUNNER_TEMP/guestva-compare-report/report.json"
+          ' "$RUNNER_TEMP/guestva-compare-report/report.json"; then
+            echo '::error::GuestVA host-overhead assertion block 5 failed; status, window, sorted arm keys, and counters follow.'
+            jq -c '{
+              status: .z2LiveWine.hostOverhead.status,
+              counterWindow: .z2LiveWine.hostOverhead.counterWindow,
+              armKeys: (.z2LiveWine.hostOverhead.arms | keys),
+              arms: .z2LiveWine.hostOverhead.arms
+            }' "$RUNNER_TEMP/guestva-compare-report/report.json"
+            exit 1
+          fi
           jq -r '
             "# GuestVA comparison",
             "",
