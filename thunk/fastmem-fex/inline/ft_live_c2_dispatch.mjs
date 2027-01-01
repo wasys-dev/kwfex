@@ -48,6 +48,7 @@ export const KWFEX_FT_OP = Object.freeze({
   CHANGE_CHARMAP: 21,
   LOAD_SFNT_TABLE: 22,
   SFNT_TABLE_INFO: 23,
+  SFNT_NAME: 24,
 });
 
 export function parseKft1Request(buf) {
@@ -61,7 +62,7 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 23) {
+  if (op < 1 || op > 24) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   if (op === KWFEX_FT_OP.GET_KERNING && dv.getUint32(20, true) !== 0) {
@@ -94,6 +95,9 @@ export function parseKft1Request(buf) {
   }
   if (op === KWFEX_FT_OP.SFNT_TABLE_INFO && (dv.getUint32(12, true) > 1 || dv.getUint32(20, true) !== 0)) {
     return { ok: false, preAccept: true, code: 1, reason: "invalid_sfnt_info" };
+  }
+  if (op === KWFEX_FT_OP.SFNT_NAME && (dv.getUint32(12, true) > 1 || dv.getUint32(20, true) !== 0)) {
+    return { ok: false, preAccept: true, code: 1, reason: "invalid_sfnt_name" };
   }
   return {
     ok: true,
@@ -249,6 +253,11 @@ export function createFtLiveDispatch(exports) {
           /* pixelSize is count_only; charCode is the directory index. The
            * result is a pair of little-endian u64 values: tag and length. */
           rc = exports.m2r_sfnt_table_info(p.faceHandle, p.charCode, p.pixelSize, p.outHandleVa);
+          break;
+        case KWFEX_FT_OP.SFNT_NAME:
+          /* The result has a 16-byte header followed by the raw name bytes.
+           * count_only returns the header with only name_count populated. */
+          rc = exports.m2r_sfnt_name(p.faceHandle, p.charCode, p.pixelSize, p.outHandleVa);
           break;
       }
       if (rc < 0) stats.postAcceptFaults++;

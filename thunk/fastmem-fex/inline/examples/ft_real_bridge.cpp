@@ -22,6 +22,7 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_ERRORS_H
+#include FT_SFNT_NAMES_H
 #include FT_TRUETYPE_TABLES_H
 #include FT_SYSTEM_H
 #include FT_MODULE_H
@@ -173,9 +174,9 @@ struct ft_face_call_guard {
 static uint64_t g_pending_generation;
 /* Set_Pixel_Sizes, Load_Char, Render_Glyph, Get_Char_Index, Load_Glyph,
  * Get_Kerning, Set_Char_Size, Set_Transform, Charmap_Page, Change_Charmap,
- * Sfnt_Table, Sfnt_Table_Info.
+ * Sfnt_Table, Sfnt_Table_Info, Sfnt_Name.
  * Keep the first three counters stable for existing consumers. */
-static uint32_t g_pub_ft_calls[12];
+static uint32_t g_pub_ft_calls[13];
 static inline void forget_size(ft_priv_face_wrap_t *fw) {
   fw->set_size_valid = false;
   fw->set_size_identity = nullptr;
@@ -248,7 +249,7 @@ static inline FT_Error pub_render(FT_GlyphSlot slot) {
   return FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
 }
 extern "C" uint32_t m2r_glyph_call_count(uint32_t kind) {
-  return kind < 12u ? g_pub_ft_calls[kind] : 0u;
+  return kind < 13u ? g_pub_ft_calls[kind] : 0u;
 }
 /* Call after restoring or rebuilding a forked instance, before dispatching
  * requests. Size identities are private to the old instance as well. A
@@ -1102,6 +1103,54 @@ extern "C" int32_t m2r_sfnt_table_info(
   if (rc != 0) return rc;
   if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
   ++g_pub_ft_calls[11]; /* Count successful requests only. */
+  return 0;
+}
+
+/* Return one SFNT name as a 16-byte header followed by its raw string, or
+ * just the header with the name count when count_only is set. */
+extern "C" int32_t m2r_sfnt_name(
+    uint64_t face_handle, uint32_t index, uint32_t count_only, uint64_t out_va) {
+  static_assert(sizeof(FT_UShort) == 2u && sizeof(FT_UInt) == 4u, "SFNT name field sizes required");
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
+  ensure_init();
+  ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
+      kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
+  if (!fw || !fw->face || count_only > 1u || !result_outside_arenas(out_va, 16u))
+    return -KWFEX_GVA_ST_PROT;
+  const uint64_t generation = g_pending_generation;
+  const FT_UInt count = FT_Get_Sfnt_Name_Count(fw->face);
+  FT_SfntName name = {};
+  if (!count_only) {
+    const FT_Error error = FT_Get_Sfnt_Name(fw->face, static_cast<FT_UInt>(index), &name);
+    if (error) return static_cast<int32_t>(error);
+    if (name.string_len > 65535u || (name.string_len && !name.string)) return -KWFEX_GVA_ST_OVERFLOW;
+  }
+  const uint32_t string_len = count_only ? 0u : static_cast<uint32_t>(name.string_len);
+  const uint32_t total = 16u + string_len;
+  if (generation != g_pending_generation || !result_outside_arenas(out_va, total))
+    return -KWFEX_GVA_ST_PROT;
+  int32_t rc = kwfex_raw_preflight_write_span(out_va, total);
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+
+  uint8_t *record = static_cast<uint8_t *>(kwfex_ft_priv_alloc(total));
+  if (!record) return -KWFEX_GVA_ST_OVERFLOW;
+  const uint16_t ids[4] = {name.platform_id, name.encoding_id, name.language_id, name.name_id};
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    record[i * 2u] = static_cast<uint8_t>(ids[i]);
+    record[i * 2u + 1u] = static_cast<uint8_t>(ids[i] >> 8u);
+  }
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    record[8u + i] = static_cast<uint8_t>(string_len >> (i * 8u));
+    record[12u + i] = static_cast<uint8_t>(static_cast<uint32_t>(count) >> (i * 8u));
+  }
+  for (uint32_t i = 0u; i < string_len; ++i) record[16u + i] = name.string[i];
+  rc = kwfex_tg_write_struct_checked(out_va, record, static_cast<int32_t>(total));
+  kwfex_ft_priv_free(record);
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  ++g_pub_ft_calls[12]; /* Count successful requests only. */
   return 0;
 }
 

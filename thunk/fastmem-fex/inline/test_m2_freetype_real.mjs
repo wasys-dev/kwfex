@@ -2064,6 +2064,82 @@ if (w64Path) {
        Buffer.from(readFn(freshArena, 65536)).equals(beforeBadChange) && checkMaps() &&
        calls().every((n, i) => n === beforeBadChangeCalls[i]),
       "wasm64 SFNT info faults leave both pages, face and glyph unchanged");
+
+    /* Parse the source name table, preserving each record's original bytes.
+     * FreeType's name strings are not NUL terminated or transcoded. */
+    const nameTable = tables.get(0x6e616d65);
+    ok(nameTable && nameTable.length >= 6, "wasm64 source font has an SFNT name table");
+    const nameBase = nameTable.offset, nameCount = fontBytes.readUInt16BE(nameBase + 2);
+    const stringBase = fontBytes.readUInt16BE(nameBase + 4);
+    ok(nameCount > 0 && 6 + nameCount * 12 <= nameTable.length && stringBase <= nameTable.length,
+      "wasm64 source name directory is in bounds");
+    const names = [];
+    for (let i = 0; i < nameCount; i++) {
+      const at = nameBase + 6 + i * 12;
+      const platform = fontBytes.readUInt16BE(at), encoding = fontBytes.readUInt16BE(at + 2);
+      const language = fontBytes.readUInt16BE(at + 4), id = fontBytes.readUInt16BE(at + 6);
+      const length = fontBytes.readUInt16BE(at + 8), offset = fontBytes.readUInt16BE(at + 10);
+      ok(stringBase + offset + length <= nameTable.length, "wasm64 source name bytes are in bounds");
+      names.push({ platform, encoding, language, id, bytes: fontBytes.subarray(nameBase + stringBase + offset,
+        nameBase + stringBase + offset + length) });
+    }
+    const unicodeName = names.findIndex(n => n.platform === 3 && (n.encoding === 1 || n.encoding === 10) &&
+      n.language === 0x409 && n.id === 1 && n.bytes.length > 4 && n.bytes.length % 2 === 0);
+    ok(unicodeName >= 0, "wasm64 source has a UTF-16BE English family name");
+    const nameScratch = 0x80_a840_0000n, nameOut = nameScratch + 1n;
+    mapRange(nameScratch, 73728); /* 16-byte header plus the maximum 65535-byte string. */
+    const nameReq = (index, countOnly, out, flags = 0) => {
+      const req = Buffer.alloc(KWFEX_FT_REQ_BYTES);
+      req.writeUInt32LE(KWFEX_FT_REQ_MAGIC, 0); req.writeUInt32LE(KWFEX_FT_REQ_VER, 4);
+      req.writeUInt32LE(KWFEX_FT_OP.SFNT_NAME, 8); req.writeUInt32LE(countOnly, 12);
+      req.writeUInt32LE(index, 16); req.writeUInt32LE(flags, 20);
+      req.writeBigUInt64LE(freshH, 40); req.writeBigUInt64LE(out, 80);
+      return req;
+    };
+    const nameCalls = () => w64Ex.m2r_glyph_call_count(12), beforeNames = nameCalls();
+    const getName = (index, countOnly, out, bytes) => {
+      writeFn(out, Buffer.alloc(17 + bytes, 0xa5));
+      const before = nameCalls(), result = pageDispatch.dispatch(nameReq(index, countOnly, out));
+      ok(result.accepted && result.status === 0 && nameCalls() === before + 1, "wasm64 SFNT name succeeds and counts once");
+      const reply = Buffer.from(readFn(out, 17 + bytes));
+      ok(reply[16 + bytes] === 0xa5, "wasm64 SFNT name has no trailing NUL");
+      return reply;
+    };
+    const nameCountReply = getName(0, 1, nameOut, 0);
+    ok(nameCountReply.subarray(0, 12).every(b => b === 0) && nameCountReply.readUInt32LE(12) === nameCount,
+      "wasm64 SFNT name count matches the directory");
+    const checkName = (reply, name) => {
+      ok(reply.readUInt16LE(0) === name.platform && reply.readUInt16LE(2) === name.encoding &&
+         reply.readUInt16LE(4) === name.language && reply.readUInt16LE(6) === name.id &&
+         reply.readUInt32LE(8) === name.bytes.length && reply.readUInt32LE(12) === nameCount &&
+         reply.subarray(16, 16 + name.bytes.length).equals(name.bytes),
+        "wasm64 SFNT name fields and raw bytes match the font");
+    };
+    for (let i = 0; i < nameCount; i++) checkName(getName(i, 0, nameOut, names[i].bytes.length), names[i]);
+    const utfName = names[unicodeName];
+    const utfReply = getName(unicodeName, 0, nameScratch + 4096n - 20n, utfName.bytes.length);
+    checkName(utfReply, utfName);
+    ok(Buffer.from(utfReply.subarray(16, 16 + utfName.bytes.length)).swap16().toString("utf16le") === oracle.family_name &&
+       nameCalls() === beforeNames + nameCount + 2,
+      "wasm64 UTF-16BE family bytes decode correctly and successful names are counted");
+    const nameCross = nameScratch + 4096n - 20n, nameSentinel = Buffer.alloc(16 + utfName.bytes.length, 0x5a);
+    writeFn(nameCross, nameSentinel);
+    const beforeNameFaults = nameCalls(), nameWrites = w64Writes;
+    for (const req of [nameReq(0, 2, nameOut), nameReq(0, 0, nameOut, 1)]) {
+      const result = pageDispatch.dispatch(req);
+      ok(!result.accepted && result.status === 1, "wasm64 SFNT name rejects reserved fields");
+    }
+    const badName = pageDispatch.dispatch(nameReq(nameCount, 0, nameOut));
+    const aliasedName = pageDispatch.dispatch(nameReq(0, 1, freshFace));
+    roPages.add(nameScratch + 4096n);
+    const protectedName = pageDispatch.dispatch(nameReq(unicodeName, 0, nameCross));
+    roPages.delete(nameScratch + 4096n);
+    ok(badName.accepted && badName.status !== 0 && aliasedName.accepted && aliasedName.status < 0 &&
+       protectedName.accepted && protectedName.status === -5 && nameCalls() === beforeNameFaults && w64Writes === nameWrites &&
+       Buffer.from(readFn(nameCross, nameSentinel.length)).equals(nameSentinel) &&
+       Buffer.from(readFn(freshArena, 65536)).equals(beforeBadChange) && checkMaps() &&
+       calls().every((n, i) => n === beforeBadChangeCalls[i]),
+      "wasm64 SFNT name faults preserve both pages, face and pending glyph");
     const beforePostChangeRender = calls();
     ok(dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CURRENT_SLOT, nativeA.glyph_index)).status === 0 &&
        calls().every((n, i) => n - beforePostChangeRender[i] === [0, 0, 1, 0, 0, 0][i]),
