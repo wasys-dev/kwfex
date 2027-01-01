@@ -3360,8 +3360,18 @@ function parseZ2GeLiveVtableM1(root) {
 	};
 }
 
-function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
-	const withC1 = pinnedArtifact === Z2_LIVE_VTABLE_M1_C1;
+function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1, { directional = false } = {}) {
+	const withC1 = directional || pinnedArtifact === Z2_LIVE_VTABLE_M1_C1;
+	if (directional && (!/^\d+$/.test(pinnedArtifact?.runId ?? "") || !/^\d+$/.test(pinnedArtifact?.jobId ?? "") ||
+		!/^\d+$/.test(pinnedArtifact?.artifactId ?? "") || !/^[0-9a-f]{40}$/.test(pinnedArtifact?.commit ?? "") ||
+		!shaPattern.test(pinnedArtifact?.artifactSha256 ?? "") || pinnedArtifact.artifactId === Z2_LIVE_VTABLE_M1_C1.artifactId ||
+		pinnedArtifact.artifactSha256 === Z2_LIVE_VTABLE_M1_C1.artifactSha256 || pinnedArtifact.commit === Z2_LIVE_VTABLE_M1_C1.commit ||
+		!/^\d+$/.test(pinnedArtifact.directionalSource?.runId ?? "") || !pinnedArtifact.directionalSource?.artifact ||
+		!/^[0-9a-f]{40}$/.test(pinnedArtifact.directionalSource?.mergeRef ?? "") ||
+		!shaPattern.test(pinnedArtifact.directionalSource?.sha256 ?? "") ||
+		pinnedArtifact.directionalSource.sha256 === "34f6a5740a171a90405347802550aaae534b8a01f4ec4f8a26b59fe6216cdf71")) {
+		throw new Error("Z2 M1 directional comparison requires a distinct artifact and write-probe source pin");
+	}
 	const summary = parseJson(findUniqueArtifactFile(root, "live-wine-vtable-m1-summary.json", "Z2 live M1 vtable"));
 	const bannerPath = findUniqueArtifactFile(root, "summary-banner.txt", "Z2 live M1 vtable");
 	const bannerLines = readText(bannerPath).split(/\r?\n/).filter((line) => line.startsWith("Z2_LIVE_WINE_VTABLE_M1=PASS"));
@@ -3381,7 +3391,7 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 	for (const [key, expected] of Object.entries(expectedSummary)) {
 		if (summary[key] !== expected) throw new Error("Z2 M1 summary " + key + " mismatch: actual=" + JSON.stringify(summary[key]) + " expected=" + JSON.stringify(expected));
 	}
-	if (!pinnedArtifact || pinnedArtifact.artifactId !== (withC1 ? "18389014362" : "18382108195") ||
+	if (!pinnedArtifact || (!directional && pinnedArtifact.artifactId !== (withC1 ? "18389014362" : "18382108195")) ||
 		!summary.armModuleSha256 || (summary.armModuleSha256.v_m1_vtable != null && !shaPattern.test(summary.armModuleSha256.v_m1_vtable)) ||
 		summary.armModuleSha256.v_m1_upstream_h3 !== "6edd9b017c1f35712ee735475d1db88f8976d72ca928ad6a5d6da11f0d10f8ab") {
 		throw new Error("Z2 M1 summary lacks the pinned artifact or exact upstream H3 KPF1 module digest");
@@ -3402,6 +3412,7 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 	const expectedKeys = new Set(expectedOperations.flatMap((op) => [op + "/64x64", op + "/256x256"]));
 	const arms = ["v_stock", "v_m1_vtable", "v_m1_upstream_h3"];
 	if (withC1) arms.push("v_m1_upstream_c1");
+	if (directional) arms.push("v_m1_upstream_c1_directional");
 	const resultMaps = {};
 	for (const arm of arms) {
 		const output = readText(findUniqueArtifactFile(root, arm + "-stdout.txt", "Z2 live M1 vtable"));
@@ -3431,8 +3442,9 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 		const manual = resultMaps.v_m1_vtable.get(key);
 		const upstream = resultMaps.v_m1_upstream_h3.get(key);
 		const c1 = withC1 ? resultMaps.v_m1_upstream_c1.get(key) : null;
+		const dir = directional ? resultMaps.v_m1_upstream_c1_directional.get(key) : null;
 		if (stock.dst_sha256 !== manual.dst_sha256 || stock.dst_sha256 !== upstream.dst_sha256 ||
-			(withC1 && stock.dst_sha256 !== c1.dst_sha256)) {
+			(withC1 && stock.dst_sha256 !== c1.dst_sha256) || (directional && stock.dst_sha256 !== dir.dst_sha256)) {
 			throw new Error("Z2 M1 same-case output SHA-256 parity failed for " + key);
 		}
 		return {
@@ -3454,6 +3466,15 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 				upstreamC1Samples: c1.samples,
 				upstreamC1SlowerThanStock: c1.qpc_ms > stock.qpc_ms,
 			} : {}),
+			...(directional ? {
+				directionalQpcMs: dir.qpc_ms,
+				directionalSpeedupVsStock: Number((stock.qpc_ms / dir.qpc_ms).toFixed(2)),
+				directionalSpeedupVsControl: Number((c1.qpc_ms / dir.qpc_ms).toFixed(2)),
+				directionalBatchIqrMs: dir.qpc_batch_iqr_ms,
+				directionalSamples: dir.samples,
+				directionalSlowerThanStock: dir.qpc_ms > stock.qpc_ms,
+				directionalSlowerThanControl: dir.qpc_ms > c1.qpc_ms,
+			} : {}),
 		};
 	});
 	const summaryRows = summary.rows;
@@ -3467,6 +3488,7 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 		const manual = resultMaps.v_m1_vtable.get(row.op + "/" + row.size);
 		const upstream = resultMaps.v_m1_upstream_h3.get(row.op + "/" + row.size);
 		const c1 = withC1 ? resultMaps.v_m1_upstream_c1.get(row.op + "/" + row.size) : null;
+		const dir = directional ? resultMaps.v_m1_upstream_c1_directional.get(row.op + "/" + row.size) : null;
 		if (summaryRow.stock_ms !== row.stockQpcMs || summaryRow.vtable_ms !== row.manualVtableQpcMs ||
 			summaryRow.h3_up_ms !== row.upstreamH3QpcMs ||
 			summaryRow.spd !== row.manualVtableSpeedupVsStock.toFixed(2) + "x" ||
@@ -3476,7 +3498,11 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 			JSON.stringify(summaryRow.samples) !== JSON.stringify(manual.samples) || summaryRow.sha !== row.outputSha256.slice(0, 12) ||
 			(withC1 && (summaryRow.c1_up_ms !== row.upstreamC1QpcMs ||
 				summaryRow.c1_up_spd !== row.upstreamC1SpeedupVsStock.toFixed(2) + "x" ||
-				summaryRow.c1_up_iqr_b !== c1.qpc_batch_iqr_ms))) {
+				summaryRow.c1_up_iqr_b !== c1.qpc_batch_iqr_ms)) ||
+			(directional && (summaryRow.c1_directional_ms !== row.directionalQpcMs ||
+				summaryRow.c1_directional_spd !== row.directionalSpeedupVsStock.toFixed(2) + "x" ||
+				summaryRow.c1_directional_iqr_b !== dir.qpc_batch_iqr_ms ||
+				summaryRow.c1_directional_speedup_vs_control !== row.directionalSpeedupVsControl.toFixed(2) + "x"))) {
 			throw new Error("Z2 M1 summary/raw QPC row mismatch for " + row.op + "/" + row.size + ": " + JSON.stringify(summaryRow));
 		}
 	}
@@ -3525,6 +3551,7 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 	validateGuestCounter(summary.mainGuestCounter, "manual_v128");
 	validateGuestCounter(summary.upstreamH3?.mainGuestCounter, "upstream_h3");
 	let c1Fault = null;
+	let directionalFault = null;
 	if (withC1) {
 		const c1 = summary.upstreamC1;
 		const provenance = c1?.provenance;
@@ -3569,12 +3596,17 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 			["v_m1_vtable", summary.startupStats, summary.peStats, summary.cowStats],
 			["v_m1_upstream_h3", summary.upstreamH3.startupStats, summary.upstreamH3.peStats, summary.upstreamH3.cowStats],
 			["v_m1_upstream_c1", c1.startupStats, c1.peStats, c1.cowStats],
+			...(directional ? [["v_m1_upstream_c1_directional", summary.upstreamC1Directional?.startupStats,
+				summary.upstreamC1Directional?.peStats, summary.upstreamC1Directional?.cowStats]] : []),
 		]) {
 			for (const [suffix, embedded] of [["startup-stats.json", startup], ["stats.json", pe], ["cow-stats.json", cow]]) {
 				const raw = parseJson(findUniqueArtifactFile(root, arm + "-" + suffix, "Z2 M1 " + arm));
 				if (JSON.stringify(raw) !== JSON.stringify(embedded)) throw new Error("Z2 M1 raw stats mismatch: " + arm + "/" + suffix);
 				if (arm === "v_m1_upstream_c1" && (raw.moduleSha256 !== liveSha || raw.wasmFile !== emission.file ||
 					!(raw.hostOverhead?.writeProbeCalls > 0))) throw new Error("Z2 M1 C1 live module or write probe mismatch");
+				if (arm === "v_m1_upstream_c1_directional" && (raw.moduleSha256 !== pinnedArtifact.directionalSource.sha256 ||
+					raw.wasmFile !== emission.file || raw.implementationClass !== "llvm_auto_simd_upstream_primitives_c" ||
+					!(raw.hostOverhead?.writeProbeCalls > 0))) throw new Error("Z2 M1 directional module or write probe mismatch");
 			}
 			const stderr = readText(findUniqueArtifactFile(root, arm + "-stderr.txt", "Z2 M1 " + arm)).trim();
 			if (stderr !== "Z2_VTABLE_M1_GUEST_COUNTERS accepted=1092 stock_x86=0 pre_accept_fb=0 post_accept_err=0") {
@@ -3594,6 +3626,41 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 			}
 		}
 	}
+	if (directional) {
+		const dir = summary.upstreamC1Directional;
+		const source = pinnedArtifact.directionalSource;
+		const manifest = dir?.manifest;
+		const comparison = summary.c1ControlVsDirectional;
+		if (dir?.implementationClass !== "llvm_auto_simd_upstream_primitives_c" || dir.copyImplementation !== "directional_memmove" ||
+			dir.selectedExport !== "kwfex_wine_dib_prim_dispatch_v1" ||
+			summary.armImplementationClass?.v_m1_upstream_c1_directional !== dir.implementationClass ||
+			summary.armModuleSha256?.v_m1_upstream_c1_directional !== source.sha256 ||
+			dir.source?.runId !== source.runId || dir.source?.artifact !== source.artifact ||
+			dir.source?.mergeRef !== source.mergeRef || dir.source?.sha256 !== source.sha256 ||
+			manifest?.schema !== "kwfex.c1.wine-m1-vtable-live.v1" || manifest.c1CheckoutCommit !== source.mergeRef ||
+			manifest.modules?.up64?.sha256 !== source.sha256 || manifest.modules?.up64?.file !== "wine-m1-vtable-auto-simd-up64-wp.wasm" ||
+			manifest.options?.emitWriteProbeImport !== true || manifest.addedImport?.module !== "kwfex_guestva" ||
+			manifest.addedImport?.name !== "check_write" || manifest.addedImport?.kind !== "function" ||
+			!shaPattern.test(summary.armModuleSha256.v_m1_upstream_c1 ?? "") ||
+			summary.armModuleSha256.v_m1_upstream_c1 === source.sha256 ||
+			!comparison || comparison.controlSha256 !== summary.armModuleSha256.v_m1_upstream_c1 ||
+			comparison.directionalSha256 !== source.sha256 || comparison.qpcUnit !== "ms" ||
+			comparison.speedup !== "control_ms / directional_ms" || !Array.isArray(comparison.rows) || comparison.rows.length !== 14) {
+			throw new Error("Z2 M1 directional C1 source, module or comparison provenance mismatch");
+		}
+		validatePe(dir.peStats, "upstream_c1_directional");
+		directionalFault = validateCow(dir.cowStats, dir.orderedMultiRectCow, "upstream_c1_directional");
+		validateGuestCounter(dir.mainGuestCounter, "upstream_c1_directional");
+		const comparisonRows = new Map(comparison.rows.map((r) => [r.op + "/" + r.size, r]));
+		if (comparisonRows.size !== 14) throw new Error("Z2 M1 directional comparison has duplicate rows");
+		for (const row of rows) {
+			const c = comparisonRows.get(row.op + "/" + row.size);
+			if (!c || c.control_ms !== row.upstreamC1QpcMs || c.directional_ms !== row.directionalQpcMs ||
+				c.speedup !== row.directionalSpeedupVsControl.toFixed(2) + "x") {
+				throw new Error("Z2 M1 directional comparison differs from raw QPC: " + row.op + "/" + row.size);
+			}
+		}
+	}
 	const vmHalts = {};
 	for (const arm of arms) {
 		const exit = parseJson(findUniqueArtifactFile(root, arm + "-exit.json", "Z2 live M1 vtable"));
@@ -3610,6 +3677,9 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 		h3_up_fault_rect: "1", h3_up_multi_pf: "1", c1_up_accepted: "1092", c1_up_stock_x86: "0",
 		c1_up_pre_accept_fb: "0", c1_up_post_accept_err: "0", c1_up_fault_rect: "1", c1_up_multi_pf: "1",
 		c1_up_cow_pf: String(c1Fault.pageFaultUnwinds), c1_up_cow_restarts: String(c1Fault.sameRipRestarts), vm_halts: "4/4",
+		...(directional ? { arms: "5/5", vm_halts: "5/5", c1_dir_sha: pinnedArtifact.directionalSource.sha256.slice(0, 12),
+			c1_dir_accepted: "1092", c1_dir_fault_rect: "1", c1_dir_cow_pf: String(directionalFault.pageFaultUnwinds),
+			c1_dir_cow_restarts: String(directionalFault.sameRipRestarts) } : {}),
 	} : {
 		arms: "3/3", cases: "14/14", solid: String(summary.peStats.slotCommits.solid_rects),
 		copy_disjoint: String(summary.peStats.slotCommits.copy_rect_disjoint),
@@ -3631,11 +3701,13 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 	}
 	if (Object.keys(fields).length !== Object.keys(bannerChecks).length) throw new Error("Z2 M1 summary banner has unexpected or missing fields");
 	return {
-		schema: withC1 ? "c3.z2-live-vtable-m1-c1-import.v1" : "c3.z2-live-vtable-m1-import.v1",
+		schema: directional ? "c3.z2-live-vtable-m1-directional-import.v1"
+			: withC1 ? "c3.z2-live-vtable-m1-c1-import.v1" : "c3.z2-live-vtable-m1-import.v1",
 		status: "live_verified_m1",
 		liveLinuxIntegration: true,
 		evidenceClass: "live_abi10_linux",
-		classification: withC1 ? "live_abi10_linux_four_arm_wine11_m1_vtable" : "live_abi10_linux_three_arm_wine11_m1_vtable",
+		classification: directional ? "live_abi10_linux_five_arm_wine11_m1_vtable"
+			: withC1 ? "live_abi10_linux_four_arm_wine11_m1_vtable" : "live_abi10_linux_three_arm_wine11_m1_vtable",
 		arithmeticProvenance: "h3_mem1_bridge_arithmetic",
 		upstreamWineArithmeticLiveStatus: withC1 ? "live_verified_c1_upstream_primitives_c" : "pending_c1_upstream_c1_arm",
 		provenanceDetail: withC1
@@ -3664,7 +3736,8 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 		pixelStagingBytes: summary.peStats.copyAccounting.pixelStagingBytes,
 		metadataCopyBytes: summary.peStats.copyAccounting.metadataCopyBytes,
 		copyAccountingScope: "M1 PE probe aggregate; same producer window as its copy accounting counters",
-		faultHandling: { manualV128: manualFault, upstreamH3: upstreamFault, ...(withC1 ? { upstreamC1: c1Fault } : {}) },
+		faultHandling: { manualV128: manualFault, upstreamH3: upstreamFault, ...(withC1 ? { upstreamC1: c1Fault } : {}),
+			...(directional ? { directionalC1: directionalFault } : {}) },
 		vmHalts: { count: Object.keys(vmHalts).length, expected: arms.length, arms: vmHalts },
 		upstreamC1M1Status: withC1 ? "live_verified_c1_upstream_primitives_c" : "pending_live_c1_wiring",
 		...(withC1 ? {
@@ -3681,6 +3754,17 @@ function parseZ2LiveVtableM1(root, pinnedArtifact = Z2_LIVE_VTABLE_M1) {
 			c1SlowerThanStock: rows.filter((row) => row.upstreamC1SlowerThanStock).map(({ op, size, stockQpcMs, upstreamC1QpcMs }) =>
 				({ op, size, stockQpcMs, upstreamC1QpcMs })),
 			comparisonScope: "Same Wine 11 run, operation and size; C1 versus stock uses 64 timed calls after four warmups. Regressions use unrounded QPC values. No whole-game claim.",
+		} : {}),
+		...(directional ? {
+			directionalProvenance: { source: pinnedArtifact.directionalSource, manifest: summary.upstreamC1Directional.manifest,
+				controlSha256: summary.armModuleSha256.v_m1_upstream_c1, copyImplementation: "directional_memmove",
+				writeProbeCalls: summary.upstreamC1Directional.peStats.hostOverhead.writeProbeCalls,
+				cowWriteProbeCalls: summary.upstreamC1Directional.cowStats.hostOverhead.writeProbeCalls },
+			directionalSlowerThanControl: rows.filter((r) => r.directionalSlowerThanControl)
+				.map(({ op, size, upstreamC1QpcMs, directionalQpcMs }) => ({ op, size, upstreamC1QpcMs, directionalQpcMs })),
+			directionalSlowerThanStock: rows.filter((r) => r.directionalSlowerThanStock)
+				.map(({ op, size, stockQpcMs, directionalQpcMs }) => ({ op, size, stockQpcMs, directionalQpcMs })),
+			directionalComparisonScope: "Same run and operation/size across separate boots; speedup is control QPC / directional QPC. Slowdowns use unrounded QPC.",
 		} : {}),
 		banner: fields,
 	};
