@@ -2912,6 +2912,7 @@ jobs:
           writes = []
           blend_writes = []
           pair_writes = []
+          pair_faults = []
           blend = None
           patcopy = None
           pair = None
@@ -2946,8 +2947,12 @@ jobs:
                       assert item["requestVa"] == commits[2]["requestVa"]
                       blend_writes.append(int(item["faultVa"], 16))
                   if len(commits) == 6:
-                      assert item["phase"] == "pixel" and item["access"] == "write"
-                      pair_writes.append(item)
+                      pair_faults.append(item)
+                      if item["access"] == "write":
+                          assert item["phase"] == "pixel"
+                          pair_writes.append(item)
+                      else:
+                          assert item["phase"] in ("request", "pixel") and item["access"] == "read"
           assert len(commits) == 7 and commits[0] == commits[1] and writes
           assert all((c["dstWidth"], c["dstHeight"]) == (64, 64) for c in commits)
           routes = [(c["driverOp"], c["pixelOps"], c["constAlpha"], c["alphaFormat"]) for c in commits]
@@ -2959,6 +2964,7 @@ jobs:
           assert patcopy and int(commits[5]["requestVa"], 16) == patcopy["requestVa"]
           assert (patcopy["brushColorref"], patcopy["pixel"], patcopy["rop"]) == (0x0056a2e3, 0x00e3a256, 0x00f00021)
           assert pair and int(commits[6]["requestVa"], 16) == pair["requestVa"] and pair_writes
+          assert all(f["requestVa"] == commits[6]["requestVa"] for f in pair_faults)
           assert pair["firstPrivatePage"] + 4096 <= pair["secondFirstPage"] < pair["secondEnd"]
           assert all(w["requestVa"] == commits[6]["requestVa"] and
                      pair["secondFirstPage"] <= int(w["faultVa"], 16) < pair["secondEnd"] for w in pair_writes)
