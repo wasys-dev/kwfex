@@ -15,9 +15,15 @@
     FT_Get_First_Char;
     FT_Get_Next_Char;
     FT_Load_Sfnt_Table;
+    FT_Get_Sfnt_Table;
     FT_Sfnt_Table_Info;
     FT_Get_Sfnt_Name_Count;
     FT_Get_Sfnt_Name;
+    FT_MulDiv;
+    FT_MulFix;
+    FT_Matrix_Multiply;
+    FT_Vector_Length;
+    FT_Vector_Unit;
     FT_Load_Char;
     FT_Load_Glyph;
     FT_Render_Glyph;

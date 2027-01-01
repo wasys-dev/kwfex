@@ -33,7 +33,8 @@ for v in 'MAJOR 2' 'MINOR 13' 'PATCH 3'; do
   fi
 done
 for f in "$config/freetype/config/ftmodule.h" "$config/freetype/config/ftoption.h" \
-         "$mm/contract.h" "$mm/sha256.h" "$here/m2_freetype_exports.map"; do
+         "$mm/contract.h" "$mm/sha256.h" "$here/m2_freetype_exports.map" \
+         "$ft/src/base/ftcalc.c" "$ft/src/base/fttrigon.c"; do
   [[ -f $f ]] || { echo "missing input: $f" >&2; exit 2; }
 done
 
@@ -45,11 +46,21 @@ common=(-O2 -fPIC -shared -DFT2_BUILD_LIBRARY -I "$config" -I "$ft/include" \
 gcc "${common[@]}" \
   "$ft"/src/{base/{ftsystem,ftinit,ftbase,ftdebug},sfnt/sfnt,truetype/truetype,smooth/smooth}.c \
   -o "$out/stock/libfreetype.so.6" -lm
+# Compile only the upstream arithmetic and trigonometry units for the thunk.
+# Section GC and the export map retain the public math functions and their
+# dependencies, without bringing in font objects or rendering code.
+for unit in ftcalc fttrigon; do
+  gcc -O2 -fPIC -DFT2_BUILD_LIBRARY -ffunction-sections -fdata-sections \
+    -I "$config" -I "$ft/include" -c "$ft/src/base/$unit.c" -o "$out/thunk/$unit.o"
+done
 gcc "${common[@]}" -Wall -Wextra -Werror -I "$mm" \
+  -ffunction-sections -fdata-sections -Wl,--gc-sections \
   -DM2_FT_FILE_CLIENT=1 -DM2_FT_SINGLE_PUBLISH=1 \
   -Wl,-Bsymbolic-functions -Wl,--version-script="$here/m2_freetype_exports.map" \
   "$here"/m2_freetype_{live_guest,file,x86_load}.c \
+  "$out/thunk/ftcalc.o" "$out/thunk/fttrigon.o" \
   -o "$out/thunk/libfreetype.so.6" -lm
+rm -- "$out/thunk/ftcalc.o" "$out/thunk/fttrigon.o"
 
 check_elf() {
   local file=$1 header
@@ -76,8 +87,9 @@ done
 
 api=(FT_Init_FreeType FT_Done_FreeType FT_New_Face FT_New_Memory_Face FT_Done_Face \
      FT_Set_Pixel_Sizes FT_Set_Char_Size FT_Set_Transform FT_Get_Char_Index \
-     FT_Set_Charmap FT_Select_Charmap FT_Get_First_Char FT_Get_Next_Char FT_Load_Sfnt_Table FT_Sfnt_Table_Info \
+     FT_Set_Charmap FT_Select_Charmap FT_Get_First_Char FT_Get_Next_Char FT_Load_Sfnt_Table FT_Get_Sfnt_Table FT_Sfnt_Table_Info \
      FT_Get_Sfnt_Name_Count FT_Get_Sfnt_Name \
+     FT_MulDiv FT_MulFix FT_Matrix_Multiply FT_Vector_Length FT_Vector_Unit \
      FT_Load_Char FT_Load_Glyph FT_Render_Glyph FT_Get_Kerning)
 stock_exports=$(exports "$out/stock/libfreetype.so.6")
 for sym in "${api[@]}" FT_Library_Version FT_Outline_Check; do

@@ -32,6 +32,9 @@ for (const arm of ['stock', 'thunk']) {
   assert.deepEqual([h.sfntQueries, h.sfntReads, h.sfntBytes], [3, 6, image.sfntBytes]);
   assert(Number.isInteger(image.sfntInfoCalls) && image.sfntInfoCalls > 1);
   assert.equal(h.sfntInfoCalls, image.sfntInfoCalls);
+  // The fixed DejaVu Sans fixture has head/maxp/OS2/hhea/post, no vhea or PCLT.
+  assert.equal(image.sfntTableMask, 0x2f);
+  assert.equal(h.sfntTableSnapshots, 1);
   assert(Number.isInteger(image.sfntNameCount) && image.sfntNameCount > 1);
   assert(Number.isInteger(image.sfntNameBytes) && image.sfntNameBytes > 0);
   assert.deepEqual([h.sfntNameCounts, h.sfntNameRecords, h.sfntNameBytes],

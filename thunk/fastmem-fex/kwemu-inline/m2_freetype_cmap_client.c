@@ -84,6 +84,84 @@ static void hash_bytes(uint64_t *hash, const FT_Byte *p, size_t n)
 	for (size_t i = 0; i < n; ++i) *hash = mix(*hash, p[i]);
 }
 
+struct table_views {
+	const void *ptr[FT_SFNT_MAX];
+	unsigned mask;
+	uint64_t digest;
+};
+
+/* Hash public scalar fields only: FreeType's native structs contain padding
+ * and, in the horizontal header, implementation-dependent pointers. */
+static int get_table_views(FT_Face face, struct table_views *views)
+{
+	memset(views, 0, sizeof(*views));
+	for (int i = 0; i < FT_SFNT_MAX; ++i) {
+		views->ptr[i] = FT_Get_Sfnt_Table(face, (FT_Sfnt_Tag)i);
+		if (views->ptr[i]) views->mask |= 1u << i;
+	}
+	const unsigned expected = (1u << FT_SFNT_HEAD) | (1u << FT_SFNT_MAXP) |
+		(1u << FT_SFNT_OS2) | (1u << FT_SFNT_HHEA) | (1u << FT_SFNT_POST);
+	if (views->mask != expected) return 0; /* No vhea or PCLT in this font. */
+	const TT_Header *head = views->ptr[FT_SFNT_HEAD];
+	const TT_MaxProfile *maxp = views->ptr[FT_SFNT_MAXP];
+	const TT_OS2 *os = views->ptr[FT_SFNT_OS2];
+	const TT_HoriHeader *hhea = views->ptr[FT_SFNT_HHEA];
+	const TT_Postscript *post = views->ptr[FT_SFNT_POST];
+	if ((uint32_t)head->Magic_Number != UINT32_C(0x5f0f3cf5) ||
+	    head->Units_Per_EM != face->units_per_EM || maxp->numGlyphs != face->num_glyphs ||
+	    (uint32_t)maxp->version != UINT32_C(0x00010000) || os->version == 0xffff ||
+	    !os->usWeightClass || os->usWeightClass > 1000 || hhea->Ascender <= hhea->Descender ||
+	    !hhea->number_Of_HMetrics || hhea->number_Of_HMetrics > maxp->numGlyphs || !post->FormatType)
+		return 0;
+	uint64_t hash = mix(UINT64_C(14695981039346656037), views->mask);
+#define ADD_FIELD(value) (hash = mix(hash, (uint32_t)(value)))
+	ADD_FIELD(head->Table_Version); ADD_FIELD(head->Font_Revision);
+	ADD_FIELD(head->CheckSum_Adjust); ADD_FIELD(head->Magic_Number);
+	ADD_FIELD(head->Flags); ADD_FIELD(head->Units_Per_EM);
+	for (unsigned i = 0; i < 2; ++i) { ADD_FIELD(head->Created[i]); ADD_FIELD(head->Modified[i]); }
+	ADD_FIELD(head->xMin); ADD_FIELD(head->yMin); ADD_FIELD(head->xMax); ADD_FIELD(head->yMax);
+	ADD_FIELD(head->Mac_Style); ADD_FIELD(head->Lowest_Rec_PPEM); ADD_FIELD(head->Font_Direction);
+	ADD_FIELD(head->Index_To_Loc_Format); ADD_FIELD(head->Glyph_Data_Format);
+	ADD_FIELD(maxp->version); ADD_FIELD(maxp->numGlyphs); ADD_FIELD(maxp->maxPoints);
+	ADD_FIELD(maxp->maxContours); ADD_FIELD(maxp->maxCompositePoints); ADD_FIELD(maxp->maxCompositeContours);
+	ADD_FIELD(maxp->maxZones); ADD_FIELD(maxp->maxTwilightPoints); ADD_FIELD(maxp->maxStorage);
+	ADD_FIELD(maxp->maxFunctionDefs); ADD_FIELD(maxp->maxInstructionDefs); ADD_FIELD(maxp->maxStackElements);
+	ADD_FIELD(maxp->maxSizeOfInstructions); ADD_FIELD(maxp->maxComponentElements); ADD_FIELD(maxp->maxComponentDepth);
+	ADD_FIELD(os->version); ADD_FIELD(os->xAvgCharWidth); ADD_FIELD(os->usWeightClass);
+	ADD_FIELD(os->usWidthClass); ADD_FIELD(os->fsType); ADD_FIELD(os->sFamilyClass);
+	for (unsigned i = 0; i < sizeof(os->panose); ++i) ADD_FIELD(os->panose[i]);
+	ADD_FIELD(os->ulUnicodeRange1); ADD_FIELD(os->ulUnicodeRange2);
+	ADD_FIELD(os->ulUnicodeRange3); ADD_FIELD(os->ulUnicodeRange4);
+	for (unsigned i = 0; i < sizeof(os->achVendID); ++i) ADD_FIELD(os->achVendID[i]);
+	ADD_FIELD(os->fsSelection); ADD_FIELD(os->usFirstCharIndex); ADD_FIELD(os->usLastCharIndex);
+	ADD_FIELD(os->sTypoAscender); ADD_FIELD(os->sTypoDescender); ADD_FIELD(os->sTypoLineGap);
+	ADD_FIELD(os->usWinAscent); ADD_FIELD(os->usWinDescent);
+	if (os->version >= 1) { ADD_FIELD(os->ulCodePageRange1); ADD_FIELD(os->ulCodePageRange2); }
+	if (os->version >= 2) { ADD_FIELD(os->sxHeight); ADD_FIELD(os->sCapHeight); ADD_FIELD(os->usMaxContext); }
+	if (os->version >= 5) { ADD_FIELD(os->usLowerOpticalPointSize); ADD_FIELD(os->usUpperOpticalPointSize); }
+	ADD_FIELD(hhea->Version); ADD_FIELD(hhea->Ascender); ADD_FIELD(hhea->Descender); ADD_FIELD(hhea->Line_Gap);
+	ADD_FIELD(hhea->advance_Width_Max); ADD_FIELD(hhea->min_Left_Side_Bearing);
+	ADD_FIELD(hhea->min_Right_Side_Bearing); ADD_FIELD(hhea->xMax_Extent);
+	ADD_FIELD(hhea->caret_Slope_Rise); ADD_FIELD(hhea->caret_Slope_Run);
+	ADD_FIELD(hhea->caret_Offset); ADD_FIELD(hhea->metric_Data_Format); ADD_FIELD(hhea->number_Of_HMetrics);
+	ADD_FIELD(post->FormatType); ADD_FIELD(post->italicAngle); ADD_FIELD(post->underlinePosition);
+	ADD_FIELD(post->underlineThickness); ADD_FIELD(post->isFixedPitch);
+	ADD_FIELD(post->minMemType42); ADD_FIELD(post->maxMemType42); ADD_FIELD(post->minMemType1); ADD_FIELD(post->maxMemType1);
+#undef ADD_FIELD
+	views->digest = hash;
+	return 1;
+}
+
+static int same_table_views(FT_Face face, const struct table_views *before)
+{
+	struct table_views after;
+	if (!get_table_views(face, &after) || after.mask != before->mask || after.digest != before->digest)
+		return 0;
+	for (int i = 0; i < FT_SFNT_MAX; ++i)
+		if (after.ptr[i] != before->ptr[i]) return 0;
+	return 1;
+}
+
 struct name_snapshot {
 	FT_SfntName name;
 	const FT_Byte *original;
@@ -250,11 +328,12 @@ int main(void)
 	FT_Library lib;
 	FT_Face face = NULL;
 	FT_UInt glyph = 0;
-	unsigned entries = 0, ink = 0, switched_entries = 0, info_calls = 0, name_count = 0;
+	unsigned entries = 0, ink = 0, switched_entries = 0, info_calls = 0, name_count = 0, table_mask = 0;
 	size_t sfnt_bytes = 0, name_bytes = 0;
 	int selected_index = -1;
 	uint64_t hash = UINT64_C(14695981039346656037);
 	uint64_t switched_hash = UINT64_C(14695981039346656037);
+	struct table_views tables;
 	int rc = 1;
 	if (FT_Init_FreeType(&lib)) return 1;
 	if (FT_New_Face(lib, "/DejaVuSans.ttf", 0, &face)) goto done;
@@ -291,16 +370,20 @@ int main(void)
 			ink += pixel != 0;
 			hash = mix(hash, pixel);
 		}
-	if (ink && check_sfnt(face, &sfnt_bytes, &info_calls, &hash) &&
-	    check_names(face, &name_count, &name_bytes, &hash)) rc = 0;
+	if (ink && check_sfnt(face, &sfnt_bytes, &info_calls, &hash) && get_table_views(face, &tables) &&
+	    check_names(face, &name_count, &name_bytes, &hash) && same_table_views(face, &tables)) {
+		table_mask = tables.mask;
+		hash = mix(mix(hash, (uint32_t)tables.digest), (uint32_t)(tables.digest >> 32));
+		rc = 0;
+	}
 done:
 	if (face && FT_Done_Face(face)) rc = 1;
 	if (FT_Done_FreeType(lib)) rc = 1;
 	if (rc) fprintf(stderr, "KWFEX_FT_DSO_ERROR entries=%u ink=%u\n", entries, ink);
 	else printf("KWFEX_FT_DSO {\"entries\":%u,\"hash\":\"%016" PRIx64 "\",\"ink\":%u,"
 		    "\"switchedEntries\":%u,\"selectedIndex\":%d,\"sfntBytes\":%zu,\"sfntInfoCalls\":%u,"
-		    "\"sfntNameCount\":%u,\"sfntNameBytes\":%zu}\n",
+		    "\"sfntNameCount\":%u,\"sfntNameBytes\":%zu,\"sfntTableMask\":%u}\n",
 		    entries, hash, ink, switched_entries, selected_index, sfnt_bytes, info_calls,
-		    name_count, name_bytes);
+		    name_count, name_bytes, table_mask);
 	return rc;
 }

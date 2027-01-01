@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  '69d589c84de4fccf3fdf33b2d647fe8a837348428cb175e74518c35e15e13a69';
+  '678d76b915935f28cdde10b83c200d1c5a3525dcbecec23af2a36deea85874a0';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',
@@ -428,6 +428,7 @@ const m2FreeTypeCounters = {
   sfntNameCounts: 0,
   sfntNameRecords: 0,
   sfntNameBytes: 0,
+  sfntTableSnapshots: 0,
   charIndexQueries: 0,
   indexedLoads: 0,
   kerningQueries: 0,
@@ -1249,6 +1250,7 @@ function m2FreeTypeBodyForDispatch(kernel, memory, cpu) {
     'm2r_publish_new_x86_face', 'm2r_publish_render_char', 'm2r_publish_render_glyph',
     'm2r_publish_outline_char', 'm2r_publish_outline_glyph', 'm2r_render_current_slot', 'm2r_charmap_page',
     'm2r_change_charmap', 'm2r_load_sfnt_table', 'm2r_sfnt_table_info', 'm2r_sfnt_name',
+    'm2r_sfnt_tables',
     'm2r_glyph_call_count'])
     assert.equal(typeof body.exports[name], 'function',
       `M2 FreeType module lacks ${name}`);
@@ -1348,6 +1350,7 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
     const beforeSfnt = parsed.ok && parsed.op === 22 ? entry.body.exports.m2r_glyph_call_count(10) : null;
     const beforeInfo = parsed.ok && parsed.op === 23 ? entry.body.exports.m2r_glyph_call_count(11) : null;
     const beforeName = parsed.ok && parsed.op === 24 ? entry.body.exports.m2r_glyph_call_count(12) : null;
+    const beforeTables = parsed.ok && parsed.op === 25 ? entry.body.exports.m2r_glyph_call_count(13) : null;
     const result = entry.dispatcher.dispatch(request,
       { packedArgsVa: address(packedArgsVaValue) });
     let status = result.status | 0;
@@ -1442,6 +1445,11 @@ function dispatchM2FreeType(kernel, memory, cpu, requestVaValue,
         'FT_Set_Pixel_Sizes must not load or render a glyph');
       assert(rawWriteByteDelta > 0, 'FT_Set_Pixel_Sizes did not publish the size');
       m2FreeTypeCounters.sizeUpdates++;
+    }
+    if (beforeTables !== null && status === 0) {
+      assert.equal(entry.body.exports.m2r_glyph_call_count(13) - beforeTables, 1);
+      assert.equal(rawWriteByteDelta, 16 + 7 * 256);
+      m2FreeTypeCounters.sfntTableSnapshots++;
     }
     if (beforeName !== null && status === 0) {
       assert.equal(entry.body.exports.m2r_glyph_call_count(12) - beforeName, 1);

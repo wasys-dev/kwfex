@@ -96,6 +96,7 @@ enum {
 	M2_FT_LOAD_SFNT_TABLE = 22,
 	M2_FT_SFNT_TABLE_INFO = 23,
 	M2_FT_SFNT_NAME = 24,
+	M2_FT_SFNT_TABLES = 25,
 #endif
 };
 
@@ -186,9 +187,10 @@ static uint32_t m2_transport(struct m2_freetype_req_v1 *request,
 	struct kwfex_ft_copy_args_v1 args = {0};
 #ifdef M2_FT_FILE_CLIENT
 	if (request->op == M2_FT_LOAD_SFNT_TABLE || request->op == M2_FT_SFNT_TABLE_INFO ||
-	    request->op == M2_FT_SFNT_NAME) {
+	    request->op == M2_FT_SFNT_NAME || request->op == M2_FT_SFNT_TABLES) {
 		const uintptr_t out = (uintptr_t)request->out_handle_va;
-		const uint64_t size = request->op == M2_FT_SFNT_NAME ?
+		const uint64_t size = request->op == M2_FT_SFNT_TABLES ? 1808u :
+			request->op == M2_FT_SFNT_NAME ?
 			(request->pixel_size ? 16u : 16u + 65535u) :
 			request->op == M2_FT_SFNT_TABLE_INFO ? 16u :
 			(request->font_size ? request->font_size : sizeof(uint64_t));
@@ -1102,6 +1104,20 @@ struct m2_sfnt_names {
 	FT_UInt count;
 	int count_known;
 };
+
+/* Declared members provide the native type and alignment for each public
+ * FT_Get_Sfnt_Table result. Their addresses remain stable for the face. */
+struct m2_sfnt_tables {
+	TT_Header head;
+	TT_MaxProfile maxp;
+	TT_OS2 os2;
+	TT_HoriHeader hhea;
+	TT_VertHeader vhea;
+	TT_Postscript post;
+	TT_PCLT pclt;
+	uint32_t present;
+	int known;
+};
 #endif
 /* Standard lifecycle adapter. The public face lives in its own Linux arena;
  * the library, handles and binding are private and never published. Calls
@@ -1115,6 +1131,7 @@ struct m2_x86_owned_face {
 #ifdef M2_FT_FILE_CLIENT
 	uint64_t font_bytes;
 	struct m2_sfnt_names names;
+	struct m2_sfnt_tables tables;
 #endif
 	struct m2_x86_owned_face *next;
 };
@@ -1526,6 +1543,88 @@ static uint32_t sfnt_read_le32(const uint8_t *bytes)
 {
 	return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
 		((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+}
+
+static void *sfnt_table_address(struct m2_sfnt_tables *tables, unsigned tag)
+{
+	switch (tag) {
+	case FT_SFNT_HEAD: return &tables->head;
+	case FT_SFNT_MAXP: return &tables->maxp;
+	case FT_SFNT_OS2:  return &tables->os2;
+	case FT_SFNT_HHEA: return &tables->hhea;
+	case FT_SFNT_VHEA: return &tables->vhea;
+	case FT_SFNT_POST: return &tables->post;
+	case FT_SFNT_PCLT: return &tables->pclt;
+	default: return NULL;
+	}
+}
+
+static int load_sfnt_tables(struct m2_x86_owned_face *owned)
+{
+	_Static_assert(FT_SFNT_HEAD == 0 && FT_SFNT_MAXP == 1 && FT_SFNT_OS2 == 2 &&
+		       FT_SFNT_HHEA == 3 && FT_SFNT_VHEA == 4 && FT_SFNT_POST == 5 &&
+		       FT_SFNT_PCLT == 6 && FT_SFNT_MAX == 7, "KFT1 SFNT tag order");
+	_Static_assert(sizeof(TT_Header) <= 256 && sizeof(TT_MaxProfile) <= 256 &&
+		       sizeof(TT_OS2) <= 256 && sizeof(TT_HoriHeader) <= 256 &&
+		       sizeof(TT_VertHeader) <= 256 && sizeof(TT_Postscript) <= 256 &&
+		       sizeof(TT_PCLT) <= 256, "KFT1 SFNT record slots");
+	_Static_assert(_Alignof(TT_Header) <= _Alignof(uint64_t) &&
+		       _Alignof(TT_MaxProfile) <= _Alignof(uint64_t) &&
+		       _Alignof(TT_OS2) <= _Alignof(uint64_t) &&
+		       _Alignof(TT_HoriHeader) <= _Alignof(uint64_t) &&
+		       _Alignof(TT_VertHeader) <= _Alignof(uint64_t) &&
+		       _Alignof(TT_Postscript) <= _Alignof(uint64_t) &&
+		       _Alignof(TT_PCLT) <= _Alignof(uint64_t), "KFT1 SFNT record alignment");
+	static const size_t sizes[FT_SFNT_MAX] = {
+		sizeof(TT_Header), sizeof(TT_MaxProfile), sizeof(TT_OS2),
+		sizeof(TT_HoriHeader), sizeof(TT_VertHeader), sizeof(TT_Postscript), sizeof(TT_PCLT)
+	};
+	_Alignas(uint64_t) uint8_t wire[16 + FT_SFNT_MAX * 256];
+	memset(wire, 0xff, sizeof(wire));
+	struct m2_freetype_req_v1 request = lifecycle_request(M2_FT_SFNT_TABLES, &owned->status);
+	request.face_handle = owned->transport.handle;
+	request.arena_va = owned->transport.arena_va;
+	request.arena_cap = M2_FREETYPE_ARENA_BYTES;
+	request.out_handle_va = (uint64_t)(uintptr_t)wire;
+	owned->status = UINT32_MAX;
+	const uint32_t transport = m2_transport(&request, 0);
+	if (transport || (int32_t)owned->status)
+		return 0;
+	if (sfnt_read_le16(wire + 14))
+		return 0;
+	struct m2_sfnt_tables candidate;
+	memset(&candidate, 0, sizeof(candidate));
+	for (unsigned i = 0; i < FT_SFNT_MAX; ++i) {
+		const uint16_t bytes = sfnt_read_le16(wire + 2u * i);
+		if (!bytes)
+			continue;
+		if (bytes != sizes[i])
+			return 0;
+		memcpy(sfnt_table_address(&candidate, i), wire + 16u + i * 256u, bytes);
+		candidate.present |= UINT32_C(1) << i;
+	}
+	/* Metrics arrays belong to the private face and must never escape. */
+	if (candidate.hhea.long_metrics || candidate.hhea.short_metrics ||
+	    candidate.vhea.long_metrics || candidate.vhea.short_metrics)
+		return 0;
+	candidate.known = 1;
+	memcpy(&owned->tables, &candidate, sizeof(candidate));
+	return 1;
+}
+
+void *FT_Get_Sfnt_Table(FT_Face face, FT_Sfnt_Tag tag)
+{
+	const unsigned index = (unsigned)tag;
+	if (index >= FT_SFNT_MAX)
+		return NULL;
+	struct m2_x86_owned_face *owned = find_file_client_face(face);
+	if (!owned || !valid_file_client_face(owned) || !FT_IS_SFNT(face) ||
+	    !valid_charmap_identity(&owned->transport))
+		return NULL;
+	if (!owned->tables.known && !load_sfnt_tables(owned))
+		return NULL;
+	return owned->tables.present & (UINT32_C(1) << index) ?
+		sfnt_table_address(&owned->tables, index) : NULL;
 }
 
 static FT_Error sfnt_name_request(struct m2_x86_owned_face *owned, FT_UInt index,
