@@ -68,6 +68,11 @@ function readArm(path, arm) {
       arm + ' missing composite timings');
     delete image.compositeNs;
   } else assert.equal(image.compositeNs, undefined, arm + ' unexpected composite timings');
+  if (process.env.KWFEX_FONT_INDICES === '1') {
+    assert(!timing && Array.isArray(image.indexNs) && image.indexNs.length === 5 &&
+      image.indexNs.every(n => Number.isSafeInteger(n) && n > 0), arm + ' missing index timings');
+    delete image.indexNs;
+  } else assert.equal(image.indexNs, undefined, arm + ' unexpected index timings');
   return { image, summaries, opens };
 }
 

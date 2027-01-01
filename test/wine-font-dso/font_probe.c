@@ -55,6 +55,7 @@ static uint64_t hash_u32(uint64_t hash, uint32_t value)
 
 #include "font_workload.h"
 #include "font_dib.h"
+#include "font_indices.h"
 
 #define FAIL(stage) do { error_stage(stage); goto cleanup; } while (0)
 #define FAIL_API(stage, api) do { DWORD e = GetLastError(); error_api(stage, api, e); goto cleanup; } while (0)
@@ -63,7 +64,8 @@ int main(int argc, char **argv)
 {
 	const int composite = argc == 2 && !strcmp(argv[1], "--composite");
 	const int timing = argc == 2 && !strcmp(argv[1], "--bench");
-	if (argc != 1 && !timing && !composite) return 2;
+	const int scan = argc == 2 && !strcmp(argv[1], "--indices");
+	if (argc != 1 && !timing && !composite && !scan) return 2;
 	HANDLE file = INVALID_HANDLE_VALUE, resource = NULL;
 	HDC dc = NULL;
 	HFONT font = NULL;
@@ -79,6 +81,8 @@ int main(int argc, char **argv)
 	unsigned dib_ink = 0, blend_ink = 0;
 	uint64_t dib_hash = 0, blend_hash = 0;
 	uint64_t composite_ns[COMPOSITE_ROUNDS] = {0};
+	uint64_t index_hash = 0, index_ns[INDEX_ROUNDS] = {0};
+	unsigned missing = 0;
 	uint64_t hash = UINT64_C(14695981039346656037);
 	int rc = 1;
 
@@ -160,6 +164,7 @@ int main(int argc, char **argv)
 		bitmap = NULL;
 	}
 	if (timing && !measure_gdi_outlines(dc)) FAIL("timed_outlines");
+	if (scan && !measure_gdi_indices(dc, &index_hash, &missing, index_ns)) FAIL("character_indices");
 	if (!timing && !draw_gdi_text(dc, &dib_hash, &dib_ink,
 	                              composite ? &blend_hash : NULL, composite ? &blend_ink : NULL,
 	                              composite ? composite_ns : NULL))
@@ -183,6 +188,13 @@ cleanup:
 		printf("KWFEX_WINE_FONT_PE {\"glyphs\":%u,\"ink\":%u,\"pixelHash\":\"%016" PRIx64 "\","
 		       "\"face\":\"DejaVu Sans\"", glyphs, ink, hash);
 		if (!timing) printf(",\"dibInk\":%u,\"dibHash\":\"%016" PRIx64 "\"", dib_ink, dib_hash);
+		if (scan) {
+			printf(",\"missing\":%u,\"indexHash\":\"%016" PRIx64 "\",\"indexNs\":[",
+			       missing, index_hash);
+			for (unsigned i = 0; i < INDEX_ROUNDS; ++i)
+				printf("%s%" PRIu64, i ? "," : "", index_ns[i]);
+			putchar(']');
+		}
 		if (composite) {
 			printf(",\"blendInk\":%u,\"blendHash\":\"%016" PRIx64 "\",\"compositeNs\":[",
 			       blend_ink, blend_hash);

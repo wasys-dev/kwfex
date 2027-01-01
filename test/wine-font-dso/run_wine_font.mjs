@@ -29,6 +29,11 @@ if (!["", "0", "1"].includes(timingOption)) throw new Error("KWFEX_WINE_GDI_TIMI
 const timing = timingOption === "1";
 const compositeOption = process.env.KWFEX_FONT_COMPOSITE ?? "";
 if (!["", "0", "1"].includes(compositeOption)) throw new Error("KWFEX_FONT_COMPOSITE must be 0 or 1");
+const indicesOption = process.env.KWFEX_FONT_INDICES ?? "";
+if (!["", "0", "1"].includes(indicesOption)) throw new Error("KWFEX_FONT_INDICES must be 0 or 1");
+const indices = indicesOption === "1";
+if (indices && (timing || compositeOption === "1"))
+  throw new Error("KWFEX_FONT_INDICES cannot be combined with timing or composite mode");
 const composite = compositeOption === "1" && !timing;
 const requireSameLoader = composite && arm === "thunk";
 let compositeDir;
@@ -170,7 +175,7 @@ function saveCmd(name, result) {
   writeFileSync(join(out, arm + "-" + name + "-stderr.log"), result.stderr.log());
 }
 
-let boundWin32u = false;
+let boundWin32u = false, indexWallNs = 0n;
 try {
   const prep = await runCmd([
     "set -euo pipefail",
@@ -195,7 +200,7 @@ try {
   if (prep.code !== 0) throw new Error("Wine preparation failed: " + prep.code + "\n" + prep.stderr.tail().slice(-8192));
   boundWin32u = composite;
 
-  const result = await runCmd([
+  const wineCommand = [
     "set -euo pipefail",
     "export PATH=/opt/wine/wow64/bin:$PATH WINEARCH=win64 WINEPREFIX=/tmp/kwfex-wine-font-prefix",
     "export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d",
@@ -208,9 +213,9 @@ try {
     /* Scope the loader settings to Wine. The loader trace proves the chosen
      * DSO was actually loaded, rather than silently using a system copy. */
     "if env KWFEX_FT_SCOPED=1 LD_LIBRARY_PATH=\"$d\" LD_DEBUG=files LD_DEBUG_OUTPUT=\"$d/loader\" WINEDEBUG=" +
-      (timing || composite ? "-all" : "+font") +
+      (timing || composite || indices ? "-all" : "+font") +
       (composite && arm === "thunk" ? " KWFEX_WINE_DIB_VTABLE_THUNK=1 KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/kwfex-wine-font-composite/provider.so KWFEX_WINE_KPF1_TWO_STRIDES=1" : "") +
-      " wine /mnt/ft/font_probe.exe" + (timing ? " --bench" : composite ? " --composite" : "") +
+      " wine /mnt/ft/font_probe.exe" + (timing ? " --bench" : composite ? " --composite" : indices ? " --indices" : "") +
       "; then rc=0; else rc=$?; fi",
     "wineserver -k >/dev/null 2>&1 || true",
     "shopt -s nullglob",
@@ -244,7 +249,12 @@ try {
     ] : []),
     "echo 'KWFEX_WINE_FONT_DSO_LOADED' >&2",
     "exit \"$rc\"",
-  ].join("\n"), "user", timeout);
+  ].join("\n");
+  // This is the complete guest command, including setup, wineserver shutdown
+  // and loader proof. VM creation, preparation and poweroff are outside it.
+  const wineStarted = indices ? process.hrtime.bigint() : 0n;
+  const result = await runCmd(wineCommand, "user", timeout);
+  if (indices) indexWallNs = process.hrtime.bigint() - wineStarted;
   saveCmd("wine", result);
   if (timing) writeFileSync(join(out, arm + "-wine-stderr-tail.log"), result.stderr.tail());
   function fail(message) {
@@ -272,6 +282,13 @@ try {
   if (composite && (!/^[a-f0-9]{16}$/.test(json.blendHash ?? "") ||
       !Number.isSafeInteger(json.blendInk) || json.blendInk <= 0))
     fail("missing or invalid composite blend result");
+  if (indices && (!/^[a-f0-9]{16}$/.test(json.indexHash ?? "") ||
+      !Number.isSafeInteger(json.missing) || json.missing < 0 ||
+      !Array.isArray(json.indexNs) || json.indexNs.length !== 5 ||
+      !json.indexNs.every(n => Number.isSafeInteger(n) && n > 0) ||
+      !/^[a-f0-9]{16}$/.test(json.dibHash ?? "") || !Number.isSafeInteger(json.dibInk) || json.dibInk <= 0 ||
+      indexWallNs <= 0n))
+    fail("missing or invalid index result");
   if (requireSameLoader && !result.stderr.tail().includes("KWFEX_WINE_SAME_LOADER_PROVED"))
     fail("missing same-process FreeType and provider loader proof");
   let timingLine;
@@ -321,5 +338,9 @@ try {
   }
   rmSync(runDir, { recursive: true, force: true });
   if (unmountFailed) throw new Error("failed to unmount composite win32u");
+}
+if (indices) {
+  console.log("KWFEX_WINE_INDEX_WALL_NS=" + indexWallNs.toString());
+  console.log("KWFEX_WINE_INDEX_WALL_SCOPE=guest-command-including-setup-stop-loader-proof-excluding-vm-lifecycle");
 }
 console.log("KWFEX_WINE_FONT_HALT arm=" + arm + " code=0");

@@ -7,7 +7,7 @@ upstream=${2:?kernel source required}
 tools=test/wine-font-dso
 ft=thunk/fastmem-fex/kwemu-inline
 run_arm() {
-  local arm=$1 out=$2 timing=$3
+  local arm=$1 out=$2 timing=$3 variant=${4:-$1}
   local -a args
   args=()
   if [[ "$arm" == thunk ]]; then
@@ -29,7 +29,7 @@ run_arm() {
       --arm "$arm" --kernel inputs/c2/candidate-kernel64.wasm --bundle "$bundle" \
       --work "$RUNNER_TEMP/work" --out "$out" --upstream "$upstream" --timeout 600 \
       --pe font_probe.exe --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
-      --dso "dso/$arm/libfreetype.so.6" >"$out/$arm.log" 2>&1; then
+      --dso "dso/$variant/libfreetype.so.6" >"$out/$arm.log" 2>&1; then
     tail -c 6000 "$out/$arm.log"
     return 1
   fi
@@ -37,6 +37,35 @@ run_arm() {
     "$out/$arm.log"
 }
 failed=0
+if [[ ${KWFEX_FONT_INDICES:-0} == 1 ]]; then
+  if [[ ${KWFEX_FONT_COMPOSITE:-0} == 1 ]]; then
+    echo 'indices and composite experiments must run separately' >&2
+    exit 1
+  fi
+  for order in ab ba; do
+    variants=(stock thunk paged)
+    if [[ "$order" == ba ]]; then variants=(paged thunk stock); fi
+    out="results/indices/$order"
+    for variant in "${variants[@]}"; do
+      if [[ "$variant" == paged ]]; then
+        run_arm thunk "$out/paged" 0 paged || failed=1
+        cp "$out/paged/thunk.log" "$out/paged.log" || failed=1
+      else
+        run_arm "$variant" "$out" 0 || failed=1
+      fi
+    done
+    if ! node "$tools/verify_wine_font.mjs" "$out/stock.log" "$out/thunk.log" | tee "$out/report.json"; then
+      failed=1
+    fi
+    if ! node "$tools/verify_wine_font.mjs" "$out/stock.log" "$out/paged/thunk.log" | tee "$out/paged-report.json"; then
+      failed=1
+    fi
+  done
+  if ! node "$tools/verify_indices.mjs" results/indices/{ab,ba} | tee results/indices/summary.json; then
+    failed=1
+  fi
+  exit "$failed"
+fi
 if [[ ${KWFEX_FONT_COMPOSITE:-0} == 1 ]]; then
   export KWFEX_COMPOSITE_DIR="$PWD/inputs/composite"
   for order in ab ba; do

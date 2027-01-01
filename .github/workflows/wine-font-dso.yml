@@ -87,7 +87,9 @@ jobs:
           run-id: '53168539589'
           name: kwemu-inline-c-d-5c59ebb8ced834d061e0b9157a5c4d3dc2ff0720
           path: inputs/c2
-      - name: Build one Windows executable and two Linux SONAME providers
+      - name: Build one Windows executable and three Linux SONAME providers
+        env:
+          KWFEX_BUILD_INDEX_CACHE: '1'
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=3 update -qq
@@ -108,7 +110,7 @@ jobs:
           x86_64-w64-mingw32-gcc-posix -O2 -std=c11 -Wall -Wextra -Werror \
             test/wine-font-dso/font_probe.c -lgdi32 -lmsimg32 -o font_probe.exe
           sha256sum font_probe.exe /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
-            dso/{stock,thunk}/libfreetype.so.6 inputs/c2/{candidate-kernel64,pr92_mode_d-up64}.wasm \
+            dso/{stock,thunk,paged}/libfreetype.so.6 inputs/c2/{candidate-kernel64,pr92_mode_d-up64}.wasm \
             inputs/ft/{ft_live_c2_dispatch.mjs,m2_ft_real_w64.wasm} | tee results/inputs.sha256
       - uses: actions/download-artifact@v4
         with:
@@ -171,6 +173,10 @@ jobs:
           sha256sum inputs/composite/{direct,provider}.so inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm \
             inputs/c1-local/wine-m1-vtable-auto-simd-up64-wp.wasm >> results/inputs.sha256
           bash test/wine-font-dso/run_pair.sh "$RUNNER_TEMP/wine" "$RUNNER_TEMP/kernel"
+      - name: Compare scalar and paged Unicode lookups against stock Wine
+        env:
+          KWFEX_FONT_INDICES: '1'
+        run: bash test/wine-font-dso/run_pair.sh "$RUNNER_TEMP/wine" "$RUNNER_TEMP/kernel"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
