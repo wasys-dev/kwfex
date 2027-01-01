@@ -143,9 +143,9 @@ struct ft_face_call_guard {
   ~ft_face_call_guard() { if (acquired) g_face_call_busy = false; }
 };
 static uint64_t g_pending_generation;
-/* Set_Pixel_Sizes, Load_Char, Render_Glyph, Get_Char_Index, Load_Glyph.
+/* Set_Pixel_Sizes, Load_Char, Render_Glyph, Get_Char_Index, Load_Glyph, Get_Kerning.
  * Keep the first three counters stable for existing consumers. */
-static uint32_t g_pub_ft_calls[5];
+static uint32_t g_pub_ft_calls[6];
 static inline void forget_size(ft_priv_face_wrap_t *fw) {
   fw->set_size_valid = false;
   fw->set_size_identity = nullptr;
@@ -195,7 +195,7 @@ static inline FT_Error pub_render(FT_GlyphSlot slot) {
   return FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
 }
 extern "C" uint32_t m2r_glyph_call_count(uint32_t kind) {
-  return kind < 5u ? g_pub_ft_calls[kind] : 0u;
+  return kind < 6u ? g_pub_ft_calls[kind] : 0u;
 }
 /* Call after restoring or rebuilding a forked instance, before dispatching
  * requests. Size identities are private to the old instance as well. A
@@ -607,6 +607,20 @@ extern "C" int32_t m2r_publish_full_x86_glyph(
                           out_face_va_slot, out_slot_va_slot);
 }
 
+/* Scalar result slots must not overlap any live face's arena. All arena
+ * endpoints were checked for overflow when their plans were created. */
+static bool result_outside_arenas(uint64_t va, uint32_t bytes) {
+  if (!va || !bytes || va > UINT64_MAX - bytes) return false;
+  for (uint32_t i = 0u; i < KWFEX_FT_MAX_FACES; ++i) {
+    for (uint32_t j = 0u; j < KWFEX_FT_MAX_ARENAS; ++j) {
+      const ft_lmm_arena_ctx_t *ctx = &g_ft_faces[i].arenas[j];
+      if (ctx->cap && va < ctx->base_va + ctx->cap && ctx->base_va < va + bytes)
+        return false;
+    }
+  }
+  return true;
+}
+
 extern "C" int32_t m2r_get_char_index(uint64_t face_handle, uint32_t char_code, uint64_t out_handle_va) {
   ft_face_call_guard guard;
   if (!guard.acquired) {
@@ -616,17 +630,8 @@ extern "C" int32_t m2r_get_char_index(uint64_t face_handle, uint32_t char_code, 
   ensure_init();
   ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
       kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
-  if (!fw || !fw->face || !out_handle_va || out_handle_va > UINT64_MAX - 8u)
+  if (!fw || !fw->face || !result_outside_arenas(out_handle_va, 8u))
     return -KWFEX_GVA_ST_PROT;
-  /* A caller's result slot may not overwrite any live face's arena. */
-  for (uint32_t i = 0u; i < KWFEX_FT_MAX_FACES; ++i) {
-    for (uint32_t j = 0u; j < KWFEX_FT_MAX_ARENAS; ++j) {
-      const ft_lmm_arena_ctx_t *ctx = &g_ft_faces[i].arenas[j];
-      if (ctx->cap && out_handle_va < ctx->base_va + ctx->cap &&
-          ctx->base_va < out_handle_va + 8u)
-        return -KWFEX_GVA_ST_PROT;
-    }
-  }
   const uint64_t generation = g_pending_generation;
   int32_t rc = kwfex_raw_preflight_write_span(out_handle_va, 8u);
   if (rc != 0) return rc;
@@ -635,6 +640,42 @@ extern "C" int32_t m2r_get_char_index(uint64_t face_handle, uint32_t char_code, 
   const FT_UInt index = FT_Get_Char_Index(fw->face, static_cast<FT_ULong>(char_code));
   /* Glyph zero is a successful mapping to .notdef. */
   rc = kwfex_tg_write_u64_checked(out_handle_va, static_cast<uint64_t>(index));
+  if (rc != 0) return rc;
+  return generation == g_pending_generation ? 0 : -KWFEX_GVA_ST_PROT;
+}
+
+/* The inputs are glyph indices, and the current face size supplies scaling
+ * for DEFAULT and UNFITTED. This query never changes the slot or its cache. */
+extern "C" int32_t m2r_get_kerning(
+    uint64_t face_handle, uint32_t left, uint32_t right, uint32_t mode, uint64_t out_va) {
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
+  ensure_init();
+  ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
+      kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
+  if (!fw || !fw->face || !result_outside_arenas(out_va, 16u) ||
+      (mode != FT_KERNING_DEFAULT && mode != FT_KERNING_UNFITTED && mode != FT_KERNING_UNSCALED))
+    return -KWFEX_GVA_ST_PROT;
+  const uint64_t generation = g_pending_generation;
+  int32_t rc = kwfex_raw_preflight_write_span(out_va, 16u);
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  FT_Vector kerning = {};
+  ++g_pub_ft_calls[5];
+  const FT_Error error = FT_Get_Kerning(fw->face, static_cast<FT_UInt>(left),
+      static_cast<FT_UInt>(right), static_cast<FT_UInt>(mode), &kerning);
+  if (error) return -70 - static_cast<int32_t>(error);
+  /* Publish one checked 16-byte span in the x86 signed i64 layout. */
+  const uint64_t values[2] = {
+    static_cast<uint64_t>(static_cast<int64_t>(kerning.x)),
+    static_cast<uint64_t>(static_cast<int64_t>(kerning.y))
+  };
+  uint8_t bytes[16];
+  for (unsigned j = 0u; j < 2u; ++j)
+    for (unsigned i = 0u; i < 8u; ++i)
+      bytes[j * 8u + i] = static_cast<uint8_t>(values[j] >> (8u * i));
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  rc = kwfex_tg_write_struct_checked(out_va, bytes, static_cast<int32_t>(sizeof(bytes)));
   if (rc != 0) return rc;
   return generation == g_pending_generation ? 0 : -KWFEX_GVA_ST_PROT;
 }

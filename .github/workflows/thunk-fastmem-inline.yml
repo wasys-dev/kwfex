@@ -760,7 +760,7 @@ jobs:
             --export=m2r_lmm_alloc_count --export=m2r_query_abi_lp64 \
             --export=m2r_glyph_call_count --export=m2r_invalidate_pending_glyphs \
             --export=m2r_publish_full_x86_slot --export=m2r_set_pixel_sizes \
-            --export=m2r_get_char_index --export=m2r_publish_full_x86_glyph \
+            --export=m2r_get_char_index --export=m2r_publish_full_x86_glyph --export=m2r_get_kerning \
             --export=m2r_init_library --export=m2r_new_memory_face \
             --export=m2r_load_char_publish --export=m2r_get_family_name_gen \
             --export=m2r_render_glyph_publish --export=m2r_bench_render_batch \
@@ -785,7 +785,7 @@ jobs:
             --export=m2r_lmm_alloc_count --export=m2r_query_abi_lp64 \
             --export=m2r_glyph_call_count --export=m2r_invalidate_pending_glyphs \
             --export=m2r_publish_full_x86_slot --export=m2r_set_pixel_sizes \
-            --export=m2r_get_char_index --export=m2r_publish_full_x86_glyph \
+            --export=m2r_get_char_index --export=m2r_publish_full_x86_glyph --export=m2r_get_kerning \
             --export=m2r_init_library --export=m2r_new_memory_face \
             --export=m2r_load_char_publish --export=m2r_get_family_name_gen \
             --export=m2r_render_glyph_publish --export=m2r_bench_render_batch \

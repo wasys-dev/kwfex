@@ -34,6 +34,7 @@ export const KWFEX_FT_OP = Object.freeze({
   SET_PIXEL_SIZES: 7,
   GET_CHAR_INDEX: 8,
   LOAD_GLYPH_PUBLISH: 9,
+  GET_KERNING: 10,
 });
 
 export function parseKft1Request(buf) {
@@ -47,8 +48,11 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 9) {
+  if (op < 1 || op > 10) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
+  }
+  if (op === KWFEX_FT_OP.GET_KERNING && dv.getUint32(20, true) !== 0) {
+    return { ok: false, preAccept: true, code: 1, reason: "reserved_kerning_flags" };
   }
   return {
     ok: true,
@@ -63,6 +67,7 @@ export function parseKft1Request(buf) {
     fontSize: dv.getBigUint64(56, true),
     arenaVa: dv.getBigUint64(64, true),
     arenaCap: dv.getUint32(72, true),
+    kerningMode: dv.getUint32(76, true),
     outHandleVa: dv.getBigUint64(80, true),
     outFaceVaSlot: dv.getBigUint64(88, true),
     outSlotVaSlot: dv.getBigUint64(96, true),
@@ -130,6 +135,11 @@ export function createFtLiveDispatch(exports) {
           rc = exports.m2r_publish_full_x86_glyph(
             p.faceHandle, p.pixelSize, p.charCode, p.arenaVa, p.arenaCap, p.outFaceVaSlot, p.outSlotVaSlot);
           break;
+        case KWFEX_FT_OP.GET_KERNING:
+          /* charCode and pixelSize hold the left and right glyph indices;
+           * reserved0 holds FT_Kerning_Mode. The output is two signed i64s. */
+          rc = exports.m2r_get_kerning(p.faceHandle, p.charCode, p.pixelSize, p.kerningMode, p.outHandleVa);
+          break;
       }
       if (rc < 0) stats.postAcceptFaults++;
       return { accepted: true, status: rc, op: p.op };
@@ -152,6 +162,7 @@ function makeReq(fields) {
   b.writeBigUInt64LE(fields.fontSize ?? 0n, 56);
   b.writeBigUInt64LE(fields.arenaVa ?? 0n, 64);
   b.writeUInt32LE(fields.arenaCap ?? 0, 72);
+  b.writeUInt32LE(fields.kerningMode ?? 0, 76);
   b.writeBigUInt64LE(fields.outHandleVa ?? 0n, 80);
   b.writeBigUInt64LE(fields.outFaceVaSlot ?? 0n, 88);
   b.writeBigUInt64LE(fields.outSlotVaSlot ?? 0n, 96);

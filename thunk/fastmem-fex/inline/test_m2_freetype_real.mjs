@@ -1164,6 +1164,40 @@ if (w64Path) {
        Buffer.from(readFn(VA_OTHER, 65536)).equals(queryArena),
       "wasm64 rejected char index queries leave outputs unchanged");
 
+    /* Op 10 returns two signed x86-64 coordinates. Check all FreeType modes
+     * against the direction of A/V kerning without fixing font-specific values. */
+    const indexV = Number(queryIndex(86));
+    ok(indexV > 0 && indexV !== indexA, "wasm64 kerning uses distinct A/V glyph indices");
+    const kernOut = VA_C + 672n, kernCalls = w64Ex.m2r_glyph_call_count(5);
+    const kernOtherCalls = allOtherCalls();
+    const kernResults = [];
+    for (const mode of [0, 1, 2]) {
+      writeFn(kernOut, Buffer.alloc(16, 0xa5));
+      ok(w64Ex.m2r_get_kerning(otherH, indexA, indexV, mode, kernOut) === 0,
+        `wasm64 kerning mode ${mode}`);
+      const vector = Buffer.from(readFn(kernOut, 16));
+      kernResults.push([vector.readBigInt64LE(0), vector.readBigInt64LE(8)]);
+    }
+    ok(kernResults.some(([x]) => x < 0n) && kernResults.every(([x, y]) => x <= 0n && y === 0n) &&
+       w64Ex.m2r_glyph_call_count(5) === kernCalls + 3 &&
+       allOtherCalls().every((n, i) => n === kernOtherCalls[i]) &&
+       Buffer.from(readFn(VA_OTHER, 65536)).equals(queryArena),
+      "wasm64 kerning has signed horizontal values and preserves the published glyph");
+
+    /* The output straddles a page boundary; a fault on the second page must
+     * leave the first half untouched as well. */
+    const crossPageKernOut = VA_C + 4096n - 8n;
+    const kernSentinel = Buffer.alloc(16, 0x5a);
+    writeFn(crossPageKernOut, kernSentinel);
+    const kernWrites = w64Writes;
+    roPages.add(VA_C + 4096n);
+    ok(w64Ex.m2r_get_kerning(otherH, indexA, indexV, 0, crossPageKernOut) === -5,
+      "wasm64 kerning rejects a protected second output page");
+    roPages.delete(VA_C + 4096n);
+    ok(w64Writes === kernWrites && Buffer.from(readFn(crossPageKernOut, 16)).equals(kernSentinel) &&
+       Buffer.from(readFn(VA_OTHER, 65536)).equals(queryArena),
+      "wasm64 protected kerning output has no partial write");
+
     const publishIndex = (index) => w64Ex.m2r_publish_full_x86_glyph(
       otherH, oracle.pixel_size, index, VA_OTHER, 65536, VA_C + 336n, VA_C + 344n);
     let indexCalls = allOtherCalls();
