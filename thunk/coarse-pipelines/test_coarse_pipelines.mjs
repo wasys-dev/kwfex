@@ -461,8 +461,12 @@ for (let rep = 0; rep < 5; rep++) {
 }
 const ktbBatchMs = median(ktbBatchSamples);
 const ktbOut = Buffer.from(ktxHost.readBytes(VA_KTB_REQ + 24n, 20));
-ok(ktbOut.readUInt32LE(0) === N_KTB && ktbOut.readUInt32LE(4) === N_KTB * n64 &&
-   ktbOut.readUInt32LE(16) === 0, "KTB1 20-line batch output stats ok");
+const ktbNonSpace = [...ktxMeta.text].filter((c) => c !== " ").length;
+ok(ktbOut.readUInt32LE(0) === N_KTB &&
+   ktbOut.readUInt32LE(4) === N_KTB * ktbNonSpace &&
+   ktbOut.readUInt32LE(8) + ktbOut.readUInt32LE(12) === N_KTB * n64 &&
+   ktbOut.readInt32LE(16) === 0,
+  `KTB1 20-line batch output stats ok (runs=${ktbOut.readUInt32LE(0)} drawn=${ktbOut.readUInt32LE(4)} exp=${N_KTB * ktbNonSpace} hits=${ktbOut.readUInt32LE(8)} misses=${ktbOut.readUInt32LE(12)} st=${ktbOut.readInt32LE(16)})`);
 const ktbExpectedShas = [];
 for (let i = 0; i < N_KTB; i++) {
   ktbExpectedShas.push(sha256(ktxHost.readBytes(VA_KTB_DIBS + BigInt(i * dibBytes), dibBytes)));
