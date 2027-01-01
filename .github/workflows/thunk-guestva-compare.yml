@@ -51,6 +51,17 @@ jobs:
             unzip -q "$zip" -d "$out_dir"
           }
           download_pinned \
+            "53106812753" "18387769250" \
+            "wine-win32u-ge-proton11-20-vtable-m1-7139a20f64da888edd3e994f3623976315938ad4" \
+            "sha256:2a09c512a55ca4da280e84adfaa85e94173dfea474b70d0b80a6723f36cc1d8d" \
+            "$RUNNER_TEMP/guestva-pinned-ge-vtable-m1"
+          gh api "/repos/wasys-dev/kwfex/actions/artifacts/18387769250" \
+            --jq 'select(.workflow_run.repository_id == 1513618541 and .workflow_run.head_repository_id == 1513618541 and .workflow_run.head_sha == "6ff0ab3cea515e2427a18eb374b691020203e66e") | .id' \
+            | grep -Fx '18387769250'
+          gh api "/repos/wasys-dev/kwfex/actions/jobs/164451883593" \
+            --jq 'select(.run_id == 53106812753 and .run_attempt == 1 and .head_sha == "6ff0ab3cea515e2427a18eb374b691020203e66e" and .name == "proton-ge11-20-vtable-m1" and .conclusion == "success") | .id' \
+            | grep -Fx '164451883593'
+          download_pinned \
             "52845864349" "18280791247" \
             "fastmem-fex-mm-c37115ba5e157d4e27be8b53678d4a52a2740a6d" \
             "sha256:3ff98b0d5944671b45de7732cd199d580ee69fc0550f55688f67c1a9e17fd924" \
@@ -533,6 +544,7 @@ jobs:
             --c1-atomic-preflight-log "$C1_ATOMIC_PREFLIGHT_LOG" \
             --z2-live-wine-dir "$RUNNER_TEMP/guestva-pinned-z2-fair-wine" \
             --z2-vtable-m1-dir "$Z2_VTABLE_M1_PATH" \
+            --z2-ge-vtable-m1-dir "$RUNNER_TEMP/guestva-pinned-ge-vtable-m1" \
             --z2-multiop-dir "$RUNNER_TEMP/guestva-pinned-z2-multiop" \
             --z2-multiop-intermediate-dir "$Z2_MULTIOP_INTERMEDIATE_PATH" \
             --z2-multiop-reference-dir "$Z2_MULTIOP_REFERENCE_PATH" \
@@ -547,6 +559,26 @@ jobs:
             --out "$RUNNER_TEMP/guestva-compare-report/report.json" \
             "${optional_import_args[@]}"
           jq -e '.validationPassed == true' "$RUNNER_TEMP/guestva-compare-report/report.json"
+          jq -e '
+            .z2GeLiveVtableM1.status == "live_verified_m1" and
+            .z2GeLiveVtableM1.liveLinuxIntegration == true and
+            .z2GeLiveVtableM1.runtime == "GE-Proton11-20" and
+            .z2GeLiveVtableM1.provenance.artifactId == "18387769250" and
+            .z2GeLiveVtableM1.provenance.jobId == "164451883593" and
+            .z2GeLiveVtableM1.arithmeticProvenance == "h3_mem1_bridge_arithmetic" and
+            .z2GeLiveVtableM1.upstreamWineArithmeticLiveStatus == "pending_c1_upstream_c1_arm" and
+            .z2GeLiveVtableM1.stockArithmeticFastmemStatus == "not_demonstrated" and
+            .z2GeLiveVtableM1.producerInputs.h3UpstreamArtifact == 18381164727 and
+            .z2GeLiveVtableM1.parityCases == 14 and
+            .z2GeLiveVtableM1.vmHalts.count == 3 and .z2GeLiveVtableM1.vmHalts.expected == 3 and
+            all(.z2GeLiveVtableM1.vmHalts.arms[]; .code == 0 and .kind == "halt" and .reason == "halt") and
+            all(.z2GeLiveVtableM1.faultHandling[]; .faultRect == 1 and .multiRectPreflightFaults == 1 and
+              .commitIdx > .faultIdx and .parentIntact == true and .x86FallbackCalls == 0) and
+            all(.z2GeLiveVtableM1.copyAccounting[]; .pixelStagingBytes == 0 and .metadataCopyBytes == 228480) and
+            all(.z2GeLiveVtableM1.rows[]; .stockQpcMs > 0 and .manualVtableQpcMs > 0 and .h3BridgeQpcMs > 0 and
+              (.outputSha256 | test("^[0-9a-f]{64}$")) and
+              all(.samplesByArm[]; length == 4 and all(.[]; type == "number" and . > 0)))
+          ' "$RUNNER_TEMP/guestva-compare-report/report.json"
           jq -e '
             .c2RealLibLto.status == "pinned_live_abi10_linux" and
             .c2RealLibLto.liveLinuxIntegration == true and
@@ -859,6 +891,13 @@ jobs:
             "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
             (.fiveWayAttributionMatrix.rows[4].resultsByCase[] | "| \(.op) | \(.size) | \(.stockQpcMs) | \(.manualVtableQpcMs) | \(.manualVtableSpeedupVsStock)x | \(.upstreamH3QpcMs) | \(.upstreamH3SpeedupVsStock)x | \(.outputSha256) |"),
             "M1 safety: faultRect=\(.z2LiveVtableM1.faultHandling.manualV128.faultRect)/\(.z2LiveVtableM1.faultHandling.upstreamH3.faultRect), multi_pf=\(.z2LiveVtableM1.faultHandling.manualV128.multiRectPreflightFaults)/\(.z2LiveVtableM1.faultHandling.upstreamH3.multiRectPreflightFaults), stock_x86=0, pixel_staging_bytes=\(.z2LiveVtableM1.pixelStagingBytes), metadata_copy_bytes=\(.z2LiveVtableM1.metadataCopyBytes), clean VM halts=\(.z2LiveVtableM1.vmHalts.count)/\(.z2LiveVtableM1.vmHalts.expected).",
+            "",
+            "## GE-Proton11-20 M1 vtable",
+            "Artifact \(.z2GeLiveVtableM1.provenance.artifactId), run \(.z2GeLiveVtableM1.provenance.runId). H3 is \(.z2GeLiveVtableM1.arithmeticProvenance); upstream Wine arithmetic remains \(.z2GeLiveVtableM1.upstreamWineArithmeticLiveStatus). Stock is the same-run timing reference only.",
+            "| Operation | Size | Stock ms | Manual SIMD ms | Stock/manual | H3 bridge ms | Stock/H3 | Output SHA-256 |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+            (.z2GeLiveVtableM1.rows[] | "| \(.op) | \(.size) | \(.stockQpcMs) | \(.manualVtableQpcMs) | \(.manualSpeedupVsStock)x | \(.h3BridgeQpcMs) | \(.h3BridgeSpeedupVsStock)x | \(.outputSha256) |"),
+            "GE safety: 14/14 exact output hashes, zero x86 fallback, COW parent intact and ordered fault restart in both accelerated arms, clean halts \(.z2GeLiveVtableM1.vmHalts.count)/\(.z2GeLiveVtableM1.vmHalts.expected). Copy counters: \(.z2GeLiveVtableM1.copyAccounting | tojson). Per-case QPC aggregates are not whole-game FPS.",
             "PE dispatch stage is separate. Stock PE dispatch timing was not emitted. Manual SIMD and LLVM-auto SIMD each use five observed PE calls; primary versus checked Mode C fallback commits remain explicit:",
             (.matchedStageCostAblation.stageWindows.peSmoke.arms[] | "| \(.arm) | \(.implementationClass) | \(.totalDispatchMs) ms | attempts=\(.dispatchAttempts) commits=\(.wasmBlendCommits) primary/fallback=\(.primaryCommits)/\(.checkedModeCFallbackCommits) x86Fallback=\(.x86FallbackCalls) codeFlagViolations=\(.codeFlagDirectWriteViolations) |"),
             "The repeat_ab aggregate host/Wasm timings and counters share one exact 136-call stats window (both sizes, eight warmups, 128 timed calls). It is distinct from each per-size QPC row; no per-size timed-only counter join is claimed:",
