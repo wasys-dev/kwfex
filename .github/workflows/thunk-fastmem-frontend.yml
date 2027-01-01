@@ -1182,6 +1182,7 @@ jobs:
           layout32="$(find "$z3" -type f -name tlb_layout_up32_v1.json -print -quit)"
           layout64="$(find "$z3" -type f -name tlb_layout_v1.json -print -quit)"
           test -n "$emitter" && test -n "$layout32" && test -n "$layout64"
+          export KWFEX_C1_CHECKOUT_COMMIT="$(git rev-parse HEAD)"
           node --check thunk/fastmem-fex/frontend/verify_z3_emission_and_parity.mjs
           node thunk/fastmem-fex/frontend/verify_z3_emission_and_parity.mjs \
             "$emitter" "$layout32" "$layout64" "$out/guestva-marked.wasm" \
@@ -1197,6 +1198,46 @@ jobs:
             "$out/mit-libs-auto-simd-marked.wasm" \
             "$out/mit-reductions-d0-marked.wasm" \
             "$out/mit-reductions-auto-simd-marked.wasm"
+          live_manifest="$out/wine-m1-vtable-live-manifest.json"
+          emitter_sha="$(sha256sum "$emitter" | awk '{print $1}')"
+          layout32_sha="$(sha256sum "$layout32" | awk '{print $1}')"
+          layout64_sha="$(sha256sum "$layout64" | awk '{print $1}')"
+          jq -e \
+            --arg commit "$KWFEX_C1_CHECKOUT_COMMIT" \
+            --arg emitter_sha "$emitter_sha" \
+            --arg layout32_sha "$layout32_sha" \
+            --arg layout64_sha "$layout64_sha" '
+            .schema == "kwfex.c1.wine-m1-vtable-live.v1" and
+            .c1CheckoutCommit == $commit and .liveLinuxIntegration == false and
+            .raw.file == "wine-auto-hoist-simd-guestva-marked.wasm" and
+            .emitter.commit == "cab9dcb72203d8d272fdd285e645e56ad4e88662" and
+            .emitter.artifactId == 18356069211 and
+            .emitter.artifactDigest == "sha256:d818533cab969c15b1ca9856c0bd8c7178bb2e68ae42d6e68f131f07f89c33a1" and
+            .emitter.sourceSha256 == $emitter_sha and
+            .layouts.up32.sha256 == $layout32_sha and .layouts.up64.sha256 == $layout64_sha and
+            .options.emitCounters == true and .options.emitPageSliceHelpers == true and
+            .options.maxSpanPages == 16 and .options.emitWriteProbeImport == true and
+            .addedImport == {module:"kwfex_guestva", name:"check_write", kind:"function"} and
+            .dispatcher == {contract:"KPF1", export:"kwfex_wine_dib_prim_dispatch_v1", requestBytes:192} and
+            .modules.up64.file == "wine-m1-vtable-auto-simd-up64-wp.wasm" and
+            .modules.up32.file == "wine-m1-vtable-auto-simd-up32-wp.wasm" and
+            .modules.up64.baseFile == "wine-m1-vtable-auto-simd-up64.wasm" and
+            .modules.up32.baseFile == "wine-m1-vtable-auto-simd-up32.wasm" and
+            all(.modules[]; .functionImports == 13 and
+              (.sha256 | test("^[0-9a-f]{64}$")) and (.baseSha256 | test("^[0-9a-f]{64}$"))) and
+            (.raw.sha256 | test("^[0-9a-f]{64}$"))
+          ' "$live_manifest" >/dev/null
+          (
+            cd "$out"
+            {
+              jq -r '.raw | "\(.sha256)  \(.file)"' "$live_manifest"
+              jq -r '.modules[] | "\(.sha256)  \(.file)\n\(.baseSha256)  \(.baseFile)"' "$live_manifest"
+            } | sha256sum -c -
+          )
+          for width in up64 up32; do
+            wasm-validate --enable-all "$out/wine-m1-vtable-auto-simd-${width}-wp.wasm"
+          done
+          echo 'KWFEX_C1_M1_WRITE_PROBE_MANIFEST=PASS widths=UP64,UP32 imports=13 raw_and_output_hashes=verified emitter=115 liveLinuxIntegration=false'
           c1_checkout_commit="$(git rev-parse HEAD)"
           wine_adapter_sha256="$(sha256sum thunk/fastmem-fex/frontend/extract_wine_primitives_guestva.py | awk '{print $1}')"
           wine_wrapper_sha256="$(sha256sum "$out/wine-primitives-guestva.c" | awk '{print $1}')"

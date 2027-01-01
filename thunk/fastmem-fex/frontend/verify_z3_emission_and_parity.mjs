@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const [emitterPath, up32LayoutPath, up64LayoutPath, ordinaryRawPath, wineRawPath, simdBulkRawPath, autoD0RawPath, autoHoistRawPath, wineAutoRawPath, wineAutoSimdRawPath, portableOverD0RawPath, portableOverAutoRawPath, portableOverAutoSimdRawPath, outDir, atomicRawPath, mitLibsD0RawPath, mitLibsAutoSimdRawPath, mitReductionsD0RawPath, mitReductionsAutoSimdRawPath] = process.argv.slice(2);
@@ -184,8 +185,87 @@ function generate(prefix, rawPath, { expectPrivateOps = true } = {}) {
   };
   writeFileSync(`${outDir}/${prefix}-z3-report.json`, `${JSON.stringify(report, null, 2)}\n`);
   console.log(`GUESTVA_Z3_POST_EMIT_VERIFY=PASS input=${prefix} mode_c=1 mode_d_up64=1 mode_d_up32=1`);
-  return { c: c.wasm, c32: c32.wasm, d64: d64.wasm, d32: d32.wasm,
+  return { rawSha256: sha256(raw),
+           c: c.wasm, c32: c32.wasm, d64: d64.wasm, d32: d32.wasm,
            d64Report: d64.report, d32Report: d32.report };
+}
+
+// Keep the 12-import mock artifacts above intact. Re-emit the identical
+// marked input with Z3's non-mutating write probe for Linux integration.
+function generateC1M1WriteProbe(rawPath, base) {
+  const c1CheckoutCommit = process.env.KWFEX_C1_CHECKOUT_COMMIT;
+  ensure(/^[0-9a-f]{40}$/.test(c1CheckoutCommit ?? ""),
+         "M1 write-probe manifest requires the C1 checkout commit");
+  const raw = new Uint8Array(readFileSync(rawPath));
+  ensure(sha256(raw) === base.rawSha256,
+         "M1 write-probe input differs from the mock SIMD input");
+  const imports = (module) => WebAssembly.Module.imports(module)
+    .map(({ module: mod, name, kind }) => JSON.stringify([mod, name, kind])).sort();
+  const exports = (module) => WebAssembly.Module.exports(module)
+    .map(({ name, kind }) => JSON.stringify([name, kind])).sort();
+  const checkWrite = JSON.stringify(["kwfex_guestva", "check_write", "function"]);
+  const modules = {};
+  for (const [width, layout, baseBytes, baseReport] of [
+    ["up64", up64Layout, base.d64, base.d64Report],
+    ["up32", up32Layout, base.d32, base.d32Report],
+  ]) {
+    ensure(baseReport.mode === "D" && baseReport.verification.ok &&
+           baseReport.emitPageSliceHelpers && baseReport.maxSpanPages === 16 &&
+           !baseReport.emitWriteProbeImport,
+           `M1 ${width}: unexpected mock emission profile`);
+    const baseFile = `wine-m1-vtable-auto-simd-${width}.wasm`;
+    same(readFileSync(`${outDir}/${baseFile}`), baseBytes,
+         `M1 ${width}: mock artifact differs from its emitted bytes`);
+    const live = z3.emitGuestVAVariants(raw, {
+      tlbLayout: layout, emitCounters: true, emitPageSliceHelpers: true,
+      maxSpanPages: 16, emitWriteProbeImport: true,
+    }).d;
+    ensure(live.report.mode === "D" && live.report.verification.ok &&
+           live.report.emitWriteProbeImport && live.report.emitPageSliceHelpers &&
+           live.report.maxSpanPages === 16 && live.report.backingShared === false,
+           `M1 ${width}: write-probe emission verification failed`);
+    const baseModule = new WebAssembly.Module(baseBytes);
+    const liveModule = new WebAssembly.Module(live.wasm);
+    const baseImports = WebAssembly.Module.imports(baseModule);
+    const liveImports = WebAssembly.Module.imports(liveModule);
+    ensure(baseImports.filter((item) => item.kind === "function").length === 12 &&
+           liveImports.filter((item) => item.kind === "function").length === 13,
+           `M1 ${width}: expected 12 mock and 13 write-probe function imports`);
+    assert.deepEqual(imports(liveModule), [...imports(baseModule), checkWrite].sort(),
+                     `M1 ${width}: write probe must add only check_write`);
+    assert.deepEqual(exports(liveModule), exports(baseModule),
+                     `M1 ${width}: write probe changed the exported ABI`);
+    const file = `wine-m1-vtable-auto-simd-${width}-wp.wasm`;
+    writeFileSync(`${outDir}/${file}`, live.wasm);
+    modules[width] = { file, sha256: sha256(live.wasm), baseFile,
+      baseSha256: sha256(baseBytes), functionImports: 13 };
+  }
+  const manifest = {
+    schema: "kwfex.c1.wine-m1-vtable-live.v1",
+    evidenceLabel: "write_probe_enabled_generated_code_only",
+    liveLinuxIntegration: false,
+    c1CheckoutCommit,
+    raw: { file: basename(rawPath), sha256: sha256(raw) },
+    emitter: { pr: 115, commit: "cab9dcb72203d8d272fdd285e645e56ad4e88662",
+      artifactId: 18356069211,
+      artifactDigest: "sha256:d818533cab969c15b1ca9856c0bd8c7178bb2e68ae42d6e68f131f07f89c33a1",
+      sourceSha256: sha256(readFileSync(emitterPath)) },
+    layouts: {
+      up64: { file: basename(up64LayoutPath), sha256: sha256(readFileSync(up64LayoutPath)) },
+      up32: { file: basename(up32LayoutPath), sha256: sha256(readFileSync(up32LayoutPath)) },
+    },
+    options: { emitCounters: true, emitPageSliceHelpers: true, maxSpanPages: 16,
+      emitWriteProbeImport: true },
+    addedImport: { module: "kwfex_guestva", name: "check_write", kind: "function" },
+    dispatcher: { contract: "KPF1", export: "kwfex_wine_dib_prim_dispatch_v1",
+      requestBytes: 192 },
+    modules,
+  };
+  const file = "wine-m1-vtable-live-manifest.json";
+  const json = `${JSON.stringify(manifest, null, 2)}\n`;
+  writeFileSync(`${outDir}/${file}`, json);
+  console.log("KWFEX_C1_M1_WRITE_PROBE=PASS widths=UP32,UP64 base_imports=12 live_imports=13 added=kwfex_guestva.check_write liveLinuxIntegration=false");
+  return { file, sha256: sha256(json) };
 }
 
 function generateC2WineModeD(rawPath, variant = "scalar") {
@@ -4235,6 +4315,7 @@ const c1GuestVaAtomics = verifyC1GuestVaAtomics(atomicRawPath);
 const c1AtomicWinePreflight = verifyC1AtomicWinePreflight(wineAuto, wineAutoSimd);
 const c1WineRuntimeAlpha = verifyC1WineRuntimeAlpha(wineAuto, wineAutoSimd);
 const c1M1Vtable = verifyC1M1Vtable(wineAuto, wineAutoSimd);
+const c1M1WriteProbe = generateC1M1WriteProbe(wineAutoSimdRawPath, wineAutoSimd);
 const mitLibsParity = verifyMitCorpus(mitLibsD0, mitLibsAutoSimd);
 const mitReductionsParity = verifyC1ReductionAndF64(mitReductionsD0,
                                                     mitReductionsAutoSimd);
@@ -4402,6 +4483,7 @@ const report = {
   },
   wine_atomic_preflight: c1AtomicWinePreflight,
   wine_m1_vtable: c1M1Vtable,
+  wine_m1_vtable_live_manifest: c1M1WriteProbe,
   portable_over_auto_hoist_simd: {
     source: "guestva_portable_over_case.c",
     source_sha256: sha256(readFileSync(new URL("./guestva_portable_over_case.c", import.meta.url))),
