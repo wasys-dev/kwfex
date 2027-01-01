@@ -2401,9 +2401,13 @@ jobs:
           gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
             -DKWFEX_WINE_KDF1_PROVIDER=1 -DKWFEX_WINE_DIRECT_DRIVER=1 -I inputs/driver \
             -o inputs/direct-provider.so thunk/wine/win32u-thunk/wine_c2_vtable_provider.c
-          # Use a fresh VM and prefix per arm. All three providers share the
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -DKWFEX_WINE_KDF1_PROVIDER=1 -DKWFEX_WINE_DIRECT_DRIVER=1 \
+            -DKWFEX_WINE_SELECTIVE_DRIVER=1 -I inputs/driver \
+            -o inputs/selective-provider.so thunk/wine/win32u-thunk/wine_c2_vtable_provider.c
+          # Use a fresh VM and prefix per arm. All providers share the
           # same Wine build, PE, pixel module and kernel in both orders.
-          for arm in kpf1_a kdf1_a direct_a capture_a linked_a linked_b capture_b direct_b kdf1_b kpf1_b; do
+          for arm in kpf1_a kdf1_a direct_a capture_a linked_a selective_a selective_b linked_b capture_b direct_b kdf1_b kpf1_b; do
             capture_plans=0
             link_single=0
             case "$arm" in
@@ -2412,6 +2416,7 @@ jobs:
               direct_*) provider="$PWD/inputs/direct-provider.so" ;;
               capture_*) provider="$PWD/inputs/direct-provider.so"; capture_plans=1 ;;
               linked_*) provider="$PWD/inputs/direct-provider.so"; capture_plans=1; link_single=1 ;;
+              selective_*) provider="$PWD/inputs/selective-provider.so"; capture_plans=1; link_single=1 ;;
             esac
             KDF1_TIMING_ONLY=1 KDF1_SOURCE_OFFSET=1 KDF1_LINK_SINGLE="$link_single" KDF1_CAPTURE_PLANS="$capture_plans" \
             NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_kdf1_preload.mjs" \

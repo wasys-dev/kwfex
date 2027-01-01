@@ -17,6 +17,7 @@ static pthread_once_t kwfex_kdf1_once = PTHREAD_ONCE_INIT;
 static kwfex_kdf1_fn kwfex_kdf1_dispatch;
 static __thread int kwfex_kdf1_initializing, kwfex_kdf1_busy;
 static int kwfex_kdf1_enabled;
+static int kwfex_kdf1_has_selective;
 static unsigned long long kwfex_kdf1_copies, kwfex_kdf1_self, kwfex_kdf1_blends;
 static unsigned long long kwfex_kdf1_pairs, kwfex_kdf1_errors;
 #ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET
@@ -39,6 +40,8 @@ static void kwfex_kdf1_init(void)
     if (!handle) goto disabled;
     kwfex_kdf1_dispatch = (kwfex_kdf1_fn)dlsym(handle, "kwfex_wine_direct_kdf1_v1");
     if (!kwfex_kdf1_dispatch) { dlclose(handle); goto disabled; }
+    /* The Wine TU is shared by all provider builds. */
+    kwfex_kdf1_has_selective = dlsym(handle, "kwfex_wine_direct_selective_v1") != NULL;
 #ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET
     /* The Wine TU is shared by direct and replay providers. Only the direct
      * provider exports this capability. Older providers keep the old route. */
@@ -64,6 +67,11 @@ static int kwfex_kdf1_ready(void)
     pthread_once(&kwfex_kdf1_once, kwfex_kdf1_init);
     kwfex_kdf1_initializing = 0;
     return __atomic_load_n(&kwfex_kdf1_enabled, __ATOMIC_ACQUIRE) == 1;
+}
+
+static int kwfex_kdf1_selective_ready(void)
+{
+    return kwfex_kdf1_ready() && kwfex_kdf1_has_selective;
 }
 
 #ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET

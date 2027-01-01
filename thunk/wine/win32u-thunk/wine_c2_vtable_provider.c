@@ -11,6 +11,12 @@
 
 #include <stdint.h>
 
+#if defined(KWFEX_WINE_SELECTIVE_DRIVER) && KWFEX_WINE_SELECTIVE_DRIVER == 1 && \
+    (!defined(KWFEX_WINE_KDF1_PROVIDER) || KWFEX_WINE_KDF1_PROVIDER != 1 || \
+     !defined(KWFEX_WINE_DIRECT_DRIVER) || KWFEX_WINE_DIRECT_DRIVER != 1)
+#error "KWFEX_WINE_SELECTIVE_DRIVER requires the direct KDF1 provider"
+#endif
+
 #if defined(KWFEX_WINE_KDF1_PROVIDER) && KWFEX_WINE_KDF1_PROVIDER == 1
 #include "kwfex_dibdrv_driver_contract_v1.h"
 #include <stdlib.h>
@@ -107,6 +113,7 @@ static __thread unsigned char g_kdf1_rect_scratch[4096] __attribute__((aligned(4
 static __thread int g_kdf1_submit_busy;
 #endif
 
+#if !defined(KWFEX_WINE_SELECTIVE_DRIVER) || KWFEX_WINE_SELECTIVE_DRIVER != 1
 static int kdf1_canonical_surface(const kwfex_dibdrv_surface_va_v1 *s)
 {
     return s->bits_va && !s->color_table_va && s->width > 0 && s->height > 0 &&
@@ -229,6 +236,7 @@ static int kdf1_primitive_request(const kwfex_dibdrv_prim_req_v1 *req,
     }
     return 1;
 }
+#endif
 
 static int32_t kdf1_submit_records(const kwfex_dibdrv_drv_req_v1 *records, uint32_t num_rects)
 {
@@ -258,6 +266,11 @@ static int32_t kdf1_submit_records(const kwfex_dibdrv_drv_req_v1 *records, uint3
 }
 
 #if defined(KWFEX_WINE_DIRECT_DRIVER) && KWFEX_WINE_DIRECT_DRIVER == 1
+#if defined(KWFEX_WINE_SELECTIVE_DRIVER) && KWFEX_WINE_SELECTIVE_DRIVER == 1
+/* Only this direct provider leaves ordinary operations to the KPF1 hook. */
+__attribute__((visibility("default")))
+void kwfex_wine_direct_selective_v1(void) {}
+#endif
 #ifdef KWFEX_KDF_FLAG_SOURCE_OFFSET
 /* Presence of this symbol advertises the direct-only wire extension to the
  * Wine TU. Replay providers must not advertise it. */
@@ -361,6 +374,7 @@ int32_t kwfex_wine_direct_kdf1_v1(const kwfex_dibdrv_drv_req_v1 *records, uint32
 }
 #endif
 
+#if !defined(KWFEX_WINE_SELECTIVE_DRIVER) || KWFEX_WINE_SELECTIVE_DRIVER != 1
 /* Keep the common clipped pair off the heap and the single-RECT stack small.
  * Each invocation owns its records until CPUID returns, including on restart. */
 static __attribute__((noinline)) int kdf1_submit_multiple(
@@ -379,6 +393,7 @@ static __attribute__((noinline)) int kdf1_submit_multiple(
     return submitted;
 }
 #endif
+#endif
 
 int32_t kwfex_wine_dib_prim_submit_v1(const kwfex_dibdrv_prim_req_v1 *req) {
     struct c2_vtable_args40 args;
@@ -386,7 +401,8 @@ int32_t kwfex_wine_dib_prim_submit_v1(const kwfex_dibdrv_prim_req_v1 *req) {
         return KWFEX_DIB_ST_EINVAL;
     }
 
-#if defined(KWFEX_WINE_KDF1_PROVIDER) && KWFEX_WINE_KDF1_PROVIDER == 1
+#if defined(KWFEX_WINE_KDF1_PROVIDER) && KWFEX_WINE_KDF1_PROVIDER == 1 && \
+    (!defined(KWFEX_WINE_SELECTIVE_DRIVER) || KWFEX_WINE_SELECTIVE_DRIVER != 1)
     {
         kwfex_dibdrv_drv_req_v1 wire;
         uint32_t num_rects = req->num_rects;
@@ -407,7 +423,15 @@ int32_t kwfex_wine_dib_prim_submit_v1(const kwfex_dibdrv_prim_req_v1 *req) {
     args.num_rects = req->num_rects;
     args.op = req->op;
     args.flags = (uint64_t)req->flags;
+#if defined(KWFEX_WINE_SELECTIVE_DRIVER) && KWFEX_WINE_SELECTIVE_DRIVER == 1
+    /* A submitted KPF1 must never be replayed by the Wine primitive hook.
+     * Preserve negative faults; map positive transport statuses away from
+     * the hook's pre-accept fallback codes. */
+    int32_t status = c2_submit_args(&args);
+    return status == 0 ? 0 : status < 0 ? status : KWFEX_DIB_ST_UNMAPPED;
+#else
     return c2_submit_args(&args);
+#endif
 }
 
 int kwfex_wine_dib_prim_dispatch_v1(const void *req_ptr, int32_t *status_out) {

@@ -81,6 +81,9 @@ static int kwfex_kdf1_driver_try( PHYSDEV dst_dev, struct bitblt_coords *dst,
     self = dbase == sbase;
     same_geometry = ddib->width == sdib->width && ddib->height == sdib->height && ddib->stride == sdib->stride;
     if (self ? (!!blend || !same_geometry) : (dbase < sbase + ssize && sbase < dbase + dsize)) return -1;
+    /* The selective provider leaves common operations to the existing Wine
+     * primitive hook, which submits KPF1. No KDF1 request has been accepted. */
+    if (kwfex_kdf1_selective_ready() && same_geometry && (self || (!ox && !oy))) return -1;
     if (!same_geometry)
     {
 #ifdef KWFEX_KDF_FLAG_SOURCE_GEOMETRY

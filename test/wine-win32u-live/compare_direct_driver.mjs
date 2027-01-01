@@ -39,14 +39,15 @@ function guestCounters(arm) {
   return counts.map(m => Number(m[1]));
 }
 
-function directCounters(arm, stderr) {
+function directCounters(arm, stderr, selective = false) {
   const lines = stderr.match(/Z2_DRIVER_DIRECT_COUNTERS .*/g) ?? [];
   const counts = lines.map(l => l.match(/^Z2_DRIVER_DIRECT_COUNTERS copy=(\d+) self=(\d+) blend=(\d+) pair=(\d+) errors=(\d+)\r?$/));
   assert(counts.length && counts.every(Boolean), arm + " missing or malformed direct counters");
   const parsed = counts.map(m => ({ copy: +m[1], self: +m[2], blend: +m[3], pair: +m[4], errors: +m[5] }));
   assert(parsed.every(c => c.errors === 0 && c.blend >= c.pair), arm + " direct errors");
   // Startup can add calls. Require one process to cover the complete PE workload.
-  const main = parsed.find(c => c.copy >= 139 && c.self >= 272 && c.pair >= 136 && c.blend - c.pair >= 411);
+  const main = parsed.find(c => selective ? c.copy >= 3 && c.blend >= 3 :
+    c.copy >= 139 && c.self >= 272 && c.pair >= 136 && c.blend - c.pair >= 411);
   assert(main, arm + " direct path did not cover the PE workload: " + JSON.stringify(parsed));
   return { main, all: parsed, nonPairBlend: main.blend - main.pair };
 }
@@ -58,7 +59,8 @@ const halt = arm => {
   return e;
 };
 const halts = { v_stock: halt("v_stock") }, evidence = {}, timings = {};
-for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "linked_b", "capture_b", "direct_b", "kdf1_b", "kpf1_b"]) {
+for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "selective_a", "selective_b",
+  "linked_b", "capture_b", "direct_b", "kdf1_b", "kpf1_b"]) {
   halts[arm] = halt(arm);
   assert.doesNotMatch(text(arm + ".log"), /KDF1_LIVE_(COMMIT|PF|ERROR)|KDF1 dispatch failed|KPF1 timing dispatch failed/);
   const stats = JSON.parse(text(arm + "-stats.json"));
@@ -67,11 +69,12 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "lin
   assert(stats.commits + stats.primitiveCalls >= 1088, arm + " total commits");
   const accepted = guestCounters(arm), stderr = text(arm + "-stderr.txt");
   const isLinked = arm.startsWith("linked_");
+  const isSelective = arm.startsWith("selective_");
   const isCapture = isLinked || arm.startsWith("capture_");
-  assert(Number.isSafeInteger(stats.linkedCalls) && (isLinked
+  assert(Number.isSafeInteger(stats.linkedCalls) && (isSelective ? stats.linkedCalls === 6 : isLinked
     ? stats.linkedCalls >= 958 && stats.capturedCalls - stats.linkedCalls >= 136
     : stats.linkedCalls === 0), arm + " Wasm link coverage " + stats.linkedCalls);
-  const isDirect = isCapture || arm.startsWith("direct_");
+  const isDirect = isCapture || isSelective || arm.startsWith("direct_");
   // Offset and atlas cases run after all QPC samples.
   assert.equal((text(arm + "-stdout.txt").match(/^KDF1_SOURCE_OFFSET_PE_PASS count=2\r?$/gm) ?? []).length, 1, arm);
   const offsets = [...stderr.matchAll(/^KDF1_SOURCE_OFFSET_COUNT=(\d+)\r?$/gm)].map(m => Number(m[1]));
@@ -83,12 +86,18 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "lin
   const geometry = [...stderr.matchAll(/^KDF1_GEOMETRY_COUNT=(\d+)\r?$/gm)].map(m => Number(m[1]));
   assert.deepEqual(geometry, isDirect ? [2] : [], arm + " independent source dispatch");
   assert(Number.isSafeInteger(stats.capturedCalls) && stats.capturedCalls <= stats.commits &&
-    (isCapture ? stats.capturedCalls >= 1094 : stats.capturedCalls === 0), arm + " Wasm capture coverage " + stats.capturedCalls);
+    (isSelective ? stats.capturedCalls === 6 : isCapture ? stats.capturedCalls >= 1094 : stats.capturedCalls === 0),
+    arm + " Wasm capture coverage " + stats.capturedCalls);
   console.error("WINE_DRIVER_ROUTE", arm, JSON.stringify({
     kdf1: stats.commits, primitive: stats.primitiveCalls, accepted,
     direct: stderr.match(/Z2_DRIVER_DIRECT_COUNTERS .*/g) ?? [],
   }));
-  if (!isDirect) {
+  if (isSelective) {
+    // The ordinary workload stays on KPF1. Only the six post-benchmark
+    // offset and atlas requests may enter the captured, linked KDF1 route.
+    assert(stats.commits === 6 && stats.primitiveCalls >= 1088 && Math.max(...accepted) >= 1088,
+      arm + " selective route coverage");
+  } else if (!isDirect) {
     if (arm.startsWith("kpf1_")) assert(stats.commits === 0 && stats.primitiveCalls >= 1088, arm + " primitive coverage");
     else assert(stats.commits >= 1088, arm + " replay coverage");
     assert(Math.max(...accepted) >= 1088, arm + " guest coverage");
@@ -99,7 +108,8 @@ for (const arm of ["kpf1_a", "kdf1_a", "direct_a", "capture_a", "linked_a", "lin
   }
   evidence[arm] = { kdf1Commits: stats.commits, m1PrimitiveCalls: stats.primitiveCalls, totalCommits: stats.commits + stats.primitiveCalls,
     linkedCalls: stats.linkedCalls, capturedCalls: stats.capturedCalls, sourceOffsetCalls: offsets[0] ?? 0, blendOffsetCalls: blends[0] ?? 0,
-    independentSourceCalls: geometry[0] ?? 0, m1GuestAccepted: accepted, direct: isDirect ? directCounters(arm, stderr) : null };
+    independentSourceCalls: geometry[0] ?? 0, m1GuestAccepted: accepted,
+    direct: isDirect ? directCounters(arm, stderr, isSelective) : null };
   timings[arm] = samples(arm);
   for (const [key, r] of stock) assert.equal(timings[arm].get(key)?.dst_sha256, r.dst_sha256, arm + " pixels " + key);
 }
@@ -114,6 +124,8 @@ const rows = keys.map(key => {
     primitiveOverCaptureAB: ms.kpf1_a / ms.capture_a, primitiveOverCaptureBA: ms.kpf1_b / ms.capture_b,
     captureOverLinkedAB: ms.capture_a / ms.linked_a, captureOverLinkedBA: ms.capture_b / ms.linked_b,
     primitiveOverLinkedAB: ms.kpf1_a / ms.linked_a, primitiveOverLinkedBA: ms.kpf1_b / ms.linked_b,
+    primitiveOverSelectiveAB: ms.kpf1_a / ms.selective_a, primitiveOverSelectiveBA: ms.kpf1_b / ms.selective_b,
+    linkedOverSelectiveAB: ms.linked_a / ms.selective_a, linkedOverSelectiveBA: ms.linked_b / ms.selective_b,
     directSlowerAB: speedupAB < 1, directSlowerBA: speedupBA < 1 };
 });
 console.log(JSON.stringify({ scope: "Wine PE route QPC, four batches of 16 after four warmups; speedup = replay / direct. Counters prove routing, not speed.",
