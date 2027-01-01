@@ -27,7 +27,22 @@ const docPe = resolve(opt("--doc-pe"));
 const gamePe = resolve(opt("--game-pe"));
 const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u")) : null;
 const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
+const coarsePipelineWasm = opt("--coarse-pipeline-wasm") ? resolve(opt("--coarse-pipeline-wasm")) : null;
+const coarsePipelineKind = opt("--coarse-pipeline-kind", null); // "ktx1" | "kad1" | "ktx1+kad1" (PR #121 slot)
 const timeoutSecs = Number(opt("--timeout", "360"));
+
+if (coarsePipelineKind !== null && !["ktx1", "kad1", "ktx1+kad1"].includes(coarsePipelineKind)) {
+  throw new Error(`invalid --coarse-pipeline-kind: ${coarsePipelineKind}`);
+}
+if (coarsePipelineWasm) {
+  // Dedicated pluggable slot for @z3-wf's KTX1 (batched text-run) & KAD1 (batched zlib+libpng)
+  // coarse pipelines once PR #121 (agy/coarse-pipeline-thunk) turns green.
+  globalThis.__kwfexCoarsePipelineConfig = {
+    kind: coarsePipelineKind ?? "ktx1+kad1",
+    wasmPath: coarsePipelineWasm,
+    wasmBytes: readFileSync(coarsePipelineWasm),
+  };
+}
 
 mkdirSync(outDir, { recursive: true });
 mkdirSync(workDir, { recursive: true });
@@ -98,9 +113,12 @@ async function runCmd(cmd, { user = "user", timeout = timeoutSecs } = {}) {
 }
 
 const rawTiming = {
-  schema: "kwfex.real_app_profile.arm_raw.v1",
+  schema: "kwfex.real_app_profile.arm_raw.v2",
   arm,
   liveLinuxIntegration: true,
+  coarse_pipeline: coarsePipelineWasm
+    ? { status: "attached", kind: coarsePipelineKind ?? "ktx1+kad1", wasmPath: coarsePipelineWasm }
+    : { status: "ready_awaiting_pr121", supportedKinds: ["ktx1", "kad1", "ktx1+kad1"] },
   workloads: {},
 };
 
@@ -132,6 +150,11 @@ try {
     envHeader.push(
       "export KWFEX_WINE_DIB_VTABLE_THUNK=1",
       "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/real-app/provider.so",
+    );
+  }
+  if (coarsePipelineWasm) {
+    envHeader.push(
+      `export KWFEX_COARSE_PIPELINE_KIND=${coarsePipelineKind ?? "ktx1+kad1"}`,
     );
   }
 
@@ -179,6 +202,7 @@ try {
       process_wall_ms: wr.ms,
       guest_result: payload,
       has_thunk_stats: Boolean(globalThis.__kwfexFastmemHost),
+      guest_stderr_tail: wr.err.slice(-1000),
     };
     console.log(`REAL_APP_RUN_PASS arm=${arm} workload=${job.key} init_ms=${ir.ms} proc_wall_ms=${wr.ms} workload_qpc_ms=${payload.total_workload_ms}`);
   }
