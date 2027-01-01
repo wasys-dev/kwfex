@@ -88,6 +88,7 @@ struct ft_priv_face_wrap_t {
 static uint8_t g_font_buf[KWFEX_FT_MAX_FONT_BYTES] __attribute__((aligned(16)));
 struct ft_lmm_arena_ctx_t {
   uint64_t base_va;
+  uint64_t last_va;
   uint32_t cap;
   uint32_t top;
   uint32_t alloc_count;
@@ -102,8 +103,8 @@ static FT_Library g_ft_lib = nullptr;
 static ft_priv_face_wrap_t g_ft_face_wrap;
 
 /* Dual-heap FT_Memory callbacks for Heap 2 (Linux-MM GuestVA bump allocator).
- * Returns encoded arena offset (+1) cast to pointer? No: C callers NEVER deref
- * g_ft_lmm_mem outputs directly; callers use lmm_alloc_va() for 64-bit GuestVA! */
+ * Full 64-bit GuestVA is stored in g_lmm_ctx.last_va so wasm32 (32-bit void*)
+ * NEVER truncates high GuestVAs like 0x80_a200_0000! */
 static uint64_t lmm_alloc_va(uint32_t bytes) {
   if (bytes == 0u || g_lmm_ctx.base_va == 0u) return 0u;
   const uint32_t aligned = (bytes + 15u) & ~15u;
@@ -111,16 +112,20 @@ static uint64_t lmm_alloc_va(uint32_t bytes) {
   const uint64_t ptr = g_lmm_ctx.base_va + static_cast<uint64_t>(g_lmm_ctx.top);
   g_lmm_ctx.top += aligned;
   g_lmm_ctx.alloc_count++;
+  g_lmm_ctx.last_va = ptr;
   return ptr;
 }
 static void *bridge_lmm_alloc(FT_Memory mem, long size) {
-  (void)mem;
-  return size > 0 ? reinterpret_cast<void *>(static_cast<uintptr_t>(lmm_alloc_va(static_cast<uint32_t>(size)))) : nullptr;
+  ft_lmm_arena_ctx_t *ctx = static_cast<ft_lmm_arena_ctx_t *>(mem->user);
+  ctx->last_va = size > 0 ? lmm_alloc_va(static_cast<uint32_t>(size)) : 0u;
+  return ctx->last_va ? reinterpret_cast<void *>(static_cast<uintptr_t>(1u)) : nullptr;
 }
 static void bridge_lmm_free(FT_Memory mem, void *block) { (void)mem; (void)block; }
 static void *bridge_lmm_realloc(FT_Memory mem, long cur_size, long new_size, void *block) {
-  (void)mem; (void)cur_size; (void)block;
-  return new_size > 0 ? reinterpret_cast<void *>(static_cast<uintptr_t>(lmm_alloc_va(static_cast<uint32_t>(new_size)))) : nullptr;
+  (void)cur_size; (void)block;
+  ft_lmm_arena_ctx_t *ctx = static_cast<ft_lmm_arena_ctx_t *>(mem->user);
+  ctx->last_va = new_size > 0 ? lmm_alloc_va(static_cast<uint32_t>(new_size)) : 0u;
+  return ctx->last_va ? reinterpret_cast<void *>(static_cast<uintptr_t>(1u)) : nullptr;
 }
 
 static inline void ensure_init(void) {
@@ -131,6 +136,7 @@ static inline void ensure_init(void) {
     g_ft_mem.free = bridge_ft_free;
     g_ft_mem.realloc = bridge_ft_realloc;
     g_lmm_ctx.base_va = 0u;
+    g_lmm_ctx.last_va = 0u;
     g_lmm_ctx.cap = 0u;
     g_lmm_ctx.top = 0u;
     g_lmm_ctx.alloc_count = 0u;
@@ -150,8 +156,9 @@ static inline uint64_t lmm_alloc(uint64_t arena_va, uint32_t arena_cap, uint32_t
     g_lmm_ctx.cap = arena_cap;
     g_lmm_ctx.top = 0u;
   }
-  return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
-      g_ft_lmm_mem.alloc(&g_ft_lmm_mem, static_cast<long>(bytes))));
+  g_lmm_ctx.last_va = 0u;
+  void *tok = g_ft_lmm_mem.alloc(&g_ft_lmm_mem, static_cast<long>(bytes));
+  return tok ? g_lmm_ctx.last_va : 0u;
 }
 
 extern "C" uint32_t m2r_ptr_size(void) { return static_cast<uint32_t>(sizeof(void *)); }
