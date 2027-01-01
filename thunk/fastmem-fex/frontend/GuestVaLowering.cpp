@@ -3439,10 +3439,14 @@ void defineGuestWideCopyGuard(Module &M) {
   GlobalValue *Named = M.getNamedValue("__kwfex_guestva_can_copy_wide");
   if (!Named) return;
   Function *F = dyn_cast<Function>(Named);
-  auto ValidValueAttrs = [](AttributeSet Attrs) {
-    for (Attribute A : Attrs)
+  auto ValidValueAttrs = [](AttributeSet Attrs, bool IsLength = false) {
+    for (Attribute A : Attrs) {
+      // LLVM can infer a range for a sign-extended Wine row length. This
+      // constrains only the caller's i64 value, never the guest pointers.
+      if (IsLength && A.hasAttribute(Attribute::Range)) continue;
       if (!A.isEnumAttribute() || A.getKindAsEnum() != Attribute::NoUndef)
         return false;
+    }
     return true;
   };
   if (!F || !F->isDeclaration() || !F->hasExternalLinkage() ||
@@ -3470,7 +3474,7 @@ void defineGuestWideCopyGuard(Module &M) {
         !ValidValueAttrs(Call->getAttributes().getRetAttrs()))
       reject(Call, "INVALID_GUEST_WIDE_COPY_GUARD_USE");
     for (unsigned I = 0; I < Call->arg_size(); ++I)
-      if (!ValidValueAttrs(Call->getAttributes().getParamAttrs(I)))
+      if (!ValidValueAttrs(Call->getAttributes().getParamAttrs(I), I == 2))
         reject(Call, "INVALID_GUEST_WIDE_COPY_GUARD_ARGUMENT_ATTRIBUTES");
   }
   if (F->use_empty()) {
