@@ -478,15 +478,29 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   ok(ex.span_disjoint_rw3(VA_DST, 8192n, VA_SRC, 8192n, 0xfffffffffffff800n, 4096n) === -3, `${label} rw3 aux u64 wrap=-3`); reset();
 
   /* --- 4. Hardened signed-stride wrap/underflow in preflight_rect_{rw,read,write,rw3} --- */
-  ok(ex.rect_rw(VA_DIB + 12288n, -4096n, VA_DIB + 12288n, -4096n, 4096, 4) === 0, `${label} rect_rw neg DIB ok`);
-  ok(ex.rect_rw(0xfffffffffffff800n, 0x1000n, VA_SRC, 64n, 64, 2) === -3, `${label} rect_rw pos wrap=-3`); reset();
-  ok(ex.rect_rw(0x100n, -0x200n, VA_SRC, 64n, 64, 2) === -3, `${label} rect_rw neg underflow=-3`); reset();
-  ok(ex.rect_write(0xfffffffffffff800n, 0x1000n, 64, 2) === -3, `${label} rect_write pos wrap=-3`); reset();
-  ok(ex.rect_write(0x100n, -0x200n, 64, 2) === -3, `${label} rect_write neg underflow=-3`); reset();
-  ok(ex.rect_read(0xfffffffffffff800n, 0x1000n, 64, 2) === -3, `${label} rect_read pos wrap=-3`); reset();
-  ok(ex.rect_read(0x100n, -0x200n, 64, 2) === -3, `${label} rect_read neg underflow=-3`); reset();
-  ok(ex.rect_rw3(VA_DST, 1024n, VA_SRC, 1024n, 0xfffffffffffffff0n, 0x1000n, 1024, 1024, 0, 4) === 0, `${label} rect_rw3 rb=0 skips advance`);
-  ok(ex.rect_rw3(VA_DST, 1024n, VA_SRC, 1024n, 0x100n, -0x200n, 1024, 1024, 64, 2) === -3, `${label} rect_rw3 active underflow=-3`); reset();
+  /* Map row-0 boundary pages (0x0 and 0xfffffffffffff000) so row 0 passes TLB and the
+   * row-0 -> row-1 stride advance itself exercises emitStrideAdvanceChecked! */
+  h.mapRange(0x0n, 4096);
+  h.mapRange(0xfffffffffffff000n, 4096);
+  let rrc;
+  rrc = ex.rect_rw(VA_DIB + 12288n, -4096n, VA_DIB + 12288n, -4096n, 4096, 4);
+  ok(rrc === 0, `${label} rect_rw neg DIB ok (rc=${rrc})`);
+  rrc = ex.rect_rw(0xfffffffffffff800n, 0x1000n, VA_SRC, 64n, 64, 2);
+  ok(rrc === -3, `${label} rect_rw pos wrap=-3 (rc=${rrc})`); reset();
+  rrc = ex.rect_rw(0x100n, -0x200n, VA_SRC, 64n, 64, 2);
+  ok(rrc === -3, `${label} rect_rw neg underflow=-3 (rc=${rrc})`); reset();
+  rrc = ex.rect_write(0xfffffffffffff800n, 0x1000n, 64, 2);
+  ok(rrc === -3, `${label} rect_write pos wrap=-3 (rc=${rrc})`); reset();
+  rrc = ex.rect_write(0x100n, -0x200n, 64, 2);
+  ok(rrc === -3, `${label} rect_write neg underflow=-3 (rc=${rrc})`); reset();
+  rrc = ex.rect_read(0xfffffffffffff800n, 0x1000n, 64, 2);
+  ok(rrc === -3, `${label} rect_read pos wrap=-3 (rc=${rrc})`); reset();
+  rrc = ex.rect_read(0x100n, -0x200n, 64, 2);
+  ok(rrc === -3, `${label} rect_read neg underflow=-3 (rc=${rrc})`); reset();
+  rrc = ex.rect_rw3(VA_DST, 1024n, VA_SRC, 1024n, 0xfffffffffffffff0n, 0x1000n, 1024, 1024, 0, 4);
+  ok(rrc === 0, `${label} rect_rw3 rb=0 skips advance (rc=${rrc})`);
+  rrc = ex.rect_rw3(VA_DST, 1024n, VA_SRC, 1024n, 0x100n, -0x200n, 1024, 1024, 64, 2);
+  ok(rrc === -3, `${label} rect_rw3 active underflow=-3 (rc=${rrc})`); reset();
 
   /* --- 5. Matched Span-Layer Overhead Micro-Ablation (per-row vs coalesced) --- */
   const measureArm = (fn, dst, src, rb, ht, warmup, iters, batches) => {
