@@ -2449,7 +2449,9 @@ jobs:
               selective_*) provider="$PWD/inputs/selective-provider.so"; capture_plans=1; link_single=1 ;;
             esac
             : > "$out/$arm.log"
+            cow_args=()
             if [[ -n "$profile" ]]; then
+              cow_args=(--cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe")
               digest="$(sha256sum "inputs/c1-copy/$pixel" | cut -d' ' -f1)"
               printf 'WINE_COPY_RUNS_MODULE {"arm":"%s","sha256":"%s","profile":"%s"}\n' \
                 "$arm" "$digest" "$profile" | tee "$out/$arm.log"
@@ -2467,7 +2469,7 @@ jobs:
               --work "$RUNNER_TEMP/vtable-m1-vm-work" --out "$out" \
               --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
               --overlay-win32u "$PWD/out/win32u-vtable-m1/direct.so" \
-              --provider-so "$provider" 2>&1 | tee -a "$out/$arm.log"
+              --provider-so "$provider" "${cow_args[@]}" 2>&1 | tee -a "$out/$arm.log"
           done
           node test/wine-win32u-live/compare_driver_pe.mjs "$out" | tee "$out/driver-timing.json"
           node test/wine-win32u-live/compare_copy_runs.mjs "$out" | tee "$out/copy-runs-timing.json"
