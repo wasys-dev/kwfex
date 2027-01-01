@@ -1706,6 +1706,9 @@ jobs:
       C1_DIR_MERGE_REF: 'e0a6a726f990ae4203c9e5f12a80070474860e8e'
       C1_DIR_WP_SHA: '988d92dbed44493482fb6ed8cc8e35087931127e62fdf8da49a7c3a95a640fcc'
       C1_DIR_DIR: inputs/c1-directional-m1-vtable
+      C1_UP_RUN: '53123786257'
+      C1_UP_REF: 'a5491a86b4066c7083cbf98b54ba2f49d529a4ef'
+      C1_UP_SHA: 'b19148135c908400085a16a8b8329113faca8c99c9c4afa6f45235ce1d12a505'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1777,6 +1780,13 @@ jobs:
           run-id: ${{ env.C1_DIR_RUN_ID }}
           name: ${{ env.C1_DIR_ARTIFACT }}
           path: ${{ env.C1_DIR_DIR }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.C1_UP_RUN }}
+          name: guestva-marked-frontend-${{ env.C1_UP_REF }}
+          path: inputs/c1-up
 
       - name: Use the same emitter revision as the pinned C1 artifact
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1951,23 +1961,33 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
 
-          # A separate process creates a fresh kernel and disk for the directional arm.
-          NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
-          KWFEX_WINE_VTABLE_ARM="upstream_c1" \
-          KWFEX_WINE_PROFILE="up64" \
-          KWFEX_WINE_C1_DIR="$PWD/$C1_DIR_DIR" \
-          KWFEX_WINE_C1_WASM="wine-m1-vtable-auto-simd-up64-wp.wasm" \
-          node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
-            --arm v_m1_upstream_c1_directional \
-            --kernel "$PWD/$C2_KERNEL64" \
-            --bundle "$bdir" \
-            --upstream "$UNKERNEL" \
-            --work "$wdir" \
-            --out "$PWD/out/evidence-vtable-m1" \
-            --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
-            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
-            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
-            --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
+          # Hold the host dispatcher fixed. Each module gets a fresh VM.
+          test "$C1_UP_SHA" != "$C1_DIR_WP_SHA"
+          echo "$C1_UP_SHA  inputs/c1-up/wine-m1-vtable-auto-simd-up64-wp.wasm" | sha256sum -c -
+          jq -e --arg ref "$C1_UP_REF" --arg digest "$C1_UP_SHA" '
+            .c1CheckoutCommit == $ref and .modules.up64.sha256 == $digest and
+            .options.emitWriteProbeImport == true and .addedImport.name == "check_write"
+          ' inputs/c1-up/wine-m1-vtable-live-manifest.json >/dev/null
+          for variant in directional up; do
+            module_dir="$C1_DIR_DIR"
+            if [ "$variant" = up ]; then module_dir=inputs/c1-up; fi
+            NODE_OPTIONS="--import=$PWD/test/wine-win32u-live/abi10_vtable_m1_preload.mjs" \
+            KWFEX_WINE_VTABLE_ARM="upstream_c1" \
+            KWFEX_WINE_PROFILE="up64" \
+            KWFEX_WINE_C1_DIR="$PWD/$module_dir" \
+            KWFEX_WINE_C1_WASM="wine-m1-vtable-auto-simd-up64-wp.wasm" \
+            node --experimental-strip-types test/wine-win32u-live/run_live_vtable_m1_c2.mjs \
+              --arm "v_m1_upstream_c1_$variant" \
+              --kernel "$PWD/$C2_KERNEL64" \
+              --bundle "$bdir" \
+              --upstream "$UNKERNEL" \
+              --work "$wdir" \
+              --out "$PWD/out/evidence-vtable-m1" \
+              --vtable-pe "$PWD/inputs/pe/gdi_vtable_m1_probe.exe" \
+              --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+              --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+              --cow-probe "$PWD/inputs/pe/wine_vtable_m1_cow_fork_probe"
+          done
 
           C1_M1_DIR_ENV="$C1_M1_DIR" node --input-type=module -e '
             import fs from "node:fs";
@@ -2183,7 +2203,7 @@ jobs:
             const dirGC = assertStrictGuestCounters("upstream_c1_directional", "out/evidence-vtable-m1/v_m1_upstream_c1_directional-stderr.txt", 1088);
             const dirLayoutChecks = (dirStartup.hostOverhead?.layoutChecksPerformed ?? 0) + (dirPe.processInitStats?.hostOverhead?.layoutChecksPerformed ?? 0) + (dirPe.hostOverhead?.layoutChecksPerformed ?? 0);
             const dirLayoutCached = (dirStartup.hostOverhead?.layoutChecksCached ?? 0) + (dirPe.processInitStats?.hostOverhead?.layoutChecksCached ?? 0) + (dirPe.hostOverhead?.layoutChecksCached ?? 0);
-            for (const id of ["v_stock", "v_m1_vtable", "v_m1_upstream_h3", "v_m1_upstream_c1", "v_m1_upstream_c1_directional"]) {
+            for (const id of ["v_stock", "v_m1_vtable", "v_m1_upstream_h3", "v_m1_upstream_c1", "v_m1_upstream_c1_directional", "v_m1_upstream_c1_up"]) {
               const exit = JSON.parse(fs.readFileSync(`out/evidence-vtable-m1/${id}-exit.json`, "utf8"));
               if (exit.code !== 0 || exit.kind !== "halt" || exit.reason !== "halt")
                 throw new Error(`${id} did not close cleanly: ${JSON.stringify(exit)}`);
@@ -2218,6 +2238,42 @@ jobs:
                 op: r.op, size: r.size, control_ms: r.c1_up_ms, directional_ms: r.c1_directional_ms,
                 speedup: r.c1_directional_speedup_vs_control,
               })) };
+            const upPrefix = "out/evidence-vtable-m1/v_m1_upstream_c1_up-";
+            const upStats = ["startup-", "", "cow-"].map(prefix => JSON.parse(fs.readFileSync(upPrefix + prefix + "stats.json", "utf8")));
+            const [, upPe, upCow] = upStats;
+            for (const s of upStats) {
+              if (s.moduleSha256 !== process.env.C1_UP_SHA || s.implementationClass !== dirPe.implementationClass ||
+                  s.x86FallbackCalls !== 0 || s.preAcceptUnsupportedCalls || s.postAcceptFaultCalls)
+                throw new Error("UP probe source or fallback mismatch");
+            }
+            if (upPe.copyAccounting.pixelStagingBytes !== 0 || upPe.liveWineModeDAccepted !== true ||
+                upPe.pageSliceStatsStatus !== "observed" || !(upCow.hostOverhead?.writeProbeCalls > 0) ||
+                !(upCow.pageFaultUnwinds >= 4 && upCow.sameRipRestarts >= 4))
+              throw new Error("UP probe missing direct access or COW restarts");
+            for (const [name, count] of Object.entries(dirSc))
+              if (upPe.slotCommits[name] !== count) throw new Error("UP probe slot mismatch: " + name);
+            assertOrderedMrCow("up", upCow);
+            assertStrictGuestCounters("up", upPrefix + "stderr.txt", 1088);
+            const up = parse("v_m1_upstream_c1_up");
+            if (up.length !== 14) throw new Error("Incomplete UP results");
+            const upRows = c1dir.map(d => {
+              const u = up.find(x => x.op === d.op && x.w === d.w && x.h === d.h);
+              if (!u || u.dst_sha256 !== d.dst_sha256 || !(u.qpc_ms > 0 && d.qpc_ms > 0))
+                throw new Error("UP probe parity or timing mismatch: " + d.op);
+              return {op: d.op, size: d.w + "x" + d.h, checked_ms: d.qpc_ms, up_ms: u.qpc_ms, speedup: d.qpc_ms / u.qpc_ms};
+            });
+            for (const kind of ["disjoint", "overlap"]) {
+              const before = dirPe.copyExecution[kind], after = upPe.copyExecution[kind];
+              for (const [size, ref] of Object.entries(before.bySize)) {
+                const c = after.bySize[size];
+                if (c?.commits !== ref.commits || c.dispatchesWithoutStats !== 0 || c.logicalBytesPerPlane !== ref.logicalBytesPerPlane)
+                  throw new Error("UP copy counter mismatch: " + size);
+                console.log("Z2_UP_PROBES", kind, size, "read_hits", ref.inlineReadHits, c.inlineReadHits, "write_hits", ref.inlineWriteHits, c.inlineWriteHits);
+              }
+            }
+            summary.upProbe = {run: process.env.C1_UP_RUN, ref: process.env.C1_UP_REF, sha256: process.env.C1_UP_SHA, rows: upRows, counters: upPe.copyExecution};
+            for (const r of upRows.filter(x => x.op.includes("copy_rect"))) console.log("Z2_UP_QPC", JSON.stringify(r));
+            console.log("Z2_UP_PROBE=PASS cases=14/14 vm_halts=6/6");
             fs.writeFileSync("out/evidence-vtable-m1/live-wine-vtable-m1-summary.json", JSON.stringify(summary, null, 2) + "\n");
             console.log(`Z2_LIVE_WINE_VTABLE_M1=PASS arms=5/5 h3_class=h3_mem1_bridge_arithmetic c1_class=llvm_auto_simd_upstream_primitives_c c1_sha=${c1Pe.moduleSha256.slice(0,12)} c1_pixel_math_changes=${c1Provenance.upstreamWine?.pixel_math_changes ?? "unknown"} cases=14/14 solid=${sc.solid_rects} copy_disjoint=${sc.copy_rect_disjoint} copy_overlap=${sc.copy_rect_overlap} blend=${sc.blend_rects} multi_rect_calls=${pe.multiRectCalls} pixel_staging_bytes=0 cow_pf=${cow.pageFaultUnwinds} cow_restarts=${cow.sameRipRestarts} multi_pf=${cow.multiRectPreflightFaults} fault_rect=${manCowTrace.mrFault.faultRect} man_stock_x86=${manGC.mainGC.stock_x86} h3_up_accepted=${h3GC.mainGC.accepted} h3_up_stock_x86=${h3GC.mainGC.stock_x86} h3_up_fault_rect=${h3CowTrace.mrFault.faultRect} h3_up_multi_pf=${h3Cow.multiRectPreflightFaults} c1_up_accepted=${c1GC.mainGC.accepted} c1_up_stock_x86=${c1GC.mainGC.stock_x86} c1_up_pre_accept_fb=${c1GC.mainGC.pre_accept_fb} c1_up_post_accept_err=${c1GC.mainGC.post_accept_err} c1_up_fault_rect=${c1CowTrace.mrFault.faultRect} c1_up_multi_pf=${c1Cow.multiRectPreflightFaults} c1_up_cow_pf=${c1Cow.pageFaultUnwinds} c1_up_cow_restarts=${c1Cow.sameRipRestarts} c1_dir_sha=${dirPe.moduleSha256.slice(0,12)} c1_dir_accepted=${dirGC.mainGC.accepted} c1_dir_fault_rect=${dirTrace.mrFault.faultRect} c1_dir_cow_pf=${dirCow.pageFaultUnwinds} c1_dir_cow_restarts=${dirCow.sameRipRestarts} vm_halts=5/5`);
           ' | tee out/evidence-vtable-m1/summary-banner.txt
@@ -2240,9 +2296,9 @@ jobs:
       GE_WINE_COMMIT: 1d4d61c60193012ae453001e4fe90708e13cbd49
       GE_STAGING_COMMIT: 6cc805ea57132eeaf44764e9213823c9b8d0d300
       # Wine 11.0 primitives from #116, exercised by the GE-Proton guest.
-      C1_WP_RUN_ID: '53110378009'
-      C1_WP_ARTIFACT: 'guestva-marked-frontend-cee84051176c054814dd71950525498fc7dfcd47'
-      C1_WP_SHA: 'aa39f15cfeda418f0c336a1ca62dd00a122e2535a6ef0026ea1b2d254c5dba88'
+      C1_WP_RUN_ID: '53116980682'
+      C1_WP_ARTIFACT: 'guestva-marked-frontend-e0a6a726f990ae4203c9e5f12a80070474860e8e'
+      C1_WP_SHA: '988d92dbed44493482fb6ed8cc8e35087931127e62fdf8da49a7c3a95a640fcc'
       C1_WP_DIR: inputs/c1-m1-vtable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2431,7 +2487,7 @@ jobs:
           test "$(sha256sum "$C1_WP_WASM" | awk '{print $1}')" = "$C1_WP_SHA"
           jq -e --arg digest "$C1_WP_SHA" '
             .schema == "kwfex.c1.wine-m1-vtable-live.v1" and
-            .c1CheckoutCommit == "cee84051176c054814dd71950525498fc7dfcd47" and
+            .c1CheckoutCommit == "e0a6a726f990ae4203c9e5f12a80070474860e8e" and
             .modules.up64.sha256 == $digest and
             .modules.up64.file == "wine-m1-vtable-auto-simd-up64-wp.wasm" and
             .options.emitWriteProbeImport == true and
@@ -2608,6 +2664,21 @@ jobs:
                 throw new Error("GE C1 live dispatch did not use the pinned write-probe module");
             }
             if (!(c1.cow.hostOverhead?.writeProbeCalls > 0)) throw new Error("GE C1 COW did not call check_write");
+            for (const id of ["ge_v_stock", ...arms.map(({id}) => id)]) {
+              const exit = JSON.parse(fs.readFileSync(`out/evidence-ge-vtable-m1/${id}-exit.json`, "utf8"));
+              if (exit.code !== 0 || exit.kind !== "halt" || exit.reason !== "halt")
+                throw new Error(`${id} did not close cleanly: ${JSON.stringify(exit)}`);
+            }
+            for (const [kind, sizes, commits] of [["disjoint", ["64x64", "256x256"], 68], ["overlap", ["60x60", "252x252"], 136]]) {
+              const group = c1.pe.copyExecution[kind];
+              if (group.total.commits !== 2 * commits) throw new Error(`GE copy total mismatch for ${kind}`);
+              for (const size of sizes) {
+                const counters = group.bySize[size];
+                if (counters?.commits !== commits || counters.dispatchCalls < commits)
+                  throw new Error(`GE copy accounting mismatch for ${kind}/${size}`);
+                console.log(`Z2_GE_COPY_COUNTERS arm=checked_backing kind=${kind} size=${size} ${JSON.stringify(counters)}`);
+              }
+            }
             const { pe, cow, trace: manTrace, gc: manGC } = manual;
             const { pe: h3Pe, cow: h3Cow, trace: h3Trace, gc: h3GC } = h3;
             const summary = {
@@ -2633,6 +2704,7 @@ jobs:
             summary.armModuleSha256.ge_v_m1_upstream_c1 = c1.pe.moduleSha256;
             summary.c1WriteProbeSource = { runId: process.env.C1_WP_RUN_ID, artifact: process.env.C1_WP_ARTIFACT, sha256: process.env.C1_WP_SHA };
             summary.upstreamC1 = {
+              copyImplementation: "checked_backing_memmove",
               implementationClass: "llvm_auto_simd_upstream_primitives_c", selectedExport: "kwfex_wine_dib_prim_dispatch_v1",
               slotCommits: c1.pe.slotCommits, multiRectCalls: c1.pe.multiRectCalls,
               preAcceptUnsupportedCalls: c1.pe.preAcceptUnsupportedCalls, postAcceptFaultCalls: c1.pe.postAcceptFaultCalls,
