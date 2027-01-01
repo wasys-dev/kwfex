@@ -9,6 +9,10 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
+/* Called by src/smooth/smooth.c (ftgrays.c) when ftdebug.c is omitted. */
+void FT_Trace_Disable(void) {}
+void FT_Trace_Enable(void) {}
+
 static uint32_t fnv1a_32(uint32_t h, const void *data, size_t len) {
   const uint8_t *p = (const uint8_t *)data;
   for (size_t i = 0; i < len; ++i) {

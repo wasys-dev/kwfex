@@ -281,3 +281,7 @@ int   FT_Stream_Open(void *stream, const char *filepathname) {
   (void)filepathname;
   return 0x07; /* FT_Err_Unimplemented_Feature */
 }
+
+/* Called by src/smooth/smooth.c (ftgrays.c) when ftdebug.c is omitted. */
+void FT_Trace_Disable(void) {}
+void FT_Trace_Enable(void) {}
