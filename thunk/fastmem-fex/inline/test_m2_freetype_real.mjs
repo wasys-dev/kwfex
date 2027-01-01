@@ -2017,6 +2017,53 @@ if (w64Path) {
        Buffer.from(readFn(freshArena, 65536)).equals(beforeBadChange) && checkMaps() &&
        calls().every((n, i) => n === beforeBadChangeCalls[i]),
       "wasm64 failed SFNT reads preserve outputs, face and pending glyph");
+
+    /* Compare FT_Sfnt_Table_Info with every raw directory entry in order. */
+    const sfntInfoReq = (index, countOnly, out, flags = 0) => {
+      const req = Buffer.alloc(KWFEX_FT_REQ_BYTES);
+      req.writeUInt32LE(KWFEX_FT_REQ_MAGIC, 0); req.writeUInt32LE(KWFEX_FT_REQ_VER, 4);
+      req.writeUInt32LE(KWFEX_FT_OP.SFNT_TABLE_INFO, 8); req.writeUInt32LE(countOnly, 12);
+      req.writeUInt32LE(index, 16); req.writeUInt32LE(flags, 20);
+      req.writeBigUInt64LE(freshH, 40); req.writeBigUInt64LE(out, 80);
+      return req;
+    };
+    const infoCalls = () => w64Ex.m2r_glyph_call_count(11), beforeInfo = infoCalls();
+    const info = (index, countOnly) => {
+      writeFn(sfntOut, Buffer.alloc(16, 0xa5));
+      const before = infoCalls(), result = pageDispatch.dispatch(sfntInfoReq(index, countOnly, sfntOut));
+      ok(result.accepted && result.status === 0 && infoCalls() === before + 1,
+        "wasm64 SFNT table info succeeds and counts once");
+      return Buffer.from(readFn(sfntOut, 16));
+    };
+    const countInfo = info(0, 1);
+    ok(countInfo.readBigUInt64LE(0) === 0n && countInfo.readBigUInt64LE(8) === BigInt(tableCount) &&
+       tables.size === tableCount, "wasm64 SFNT table count matches the source directory");
+    for (const [index, [tag, table]] of [...tables.entries()].entries()) {
+      const entry = info(index, 0);
+      ok(entry.readBigUInt64LE(0) === BigInt(tag) && entry.readBigUInt64LE(8) === BigInt(table.length),
+        "wasm64 SFNT table tag and length match directory order");
+    }
+    ok(infoCalls() === beforeInfo + tableCount + 1, "wasm64 SFNT info counts successful requests only");
+    const infoCross = VA_C + 4096n - 8n, infoSentinel = Buffer.alloc(16, 0x5a);
+    writeFn(infoCross, infoSentinel);
+    const beforeInfoFaults = infoCalls(), infoWrites = w64Writes, infoOutBefore = Buffer.from(readFn(sfntOut, 16));
+    for (const req of [sfntInfoReq(0, 2, sfntOut), sfntInfoReq(0, 0, sfntOut, 1)]) {
+      const result = pageDispatch.dispatch(req);
+      ok(!result.accepted && result.status === 1, "wasm64 SFNT info rejects reserved fields");
+    }
+    const badInfo = pageDispatch.dispatch(sfntInfoReq(tableCount, 0, sfntOut));
+    const aliasedInfo = pageDispatch.dispatch(sfntInfoReq(0, 1, freshFace));
+    const nullInfo = pageDispatch.dispatch(sfntInfoReq(0, 0, 0n));
+    roPages.add(VA_C + 4096n);
+    const protectedInfo = pageDispatch.dispatch(sfntInfoReq(0, 0, infoCross));
+    roPages.delete(VA_C + 4096n);
+    ok(badInfo.accepted && badInfo.status !== 0 && aliasedInfo.accepted && aliasedInfo.status < 0 &&
+       nullInfo.accepted && nullInfo.status < 0 &&
+       protectedInfo.accepted && protectedInfo.status === -5 && infoCalls() === beforeInfoFaults && w64Writes === infoWrites &&
+       Buffer.from(readFn(infoCross, 16)).equals(infoSentinel) && Buffer.from(readFn(sfntOut, 16)).equals(infoOutBefore) &&
+       Buffer.from(readFn(freshArena, 65536)).equals(beforeBadChange) && checkMaps() &&
+       calls().every((n, i) => n === beforeBadChangeCalls[i]),
+      "wasm64 SFNT info faults leave both pages, face and glyph unchanged");
     const beforePostChangeRender = calls();
     ok(dispatch.dispatch(outlineReq(KWFEX_FT_OP.RENDER_CURRENT_SLOT, nativeA.glyph_index)).status === 0 &&
        calls().every((n, i) => n - beforePostChangeRender[i] === [0, 0, 1, 0, 0, 0][i]),

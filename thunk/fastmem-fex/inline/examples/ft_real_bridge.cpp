@@ -172,9 +172,10 @@ struct ft_face_call_guard {
 };
 static uint64_t g_pending_generation;
 /* Set_Pixel_Sizes, Load_Char, Render_Glyph, Get_Char_Index, Load_Glyph,
- * Get_Kerning, Set_Char_Size, Set_Transform, Charmap_Page, Change_Charmap, Sfnt_Table.
+ * Get_Kerning, Set_Char_Size, Set_Transform, Charmap_Page, Change_Charmap,
+ * Sfnt_Table, Sfnt_Table_Info.
  * Keep the first three counters stable for existing consumers. */
-static uint32_t g_pub_ft_calls[11];
+static uint32_t g_pub_ft_calls[12];
 static inline void forget_size(ft_priv_face_wrap_t *fw) {
   fw->set_size_valid = false;
   fw->set_size_identity = nullptr;
@@ -247,7 +248,7 @@ static inline FT_Error pub_render(FT_GlyphSlot slot) {
   return FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
 }
 extern "C" uint32_t m2r_glyph_call_count(uint32_t kind) {
-  return kind < 11u ? g_pub_ft_calls[kind] : 0u;
+  return kind < 12u ? g_pub_ft_calls[kind] : 0u;
 }
 /* Call after restoring or rebuilding a forked instance, before dispatching
  * requests. Size identities are private to the old instance as well. A
@@ -1066,6 +1067,41 @@ extern "C" int32_t m2r_load_sfnt_table(
   if (rc != 0) return rc;
   if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
   ++g_pub_ft_calls[10]; /* Count successful requests, not the internal query/read calls. */
+  return 0;
+}
+
+/* Return an SFNT table's tag and length, or the table count when tag is
+ * omitted from the FreeType call. The output is two little-endian u64s. */
+extern "C" int32_t m2r_sfnt_table_info(
+    uint64_t face_handle, uint32_t index, uint32_t count_only, uint64_t out_va) {
+  ft_face_call_guard guard;
+  if (!guard.acquired) return -KWFEX_GVA_ST_PROT;
+  ensure_init();
+  ft_priv_face_wrap_t *fw = static_cast<ft_priv_face_wrap_t *>(
+      kwfex_tg_handle_resolve(&g_ft_handles, face_handle, 2u));
+  if (!fw || !fw->face || !fw->font_bytes || count_only > 1u || !result_outside_arenas(out_va, 16u))
+    return -KWFEX_GVA_ST_PROT;
+  const uint64_t generation = g_pending_generation;
+  int32_t rc = kwfex_raw_preflight_write_span(out_va, 16u);
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+
+  FT_ULong tag = 0u, length = 0u;
+  const FT_Error error = FT_Sfnt_Table_Info(fw->face, static_cast<FT_UInt>(index), count_only ? nullptr : &tag, &length);
+  if (error) return static_cast<int32_t>(error);
+  const uint64_t values[2] = {static_cast<uint64_t>(tag), static_cast<uint64_t>(length)};
+  if (values[0] > UINT32_MAX || values[1] > fw->font_bytes || generation != g_pending_generation)
+    return -KWFEX_GVA_ST_PROT;
+  uint8_t bytes[16];
+  for (uint32_t j = 0u; j < 2u; ++j)
+    for (uint32_t i = 0u; i < 8u; ++i) bytes[j * 8u + i] = static_cast<uint8_t>(values[j] >> (i * 8u));
+
+  /* The live transport has a single pending span. After preflighting the
+   * entire record, consume each slice before requesting the next one. */
+  rc = kwfex_tg_write_struct_checked(out_va, bytes, static_cast<int32_t>(sizeof(bytes)));
+  if (rc != 0) return rc;
+  if (generation != g_pending_generation) return -KWFEX_GVA_ST_PROT;
+  ++g_pub_ft_calls[11]; /* Count successful requests only. */
   return 0;
 }
 

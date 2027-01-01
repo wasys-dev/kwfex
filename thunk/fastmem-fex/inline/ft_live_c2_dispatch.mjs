@@ -47,6 +47,7 @@ export const KWFEX_FT_OP = Object.freeze({
   CHARMAP_PAGE: 20,
   CHANGE_CHARMAP: 21,
   LOAD_SFNT_TABLE: 22,
+  SFNT_TABLE_INFO: 23,
 });
 
 export function parseKft1Request(buf) {
@@ -60,7 +61,7 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > 22) {
+  if (op < 1 || op > 23) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   if (op === KWFEX_FT_OP.GET_KERNING && dv.getUint32(20, true) !== 0) {
@@ -90,6 +91,9 @@ export function parseKft1Request(buf) {
   }
   if (op === KWFEX_FT_OP.LOAD_SFNT_TABLE && (dv.getUint32(12, true) !== 0 || dv.getUint32(20, true) !== 0)) {
     return { ok: false, preAccept: true, code: 1, reason: "reserved_sfnt_fields" };
+  }
+  if (op === KWFEX_FT_OP.SFNT_TABLE_INFO && (dv.getUint32(12, true) > 1 || dv.getUint32(20, true) !== 0)) {
+    return { ok: false, preAccept: true, code: 1, reason: "invalid_sfnt_info" };
   }
   return {
     ok: true,
@@ -240,6 +244,11 @@ export function createFtLiveDispatch(exports) {
           /* charCode is the SFNT tag. A zero length writes the table size
            * as u64; otherwise outHandleVa receives the requested bytes. */
           rc = exports.m2r_load_sfnt_table(p.faceHandle, p.charCode, p.sfntOffset, p.fontSize, p.outHandleVa);
+          break;
+        case KWFEX_FT_OP.SFNT_TABLE_INFO:
+          /* pixelSize is count_only; charCode is the directory index. The
+           * result is a pair of little-endian u64 values: tag and length. */
+          rc = exports.m2r_sfnt_table_info(p.faceHandle, p.charCode, p.pixelSize, p.outHandleVa);
           break;
       }
       if (rc < 0) stats.postAcceptFaults++;
