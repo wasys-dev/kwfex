@@ -93,6 +93,10 @@ extern void kwfex_wine_m1_solid_rects_8888(const dib_info *, int32_t,
 extern void kwfex_wine_m1_copy_rect_8888(const dib_info *, const RECT *,
                                          const dib_info *, const POINT *,
                                          int32_t, int32_t);
+#if defined(KWFEX_UP_COPY_RUNS) && KWFEX_UP_COPY_RUNS
+extern int32_t kwfex_up_try_copy_runs(uint64_t dst, uint64_t src, int32_t stride,
+                                    int32_t row_bytes, int32_t height, int32_t reverse);
+#endif
 extern void kwfex_wine_m1_blend_rects_8888(const dib_info *, int32_t,
                                            const RECT *, const dib_info *,
                                            const POINT *, uint32_t, uint32_t);
@@ -949,6 +953,21 @@ int32_t kwfex_c1_m1_copy_rect_8888(const dib_info *dst, const RECT *rect,
   int32_t status = kwfex_c1_preflight_rect_rw(
       dst_va, dst->stride, src_va, src->stride, row_bytes, height);
   if (status != 0) return status;
+#if defined(KWFEX_UP_COPY_RUNS) && KWFEX_UP_COPY_RUNS
+  /* Use the run helper only for intersecting rectangles on the same
+   * well-formed, forward-stride surface. All spans were preflighted above. */
+  int32_t width = row_bytes / 4;
+  if (dst->bits_va == src->bits_va && dst->stride > 0 && dst->stride == src->stride &&
+      (int64_t)dst->width * 4 <= dst->stride && (int64_t)src->width * 4 <= src->stride &&
+      rect->left < (int64_t)origin->x + width && origin->x < rect->right &&
+      rect->top < (int64_t)origin->y + height && origin->y < rect->bottom) {
+    int32_t copied = kwfex_up_try_copy_runs(dst_va, src_va, dst->stride, row_bytes, height,
+                                            (overlap & C1_M1_OVERLAP_BELOW) != 0);
+    if (copied == 1) return 0;
+    if (copied < 0) return copied;
+    if (copied != 0) return -1;
+  }
+#endif
   kwfex_wine_m1_copy_rect_8888(dst, rect, src, origin, rop2, overlap);
   return 0;
 }

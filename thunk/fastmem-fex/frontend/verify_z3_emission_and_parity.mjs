@@ -207,6 +207,10 @@ function generateC1M1WriteProbe(rawPath, base) {
   const rowsRaw = new Uint8Array(readFileSync(rowsRawPath));
   ensure(sha256(rowsRaw) !== base.rawSha256,
          "M1 rows experiment must contain a distinct preflight shim");
+  const copyRunsRawPath = `${outDir}/wine-auto-hoist-simd-up-copy-runs-guestva-marked.wasm`;
+  const copyRunsRaw = new Uint8Array(readFileSync(copyRunsRawPath));
+  ensure(![raw, rowsRaw, multiRaw].some((bytes) => sha256(bytes) === sha256(copyRunsRaw)),
+         "M1 copy-runs experiment must contain a distinct preflight shim");
   const imports = (module) => WebAssembly.Module.imports(module)
     .map(({ module: mod, name, kind }) => JSON.stringify([mod, name, kind])).sort();
   const exports = (module) => WebAssembly.Module.exports(module)
@@ -216,6 +220,7 @@ function generateC1M1WriteProbe(rawPath, base) {
     { rows: false, path: rawPath, bytes: raw },
     { rows: true, path: rowsRawPath, bytes: rowsRaw },
     { multi: true, path: multiRawPath, bytes: multiRaw },
+    { copyRuns: true, path: copyRunsRawPath, bytes: copyRunsRaw },
   ];
   let baseline, baselineModules;
   const baselineWasm = {};
@@ -251,27 +256,30 @@ function generateC1M1WriteProbe(rawPath, base) {
                        `M1 ${width}: write probe must add only check_write`);
       assert.deepEqual(exports(liveModule), exports(baseModule),
                        `M1 ${width}: write probe changed the exported ABI`);
-      if (!profile.rows && !profile.multi) baselineWasm[width] = live.wasm;
+      if (!profile.rows && !profile.multi && !profile.copyRuns) baselineWasm[width] = live.wasm;
       if (profile.multi) verifyC1M1Multi(width, layout, baselineWasm[width], live.wasm);
-      const file = `wine-m1-vtable-auto-simd-${width}-wp${profile.rows ? "-rows" : profile.multi ? "-multi" : ""}.wasm`;
+      if (profile.copyRuns) verifyC1M1CopyRuns(width, layout, baselineWasm[width], live.wasm);
+      const file = `wine-m1-vtable-auto-simd-${width}-wp${profile.rows ? "-rows" : profile.multi ? "-multi" : profile.copyRuns ? "-copy-runs" : ""}.wasm`;
       writeFileSync(`${outDir}/${file}`, live.wasm);
       modules[width] = { file, sha256: sha256(live.wasm), baseFile,
         baseSha256: sha256(baseBytes), functionImports: 13 };
-      if (profile.rows || profile.multi) {
+      if (profile.rows || profile.multi || profile.copyRuns) {
         modules[width].baselineFile = baselineModules[width].file;
         modules[width].baselineSha256 = baselineModules[width].sha256;
       }
     }
     const manifest = {
       schema: profile.rows ? "kwfex.c1.wine-m1-vtable-live-rows.v1" : profile.multi
-        ? "kwfex.c1.wine-m1-vtable-live-multi.v1" : "kwfex.c1.wine-m1-vtable-live.v1",
+        ? "kwfex.c1.wine-m1-vtable-live-multi.v1" : profile.copyRuns
+          ? "kwfex.c1.wine-m1-vtable-live-copy-runs.v1" : "kwfex.c1.wine-m1-vtable-live.v1",
       evidenceLabel: "write_probe_enabled_generated_code_only",
       liveLinuxIntegration: false,
       c1CheckoutCommit,
       raw: { file: basename(profile.path), sha256: sha256(profile.bytes) },
-      ...(profile.rows || profile.multi ? {
+      ...(profile.rows || profile.multi || profile.copyRuns ? {
         baseRaw: { file: basename(rawPath), sha256: sha256(raw) },
-        preflightProfile: profile.rows ? "up-fault-unwind-rows" : "up-multirect-reuse",
+        preflightProfile: profile.rows ? "up-fault-unwind-rows" : profile.multi
+          ? "up-multirect-reuse" : "up-copy-runs",
         baselineManifest: baseline,
       } : {}),
       emitter: { pr: 115, commit: "cab9dcb72203d8d272fdd285e645e56ad4e88662",
@@ -290,10 +298,11 @@ function generateC1M1WriteProbe(rawPath, base) {
       modules,
     };
     const file = profile.rows ? "wine-m1-vtable-live-rows-manifest.json" : profile.multi
-      ? "wine-m1-vtable-live-multi-manifest.json" : "wine-m1-vtable-live-manifest.json";
+      ? "wine-m1-vtable-live-multi-manifest.json" : profile.copyRuns
+        ? "wine-m1-vtable-live-copy-runs-manifest.json" : "wine-m1-vtable-live-manifest.json";
     const json = `${JSON.stringify(manifest, null, 2)}\n`;
     writeFileSync(`${outDir}/${file}`, json);
-    if (!profile.rows && !profile.multi) {
+    if (!profile.rows && !profile.multi && !profile.copyRuns) {
       baseline = { file, sha256: sha256(json) };
       baselineModules = modules;
     }
@@ -828,6 +837,120 @@ function verifyC1M1Multi(width, layout, baseline, multi) {
     }
   }
   console.log(`KWFEX_C1_M1_MULTI_PREFLIGHT=PASS width=${width} ops=solid,blend cases=same-page,cow-ro,code,unmapped-src,fault-order,alias,physical-alias,gap-cow,gap-src,long-range baseline_parity=1`);
+}
+
+function verifyC1M1CopyRuns(width, layout, baseline, copyRuns) {
+  const stride = 256, surfaceWidth = stride / 4, height = 64;
+  const length = stride * height;
+  const dst = 0x9a_0000_0000n, other = 0x9a_0200_0000n, rects = 0x9a_0400_0000n;
+  const cases = [
+    { name: "down", x: 4, y: 5, dx: 0, dy: -1 },
+    { name: "up", x: 4, y: 4, dx: 0, dy: 1 },
+    { name: "right", x: 5, y: 4, dx: -1, dy: 0 },
+    { name: "left", x: 4, y: 4, dx: 1, dy: 0 },
+    { name: "packed-down", x: 0, y: 1, dx: 0, dy: -1, packed: true },
+    { name: "packed-up", x: 0, y: 0, dx: 0, dy: 1, packed: true },
+    { name: "separate", x: 4, y: 4, dx: 0, dy: 0, separate: true },
+    ...[-1, 1].flatMap((dy) => ["cow", "code"].map((fault) =>
+      ({ name: `${fault}-${dy}`, x: 4, y: dy < 0 ? 5 : 4, dx: 0, dy, fault }))),
+  ];
+  for (const contiguous of [true, false]) for (const test of cases) {
+    const rowBytes = test.packed ? stride : 224, rows = test.packed ? 63 : 56;
+    const initial = Uint8Array.from({ length }, (_, i) =>
+      Math.imul(i ^ (i >>> 11), 0x9e3779b1) >>> 24);
+    const source = test.separate
+      ? Uint8Array.from(initial, (v) => v ^ 0x5a) : initial;
+    const expected = initial.slice();
+    if (!test.fault) for (let row = 0; row < rows; row++) {
+      const from = (test.y + test.dy + row) * stride + (test.x + test.dx) * 4;
+      const to = (test.y + row) * stride + test.x * 4;
+      expected.set(source.subarray(from, from + rowBytes), to);
+    }
+    function run(wasm) {
+      const host = new GuestMemory(layout, null, { trapOnUnmapped: false });
+      const map = contiguous ? host.mapContiguousRange.bind(host) : host.mapRange.bind(host);
+      map(dst, length);
+      if (test.separate) map(other, length);
+      host.mapRange(rects, 16);
+      host.writeGuest(dst, initial);
+      if (test.separate) host.writeGuest(other, source);
+      const rect = new Uint8Array(16), rv = new DataView(rect.buffer);
+      [test.x, test.y, test.x + rowBytes / 4, test.y + rows]
+        .forEach((v, i) => rv.setInt32(i * 4, v, true));
+      host.writeGuest(rects, rect);
+      const faultPage = dst + 2n * PAGE;
+      if (test.fault === "cow") host.setWritable(faultPage, false);
+      if (test.fault === "code") host.markCodePage(faultPage);
+      const imports = host.imports(true);
+      let firstFault = null;
+      const record = (kind, va) => { firstFault ??= { kind, va: BigInt(va) }; };
+      for (const name of ["load_u8", "load_u16", "load_u32", "load_u64"]) {
+        const load = imports.kwfex_guestva[name];
+        imports.kwfex_guestva[name] = (va) => {
+          const entry = host.pages.get(BigInt(va) & ~PAGE_MASK);
+          if (!entry || !entry.readable) record("read", va);
+          return load(va);
+        };
+      }
+      imports.kwfex_guestva.check_write = (va) => {
+        const entry = host.pages.get(BigInt(va) & ~PAGE_MASK);
+        if (!entry || !entry.writable) { record("write", va); return 2; }
+        if (entry.codeGuard) { record("write", va); return 6; }
+        host.fillTlb(va, true);
+        return 0;
+      };
+      const instance = new WebAssembly.Instance(new WebAssembly.Module(wasm), imports);
+      const view = privateView(instance);
+      new Uint8Array(view.buffer, 4096, 192).fill(0);
+      const request = new DataView(view.buffer, 4096, 192);
+      request.setUint32(0, 0x4b504631, true); request.setUint32(4, 1, true);
+      request.setUint32(8, 2, true); request.setUint32(16, 1, true);
+      request.setInt32(20, test.dx, true); request.setInt32(24, test.dy, true);
+      request.setUint32(28, 13, true); request.setBigUint64(32, rects, true);
+      request.setUint32(52, test.separate ? 0 : 2, true);
+      const surface = (offset, bits) => {
+        request.setBigUint64(offset, bits, true);
+        request.setInt32(offset + 16, surfaceWidth, true);
+        request.setInt32(offset + 20, height, true);
+        request.setInt32(offset + 24, stride, true);
+        request.setUint32(offset + 28, 32, true);
+        request.setUint8(offset + 52, 16); request.setUint8(offset + 53, 8);
+        request.setUint8(offset + 55, 8); request.setUint8(offset + 56, 8);
+        request.setUint8(offset + 57, 8);
+      };
+      surface(64, dst); surface(128, test.separate ? other : dst);
+      instance.exports.kwfex_inline_bind_tlb(host.readBase, host.writeBase, host.tlbValid);
+      host.primeRange(dst, length);
+      host.primeRange(test.separate ? other : dst, length, { read: true, write: false });
+      host.primeRange(rects, 16, { read: true, write: false });
+      const stats = instance.exports.kwfex_inline_stats;
+      const hitsBefore = Number(stats(INLINE_STATS_PAGE_SLICE_HITS));
+      const returned = instance.exports.kwfex_wine_dib_prim_dispatch_v1(4096n, 4304n);
+      const status = view.getInt32(4304, true);
+      const sliceHits = Number(stats(INLINE_STATS_PAGE_SLICE_HITS)) - hitsBefore;
+      instance.exports.kwfex_inline_unbind_tlb();
+      if (test.separate) same(host.readGuest(other, length), source, "copy source changed");
+      return { returned, status, firstFault, sliceHits, output: host.readGuest(dst, length) };
+    }
+    const base = run(baseline), candidate = run(copyRuns);
+    const label = `M1 copy-runs ${width} ${test.name} contiguous=${contiguous}`;
+    ensure(base.returned === candidate.returned && base.status === candidate.status,
+           `${label}: status differs`);
+    ensure(test.fault ? base.returned !== 0 && base.status !== 0 && base.firstFault !== null
+                      : base.returned === 0 && base.status === 0,
+           `${label}: unexpected status or fault`);
+    assert.deepEqual(candidate.firstFault, base.firstFault, `${label}: fault differs`);
+    same(base.output, expected, `${label}: baseline differs from snapshot`);
+    same(candidate.output, expected, `${label}: copy-runs differs from snapshot`);
+    if (contiguous && !test.fault && !test.separate) {
+      // The original copy acquires slices per row; the run helper batches
+      // them. These counters establish path entry, not a timing result.
+      ensure(candidate.sliceHits < base.sliceHits,
+             `${label}: run helper not observed, slices=${candidate.sliceHits}/${base.sliceHits}`);
+      console.log(`KWFEX_C1_M1_COPY_RUNS_SLICES width=${width} case=${test.name} baseline=${base.sliceHits} candidate=${candidate.sliceHits}`);
+    }
+  }
+  console.log(`KWFEX_C1_M1_COPY_RUNS_PREFLIGHT=PASS width=${width} directions=up,down,left,right layouts=contiguous,fragmented faults=cow,code baseline_parity=1`);
 }
 
 function verifyC1GuestVaAtomics(rawPath) {
