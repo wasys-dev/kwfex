@@ -306,6 +306,16 @@ struct m2_dual_glyph {
 	char canonical_sha256[65];
 };
 
+/* FT_Bitmap exposes a pointer and a length, not its allocation capacity.
+ * Track the largest published length at each address as an observed lower
+ * bound on that storage's capacity. */
+struct m2_bitmap_storage {
+	uint64_t va;
+	uint32_t max_bytes;
+	uint32_t last_bytes;
+	uint32_t uses;
+};
+
 static int read_live_glyph(const struct m2_freetype_req_v1 *base,
 			   uint32_t *status_out, uint64_t handle,
 			   uint64_t arena_va, uint32_t code,
@@ -710,6 +720,9 @@ int main(void)
 	size_t multi_used = 0;
 	uint64_t multi_elapsed_ns = 0;
 	uint32_t cached_reads = 0;
+	struct m2_bitmap_storage bitmap_storage[M2_FREETYPE_MULTI_COUNT] = {{0}};
+	uint32_t bitmap_addresses = 0, bitmap_reuses = 0, bitmap_size_changes = 0;
+	uint64_t bitmap_total_bytes = 0;
 	uint64_t multi_started_ns = monotonic_ns();
 	for (uint32_t code = M2_FREETYPE_MULTI_FIRST;
 	     code < M2_FREETYPE_MULTI_FIRST + M2_FREETYPE_MULTI_COUNT; ++code) {
@@ -778,6 +791,40 @@ int main(void)
 		++cached_reads;
 		const uint32_t bitmap_bytes = multi_meta.byte_len;
 		const uint8_t *bitmap = multi_slot->bitmap.buffer;
+		const uint64_t bitmap_va = (uint64_t)(uintptr_t)bitmap;
+		const int64_t pitch = multi_slot->bitmap.pitch;
+		const uint64_t expected_bytes = (uint64_t)multi_slot->bitmap.rows *
+			(uint64_t)(pitch < 0 ? -pitch : pitch);
+		if (!bitmap || !bitmap_bytes || expected_bytes != bitmap_bytes ||
+		    !contains_range(arena_va, M2_FREETYPE_ARENA_BYTES, bitmap, bitmap_bytes)) {
+			free(multi_payload);
+			return stop_with_error("multi_bitmap_span", bitmap_bytes,
+					       expected_bytes, font, arena);
+		}
+		uint32_t storage_index = 0;
+		while (storage_index < bitmap_addresses &&
+		       bitmap_storage[storage_index].va != bitmap_va)
+			++storage_index;
+		const int reused = storage_index < bitmap_addresses;
+		if (reused) {
+			++bitmap_reuses;
+			if (bitmap_storage[storage_index].last_bytes != bitmap_bytes)
+				++bitmap_size_changes;
+		} else {
+			if (bitmap_addresses >= M2_FREETYPE_MULTI_COUNT) {
+				free(multi_payload);
+				return stop_with_error("multi_bitmap_addresses", bitmap_addresses,
+						       M2_FREETYPE_MULTI_COUNT, font, arena);
+			}
+			bitmap_storage[storage_index].va = bitmap_va;
+			++bitmap_addresses;
+		}
+		struct m2_bitmap_storage *storage = &bitmap_storage[storage_index];
+		if (bitmap_bytes > storage->max_bytes)
+			storage->max_bytes = bitmap_bytes;
+		storage->last_bytes = bitmap_bytes;
+		++storage->uses;
+		bitmap_total_bytes += bitmap_bytes;
 		char glyph_sha256[65];
 		digest_hex(bitmap, bitmap_bytes, glyph_sha256);
 		if (append_glyph_record(multi_payload, multi_cap, &multi_used,
@@ -789,11 +836,13 @@ int main(void)
 		const uint64_t glyph_elapsed_ns = monotonic_ns() - glyph_started_ns;
 		multi_elapsed_ns += glyph_elapsed_ns;
 		fprintf(stderr,
-		"KWFEX_M2_FREETYPE_MULTI_GLYPH {\"code\":%u,\"face_va\":\"0x%llx\",\"slot_va\":\"0x%llx\",\"family_va\":\"0x%llx\",\"style_va\":\"0x%llx\",\"cached_face_slot_read\":true,\"metrics\":{\"width\":%lld,\"height\":%lld,\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},\"advance_x\":%lld,\"advance_y\":%lld,\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,\"bitmap_bytes\":%u,\"bitmap_sha256\":\"%s\",\"guest_slot_repair\":false,\"transparent_object_sharing\":true,\"bitmap_hex\":\"",
+		"KWFEX_M2_FREETYPE_MULTI_GLYPH {\"code\":%u,\"face_va\":\"0x%llx\",\"slot_va\":\"0x%llx\",\"family_va\":\"0x%llx\",\"style_va\":\"0x%llx\",\"cached_face_slot_read\":true,\"bitmap_va\":\"0x%llx\",\"bitmap_capacity_observed\":%u,\"bitmap_reused\":%s,\"metrics\":{\"width\":%lld,\"height\":%lld,\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},\"advance_x\":%lld,\"advance_y\":%lld,\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,\"bitmap_bytes\":%u,\"bitmap_sha256\":\"%s\",\"guest_slot_repair\":false,\"transparent_object_sharing\":true,\"bitmap_hex\":\"",
 			code, (unsigned long long)(uintptr_t)multi_face,
 			(unsigned long long)(uintptr_t)multi_slot,
 			(unsigned long long)(uintptr_t)cached_family,
 			(unsigned long long)(uintptr_t)cached_style,
+			(unsigned long long)bitmap_va, storage->max_bytes,
+			reused ? "true" : "false",
 			(long long)multi_slot->metrics.width,
 			(long long)multi_slot->metrics.height,
 			(long long)multi_slot->metrics.horiBearingX,
@@ -817,11 +866,27 @@ int main(void)
 			(unsigned long long)glyph_elapsed_ns);
 	}
 	multi_elapsed_ns = monotonic_ns() - multi_started_ns;
+	uint64_t bitmap_observed_capacity = 0;
+	uint32_t bitmap_peak_capacity = 0;
+	for (uint32_t i = 0; i < bitmap_addresses; ++i) {
+		bitmap_observed_capacity += bitmap_storage[i].max_bytes;
+		if (bitmap_storage[i].max_bytes > bitmap_peak_capacity)
+			bitmap_peak_capacity = bitmap_storage[i].max_bytes;
+	}
+	if (bitmap_addresses + bitmap_reuses != M2_FREETYPE_MULTI_COUNT ||
+	    bitmap_reuses < M2_FREETYPE_MULTI_COUNT / 2u || !bitmap_size_changes) {
+		free(multi_payload);
+		return stop_with_error("multi_bitmap_reuse", bitmap_reuses,
+				       M2_FREETYPE_MULTI_COUNT / 2u, font, arena);
+	}
 	char multi_sha256[65];
 	digest_hex(multi_payload, multi_used, multi_sha256);
 	fprintf(stderr,
-		"KWFEX_M2_FREETYPE_MULTI_PASS {\"profile\":\"up64\",\"first_code\":33,\"last_code\":96,\"glyph_count\":64,\"cached_face_slot_reads\":%u,\"canonical_bytes\":%zu,\"combined_sha256\":\"%s\",\"elapsed_ns\":%llu,\"residentInstanceCreatesExpected\":1,\"residentInstanceReusesMinimum\":64,\"guest_slot_repair\":false,\"transparent_object_sharing\":true}\n",
-		cached_reads, multi_used, multi_sha256, (unsigned long long)multi_elapsed_ns);
+		"KWFEX_M2_FREETYPE_MULTI_PASS {\"profile\":\"up64\",\"first_code\":33,\"last_code\":96,\"glyph_count\":64,\"cached_face_slot_reads\":%u,\"bitmap_distinct_addresses\":%u,\"bitmap_reuses\":%u,\"bitmap_size_changes_on_reuse\":%u,\"bitmap_published_bytes\":%llu,\"bitmap_observed_capacity_bytes\":%llu,\"bitmap_peak_observed_capacity\":%u,\"canonical_bytes\":%zu,\"combined_sha256\":\"%s\",\"elapsed_ns\":%llu,\"residentInstanceCreatesExpected\":1,\"residentInstanceReusesMinimum\":64,\"guest_slot_repair\":false,\"transparent_object_sharing\":true}\n",
+		cached_reads, bitmap_addresses, bitmap_reuses, bitmap_size_changes,
+		(unsigned long long)bitmap_total_bytes,
+		(unsigned long long)bitmap_observed_capacity, bitmap_peak_capacity,
+		multi_used, multi_sha256, (unsigned long long)multi_elapsed_ns);
 	fflush(stderr);
 
 	/* Fork while the published FreeType objects and bitmap remain shared. The

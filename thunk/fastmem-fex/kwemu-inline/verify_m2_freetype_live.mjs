@@ -154,6 +154,10 @@ const guestCanonical = [];
 const perGlyphTiming = [];
 const cachedView = Object.fromEntries(['face_va', 'slot_va', 'family_va', 'style_va']
   .map((key) => [key, guestMulti[0][key]]));
+const bitmapStorage = new Map();
+let bitmapReuses = 0;
+let bitmapSizeChanges = 0;
+let bitmapPublishedBytes = 0;
 for (let index = 0; index < 64; ++index) {
   const native = nativeMulti[index];
   const actual = guestMulti[index];
@@ -162,6 +166,27 @@ for (let index = 0; index < 64; ++index) {
   for (const key of Object.keys(cachedView))
     assert.equal(actual[key], cachedView[key],
       `glyph ${native.code} changed the cached ${key}`);
+  assert.match(actual.bitmap_va, /^0x[0-9a-f]+$/);
+  assert.ok(BigInt(actual.bitmap_va) > 0n && actual.bitmap_bytes > 0,
+    `glyph ${native.code} has no published bitmap storage`);
+  assert.equal(actual.bitmap_bytes, actual.bitmap_rows * Math.abs(actual.bitmap_pitch),
+    `glyph ${native.code} bitmap length differs from its pitch and rows`);
+  const previous = bitmapStorage.get(actual.bitmap_va);
+  assert.equal(actual.bitmap_reused, Boolean(previous),
+    `glyph ${native.code} bitmap reuse accounting changed`);
+  if (previous) {
+    ++bitmapReuses;
+    if (previous.lastBytes !== actual.bitmap_bytes) ++bitmapSizeChanges;
+    previous.maxBytes = Math.max(previous.maxBytes, actual.bitmap_bytes);
+    previous.lastBytes = actual.bitmap_bytes;
+    ++previous.uses;
+  } else {
+    bitmapStorage.set(actual.bitmap_va, { va: actual.bitmap_va, maxBytes: actual.bitmap_bytes,
+      lastBytes: actual.bitmap_bytes, uses: 1 });
+  }
+  assert.equal(actual.bitmap_capacity_observed, bitmapStorage.get(actual.bitmap_va).maxBytes,
+    `glyph ${native.code} bitmap capacity lower bound changed`);
+  bitmapPublishedBytes += actual.bitmap_bytes;
   assert.deepEqual(actual.metrics, native.metrics,
     `glyph ${native.code} Linux-MM metrics differ from native FreeType`);
   for (const key of ['advance_x', 'advance_y', 'bitmap_width', 'bitmap_rows',
@@ -209,6 +234,18 @@ assert.equal(multiPass.first_code, 0x21);
 assert.equal(multiPass.last_code, 0x60);
 assert.equal(multiPass.glyph_count, 64);
 assert.equal(multiPass.cached_face_slot_reads, 64);
+const bitmapObservedCapacity = [...bitmapStorage.values()]
+  .reduce((sum, entry) => sum + entry.maxBytes, 0);
+const bitmapPeakCapacity = Math.max(...[...bitmapStorage.values()].map((entry) => entry.maxBytes));
+assert.ok(bitmapReuses >= 64 / 2 && bitmapSizeChanges > 0,
+  'bitmap storage did not show substantial reuse across changing glyph lengths');
+assert.equal(bitmapStorage.size + bitmapReuses, 64);
+assert.equal(multiPass.bitmap_distinct_addresses, bitmapStorage.size);
+assert.equal(multiPass.bitmap_reuses, bitmapReuses);
+assert.equal(multiPass.bitmap_size_changes_on_reuse, bitmapSizeChanges);
+assert.equal(multiPass.bitmap_published_bytes, bitmapPublishedBytes);
+assert.equal(multiPass.bitmap_observed_capacity_bytes, bitmapObservedCapacity);
+assert.equal(multiPass.bitmap_peak_observed_capacity, bitmapPeakCapacity);
 assert.equal(multiPass.guest_slot_repair, false);
 assert.equal(multiPass.transparent_object_sharing, true);
 assert.equal(multiPass.combined_sha256, expectedCombinedSha256,
@@ -437,6 +474,9 @@ assert.ok(BigInt(dualPass.primary_handle) !== 0n &&
   'simultaneously live faces did not receive distinct handles');
 const primaryArena = { va: dualPass.primary_arena, bytes: dualPass.arena_bytes };
 const secondaryArena = { va: dualPass.secondary_arena, bytes: dualPass.arena_bytes };
+for (const entry of bitmapStorage.values())
+  assert.ok(containsSpan(primaryArena, { va: entry.va, bytes: entry.maxBytes }),
+    'observed bitmap capacity escaped the primary arena');
 assert.ok(BigInt(primaryArena.va) + BigInt(primaryArena.bytes) <= BigInt(secondaryArena.va) ||
   BigInt(secondaryArena.va) + BigInt(secondaryArena.bytes) <= BigInt(primaryArena.va),
   'simultaneously live faces shared an output arena');
@@ -535,7 +575,7 @@ assert.equal(summary.kernelResolverFaults + summary.codePageGuardRejects, restar
 const summaryModuleSha256 = summaryLine.match(
   /^KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=([0-9a-f]{64}) /)?.[1];
 assert.equal(summaryModuleSha256,
-  'eed1d1e272ad8ea63938f7e172bee2a8dd21a7f907781c9a94702279b6b6bb64',
+  'd8b40210b1a978b407ecf04d81fb76fe69cd1a2f74e537db9b224d6b06d1d453',
   'live FreeType module differs from the pinned Z3 LP64 artifact');
 assert.ok(BigInt(summary.pageSliceReadCalls) > 0n);
 assert.ok(BigInt(summary.pageSliceWriteCalls) > 0n);
@@ -546,10 +586,10 @@ assert.equal(Number(summaryLine.match(/codeFlagDirectWriteViolations=(\d+)/)?.[1
 const report = {
   schema: 'kwfex-c2-m2-freetype-live-linux/v2',
   source: {
-    z3Head: '8eab5ab70e5b6b62df950c8e620509b988e844ab',
-    z3Run: '53123364751',
-    z3ArtifactId: '18395532305',
-    z3ArtifactSha256: '04202bc6223dabe893840f649890ccfc4807a5d7d202691bc53a184150ca1f2a',
+    z3Head: '2a2df8a4d41761420431265c76a018079ec13e5c',
+    z3Run: '53133306973',
+    z3ArtifactId: '18398938926',
+    z3ArtifactSha256: 'b86dc4480a4d68cfb3bd8202deeaafbf00716de53ac70709e56e4ff05fba8ce9',
     moduleSha256: summaryModuleSha256,
     freetypeVersion: oracle.freetype_version,
     fairStockX86FreetypeBaseline: 'pending_x86_ft_static',
@@ -565,6 +605,13 @@ const report = {
     combinedSha256: observedCombinedSha256,
     elapsedNs: multiPass.elapsed_ns,
     glyphs: guestMulti,
+    bitmapStorage: {
+      distinctAddresses: bitmapStorage.size, reuses: bitmapReuses,
+      sizeChangesOnReuse: bitmapSizeChanges, publishedBytes: bitmapPublishedBytes,
+      observedCapacityBytes: bitmapObservedCapacity, peakObservedCapacity: bitmapPeakCapacity,
+      capacityMeaning: 'largest published length observed at each address; lower bound',
+      addresses: [...bitmapStorage.values()],
+    },
     perGlyphTiming,
   },
   forkCow: { child: cowChild, parentUnchanged: true },
@@ -595,6 +642,8 @@ process.stdout.write(
   'KWFEX_M2_FREETYPE_PROTECT_VERIFY_PASS read_only_rejected=1 ro_mutated=0 code_flag_rejected=1 code_mutated=0 code_marker_retained=1 codeFlagDirectWriteViolations=0 liveLinuxIntegration=true\n');
 process.stdout.write(
   'KWFEX_M2_FREETYPE_DUAL_VERIFY_PASS separate_arenas=1 source_zeroed=1 native_glyph_parity=1 primary_unchanged=1 secondary_after_primary_close=1 both_closed=1 guest_slot_repair=false liveLinuxIntegration=true\n');
+process.stdout.write(
+  `KWFEX_M2_FREETYPE_BITMAP_REUSE_VERIFY_PASS glyphs=64 distinct_addresses=${bitmapStorage.size} reuses=${bitmapReuses} size_changes_on_reuse=${bitmapSizeChanges} published_bytes=${bitmapPublishedBytes} observed_capacity_bytes=${bitmapObservedCapacity} liveLinuxIntegration=true\n`);
 process.stdout.write(
   `KWFEX_M2_FREETYPE_LIVE_COMPARE profile=up64 font="${guest.font}" num_glyphs=${guest.num_glyphs} glyph=A metrics=matched bitmap_bytes=${guest.bitmap_bytes} bitmap_sha256=${guest.bitmap_sha256} guest_slot_repair=false transparent_object_sharing=true mem0_pointer_escape=0 code_flag_direct_write_violations=0 resident_creates=1 page_slice_read_calls=${summary.pageSliceReadCalls} page_slice_write_calls=${summary.pageSliceWriteCalls} liveLinuxIntegration=true\n`);
 process.stdout.write(
