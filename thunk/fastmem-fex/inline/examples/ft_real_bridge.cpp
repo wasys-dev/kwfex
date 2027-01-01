@@ -99,6 +99,7 @@ struct ft_lmm_arena_ctx_t {
    * current mapping. The 24-byte NEW_MEMORY_FACE record is separate. */
   uint64_t pub_face_va;
   uint64_t pub_slot_va;
+  uint64_t pub_size_va;
   uint64_t pub_fam_va;
   uint64_t pub_sty_va;
   /* Two banks retain the last published image while the next is written.
@@ -205,6 +206,26 @@ static inline int32_t preflight_outputs(const ft_output_span_t *spans, size_t co
   }
   return 0;
 }
+#if defined(__wasm64__)
+/* Only the face back pointer and scalar metrics belong to the public size.
+ * In particular, never copy FreeType's generic callbacks or internal state. */
+static inline int32_t write_pub_size(uint64_t size_va, uint64_t face_va, FT_Face face) {
+  FT_SizeRec pub;
+  volatile uint8_t *bytes = reinterpret_cast<volatile uint8_t *>(&pub);
+  for (size_t i = 0u; i < sizeof(pub); ++i) bytes[i] = 0u;
+  pub.face = reinterpret_cast<FT_Face>(static_cast<uintptr_t>(face_va));
+  const FT_Size_Metrics *m = &face->size->metrics;
+  pub.metrics.x_ppem = m->x_ppem;
+  pub.metrics.y_ppem = m->y_ppem;
+  pub.metrics.x_scale = m->x_scale;
+  pub.metrics.y_scale = m->y_scale;
+  pub.metrics.ascender = m->ascender;
+  pub.metrics.descender = m->descender;
+  pub.metrics.height = m->height;
+  pub.metrics.max_advance = m->max_advance;
+  return kwfex_tg_write_struct_checked(size_va, &pub, static_cast<int32_t>(sizeof(pub)));
+}
+#endif
 static inline uint32_t cstr_output_bytes(const char *str, uint32_t cap) {
   if (!str) return 0u;
   for (uint32_t i = 0u; i < cap; ++i) {
@@ -302,6 +323,10 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
   ferr = FT_Render_Glyph(fw->face->glyph, FT_RENDER_MODE_NORMAL);
   if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
+  if (!fw->face->size) return -KWFEX_GVA_ST_PROT;
+  static_assert(alignof(FT_FaceRec) <= 16u && alignof(FT_GlyphSlotRec) <= 16u &&
+                alignof(FT_SizeRec) <= 16u, "arena alignment must cover public records");
+  if (lmm_arena_va & 15u) return -KWFEX_GVA_ST_OVERFLOW;
 
   const FT_GlyphSlot s = fw->face->glyph;
   const FT_Outline *ol = &s->outline;
@@ -322,6 +347,7 @@ extern "C" int32_t m2r_publish_full_x86_slot(
    * The plan is committed only after all writes have been preflighted. */
   const uint64_t pub_face_va = plan.ctx->pub_face_va ? plan.ctx->pub_face_va : lmm_reserve(&plan, sizeof(FT_FaceRec));
   const uint64_t pub_slot_va = plan.ctx->pub_slot_va ? plan.ctx->pub_slot_va : lmm_reserve(&plan, sizeof(FT_GlyphSlotRec));
+  const uint64_t pub_size_va = plan.ctx->pub_size_va ? plan.ctx->pub_size_va : lmm_reserve(&plan, sizeof(FT_SizeRec));
   const uint64_t fam_va = plan.ctx->pub_fam_va ? plan.ctx->pub_fam_va : lmm_reserve(&plan, 128u);
   const uint64_t sty_va = plan.ctx->pub_sty_va ? plan.ctx->pub_sty_va : lmm_reserve(&plan, 128u);
   const uint32_t oi = plan.ctx->next_outline;
@@ -332,7 +358,7 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   const uint64_t tags_va = lmm_buffer(&plan, &outline_buf.tags, n_pts);
   const uint64_t cnts_va = lmm_buffer(&plan, &outline_buf.contours, n_cnt * 2u);
   const uint64_t bmp_va = lmm_buffer(&plan, &bitmap_buf, bmp_bytes);
-  if (!pub_face_va || !pub_slot_va || !fam_va || !sty_va ||
+  if (!pub_face_va || !pub_slot_va || !pub_size_va || !fam_va || !sty_va ||
       (n_pts && (!pts_va || !tags_va)) || (n_cnt && !cnts_va) ||
       (bmp_bytes && !bmp_va)) {
     return -KWFEX_GVA_ST_OVERFLOW;
@@ -340,7 +366,7 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   /* Only the published bytes are authorized; arena capacity and alignment
    * padding may refer to unmapped or protected pages. */
   const ft_output_span_t outputs[] = {
-    {pub_face_va, sizeof(FT_FaceRec)}, {pub_slot_va, sizeof(FT_GlyphSlotRec)},
+    {pub_face_va, sizeof(FT_FaceRec)}, {pub_slot_va, sizeof(FT_GlyphSlotRec)}, {pub_size_va, sizeof(FT_SizeRec)},
     {fam_va, family_bytes}, {sty_va, style_bytes},
     {pts_va, n_pts * static_cast<uint32_t>(sizeof(FT_Vector))},
     {tags_va, n_pts}, {cnts_va, n_cnt * 2u}, {bmp_va, bmp_bytes},
@@ -381,6 +407,8 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   fpub.family_name = reinterpret_cast<FT_String *>(static_cast<uintptr_t>(pub_fam.data));
   fpub.style_name = reinterpret_cast<FT_String *>(static_cast<uintptr_t>(pub_sty.data));
   fpub.glyph = reinterpret_cast<FT_GlyphSlot>(static_cast<uintptr_t>(pub_slot_va));
+  fpub.size = reinterpret_cast<FT_Size>(static_cast<uintptr_t>(pub_size_va));
+  if ((rc = write_pub_size(pub_size_va, pub_face_va, fw->face)) != 0) return rc;
   if ((rc = kwfex_tg_write_struct_checked(pub_face_va, &fpub, static_cast<int32_t>(sizeof(fpub)))) != 0) return rc;
 
   FT_GlyphSlotRec spub;
@@ -417,6 +445,7 @@ extern "C" int32_t m2r_publish_full_x86_slot(
   lmm_commit(&plan);
   plan.ctx->pub_face_va = pub_face_va;
   plan.ctx->pub_slot_va = pub_slot_va;
+  plan.ctx->pub_size_va = pub_size_va;
   plan.ctx->pub_fam_va = fam_va;
   plan.ctx->pub_sty_va = sty_va;
   if (n_pts || n_cnt) {
@@ -584,7 +613,7 @@ extern "C" int32_t m2r_new_memory_face(
 static inline const ft_lmm_arena_ctx_t *get_pub_view(const ft_priv_face_wrap_t *fw, uint64_t lmm_arena_va, uint32_t lmm_arena_cap) {
   for (uint32_t i = 0u; i < KWFEX_FT_MAX_ARENAS; ++i) {
     const ft_lmm_arena_ctx_t *ctx = &fw->arenas[i];
-    if (ctx->base_va == lmm_arena_va && ctx->cap == lmm_arena_cap && ctx->pub_slot_va && ctx->pub_face_va) return ctx;
+    if (ctx->base_va == lmm_arena_va && ctx->cap == lmm_arena_cap && ctx->pub_slot_va && ctx->pub_face_va && ctx->pub_size_va) return ctx;
   }
   return 0u;
 }
@@ -698,6 +727,8 @@ extern "C" int32_t m2r_load_char_publish(
   const ft_lmm_arena_ctx_t *view = get_pub_view(fw, lmm_arena_va, lmm_arena_cap);
   const uint64_t slot_update_va = view ? view->pub_slot_va : 0u;
   if (slot_update_va) {
+    if (!fw->face->size) return -KWFEX_GVA_ST_PROT;
+    if ((rc = kwfex_raw_preflight_write_span(view->pub_size_va, sizeof(FT_SizeRec))) != 0) return rc;
     if ((rc = preflight_pub_slot_header(slot_update_va)) != 0) return rc;
     if ((rc = kwfex_raw_preflight_write_span(
             slot_update_va + offsetof(FT_GlyphSlotRec, outline), sizeof(FT_Outline))) != 0) return rc;
@@ -749,6 +780,7 @@ extern "C" int32_t m2r_load_char_publish(
 
 #if defined(__wasm64__)
   if (slot_update_va) {
+    if ((rc = write_pub_size(view->pub_size_va, view->pub_face_va, fw->face)) != 0) return rc;
     if ((rc = write_pub_slot_header(slot_update_va, view->pub_face_va, s)) != 0) return rc;
     FT_Outline pub_ol_full;
     volatile uint8_t *vo = reinterpret_cast<volatile uint8_t *>(&pub_ol_full);
@@ -848,6 +880,8 @@ extern "C" int32_t m2r_render_glyph_publish(
   const ft_lmm_arena_ctx_t *view = get_pub_view(fw, lmm_arena_va, lmm_arena_cap);
   const uint64_t slot_update_va = view ? view->pub_slot_va : 0u;
   if (slot_update_va) {
+    if (!fw->face->size) return -KWFEX_GVA_ST_PROT;
+    if ((rc = kwfex_raw_preflight_write_span(view->pub_size_va, sizeof(FT_SizeRec))) != 0) return rc;
     if ((rc = preflight_pub_slot_header(slot_update_va)) != 0) return rc;
     if ((rc = preflight_pub_slot_bitmap(slot_update_va)) != 0) return rc;
   }
@@ -862,6 +896,7 @@ extern "C" int32_t m2r_render_glyph_publish(
 
 #if defined(__wasm64__)
   if (slot_update_va) {
+    if ((rc = write_pub_size(view->pub_size_va, view->pub_face_va, fw->face)) != 0) return rc;
     if ((rc = write_pub_slot_header(slot_update_va, view->pub_face_va, s)) != 0) return rc;
     if ((rc = write_pub_slot_bitmap(slot_update_va, s, buf_va)) != 0) return rc;
   }

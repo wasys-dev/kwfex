@@ -91,6 +91,23 @@ function verifyFullScalars(readFn, oracle, faceVa, slotVa, glyph, label) {
     `${label} slot face, index and linear advances match native`);
 }
 
+function verifyFullSize(readFn, oracle, faceVa, expected, label) {
+  const abi = oracle.abi_x86_64;
+  const face = Buffer.from(readFn(faceVa, abi.sizeof_FT_FaceRec));
+  const sizeVa = face.readBigUInt64LE(abi.off_face_size);
+  ok(sizeVa !== 0n && (sizeVa & 15n) === 0n, `${label} aligned size`);
+  const size = Buffer.from(readFn(sizeVa, abi.sizeof_FT_SizeRec));
+  ok(size.readBigUInt64LE(abi.off_size_face) === faceVa, `${label} size face back pointer`);
+  for (const key of ["generic_data", "generic_finalizer", "internal"])
+    ok(size.readBigUInt64LE(abi["off_size_" + key]) === 0n, `${label} size ${key} is null`);
+  const base = abi.off_size_metrics;
+  for (const key of ["x_ppem", "y_ppem"])
+    ok(size.readUInt16LE(base + abi["off_size_" + key]) === expected[key], `${label} size ${key}`);
+  for (const key of ["x_scale", "y_scale", "ascender", "descender", "height", "max_advance"])
+    ok(Number(size.readBigInt64LE(base + abi["off_size_" + key])) === expected[key], `${label} size ${key}`);
+  return sizeVa;
+}
+
 function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
   const inArena = (p) => p >= VA_ARENA && p < VA_ARENA + BigInt(ARENA_CAP);
   const VA_ARGS  = 0x80_a000_0000n;
@@ -350,6 +367,7 @@ function verifyParity(label, ex, readFn, writeFn, mapFn, dummyWritesFn) {
     const fRec = Buffer.from(readFn(pubFaceVa, abi.sizeof_FT_FaceRec));
     const sRec = Buffer.from(readFn(pubSlotVa, abi.sizeof_FT_GlyphSlotRec));
     verifyFullScalars(readFn, oracle, pubFaceVa, pubSlotVa, gA, "wasm64 full");
+    verifyFullSize(readFn, oracle, pubFaceVa, oracle.size_metrics, "wasm64 full");
     /* Scan EVERY internal pointer offset: ZERO mem0 pointer escape! */
     for (const off of abi.face_internal_ptrs) {
       ok(fRec.readBigUInt64LE(off) === 0n, `wasm64 FT_FaceRec internal ptr @${off} MUST be 0 (no mem0 escape)`);
@@ -820,6 +838,40 @@ if (w64Path) {
     const seqSlotVa = Buffer.from(readFn(VA_C + 208n, 8)).readBigUInt64LE(0);
     const seqFaceVa = Buffer.from(readFn(VA_C + 200n, 8)).readBigUInt64LE(0);
     ok(inSeq(seqSlotVa), "wasm64 seq slot_va inside seq arena");
+    const seqSizeVa = verifyFullSize(readFn, oracle, seqFaceVa, oracle.size_metrics, "wasm64 initial size");
+    ok(inSeq(seqSizeVa), "wasm64 size lives in the face arena");
+    /* Two live faces keep distinct size records and metrics. */
+    const VA_OTHER = 0x80_a820_0000n;
+    mapRange(VA_OTHER, 65536);
+    ok(w64Ex.m2r_new_memory_face(VA_C + 160n, 1n, VA_OTHER, 65536, VA_C + 320n, VA_C + 328n) === 0,
+      "wasm64 second size face open");
+    const otherH = Buffer.from(readFn(VA_C + 320n, 8)).readBigUInt64LE(0);
+    ok(w64Ex.m2r_publish_full_x86_slot(otherH, oracle.alternate_pixel_size, 65, VA_OTHER, 65536,
+      VA_C + 336n, VA_C + 344n) === 0, "wasm64 second size published");
+    const otherFace = Buffer.from(readFn(VA_C + 336n, 8)).readBigUInt64LE(0);
+    const otherSize = verifyFullSize(readFn, oracle, otherFace, oracle.alternate_size_metrics, "wasm64 second size");
+    ok(otherSize !== seqSizeVa && verifyFullSize(readFn, oracle, seqFaceVa, oracle.size_metrics, "wasm64 first size") === seqSizeVa,
+      "wasm64 independent size records");
+    ok(w64Ex.m2r_done_face(otherH) === 0, "wasm64 second size face close");
+    /* Both update paths must recheck the size and publish the current scale.
+     * A protected size must reject before touching the slot or cursor. */
+    const sizeBefore = Buffer.from(readFn(seqSizeVa, abi.sizeof_FT_SizeRec));
+    const slotSizeBefore = Buffer.from(readFn(seqSlotVa, abi.sizeof_FT_GlyphSlotRec));
+    const sizeUsed = w64Ex.m2r_lmm_arena_used(), sizeWrites = w64Writes;
+    roPages.add(seqSizeVa & ~PAGE_MASK);
+    ok(w64Ex.m2r_load_char_publish(fH2, oracle.alternate_pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 216n) === -5,
+      "wasm64 protected size rejects load");
+    roPages.delete(seqSizeVa & ~PAGE_MASK);
+    ok(w64Writes === sizeWrites && w64Ex.m2r_lmm_arena_used() === sizeUsed &&
+       Buffer.from(readFn(seqSizeVa, abi.sizeof_FT_SizeRec)).equals(sizeBefore) &&
+       Buffer.from(readFn(seqSlotVa, abi.sizeof_FT_GlyphSlotRec)).equals(slotSizeBefore),
+      "wasm64 protected size leaves published state unchanged");
+    ok(w64Ex.m2r_load_char_publish(fH2, oracle.alternate_pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 216n) === 0 &&
+       verifyFullSize(readFn, oracle, seqFaceVa, oracle.alternate_size_metrics, "wasm64 load size") === seqSizeVa,
+      "wasm64 load updates stable size");
+    ok(w64Ex.m2r_render_glyph_publish(fH2, oracle.pixel_size, 65, VA_SEQ, SEQ_CAP, VA_C + 240n) === 0 &&
+       verifyFullSize(readFn, oracle, seqFaceVa, oracle.size_metrics, "wasm64 render size") === seqSizeVa,
+      "wasm64 render updates stable size");
     const faceBytes = () => Buffer.from(readFn(seqFaceVa, abi.sizeof_FT_FaceRec));
     const faceBefore = faceBytes();
     const famVa = faceBefore.readBigUInt64LE(abi.off_face_family_name);

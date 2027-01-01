@@ -33,6 +33,12 @@ static void put_i16_le(uint8_t *b, int16_t v) {
   b[1] = (uint8_t)((u >> 8) & 0xffu);
 }
 
+static void print_size_metrics(const FT_Size_Metrics *m) {
+  printf("{\"x_ppem\": %u, \"y_ppem\": %u, \"x_scale\": %lld, \"y_scale\": %lld, \"ascender\": %lld, \"descender\": %lld, \"height\": %lld, \"max_advance\": %lld}",
+         (unsigned)m->x_ppem, (unsigned)m->y_ppem, (long long)m->x_scale, (long long)m->y_scale,
+         (long long)m->ascender, (long long)m->descender, (long long)m->height, (long long)m->max_advance);
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) {
     fprintf(stderr, "usage: %s <font.ttf> [pixel_size]\n", argv[0]);
@@ -58,6 +64,14 @@ int main(int argc, char **argv) {
   printf("{\n");
   printf("  \"freetype_version\": \"%d.%d.%d\",\n", FREETYPE_MAJOR, FREETYPE_MINOR, FREETYPE_PATCH);
   printf("  \"pixel_size\": %u,\n", px);
+  printf("  \"size_metrics\": ");
+  print_size_metrics(&face->size->metrics);
+  const unsigned int alt_px = px == 32u ? 39u : 32u;
+  printf(",\n  \"alternate_pixel_size\": %u,\n  \"alternate_size_metrics\": ", alt_px);
+  if (FT_Set_Pixel_Sizes(face, 0, alt_px) != 0) return 1;
+  print_size_metrics(&face->size->metrics);
+  if (FT_Set_Pixel_Sizes(face, 0, px) != 0) return 1;
+  printf(",\n");
   printf("  \"num_glyphs\": %lld,\n", (long long)face->num_glyphs);
   printf("  \"face_scalars\": {\"num_faces\": %lld, \"face_index\": %lld, \"units_per_EM\": %u, \"ascender\": %d, \"descender\": %d, \"height\": %d, \"max_advance_width\": %d, \"underline_position\": %d, \"underline_thickness\": %d, \"bbox\": [%lld, %lld, %lld, %lld]},\n",
          (long long)face->num_faces, (long long)face->face_index, (unsigned)face->units_per_EM,
@@ -78,6 +92,12 @@ int main(int argc, char **argv) {
   printf("    \"off_face_bbox\": %zu, \"off_slot_face\": %zu, \"off_slot_glyph_index\": %zu, \"off_slot_linearHoriAdvance\": %zu, \"off_slot_linearVertAdvance\": %zu,\n",
          offsetof(FT_FaceRec, bbox), offsetof(FT_GlyphSlotRec, face), offsetof(FT_GlyphSlotRec, glyph_index),
          offsetof(FT_GlyphSlotRec, linearHoriAdvance), offsetof(FT_GlyphSlotRec, linearVertAdvance));
+  printf("    \"off_face_size\": %zu, \"sizeof_FT_SizeRec\": %zu, \"off_size_face\": %zu, \"off_size_metrics\": %zu, \"off_size_generic_data\": %zu, \"off_size_generic_finalizer\": %zu, \"off_size_internal\": %zu,\n",
+         offsetof(FT_FaceRec, size), sizeof(FT_SizeRec), offsetof(FT_SizeRec, face), offsetof(FT_SizeRec, metrics),
+         offsetof(FT_SizeRec, generic.data), offsetof(FT_SizeRec, generic.finalizer), offsetof(FT_SizeRec, internal));
+  printf("    \"off_size_x_ppem\": %zu, \"off_size_y_ppem\": %zu, \"off_size_x_scale\": %zu, \"off_size_y_scale\": %zu, \"off_size_ascender\": %zu, \"off_size_descender\": %zu, \"off_size_height\": %zu, \"off_size_max_advance\": %zu,\n",
+         offsetof(FT_Size_Metrics, x_ppem), offsetof(FT_Size_Metrics, y_ppem), offsetof(FT_Size_Metrics, x_scale), offsetof(FT_Size_Metrics, y_scale),
+         offsetof(FT_Size_Metrics, ascender), offsetof(FT_Size_Metrics, descender), offsetof(FT_Size_Metrics, height), offsetof(FT_Size_Metrics, max_advance));
   printf("    \"off_slot_metrics\": %zu, \"off_slot_advance\": %zu, \"off_slot_format\": %zu, \"off_slot_outline\": %zu,\n",
          offsetof(FT_GlyphSlotRec, metrics), offsetof(FT_GlyphSlotRec, advance), offsetof(FT_GlyphSlotRec, format), offsetof(FT_GlyphSlotRec, outline));
   printf("    \"off_outline_n_contours\": %zu, \"off_outline_n_points\": %zu, \"off_outline_points\": %zu, \"off_outline_tags\": %zu, \"off_outline_contours\": %zu, \"off_outline_flags\": %zu,\n",
@@ -86,10 +106,10 @@ int main(int argc, char **argv) {
          offsetof(FT_Glyph_Metrics, width), offsetof(FT_Glyph_Metrics, height),
          offsetof(FT_Glyph_Metrics, horiBearingX), offsetof(FT_Glyph_Metrics, horiBearingY), offsetof(FT_Glyph_Metrics, horiAdvance),
          offsetof(FT_Glyph_Metrics, vertBearingX), offsetof(FT_Glyph_Metrics, vertBearingY), offsetof(FT_Glyph_Metrics, vertAdvance));
-  printf("    \"face_internal_ptrs\": [%zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu],\n",
+  printf("    \"face_internal_ptrs\": [%zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu],\n",
          offsetof(FT_FaceRec, available_sizes), offsetof(FT_FaceRec, charmaps),
          offsetof(FT_FaceRec, generic.data), offsetof(FT_FaceRec, generic.finalizer),
-         offsetof(FT_FaceRec, size), offsetof(FT_FaceRec, charmap),
+         offsetof(FT_FaceRec, charmap),
          offsetof(FT_FaceRec, driver), offsetof(FT_FaceRec, memory),
          offsetof(FT_FaceRec, stream), offsetof(FT_FaceRec, extensions),
          offsetof(FT_FaceRec, internal));
