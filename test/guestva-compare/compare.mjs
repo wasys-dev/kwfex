@@ -2404,6 +2404,51 @@ function parseZ2TraceOnQuarantine(root) {
 	};
 }
 
+function z2InlineDExpectedBannerLineCount(summarySchema, thunkArms) {
+	const baseBannerLineCount = 34;
+	return baseBannerLineCount + (summarySchema === "z2.abi10.live_wine_inline_d.summary.v7" ? thunkArms.length : 0);
+}
+
+function parseZ2InlineDHostOverhead(lines, summarySchema, thunkArms) {
+	const prefix = "Z2_INLINE_D_HOST_OVERHEAD arm=";
+	const overheadLines = lines.filter((line) => line.startsWith(prefix));
+	const schemaHasHostOverhead = summarySchema === "z2.abi10.live_wine_inline_d.summary.v7";
+	const expectedLineCount = schemaHasHostOverhead ? thunkArms.length : 0;
+	if (overheadLines.length !== expectedLineCount) {
+		throw new Error(`Z2 host-overhead banner line count mismatch for ${summarySchema}: actual=${overheadLines.length} expected=${expectedLineCount}`);
+	}
+	if (!schemaHasHostOverhead) {
+		return { status: "not_emitted_by_legacy_schema", counterWindow: "repeat_ab host aggregate", arms: {} };
+	}
+	const expectedArms = new Set(thunkArms);
+	const arms = {};
+	for (const line of overheadLines) {
+		const match = line.match(/^Z2_INLINE_D_HOST_OVERHEAD arm=(\S+) (\{.*\})$/);
+		if (!match) throw new Error(`Malformed Z2 host-overhead banner line: ${line}`);
+		const [, arm, json] = match;
+		if (!expectedArms.has(arm) || Object.hasOwn(arms, arm)) {
+			throw new Error(`Unexpected or duplicate Z2 host-overhead arm: ${arm}`);
+		}
+		let counters;
+		try { counters = JSON.parse(json); }
+		catch (error) { throw new Error(`Invalid Z2 host-overhead JSON for ${arm}: ${error.message}`); }
+		const requiredCounters = ["layoutChecksPerformed", "layoutChecksCached", "stagePtrLookups", "stagePtrCached"];
+		if (counters === null || typeof counters !== "object" || Array.isArray(counters) ||
+			requiredCounters.some((field) => !nonNegativeInteger(counters[field]))) {
+			throw new Error(`Z2 host-overhead counters are missing or invalid for ${arm}: ${JSON.stringify(counters)}`);
+		}
+		arms[arm] = Object.fromEntries(requiredCounters.map((field) => [field, counters[field]]));
+	}
+	if (Object.keys(arms).length !== expectedArms.size || [...expectedArms].some((arm) => !Object.hasOwn(arms, arm))) {
+		throw new Error(`Z2 host-overhead arm inventory mismatch: actual=${JSON.stringify(Object.keys(arms))} expected=${JSON.stringify([...expectedArms])}`);
+	}
+	return {
+		status: "observed",
+		counterWindow: "repeat_ab host aggregate, 136 calls across both sizes including warmups; not a per-size QPC join",
+		arms,
+	};
+}
+
 function parseZ2LiveWine(root) {
 	const summaryPath = findUniqueArtifactFile(root, "live-wine-inline-d-summary.json", "Z2 fair TRACE=0");
 	const bannerPath = findUniqueArtifactFile(root, "summary-banner.txt", "Z2 fair TRACE=0");
@@ -2412,6 +2457,8 @@ function parseZ2LiveWine(root) {
 	const lines = banner.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 	const allArms = ["a_stock", "c", "d0", "z3e", "z3e_wp", "z3e_v128", "e_auto", "e_auto_simd"];
 	const thunkArms = allArms.filter((arm) => arm !== "a_stock");
+	const hostOverhead = parseZ2InlineDHostOverhead(lines, summary.schema, thunkArms);
+	const expectedBannerLineCount = z2InlineDExpectedBannerLineCount(summary.schema, thunkArms);
 	const markerCounts = {
 		halt: lines.filter((line) => line.startsWith("Z2_VM_HALT ")).length,
 		pe: lines.filter((line) => line.startsWith("Z2_REAL_WINE_PE ")).length,
@@ -2430,14 +2477,16 @@ function parseZ2LiveWine(root) {
 		summary.z3Artifact !== 18338241790 || summary.z3PageSliceStatsArtifact !== 18325563472 ||
 		summary.c1Artifact !== 18358149315 ||
 		Object.keys(markerCounts).length !== Object.keys(expectedMarkers).length ||
-		Object.entries(expectedMarkers).some(([marker, expected]) => markerCounts[marker] !== expected) || lines.length !== 34) {
+		Object.entries(expectedMarkers).some(([marker, expected]) => markerCounts[marker] !== expected) || lines.length !== expectedBannerLineCount) {
 		throw new Error(`Z2 fair TRACE=0 eight-arm summary/banner contract mismatch: ${JSON.stringify({
 			schema: summary.schema, policy: summary.policy, traceInTimedLoop: summary.traceInTimedLoop,
 			liveLinuxIntegration: summary.liveLinuxIntegration, liveWineModeDAccepted: summary.liveWineModeDAccepted,
 			c2KernelArtifact: summary.c2KernelArtifact, h3Artifact: summary.h3Artifact,
 			z3Artifact: summary.z3Artifact, z3PageSliceStatsArtifact: summary.z3PageSliceStatsArtifact,
 			c1Artifact: summary.c1Artifact,
-			bannerLineCount: lines.length, expectedBannerLineCount: 34, markerCounts, expectedMarkers,
+			bannerLineCount: lines.length, expectedBannerLineCount,
+			hostOverheadLines: lines.filter((line) => line.startsWith("Z2_INLINE_D_HOST_OVERHEAD arm=")).length,
+			markerCounts, expectedMarkers,
 		})}`);
 	}
 	const parityLine = lines.find((line) => line.startsWith("Z2_LIVE_WINE_FAIR_8ARM_AB="));
@@ -2854,6 +2903,7 @@ function parseZ2LiveWine(root) {
 			byArmAndSize: qpcRows,
 			phaseTimingScope: "host_ms and wasm_ms are separate dispatcher phase counters and are not divided by stock guest QPC; qpc_batch_iqr_ms is reported only where emitted by the producer",
 		},
+		hostOverhead,
 		forkCowProbe: { classification: "separate_fork_cow_probe", calls: 2, arms: cow },
 		eAutoExecutionAttribution: {
 			peSmoke: { calls: 5, primaryCommits: 2, checkedModeCFallbackCommits: 3, path: "mixed-primary-and-checked-mode-c", autoHoistCalls: 2 },
@@ -4792,6 +4842,45 @@ if (candidateContractSelfTest) {
 	if (c2RealLibLtoUnexpectedlyAccepted.length) {
 		throw new Error(`C2 real-library LTO importer accepted invalid cases: ${c2RealLibLtoUnexpectedlyAccepted.join(", ")}`);
 	}
+	const z2InlineDHostArms = ["c", "d0", "z3e", "z3e_wp", "z3e_v128", "e_auto", "e_auto_simd"];
+	const z2InlineDHostOverheadLines = z2InlineDHostArms.map((arm, index) =>
+		`Z2_INLINE_D_HOST_OVERHEAD arm=${arm} ${JSON.stringify({
+			layoutChecksPerformed: 0,
+			layoutChecksCached: 136 + (index === 2 ? 2 : 0),
+			stagePtrLookups: 0,
+			stagePtrCached: 272,
+		})}`);
+	const z2InlineDHostOverheadGood = parseZ2InlineDHostOverhead(
+		[...Array.from({ length: 34 }, (_, index) => `base-${index}`), ...z2InlineDHostOverheadLines],
+		"z2.abi10.live_wine_inline_d.summary.v7",
+		z2InlineDHostArms,
+	);
+	if (z2InlineDHostOverheadGood.status !== "observed" || Object.keys(z2InlineDHostOverheadGood.arms).length !== 7 ||
+		z2InlineDHostOverheadGood.arms.z3e.layoutChecksCached !== 138 ||
+		z2InlineDHostOverheadGood.arms.e_auto_simd.stagePtrCached !== 272 ||
+		z2InlineDExpectedBannerLineCount("z2.abi10.live_wine_inline_d.summary.v7", z2InlineDHostArms) !== 41 ||
+		z2InlineDExpectedBannerLineCount("z2.abi10.live_wine_inline_d.summary.v6", z2InlineDHostArms) !== 34) {
+		throw new Error("Z2 inline-D v7 positive host-overhead attribution fixture failed");
+	}
+	let rejectedMissingHostOverheadArm = false;
+	try {
+		parseZ2InlineDHostOverhead(z2InlineDHostOverheadLines.slice(1), "z2.abi10.live_wine_inline_d.summary.v7", z2InlineDHostArms);
+	} catch { rejectedMissingHostOverheadArm = true; }
+	if (!rejectedMissingHostOverheadArm) throw new Error("Z2 inline-D v7 host-overhead importer accepted a missing arm");
+	let rejectedInvalidHostOverheadCounter = false;
+	try {
+		parseZ2InlineDHostOverhead([
+			...z2InlineDHostOverheadLines.slice(0, 6),
+			z2InlineDHostOverheadLines[6].replace('"stagePtrCached":272', '"stagePtrCached":-1'),
+		], "z2.abi10.live_wine_inline_d.summary.v7", z2InlineDHostArms);
+	} catch { rejectedInvalidHostOverheadCounter = true; }
+	if (!rejectedInvalidHostOverheadCounter) throw new Error("Z2 inline-D v7 host-overhead importer accepted a negative counter");
+	const z2InlineDLegacyHostOverhead = parseZ2InlineDHostOverhead([], "z2.abi10.live_wine_inline_d.summary.v6", z2InlineDHostArms);
+	if (z2InlineDLegacyHostOverhead.status !== "not_emitted_by_legacy_schema" ||
+		Object.keys(z2InlineDLegacyHostOverhead.arms).length !== 0) {
+		throw new Error("Z2 legacy inline-D schema host-overhead fixture did not preserve the no-counter shape");
+	}
+
 	const z2MultiOpV4Fixture = () => ({
 		schema: "z2.abi10.live_wine_multiop.summary.v4",
 		policy: "GDI-ATTRIBUTION-0101-0030+PROTON-COUNTERS-1231-2037+WINE-METRICS-1231-1918",
@@ -5348,6 +5437,10 @@ for (const profile of c2RealLibLto.profiles) console.log(`GUESTVA_C2_REAL_LIB_LT
 if (z2LiveWine) {
 	console.log(`GUESTVA_Z2_WINE_SCOPE liveWineModeD=true classification=${z2LiveWine.classification} peCalls=5 vmHalts=${z2LiveWine.vmHalts.count}/${z2LiveWine.vmHalts.expected} repeatArms=8/8 repeatCallsPerThunkArm=136 performanceScope=${JSON.stringify(z2LiveWine.performanceScope)} artifact=${z2LiveWine.artifactId} sha256=${z2LiveWine.zipSha256}`);
 	console.log(`GUESTVA_Z2_QPC_TIMING status=${z2LiveWine.qpcTiming.status} speedupAllowed=${z2LiveWine.qpcTiming.speedupAllowed} scope=${JSON.stringify(z2LiveWine.qpcTiming.reason)}`);
+	console.log(`GUESTVA_Z2_HOST_OVERHEAD status=${z2LiveWine.hostOverhead.status} window=${JSON.stringify(z2LiveWine.hostOverhead.counterWindow)} arms=${Object.keys(z2LiveWine.hostOverhead.arms).length}`);
+	for (const [arm, counters] of Object.entries(z2LiveWine.hostOverhead.arms)) {
+		console.log(`GUESTVA_Z2_HOST_OVERHEAD_ARM arm=${arm} layoutChecksPerformed=${counters.layoutChecksPerformed} layoutChecksCached=${counters.layoutChecksCached} stagePtrLookups=${counters.stagePtrLookups} stagePtrCached=${counters.stagePtrCached}`);
+	}
 	for (const [arm, stats] of Object.entries(z2LiveWine.peArms)) {
 		console.log(`GUESTVA_Z2_WINE_PE arm=${arm} attempts=${stats.dispatchAttempts} commits=${stats.wasmBlendCommits} hostDispatchMs=${stats.totalDispatchMs} guestAccessImports=${stats.guestAccessImports ?? "n/a"} readHits=${stats.inlineReadHits ?? "not-instrumented"} writeHits=${stats.inlineWriteHits ?? "not-instrumented"} tlbValid=${stats.tlbValid ?? "not-instrumented"} checkWrite=${stats.checkWriteCalls ?? "not-instrumented"} eAutoHoistCalls=${stats.eAutoAutoHoistCalls ?? "n/a"} eAutoSmokeCFallbacks=${stats.eAutoSmokeModeCFallbacks ?? "n/a"} x86FallbackCalls=${stats.x86FallbackCalls}`);
 	}
