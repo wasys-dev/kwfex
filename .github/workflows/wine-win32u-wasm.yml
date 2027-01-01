@@ -2860,6 +2860,9 @@ jobs:
           download 18399273984 de74442aba151f4c132cb01b1f16654c128fd2fe5030c88fe4fca5ea16de0b6a \
             wine-m1-vtable-auto-simd-up64-wp.wasm inputs/c1.wasm
           echo 'b6f63660f885c236102b605b6563c44c59744d25454f4ec25cf7749b904c4a23  inputs/c1.wasm' | sha256sum -c -
+          download 18404200300 357d3b75aa786344b430d9b62e99f811634a2456ff896fcac54da417e38a95e1 \
+            wine-m1-vtable-auto-simd-up64-wp-multi.wasm inputs/c1-multi.wasm
+          echo '2aea3d355b5e133feb71d6b465e44a15c39c3a8da9be06290a0e2b303537861e  inputs/c1-multi.wasm' | sha256sum -c -
           for file in kdf1_driver_host_bridge.mjs kdf1_linux_reader.mjs kdf1_linux_dispatch.mjs; do
             cmp "inputs/driver/$file" "thunk/wine/win32u-wasm/dibdrv-lib/$file"
           done
@@ -2889,26 +2892,30 @@ jobs:
           """
           kernel.write_text(source.replace(anchor, anchor + binding))
           PY
-          sha256sum rootfs/init inputs/kernel.wasm inputs/c1.wasm inputs/driver/*.wasm > evidence/inputs.sha256
+          sha256sum rootfs/init inputs/kernel.wasm inputs/c1.wasm inputs/c1-multi.wasm inputs/driver/*.wasm > evidence/inputs.sha256
       - name: Require real Linux driver dispatch, COW isolation and shutdown
         run: |
           set -euo pipefail
-          KDF1_DRIVER_WASM="$PWD/inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm" \
-          KDF1_C1_WASM="$PWD/inputs/c1.wasm" \
-          NODE_OPTIONS="--import=$PWD/test/wine-driver-live/kdf1_preload.mjs" \
-            timeout 240 node vendor/unkernel/js/cli.ts \
-              --kernel "$PWD/inputs/kernel.wasm" --cpus 1 \
-              --initrd "$PWD/inputs/init.cpio" --distro none --timeout 210 \
-              --append 'console=hvc0 rdinit=/init' </dev/null 2>&1 | tee evidence/kdf1.log
-          grep -F 'KDF1_LIVE_GUEST_PASS' evidence/kdf1.log
-          grep -F 'KDF1_LIVE_BLEND_CONST_PASS' evidence/kdf1.log
-          grep -F 'KDF1_LIVE_PATCOPY_PASS' evidence/kdf1.log
-          grep -F 'KDF1_LIVE_BLEND_PAIR_PASS' evidence/kdf1.log
-          grep -F 'KDF1_LIVE_SELF_COPY_PASS directions=2' evidence/kdf1.log
-          grep -F 'kernel exited: halt (code 0)' evidence/kdf1.log
-          python3 - <<'PY'
-          import json
+          for image in c1 c1-multi; do
+            log=evidence/kdf1.log
+            if [[ "$image" == c1-multi ]]; then log=evidence/kdf1-multi.log; fi
+            KDF1_DRIVER_WASM="$PWD/inputs/driver/kwfex_wine_dibdrv_driver_wasm64.wasm" \
+            KDF1_C1_WASM="$PWD/inputs/$image.wasm" \
+            NODE_OPTIONS="--import=$PWD/test/wine-driver-live/kdf1_preload.mjs" \
+              timeout 240 node vendor/unkernel/js/cli.ts \
+                --kernel "$PWD/inputs/kernel.wasm" --cpus 1 \
+                --initrd "$PWD/inputs/init.cpio" --distro none --timeout 210 \
+                --append 'console=hvc0 rdinit=/init' </dev/null 2>&1 | tee "$log"
+            grep -F 'KDF1_LIVE_GUEST_PASS' "$log"
+            grep -F 'KDF1_LIVE_BLEND_CONST_PASS' "$log"
+            grep -F 'KDF1_LIVE_PATCOPY_PASS' "$log"
+            grep -F 'KDF1_LIVE_BLEND_PAIR_PASS' "$log"
+            grep -F 'KDF1_LIVE_SELF_COPY_PASS directions=2' "$log"
+            grep -F 'kernel exited: halt (code 0)' "$log"
+            python3 - "$log" "$image" <<'PY'
+          import json, sys, hashlib
           from pathlib import Path
+          expected_sha = hashlib.sha256(Path("inputs", sys.argv[2] + ".wasm").read_bytes()).hexdigest()
           commits = []
           writes = []
           blend_writes = []
@@ -2918,7 +2925,7 @@ jobs:
           blend = None
           patcopy = None
           pair = None
-          for line in Path("evidence/kdf1.log").read_text(errors="replace").splitlines():
+          for line in Path(sys.argv[1]).read_text(errors="replace").splitlines():
               if "KDF1_LIVE_BLEND_PASS " in line:
                   assert blend is None
                   blend = {k: int(v, 16) for k, v in (p.split("=") for p in line.split("KDF1_LIVE_BLEND_PASS ", 1)[1].split())}
@@ -2941,7 +2948,7 @@ jobs:
                       assert len(commits) == 6 and item["requestCount"] == 2
                       assert item["batches"] == 2 and item["pixelOps"] == [3, 3]
                       assert item["pixelCalls"] == 1, item
-                  assert item["c1Sha256"] == "b6f63660f885c236102b605b6563c44c59744d25454f4ec25cf7749b904c4a23"
+                  assert item["c1Sha256"] == expected_sha
                   commits.append(item)
               if "KDF1_LIVE_PF " in line:
                   item = json.loads(line.split("KDF1_LIVE_PF ", 1)[1])
@@ -2979,8 +2986,10 @@ jobs:
           assert pair["firstPrivatePage"] + 4096 <= pair["secondFirstPage"] < pair["secondEnd"]
           assert all(w["requestVa"] == commits[6]["requestVa"] and
                      pair["secondFirstPage"] <= int(w["faultVa"], 16) < pair["secondEnd"] for w in pair_writes)
+          print("KDF1_LIVE_PIXEL_MODULE", sys.argv[2], expected_sha)
           print("KDF1_LIVE_LINUX_PASS commits=9 self_scrolls=2 alpha_formats=0,1 patcopy=1 pair_late_faults=%d pixel_write_faults=%d blend_late_faults=%d halt=1" % (len(pair_writes), len(writes), len(blend_writes)))
           PY
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
