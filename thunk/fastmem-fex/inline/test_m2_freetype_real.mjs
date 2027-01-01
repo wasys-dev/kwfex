@@ -908,6 +908,8 @@ if (w64Path) {
   ok(w64Ex.m2r_ptr_size() === 8 && w64Ex.m2r_long_size() === 8,
     `wasm64 LP64 runtime ptr=${w64Ex.m2r_ptr_size()} long=${w64Ex.m2r_long_size()}`);
   ok(typeof w64Ex.m2r_get_advances === "function", "wasm64 exports fast advances");
+  ok(["m2r_get_glyph_name", "m2r_get_name_index", "m2r_get_char_variant"]
+    .every(name => typeof w64Ex[name] === "function"), "wasm64 exports glyph name and variant queries");
   const w64Res = verifyParity("wasm64", w64Ex, readFn, writeFn, mapRange, null, () => {
     forbidGuestWrites = true;
     return () => { forbidGuestWrites = false; };
@@ -1321,6 +1323,77 @@ if (w64Path) {
        Buffer.from(readFn(otherSlot, abi.sizeof_FT_GlyphSlotRec)).equals(advanceSlot) &&
        Buffer.from(readFn(VA_OTHER, 65536)).equals(advanceArena),
       "wasm64 protected second advances page leaves output and slot unchanged");
+
+    /* DejaVu Sans has an A glyph name and no variation selector mapping.
+     * Exercise the public exports directly on the same sized, published face. */
+    const nameOut = VA_C + 1536n, nameIn = VA_C + 1792n;
+    const nameIndexOut = VA_C + 1408n, variantOut = VA_C + 1412n;
+    const nameCalls = () => [18, 19, 20].map(k => w64Ex.m2r_glyph_call_count(k));
+    const beforeNames = nameCalls();
+    const expectedName = Buffer.alloc(256);
+    expectedName[0] = 65;
+    writeFn(nameOut, Buffer.alloc(256, 0xa5));
+    ok(w64Ex.m2r_get_glyph_name(otherH, indexA, nameOut) === 0 &&
+       Buffer.from(readFn(nameOut, 256)).equals(expectedName),
+      "wasm64 A glyph name is NUL terminated and zero padded to 256 bytes");
+    writeFn(nameIn, Buffer.from("A\0"));
+    writeFn(nameIndexOut, Buffer.alloc(8, 0xa5));
+    ok(w64Ex.m2r_get_name_index(otherH, nameIn, 2, nameIndexOut) === 0 &&
+       Buffer.from(readFn(nameIndexOut, 4)).readUInt32LE(0) === indexA &&
+       Buffer.from(readFn(variantOut, 4)).equals(Buffer.alloc(4, 0xa5)),
+      "wasm64 glyph name round trips to A");
+    const missingName = Buffer.from("kwfex_missing_glyph_name\0");
+    writeFn(nameIn, missingName);
+    ok(w64Ex.m2r_get_name_index(otherH, nameIn, missingName.length, nameIndexOut) === 0 &&
+       Buffer.from(readFn(nameIndexOut, 4)).readUInt32LE(0) === 0,
+      "wasm64 missing glyph name maps to zero");
+    const longestName = Buffer.alloc(256, 0x78);
+    longestName[255] = 0;
+    writeFn(nameIn, longestName);
+    ok(w64Ex.m2r_get_name_index(otherH, nameIn, 256, nameIndexOut) === 0 &&
+       Buffer.from(readFn(nameIndexOut, 4)).readUInt32LE(0) === 0,
+      "wasm64 accepts a 256-byte NUL-terminated missing name");
+    writeFn(variantOut, Buffer.alloc(8, 0xa5));
+    ok(w64Ex.m2r_get_char_variant(otherH, 65, 0xfe0f, variantOut) === 0 &&
+       Buffer.from(readFn(variantOut, 4)).readUInt32LE(0) === 0 &&
+       Buffer.from(readFn(variantOut + 4n, 4)).equals(Buffer.alloc(4, 0xa5)),
+      "wasm64 unmapped variation selector returns zero");
+    ok(nameCalls().every((n, i) => n === beforeNames[i] + [1, 3, 1][i]) &&
+       Buffer.from(readFn(otherSlot, abi.sizeof_FT_GlyphSlotRec)).equals(advanceSlot) &&
+       Buffer.from(readFn(VA_OTHER, 65536)).equals(advanceArena),
+      "wasm64 name and variant queries count native calls without changing the published slot");
+
+    const nameSentinel = Buffer.alloc(256, 0x5a);
+    writeFn(nameOut, nameSentinel);
+    const invalidNameCalls = nameCalls();
+    ok(w64Ex.m2r_get_glyph_name(otherH, 0xffffffff, nameOut) !== 0 &&
+       nameCalls()[0] === invalidNameCalls[0] + 1 &&
+       Buffer.from(readFn(nameOut, 256)).equals(nameSentinel),
+      "wasm64 invalid glyph name leaves output unchanged");
+    writeFn(nameIndexOut, Buffer.alloc(4, 0x5a));
+    for (const [bytes, length] of [[Buffer.from("A"), 1], [Buffer.from([65, 0, 66, 0]), 4],
+      [Buffer.from("A\0"), 0], [Buffer.from("A\0"), 257]]) {
+      writeFn(nameIn, bytes);
+      ok(w64Ex.m2r_get_name_index(otherH, nameIn, length, nameIndexOut) !== 0 &&
+         Buffer.from(readFn(nameIndexOut, 4)).equals(Buffer.alloc(4, 0x5a)),
+        "wasm64 rejects malformed name input without writing");
+    }
+    ok(nameCalls()[1] === invalidNameCalls[1], "wasm64 malformed names do not reach FreeType");
+    const crossName = VA_C + 4096n - 128n;
+    writeFn(crossName, nameSentinel);
+    writeFn(nameIn, Buffer.from("A\0"));
+    const faultNameCalls = nameCalls(), faultNameWrites = w64Writes;
+    roPages.add(VA_C + 4096n);
+    const nameFault = w64Ex.m2r_get_glyph_name(otherH, indexA, crossName);
+    const indexFault = w64Ex.m2r_get_name_index(otherH, nameIn, 2, VA_C + 4096n);
+    const variantFault = w64Ex.m2r_get_char_variant(otherH, 65, 0xfe0f, VA_C + 4100n);
+    roPages.delete(VA_C + 4096n);
+    ok(nameFault !== 0 && indexFault !== 0 && variantFault !== 0 &&
+       w64Writes === faultNameWrites && nameCalls().every((n, i) => n === faultNameCalls[i]) &&
+       Buffer.from(readFn(crossName, 256)).equals(nameSentinel) &&
+       Buffer.from(readFn(otherSlot, abi.sizeof_FT_GlyphSlotRec)).equals(advanceSlot) &&
+       Buffer.from(readFn(VA_OTHER, 65536)).equals(advanceArena),
+      "wasm64 protected name and variant outputs have no partial writes or slot changes");
 
     /* The same numeric value is now a character code. It must load the
      * mapped character, rather than reuse the indexed A bitmap for op 4. */

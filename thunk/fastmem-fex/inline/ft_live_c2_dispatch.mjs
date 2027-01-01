@@ -29,6 +29,8 @@ export const KWFEX_FT_REQ_BYTES = 128;
 const OUTLINE_LOAD_FLAGS = 0x0002829a;
 /* FT_Get_Advances load flags supported by the LP64 result publisher. */
 const ADVANCE_LOAD_FLAGS = 0x200f0a1b;
+const U64_MAX = 0xffffffffffffffffn;
+const validGuestRange = (va, bytes) => va !== 0n && va <= U64_MAX - BigInt(bytes - 1);
 
 export const KWFEX_FT_OP = Object.freeze({
   INIT_LIBRARY: 1,
@@ -63,6 +65,9 @@ export const KWFEX_FT_OP = Object.freeze({
   WINFNT_HEADER: 30,
   NEW_MEMORY_FACE_INDEXED: 31,
   GET_ADVANCES: 32,
+  GET_GLYPH_NAME: 33,
+  GET_NAME_INDEX: 34,
+  GET_CHAR_VARIANT: 35,
 });
 
 export function parseKft1Request(buf) {
@@ -76,7 +81,7 @@ export function parseKft1Request(buf) {
     return { ok: false, preAccept: true, code: 1, reason: "bad_magic_or_version" };
   }
   const op = dv.getUint32(8, true);
-  if (op < 1 || op > KWFEX_FT_OP.GET_ADVANCES) {
+  if (op < 1 || op > KWFEX_FT_OP.GET_CHAR_VARIANT) {
     return { ok: false, preAccept: true, code: 2, reason: `unsupported_op_${op}` };
   }
   if (op === KWFEX_FT_OP.NEW_MEMORY_FACE_INDEXED &&
@@ -150,9 +155,25 @@ export function parseKft1Request(buf) {
     const out = dv.getBigUint64(80, true);
     if (count < 1 || count > 256 || (flags & ~ADVANCE_LOAD_FLAGS) !== 0 ||
         out === 0n || (out & 7n) !== 0n ||
-        out > 0xffffffffffffffffn - BigInt(count * 8 - 1)) {
+        out > U64_MAX - BigInt(count * 8 - 1)) {
       return { ok: false, preAccept: true, code: 1, reason: "invalid_advances" };
     }
+  }
+  if (op >= KWFEX_FT_OP.GET_GLYPH_NAME && op <= KWFEX_FT_OP.GET_CHAR_VARIANT) {
+    const size = dv.getUint32(12, true), code = dv.getUint32(16, true);
+    const flags = dv.getUint32(20, true), out = dv.getBigUint64(80, true);
+    const outBytes = op === KWFEX_FT_OP.GET_GLYPH_NAME ? 256 : 4;
+    let valid = flags === 0 && (out & 3n) === 0n && validGuestRange(out, outBytes);
+    if (op === KWFEX_FT_OP.GET_GLYPH_NAME) valid &&= size === 0;
+    if (op === KWFEX_FT_OP.GET_NAME_INDEX) {
+      const input = dv.getBigUint64(48, true), length = dv.getBigUint64(56, true);
+      valid &&= size === 0 && code === 0 && length >= 1n && length <= 256n &&
+        validGuestRange(input, Number(length)) &&
+        (input + length <= out || out + 4n <= input);
+      /* The publisher checks for a NUL in the bounded GuestVA input before
+       * writing; this parser only has the wire packet, not guest memory. */
+    }
+    if (!valid) return { ok: false, preAccept: true, code: 1, reason: "invalid_name_or_variant" };
   }
   return {
     ok: true,
@@ -356,6 +377,16 @@ export function createFtLiveDispatch(exports) {
            * The output holds count LP64 FT_Fixed values. Preserve FT_Error. */
           rc = exports.m2r_get_advances(p.faceHandle, p.charCode, p.pixelSize, p.flags, p.outHandleVa);
           break;
+        case KWFEX_FT_OP.GET_GLYPH_NAME:
+          rc = exports.m2r_get_glyph_name(p.faceHandle, p.charCode, p.outHandleVa);
+          break;
+        case KWFEX_FT_OP.GET_NAME_INDEX:
+          rc = exports.m2r_get_name_index(p.faceHandle, p.fontVa, Number(p.fontSize), p.outHandleVa);
+          break;
+        case KWFEX_FT_OP.GET_CHAR_VARIANT:
+          /* pixelSize carries the variation selector, not a pixel size. */
+          rc = exports.m2r_get_char_variant(p.faceHandle, p.charCode, p.pixelSize, p.outHandleVa);
+          break;
       }
       if (rc < 0) stats.postAcceptFaults++;
       return { accepted: true, status: rc, op: p.op };
@@ -535,8 +566,45 @@ if (process.argv.includes("--selftest")) {
       pixelSize: 1, outHandleVa: VA_OUT, ...fields }));
     assert.deepEqual(result, { accepted: false, status: 1, reason: "invalid_advances" });
   }
-  assert.equal(advanceDisp.dispatch(makeReq({ op: 33 })).accepted, false);
+  assert.equal(advanceDisp.dispatch(makeReq({ op: 36 })).accepted, false);
   assert.equal(routes.length, 0, "malformed advances never reach the publisher");
+
+  const nameDisp = createFtLiveDispatch({
+    m2r_get_glyph_name: (...args) => { routes.push({ name: "glyph_name", args }); return 0x10; },
+    m2r_get_name_index: (...args) => { routes.push({ name: "name_index", args }); return 0; },
+    m2r_get_char_variant: (...args) => { routes.push({ name: "char_variant", args }); return -5; },
+  });
+  const nameReq = (fields) => makeReq({ faceHandle: 11n, pixelSize: 0,
+    charCode: 0, outHandleVa: VA_OUT, ...fields });
+  assert.deepEqual(nameDisp.dispatch(nameReq({ op: KWFEX_FT_OP.GET_GLYPH_NAME, charCode: 65 })),
+    { accepted: true, status: 0x10, op: KWFEX_FT_OP.GET_GLYPH_NAME });
+  assert.deepEqual(routes.pop(), { name: "glyph_name", args: [11n, 65, VA_OUT] });
+  for (const [input, length] of [[VA_OUT + 4n, 256n], [VA_OUT - 1n, 1n]]) {
+    assert.equal(nameDisp.dispatch(nameReq({ op: KWFEX_FT_OP.GET_NAME_INDEX,
+      fontVa: input, fontSize: length })).status, 0);
+    assert.deepEqual(routes.pop(), { name: "name_index", args: [11n, input, Number(length), VA_OUT] });
+  }
+  assert.deepEqual(nameDisp.dispatch(nameReq({ op: KWFEX_FT_OP.GET_CHAR_VARIANT,
+    charCode: 0x2764, pixelSize: 0xfe0f })),
+    { accepted: true, status: -5, op: KWFEX_FT_OP.GET_CHAR_VARIANT });
+  assert.deepEqual(routes.pop(), { name: "char_variant", args: [11n, 0x2764, 0xfe0f, VA_OUT] });
+  assert.equal(nameDisp.stats.postAcceptFaults, 1, "negative guest fault remains post-accept");
+  for (const op of [KWFEX_FT_OP.GET_GLYPH_NAME, KWFEX_FT_OP.GET_NAME_INDEX, KWFEX_FT_OP.GET_CHAR_VARIANT]) {
+    for (const fields of [{ flags: 1 }, { outHandleVa: 0n }, { outHandleVa: VA_OUT + 2n }]) {
+      assert.equal(nameDisp.dispatch(nameReq({ op, fontVa: VA_OUT + 4n, fontSize: 1n, ...fields })).accepted,
+        false, "reject malformed name or variant request");
+    }
+  }
+  for (const fields of [{ pixelSize: 1 }, { outHandleVa: 0xfffffffffffffffcn }]) {
+    assert.equal(nameDisp.dispatch(nameReq({ op: KWFEX_FT_OP.GET_GLYPH_NAME, ...fields })).accepted, false);
+  }
+  for (const fields of [{ pixelSize: 1 }, { charCode: 1 }, { fontSize: 0n }, { fontSize: 257n },
+    { fontVa: 0n }, { fontVa: 0xffffffffffffffffn, fontSize: 2n },
+    { fontVa: VA_OUT - 1n, fontSize: 2n }, { fontVa: VA_OUT + 3n, fontSize: 2n }]) {
+    assert.equal(nameDisp.dispatch(nameReq({ op: KWFEX_FT_OP.GET_NAME_INDEX,
+      fontVa: VA_OUT + 4n, fontSize: 1n, ...fields })).accepted, false);
+  }
+  assert.equal(routes.length, 0, "malformed name or variant requests never reach the publisher");
 
   /* 2. Verify 27/27 ABI match: x86-64 guest probe ELF == wasm64 LP64 */
   const keys = [

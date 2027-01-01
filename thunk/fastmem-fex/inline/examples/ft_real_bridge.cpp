@@ -176,9 +176,9 @@ static uint64_t g_pending_generation;
 /* Set_Pixel_Sizes, Load_Char, Render_Glyph, Get_Char_Index, Load_Glyph,
  * Get_Kerning, Set_Char_Size, Set_Transform, Charmap_Page, Change_Charmap,
  * Sfnt_Table, Sfnt_Table_Info, Sfnt_Name, Sfnt_Tables, Outline_Bitmap, Library_Info,
- * WinFNT_Header, Get_Advances.
+ * WinFNT_Header, Get_Advances, Get_Glyph_Name, Get_Name_Index, GetCharVariantIndex.
  * Keep the first three counters stable for existing consumers. */
-static uint32_t g_pub_ft_calls[18];
+static uint32_t g_pub_ft_calls[21];
 static inline void forget_size(ft_priv_face_wrap_t *fw) {
   fw->set_size_valid = false;
   fw->set_size_identity = nullptr;
@@ -251,7 +251,7 @@ static inline FT_Error pub_render(FT_GlyphSlot slot) {
   return FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
 }
 extern "C" uint32_t m2r_glyph_call_count(uint32_t kind) {
-  return kind < 18u ? g_pub_ft_calls[kind] : 0u;
+  return kind < 21u ? g_pub_ft_calls[kind] : 0u;
 }
 /* Call after restoring or rebuilding a forked instance, before dispatching
  * requests. Size identities are private to the old instance as well. A
@@ -1578,6 +1578,7 @@ extern "C" int32_t m2r_outline_bitmap(
 #include "ft_wine_properties.inc"
 #include "ft_winfnt.inc"
 #include "ft_advances.inc"
+#include "ft_glyph_names.inc"
 
 extern "C" int32_t m2r_init_library(uint64_t out_lib_handle_va) {
   ft_face_call_guard guard;
