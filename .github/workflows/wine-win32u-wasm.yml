@@ -1888,10 +1888,12 @@ jobs:
             --export=ab_8888_arm_b_scalar_flat \
             --export=ab_8888_arm_c_simd_row \
             --export=ab_8888_arm_d_simd_flat \
+            --export=ab_8888_arm_e_i32x4_flat \
             --export=ab_32_arm_a_scalar_row \
             --export=ab_32_arm_b_scalar_flat \
             --export=ab_32_arm_c_simd_row \
             --export=ab_32_arm_d_simd_flat \
+            --export=ab_32_arm_e_i32x4_flat \
             "$RUNNER_TEMP/alphablend_4arm_scalar.o" \
             "$RUNNER_TEMP/alphablend_4arm_simd.o" \
             -o "$OUT/kwfex_alphablend_4arm_ablation_raw.wasm"
@@ -1928,6 +1930,7 @@ jobs:
               cur_ext = 0
               cur_rep = 0
               cur_calls = []
+              cur_bk = {"i16x8": 0, "i32x4": 0, "load": 0, "store": 0, "shuffle": 0, "narrow": 0}
               def flush():
                   if cur_id is not None:
                       name = exp_map.get(cur_id, cur_id)
@@ -1938,6 +1941,7 @@ jobs:
                           "extract_lane": cur_ext,
                           "replace_lane": cur_rep,
                           "calls": sorted(set(cur_calls)),
+                          "bk": dict(cur_bk),
                       }
               for line in wat.splitlines():
                   fm = re.match(r'\s*\(func\s+(\$\S+|\(;(\d+);\))', line)
@@ -1947,27 +1951,48 @@ jobs:
                       cur_lines = 1
                       cur_v128 = cur_ext = cur_rep = 0
                       cur_calls = []
+                      cur_bk = {"i16x8": 0, "i32x4": 0, "load": 0, "store": 0, "shuffle": 0, "narrow": 0}
                   elif cur_id is not None:
                       cur_lines += 1
-                      cur_v128 += len(v_re.findall(line))
+                      ops = v_re.findall(line)
+                      cur_v128 += len(ops)
+                      for op in ops:
+                          if op.startswith("i16x8."):
+                              cur_bk["i16x8"] += 1
+                          elif op.startswith("i32x4."):
+                              cur_bk["i32x4"] += 1
+                          elif op.startswith("v128.load"):
+                              cur_bk["load"] += 1
+                          elif op.startswith("v128.store"):
+                              cur_bk["store"] += 1
+                          elif op.startswith("i8x16.shuffle"):
+                              cur_bk["shuffle"] += 1
+                          if "narrow" in op:
+                              cur_bk["narrow"] += 1
                       cur_ext += line.count("extract_lane")
                       cur_rep += line.count("replace_lane")
                       for cm in call_re.finditer(line):
                           cur_calls.append(cm.group(1))
               flush()
               by_id = {v["func_id"]: v for v in per_fn.values()}
-              def trans_v128(fid, seen=None):
+              def trans_stats(fid, seen=None):
                   if seen is None:
                       seen = set()
                   if fid in seen or fid not in by_id:
-                      return 0
+                      return 0, {"i16x8": 0, "i32x4": 0, "load": 0, "store": 0, "shuffle": 0, "narrow": 0}
                   seen.add(fid)
                   v = by_id[fid]["v128"]
+                  tb = dict(by_id[fid]["bk"])
                   for c in by_id[fid]["calls"]:
-                      v += trans_v128(c, seen)
-                  return v
+                      cv, cb = trans_stats(c, seen)
+                      v += cv
+                      for bk_k, bk_v in cb.items():
+                          tb[bk_k] += bk_v
+                  return v, tb
               for v in per_fn.values():
-                  v["v128_trans"] = trans_v128(v["func_id"])
+                  vt, bt = trans_stats(v["func_id"])
+                  v["v128_trans"] = vt
+                  v["bk_trans"] = bt
               return {
                   "total_v128": len(v_re.findall(wat)),
                   "total_extract_lane": sum(v["extract_lane"] for v in per_fn.values()),
@@ -1978,11 +2003,13 @@ jobs:
           c2 = parse_wat(sys.argv[1])
           raw = parse_wat(sys.argv[2])
           scalar_arms = ["ab_8888_arm_a_scalar_row", "ab_8888_arm_b_scalar_flat", "ab_32_arm_a_scalar_row", "ab_32_arm_b_scalar_flat"]
-          simd_arms = ["ab_8888_arm_c_simd_row", "ab_8888_arm_d_simd_flat", "ab_32_arm_c_simd_row", "ab_32_arm_d_simd_flat"]
+          u16_arms = ["ab_8888_arm_c_simd_row", "ab_8888_arm_d_simd_flat", "ab_32_arm_c_simd_row", "ab_32_arm_d_simd_flat"]
+          i32_arms = ["ab_8888_arm_e_i32x4_flat", "ab_32_arm_e_i32x4_flat"]
+          simd_arms = u16_arms + i32_arms
           arms = {k: c2["per_fn"].get(k) for k in scalar_arms + simd_arms}
           raw_arms = {k: (raw["per_fn"].get(k) or raw["per_fn"].get("$" + k)) for k in scalar_arms + simd_arms}
           audit = {
-              "schema": "kwfex.alphablend-4arm-wat-audit.v2",
+              "schema": "kwfex.alphablend-5arm-wat-audit.v1",
               "total_v128": c2["total_v128"],
               "total_extract_lane": c2["total_extract_lane"],
               "total_replace_lane": c2["total_replace_lane"],
@@ -1997,9 +2024,12 @@ jobs:
           assert c2["total_extract_lane"] == 0 and c2["total_replace_lane"] == 0, f"extract/replace lane found: ext={c2['total_extract_lane']} rep={c2['total_replace_lane']}"
           for k in scalar_arms:
               assert arms[k] is not None and arms[k]["v128"] == 0 and arms[k]["v128_trans"] == 0, f"scalar arm {k} has v128 ops: {arms[k]}"
-          for k in simd_arms:
-              assert arms[k] is not None and arms[k]["v128_trans"] > 0, f"simd arm {k} has zero transitive v128 ops: {arms[k]} raw={raw_arms[k]}"
+          for k in u16_arms:
+              assert arms[k] is not None and arms[k]["v128_trans"] > 0 and arms[k]["bk_trans"]["i16x8"] > arms[k]["bk_trans"]["i32x4"], f"u16x8 arm {k} bad breakdown: {arms[k]}"
               assert raw_arms[k] is not None and raw_arms[k]["v128"] > 0, f"raw simd arm {k} has zero v128 ops: {raw_arms[k]}"
+          for k in i32_arms:
+              assert arms[k] is not None and arms[k]["v128_trans"] > 0 and arms[k]["bk_trans"]["i32x4"] > arms[k]["bk_trans"]["i16x8"], f"i32x4 arm {k} bad breakdown: {arms[k]}"
+              assert raw_arms[k] is not None and raw_arms[k]["v128"] > 0, f"raw i32x4 arm {k} has zero v128 ops: {raw_arms[k]}"
           PY
           node --check "$ICD/test_h3_alphablend_4arm_ablation.mjs"
           node "$ICD/test_h3_alphablend_4arm_ablation.mjs" \

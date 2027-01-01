@@ -263,12 +263,14 @@ function runVariant(wasmPath, isMem64, label) {
     ["B_scalar_flat", ex.ab_8888_arm_b_scalar_flat],
     ["C_simd_row",    ex.ab_8888_arm_c_simd_row],
     ["D_simd_flat",   ex.ab_8888_arm_d_simd_flat],
+    ["E_i32x4_flat",  ex.ab_8888_arm_e_i32x4_flat],
   ];
   const arms32 = [
     ["A_scalar_row",  ex.ab_32_arm_a_scalar_row],
     ["B_scalar_flat", ex.ab_32_arm_b_scalar_flat],
     ["C_simd_row",    ex.ab_32_arm_c_simd_row],
     ["D_simd_flat",   ex.ab_32_arm_d_simd_flat],
+    ["E_i32x4_flat",  ex.ab_32_arm_e_i32x4_flat],
   ];
 
   const MAX_BUF = 256 * 256 * 4 + 256 * 32; /* 256x256 + generous row padding */
@@ -318,7 +320,7 @@ function runVariant(wasmPath, isMem64, label) {
           assert.equal(rc, 0, `${label} 8888 ${armName} w=${sh.w} h=${sh.h} ca=${ca} af=${af} sComp=${sComp} neg=${sh.neg}`);
           const got = host.readBytes(DST_VA, dLen);
           assert.equal(sha256(got), expSha, `${label} 8888 ${armName} SHA mismatch w=${sh.w} h=${sh.h} ca=${ca} af=${af} sComp=${sComp}`);
-          if (armName.startsWith("B_") || armName.startsWith("D_")) {
+          if (armName.startsWith("B_") || armName.startsWith("D_") || armName.startsWith("E_")) {
             assert.equal(ex.ab_get_last_can_flatten(), expectFlat, `${label} 8888 ${armName} flat decision`);
           }
           parityChecks++;
@@ -491,6 +493,7 @@ function runVariant(wasmPath, isMem64, label) {
     const mB = perArm.B_scalar_flat.median;
     const mC = perArm.C_simd_row.median;
     const mD = perArm.D_simd_flat.median;
+    const mE = perArm.E_i32x4_flat.median;
     return {
       op: opName,
       w, h, stride, pad,
@@ -506,6 +509,8 @@ function runVariant(wasmPath, isMem64, label) {
         simd_only:        +(mA / mC).toFixed(3),
         coalesce_on_simd: +(mC / mD).toFixed(3),
         combined:         +(mA / mD).toFixed(3),
+        i32x4_vs_scalar:  +(mA / mE).toFixed(3),
+        u16x8_vs_i32x4:   +(mE / mD).toFixed(3),
       },
     };
   };
@@ -527,7 +532,7 @@ function runVariant(wasmPath, isMem64, label) {
     imports: fnImps.length,
     parityChecks,
     flattenRejectProofs: 5,
-    overlapRejectArms: 8,
+    overlapRejectArms: 10,
     faultIsolationModes: 3,
     fragmented256x256: fragReport,
     benchmarks,
@@ -538,7 +543,7 @@ const up64 = runVariant(up64Path, true,  "UP64");
 const up32 = runVariant(up32Path, false, "UP32");
 
 const report = {
-  schema: "kwfex.h3-alphablend-4arm-ablation.v1",
+  schema: "kwfex.h3-alphablend-5arm-ablation.v1",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
   constAlphaShortcutRemoved: true,
@@ -547,11 +552,25 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 
+for (const [vName, vr] of [["UP64", up64], ["UP32", up32]]) {
+  for (const b of vr.benchmarks) {
+    const a = b.arms, s = b.decomposed_speedups;
+    console.log(
+      `AB5 ${vName} ${b.op} ${b.w}x${b.h} pad=${b.pad} ` +
+      `ms=[A=${a.A_scalar_row.median},B=${a.B_scalar_flat.median},C=${a.C_simd_row.median},D=${a.D_simd_flat.median},E=${a.E_i32x4_flat.median}] ` +
+      `iqr=[${a.A_scalar_row.iqr},${a.B_scalar_flat.iqr},${a.C_simd_row.iqr},${a.D_simd_flat.iqr},${a.E_i32x4_flat.iqr}] ` +
+      `sp=[coal=${s.coalesce_only}x,simd=${s.simd_only}x,coal_s=${s.coalesce_on_simd}x,comb=${s.combined}x,i32x4=${s.i32x4_vs_scalar}x,u16_vs_i32=${s.u16x8_vs_i32x4}x] ` +
+      `lk=[A=${a.A_scalar_row.span_lookups_per_call},B=${a.B_scalar_flat.span_lookups_per_call},D=${a.D_simd_flat.span_lookups_per_call},E=${a.E_i32x4_flat.span_lookups_per_call}] ` +
+      `hits=${a.D_simd_flat.hits_per_call} fetches=${a.D_simd_flat.span_fetches_per_call}`
+    );
+  }
+}
+
 const b64_8888 = up64.benchmarks[1];
 const b64_32   = up64.benchmarks[4];
 console.log(
-  `H3_ALPHABLEND_4ARM_ABLATION=PASS parity=${up64.parityChecks + up32.parityChecks} ` +
-  `up64_8888_256=[A=${b64_8888.arms.A_scalar_row.median}ms,B=${b64_8888.arms.B_scalar_flat.median}ms,C=${b64_8888.arms.C_simd_row.median}ms,D=${b64_8888.arms.D_simd_flat.median}ms] ` +
-  `sp_8888=[coal=${b64_8888.decomposed_speedups.coalesce_only}x,simd=${b64_8888.decomposed_speedups.simd_only}x,coal_on_simd=${b64_8888.decomposed_speedups.coalesce_on_simd}x,comb=${b64_8888.decomposed_speedups.combined}x] ` +
-  `sp_32=[coal=${b64_32.decomposed_speedups.coalesce_only}x,simd=${b64_32.decomposed_speedups.simd_only}x,coal_on_simd=${b64_32.decomposed_speedups.coalesce_on_simd}x,comb=${b64_32.decomposed_speedups.combined}x]`
+  `H3_ALPHABLEND_4ARM_ABLATION=PASS parity=${up64.parityChecks + up32.parityChecks} arms=5 ` +
+  `up64_8888_256=[A=${b64_8888.arms.A_scalar_row.median}ms,B=${b64_8888.arms.B_scalar_flat.median}ms,C=${b64_8888.arms.C_simd_row.median}ms,D=${b64_8888.arms.D_simd_flat.median}ms,E=${b64_8888.arms.E_i32x4_flat.median}ms] ` +
+  `sp_8888=[coal=${b64_8888.decomposed_speedups.coalesce_only}x,simd=${b64_8888.decomposed_speedups.simd_only}x,coal_on_simd=${b64_8888.decomposed_speedups.coalesce_on_simd}x,comb=${b64_8888.decomposed_speedups.combined}x,i32x4=${b64_8888.decomposed_speedups.i32x4_vs_scalar}x,u16_vs_i32=${b64_8888.decomposed_speedups.u16x8_vs_i32x4}x] ` +
+  `sp_32=[coal=${b64_32.decomposed_speedups.coalesce_only}x,simd=${b64_32.decomposed_speedups.simd_only}x,coal_on_simd=${b64_32.decomposed_speedups.coalesce_on_simd}x,comb=${b64_32.decomposed_speedups.combined}x,i32x4=${b64_32.decomposed_speedups.i32x4_vs_scalar}x,u16_vs_i32=${b64_32.decomposed_speedups.u16x8_vs_i32x4}x]`
 );
