@@ -410,21 +410,22 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
   const ex = new WebAssembly.Instance(mod, h.imports()).exports;
   const reset = () => ex.kwfex_guestva_reset_fault();
 
-  const VA_D     = 0x80_7000_0000n; // 64p contig
-  const VA_S     = 0x80_7100_0000n; // 64p contig
-  const VA_A     = 0x80_7200_0000n; // 64p contig
-  const VA_FD    = 0x80_7300_0000n; // 64p frag
-  const VA_FS    = 0x80_7400_0000n; // 64p frag
-  const VA_FA    = 0x80_7500_0000n; // 64p frag
-  const VA_PAD_D = 0x80_7600_0000n; // 8p for padded/neg stride fallback
-  const VA_PAD_S = 0x80_7610_0000n;
-  const VA_IA    = 0x80_7620_0000n; // 4p interleaved even
-  const VA_IB    = 0x80_7630_0000n; // 4p interleaved odd
-  const VA_IAL   = 0x80_7640_0000n; // 4p interleaved shares F4
-  const VA_AL2   = 0x80_7650_0000n; // 4p cross-VA alias of VA_S[0..3]
-  const VA_COW   = 0x80_7660_0000n; // 4p last COW_RO
-  const VA_CODE  = 0x80_7670_0000n; // 4p last CODE_FLAG
-  const VA_EP    = 0x80_7680_0000n; // 2p epoch test
+  /* Space arenas by 1 MiB (0x10_0000) so all fit in the 64 MiB direct-mapped DTLB with ZERO slot collisions! */
+  const VA_D     = 0x80_7000_0000n; // 64p contig (slots 0x0000..0x003f)
+  const VA_S     = 0x80_7010_0000n; // 64p contig (slots 0x0100..0x013f)
+  const VA_A     = 0x80_7020_0000n; // 64p contig (slots 0x0200..0x023f)
+  const VA_FD    = 0x80_7030_0000n; // 64p frag   (slots 0x0300..0x033f)
+  const VA_FS    = 0x80_7040_0000n; // 64p frag   (slots 0x0400..0x043f)
+  const VA_FA    = 0x80_7050_0000n; // 64p frag   (slots 0x0500..0x053f)
+  const VA_PAD_D = 0x80_7060_0000n; // 8p for padded/neg stride fallback
+  const VA_PAD_S = 0x80_7070_0000n;
+  const VA_IA    = 0x80_7080_0000n; // 4p interleaved even
+  const VA_IB    = 0x80_7090_0000n; // 4p interleaved odd
+  const VA_IAL   = 0x80_70a0_0000n; // 4p interleaved shares F4
+  const VA_AL2   = 0x80_70b0_0000n; // 4p cross-VA alias of VA_S[0..3]
+  const VA_COW   = 0x80_70c0_0000n; // 4p last COW_RO
+  const VA_CODE  = 0x80_70d0_0000n; // 4p last CODE_FLAG
+  const VA_EP    = 0x80_70e0_0000n; // 2p epoch test
 
   h.mapRange(VA_D, 262144);
   const sOffs = h.mapRange(VA_S, 262144); h.writeBytes(VA_S, patSrc);
@@ -447,13 +448,17 @@ for (const [label, layout, isMem64, shared, maxPages] of variants) {
 
   /* --- 1. preflight_rect_coalesce_write + fill_1d --- */
   h.gvaImports = 0; ex.kwfex_inline_reset_stats();
-  ok(ex.fill_1d(VA_D, 256n, 256, 64, 0x11223344) === 0, `${label} fill_1d 64x64 ok`);
-  ok(Number(ex.kwfex_inline_stats(PS_H)) === 1 && Number(ex.kwfex_inline_stats(PS_M)) === 0 && h.gvaImports === 0,
-    `${label} fill_1d 64x64 hits=1 misses=0 imports=0`);
+  let frc = ex.fill_1d(VA_D, 256n, 256, 64, 0x11223344);
+  let fh = Number(ex.kwfex_inline_stats(PS_H)), fm = Number(ex.kwfex_inline_stats(PS_M));
+  ok(frc === 0, `${label} fill_1d 64x64 ok (rc=${frc})`);
+  ok(fh === 1 && fm === 0 && h.gvaImports === 0,
+    `${label} fill_1d 64x64 expected hits=1,misses=0,imports=0 got hits=${fh},misses=${fm},imports=${h.gvaImports}`);
   h.gvaImports = 0; ex.kwfex_inline_reset_stats();
-  ok(ex.fill_1d(VA_D, 1024n, 1024, 256, 0x55667788) === 0, `${label} fill_1d 256x256 ok`);
-  ok(Number(ex.kwfex_inline_stats(PS_H)) === 4 && Number(ex.kwfex_inline_stats(PS_M)) === 0 && h.gvaImports === 0,
-    `${label} fill_1d 256x256 hits=4 misses=0 imports=0`);
+  frc = ex.fill_1d(VA_D, 1024n, 1024, 256, 0x55667788);
+  fh = Number(ex.kwfex_inline_stats(PS_H)); fm = Number(ex.kwfex_inline_stats(PS_M));
+  ok(frc === 0, `${label} fill_1d 256x256 ok (rc=${frc})`);
+  ok(fh === 4 && fm === 0 && h.gvaImports === 0,
+    `${label} fill_1d 256x256 expected hits=4,misses=0,imports=0 got hits=${fh},misses=${fm},imports=${h.gvaImports}`);
   ok(ex.fill_1d(VA_FD, 1024n, 1024, 256, 0xaabbccdd) === 0, `${label} fill_1d frag 256x256 ok`);
   ok(new DataView(h.readBytes(VA_FD, 16).buffer).getUint32(0, true) === 0xaabbccdd &&
      new DataView(h.readBytes(VA_FD + 262140n, 4).buffer).getUint32(0, true) === 0xaabbccdd,
