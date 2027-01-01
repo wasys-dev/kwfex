@@ -4647,7 +4647,7 @@ static int32_t lut_gamma_curves_32_bsc(
     const uint64_t s_lo = s_stride >= 0 ? src_va : (src_va - s_end_off);
     const uint64_t d_span = d_end_off + (uint64_t)(uint32_t)rb;
     const uint64_t s_span = s_end_off + (uint64_t)(uint32_t)rb;
-    if ((d_lo <= s_lo) ? (s_lo - d_lo < d_span) : (d_lo - s_lo < s_span)) return KWFEX_Z3E_RC_REJECT_FALLBK;
+    if ((d_lo <= s_lo) ? (s_lo - d_lo < d_span) : (d_lo - s_lo < s_span)) return 1;
   }
   prc = gva_preflight_read_span(lut_va, UINT64_C(768));
   if (prc < 0) return prc;
