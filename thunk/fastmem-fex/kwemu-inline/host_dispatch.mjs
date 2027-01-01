@@ -195,7 +195,7 @@ const m2FreeTypeImports = m2FreeTypeModule
 const m2FreeTypeDispatchApi = m2FreeTypeDispatchPath
   ? await import(pathToFileURL(m2FreeTypeDispatchPath).href) : null;
 const m2FreeTypeExpectedModuleSha256 =
-  '6345297ba779d4c3868a7c11e31bc0d26fdaa1f7936acc4118a963e62dd1f3cb';
+  'eed1d1e272ad8ea63938f7e172bee2a8dd21a7f907781c9a94702279b6b6bb64';
 const m2FreeTypeExpectedImports = [
   'kwfex_guestva_raw.preflight_read_span',
   'kwfex_guestva_raw.preflight_write_span',

@@ -152,9 +152,16 @@ assert.ok(guestMulti.every((item) => item.guest_slot_repair === false &&
 const nativeCanonical = [];
 const guestCanonical = [];
 const perGlyphTiming = [];
+const cachedView = Object.fromEntries(['face_va', 'slot_va', 'family_va', 'style_va']
+  .map((key) => [key, guestMulti[0][key]]));
 for (let index = 0; index < 64; ++index) {
   const native = nativeMulti[index];
   const actual = guestMulti[index];
+  assert.equal(actual.cached_face_slot_read, true,
+    `glyph ${native.code} did not read the cached full view`);
+  for (const key of Object.keys(cachedView))
+    assert.equal(actual[key], cachedView[key],
+      `glyph ${native.code} changed the cached ${key}`);
   assert.deepEqual(actual.metrics, native.metrics,
     `glyph ${native.code} Linux-MM metrics differ from native FreeType`);
   for (const key of ['advance_x', 'advance_y', 'bitmap_width', 'bitmap_rows',
@@ -201,6 +208,7 @@ const multiPass = parseMarker('KWFEX_M2_FREETYPE_MULTI_PASS ')[0];
 assert.equal(multiPass.first_code, 0x21);
 assert.equal(multiPass.last_code, 0x60);
 assert.equal(multiPass.glyph_count, 64);
+assert.equal(multiPass.cached_face_slot_reads, 64);
 assert.equal(multiPass.guest_slot_repair, false);
 assert.equal(multiPass.transparent_object_sharing, true);
 assert.equal(multiPass.combined_sha256, expectedCombinedSha256,
@@ -420,6 +428,7 @@ assert.equal(dualPass.source_zeroed, true);
 assert.equal(dualPass.primary_unchanged, true);
 assert.equal(dualPass.primary_closed, true);
 assert.equal(dualPass.secondary_after_primary_close, true);
+assert.equal(dualPass.secondary_view_stable, true);
 assert.equal(dualPass.secondary_closed, true);
 assert.equal(dualPass.guest_slot_repair, false);
 assert.ok(BigInt(dualPass.primary_handle) !== 0n &&
@@ -443,6 +452,8 @@ for (const [index, glyph] of dualGlyphs.entries()) {
   const arena = index === 0 ? primaryArena : secondaryArena;
   assert.ok(containsSpan(arena, { va: glyph.face_va, bytes: 24 }) &&
     containsSpan(arena, { va: glyph.slot_va, bytes: 1 }) &&
+    containsSpan(arena, { va: glyph.family_va, bytes: 1 }) &&
+    containsSpan(arena, { va: glyph.style_va, bytes: 1 }) &&
     containsSpan(arena, { va: glyph.bitmap_va, bytes: glyph.bitmap_bytes }),
   'dual-face glyph points outside its own arena');
   const native = nativeMulti.find((item) => item.code === glyph.code);
@@ -454,10 +465,22 @@ for (const [index, glyph] of dualGlyphs.entries()) {
     createHash('sha256').update(canonicalGlyphBytes(native)).digest('hex'),
   'dual-face metrics or bitmap differ from native');
 }
-// Open owns the retained record. Each publication allocates a fresh full view.
+// The 24-byte open records and full glyph views are separate objects.
 assert.equal(dualPass.primary_record, primaryArena.va);
 assert.equal(dualPass.secondary_record, secondaryArena.va);
-assert.notEqual(dualGlyphs[1].face_va, dualGlyphs[2].face_va);
+for (const key of Object.keys(cachedView))
+  assert.equal(cachedView[key], dualGlyphs[0][key],
+    `the 64-glyph loop did not retain the first full ${key}`);
+for (const key of ['face_va', 'slot_va', 'family_va', 'style_va'])
+  assert.equal(dualGlyphs[1][key], dualGlyphs[2][key],
+    `closing the primary face changed the secondary ${key}`);
+const cowArena = { va: cowChild.arena_va, bytes: cowChild.arena_cap };
+assert.deepEqual(cowArena, primaryArena, 'fork child changed the arena descriptor');
+for (const key of ['face_va', 'slot_va', 'family_va', 'style_va']) {
+  assert.equal(cowChild[key], cachedView[key], `fork child changed cached ${key}`);
+  assert.ok(containsSpan(cowArena, { va: cowChild[key], bytes: 1 }),
+    `fork child ${key} is outside its requested arena`);
+}
 for (const index of [8, 9, 12]) assert.equal(completedActions[index].arenaVa, primaryArena.va);
 for (const index of [10, 11, 143, 144])
   assert.equal(completedActions[index].arenaVa, secondaryArena.va);
@@ -512,7 +535,7 @@ assert.equal(summary.kernelResolverFaults + summary.codePageGuardRejects, restar
 const summaryModuleSha256 = summaryLine.match(
   /^KWFEX_M2_FREETYPE_HOST_SUMMARY profile=up64 module_sha256=([0-9a-f]{64}) /)?.[1];
 assert.equal(summaryModuleSha256,
-  '6345297ba779d4c3868a7c11e31bc0d26fdaa1f7936acc4118a963e62dd1f3cb',
+  'eed1d1e272ad8ea63938f7e172bee2a8dd21a7f907781c9a94702279b6b6bb64',
   'live FreeType module differs from the pinned Z3 LP64 artifact');
 assert.ok(BigInt(summary.pageSliceReadCalls) > 0n);
 assert.ok(BigInt(summary.pageSliceWriteCalls) > 0n);
@@ -523,10 +546,10 @@ assert.equal(Number(summaryLine.match(/codeFlagDirectWriteViolations=(\d+)/)?.[1
 const report = {
   schema: 'kwfex-c2-m2-freetype-live-linux/v2',
   source: {
-    z3Head: 'd60a40eab1862567b6c1006c42683a0a666b8876',
-    z3Run: '53117101545',
-    z3ArtifactId: '18391454772',
-    z3ArtifactSha256: '32cbc4e707860c0a57d4b40f7600b40d38d7fce3176bf6cc1f13220759f1817d',
+    z3Head: '8eab5ab70e5b6b62df950c8e620509b988e844ab',
+    z3Run: '53123364751',
+    z3ArtifactId: '18395532305',
+    z3ArtifactSha256: '04202bc6223dabe893840f649890ccfc4807a5d7d202691bc53a184150ca1f2a',
     moduleSha256: summaryModuleSha256,
     freetypeVersion: oracle.freetype_version,
     fairStockX86FreetypeBaseline: 'pending_x86_ft_static',

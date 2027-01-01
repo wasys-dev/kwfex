@@ -298,6 +298,8 @@ static int validate_published_slot(uint64_t arena_va, uint32_t arena_cap,
 struct m2_dual_glyph {
 	uint64_t face_va;
 	uint64_t slot_va;
+	uint64_t family_va;
+	uint64_t style_va;
 	uint64_t bitmap_va;
 	uint32_t bitmap_bytes;
 	char bitmap_sha256[65];
@@ -342,6 +344,8 @@ static int read_live_glyph(const struct m2_freetype_req_v1 *base,
 	const int rc = append_glyph_record(canonical, cap, &used, code, slot,
 					   slot->bitmap.buffer, meta.byte_len);
 	if (rc == 0) {
+		result->family_va = (uint64_t)(uintptr_t)face->family_name;
+		result->style_va = (uint64_t)(uintptr_t)face->style_name;
 		result->bitmap_va = meta.buffer_va;
 		result->bitmap_bytes = meta.byte_len;
 		digest_hex(slot->bitmap.buffer, meta.byte_len, result->bitmap_sha256);
@@ -357,10 +361,12 @@ static void print_dual_glyph(const char *phase, uint32_t code,
 	fprintf(stderr,
 		"KWFEX_M2_FREETYPE_DUAL_GLYPH {\"phase\":\"%s\",\"code\":%u,"
 		"\"face_va\":\"0x%llx\",\"slot_va\":\"0x%llx\","
+		"\"family_va\":\"0x%llx\",\"style_va\":\"0x%llx\","
 		"\"bitmap_va\":\"0x%llx\",\"bitmap_bytes\":%u,"
 		"\"bitmap_sha256\":\"%s\",\"canonical_sha256\":\"%s\"}\n",
 		phase, code, (unsigned long long)glyph->face_va,
 		(unsigned long long)glyph->slot_va,
+		(unsigned long long)glyph->family_va, (unsigned long long)glyph->style_va,
 		(unsigned long long)glyph->bitmap_va, glyph->bitmap_bytes,
 		glyph->bitmap_sha256, glyph->canonical_sha256);
 }
@@ -664,6 +670,8 @@ int main(void)
 		(const struct FT_FaceRec_ *)(uintptr_t)primary_probe.face_va;
 	const struct FT_GlyphSlotRec_ *primary_slot =
 		(const struct FT_GlyphSlotRec_ *)(uintptr_t)primary_probe.slot_va;
+	const char *cached_family = primary_face->family_name;
+	const char *cached_style = primary_face->style_name;
 	FT_FaceRec primary_face_copy;
 	FT_GlyphSlotRec primary_slot_copy;
 	memcpy(&primary_face_copy, primary_face, sizeof(primary_face_copy));
@@ -673,6 +681,14 @@ int main(void)
 	    second_probe.face_va == second_face_va)
 		return stop_with_error("dual_secondary_glyph", second_probe.face_va,
 				       second_face_va, font, arena);
+	const struct FT_FaceRec_ *second_full_face =
+		(const struct FT_FaceRec_ *)(uintptr_t)second_probe.face_va;
+	const struct FT_GlyphSlotRec_ *second_full_slot =
+		(const struct FT_GlyphSlotRec_ *)(uintptr_t)second_probe.slot_va;
+	FT_FaceRec second_face_copy;
+	FT_GlyphSlotRec second_slot_copy;
+	memcpy(&second_face_copy, second_full_face, sizeof(second_face_copy));
+	memcpy(&second_slot_copy, second_full_slot, sizeof(second_slot_copy));
 	char primary_bitmap_after[65];
 	digest_hex((const uint8_t *)(uintptr_t)primary_probe.bitmap_va,
 		   primary_probe.bitmap_bytes, primary_bitmap_after);
@@ -693,6 +709,7 @@ int main(void)
 		return stop_with_error("multi_payload_alloc", 0, multi_cap, font, arena);
 	size_t multi_used = 0;
 	uint64_t multi_elapsed_ns = 0;
+	uint32_t cached_reads = 0;
 	uint64_t multi_started_ns = monotonic_ns();
 	for (uint32_t code = M2_FREETYPE_MULTI_FIRST;
 	     code < M2_FREETYPE_MULTI_FIRST + M2_FREETYPE_MULTI_COUNT; ++code) {
@@ -706,7 +723,8 @@ int main(void)
 		request.out_slot_va_slot = (uint64_t)(uintptr_t)&slot_va;
 		status_out = UINT32_MAX;
 		status = m2_transport(&request, 0);
-		if (status != 0 || status_out != 0 || face_va == 0 || slot_va == 0) {
+		if (status != 0 || status_out != 0 ||
+		    face_va != primary_probe.face_va || slot_va != primary_probe.slot_va) {
 			free(multi_payload);
 			return stop_with_error("multi_publish_slot", status, code, font, arena);
 		}
@@ -718,12 +736,14 @@ int main(void)
 			return stop_with_error("multi_struct_range", face_va, arena_va,
 					       font, arena);
 		}
-		const struct FT_FaceRec_ *multi_face =
-			(const struct FT_FaceRec_ *)(uintptr_t)face_va;
-		const struct FT_GlyphSlotRec_ *multi_slot = multi_face->glyph;
-		if (multi_slot != (const struct FT_GlyphSlotRec_ *)(uintptr_t)slot_va ||
+		/* Read through the pointers cached from the first full publication.
+		 * The retained 24-byte open record is a separate object. */
+		const struct FT_FaceRec_ *multi_face = primary_face;
+		const struct FT_GlyphSlotRec_ *multi_slot = primary_slot;
+		if (multi_face->glyph != multi_slot ||
 		    multi_face->num_glyphs != 6253 ||
-		    multi_face->family_name == NULL ||
+		    multi_face->family_name != cached_family ||
+		    multi_face->style_name != cached_style || cached_family == NULL ||
 		    strcmp(multi_face->family_name, "DejaVu Sans") != 0 ||
 		    multi_face->available_sizes || multi_face->charmaps ||
 		    multi_face->generic.data || multi_face->generic.finalizer ||
@@ -745,11 +765,17 @@ int main(void)
 		if (status != 0 || status_out != 0 ||
 		    validate_published_slot(arena_va, M2_FREETYPE_ARENA_BYTES, face_va,
 					    slot_va, &multi_meta, &multi_face,
-					    &multi_slot) != 0) {
+					    &multi_slot) != 0 ||
+		    multi_face != primary_face || multi_slot != primary_slot ||
+		    primary_face->family_name != cached_family ||
+		    primary_face->style_name != cached_style) {
 			free(multi_payload);
 			return stop_with_error("multi_render_validate", status, code,
 					       font, arena);
 		}
+		multi_face = primary_face;
+		multi_slot = primary_slot;
+		++cached_reads;
 		const uint32_t bitmap_bytes = multi_meta.byte_len;
 		const uint8_t *bitmap = multi_slot->bitmap.buffer;
 		char glyph_sha256[65];
@@ -763,8 +789,11 @@ int main(void)
 		const uint64_t glyph_elapsed_ns = monotonic_ns() - glyph_started_ns;
 		multi_elapsed_ns += glyph_elapsed_ns;
 		fprintf(stderr,
-		"KWFEX_M2_FREETYPE_MULTI_GLYPH {\"code\":%u,\"metrics\":{\"width\":%lld,\"height\":%lld,\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},\"advance_x\":%lld,\"advance_y\":%lld,\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,\"bitmap_bytes\":%u,\"bitmap_sha256\":\"%s\",\"guest_slot_repair\":false,\"transparent_object_sharing\":true,\"bitmap_hex\":\"",
-			code,
+		"KWFEX_M2_FREETYPE_MULTI_GLYPH {\"code\":%u,\"face_va\":\"0x%llx\",\"slot_va\":\"0x%llx\",\"family_va\":\"0x%llx\",\"style_va\":\"0x%llx\",\"cached_face_slot_read\":true,\"metrics\":{\"width\":%lld,\"height\":%lld,\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},\"advance_x\":%lld,\"advance_y\":%lld,\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,\"bitmap_bytes\":%u,\"bitmap_sha256\":\"%s\",\"guest_slot_repair\":false,\"transparent_object_sharing\":true,\"bitmap_hex\":\"",
+			code, (unsigned long long)(uintptr_t)multi_face,
+			(unsigned long long)(uintptr_t)multi_slot,
+			(unsigned long long)(uintptr_t)cached_family,
+			(unsigned long long)(uintptr_t)cached_style,
 			(long long)multi_slot->metrics.width,
 			(long long)multi_slot->metrics.height,
 			(long long)multi_slot->metrics.horiBearingX,
@@ -791,8 +820,8 @@ int main(void)
 	char multi_sha256[65];
 	digest_hex(multi_payload, multi_used, multi_sha256);
 	fprintf(stderr,
-		"KWFEX_M2_FREETYPE_MULTI_PASS {\"profile\":\"up64\",\"first_code\":33,\"last_code\":96,\"glyph_count\":64,\"canonical_bytes\":%zu,\"combined_sha256\":\"%s\",\"elapsed_ns\":%llu,\"residentInstanceCreatesExpected\":1,\"residentInstanceReusesMinimum\":64,\"guest_slot_repair\":false,\"transparent_object_sharing\":true}\n",
-		multi_used, multi_sha256, (unsigned long long)multi_elapsed_ns);
+		"KWFEX_M2_FREETYPE_MULTI_PASS {\"profile\":\"up64\",\"first_code\":33,\"last_code\":96,\"glyph_count\":64,\"cached_face_slot_reads\":%u,\"canonical_bytes\":%zu,\"combined_sha256\":\"%s\",\"elapsed_ns\":%llu,\"residentInstanceCreatesExpected\":1,\"residentInstanceReusesMinimum\":64,\"guest_slot_repair\":false,\"transparent_object_sharing\":true}\n",
+		cached_reads, multi_used, multi_sha256, (unsigned long long)multi_elapsed_ns);
 	fflush(stderr);
 
 	/* Fork while the published FreeType objects and bitmap remain shared. The
@@ -800,9 +829,11 @@ int main(void)
 	 * Linux COW path. The parent's face, slot, and bitmap snapshots must remain
 	 * byte-for-byte unchanged after the child renders a different glyph. */
 	const struct FT_FaceRec_ *parent_face =
-		(const struct FT_FaceRec_ *)(uintptr_t)face_va;
-	const struct FT_GlyphSlotRec_ *parent_slot = parent_face->glyph;
-	if (parent_slot != (const struct FT_GlyphSlotRec_ *)(uintptr_t)slot_va) {
+		primary_face;
+	const struct FT_GlyphSlotRec_ *parent_slot = primary_slot;
+	if (parent_face->glyph != parent_slot ||
+	    parent_face->family_name != cached_family ||
+	    parent_face->style_name != cached_style) {
 		free(multi_payload);
 		return stop_with_error("cow_parent_slot", face_va, slot_va, font, arena);
 	}
@@ -832,22 +863,23 @@ int main(void)
 			_exit(61);
 		uint64_t child_face_va = 0;
 		uint64_t child_slot_va = 0;
-		const uint32_t child_cap =
-			(uint32_t)(arena_va + M2_FREETYPE_ARENA_BYTES - face_va);
+		const uint32_t child_cap = M2_FREETYPE_ARENA_BYTES;
 		request.op = M2_FT_PUBLISH_FULL_X86_SLOT;
 		request.char_code = (uint32_t)'B';
-		request.arena_va = face_va;
+		request.arena_va = arena_va;
 		request.arena_cap = child_cap;
 		request.out_face_va_slot = (uint64_t)(uintptr_t)&child_face_va;
 		request.out_slot_va_slot = (uint64_t)(uintptr_t)&child_slot_va;
 		status_out = UINT32_MAX;
 		status = m2_transport(&request, 0);
-		if (status != 0 || status_out != 0 || child_face_va != face_va ||
-		    child_slot_va != slot_va)
+		/* The same arena publishes into the inherited full view. */
+		if (status != 0 || status_out != 0 ||
+		    child_face_va != primary_probe.face_va ||
+		    child_slot_va != primary_probe.slot_va)
 			_exit(63);
 		struct m2_bitmap_meta_v1 child_meta = {0};
 		request.op = M2_FT_RENDER_GLYPH;
-		request.arena_va = face_va;
+		request.arena_va = arena_va;
 		request.arena_cap = child_cap;
 		request.out_bmp_meta_va = (uint64_t)(uintptr_t)&child_meta;
 		status_out = UINT32_MAX;
@@ -859,15 +891,21 @@ int main(void)
 			_exit(65);
 		const struct FT_FaceRec_ *child_face = NULL;
 		const struct FT_GlyphSlotRec_ *child_slot = NULL;
-		if (validate_published_slot(face_va, child_cap, child_face_va,
+		if (validate_published_slot(arena_va, child_cap, child_face_va,
 					    child_slot_va, &child_meta,
-					    &child_face, &child_slot) != 0)
+					    &child_face, &child_slot) != 0 ||
+		    child_face->family_name != cached_family ||
+		    child_face->style_name != cached_style)
 			_exit(66);
 		char child_sha256[65];
 		digest_hex(child_slot->bitmap.buffer, child_meta.byte_len,
 			   child_sha256);
 		fprintf(stderr,
-		"KWFEX_M2_FREETYPE_COW_CHILD {\"code\":66,\"metrics\":{\"width\":%lld,\"height\":%lld,\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},\"advance_x\":%lld,\"advance_y\":%lld,\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,\"bitmap_bytes\":%u,\"bitmap_sha256\":\"%s\",\"guest_slot_repair\":false,\"transparent_object_sharing\":true,\"cow_minor_fault_delta\":%ld,\"cow_fault_during_guest_write\":true,\"transparent_restart\":true}\n",
+		"KWFEX_M2_FREETYPE_COW_CHILD {\"code\":66,\"arena_va\":\"0x%llx\",\"arena_cap\":%u,\"face_va\":\"0x%llx\",\"slot_va\":\"0x%llx\",\"family_va\":\"0x%llx\",\"style_va\":\"0x%llx\",\"metrics\":{\"width\":%lld,\"height\":%lld,\"horiBearingX\":%lld,\"horiBearingY\":%lld,\"horiAdvance\":%lld,\"vertBearingX\":%lld,\"vertBearingY\":%lld,\"vertAdvance\":%lld},\"advance_x\":%lld,\"advance_y\":%lld,\"bitmap_width\":%u,\"bitmap_rows\":%u,\"bitmap_pitch\":%d,\"bitmap_left\":%d,\"bitmap_top\":%d,\"pixel_mode\":%u,\"bitmap_bytes\":%u,\"bitmap_sha256\":\"%s\",\"guest_slot_repair\":false,\"transparent_object_sharing\":true,\"cow_minor_fault_delta\":%ld,\"cow_fault_during_guest_write\":true,\"transparent_restart\":true}\n",
+			(unsigned long long)arena_va, child_cap,
+			(unsigned long long)child_face_va, (unsigned long long)child_slot_va,
+			(unsigned long long)(uintptr_t)child_face->family_name,
+			(unsigned long long)(uintptr_t)child_face->style_name,
 			(long long)child_slot->metrics.width,
 			(long long)child_slot->metrics.height,
 			(long long)child_slot->metrics.horiBearingX,
@@ -932,7 +970,9 @@ int main(void)
 	char second_bitmap_after[65];
 	digest_hex((const uint8_t *)(uintptr_t)second_probe.bitmap_va,
 		   second_probe.bitmap_bytes, second_bitmap_after);
-	if (strcmp(second_bitmap_after, second_probe.bitmap_sha256)) {
+	if (memcmp(&second_face_copy, second_full_face, sizeof(second_face_copy)) ||
+	    memcmp(&second_slot_copy, second_full_slot, sizeof(second_slot_copy)) ||
+	    strcmp(second_bitmap_after, second_probe.bitmap_sha256)) {
 		free(multi_payload);
 		return stop_with_error("secondary_changed_on_primary_close",
 				       second_probe.bitmap_va, 0, font, arena);
@@ -940,10 +980,13 @@ int main(void)
 	struct m2_dual_glyph after_close = {0};
 	if (read_live_glyph(&request, &status_out, second_handle, second_arena_va,
 			    'C', &after_close) != 0 ||
-	    after_close.face_va == second_face_va) {
+	    after_close.face_va != second_probe.face_va ||
+	    after_close.slot_va != second_probe.slot_va ||
+	    after_close.family_va != second_probe.family_va ||
+	    after_close.style_va != second_probe.style_va) {
 		free(multi_payload);
 		return stop_with_error("dual_secondary_after_close",
-				       after_close.face_va, second_face_va, font, arena);
+				       after_close.face_va, second_probe.face_va, font, arena);
 	}
 	print_dual_glyph("secondary_after_primary_close", 'C', &after_close);
 	fflush(stderr);
@@ -1130,6 +1173,7 @@ int main(void)
 		"\"source_va\":\"0x%llx\",\"source_bytes\":%llu,"
 		"\"source_zeroed\":true,\"primary_unchanged\":true,"
 		"\"primary_closed\":true,\"secondary_after_primary_close\":true,"
+		"\"secondary_view_stable\":true,"
 		"\"secondary_closed\":true,\"guest_slot_repair\":false}\n",
 		(unsigned long long)face_handle, (unsigned long long)primary_record,
 		(unsigned long long)second_face_va, (unsigned long long)second_handle,
