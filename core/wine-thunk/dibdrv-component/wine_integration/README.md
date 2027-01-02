@@ -9,6 +9,10 @@ Pure-MIT consumer shim connecting Wine 11.0 (`db11d0fe6a169c457e23d007e20404643d
 - **Patch**: `win32u-dibdrv-kdf2-hook.patch` — optional compile-time `#ifdef KWFEX_KDF2_WIN32U_HOOK`
   hooks checked with zero-fuzz `git -C <dir> apply --check` in CI against **both** Wine 11.0
   `db11d0fe6a169c457e23d007e20404643d067aa8` and GE-Proton11-20 `ValveSoftware/wine@1d4d61c60193012ae453001e4fe90708e13cbd49`.
+- **Real Wine 11.0 header bridge**: `kdf2_win32u_real_bridge.c` implements all 6 `kwfex_kdf2_w32_hook_*`
+  symbols + `hook_gdi_flush` / `hook_surface_delete` extracting real `dibdrv_physdev` / `DC_ATTR` fields
+  (zero stubs, zero LGPL in repo; CI-compiled with `-Wall -Wextra -Werror` against Wine 11.0 `db11d0fe`
+  headers: `KDF2_WINE11_REAL_HEADER_TYPECHECK_OK`).
 - **Zero-stub call-site glue**: `kdf2_win32u_wine_glue.{h,c}` validates real `kwfex_kdf2_dib_view_v1` fields
   (`dst_va`, dims, stride, 32bpp, solid brush, `R2_COPYPEN`, clip/transform flags) and queues all 6 primitives
   + `on_gdi_flush()` / `on_surface_delete(dst_va)` with ZERO stub returns (`KDF2_W32_NO_STUB_COMPILE_OK`).
