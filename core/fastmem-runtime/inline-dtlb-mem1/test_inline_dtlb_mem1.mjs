@@ -752,10 +752,11 @@ const runStageESuite = (jInfo, dInfo, tag) => {
     const ds = readDtlbStats(iDt);
     assert.equal(hDt.stats.writeSlices, coldPagesPerBuf, `${tag} E2 expected exact ${coldPagesPerBuf} cold writeSlices, got ${hDt.stats.writeSlices}`);
     assert.equal(hDt.stats.readSlices, coldPagesPerBuf, `${tag} E2 expected exact ${coldPagesPerBuf} cold readSlices, got ${hDt.stats.readSlices}`);
-    assert.equal(hDt.stats.preflightReads + hDt.stats.preflightWrites, 0, `${tag} E2 expected 0 preflight JS calls`);
+    assert.equal(hDt.stats.preflightReads, 1, `${tag} E2 expected 1 upfront atomic preflightRead on cold src, got ${hDt.stats.preflightReads}`);
+    assert.equal(hDt.stats.preflightWrites, 1, `${tag} E2 expected 1 upfront atomic preflightWrite on cold dst, got ${hDt.stats.preflightWrites}`);
     assert.ok(ds.hits >= 16, `${tag} E2 expected >=16 DTLB hits, got ${ds.hits}`);
     assert.ok(ds.misses >= 16, `${tag} E2 expected >=16 DTLB misses, got ${ds.misses}`);
-    res.e2_mixed50Hit50Miss = { coldWriteSlices: hDt.stats.writeSlices, coldReadSlices: hDt.stats.readSlices, dtlbHits: ds.hits, dtlbMisses: ds.misses };
+    res.e2_mixed50Hit50Miss = { coldWriteSlices: hDt.stats.writeSlices, coldReadSlices: hDt.stats.readSlices, preflightReads: hDt.stats.preflightReads, preflightWrites: hDt.stats.preflightWrites, dtlbHits: ds.hits, dtlbMisses: ds.misses };
     stageEChecks++; pass();
   }
 
@@ -1327,6 +1328,85 @@ if (dtlbIl2Info) {
   stageHChecks++; pass();
 }
 
+/* --- 12. Stage I: Padded-Stride & Sub-Rect Sprite Blend Diagnosis + Dispatch-Routed Bulk2D Check --- */
+const stageI = {};
+let stageIChecks = 0;
+if (jsIl2Info && dtlbIl2Info) {
+  const blendCases = [
+    { name: "256x256_pad64_contig_af1",    fbW: 272, fbH: 264, rw: 256, rh: 256, layout: "contig",       af: 1, iters: 100 },
+    { name: "256x256_pad64_scat4k_af1",    fbW: 272, fbH: 264, rw: 256, rh: 256, layout: "scattered_4k", af: 1, iters: 100 },
+    { name: "256x256_pad64_scat4k_af0",    fbW: 272, fbH: 264, rw: 256, rh: 256, layout: "scattered_4k", af: 0, iters: 100 },
+    { name: "sprite64x64_on_512x256_scat", fbW: 512, fbH: 256, rw: 64,  rh: 64,  layout: "scattered_4k", af: 1, iters: 500 },
+    { name: "sprite32x32_on_512x256_scat", fbW: 512, fbH: 256, rw: 32,  rh: 32,  layout: "scattered_4k", af: 1, iters: 1000 },
+  ];
+  const blendDiag = {};
+  for (const c of blendCases) {
+    const stride = c.fbW * 4;
+    const total = Math.ceil((c.fbH * stride) / 4096) * 4096;
+    const dInit = makePattern(total, 0xb101 ^ c.rw), sInit = makePattern(total, 0xb102 ^ c.rh);
+    const rectBuf = encodeRects([[8, 4, 8 + c.rw, 4 + c.rh]]);
+    const hJs = createDtlbMem1Host(), hDt = createDtlbMem1Host();
+    const mapFn = (h, va, sz) => (c.layout === "contig" ? h.mapContig(va, sz) : h.mapFragmented(va, sz));
+    for (const h of [hJs, hDt]) {
+      mapFn(h, DST_VA, total); mapFn(h, SRC_VA, total); h.mapContig(RECT_VA, 4096);
+      h.writeBytes(RECT_VA, rectBuf); h.writeBytes(DST_VA, dInit); h.writeBytes(SRC_VA, sInit);
+    }
+    const iJs = instantiateWith(jsIl2Info, hJs), iDt = instantiateWith(dtlbIl2Info, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+    const req = encodeKpf1({ op: 3, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: RECT_VA, w: c.fbW, h: c.fbH, stride, ca: 191, af: c.af });
+    assert.equal(runReq(iJs, req).status, 0, `Stage I js ${c.name}`);
+    assert.equal(runReq(iDt, req).status, 0, `Stage I dt ${c.name}`);
+    assert.equal(sha256(hDt.readBytes(DST_VA, total)), sha256(hJs.readBytes(DST_VA, total)), `Stage I parity ${c.name}`);
+
+    hJs.resetStats();
+    const jsS = measure5Trials(() => runReq(iJs, req), 10, 5, c.iters);
+    const jsSlices = { read: hJs.stats.readSlices, write: hJs.stats.writeSlices, pfRead: hJs.stats.preflightReads, pfWrite: hJs.stats.preflightWrites };
+    hDt.resetStats();
+    iDt.exports.kwfex_mem1_dtlb_reset_stats();
+    const dtS = measure5Trials(() => runReq(iDt, req), 10, 5, c.iters);
+    const dtStats = readDtlbStats(iDt);
+    assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0, `Stage I 0 JS calls ${c.name}`);
+    const totalPx = c.rw * c.rh * c.iters;
+    const nsPerPx = Number(((dtS.medianMs * 1e6) / totalPx).toFixed(2));
+    const ov = jsS.minMs <= dtS.maxMs && dtS.minMs <= jsS.maxMs;
+    blendDiag[c.name] = {
+      iters: c.iters, rw: c.rw, rh: c.rh, stride, af: c.af, layout: c.layout,
+      jsMs: jsS.medianMs, jsMin: jsS.minMs, jsMax: jsS.maxMs, jsSlices,
+      dtlbMs: dtS.medianMs, dtlbMin: dtS.minMs, dtlbMax: dtS.maxMs, dtlbStats: dtStats,
+      nsPerPx, speedup: Number((jsS.medianMs / Math.max(dtS.medianMs, 0.001)).toFixed(3)),
+      verdict: ov ? "INCONCLUSIVE" : (dtS.medianMs < jsS.medianMs ? "INLINE_DTLB_FASTER" : "JS_BASE_FASTER"),
+    };
+  }
+  stageI.paddedBlendDiagnosis = blendDiag;
+  stageIChecks++; pass();
+
+  // Verify kwfex_mem1_dispatch_v1 routed solid (and_mask=0) & copy (rop2=13) preserve exact semantics on padded stride
+  {
+    const W = 96, H = 64, PAD = 64, ST = W * 4 + PAD, BUF = Math.ceil((H * ST) / 4096) * 4096;
+    const hJs = createDtlbMem1Host(), hDt = createDtlbMem1Host();
+    const dInit = makePattern(BUF, 0xb201), sInit = makePattern(BUF, 0xb202);
+    const rBuf = encodeRects([[8, 4, 56, 36]]);
+    for (const h of [hJs, hDt]) {
+      h.mapFragmented(DST_VA, BUF); h.mapFragmented(SRC_VA, BUF); h.mapContig(RECT_VA, 4096);
+      h.writeBytes(DST_VA, dInit); h.writeBytes(SRC_VA, sInit); h.writeBytes(RECT_VA, rBuf);
+    }
+    const iJs = instantiateWith(jsIl2Info, hJs), iDt = instantiateWith(dtlbIl2Info, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+    const qSol = encodeKpf1({ op: 1, numRects: 1, dstVa: DST_VA, rectsVa: RECT_VA, w: W, h: H, stride: ST, xorM: 0xaabbccdd });
+    const qCp = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: RECT_VA, w: W, h: H, stride: ST, rop2: 13 });
+    hDt.resetStats();
+    assert.equal(runReq(iJs, qSol).status, 0); assert.equal(runReq(iDt, qSol).status, 0);
+    assert.equal(sha256(hDt.readBytes(DST_VA, BUF)), sha256(hJs.readBytes(DST_VA, BUF)), "Stage I dispatch routed solid parity");
+    assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0);
+    hJs.writeBytes(DST_VA, dInit); hDt.writeBytes(DST_VA, dInit); hDt.resetStats();
+    assert.equal(runReq(iJs, qCp).status, 0); assert.equal(runReq(iDt, qCp).status, 0);
+    assert.equal(sha256(hDt.readBytes(DST_VA, BUF)), sha256(hJs.readBytes(DST_VA, BUF)), "Stage I dispatch routed copy parity");
+    assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0);
+    stageI.dispatchRoutedParity = { solidExact: true, copyExact: true, totalJsCalls: 0 };
+    stageIChecks++; pass();
+  }
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -1338,6 +1418,7 @@ const report = {
   stageEChecks,
   stageGChecks,
   stageHChecks,
+  stageIChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -1349,6 +1430,7 @@ const report = {
   stageESummary,
   stageG,
   stageH,
+  stageI,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -1356,7 +1438,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +

@@ -773,6 +773,49 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
           int32_t rb = (int32_t)m1_load_u32(roff + 12u);
           int32_t rw = rr - rl, rh = rb - rt;
           if (rl >= 0 && rt >= 0 && rw > 0 && rh > 0 && rr <= dw && rb <= dh) {
+            /* Stage I fast path: route pure solid (and_mask==0) and R2_COPYPEN (rop2==13)
+             * single-rect 32bpp ops directly through atomic-preflighted Bulk2D mem0 helpers
+             * (closes the 112x-127x padded-stride sub-rect copy regression!).
+             * Blend (op==3) and all other ops stay 100% on verbatim Wine 11.0 primitives.c. */
+            if (op == 1u && rd_u32_p(p, 40) == 0u) {
+              uint32_t xor_m = rd_u32_p(p, 44);
+              uint64_t dy   = (uint64_t)rt * (uint64_t)(uint32_t)dst;
+              uint64_t dx   = (uint64_t)rl * 4u;
+              uint64_t dlen = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)dst + (uint64_t)rw * 4u;
+              if (dbits <= UINT64_MAX - dy && dbits + dy <= UINT64_MAX - dx &&
+                  (dbits + dy + dx) <= UINT64_MAX - (dlen - 1u)) {
+                int32_t st = kwfex_mem1_bulk_rect_fill32_v1(
+                    dbits + dy + dx, dst, (uint32_t)rw, (uint32_t)rh, xor_m);
+                *status_out = st;
+                return st == 0 ? 0 : -1;
+              }
+            }
+            if (op == 2u && rd_i32_p(p, 28) == 13 &&
+                rd_u32_p(p, 128 + 28) == 32u &&
+                (rd_u32_p(p, 128 + 56) >> 16) == 0u && rd_u32_p(p, 128 + 60) == 0u) {
+              int32_t sw = rd_i32_p(p, 128 + 16), sh = rd_i32_p(p, 128 + 20), sst = rd_i32_p(p, 128 + 24);
+              int32_t ox = rd_i32_p(p, 20), oy = rd_i32_p(p, 24);
+              uint64_t sbits = rd_u64_p(p, 128 + 0);
+              int64_t sx = (int64_t)rl + ox, sy = (int64_t)rt + oy;
+              if (sw > 0 && sh > 0 && sst > 0 && sx >= 0 && sy >= 0 && sx + rw <= sw && sy + rh <= sh) {
+                uint64_t dy = (uint64_t)rt * (uint64_t)(uint32_t)dst;
+                uint64_t dx = (uint64_t)rl * 4u;
+                uint64_t sy_off = (uint64_t)sy * (uint64_t)(uint32_t)sst;
+                uint64_t sx_off = (uint64_t)sx * 4u;
+                uint64_t dlen = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)dst + (uint64_t)rw * 4u;
+                uint64_t slen = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)sst + (uint64_t)rw * 4u;
+                if (dbits <= UINT64_MAX - dy && dbits + dy <= UINT64_MAX - dx &&
+                    (dbits + dy + dx) <= UINT64_MAX - (dlen - 1u) &&
+                    sbits <= UINT64_MAX - sy_off && sbits + sy_off <= UINT64_MAX - sx_off &&
+                    (sbits + sy_off + sx_off) <= UINT64_MAX - (slen - 1u)) {
+                  int32_t st = kwfex_mem1_bulk_rect_copy_v1(
+                      dbits + dy + dx, dst, sbits + sy_off + sx_off, sst,
+                      (uint32_t)rw, (uint32_t)rh);
+                  *status_out = st;
+                  return st == 0 ? 0 : -1;
+                }
+              }
+            }
             uint64_t dy   = (uint64_t)rt * (uint64_t)(uint32_t)dst;
             uint64_t dx   = (uint64_t)rl * 4u;
             uint64_t dlen = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)dst + (uint64_t)rw * 4u;
