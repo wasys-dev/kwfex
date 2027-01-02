@@ -512,25 +512,6 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
   let kbt1Mem1Inst = null;
   let kbt1Mem1BoundMemory = null;
   const dtlbV2ModeCache = new WeakMap(); // inst -> "i64" | "i32" | "none"
-  const dtlbStickyState = new WeakMap(); // inst -> { key, v2Mode, hasV1 }
-  const dtlbStickyInsts = new Set();
-
-  function unbindInstSticky(inst) {
-    const st = dtlbStickyState.get(inst);
-    if (!st) return;
-    dtlbStickyState.delete(inst);
-    dtlbStickyInsts.delete(inst);
-    sliceStats.faultOrExitUnbinds++;
-    if (st.v2Mode === "i64") inst.exports.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n);
-    else if (st.v2Mode === "i32") inst.exports.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0);
-    else if (st.hasV1) inst.exports.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
-  }
-
-  function unbindAllSticky() {
-    for (const inst of Array.from(dtlbStickyInsts)) {
-      unbindInstSticky(inst);
-    }
-  }
 
   const dispatcher = new Abi10CoarseDispatcher({
     ktx1Wasm: ktx1Probed.legacyBytes,
@@ -622,7 +603,6 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
         if (st !== 0) {
           if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
               (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
-            unbindAllSticky();
             return BigInt(3);
           }
           return BigInt(-1);
@@ -660,52 +640,38 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
           }
           if (v2Mode === "i64" || v2Mode === "i32") {
             if (active.fastCtx) {
+              // Per-call bind/unbind: C2 kernel 89c82ff2 uses per-vCPU tlbRBase/tlbWBase
+              // without a per-process cr3/asid or tlbGen, so sticky caching across fork()
+              // siblings would alias KTX2's private 4-slot victim cache (#9025).
               const rawAsid = active.fastCtx.tlbRBase !== 0 ? active.fastCtx.tlbRBase : 1;
               const asidArg = v2Mode === "i64" ? BigInt(rawAsid) : ((rawAsid >>> 0) || 1);
-              const stickyKey = `${v2Mode}:${active.fastCtx.tlbRBase}:${active.fastCtx.tlbWBase}:${active.fastCtx.bufLen}:${asidArg}`;
-              const prev = dtlbStickyState.get(inst);
-              if (prev && prev.key === stickyKey) {
-                sliceStats.inlineDtlbBoundCalls++;
-                sliceStats.stickyBindSkipped++;
-              } else {
-                bindDtlbV2(BigInt(active.fastCtx.tlbRBase), BigInt(active.fastCtx.tlbWBase), BigInt(active.fastCtx.bufLen), asidArg);
-                dtlbStickyState.set(inst, { key: stickyKey, v2Mode, hasV1: Boolean(bindDtlb) });
-                dtlbStickyInsts.add(inst);
-                sliceStats.inlineDtlbBoundCalls++;
-                sliceStats.dtlbV2BoundCalls++;
-              }
+              bindDtlbV2(BigInt(active.fastCtx.tlbRBase), BigInt(active.fastCtx.tlbWBase), BigInt(active.fastCtx.bufLen), asidArg);
+              sliceStats.inlineDtlbBoundCalls++;
+              sliceStats.dtlbV2BoundCalls++;
             } else {
-              unbindInstSticky(inst);
               bindDtlbV2(0n, 0n, 0n, v2Mode === "i64" ? 0n : 0);
             }
-          } else if (bindDtlb) {
-            if (active.fastCtx) {
-              const stickyKey = `v1:${active.fastCtx.tlbRBase}:${active.fastCtx.tlbWBase}:${active.fastCtx.bufLen}`;
-              const prev = dtlbStickyState.get(inst);
-              if (prev && prev.key === stickyKey) {
-                sliceStats.inlineDtlbBoundCalls++;
-                sliceStats.stickyBindSkipped++;
-              } else {
-                bindDtlb(BigInt(active.fastCtx.tlbRBase), BigInt(active.fastCtx.tlbWBase), BigInt(active.fastCtx.bufLen));
-                dtlbStickyState.set(inst, { key: stickyKey, v2Mode: "none", hasV1: true });
-                dtlbStickyInsts.add(inst);
-                sliceStats.inlineDtlbBoundCalls++;
+            try {
+              return fn();
+            } finally {
+              if (active.fastCtx) {
+                bindDtlbV2(0n, 0n, 0n, v2Mode === "i64" ? 0n : 0);
               }
-            } else {
-              unbindInstSticky(inst);
+            }
+          }
+          if (bindDtlb && active.fastCtx) {
+            bindDtlb(BigInt(active.fastCtx.tlbRBase), BigInt(active.fastCtx.tlbWBase), BigInt(active.fastCtx.bufLen));
+            sliceStats.inlineDtlbBoundCalls++;
+            try {
+              return fn();
+            } finally {
               bindDtlb(0n, 0n, 0n);
             }
           }
-          try {
-            const res = fn();
-            const reqPf = typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
-              (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1;
-            if ((res | 0) < 0 || reqPf) unbindInstSticky(inst);
-            return res;
-          } catch (err) {
-            unbindInstSticky(inst);
-            throw err;
+          if (bindDtlb) {
+            bindDtlb(0n, 0n, 0n);
           }
+          return fn();
         };
         if (coarseOp === 5 && kbt1Mem1Mod) {
           active.isMem1 = true;
@@ -906,7 +872,6 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
         }
         if (rc < 0 && typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
             (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
-          unbindAllSticky();
           // Real Linux COW / demand-page fault: unwind cleanly so C2 #118 triggers
           // wp_page_copy and restarts the exact same CPUID RIP transparently.
           return BigInt(3);
@@ -916,7 +881,6 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
         if (wst !== 0) {
           if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
               (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
-            unbindAllSticky();
             return BigInt(3);
           }
           return BigInt(-1);
@@ -966,7 +930,6 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
     getCoarseTelemetry,
     setAutoSplitOnFirstBlend: (v) => fallbackHost?.setAutoSplitOnFirstBlend?.(v),
     snapshotAndReset: (label, path) => {
-      unbindAllSticky();
       if (fallbackHost?.snapshotAndReset) fallbackHost.snapshotAndReset(label, path);
       if (path) {
         const coarsePath = path.replace(/\.json$/, ".coarse.json");
