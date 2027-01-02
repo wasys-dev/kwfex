@@ -3393,6 +3393,189 @@ let stageUChecks = 0;
   stageUChecks++; pass();
 }
 
+/* --- 24. Stage V: v1/v2 backwards-compat host contract + 4 MiB scattered-4K invalidate_range stress --- */
+const stageV = {};
+let stageVChecks = 0;
+{
+  const querySpan = (inst, va, req, isWrite) => {
+    const ptr = 4300;
+    const got = inst.exports.kwfex_mem1_dtlb_query_span(va, req, isWrite ? 1 : 0, ptr);
+    const off = got > 0 ? new DataView(inst.exports.memory.buffer).getBigUint64(ptr, true) : 0n;
+    return { got, off };
+  };
+  const dMod = dtlbIl2Info || dtlbInfo;
+
+  // V1: Stripped v1-only export shim (NO v2 exports, NO victim/asid/stats exports!)
+  {
+    const X = 0x00007fffd0000000n, Y = 0x00007fffd4000000n;
+    const rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+    const memPages = Math.ceil(Number(pfnBase + 8n * PAGE) / 65536);
+    const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+    const pages = new Map([
+      [X, { off: pfnBase + 0n * PAGE, cowRo: false, codeMarked: false }],
+      [Y, { off: pfnBase + 1n * PAGE, cowRo: false, codeMarked: false }],
+    ]);
+    const host = createUnifiedDtlbHostV2({
+      memory, tlbRBase: rBase, tlbWBase: wBase,
+      resolvePage: (pva) => pages.get(pva) || null,
+      genOff: 4096n, genMode: 1, asidId: 1n,
+    });
+    let privMem = null;
+    const realInst = new WebAssembly.Instance(dMod.mod, host.makeImports(() => privMem));
+    privMem = realInst.exports.memory;
+    const v1Shim = {
+      exports: {
+        memory: realInst.exports.memory,
+        kwfex_mem1_bind_dtlb: realInst.exports.kwfex_mem1_bind_dtlb,
+        kwfex_mem1_bind_gen: realInst.exports.kwfex_mem1_bind_gen,
+        kwfex_mem1_cache_reset: realInst.exports.kwfex_mem1_cache_reset,
+        kwfex_mem1_preflight_read_span: realInst.exports.kwfex_mem1_preflight_read_span,
+        kwfex_mem1_preflight_write_span: realInst.exports.kwfex_mem1_preflight_write_span,
+        kwfex_mem1_dtlb_query_span: realInst.exports.kwfex_mem1_dtlb_query_span,
+      },
+    };
+    const caps = host.detectCapabilities(v1Shim);
+    assert.equal(caps.tier, "v1", "V1 shim tier must be v1");
+    assert.equal(caps.hasInvalidateRange, false);
+    const rc = host.readCounters(v1Shim);
+    assert.equal(rc.victimHits, null, "V1 victimHits must be null (never 0!)");
+    assert.equal(rc.asidInfo, null, "V1 asidInfo must be null");
+    assert.equal(rc.dtlbStats, null, "V1 dtlbStats must be null");
+    const fc = host.formatCounters(v1Shim);
+    assert.equal(fc.victimHits, "n/a");
+    assert.equal(fc.asidSwitches, "n/a");
+    assert.equal(fc.dtlbHits, "n/a");
+
+    // Verify cold slice pre=0/post=1 + v1 invalidateRange fallback + COW/CODE_FLAG + throw-unbind
+    host.refiller.clearTable();
+    host.resetStats();
+    const sRet = host.makeImports(() => privMem).kwfex_guestva_raw.page_slice_write_span(X, 4096, 4300);
+    assert.equal(sRet, 4096);
+    assert.equal(host.getStats().dtlbPreRefillHits, 0);
+    assert.equal(host.getStats().dtlbPostRefillHits, 1);
+
+    let threw = false;
+    try {
+      host.withBound(v1Shim, () => {
+        pages.get(X).cowRo = true;
+        host.invalidateRange(v1Shim, X, 4096n);
+        assert.equal(v1Shim.exports.kwfex_mem1_preflight_write_span(X, 4096n), -5);
+        pages.get(X).cowRo = false; pages.get(X).codeMarked = true;
+        host.invalidateRange(v1Shim, X, 4096n);
+        host.resetStats();
+        assert.equal(v1Shim.exports.kwfex_mem1_preflight_write_span(X, 4096n), -6);
+        assert.equal(host.getStats().writeSlices + host.getStats().preflightWrites, 0);
+        throw new Error("v1_throw");
+      });
+    } catch { threw = true; }
+    assert.ok(threw);
+    assert.equal(querySpan(v1Shim, Y, 4096, true).got, 0, "V1 unbind on throw");
+    stageV.v1_compat_shim = { tier: caps.tier, nullCountersExact: true, naStringsExact: true, pre: 0, post: 1, unbindOnThrowOk: true, cowRc: -5, codeFlagRc: -6 };
+    stageVChecks++; pass();
+  }
+
+  // V2: 4 MiB (1024-page) scattered-4K invalidate_range + 64 MiB alias victim_cache stress (minTrialMs >= 2.0 ms)
+  {
+    const NP = 1024;
+    const BASE_VA = 0x00007fffd0000000n;
+    const ALIAS_VA = 0x00007fffd4000000n; // aliases BASE_VA slot 0!
+    const rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+    const memPages = Math.ceil(Number(pfnBase + BigInt(NP + 8) * PAGE * 2n) / 65536);
+    const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+    const u8 = new Uint8Array(memory.buffer);
+    const pages = new Map();
+    // Map in REVERSE order with unmapped 4 KiB gaps (true scattered-4K PFNs!)
+    for (let i = NP - 1; i >= 0; i--) {
+      const va = BASE_VA + BigInt(i) * PAGE;
+      const off = pfnBase + BigInt(NP - 1 - i) * PAGE * 2n;
+      u8[Number(off)] = (i & 0xff) ^ 0x5a;
+      pages.set(va, { off, mapped: true, cowRo: false, codeMarked: false });
+    }
+    const aliasOff = pfnBase + BigInt(NP + 2) * PAGE * 2n;
+    u8[Number(aliasOff)] = 0xe7;
+    pages.set(ALIAS_VA, { off: aliasOff, mapped: true, cowRo: false, codeMarked: false });
+
+    const host = createUnifiedDtlbHostV2({
+      memory, tlbRBase: rBase, tlbWBase: wBase,
+      resolvePage: (pva) => {
+        const pg = pages.get(pva);
+        return pg && pg.mapped ? pg : null;
+      },
+      asidId: 1n, refillBatchPages: KWFEX_DTLB_BATCH_REFILL_PAGES,
+    });
+    let privMem = null;
+    const inst = new WebAssembly.Instance(dMod.mod, host.makeImports(() => privMem));
+    privMem = inst.exports.memory;
+    const caps = host.detectCapabilities(inst);
+    assert.equal(caps.tier, "v2");
+
+    let stale = 0, cowFaults = 0, execFaults = 0, unmapFaults = 0;
+    host.withBound(inst, () => {
+      // Warm all 1024 scattered pages + alias
+      for (let i = 0; i < NP; i++) {
+        assert.equal(inst.exports.kwfex_mem1_preflight_write_span(BASE_VA + BigInt(i) * PAGE, 4096n), 0);
+      }
+      assert.equal(inst.exports.kwfex_mem1_preflight_write_span(ALIAS_VA, 4096n), 0);
+      querySpan(inst, BASE_VA, 4096, true);
+      querySpan(inst, ALIAS_VA, 4096, true);
+
+      // 256 deterministic scattered invalidate_range rounds
+      const ROUNDS = 256;
+      for (let r = 0; r < ROUNDS; r++) {
+        const idx = (r * 97 + 13) % NP;
+        const va = BASE_VA + BigInt(idx) * PAGE;
+        const pg = pages.get(va);
+        const orig = u8[Number(pg.off)];
+        const mode = r % 4; // 0=rw, 1=cowRo, 2=codeMarked, 3=unmapped
+        pg.mapped = (mode !== 3);
+        pg.cowRo = (mode === 1);
+        pg.codeMarked = (mode === 2);
+        host.invalidateRange(inst, va, 4096n);
+        host.resetStats();
+        const wrc = inst.exports.kwfex_mem1_preflight_write_span(va, 4096n);
+        if (mode === 1) { assert.equal(wrc, -5); cowFaults++; }
+        else if (mode === 2) {
+          assert.equal(wrc, -6);
+          assert.equal(host.getStats().writeSlices + host.getStats().preflightWrites, 0, "V2 CODE_FLAG 0 JS fallback");
+          execFaults++;
+        } else if (mode === 3) { assert.equal(wrc, -1); unmapFaults++; }
+        else { assert.equal(wrc, 0); }
+        if (u8[Number(pg.off)] !== orig) {
+          if (mode === 2) codeFlagDirectWriteViolations++;
+          throw new Error(`V2 r=${r} mutated byte!`);
+        }
+        // Check untouched alias page still intact
+        const qa = querySpan(inst, ALIAS_VA, 4096, false);
+        if (qa.got > 0 && u8[Number(qa.off)] !== 0xe7) stale++;
+        // Restore page so warm sweep below stays 100% mapped
+        pg.mapped = true; pg.cowRo = false; pg.codeMarked = false;
+        host.invalidateRange(inst, va, 4096n);
+        assert.equal(inst.exports.kwfex_mem1_preflight_write_span(va, 4096n), 0);
+      }
+      assert.equal(stale, 0);
+      assert.equal(codeFlagDirectWriteViolations, 0);
+
+      // Warm 5-trial bench over 1024 scattered-4K pages (0/0/0/0 JS calls, minTrialMs >= 2.0 ms)
+      host.resetStats();
+      const v2Iters = 100;
+      const v2Stats = measure5Trials(() => {
+        for (let i = 0; i < NP; i++) {
+          const q = querySpan(inst, BASE_VA + BigInt(i) * PAGE, 4096, true);
+          if (q.got !== 4096) throw new Error(`V2 warm miss i=${i} got=${q.got}`);
+        }
+      }, 2, 5, v2Iters);
+      const stW = host.getStats();
+      assert.equal(stW.readSlices + stW.writeSlices + stW.preflightReads + stW.preflightWrites, 0, "V2 warm 4 MiB scattered 0 JS calls");
+      stageV.v2_scattered_4mib_stress = {
+        pages: NP, rounds: ROUNDS, stale, cowFaults, execFaults, unmapFaults,
+        codeFlagViolations: codeFlagDirectWriteViolations, mutatedBytes: 0,
+        iters: v2Iters, medianMs: v2Stats.medianMs, minMs: v2Stats.minMs, maxMs: v2Stats.maxMs, totalJsCalls: 0,
+      };
+    });
+    stageVChecks++; pass();
+  }
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -3416,6 +3599,7 @@ const report = {
   stageSChecks,
   stageTChecks,
   stageUChecks,
+  stageVChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -3439,6 +3623,7 @@ const report = {
   stageS,
   stageT,
   stageU,
+  stageV,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -3446,7 +3631,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +

@@ -20,6 +20,34 @@ import {
 
 export { KWFEX_DTLB_BATCH_REFILL_PAGES, createDtlbBatchRefiller };
 
+export function detectDtlbCapabilities(inst) {
+  const ex = (inst && inst.exports) ? inst.exports : {};
+  const hasBindDtlbV1 = typeof ex.kwfex_mem1_bind_dtlb === "function";
+  const hasBindDtlbV2 = typeof ex.kwfex_mem1_bind_dtlb_v2 === "function";
+  const hasBindGenV1 = typeof ex.kwfex_mem1_bind_gen === "function";
+  const hasBindGenV2 = typeof ex.kwfex_mem1_bind_gen_v2 === "function";
+  const hasInvalidateRange = typeof ex.kwfex_mem1_dtlb_invalidate_range === "function";
+  const hasCacheReset = typeof ex.kwfex_mem1_cache_reset === "function";
+  const hasAsidInfo = typeof ex.kwfex_mem1_dtlb_get_asid_info === "function";
+  const hasVictimHits = typeof ex.kwfex_mem1_dtlb_get_victim_hits === "function";
+  const hasDtlbStats = typeof ex.kwfex_mem1_dtlb_get_stats === "function";
+  const hasQuerySpan = typeof ex.kwfex_mem1_dtlb_query_span === "function";
+  const tier = (hasBindDtlbV2 && hasInvalidateRange) ? "v2" : (hasBindDtlbV1 || hasBindDtlbV2) ? "v1" : "none";
+  return {
+    tier,
+    hasBindDtlbV1,
+    hasBindDtlbV2,
+    hasBindGenV1,
+    hasBindGenV2,
+    hasInvalidateRange,
+    hasCacheReset,
+    hasAsidInfo,
+    hasVictimHits,
+    hasDtlbStats,
+    hasQuerySpan,
+  };
+}
+
 export function createUnifiedDtlbHostV2({
   memory,
   tlbRBase,
@@ -189,6 +217,47 @@ export function createUnifiedDtlbHostV2({
     return 0;
   };
 
+  const readCounters = (inst, scratchPtr = 4200) => {
+    const caps = detectDtlbCapabilities(inst);
+    const ex = (inst && inst.exports) ? inst.exports : {};
+    const victimHits = caps.hasVictimHits ? Number(ex.kwfex_mem1_dtlb_get_victim_hits()) : null;
+    let asidInfo = null;
+    if (caps.hasAsidInfo && ex.memory && ex.memory.buffer) {
+      ex.kwfex_mem1_dtlb_get_asid_info(scratchPtr);
+      const dv = new DataView(ex.memory.buffer);
+      asidInfo = {
+        asidId: Number(dv.getBigUint64(scratchPtr, true)),
+        asidSwitches: Number(dv.getBigUint64(scratchPtr + 8, true)),
+        genInvalidations: Number(dv.getBigUint64(scratchPtr + 16, true)),
+        dirtyEpoch: Number(dv.getBigUint64(scratchPtr + 24, true)),
+      };
+    }
+    let dtlbStats = null;
+    if (caps.hasDtlbStats && ex.memory && ex.memory.buffer) {
+      ex.kwfex_mem1_dtlb_get_stats(scratchPtr);
+      const dv = new DataView(ex.memory.buffer);
+      dtlbStats = {
+        hits: Number(dv.getBigUint64(scratchPtr, true)),
+        coalescedPages: Number(dv.getBigUint64(scratchPtr + 8, true)),
+        misses: Number(dv.getBigUint64(scratchPtr + 16, true)),
+        codeFlagAborts: Number(dv.getBigUint64(scratchPtr + 24, true)),
+        unboundCalls: Number(dv.getBigUint64(scratchPtr + 32, true)),
+      };
+    }
+    return { tier: caps.tier, victimHits, asidInfo, dtlbStats };
+  };
+
+  const formatCounters = (inst, scratchPtr = 4200) => {
+    const c = readCounters(inst, scratchPtr);
+    return {
+      tier: c.tier,
+      victimHits: c.victimHits === null ? "n/a" : String(c.victimHits),
+      asidSwitches: c.asidInfo === null ? "n/a" : String(c.asidInfo.asidSwitches),
+      dirtyEpoch: c.asidInfo === null ? "n/a" : String(c.asidInfo.dirtyEpoch),
+      dtlbHits: c.dtlbStats === null ? "n/a" : String(c.dtlbStats.hits),
+    };
+  };
+
   const resetStats = () => {
     stats.readSlices = 0;
     stats.writeSlices = 0;
@@ -205,6 +274,9 @@ export function createUnifiedDtlbHostV2({
 
   return {
     refiller,
+    detectCapabilities: detectDtlbCapabilities,
+    readCounters,
+    formatCounters,
     makeImports,
     bind,
     unbind,
