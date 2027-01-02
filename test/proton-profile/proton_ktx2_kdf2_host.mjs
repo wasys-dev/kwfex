@@ -328,6 +328,13 @@ export function createProtonCoarseHost({
             if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return -1;
             if (ctx) { ctx.dv = getGuestDv(memory.buffer); ctx.bufLen = cachedGuestBuf.byteLength; }
           }
+          if ((n - 1) % PAGE_BYTES !== 0) {
+            const lastAddr = base + BigInt(n - 1);
+            if (!(ctx && lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbRBase, lastAddr & ~PAGE_MASK_BIG, false).hit)) {
+              kernel.kwfex_gva_load_u8_v1(cpu, lastAddr);
+              if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return -1;
+            }
+          }
           return 0;
         },
         preflight_write_span: (va, len) => {
@@ -349,6 +356,22 @@ export function createProtonCoarseHost({
               return st === 2 ? -6 : st === 5 ? -5 : -1;
             }
             if (ctx) { ctx.dv = getGuestDv(memory.buffer); ctx.bufLen = cachedGuestBuf.byteLength; }
+          }
+          if ((n - 1) % PAGE_BYTES !== 0) {
+            const lastAddr = base + BigInt(n - 1);
+            let lastOk = false;
+            if (ctx) {
+              const res = lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbWBase, lastAddr & ~PAGE_MASK_BIG, true);
+              if (res.faultCode === -6) { extraStats.codeFlagBlocked++; return -6; }
+              lastOk = res.hit;
+            }
+            if (!lastOk) {
+              const st = kernel.kwfex_gva_check_write_v1(cpu, lastAddr, 1) >>> 0;
+              if (st !== 0) {
+                if (st === 2) extraStats.codeFlagBlocked++;
+                return st === 2 ? -6 : st === 5 ? -5 : -1;
+              }
+            }
           }
           return 0;
         },
