@@ -324,8 +324,8 @@ export function createProtonCoarseHost({
     return instRef;
   }
 
-  function runBound(inst, ctx, fn) {
-    const bindDtlbV2 = typeof inst.exports.kwfex_mem1_bind_dtlb_v2 === "function"
+  function runBound(inst, ctx, fn, allowV2 = true) {
+    const bindDtlbV2 = (allowV2 && typeof inst.exports.kwfex_mem1_bind_dtlb_v2 === "function")
       ? inst.exports.kwfex_mem1_bind_dtlb_v2
       : null;
     const bindDtlb = typeof inst.exports.kwfex_mem1_bind_dtlb === "function"
@@ -448,7 +448,8 @@ export function createProtonCoarseHost({
               ex.kwfex_comp_reset_state();
               active = { kernel, cpu, ctx };
               try {
-                rc = runBound(inst, ctx, () => ex.kwfex_comp_kdf2_dispatch() | 0);
+                // Hold KDF2 on v1 bind_dtlb until #128 widens asid_id from uint32_t -> uint64_t (matches #122/#123/#126/#127).
+                rc = runBound(inst, ctx, () => ex.kwfex_comp_kdf2_dispatch() | 0, false);
               } finally {
                 active = null;
               }
