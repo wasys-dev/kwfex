@@ -188,6 +188,7 @@ struct kwfex_ab_queue_state {
     uint32_t dst_h;
     uint32_t dst_stride;
     uint64_t dst_bytes;
+    uint8_t  has_dst_read;
     struct kbt1_cmd_v1 cmds[KWFEX_AUTOBATCH_CAP];
 };
 
@@ -217,8 +218,30 @@ static uint64_t g_ab_gl_queued = 0;
 static uint64_t g_ab_gl_fallback = 0;
 static uint64_t g_ab_exec_errors = 0;
 static int g_ab_used = 0;
+static __thread uint8_t g_ab_used_tls = 0u;
+static __thread uint64_t g_ab_queued_cmds_tls = 0u;
+static __thread uint64_t g_ab_gl_queued_tls = 0u;
+
+static inline void ab_mark_used(void) {
+    if (__builtin_expect(!g_ab_used_tls, 0)) {
+        g_ab_used_tls = 1u;
+        __atomic_store_n(&g_ab_used, 1, __ATOMIC_RELEASE);
+    }
+}
+
+static inline void ab_sync_tls_counters(void) {
+    if (g_ab_queued_cmds_tls) {
+        __atomic_add_fetch(&g_ab_queued_cmds, g_ab_queued_cmds_tls, __ATOMIC_RELAXED);
+        g_ab_queued_cmds_tls = 0u;
+    }
+    if (g_ab_gl_queued_tls) {
+        __atomic_add_fetch(&g_ab_gl_queued, g_ab_gl_queued_tls, __ATOMIC_RELAXED);
+        g_ab_gl_queued_tls = 0u;
+    }
+}
 
 static void __attribute__((destructor)) kwfex_ab_dump_counters(void) {
+    ab_sync_tls_counters();
     if (__atomic_load_n(&g_ab_used, __ATOMIC_ACQUIRE) != 0) {
         fprintf(stderr,
                 "Z2_AUTOBATCH_GUEST_COUNTERS queued=%llu batches=%llu flushed=%llu "
@@ -258,7 +281,7 @@ static int ab_flush_internal(int is_barrier) {
     breq.dst_width = g_ab.dst_w;
     breq.dst_height = g_ab.dst_h;
     breq.dst_stride = g_ab.dst_stride;
-    breq.flags = 0u;
+    breq.flags = (g_ab.has_dst_read == 0u) ? KBT1_FLAG_SKIP_INIT_READ : 0u;
     breq.clip_x0 = 0;
     breq.clip_y0 = 0;
     breq.clip_x1 = (int32_t)g_ab.dst_w;
@@ -267,6 +290,7 @@ static int ab_flush_internal(int is_barrier) {
     g_ab.count = 0u;
     g_ab.dst_dib_va = 0ULL;
     g_ab.dst_bytes = 0ULL;
+    g_ab.has_dst_read = 0u;
 
     if (is_barrier) {
         __atomic_add_fetch(&g_ab_barrier_flushes, 1u, __ATOMIC_RELAXED);
@@ -284,6 +308,7 @@ static int ab_flush_internal(int is_barrier) {
     }
     __atomic_add_fetch(&g_ab_flushed_batches, 1u, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_ab_flushed_cmds, (uint64_t)n, __ATOMIC_RELAXED);
+    ab_sync_tls_counters();
     return 0;
 }
 
@@ -318,7 +343,7 @@ int kwfex_wine_autobatch_exec_v1(const void *batch_req_ptr, int32_t *status_out)
  */
 int kwfex_wine_autobatch_enqueue_v1(const void *req_ptr, int32_t *status_out) {
     const kwfex_dibdrv_prim_req_v1 *req = (const kwfex_dibdrv_prim_req_v1 *)req_ptr;
-    __atomic_store_n(&g_ab_used, 1, __ATOMIC_RELEASE);
+    ab_mark_used();
     if (status_out) *status_out = KWFEX_DIB_ST_FALLBACK;
 
     if (!req || req->magic != KWFEX_DIBDRV_PRIM_MAGIC || req->version != KWFEX_DIBDRV_PRIM_VERSION ||
@@ -361,6 +386,54 @@ int kwfex_wine_autobatch_enqueue_v1(const void *req_ptr, int32_t *status_out) {
             kwfex_wine_autobatch_flush_v1();
             __atomic_add_fetch(&g_ab_ineligible_fb, 1u, __ATOMIC_RELAXED);
             return 1;
+        }
+        if (req->num_rects == 1u) {
+            const struct kwfex_ab_rect_i32 r = rects[0];
+            if (r.right <= r.left || r.bottom <= r.top ||
+                r.left < 0 || r.top < 0 || r.right > dst->width || r.bottom > dst->height) {
+                kwfex_wine_autobatch_flush_v1();
+                __atomic_add_fetch(&g_ab_ineligible_fb, 1u, __ATOMIC_RELAXED);
+                return 1;
+            }
+            if (g_ab.count > 0u) {
+                if (dst->bits_va != g_ab.dst_dib_va ||
+                    (uint32_t)dst->width != g_ab.dst_w ||
+                    (uint32_t)dst->height != g_ab.dst_h ||
+                    (uint32_t)dst->stride != g_ab.dst_stride) {
+                    __atomic_add_fetch(&g_ab_dst_switch_flushes, 1u, __ATOMIC_RELAXED);
+                    ab_flush_internal(0);
+                } else if (g_ab.count + 1u > KWFEX_AUTOBATCH_CAP) {
+                    __atomic_add_fetch(&g_ab_overflow_flushes, 1u, __ATOMIC_RELAXED);
+                    ab_flush_internal(0);
+                }
+            }
+            if (g_ab.count == 0u) {
+                g_ab.dst_dib_va = dst->bits_va;
+                g_ab.dst_w = (uint32_t)dst->width;
+                g_ab.dst_h = (uint32_t)dst->height;
+                g_ab.dst_stride = (uint32_t)dst->stride;
+                g_ab.dst_bytes = dst_bytes;
+            }
+            struct kbt1_cmd_v1 *c = &g_ab.cmds[g_ab.count++];
+            c->op = KBT1_CMD_SOLID_RECT;
+            c->flags = 0u;
+            c->dst_x = r.left;
+            c->dst_y = r.top;
+            c->width = (uint32_t)(r.right - r.left);
+            c->height = (uint32_t)(r.bottom - r.top);
+            /* Win32 BI_RGB solid_rects_32 writes xor directly (alpha byte 0x00). */
+            c->color_argb = req->xor_mask;
+            c->src_fmt = 0u;
+            c->src_va = 0ULL;
+            c->src_stride = 0u;
+            c->src_x = 0u;
+            c->src_y = 0u;
+            c->reserved0 = 0u;
+            c->src_atlas_w = 0u;
+            c->src_atlas_h = 0u;
+            g_ab_queued_cmds_tls++;
+            if (status_out) *status_out = KWFEX_DIB_ST_OK;
+            return 0;
         }
         for (uint32_t i = 0u; i < req->num_rects; ++i) {
             const struct kwfex_ab_rect_i32 r = rects[i];
@@ -520,9 +593,12 @@ int kwfex_wine_autobatch_enqueue_v1(const void *req_ptr, int32_t *status_out) {
         g_ab.dst_stride = (uint32_t)dst->stride;
         g_ab.dst_bytes = dst_bytes;
     }
+    if (is_self_scroll || req->op == KWFEX_DIB_OP_BLEND_RECTS) {
+        g_ab.has_dst_read = 1u;
+    }
     memcpy(&g_ab.cmds[g_ab.count], staged, (size_t)staged_n * sizeof(struct kbt1_cmd_v1));
     g_ab.count += staged_n;
-    __atomic_add_fetch(&g_ab_queued_cmds, (uint64_t)staged_n, __ATOMIC_RELAXED);
+    g_ab_queued_cmds_tls += (uint64_t)staged_n;
 
     if (status_out) *status_out = KWFEX_DIB_ST_OK;
     return 0;
@@ -535,7 +611,7 @@ int kwfex_wine_autobatch_transparent_blt_v1(
     const void *src_bits, int src_w, int src_h, int src_stride,
     int dst_x, int dst_y, int src_x, int src_y, int w, int h,
     unsigned int key_argb) {
-    __atomic_store_n(&g_ab_used, 1, __ATOMIC_RELEASE);
+    ab_mark_used();
     if (dst_is_dib) {
         kwfex_wine_autobatch_flush_v1();
         __atomic_add_fetch(&g_ab_dibsection_skipped, 1u, __ATOMIC_RELAXED);
@@ -596,6 +672,7 @@ int kwfex_wine_autobatch_transparent_blt_v1(
     struct kbt1_cmd_v1 *c = &g_ab.cmds[g_ab.count++];
     memset(c, 0, sizeof(*c));
     c->op = KBT1_CMD_TRANSPARENT_BLT;
+    g_ab.has_dst_read = 1u;
     c->dst_x = dst_x;
     c->dst_y = dst_y;
     c->width = (uint32_t)w;
@@ -608,7 +685,7 @@ int kwfex_wine_autobatch_transparent_blt_v1(
     c->src_y = (uint32_t)src_y;
     c->src_atlas_w = (uint32_t)src_w;
     c->src_atlas_h = (uint32_t)src_h;
-    __atomic_add_fetch(&g_ab_queued_cmds, 1u, __ATOMIC_RELAXED);
+    g_ab_queued_cmds_tls++;
     __atomic_add_fetch(&g_ab_tb_queued, 1u, __ATOMIC_RELAXED);
     return 0;
 }
@@ -621,7 +698,7 @@ int kwfex_wine_autobatch_stretch_blt_v1(
     const void *src_bits, int src_w, int src_h, int src_stride,
     int dst_x, int dst_y, int dst_rw, int dst_rh,
     int src_x, int src_y, int src_rw, int src_rh) {
-    __atomic_store_n(&g_ab_used, 1, __ATOMIC_RELEASE);
+    ab_mark_used();
     if (dst_is_dib) {
         kwfex_wine_autobatch_flush_v1();
         __atomic_add_fetch(&g_ab_dibsection_skipped, 1u, __ATOMIC_RELAXED);
@@ -682,6 +759,7 @@ int kwfex_wine_autobatch_stretch_blt_v1(
     struct kbt1_cmd_v1 *c = &g_ab.cmds[g_ab.count++];
     memset(c, 0, sizeof(*c));
     c->op = KBT1_CMD_STRETCH_RECT;
+    g_ab.has_dst_read = 1u;
     c->flags = KBT1_STRETCH_WINE_EXACT;
     c->dst_x = dst_x;
     c->dst_y = dst_y;
@@ -695,7 +773,7 @@ int kwfex_wine_autobatch_stretch_blt_v1(
     c->src_y = (uint32_t)src_y;
     c->src_atlas_w = (uint32_t)src_w;
     c->src_atlas_h = (uint32_t)src_h;
-    __atomic_add_fetch(&g_ab_queued_cmds, 1u, __ATOMIC_RELAXED);
+    g_ab_queued_cmds_tls++;
     __atomic_add_fetch(&g_ab_sb_queued, 1u, __ATOMIC_RELAXED);
     return 0;
 }
@@ -709,7 +787,7 @@ int kwfex_wine_autobatch_glyph_lcd_v1(
     const void *dst_bits, int dst_w, int dst_h, int dst_stride, int dst_is_dib,
     const void *glyph_bits, int glyph_stride, int ox, int oy,
     int dst_x, int dst_y, int w, int h, unsigned int text_pixel) {
-    __atomic_store_n(&g_ab_used, 1, __ATOMIC_RELEASE);
+    ab_mark_used();
     if (dst_is_dib) {
         kwfex_wine_autobatch_flush_v1();
         __atomic_add_fetch(&g_ab_dibsection_skipped, 1u, __ATOMIC_RELAXED);
@@ -781,8 +859,8 @@ int kwfex_wine_autobatch_glyph_lcd_v1(
         g_ab.dst_bytes = dst_bytes;
     }
     struct kbt1_cmd_v1 *c = &g_ab.cmds[g_ab.count++];
-    memset(c, 0, sizeof(*c));
     c->op = KBT1_CMD_GLYPH_SUBPIXEL_LCD;
+    g_ab.has_dst_read = 1u;
     c->flags = KBT1_GLYPH_ZERO_DST_ALPHA; /* Wine 11.0 draw_subpixel_glyph_8888 clears byte 3 (0x00RRGGBB) */
     c->dst_x = dst_x;
     c->dst_y = dst_y;
@@ -794,10 +872,11 @@ int kwfex_wine_autobatch_glyph_lcd_v1(
     c->src_stride = row_bytes;
     c->src_x = 0u;
     c->src_y = 0u;
+    c->reserved0 = 0u;
     c->src_atlas_w = (uint32_t)w;
     c->src_atlas_h = (uint32_t)h;
-    __atomic_add_fetch(&g_ab_queued_cmds, 1u, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&g_ab_gl_queued, 1u, __ATOMIC_RELAXED);
+    g_ab_queued_cmds_tls++;
+    g_ab_gl_queued_tls++;
     return 0;
 }
 
@@ -812,7 +891,7 @@ int kwfex_wine_autobatch_glyph_aa16_v1(
     const void *glyph_bits, int glyph_stride, int ox, int oy,
     int dst_x, int dst_y, int w, int h, unsigned int text_pixel,
     const void *ranges_17) {
-    __atomic_store_n(&g_ab_used, 1, __ATOMIC_RELEASE);
+    ab_mark_used();
     if (dst_is_dib) {
         kwfex_wine_autobatch_flush_v1();
         __atomic_add_fetch(&g_ab_dibsection_skipped, 1u, __ATOMIC_RELAXED);
@@ -915,8 +994,8 @@ int kwfex_wine_autobatch_glyph_aa16_v1(
         g_ab.dst_bytes = dst_bytes;
     }
     struct kbt1_cmd_v1 *c = &g_ab.cmds[g_ab.count++];
-    memset(c, 0, sizeof(*c));
     c->op = KBT1_CMD_GLYPH_ALPHA8;
+    g_ab.has_dst_read = 1u;
     c->flags = reuse_ranges ? (KBT1_GLYPH_WINE_AA16 | KBT1_GLYPH_REUSE_LAST_RANGES) : KBT1_GLYPH_WINE_AA16;
     c->dst_x = dst_x;
     c->dst_y = dst_y;
@@ -928,9 +1007,10 @@ int kwfex_wine_autobatch_glyph_aa16_v1(
     c->src_stride = row_bytes;
     c->src_x = 0u;
     c->src_y = 0u;
+    c->reserved0 = 0u;
     c->src_atlas_w = (uint32_t)w;
     c->src_atlas_h = (uint32_t)h;
-    __atomic_add_fetch(&g_ab_queued_cmds, 1u, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&g_ab_gl_queued, 1u, __ATOMIC_RELAXED);
+    g_ab_queued_cmds_tls++;
+    g_ab_gl_queued_tls++;
     return 0;
 }
