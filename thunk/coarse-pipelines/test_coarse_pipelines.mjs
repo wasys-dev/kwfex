@@ -3549,6 +3549,8 @@ if (kbtMem1WasmPath) {
         "KBT1_MEM1 ui256 aa16 simd 0/0/0/0 ok");
       const uiSmSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
       ok(uiSmSha === uiScSha, `KBT1_MEM1 ui256 aa16 SHA mismatch ${uiSmSha.slice(0, 12)} != ${uiScSha.slice(0, 12)}`);
+      const uiH0 = scatApi.kbt1_mem1_aa16_cache_hits();
+      const uiM0 = scatApi.kbt1_mem1_aa16_cache_misses();
       const UI_ITERS = 16;
       const uiScS = [], uiSmS = [];
       for (let r = 0; r < 5; r++) {
@@ -3559,10 +3561,63 @@ if (kbtMem1WasmPath) {
         for (let k = 0; k < UI_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
         uiSmS.push(performance.now() - t1);
       }
+      const uiHits = scatApi.kbt1_mem1_aa16_cache_hits() - uiH0;
+      const uiMisses = scatApi.kbt1_mem1_aa16_cache_misses() - uiM0;
       const uiScM = median(uiScS), uiSmM = median(uiSmS);
       const uiMinTrial = Math.min(...uiScS, ...uiSmS);
       scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
-      console.log(`PASS [KBT1_MEM1_NUKLEAR_UI256_AA16] cmds=256x${UI_ITERS} warm=0r/0w/0pf sha=${uiSmSha.slice(0, 12)} scalar_ms=${uiScM.toFixed(3)}[${Math.min(...uiScS).toFixed(3)}..${Math.max(...uiScS).toFixed(3)}] simd_ms=${uiSmM.toFixed(3)}[${Math.min(...uiSmS).toFixed(3)}..${Math.max(...uiSmS).toFixed(3)}] minTrialMs=${uiMinTrial.toFixed(3)} simd_vs_scalar=${(uiScM / Math.max(0.001, uiSmM)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+      console.log(`PASS [KBT1_MEM1_NUKLEAR_UI256_AA16] cmds=256x${UI_ITERS} warm=0r/0w/0pf sha=${uiSmSha.slice(0, 12)} cache=${uiHits}h/${uiMisses}m scalar_ms=${uiScM.toFixed(3)}[${Math.min(...uiScS).toFixed(3)}..${Math.max(...uiScS).toFixed(3)}] simd_ms=${uiSmM.toFixed(3)}[${Math.min(...uiSmS).toFixed(3)}..${Math.max(...uiSmS).toFixed(3)}] minTrialMs=${uiMinTrial.toFixed(3)} simd_vs_scalar=${(uiScM / Math.max(0.001, uiSmM)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+      /* Stage T: Mixed multi-color + same-color interleaved AA16 reciprocal cache test */
+      const aa16SrcB = Buffer.alloc(128 + GL_W * GL_H);
+      const colA = 0xd8ffeeaa, colB = 0xe84488cc;
+      const trB = (colB >>> 16) & 0xff, tgB = (colB >>> 8) & 0xff, tbB = colB & 0xff;
+      for (let i = 0; i < 17; i++) {
+        aa16SrcB[i * 6 + 0] = Math.floor((trB * (16 - i)) / 16);
+        aa16SrcB[i * 6 + 1] = trB + Math.floor(((255 - trB) * (16 - i)) / 16);
+        aa16SrcB[i * 6 + 2] = Math.floor((tgB * (16 - i)) / 16);
+        aa16SrcB[i * 6 + 3] = tgB + Math.floor(((255 - tgB) * (16 - i)) / 16);
+        aa16SrcB[i * 6 + 4] = Math.floor((tbB * (16 - i)) / 16);
+        aa16SrcB[i * 6 + 5] = tbB + Math.floor(((255 - tbB) * (16 - i)) / 16);
+      }
+      aa16Src.copy(aa16SrcB, 128, 128);
+      const GL_A8_B_VA = GL_A8_VA + 2048n;
+      scatHost.writeBytes(GL_A8_B_VA, aa16SrcB);
+      /* Sequence: [A, A, B, A, A] -> starting from A warm: 3 hits, 2 misses! */
+      const mcCmds = Buffer.alloc(5 * 64);
+      const mcSeq = [[colA, GL_A8_VA, 10], [colA, GL_A8_VA, 70], [colB, GL_A8_B_VA, 130], [colA, GL_A8_VA, 190], [colA, GL_A8_VA, 250]];
+      for (let i = 0; i < 5; i++) {
+        const o = i * 64;
+        mcCmds.writeUInt32LE(11, o + 0); mcCmds.writeUInt32LE(2, o + 4);
+        mcCmds.writeInt32LE(mcSeq[i][2], o + 8); mcCmds.writeInt32LE(16, o + 12);
+        mcCmds.writeUInt32LE(GL_W, o + 16); mcCmds.writeUInt32LE(GL_H, o + 20);
+        mcCmds.writeUInt32LE(mcSeq[i][0] >>> 0, o + 24); mcCmds.writeUInt32LE(0, o + 28);
+        mcCmds.writeBigUInt64LE(mcSeq[i][1], o + 32); mcCmds.writeUInt32LE(GL_W, o + 40);
+        mcCmds.writeUInt32LE(GL_W, o + 56); mcCmds.writeUInt32LE(GL_H, o + 60);
+      }
+      const mcReq = Buffer.from(buildKbtReq(5, SCAT_CMDS));
+      mcReq.writeBigUInt64LE(SCAT_DST, 24);
+      scatHost.writeBytes(SCAT_CMDS, mcCmds);
+      scatHost.writeBytes(SCAT_REQ, mcReq);
+      scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      ok(scatApi.kbt1_exec_batch_mem1_scalar(SCAT_REQ) === 0, "AA16 cache scalar ok");
+      const mcScSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+      const mcH0 = scatApi.kbt1_mem1_aa16_cache_hits();
+      const mcM0 = scatApi.kbt1_mem1_aa16_cache_misses();
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      scatHost.resetCounters();
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+         scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+         scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+        "AA16 cache simd 0/0/0/0 ok");
+      const mcSmSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+      const mcHits = scatApi.kbt1_mem1_aa16_cache_hits() - mcH0;
+      const mcMisses = scatApi.kbt1_mem1_aa16_cache_misses() - mcM0;
+      ok(mcSmSha === mcScSha && mcHits === 3 && mcMisses === 2,
+        `AA16 cache mismatch sha=${mcSmSha === mcScSha} h=${mcHits} m=${mcMisses}`);
+      scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+      console.log(`PASS [KBT1_MEM1_AA16_RECIP_CACHE] seq=AABAA hits=${mcHits} misses=${mcMisses} ui_cache=${uiHits}h/${uiMisses}m warm=0r/0w/0pf sha=${mcSmSha.slice(0, 12)} parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
     }
 
     /* Stage M: KBT1_CMD_PAT_BLT (op=13) — 8x8 color tile (with phase offset + RGBA->BGRA),

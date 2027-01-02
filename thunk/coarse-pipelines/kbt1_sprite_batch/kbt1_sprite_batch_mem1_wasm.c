@@ -1159,9 +1159,45 @@ struct kbt1_wine_aa16_lut_v1 {
   uint32_t k_lo[17][3];
 };
 static struct kbt1_wine_aa16_lut_v1 g_aa16_lut;
+static uint32_t g_aa16_cached_valid = 0u;
+static uint32_t g_aa16_cached_color = 0u;
+static uint8_t  g_aa16_cached_ranges[sizeof(g_aa16_ranges)] __attribute__((aligned(8)));
+static uint32_t g_aa16_cache_hits = 0u;
+static uint32_t g_aa16_cache_misses = 0u;
 static uint32_t g_pat_tile[8][8];
 
+typedef uint64_t __attribute__((__aligned__(1))) kbt1_u64_ua;
+typedef uint32_t __attribute__((__aligned__(1))) kbt1_u32_ua;
+typedef uint16_t __attribute__((__aligned__(1))) kbt1_u16_ua;
+
+static inline int aa16_ranges_eq_102(const uint8_t *a, const uint8_t *b) {
+  for (uint32_t i = 0u; i < 96u; i += 8u) {
+    if (*(const kbt1_u64_ua *)(a + i) != *(const kbt1_u64_ua *)(b + i)) return 0;
+  }
+  if (*(const kbt1_u32_ua *)(a + 96u) != *(const kbt1_u32_ua *)(b + 96u)) return 0;
+  return *(const kbt1_u16_ua *)(a + 100u) == *(const kbt1_u16_ua *)(b + 100u);
+}
+
+static inline void aa16_ranges_copy_102(uint8_t *dst, const uint8_t *src) {
+  for (uint32_t i = 0u; i < 96u; i += 8u) {
+    *(kbt1_u64_ua *)(dst + i) = *(const kbt1_u64_ua *)(src + i);
+  }
+  *(kbt1_u32_ua *)(dst + 96u) = *(const kbt1_u32_ua *)(src + 96u);
+  *(kbt1_u16_ua *)(dst + 100u) = *(const kbt1_u16_ua *)(src + 100u);
+}
+
+uint32_t kbt1_mem1_aa16_cache_hits(void) { return g_aa16_cache_hits; }
+uint32_t kbt1_mem1_aa16_cache_misses(void) { return g_aa16_cache_misses; }
+
 static inline void prepare_aa16_lut(uint32_t text_argb) {
+  /* Exact (color_argb, ranges[102 B]) cache — zero hash collision risk! */
+  if (g_aa16_cached_valid &&
+      text_argb == g_aa16_cached_color &&
+      aa16_ranges_eq_102((const uint8_t *)g_aa16_ranges, g_aa16_cached_ranges)) {
+    g_aa16_cache_hits++;
+    return;
+  }
+  g_aa16_cache_misses++;
   const uint32_t tr = (text_argb >> 16u) & 0xffu;
   const uint32_t tg = (text_argb >> 8u) & 0xffu;
   const uint32_t tb = text_argb & 0xffu;
@@ -1190,6 +1226,9 @@ static inline void prepare_aa16_lut(uint32_t text_argb) {
     }
   }
   g_aa16_lut.valid = ok;
+  g_aa16_cached_color = text_argb;
+  aa16_ranges_copy_102(g_aa16_cached_ranges, (const uint8_t *)g_aa16_ranges);
+  g_aa16_cached_valid = 1u;
 }
 
 static inline uint32_t wine_aa_color(uint32_t dst, uint32_t text, uint32_t min_c, uint32_t max_c) {
