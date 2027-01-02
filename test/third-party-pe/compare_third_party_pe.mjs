@@ -139,8 +139,16 @@ for (const wk of workloadKeys) {
         ? Number(sobj.hostPageSliceCalls)
         : null;
     const inlineHits = sobj && sobj.inlineDtlbHits !== undefined && sobj.inlineDtlbHits !== null ? Number(sobj.inlineDtlbHits) : null;
-    const abGlyphQueued = ab && ab.ab_glyph_queued !== undefined ? Number(ab.ab_glyph_queued) : null;
-    const abGlyphFallback = ab && ab.ab_glyph_fallback !== undefined ? Number(ab.ab_glyph_fallback) : null;
+    const abGlyphQueued = ab && ab.gl_queued !== undefined
+      ? Number(ab.gl_queued)
+      : ab && ab.ab_glyph_queued !== undefined
+        ? Number(ab.ab_glyph_queued)
+        : null;
+    const abGlyphFallback = ab && ab.gl_fallback !== undefined
+      ? Number(ab.gl_fallback)
+      : ab && ab.ab_glyph_fallback !== undefined
+        ? Number(ab.ab_glyph_fallback)
+        : null;
     const ddbOk = sha === baseSha;
 
     const abExtraObj = ab
