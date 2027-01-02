@@ -201,15 +201,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53279118839'
-          name: kwfex-llvm-auto-mem1-simd-05eb16219845bfb8ea2a434d76a6c90c80bc7cc7
+          run-id: '53281081909'
+          name: kwfex-llvm-auto-mem1-simd-1461199a4027fe24109d53c48077002978d952b2
           path: inputs/llvm-mem1
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53279614921'
-          name: kwfex-ktx2-mem1-91a85ce44e990a8c85cf646ea99536c816d93c7e
+          run-id: '53281184763'
+          name: kwfex-ktx2-mem1-c762276c247ca56aa5f3413e8f02c83b96bdd7a2
           path: inputs/ktx2-mem1
 
       - uses: actions/download-artifact@v4

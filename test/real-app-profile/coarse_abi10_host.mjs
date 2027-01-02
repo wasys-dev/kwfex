@@ -32,7 +32,8 @@ const DTLB_MASK_BIG = 16383n;
 const INVALID_TAG = 0xffffffffffffffffn;
 const CODE_FLAG = 1n << 63n;
 const MAX_STAGE_BYTES = 4096;
-const MAX_DIRECT_SLICE_BYTES = 65536;
+const MAX_DIRECT_SLICE_BYTES = 131072;
+const MAX_BATCH_REFILL_BYTES = 32 * PAGE_BYTES;
 
 function u64(v) {
   return BigInt.asUintN(64, typeof v === "bigint" ? v : BigInt(v));
@@ -176,6 +177,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
     hostPageSliceReadCalls: 0,
     hostPageSliceWriteCalls: 0,
     hostPreflightCalls: 0,
+    dtlbRefillBatchPages: 32,
     kdf2TrapHits: 0,
   };
 
@@ -230,9 +232,17 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
             if (ctx) {
               let res = resolveDirectSlice(ctx, va, nMax, false);
               if (!res.hit) {
-                // Cold miss: probe 1 byte to populate DTLB, then retry direct lookup once.
-                readU8(va);
+                // Cold miss: populate up to 32 contiguous pages, then retry direct lookup once.
+                const srcVa = u64(va);
+                readU8(srcVa);
                 if ((kernel.kwfex_gva_last_status_v1() >>> 0) === 0) {
+                  if (active.isMem1) {
+                    const refillEnd = srcVa + BigInt(Math.min(nMax, MAX_BATCH_REFILL_BYTES));
+                    for (let nextVa = (srcVa & ~PAGE_MASK_BIG) + PAGE_BYTES_BIG; nextVa < refillEnd; nextVa += PAGE_BYTES_BIG) {
+                      readU8(nextVa);
+                      if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) break;
+                    }
+                  }
                   res = resolveDirectSlice(ctx, va, nMax, false);
                 }
               }
@@ -282,6 +292,12 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
                 if (cst !== 0) {
                   sliceStats.misses++;
                   return cst === 2 ? -6 : cst === 5 ? -5 : -1;
+                }
+                const refillEnd = dstVa + BigInt(Math.min(nMax, MAX_BATCH_REFILL_BYTES));
+                for (let nextVa = (dstVa & ~PAGE_MASK_BIG) + PAGE_BYTES_BIG; nextVa < refillEnd; nextVa += PAGE_BYTES_BIG) {
+                  const rem = Number(refillEnd - nextVa);
+                  const nst = kernel.kwfex_gva_check_write_v1(cpu, nextVa, Math.min(rem, PAGE_BYTES)) >>> 0;
+                  if (nst !== 0) break;
                 }
                 res = resolveDirectSlice(ctx, dstVa, nMax, true);
               }
