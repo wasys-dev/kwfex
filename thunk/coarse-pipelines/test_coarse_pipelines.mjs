@@ -1379,10 +1379,22 @@ if (kadMem1WasmPath) {
       ok(afInst.exports.kad1_decode_asset_to_dib(KA_REQ) === 0, `KAD1_MEM1 RGB24 PNG w=${w} ok`);
       const gotBgra = Buffer.from(afHost.readBytes(KA_DIB, w * h * 4));
       ok(gotBgra.equals(expBgra), `KAD1_MEM1 RGB24 PNG w=${w} exact got=${gotBgra.subarray(0, 20).toString("hex")} exp=${expBgra.subarray(0, 20).toString("hex")}`);
+      if (w === 19) {
+        const expRgba = Buffer.alloc(w * h * 4);
+        for (let i = 0; i < w * h; i++) {
+          expRgba[i * 4 + 0] = rgb[i * 3 + 0]; expRgba[i * 4 + 1] = rgb[i * 3 + 1];
+          expRgba[i * 4 + 2] = rgb[i * 3 + 2]; expRgba[i * 4 + 3] = 255;
+        }
+        req.writeUInt32LE(1, 12); /* KAD1_FMT_RGBA */
+        afHost.writeBytes(KA_REQ, req);
+        afHost.writeBytes(KA_DIB, Buffer.alloc(w * h * 4, 0xa5));
+        ok(afInst.exports.kad1_decode_asset_to_dib(KA_REQ) === 0, "KAD1_MEM1 RGB24 PNG w=19 RGBA ok");
+        ok(Buffer.from(afHost.readBytes(KA_DIB, w * h * 4)).equals(expRgba), "KAD1_MEM1 RGB24 PNG w=19 RGBA exact");
+      }
     }
     afHost.writeBytes(KA_SRC, pngBytes);
     afHost.writeBytes(KA_DIB, kadBg);
-    console.log(`PASS [KAD1_MEM1_RGB24_PNG_EXACT] widths=${widths.join(",")} h=${h} fmt=BGRA parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+    console.log(`PASS [KAD1_MEM1_RGB24_PNG_EXACT] widths=${widths.join(",")} h=${h} fmt=BGRA+RGBA parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
   /* Adversarial 16384-entry C2 ABI 10 Inline DTLB test on KAD1_MEM1 (kab16_shared + KAZ1 zlib) */

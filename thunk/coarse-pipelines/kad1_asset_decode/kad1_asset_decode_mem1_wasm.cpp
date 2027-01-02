@@ -873,8 +873,28 @@ static int32_t execute_one_validated_mem1(
         /* Fragmented 4 KiB PFN split-row fallback via private g_row_buf. */
         if (do_blend) {
           if ((rc = g_read_all(dst_row_va, g_row_buf, copy_bytes)) != 0) return rc;
+          uint32_t i = 0u;
+#ifdef __wasm_simd128__
+          const int swap_bgra = (req->dst_fmt == KAD1_FMT_BGRA);
+          for (; i + 4u <= copy_w; i += 4u) {
+            v128_t sv = wasm_v128_load(srow + i * 4u);
+            const v128_t ab = wasm_v128_and(sv, a_byte_mask);
+            if (!wasm_v128_any_true(ab)) continue;
+            if (swap_bgra) {
+              sv = wasm_i8x16_shuffle(sv, sv, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+            }
+            if (wasm_i32x4_all_true(wasm_i32x4_eq(ab, a_byte_mask))) {
+              wasm_v128_store(g_row_buf + i * 4u, sv);
+              continue;
+            }
+            const v128_t dv = wasm_v128_load(g_row_buf + i * 4u);
+            const v128_t lo = blend_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), wasm_u16x8_extend_low_u8x16(sv), v255, a_mask);
+            const v128_t hi = blend_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), wasm_u16x8_extend_high_u8x16(sv), v255, a_mask);
+            wasm_v128_store(g_row_buf + i * 4u, wasm_u8x16_narrow_i16x8(lo, hi));
+          }
+#endif
           uint32_t *dw = reinterpret_cast<uint32_t *>(g_row_buf);
-          for (uint32_t i = 0u; i < copy_w; ++i) dw[i] = blend_rgba_px_u32(dw[i], srow + i * 4u, req->dst_fmt);
+          for (; i < copy_w; ++i) dw[i] = blend_rgba_px_u32(dw[i], srow + i * 4u, req->dst_fmt);
           if ((rc = g_write_all(dst_row_va, g_row_buf, copy_bytes)) != 0) return rc;
         } else if (req->dst_fmt == KAD1_FMT_RGBA) {
           if ((rc = g_write_all(dst_row_va, srow, copy_bytes)) != 0) return rc;
