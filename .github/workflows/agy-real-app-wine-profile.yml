@@ -216,8 +216,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53289469615'
-          name: kwfex-ktx2-mem1-49d59be5c3fc11b974294e585d215c8c6822c637
+          run-id: '53292591460'
+          name: kwfex-ktx2-mem1-ed732ad58a17e953b490dd60f17f76f9e6346ab0
           path: inputs/ktx2-mem1
 
       - uses: actions/download-artifact@v4
@@ -458,7 +458,7 @@ jobs:
     timeout-minutes: 35
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      KTX2_REF: c85622fd3c6a54819a3154ec9f5c5e9271b22830
+      KTX2_REF: be9b291f9dcce443186b578656e1b1aced0d2795
       KDF2_REF: 4a12e5aacf4ae736a3fd8268517fdc06b84cf155
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -506,8 +506,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53289469615'
-          name: kwfex-ktx2-mem1-49d59be5c3fc11b974294e585d215c8c6822c637
+          run-id: '53292591460'
+          name: kwfex-ktx2-mem1-ed732ad58a17e953b490dd60f17f76f9e6346ab0
           path: inputs/ktx2-mem1
 
       - uses: actions/download-artifact@v4
