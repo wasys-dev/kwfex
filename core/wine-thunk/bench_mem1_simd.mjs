@@ -1580,6 +1580,139 @@ const multiBppBench = {};
   );
 }
 
+// Game-realistic padded-stride sub-rect tests (32x32 & 64x64 onto 512x256 dst_stride=2048 scattered 4K)
+// + 8-direction self-overlap Bulk2D copy_32 + CODE_FLAG/COW_RO zero-mutation + O(1) bind_gen test!
+const subrectBench = {};
+{
+  const FB_W = 512, FB_H = 256, FB_ST = FB_W * 4, FB_LEN = FB_ST * FB_H; // 512 KiB = 128 scattered 4K PFNs
+  const SR_DST = 0x00007fff6c000000n; // idx 0..127
+  const SR_SRC = 0x000055556c400000n; // idx 1024..1151
+  const SR_RC  = 0x000055556c800000n; // idx 2048
+  const SR_GEN = 0x000055556c900000n; // 8B-aligned mem0 gen word (well clear of DTLB tables!)
+  const assertZeroS = (s, lbl) => {
+    assert.equal(s.readSlices, 0, `${lbl}: readSlices=${s.readSlices}`);
+    assert.equal(s.writeSlices, 0, `${lbl}: writeSlices=${s.writeSlices}`);
+    assert.equal(s.preflightReads, 0, `${lbl}: preflightReads=${s.preflightReads}`);
+    assert.equal(s.preflightWrites, 0, `${lbl}: preflightWrites=${s.preflightWrites}`);
+  };
+  const arms = [["il1", hostB, exB]];
+  if (hostB2 && exB2) arms.push(["il2", hostB2, exB2]);
+
+  for (const [armName, h, ex] of arms) {
+    assert.equal(typeof ex.kwfex_mem1_bind_gen, "function", `${armName}: missing kwfex_mem1_bind_gen`);
+    assert.equal(typeof ex.kwfex_mem1_bulk_rect_copy_v1, "function", `${armName}: missing bulk_rect_copy_v1`);
+    const tlb = h.allocDtlbTables();
+    ex.kwfex_mem1_bind_dtlb(tlb.tlbRBase, tlb.tlbWBase, tlb.guestMemBytes);
+    h.mapFragmented(SR_DST, FB_LEN);
+    h.mapFragmented(SR_SRC, FB_LEN);
+    h.mapContig(SR_RC, 4096);
+    h.mapContig(SR_GEN, 4096);
+
+    const fbInit = makePattern(FB_LEN, 0x1234abcd);
+    const fbSrc  = makePattern(FB_LEN, 0xabcd1234);
+    const runSub = (req, rcBytes) => {
+      h.writeBytes(SR_RC, rcBytes);
+      const dv = new DataView(ex.memory.buffer);
+      new Uint8Array(ex.memory.buffer).set(req, 4096);
+      dv.setInt32(4304, 0x7fffffff, true);
+      const ret = ex.kwfex_mem1_dispatch_v1(4096n, 4304n) | 0;
+      return ret === 0 ? 0 : dv.getInt32(4304, true) | 0;
+    };
+
+    // 1. O(1) kwfex_mem1_bind_gen (mode=1 mem0, mode=2 mem1, mode=0 off)
+    const genOffMem0 = h.getOffset(SR_GEN);
+    const genDv0 = new DataView(h.memory.buffer);
+    genDv0.setBigUint64(Number(genOffMem0), 10n, true);
+    ex.kwfex_mem1_bind_gen(genOffMem0, 1);
+    const g0 = Number(ex.kwfex_mem1_dtlb_get_gen_invalidations());
+    h.writeBytes(SR_DST, fbInit); h.writeBytes(SR_SRC, fbSrc);
+    const q32Cp = encodeKpf1({ op: 2, numRects: 1, dstVa: SR_DST, srcVa: SR_SRC, rectsVa: SR_RC, w: FB_W, h: FB_H, stride: FB_ST, rop2: 13 });
+    const rc64 = encodeRects([[16, 16, 80, 80]]);
+    assert.equal(runSub(q32Cp, rc64), 0);
+    assert.equal(Number(ex.kwfex_mem1_dtlb_get_gen_invalidations()), g0, `${armName} gen unchanged`);
+    genDv0.setBigUint64(Number(genOffMem0), 11n, true);
+    assert.equal(runSub(q32Cp, rc64), 0);
+    assert.equal(Number(ex.kwfex_mem1_dtlb_get_gen_invalidations()), g0 + 1, `${armName} gen mem0 bump`);
+    assert.equal(runSub(q32Cp, rc64), 0);
+    assert.equal(Number(ex.kwfex_mem1_dtlb_get_gen_invalidations()), g0 + 1, `${armName} gen mem0 stable`);
+    // mode=2 mem1
+    const genOffMem1 = 8704;
+    new DataView(ex.memory.buffer).setBigUint64(genOffMem1, 20n, true);
+    ex.kwfex_mem1_bind_gen(BigInt(genOffMem1), 2);
+    assert.equal(runSub(q32Cp, rc64), 0);
+    assert.equal(Number(ex.kwfex_mem1_dtlb_get_gen_invalidations()), g0 + 1, `${armName} gen mem1 unchanged`);
+    new DataView(ex.memory.buffer).setBigUint64(genOffMem1, 21n, true);
+    assert.equal(runSub(q32Cp, rc64), 0);
+    assert.equal(Number(ex.kwfex_mem1_dtlb_get_gen_invalidations()), g0 + 2, `${armName} gen mem1 bump`);
+    ex.kwfex_mem1_bind_gen(0n, 0);
+    checks += 2;
+
+    // 2. All 8 self-overlap directions on 64x64 sub-rect inside 512x256 padded-stride scattered 4K
+    for (const [dir, ox, oy] of [
+      ["up", 0, 8], ["down", 0, -8], ["left", 8, 0], ["right", -8, 0],
+      ["up_left", 8, 8], ["up_right", -8, 8], ["down_left", 8, -8], ["down_right", -8, -8],
+    ]) {
+      const dx = 40, dy = 40, bw = 64, bh = 64;
+      const sx = dx + ox, sy = dy + oy;
+      const ref = new Uint8Array(fbInit);
+      const rdv = new DataView(ref.buffer), sdv = new DataView(fbInit.buffer);
+      for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+        rdv.setUint32((dy + y) * FB_ST + (dx + x) * 4, sdv.getUint32((sy + y) * FB_ST + (sx + x) * 4, true), true);
+      }
+      h.writeBytes(SR_DST, fbInit);
+      h.resetStats();
+      const qOv = encodeKpf1({ op: 2, numRects: 1, dstVa: SR_DST, srcVa: SR_DST, rectsVa: SR_RC, w: FB_W, h: FB_H, stride: FB_ST, ox, oy, rop2: 13, flags: 2 });
+      assert.equal(runSub(qOv, encodeRects([[dx, dy, dx + bw, dy + bh]])), 0, `${armName} subrect overlap ${dir} rc`);
+      assertZeroS(h.getStats(), `${armName} subrect overlap ${dir}`);
+      assert.equal(sha256(h.readBytes(SR_DST, FB_LEN)), sha256(ref), `${armName} subrect overlap ${dir} parity`);
+      checks++;
+    }
+
+    // 3. Game-realistic 32x32 & 64x64 sub-rect 7-rep benchmarks onto 512x256 dst_stride=2048 scattered 4K
+    h.writeBytes(SR_DST, fbInit); h.writeBytes(SR_SRC, fbSrc);
+    subrectBench[armName] = {};
+    for (const sz of [32, 64]) {
+      const rcs = encodeRects([[48, 32, 48 + sz, 32 + sz]]);
+      const qS = encodeKpf1({ op: 1, numRects: 1, dstVa: SR_DST, rectsVa: SR_RC, w: FB_W, h: FB_H, stride: FB_ST, xorM: 0x00445566 });
+      const qC = encodeKpf1({ op: 2, numRects: 1, dstVa: SR_DST, srcVa: SR_SRC, rectsVa: SR_RC, w: FB_W, h: FB_H, stride: FB_ST, rop2: 13 });
+      const qB = encodeKpf1({ op: 3, numRects: 1, dstVa: SR_DST, srcVa: SR_SRC, rectsVa: SR_RC, w: FB_W, h: FB_H, stride: FB_ST, ca: 191, af: 1 });
+      const bRun = (lbl, q) => {
+        h.resetStats();
+        assert.equal(runSub(q, rcs), 0, `${armName} ${lbl} rc`);
+        assertZeroS(h.getStats(), `${armName} ${lbl}`);
+        return benchStats(() => runSub(q, rcs));
+      };
+      subrectBench[armName][`${sz}x${sz}_on_512x256`] = {
+        solid_ms: bRun(`subrect_${sz}_solid`, qS),
+        copy_ms:  bRun(`subrect_${sz}_copy`, qC),
+        blend_ms: bRun(`subrect_${sz}_blend`, qB),
+      };
+    }
+
+    // 4. CODE_FLAG (-6) on bottom row of padded-stride copy & solid -> 0 bytes mutated on top row!
+    h.writeBytes(SR_DST, fbInit);
+    const botPage = SR_DST + BigInt(96 * FB_ST);
+    h.setMode(botPage, 4096, { codeMarked: true });
+    const rcSpan = encodeRects([[16, 48, 80, 100]]);
+    h.resetStats();
+    assert.equal(runSub(encodeKpf1({ op: 2, numRects: 1, dstVa: SR_DST, srcVa: SR_SRC, rectsVa: SR_RC, w: FB_W, h: FB_H, stride: FB_ST, rop2: 13 }), rcSpan), -6, `${armName} subrect copy CODE_FLAG`);
+    assertZeroS(h.getStats(), `${armName} subrect copy CODE_FLAG`);
+    assert.equal(sha256(h.readBytes(SR_DST, FB_LEN)), sha256(fbInit), `${armName} subrect copy CODE_FLAG 0 bytes mutated`);
+    h.resetStats();
+    assert.equal(runSub(encodeKpf1({ op: 1, numRects: 1, dstVa: SR_DST, rectsVa: SR_RC, w: FB_W, h: FB_H, stride: FB_ST, xorM: 0x00ff00ff }), rcSpan), -6, `${armName} subrect solid CODE_FLAG`);
+    assertZeroS(h.getStats(), `${armName} subrect solid CODE_FLAG`);
+    assert.equal(sha256(h.readBytes(SR_DST, FB_LEN)), sha256(fbInit), `${armName} subrect solid CODE_FLAG 0 bytes mutated`);
+    h.setMode(botPage, 4096, {});
+    checks += 2;
+  }
+  const s2 = subrectBench.il2 || subrectBench.il1;
+  console.log(
+    `MEM1_SUBRECT_BULK2D=PASS overlap_dirs=8 bind_gen=mem0,mem1,off code_flag=-6 warm_slices=0r/0w/0pfR/0pfW ` +
+    `32x32(s=${s2["32x32_on_512x256"].solid_ms.median},c=${s2["32x32_on_512x256"].copy_ms.median},b=${s2["32x32_on_512x256"].blend_ms.median}) ` +
+    `64x64(s=${s2["64x64_on_512x256"].solid_ms.median},c=${s2["64x64_on_512x256"].copy_ms.median},b=${s2["64x64_on_512x256"].blend_ms.median})`
+  );
+}
+
 dispA.destroy();
 
 const report = {
@@ -1605,6 +1738,7 @@ const report = {
   inlineDtlb: inlineDtlbResults,
   ...(stretchParityResults ? { stretchParity: stretchParityResults } : {}),
   multiBppInlineDtlbBench: multiBppBench,
+  subrectBulk2dBench: subrectBench,
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(`LLVM_AUTO_MEM1_SIMD=PASS checks=${checks} imports=5 env_imports=0 wasi_imports=0 copy_b2p=0 copy_p2b=0 pixel_math_changes=0`);

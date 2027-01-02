@@ -125,6 +125,15 @@ jobs:
                 lines.push(`| \`${k.replace("_ms", "")}\` | ${b1[k].median} [${b1[k].min}..${b1[k].max}] | ${b2[k].median} [${b2[k].min}..${b2[k].max}] |`);
               }
             }
+            if (r.subrectBulk2dBench && r.subrectBulk2dBench.il2) {
+              lines.push("", "### Padded-Stride Sub-Rect onto `512×256` (`dst_stride=2048`, scattered-4K, `0r/0w/0pfR/0pfW`)", "", "| Sub-rect | Op | IL1 (ms) | IL2 (ms) |", "|---|---|---:|---:|");
+              for (const sz of Object.keys(r.subrectBulk2dBench.il2)) {
+                const s1 = r.subrectBulk2dBench.il1[sz], s2 = r.subrectBulk2dBench.il2[sz];
+                for (const op of ["solid_ms", "copy_ms", "blend_ms"]) {
+                  lines.push(`| \`${sz}\` | \`${op.replace("_ms", "")}\` | ${s1[op].median} [${s1[op].min}..${s1[op].max}] | ${s2[op].median} [${s2[op].min}..${s2[op].max}] |`);
+                }
+              }
+            }
             const md = lines.join("\n") + "\n";
             process.stdout.write(md);
             if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
