@@ -441,9 +441,15 @@ int main(void) {
   if (st.dirty_epoch != ep_rs + 1u) return 27;
   /* Stage AP1: repeated component-style same-ASID batch cycles preserve warm victim[] + dirty_epoch;
    * intervening gen_word bump immediately invalidates via bind_gen_v2! */
+  #if defined(__cplusplus)
+  static_assert(KWFEX_MEM1_DTLB_V2_MAX_COALESCE_PAGES == 64u, "max coalesce 64p");
+  static_assert(KWFEX_MEM1_DTLB_V2_REFILL_BATCH_PAGES == 32u, "refill batch 32p");
+  static_assert(KWFEX_MEM1_DTLB_V2_VICTIM_SLOTS == 4u, "victim slots 4");
+  #else
   _Static_assert(KWFEX_MEM1_DTLB_V2_MAX_COALESCE_PAGES == 64u, "max coalesce 64p");
   _Static_assert(KWFEX_MEM1_DTLB_V2_REFILL_BATCH_PAGES == 32u, "refill batch 32p");
   _Static_assert(KWFEX_MEM1_DTLB_V2_VICTIM_SLOTS == 4u, "victim slots 4");
+  #endif
   uint64_t mb_ap = (uint64_t)sizeof(dummy_mem);
   (void)kwfex_mem1_dtlb_v2_bind(&st, rb, wb, mb_ap, 7u);
   gval = 10u;
@@ -497,15 +503,38 @@ int main(void) {
   uint64_t ep_wr = st.dirty_epoch;
   if (kwfex_mem1_dtlb_v2_invalidate_range(&st, va_wrap, 0x2000u) != 0xffffffffu) return 49;
   if (st.dirty_epoch != ep_wr + 1u) return 50;
+  /* Stage AR1: kwfex_mem1_dtlb_v2_has_active_gen() reflects active vs cleared gen_v2 state */
+  if (kwfex_mem1_dtlb_v2_has_active_gen(&st) != 0) return 51;
+  gval = 42u;
+  memcpy(dummy_mem + 2048u, &gval, 8);
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2048u, 1u, 7u) != 1) return 52;
+  if (kwfex_mem1_dtlb_v2_has_active_gen(&st) != 1) return 53;
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 0u, 0u, 7u) != 1) return 54;
+  if (kwfex_mem1_dtlb_v2_has_active_gen(&st) != 0) return 55;
   return 0;
 }
 CEOF
 clang -std=c11 -O2 -Wall -Wextra -Werror -I"${REPO_ROOT}/core/guestva-llvm" "$OUT/check_core_v2.c" -o "$OUT/check_core_v2"
 "$OUT/check_core_v2"
+clang -x c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsyntax-only -I"${REPO_ROOT}/core/guestva-llvm" "$OUT/check_core_v2.c"
+cat > "$OUT/check_core_v2_wasm64.c" << 'WEOF'
+#include <stdint.h>
+static uint64_t wasm64_dummy_rd(uint64_t off) { return off; }
+#define KWFEX_MEM1_DTLB_V2_LOAD_U64(off) wasm64_dummy_rd(off)
+#include "kwfex_mem1_dtlb_core_v2.h"
+int kwfex_core_v2_wasm64_probe(uint64_t rb, uint64_t wb, uint64_t mb, uint64_t va) {
+  kwfex_mem1_dtlb_core_v2_t st = { 0 };
+  uint64_t out = 0u;
+  (void)kwfex_mem1_dtlb_v2_bind(&st, rb, wb, mb, 1u);
+  if (kwfex_mem1_dtlb_v2_has_active_gen(&st)) return -1;
+  return kwfex_mem1_dtlb_v2_lookup_span_direct(&st, va, 4096, 1, &out);
+}
+WEOF
+clang-22 --target=wasm64-unknown-unknown -ffreestanding -O2 -Wall -Wextra -Werror -c -I"${REPO_ROOT}/core/guestva-llvm" "$OUT/check_core_v2_wasm64.c" -o "$OUT/check_core_v2_wasm64.o"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_dtlb_host_v2.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_multi_module_dtlb_bus.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_abi10_bus_adapter.mjs"
-echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok ao1_contract=ok ap1_contract=ok aq1_contract=ok"
+echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok ao1_contract=ok ap1_contract=ok aq1_contract=ok ar1_contract=ok frontends=c11,cpp17,wasm64"
 
 # 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)
 node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
