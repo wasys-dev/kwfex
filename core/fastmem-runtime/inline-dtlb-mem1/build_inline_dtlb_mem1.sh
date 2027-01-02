@@ -192,6 +192,8 @@ I64_LD=$(grep -c "i64\.load" "$OUT/inline_dtlb_il2.wat" || true)
 MEM_COPY0=$(grep -c "memory\.copy" "$OUT/inline_dtlb_il2.wat" || true)
 MEM_FILL0=$(grep -c "memory\.fill" "$OUT/inline_dtlb_il2.wat" || true)
 echo "WAT_AUDIT_IL2 call_indirect=${CALL_IND} i16x8=${I16X8_OPS} i32x4=${I32X4_OPS} i8x16=${I8X16_OPS} v128_ld=${V128_LD} v128_st=${V128_ST} i64_ld=${I64_LD} mem_copy=${MEM_COPY0} mem_fill=${MEM_FILL0}"
+# Stage J: dump LLVM hoist/narrow lines for blend_rects_8888 (af=1 vs af=0 diagnosis)
+grep -E "blend_rects_8888|KWFEX_NARROW_DIV255_SUMMARY|KWFEX_NARROW_U16_CHAIN_SUMMARY|KWFEX_GUESTVA_AUTO_HOIST_INNER fn=blend" "$OUT/wine_kpf1/wine-simd-il2.log" | head -n 30 || true
 test "$CALL_IND" -eq 0
 test "$MEM_COPY0" -ge 1
 test "$MEM_FILL0" -ge 1

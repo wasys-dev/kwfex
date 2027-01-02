@@ -283,10 +283,18 @@ static inline int32_t cached_lookup_span(
   }
   if (dgot > 0) {
     *out_off = raw_off;
+    uint64_t poff = va & (uint64_t)(VPN_SIZE - 1u);
     win_slot_t entry;
-    entry.va_base = va;
-    entry.mem_base = raw_off;
-    entry.span_len = (uint32_t)dgot;
+    /* Store full validated 4 KiB page start so ANY offset on this page hits MRU! */
+    if (raw_off >= poff && (uint64_t)(uint32_t)dgot <= (uint64_t)UINT32_MAX - poff) {
+      entry.va_base = va - poff;
+      entry.mem_base = raw_off - poff;
+      entry.span_len = (uint32_t)dgot + (uint32_t)poff;
+    } else {
+      entry.va_base = va;
+      entry.mem_base = raw_off;
+      entry.span_len = (uint32_t)dgot;
+    }
     entry.epoch = ep;
     mru[1] = mru[0];
     mru[0] = entry;
@@ -333,21 +341,69 @@ int32_t kwfex_mem1_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_
   return cached_lookup_span(va, max_bytes, out_off_ptr, g_wmru, g_wcache, 1);
 }
 
+/* Stage J: MRU-accelerated single-page preflight fast check (0 mem0 DTLB loads
+ * on repeat rows inside the same validated 4 KiB page!). Strictly separates
+ * g_rmru (read) vs g_wmru (write) so CODE_FLAG/COW_RO can NEVER be bypassed. */
+static inline int32_t preflight_mru_hit(const win_slot_t *mru, uint64_t va, uint64_t len) {
+  const uint32_t ep = g_mem1_epoch;
+  if (mru[0].epoch == ep && va >= mru[0].va_base) {
+    uint64_t delta = va - mru[0].va_base;
+    if (delta < (uint64_t)mru[0].span_len && len <= (uint64_t)mru[0].span_len - delta) return 1;
+  }
+  if (mru[1].epoch == ep && va >= mru[1].va_base) {
+    uint64_t delta = va - mru[1].va_base;
+    if (delta < (uint64_t)mru[1].span_len && len <= (uint64_t)mru[1].span_len - delta) return 1;
+  }
+  return 0;
+}
+
+static inline int32_t preflight_single_page_fast(win_slot_t *mru, uint64_t va, uint64_t len, int is_write) {
+  uint64_t page_off = va & KWFEX_TLB_PAGE_MASK;
+  if (len > (uint64_t)KWFEX_TLB_PAGE_SIZE - page_off) return 1; /* multi-page: use full loop */
+  uint64_t page_base = va - page_off;
+  uint64_t raw_off = 0u;
+  int32_t got = kwfex_mem1_dtlb_lookup_span_direct(&g_dtlb, page_base, (int32_t)VPN_SIZE, is_write, &raw_off);
+  if (got == (int32_t)VPN_SIZE) {
+    win_slot_t e;
+    e.va_base = page_base;
+    e.mem_base = raw_off;
+    e.span_len = (uint32_t)VPN_SIZE;
+    e.epoch = g_mem1_epoch;
+    mru[1] = mru[0];
+    mru[0] = e;
+    return KWFEX_FM_ST_OK;
+  }
+  if (got == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+  return KWFEX_FM_ST_FALLBACK;
+}
+
 __attribute__((visibility("default"), noinline))
 int32_t kwfex_mem1_preflight_read_span(uint64_t va, uint64_t len) {
-  int32_t rc = kwfex_mem1_dtlb_preflight_span_direct(&g_dtlb, va, len, 0);
-  if (rc == KWFEX_FM_ST_FALLBACK) {
+  if (len == 0u) return KWFEX_FM_ST_OK;
+  maybe_sync_gen();
+  if (preflight_mru_hit(g_rmru, va, len)) return KWFEX_FM_ST_OK;
+  int32_t fast = preflight_single_page_fast(g_rmru, va, len, 0);
+  if (fast == KWFEX_FM_ST_OK) return KWFEX_FM_ST_OK;
+  if (fast == KWFEX_FM_ST_FALLBACK && (len <= (uint64_t)KWFEX_TLB_PAGE_SIZE - (va & KWFEX_TLB_PAGE_MASK))) {
     return kwfex_raw_preflight_read_span(va, len);
   }
+  int32_t rc = kwfex_mem1_dtlb_preflight_span_direct(&g_dtlb, va, len, 0);
+  if (rc == KWFEX_FM_ST_FALLBACK) return kwfex_raw_preflight_read_span(va, len);
   return rc;
 }
 
 __attribute__((visibility("default"), noinline))
 int32_t kwfex_mem1_preflight_write_span(uint64_t va, uint64_t len) {
-  int32_t rc = kwfex_mem1_dtlb_preflight_span_direct(&g_dtlb, va, len, 1);
-  if (rc == KWFEX_FM_ST_FALLBACK) {
+  if (len == 0u) return KWFEX_FM_ST_OK;
+  maybe_sync_gen();
+  if (preflight_mru_hit(g_wmru, va, len)) return KWFEX_FM_ST_OK;
+  int32_t fast = preflight_single_page_fast(g_wmru, va, len, 1);
+  if (fast == KWFEX_FM_ST_OK || fast == KWFEX_FM_ST_CODE_FLAG) return fast;
+  if (fast == KWFEX_FM_ST_FALLBACK && (len <= (uint64_t)KWFEX_TLB_PAGE_SIZE - (va & KWFEX_TLB_PAGE_MASK))) {
     return kwfex_raw_preflight_write_span(va, len);
   }
+  int32_t rc = kwfex_mem1_dtlb_preflight_span_direct(&g_dtlb, va, len, 1);
+  if (rc == KWFEX_FM_ST_FALLBACK) return kwfex_raw_preflight_write_span(va, len);
   return rc;
 }
 
