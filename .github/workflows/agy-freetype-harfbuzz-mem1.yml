@@ -10,9 +10,6 @@ on:
       - 'thunk/coarse-pipelines/ktx2_harfbuzz_ft/**'
       - 'thunk/coarse-pipelines/common/**'
       - '.github/workflows/agy-freetype-harfbuzz-mem1.yml'
-  push:
-    branches:
-      - 'agy/freetype-harfbuzz-mem1'
   workflow_dispatch:
 
 permissions:
@@ -66,7 +63,7 @@ jobs:
           HB_SHIM="thunk/coarse-pipelines/ktx2_harfbuzz_ft/hb_freestanding_shim"
 
           HB_COMMON_DEFS=(
-            -DHB_NO_MT -DHB_TINY -DHB_DISABLE_DEPRECATED
+            -DHB_TINY
             -DHB_NO_PRAGMA_GCC_DIAGNOSTIC_ERROR
           )
 
