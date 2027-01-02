@@ -1655,6 +1655,7 @@ struct NestedPageSliceLoop {
   GuestStream Src;
   PHINode *Reduction = nullptr;
   PHINode *ReductionExit = nullptr;
+  SmallVector<std::pair<PHINode *, PHINode *>, 4> LiveOutBackPhis;
   bool ReadsDst = false;
   bool BulkCopy = false;
   SmallVector<LoadInst *, 2> Loads;
@@ -2207,6 +2208,39 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
     }
   }
 
+  if (!Out.ReadOnly && !Exit->phis().empty()) {
+    for (PHINode &ExitPhi : Exit->phis()) {
+      if (ExitPhi.getNumIncomingValues() != 1 ||
+          ExitPhi.getIncomingBlock(0) != Header) {
+        Reason = "inner_loop_exit_has_liveout_phis";
+        return false;
+      }
+      Value *ExitVal = ExitPhi.getIncomingValue(0);
+      PHINode *OwnerPhi = nullptr;
+      for (PHINode *Phi : Out.Phis) {
+        if (Phi->getIncomingValue(Phi->getBasicBlockIndex(Header)) == ExitVal) {
+          OwnerPhi = Phi;
+          break;
+        }
+      }
+      if (!OwnerPhi) {
+        Reason = "inner_loop_exit_has_liveout_phis";
+        return false;
+      }
+      Out.LiveOutBackPhis.push_back({&ExitPhi, OwnerPhi});
+    }
+  }
+  auto IsAllowedLiveOutUse = [&](Instruction *UserInst, Value *Def) -> bool {
+    if (Out.ReadOnly && UserInst == Out.ReductionExit) return true;
+    auto *EP = dyn_cast<PHINode>(UserInst);
+    if (!EP || EP->getParent() != Exit) return false;
+    for (auto &Pair : Out.LiveOutBackPhis)
+      if (Pair.first == EP &&
+          Pair.second->getIncomingValue(
+              Pair.second->getBasicBlockIndex(Header)) == Def)
+        return true;
+    return false;
+  };
   for (PHINode *Phi : Out.Phis) {
     for (User *U : Phi->users()) {
       auto *UserInst = dyn_cast<Instruction>(U);
@@ -2222,17 +2256,12 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
     if (isa<PHINode>(&I) || &I == Latch || isa<DbgInfoIntrinsic>(&I)) continue;
     for (User *U : I.users()) {
       auto *UserInst = dyn_cast<Instruction>(U);
-      const bool IsReductionExitUse = Out.ReadOnly &&
-          UserInst == Out.ReductionExit;
-      if (!UserInst || (UserInst->getParent() != Header && !IsReductionExitUse)) {
+      if (!UserInst || (UserInst->getParent() != Header &&
+                        !IsAllowedLiveOutUse(UserInst, &I))) {
         Reason = "loop_computation_escapes_inner_loop";
         return false;
       }
     }
-  }
-  if (!Out.ReadOnly && !Exit->phis().empty()) {
-    Reason = "inner_loop_exit_has_liveout_phis";
-    return false;
   }
   // A validated non-overlapping source/destination page slice is enough to
   // replace this exact one-load/one-store identity loop with one backing
@@ -2672,6 +2701,8 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   CheckBuilder.CreateCondBr(NonzeroTripSeed, Ready, Header);
   IRBuilder<> ReadyBuilder(Ready);
   ReadyBuilder.CreateCondBr(HasRemaining, CacheCheck, Exit);
+  for (auto &Pair : Shape.LiveOutBackPhis)
+    Pair.first->addIncoming(StatePhis.lookup(Pair.second), Ready);
 
   IRBuilder<> CacheCheckBuilder(CacheCheck);
   Value *CachedValid = CacheCheckBuilder.CreateLoad(
