@@ -618,6 +618,23 @@ int main(void) {
   if (st.dirty_epoch != ep_ba + 1u) return 103;
   set_tlb(wb, a_va[5], a_off[5], 0u);
   if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, a_va[4], 4096, 1, &out) != 0) return 104; /* cleared by epoch bump! */
+  /* Stage BD1: 16384-slot (64 MiB) direct-mapped table wrap boundary (idx 16380..16383 -> 0..59) */
+  uint64_t va_wrap_tbl = UINT64_C(0x7fff03ffc000); /* (va >> 12) & 16383 == 16380 */
+  uint64_t off_wrap_tbl = 640000u;
+  for (uint32_t i = 0u; i < 64u; ++i) {
+    set_tlb(wb, va_wrap_tbl + (uint64_t)i * 4096u, off_wrap_tbl + (uint64_t)i * 4096u, 0u);
+  }
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, va_wrap_tbl, 64 * 4096, 1, &out) != 64 * 4096 || out != off_wrap_tbl) return 105;
+  if (kwfex_mem1_dtlb_v2_preflight_span_direct(&st, va_wrap_tbl, 64u * 4096u, 1) != KWFEX_FM_ST_OK) return 106;
+  /* Index 0 (page +4) unmapped guard: 4p succeeds cleanly, 5p stops at 4p */
+  set_tlb(wb, va_wrap_tbl + 4u * 4096u, off_wrap_tbl + 4u * 4096u, KWFEX_TLB_INVALID_TAG);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, va_wrap_tbl, 4 * 4096, 1, &out) != 4 * 4096) return 107;
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, va_wrap_tbl, 5 * 4096, 1, &out) != 4 * 4096) return 108;
+  /* Index 0 (page +4) CODE_FLAG (-6): preflight returns -6 & bumps dirty_epoch! */
+  uint64_t ep_bd = st.dirty_epoch;
+  set_tlb(wb, va_wrap_tbl + 4u * 4096u, off_wrap_tbl + 4u * 4096u, KWFEX_TLB_CODE_FLAG);
+  if (kwfex_mem1_dtlb_v2_preflight_span_direct(&st, va_wrap_tbl, 5u * 4096u, 1) != KWFEX_FM_ST_CODE_FLAG) return 109;
+  if (st.dirty_epoch != ep_bd + 1u) return 110;
   return 0;
 }
 CEOF
@@ -643,7 +660,7 @@ clang-22 --target=wasm64-unknown-unknown -ffreestanding -O2 -Wall -Wextra -Werro
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_dtlb_host_v2.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_multi_module_dtlb_bus.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_abi10_bus_adapter.mjs"
-echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok ao1_contract=ok ap1_contract=ok aq1_contract=ok ar1_contract=ok as1_contract=ok at1_contract=ok ba1_contract=ok frontends=c11,cpp17,wasm64"
+echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok ao1_contract=ok ap1_contract=ok aq1_contract=ok ar1_contract=ok as1_contract=ok at1_contract=ok ba1_contract=ok bd1_contract=ok frontends=c11,cpp17,wasm64"
 
 # 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)
 node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
