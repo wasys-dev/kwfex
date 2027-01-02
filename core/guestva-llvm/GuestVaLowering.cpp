@@ -5524,35 +5524,54 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
                  ",hoist=" + std::to_string(HoistOk ? 1 : 0) + ")";
         return false;
       }
-    } else if (StepC && StepC->isMinusOne() && HasUpdCmp) {
+    } else if (StepC && StepC->getValue().isNegative() &&
+               StepC->getValue().getSignificantBits() <= 16 && HasUpdCmp) {
+      uint64_t NegS = static_cast<uint64_t>(-StepC->getSExtValue());
       Value *Other = Cmp->getOperand(Cmp->getOperand(0) == Upd ? 1 : 0);
-      auto *ZeroC = dyn_cast<ConstantInt>(Other);
-      bool DownCmpOk = ZeroC && ZeroC->isZero() &&
-          (loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ) ||
-           loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE) ||
-           (!ExitOnTrue && Cmp->getOperand(0) == Upd &&
-            (Cmp->getPredicate() == ICmpInst::ICMP_UGT ||
-             Cmp->getPredicate() == ICmpInst::ICMP_SGT)));
+      auto *BndC = dyn_cast<ConstantInt>(Other);
+      bool DownCmpOk = false;
+      if (NegS == 1 && BndC && BndC->isZero()) {
+        DownCmpOk = (loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ) ||
+                     loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE) ||
+                     (!ExitOnTrue && Cmp->getOperand(0) == Upd &&
+                      (Cmp->getPredicate() == ICmpInst::ICMP_UGT ||
+                       Cmp->getPredicate() == ICmpInst::ICMP_SGT)));
+      } else if ((NegS == 2 || NegS == 4 || NegS == 8 || NegS == 16) &&
+                 BndC && BndC->getValue().getActiveBits() <= 16 &&
+                 !ExitOnTrue && Cmp->getOperand(0) == Upd &&
+                 Cmp->getPredicate() == ICmpInst::ICMP_UGT) {
+        DownCmpOk = true;
+      }
       if (DownCmpOk) {
         Out.Counter = CntPhi;
         Out.CounterBack = Upd;
-        Out.Bound = ZeroC;
+        Out.Bound = BndC;
+        Out.CounterStep = NegS;
         Out.CountsDown = true;
         MatchedCnt = true;
       }
     } else if (StepC && StepC->isMinusOne() && HasPhiCmp) {
       Value *Other = Cmp->getOperand(Cmp->getOperand(0) == CntPhi ? 1 : 0);
-      auto *ZeroC = dyn_cast<ConstantInt>(Other);
-      if (ZeroC && ZeroC->isZero() && !ExitOnTrue &&
+      auto *BndC = dyn_cast<ConstantInt>(Other);
+      if (BndC && BndC->isZero() && !ExitOnTrue &&
           Cmp->getOperand(0) == CntPhi &&
           Cmp->getPredicate() == ICmpInst::ICMP_SGT) {
         Out.Counter = CntPhi;
         Out.CounterBack = Upd;
-        Out.Bound = ZeroC;
+        Out.Bound = BndC;
         Out.CountsDown = true;
         Out.CountsDownZeroIncl = true;
         MatchedCnt = true;
-      } else if (ZeroC && ZeroC->isZero() &&
+      } else if (BndC && BndC->isOne() && !ExitOnTrue &&
+                 Cmp->getOperand(0) == CntPhi &&
+                 Cmp->getPredicate() == ICmpInst::ICMP_SGT) {
+        Out.Counter = CntPhi;
+        Out.CounterBack = Upd;
+        Out.Bound = ConstantInt::get(CntPhi->getType(), 0);
+        Out.CountsDown = true;
+        Out.CountsDownZeroIncl = false;
+        MatchedCnt = true;
+      } else if (BndC && BndC->isZero() &&
           (loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ) ||
            loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE))) {
         // Bottom-tested x-- != 0: handled conservatively only for Upd-compare; skip.
@@ -5602,11 +5621,19 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
       else if (auto *SC = dyn_cast<ConstantInt>(SO); SC && SC->getValue().isNegative() && SC->getValue().getSignificantBits() <= 16)
         StepSigned = SC->getSExtValue();
     }
+    int64_t OtherVal = -999;
+    if (HasPhiCmp) {
+      Value *OV = Cmp->getOperand(Cmp->getOperand(0) == CntPhi ? 1 : 0);
+      if (auto *OC = dyn_cast<ConstantInt>(OV); OC && OC->getValue().getSignificantBits() <= 32)
+        OtherVal = OC->getSExtValue();
+    }
     Reason = "fs_counter_unrecognized(pred=" +
              std::to_string(static_cast<unsigned>(Cmp->getPredicate())) +
              ",eot=" + std::to_string(ExitOnTrue ? 1 : 0) +
              ",updcmp=" + std::to_string(HasUpdCmp ? 1 : 0) +
              ",phicmp=" + std::to_string(HasPhiCmp ? 1 : 0) +
+             ",op0phi=" + std::to_string(Cmp->getOperand(0) == CntPhi ? 1 : 0) +
+             ",other=" + std::to_string(OtherVal) +
              ",op=" + std::string(Upd->getOpcode() == Instruction::Sub ? "sub" : "add") +
              ",step=" + std::to_string(StepSigned) + ")";
     return false;
@@ -5629,7 +5656,7 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
       return false;
     }
     uint64_t S = StepOff.getZExtValue();
-    if (S < 3 || S > 16 || S == 4 || S == 8 || S == 16) {
+    if (S < 3 || S > 16 || S == 4 || S == 8) {
       Reason = "fs_ptr_stride_range(" + std::to_string(S) + ")";
       return false;
     }
@@ -5762,7 +5789,7 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
   BasicBlock *Preheader = Shape.Preheader;
   BasicBlock *Exit = Shape.Exit;
   BasicBlock *Check = BasicBlock::Create(C, "fs.slice.check", &F, Header);
-  BasicBlock *NoRem = Shape.CountsDownZeroIncl
+  BasicBlock *NoRem = Shape.CountsDown
       ? BasicBlock::Create(C, "fs.slice.norem", &F, Header) : nullptr;
   BasicBlock *SliceReq = BasicBlock::Create(C, "fs.slice.req", &F, Header);
   BasicBlock *FastInit = BasicBlock::Create(C, "fs.slice.fast.init", &F, Header);
@@ -5800,16 +5827,26 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
   PHINode *CntState = StatePhis.lookup(Shape.Counter);
   DenseMap<Value *, Value *> Clones;
   Value *TripBnd = cloneTripExpression(Shape.Bound, *Shape.L, CB, Clones);
+  auto *CntTy = cast<IntegerType>(CntState->getType());
   Value *Rem = Shape.CountsDown
-      ? static_cast<Value *>(CntState)
+      ? (Shape.CounterStep > 1
+             ? CB.CreateSub(CntState, TripBnd, "fs.down.rem")
+             : static_cast<Value *>(CntState))
       : CB.CreateSub(TripBnd, CntState, "fs.rem");
-  Value *HasRem = Shape.CountsDownZeroIncl
-      ? CB.CreateICmpSGE(CntState, ConstantInt::get(CntState->getType(), 0))
-      : (Shape.CountsDown
-             ? CB.CreateICmpNE(CntState, ConstantInt::get(CntState->getType(), 0))
-             : (Shape.SignedBound ? CB.CreateICmpSLT(CntState, TripBnd)
-                                  : CB.CreateICmpULT(CntState, TripBnd)));
-  // Always exit directly when !HasRem (for CountsDownZeroIncl, fall back only on first trip < 0).
+  Value *HasRem = nullptr;
+  if (Shape.CountsDownZeroIncl) {
+    HasRem = CB.CreateICmpSGE(CntState, ConstantInt::get(CntTy, 0));
+  } else if (Shape.CountsDown && Shape.CounterStep > 1) {
+    HasRem = CB.CreateAnd(
+        CB.CreateICmpUGT(CntState, TripBnd),
+        CB.CreateICmpUGE(CntState, ConstantInt::get(CntTy, Shape.CounterStep)));
+  } else if (Shape.CountsDown) {
+    HasRem = CB.CreateICmpNE(CntState, ConstantInt::get(CntTy, 0));
+  } else {
+    HasRem = Shape.SignedBound ? CB.CreateICmpSLT(CntState, TripBnd)
+                               : CB.CreateICmpULT(CntState, TripBnd);
+  }
+  // Always exit directly when !HasRem (for CountsDown, fall back only on first trip edge).
   if (NoRem) {
     CB.CreateCondBr(HasRem, SliceReq, NoRem);
     IRBuilder<>(NoRem).CreateCondBr(IsFirst, Header, Exit);
@@ -5819,7 +5856,6 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
   BasicBlock *ExitPred = NoRem ? NoRem : Check;
 
   IRBuilder<> SB(SliceReq);
-  auto *CntTy = cast<IntegerType>(CntState->getType());
   const uint64_t Stride = Shape.StrideBytes;
   const uint64_t MaxChunk = 65536u / Stride;
   Value *Cap = ConstantInt::get(CntTy, MaxChunk);
@@ -5830,7 +5866,7 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
         SB.CreateICmpSGE(CntState, Cap), Cap,
         SB.CreateAdd(CntState, ConstantInt::get(CntTy, 1)));
   } else {
-    Value *RemIters = (Shape.CountsDown || Shape.CounterStep == 1)
+    Value *RemIters = (Shape.CounterStep == 1)
         ? Rem
         : SB.CreateAdd(
               SB.CreateUDiv(SB.CreateSub(Rem, ConstantInt::get(CntTy, 1)),
