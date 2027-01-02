@@ -110,6 +110,7 @@ const baselineByWk = {};
 if (args.baselineDir) {
   const baseFiles = walkFiles(args.baselineDir).filter((f) => /\.json$/i.test(f));
   const rep = baseFiles.find((f) => /proton11_multisub_profile_report\.json$/i.test(f))
+    ?? baseFiles.find((f) => /real_app_profile_report\.json$/i.test(f))
     ?? baseFiles.find((f) => /proton.*\.json$/i.test(f))
     ?? baseFiles[0];
   if (rep) {

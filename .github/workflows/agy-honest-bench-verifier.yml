@@ -52,6 +52,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
+          run-id: '53295465574'
+          name: consumer-smoke-report-8964c5445cbfd880ad2a9b3517a605b1c1015a9d
+          path: inputs/pr124_smoke
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
           run-id: '53293331653'
           name: third-party-pe-report-6e7f7064509008593a13e6292b2e2fca2794787a
           path: inputs/pr129
@@ -87,8 +94,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53294396416'
-          name: kwfex-inline-dtlb-mem1-b5834d19bc5bc3223ac47cc541a466ee425526a5
+          run-id: '53296102818'
+          name: kwfex-inline-dtlb-mem1-488b327cafc131eb47f70037527461e4a855d8b2
           path: inputs/pr126
 
       - uses: actions/download-artifact@v4
@@ -139,4 +146,10 @@ jobs:
             --smoke-dir inputs/pr130_smoke \
             --baseline-dir inputs/pr130 \
             --label "#130 53294968770 artifact 18464252703 (GE-Proton11-20 KTX2+KDF2 smoke)" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          node tools/truth-audit/audit_consumer_smoke.mjs \
+            --smoke-dir inputs/pr124_smoke \
+            --baseline-dir inputs/pr124 \
+            --label "#124 53295465574 artifact 18465640246 (Wine 11.0 KTX2+KDF2 smoke)" \
             | tee -a "$GITHUB_STEP_SUMMARY"
