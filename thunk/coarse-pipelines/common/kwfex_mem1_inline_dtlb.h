@@ -83,10 +83,14 @@ static inline void kwfex_dtlb_clear_victim(struct kwfex_inline_dtlb_state *st) {
   st->victim_next = 0u;
 }
 
-static inline void kwfex_dtlb_cache_reset(struct kwfex_inline_dtlb_state *st) {
+static inline void kwfex_dtlb_bump_epoch(struct kwfex_inline_dtlb_state *st) {
   st->dirty_epoch++;
   if (st->dirty_epoch == 0u) st->dirty_epoch = 1u;
   kwfex_dtlb_clear_victim(st);
+}
+
+static inline void kwfex_dtlb_cache_reset(struct kwfex_inline_dtlb_state *st) {
+  kwfex_dtlb_bump_epoch(st);
 }
 
 /* Writes [asid_id, asid_switches, gen_reloads] (3 x u64 LE, 24 B) to out_ptr in private mem1. */
@@ -101,7 +105,9 @@ static inline void kwfex_dtlb_write_asid_info(
 }
 
 /* Selectively evicts ONLY victim-cache entries overlapping [va, va+len),
- * leaving unrelated hot 64 MiB-aliased surfaces warm. Returns evicted count. */
+ * leaving unrelated hot 64 MiB-aliased surfaces warm. For >=1025 pages
+ * (vpn_hi - vpn_lo >= 1024), performs O(1) dirty_epoch shootdown and returns
+ * 0xffffffffu (exact #126 CORE_V2_HDR boundary parity). */
 static inline uint32_t kwfex_dtlb_invalidate_range(
     struct kwfex_inline_dtlb_state *st,
     uint64_t va,
@@ -109,11 +115,15 @@ static inline uint32_t kwfex_dtlb_invalidate_range(
   if (len == 0u) return 0u;
   const uint64_t end = va + len;
   if (end < va) {
-    kwfex_dtlb_clear_victim(st);
+    kwfex_dtlb_bump_epoch(st);
     return KWFEX_C2_DTLB_VICTIM_SLOTS;
   }
   const uint64_t vpn_lo = va >> 12u;
   const uint64_t vpn_hi = (end - 1ull) >> 12u;
+  if (vpn_hi - vpn_lo >= 1024ull) {
+    kwfex_dtlb_bump_epoch(st);
+    return 0xffffffffu;
+  }
   uint32_t evicted = 0u;
   for (uint32_t i = 0u; i < KWFEX_C2_DTLB_VICTIM_SLOTS; ++i) {
     if (st->victim[i].epoch != 0u &&
@@ -192,7 +202,7 @@ static inline void kwfex_dtlb_bind(
   const uint64_t new_w = w_ok ? tlb_w_base : 0u;
   const uint64_t new_m = (r_ok || w_ok) ? guest_mem_bytes : 0u;
   if (new_r != st->tlb_r_base || new_w != st->tlb_w_base || new_m != st->guest_mem_bytes) {
-    kwfex_dtlb_clear_victim(st);
+    kwfex_dtlb_bump_epoch(st);
   }
   st->tlb_r_base = new_r;
   st->tlb_w_base = new_w;
@@ -233,33 +243,7 @@ static inline void kwfex_dtlb_bind_v2(
   if (asid_id != st->asid_id) {
     st->asid_id = asid_id;
     st->asid_switches++;
-    st->dirty_epoch++;
-    kwfex_dtlb_clear_victim(st);
-  }
-}
-
-/* Append-only v2 gen bind with ASID awareness (zero churn if unchanged).
- * Arg 2 accepts EITHER explicit guest_mem_bytes (>= 8) OR #126 mode flag (1 = enable
- * using st->guest_mem_bytes, 0 = disable). */
-static inline void kwfex_dtlb_bind_gen_v2(
-    struct kwfex_inline_dtlb_state *st,
-    uint64_t gen_off,
-    uint64_t guest_mem_bytes_or_mode,
-    uint64_t asid_id) {
-  const uint64_t prev_gen = st->last_gen;
-  const uint64_t prev_off = st->gen_off;
-  const uint64_t eff_bytes = (guest_mem_bytes_or_mode == 1u)
-      ? st->guest_mem_bytes
-      : guest_mem_bytes_or_mode;
-  kwfex_dtlb_bind_gen(st, gen_off, eff_bytes);
-  if (asid_id != st->asid_id) {
-    st->asid_id = asid_id;
-    st->asid_switches++;
-    st->dirty_epoch++;
-    kwfex_dtlb_clear_victim(st);
-  } else if (st->gen_off != prev_off || st->last_gen != prev_gen) {
-    st->dirty_epoch++;
-    kwfex_dtlb_clear_victim(st);
+    kwfex_dtlb_bump_epoch(st);
   }
 }
 
@@ -270,11 +254,42 @@ static inline int kwfex_dtlb_check_gen(struct kwfex_inline_dtlb_state *st) {
   if (cur != st->last_gen) {
     st->last_gen = cur;
     st->gen_reloads++;
-    st->dirty_epoch++;
-    kwfex_dtlb_clear_victim(st);
+    kwfex_dtlb_bump_epoch(st);
     return 1;
   }
   return 0;
+}
+
+/* Append-only v2 gen bind with ASID awareness (zero churn if unchanged).
+ * Arg 2 accepts EITHER explicit guest_mem_bytes (>= 8) OR #126 mode flag (1 = enable
+ * using st->guest_mem_bytes, 0 = disable). Same-(gen_off, eff_bytes, asid) immediately
+ * polls live gen word so gen_reloads/dirty_epoch stay synced (CORE_V2 parity). */
+static inline void kwfex_dtlb_bind_gen_v2(
+    struct kwfex_inline_dtlb_state *st,
+    uint64_t gen_off,
+    uint64_t guest_mem_bytes_or_mode,
+    uint64_t asid_id) {
+  const uint64_t prev_gen = st->last_gen;
+  const uint64_t prev_off = st->gen_off;
+  const uint64_t eff_bytes = (guest_mem_bytes_or_mode == 1u)
+      ? st->guest_mem_bytes
+      : guest_mem_bytes_or_mode;
+  const uint64_t eff_off = (guest_mem_bytes_or_mode == 0u) ? 0u : gen_off;
+  if (asid_id == st->asid_id &&
+      eff_off != 0u &&
+      eff_off == prev_off &&
+      eff_bytes == st->guest_mem_bytes) {
+    (void)kwfex_dtlb_check_gen(st);
+    return;
+  }
+  kwfex_dtlb_bind_gen(st, eff_off, eff_bytes);
+  if (asid_id != st->asid_id) {
+    st->asid_id = asid_id;
+    st->asid_switches++;
+    kwfex_dtlb_bump_epoch(st);
+  } else if (st->gen_off != prev_off || st->last_gen != prev_gen) {
+    kwfex_dtlb_bump_epoch(st);
+  }
 }
 
 /* Resolves one 4 KiB guest page directly via C2 ABI 10 DTLB in mem0,

@@ -4992,13 +4992,29 @@ if (ktxMem1WasmPath && kadMem1WasmPath && kbtMem1WasmPath) {
     ok(a2 === asidHi && s2 === 2n, `${label} high-word-only u64 ASID switch ok`);
     ex.kwfex_mem1_bind_gen_v2(32n, v2Bytes, asidHi);
     ex.kwfex_mem1_bind_gen_v2(32n, 1n, asidHi); /* #126 mode=1n compat */
+    const [, , gBefore] = readInfo();
+    const v2GenDv = new DataView(v2Mem.buffer);
+    v2GenDv.setBigUint64(32, v2GenDv.getBigUint64(32, true) + 1n, true);
+    ex.kwfex_mem1_bind_gen_v2(32n, 1n, asidHi); /* same-key bind must sync live gen! */
+    const [, , gAfter] = readInfo();
+    ok(gAfter === gBefore + 1n, `${label} bind_gen_v2 same-key live gen sync (${gBefore}->${gAfter})`);
+    /* Exact CORE_V2 boundary: 1024p stays selective, 1025p triggers O(1) shootdown (0xffffffff). */
+    ok(ex.kwfex_mem1_dtlb_invalidate_range(0x1000n, 1024n * 4096n) === 0,
+      `${label} invalidate_range 1024p stays selective`);
+    ok((ex.kwfex_mem1_dtlb_invalidate_range(0x1000n, 1025n * 4096n) >>> 0) === 0xffffffff,
+      `${label} invalidate_range 1025p O(1) shootdown 0xffffffff`);
     ok(ex.kwfex_mem1_dtlb_invalidate_range(0x1000n, 4096n) === 0, `${label} invalidate_range ok`);
+    ex.kwfex_mem1_bind_gen_v2(32n, 0n, asidHi); /* mode=0 disables gen polling even with gen_off!=0 */
+    v2GenDv.setBigUint64(32, v2GenDv.getBigUint64(32, true) + 1n, true);
+    ex.kwfex_mem1_bind_gen_v2(32n, 0n, asidHi);
+    const [, , gDisabled] = readInfo();
+    ok(gDisabled === gAfter, `${label} bind_gen_v2 mode=0 disables polling (${gAfter}->${gDisabled})`);
     ex.kwfex_mem1_cache_reset();
     ex.kwfex_mem1_bind_gen_v2(0n, 0n, asidHi);
     ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, asidHi);
     new Uint8Array(ex.memory.buffer, scrOff, 24).set(saved);
   }
-  console.log("PASS [COARSE_3MOD_DTLB_V2_BUS_PARITY] mods=KTX1,KAD1,KBT1 tier=v2 asid64=1 hiword_switch=ok same_asid_churn=0 mode1n=ok inv_range=ok cache_reset=ok asid_info=24B imports=5 mode=v8_mock_tlb_only liveLinuxIntegration=false");
+  console.log("PASS [COARSE_3MOD_DTLB_V2_BUS_PARITY] mods=KTX1,KAD1,KBT1 tier=v2 asid64=1 hiword_switch=ok same_asid_churn=0 mode1n=ok live_gen_sync=ok gen_mode0=ok inv1024p=selective shootdown1025p=0xffffffff inv_range=ok cache_reset=ok asid_info=24B imports=5 mode=v8_mock_tlb_only liveLinuxIntegration=false");
 }
 if (reportOut) {
   mkdirSync(dirname(reportOut), { recursive: true });
