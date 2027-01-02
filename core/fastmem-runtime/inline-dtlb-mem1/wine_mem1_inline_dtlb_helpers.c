@@ -28,6 +28,7 @@ M1_IMP("store_u8")   extern void m1_store_u8(uint64_t off, uint32_t v);
 M1_IMP("store_u16")  extern void m1_store_u16(uint64_t off, uint32_t v);
 M1_IMP("store_u32")  extern void m1_store_u32(uint64_t off, uint32_t v);
 M1_IMP("store_u64")  extern void m1_store_u64(uint64_t off, uint64_t v);
+M1_IMP("load_v128")  extern v128_t m1_load_v128(uint64_t off);
 M1_IMP("store_v128") extern void m1_store_v128(uint64_t off, v128_t v);
 M1_IMP("copy_g2g")   extern void m1_copy_g2g(uint64_t dst, uint64_t src, uint32_t len);
 M1_IMP("fill_b")     extern void m1_fill_b(uint64_t off, uint32_t byte_val, uint32_t len);
@@ -991,8 +992,59 @@ typedef struct {
   uint32_t xor_m;
   uint64_t dst_va, src_va;
   uint64_t dlen, slen;
-  int      cross_stride_overlap;
+  uint64_t fast_dst_off, fast_src_off;
+  uint8_t  fast_ok;
+  uint8_t  cross_stride_overlap;
 } batch_parsed_t;
+
+static batch_parsed_t g_batch_parsed[KWFEX_MEM1_MAX_BATCH_COUNT];
+static uint8_t        g_batch_reqs[KWFEX_MEM1_MAX_BATCH_COUNT][KWFEX_MEM1_KPF1_BYTES];
+
+static inline void bulk_rect_fill32_fast_off(
+    uint64_t d_off, int32_t dst_stride, uint32_t width_px, uint32_t height, uint32_t bgra) {
+  uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
+  uint64_t row_bytes = (uint64_t)width_px * 4u;
+  int is_uniform = (((bgra & 0xffu) * 0x01010101u) == bgra);
+  if (row_bytes == d_st && is_uniform) {
+    uint32_t total = (uint32_t)((uint64_t)(height - 1u) * d_st + row_bytes);
+    m1_fill_b(d_off, bgra & 0xffu, total);
+    return;
+  }
+  uint32_t bv = bgra & 0xffu;
+  for (uint32_t y = 0u; y < height; ++y) {
+    uint64_t row_off = d_off + (uint64_t)y * d_st;
+    if (is_uniform) {
+      m1_fill_b(row_off, bv, (uint32_t)row_bytes);
+    } else {
+      kwfex_mem1_fill_u32(row_off, bgra, width_px);
+    }
+  }
+}
+
+static inline void bulk_rect_copy_fast_off(
+    uint64_t d_off, int32_t dst_stride,
+    uint64_t s_off, int32_t src_stride,
+    uint32_t width_px, uint32_t height) {
+  if (d_off == s_off && dst_stride == src_stride) return;
+  uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
+  uint64_t s_st = (uint64_t)(uint32_t)src_stride;
+  uint64_t row_bytes = (uint64_t)width_px * 4u;
+  if (row_bytes == d_st && row_bytes == s_st) {
+    uint32_t total = (uint32_t)((uint64_t)(height - 1u) * d_st + row_bytes);
+    m1_copy_g2g(d_off, s_off, total);
+    return;
+  }
+  if (d_off >= s_off) {
+    for (uint32_t i = height; i > 0u; --i) {
+      uint32_t y = i - 1u;
+      m1_copy_g2g(d_off + (uint64_t)y * d_st, s_off + (uint64_t)y * s_st, (uint32_t)row_bytes);
+    }
+  } else {
+    for (uint32_t y = 0u; y < height; ++y) {
+      m1_copy_g2g(d_off + (uint64_t)y * d_st, s_off + (uint64_t)y * s_st, (uint32_t)row_bytes);
+    }
+  }
+}
 
 static inline int32_t parse_and_validate_kpf1(const uint8_t req[KWFEX_MEM1_KPF1_BYTES], batch_parsed_t *out) {
   uint32_t magic = rd_u32_p(req, 0);
@@ -1046,7 +1098,10 @@ static inline int32_t parse_and_validate_kpf1(const uint8_t req[KWFEX_MEM1_KPF1_
   out->src_va = 0u;
   out->dlen = dlen;
   out->slen = 0u;
-  out->cross_stride_overlap = 0;
+  out->fast_dst_off = 0u;
+  out->fast_src_off = 0u;
+  out->fast_ok = 0u;
+  out->cross_stride_overlap = 0u;
 
   if (op == 1u) {
     if (rd_u32_p(req, 40) != 0u) return 1;
@@ -1077,7 +1132,7 @@ static inline int32_t parse_and_validate_kpf1(const uint8_t req[KWFEX_MEM1_KPF1_
   out->slen = slen;
   if (op == 2u && d_st != s_st) {
     int disjoint = (dva + dlen <= sva) || (sva + slen <= dva);
-    if (!disjoint) out->cross_stride_overlap = 1;
+    if (!disjoint) out->cross_stride_overlap = 1u;
   }
   return 0;
 }
@@ -1095,60 +1150,226 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
   int32_t prc = kwfex_mem1_preflight_read_span(batch_va, total_desc_bytes);
   if (prc != 0) return prc;
 
-  /* Phase 1: Atomic whole-batch preflight (0 bytes mutated on any fault/reject!) */
+  /* Phase 1: Single-pass parse + atomic whole-batch preflight + 1-lookup fast-off cache.
+   * Zero bytes mutated on any fault/reject (-6 CODE_FLAG, -5 COW_RO, -1 UNMAPPED)! */
   for (uint32_t i = 0u; i < count; ++i) {
     uint8_t req[KWFEX_MEM1_KPF1_BYTES];
     if (read_bytes_from_mem0(batch_va + (uint64_t)i * (uint64_t)KWFEX_MEM1_KPF1_BYTES, req, KWFEX_MEM1_KPF1_BYTES) != 0) {
       return -1;
     }
-    batch_parsed_t it;
-    int32_t vrc = parse_and_validate_kpf1(req, &it);
+    batch_parsed_t *it = &g_batch_parsed[i];
+    int32_t vrc = parse_and_validate_kpf1(req, it);
     if (vrc != 0) return vrc;
-    uint32_t row_bytes = it.rw * 4u;
-    int32_t wrc = preflight_rect_plane_no_epoch(it.dst_va, it.dst_stride, row_bytes, it.rh, 1);
+    uint32_t row_bytes = it->rw * 4u;
+
+    if (it->op == 1u && it->dlen <= (uint64_t)WIN_SIZE) {
+      uint64_t doff = 0u;
+      int32_t dg = kwfex_mem1_dtlb_lookup_span_direct(&g_dtlb, it->dst_va, (int32_t)it->dlen, 1, &doff);
+      if (dg == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+      if (dg == (int32_t)it->dlen) {
+        it->fast_dst_off = doff;
+        it->fast_ok = 1u;
+        continue;
+      }
+    } else if (it->op == 2u && !it->cross_stride_overlap &&
+               it->dlen <= (uint64_t)WIN_SIZE && it->slen <= (uint64_t)WIN_SIZE) {
+      uint64_t doff = 0u, soff = 0u;
+      int32_t dg = kwfex_mem1_dtlb_lookup_span_direct(&g_dtlb, it->dst_va, (int32_t)it->dlen, 1, &doff);
+      if (dg == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+      if (dg == (int32_t)it->dlen) {
+        int32_t sg = kwfex_mem1_dtlb_lookup_span_direct(&g_dtlb, it->src_va, (int32_t)it->slen, 0, &soff);
+        if (sg == (int32_t)it->slen) {
+          it->fast_dst_off = doff;
+          it->fast_src_off = soff;
+          it->fast_ok = 1u;
+          continue;
+        }
+      }
+    }
+
+    int32_t wrc = preflight_rect_plane_no_epoch(it->dst_va, it->dst_stride, row_bytes, it->rh, 1);
     if (wrc != 0) return wrc;
-    if (it.op == 3u) {
-      int32_t drc = preflight_rect_plane_no_epoch(it.dst_va, it.dst_stride, row_bytes, it.rh, 0);
+    if (it->op == 3u) {
+      int32_t drc = preflight_rect_plane_no_epoch(it->dst_va, it->dst_stride, row_bytes, it->rh, 0);
       if (drc != 0) return drc;
     }
-    if (it.op == 2u || it.op == 3u) {
-      int32_t src_rc = preflight_rect_plane_no_epoch(it.src_va, it.src_stride, row_bytes, it.rh, 0);
+    if (it->op == 2u || it->op == 3u) {
+      int32_t src_rc = preflight_rect_plane_no_epoch(it->src_va, it->src_stride, row_bytes, it->rh, 0);
       if (src_rc != 0) return src_rc;
+    }
+    if (it->op == 3u || it->cross_stride_overlap) {
+      __builtin_memcpy(g_batch_reqs[i], req, KWFEX_MEM1_KPF1_BYTES);
     }
   }
 
-  /* Phase 2: Commit all items with ZERO extra epoch_bump() calls! */
+  /* Phase 2: Commit cached items (ZERO re-parse, ZERO extra epoch_bump()!). */
   for (uint32_t i = 0u; i < count; ++i) {
-    uint8_t req[KWFEX_MEM1_KPF1_BYTES];
-    if (read_bytes_from_mem0(batch_va + (uint64_t)i * (uint64_t)KWFEX_MEM1_KPF1_BYTES, req, KWFEX_MEM1_KPF1_BYTES) != 0) {
-      return -1;
-    }
-    batch_parsed_t it;
-    if (parse_and_validate_kpf1(req, &it) != 0) return -1;
-    if (it.op == 1u) {
-      int32_t rc = bulk_rect_fill32_exec(it.dst_va, it.dst_stride, it.rw, it.rh, it.xor_m);
-      if (rc != 0) return rc;
-    } else if (it.op == 2u && !it.cross_stride_overlap) {
-      int32_t rc = bulk_rect_copy_exec(it.dst_va, it.dst_stride, it.src_va, it.src_stride, it.rw, it.rh);
-      if (rc != 0) return rc;
+    const batch_parsed_t *it = &g_batch_parsed[i];
+    if (it->op == 1u) {
+      if (it->fast_ok) {
+        bulk_rect_fill32_fast_off(it->fast_dst_off, it->dst_stride, it->rw, it->rh, it->xor_m);
+      } else {
+        int32_t rc = bulk_rect_fill32_exec(it->dst_va, it->dst_stride, it->rw, it->rh, it->xor_m);
+        if (rc != 0) return rc;
+      }
+    } else if (it->op == 2u && !it->cross_stride_overlap) {
+      if (it->fast_ok) {
+        bulk_rect_copy_fast_off(it->fast_dst_off, it->dst_stride, it->fast_src_off, it->src_stride, it->rw, it->rh);
+      } else {
+        int32_t rc = bulk_rect_copy_exec(it->dst_va, it->dst_stride, it->src_va, it->src_stride, it->rw, it->rh);
+        if (rc != 0) return rc;
+      }
     } else {
       g_dst_bound_start = g_dst_bound_end = 0u;
       g_src_bound_start = g_src_bound_end = 0u;
-      uint32_t row_bytes = it.rw * 4u;
-      if ((uint32_t)it.dst_stride == row_bytes && it.dst_va <= UINT64_MAX - it.dlen) {
-        g_dst_bound_start = it.dst_va;
-        g_dst_bound_end   = it.dst_va + it.dlen;
+      uint32_t row_bytes = it->rw * 4u;
+      if ((uint32_t)it->dst_stride == row_bytes && it->dst_va <= UINT64_MAX - it->dlen) {
+        g_dst_bound_start = it->dst_va;
+        g_dst_bound_end   = it->dst_va + it->dlen;
       }
-      if ((uint32_t)it.src_stride == row_bytes && it.src_va <= UINT64_MAX - it.slen) {
-        g_src_bound_start = it.src_va;
-        g_src_bound_end   = it.src_va + it.slen;
+      if ((uint32_t)it->src_stride == row_bytes && it->src_va <= UINT64_MAX - it->slen) {
+        g_src_bound_start = it->src_va;
+        g_src_bound_end   = it->src_va + it->slen;
       }
       int32_t st_out = 0;
-      int32_t rc = kwfex_wine_dib_prim_dispatch_v1(req, &st_out);
+      int32_t rc = kwfex_wine_dib_prim_dispatch_v1(g_batch_reqs[i], &st_out);
       if (rc != 0 || st_out != 0) return st_out != 0 ? st_out : -1;
     }
   }
   g_dst_bound_start = g_dst_bound_end = 0u;
   g_src_bound_start = g_src_bound_end = 0u;
+  return 0;
+}
+
+/*
+ * Stage M SIMD128 (i16x8) 8-bit grayscale glyph alpha mask compositor directly on `mem0`.
+ * Directly unblocks Nuklear's 7,140 glyph barrier flushes (#8470/#8472)!
+ *   out_c = (fg_c * a + dst_c * (255 - a) + 127) / 255   (exact overflow-free div255 in i16x8!)
+ * Atomic whole-rect preflight (dst W + dst R + mask R) BEFORE mutating byte 0.
+ */
+static inline v128_t div255_u16x8(v128_t x) {
+  v128_t t = wasm_i16x8_add(x, wasm_i16x8_splat(128));
+  return wasm_u16x8_shr(wasm_i16x8_add(t, wasm_u16x8_shr(t, 8)), 8);
+}
+
+static inline uint32_t blend_glyph_ch_scalar(uint32_t fg, uint32_t dst, uint32_t a) {
+  uint32_t t = fg * a + dst * (255u - a) + 128u;
+  return (t + (t >> 8u)) >> 8u;
+}
+
+static inline void glyph_alpha8_blend_4px_simd(
+    uint64_t dst_off, uint32_t m4, v128_t fg16, v128_t fg_bgra_splat) {
+  if (m4 == 0u) return;
+  if (m4 == 0xffffffffu) {
+    m1_store_v128(dst_off, fg_bgra_splat);
+    return;
+  }
+  int16_t a0 = (int16_t)(m4 & 0xffu);
+  int16_t a1 = (int16_t)((m4 >> 8u) & 0xffu);
+  int16_t a2 = (int16_t)((m4 >> 16u) & 0xffu);
+  int16_t a3 = (int16_t)(m4 >> 24u);
+  v128_t a_lo = wasm_i16x8_make(a0, a0, a0, a0, a1, a1, a1, a1);
+  v128_t a_hi = wasm_i16x8_make(a2, a2, a2, a2, a3, a3, a3, a3);
+  v128_t c255 = wasm_i16x8_splat(255);
+  v128_t d = m1_load_v128(dst_off);
+  v128_t d_lo = wasm_u16x8_extend_low_u8x16(d);
+  v128_t d_hi = wasm_u16x8_extend_high_u8x16(d);
+  v128_t out_lo = div255_u16x8(wasm_i16x8_add(wasm_i16x8_mul(fg16, a_lo), wasm_i16x8_mul(d_lo, wasm_i16x8_sub(c255, a_lo))));
+  v128_t out_hi = div255_u16x8(wasm_i16x8_add(wasm_i16x8_mul(fg16, a_hi), wasm_i16x8_mul(d_hi, wasm_i16x8_sub(c255, a_hi))));
+  m1_store_v128(dst_off, wasm_u8x16_narrow_i16x8(out_lo, out_hi));
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_glyph_alpha8_v1(
+    uint64_t dst_va, int32_t dst_stride,
+    uint64_t mask_va, int32_t mask_stride,
+    uint32_t width_px, uint32_t height,
+    uint32_t fg_bgra) {
+  if (width_px == 0u || height == 0u) return 0;
+  if (dst_stride <= 0 || mask_stride <= 0 || width_px > 0x1ffffffeu) return -1;
+  uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
+  uint64_t m_st = (uint64_t)(uint32_t)mask_stride;
+  uint64_t d_row = (uint64_t)width_px * 4u;
+  uint64_t m_row = (uint64_t)width_px;
+  if (d_row > d_st || m_row > m_st) return -1;
+  uint64_t d_last = (uint64_t)(height - 1u) * d_st;
+  uint64_t m_last = (uint64_t)(height - 1u) * m_st;
+  if (d_last > UINT64_MAX - d_row || m_last > UINT64_MAX - m_row) return -1;
+  uint64_t d_total = d_last + d_row;
+  uint64_t m_total = m_last + m_row;
+  if (dst_va > UINT64_MAX - (d_total - 1u) || mask_va > UINT64_MAX - (m_total - 1u)) return -1;
+
+  maybe_sync_gen();
+  epoch_bump();
+
+  /* Atomic whole-rect preflight: dst write + dst read + mask read BEFORE byte 0! */
+  int32_t wrc = preflight_rect_plane_no_epoch(dst_va, dst_stride, (uint32_t)d_row, height, 1);
+  if (wrc != 0) return wrc;
+  int32_t drc = preflight_rect_plane_no_epoch(dst_va, dst_stride, (uint32_t)d_row, height, 0);
+  if (drc != 0) return drc;
+  int32_t mrc = preflight_rect_plane_no_epoch(mask_va, mask_stride, (uint32_t)m_row, height, 0);
+  if (mrc != 0) return mrc;
+
+  uint32_t fb = fg_bgra & 0xffu;
+  uint32_t fg = (fg_bgra >> 8u) & 0xffu;
+  uint32_t fr = (fg_bgra >> 16u) & 0xffu;
+  uint32_t fa = (fg_bgra >> 24u) & 0xffu;
+  v128_t fg16 = wasm_i16x8_make((int16_t)fb, (int16_t)fg, (int16_t)fr, (int16_t)fa,
+                                (int16_t)fb, (int16_t)fg, (int16_t)fr, (int16_t)fa);
+  v128_t fg_splat = wasm_i32x4_splat((int32_t)fg_bgra);
+
+  for (uint32_t y = 0u; y < height; ++y) {
+    uint64_t dst_row_va = dst_va + (uint64_t)y * d_st;
+    uint64_t msk_row_va = mask_va + (uint64_t)y * m_st;
+    uint32_t x = 0u;
+    while (x < width_px) {
+      uint32_t rem_px = width_px - x;
+      uint64_t d_off = 0u, m_off = 0u;
+      int32_t dg = cached_lookup_span(dst_row_va + (uint64_t)x * 4u, (int32_t)(rem_px * 4u),
+                                      (uint32_t)(uintptr_t)&d_off, g_wmru, g_wcache, 1);
+      if (dg <= 0) return dg;
+      int32_t mg = cached_lookup_span(msk_row_va + (uint64_t)x, (int32_t)rem_px,
+                                      (uint32_t)(uintptr_t)&m_off, g_rmru, g_rcache, 0);
+      if (mg <= 0) return mg;
+      uint32_t n_px = (uint32_t)dg >> 2u;
+      if ((uint32_t)mg < n_px) n_px = (uint32_t)mg;
+      if (n_px == 0u) {
+        /* Unaligned cross-4K single pixel fallback */
+        uint32_t a = m1_load_u8(m_off);
+        if (a == 255u) {
+          split_store_le(dst_row_va + (uint64_t)x * 4u, 4u, (uint64_t)fg_bgra);
+        } else if (a > 0u) {
+          uint32_t dp = (uint32_t)split_load_le(dst_row_va + (uint64_t)x * 4u, 4u);
+          uint32_t res = blend_glyph_ch_scalar(fb, dp & 0xffu, a) |
+                         (blend_glyph_ch_scalar(fg, (dp >> 8u) & 0xffu, a) << 8u) |
+                         (blend_glyph_ch_scalar(fr, (dp >> 16u) & 0xffu, a) << 16u) |
+                         (blend_glyph_ch_scalar(fa, dp >> 24u, a) << 24u);
+          split_store_le(dst_row_va + (uint64_t)x * 4u, 4u, (uint64_t)res);
+        }
+        x++;
+        continue;
+      }
+      uint32_t i = 0u;
+      while (i + 4u <= n_px) {
+        glyph_alpha8_blend_4px_simd(d_off + (uint64_t)i * 4u, m1_load_u32(m_off + i), fg16, fg_splat);
+        i += 4u;
+      }
+      while (i < n_px) {
+        uint32_t a = m1_load_u8(m_off + i);
+        if (a == 255u) {
+          m1_store_u32(d_off + (uint64_t)i * 4u, fg_bgra);
+        } else if (a > 0u) {
+          uint32_t dp = m1_load_u32(d_off + (uint64_t)i * 4u);
+          uint32_t res = blend_glyph_ch_scalar(fb, dp & 0xffu, a) |
+                         (blend_glyph_ch_scalar(fg, (dp >> 8u) & 0xffu, a) << 8u) |
+                         (blend_glyph_ch_scalar(fr, (dp >> 16u) & 0xffu, a) << 16u) |
+                         (blend_glyph_ch_scalar(fa, dp >> 24u, a) << 24u);
+          m1_store_u32(d_off + (uint64_t)i * 4u, res);
+        }
+        i++;
+      }
+      x += n_px;
+    }
+  }
   return 0;
 }

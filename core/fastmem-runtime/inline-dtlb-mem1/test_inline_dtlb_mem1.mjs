@@ -1728,6 +1728,135 @@ let stageLChecks = 0;
   }
 }
 
+/* --- 15. Stage M: SIMD128 glyph_alpha8_v1 parity, fault isolation & Nuklear-style 64-glyph bench --- */
+const stageM = {};
+let stageMChecks = 0;
+{
+  const glyphRef = (dstInit, dStride, maskBuf, mStride, w, h, fgBgra) => {
+    const out = new Uint8Array(dstInit);
+    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    const fb = fgBgra & 0xff, fg = (fgBgra >>> 8) & 0xff, fr = (fgBgra >>> 16) & 0xff, fa = fgBgra >>> 24;
+    const ch = (f, d, a) => ((f * a + d * (255 - a) + 127) / 255) | 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const a = maskBuf[y * mStride + x];
+        if (a === 0) continue;
+        const off = y * dStride + x * 4;
+        if (a === 255) {
+          dv.setUint32(off, fgBgra >>> 0, true);
+        } else {
+          const dp = dv.getUint32(off, true);
+          const res = (ch(fb, dp & 0xff, a) |
+                      (ch(fg, (dp >>> 8) & 0xff, a) << 8) |
+                      (ch(fr, (dp >>> 16) & 0xff, a) << 16) |
+                      (ch(fa, dp >>> 24, a) << 24)) >>> 0;
+          dv.setUint32(off, res, true);
+        }
+      }
+    }
+    return out;
+  };
+  const makeGlyphMask = (w, h, mStride, seed) => {
+    const b = new Uint8Array(h * mStride);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (y === 0) b[y * mStride + x] = 0;                 // all-zero skip row
+        else if (y === 1) b[y * mStride + x] = 255;          // all-opaque fast row
+        else if (y === 2) b[y * mStride + x] = (x & 4) ? 255 : 0;
+        else b[y * mStride + x] = ((x * 37 + y * 53 + seed) & 0xff);
+      }
+    }
+    return b;
+  };
+
+  const variants = [
+    ["il1", dtlbInfo],
+    ...(dtlbIl2Info ? [["il2", dtlbIl2Info]] : []),
+  ];
+  for (const [label, dMod] of variants) {
+    // M1: exact SHA-256 parity across scattered 4K + odd width + unaligned cross-4K + fault atomicity
+    const hDt = createDtlbMem1Host();
+    const maskVa = 0x0000555502000000n;
+    const dstVa = 0x00007fffef200000n;
+    const W = 19, H = 18, D_ST = 128, M_ST = 24;
+    const dstAlloc = 16384, maskAlloc = 16384;
+    hDt.mapFragmented(dstVa, dstAlloc);
+    hDt.mapFragmented(maskVa, maskAlloc);
+    const iDt = instantiateWith(dMod, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+    const fg = 0xfff0c040;
+    const dInit = makePattern(dstAlloc, 0xe101);
+    const mBuf = makeGlyphMask(W, H, M_ST, 0x33);
+
+    for (const [cName, dOff, mOff] of [["aligned", 0, 0], ["cross_4k_unaligned", 4094, 4093]]) {
+      const workD = new Uint8Array(dInit);
+      const subD = workD.subarray(dOff, dOff + H * D_ST);
+      const refSub = glyphRef(subD, D_ST, mBuf, M_ST, W, H, fg);
+      const refFull = new Uint8Array(dInit);
+      refFull.set(refSub, dOff);
+      hDt.writeBytes(dstVa, dInit);
+      hDt.writeBytes(maskVa + BigInt(mOff), mBuf);
+      hDt.resetStats();
+      const rc = iDt.exports.kwfex_mem1_glyph_alpha8_v1(dstVa + BigInt(dOff), D_ST, maskVa + BigInt(mOff), M_ST, W, H, fg >>> 0);
+      assert.equal(rc, 0, `M1 ${label} ${cName} rc=${rc}`);
+      assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0, `M1 ${label} ${cName} expected 0 JS calls`);
+      assert.equal(sha256(hDt.readBytes(dstVa, dstAlloc)), sha256(refFull), `M1 ${label} ${cName} SHA-256 mismatch`);
+    }
+
+    // Atomic faults on last row (CODE_FLAG -6, COW_RO -5, UNMAPPED -1) -> 0 bytes mutated!
+    const lastRowPage = dstVa + 4096n;
+    const snap = makePattern(dstAlloc, 0xe109);
+    const fCases = [
+      ["code_flag", dstVa + 3800n, -6, () => hDt.setMode(lastRowPage, 4096, { codeMarked: true })],
+      ["cow_ro", dstVa + 3800n, -5, () => hDt.setMode(lastRowPage, 4096, { cowRo: true })],
+      ["unmapped", dstVa + 65536n, -1, () => {}],
+    ];
+    for (const [fName, targetD, expRc, setup] of fCases) {
+      hDt.setMode(lastRowPage, 4096, {});
+      hDt.writeBytes(dstVa, snap);
+      setup();
+      hDt.resetStats();
+      const rc = iDt.exports.kwfex_mem1_glyph_alpha8_v1(targetD, 512, maskVa, M_ST, W, 4, fg >>> 0);
+      assert.equal(rc, expRc, `M1 ${label} ${fName} expected ${expRc}, got ${rc}`);
+      if (sha256(hDt.readBytes(dstVa, dstAlloc)) !== sha256(snap)) {
+        if (fName === "code_flag") codeFlagDirectWriteViolations++;
+        throw new Error(`M1 ${label} ${fName} mutated memory!`);
+      }
+      if (fName === "code_flag") {
+        assert.equal(hDt.stats.writeSlices + hDt.stats.preflightWrites, 0, `M1 ${label} CODE_FLAG bypassed to JS!`);
+      }
+    }
+    stageM[`m1_glyph_${label}`] = { cases: 2, faults: 3, totalJsCalls: 0, exactSha256: true, codeFlagViolations: 0 };
+    stageMChecks++; pass();
+  }
+
+  // M2: Honest 5-trial [min..max] benchmark (64 glyph draws 12x18 on 512x256 stride=2048 scattered 4K, IL2, 0/0/0/0 JS calls)
+  if (dtlbIl2Info) {
+    const hG = createDtlbMem1Host();
+    const FB_W = 512, FB_H = 256, FB_ST = FB_W * 4, FB_BYTES = FB_H * FB_ST;
+    const GW = 12, GH = 18, G_ST = 16, G_BYTES = GH * G_ST;
+    const maskBase = 0x0000555502400000n;
+    hG.mapFragmented(DST_VA, FB_BYTES);
+    hG.mapFragmented(maskBase, 4096);
+    hG.writeBytes(DST_VA, makePattern(FB_BYTES, 0xe201));
+    hG.writeBytes(maskBase, makeGlyphMask(GW, GH, G_ST, 0x55));
+    const iG = instantiateWith(dtlbIl2Info, hG);
+    iG.exports.kwfex_mem1_bind_dtlb(hG.tlbRBase, hG.tlbWBase, BigInt(hG.memory.buffer.byteLength));
+    const iters = 200;
+    hG.resetStats();
+    const gStats = measure5Trials(() => {
+      for (let g = 0; g < 64; g++) {
+        const x = (g * 7) % (FB_W - GW);
+        const y = (g * 19) % (FB_H - GH);
+        iG.exports.kwfex_mem1_glyph_alpha8_v1(DST_VA + BigInt(y * FB_ST + x * 4), FB_ST, maskBase, G_ST, GW, GH, 0xfff0c040);
+      }
+    }, 3, 5, iters);
+    assert.equal(hG.stats.readSlices + hG.stats.writeSlices + hG.stats.preflightReads + hG.stats.preflightWrites, 0);
+    stageM.m2_glyph64_il2 = { glyphs: 64, size: `${GW}x${GH}`, iters, medianMs: gStats.medianMs, minMs: gStats.minMs, maxMs: gStats.maxMs, totalJsCalls: 0 };
+    stageMChecks++; pass();
+  }
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -1742,6 +1871,7 @@ const report = {
   stageIChecks,
   stageKChecks,
   stageLChecks,
+  stageMChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -1756,6 +1886,7 @@ const report = {
   stageI,
   stageK,
   stageL,
+  stageM,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -1763,7 +1894,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
