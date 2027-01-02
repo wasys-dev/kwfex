@@ -108,6 +108,10 @@ struct ktx2_face_slot_t {
   hb_font_t *hb_font;
   uint32_t   hb_pixel_size;
   uint32_t   ft_pixel_size;
+  uint32_t   last_glyph_valid;
+  uint32_t   last_glyph_px;
+  uint32_t   last_glyph_gid;
+  uint32_t   last_glyph_mode;
   uint32_t   font_size;
   uint8_t   *font_buf;
 };
@@ -509,7 +513,9 @@ static int32_t cache_lookup_or_raster_gid(
     ferr = FT_Set_Pixel_Sizes(fs->ft_face, 0u, pixel_size);
     if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
     fs->ft_pixel_size = pixel_size;
+    fs->last_glyph_valid = 0u;
   }
+  fs->last_glyph_valid = 0u;
   ferr = FT_Load_Glyph(fs->ft_face, glyph_id,
                        is_lcd ? (FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_LCD) : FT_LOAD_NO_BITMAP);
   if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
@@ -1115,6 +1121,10 @@ static int32_t load_font_into_slot(uint32_t slot, uint64_t font_va, uint32_t fon
   g_faces[slot].hb_font = hfont;
   g_faces[slot].hb_pixel_size = 0u;
   g_faces[slot].ft_pixel_size = 0u;
+  g_faces[slot].last_glyph_valid = 0u;
+  g_faces[slot].last_glyph_px = 0u;
+  g_faces[slot].last_glyph_gid = 0u;
+  g_faces[slot].last_glyph_mode = 0u;
   g_faces[slot].font_size = font_size;
   g_faces[slot].font_buf = buf;
 
@@ -1684,6 +1694,7 @@ extern "C" int32_t ktx2_measure_utf16_v1(uint64_t req_va) {
     const FT_Error ferr = FT_Set_Pixel_Sizes(fs->ft_face, 0u, req.pixel_size);
     if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
     fs->ft_pixel_size = req.pixel_size;
+    fs->last_glyph_valid = 0u;
   }
 
   const ktx2_shape_glyph_rec_t *recs = nullptr;
@@ -1775,6 +1786,7 @@ extern "C" int32_t ktx2_measure_utf16_batch_v1(uint64_t req_va) {
       const FT_Error ferr = FT_Set_Pixel_Sizes(fs->ft_face, 0u, it.pixel_size);
       if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
       fs->ft_pixel_size = it.pixel_size;
+      fs->last_glyph_valid = 0u;
     }
 
     const ktx2_shape_glyph_rec_t *recs = nullptr;
@@ -1851,6 +1863,7 @@ extern "C" int32_t ktx2_get_text_metrics_v1(uint64_t req_va) {
     const FT_Error ferr = FT_Set_Pixel_Sizes(fs->ft_face, 0u, req.pixel_size);
     if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
     fs->ft_pixel_size = req.pixel_size;
+    fs->last_glyph_valid = 0u;
   }
 
   uint32_t mapped = 0u;
@@ -1954,28 +1967,38 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
     const FT_Error ferr = FT_Set_Pixel_Sizes(fs->ft_face, 0u, req.pixel_size);
     if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
     fs->ft_pixel_size = req.pixel_size;
+    fs->last_glyph_valid = 0u;
   }
 
   const int wine_exact = (req.format & KTX2_GGO_WINE_EXACT) != 0u;
+  const uint32_t load_mode = wine_exact ? 1u : 2u;
   const uint32_t gid = (req.format & KTX2_GGO_GLYPH_INDEX)
       ? req.char_or_glyph
       : static_cast<uint32_t>(FT_Get_Char_Index(fs->ft_face, static_cast<FT_ULong>(req.char_or_glyph)));
 
   FT_Error ferr = 0;
-  if (wine_exact) {
-    /* Exact match to Wine/GE-Proton dlls/win32u/freetype.c:3155-3167 */
-    const FT_Int base_lflags = FT_LOAD_NO_BITMAP;
-    ferr = FT_Load_Glyph(fs->ft_face, gid, base_lflags | FT_LOAD_PEDANTIC);
-    if (ferr != 0) ferr = FT_Load_Glyph(fs->ft_face, gid, base_lflags);
-    if (ferr != 0) ferr = FT_Load_Glyph(fs->ft_face, gid, base_lflags | FT_LOAD_NO_HINTING);
-  } else {
-    ferr = FT_Load_Glyph(fs->ft_face, gid, FT_LOAD_DEFAULT);
+  if (!(fs->last_glyph_valid && fs->last_glyph_px == req.pixel_size &&
+        fs->last_glyph_gid == gid && fs->last_glyph_mode == load_mode)) {
+    fs->last_glyph_valid = 0u;
+    if (wine_exact) {
+      /* Exact match to Wine/GE-Proton dlls/win32u/freetype.c:3155-3167 */
+      const FT_Int base_lflags = FT_LOAD_NO_BITMAP;
+      ferr = FT_Load_Glyph(fs->ft_face, gid, base_lflags | FT_LOAD_PEDANTIC);
+      if (ferr != 0) ferr = FT_Load_Glyph(fs->ft_face, gid, base_lflags);
+      if (ferr != 0) ferr = FT_Load_Glyph(fs->ft_face, gid, base_lflags | FT_LOAD_NO_HINTING);
+    } else {
+      ferr = FT_Load_Glyph(fs->ft_face, gid, FT_LOAD_DEFAULT);
+    }
+    if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+    fs->last_glyph_valid = 1u;
+    fs->last_glyph_px = req.pixel_size;
+    fs->last_glyph_gid = gid;
+    fs->last_glyph_mode = load_mode;
   }
-  if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
 
   FT_GlyphSlot slot = fs->ft_face->glyph;
   FT_BBox cbox = { 0, 0, 0, 0 };
-  if (slot->format == FT_GLYPH_FORMAT_OUTLINE) {
+  if (!wine_exact && slot->format == FT_GLYPH_FORMAT_OUTLINE) {
     FT_Outline_Get_CBox(&slot->outline, &cbox);
   }
 
@@ -2016,6 +2039,8 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
         if (bytes == 0u || req.out_bitmap_cap < bytes) return -KWFEX_CF_ST_OVERFLOW;
         if ((rc = dtlb_pf_write(req.out_bitmap_va, bytes)) != 0) return rc;
         zero_bytes(g_ggo_buf, bytes);
+        /* FT_Outline_Translate mutates slot->outline in place -> invalidate cached load! */
+        fs->last_glyph_valid = 0u;
         FT_Outline_Translate(&slot->outline, -bx_min, -by_min);
         FT_Bitmap ft_bmp;
         ft_bmp.rows = hpx;
@@ -2049,6 +2074,7 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
     cell_inc_x = ktx2_round_26_6(static_cast<int32_t>(slot->advance.x));
     cell_inc_y = ktx2_round_26_6(static_cast<int32_t>(slot->advance.y));
     if (needs_bitmap) {
+      fs->last_glyph_valid = 0u;
       ferr = FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
       if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
       const FT_Bitmap &bmp = slot->bitmap;
@@ -2169,6 +2195,7 @@ extern "C" int32_t ktx2_get_glyph_outline_batch_v1(uint64_t req_va) {
     const FT_Error ferr = FT_Set_Pixel_Sizes(fs->ft_face, 0u, req.pixel_size);
     if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
     fs->ft_pixel_size = req.pixel_size;
+    fs->last_glyph_valid = 0u;
   }
 
   uint32_t cursor = 0u;
@@ -2179,6 +2206,7 @@ extern "C" int32_t ktx2_get_glyph_outline_batch_v1(uint64_t req_va) {
         ? it.char_or_glyph
         : static_cast<uint32_t>(FT_Get_Char_Index(fs->ft_face, static_cast<FT_ULong>(it.char_or_glyph)));
 
+    fs->last_glyph_valid = 0u;
     FT_Error ferr = FT_Load_Glyph(fs->ft_face, gid, FT_LOAD_DEFAULT);
     if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
     FT_GlyphSlot slot = fs->ft_face->glyph;
@@ -2194,6 +2222,7 @@ extern "C" int32_t ktx2_get_glyph_outline_batch_v1(uint64_t req_va) {
     it.out_cbox_y_max = static_cast<int32_t>(cbox.yMax);
 
     if (needs_bitmap) {
+      fs->last_glyph_valid = 0u;
       ferr = FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
       if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
       const FT_Bitmap &bmp = slot->bitmap;
@@ -2330,10 +2359,12 @@ extern "C" int32_t ktx2_get_char_abc_widths_v1(uint64_t req_va) {
       const FT_Error ferr = FT_Set_Pixel_Sizes(fs->ft_face, 0u, req.pixel_size);
       if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
       fs->ft_pixel_size = req.pixel_size;
+      fs->last_glyph_valid = 0u;
     }
     for (uint32_t i = 0u; i < req.char_count; ++i) {
       const uint32_t cp = req.first_char + i;
       const uint32_t gid = static_cast<uint32_t>(FT_Get_Char_Index(fs->ft_face, static_cast<FT_ULong>(cp)));
+      fs->last_glyph_valid = 0u;
       const FT_Error ferr = FT_Load_Glyph(fs->ft_face, gid, FT_LOAD_DEFAULT);
       if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
       const FT_GlyphSlot slot = fs->ft_face->glyph;
