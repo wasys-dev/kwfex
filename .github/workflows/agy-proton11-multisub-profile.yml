@@ -203,6 +203,17 @@ jobs:
           chmod +x "$PROTON_WINE_SRC/configure"
           chmod +x "$PROTON_WINE_SRC/tools/config.guess" "$PROTON_WINE_SRC/tools/config.sub" "$PROTON_WINE_SRC/tools/install-sh" 2>/dev/null || true
           find "$PROTON_WINE_SRC/tools" -maxdepth 2 -type f \( -name '*.sh' -o -name 'config.*' -o -name 'makedep*' -o -name 'make_*' -o -name 'install-sh' \) -exec chmod +x {} + 2>/dev/null || true
+          echo "=== Staging generated wine/vulkan.h from pinned proton-source-overlay ==="
+          find inputs/proton-source-overlay/source-overlay/generated -type f | head -n 40 || true
+          VK_H="$(find inputs/proton-source-overlay/source-overlay/generated -path '*/wine/vulkan.h' | head -n 1)"
+          if [ -z "$VK_H" ]; then
+            VK_H="$(find inputs/proton-source-overlay -name 'vulkan.h' | head -n 1)"
+          fi
+          test -n "$VK_H" && test -s "$VK_H"
+          mkdir -p "$PROTON_WINE_SRC/include/wine" /tmp/proton-vt-build/include/wine
+          cp "$VK_H" "$PROTON_WINE_SRC/include/wine/vulkan.h"
+          cp "$VK_H" /tmp/proton-vt-build/include/wine/vulkan.h
+          echo "STAGED_VULKAN_H=$VK_H"
           cd /tmp/proton-vt-build
           "$PROTON_WINE_SRC/configure" \
             --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
