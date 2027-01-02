@@ -849,6 +849,24 @@ if (ktxMem1WasmPath) {
     console.log(`PASS [KTX1_MEM1_KTB20_BENCH] ktb20x${KTX_BENCH_ITERS} warm=0r/0w/0pf js_hosted_ms=${xkbJm.toFixed(3)}[${Math.min(...xkbJsS).toFixed(3)}..${Math.max(...xkbJsS).toFixed(3)}] inline_dtlb_ms=${xkbDm.toFixed(3)}[${Math.min(...xkbDtS).toFixed(3)}..${Math.max(...xkbDtS).toFixed(3)}] minTrialMs=${xkbMinTrial.toFixed(3)} dtlb_vs_js=${(xkbJm / Math.max(0.001, xkbDm)).toFixed(2)}x parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
+  /* Stage BB: 184-glyph (>128 slot) LRU hash-eviction hygiene + exact re-render parity */
+  for (const ps of [11, 13, 15, 17]) {
+    const rbuf = Buffer.from(xmReqGray);
+    rbuf.writeUInt32LE(ps, 12);
+    xmHost.writeBytes(VA_REQ, rbuf);
+    xmHost.writeBytes(VA_DIB, bgBuf);
+    ok(xm.ktx1_render_text_run(VA_REQ) === 0, `KTX1_MEM1 LRU churn ps=${ps} ok`);
+  }
+  xmHost.writeBytes(VA_REQ, xmReqGray);
+  xmHost.writeBytes(VA_DIB, bgBuf);
+  ok(xm.ktx1_render_text_run(VA_REQ) === 0 && sha256(xmHost.readBytes(VA_DIB, dibBytes)) === ktxOracleSha,
+    "KTX1_MEM1 post-LRU-evict gray SHA-256 exact");
+  xmHost.writeBytes(VA_REQ, xmReqLcd);
+  xmHost.writeBytes(VA_DIB, bgBuf);
+  ok(xm.ktx1_render_text_run(VA_REQ) === 0 && sha256(xmHost.readBytes(VA_DIB, dibBytes)) === ktxOracleLcdSha,
+    "KTX1_MEM1 post-LRU-evict LCD SHA-256 exact");
+  console.log("PASS [KTX1_MEM1_LRU_HASH_EVICT_184] sizes=11,13,15,17 slots=128 gray_lcd_parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false");
+
   ok(xm.ktx1_done_face(xmFaceH) === 0, "KTX1_MEM1 done_face ok");
   ok(xm.ktx1_render_text_run(VA_REQ) === -2, "KTX1_MEM1 post-free UAF rejected -2");
 
@@ -1238,6 +1256,20 @@ if (kadMem1WasmPath) {
      amKzMeta.readInt32LE(8) === 0 &&
      sha256(amHost.readBytes(KZ_DST, expZlibOut.length)) === expZlibSha,
     "KAD1_MEM1 KAZ1 out_len/CRC-32/SHA-256 exact");
+  /* Stage BB: KAZ1 fail-closed error matrix (zero_src=-3, short_cap=-41, corrupt=-41) + balanced alloc/free */
+  const kzZeroSrc = Buffer.from(kzReq); kzZeroSrc.writeUInt32LE(0, 16);
+  amHost.writeBytes(KZ_REQ, kzZeroSrc);
+  ok(am.kad1_zlib_uncompress_v1(KZ_REQ) === -3, "KAD1_MEM1 KAZ1 src_len=0 -> -3");
+  const kzShortCap = Buffer.from(kzReq); kzShortCap.writeUInt32LE(16, 20);
+  amHost.writeBytes(KZ_REQ, kzShortCap);
+  ok(am.kad1_zlib_uncompress_v1(KZ_REQ) === -41, "KAD1_MEM1 KAZ1 short dst_cap -> -41");
+  const badZlib = Buffer.from(zlibBytes); badZlib[0] ^= 0xff; badZlib[1] ^= 0xff;
+  amHost.writeBytes(KA_SRC, badZlib);
+  amHost.writeBytes(KZ_REQ, kzReq);
+  ok(am.kad1_zlib_uncompress_v1(KZ_REQ) === -41, "KAD1_MEM1 KAZ1 corrupt stream -> -41");
+  amHost.writeBytes(KA_SRC, zlibBytes);
+  ok(am.kad1_shared_allocs() === am.kad1_shared_frees(), "KAD1_MEM1 KAZ1 fail-closed balanced alloc/free");
+  console.log("PASS [KAD1_MEM1_ZLIB_FAILCLOSED_PARITY] zero_src=-3 short_cap=-41 corrupt=-41 allocs_balanced=1 mode=v8_mock_tlb_only liveLinuxIntegration=false");
 
   /* Fragmented 4 KiB PFN stress test on PNG overwrite + alpha-blend */
   const afMem = new WebAssembly.Memory({ address: "i64", initial: 128n });
