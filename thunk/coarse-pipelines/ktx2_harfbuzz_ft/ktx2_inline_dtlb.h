@@ -32,6 +32,10 @@ struct ktx2_inline_dtlb_state {
   uint64_t tlb_r_base;
   uint64_t tlb_w_base;
   uint64_t guest_mem_bytes;
+  uint64_t gen_off;
+  uint64_t last_gen;
+  uint64_t gen_invalidations;
+  uint32_t gen_mode; /* 0=off, 1=mem0, 2=mem1 */
   uint32_t hits;
   uint32_t misses;
   uint32_t code_aborts;
@@ -48,6 +52,54 @@ static inline int ktx2_dtlb_valid_table(uint64_t base, uint64_t guest_mem_bytes)
          ((base & 7ull) == 0u) &&
          (base <= guest_mem_bytes) &&
          ((guest_mem_bytes - base) >= KTX2_DTLB_TABLE_BYTES);
+}
+
+static inline void ktx2_dtlb_bind_gen(
+    struct ktx2_inline_dtlb_state *st,
+    uint64_t gen_off,
+    uint32_t mode,
+    uint32_t (*rd32)(uint64_t)) {
+  if (mode == 0u || gen_off == 0u || (gen_off & 7ull) != 0u) {
+    st->gen_mode = 0u;
+    st->gen_off = 0u;
+    st->last_gen = 0u;
+    return;
+  }
+  if (mode == 1u) {
+    if (st->guest_mem_bytes < 8ull || gen_off > st->guest_mem_bytes - 8ull) {
+      st->gen_mode = 0u;
+      st->gen_off = 0u;
+      return;
+    }
+    st->gen_mode = 1u;
+    st->gen_off = gen_off;
+    st->last_gen = ktx2_dtlb_load_u64_le(gen_off, rd32);
+  } else if (mode == 2u) {
+    st->gen_mode = 2u;
+    st->gen_off = gen_off;
+    st->last_gen = *(const uint64_t *)(uintptr_t)gen_off;
+  } else {
+    st->gen_mode = 0u;
+    st->gen_off = 0u;
+    return;
+  }
+  st->gen_invalidations = 0u;
+}
+
+/* Returns 1 if the bound generation word changed (caller should bump cache epoch). */
+static inline int ktx2_dtlb_poll_gen(
+    struct ktx2_inline_dtlb_state *st,
+    uint32_t (*rd32)(uint64_t)) {
+  if (st->gen_mode == 0u || st->gen_off == 0u) return 0;
+  const uint64_t cur = (st->gen_mode == 1u)
+      ? ktx2_dtlb_load_u64_le(st->gen_off, rd32)
+      : *(const uint64_t *)(uintptr_t)st->gen_off;
+  if (cur != st->last_gen) {
+    st->last_gen = cur;
+    st->gen_invalidations++;
+    return 1;
+  }
+  return 0;
 }
 
 static inline void ktx2_dtlb_bind(

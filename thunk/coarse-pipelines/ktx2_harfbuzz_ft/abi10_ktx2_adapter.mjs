@@ -13,6 +13,7 @@ export const KWFEX_COARSE_OP_KTX2 = Object.freeze({
   SHAPE_PARAGRAPH: 10,
   DONE_FACE:       11,
   EXPORT_LAYOUT:   12,
+  SHAPE_UTF16:     13,
 });
 
 function assertStrictKtx2Imports(mod) {
@@ -48,7 +49,7 @@ export function createKtx2Abi10Adapter({ ktx2Mem1Wasm, hostHooks }) {
   }
 
   function handlesOp(op) {
-    return op >= 9 && op <= 12;
+    return op >= 9 && op <= 13;
   }
 
   function dispatch({ memory, op, reqVa = 0n, auxVa = 0n, auxLen = 0, tlbRBase = 0n, tlbWBase = 0n }) {
@@ -80,6 +81,9 @@ export function createKtx2Abi10Adapter({ ktx2Mem1Wasm, hostHooks }) {
       } else if (op === KWFEX_COARSE_OP_KTX2.EXPORT_LAYOUT) {
         opName = "KTX2_EXPORT_LAYOUT_MEM1";
         rc = ex.ktx2_export_layout_report(BigInt(auxVa));
+      } else if (op === KWFEX_COARSE_OP_KTX2.SHAPE_UTF16) {
+        opName = "KTX2_SHAPE_UTF16_MEM1";
+        rc = ex.ktx2_shape_and_blit_utf16_v1(BigInt(reqVa));
       }
     } finally {
       if (bound) ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n);

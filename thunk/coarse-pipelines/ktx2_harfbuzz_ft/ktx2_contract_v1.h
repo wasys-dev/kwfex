@@ -15,9 +15,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define KTX2_MAGIC           0x3258544bu /* "KTX2" LE */
+#define KTX2_MAGIC           0x3258544bu /* "KTX2" LE (UTF-8 paragraph) */
+#define KTX2_UTF16_MAGIC     0x3631544bu /* "KT16" LE (UTF-16LE paragraph, Win32 ExtTextOutW) */
 #define KTX2_VERSION         1u
 #define KTX2_MAX_TEXT_BYTES  2048u
+#define KTX2_MAX_UTF16_UNITS 1024u /* 1024 uint16_t code units == 2048 bytes */
 #define KTX2_MAX_GLYPHS      1024u
 #define KTX2_MAX_FONT_SIZE   (2u * 1024u * 1024u)
 #define KTX2_MAX_DIB_W       2048u

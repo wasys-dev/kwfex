@@ -26,6 +26,8 @@ const oracleMetaPath = opt("--oracle-meta");
 const oracleCyrPath = opt("--oracle-cyr");
 const oracleDiaPath = opt("--oracle-dia");
 const oracleMsPath = opt("--oracle-ms");
+const oracleU16GrayPath = opt("--oracle-u16-gray");
+const oracleU16LcdPath = opt("--oracle-u16-lcd");
 const reportPath = opt("--report");
 
 assert.ok(wasmPath && fontPath && oracleGrayPath && oracleLcdPath &&
@@ -43,6 +45,7 @@ const ST_CODE_PAGE = -6;
 const ST_OVERLAP = -7;
 
 const KTX2_MAGIC = 0x3258544b;
+const KTX2_UTF16_MAGIC = 0x3631544b;
 const KTX2_VERSION = 1;
 const KTX2_FMT_BGRA = 0;
 const KTX2_FLAG_GRAY = 0;
@@ -215,6 +218,8 @@ const oracleMeta = JSON.parse(readFileSync(oracleMetaPath, "utf8"));
 const oracleCyr = oracleCyrPath ? readFileSync(oracleCyrPath) : null;
 const oracleDia = oracleDiaPath ? readFileSync(oracleDiaPath) : null;
 const oracleMs = oracleMsPath ? readFileSync(oracleMsPath) : null;
+const oracleU16Gray = oracleU16GrayPath ? readFileSync(oracleU16GrayPath) : null;
+const oracleU16Lcd = oracleU16LcdPath ? readFileSync(oracleU16LcdPath) : null;
 
 const DTLB_ENTRIES = 16384n;
 const DTLB_MASK = 16383n;
@@ -331,12 +336,14 @@ function makeBgDib(w, h) {
 }
 
 function buildReq({
+  magic = KTX2_MAGIC,
   textLen, flags, dibVa, outGlyphsVa = VA_SHAPED, outDescsVa = VA_DESCS, outCap = 512, textVa = VA_TEXT,
   pixelSize = oracleMeta.pixelSize, penX0 = oracleMeta.penX0, penY0 = oracleMeta.penY0, maxLineWidth = oracleMeta.maxLineWidth,
+  clip = [0, 0, oracleMeta.width, oracleMeta.height],
 }) {
   const buf = new ArrayBuffer(152);
   const dv = new DataView(buf);
-  dv.setUint32(0, KTX2_MAGIC, true);
+  dv.setUint32(0, magic, true);
   dv.setUint32(4, KTX2_VERSION, true);
   dv.setUint32(8, textLen, true);
   dv.setUint32(12, pixelSize, true);
@@ -350,10 +357,10 @@ function buildReq({
   dv.setInt32(60, penY0, true);
   dv.setUint32(64, oracleMeta.fgArgb, true);
   dv.setUint32(68, KTX2_FMT_BGRA, true);
-  dv.setInt32(72, 0, true);
-  dv.setInt32(76, 0, true);
-  dv.setInt32(80, oracleMeta.width, true);
-  dv.setInt32(84, oracleMeta.height, true);
+  dv.setInt32(72, clip[0], true);
+  dv.setInt32(76, clip[1], true);
+  dv.setInt32(80, clip[2], true);
+  dv.setInt32(84, clip[3], true);
   dv.setBigUint64(88, dibVa, true);
   dv.setUint32(96, oracleMeta.width, true);
   dv.setUint32(100, oracleMeta.height, true);
@@ -669,6 +676,222 @@ const dtlbSpeedup = Number((benchHostSlice.median / Math.max(0.0001, benchInline
 const intervalsDisjoint = (benchInlineDtlb.max < benchHostSlice.min) || (benchHostSlice.max < benchInlineDtlb.min);
 const dtlbVerdict = intervalsDisjoint && benchInlineDtlb.max < benchHostSlice.min ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
 
+/* 10. Stage C: UTF-16LE direct shaping (ktx2_shape_and_blit_utf16_v1), clip rect,
+ *     0-JS inline DTLB, atomic COW_RO/CODE_FLAG, kwfex_mem1_bind_gen (mode=1/2/0),
+ *     and 5-trial [min..max] UTF-16LE scattered-4K benchmark. */
+let utf16GraySha = null, utf16LcdSha = null;
+let utf16ZeroJs = null;
+let bindGenReport = null;
+let benchUtf16 = null;
+if (oracleU16Gray && oracleU16Lcd && Array.isArray(oracleMeta.utf16Units) && Array.isArray(oracleMeta.utf16Clip)) {
+  const VA_TEXT_U16 = 0x10807000n;
+  host.allocContig(VA_TEXT_U16, 4096, 4);
+  const u16Arr = new Uint16Array(oracleMeta.utf16Units);
+  const u16Bytes = new Uint8Array(u16Arr.length * 2);
+  const u16Dv = new DataView(u16Bytes.buffer);
+  for (let i = 0; i < u16Arr.length; i++) u16Dv.setUint16(i * 2, u16Arr[i], true);
+  host.writeGuest(VA_TEXT_U16, u16Bytes);
+  const u16Clip = oracleMeta.utf16Clip;
+
+  function assertOuterClipUntouched(dibBuf, clip, label) {
+    const [cx0, cy0, cx1, cy1] = clip;
+    for (let y = 0; y < oracleMeta.height; y++) {
+      for (let x = 0; x < oracleMeta.width; x++) {
+        if (x >= cx0 && x < cx1 && y >= cy0 && y < cy1) continue;
+        const o = (y * oracleMeta.width + x) * 4;
+        if (dibBuf[o] !== 0x20 || dibBuf[o + 1] !== 0x1c || dibBuf[o + 2] !== 0x18 || dibBuf[o + 3] !== 0xff) {
+          assert.fail(`${label}: pixel (${x},${y}) outside clip [${clip.join(",")}] was mutated!`);
+        }
+      }
+    }
+  }
+
+  /* 10a. Inline DTLB warm scattered-4K UTF-16LE GRAY & ClearType LCD: 0r/0w/0pfR/0pfW + exact SHA-256 */
+  dtlbPopulateFromPageTable();
+  bindDtlb(true);
+  utf16ZeroJs = {};
+  for (const [name, fl, expectedBuf] of [
+    ["utf16_gray", KTX2_FLAG_GRAY, oracleU16Gray],
+    ["utf16_lcd", KTX2_FLAG_LCD_RGB, oracleU16Lcd],
+  ]) {
+    host.writeGuest(VA_DIB_SC, bgDib);
+    host.writeGuest(VA_REQ, buildReq({
+      magic: KTX2_UTF16_MAGIC,
+      textLen: u16Arr.length,
+      flags: fl,
+      dibVa: VA_DIB_SC,
+      textVa: VA_TEXT_U16,
+      pixelSize: 20,
+      penX0: 12,
+      penY0: 32,
+      maxLineWidth: 480,
+      clip: u16Clip,
+    }));
+    host.resetStats();
+    assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0, `${name} failed`);
+    const gotDib = host.readGuest(VA_DIB_SC, dibBytesLen);
+    const gotSha = sha256(gotDib);
+    const expSha = sha256(expectedBuf);
+    assert.equal(gotSha, expSha, `${name} SHA-256 mismatch vs native x86-64 oracle!`);
+    assertOuterClipUntouched(gotDib, u16Clip, name);
+    assert.equal(host.stats.sliceRead, 0, `${name}: expected 0 readSlices, got ${host.stats.sliceRead}`);
+    assert.equal(host.stats.sliceWrite, 0, `${name}: expected 0 writeSlices, got ${host.stats.sliceWrite}`);
+    assert.equal(host.stats.preflightRead, 0, `${name}: expected 0 preflightReads, got ${host.stats.preflightRead}`);
+    assert.equal(host.stats.preflightWrite, 0, `${name}: expected 0 preflightWrites, got ${host.stats.preflightWrite}`);
+    utf16ZeroJs[name] = { r: 0, w: 0, pfR: 0, pfW: 0, sha256Exact: true, outerClipUntouched: true };
+    if (name === "utf16_gray") utf16GraySha = gotSha;
+    else utf16LcdSha = gotSha;
+  }
+
+  /* 10b. Atomic fault safety for UTF-16LE: COW_RO (-5) & CODE_FLAG (-6) -> 0 bytes mutated */
+  function assertU16ZeroMutation(label, setupFn, expectedRc, restoreFn) {
+    const sentinel = makeBgDib(oracleMeta.width, oracleMeta.height);
+    for (let i = 0; i < 64; i++) sentinel[i] = 0x5a;
+    host.setPageFlags(VA_DIB, dibBytesLen, 0);
+    host.writeGuest(VA_DIB, sentinel);
+    host.writeGuest(VA_REQ, buildReq({
+      magic: KTX2_UTF16_MAGIC,
+      textLen: u16Arr.length,
+      flags: KTX2_FLAG_LCD_RGB,
+      dibVa: VA_DIB,
+      textVa: VA_TEXT_U16,
+      pixelSize: 20,
+      penX0: 12,
+      penY0: 32,
+      maxLineWidth: 480,
+      clip: u16Clip,
+    }));
+    const before = sha256(host.readGuest(VA_DIB, dibBytesLen));
+    setupFn();
+    const rc = ex.ktx2_shape_and_blit_utf16_v1(VA_REQ);
+    restoreFn();
+    host.setPageFlags(VA_DIB, dibBytesLen, 0);
+    assert.equal(rc, expectedRc, `${label}: expected rc=${expectedRc}, got ${rc}`);
+    assert.equal(sha256(host.readGuest(VA_DIB, dibBytesLen)), before, `${label}: MUTATED guest DIB!`);
+  }
+  assertU16ZeroMutation(
+    "UTF16_COW_RO",
+    () => { host.setPageFlags(lastDibPage, PAGE_SIZE, 1); dtlbPopulateFromPageTable(); bindDtlb(true); },
+    ST_COW_RO,
+    () => { host.setPageFlags(lastDibPage, PAGE_SIZE, 0); dtlbPopulateFromPageTable(); bindDtlb(true); },
+  );
+  assertU16ZeroMutation(
+    "UTF16_CODE_FLAG",
+    () => { host.setPageFlags(lastDibPage, PAGE_SIZE, 2); dtlbPopulateFromPageTable(); bindDtlb(true); },
+    ST_CODE_PAGE,
+    () => { host.setPageFlags(lastDibPage, PAGE_SIZE, 0); dtlbPopulateFromPageTable(); bindDtlb(true); },
+  );
+
+  /* 10c. O(1) kwfex_mem1_bind_gen(gen_off, mode) verification (mode=1 mem0, mode=2 mem1, mode=0 off) */
+  const genOffMem0 = TLB_R_BASE - 4096n;
+  assert.ok(host.nextOff <= genOffMem0, "mock guestMem alloc collided with genOffMem0");
+  dtlbPopulateFromPageTable();
+  bindDtlb(true);
+  const gdv0 = new DataView(host.guestMem.buffer);
+  gdv0.setBigUint64(Number(genOffMem0), 10n, true);
+  ex.kwfex_mem1_bind_gen(genOffMem0, 1);
+  host.writeGuest(VA_DIB_SC, bgDib);
+  host.writeGuest(VA_REQ, buildReq({
+    magic: KTX2_UTF16_MAGIC, textLen: u16Arr.length, flags: KTX2_FLAG_GRAY, dibVa: VA_DIB_SC,
+    textVa: VA_TEXT_U16, pixelSize: 20, penX0: 12, penY0: 32, maxLineWidth: 480, clip: u16Clip,
+  }));
+  host.resetStats();
+  assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
+  const mem0InvSame = ex.kwfex_mem1_dtlb_get_gen_invalidations();
+  assert.equal(mem0InvSame, 0n, `bind_gen mode=1 unchanged expected 0 invalidations, got ${mem0InvSame}`);
+  gdv0.setBigUint64(Number(genOffMem0), 11n, true);
+  assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
+  const mem0InvBump = ex.kwfex_mem1_dtlb_get_gen_invalidations();
+  assert.equal(mem0InvBump, 1n, `bind_gen mode=1 bump expected 1 invalidation, got ${mem0InvBump}`);
+  assert.equal(sha256(host.readGuest(VA_DIB_SC, dibBytesLen)), utf16GraySha, "bind_gen mode=1 SHA-256 mismatch!");
+  assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0,
+               "bind_gen mode=1 expected 0 JS host calls!");
+  // Unchanged second call stays at 1
+  assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
+  assert.equal(ex.kwfex_mem1_dtlb_get_gen_invalidations(), 1n, "bind_gen mode=1 repeat unchanged must stay 1!");
+
+  // mode=2 (mem1 private memory word)
+  const genWordAddr = ex.ktx2_test_gen_word_addr();
+  const gdv1 = new DataView(ex.memory.buffer);
+  gdv1.setBigUint64(Number(genWordAddr), 100n, true);
+  ex.kwfex_mem1_bind_gen(genWordAddr, 2);
+  assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
+  const mem1InvSame = ex.kwfex_mem1_dtlb_get_gen_invalidations();
+  assert.equal(mem1InvSame, 0n, `bind_gen mode=2 unchanged expected 0 invalidations, got ${mem1InvSame}`);
+  gdv1.setBigUint64(Number(genWordAddr), 101n, true);
+  assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
+  const mem1InvBump = ex.kwfex_mem1_dtlb_get_gen_invalidations();
+  assert.equal(mem1InvBump, 1n, `bind_gen mode=2 bump expected 1 invalidation, got ${mem1InvBump}`);
+  assert.equal(sha256(host.readGuest(VA_DIB_SC, dibBytesLen)), utf16GraySha, "bind_gen mode=2 SHA-256 mismatch!");
+
+  // mode=0 (disable polling)
+  ex.kwfex_mem1_bind_gen(0n, 0);
+  gdv0.setBigUint64(Number(genOffMem0), 999n, true);
+  gdv1.setBigUint64(Number(genWordAddr), 999n, true);
+  assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
+  const offInv = ex.kwfex_mem1_dtlb_get_gen_invalidations();
+  assert.equal(offInv, 1n, "bind_gen mode=0 must stop incrementing invalidations!");
+
+  bindGenReport = {
+    exported: typeof ex.kwfex_mem1_bind_gen === "function" && typeof ex.kwfex_mem1_dtlb_get_gen_invalidations === "function",
+    mode1Mem0Unchanged: Number(mem0InvSame),
+    mode1Mem0Bumped: Number(mem0InvBump),
+    mode1Mem0ZeroJs: true,
+    mode2Mem1Unchanged: Number(mem1InvSame),
+    mode2Mem1Bumped: Number(mem1InvBump),
+    mode0DisabledStable: offInv === 1n,
+  };
+
+  /* 10d. Honest 5-trial [min..max] UTF-16LE full-paragraph shape+composite benchmark (v8_mock_tlb_only) */
+  function benchU16Mode(useInlineDtlb, iters) {
+    bindDtlb(useInlineDtlb);
+    host.writeGuest(VA_REQ, buildReq({
+      magic: KTX2_UTF16_MAGIC, textLen: u16Arr.length, flags: KTX2_FLAG_LCD_RGB, dibVa: VA_DIB_SC,
+      textVa: VA_TEXT_U16, outGlyphsVa: 0n, outDescsVa: 0n, outCap: 0,
+      pixelSize: 20, penX0: 12, penY0: 32, maxLineWidth: 480, clip: u16Clip,
+    }));
+    for (let i = 0; i < 10; i++) assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
+    const rawTrialsMs = [];
+    const perOpTrialsMs = [];
+    let totalHostCalls = 0;
+    for (let t = 0; t < 5; t++) {
+      host.resetStats();
+      const t0 = performance.now();
+      for (let i = 0; i < iters; i++) {
+        assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
+      }
+      const dt = performance.now() - t0;
+      rawTrialsMs.push(Number(dt.toFixed(4)));
+      perOpTrialsMs.push(Number((dt / iters).toFixed(4)));
+      if (t === 0) totalHostCalls = host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+    }
+    const sorted = [...perOpTrialsMs].sort((a, b) => a - b);
+    return {
+      itersPerTrial: iters,
+      reps: 5,
+      minTrialMs: Math.min(...rawTrialsMs),
+      min: sorted[0],
+      median: sorted[2],
+      max: sorted[4],
+      hostCallsPerTrial: totalHostCalls,
+      trials: perOpTrialsMs,
+    };
+  }
+  const U16_BENCH_ITERS = 80;
+  const u16Host = benchU16Mode(false, U16_BENCH_ITERS);
+  const u16Dtlb = benchU16Mode(true, U16_BENCH_ITERS);
+  bindDtlb(false);
+  const u16Speedup = Number((u16Host.median / Math.max(0.0001, u16Dtlb.median)).toFixed(3));
+  const u16Disjoint = (u16Dtlb.max < u16Host.min) || (u16Host.max < u16Dtlb.min);
+  const u16Verdict = u16Disjoint && u16Dtlb.max < u16Host.min ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
+  benchUtf16 = {
+    hostSlice: u16Host,
+    inlineDtlb: u16Dtlb,
+    speedupMedian: u16Speedup,
+    verdict: u16Verdict,
+  };
+}
+
 assert.equal(ex.ktx2_done_face(faceHandle), 0);
 
 const report = {
@@ -690,6 +913,8 @@ const report = {
   cyrillicSha256: cyrSha,
   diacriticsSha256: diaSha,
   multiSizeSha256: msSha,
+  utf16GraySha256: utf16GraySha,
+  utf16LcdSha256: utf16LcdSha,
   zeroPrivatePointerLeaks: true,
   ligaturesApplied: oracleMeta.ligatureDelta,
   kerningDelta26_6: oracleMeta.kerningDelta26_6,
@@ -719,8 +944,12 @@ const report = {
     speedupMedian: dtlbSpeedup,
     verdict: dtlbVerdict,
   },
+  utf16ZeroJs,
+  bindGen: bindGenReport,
+  benchUtf16Scattered4kMsPerParagraph: benchUtf16,
 };
 
 if (reportPath) writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
 console.log(JSON.stringify(report, null, 2));
-console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);
+const u16Tag = benchUtf16 ? ` u16_0js=PASS u16_host_ms=${benchUtf16.hostSlice.median} u16_dtlb_ms=${benchUtf16.inlineDtlb.median} u16_verdict=${benchUtf16.verdict} u16_speedup=${benchUtf16.speedupMedian}x` : "";
+console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);

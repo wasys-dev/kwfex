@@ -199,6 +199,85 @@ static void run_case_onto(
   *out_lines = (uint32_t)(line_idx + 1);
 }
 
+static void run_case_utf16(
+    FT_Face ft_face, hb_font_t *hb_font, hb_buffer_t *hb_buf,
+    const uint16_t *u16, uint32_t unit_count, uint32_t pixel_size, uint32_t flags,
+    int32_t pen_x0, int32_t pen_y0, uint32_t fg_argb,
+    int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1,
+    uint32_t dib_w, uint32_t dib_h, uint32_t max_line_width, uint8_t *dib) {
+  init_bg_dib(dib, dib_w, dib_h);
+  hb_font_set_scale(hb_font, (int)(pixel_size * 64u), (int)(pixel_size * 64u));
+  hb_font_set_ppem(hb_font, pixel_size, pixel_size);
+  hb_buffer_reset(hb_buf);
+  hb_buffer_add_utf16(hb_buf, u16, (int)unit_count, 0u, (int)unit_count);
+  hb_buffer_guess_segment_properties(hb_buf);
+  hb_shape(hb_font, hb_buf, NULL, 0u);
+
+  unsigned int gcount = 0u;
+  const hb_glyph_info_t *ginfo = hb_buffer_get_glyph_infos(hb_buf, &gcount);
+  const hb_glyph_position_t *gpos = hb_buffer_get_glyph_positions(hb_buf, &gcount);
+  const int is_lcd = (flags & KTX2_FLAG_LCD_RGB) != 0u;
+  const uint32_t fg_a = (fg_argb >> 24u) & 0xffu;
+  const uint32_t fg_r = (fg_argb >> 16u) & 0xffu;
+  const uint32_t fg_g = (fg_argb >> 8u) & 0xffu;
+  const uint32_t fg_b = fg_argb & 0xffu;
+  const int32_t line_h = (int32_t)(pixel_size + (pixel_size / 4u) + 2u);
+  const int32_t max_w_26_6 = (int32_t)max_line_width * 64;
+  FT_Set_Pixel_Sizes(ft_face, 0u, pixel_size);
+
+  int32_t cursor_x = 0, line_idx = 0;
+  uint32_t *dw = (uint32_t *)dib;
+  for (uint32_t i = 0u; i < gcount; ++i) {
+    const uint32_t gid = ginfo[i].codepoint;
+    const int32_t x_adv = gpos[i].x_advance;
+    const int32_t x_off = gpos[i].x_offset;
+    const int32_t y_off = gpos[i].y_offset;
+    if (max_w_26_6 > 0 && cursor_x > 0 && (cursor_x + x_adv) > max_w_26_6) {
+      cursor_x = 0;
+      line_idx++;
+    }
+    const int32_t pen_x = pen_x0 + ktx2_round_26_6(cursor_x + x_off);
+    const int32_t pen_y = pen_y0 + line_idx * line_h - ktx2_round_26_6(y_off);
+    cursor_x += x_adv;
+    FT_Load_Glyph(ft_face, gid, is_lcd ? (FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_LCD) : FT_LOAD_NO_BITMAP);
+    FT_GlyphSlot s = ft_face->glyph;
+    FT_Render_Glyph(s, is_lcd ? FT_RENDER_MODE_LCD : FT_RENDER_MODE_NORMAL);
+    if (s->bitmap.width == 0u || s->bitmap.rows == 0u || !s->bitmap.buffer) continue;
+    const uint32_t abs_pitch = s->bitmap.pitch < 0 ? (uint32_t)(-s->bitmap.pitch) : (uint32_t)s->bitmap.pitch;
+    const uint32_t px_w = is_lcd ? (s->bitmap.width / 3u) : s->bitmap.width;
+    const int32_t gx0 = pen_x + s->bitmap_left, gy0 = pen_y - s->bitmap_top;
+    const int32_t y_lo = gy0 < clip_y0 ? clip_y0 : gy0;
+    const int32_t y_hi = (gy0 + (int32_t)s->bitmap.rows) > clip_y1 ? clip_y1 : (gy0 + (int32_t)s->bitmap.rows);
+    const int32_t x_lo = gx0 < clip_x0 ? clip_x0 : gx0;
+    const int32_t x_hi = (gx0 + (int32_t)px_w) > clip_x1 ? clip_x1 : (gx0 + (int32_t)px_w);
+    if (x_lo >= x_hi || y_lo >= y_hi) continue;
+    for (int32_t dy = y_lo; dy < y_hi; ++dy) {
+      const uint32_t src_r = (uint32_t)(dy - gy0);
+      const uint8_t *srow = s->bitmap.pitch >= 0
+          ? (s->bitmap.buffer + src_r * abs_pitch)
+          : (s->bitmap.buffer + (s->bitmap.rows - 1u - src_r) * abs_pitch);
+      for (int32_t dx = x_lo; dx < x_hi; ++dx) {
+        const uint32_t sc = (uint32_t)(dx - gx0);
+        const uint32_t idx = (uint32_t)dy * dib_w + (uint32_t)dx;
+        if (is_lcd) {
+          const uint32_t ar = ktx2_div255_round((uint32_t)srow[sc * 3u + 0u] * fg_a);
+          const uint32_t ag = ktx2_div255_round((uint32_t)srow[sc * 3u + 1u] * fg_a);
+          const uint32_t ab = ktx2_div255_round((uint32_t)srow[sc * 3u + 2u] * fg_a);
+          const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
+          if (amax == 0u) continue;
+          dw[idx] = ktx2_blend_px_lcd_u32(dw[idx], KTX2_FMT_BGRA, fg_r, fg_g, fg_b, ar, ag, ab, amax);
+        } else {
+          const uint8_t cov = srow[sc];
+          if (cov == 0u) continue;
+          const uint32_t eff_a = ktx2_div255_round((uint32_t)cov * fg_a);
+          if (eff_a == 0u) continue;
+          dw[idx] = ktx2_blend_px_gray_u32(dw[idx], KTX2_FMT_BGRA, fg_r, fg_g, fg_b, eff_a);
+        }
+      }
+    }
+  }
+}
+
 static void run_case(
     FT_Face ft_face, hb_font_t *hb_font, hb_buffer_t *hb_buf,
     const char *text, uint32_t pixel_size, uint32_t flags,
@@ -282,6 +361,22 @@ int main(int argc, char **argv) {
                   dib_ms, sg_nokern, gd_tmp, &tc, &td, &tp, &tax, &tl);
   }
 
+  /* Stage C: UTF-16LE direct shaping + ClearType/LCD + explicit clip rect (ExtTextOutW parity). */
+  static const uint16_t u16_sample[] = {
+    'W','A','V','E',' ','T','o',' ','A','V',' ','f','i',' ','f','l',' ','f','f','i',' ',
+    0x041F,0x0440,0x0438,0x0432,0x0435,0x0442,' ', /* Cyrillic */
+    'c','a','f','e',0x0301,' ','n','a','i','v','e',0x0308,' ', /* combining marks */
+    0x20AC,'4','2',0x2014,'o','k','!' /* Euro + em-dash */
+  };
+  const uint32_t u16_units = (uint32_t)(sizeof(u16_sample) / sizeof(u16_sample[0]));
+  const int32_t u16_cx0 = 20, u16_cy0 = 10, u16_cx1 = 560, u16_cy1 = 82;
+  uint8_t *dib_u16_gray = (uint8_t *)malloc((size_t)dib_w * dib_h * 4u);
+  uint8_t *dib_u16_lcd  = (uint8_t *)malloc((size_t)dib_w * dib_h * 4u);
+  run_case_utf16(ft_face, hfont, hbuf, u16_sample, u16_units, 20u, KTX2_FLAG_GRAY,
+                 12, 32, fg_argb, u16_cx0, u16_cy0, u16_cx1, u16_cy1, dib_w, dib_h, 480u, dib_u16_gray);
+  run_case_utf16(ft_face, hfont, hbuf, u16_sample, u16_units, 20u, KTX2_FLAG_LCD_RGB,
+                 12, 32, fg_argb, u16_cx0, u16_cy0, u16_cx1, u16_cy1, dib_w, dib_h, 480u, dib_u16_lcd);
+
   ktx2_layout_report_t layout;
   ktx2_fill_layout_report(&layout);
 
@@ -295,6 +390,10 @@ int main(int argc, char **argv) {
     write_file_all(argv[9],  dib_dia, (size_t)dib_w * dib_h * 4u);
     write_file_all(argv[10], dib_ms,  (size_t)dib_w * dib_h * 4u);
   }
+  if (argc >= 13) {
+    write_file_all(argv[11], dib_u16_gray, (size_t)dib_w * dib_h * 4u);
+    write_file_all(argv[12], dib_u16_lcd,  (size_t)dib_w * dib_h * 4u);
+  }
 
   if (argc >= 8) {
     FILE *mf = fopen(argv[7], "w");
@@ -306,6 +405,10 @@ int main(int argc, char **argv) {
     fprintf(mf, "  \"multiSizeSample\": \"fi AV \\u041f\\u0440\\u0438\\u0432\\u0435\\u0442 e\\u0301\",\n");
     fprintf(mf, "  \"multiSizePx\": [14, 20, 28, 36],\n");
     fprintf(mf, "  \"multiSizeYs\": [18, 42, 68, 92],\n");
+    fprintf(mf, "  \"utf16Units\": [");
+    for (uint32_t i = 0; i < u16_units; ++i) fprintf(mf, "%s%u", i ? "," : "", (unsigned)u16_sample[i]);
+    fprintf(mf, "],\n");
+    fprintf(mf, "  \"utf16Clip\": [%d, %d, %d, %d],\n", u16_cx0, u16_cy0, u16_cx1, u16_cy1);
     fprintf(mf, "  \"width\": %u, \"height\": %u, \"pixelSize\": %u, \"maxLineWidth\": 480,\n", dib_w, dib_h, px_sz);
     fprintf(mf, "  \"penX0\": 12, \"penY0\": 32, \"fgArgb\": %u,\n", fg_argb);
     fprintf(mf, "  \"gray\": { \"glyphCount\": %u, \"glyphsDrawn\": %u, \"pixelsHit\": %u, \"advanceX26_6\": %d, \"lines\": %u },\n",
@@ -330,6 +433,7 @@ int main(int argc, char **argv) {
   hb_blob_destroy(blob);
   FT_Done_Face(ft_face);
   FT_Done_FreeType(ft_lib);
+  free(dib_u16_gray); free(dib_u16_lcd);
   free(dib_cyr); free(dib_dia); free(dib_ms);
   free(dib_gray); free(dib_lcd); free(dib_tmp); free(font_buf);
   return 0;
