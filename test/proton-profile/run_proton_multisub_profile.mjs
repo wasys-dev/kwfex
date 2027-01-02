@@ -469,7 +469,7 @@ try {
     writeFileSync(join(outDir, `${arm}-cow-probe.json`), `${JSON.stringify(cpayload, null, 2)}\n`);
     globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_cow_probe`, join(outDir, `${arm}-cow-probe-stats.json`));
     if (cr.code !== 0 || !cpayload.ok || cpayload.ro_mutated_bytes !== 0 || !cpayload.parent_untouched) {
-      throw new Error(`kbt1_mem1_cow_probe failed (${arm}): code=${cr.code} ${JSON.stringify(cpayload)}`);
+      throw new Error(`kbt1_mem1_cow_probe failed (${arm}): code=${cr.code} ${JSON.stringify(cpayload)} stderr=${JSON.stringify(cr.err.trim())}`);
     }
     console.log(`KBT1_MEM1_COW_PROBE_PASS arm=${arm} minflt_delta=${cpayload.minflt_delta} ro_mode=${cpayload.ro_mode} ro_mutated_bytes=${cpayload.ro_mutated_bytes}`);
   }
