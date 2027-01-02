@@ -25,6 +25,30 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Sparse-checkout Wine 11.0 (db11d0fe) headers & win32u for real TU compile gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: wine-mirror/wine
+          ref: db11d0fe6a169c457e23d007e20404643d067aa8
+          path: vendor/wine
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            include
+            dlls/win32u
+
+      - name: Sparse-checkout GE-Proton11-20 (1d4d61c6) headers & win32u for real TU compile gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ValveSoftware/wine
+          ref: 1d4d61c60193012ae453001e4fe90708e13cbd49
+          path: vendor/proton-wine
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            include
+            dlls/win32u
+
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '26'
@@ -315,6 +339,55 @@ jobs:
               thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_real_bridge_test.c \
               -o "$dir/ktx2_real_hook_roundtrip"
             "./$dir/ktx2_real_hook_roundtrip"
+          done
+
+          # Stage Q: Compile the REAL FULL patched dlls/win32u/freetype.c TU (Wine 11.0 db11d0fe + GE-Proton11-20 1d4d61c6)
+          # with -DKWFEX_KTX2_WIN32U_HOOK -DKWFEX_COARSE_USE_C2_ENVELOPE and verify nm symbol parity!
+          mkdir -p out/wine_tu_inc
+          cat > out/wine_tu_inc/config.h <<'EOF'
+          #define SONAME_LIBFREETYPE "libfreetype.so.6"
+          #define HAVE_UNISTD_H 1
+          #define HAVE_DLFCN_H 1
+          #define HAVE_SYS_MMAN_H 1
+          #define HAVE_SYS_STAT_H 1
+          #define HAVE_SYS_TYPES_H 1
+          #define HAVE_STDINT_H 1
+          #define HAVE_STRING_H 1
+          #define HAVE_DIRENT_H 1
+          #define HAVE_FCNTL_H 1
+          EOF
+          clang -std=c11 -O2 -Wall -Wextra -Werror -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
+            -c thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.c \
+            -o out/ktx2_win32u_consumer_c2.o
+          for tu_spec in \
+            "vendor/wine:win32u-freetype-ktx2-hook.patch:KTX2_WINE11_PATCHED_TU_COMPILE_OK:db11d0fe" \
+            "vendor/proton-wine:ge-proton-freetype-ktx2-hook.patch:KTX2_PROTON11_PATCHED_TU_COMPILE_OK:1d4d61c6"; do
+            IFS=':' read -r wdir patch_file marker short_sha <<< "$tu_spec"
+            obj="out/freetype_ktx2_${short_sha}.o"
+            (
+              git -C "$wdir" apply --check "$GITHUB_WORKSPACE/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/${patch_file}"
+              git -C "$wdir" apply "$GITHUB_WORKSPACE/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/${patch_file}"
+              trap 'git -C "$wdir" apply -R "$GITHUB_WORKSPACE/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/${patch_file}"' EXIT
+              clang -std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 \
+                -DKWFEX_KTX2_WIN32U_HOOK -DKWFEX_COARSE_USE_C2_ENVELOPE \
+                -Wall -Wno-unused-parameter -Wno-macro-redefined \
+                -Werror=implicit-function-declaration -Werror=incompatible-pointer-types \
+                -Werror=int-conversion -Werror=return-type -Werror=discarded-qualifiers \
+                -I out/wine_tu_inc -I "$wdir/dlls/win32u" -I "$wdir/include" -I "$wdir/include/wine" \
+                -I out/ft-src/freetype-2.13.3/include \
+                -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+                -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
+                -c "$wdir/dlls/win32u/freetype.c" -o "$obj"
+              for sym in kwfex_ktx2_w32_enabled kwfex_ktx2_w32_acquire_face \
+                         kwfex_ktx2_w32_evict_font_mem kwfex_ktx2_w32_glyph_outline \
+                         kwfex_ktx2_w32_text_metrics; do
+                nm -u "$obj" | grep -qw "$sym"
+                nm -g --defined-only out/ktx2_win32u_consumer_c2.o | grep -qw "$sym"
+              done
+            )
+            echo "${marker} tu=freetype.c hooks=5 commit=${short_sha}"
           done
 
           node --check thunk/coarse-pipelines/common/patch_mem1.mjs
