@@ -34,7 +34,22 @@ static int extract_view(PHYSDEV dev, kwfex_kdf2_dib_view_v1 *out) {
   if (pdev->brush.style != BS_SOLID || pdev->clip != 0) return 0;
   if (pdev->dib.bit_count != 32 || !pdev->dib.bits.ptr ||
       pdev->dib.width <= 0 || pdev->dib.height <= 0 ||
-      pdev->dib.stride <= 0 || (pdev->dib.stride & 3) != 0) {
+      pdev->dib.stride <= 0 || (pdev->dib.stride & 3) != 0 ||
+      pdev->dib.stride < pdev->dib.width * 4) {
+    return 0;
+  }
+  if (pdev->dib.compression == BI_BITFIELDS) {
+    if (pdev->dib.red_mask != 0x00ff0000u ||
+        pdev->dib.green_mask != 0x0000ff00u ||
+        pdev->dib.blue_mask != 0x000000ffu) {
+      return 0;
+    }
+  } else if (pdev->dib.compression != BI_RGB) {
+    return 0;
+  }
+  if (pdev->dib.rect.left != 0 || pdev->dib.rect.top != 0 ||
+      !((pdev->dib.rect.right == 0 && pdev->dib.rect.bottom == 0) ||
+        (pdev->dib.rect.right == pdev->dib.width && pdev->dib.rect.bottom == pdev->dib.height))) {
     return 0;
   }
   memset(out, 0, sizeof(*out));

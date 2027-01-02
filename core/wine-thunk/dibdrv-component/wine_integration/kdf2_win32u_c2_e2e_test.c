@@ -208,7 +208,7 @@ int main(void) {
   assert(kwfex_kdf2_w32_pending_count() == 0u && ctx.total_cmds == cmds_pre_getimg + 2u);
 
   uint32_t env_calls_before = ctx.env_calls;
-  for (int mode = 0; mode < 6; ++mode) {
+  for (int mode = 0; mode < 13; ++mode) {
     DC_ATTR saved_attr = attr;
     dibdrv_physdev saved_pdev = pdev;
     if (mode == 0) attr.rop_mode = R2_XORPEN;
@@ -217,6 +217,22 @@ int main(void) {
     else if (mode == 3) pdev.clip = (HRGN)(uintptr_t)0x1u;
     else if (mode == 4) attr.graphics_mode = GM_ADVANCED;
     else if (mode == 5) pdev.pen_style = PS_DASH;
+    else if (mode == 6) pdev.dib.stride = -256; /* bottom-up negative stride */
+    else if (mode == 7) pdev.pen_style = PS_NULL;
+    else if (mode == 8) pdev.brush.style = BS_NULL;
+    else if (mode == 9) pdev.pen_width = 2;
+    else if (mode == 10) {
+      pdev.dib.compression = BI_BITFIELDS;
+      pdev.dib.red_mask = 0x000000ffu;
+      pdev.dib.green_mask = 0x0000ff00u;
+      pdev.dib.blue_mask = 0x00ff0000u;
+    }
+    else if (mode == 11) {
+      pdev.dib.rect.left = 4;
+      pdev.dib.rect.right = pdev.dib.width;
+      pdev.dib.rect.bottom = pdev.dib.height;
+    }
+    else if (mode == 12) pdev.dib.stride = pdev.dib.width * 4 - 4;
 
     assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 10, 10) == 1);
     assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 1, 1, 12, 12) == 1);
@@ -230,9 +246,9 @@ int main(void) {
     pdev = saved_pdev;
   }
   kwfex_kdf2_w32_get_stats(&st);
-  assert(ctx.env_calls == env_calls_before && st.bypassed == 36u && st.fallbacks == 0u && st.faults == 0u);
+  assert(ctx.env_calls == env_calls_before && st.bypassed == 78u && st.fallbacks == 0u && st.faults == 0u);
   assert(memcmp(fb, fb_snap, sizeof(fb)) == 0);
-  printf("KDF2_%s_OPTIN_SAFETY_OK getimage_flush=1 bypass_cases=6 hooks=6 bypassed=36 env_calls_delta=0 bytes_mutated=0\n",
+  printf("KDF2_%s_OPTIN_SAFETY_OK getimage_flush=1 bypass_cases=13 hooks=6 bypassed=78 env_calls_delta=0 bytes_mutated=0\n",
          KDF2_E2E_FLAVOR);
   return 0;
 }
