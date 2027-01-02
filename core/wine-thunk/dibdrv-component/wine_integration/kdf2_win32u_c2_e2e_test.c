@@ -340,16 +340,18 @@ int main(void) {
   assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 12, 12, 48, 34, 6, 6) == 0);
   assert(kwfex_kdf2_w32_hook_ellipse(&pdev.dev, 14, 14, 30, 30) == 0);
   assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 44, 28) == 0);
-  /* Clipped PolyPolygon & GradientFill must fail closed cleanly (bypass). */
+  /* Clipped PolyPolygon & GradientFill must flush pending batch first to keep
+   * exact draw order, then fail closed cleanly (bypass). */
   assert(kwfex_kdf2_w32_hook_polypolygon(&pdev.dev, pts, &cnt, 1u) == 1);
+  assert(ctx.env_calls == env_pre_ad + 1u && kwfex_kdf2_w32_pending_count() == 0u);
   assert(kwfex_kdf2_w32_hook_gradientfill(&pdev.dev, vt, 2u, &gr, 1u, GRADIENT_FILL_RECT_V) == 1);
-  assert(ctx.env_calls == env_pre_ad && kwfex_kdf2_w32_pending_count() == 5u);
+  assert(ctx.env_calls == env_pre_ad + 1u && kwfex_kdf2_w32_pending_count() == 0u);
   pdev.clip = 0;
   pdev.brush.style = BS_SOLID;
   assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 0, 0, 16, 16) == 0);
-  assert(kwfex_kdf2_w32_pending_count() == 7u);
+  assert(kwfex_kdf2_w32_pending_count() == 2u);
   assert(kwfex_kdf2_w32_hook_exttextout() == 0);
-  assert(ctx.env_calls == env_pre_ad + 1u && ctx.total_cmds == 7u);
+  assert(ctx.env_calls == env_pre_ad + 2u && ctx.total_cmds == 7u);
   assert(ctx.ops[0] == KWFEX_KDF2_OP_SET_CLIP_RGN &&
          ctx.ops[1] == KWFEX_KDF2_OP_RECTANGLE &&
          ctx.ops[2] == KWFEX_KDF2_OP_ROUNDRECT &&
@@ -358,8 +360,9 @@ int main(void) {
          ctx.ops[5] == KWFEX_KDF2_OP_SET_CLIP_RGN &&
          ctx.ops[6] == KWFEX_KDF2_OP_RECTANGLE);
   kwfex_kdf2_w32_get_stats(&st);
-  assert(st.clip_cmds == 2u && st.bs_null_calls == 3u && st.bypassed == 2u && st.fallbacks == 0u && st.faults == 0u);
-  printf("KDF2_%s_NUKLEAR_BATCH_OK env_calls=1 cmds=7 clip_cmds=2 bs_null=3 clipped_pg_bypass=2 exttextout_flush=1\n",
+  assert(st.clip_cmds == 2u && st.bs_null_calls == 3u && st.bypassed == 2u &&
+         st.barrier_flushes == 1u && st.fallbacks == 0u && st.faults == 0u);
+  printf("KDF2_%s_NUKLEAR_BATCH_OK env_calls=2 cmds=7 clip_cmds=2 bs_null=3 clipped_pg_bypass=2 bar_fl=1 exttextout_flush=1\n",
          KDF2_E2E_FLAVOR);
 
   /* 7. Stage AE: DDB stays batched vs DIBSection (and NULL hBitmap) auto-sync-flush. */
