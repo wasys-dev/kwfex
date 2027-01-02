@@ -40,7 +40,7 @@ jobs:
           node --check tools/truth-audit/test_truth_gates.mjs
           node tools/truth-audit/test_truth_gates.mjs
 
-      - name: Download verified artifacts from #124, #129, #126, #127, #128 (CI-only)
+      - name: Download verified artifacts from #124, #129, #122, #123, #126, #127, #128 (CI-only)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
@@ -58,22 +58,36 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53272368441'
-          name: kwfex-inline-dtlb-mem1-bf98e677009dd24c4c3519e38483186f3b87cb59
+          run-id: '53274353358'
+          name: kwfex-coarse-pipelines-1f45a03757d7f2afc8eebaebffe249e4e9d8210f
+          path: inputs/pr122
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53274280905'
+          name: kwfex-llvm-auto-mem1-simd-9a52d8c2ef451c70cbce9bbfb5bb36d80f944487
+          path: inputs/pr123
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53274013697'
+          name: kwfex-inline-dtlb-mem1-a0bb1bc7c94d68ada45563e5c74d593f5663bcb5
           path: inputs/pr126
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53272365241'
-          name: kwfex-ktx2-mem1-f209a7b65e9577c97cc07f78105be21d243790ab
+          run-id: '53274428849'
+          name: kwfex-ktx2-mem1-6d35ea2e6fb464af2bd4d2574eefad0c3f7552ce
           path: inputs/pr127
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53272409181'
-          name: kwfex-dibdrv-component-mem1-fcb1015f63226a9dbebcc6481c042304ee0c3e6b
+          run-id: '53274383241'
+          name: kwfex-dibdrv-component-mem1-70979f55a76a1e6d4c228154e1c4adea4a984c9c
           path: inputs/pr128
 
       - name: Audit sanitized CI snapshots (#122, #123, #124, #126, #128) & render unified live+component dashboard
@@ -97,6 +111,8 @@ jobs:
           node tools/truth-audit/ingest_ci_artifacts.mjs \
             --pr124 inputs/pr124 \
             --pr129 inputs/pr129 \
+            --pr122 inputs/pr122 \
+            --pr123 inputs/pr123 \
             --pr126 inputs/pr126 \
             --pr127 inputs/pr127 \
             --pr128 inputs/pr128 \

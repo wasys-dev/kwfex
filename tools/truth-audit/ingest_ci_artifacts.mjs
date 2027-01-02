@@ -53,6 +53,9 @@ const opt = (flag) => {
 
 const dir124 = opt("--pr124");
 const dir129 = opt("--pr129");
+const dir130 = opt("--pr130");
+const dir122 = opt("--pr122");
+const dir123 = opt("--pr123");
 const dir126 = opt("--pr126");
 const dir127 = opt("--pr127");
 const dir128 = opt("--pr128");
@@ -141,30 +144,68 @@ if (p129) {
 }
 lines.push("");
 
-// --- 3. V8 MOCK TLB ONLY (#126, #127, #128) ---
-lines.push("## 3. V8 MOCK TLB ONLY (`liveLinuxIntegration: false`)");
+// --- 3. PR #130 LIVE GE-Proton11-20 Multi-Subsystem (optional hook until green) ---
+lines.push("## 3. LIVE ABI 10 LINUX — `GE-Proton11-20` Multi-Subsystem (`#130`)");
+lines.push("");
+const p130 = dir130 ? (findFile(dir130, "proton11_multisub_report.json") ?? findMatching(dir130, /proton.*\.json$/i)[0]) : null;
+if (p130) {
+  const r = JSON.parse(readFileSync(p130, "utf8"));
+  lines.push(`- **Schema**: \`${r.schema ?? "unknown"}\` | **liveLinuxIntegration**: \`${r.liveLinuxIntegration}\` | **proton_sha**: \`${r.proton_sha ?? r.upstream_wine_sha ?? "—"}\``);
+} else {
+  lines.push("_Pending green `#130` GE-Proton11-20 live artifact (`--pr130` hook ready)._");
+}
+lines.push("");
+
+// --- 4. V8 MOCK TLB ONLY (#122, #123, #126, #127, #128) ---
+lines.push("## 4. V8 MOCK TLB ONLY (`liveLinuxIntegration: false`)");
 lines.push("");
 lines.push("| PR | Run | Report File | Key Verified Metrics |");
 lines.push("| --- | --- | --- | --- |");
 
+const p122 = dir122 ? (findFile(dir122, "coarse_pipelines_report.json") ?? findMatching(dir122, /report.*\.json$/i)[0] ?? findMatching(dir122, /\.json$/i)[0]) : null;
+if (p122) {
+  const r = JSON.parse(readFileSync(p122, "utf8"));
+  const info = `schema=${r.schema ?? "coarse"} liveLinux=${r.liveLinuxIntegration ?? false}`;
+  lines.push(`| \`#122\` | \`53274353358\` | \`${p122.split("/").pop()}\` | \`${info}\` |`);
+  console.log(`INGEST_PR122_OK file=${p122.split("/").pop()} ${info}`);
+} else if (dir122) {
+  lines.push("| `#122` | `53274353358` | _(artifact checked; no top-level JSON report)_ | `see CI log KBT1_MEM1_BULK_FILL_GEN` |");
+}
+
+const p123 = dir123 ? (findMatching(dir123, /report.*\.json$/i)[0] ?? findMatching(dir123, /\.json$/i)[0]) : null;
+if (p123) {
+  const r = JSON.parse(readFileSync(p123, "utf8"));
+  const sp = r.stretchParity?.checks ? Object.entries(r.stretchParity.checks).map(([k, v]) => `${k}=${v}`).join(",") : "—";
+  const info = `liveLinux=${r.liveLinuxIntegration ?? false} stretch=[${sp}] pixelMathChanges=${r.pixelMathChanges ?? 0}`;
+  lines.push(`| \`#123\` | \`53274280905\` | \`${p123.split("/").pop()}\` | \`${info}\` |`);
+  console.log(`INGEST_PR123_OK file=${p123.split("/").pop()} ${info}`);
+} else if (dir123) {
+  lines.push("| `#123` | `53274280905` | _(not found)_ | — |");
+}
+
 const p126 = findMatching(dir126, /report.*\.json$/i)[0] ?? findMatching(dir126, /\.json$/i)[0];
 if (p126) {
   const r = JSON.parse(readFileSync(p126, "utf8"));
-  const info = `checks=${r.checks ?? r.totalChecks ?? "?"} il2=${r.il2Checks ?? "?"} stageE=${r.stageEChecks ?? "?"} imports=${r.imports ?? "?"} codeFlagViol=${r.codeFlagDirectWriteViolations ?? "?"}`;
-  lines.push(`| \`#126\` | \`53272368441\` | \`${p126.split("/").pop()}\` | \`${info}\` |`);
+  const imps = r.inlineDtlb?.imports ?? r.imports ?? "?";
+  const info = `checks=${r.checks ?? r.totalChecks ?? "?"} il2=${r.il2Checks ?? "?"} E=${r.stageEChecks ?? "?"} G=${r.stageGChecks ?? "?"} H=${r.stageHChecks ?? "?"} imports=${imps} codeFlagViol=${r.codeFlagDirectWriteViolations ?? "?"}`;
+  lines.push(`| \`#126\` | \`53274013697\` | \`${p126.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR126_OK file=${p126.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#126` | `53272368441` | _(not found)_ | — |");
+  lines.push("| `#126` | `53274013697` | _(not found)_ | — |");
 }
 
 const p127 = findMatching(dir127, /report.*\.json$/i)[0] ?? findMatching(dir127, /meta.*\.json$/i)[0] ?? findMatching(dir127, /\.json$/i)[0];
 if (p127) {
   const r = JSON.parse(readFileSync(p127, "utf8"));
-  const info = `env=${r.environment ?? r.env_kind ?? "v8_mock_tlb_only"} imports=${r.imports ?? "?"} lp64=${r.lp64Layout ?? r.lp64 ?? "?"}`;
-  lines.push(`| \`#127\` | \`53272365241\` | \`${p127.split("/").pop()}\` | \`${info}\` |`);
+  const impCount = Array.isArray(r.imports) ? r.imports.length : (r.imports ?? "?");
+  const lp64 = r.lp64LayoutParityOk === true ? "EXACT" : (r.lp64Layout ?? r.lp64 ?? "?");
+  const bg = r.bindGen ? `m1=${r.bindGen.mode1Mem0Bumped}/m2=${r.bindGen.mode2Mem1Bumped}` : "—";
+  const u16 = r.utf16ZeroJs ? "ok" : "—";
+  const info = `env=${r.environment ?? r.env_kind ?? "v8_mock_tlb_only"} imports=${impCount} lp64=${lp64} utf16_0js=${u16} bindGen=${bg}`;
+  lines.push(`| \`#127\` | \`53274428849\` | \`${p127.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR127_OK file=${p127.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#127` | `53272365241` | _(not found)_ | — |");
+  lines.push("| `#127` | `53274428849` | _(not found)_ | — |");
 }
 
 const p128 = findFile(dir128, "dibdrv-component-mem1-report.json") ?? findMatching(dir128, /\.json$/i)[0];
@@ -174,14 +215,16 @@ if (p128) {
   const counts = {};
   for (const s of sc) counts[s.engine ?? "unknown"] = (counts[s.engine ?? "unknown"] ?? 0) + 1;
   const engStr = Object.entries(counts).map(([k, v]) => `${k}=${v}`).join(",");
-  const info = `scenarios=${sc.length || r.scenarios_passed || "?"} traps=${r.win32u_traps ?? "?"} traps_hit=${r.traps_hit ?? "?"} engines=[${engStr}]`;
-  lines.push(`| \`#128\` | \`53272409181\` | \`${p128.split("/").pop()}\` | \`${info}\` |`);
+  const traps = r.win32uTrapImports ?? r.win32u_traps ?? "?";
+  const trapsHit = r.trapHits ?? r.traps_hit ?? "?";
+  const info = `scenarios=${r.scenariosPassed ?? sc.length}/${r.scenariosTotal ?? sc.length} traps=${traps} traps_hit=${trapsHit} engines=[${engStr}]`;
+  lines.push(`| \`#128\` | \`53274383241\` | \`${p128.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR128_OK file=${p128.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#128` | `53272409181` | _(not found)_ | — |");
+  lines.push("| `#128` | `53274383241` | _(not found)_ | — |");
 }
 
 const md = `${lines.join("\n")}\n`;
 if (mdOut) writeFileSync(resolve(mdOut), md);
 process.stdout.write(md);
-console.error(`UNIFIED_INGEST_DASHBOARD=PASS pr124=${Boolean(p124)} pr129=${Boolean(p129)} pr126=${Boolean(p126)} pr127=${Boolean(p127)} pr128=${Boolean(p128)}`);
+console.error(`UNIFIED_INGEST_DASHBOARD=PASS pr124=${Boolean(p124)} pr129=${Boolean(p129)} pr130=${Boolean(p130)} pr122=${Boolean(p122)} pr123=${Boolean(p123)} pr126=${Boolean(p126)} pr127=${Boolean(p127)} pr128=${Boolean(p128)}`);
