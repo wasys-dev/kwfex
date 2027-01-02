@@ -288,10 +288,10 @@ jobs:
       LLVM_ARTIFACT_ID: '18457987268'
       LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-05eb16219845bfb8ea2a434d76a6c90c80bc7cc7
       LLVM_DIGEST: sha256:c3c37ceccd7c78c6e56291a4085f57365c1fd2b7a9d5377136219428e497befa
-      COARSE_RUN_ID: '53279334802'
-      COARSE_ARTIFACT_ID: '18457759542'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-4c6702f43ffc031e56b7442bf09fa81458d64083
-      COARSE_DIGEST: sha256:c1df832fe0becc82a8fa5647a8ff98ae574fe0c2278e51103eedac49c1a4648c
+      COARSE_RUN_ID: '53279941391'
+      COARSE_ARTIFACT_ID: '18457933422'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-1eecac6b8181bf1f9a8f3b2f76ef87171a7890a1
+      COARSE_DIGEST: sha256:21cee3f8b433820ba82ca68b3b985143c7ed90c7606cf5526be26ad66c7fe978
       TP_PE_RUN_ID: '53274284498'
       TP_PE_ARTIFACT_ID: '18455673249'
       TP_PE_ARTIFACT_NAME: third-party-pe-78d8ba094786a1e4cf29acd731cf615c44c32501
@@ -554,7 +554,7 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 run 53279334802 / artifact 18457759542, DDB-safe!)
+          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 run 53279941391 / artifact 18457933422, 1.81x SIMD AA16, DDB-safe!)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_transparent_autobatch_ddb \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -580,7 +580,7 @@ jobs:
             --autobatch-mode ddb \
             --trials 3
 
-          # Arm 5: proton_coarse_pipeline (pinned #122 18457759542 + #127 KTX2 18457874274 + #128 KDF2 18457573296 + all 5 live COW/RO probes)
+          # Arm 5: proton_coarse_pipeline (pinned #122 18457933422 + #127 KTX2 18457874274 + #128 KDF2 18457573296 + all 5 live COW/RO probes)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_coarse_pipeline \
             --kernel "$PWD/$C2_KERNEL64" \
