@@ -219,10 +219,10 @@ const p122 = dir122 ? (findFile(dir122, "coarse_pipelines_report.json") ?? findM
 if (p122) {
   const r = JSON.parse(readFileSync(p122, "utf8"));
   const info = `schema=${r.schema ?? "coarse"} liveLinux=${r.liveLinuxIntegration ?? false}`;
-  lines.push(`| \`#122\` | \`53321989085\` | \`${p122.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#122\` | \`53322677986\` | \`${p122.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR122_OK file=${p122.split("/").pop()} ${info}`);
 } else if (dir122) {
-  lines.push("| `#122` | `53321989085` | _(artifact checked; no top-level JSON report)_ | `see CI log 63x BB all benches >= 3.1ms` |");
+  lines.push("| `#122` | `53322677986` | _(artifact checked; no top-level JSON report)_ | `see CI log 64x BD all benches >= 4.472ms` |");
 }
 
 const p123 = dir123 ? (findFile(dir123, "mem1-simd-bench.json") ?? findMatching(dir123, /report.*\.json$/i)[0] ?? findMatching(dir123, /\.json$/i)[0]) : null;
@@ -230,23 +230,23 @@ if (p123) {
   const r = JSON.parse(readFileSync(p123, "utf8"));
   const sp = r.stretchParity?.checks ? Object.entries(r.stretchParity.checks).map(([k, v]) => `${k}=${v}`).join(",") : "—";
   const info = `liveLinux=${r.liveLinuxIntegration ?? false} stretch=[${sp}] pixelMathChanges=${r.pixelMathChanges ?? 0}`;
-  lines.push(`| \`#123\` | \`53322125786\` | \`${p123.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#123\` | \`53322797053\` | \`${p123.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR123_OK file=${p123.split("/").pop()} ${info}`);
 } else if (dir123) {
-  lines.push("| `#123` | `53322125786` | _(not found)_ | — |");
+  lines.push("| `#123` | `53322797053` | _(not found)_ | — |");
 }
 
 const p126 = findMatching(dir126, /report.*\.json$/i)[0] ?? findMatching(dir126, /\.json$/i)[0];
 if (p126) {
   const r = JSON.parse(readFileSync(p126, "utf8"));
   const imps = r.inlineDtlb?.imports ?? r.imports ?? "?";
-  const stg = [["E", r.stageEChecks], ["G", r.stageGChecks], ["H", r.stageHChecks], ["I", r.stageIChecks], ["K", r.stageKChecks], ["L", r.stageLChecks], ["M", r.stageMChecks], ["N", r.stageNChecks], ["O", r.stageOChecks], ["P", r.stagePChecks], ["Q", r.stageQChecks], ["R", r.stageRChecks], ["S", r.stageSChecks], ["T", r.stageTChecks], ["U", r.stageUChecks], ["V", r.stageVChecks], ["W", r.stageWChecks], ["X", r.stageXChecks], ["Y", r.stageYChecks], ["Z", r.stageZChecks], ["AA", r.stageAAChecks], ["AB", r.stageABChecks], ["AC", r.stageACChecks], ["AD", r.stageADChecks], ["AE", r.stageAEChecks], ["AF", r.stageAFChecks], ["AG", r.stageAGChecks], ["AH", r.stageAHChecks], ["AI", r.stageAIChecks], ["AJ", r.stageAJChecks], ["AK", r.stageAKChecks], ["AL", r.stageALChecks], ["AM", r.stageAMChecks], ["AN", r.stageANChecks], ["AO", r.stageAOChecks], ["AP", r.stageAPChecks], ["AQ", r.stageAQChecks], ["AR", r.stageARChecks], ["AS", r.stageASChecks], ["AT", r.stageATChecks], ["AU", r.stageAUChecks], ["AV", r.stageAVChecks], ["AW", r.stageAWChecks], ["AX", r.stageAXChecks], ["AY", r.stageAYChecks], ["AZ", r.stageAZChecks], ["BA", r.stageBAChecks], ["BB", r.stageBBChecks]]
+  const stg = [["E", r.stageEChecks], ["G", r.stageGChecks], ["H", r.stageHChecks], ["I", r.stageIChecks], ["K", r.stageKChecks], ["L", r.stageLChecks], ["M", r.stageMChecks], ["N", r.stageNChecks], ["O", r.stageOChecks], ["P", r.stagePChecks], ["Q", r.stageQChecks], ["R", r.stageRChecks], ["S", r.stageSChecks], ["T", r.stageTChecks], ["U", r.stageUChecks], ["V", r.stageVChecks], ["W", r.stageWChecks], ["X", r.stageXChecks], ["Y", r.stageYChecks], ["Z", r.stageZChecks], ["AA", r.stageAAChecks], ["AB", r.stageABChecks], ["AC", r.stageACChecks], ["AD", r.stageADChecks], ["AE", r.stageAEChecks], ["AF", r.stageAFChecks], ["AG", r.stageAGChecks], ["AH", r.stageAHChecks], ["AI", r.stageAIChecks], ["AJ", r.stageAJChecks], ["AK", r.stageAKChecks], ["AL", r.stageALChecks], ["AM", r.stageAMChecks], ["AN", r.stageANChecks], ["AO", r.stageAOChecks], ["AP", r.stageAPChecks], ["AQ", r.stageAQChecks], ["AR", r.stageARChecks], ["AS", r.stageASChecks], ["AT", r.stageATChecks], ["AU", r.stageAUChecks], ["AV", r.stageAVChecks], ["AW", r.stageAWChecks], ["AX", r.stageAXChecks], ["AY", r.stageAYChecks], ["AZ", r.stageAZChecks], ["BA", r.stageBAChecks], ["BB", r.stageBBChecks], ["BC", r.stageBCChecks]]
     .filter(([, v]) => v !== undefined).map(([k, v]) => `${k}=${v}`).join(" ");
   const info = `checks=${r.checks ?? r.totalChecks ?? "?"} il2=${r.il2Checks ?? "?"} ${stg} imports=${imps} codeFlagViol=${r.codeFlagDirectWriteViolations ?? "?"}`;
-  lines.push(`| \`#126\` | \`53321818331\` | \`${p126.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#126\` | \`53322680919\` | \`${p126.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR126_OK file=${p126.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#126` | `53321818331` | _(not found)_ | — |");
+  lines.push("| `#126` | `53322680919` | _(not found)_ | — |");
 }
 
 const p127 = findMatching(dir127, /report.*\.json$/i)[0] ?? findMatching(dir127, /meta.*\.json$/i)[0] ?? findMatching(dir127, /\.json$/i)[0];
@@ -257,10 +257,10 @@ if (p127) {
   const bg = r.bindGen ? `m1=${r.bindGen.mode1Mem0Bumped}/m2=${r.bindGen.mode2Mem1Bumped}` : "—";
   const u16 = r.utf16ZeroJs ? "ok" : "—";
   const info = `env=${r.environment ?? r.env_kind ?? "v8_mock_tlb_only"} imports=${impCount} lp64=${lp64} utf16_0js=${u16} bindGen=${bg}`;
-  lines.push(`| \`#127\` | \`53322201336\` | \`${p127.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#127\` | \`53322767459\` | \`${p127.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR127_OK file=${p127.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#127` | `53322201336` | _(not found)_ | — |");
+  lines.push("| `#127` | `53322767459` | _(not found)_ | — |");
 }
 
 const p128 = findFile(dir128, "dibdrv-component-mem1-report.json") ?? findMatching(dir128, /\.json$/i)[0];
@@ -273,10 +273,10 @@ if (p128) {
   const traps = r.win32uTrapImports ?? r.win32u_traps ?? "?";
   const trapsHit = r.trapHits ?? r.traps_hit ?? "?";
   const info = `scenarios=${r.scenariosPassed ?? sc.length}/${r.scenariosTotal ?? sc.length} traps=${traps} traps_hit=${trapsHit} engines=[${engStr}]`;
-  lines.push(`| \`#128\` | \`53321905114\` | \`${p128.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#128\` | \`53322844562\` | \`${p128.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR128_OK file=${p128.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#128` | `53321905114` | _(not found)_ | — |");
+  lines.push("| `#128` | `53322844562` | _(not found)_ | — |");
 }
 
 const md = `${lines.join("\n")}\n`;
