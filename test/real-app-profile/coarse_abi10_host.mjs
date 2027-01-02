@@ -486,6 +486,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
   let kad1Mem1BoundMemory = null;
   let kbt1Mem1Inst = null;
   let kbt1Mem1BoundMemory = null;
+  const dtlbV2ModeCache = new WeakMap(); // inst -> "i64" | "i32" | "none"
 
   const dispatcher = new Abi10CoarseDispatcher({
     ktx1Wasm: ktx1Probed.legacyBytes,
@@ -594,14 +595,33 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
           const bindDtlb = typeof inst.exports.kwfex_mem1_bind_dtlb === "function"
             ? inst.exports.kwfex_mem1_bind_dtlb
             : null;
+          let v2Mode = "none";
           if (bindDtlbV2) {
+            v2Mode = dtlbV2ModeCache.get(inst);
+            if (!v2Mode) {
+              try {
+                bindDtlbV2(0n, 0n, 0n, 0n);
+                v2Mode = "i64";
+              } catch {
+                try {
+                  bindDtlbV2(0n, 0n, 0n, 0);
+                  v2Mode = "i32";
+                } catch {
+                  v2Mode = "none";
+                }
+              }
+              dtlbV2ModeCache.set(inst, v2Mode);
+            }
+          }
+          if (v2Mode === "i64" || v2Mode === "i32") {
             if (active.fastCtx) {
-              const asid = active.fastCtx.tlbRBase !== 0 ? BigInt(active.fastCtx.tlbRBase) : 1n;
-              bindDtlbV2(BigInt(active.fastCtx.tlbRBase), BigInt(active.fastCtx.tlbWBase), BigInt(active.fastCtx.bufLen), asid);
+              const rawAsid = active.fastCtx.tlbRBase !== 0 ? active.fastCtx.tlbRBase : 1;
+              const asidArg = v2Mode === "i64" ? BigInt(rawAsid) : ((rawAsid >>> 0) || 1);
+              bindDtlbV2(BigInt(active.fastCtx.tlbRBase), BigInt(active.fastCtx.tlbWBase), BigInt(active.fastCtx.bufLen), asidArg);
               sliceStats.inlineDtlbBoundCalls++;
               sliceStats.dtlbV2BoundCalls++;
             } else {
-              bindDtlbV2(0n, 0n, 0n, 0n);
+              bindDtlbV2(0n, 0n, 0n, v2Mode === "i64" ? 0n : 0);
             }
           } else if (bindDtlb) {
             if (active.fastCtx) {
@@ -614,7 +634,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
           try {
             return fn();
           } finally {
-            if (bindDtlbV2) bindDtlbV2(0n, 0n, 0n, 0n);
+            if (v2Mode === "i64") bindDtlbV2(0n, 0n, 0n, 0n);
+            else if (v2Mode === "i32") bindDtlbV2(0n, 0n, 0n, 0);
             else if (bindDtlb) bindDtlb(0n, 0n, 0n);
           }
         };

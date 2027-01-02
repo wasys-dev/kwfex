@@ -216,15 +216,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53285672289'
-          name: kwfex-ktx2-mem1-3b83ddf3d23f077b97021ffcb2eecdef7827eba8
+          run-id: '53286271450'
+          name: kwfex-ktx2-mem1-7535481a32c23e24057c2511200dc8ebd1334589
           path: inputs/ktx2-mem1
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53285842366'
-          name: kwfex-dibdrv-component-mem1-28f56d5dbf03fbbf736414d2cc38dae7583ad428
+          run-id: '53286191406'
+          name: kwfex-dibdrv-component-mem1-3341b81d3e2f39ce9db8fe6a1e6511b09eeda12f
           path: inputs/kdf2-mem1
 
       - name: Compute M1 vtable win32u.so cache key
