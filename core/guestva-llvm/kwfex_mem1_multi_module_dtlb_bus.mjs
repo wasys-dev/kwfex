@@ -155,7 +155,7 @@ export function createMultiModuleDtlbBus({
       nextBytes = asidOrOpts.guestBytes !== undefined ? BigInt(asidOrOpts.guestBytes) : BigInt(memory.buffer.byteLength);
       nextGenOff = asidOrOpts.genOff !== undefined ? BigInt(asidOrOpts.genOff) : curGenOff;
       nextGenMode = asidOrOpts.genMode !== undefined ? Number(asidOrOpts.genMode) : curGenMode;
-      nextTlbGen = asidOrOpts.tlbGen !== undefined && asidOrOpts.tlbGen !== null ? BigInt(asidOrOpts.tlbGen) : 0n;
+      nextTlbGen = asidOrOpts.tlbGen !== undefined && asidOrOpts.tlbGen !== null ? BigInt(asidOrOpts.tlbGen) : null;
     } else {
       // Zero-allocation positional fast path for steady-state dispatches.
       // Note (#9025): on multi-process fork() hosts where tlbRBase/tlbWBase are per-vCPU,
@@ -167,7 +167,7 @@ export function createMultiModuleDtlbBus({
       nextBytes = guestBytes !== undefined ? BigInt(guestBytes) : BigInt(memory.buffer.byteLength);
       nextGenOff = gOff !== undefined ? BigInt(gOff) : curGenOff;
       nextGenMode = gMode !== undefined ? Number(gMode) : curGenMode;
-      nextTlbGen = tlbGenArg !== undefined && tlbGenArg !== null ? BigInt(tlbGenArg) : 0n;
+      nextTlbGen = tlbGenArg !== undefined && tlbGenArg !== null ? BigInt(tlbGenArg) : null;
     }
     const maxTableBase = nextBytes >= KWFEX_DTLB_TABLE_BYTES ? nextBytes - KWFEX_DTLB_TABLE_BYTES : -1n;
     const badTable =
@@ -201,10 +201,12 @@ export function createMultiModuleDtlbBus({
     busStats.steadyBindCalls++;
     if (tlbGenChanged) {
       // Same (asid, rBase, wBase, guestBytes) does NOT bump dirty_epoch in bind_dtlb_v2;
-      // explicitly flush every module's software victim/shadow cache on host tlbGen change!
+      // explicitly flush every module's software victim/shadow cache on host tlbGen change,
+      // falling back to unbind(0,0) -> rebind when a module lacks kwfex_mem1_cache_reset!
       busStats.genBumps++;
       for (const entry of modules.values()) {
         if (entry.caps.hasCacheReset) entry.inst.exports.kwfex_mem1_cache_reset();
+        else unbindOne(entry);
       }
     }
     bindAll({
@@ -433,7 +435,7 @@ export function createMultiModuleDtlbBus({
       steadyBindSkipped: busStats.steadyBindSkipped,
       faultOrExitUnbinds: busStats.faultOrExitUnbinds,
       activeAsid: stickyState ? stickyState.asidId.toString() : null,
-      tlbGen: stickyState ? stickyState.tlbGen.toString() : null,
+      tlbGen: stickyState && stickyState.tlbGen !== null ? stickyState.tlbGen.toString() : null,
       isStickyBound: stickyState !== null,
     }),
     withAllBound,
