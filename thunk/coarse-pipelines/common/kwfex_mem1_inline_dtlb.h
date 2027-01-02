@@ -84,9 +84,18 @@ static inline void kwfex_dtlb_clear_victim(struct kwfex_inline_dtlb_state *st) {
 }
 
 static inline void kwfex_dtlb_bump_epoch(struct kwfex_inline_dtlb_state *st) {
+  if (!st) return;
   st->dirty_epoch++;
   if (st->dirty_epoch == 0u) st->dirty_epoch = 1u;
   kwfex_dtlb_clear_victim(st);
+}
+
+static inline int kwfex_dtlb_is_bound(const struct kwfex_inline_dtlb_state *st) {
+  return st != 0 && st->tlb_r_base != 0u && st->tlb_w_base != 0u;
+}
+
+static inline int kwfex_dtlb_has_active_gen(const struct kwfex_inline_dtlb_state *st) {
+  return kwfex_dtlb_is_bound(st) && st->gen_off != 0u;
 }
 
 static inline void kwfex_dtlb_cache_reset(struct kwfex_inline_dtlb_state *st) {

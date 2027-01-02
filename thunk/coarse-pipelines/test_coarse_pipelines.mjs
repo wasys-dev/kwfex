@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
-import { inflateSync } from "node:zlib";
+import { deflateSync, inflateSync } from "node:zlib";
 import { Abi10CoarseDispatcher, KWFEX_COARSE_OP } from "./abi10/abi10_coarse_dispatcher.mjs";
 
 const args = process.argv.slice(2);
@@ -1325,6 +1325,62 @@ if (kadMem1WasmPath) {
   ok(afKabWriteSlices <= Math.ceil(afKabDistinct * 1.15),
     `KAD1_MEM1 frag4k KAB1 shared-dst dstWriteSlices=${afKabWriteSlices} <= 1.15x*${afKabDistinct}`);
   console.log(`PASS [KAD1_MEM1_SCATTERED_4K_PFN] overwrite=${afOvWriteSlices}/${afOvDistinct}w (${(afOvWriteSlices / afOvDistinct).toFixed(3)}x) blend=${afBlWriteSlices}/${afBlDistinct}w (${(afBlWriteSlices / afBlDistinct).toFixed(3)}x) kab16_shared=${afKabWriteSlices}/${afKabDistinct}w (${(afKabWriteSlices / afKabDistinct).toFixed(3)}x) parity=exact liveLinuxIntegration=false`);
+
+  /* Stage AT: Verify Stage AS SIMD128 RGB24 (color_type=2) PNG backward widen byte-for-byte across odd widths! */
+  {
+    const crc32 = (buf) => {
+      let c = 0xffffffff;
+      for (let i = 0; i < buf.length; i++) {
+        c ^= buf[i];
+        for (let b = 0; b < 8; b++) c = (c & 1) ? ((c >>> 1) ^ 0xedb88320) : (c >>> 1);
+      }
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const chunk = (type, data) => {
+      const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+      const td = Buffer.concat([Buffer.from(type, "ascii"), data]);
+      const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(td), 0);
+      return Buffer.concat([len, td, crc]);
+    };
+    const makeRgbPng = (w, h, rgb) => {
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8; ihdr[9] = 2; /* 8-bit RGB */
+      const raw = Buffer.alloc(h * (1 + w * 3));
+      for (let y = 0; y < h; y++) {
+        raw[y * (1 + w * 3)] = 0;
+        rgb.copy(raw, y * (1 + w * 3) + 1, y * w * 3, (y + 1) * w * 3);
+      }
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        chunk("IHDR", ihdr),
+        chunk("IDAT", deflateSync(raw)),
+        chunk("IEND", Buffer.alloc(0)),
+      ]);
+    };
+    const widths = [1, 3, 4, 5, 6, 7, 8, 19];
+    const h = 5;
+    for (const w of widths) {
+      const rgb = Buffer.alloc(w * h * 3);
+      const expBgra = Buffer.alloc(w * h * 4);
+      for (let i = 0; i < w * h; i++) {
+        const r = (i * 37 + w * 13) & 0xff;
+        const g = (i * 53 + w * 7) & 0xff;
+        const b = (i * 97 + w * 3) & 0xff;
+        rgb[i * 3 + 0] = r; rgb[i * 3 + 1] = g; rgb[i * 3 + 2] = b;
+        expBgra[i * 4 + 0] = b; expBgra[i * 4 + 1] = g; expBgra[i * 4 + 2] = r; expBgra[i * 4 + 3] = 255;
+      }
+      const pbuf = makeRgbPng(w, h, rgb);
+      afHost.writeBytes(KA_SRC, pbuf);
+      const req = buildKadReq({ flags: 0, srcVa: KA_SRC, srcLen: pbuf.length });
+      req.writeUInt32LE(w, 48); req.writeUInt32LE(h, 52); req.writeUInt32LE(w * 4, 56);
+      afHost.writeBytes(KA_REQ, req);
+      afHost.writeBytes(KA_DIB, Buffer.alloc(w * h * 4, 0x5a));
+      ok(afInst.exports.kad1_decode_asset_to_dib(KA_REQ) === 0, `KAD1_MEM1 RGB24 PNG w=${w} ok`);
+      ok(Buffer.from(afHost.readBytes(KA_DIB, w * h * 4)).equals(expBgra), `KAD1_MEM1 RGB24 PNG w=${w} exact`);
+    }
+    console.log(`PASS [KAD1_MEM1_RGB24_PNG_EXACT] widths=${widths.join(",")} h=${h} fmt=BGRA parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+  }
 
   /* Adversarial 16384-entry C2 ABI 10 Inline DTLB test on KAD1_MEM1 (kab16_shared + KAZ1 zlib) */
   {
