@@ -422,13 +422,15 @@ try {
     const ok = Boolean(
       ddbRun.res.ok &&
       dibRun.res.ok &&
-      (ddbRun.counters?.dibsection_skipped ?? 0) >= 1 &&
-      (ddbRun.counters?.tb_queued ?? -1) === 0 &&
-      (ddbRun.counters?.errors ?? 0) === 0 &&
-      (dibRun.counters?.dibsection_skipped ?? -1) === 0 &&
-      (dibRun.counters?.queued ?? 0) >= 2 &&
-      (dibRun.counters?.tb_queued ?? 0) >= 1 &&
-      (dibRun.counters?.errors ?? 0) === 0,
+      ddbRun.counters != null &&
+      dibRun.counters != null &&
+      ddbRun.counters.dibsection_skipped >= 1 &&
+      ddbRun.counters.tb_queued === 0 &&
+      ddbRun.counters.errors === 0 &&
+      dibRun.counters.dibsection_skipped === 0 &&
+      dibRun.counters.queued >= 2 &&
+      dibRun.counters.tb_queued >= 1 &&
+      dibRun.counters.errors === 0,
     );
     const report = { ok, ddb: ddbRun, dibsection: dibRun };
     writeFileSync(join(outDir, `${arm}-ddb-probe.json`), `${JSON.stringify(report, null, 2)}\n`);

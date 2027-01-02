@@ -201,8 +201,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53272365241'
-          name: kwfex-ktx2-mem1-f209a7b65e9577c97cc07f78105be21d243790ab
+          run-id: '53273603740'
+          name: kwfex-ktx2-mem1-6e7bceb2a79f8bcfd891feee4600f0c8c729dce9
           path: inputs/ktx2-mem1
 
       - name: Compute M1 vtable win32u.so cache key
