@@ -45,6 +45,23 @@ int __cxa_atexit(void (*func)(void *), void *arg, void *dso) {
   (void)func; (void)arg; (void)dso;
   return 0;
 }
+/* 128-bit integer multiply helper (compiler-rt __multi3) via 32-bit limbs (zero recursion, zero env.*). */
+#if defined(__SIZEOF_INT128__)
+__attribute__((used)) __int128 __multi3(__int128 a, __int128 b) {
+  const uint64_t a_lo = (uint64_t)(unsigned __int128)a;
+  const uint64_t a_hi = (uint64_t)((unsigned __int128)a >> 64);
+  const uint64_t b_lo = (uint64_t)(unsigned __int128)b;
+  const uint64_t b_hi = (uint64_t)((unsigned __int128)b >> 64);
+  const uint64_t a0 = a_lo & 0xffffffffULL, a1 = a_lo >> 32;
+  const uint64_t b0 = b_lo & 0xffffffffULL, b1 = b_lo >> 32;
+  const uint64_t t0 = a0 * b0;
+  const uint64_t t1 = a1 * b0 + (t0 >> 32);
+  const uint64_t t2 = a0 * b1 + (t1 & 0xffffffffULL);
+  const uint64_t lo = (t0 & 0xffffffffULL) | (t2 << 32);
+  const uint64_t hi = a1 * b1 + (t1 >> 32) + (t2 >> 32) + a_hi * b_lo + a_lo * b_hi;
+  return (__int128)(((unsigned __int128)hi << 64) | (unsigned __int128)lo);
+}
+#endif
 /* HarfBuzz 10.1.0 HB_TINY omits hb_blob_create_from_file_or_fail definition. */
 __attribute__((weak)) void *hb_blob_create_from_file_or_fail(const char *filename) {
   (void)filename;
