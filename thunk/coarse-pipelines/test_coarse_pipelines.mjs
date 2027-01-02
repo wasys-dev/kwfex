@@ -3051,8 +3051,84 @@ if (kbtMem1WasmPath) {
     }
     const vm = median(v128S), bm = median(bulkS);
     const fillMinTrialMs = Math.min(...v128S, ...bulkS);
-    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     console.log(`PASS [KBT1_MEM1_BULK_FILL_GEN] clear512x256x${FILL_ITERS}_v128_ms=${vm.toFixed(3)}[${Math.min(...v128S).toFixed(3)}..${Math.max(...v128S).toFixed(3)}] bulk_fill_ms=${bm.toFixed(3)}[${Math.min(...bulkS).toFixed(3)}..${Math.max(...bulkS).toFixed(3)}] minTrialMs=${fillMinTrialMs.toFixed(3)} bulk_vs_v128=${(vm / Math.max(0.001, bm)).toFixed(2)}x partial_cold_pf=1r/1w(4096B) gen_reload=ok mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+    /* Stage AD: same-run A/B proof of 256B (64 px) memory.fill threshold in fill_row_m1.
+     * Short uniform-byte rects (48x16 = 192B/row < 256B) stay on unrolled v128.store;
+     * long uniform-byte rects (128x16 = 512B/row >= 256B) use memory.fill 0. */
+    const mkRectBatch = (w, h, cols, color) => {
+      const b = Buffer.alloc(16 * 64);
+      for (let i = 0; i < 16; i++) {
+        const o = i * 64;
+        const x = (i % cols) * (w === 48 ? 64 : 128);
+        const y = Math.floor(i / cols) * 32;
+        b.writeUInt32LE(1, o + 0); /* SOLID_RECT */
+        b.writeInt32LE(x, o + 8); b.writeInt32LE(y, o + 12);
+        b.writeUInt32LE(w, o + 16); b.writeUInt32LE(h, o + 20);
+        b.writeUInt32LE(color, o + 24);
+      }
+      return b;
+    };
+    const mkRectRef = (baseBuf, w, h, cols, color) => {
+      const out = Buffer.from(baseBuf);
+      for (let i = 0; i < 16; i++) {
+        const x0 = (i % cols) * (w === 48 ? 64 : 128);
+        const y0 = Math.floor(i / cols) * 32;
+        for (let y = y0; y < y0 + h; y++) {
+          for (let x = x0; x < x0 + w; x++) {
+            out.writeUInt32LE(color, (y * KB_W + x) * 4);
+          }
+        }
+      }
+      return sha256(out);
+    };
+    const thReq = Buffer.from(buildKbtReq(16, SCAT_CMDS));
+    thReq.writeBigUInt64LE(SCAT_DST, 24);
+    const shortUnif = mkRectBatch(48, 16, 8, 0xffffffff);
+    const shortGen  = mkRectBatch(48, 16, 8, 0xff336699);
+    const longUnif  = mkRectBatch(128, 16, 4, 0xffffffff);
+    const longGen   = mkRectBatch(128, 16, 4, 0xff336699);
+    scatHost.writeBytes(SCAT_REQ, thReq);
+    for (const [label, cmdBuf, w, h, cols, col] of [
+      ["short_unif_192B", shortUnif, 48, 16, 8, 0xffffffff],
+      ["short_gen_192B",  shortGen,  48, 16, 8, 0xff336699],
+      ["long_unif_512B",  longUnif,  128, 16, 4, 0xffffffff],
+      ["long_gen_512B",   longGen,   128, 16, 4, 0xff336699],
+    ]) {
+      scatHost.writeBytes(SCAT_CMDS, cmdBuf);
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      scatHost.resetCounters();
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+         scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+         scatHost.preflightReads === 0 && scatHost.preflightWrites === 0 &&
+         sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === mkRectRef(kbtOracleFrame, w, h, cols, col),
+        `KBT1_MEM1 fill threshold ${label} parity exact (0/0/0/0)`);
+    }
+    const SHORT_ITERS = 4000, LONG_ITERS = 2000;
+    const shGenS = [], shUnifS = [], lgGenS = [], lgUnifS = [];
+    for (let r = 0; r < 5; r++) {
+      scatHost.writeBytes(SCAT_CMDS, shortGen);
+      let t0 = performance.now();
+      for (let k = 0; k < SHORT_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      shGenS.push(performance.now() - t0);
+      scatHost.writeBytes(SCAT_CMDS, shortUnif);
+      t0 = performance.now();
+      for (let k = 0; k < SHORT_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      shUnifS.push(performance.now() - t0);
+      scatHost.writeBytes(SCAT_CMDS, longGen);
+      t0 = performance.now();
+      for (let k = 0; k < LONG_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      lgGenS.push(performance.now() - t0);
+      scatHost.writeBytes(SCAT_CMDS, longUnif);
+      t0 = performance.now();
+      for (let k = 0; k < LONG_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      lgUnifS.push(performance.now() - t0);
+    }
+    const shGm = median(shGenS), shUm = median(shUnifS), lgGm = median(lgGenS), lgUm = median(lgUnifS);
+    const thMinTrial = Math.min(...shGenS, ...shUnifS, ...lgGenS, ...lgUnifS);
+    ok(thMinTrial >= 2.0, `KBT1_MEM1_FILL_THRESHOLD_256B minTrialMs=${thMinTrial.toFixed(3)} < 2.0`);
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    console.log(`PASS [KBT1_MEM1_FILL_THRESHOLD_256B] short192B_16x${SHORT_ITERS}_gen=${shGm.toFixed(3)}[${Math.min(...shGenS).toFixed(3)}..${Math.max(...shGenS).toFixed(3)}]_unif=${shUm.toFixed(3)}[${Math.min(...shUnifS).toFixed(3)}..${Math.max(...shUnifS).toFixed(3)}]_ratio=${(shGm / Math.max(0.001, shUm)).toFixed(2)}x long512B_16x${LONG_ITERS}_gen=${lgGm.toFixed(3)}[${Math.min(...lgGenS).toFixed(3)}..${Math.max(...lgGenS).toFixed(3)}]_unif=${lgUm.toFixed(3)}[${Math.min(...lgUnifS).toFixed(3)}..${Math.max(...lgUnifS).toFixed(3)}]_ratio=${(lgGm / Math.max(0.001, lgUm)).toFixed(2)}x minTrialMs=${thMinTrial.toFixed(3)} warm=0r/0w/0pf mode=v8_mock_tlb_only liveLinuxIntegration=false`);
 
     /* Negative-offset / clipped sub-rect KBT1_STRETCH_WINE_EXACT + 256-rect 64x64 padded-stride burst */
     const stClipCases = [

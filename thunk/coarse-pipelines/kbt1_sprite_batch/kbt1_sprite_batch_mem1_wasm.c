@@ -601,13 +601,22 @@ static inline int is_uniform_byte_u32(uint32_t px, uint32_t *out_byte) {
 
 static inline void fill_row_m1(uint64_t d_off, uint32_t count, uint32_t px) {
   uint32_t fill_b = 0u;
-  if (is_uniform_byte_u32(px, &fill_b)) {
+  /* Stage AD: keep short uniform-byte spans (< 256 B / 64 px) on unrolled v128.store
+   * to avoid memory.fill dispatch overhead on small UI borders/widgets. */
+  if (count >= 64u && is_uniform_byte_u32(px, &fill_b)) {
     m1_fill_g(d_off, fill_b, (uint64_t)count * 4u);
     return;
   }
   uint32_t i = 0u;
 #ifdef __wasm_simd128__
   const v128_t v = wasm_i32x4_splat((int32_t)px);
+  for (; i + 16u <= count; i += 16u) {
+    const uint64_t o = d_off + (uint64_t)i * 4u;
+    m1_store_v128(o, v);
+    m1_store_v128(o + 16u, v);
+    m1_store_v128(o + 32u, v);
+    m1_store_v128(o + 48u, v);
+  }
   for (; i + 8u <= count; i += 8u) {
     const uint64_t o = d_off + (uint64_t)i * 4u;
     m1_store_v128(o, v);
@@ -2538,8 +2547,10 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
       const uint32_t px = pack_color(c->color_argb, req.dst_fmt);
       const uint32_t ch = (uint32_t)(y_hi - y_lo);
       uint32_t fill_b = 0u;
-      /* Full-width uniform-byte bulk fill (memory.fill 0) collapses H rows -> 1 op per 64 KiB span. */
-      if (row_bytes == req.dst_stride && is_uniform_byte_u32(px, &fill_b)) {
+      /* Full-width uniform-byte bulk fill (memory.fill 0) collapses H rows -> 1 op per 64 KiB span.
+       * Short spans (< 256 B) stay on unrolled v128.store to avoid memory.fill dispatch overhead. */
+      if (row_bytes == req.dst_stride && (uint64_t)ch * (uint64_t)req.dst_stride >= 256u &&
+          is_uniform_byte_u32(px, &fill_b)) {
         uint64_t cur_va = req.dst_dib_va + (uint64_t)(uint32_t)y_lo * req.dst_stride;
         uint64_t rem = (uint64_t)ch * (uint64_t)req.dst_stride;
         while (rem > 0u) {
@@ -2548,7 +2559,11 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
           int32_t n = kwfex_dtlb_resolve_slice(&g_dtlb, cur_va, (int32_t)chunk, 1, &d_off);
           if (n == 0) n = kwfex_cf_page_slice_write_span(cur_va, (int32_t)chunk, &d_off);
           if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
-          m1_fill_g(d_off, fill_b, (uint64_t)(uint32_t)n);
+          if ((uint32_t)n < 256u && (((uint32_t)n) & 3u) == 0u) {
+            fill_row_m1(d_off, (uint32_t)n >> 2u, px);
+          } else {
+            m1_fill_g(d_off, fill_b, (uint64_t)(uint32_t)n);
+          }
           cur_va += (uint64_t)(uint32_t)n;
           rem -= (uint64_t)(uint32_t)n;
         }
