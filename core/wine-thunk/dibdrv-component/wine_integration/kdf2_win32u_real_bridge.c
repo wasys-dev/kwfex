@@ -33,6 +33,12 @@ static int extract_view_common(
   }
   if (dc->attr->map_mode != 0 && dc->attr->map_mode != MM_TEXT) return 0;
   if (dc->attr->graphics_mode == GM_ADVANCED) return 0;
+  if (require_pen &&
+      (dc->attr->wnd_org.x != 0 || dc->attr->wnd_org.y != 0 ||
+       dc->attr->vport_org.x != 0 || dc->attr->vport_org.y != 0 ||
+       (dc->attr->layout & LAYOUT_RTL) != 0)) {
+    return 0;
+  }
   if (dc->attr->rop_mode != 0 && dc->attr->rop_mode != R2_COPYPEN) return 0;
   if (pdev->brush.style != BS_SOLID && pdev->brush.style != BS_NULL) return 0;
   if (pdev->dib.bit_count != 32 || !pdev->dib.bits.ptr ||
@@ -127,7 +133,11 @@ int kwfex_kdf2_w32_hook_lineto(PHYSDEV dev, INT x, INT y) {
   }
   uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
   kwfex_kdf2_dib_view_v1 v;
-  if (!extract_view(dev, &v, clip_buf)) { kwfex_kdf2_w32_note_bypass(); return 1; }
+  if (!extract_view(dev, &v, clip_buf)) {
+    (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
+    kwfex_kdf2_w32_note_bypass();
+    return 1;
+  }
   return maybe_sync_flush(kwfex_kdf2_glue_lineto(&v, (int32_t)x, (int32_t)y), v.is_dibsection);
 }
 
@@ -135,7 +145,11 @@ int kwfex_kdf2_w32_hook_rectangle(PHYSDEV dev, INT left, INT top, INT right, INT
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
   uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
   kwfex_kdf2_dib_view_v1 v;
-  if (!extract_view(dev, &v, clip_buf)) { kwfex_kdf2_w32_note_bypass(); return 1; }
+  if (!extract_view(dev, &v, clip_buf)) {
+    (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
+    kwfex_kdf2_w32_note_bypass();
+    return 1;
+  }
   if (!kwfex_kdf2_w32_op_allowed(KWFEX_KDF2_OPMASK_RECTANGLE, v.brush_style)) {
     (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
     kwfex_kdf2_w32_note_bypass();
@@ -148,7 +162,11 @@ int kwfex_kdf2_w32_hook_ellipse(PHYSDEV dev, INT left, INT top, INT right, INT b
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
   uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
   kwfex_kdf2_dib_view_v1 v;
-  if (!extract_view(dev, &v, clip_buf)) { kwfex_kdf2_w32_note_bypass(); return 1; }
+  if (!extract_view(dev, &v, clip_buf)) {
+    (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
+    kwfex_kdf2_w32_note_bypass();
+    return 1;
+  }
   if (!kwfex_kdf2_w32_op_allowed(KWFEX_KDF2_OPMASK_ELLIPSE, v.brush_style)) {
     (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
     kwfex_kdf2_w32_note_bypass();
@@ -163,7 +181,11 @@ int kwfex_kdf2_w32_hook_roundrect(
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
   uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
   kwfex_kdf2_dib_view_v1 v;
-  if (!extract_view(dev, &v, clip_buf)) { kwfex_kdf2_w32_note_bypass(); return 1; }
+  if (!extract_view(dev, &v, clip_buf)) {
+    (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
+    kwfex_kdf2_w32_note_bypass();
+    return 1;
+  }
   if (!kwfex_kdf2_w32_op_allowed(KWFEX_KDF2_OPMASK_ROUNDRECT, v.brush_style)) {
     (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
     kwfex_kdf2_w32_note_bypass();
@@ -177,10 +199,15 @@ int kwfex_kdf2_w32_hook_roundrect(
 int kwfex_kdf2_w32_hook_polypolygon(
     PHYSDEV dev, const POINT *pt, const INT *counts, UINT polygons) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
-  if (!pt || !counts || polygons != 1u || counts[0] < 3) { kwfex_kdf2_w32_note_bypass(); return 1; }
+  if (!pt || !counts || polygons != 1u || counts[0] < 3) {
+    (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
+    kwfex_kdf2_w32_note_bypass();
+    return 1;
+  }
   uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
   kwfex_kdf2_dib_view_v1 v;
   if (!extract_view(dev, &v, clip_buf) || v.clip_rect_count > 0u) {
+    (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
     kwfex_kdf2_w32_note_bypass();
     return 1;
   }
@@ -207,12 +234,17 @@ int kwfex_kdf2_w32_hook_gradientfill(
     kwfex_kdf2_w32_note_bypass();
     return 1;
   }
-  if (!vert_array || !grad_array) { kwfex_kdf2_w32_note_bypass(); return 1; }
-  if (mode != GRADIENT_FILL_RECT_H && mode != GRADIENT_FILL_RECT_V) { kwfex_kdf2_w32_note_bypass(); return 1; }
-  if (nvert < 2u || nvert > 16u || ngrad == 0u || ngrad > 8u) { kwfex_kdf2_w32_note_bypass(); return 1; }
+  if (!vert_array || !grad_array ||
+      (mode != GRADIENT_FILL_RECT_H && mode != GRADIENT_FILL_RECT_V) ||
+      nvert < 2u || nvert > 16u || ngrad == 0u || ngrad > 8u) {
+    (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
+    kwfex_kdf2_w32_note_bypass();
+    return 1;
+  }
   uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
   kwfex_kdf2_dib_view_v1 v;
   if (!extract_view(dev, &v, clip_buf) || v.clip_rect_count > 0u) {
+    (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
     kwfex_kdf2_w32_note_bypass();
     return 1;
   }
@@ -236,6 +268,12 @@ int kwfex_kdf2_w32_hook_exttextout(void) {
   return (int)kwfex_kdf2_w32_flush();
 }
 
+static inline int32_t sat_add_i32(int32_t a, int32_t b) {
+  int64_t s = (int64_t)a + (int64_t)b;
+  if (s < INT32_MIN) return INT32_MIN;
+  if (s > INT32_MAX) return INT32_MAX;
+  return (int32_t)s;
+}
 static inline int32_t pad_lo(int32_t v) { return v > INT32_MIN ? v - 1 : INT32_MIN; }
 static inline int32_t pad_hi(int32_t v) { return v < INT32_MAX ? v + 1 : INT32_MAX; }
 
@@ -258,15 +296,19 @@ int kwfex_kdf2_w32_hook_barrier_exttextout(
   }
   uint64_t dst_va = (uint64_t)(uintptr_t)pdev->dib.bits.ptr;
   /* Wine's NtGdiExtTextOutW (font.c) already calls lp_to_dp + order_rect on
-   * `rect` before calling dibdrv_ExtTextOut, so `rect` is in device coords. */
+   * `rect` before calling dibdrv_ExtTextOut, so `rect` is in device coords.
+   * Shift by dib.rect.{left,top} to match primitives.c bits.ptr indexing. */
   if (rect && ((flags & ETO_CLIPPED) != 0u || (count == 0u && (flags & ETO_OPAQUE) != 0u))) {
     int32_t l = (int32_t)(rect->left < rect->right ? rect->left : rect->right);
     int32_t r = (int32_t)(rect->left > rect->right ? rect->left : rect->right);
     int32_t t = (int32_t)(rect->top < rect->bottom ? rect->top : rect->bottom);
     int32_t b = (int32_t)(rect->top > rect->bottom ? rect->top : rect->bottom);
     if (l < r && t < b) {
+      int32_t ox = (int32_t)pdev->dib.rect.left;
+      int32_t oy = (int32_t)pdev->dib.rect.top;
       return (int)kwfex_kdf2_w32_flush_if_dst_overlap(
-          dst_va, pad_lo(l), pad_lo(t), pad_hi(r), pad_hi(b));
+          dst_va, pad_lo(sat_add_i32(l, ox)), pad_lo(sat_add_i32(t, oy)),
+          pad_hi(sat_add_i32(r, ox)), pad_hi(sat_add_i32(b, oy)));
     }
     return 0;
   }
@@ -280,9 +322,13 @@ int kwfex_kdf2_w32_hook_barrier_coords(PHYSDEV dev, const struct bitblt_coords *
   if (!pdev || !pdev->dib.bits.ptr) return (int)kwfex_kdf2_w32_flush_if_dst(0u);
   uint64_t dst_va = (uint64_t)(uintptr_t)pdev->dib.bits.ptr;
   if (dst && dst->visrect.left < dst->visrect.right && dst->visrect.top < dst->visrect.bottom) {
+    int32_t ox = (int32_t)pdev->dib.rect.left;
+    int32_t oy = (int32_t)pdev->dib.rect.top;
     return (int)kwfex_kdf2_w32_flush_if_dst_overlap(
-        dst_va, pad_lo((int32_t)dst->visrect.left), pad_lo((int32_t)dst->visrect.top),
-        pad_hi((int32_t)dst->visrect.right), pad_hi((int32_t)dst->visrect.bottom));
+        dst_va, pad_lo(sat_add_i32((int32_t)dst->visrect.left, ox)),
+        pad_lo(sat_add_i32((int32_t)dst->visrect.top, oy)),
+        pad_hi(sat_add_i32((int32_t)dst->visrect.right, ox)),
+        pad_hi(sat_add_i32((int32_t)dst->visrect.bottom, oy)));
   }
   return (int)kwfex_kdf2_w32_flush_if_dst(dst_va);
 }
@@ -302,9 +348,13 @@ int kwfex_kdf2_w32_hook_barrier_blt(
     src_va = (uint64_t)(uintptr_t)src_pdev->dib.bits.ptr;
   }
   if (dst && dst->visrect.left < dst->visrect.right && dst->visrect.top < dst->visrect.bottom) {
+    int32_t ox = (int32_t)dst_pdev->dib.rect.left;
+    int32_t oy = (int32_t)dst_pdev->dib.rect.top;
     return (int)kwfex_kdf2_w32_flush_if_blt_overlap(
-        dst_va, src_va, pad_lo((int32_t)dst->visrect.left), pad_lo((int32_t)dst->visrect.top),
-        pad_hi((int32_t)dst->visrect.right), pad_hi((int32_t)dst->visrect.bottom));
+        dst_va, src_va, pad_lo(sat_add_i32((int32_t)dst->visrect.left, ox)),
+        pad_lo(sat_add_i32((int32_t)dst->visrect.top, oy)),
+        pad_hi(sat_add_i32((int32_t)dst->visrect.right, ox)),
+        pad_hi(sat_add_i32((int32_t)dst->visrect.bottom, oy)));
   }
   return (int)kwfex_kdf2_w32_flush_if_blt_overlap(dst_va, src_va, 0, 0, 0, 0);
 }

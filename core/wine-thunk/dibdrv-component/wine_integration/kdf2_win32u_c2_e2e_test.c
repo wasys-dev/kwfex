@@ -624,5 +624,75 @@ int main(void) {
   assert(st.barrier_skipped_box == 2u && st.barrier_flushes == 2u && st.fallbacks == 0u && st.faults == 0u);
   printf("KDF2_%s_BIDIR_KBT1_INTERLEAVE_OK ops=6 order=1,2,3,4,5,6 kbt1_flushes=3 eto_skip_box=2 eto_fl=2 devcoords=1\n",
          KDF2_E2E_FLAVOR);
+
+  /* 14. Stage AR (#9002): non-zero dib.rect (17,23) child-window offset +
+   *     non-zero vport_org/wnd_org/LAYOUT_RTL bypass & draw-order barrier parity. */
+  kwfex_kdf2_w32_reset_stats();
+  pdev.clip = 0;
+  pdev.brush.style = BS_SOLID;
+  pdev.pen_style = PS_SOLID;
+  pdev.pen_width = 1;
+  pdev.pen_brush.style = BS_SOLID;
+  POINT tri_pts[3] = { { 4, 4 }, { 20, 4 }, { 12, 18 } };
+  INT tri_cnt[1] = { 3 };
+  TRIVERTEX g_v[2] = { { 0, 0, 0x1000, 0x2000, 0x3000, 0 }, { 16, 16, 0x8000, 0x4000, 0x2000, 0 } };
+  GRADIENT_RECT g_r = { 0, 1 };
+  /* 14a. Non-zero dib.rect (17,23): all 7 hooks bypass cleanly. */
+  pdev.dib.rect.left = 17; pdev.dib.rect.top = 23;
+  pdev.dib.rect.right = 64; pdev.dib.rect.bottom = 64;
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 20, 20) == 1);
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 4, 4, 20, 20) == 1);
+  assert(kwfex_kdf2_w32_hook_ellipse(&pdev.dev, 4, 4, 20, 20) == 1);
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 4, 4, 20, 20, 4, 4) == 1);
+  assert(kwfex_kdf2_w32_hook_polypolygon(&pdev.dev, tri_pts, tri_cnt, 1u) == 1);
+  assert(kwfex_kdf2_w32_hook_gradientfill(&pdev.dev, g_v, 2u, &g_r, 1u, GRADIENT_FILL_RECT_H) == 1);
+  assert(kwfex_kdf2_w32_hook_patblt(&pdev.dev, &b_pat_in, PATCOPY) == 1);
+  assert(kwfex_kdf2_w32_pending_count() == 0u);
+  /* 14b. Barrier offset by dib.rect (17,23) matches Wine primitives.c bits.ptr-space. */
+  pdev.dib.rect.left = 0; pdev.dib.rect.top = 0;
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 22, 20, 4, 4) == 0); /* dirty ~[6,6,24,22] */
+  pdev.dib.rect.left = 17; pdev.dib.rect.top = 23;
+  RECT rc_child_disj = { 2, 2, 10, 10 };   /* +17,+23 => [19,25,27,33], padded [18,24,28,34] */
+  RECT rc_child_ovlp = { -10, -10, 2, 2 }; /* +17,+23 => [7,13,19,25], overlaps [6,6,24,22] */
+  struct bitblt_coords b_child_disj; memset(&b_child_disj, 0, sizeof(b_child_disj));
+  b_child_disj.visrect = rc_child_disj;
+  struct bitblt_coords b_child_ovlp; memset(&b_child_ovlp, 0, sizeof(b_child_ovlp));
+  b_child_ovlp.visrect = rc_child_ovlp;
+  assert(kwfex_kdf2_w32_hook_barrier_exttextout(&pdev.dev, ETO_OPAQUE, &rc_child_disj, 0u) == 0);
+  assert(kwfex_kdf2_w32_hook_barrier_coords(&pdev.dev, &b_child_disj) == 0);
+  assert(kwfex_kdf2_w32_hook_barrier_blt(&pdev.dev, NULL, &b_child_disj) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 1u);
+  assert(kwfex_kdf2_w32_hook_barrier_exttextout(&pdev.dev, ETO_OPAQUE, &rc_child_ovlp, 0u) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 0u);
+  pdev.dib.rect.left = 0; pdev.dib.rect.top = 0;
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 22, 20, 4, 4) == 0);
+  pdev.dib.rect.left = 17; pdev.dib.rect.top = 23;
+  assert(kwfex_kdf2_w32_hook_barrier_blt(&pdev.dev, NULL, &b_child_ovlp) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 0u);
+  pdev.dib.rect.left = 0; pdev.dib.rect.top = 0;
+  /* 14c. Non-zero vport_org/wnd_org/LAYOUT_RTL bypass all 6 logical hooks & flush first,
+   *      while device-coord PatBlt(PATCOPY) still coalesces. */
+  attr.vport_org.x = 17; attr.vport_org.y = 23;
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 22, 20, 4, 4) == 1);
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 20, 20) == 1);
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 4, 4, 20, 20) == 1);
+  assert(kwfex_kdf2_w32_hook_ellipse(&pdev.dev, 4, 4, 20, 20) == 1);
+  assert(kwfex_kdf2_w32_hook_polypolygon(&pdev.dev, tri_pts, tri_cnt, 1u) == 1);
+  assert(kwfex_kdf2_w32_hook_gradientfill(&pdev.dev, g_v, 2u, &g_r, 1u, GRADIENT_FILL_RECT_H) == 1);
+  assert(kwfex_kdf2_w32_hook_patblt(&pdev.dev, &b_pat_in, PATCOPY) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 1u);
+  attr.vport_org.x = 0; attr.vport_org.y = 0;
+  attr.wnd_org.x = 5; attr.wnd_org.y = 7;
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 4, 4, 20, 20) == 1);
+  assert(kwfex_kdf2_w32_pending_count() == 0u); /* flushed before bypassing! */
+  attr.wnd_org.x = 0; attr.wnd_org.y = 0;
+  attr.layout = LAYOUT_RTL;
+  assert(kwfex_kdf2_w32_hook_ellipse(&pdev.dev, 4, 4, 20, 20) == 1);
+  attr.layout = 0;
+  assert(kwfex_kdf2_w32_hook_gdi_flush() == 0);
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.barrier_skipped_box == 3u && st.barrier_flushes == 3u && st.fallbacks == 0u && st.faults == 0u);
+  printf("KDF2_%s_NONZERO_DCRECT_PARITY_OK hooks_bypass=7 vport_bypass=6 patblt_devcoord=1 bar_skip=3 bar_fl=3\n",
+         KDF2_E2E_FLAVOR);
   return 0;
 }
