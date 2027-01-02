@@ -2738,14 +2738,40 @@ if (kbtMem1WasmPath) {
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     console.log("PASS [KBT1_MEM1_INLINE_DTLB_WIN32_OPS_ZERO_JS] ops=transparent_blt,blend_src_alpha,scroll_self warm_slices=0r/0w warm_pf=0r/0w code_flag=-6 parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false");
 
-    /* KBT1_STRETCH_WINE_EXACT (flags=2): midpoint Bresenham across scale-up, scale-down,
-     * prime non-integer ratios & clipped rects under inline DTLB (0r/0w/0pfR/0pfW). */
-    const wineExactCoord = (rel, srcExt, dstExt) => {
+    /* KBT1_STRETCH_WINE_EXACT (flags=2): exact Wine 11.0 db11d0fe STRETCH_DELETESCANS
+     * (COLORONCOLOR) asymmetric Bresenham: stretch steps on strict err>0, X-shrink picks
+     * LAST s in bucket (primitives.c:7167), Y-shrink picks FIRST s (bitblt.c:1296). */
+    const wineExactCoord = (rel, srcExt, dstExt, isY) => {
       if (srcExt <= 1 || dstExt <= 1) return 0;
-      const num = (2 * rel + 1) * srcExt;
-      const s = Math.floor(num / (2 * dstExt));
-      return s < srcExt ? s : (srcExt - 1);
+      if (srcExt === dstExt) return rel;
+      if (srcExt < dstExt) {
+        let err = 3 * srcExt - 2 * dstExt;
+        const add1 = 2 * (srcExt - dstExt), add2 = 2 * srcExt;
+        let s = 0;
+        for (let d = 0; d < rel; d++) {
+          if (err > 0) { s++; err += add1; } else { err += add2; }
+        }
+        return s < srcExt ? s : (srcExt - 1);
+      }
+      let err = 3 * dstExt - 2 * srcExt;
+      const add1 = 2 * (dstExt - srcExt), add2 = 2 * dstExt;
+      let d = 0, firstS = 0, lastS = 0, haveFirst = false;
+      for (let s = 0; s < srcExt; s++) {
+        if (d === rel) { if (!haveFirst) { firstS = s; haveFirst = true; } lastS = s; }
+        if (err > 0) { if (d === rel) break; d++; err += add1; } else { err += add2; }
+      }
+      const picked = isY ? firstS : lastS;
+      return picked < srcExt ? picked : (srcExt - 1);
     };
+    /* Explicit tie & asymmetry sanity assertions matching Wine 11.0 db11d0fe: */
+    ok(wineExactCoord(0, 2, 3, false) === 0 && wineExactCoord(1, 2, 3, false) === 0 && wineExactCoord(2, 2, 3, false) === 1,
+      "wine exact 2->3 stretch tie [0,0,1]");
+    ok(wineExactCoord(0, 48, 16, false) === 2 && wineExactCoord(1, 48, 16, false) === 5 && wineExactCoord(2, 48, 16, false) === 8,
+      "wine exact 48->16 X-shrink LAST [2,5,8]");
+    ok(wineExactCoord(0, 48, 24, true) === 0 && wineExactCoord(1, 48, 24, true) === 2 && wineExactCoord(2, 48, 24, true) === 4,
+      "wine exact 48->24 Y-shrink FIRST [0,2,4]");
+    ok(wineExactCoord(0, 48, 16, true) === 0 && wineExactCoord(1, 48, 16, true) === 3 && wineExactCoord(2, 48, 16, true) === 6,
+      "wine exact 48->16 Y-shrink FIRST [0,3,6]");
     const stSrc = new Uint8Array(113 * 113 * 4);
     for (let y = 0; y < 113; y++) {
       for (let x = 0; x < 113; x++) {
@@ -2766,6 +2792,9 @@ if (kbtMem1WasmPath) {
     }
     const stCases = [
       ["16->48", 16, 16, 10, 10, 48, 48],
+      ["16x16->48x32", 16, 16, 60, 10, 48, 32],
+      ["48x48->16x24", 48, 48, 112, 10, 16, 24],
+      ["2x2->3x3", 2, 2, 132, 10, 3, 3],
       ["48->24", 48, 48, 80, 12, 24, 24],
       ["37->113", 37, 37, 140, 20, 113, 113],
       ["113->37", 113, 113, 300, 30, 37, 37],
@@ -2800,9 +2829,9 @@ if (kbtMem1WasmPath) {
       const xLo = Math.max(0, dx), yLo = Math.max(0, dy);
       const xHi = Math.min(KB_W, dx + dw), yHi = Math.min(KB_H, dy + dh);
       for (let y = yLo; y < yHi; y++) {
-        const sy = wineExactCoord(y - dy, sh, dh);
+        const sy = wineExactCoord(y - dy, sh, dh, true);
         for (let x = xLo; x < xHi; x++) {
-          const sx = wineExactCoord(x - dx, sw, dw);
+          const sx = wineExactCoord(x - dx, sw, dw, false);
           sRefDv.setUint32((y * KB_W + x) * 4, sSrcDv.getUint32((sy * 113 + sx) * 4, true), true);
         }
       }
@@ -2916,7 +2945,7 @@ if (kbtMem1WasmPath) {
     ok(sha256(scatHost.readBytes(E3_VA_A, 16384)) === sha256(e3RefA),
       "KBT1_MEM1 Stage E3 vaA SHA-256 exact");
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
-    console.log("PASS [KBT1_MEM1_STRETCH_WINE_EXACT_AND_STAGE_E] stretch_cases=5(0r/0w/0pf) e1_unaligned=+137/+3900(0r/0w) e2_mid_code_flag=-6 e3_64mb_alias=safe parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false");
+    console.log(`PASS [KBT1_MEM1_STRETCH_WINE_EXACT_AND_STAGE_E] stretch_cases=${stCases.length}(0r/0w/0pf) e1_unaligned=+137/+3900(0r/0w) e2_mid_code_flag=-6 e3_64mb_alias=safe parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
 
     /* Bulk-memory memory.fill 0 + O(1) kwfex_mem1_bind_gen + 5-trial [min..max] benchmark */
     const GEN_OFF = 32n; /* 8-byte aligned unused slot at start of mem0 (below tlbRBase=4096) */

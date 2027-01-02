@@ -1575,15 +1575,97 @@ static int32_t read_src_px_fmt_m1(
   return rc;
 }
 
-/* Pure-MIT closed-form midpoint Bresenham nearest-neighbor coordinate mapping
- * matching Wine 11.0 db11d0fe calc_1d_stretch_params (err_start = 3*dx - 2*dy,
- * err_add_1 = 2*(dx - dy), err_add_2 = 2*dx; zero LGPL code copied). */
-static inline uint32_t wine_exact_stretch_coord(uint32_t rel, uint32_t src_ext, uint32_t dst_ext) {
+/* Pure-MIT Wine 11.0 db11d0fe STRETCH_DELETESCANS (COLORONCOLOR) Bresenham mapping:
+ *   - X/Y stretch (src <= dst): err = 3*src - 2*dst, add1 = 2*(src - dst), add2 = 2*src;
+ *     emit src[s], step s++ on strict (err > 0)  [primitives.c:6912-6922, bitblt.c:1266-1290].
+ *   - X-shrink (src_w > dst_w): err = 3*dst - 2*src, LAST s in each bucket wins
+ *     [primitives.c:7167-7177].
+ *   - Y-shrink (src_h > dst_h): err = 3*dst - 2*src, FIRST s in each bucket wins
+ *     [bitblt.c:1296-1310].
+ * Zero LGPL code copied. */
+static uint32_t g_stretch_x[KBT1_MAX_DIB_W];
+static uint32_t g_stretch_y[KBT1_MAX_DIB_H];
+
+static void wine_exact_fill_lut(uint32_t *lut, uint32_t src_ext, uint32_t dst_ext, uint32_t cap, int is_y_axis) {
+  const uint32_t lim = dst_ext < cap ? dst_ext : cap;
+  if (src_ext <= 1u || dst_ext <= 1u) {
+    for (uint32_t d = 0u; d < lim; ++d) lut[d] = 0u;
+    return;
+  }
+  if (src_ext == dst_ext) {
+    for (uint32_t d = 0u; d < lim; ++d) lut[d] = d;
+    return;
+  }
+  if (src_ext < dst_ext) {
+    int64_t err = 3ll * (int64_t)src_ext - 2ll * (int64_t)dst_ext;
+    const int64_t add1 = 2ll * ((int64_t)src_ext - (int64_t)dst_ext);
+    const int64_t add2 = 2ll * (int64_t)src_ext;
+    uint32_t s = 0u;
+    for (uint32_t d = 0u; d < lim; ++d) {
+      lut[d] = s < src_ext ? s : (src_ext - 1u);
+      if (err > 0) { s++; err += add1; }
+      else err += add2;
+    }
+    return;
+  }
+  int64_t err = 3ll * (int64_t)dst_ext - 2ll * (int64_t)src_ext;
+  const int64_t add1 = 2ll * ((int64_t)dst_ext - (int64_t)src_ext);
+  const int64_t add2 = 2ll * (int64_t)dst_ext;
+  uint32_t d = 0u;
+  int have_d = 0;
+  for (uint32_t s = 0u; s < src_ext && d < lim; ++s) {
+    if (!is_y_axis) {
+      lut[d] = s;
+    } else if (!have_d) {
+      lut[d] = s;
+      have_d = 1;
+    }
+    if (err > 0) {
+      d++;
+      have_d = 0;
+      err += add1;
+    } else {
+      err += add2;
+    }
+  }
+  for (; d < lim; ++d) lut[d] = src_ext - 1u;
+}
+
+static inline uint32_t wine_exact_stretch_coord(uint32_t rel, uint32_t src_ext, uint32_t dst_ext, int is_y_axis) {
   if (src_ext <= 1u || dst_ext <= 1u) return 0u;
-  const uint64_t num = (2ull * (uint64_t)rel + 1ull) * (uint64_t)src_ext;
-  const uint64_t den = 2ull * (uint64_t)dst_ext;
-  const uint32_t s = (uint32_t)(num / den);
-  return s < src_ext ? s : (src_ext - 1u);
+  if (src_ext == dst_ext) return rel;
+  if (src_ext < dst_ext) {
+    int64_t err = 3ll * (int64_t)src_ext - 2ll * (int64_t)dst_ext;
+    const int64_t add1 = 2ll * ((int64_t)src_ext - (int64_t)dst_ext);
+    const int64_t add2 = 2ll * (int64_t)src_ext;
+    uint32_t s = 0u;
+    for (uint32_t d = 0u; d < rel; ++d) {
+      if (err > 0) { s++; err += add1; }
+      else err += add2;
+    }
+    return s < src_ext ? s : (src_ext - 1u);
+  }
+  int64_t err = 3ll * (int64_t)dst_ext - 2ll * (int64_t)src_ext;
+  const int64_t add1 = 2ll * ((int64_t)dst_ext - (int64_t)src_ext);
+  const int64_t add2 = 2ll * (int64_t)dst_ext;
+  uint32_t d = 0u;
+  uint32_t first_s = 0u, last_s = 0u;
+  int have_first = 0;
+  for (uint32_t s = 0u; s < src_ext; ++s) {
+    if (d == rel) {
+      if (!have_first) { first_s = s; have_first = 1; }
+      last_s = s;
+    }
+    if (err > 0) {
+      if (d == rel) break;
+      d++;
+      err += add1;
+    } else {
+      err += add2;
+    }
+  }
+  const uint32_t picked = is_y_axis ? first_s : last_s;
+  return picked < src_ext ? picked : (src_ext - 1u);
 }
 
 static int32_t exec_stretch_rect_m1(
@@ -1607,6 +1689,10 @@ static int32_t exec_stretch_rect_m1(
   const uint32_t cw = (uint32_t)(x_hi - x_lo);
   const uint32_t dst_row_bytes = cw * 4u;
   const int same_fmt = (dst_fmt == c->src_fmt);
+  const int use_x_lut = wine_exact && (c->width <= KBT1_MAX_DIB_W);
+  const int use_y_lut = wine_exact && (c->height <= KBT1_MAX_DIB_H);
+  if (use_x_lut) wine_exact_fill_lut(g_stretch_x, src_w, c->width, KBT1_MAX_DIB_W, 0);
+  if (use_y_lut) wine_exact_fill_lut(g_stretch_y, src_h, c->height, KBT1_MAX_DIB_H, 1);
 
   for (int32_t dy = y_lo; dy < y_hi; ++dy) {
     const uint32_t rel_y = (uint32_t)(dy - c->dst_y);
@@ -1618,7 +1704,7 @@ static int32_t exec_stretch_rect_m1(
 
     if (!bilinear) {
       const uint32_t sy = c->src_y + (wine_exact
-          ? wine_exact_stretch_coord(rel_y, src_h, c->height)
+          ? (use_y_lut ? g_stretch_y[rel_y] : wine_exact_stretch_coord(rel_y, src_h, c->height, 1))
           : (uint32_t)(((uint64_t)rel_y * src_h) / c->height));
       const uint64_t s_rva = c->src_va + (uint64_t)sy * c->src_stride + (uint64_t)c->src_x * bpp;
       uint64_t s_off = 0u;
@@ -1631,7 +1717,7 @@ static int32_t exec_stretch_rect_m1(
       for (uint32_t i = 0u; i < cw; ++i) {
         const uint32_t rel_x = (uint32_t)(x_lo - c->dst_x) + i;
         const uint32_t sx = wine_exact
-            ? wine_exact_stretch_coord(rel_x, src_w, c->width)
+            ? (use_x_lut ? g_stretch_x[rel_x] : wine_exact_stretch_coord(rel_x, src_w, c->width, 0))
             : (uint32_t)(((uint64_t)rel_x * src_w) / c->width);
         uint32_t opx = 0u;
         if (src_rc == 0) {
