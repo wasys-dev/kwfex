@@ -346,6 +346,8 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
         hostPageSliceWriteCalls: Number(aCoarseStats.coarse.hostPageSliceWriteCalls ?? 0),
         hostPreflightCalls: Number(aCoarseStats.coarse.hostPreflightCalls ?? 0),
         dtlbFastSliceHits: Number(aCoarseStats.coarse.dtlbFastSliceHits ?? 0),
+        dtlbPreRefillHits: Number(aCoarseStats.coarse.dtlbPreRefillHits ?? 0),
+        dtlbPostRefillHits: Number(aCoarseStats.coarse.dtlbPostRefillHits ?? 0),
         dtlbSlowFallbacks: Number(aCoarseStats.coarse.dtlbSlowFallbacks ?? 0),
         dtlbHitRatePct: Number(aCoarseStats.coarse.dtlbHitRatePct ?? 0),
         directCopyBytes: Number(aCoarseStats.coarse.directCopyBytes ?? 0),
@@ -413,6 +415,8 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
         hostPageSliceWriteCalls: Number(kCoarseStats.coarse.hostPageSliceWriteCalls ?? 0),
         hostPreflightCalls: Number(kCoarseStats.coarse.hostPreflightCalls ?? 0),
         dtlbFastSliceHits: Number(kCoarseStats.coarse.dtlbFastSliceHits ?? 0),
+        dtlbPreRefillHits: Number(kCoarseStats.coarse.dtlbPreRefillHits ?? 0),
+        dtlbPostRefillHits: Number(kCoarseStats.coarse.dtlbPostRefillHits ?? 0),
         dtlbSlowFallbacks: Number(kCoarseStats.coarse.dtlbSlowFallbacks ?? 0),
         dtlbHitRatePct: Number(kCoarseStats.coarse.dtlbHitRatePct ?? 0),
         directCopyBytes: Number(kCoarseStats.coarse.directCopyBytes ?? 0),
@@ -490,7 +494,7 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
     const dtlbStr = cs
       ? ` inline_dtlb_bound=${cs.inline_dtlb_bound} bound_calls=${cs.inlineDtlbBoundCalls} ` +
         `host_slices=${cs.hostPageSliceCalls}(r=${cs.hostPageSliceReadCalls}/w=${cs.hostPageSliceWriteCalls}/pf=${cs.hostPreflightCalls}) ` +
-        `dtlb_fast=${cs.dtlbFastSliceHits}/${cs.dtlbFastSliceHits + cs.dtlbSlowFallbacks}(${cs.dtlbHitRatePct}%) copyB=${cs.directCopyBytes}`
+        `dtlb_fast=${cs.dtlbFastSliceHits}/${cs.dtlbFastSliceHits + cs.dtlbSlowFallbacks}(${cs.dtlbHitRatePct}%,pre=${cs.dtlbPreRefillHits},post=${cs.dtlbPostRefillHits}) copyB=${cs.directCopyBytes}`
       : "";
     const gcStr = abSummary.guest_counters ? ` guest_ab=${JSON.stringify(abSummary.guest_counters)}` : "";
     console.log(
@@ -508,7 +512,7 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
     const dtlbStr = cs
       ? ` inline_dtlb_bound=${cs.inline_dtlb_bound} bound_calls=${cs.inlineDtlbBoundCalls} ` +
         `host_slices=${cs.hostPageSliceCalls}(r=${cs.hostPageSliceReadCalls}/w=${cs.hostPageSliceWriteCalls}/pf=${cs.hostPreflightCalls}) ` +
-        `dtlb_fast=${cs.dtlbFastSliceHits}/${cs.dtlbFastSliceHits + cs.dtlbSlowFallbacks}(${cs.dtlbHitRatePct}%) copyB=${cs.directCopyBytes}`
+        `dtlb_fast=${cs.dtlbFastSliceHits}/${cs.dtlbFastSliceHits + cs.dtlbSlowFallbacks}(${cs.dtlbHitRatePct}%,pre=${cs.dtlbPreRefillHits},post=${cs.dtlbPostRefillHits}) copyB=${cs.directCopyBytes}`
       : "";
     console.log(
       `coarse(${coarseSummary.mode}): steady_workload_ms=${kb.steady_workload_ms}${fmtTrials(coarseSummary.trial_summary)} ` +
@@ -620,6 +624,8 @@ if (ktx2Probe) {
       hostPageSliceReadCalls: Number(k2c.hostPageSliceReadCalls ?? 0),
       hostPageSliceWriteCalls: Number(k2c.hostPageSliceWriteCalls ?? 0),
       hostPreflightCalls: Number(k2c.hostPreflightCalls ?? 0),
+      dtlbPreRefillHits: Number(k2c.dtlbPreRefillHits ?? 0),
+      dtlbPostRefillHits: Number(k2c.dtlbPostRefillHits ?? 0),
     } : {}),
   };
   console.log(
@@ -627,7 +633,7 @@ if (ktx2Probe) {
     `drawn=${ktx2Probe.glyphs_drawn} pixels=${ktx2Probe.pixels_hit} ptr_leaks=${ktx2Probe.ptr_leaks} ` +
     `dib_fnv1a=${ktx2Probe.dib_fnv1a} cow_child_exit=${ktx2Probe.cow_child_exit} parent_untouched=${ktx2Probe.parent_untouched} ` +
     `minflt_delta=${ktx2Probe.minflt_delta} ro_mode=${ktx2Probe.ro_mode} ro_mutated_bytes=${ktx2Probe.ro_mutated_bytes}` +
-    (k2c ? ` inline_dtlb_bound=${Number(k2c.inlineDtlbBoundCalls ?? 0) > 0} host_slices=${k2c.hostPageSliceCalls}(r=${k2c.hostPageSliceReadCalls}/w=${k2c.hostPageSliceWriteCalls}/pf=${k2c.hostPreflightCalls})` : ""),
+    (k2c ? ` inline_dtlb_bound=${Number(k2c.inlineDtlbBoundCalls ?? 0) > 0} host_slices=${k2c.hostPageSliceCalls}(r=${k2c.hostPageSliceReadCalls}/w=${k2c.hostPageSliceWriteCalls}/pf=${k2c.hostPreflightCalls},pre=${Number(k2c.dtlbPreRefillHits ?? 0)},post=${Number(k2c.dtlbPostRefillHits ?? 0)})` : ""),
   );
   if (!ktx2Probe.ok || ktx2Probe.ro_mutated_bytes !== 0 || !ktx2Probe.parent_untouched || ktx2Probe.ptr_leaks !== 0) {
     parityFailures.push(`ktx2_live_probe failed: ${JSON.stringify(ktx2Probe)}`);
@@ -647,6 +653,8 @@ if (kdf2Probe) {
       hostPageSliceReadCalls: Number(kdc.hostPageSliceReadCalls ?? 0),
       hostPageSliceWriteCalls: Number(kdc.hostPageSliceWriteCalls ?? 0),
       hostPreflightCalls: Number(kdc.hostPreflightCalls ?? 0),
+      dtlbPreRefillHits: Number(kdc.dtlbPreRefillHits ?? 0),
+      dtlbPostRefillHits: Number(kdc.dtlbPostRefillHits ?? 0),
       kdf2TrapHits: Number(kdc.kdf2TrapHits ?? 0),
     } : {}),
   };
@@ -656,7 +664,7 @@ if (kdf2Probe) {
     `dst_changed=${kdf2Probe.dst_changed} dst_fnv=${kdf2Probe.dst_fnv} cow_child_exit=${kdf2Probe.cow_child_exit} ` +
     `parent_untouched=${kdf2Probe.parent_untouched} minflt_delta=${kdf2Probe.minflt_delta} ` +
     `ro_mode=${kdf2Probe.ro_mode} ro_mutated_bytes=${kdf2Probe.ro_mutated_bytes}` +
-    (kdc ? ` inline_dtlb_bound=${Number(kdc.inlineDtlbBoundCalls ?? 0) > 0} host_slices=${kdc.hostPageSliceCalls}(r=${kdc.hostPageSliceReadCalls}/w=${kdc.hostPageSliceWriteCalls}/pf=${kdc.hostPreflightCalls})` : ""),
+    (kdc ? ` inline_dtlb_bound=${Number(kdc.inlineDtlbBoundCalls ?? 0) > 0} host_slices=${kdc.hostPageSliceCalls}(r=${kdc.hostPageSliceReadCalls}/w=${kdc.hostPageSliceWriteCalls}/pf=${kdc.hostPreflightCalls},pre=${Number(kdc.dtlbPreRefillHits ?? 0)},post=${Number(kdc.dtlbPostRefillHits ?? 0)})` : ""),
   );
   if (!kdf2Probe.ok || kdf2Probe.ro_mutated_bytes !== 0 || !kdf2Probe.parent_untouched || kdf2Probe.trap_hits !== 0 || Number(kdc?.kdf2TrapHits ?? 0) !== 0) {
     parityFailures.push(`kdf2_live_probe failed: ${JSON.stringify(kdf2Probe)}`);

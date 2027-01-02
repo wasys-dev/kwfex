@@ -170,6 +170,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
     misses: 0,
     codeViolations: 0,
     dtlbFastSliceHits: 0,
+    dtlbPreRefillHits: 0,
+    dtlbPostRefillHits: 0,
     dtlbSlowFallbacks: 0,
     directCopyBytes: 0,
     inlineDtlbBoundCalls: 0,
@@ -231,8 +233,10 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
             if (nMax === 0) return 0;
             const ctx = active.fastCtx;
             if (ctx) {
+              let refilled = false;
               let res = resolveDirectSlice(ctx, va, nMax, false);
               if (!res.hit) {
+                refilled = true;
                 // Cold miss: populate up to 32 contiguous pages, then retry direct lookup once.
                 const srcVa = u64(va);
                 readU8(srcVa);
@@ -258,6 +262,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
                 cachedPrivDv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
                 sliceStats.hits++;
                 sliceStats.dtlbFastSliceHits++;
+                if (refilled) sliceStats.dtlbPostRefillHits++;
+                else sliceStats.dtlbPreRefillHits++;
                 return res.len;
               }
             }
@@ -289,12 +295,14 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
             const dstVa = u64(va);
             const ctx = active.fastCtx;
             if (ctx) {
+              let refilled = false;
               let res = resolveDirectSlice(ctx, dstVa, nMax, true);
               if (res.faultCode === -6) {
                 sliceStats.misses++;
                 return -6;
               }
               if (!res.hit && active.isMem1) {
+                refilled = true;
                 const firstChunk = Math.min(nMax, PAGE_BYTES - Number(dstVa & PAGE_MASK_BIG));
                 const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, firstChunk) >>> 0;
                 if (cst !== 0) {
@@ -330,6 +338,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
                 cachedPrivDv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
                 sliceStats.hits++;
                 sliceStats.dtlbFastSliceHits++;
+                if (refilled) sliceStats.dtlbPostRefillHits++;
+                else sliceStats.dtlbPreRefillHits++;
                 return res.len;
               }
             }
@@ -883,6 +893,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
     return {
       ...t,
       dtlbFastSliceHits: sliceStats.dtlbFastSliceHits,
+      dtlbPreRefillHits: sliceStats.dtlbPreRefillHits,
+      dtlbPostRefillHits: sliceStats.dtlbPostRefillHits,
       dtlbSlowFallbacks: sliceStats.dtlbSlowFallbacks,
       dtlbHitRatePct: totalSlices > 0 ? Number(((sliceStats.dtlbFastSliceHits * 100.0) / totalSlices).toFixed(2)) : 0,
       directCopyBytes: sliceStats.directCopyBytes,
@@ -918,6 +930,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
       sliceStats.misses = 0;
       sliceStats.codeViolations = 0;
       sliceStats.dtlbFastSliceHits = 0;
+      sliceStats.dtlbPreRefillHits = 0;
+      sliceStats.dtlbPostRefillHits = 0;
       sliceStats.dtlbSlowFallbacks = 0;
       sliceStats.directCopyBytes = 0;
       sliceStats.inlineDtlbBoundCalls = 0;

@@ -147,8 +147,8 @@ jobs:
     timeout-minutes: 58
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53312377180'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-766cf717599b002919db9f377771411c960c8087
+      COARSE_RUN_ID: '53314910755'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-3b6285733bf94ebb1a3f86c906b1c2cd6cd444ea
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -209,22 +209,22 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53312446243'
-          name: kwfex-llvm-auto-mem1-simd-c5e4b2430d249f0c0b6413c39f0ea9b998dad90d
+          run-id: '53313025436'
+          name: kwfex-llvm-auto-mem1-simd-024326ee7bcae19a63c4f56a137e7574873b31b3
           path: inputs/llvm-mem1
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53311172209'
-          name: kwfex-ktx2-mem1-f82d0d8ef8d897aa9e11a8e5eae5185454a99ead
+          run-id: '53314917804'
+          name: kwfex-ktx2-mem1-3803b855d28a05f31ab6b4156a6e6f0e259d8c03
           path: inputs/ktx2-mem1
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53312767824'
-          name: kwfex-dibdrv-component-mem1-85fbc5f4ef9f14ce6438912531a2624a2ce085f9
+          run-id: '53313764377'
+          name: kwfex-dibdrv-component-mem1-dadef76a32bb7e8577116f5615b0dfd924137452
           path: inputs/kdf2-mem1
 
       - name: Compute M1 vtable win32u.so cache key
@@ -458,8 +458,8 @@ jobs:
     timeout-minutes: 35
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      KTX2_REF: 7531638d741acbd4870b5491a66bd81e5ce6c23c
-      KDF2_REF: 85fbc5f4ef9f14ce6438912531a2624a2ce085f9
+      KTX2_REF: 8183a947a4a46da7aa9fa5c3333047d8960aacae
+      KDF2_REF: dadef76a32bb7e8577116f5615b0dfd924137452
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -499,22 +499,22 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53312377180'
-          name: kwfex-coarse-pipelines-766cf717599b002919db9f377771411c960c8087
+          run-id: '53314910755'
+          name: kwfex-coarse-pipelines-3b6285733bf94ebb1a3f86c906b1c2cd6cd444ea
           path: inputs/coarse-pipelines
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53311172209'
-          name: kwfex-ktx2-mem1-f82d0d8ef8d897aa9e11a8e5eae5185454a99ead
+          run-id: '53314917804'
+          name: kwfex-ktx2-mem1-3803b855d28a05f31ab6b4156a6e6f0e259d8c03
           path: inputs/ktx2-mem1
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53312767824'
-          name: kwfex-dibdrv-component-mem1-85fbc5f4ef9f14ce6438912531a2624a2ce085f9
+          run-id: '53313764377'
+          name: kwfex-dibdrv-component-mem1-dadef76a32bb7e8577116f5615b0dfd924137452
           path: inputs/kdf2-mem1
 
       - name: Install Wine build deps & fetch #127/#128 consumer overlays + Wine 11.0
