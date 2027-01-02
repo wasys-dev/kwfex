@@ -84,8 +84,8 @@ const verdictVsStock = (arm, minMs, maxMs, stockMinMs, stockMaxMs) => {
 const mdLines = [
   "## Genuine Third-Party Open-Source Windows PEs (`third_party_upstream_pe` · Live ABI 10 Linux Wine 11.0)",
   "",
-  "| Workload | Target | Upstream | Arm | Median QPC `[min..max]` (ms) | FPS | Speedup | Verdict | `fb_sha256` | `vt(acc/fb/x86)` | `wasm_ms` | `pre/post/bound/slices/ilHits` | `guest_ab(q/b/dibSkip/inel)` | `ab_extra` | `copyB` | `err` | `cfViol` |",
-  "| --- | --- | --- | --- | --- | ---: | ---: | --- | --- | --- | ---: | --- | --- | --- | ---: | ---: | ---: |",
+  "| Workload | Target | Upstream | Arm | Median QPC `[min..max]` (ms) | FPS | Speedup | Verdict | `fb_sha256` | `vt(acc/fb/x86)` | `wasm_ms` | `pre/post/bound/slices/ilHits` | `refill_sz` | `guest_ab(q/b/dibSkip/inel)` | `gl(q/fb)` | `ab_extra` | `copyB` | `err` | `cfViol` |",
+  "| --- | --- | --- | --- | --- | ---: | ---: | --- | --- | --- | ---: | --- | ---: | --- | --- | --- | ---: | ---: | ---: |",
 ];
 
 for (const wk of workloadKeys) {
@@ -183,6 +183,14 @@ for (const wk of workloadKeys) {
       report.violations.push(`${a}/${wk}: codeFlagDirectWriteViolations=${cfViol} != 0`);
     }
 
+    const refillBatchSize = sobj && sobj.refillBatchSize !== undefined && sobj.refillBatchSize !== null
+      ? Number(sobj.refillBatchSize)
+      : null;
+    const glCell = (abGlyphQueued === null && abGlyphFallback === null)
+      ? "n/a"
+      : `${fmtNumOrNa(abGlyphQueued)}/${fmtNumOrNa(abGlyphFallback)}`;
+    const refillSzCell = fmtNumOrNa(refillBatchSize);
+
     wEntry.arms[a] = {
       median_ms: ms,
       min_ms: minMs,
@@ -203,6 +211,7 @@ for (const wk of workloadKeys) {
       inline_dtlb_hits: inlineHits,
       batch_refill_calls: sobj?.batchRefillCalls ?? null,
       batch_refill_pages: sobj?.batchRefillPages ?? null,
+      refill_batch_size: refillBatchSize,
       preflight_read_calls: cobj?.preflightReadCalls ?? sobj?.preflightReadCalls ?? null,
       preflight_write_calls: cobj?.preflightWriteCalls ?? sobj?.preflightWriteCalls ?? null,
       vtable_counters: vt,
@@ -215,7 +224,7 @@ for (const wk of workloadKeys) {
     const wasmCell = wasmMs === null ? "n/a" : wasmMs.toFixed(2);
     const errCell = abErr === null ? "n/a" : String(abErr);
     mdLines.push(
-      `| \`${wk}\` | \`${target}\` | ${aw.guest_result.upstream} | \`${a}\` | ${ms.toFixed(2)} \`[${minMs.toFixed(2)}..${maxMs.toFixed(2)}]\` | ${fps.toFixed(2)} | ${speedup.toFixed(3)}x | \`${verdict}\` | \`${sha.slice(0, 12)}\` | \`${vtCell}\` | ${wasmCell} | \`${dtlbCell}\` | \`${abCell}\` | \`${abExtraCell}\` | ${copyB} | ${errCell} | ${cfViol} |`
+      `| \`${wk}\` | \`${target}\` | ${aw.guest_result.upstream} | \`${a}\` | ${ms.toFixed(2)} \`[${minMs.toFixed(2)}..${maxMs.toFixed(2)}]\` | ${fps.toFixed(2)} | ${speedup.toFixed(3)}x | \`${verdict}\` | \`${sha.slice(0, 12)}\` | \`${vtCell}\` | ${wasmCell} | \`${dtlbCell}\` | ${refillSzCell} | \`${abCell}\` | \`${glCell}\` | \`${abExtraCell}\` | ${copyB} | ${errCell} | ${cfViol} |`
     );
   }
   report.workloads[wk] = wEntry;

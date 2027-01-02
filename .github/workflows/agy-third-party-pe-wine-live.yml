@@ -54,6 +54,7 @@ jobs:
           node --check test/third-party-pe/compare_third_party_pe.mjs
           node --check test/third-party-pe/tp_coarse_host.mjs
           node --check test/third-party-pe/tp_llvm_inline_dtlb_preload.mjs
+          node --check test/third-party-pe/tp_llvm_batch_bridge.mjs
 
       - name: Fetch & cross-compile pinned SDL2 2.30.11 (zlib license) static libSDL2.a
         run: |
