@@ -66,22 +66,22 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53305483066'
-          name: proton11-multisub-profile-report-410f66fc5fc7ef8f7093538fbdb44a7ddf2dc4bf
+          run-id: '53311427927'
+          name: proton11-multisub-profile-report-c440e5cd09362c515d88cde9570f126d2d196041
           path: inputs/pr130
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53305483066'
-          name: proton11-consumer-smoke-410f66fc5fc7ef8f7093538fbdb44a7ddf2dc4bf
+          run-id: '53311427927'
+          name: proton11-consumer-smoke-c440e5cd09362c515d88cde9570f126d2d196041
           path: inputs/pr130_smoke
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53313172644'
-          name: kwfex-coarse-pipelines-266a132be15d2731be317e25802de0f19e20dcbc
+          run-id: '53314098639'
+          name: kwfex-coarse-pipelines-21381f5397963373c61f35c299d279e785c68b11
           path: inputs/pr122
 
       - uses: actions/download-artifact@v4
@@ -94,8 +94,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53313716668'
-          name: kwfex-inline-dtlb-mem1-42aa75f9daf910ddb8129272c6ba410964bf3b44
+          run-id: '53314190273'
+          name: kwfex-inline-dtlb-mem1-f521ad54c29591fee0042c3463942a3716b5ce76
           path: inputs/pr126
 
       - uses: actions/download-artifact@v4
@@ -146,7 +146,7 @@ jobs:
             --smoke-dir inputs/pr130_smoke \
             --baseline-dir inputs/pr130 \
             --alt-baseline-dir inputs/pr129 \
-            --label "#130 53305483066 artifact 18467804793 (GE-Proton11-20 KTX2+KDF2 smoke v4)" \
+            --label "#130 53311427927 artifact 18471716888 (GE-Proton11-20 KTX2+KDF2 smoke v6)" \
             | tee -a "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           node tools/truth-audit/audit_consumer_smoke.mjs \
