@@ -16,6 +16,7 @@ import {
   KWFEX_DTLB_BATCH_REFILL_PAGES,
   KWFEX_DTLB_PAGE_MASK,
   KWFEX_DTLB_PAGE_SIZE,
+  KWFEX_DTLB_TABLE_BYTES,
   createDtlbBatchRefiller,
 } from "./kwfex_dtlb_batch_refill_32p.mjs";
 import { detectDtlbCapabilities } from "./kwfex_mem1_dtlb_host_v2.mjs";
@@ -146,16 +147,32 @@ export function createMultiModuleDtlbBus({
   };
 
   const ensureBound = (asidOrOpts, rBase, wBase, guestBytes, gOff, gMode) => {
-    const o = asidOrOpts && typeof asidOrOpts === "object"
-      ? asidOrOpts
-      : { asidId: asidOrOpts, tlbRBase: rBase, tlbWBase: wBase, guestBytes, genOff: gOff, genMode: gMode };
-    const nextAsid = o.asidId !== undefined ? BigInt(o.asidId) : curAsid;
-    const nextRBase = o.tlbRBase !== undefined ? BigInt(o.tlbRBase) : curRBase;
-    const nextWBase = o.tlbWBase !== undefined ? BigInt(o.tlbWBase) : curWBase;
-    const nextBytes = o.guestBytes !== undefined ? BigInt(o.guestBytes) : BigInt(memory.buffer.byteLength);
-    const nextGenOff = o.genOff !== undefined ? BigInt(o.genOff) : curGenOff;
-    const nextGenMode = o.genMode !== undefined ? Number(o.genMode) : curGenMode;
-    if (nextRBase === 0n || nextWBase === 0n || nextBytes === 0n) {
+    let nextAsid, nextRBase, nextWBase, nextBytes, nextGenOff, nextGenMode;
+    if (asidOrOpts !== null && typeof asidOrOpts === "object") {
+      nextAsid = asidOrOpts.asidId !== undefined ? BigInt(asidOrOpts.asidId) : curAsid;
+      nextRBase = asidOrOpts.tlbRBase !== undefined ? BigInt(asidOrOpts.tlbRBase) : curRBase;
+      nextWBase = asidOrOpts.tlbWBase !== undefined ? BigInt(asidOrOpts.tlbWBase) : curWBase;
+      nextBytes = asidOrOpts.guestBytes !== undefined ? BigInt(asidOrOpts.guestBytes) : BigInt(memory.buffer.byteLength);
+      nextGenOff = asidOrOpts.genOff !== undefined ? BigInt(asidOrOpts.genOff) : curGenOff;
+      nextGenMode = asidOrOpts.genMode !== undefined ? Number(asidOrOpts.genMode) : curGenMode;
+    } else {
+      // Zero-allocation positional fast path for steady-state dispatches.
+      nextAsid = asidOrOpts !== undefined ? BigInt(asidOrOpts) : curAsid;
+      nextRBase = rBase !== undefined ? BigInt(rBase) : curRBase;
+      nextWBase = wBase !== undefined ? BigInt(wBase) : curWBase;
+      nextBytes = guestBytes !== undefined ? BigInt(guestBytes) : BigInt(memory.buffer.byteLength);
+      nextGenOff = gOff !== undefined ? BigInt(gOff) : curGenOff;
+      nextGenMode = gMode !== undefined ? Number(gMode) : curGenMode;
+    }
+    const maxTableBase = nextBytes >= KWFEX_DTLB_TABLE_BYTES ? nextBytes - KWFEX_DTLB_TABLE_BYTES : -1n;
+    const badTable =
+      nextRBase === 0n || nextWBase === 0n || nextBytes < KWFEX_DTLB_TABLE_BYTES ||
+      (nextRBase & 7n) !== 0n || (nextWBase & 7n) !== 0n ||
+      nextRBase > maxTableBase || nextWBase > maxTableBase;
+    const badGen =
+      (nextGenMode !== 0 && nextGenMode !== 1 && nextGenMode !== 2) ||
+      (nextGenMode === 1 && (nextGenOff === 0n || (nextGenOff & 7n) !== 0n || nextBytes < 8n || nextGenOff > nextBytes - 8n));
+    if (badTable || badGen) {
       onFaultOrExitUnbind();
       return false;
     }
