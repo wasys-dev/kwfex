@@ -32,6 +32,9 @@
 #define KTX2_GGO_BATCH_MAGIC     0x30324f47u /* "GO20" LE (batched GetGlyphOutlineW) */
 #define KTX2_MAX_GGO_BATCH       64u
 #define KTX2_MAX_GGO_BATCH_BITMAP 65536u /* 64 KiB packed bitmap arena */
+#define KTX2_ABC_WIDTHS_MAGIC    0x31324241u /* "AB21" LE (GetCharABCWidthsW + GPOS kerning pairs) */
+#define KTX2_MAX_ABC_CHARS       256u
+#define KTX2_MAX_KERN_PAIRS      128u
 #define KTX2_VERSION           1u
 #define KTX2_MAX_TEXT_BYTES    2048u
 #define KTX2_MAX_UTF16_UNITS   1024u /* 1024 uint16_t code units == 2048 bytes */
@@ -182,6 +185,44 @@ typedef struct ktx2_layout_report_t {
 #define KTX2_GGO_REQ_OUT_BYTES            56u
 #define KTX2_GGO_BATCH_OUT_OFFSET         48u
 #define KTX2_GGO_BATCH_OUT_BYTES          16u
+#define KTX2_ABC_REQ_OUT_OFFSET           64u
+#define KTX2_ABC_REQ_OUT_BYTES            16u
+
+/* One Win32 ABC struct entry + exact 26.6 advance (16 bytes, LP64 identical). */
+typedef struct ktx2_abc_entry_t {
+  int32_t abc_a;         /* @0  Left side bearing (horiBearingX, rounded px) */
+  int32_t abc_b;         /* @4  Glyph black-box width (metrics.width, rounded px) */
+  int32_t abc_c;         /* @8  Right side bearing (round(adv) - a - b) */
+  int32_t advance_26_6;  /* @12 Raw horizontal advance (26.6 fixed, GetCharWidth32W) */
+} ktx2_abc_entry_t;
+
+/* One OpenType GPOS kerning pair entry (12 bytes, LP64 identical). */
+typedef struct ktx2_kern_pair_t {
+  uint32_t left_cp;      /* @0  Left Unicode codepoint */
+  uint32_t right_cp;     /* @4  Right Unicode codepoint */
+  int32_t  kern_26_6;    /* @8  Out: GPOS kerning delta in 26.6 fixed */
+} ktx2_kern_pair_t;
+
+/* GetCharABCWidthsW + GetCharWidth32W + GPOS kerning-pair batch request (80 bytes, LP64 identical). */
+typedef struct ktx2_abc_widths_req_t {
+  uint32_t magic;            /* @0  KTX2_ABC_WIDTHS_MAGIC ("AB21" LE) */
+  uint32_t version;          /* @4  KTX2_VERSION (1) */
+  uint32_t pixel_size;       /* @8  Font pixel size (1..128) */
+  uint32_t first_char;       /* @12 First Unicode codepoint */
+  uint32_t char_count;       /* @16 0..KTX2_MAX_ABC_CHARS (256) */
+  uint32_t kern_pair_count;  /* @20 0..KTX2_MAX_KERN_PAIRS (128) */
+  uint64_t face_handle;      /* @24 Default opaque face handle */
+  uint64_t out_abc_va;       /* @32 Optional GuestVA -> ktx2_abc_entry_t[char_count] */
+  uint64_t kern_pairs_va;    /* @40 Optional GuestVA -> ktx2_kern_pair_t[kern_pair_count] (in/out) */
+  uint32_t face_id;          /* @48 Resident slot 0..7 (0 = use face_handle) */
+  uint32_t flags;            /* @52 MUST be 0 */
+  uint64_t aux_zero;         /* @56 MUST be 0 */
+  /* Outputs written back at offset 64 (16 bytes): */
+  uint32_t out_chars_done;   /* @64 */
+  uint32_t out_pairs_done;   /* @68 */
+  uint32_t out_nonzero_kern; /* @72 Count of pairs with kern_26_6 != 0 */
+  int32_t  status_out;       /* @76 Signed KWFEX_CF_ST_* status */
+} ktx2_abc_widths_req_t;
 
 /* One glyph item inside a batched GetGlyphOutlineW call (56 bytes, LP64 identical). */
 typedef struct ktx2_ggo_batch_item_t {
@@ -391,6 +432,11 @@ static_assert(sizeof(ktx2_ggo_batch_item_t) == 56u, "ktx2_ggo_batch_item_t == 56
 static_assert(sizeof(ktx2_ggo_batch_req_t) == 64u, "ktx2_ggo_batch_req_t == 64");
 static_assert(offsetof(ktx2_ggo_batch_req_t, out_items_done) == KTX2_GGO_BATCH_OUT_OFFSET, "ggo batch out @ 48");
 static_assert(offsetof(ktx2_ggo_batch_req_t, status_out) == 60u, "ggo batch status_out @ 60");
+static_assert(sizeof(ktx2_abc_entry_t) == 16u, "ktx2_abc_entry_t == 16");
+static_assert(sizeof(ktx2_kern_pair_t) == 12u, "ktx2_kern_pair_t == 12");
+static_assert(sizeof(ktx2_abc_widths_req_t) == 80u, "ktx2_abc_widths_req_t == 80");
+static_assert(offsetof(ktx2_abc_widths_req_t, out_chars_done) == KTX2_ABC_REQ_OUT_OFFSET, "abc out @ 64");
+static_assert(offsetof(ktx2_abc_widths_req_t, status_out) == 76u, "abc status_out @ 76");
 static_assert(offsetof(ktx2_measure_batch_req_t, out_items_done) == KTX2_MEASURE_BATCH_REQ_OUT_OFFSET, "mbatch out @ 32");
 static_assert(offsetof(ktx2_measure_batch_req_t, status_out) == 44u, "mbatch status_out @ 44");
 static_assert(offsetof(ktx2_measure_utf16_req_t, out_advance_26_6) == KTX2_MEASURE_REQ_OUT_OFFSET, "measure out @ 56");
@@ -423,6 +469,11 @@ _Static_assert(sizeof(ktx2_ggo_batch_item_t) == 56u, "ktx2_ggo_batch_item_t == 5
 _Static_assert(sizeof(ktx2_ggo_batch_req_t) == 64u, "ktx2_ggo_batch_req_t == 64");
 _Static_assert(offsetof(ktx2_ggo_batch_req_t, out_items_done) == KTX2_GGO_BATCH_OUT_OFFSET, "ggo batch out @ 48");
 _Static_assert(offsetof(ktx2_ggo_batch_req_t, status_out) == 60u, "ggo batch status_out @ 60");
+_Static_assert(sizeof(ktx2_abc_entry_t) == 16u, "ktx2_abc_entry_t == 16");
+_Static_assert(sizeof(ktx2_kern_pair_t) == 12u, "ktx2_kern_pair_t == 12");
+_Static_assert(sizeof(ktx2_abc_widths_req_t) == 80u, "ktx2_abc_widths_req_t == 80");
+_Static_assert(offsetof(ktx2_abc_widths_req_t, out_chars_done) == KTX2_ABC_REQ_OUT_OFFSET, "abc out @ 64");
+_Static_assert(offsetof(ktx2_abc_widths_req_t, status_out) == 76u, "abc status_out @ 76");
 _Static_assert(offsetof(ktx2_measure_batch_req_t, out_items_done) == KTX2_MEASURE_BATCH_REQ_OUT_OFFSET, "mbatch out @ 32");
 _Static_assert(offsetof(ktx2_measure_batch_req_t, status_out) == 44u, "mbatch status_out @ 44");
 _Static_assert(offsetof(ktx2_measure_utf16_req_t, out_advance_26_6) == KTX2_MEASURE_REQ_OUT_OFFSET, "measure out @ 56");

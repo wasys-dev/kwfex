@@ -94,7 +94,8 @@ jobs:
             "$FONT_BOLD" "$FONT_MONO" out/ktx2_oracle_rtl_feat.bgra \
             out/ktx2_oracle_mapped_gids.bin \
             out/ktx2_oracle_ggo_gray8.bin out/ktx2_oracle_ggo_aa16.bin \
-            out/ktx2_oracle_ggo_batch_aa16.bin out/ktx2_oracle_ggo_batch_items.bin
+            out/ktx2_oracle_ggo_batch_aa16.bin out/ktx2_oracle_ggo_batch_items.bin \
+            out/ktx2_oracle_abc_widths.bin out/ktx2_oracle_kern_pairs.bin
           cat out/ktx2_oracle_meta.json
 
           # --- 2. Freestanding wasm64 LP64 FreeType 2.13.3 + HarfBuzz 10.1.0 + mem1 ---
@@ -139,6 +140,7 @@ jobs:
             --export=ktx2_get_text_metrics_v1 \
             --export=ktx2_get_glyph_outline_metrics_v1 \
             --export=ktx2_get_glyph_outline_batch_v1 \
+            --export=ktx2_get_char_abc_widths_v1 \
             --export=kwfex_mem1_bind_dtlb \
             --export=kwfex_mem1_bind_gen \
             --export=kwfex_mem1_dtlb_get_gen_invalidations \
@@ -203,6 +205,8 @@ jobs:
             --oracle-ggo-aa16 out/ktx2_oracle_ggo_aa16.bin \
             --oracle-ggo-batch-aa16 out/ktx2_oracle_ggo_batch_aa16.bin \
             --oracle-ggo-batch-items out/ktx2_oracle_ggo_batch_items.bin \
+            --oracle-abc-widths out/ktx2_oracle_abc_widths.bin \
+            --oracle-kern-pairs out/ktx2_oracle_kern_pairs.bin \
             --report out/ktx2_mem1_report.json | tee out/ktx2_mem1_summary.txt
 
       - name: Upload KTX2-MEM1 wasm64, live probe & JSON report

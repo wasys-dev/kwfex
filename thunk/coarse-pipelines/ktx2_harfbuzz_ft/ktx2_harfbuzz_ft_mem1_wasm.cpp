@@ -2027,3 +2027,121 @@ extern "C" int32_t ktx2_get_glyph_outline_batch_v1(uint64_t req_va) {
   const uint32_t out_stats[4] = { req.item_count, cursor, 0u, 0u };
   return g_write_all(req_va + KTX2_GGO_BATCH_OUT_OFFSET, out_stats, KTX2_GGO_BATCH_OUT_BYTES);
 }
+
+/* Stage M: GetCharABCWidthsW + GetCharWidth32W + OpenType GPOS kerning-pair batch (KWXC op 21).
+ * Zero rasterization; computes exact Win32 ABC invariant (a + b + c == round(adv))
+ * and exact HarfBuzz GPOS kern deltas straight to GuestVA via inline DTLB. */
+static ktx2_abc_entry_t g_abc_buf[KTX2_MAX_ABC_CHARS];
+static ktx2_kern_pair_t g_kern_buf[KTX2_MAX_KERN_PAIRS];
+
+static int32_t shape_pair_adv(hb_font_t *hfont, uint32_t lcp, uint32_t rcp, uint32_t kern_on) {
+  const uint32_t cps[2] = { lcp, rcp };
+  hb_buffer_reset(g_hb_buf);
+  hb_buffer_add_codepoints(g_hb_buf, cps, 2, 0u, 2);
+  hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_LTR);
+  hb_buffer_guess_segment_properties(g_hb_buf);
+  const hb_feature_t feats[3] = {
+    { HB_TAG('l','i','g','a'), 0u, 0u, static_cast<unsigned int>(-1) },
+    { HB_TAG('c','l','i','g'), 0u, 0u, static_cast<unsigned int>(-1) },
+    { HB_TAG('k','e','r','n'), kern_on, 0u, static_cast<unsigned int>(-1) },
+  };
+  hb_shape(hfont, g_hb_buf, feats, 3u);
+  unsigned int gcount = 0u;
+  const hb_glyph_position_t *gpos = hb_buffer_get_glyph_positions(g_hb_buf, &gcount);
+  int32_t adv = 0;
+  for (unsigned int i = 0u; i < gcount; ++i) adv += gpos[i].x_advance;
+  return adv;
+}
+
+extern "C" int32_t ktx2_get_char_abc_widths_v1(uint64_t req_va) {
+  ensure_init();
+  if (ktx2_dtlb_poll_gen(&g_dtlb, m1_load_u32)) reset_dst_win(0u);
+  if (!g_ft_lib || !g_hb_buf) {
+    const int32_t irc = ktx2_init();
+    if (irc != 0) return irc;
+  }
+
+  int32_t rc = 0;
+  if ((rc = dtlb_pf_read(req_va, sizeof(ktx2_abc_widths_req_t))) != 0) return rc;
+  ktx2_abc_widths_req_t req;
+  if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
+
+  if (req.magic != KTX2_ABC_WIDTHS_MAGIC || req.version != KTX2_VERSION) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.pixel_size == 0u || req.pixel_size > 128u) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.char_count > KTX2_MAX_ABC_CHARS || req.kern_pair_count > KTX2_MAX_KERN_PAIRS) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.face_id >= KTX2_MAX_FACES || req.flags != 0u || req.aux_zero != 0u) return -KWFEX_CF_ST_BAD_ARG;
+
+  ktx2_face_slot_t *fs = nullptr;
+  if (req.face_id != 0u) {
+    fs = &g_faces[req.face_id];
+    if (!fs->used || !fs->ft_face) return -KWFEX_CF_ST_PROT;
+  } else {
+    fs = resolve_face(req.face_handle);
+    if (!fs) return -KWFEX_CF_ST_PROT;
+  }
+
+  const uint64_t abc_bytes = (req.out_abc_va && req.char_count)
+      ? (static_cast<uint64_t>(req.char_count) * sizeof(ktx2_abc_entry_t)) : 0u;
+  const uint64_t kern_bytes = (req.kern_pairs_va && req.kern_pair_count)
+      ? (static_cast<uint64_t>(req.kern_pair_count) * sizeof(ktx2_kern_pair_t)) : 0u;
+  if ((abc_bytes && ranges_overlap(req_va, sizeof(req), req.out_abc_va, abc_bytes)) ||
+      (kern_bytes && ranges_overlap(req_va, sizeof(req), req.kern_pairs_va, kern_bytes)) ||
+      (abc_bytes && kern_bytes && ranges_overlap(req.out_abc_va, abc_bytes, req.kern_pairs_va, kern_bytes))) {
+    return -KWFEX_CF_ST_OVERLAP;
+  }
+
+  /* Atomic preflight BEFORE mutating any guest memory. */
+  if ((rc = dtlb_pf_write(req_va + KTX2_ABC_REQ_OUT_OFFSET, KTX2_ABC_REQ_OUT_BYTES)) != 0) return rc;
+  if (abc_bytes && (rc = dtlb_pf_write(req.out_abc_va, abc_bytes)) != 0) return rc;
+  if (kern_bytes) {
+    if ((rc = dtlb_pf_read(req.kern_pairs_va, kern_bytes)) != 0) return rc;
+    if ((rc = dtlb_pf_write(req.kern_pairs_va, kern_bytes)) != 0) return rc;
+  }
+
+  uint32_t chars_done = 0u;
+  if (abc_bytes > 0u) {
+    if (fs->ft_pixel_size != req.pixel_size) {
+      const FT_Error ferr = FT_Set_Pixel_Sizes(fs->ft_face, 0u, req.pixel_size);
+      if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+      fs->ft_pixel_size = req.pixel_size;
+    }
+    for (uint32_t i = 0u; i < req.char_count; ++i) {
+      const uint32_t cp = req.first_char + i;
+      const uint32_t gid = static_cast<uint32_t>(FT_Get_Char_Index(fs->ft_face, static_cast<FT_ULong>(cp)));
+      const FT_Error ferr = FT_Load_Glyph(fs->ft_face, gid, FT_LOAD_DEFAULT);
+      if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+      const FT_GlyphSlot slot = fs->ft_face->glyph;
+      const int32_t adv = static_cast<int32_t>(slot->advance.x);
+      const int32_t a = ktx2_round_26_6(static_cast<int32_t>(slot->metrics.horiBearingX));
+      const int32_t b = ktx2_round_26_6(static_cast<int32_t>(slot->metrics.width));
+      const int32_t c = ktx2_round_26_6(adv) - a - b;
+      g_abc_buf[i] = { a, b, c, adv };
+      chars_done++;
+    }
+  }
+
+  uint32_t pairs_done = 0u, nonzero_kern = 0u;
+  if (kern_bytes > 0u) {
+    if ((rc = g_read_all(req.kern_pairs_va, g_kern_buf, static_cast<uint32_t>(kern_bytes))) != 0) return rc;
+    if (fs->hb_pixel_size != req.pixel_size) {
+      hb_font_set_scale(fs->hb_font,
+                        static_cast<int>(req.pixel_size * 64u),
+                        static_cast<int>(req.pixel_size * 64u));
+      hb_font_set_ppem(fs->hb_font, req.pixel_size, req.pixel_size);
+      fs->hb_pixel_size = req.pixel_size;
+    }
+    for (uint32_t i = 0u; i < req.kern_pair_count; ++i) {
+      const int32_t ak = shape_pair_adv(fs->hb_font, g_kern_buf[i].left_cp, g_kern_buf[i].right_cp, 1u);
+      const int32_t an = shape_pair_adv(fs->hb_font, g_kern_buf[i].left_cp, g_kern_buf[i].right_cp, 0u);
+      const int32_t delta = ak - an;
+      g_kern_buf[i].kern_26_6 = delta;
+      if (delta != 0) nonzero_kern++;
+      pairs_done++;
+    }
+  }
+
+  if (abc_bytes > 0u && (rc = g_write_all(req.out_abc_va, g_abc_buf, static_cast<uint32_t>(abc_bytes))) != 0) return rc;
+  if (kern_bytes > 0u && (rc = g_write_all(req.kern_pairs_va, g_kern_buf, static_cast<uint32_t>(kern_bytes))) != 0) return rc;
+  const uint32_t out_stats[4] = { chars_done, pairs_done, nonzero_kern, 0u };
+  return g_write_all(req_va + KTX2_ABC_REQ_OUT_OFFSET, out_stats, KTX2_ABC_REQ_OUT_BYTES);
+}

@@ -682,6 +682,53 @@ int main(int argc, char **argv) {
   if (argc >= 24) write_file_all(argv[23], lb_bmp, lb_cursor);
   if (argc >= 25) write_file_all(argv[24], lb_items, sizeof(lb_items));
 
+  /* Stage M: GetCharABCWidthsW (95 ASCII chars 0x20..0x7e) + 12 GPOS kerning pairs @ 24px. */
+  const uint32_t m_first = 0x20u, m_count = 95u;
+  ktx2_abc_entry_t m_abc[95];
+  memset(m_abc, 0, sizeof(m_abc));
+  FT_Set_Pixel_Sizes(ft_face, 0u, 24u);
+  for (uint32_t i = 0u; i < m_count; ++i) {
+    const uint32_t gid = (uint32_t)FT_Get_Char_Index(ft_face, (FT_ULong)(m_first + i));
+    FT_Load_Glyph(ft_face, gid, FT_LOAD_DEFAULT);
+    const FT_GlyphSlot sl = ft_face->glyph;
+    const int32_t adv = (int32_t)sl->advance.x;
+    const int32_t a = ktx2_round_26_6((int32_t)sl->metrics.horiBearingX);
+    const int32_t b = ktx2_round_26_6((int32_t)sl->metrics.width);
+    const int32_t c = ktx2_round_26_6(adv) - a - b;
+    m_abc[i].abc_a = a; m_abc[i].abc_b = b; m_abc[i].abc_c = c; m_abc[i].advance_26_6 = adv;
+  }
+  const uint32_t kp_chars[12][2] = {
+    {'A','V'}, {'A','W'}, {'A','Y'}, {'T','o'}, {'T','r'}, {'T','u'},
+    {'T','w'}, {'V','A'}, {'W','A'}, {'Y','o'}, {'L','T'}, {'T','a'},
+  };
+  ktx2_kern_pair_t m_kern[12];
+  uint32_t m_nz_kern = 0u;
+  hb_font_set_scale(hfont, 24 * 64, 24 * 64);
+  hb_font_set_ppem(hfont, 24u, 24u);
+  for (uint32_t i = 0u; i < 12u; ++i) {
+    const uint32_t cps[2] = { kp_chars[i][0], kp_chars[i][1] };
+    hb_feature_t fk[3] = {
+      { HB_TAG('l','i','g','a'), 0u, 0u, (unsigned int)-1 },
+      { HB_TAG('c','l','i','g'), 0u, 0u, (unsigned int)-1 },
+      { HB_TAG('k','e','r','n'), 1u, 0u, (unsigned int)-1 },
+    };
+    hb_buffer_reset(hbuf); hb_buffer_add_codepoints(hbuf, cps, 2, 0u, 2);
+    hb_buffer_set_direction(hbuf, HB_DIRECTION_LTR); hb_buffer_guess_segment_properties(hbuf);
+    hb_shape(hfont, hbuf, fk, 3u);
+    unsigned int gc = 0u; const hb_glyph_position_t *gp = hb_buffer_get_glyph_positions(hbuf, &gc);
+    int32_t ak = 0; for (unsigned int g = 0u; g < gc; ++g) ak += gp[g].x_advance;
+    fk[2].value = 0u;
+    hb_buffer_reset(hbuf); hb_buffer_add_codepoints(hbuf, cps, 2, 0u, 2);
+    hb_buffer_set_direction(hbuf, HB_DIRECTION_LTR); hb_buffer_guess_segment_properties(hbuf);
+    hb_shape(hfont, hbuf, fk, 3u);
+    gc = 0u; gp = hb_buffer_get_glyph_positions(hbuf, &gc);
+    int32_t an = 0; for (unsigned int g = 0u; g < gc; ++g) an += gp[g].x_advance;
+    m_kern[i].left_cp = cps[0]; m_kern[i].right_cp = cps[1]; m_kern[i].kern_26_6 = ak - an;
+    if (ak != an) m_nz_kern++;
+  }
+  if (argc >= 26) write_file_all(argv[25], m_abc, sizeof(m_abc));
+  if (argc >= 27) write_file_all(argv[26], m_kern, sizeof(m_kern));
+
   if (argc >= 8) {
     FILE *mf = fopen(argv[7], "w");
     if (!mf) return 4;
@@ -750,6 +797,8 @@ int main(int argc, char **argv) {
             k_pitch, k_bytes);
     fprintf(mf, "  \"ggoBatch64\": { \"itemCount\": %u, \"pixelSize\": 20, \"bitmapBytes\": %u },\n",
             KTX2_MAX_GGO_BATCH, lb_cursor);
+    fprintf(mf, "  \"abcWidths24\": { \"pixelSize\": 24, \"firstChar\": %u, \"charCount\": %u, \"kernPairCount\": 12, \"nonzeroKern\": %u },\n",
+            m_first, m_count, m_nz_kern);
     fprintf(mf, "  \"ligatureDelta\": %d,\n", (int)c_nolig - (int)c_gray);
     fprintf(mf, "  \"kerningDelta26_6\": %d\n", ax_nokern - ax_gray);
     fprintf(mf, "}\n");

@@ -47,6 +47,7 @@ enum kwfex_ktx2_coarse_op {
   KWFEX_COARSE_OP_KTX2_GET_TEXT_METRICS    = 18u,
   KWFEX_COARSE_OP_KTX2_GET_GLYPH_OUTLINE   = 19u,
   KWFEX_COARSE_OP_KTX2_GET_GLYPH_OUTLINE_BATCH = 20u,
+  KWFEX_COARSE_OP_KTX2_GET_CHAR_ABC_WIDTHS     = 21u,
 };
 
 struct __attribute__((packed)) kwfex_ktx2_env_v1 {
@@ -547,6 +548,26 @@ int main(int argc, char **argv) {
       KWFEX_COARSE_OP_KTX2_GET_GLYPH_OUTLINE_BATCH, (uint64_t)(uintptr_t)&lreq, 0u, 0u);
   int ggo_batch_ok = (l_rc == 0) && (lreq.out_items_done == 4u) && (lreq.out_bitmap_bytes > 0u);
 
+  /* 12. Stage M: KWXC op 21 (GetCharABCWidthsW + GPOS kerning pairs) */
+  ktx2_abc_entry_t m_abc[16];
+  ktx2_kern_pair_t m_kp[2] = { { 'A', 'V', 0 }, { 'T', 'o', 0 } };
+  memset(m_abc, 0, sizeof(m_abc));
+  ktx2_abc_widths_req_t abcreq;
+  memset(&abcreq, 0, sizeof(abcreq));
+  abcreq.magic = KTX2_ABC_WIDTHS_MAGIC;
+  abcreq.version = KTX2_VERSION;
+  abcreq.pixel_size = 24u;
+  abcreq.first_char = 'A';
+  abcreq.char_count = 16u;
+  abcreq.kern_pair_count = 2u;
+  abcreq.face_handle = face_handle;
+  abcreq.out_abc_va = (uint64_t)(uintptr_t)m_abc;
+  abcreq.kern_pairs_va = (uint64_t)(uintptr_t)m_kp;
+  int32_t abc_rc = kwfex_ktx2_call(
+      KWFEX_COARSE_OP_KTX2_GET_CHAR_ABC_WIDTHS, (uint64_t)(uintptr_t)&abcreq, 0u, 0u);
+  int abc_ok = (abc_rc == 0) && (abcreq.out_chars_done == 16u) &&
+               (abcreq.out_pairs_done == 2u) && (m_abc[0].advance_26_6 > 0);
+
   if (face_handle_1 != 0u) {
     kwfex_ktx2_call(KWFEX_COARSE_OP_KTX2_DONE_FACE, 0u, face_handle_1, 0u);
   }
@@ -558,7 +579,7 @@ int main(int argc, char **argv) {
            (batch_child_exit == 0) && batch_parent_untouched &&
            batch_ro_rejected && (batch_ro_mut == 0u) &&
            measure_ok && measure_ro_rejected && (measure_ro_mut == 0u) &&
-           mbatch_ok && metrics_ok && ggo_ok && ggo_batch_ok;
+           mbatch_ok && metrics_ok && ggo_ok && ggo_batch_ok && abc_ok;
   printf("KTX2_LIVE_PROBE_RESULT {\"ok\":%s,\"lp64_layout_ok\":%s,\"ktx2_rc\":%d,"
          "\"glyph_count\":%u,\"glyphs_drawn\":%u,\"pixels_hit\":%u,\"ptr_leaks\":%u,"
          "\"dib_fnv1a\":\"%08x\",\"cow_child_exit\":%d,\"parent_untouched\":%s,"
@@ -568,7 +589,7 @@ int main(int argc, char **argv) {
          "\"batch_ro_rejected\":%s,\"batch_ro_mutated_bytes\":%zu,"
          "\"measure_op16_ok\":%s,\"measure_width_px\":%d,\"measure_ro_mutated_bytes\":%zu,"
          "\"mbatch_op17_ok\":%s,\"dual_face_loaded\":%s,\"metrics_op18_ok\":%s,"
-         "\"ggo_op19_ok\":%s,\"ggo_batch_op20_ok\":%s}\n",
+         "\"ggo_op19_ok\":%s,\"ggo_batch_op20_ok\":%s,\"abc_op21_ok\":%s}\n",
          ok ? "true" : "false",
          layout_ok ? "true" : "false",
          (int)cs.rc, cs.glyph_count, cs.glyphs_drawn, cs.pixels_hit, cs.ptr_leaks,
@@ -581,7 +602,7 @@ int main(int argc, char **argv) {
          measure_ok ? "true" : "false", mreq.out_width_px, measure_ro_mut,
          mbatch_ok ? "true" : "false", face_handle_1 != 0u ? "true" : "false",
          metrics_ok ? "true" : "false", ggo_ok ? "true" : "false",
-         ggo_batch_ok ? "true" : "false");
+         ggo_batch_ok ? "true" : "false", abc_ok ? "true" : "false");
   fflush(stdout);
 
   munmap(batch_dib, dib_bytes);
