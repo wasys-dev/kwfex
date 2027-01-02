@@ -5230,6 +5230,12 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
   }
 
   SmallPtrSet<Instruction *, 8> SkipInsts;
+  if (auto *CBInst = dyn_cast_or_null<Instruction>(Shape.CounterBack))
+    SkipInsts.insert(CBInst);
+  if (auto *BrI = dyn_cast<BranchInst>(Header->getTerminator());
+      BrI && BrI->isConditional())
+    if (auto *LatchCmp = dyn_cast<Instruction>(BrI->getCondition()))
+      SkipInsts.insert(LatchCmp);
   for (const WrapAuxStream &A : Shape.Aux) {
     SkipInsts.insert(A.StepGEP);
     SkipInsts.insert(A.WrapSelect);
@@ -5240,6 +5246,9 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
   }
   DenseMap<Value *, Value *> ValMap;
   if (!EndPtrMode) ValMap[Shape.OxPhi] = FOx;
+  ValMap[Shape.Counter] = Shape.Counter->getType()->isIntegerTy(32)
+      ? static_cast<Value *>(FIdx)
+      : FB.CreateZExt(FIdx, Shape.Counter->getType());
   SmallVector<Instruction *, 32> ToRemap;
   for (Instruction &I : *Header) {
     if (isa<PHINode>(&I) || isa<DbgInfoIntrinsic>(&I) || &I == Header->getTerminator()) continue;
