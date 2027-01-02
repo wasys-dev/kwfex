@@ -13,7 +13,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,24 +8041,810 @@
+@@ -8036,24 +8041,828 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -107,6 +107,23 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +static uint64_t kwfex_ab_line_fb_enq = 0;
 +static uint64_t kwfex_ab_other_barriers = 0;
 +static __thread int kwfex_vt_busy = 0;
++enum { KWFEX_C_ACC, KWFEX_C_X86, KWFEX_C_PFB, KWFEX_C_HV, KWFEX_C_DIAG, KWFEX_C_N };
++static __thread uint64_t kwfex_tls_cnt[KWFEX_C_N];
++static void kwfex_vt_tls_sync(void)
++{
++    static uint64_t *const g[KWFEX_C_N] = { &kwfex_vt_accepted_calls, &kwfex_vt_stock_x86_calls,
++        &kwfex_vt_pre_accept_fb, &kwfex_ab_hv_lines_queued, &kwfex_ab_diag_lines_queued };
++    int i;
++    for (i = 0; i < KWFEX_C_N; i++)
++    {
++        if (kwfex_tls_cnt[i]) __atomic_add_fetch(g[i], kwfex_tls_cnt[i], __ATOMIC_RELAXED);
++        kwfex_tls_cnt[i] = 0;
++    }
++}
++static inline void kwfex_cnt_inc(int i)
++{
++    if (__builtin_expect(++kwfex_tls_cnt[i] >= 4096u, 0)) kwfex_vt_tls_sync();
++}
 +static __thread int kwfex_ab_has_pending = 0;
 +static __thread uint64_t kwfex_ab_pending_dst = 0;
 +static __thread uint64_t kwfex_ab_pending_src_bloom = 0;
@@ -218,6 +235,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +{
 +    if (__atomic_load_n(&kwfex_vt_state, __ATOMIC_ACQUIRE) == 1)
 +    {
++        kwfex_vt_tls_sync();
 +        fprintf(stderr, "Z2_VTABLE_M1_GUEST_COUNTERS accepted=%llu stock_x86=%llu pre_accept_fb=%llu post_accept_err=%llu hv_lines=%llu diag_lines=%llu lfb_and=%llu lfb_oob=%llu lfb_runs=%llu lfb_enq=%llu ob=%llu autobatch=%d\n",
 +                (unsigned long long)kwfex_vt_accepted_calls,
 +                (unsigned long long)kwfex_vt_stock_x86_calls,
@@ -317,12 +335,12 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    kwfex_vt_busy = 0;
 +    if (rc == 0 && st == 0)
 +    {
-+        __atomic_add_fetch(&kwfex_vt_accepted_calls, 1, __ATOMIC_RELAXED);
++        kwfex_cnt_inc(KWFEX_C_ACC);
 +        return 1;
 +    }
 +    if (st == 1 || st == 2)
 +    {
-+        __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
++        kwfex_cnt_inc(KWFEX_C_PFB);
 +        return 0;
 +    }
 +    /* Post-accept fault/error: NEVER silently recompute OR return false success! */
@@ -357,13 +375,13 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    if (rc == 0)
 +    {
 +        kwfex_ab_record_pending((uint64_t)(uintptr_t)dst_bits, (uint64_t)(uintptr_t)src_bits);
-+        __atomic_add_fetch(&kwfex_vt_accepted_calls, 1, __ATOMIC_RELAXED);
++        kwfex_cnt_inc(KWFEX_C_ACC);
 +        return 0;
 +    }
 +    kwfex_ab_has_pending = 0;
 +    kwfex_ab_pending_dst = 0;
 +    kwfex_ab_pending_src_bloom = 0;
-+    __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
++    kwfex_cnt_inc(KWFEX_C_PFB);
 +    return 1;
 +}
 +
@@ -394,13 +412,13 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    if (rc == 0)
 +    {
 +        kwfex_ab_record_pending((uint64_t)(uintptr_t)dst_bits, (uint64_t)(uintptr_t)src_bits);
-+        __atomic_add_fetch(&kwfex_vt_accepted_calls, 1, __ATOMIC_RELAXED);
++        kwfex_cnt_inc(KWFEX_C_ACC);
 +        return 0;
 +    }
 +    kwfex_ab_has_pending = 0;
 +    kwfex_ab_pending_dst = 0;
 +    kwfex_ab_pending_src_bloom = 0;
-+    __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
++    kwfex_cnt_inc(KWFEX_C_PFB);
 +    return 1;
 +}
 +
@@ -418,13 +436,13 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    if (rc == 0)
 +    {
 +        kwfex_ab_record_pending(req->dst.bits_va, (req->op != 1u) ? req->src.bits_va : 0);
-+        __atomic_add_fetch(&kwfex_vt_accepted_calls, 1, __ATOMIC_RELAXED);
++        kwfex_cnt_inc(KWFEX_C_ACC);
 +        return 1;
 +    }
 +    kwfex_ab_has_pending = 0;
 +    kwfex_ab_pending_dst = 0;
 +    kwfex_ab_pending_src_bloom = 0;
-+    __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
++    kwfex_cnt_inc(KWFEX_C_PFB);
 +    return 0;
 +}
 +
@@ -457,7 +475,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    {
 +        kwfex_autobatch_flush_if_dst2(dib ? dib->bits.ptr : NULL, NULL);
 +    }
-+    __atomic_add_fetch(&kwfex_vt_stock_x86_calls, 1, __ATOMIC_RELAXED);
++    kwfex_cnt_inc(KWFEX_C_X86);
 +    solid_rects_32(dib, num, rc, and, xor);
 +}
 +
@@ -496,7 +514,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    {
 +        kwfex_autobatch_flush_if_dst2(dst ? dst->bits.ptr : NULL, src ? src->bits.ptr : NULL);
 +    }
-+    __atomic_add_fetch(&kwfex_vt_stock_x86_calls, 1, __ATOMIC_RELAXED);
++    kwfex_cnt_inc(KWFEX_C_X86);
 +    copy_rect_32(dst, rc, src, origin, rop2, overlap);
 +}
 +
@@ -538,7 +556,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    {
 +        kwfex_autobatch_flush_if_dst2(dst ? dst->bits.ptr : NULL, src ? src->bits.ptr : NULL);
 +    }
-+    __atomic_add_fetch(&kwfex_vt_stock_x86_calls, 1, __ATOMIC_RELAXED);
++    kwfex_cnt_inc(KWFEX_C_X86);
 +    blend_rects_8888(dst, num, rc, src, offset, blend);
 +}
 +
@@ -682,8 +700,8 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +                    kwfex_vt_fill_surface(&req.dst, dib);
 +                    if (kwfex_ab_try_enqueue(&req, abm))
 +                    {
-+                        if (is_diag) __atomic_add_fetch(&kwfex_ab_diag_lines_queued, 1, __ATOMIC_RELAXED);
-+                        else __atomic_add_fetch(&kwfex_ab_hv_lines_queued, 1, __ATOMIC_RELAXED);
++                        if (is_diag) kwfex_cnt_inc(KWFEX_C_DIAG);
++                        else kwfex_cnt_inc(KWFEX_C_HV);
 +                        return;
 +                    }
 +                    __atomic_add_fetch(&kwfex_ab_line_fb_enq, 1, __ATOMIC_RELAXED);
@@ -731,13 +749,13 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +            if (rc_q == 0)
 +            {
 +                kwfex_ab_record_pending((uint64_t)(uintptr_t)dst->bits.ptr, 0);
-+                __atomic_add_fetch(&kwfex_vt_accepted_calls, 1, __ATOMIC_RELAXED);
++                kwfex_cnt_inc(KWFEX_C_ACC);
 +                return;
 +            }
 +            kwfex_ab_has_pending = 0;
 +            kwfex_ab_pending_dst = 0;
 +            kwfex_ab_pending_src_bloom = 0;
-+            __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
++            kwfex_cnt_inc(KWFEX_C_PFB);
 +        }
 +    }
 +    kwfex_autobatch_flush_if_dst2(dst ? dst->bits.ptr : NULL, glyph ? glyph->bits.ptr : NULL);
@@ -765,13 +783,13 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +            if (rc_q == 0)
 +            {
 +                kwfex_ab_record_pending((uint64_t)(uintptr_t)dst->bits.ptr, 0);
-+                __atomic_add_fetch(&kwfex_vt_accepted_calls, 1, __ATOMIC_RELAXED);
++                kwfex_cnt_inc(KWFEX_C_ACC);
 +                return;
 +            }
 +            kwfex_ab_has_pending = 0;
 +            kwfex_ab_pending_dst = 0;
 +            kwfex_ab_pending_src_bloom = 0;
-+            __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
++            kwfex_cnt_inc(KWFEX_C_PFB);
 +        }
 +    }
 +    kwfex_autobatch_flush_if_dst2(dst ? dst->bits.ptr : NULL, glyph ? glyph->bits.ptr : NULL);
