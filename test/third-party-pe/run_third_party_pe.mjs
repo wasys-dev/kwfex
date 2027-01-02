@@ -3,7 +3,7 @@
 /*
  * Live ABI 10 Linux + Wine 11.0 runner for genuine unmodified third-party
  * open-source Windows PEs (TP-1: SDL2 2.30.11, TP-2: Nuklear 4.12.8,
- * TP-3: miniz 3.1.2 + stb, TP-4: NanoSVG, TP-5: microui 2.02).
+ * TP-3: miniz 3.1.2 + stb, TP-4: NanoSVG, TP-5: microui 2.02, TP-6: stb_truetype).
  *
  * Arms:
  *   - stock_x86: unmodified Wine 11.0 baseline
@@ -34,6 +34,7 @@ const tp3Pe = opt("--tp3-pe") ? resolve(opt("--tp3-pe")) : null;
 const tp3Font = opt("--tp3-font") ? resolve(opt("--tp3-font")) : null;
 const tp4Pe = opt("--tp4-pe") ? resolve(opt("--tp4-pe")) : null;
 const tp5Pe = opt("--tp5-pe") ? resolve(opt("--tp5-pe")) : null;
+const tp6Pe = opt("--tp6-pe") ? resolve(opt("--tp6-pe")) : null;
 const trials = Math.max(1, Number(opt("--trials", "3")) | 0);
 const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u")) : null;
 const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
@@ -83,6 +84,7 @@ if (tp3Pe) cpAsset(tp3Pe, "tp3_miniz_stb_gdi.exe");
 if (tp3Font) cpAsset(tp3Font, "dejavu_sans.ttf");
 if (tp4Pe) cpAsset(tp4Pe, "tp4_nanosvg_gdi.exe");
 if (tp5Pe) cpAsset(tp5Pe, "tp5_microui_gdi.exe");
+if (tp6Pe) cpAsset(tp6Pe, "tp6_stb_truetype_gdi.exe");
 if (overlayWin32u) cpAsset(overlayWin32u, "win32u_overlay.so");
 if (providerSo) cpAsset(providerSo, "win32u_provider.so");
 
@@ -184,6 +186,10 @@ try {
   if (tp5Pe) {
     jobs.push({ key: "tp5_microui_gdi", exe: "tp5_microui_gdi.exe", extraArgs: "", initMarker: "TP5_MICROUI_INIT_ONLY=PASS" });
   }
+  if (tp6Pe) {
+    const fArg = tp3Font ? " --font Z:/mnt/app/dejavu_sans.ttf" : "";
+    jobs.push({ key: "tp6_stb_truetype_gdi", exe: "tp6_stb_truetype_gdi.exe", extraArgs: fArg, initMarker: "TP6_STBTT_INIT_ONLY=PASS" });
+  }
 
   const prefixPrep = await runCmd([
     ...envHeader,
@@ -249,7 +255,7 @@ try {
       const hostStr = coarseObj?.coarse
         ? `kbt1(calls=${coarseObj.coarse.calls},wasmMs=${coarseObj.coarse.wasmMs},bound=${coarseObj.coarse.inlineDtlbBoundCalls},slices=${coarseObj.coarse.hostPageSliceCalls},pfR=${coarseObj.coarse.preflightReadCalls},pfW=${coarseObj.coarse.preflightWriteCalls})`
         : statsObj?.inlineDtlbBoundCalls !== undefined
-          ? `llvm_il(calls=${statsObj.calls},wasmMs=${statsObj.wasmMs},bound=${statsObj.inlineDtlbBoundCalls},ilHits=${statsObj.inlineDtlbHits},slices=${statsObj.hostPageSliceCalls},pre=${statsObj.dtlbPreRefillHits},post=${statsObj.dtlbPostRefillHits},refill=${statsObj.batchRefillCalls}/${statsObj.batchRefillPages},pfR=${statsObj.preflightReadCalls},pfW=${statsObj.preflightWriteCalls})`
+          ? `llvm_il(calls=${statsObj.calls},wasmMs=${statsObj.wasmMs},bound=${statsObj.inlineDtlbBoundCalls},ilHits=${statsObj.inlineDtlbHits ?? "n/a"},slices=${statsObj.hostPageSliceCalls},pre=${statsObj.dtlbPreRefillHits},post=${statsObj.dtlbPostRefillHits},refill=${statsObj.batchRefillCalls}/${statsObj.batchRefillPages},pfR=${statsObj.preflightReadCalls},pfW=${statsObj.preflightWriteCalls})`
           : statsObj?.stats
             ? `m1(calls=${statsObj.stats.calls ?? 0},wasmMs=${statsObj.stats.wasmMs ?? 0},fast=${statsObj.stats.dtlbFastSliceHits ?? 0})`
             : "host=none";

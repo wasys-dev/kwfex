@@ -90,6 +90,7 @@ const stats = {
   totalDispatchMs: 0,
   wasmMs: 0,
   inlineDtlbExported: false,
+  inlineDtlbStatsExported: false,
   inlineDtlbBoundCalls: 0,
   inlineDtlbFallbackCalls: 0,
   inlineDtlbHits: 0,
@@ -318,6 +319,7 @@ function ensureInst(memory) {
   boundMemory = memory;
   cachedPrivBuf = null;
   stats.inlineDtlbExported = typeof instRef.exports.kwfex_mem1_bind_dtlb === "function";
+  stats.inlineDtlbStatsExported = typeof instRef.exports.kwfex_mem1_dtlb_get_stats === "function";
   return instRef;
 }
 
@@ -420,13 +422,14 @@ function buildReport(label) {
     totalDispatchMs: Number(stats.totalDispatchMs.toFixed(4)),
     wasmMs: Number(stats.wasmMs.toFixed(4)),
     inlineDtlbExported: stats.inlineDtlbExported,
+    inlineDtlbStatsExported: stats.inlineDtlbStatsExported,
     inlineDtlbBoundCalls: stats.inlineDtlbBoundCalls,
     inlineDtlbFallbackCalls: stats.inlineDtlbFallbackCalls,
-    inlineDtlbHits: stats.inlineDtlbHits,
-    inlineDtlbCoalescedPages: stats.inlineDtlbCoalescedPages,
-    inlineDtlbMisses: stats.inlineDtlbMisses,
-    inlineDtlbCodeFlagAborts: stats.inlineDtlbCodeFlagAborts,
-    inlineDtlbUnboundCalls: stats.inlineDtlbUnboundCalls,
+    inlineDtlbHits: stats.inlineDtlbStatsExported ? stats.inlineDtlbHits : null,
+    inlineDtlbCoalescedPages: stats.inlineDtlbStatsExported ? stats.inlineDtlbCoalescedPages : null,
+    inlineDtlbMisses: stats.inlineDtlbStatsExported ? stats.inlineDtlbMisses : null,
+    inlineDtlbCodeFlagAborts: stats.inlineDtlbStatsExported ? stats.inlineDtlbCodeFlagAborts : null,
+    inlineDtlbUnboundCalls: stats.inlineDtlbStatsExported ? stats.inlineDtlbUnboundCalls : null,
     hostPageSliceCalls: stats.hostPageSliceCalls,
     preflightReadCalls: stats.preflightReadCalls,
     preflightWriteCalls: stats.preflightWriteCalls,
