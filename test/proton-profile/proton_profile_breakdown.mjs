@@ -162,7 +162,7 @@ function checkWorkloadParity(wKey, bPayload, tPayload) {
   let extraExact = true;
   if (wKey === "desktop_doc_app") extraExact = bPayload.payload_sha256 === tPayload.payload_sha256;
   else if (wKey === "asset_pack_app") extraExact = bPayload.asset_sha256 === tPayload.asset_sha256;
-  else extraExact = bPayload.checksum_state === tPayload.checksum_state;
+  else if (wKey === "game2d_loop_app" || wKey === "game2d_sustained") extraExact = bPayload.checksum_state === tPayload.checksum_state;
   return { ok: fbExact && extraExact, fbExact, extraExact };
 }
 
@@ -221,10 +221,10 @@ const report = {
 
 const parityFailures = [];
 
-for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "asset_pack_app"]) {
+for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "asset_pack_app", "tp1_sdl2_sprite", "tp2_nuklear_gdi"]) {
   const bEntry = baseRaw.workloads[wKey];
   if (!bEntry) {
-    if (wKey === "asset_pack_app" || wKey === "game2d_sustained") continue;
+    if (wKey === "asset_pack_app" || wKey === "game2d_sustained" || wKey === "tp1_sdl2_sprite" || wKey === "tp2_nuklear_gdi") continue;
     throw new Error(`missing workload ${wKey} in ${baselineArm}`);
   }
   const bStats = readJsonIfExists(join(outDir, `${baselineArm}-${wKey}-stats.json`));
@@ -386,6 +386,7 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
   }
 
   report.workloads[wKey] = {
+    peProvenance: bEntry.peProvenance ?? ((wKey === "tp1_sdl2_sprite" || wKey === "tp2_nuklear_gdi") ? "third_party_upstream_pe" : "self_authored_synthetic_pe"),
     baseline: {
       buckets: bBuckets,
       subsystems: bSubs,

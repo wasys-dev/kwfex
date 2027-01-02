@@ -38,6 +38,8 @@ const outDir = resolve(opt("--out"));
 const docPe = resolve(opt("--doc-pe"));
 const gamePe = resolve(opt("--game-pe"));
 const assetPe = opt("--asset-pe") ? resolve(opt("--asset-pe")) : null;
+const tp1Pe = opt("--tp1-pe") ? resolve(opt("--tp1-pe")) : null;
+const tp2Pe = opt("--tp2-pe") ? resolve(opt("--tp2-pe")) : null;
 const kbt1CowProbe = opt("--kbt1-cow-probe") ? resolve(opt("--kbt1-cow-probe")) : null;
 const kad1CowProbe = opt("--kad1-cow-probe") ? resolve(opt("--kad1-cow-probe")) : null;
 const ktx1LiveProbe = opt("--ktx1-live-probe") ? resolve(opt("--ktx1-live-probe")) : null;
@@ -117,6 +119,8 @@ const cpAsset = (src, dst) => {
 cpAsset(docPe, "desktop_doc_app.exe");
 cpAsset(gamePe, "game2d_loop_app.exe");
 if (assetPe) cpAsset(assetPe, "asset_pack_app.exe");
+if (tp1Pe) cpAsset(tp1Pe, "tp1_sdl2_sprite.exe");
+if (tp2Pe) cpAsset(tp2Pe, "tp2_nuklear_gdi.exe");
 if (kbt1CowProbe) cpAsset(kbt1CowProbe, "kbt1_mem1_cow_probe");
 if (kad1CowProbe) cpAsset(kad1CowProbe, "kad1_mem1_cow_probe");
 if (ktx1LiveProbe) cpAsset(ktx1LiveProbe, "ktx1_live_probe");
@@ -280,7 +284,13 @@ try {
     { key: "game2d_sustained", exe: "game2d_loop_app.exe", extraArgs: ["--frames", "300", ...(coarseBatch ? ["--coarse-batch"] : []), ...textExtraArgs], initMarker: "REAL_APP_GAME2D_INIT_ONLY=PASS", resPrefix: "REAL_APP_GAME2D_RESULT " },
   ];
   if (assetPe) {
-    jobs.push({ key: "asset_pack_app", exe: "asset_pack_app.exe", extraArgs: coarseDecode ? ["--coarse-decode"] : [], initMarker: "REAL_APP_ASSET_INIT_ONLY=PASS", resPrefix: "REAL_APP_ASSET_RESULT " });
+    jobs.push({ key: "asset_pack_app", exe: "asset_pack_app.exe", extraArgs: coarseDecode ? ["--coarse-decode"] : [], initMarker: "REAL_APP_ASSET_INIT_ONLY=PASS", resPrefix: "REAL_APP_ASSET_RESULT ", peProvenance: "self_authored_synthetic_pe" });
+  }
+  if (tp1Pe) {
+    jobs.push({ key: "tp1_sdl2_sprite", exe: "tp1_sdl2_sprite.exe", extraArgs: [], initMarker: "TP1_SDL2_INIT_ONLY=PASS", resPrefix: "TP_PE_RESULT ", peProvenance: "third_party_upstream_pe" });
+  }
+  if (tp2Pe) {
+    jobs.push({ key: "tp2_nuklear_gdi", exe: "tp2_nuklear_gdi.exe", extraArgs: [], initMarker: "TP2_NUKLEAR_INIT_ONLY=PASS", resPrefix: "TP_PE_RESULT ", peProvenance: "third_party_upstream_pe" });
   }
 
   const prefixPrep = await runCmd([
@@ -364,6 +374,7 @@ try {
     const maxMs = msList[msList.length - 1];
     const medMs = msList[Math.floor(msList.length / 2)];
     rawTiming.workloads[job.key] = {
+      peProvenance: job.peProvenance ?? "self_authored_synthetic_pe",
       startup_init_ms: ir.ms,
       process_wall_ms: med.wall_ms,
       guest_result: med.payload,

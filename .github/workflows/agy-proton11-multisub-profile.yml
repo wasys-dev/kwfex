@@ -203,17 +203,26 @@ jobs:
           chmod +x "$PROTON_WINE_SRC/configure"
           chmod +x "$PROTON_WINE_SRC/tools/config.guess" "$PROTON_WINE_SRC/tools/config.sub" "$PROTON_WINE_SRC/tools/install-sh" 2>/dev/null || true
           find "$PROTON_WINE_SRC/tools" -maxdepth 2 -type f \( -name '*.sh' -o -name 'config.*' -o -name 'makedep*' -o -name 'make_*' -o -name 'install-sh' \) -exec chmod +x {} + 2>/dev/null || true
-          echo "=== Staging generated wine/vulkan.h from pinned proton-source-overlay ==="
-          find inputs/proton-source-overlay/source-overlay/generated -type f | head -n 40 || true
-          VK_H="$(find inputs/proton-source-overlay/source-overlay/generated -path '*/wine/vulkan.h' | head -n 1)"
-          if [ -z "$VK_H" ]; then
-            VK_H="$(find inputs/proton-source-overlay -name 'vulkan.h' | head -n 1)"
-          fi
-          test -n "$VK_H" && test -s "$VK_H"
-          mkdir -p "$PROTON_WINE_SRC/include/wine" /tmp/proton-vt-build/include/wine
-          cp "$VK_H" "$PROTON_WINE_SRC/include/wine/vulkan.h"
-          cp "$VK_H" /tmp/proton-vt-build/include/wine/vulkan.h
-          echo "STAGED_VULKAN_H=$VK_H"
+          echo "=== Staging generated src-wine protocol/syscall/vulkan headers from pinned proton-source-overlay ==="
+          SRC_WINE_GEN="inputs/proton-source-overlay/source-overlay/generated/src-wine"
+          test -d "$SRC_WINE_GEN"
+          for rel in \
+            include/wine/vulkan.h \
+            include/wine/server_protocol.h \
+            dlls/ntdll/ntsyscalls.h \
+            dlls/win32u/win32syscalls.h \
+            server/request_handlers.h \
+            server/request_trace.h; do
+            if [ -s "$SRC_WINE_GEN/$rel" ]; then
+              mkdir -p "$(dirname "$PROTON_WINE_SRC/$rel")" "$(dirname "/tmp/proton-vt-build/$rel")"
+              cp "$SRC_WINE_GEN/$rel" "$PROTON_WINE_SRC/$rel"
+              cp "$SRC_WINE_GEN/$rel" "/tmp/proton-vt-build/$rel"
+              echo "STAGED_HEADER=$rel"
+            fi
+          done
+          test -s "$PROTON_WINE_SRC/include/wine/vulkan.h"
+          test -s "$PROTON_WINE_SRC/dlls/ntdll/ntsyscalls.h"
+          test -s "$PROTON_WINE_SRC/dlls/win32u/win32syscalls.h"
           cd /tmp/proton-vt-build
           "$PROTON_WINE_SRC/configure" \
             --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
@@ -252,14 +261,18 @@ jobs:
       PROTON_DATA_ARTIFACT_ID: '18294957493'
       PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
       PROTON_DATA_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
-      LLVM_RUN_ID: '53267138632'
-      LLVM_ARTIFACT_ID: '18452909107'
-      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-2ca30885be300a089023e6f1fa5bb84e3dc23eaa
-      LLVM_DIGEST: sha256:13e7b1c82f6833f107c25e9f9ed7a34a31cab2f4077fdc3864a126417fb88314
-      COARSE_RUN_ID: '53267211713'
-      COARSE_ARTIFACT_ID: '18453745124'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-84c3ea01bdba12a2e3c02ebc070c090125ca0af1
-      COARSE_DIGEST: sha256:e6f6bc87e27e6fe40d95d4917e76f7f7883c932aa24700e268127d7f3fa322f0
+      LLVM_RUN_ID: '53272642327'
+      LLVM_ARTIFACT_ID: '18455765867'
+      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-a77b8f778d863daec64fc263356d167718689c15
+      LLVM_DIGEST: sha256:6d2d8f5541fe79f79d75dd6cc8954166cffb75c8735fc363900d7b6243cff852
+      COARSE_RUN_ID: '53271651394'
+      COARSE_ARTIFACT_ID: '18454284198'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-ab0a6a79a77c9a7ea74c1caa27858b5e6caea977
+      COARSE_DIGEST: sha256:56f45e8f4516b4c3740747c1c60fc61bcfeef9a5dc5583a9ae880e9cd02dbe71
+      TP_PE_RUN_ID: '53270607748'
+      TP_PE_ARTIFACT_ID: '18454448621'
+      TP_PE_ARTIFACT_NAME: third-party-pe-c9d30382648c5db056536934d3a95cce31153153
+      TP_PE_DIGEST: sha256:cc5e3cd4bfdf9f2f91dbf5d2e4c449659454d768f67e2ecc4b4dc97cfca9b8cd
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -293,6 +306,7 @@ jobs:
           check_art "$PROTON_DATA_RUN_ID" "$PROTON_DATA_ARTIFACT_ID" "$PROTON_DATA_ARTIFACT_NAME" "$PROTON_DATA_DIGEST"
           check_art "$LLVM_RUN_ID" "$LLVM_ARTIFACT_ID" "$LLVM_ARTIFACT_NAME" "$LLVM_DIGEST"
           check_art "$COARSE_RUN_ID" "$COARSE_ARTIFACT_ID" "$COARSE_ARTIFACT_NAME" "$COARSE_DIGEST"
+          check_art "$TP_PE_RUN_ID" "$TP_PE_ARTIFACT_ID" "$TP_PE_ARTIFACT_NAME" "$TP_PE_DIGEST"
 
       - uses: actions/download-artifact@v4
         with:
@@ -353,6 +367,13 @@ jobs:
           name: ${{ env.COARSE_ARTIFACT_NAME }}
           path: inputs/coarse-pipelines
 
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.TP_PE_RUN_ID }}
+          name: ${{ env.TP_PE_ARTIFACT_NAME }}
+          path: inputs/third-party-pe
+
       - name: Decompress reusable GE-Proton11-20 writable data overlay & run 5-arm live profile
         timeout-minutes: 50
         run: |
@@ -381,13 +402,16 @@ jobs:
           C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
           LLVM_MEM1_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-simd-il2.wasm' | head -n 1)"
           if [ -z "$LLVM_MEM1_WASM" ]; then
-            LLVM_MEM1_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-simd.wasm' | head -n 1)"
+            LLVM_MEM1_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-inline-dtlb-il2.wasm' | head -n 1)"
           fi
+          TP1_PE="$(find inputs/third-party-pe -name 'tp1_sdl2_sprite.exe' | head -n 1)"
+          TP2_PE="$(find inputs/third-party-pe -name 'tp2_nuklear_gdi.exe' | head -n 1)"
           KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_mem1_w64.wasm' | head -n 1)"
           KAD1_WASM="$(find inputs/coarse-pipelines -name 'kad1_asset_decode_mem1_w64.wasm' | head -n 1)"
           KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_mem1_w64.wasm' | head -n 1)"
-          test -n "$C2_KERNEL64" -a -n "$LLVM_MEM1_WASM" -a -n "$KTX1_WASM" -a -n "$KAD1_WASM" -a -n "$KBT1_WASM"
+          test -n "$C2_KERNEL64" -a -n "$LLVM_MEM1_WASM" -a -n "$KTX1_WASM" -a -n "$KAD1_WASM" -a -n "$KBT1_WASM" -a -n "$TP1_PE" -a -n "$TP2_PE"
           echo "Using LLVM_MEM1_WASM=$LLVM_MEM1_WASM"
+          echo "Using TP1_PE=$TP1_PE TP2_PE=$TP2_PE"
           echo "Using KTX1_WASM=$KTX1_WASM"
           echo "Using KAD1_WASM=$KAD1_WASM"
           echo "Using KBT1_WASM=$KBT1_WASM"
@@ -407,6 +431,8 @@ jobs:
             --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
             --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
             --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --tp1-pe "$PWD/$TP1_PE" \
+            --tp2-pe "$PWD/$TP2_PE" \
             --trials 3
 
           # Arm 2: proton_vtable_m1
@@ -425,12 +451,14 @@ jobs:
             --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
             --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
             --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --tp1-pe "$PWD/$TP1_PE" \
+            --tp2-pe "$PWD/$TP2_PE" \
             --overlay-win32u "$PWD/inputs/proton11-win32u/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 4K-VPN artifact 18452909107)
-          NODE_OPTIONS="--import=$PWD/test/real-app-profile/thunk/abi10_llvm_mem1_preload.mjs" \
+          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 inline-DTLB IL=2 artifact 18455765867)
+          NODE_OPTIONS="--import=$PWD/test/proton-profile/proton_llvm_mem1_preload.mjs" \
           KWFEX_LLVM_MEM1_WASM="$PWD/$LLVM_MEM1_WASM" \
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_llvm_auto_mem1_simd \
@@ -443,6 +471,8 @@ jobs:
             --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
             --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
             --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --tp1-pe "$PWD/$TP1_PE" \
+            --tp2-pe "$PWD/$TP2_PE" \
             --overlay-win32u "$PWD/inputs/proton11-win32u/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
@@ -459,6 +489,8 @@ jobs:
             --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
             --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
             --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --tp1-pe "$PWD/$TP1_PE" \
+            --tp2-pe "$PWD/$TP2_PE" \
             --overlay-win32u "$PWD/inputs/proton11-win32u/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --kbt1-wasm "$PWD/$KBT1_WASM" \

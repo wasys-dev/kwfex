@@ -46,8 +46,8 @@ if (report.ktx1_live_probe) {
 lines.push("");
 lines.push("### End-to-End 5-Arm Summary (`[min..max]` across 3 trials)");
 lines.push("");
-lines.push("| Workload | Stock x86 (ms) | Vtable M1 (ms) | LLVM Auto-`mem1` (ms) | AutoBatch DDB (ms) | Coarse (ms) | AB `copyB` | Coarse `copyB` | DTLB (LLVM/AB/C) | Parity (M1/LLVM/AB/C) |");
-lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |");
+lines.push("| Workload | Class | Stock x86 (ms) | Vtable M1 (ms) | LLVM Inline-DTLB (ms) | AutoBatch DDB (ms) | Coarse (ms) | AB `copyB` | Coarse `copyB` | DTLB (LLVM/AB/C) | Parity (M1/LLVM/AB/C) |");
+lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |");
 
 const fmtMs = (buckets, ts) => {
   if (!buckets) return "—";
@@ -69,7 +69,8 @@ for (const [wKey, w] of Object.entries(report.workloads)) {
   const pL = w.llvm_mem1?.parity_note ?? "—";
   const pAb = w.autobatch?.parity_note ?? "—";
   const pK = w.coarse?.parity_note ?? "—";
-  lines.push(`| \`${wKey}\` | ${b} | ${c} | ${l} | ${ab} | ${k} | ${abCopy} | ${kCopy} | ${dtlbStr} | ${pM1}/${pL}/${pAb}/${pK} |`);
+  const cls = w.peProvenance ?? "self_authored_synthetic_pe";
+  lines.push(`| \`${wKey}\` | \`${cls}\` | ${b} | ${c} | ${l} | ${ab} | ${k} | ${abCopy} | ${kCopy} | ${dtlbStr} | ${pM1}/${pL}/${pAb}/${pK} |`);
 }
 
 const abCounterEntries = Object.entries(report.workloads).filter(([, w]) => w.autobatch?.guest_counters);
