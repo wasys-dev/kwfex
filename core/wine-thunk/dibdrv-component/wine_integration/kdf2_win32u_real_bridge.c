@@ -204,7 +204,7 @@ int kwfex_kdf2_w32_hook_barrier_dst(PHYSDEV dev) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 0;
   if (__builtin_expect(kwfex_kdf2_w32_pending_count() == 0u, 1)) return 0;
   dibdrv_physdev *pdev = dev ? get_dibdrv_pdev(dev) : NULL;
-  if (!pdev || !pdev->dib.bits.ptr) return (int)kwfex_kdf2_w32_flush();
+  if (!pdev || !pdev->dib.bits.ptr) return (int)kwfex_kdf2_w32_flush_if_dst(0u);
   return (int)kwfex_kdf2_w32_flush_if_dst((uint64_t)(uintptr_t)pdev->dib.bits.ptr);
 }
 
@@ -212,7 +212,7 @@ int kwfex_kdf2_w32_hook_barrier_coords(PHYSDEV dev, const struct bitblt_coords *
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 0;
   if (__builtin_expect(kwfex_kdf2_w32_pending_count() == 0u, 1)) return 0;
   dibdrv_physdev *pdev = dev ? get_dibdrv_pdev(dev) : NULL;
-  if (!pdev || !pdev->dib.bits.ptr) return (int)kwfex_kdf2_w32_flush();
+  if (!pdev || !pdev->dib.bits.ptr) return (int)kwfex_kdf2_w32_flush_if_dst(0u);
   uint64_t dst_va = (uint64_t)(uintptr_t)pdev->dib.bits.ptr;
   if (dst && dst->visrect.left < dst->visrect.right && dst->visrect.top < dst->visrect.bottom) {
     return (int)kwfex_kdf2_w32_flush_if_dst_overlap(
@@ -227,13 +227,13 @@ int kwfex_kdf2_w32_hook_barrier_blt(
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 0;
   if (__builtin_expect(kwfex_kdf2_w32_pending_count() == 0u, 1)) return 0;
   dibdrv_physdev *dst_pdev = dst_dev ? get_dibdrv_pdev(dst_dev) : NULL;
-  if (!dst_pdev || !dst_pdev->dib.bits.ptr) return (int)kwfex_kdf2_w32_flush();
+  if (!dst_pdev || !dst_pdev->dib.bits.ptr) return (int)kwfex_kdf2_w32_flush_if_dst(0u);
   uint64_t dst_va = (uint64_t)(uintptr_t)dst_pdev->dib.bits.ptr;
   uint64_t src_va = 0u;
   if (src_dev) {
-    if (src_dev->funcs != dst_dev->funcs) return (int)kwfex_kdf2_w32_flush();
+    if (src_dev->funcs != dst_dev->funcs) return (int)kwfex_kdf2_w32_flush_if_dst(0u);
     dibdrv_physdev *src_pdev = get_dibdrv_pdev(src_dev);
-    if (!src_pdev) return (int)kwfex_kdf2_w32_flush();
+    if (!src_pdev) return (int)kwfex_kdf2_w32_flush_if_dst(0u);
     src_va = (uint64_t)(uintptr_t)src_pdev->dib.bits.ptr;
   }
   if (dst && dst->visrect.left < dst->visrect.right && dst->visrect.top < dst->visrect.bottom) {
