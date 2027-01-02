@@ -3305,6 +3305,94 @@ if (kbtMem1WasmPath) {
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     console.log(`PASS [KBT1_MEM1_STRETCH_AND_PREMUL_BENCH] cmds=2stretch+32premulx${SP_ITERS} warm=0r/0w/0pf sha=${spJsSha.slice(0, 12)} js_hosted_ms=${spJm.toFixed(3)}[${Math.min(...spJsS).toFixed(3)}..${Math.max(...spJsS).toFixed(3)}] inline_dtlb_ms=${spDm.toFixed(3)}[${Math.min(...spDtS).toFixed(3)}..${Math.max(...spDtS).toFixed(3)}] minTrialMs=${spMinTrial.toFixed(3)} dtlb_vs_js=${(spJm / Math.max(0.001, spDm)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
 
+    /* Stage AG: SCROLL_SELF overlapping parity (full-width vertical dy=+1/-1/+7 + sub-rect <256B
+     * horizontal/diagonal dx=+1/-1/+3/-3/+4) + inline-DTLB vs JS-hosted bench (minTrialMs >= 3.0 ms). */
+    const refScrollSelf = (buf, dstX, dstY, srcX, srcY, w, h) => {
+      const out = Buffer.from(buf);
+      const dx = dstX - srcX, dy = dstY - srcY;
+      const xLo = Math.max(0, dstX, dx);
+      const yLo = Math.max(0, dstY, dy);
+      const xHi = Math.min(KB_W, dstX + w, KB_W + dx);
+      const yHi = Math.min(KB_H, dstY + h, KB_H + dy);
+      for (let y = yLo; y < yHi; y++) {
+        for (let x = xLo; x < xHi; x++) {
+          out.writeUInt32LE(buf.readUInt32LE(((y - dy) * KB_W + (x - dx)) * 4), (y * KB_W + x) * 4);
+        }
+      }
+      return out;
+    };
+    const scrollCases = [
+      ["v_down1",   0,   1,  0,  0, KB_W, KB_H - 1],
+      ["v_up1",     0,   0,  0,  1, KB_W, KB_H - 1],
+      ["v_down7",   0,   7,  0,  0, KB_W, KB_H - 7],
+      ["h_r1_192B", 17, 32, 16, 32, 48, 64],
+      ["h_l1_192B", 16, 32, 17, 32, 48, 64],
+      ["h_r3_192B", 19, 32, 16, 32, 48, 64],
+      ["h_l3_192B", 16, 32, 19, 32, 48, 64],
+      ["d_r4d4",    20, 36, 16, 32, 48, 64],
+    ];
+    const scr1Req = Buffer.from(buildKbtReq(1, SCAT_CMDS));
+    scr1Req.writeBigUInt64LE(SCAT_DST, 24);
+    scatHost.writeBytes(SCAT_REQ, scr1Req);
+    scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+    for (const [label, dstX, dstY, srcX, srcY, w, h] of scrollCases) {
+      const scCmd = Buffer.alloc(64);
+      scCmd.writeUInt32LE(5, 0); /* KBT1_CMD_SCROLL_SELF */
+      scCmd.writeInt32LE(dstX, 8); scCmd.writeInt32LE(dstY, 12);
+      scCmd.writeUInt32LE(w, 16); scCmd.writeUInt32LE(h, 20);
+      scCmd.writeUInt32LE(srcX, 44); scCmd.writeUInt32LE(srcY, 48);
+      scatHost.writeBytes(SCAT_CMDS, scCmd);
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      scatHost.resetCounters();
+      const expSha = sha256(refScrollSelf(kbtOracleFrame, dstX, dstY, srcX, srcY, w, h));
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+         scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+         scatHost.preflightReads === 0 && scatHost.preflightWrites === 0 &&
+         sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === expSha,
+        `KBT1_MEM1 SCROLL_SELF ${label} exact (0/0/0/0)`);
+    }
+    const scrBatch = Buffer.alloc(scrollCases.length * 64);
+    scrollCases.forEach(([, dstX, dstY, srcX, srcY, w, h], idx) => {
+      const o = idx * 64;
+      scrBatch.writeUInt32LE(5, o + 0);
+      scrBatch.writeInt32LE(dstX, o + 8); scrBatch.writeInt32LE(dstY, o + 12);
+      scrBatch.writeUInt32LE(w, o + 16); scrBatch.writeUInt32LE(h, o + 20);
+      scrBatch.writeUInt32LE(srcX, o + 44); scrBatch.writeUInt32LE(srcY, o + 48);
+    });
+    const scrBReq = Buffer.from(buildKbtReq(scrollCases.length, SCAT_CMDS));
+    scrBReq.writeBigUInt64LE(SCAT_DST, 24);
+    scatHost.writeBytes(SCAT_CMDS, scrBatch);
+    scatHost.writeBytes(SCAT_REQ, scrBReq);
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0, "SCROLL_SELF batch JS-hosted ok");
+    const scrJsSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+    scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0 &&
+       sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === scrJsSha,
+      "SCROLL_SELF batch inline DTLB exact (0/0/0/0)");
+    const SCR_ITERS = 30;
+    const scrJsS = [], scrDtS = [];
+    for (let r = 0; r < 5; r++) {
+      scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+      const t0 = performance.now();
+      for (let k = 0; k < SCR_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      scrJsS.push(performance.now() - t0);
+      scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+      const t1 = performance.now();
+      for (let k = 0; k < SCR_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      scrDtS.push(performance.now() - t1);
+    }
+    const scrJm = median(scrJsS), scrDm = median(scrDtS);
+    const scrMinTrial = Math.min(...scrJsS, ...scrDtS);
+    ok(scrMinTrial >= 3.0, `KBT1_MEM1_SCROLL_SELF_BENCH minTrialMs=${scrMinTrial.toFixed(3)} < 3.0`);
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    console.log(`PASS [KBT1_MEM1_SCROLL_SELF_BENCH] cases=${scrollCases.length}x${SCR_ITERS} warm=0r/0w/0pf sha=${scrJsSha.slice(0, 12)} js_hosted_ms=${scrJm.toFixed(3)}[${Math.min(...scrJsS).toFixed(3)}..${Math.max(...scrJsS).toFixed(3)}] inline_dtlb_ms=${scrDm.toFixed(3)}[${Math.min(...scrDtS).toFixed(3)}..${Math.max(...scrDtS).toFixed(3)}] minTrialMs=${scrMinTrial.toFixed(3)} dtlb_vs_js=${(scrJm / Math.max(0.001, scrDm)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
     /* 64-sprite game2d burst: 2x unrolled v128 TRANSPARENT_BLT (op=8) + BLEND_SRC_ALPHA (op=9)
      * mixing BGRA->BGRA, RGBA->BGRA, ca=255, and ca=192 on scattered 4K PFNs (0r/0w/0pfR/0pfW). */
     const spr64Cmds = Buffer.alloc(64 * 64);
