@@ -731,6 +731,13 @@ int32_t kwfex_mem1_bulk_rect_copy_v1(
   if (row_bytes == d_st && row_bytes == s_st) {
     return bulk_copy_span_unchecked(dst_va, src_va, d_total);
   }
+  /* When strides differ and the 2D bounding intervals overlap, rows can cross
+   * each other so a single top-down/bottom-up order is unsafe; return 1 so the
+   * caller falls back cleanly (e.g. verbatim Wine copy_rect_32). */
+  if (d_st != s_st) {
+    int disjoint = (dst_va + d_total <= src_va) || (src_va + s_total <= dst_va);
+    if (!disjoint) return 1;
+  }
   if (dst_va >= src_va) {
     for (uint32_t i = height; i > 0u; --i) {
       uint32_t y = i - 1u;
@@ -810,8 +817,11 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
                   int32_t st = kwfex_mem1_bulk_rect_copy_v1(
                       dbits + dy + dx, dst, sbits + sy_off + sx_off, sst,
                       (uint32_t)rw, (uint32_t)rh);
-                  *status_out = st;
-                  return st == 0 ? 0 : -1;
+                  if (st != 1) {
+                    *status_out = st;
+                    return st == 0 ? 0 : -1;
+                  }
+                  /* st == 1 (crossing different strides): fall through to Wine copy_rect_32 */
                 }
               }
             }

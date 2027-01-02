@@ -87,6 +87,14 @@ jobs:
               "| Size | Op | `mem0` LLVM (ms) | `mem1` IL1 (ms) | `mem1` IL2 (ms) | Hand IL1 (ms) | Hand IL2 (ms) | Hand pure (ms) | IL1/`hand_IL1` | IL2/`hand_IL2` | LLVM/`pure` |",
               "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
             ];
+            const minT = (d) => {
+              let m = Infinity;
+              for (const op of ["solid_ms", "copy_ms", "blend_ms"]) {
+                const sp = d[op] && d[op].spreads;
+                if (sp) for (const v of Object.values(sp)) if (v && typeof v.min_trial_ms === "number" && v.min_trial_ms < m) m = v.min_trial_ms;
+              }
+              return Number.isFinite(m) ? `${m} ms` : "n/a";
+            };
             for (const [sz, d] of Object.entries(r.benchmarks)) {
               for (const op of ["solid_ms", "copy_ms", "blend_ms"]) {
                 const m = d[op];
@@ -97,6 +105,7 @@ jobs:
                 const lp = m.il2_vs_pure_il2 !== undefined ? `${m.llvm_vs_pure}×/${m.il2_vs_pure_il2}×` : `${m.llvm_vs_pure}×`;
                 lines.push(`| ${sz} | \`${op.replace("_ms", "")}\` | ${m.mem0_llvm} | ${m.mem1_llvm} | ${il2} | ${m.hand_simd} | ${hil2} | ${hpure} | ${m.llvm_vs_hand}× | ${il2r} | ${lp} |`);
               }
+              lines.push(`| ${sz} | _min raw trial_ | ≥${minT(d)} | | | | | | | | |`);
             }
             lines.push("", "| Size | Op | `mem1` IL1 slices (r/w) | `mem1` IL2 slices (r/w) | Hand slices (r/w) |", "|---|---|---:|---:|---:|");
             for (const [sz, d] of Object.entries(r.benchmarks)) {
@@ -120,17 +129,17 @@ jobs:
             }
             if (r.multiBppInlineDtlbBench && r.multiBppInlineDtlbBench.il2) {
               const b1 = r.multiBppInlineDtlbBench.il1, b2 = r.multiBppInlineDtlbBench.il2;
-              lines.push("", "### Multi-bpp / Multi-rect Scattered-4K Inline-DTLB (`0r/0w/0pfR/0pfW`, 7 reps)", "", "| Op | IL1 (ms) | IL2 (ms) |", "|---|---:|---:|");
+              lines.push("", "### Multi-bpp / Multi-rect Scattered-4K Inline-DTLB (`0r/0w/0pfR/0pfW`, 7 reps, per-op from raw trial `>=2.0 ms`)", "", "| Op | IL1 median [min..max] (minTrial) | IL2 median [min..max] (minTrial) |", "|---|---:|---:|");
               for (const k of Object.keys(b2)) {
-                lines.push(`| \`${k.replace("_ms", "")}\` | ${b1[k].median} [${b1[k].min}..${b1[k].max}] | ${b2[k].median} [${b2[k].min}..${b2[k].max}] |`);
+                lines.push(`| \`${k.replace("_ms", "")}\` | ${b1[k].median} [${b1[k].min}..${b1[k].max}] (t≥${b1[k].min_trial_ms}ms) | ${b2[k].median} [${b2[k].min}..${b2[k].max}] (t≥${b2[k].min_trial_ms}ms) |`);
               }
             }
             if (r.subrectBulk2dBench && r.subrectBulk2dBench.il2) {
-              lines.push("", "### Padded-Stride Sub-Rect onto `512×256` (`dst_stride=2048`, scattered-4K, `0r/0w/0pfR/0pfW`)", "", "| Sub-rect | Op | IL1 (ms) | IL2 (ms) |", "|---|---|---:|---:|");
+              lines.push("", "### Padded-Stride Sub-Rect onto `512×256` (`dst_stride=2048`, scattered-4K, `0r/0w/0pfR/0pfW`, per-op from raw trial `>=2.0 ms`)", "", "| Sub-rect | Op | IL1 median [min..max] (minTrial) | IL2 median [min..max] (minTrial) |", "|---|---|---:|---:|");
               for (const sz of Object.keys(r.subrectBulk2dBench.il2)) {
                 const s1 = r.subrectBulk2dBench.il1[sz], s2 = r.subrectBulk2dBench.il2[sz];
                 for (const op of ["solid_ms", "copy_ms", "blend_ms"]) {
-                  lines.push(`| \`${sz}\` | \`${op.replace("_ms", "")}\` | ${s1[op].median} [${s1[op].min}..${s1[op].max}] | ${s2[op].median} [${s2[op].min}..${s2[op].max}] |`);
+                  lines.push(`| \`${sz}\` | \`${op.replace("_ms", "")}\` | ${s1[op].median} [${s1[op].min}..${s1[op].max}] (t≥${s1[op].min_trial_ms}ms) | ${s2[op].median} [${s2[op].min}..${s2[op].max}] (t≥${s2[op].min_trial_ms}ms) |`);
                 }
               }
             }

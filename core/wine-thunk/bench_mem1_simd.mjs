@@ -1704,6 +1704,14 @@ const subrectBench = {};
     assert.equal(sha256(h.readBytes(SR_DST, FB_LEN)), sha256(fbInit), `${armName} subrect solid CODE_FLAG 0 bytes mutated`);
     h.setMode(botPage, 4096, {});
     checks += 2;
+
+    // 5. Crossing-stride overlap guard: d_st != s_st on overlapping intervals must return 1 (safe fallback)
+    assert.equal(ex.kwfex_mem1_bulk_rect_copy_v1(SR_DST + 256n, 512, SR_DST, 256, 32, 8), 1, `${armName} crossing-stride overlap guard`);
+    // Disjoint d_st != s_st still succeeds via Bulk2D with 0/0/0/0 JS calls
+    h.resetStats();
+    assert.equal(ex.kwfex_mem1_bulk_rect_copy_v1(SR_DST, 512, SR_SRC, 256, 32, 8), 0, `${armName} disjoint diff-stride copy`);
+    assertZeroS(h.getStats(), `${armName} disjoint diff-stride copy`);
+    checks++;
   }
   const s2 = subrectBench.il2 || subrectBench.il1;
   console.log(
