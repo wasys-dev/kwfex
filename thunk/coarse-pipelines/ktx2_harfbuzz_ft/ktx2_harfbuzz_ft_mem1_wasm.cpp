@@ -97,10 +97,11 @@ static void *bridge_ft_realloc(FT_Memory mem, long cur_size, long new_size, void
   return kwfex_ft_priv_realloc(block, new_size > 0 ? static_cast<size_t>(new_size) : 0u);
 }
 
-static constexpr uint32_t KTX2_MAX_FACES = 8u;
+static constexpr uint32_t KTX2_MAX_FACES = 64u;
 struct ktx2_face_slot_t {
   uint32_t   used;
   uint32_t   gen;
+  uint64_t   last_use;
   FT_Face    ft_face;
   hb_blob_t *hb_blob;
   hb_face_t *hb_face;
@@ -116,6 +117,7 @@ static FT_Library       g_ft_lib = nullptr;
 static hb_buffer_t     *g_hb_buf = nullptr;
 static ktx2_face_slot_t g_faces[KTX2_MAX_FACES];
 static uint32_t         g_next_gen = 1u;
+static uint64_t         g_face_clock = 0u;
 static uint32_t         g_init_done = 0u;
 
 /* Stage E: Resident 512-slot glyph-bitmap cache (1 MiB pool, 16-slot probe window)
@@ -460,6 +462,7 @@ static ktx2_face_slot_t *resolve_face(uint64_t handle) {
   if (idx == 0u || idx > KTX2_MAX_FACES) return nullptr;
   ktx2_face_slot_t *fs = &g_faces[idx - 1u];
   if (!fs->used || !fs->ft_face || !fs->hb_font || fs->gen != gen) return nullptr;
+  fs->last_use = ++g_face_clock;
   return fs;
 }
 
@@ -976,6 +979,62 @@ extern "C" int32_t ktx2_init(void) {
   return KWFEX_CF_ST_OK;
 }
 
+struct ktx2_font_blob_t {
+  uint8_t *buf;
+  uint32_t size;
+  uint32_t refcount;
+  uint64_t hash;
+};
+
+static ktx2_font_blob_t g_font_blobs[KTX2_MAX_FACES];
+
+static uint64_t ktx2_fnv1a_bytes(const uint8_t *p, uint32_t n) {
+  uint64_t h = 14695981039346656037ull;
+  for (uint32_t i = 0u; i < n; ++i) {
+    h ^= static_cast<uint64_t>(p[i]);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+static void release_font_blob(uint8_t *buf) {
+  if (!buf) return;
+  for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
+    if (g_font_blobs[i].buf == buf) {
+      if (g_font_blobs[i].refcount > 0u) g_font_blobs[i].refcount--;
+      if (g_font_blobs[i].refcount == 0u) {
+        kwfex_ft_priv_free(g_font_blobs[i].buf);
+        zero_bytes(&g_font_blobs[i], sizeof(g_font_blobs[i]));
+      }
+      return;
+    }
+  }
+  kwfex_ft_priv_free(buf);
+}
+
+static uint8_t *dedup_or_register_font_blob(uint8_t *tmp_buf, uint32_t font_size) {
+  const uint64_t h = ktx2_fnv1a_bytes(tmp_buf, font_size);
+  for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
+    if (g_font_blobs[i].buf && g_font_blobs[i].refcount > 0u &&
+        g_font_blobs[i].size == font_size && g_font_blobs[i].hash == h &&
+        bytes_equal(g_font_blobs[i].buf, tmp_buf, font_size)) {
+      kwfex_ft_priv_free(tmp_buf);
+      g_font_blobs[i].refcount++;
+      return g_font_blobs[i].buf;
+    }
+  }
+  for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
+    if (g_font_blobs[i].buf == nullptr) {
+      g_font_blobs[i].buf = tmp_buf;
+      g_font_blobs[i].size = font_size;
+      g_font_blobs[i].refcount = 1u;
+      g_font_blobs[i].hash = h;
+      return tmp_buf;
+    }
+  }
+  return tmp_buf;
+}
+
 static void free_face_slot_internal(uint32_t slot) {
   ktx2_face_slot_t *fs = &g_faces[slot];
   if (!fs->used) return;
@@ -985,8 +1044,21 @@ static void free_face_slot_internal(uint32_t slot) {
   if (fs->hb_face) hb_face_destroy(fs->hb_face);
   if (fs->hb_blob) hb_blob_destroy(fs->hb_blob);
   if (fs->ft_face) FT_Done_Face(fs->ft_face);
-  if (fs->font_buf) kwfex_ft_priv_free(fs->font_buf);
+  if (fs->font_buf) release_font_blob(fs->font_buf);
   zero_bytes(fs, sizeof(*fs));
+}
+
+static int32_t find_lru_face_except(uint32_t skip_slot) {
+  int32_t best = -1;
+  uint64_t best_use = 0xffffffffffffffffull;
+  for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
+    if (i == skip_slot || !g_faces[i].used) continue;
+    if (g_faces[i].last_use < best_use) {
+      best_use = g_faces[i].last_use;
+      best = static_cast<int32_t>(i);
+    }
+  }
+  return best;
 }
 
 static int32_t load_font_into_slot(uint32_t slot, uint64_t font_va, uint32_t font_size, uint64_t out_handle_va) {
@@ -996,17 +1068,25 @@ static int32_t load_font_into_slot(uint32_t slot, uint64_t font_va, uint32_t fon
   if ((rc = dtlb_pf_read(font_va, font_size)) != 0) return rc;
   if ((rc = dtlb_pf_write(out_handle_va, 8u)) != 0) return rc;
 
-  uint8_t *buf = static_cast<uint8_t *>(kwfex_ft_priv_alloc(font_size));
-  if (!buf) return -KWFEX_CF_ST_OVERFLOW;
-  if ((rc = g_read_all(font_va, buf, font_size)) != 0) {
-    kwfex_ft_priv_free(buf);
+  if (g_faces[slot].used) free_face_slot_internal(slot);
+
+  uint8_t *tmp_buf = static_cast<uint8_t *>(kwfex_ft_priv_alloc(font_size));
+  while (!tmp_buf) {
+    const int32_t vic = find_lru_face_except(slot);
+    if (vic < 0) return -KWFEX_CF_ST_OVERFLOW;
+    free_face_slot_internal(static_cast<uint32_t>(vic));
+    tmp_buf = static_cast<uint8_t *>(kwfex_ft_priv_alloc(font_size));
+  }
+  if ((rc = g_read_all(font_va, tmp_buf, font_size)) != 0) {
+    kwfex_ft_priv_free(tmp_buf);
     return rc;
   }
+  uint8_t *buf = dedup_or_register_font_blob(tmp_buf, font_size);
 
   FT_Face ft_face = nullptr;
   const FT_Error ferr = FT_New_Memory_Face(g_ft_lib, buf, static_cast<FT_Long>(font_size), 0, &ft_face);
   if (ferr != 0 || !ft_face) {
-    kwfex_ft_priv_free(buf);
+    release_font_blob(buf);
     return -30 - static_cast<int32_t>(ferr);
   }
 
@@ -1020,16 +1100,15 @@ static int32_t load_font_into_slot(uint32_t slot, uint64_t font_va, uint32_t fon
     if (hface) hb_face_destroy(hface);
     if (blob) hb_blob_destroy(blob);
     FT_Done_Face(ft_face);
-    kwfex_ft_priv_free(buf);
+    release_font_blob(buf);
     return -35;
   }
-
-  if (g_faces[slot].used) free_face_slot_internal(slot);
 
   const uint32_t gen = g_next_gen++;
   if (g_next_gen == 0u) g_next_gen = 1u;
   g_faces[slot].used = 1u;
   g_faces[slot].gen = gen;
+  g_faces[slot].last_use = ++g_face_clock;
   g_faces[slot].ft_face = ft_face;
   g_faces[slot].hb_blob = blob;
   g_faces[slot].hb_face = hface;
@@ -1062,7 +1141,14 @@ extern "C" int32_t ktx2_load_font_mem(uint64_t font_va, uint32_t font_size, uint
   for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
     if (!g_faces[i].used) { slot = i; break; }
   }
-  if (slot == KTX2_MAX_FACES) return -KWFEX_CF_ST_OVERFLOW;
+  if (slot == KTX2_MAX_FACES) {
+    /* Resident table full -> evict LRU slot cleanly instead of returning -3! */
+    slot = 0u;
+    for (uint32_t i = 1u; i < KTX2_MAX_FACES; ++i) {
+      if (g_faces[i].last_use < g_faces[slot].last_use) slot = i;
+    }
+    free_face_slot_internal(slot);
+  }
   return load_font_into_slot(slot, font_va, font_size, out_handle_va);
 }
 

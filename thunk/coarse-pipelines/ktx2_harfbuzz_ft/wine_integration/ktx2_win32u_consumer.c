@@ -33,6 +33,7 @@ static int g_ktx2_w32_env_state = -1; /* -1=uninit, 0=off, 1=on */
 static int g_ktx2_w32_log_stats_state = -1; /* -1=uninit, 0=off, 1=on */
 static long g_ktx2_w32_proc_pid = 0;
 static kwfex_ktx2_w32_counters_t g_proc_cnt;
+static uint64_t g_proc_live_handles[64];
 static __thread kwfex_ktx2_w32_counters_t g_tls_cnt;
 
 static inline long ktx2_w32_cur_pid(void);
@@ -42,6 +43,30 @@ static inline void ktx2_w32_sync_proc_pid(void) {
   if (__builtin_expect(__atomic_load_n(&g_ktx2_w32_proc_pid, __ATOMIC_RELAXED) == pid, 1)) return;
   __atomic_store_n(&g_ktx2_w32_proc_pid, pid, __ATOMIC_RELAXED);
   memset(&g_proc_cnt, 0, sizeof(g_proc_cnt));
+  memset(g_proc_live_handles, 0, sizeof(g_proc_live_handles));
+}
+
+static inline void ktx2_w32_track_handle_add(uint64_t h) {
+  if (!h) return;
+  ktx2_w32_sync_proc_pid();
+  for (uint32_t i = 0u; i < 64u; ++i) {
+    uint64_t exp = 0u;
+    if (__atomic_compare_exchange_n(&g_proc_live_handles[i], &exp, h, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      return;
+    }
+  }
+}
+
+static inline void ktx2_w32_track_handle_remove(uint64_t h) {
+  if (!h) return;
+  ktx2_w32_sync_proc_pid();
+  for (uint32_t i = 0u; i < 64u; ++i) {
+    if (__atomic_load_n(&g_proc_live_handles[i], __ATOMIC_RELAXED) == h) {
+      uint64_t exp = h;
+      __atomic_compare_exchange_n(&g_proc_live_handles[i], &exp, 0u, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+      return;
+    }
+  }
 }
 
 #define KTX2_CNT_ADD(field, delta) do { \
@@ -282,11 +307,25 @@ void kwfex_ktx2_w32_dump_stats(void) {
   }
 }
 
+static void ktx2_w32_release_proc_handles(void) {
+  const long pid = ktx2_w32_cur_pid();
+  if (__atomic_load_n(&g_ktx2_w32_proc_pid, __ATOMIC_RELAXED) != pid) return;
+  for (uint32_t i = 0u; i < 64u; ++i) {
+    uint64_t h = __atomic_exchange_n(&g_proc_live_handles[i], 0u, __ATOMIC_RELAXED);
+    if (h != 0u) {
+      ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, h, 0u);
+    }
+  }
+}
+
 static void ktx2_w32_exit_dump_stats(void) {
   const long pid = ktx2_w32_cur_pid();
   if (__atomic_load_n(&g_ktx2_w32_log_stats_pid, __ATOMIC_RELAXED) != pid) return;
   if (__atomic_exchange_n(&g_ktx2_w32_dumped_pid, pid, __ATOMIC_RELAXED) == pid) return;
-  kwfex_ktx2_w32_dump_stats();
+  if (ktx2_w32_log_stats_enabled()) {
+    kwfex_ktx2_w32_dump_stats();
+  }
+  ktx2_w32_release_proc_handles();
 }
 
 #if defined(__GNUC__)
@@ -297,7 +336,7 @@ static void ktx2_w32_dtor_dump_stats(void) {
 #endif
 
 static inline void ktx2_w32_maybe_register_log_stats(void) {
-  if (ktx2_w32_log_stats_enabled() && !g_ktx2_w32_log_stats_reg) {
+  if (!g_ktx2_w32_log_stats_reg) {
     __atomic_store_n(&g_ktx2_w32_log_stats_pid, ktx2_w32_cur_pid(), __ATOMIC_RELAXED);
     g_ktx2_w32_log_stats_reg = 1;
     atexit(ktx2_w32_exit_dump_stats);
@@ -355,6 +394,7 @@ void kwfex_ktx2_w32_evict_font_mem(const void *font_mem) {
   for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
     if (g_tls_faces[i].handle != 0u && g_tls_faces[i].font_mem == font_mem) {
       ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[i].handle, 0u);
+      ktx2_w32_track_handle_remove(g_tls_faces[i].handle);
       KTX2_CNT_INC(face_evictions);
       memset(&g_tls_faces[i], 0, sizeof(g_tls_faces[i]));
     }
@@ -379,6 +419,7 @@ int32_t kwfex_ktx2_w32_acquire_face(
       }
       /* Same VA reused with different font size/content -> evict stale handle first! */
       ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[i].handle, 0u);
+      ktx2_w32_track_handle_remove(g_tls_faces[i].handle);
       KTX2_CNT_INC(face_evictions);
       memset(&g_tls_faces[i], 0, sizeof(g_tls_faces[i]));
     }
@@ -392,6 +433,7 @@ int32_t kwfex_ktx2_w32_acquire_face(
     KTX2_CNT_INC(fallbacks);
     return rc != 0 ? rc : -KWFEX_CF_ST_PROT;
   }
+  ktx2_w32_track_handle_add(h);
   uint32_t slot = KTX2_W32_MAX_FACES;
   for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
     if (g_tls_faces[i].handle == 0u) { slot = i; break; }
@@ -403,6 +445,7 @@ int32_t kwfex_ktx2_w32_acquire_face(
       if (g_tls_faces[i].last_use < g_tls_faces[slot].last_use) slot = i;
     }
     ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[slot].handle, 0u);
+    ktx2_w32_track_handle_remove(g_tls_faces[slot].handle);
     KTX2_CNT_INC(face_evictions);
   }
   g_tls_faces[slot].font_mem = font_mem;
@@ -420,6 +463,7 @@ void kwfex_ktx2_w32_release_all_faces(void) {
   for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
     if (g_tls_faces[i].handle != 0u) {
       ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[i].handle, 0u);
+      ktx2_w32_track_handle_remove(g_tls_faces[i].handle);
       memset(&g_tls_faces[i], 0, sizeof(g_tls_faces[i]));
     }
   }

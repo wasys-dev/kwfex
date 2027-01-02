@@ -124,7 +124,7 @@ jobs:
 
           # --- 2. Freestanding wasm64 LP64 FreeType 2.13.3 + HarfBuzz 10.1.0 + mem1 ---
           FT_W64_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DFT2_BUILD_LIBRARY -I "$FT_CFG" -I "$FT_ROOT/include")
-          clang "${FT_W64_FLAGS[@]}" -Wall -Wextra -Werror -c "$FT_CFG/ft_freestanding_libc.c" -o out/ktx2_w64/ft_libc.o
+          clang "${FT_W64_FLAGS[@]}" -DKWFEX_FT_GROW_PAGES_MAX=1024u -Wall -Wextra -Werror -c "$FT_CFG/ft_freestanding_libc.c" -o out/ktx2_w64/ft_libc.o
           for src in src/base/ftinit.c src/base/ftbase.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c src/raster/raster.c; do
             clang "${FT_W64_FLAGS[@]}" -Wno-unused-function -Wno-unused-parameter -c "$FT_ROOT/$src" -o "out/ktx2_w64/ft_$(basename "$src" .c).o"
           done
