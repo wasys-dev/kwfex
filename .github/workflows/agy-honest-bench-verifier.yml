@@ -73,15 +73,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53301738197'
-          name: proton11-consumer-smoke-2d9f68ce5beddd21bf0e4148cb9c6dfeb891fa14
+          run-id: '53305483066'
+          name: proton11-consumer-smoke-410f66fc5fc7ef8f7093538fbdb44a7ddf2dc4bf
           path: inputs/pr130_smoke
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53300623066'
-          name: kwfex-coarse-pipelines-5fd0de6fb168c1ee2b85338e8aab8d92e9b85b73
+          run-id: '53305954213'
+          name: kwfex-coarse-pipelines-f44f7a05328b3e089fd35b8f759a930ee0eb58f4
           path: inputs/pr122
 
       - uses: actions/download-artifact@v4
@@ -94,15 +94,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53305006148'
-          name: kwfex-inline-dtlb-mem1-63cf3610f1a436dea9e932ae11273fff9392f1ea
+          run-id: '53306411039'
+          name: kwfex-inline-dtlb-mem1-d9f4f45f07d81289b3885fa604c56fbd5033a2f3
           path: inputs/pr126
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53305068645'
-          name: kwfex-ktx2-mem1-ad897e0e6d9fec225e217826afc0aadd62f408c4
+          run-id: '53306393371'
+          name: kwfex-ktx2-mem1-f70ade5601c7047123ef81c91906ea7b34f36830
           path: inputs/pr127
 
       - uses: actions/download-artifact@v4
@@ -146,7 +146,7 @@ jobs:
             --smoke-dir inputs/pr130_smoke \
             --baseline-dir inputs/pr130 \
             --alt-baseline-dir inputs/pr129 \
-            --label "#130 53301738197 artifact 18466099962 (GE-Proton11-20 KTX2+KDF2 smoke v3)" \
+            --label "#130 53305483066 artifact 18467804793 (GE-Proton11-20 KTX2+KDF2 smoke v4)" \
             | tee -a "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           node tools/truth-audit/audit_consumer_smoke.mjs \
