@@ -3439,6 +3439,71 @@ if (kbtMem1WasmPath) {
         `KBT1_MEM1 wine glyph oracle SHA mismatch sc=${wgScSha.slice(0, 12)} sm=${wgSmSha.slice(0, 12)} wine=${wgRefSha.slice(0, 12)}`);
       scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
       console.log(`PASS [KBT1_MEM1_WINE_GLYPH_ORACLE_PARITY] wine=db11d0fe aa16=exact lcd_zero_a=exact warm=0r/0w/0pf sha=${wgSmSha.slice(0, 12)} mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+      /* Stage L: Nuklear-style 256-cmd interleaved zero-barrier UI batch:
+       * [SOLID_RECT, GLYPH_WINE_AA16 (11|2), BLIT_OPAQUE, SOLID_RECT, GLYPH_WINE_AA16] */
+      const ui256Cmds = Buffer.alloc(256 * 64);
+      for (let i = 0; i < 256; i++) {
+        const o = i * 64;
+        const dx = (i * 15) % (KB_W - 64);
+        const dy = (i * 9) % (KB_H - 32);
+        const slot = i % 5;
+        if (slot === 0 || slot === 3) {
+          ui256Cmds.writeUInt32LE(1, o + 0); /* SOLID_RECT */
+          ui256Cmds.writeInt32LE(dx, o + 8); ui256Cmds.writeInt32LE(dy, o + 12);
+          ui256Cmds.writeUInt32LE(64, o + 16); ui256Cmds.writeUInt32LE(20, o + 20);
+          ui256Cmds.writeUInt32LE(slot === 0 ? 0xff223344 : 0xff182838, o + 24);
+        } else if (slot === 1 || slot === 4) {
+          ui256Cmds.writeUInt32LE(11, o + 0); ui256Cmds.writeUInt32LE(2, o + 4); /* WINE_AA16 */
+          ui256Cmds.writeInt32LE(dx, o + 8); ui256Cmds.writeInt32LE(dy, o + 12);
+          ui256Cmds.writeUInt32LE(GL_W, o + 16); ui256Cmds.writeUInt32LE(GL_H, o + 20);
+          ui256Cmds.writeUInt32LE(0xd8ffeeaa, o + 24); ui256Cmds.writeUInt32LE(0, o + 28);
+          ui256Cmds.writeBigUInt64LE(GL_A8_VA, o + 32); ui256Cmds.writeUInt32LE(GL_W, o + 40);
+          ui256Cmds.writeUInt32LE(GL_W, o + 56); ui256Cmds.writeUInt32LE(GL_H, o + 60);
+        } else {
+          ui256Cmds.writeUInt32LE(2, o + 0); /* BLIT_OPAQUE */
+          ui256Cmds.writeInt32LE(dx, o + 8); ui256Cmds.writeInt32LE(dy, o + 12);
+          ui256Cmds.writeUInt32LE(64, o + 16); ui256Cmds.writeUInt32LE(20, o + 20);
+          ui256Cmds.writeUInt32LE(0, o + 28);
+          ui256Cmds.writeBigUInt64LE(SCAT_SPR + BigInt((i % N_SCAT_SPR) * SCAT_SPR_BYTES), o + 32);
+          ui256Cmds.writeUInt32LE(SCAT_SPR_STRIDE, o + 40);
+          ui256Cmds.writeUInt32LE(SCAT_SPR_W, o + 56); ui256Cmds.writeUInt32LE(SCAT_SPR_H, o + 60);
+        }
+      }
+      const uiReq = Buffer.from(buildKbtReq(256, SCAT_CMDS));
+      uiReq.writeBigUInt64LE(SCAT_DST, 24);
+      scatHost.writeBytes(SCAT_CMDS, ui256Cmds);
+      scatHost.writeBytes(SCAT_REQ, uiReq);
+      scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      scatHost.resetCounters();
+      ok(scatApi.kbt1_exec_batch_mem1_scalar(SCAT_REQ) === 0 &&
+         scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+         scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+        "KBT1_MEM1 ui256 aa16 scalar 0/0/0/0 ok");
+      const uiScSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      scatHost.resetCounters();
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+         scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+         scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+        "KBT1_MEM1 ui256 aa16 simd 0/0/0/0 ok");
+      const uiSmSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+      ok(uiSmSha === uiScSha, `KBT1_MEM1 ui256 aa16 SHA mismatch ${uiSmSha.slice(0, 12)} != ${uiScSha.slice(0, 12)}`);
+      const UI_ITERS = 16;
+      const uiScS = [], uiSmS = [];
+      for (let r = 0; r < 5; r++) {
+        const t0 = performance.now();
+        for (let k = 0; k < UI_ITERS; k++) scatApi.kbt1_exec_batch_mem1_scalar(SCAT_REQ);
+        uiScS.push(performance.now() - t0);
+        const t1 = performance.now();
+        for (let k = 0; k < UI_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+        uiSmS.push(performance.now() - t1);
+      }
+      const uiScM = median(uiScS), uiSmM = median(uiSmS);
+      const uiMinTrial = Math.min(...uiScS, ...uiSmS);
+      scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+      console.log(`PASS [KBT1_MEM1_NUKLEAR_UI256_AA16] cmds=256x${UI_ITERS} warm=0r/0w/0pf sha=${uiSmSha.slice(0, 12)} scalar_ms=${uiScM.toFixed(3)}[${Math.min(...uiScS).toFixed(3)}..${Math.max(...uiScS).toFixed(3)}] simd_ms=${uiSmM.toFixed(3)}[${Math.min(...uiSmS).toFixed(3)}..${Math.max(...uiSmS).toFixed(3)}] minTrialMs=${uiMinTrial.toFixed(3)} simd_vs_scalar=${(uiScM / Math.max(0.001, uiSmM)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
     }
   }
 
