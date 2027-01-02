@@ -36,7 +36,7 @@
 
 #define KAD1_MEM1_SPLIT_SLICE  (-99)
 #define KAD1_MAX_SLICE_BYTES   65536u
-#define KAD1_DST_WIN_SLOTS     32u
+#define KAD1_DST_WIN_SLOTS     1024u /* 4 MiB zero-conflict VPN map for scattered 4 KiB PFNs */
 
 extern "C" {
   void *kwfex_z_priv_alloc(void *opaque, unsigned int items, unsigned int size);
@@ -110,11 +110,11 @@ struct slice_win_t {
   uint64_t va0;
   uint64_t va1;
   uint64_t off;
+  uint32_t epoch;
 };
-static slice_win_t g_dst_last;
+static uint32_t g_dst_epoch = 0u;
+static slice_win_t g_dst_mru[2];
 static slice_win_t g_dst_win[KAD1_DST_WIN_SLOTS];
-static uint32_t g_dst_win_cnt = 0u;
-static uint32_t g_dst_win_next = 0u;
 static uint64_t g_dst_base_va = 0u;
 
 static inline int ranges_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen) {
@@ -156,56 +156,80 @@ static int32_t g_write_all(uint64_t va, const void *src, uint32_t len) {
 }
 
 static inline void reset_dst_win(uint64_t dib_va) {
-  g_dst_last.va0 = 1u; g_dst_last.va1 = 0u; g_dst_last.off = 0u;
-  g_dst_win_cnt = 0u; g_dst_win_next = 0u; g_dst_base_va = dib_va;
+  g_dst_epoch++;
+  if (g_dst_epoch == 0u) {
+    g_dst_epoch = 1u;
+    for (uint32_t i = 0u; i < KAD1_DST_WIN_SLOTS; ++i) g_dst_win[i].epoch = 0u;
+  }
+  g_dst_mru[0].epoch = 0u;
+  g_dst_mru[1].epoch = 0u;
+  g_dst_base_va = dib_va;
 }
 
 static inline int win_hit(const slice_win_t *w, uint64_t va, uint32_t bytes, uint64_t *out_off) {
-  if (va >= w->va0 && va < w->va1 && static_cast<uint64_t>(bytes) <= (w->va1 - va)) {
+  if (w->epoch == g_dst_epoch && va >= w->va0 && va < w->va1 && static_cast<uint64_t>(bytes) <= (w->va1 - va)) {
     *out_off = w->off + (va - w->va0);
     return 1;
   }
   return 0;
 }
 
+static inline void dst_mru_promote(const slice_win_t *w) {
+  if (g_dst_mru[0].epoch != g_dst_epoch || g_dst_mru[0].va0 != w->va0) {
+    g_dst_mru[1] = g_dst_mru[0];
+    g_dst_mru[0] = *w;
+  }
+}
+
+static inline void dst_win_insert_span(uint64_t va0, uint64_t va1, uint64_t off) {
+  const slice_win_t w = { va0, va1, off, g_dst_epoch };
+  const uint64_t p_first = va0 & ~4095ull;
+  const uint64_t p_last = (va1 - 1ull) & ~4095ull;
+  for (uint64_t p = p_first; ; p += 4096ull) {
+    g_dst_win[static_cast<uint32_t>(p >> 12u) & (KAD1_DST_WIN_SLOTS - 1u)] = w;
+    if (p == p_last) break;
+  }
+  dst_mru_promote(&w);
+}
+
 static inline int32_t dst_span_slice(uint64_t va, uint32_t bytes, uint64_t dib_end, uint64_t *out_off) {
-  if (win_hit(&g_dst_last, va, bytes, out_off)) return KWFEX_CF_ST_OK;
-  for (uint32_t s = 0u; s < g_dst_win_cnt; ++s) {
-    if (win_hit(&g_dst_win[s], va, bytes, out_off)) {
-      g_dst_last = g_dst_win[s];
-      return KWFEX_CF_ST_OK;
-    }
+  if (win_hit(&g_dst_mru[0], va, bytes, out_off)) return KWFEX_CF_ST_OK;
+  if (win_hit(&g_dst_mru[1], va, bytes, out_off)) {
+    const slice_win_t tmp = g_dst_mru[1];
+    g_dst_mru[1] = g_dst_mru[0];
+    g_dst_mru[0] = tmp;
+    return KWFEX_CF_ST_OK;
   }
-  const uint64_t q_va = g_dst_base_va + ((va - g_dst_base_va) & ~0xffffull);
-  const uint64_t q_rem = dib_end - q_va;
-  const int32_t q_req = static_cast<int32_t>(q_rem > KAD1_MAX_SLICE_BYTES ? KAD1_MAX_SLICE_BYTES : q_rem);
-  uint64_t q_off = 0u;
-  const int32_t qn = kwfex_cf_page_slice_write_span(q_va, q_req, &q_off);
-  if (qn < 0) return qn;
-  if (qn > 0) {
-    const uint64_t q_end = q_va + static_cast<uint64_t>(static_cast<uint32_t>(qn));
-    if (va >= q_va && va < q_end && static_cast<uint64_t>(bytes) <= (q_end - va)) {
-      const uint32_t slot = g_dst_win_next & (KAD1_DST_WIN_SLOTS - 1u);
-      g_dst_win_next = slot + 1u;
-      if (g_dst_win_cnt < KAD1_DST_WIN_SLOTS) g_dst_win_cnt++;
-      g_dst_win[slot].va0 = q_va; g_dst_win[slot].va1 = q_end; g_dst_win[slot].off = q_off;
-      g_dst_last = g_dst_win[slot];
-      *out_off = q_off + (va - q_va);
-      return KWFEX_CF_ST_OK;
-    }
+  const uint32_t slot = static_cast<uint32_t>(va >> 12u) & (KAD1_DST_WIN_SLOTS - 1u);
+  if (win_hit(&g_dst_win[slot], va, bytes, out_off)) {
+    dst_mru_promote(&g_dst_win[slot]);
+    return KWFEX_CF_ST_OK;
   }
-  const uint64_t rem = dib_end - va;
+  /* Align miss down ONLY to current 4 KiB page (clamped >= g_dst_base_va):
+   * 1 host call per scattered 4 KiB PFN, or 1 call per contiguous 64 KiB run! */
+  uint64_t page_va = va & ~4095ull;
+  if (page_va < g_dst_base_va) page_va = g_dst_base_va;
+  const uint64_t rem = dib_end - page_va;
   const int32_t req = static_cast<int32_t>(rem > KAD1_MAX_SLICE_BYTES ? KAD1_MAX_SLICE_BYTES : rem);
   uint64_t off = 0u;
-  const int32_t n = kwfex_cf_page_slice_write_span(va, req, &off);
+  const int32_t n = kwfex_cf_page_slice_write_span(page_va, req, &off);
   if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
-  if (static_cast<uint32_t>(n) >= bytes) {
-    const uint32_t slot = g_dst_win_next & (KAD1_DST_WIN_SLOTS - 1u);
-    g_dst_win_next = slot + 1u;
-    if (g_dst_win_cnt < KAD1_DST_WIN_SLOTS) g_dst_win_cnt++;
-    g_dst_win[slot].va0 = va; g_dst_win[slot].va1 = va + static_cast<uint64_t>(static_cast<uint32_t>(n));
-    g_dst_win[slot].off = off;
-    g_dst_last = g_dst_win[slot];
+  const uint64_t q_end = page_va + static_cast<uint64_t>(static_cast<uint32_t>(n));
+  if (va >= page_va && va < q_end) {
+    dst_win_insert_span(page_va, q_end, off);
+    if (static_cast<uint64_t>(bytes) <= (q_end - va)) {
+      *out_off = off + (va - page_va);
+      return KWFEX_CF_ST_OK;
+    }
+    return KAD1_MEM1_SPLIT_SLICE;
+  }
+  if (page_va == va) return KAD1_MEM1_SPLIT_SLICE;
+  const uint64_t rrem = dib_end - va;
+  const int32_t rreq = static_cast<int32_t>(rrem > KAD1_MAX_SLICE_BYTES ? KAD1_MAX_SLICE_BYTES : rrem);
+  const int32_t rn = kwfex_cf_page_slice_write_span(va, rreq, &off);
+  if (rn <= 0) return rn < 0 ? rn : -KWFEX_CF_ST_UNMAPPED;
+  if (static_cast<uint32_t>(rn) >= bytes) {
+    dst_win_insert_span(va, va + static_cast<uint64_t>(static_cast<uint32_t>(rn)), off);
     *out_off = off;
     return KWFEX_CF_ST_OK;
   }

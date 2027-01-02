@@ -626,11 +626,22 @@ if (ktxMem1WasmPath) {
       `KTX1_MEM1 KTB1 line #${i} SHA-256 exact match`);
   }
 
-  /* Fragmented 4 KiB PFN stress test (reverse physical page order on DIB!) */
-  const xfMem = new WebAssembly.Memory({ address: "i64", initial: 128n });
-  const xfHost = new MockHost64(8 * 1024 * 1024);
+  /* Fragmented 4 KiB PFN stress test (reverse physical page order on DIB + 20-line KTB1!) */
+  const xfMem = new WebAssembly.Memory({ address: "i64", initial: 192n }); /* 12 MiB */
+  const xfHost = new MockHost64(12 * 1024 * 1024);
   xfHost.back = new Uint8Array(xfMem.buffer);
   const xfBase = xfHost.imports();
+  let xfDstBase = VA_DIB, xfDstEnd = VA_DIB + BigInt(dibBytes), xfDstWriteSlices = 0;
+  const xfTrackedWritePages = new Set();
+  const xfOrigPsw = xfBase.kwfex_guestva_raw.page_slice_write_span;
+  xfBase.kwfex_guestva_raw.page_slice_write_span = (va, maxB, outOffPtr) => {
+    const pva = BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK;
+    if (pva >= xfDstBase && pva < xfDstEnd) {
+      xfDstWriteSlices++;
+      xfTrackedWritePages.add(pva);
+    }
+    return xfOrigPsw(va, maxB, outOffPtr);
+  };
   const xfInst = new WebAssembly.Instance(xmMod, {
     kwfex_guest_mem: { memory: xfMem },
     kwfex_guestva_raw: xfBase.kwfex_guestva_raw,
@@ -651,13 +662,51 @@ if (ktxMem1WasmPath) {
   const xfFaceH = Buffer.from(xfHost.readBytes(VA_OUT, 8)).readBigUInt64LE(0);
   const xfReq = buildKtxReq(n64, 0); xfReq.writeBigUInt64LE(xfFaceH, 16);
   xfHost.writeBytes(VA_REQ, xfReq);
+  xfTrackedWritePages.clear(); xfDstWriteSlices = 0;
+  xfHost.resetCounters();
   ok(xf.ktx1_render_text_run(VA_REQ) === 0, "KTX1_MEM1 frag4k gray ok");
+  const xfGrayWriteSlices = xfDstWriteSlices;
+  const xfGrayDistinct = Math.max(1, xfTrackedWritePages.size);
+  ok(xfGrayWriteSlices <= Math.ceil(xfGrayDistinct * 1.15),
+    `KTX1_MEM1 frag4k gray dstWriteSlices=${xfGrayWriteSlices} <= 1.15x*${xfGrayDistinct}`);
   ok(sha256(xfHost.readBytes(VA_DIB, dibBytes)) === ktxOracleSha, "KTX1_MEM1 frag4k gray SHA-256 exact");
   const xfReqLcd = buildKtxReq(n64, 1); xfReqLcd.writeBigUInt64LE(xfFaceH, 16);
   xfHost.writeBytes(VA_DIB, bgBuf);
   xfHost.writeBytes(VA_REQ, xfReqLcd);
+  xfTrackedWritePages.clear(); xfDstWriteSlices = 0;
+  xfHost.resetCounters();
   ok(xf.ktx1_render_text_run(VA_REQ) === 0, "KTX1_MEM1 frag4k LCD ok");
+  const xfLcdWriteSlices = xfDstWriteSlices;
+  const xfLcdDistinct = Math.max(1, xfTrackedWritePages.size);
+  ok(xfLcdWriteSlices <= Math.ceil(xfLcdDistinct * 1.15),
+    `KTX1_MEM1 frag4k LCD dstWriteSlices=${xfLcdWriteSlices} <= 1.15x*${xfLcdDistinct}`);
   ok(sha256(xfHost.readBytes(VA_DIB, dibBytes)) === ktxOracleLcdSha, "KTX1_MEM1 frag4k LCD SHA-256 exact");
+
+  /* Multi-line KTB1 batch on reverse-order scattered 4 KiB dst PFNs */
+  xfHost.mapRange(VA_KTB_REQ, 4096);
+  xfHost.mapRange(VA_KTB_RUNS, N_KTB * 96);
+  const nKtbTotalPages = Math.ceil((N_KTB * dibBytes) / 4096);
+  for (let p = nKtbTotalPages - 1; p >= 0; p--) xfHost.mapRange(VA_KTB_DIBS + BigInt(p * 4096), 4096);
+  const xfKtbRuns = Buffer.from(ktbRunsBuf);
+  for (let i = 0; i < N_KTB; i++) {
+    xfKtbRuns.writeBigUInt64LE(xfFaceH, i * 96 + 16);
+    xfHost.writeBytes(VA_KTB_DIBS + BigInt(i * dibBytes), bgBuf);
+  }
+  xfHost.writeBytes(VA_KTB_RUNS, xfKtbRuns);
+  xfHost.writeBytes(VA_KTB_REQ, ktbBatchReq);
+  xfDstBase = VA_KTB_DIBS; xfDstEnd = VA_KTB_DIBS + BigInt(N_KTB * dibBytes);
+  xfTrackedWritePages.clear(); xfDstWriteSlices = 0;
+  xfHost.resetCounters();
+  ok(xf.ktx1_render_runs_batch_v1(VA_KTB_REQ) === 0, "KTX1_MEM1 frag4k KTB1 20-line batch ok");
+  const xfKtbWriteSlices = xfDstWriteSlices;
+  const xfKtbDistinct = Math.max(1, xfTrackedWritePages.size);
+  ok(xfKtbWriteSlices <= Math.ceil(xfKtbDistinct * 1.15),
+    `KTX1_MEM1 frag4k KTB1 dstWriteSlices=${xfKtbWriteSlices} <= 1.15x*${xfKtbDistinct}`);
+  for (let i = 0; i < N_KTB; i++) {
+    ok(sha256(xfHost.readBytes(VA_KTB_DIBS + BigInt(i * dibBytes), dibBytes)) === ktbExpectedShas[i],
+      `KTX1_MEM1 frag4k KTB1 line #${i} SHA-256 exact`);
+  }
+  console.log(`PASS [KTX1_MEM1_SCATTERED_4K_PFN] gray=${xfGrayWriteSlices}/${xfGrayDistinct}w lcd=${xfLcdWriteSlices}/${xfLcdDistinct}w ktb20=${xfKtbWriteSlices}/${xfKtbDistinct}w (${(xfKtbWriteSlices / xfKtbDistinct).toFixed(3)}x) parity=exact liveLinuxIntegration=false`);
 
   ok(xm.ktx1_done_face(xmFaceH) === 0, "KTX1_MEM1 done_face ok");
   ok(xm.ktx1_render_text_run(VA_REQ) === -2, "KTX1_MEM1 post-free UAF rejected -2");
@@ -1046,6 +1095,17 @@ if (kadMem1WasmPath) {
   const afHost = new MockHost64(8 * 1024 * 1024);
   afHost.back = new Uint8Array(afMem.buffer);
   const afBase = afHost.imports();
+  let afDstWriteSlices = 0;
+  const afTrackedWritePages = new Set();
+  const afOrigPsw = afBase.kwfex_guestva_raw.page_slice_write_span;
+  afBase.kwfex_guestva_raw.page_slice_write_span = (va, maxB, outOffPtr) => {
+    const pva = BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK;
+    if (pva >= KA_DIB && pva < KA_DIB + BigInt(K_DIB_BYTES)) {
+      afDstWriteSlices++;
+      afTrackedWritePages.add(pva);
+    }
+    return afOrigPsw(va, maxB, outOffPtr);
+  };
   const afInst = new WebAssembly.Instance(amMod, {
     kwfex_guest_mem: { memory: afMem },
     kwfex_guestva_raw: afBase.kwfex_guestva_raw,
@@ -1058,14 +1118,27 @@ if (kadMem1WasmPath) {
   afHost.writeBytes(KA_SRC, pngBytes);
   afHost.writeBytes(KA_DIB, kadBg);
   afHost.writeBytes(KA_REQ, buildKadReq({ flags: 0, srcVa: KA_SRC, srcLen: pngBytes.length }));
+  afTrackedWritePages.clear(); afDstWriteSlices = 0;
+  afHost.resetCounters();
   ok(afInst.exports.kad1_decode_asset_to_dib(KA_REQ) === 0 &&
      sha256(afHost.readBytes(KA_DIB, K_DIB_BYTES)) === kadOvSha,
     "KAD1_MEM1 frag4k PNG overwrite exact");
+  const afOvWriteSlices = afDstWriteSlices;
+  const afOvDistinct = Math.max(1, afTrackedWritePages.size);
+  ok(afOvWriteSlices <= Math.ceil(afOvDistinct * 1.15),
+    `KAD1_MEM1 frag4k overwrite dstWriteSlices=${afOvWriteSlices} <= 1.15x*${afOvDistinct}`);
   afHost.writeBytes(KA_DIB, kadBg);
   afHost.writeBytes(KA_REQ, buildKadReq({ flags: 1, srcVa: KA_SRC, srcLen: pngBytes.length }));
+  afTrackedWritePages.clear(); afDstWriteSlices = 0;
+  afHost.resetCounters();
   ok(afInst.exports.kad1_decode_asset_to_dib(KA_REQ) === 0 &&
      sha256(afHost.readBytes(KA_DIB, K_DIB_BYTES)) === kadBlSha,
     "KAD1_MEM1 frag4k PNG blend exact");
+  const afBlWriteSlices = afDstWriteSlices;
+  const afBlDistinct = Math.max(1, afTrackedWritePages.size);
+  ok(afBlWriteSlices <= Math.ceil(afBlDistinct * 1.15),
+    `KAD1_MEM1 frag4k blend dstWriteSlices=${afBlWriteSlices} <= 1.15x*${afBlDistinct}`);
+  console.log(`PASS [KAD1_MEM1_SCATTERED_4K_PFN] overwrite=${afOvWriteSlices}/${afOvDistinct}w (${(afOvWriteSlices / afOvDistinct).toFixed(3)}x) blend=${afBlWriteSlices}/${afBlDistinct}w (${(afBlWriteSlices / afBlDistinct).toFixed(3)}x) parity=exact liveLinuxIntegration=false`);
 
   const amBatchSpeedupX = kadBatchMs / Math.max(0.001, amBatchMs);
   kadMem1Report = {
