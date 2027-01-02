@@ -263,6 +263,11 @@ export function createMultiModuleDtlbBus({
           genInvalidations = Number(dv.getBigUint64(scratchPtr + 16, true));
           dirtyEpoch = entry.asidInfoBytes === 24 ? null : Number(dv.getBigUint64(scratchPtr + 24, true));
         }
+      } else if (entry.caps.hasAsidSwitches || entry.caps.hasGenInvalidations) {
+        // Split scalar getter ABI (e.g. KDF2); absent counters remain honestly null.
+        asidInfoAbi = "split_getters";
+        asidSwitches = entry.caps.hasAsidSwitches ? Number(ex.kwfex_mem1_dtlb_get_asid_switches()) : null;
+        genInvalidations = entry.caps.hasGenInvalidations ? Number(ex.kwfex_mem1_dtlb_get_gen_invalidations()) : null;
       }
       out[name] = {
         tier: entry.caps.tier,

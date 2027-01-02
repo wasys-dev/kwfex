@@ -29,6 +29,8 @@ export function detectDtlbCapabilities(inst) {
   const hasInvalidateRange = typeof ex.kwfex_mem1_dtlb_invalidate_range === "function";
   const hasCacheReset = typeof ex.kwfex_mem1_cache_reset === "function";
   const hasAsidInfo = typeof ex.kwfex_mem1_dtlb_get_asid_info === "function";
+  const hasAsidSwitches = typeof ex.kwfex_mem1_dtlb_get_asid_switches === "function";
+  const hasGenInvalidations = typeof ex.kwfex_mem1_dtlb_get_gen_invalidations === "function";
   const hasVictimHits = typeof ex.kwfex_mem1_dtlb_get_victim_hits === "function";
   const hasDtlbStats = typeof ex.kwfex_mem1_dtlb_get_stats === "function";
   const hasQuerySpan = typeof ex.kwfex_mem1_dtlb_query_span === "function";
@@ -42,6 +44,8 @@ export function detectDtlbCapabilities(inst) {
     hasInvalidateRange,
     hasCacheReset,
     hasAsidInfo,
+    hasAsidSwitches,
+    hasGenInvalidations,
     hasVictimHits,
     hasDtlbStats,
     hasQuerySpan,

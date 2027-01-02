@@ -60,7 +60,7 @@ jobs:
             const lines = [
               "## AGY In-Wasm Direct C2 DTLB on `mem0` (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)",
               "",
-              `- **Checks**: ${r.checks} (E: ${r.stageEChecks ?? 0}, G: ${r.stageGChecks ?? 0}, H: ${r.stageHChecks ?? 0}, I: ${r.stageIChecks ?? 0}, K: ${r.stageKChecks ?? 0}, L: ${r.stageLChecks ?? 0}, M: ${r.stageMChecks ?? 0}, N: ${r.stageNChecks ?? 0}, O: ${r.stageOChecks ?? 0}, P: ${r.stagePChecks ?? 0}, Q: ${r.stageQChecks ?? 0}, R: ${r.stageRChecks ?? 0}, S: ${r.stageSChecks ?? 0}, T: ${r.stageTChecks ?? 0}, U: ${r.stageUChecks ?? 0}, V: ${r.stageVChecks ?? 0}, W: ${r.stageWChecks ?? 0}, X: ${r.stageXChecks ?? 0}, Y: ${r.stageYChecks ?? 0}, Z: ${r.stageZChecks ?? 0}, AA: ${r.stageAAChecks ?? 0}, AB: ${r.stageABChecks ?? 0}, IL2: ${r.il2Checks ?? 0}) · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
+              `- **Checks**: ${r.checks} (E: ${r.stageEChecks ?? 0}, G: ${r.stageGChecks ?? 0}, H: ${r.stageHChecks ?? 0}, I: ${r.stageIChecks ?? 0}, K: ${r.stageKChecks ?? 0}, L: ${r.stageLChecks ?? 0}, M: ${r.stageMChecks ?? 0}, N: ${r.stageNChecks ?? 0}, O: ${r.stageOChecks ?? 0}, P: ${r.stagePChecks ?? 0}, Q: ${r.stageQChecks ?? 0}, R: ${r.stageRChecks ?? 0}, S: ${r.stageSChecks ?? 0}, T: ${r.stageTChecks ?? 0}, U: ${r.stageUChecks ?? 0}, V: ${r.stageVChecks ?? 0}, W: ${r.stageWChecks ?? 0}, X: ${r.stageXChecks ?? 0}, Y: ${r.stageYChecks ?? 0}, Z: ${r.stageZChecks ?? 0}, AA: ${r.stageAAChecks ?? 0}, AB: ${r.stageABChecks ?? 0}, AC: ${r.stageACChecks ?? 0}, IL2: ${r.il2Checks ?? 0}) · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
               `- **CODE_FLAG (-6)**: \`status=${r.codeFlagTest.status}\`, \`directRc=${r.codeFlagTest.directRc}\`, \`jsWriteSlicesOnDirect=${r.codeFlagTest.jsWriteSlicesOnDirect}\`, \`codeFlagAborts=${r.codeFlagTest.codeFlagAborts}\``,
               "",
               "| Variant | 256×256 Layout | Op | JS median [min..max] (ms) | JS slices (r/w/pfR/pfW) | Direct DTLB median [min..max] (ms) | DTLB slices | Speedup | Verdict |",
@@ -225,6 +225,10 @@ jobs:
             if (r.stageAB && r.stageAB.ab1_gen_arg2_and_24b) {
               const ab1 = r.stageAB.ab1_gen_arg2_and_24b;
               lines.push("", `- **Stage AB1 (\`#122\` \`genArg2=memBytes\` + \`asidInfoBytes=24\` bus parity)**: \`genArg2Exact=${ab1.genArg2Exact}\`, \`abi24=${ab1.abi24}\`, \`dirtyEpochNa=${ab1.dirtyEpochNa}\`, \`genInvalidations=${ab1.genInvalidations}\`, \`unbindAll=${ab1.unbindAllOk}\``);
+            }
+            if (r.stageAC && r.stageAC.ac1_four_telemetry_abis) {
+              const ac1 = r.stageAC.ac1_four_telemetry_abis;
+              lines.push("", `- **Stage AC1 (all 4 telemetry ABIs + \`v1_legacy\` on one bus)**: \`abis=${ac1.abis}\`, \`splitGettersOk=${ac1.splitGettersOk}\`, \`zeroNullCoercions=${ac1.zeroNullCoercions}\`, \`unbindAll=${ac1.unbindAllOk}\``);
             }
             const md = lines.join("\n") + "\n";
             process.stdout.write(md);
