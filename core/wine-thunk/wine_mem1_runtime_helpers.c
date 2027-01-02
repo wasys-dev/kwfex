@@ -971,12 +971,14 @@ static inline int32_t bulk_rect_fill32_internal(
    * AND all per-row cached_lookup_span calls (strict CODE_FLAG -> -6 fail-closed!). */
   if (total_span <= (uint64_t)WIN_SIZE) {
     uint64_t dst_off = 0u;
-    int32_t dgot = dtlb_lookup_span_direct(dst_va, (int32_t)total_span, 1, &dst_off);
-    if (dgot == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
-    if (dgot < (int32_t)total_span && g_dtlb_r_base == 0u && g_dtlb_w_base == 0u) {
-      dgot = cached_lookup_span(dst_va, (int32_t)total_span, (uint32_t)(uintptr_t)&dst_off, g_wmru, g_wcache, 1);
-      if (dgot == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+    int32_t dgot;
+    if (g_dtlb_r_base != 0u || g_dtlb_w_base != 0u) {
+      dgot = dtlb_lookup_span_direct(dst_va, (int32_t)total_span, 1, &dst_off);
+    } else {
+      dgot = __kwfex_auto_page_slice_write_span(
+          dst_va, (int32_t)total_span, (uint32_t)(uintptr_t)&dst_off);
     }
+    if (dgot == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
     if (dgot >= (int32_t)total_span) {
       if (row_bytes == d_st) {
         if (is_uniform) m1_fill_b(dst_off, bgra & 0xffu, (uint32_t)total_span);
@@ -1010,16 +1012,22 @@ static inline int32_t bulk_rect_copy32_internal(
   /* 1-lookup tiny-widget fast path (contiguous 1..16 pages covering full dst & src). */
   if (d_total <= (uint64_t)WIN_SIZE && s_total <= (uint64_t)WIN_SIZE) {
     uint64_t dst_off = 0u, src_off = 0u;
-    int32_t wdgot = dtlb_lookup_span_direct(dst_va, (int32_t)d_total, 1, &dst_off);
-    if (wdgot == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
-    if (wdgot < (int32_t)d_total && g_dtlb_r_base == 0u && g_dtlb_w_base == 0u) {
-      wdgot = cached_lookup_span(dst_va, (int32_t)d_total, (uint32_t)(uintptr_t)&dst_off, g_wmru, g_wcache, 1);
-      if (wdgot == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+    int32_t wdgot;
+    int dtlb_bound = (g_dtlb_r_base != 0u || g_dtlb_w_base != 0u);
+    if (dtlb_bound) {
+      wdgot = dtlb_lookup_span_direct(dst_va, (int32_t)d_total, 1, &dst_off);
+    } else {
+      wdgot = __kwfex_auto_page_slice_write_span(
+          dst_va, (int32_t)d_total, (uint32_t)(uintptr_t)&dst_off);
     }
+    if (wdgot == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
     if (wdgot >= (int32_t)d_total) {
-      int32_t rdgot = dtlb_lookup_span_direct(src_va, (int32_t)s_total, 0, &src_off);
-      if (rdgot < (int32_t)s_total && g_dtlb_r_base == 0u && g_dtlb_w_base == 0u) {
-        rdgot = cached_lookup_span(src_va, (int32_t)s_total, (uint32_t)(uintptr_t)&src_off, g_rmru, g_rcache, 0);
+      int32_t rdgot;
+      if (dtlb_bound) {
+        rdgot = dtlb_lookup_span_direct(src_va, (int32_t)s_total, 0, &src_off);
+      } else {
+        rdgot = __kwfex_auto_page_slice_read_span(
+            src_va, (int32_t)s_total, (uint32_t)(uintptr_t)&src_off);
       }
       if (rdgot >= (int32_t)s_total) {
         if (dst_va == src_va && d_st == s_st) return 0;
