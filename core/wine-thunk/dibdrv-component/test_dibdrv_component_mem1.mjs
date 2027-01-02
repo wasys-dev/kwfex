@@ -1079,6 +1079,29 @@ try {
   assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0) | 0, 0);
   console.log(`KDF2_DTLB_V2_ALIAS_VICTIM_PASS aliases=3 coalesce_max=64p warm_slices=${aliasCounts.readSlices}r/${aliasCounts.writeSlices}w victim_hits=${victimHits} asid_switches=${(ex.kwfex_mem1_dtlb_get_asid_switches() >>> 0) - asidSw0} code_flag=-6 cow_ro=-5 gen_v2=1 bytes_mutated=0 mode=v8_mock_tlb_only`);
 
+  // 15. Stage P1: Targeted invalidate_range(ALIAS_A, 4096) keeps ALIAS_B/ALIAS_C warm (0r/0w)!
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 5) | 0, 0);
+  setSlot0(ALIAS_A, offA, "OK"); assert.equal(readAlias(ALIAS_A), offA);
+  setSlot0(ALIAS_B, offB, "OK"); assert.equal(readAlias(ALIAS_B), offB);
+  setSlot0(ALIAS_C, offC, "OK"); assert.equal(readAlias(ALIAS_C), offC);
+  // Selectively invalidate ONLY ALIAS_A; ALIAS_B & ALIAS_C must remain warm at 0r/0w!
+  ex.kwfex_mem1_dtlb_stats_reset();
+  host.resetCounts();
+  ex.kwfex_mem1_dtlb_invalidate_range(ALIAS_A, 4096n);
+  assert.equal(readAlias(ALIAS_B), offB, "ALIAS_B evicted by unrelated invalidate_range(ALIAS_A)");
+  assert.equal(readAlias(ALIAS_C), offC, "ALIAS_C evicted by unrelated invalidate_range(ALIAS_A)");
+  const irWarm = host.getCounts();
+  assert.equal(irWarm.readSlices, 0, `expected 0 readSlices for ALIAS_B/C after invalidate_range(A), got ${irWarm.readSlices}`);
+  assert.equal(irWarm.writeSlices, 0, `expected 0 writeSlices for ALIAS_B/C after invalidate_range(A), got ${irWarm.writeSlices}`);
+  // Now ALIAS_A marked CODE_FLAG must reject immediately with -6 and 0 bytes mutated!
+  host.setMode(ALIAS_A, 4096, { codeMarked: true });
+  setSlot0(ALIAS_A, offA, "CODE_FLAG");
+  assert.equal(ex.kwfex_mem1_page_slice_write_span(ALIAS_A, 4096, outOffPtr) | 0, -6, "invalidated ALIAS_A CODE_FLAG must return -6");
+  host.setMode(ALIAS_A, 4096, {});
+  assert.equal(sha256(host.readBytes(ALIAS_A, 4096)), sha256(aInit), "invalidated ALIAS_A CODE_FLAG mutated bytes");
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0) | 0, 0);
+  console.log(`KDF2_DTLB_INVALIDATE_RANGE_PASS hot_preserved=B,C warm_slices=${irWarm.readSlices}r/${irWarm.writeSlices}w target_code_flag=-6 bytes_mutated=0 mode=v8_mock_tlb_only`);
+
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",
     mode: "v8_mock_tlb_only",

@@ -237,6 +237,57 @@ __attribute__((visibility("default"))) uint32_t kwfex_mem1_dtlb_victim_hits(void
 __attribute__((visibility("default"))) uint32_t kwfex_mem1_dtlb_get_asid_switches(void) { return g_asid_switches; }
 __attribute__((visibility("default"))) uint32_t kwfex_mem1_dtlb_code_flag_blocked(void) { return g_dtlb_code_flag_blocked; }
 
+static inline int range_overlaps(uint64_t a_start, uint64_t a_len, uint64_t b_start, uint64_t b_end) {
+  if (a_len == 0u) return 0;
+  uint64_t a_end = (a_start > UINT64_MAX - a_len) ? UINT64_MAX : (a_start + a_len);
+  return (a_start < b_end) && (b_start < a_end);
+}
+
+/* Stage P: Selective range invalidation — evicts ONLY MRU, 2-way cache, and
+ * victim-cache entries overlapping [va, va + len - 1], leaving unrelated hot
+ * 64 MiB-aliased surfaces warm at 0r/0w/0pf JS calls. */
+__attribute__((visibility("default")))
+void kwfex_mem1_dtlb_invalidate_range(uint64_t va, uint64_t len) {
+  if (len == 0u) return;
+  uint64_t end = (va > UINT64_MAX - len) ? UINT64_MAX : (va + len);
+  if (g_dst_bound_end > g_dst_bound_start &&
+      range_overlaps(g_dst_bound_start, g_dst_bound_end - g_dst_bound_start, va, end)) {
+    g_dst_bound_start = g_dst_bound_end = 0u;
+  }
+  if (g_src_bound_end > g_src_bound_start &&
+      range_overlaps(g_src_bound_start, g_src_bound_end - g_src_bound_start, va, end)) {
+    g_src_bound_start = g_src_bound_end = 0u;
+  }
+  for (uint32_t i = 0u; i < 2u; ++i) {
+    if (g_rmru[i].epoch == g_mem1_epoch &&
+        range_overlaps(g_rmru[i].va_base, g_rmru[i].span_len, va, end)) {
+      g_rmru[i].epoch = 0u;
+    }
+    if (g_wmru[i].epoch == g_mem1_epoch &&
+        range_overlaps(g_wmru[i].va_base, g_wmru[i].span_len, va, end)) {
+      g_wmru[i].epoch = 0u;
+    }
+  }
+  for (uint32_t i = 0u; i < VICTIM_SLOTS; ++i) {
+    if (g_victim[i].epoch == g_mem1_epoch &&
+        range_overlaps(g_victim[i].va_base, g_victim[i].span_len, va, end)) {
+      g_victim[i].epoch = 0u;
+    }
+  }
+  for (uint32_t s = 0u; s < CACHE_SETS; ++s) {
+    for (uint32_t w = 0u; w < 2u; ++w) {
+      if (g_rcache[s].way[w].epoch == g_mem1_epoch &&
+          range_overlaps(g_rcache[s].way[w].va_base, g_rcache[s].way[w].span_len, va, end)) {
+        g_rcache[s].way[w].epoch = 0u;
+      }
+      if (g_wcache[s].way[w].epoch == g_mem1_epoch &&
+          range_overlaps(g_wcache[s].way[w].va_base, g_wcache[s].way[w].span_len, va, end)) {
+        g_wcache[s].way[w].epoch = 0u;
+      }
+    }
+  }
+}
+
 __attribute__((visibility("default")))
 void kwfex_mem1_cache_reset(void) {
   epoch_bump();

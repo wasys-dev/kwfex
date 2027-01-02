@@ -9,6 +9,9 @@ Pure-MIT consumer shim connecting Wine 11.0 (`db11d0fe6a169c457e23d007e20404643d
 - **Patch**: `win32u-dibdrv-kdf2-hook.patch` — optional compile-time `#ifdef KWFEX_KDF2_WIN32U_HOOK`
   hooks checked with zero-fuzz `git -C <dir> apply --check` in CI against **both** Wine 11.0
   `db11d0fe6a169c457e23d007e20404643d067aa8` and GE-Proton11-20 `ValveSoftware/wine@1d4d61c60193012ae453001e4fe90708e13cbd49`.
+- **Zero-stub call-site glue**: `kdf2_win32u_wine_glue.{h,c}` validates real `kwfex_kdf2_dib_view_v1` fields
+  (`dst_va`, dims, stride, 32bpp, solid brush, `R2_COPYPEN`, clip/transform flags) and queues all 6 primitives
+  + `on_gdi_flush()` / `on_surface_delete(dst_va)` with ZERO stub returns (`KDF2_W32_NO_STUB_COMPILE_OK`).
 - **TLS command batching + lifecycle hardening**: `kwfex_kdf2_w32_queue_*` + `kwfex_kdf2_w32_flush()`
   (`KWFEX_KDF2_W32_BATCH_CAP=32`, auto-flushes on `dst` switch / overflow / `on_gdi_flush()` / narrowed
   `on_surface_delete(dst_va)`, `fork()` PID-change TLS discard, zero new ops, verified by

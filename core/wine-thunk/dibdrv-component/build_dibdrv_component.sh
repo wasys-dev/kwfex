@@ -87,6 +87,7 @@ wasm-ld-22 -mwasm64 --no-entry --gc-sections --allow-undefined --export-memory \
   --export=kwfex_mem1_dtlb_misses \
   --export=kwfex_mem1_dtlb_victim_hits \
   --export=kwfex_mem1_dtlb_get_asid_switches \
+  --export=kwfex_mem1_dtlb_invalidate_range \
   --export=kwfex_mem1_dtlb_code_flag_blocked \
   --export=kwfex_mem1_bind_gen \
   --export=kwfex_mem1_bind_gen_v2 \
@@ -192,6 +193,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" \
 echo "=== KDF2 WIN32U CONSUMER SELFTEST ==="
 gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" -I"${SCRIPT_DIR}/wine_integration" \
   "${SCRIPT_DIR}/wine_integration/kdf2_win32u_consumer.c" \
+  "${SCRIPT_DIR}/wine_integration/kdf2_win32u_wine_glue.c" \
   "${SCRIPT_DIR}/wine_integration/kdf2_win32u_consumer_selftest.c" \
   -o "$OUT/native/kdf2_win32u_consumer_selftest"
 "$OUT/native/kdf2_win32u_consumer_selftest"

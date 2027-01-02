@@ -3,6 +3,7 @@
  * Pure-MIT selftest for `kdf2_win32u_consumer.{h,c}` (compiled -Wall -Wextra -Werror).
  */
 #include "kdf2_win32u_consumer.h"
+#include "kdf2_win32u_wine_glue.h"
 #include "dibdrv_kdf2_contract.h"
 
 #include <assert.h>
@@ -13,8 +14,13 @@ typedef struct mock_ctx {
   uint32_t last_op;
   uint32_t last_cmd_op;
   uint32_t last_batch_count;
+  uint64_t last_dst_va;
+  int32_t  last_dst_w;
+  int32_t  last_dst_h;
+  int32_t  last_dst_stride;
   uint32_t count;
   uint32_t op_seq[16];
+  uint32_t pen_seq[16];
   int32_t  next_rc;
 } mock_ctx;
 
@@ -29,8 +35,15 @@ static int32_t mock_submit(
   assert(cmd_count >= 1u && h->cmd_count == cmd_count);
   m->last_op = kwxc_op;
   m->last_batch_count = cmd_count;
+  m->last_dst_va = h->dst_va;
+  m->last_dst_w = h->dst_w;
+  m->last_dst_h = h->dst_h;
+  m->last_dst_stride = h->dst_stride;
   m->last_cmd_op = c[cmd_count - 1u].op;
-  for (uint32_t i = 0; i < cmd_count && i < 16u; ++i) m->op_seq[i] = c[i].op;
+  for (uint32_t i = 0; i < cmd_count && i < 16u; ++i) {
+    m->op_seq[i] = c[i].op;
+    m->pen_seq[i] = c[i].pen_colorref;
+  }
   m->count++;
   return m->next_rc;
 }
@@ -140,5 +153,33 @@ int main(void) {
   assert(st.pid_discards == 3u && st.surface_delete_flushes == 1u);
   printf("KDF2_W32_CONSUMER_FORK_DELETE_OK pid_discards=%llu del_flushes=%llu gdi_flush_ok=1\n",
          (unsigned long long)st.pid_discards, (unsigned long long)st.surface_delete_flushes);
+
+  /* 5. Zero-stub glue verification: all 6 entries pass real surface/geometry/color fields. */
+  memset(&m, 0, sizeof(m));
+  kwfex_kdf2_w32_reset_stats();
+  kwfex_kdf2_dib_view_v1 v;
+  memset(&v, 0, sizeof(v));
+  v.dst_va = 0x770000u; v.dst_w = 128; v.dst_h = 96; v.dst_stride = 512;
+  v.bit_count = 32u; v.pen_colorref = 0x00112233u; v.brush_colorref = 0x00445566u;
+  v.brush_style = 0u; v.rop2 = 13u; v.cur_x = 3; v.cur_y = 4;
+  assert(kwfex_kdf2_glue_lineto(&v, 20, 30) == 0);
+  assert(kwfex_kdf2_glue_rectangle(&v, 1, 2, 40, 50) == 0);
+  assert(kwfex_kdf2_glue_ellipse(&v, 5, 6, 45, 55) == 0);
+  assert(kwfex_kdf2_glue_roundrect(&v, 2, 3, 42, 52, 8, 8) == 0);
+  assert(kwfex_kdf2_glue_polygon(&v, 0x880000u, 5, 2) == 0);
+  assert(kwfex_kdf2_glue_gradient_rect(&v, 0x990000u, 40, 2, 1, 0) == 0);
+  /* Non-32bpp surface must safely fall back (never dispatch bogus bits). */
+  kwfex_kdf2_dib_view_v1 v16 = v;
+  v16.bit_count = 16u;
+  assert(kwfex_kdf2_glue_rectangle(&v16, 1, 2, 40, 50) == 1);
+  assert(kwfex_kdf2_glue_on_surface_delete(0x770000u) == 0);
+  assert(m.count == 1u && m.last_batch_count == 6u);
+  assert(m.last_dst_va == 0x770000u && m.last_dst_w == 128 && m.last_dst_h == 96 && m.last_dst_stride == 512);
+  assert(m.op_seq[0] == KWFEX_KDF2_OP_LINETO && m.op_seq[1] == KWFEX_KDF2_OP_RECTANGLE &&
+         m.op_seq[2] == KWFEX_KDF2_OP_ELLIPSE && m.op_seq[3] == KWFEX_KDF2_OP_ROUNDRECT &&
+         m.op_seq[4] == KWFEX_KDF2_OP_POLYGON && m.op_seq[5] == KWFEX_KDF2_OP_GRADIENT_FILL);
+  assert(m.pen_seq[0] == 0x00112233u && m.pen_seq[1] == 0x00112233u);
+  assert(kwfex_kdf2_glue_on_gdi_flush() == 0);
+  printf("KDF2_W32_NO_STUB_COMPILE_OK hooks=6 real_fields_verified=1 bpp16_fallback=1\n");
   return 0;
 }
