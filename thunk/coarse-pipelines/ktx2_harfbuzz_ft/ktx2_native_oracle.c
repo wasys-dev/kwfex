@@ -56,7 +56,16 @@ static void write_file_all(const char *path, const void *data, size_t len) {
   fclose(f);
 }
 
-static void run_case(
+static void init_bg_dib(uint8_t *dib, uint32_t dib_w, uint32_t dib_h) {
+  for (uint32_t i = 0; i < dib_w * dib_h; ++i) {
+    dib[i * 4u + 0u] = 0x20u;
+    dib[i * 4u + 1u] = 0x1cu;
+    dib[i * 4u + 2u] = 0x18u;
+    dib[i * 4u + 3u] = 0xffu;
+  }
+}
+
+static void run_case_onto(
     FT_Face ft_face, hb_font_t *hb_font, hb_buffer_t *hb_buf,
     const char *text, uint32_t pixel_size, uint32_t flags,
     int32_t pen_x0, int32_t pen_y0, uint32_t fg_argb,
@@ -64,13 +73,6 @@ static void run_case(
     uint8_t *dib, ktx2_shaped_glyph_t *out_sg, ktx2_glyph_desc_t *out_gd,
     uint32_t *out_count, uint32_t *out_drawn, uint32_t *out_px, int32_t *out_adv_x, uint32_t *out_lines) {
   const size_t text_len = strlen(text);
-  memset(dib, 0x18, (size_t)dib_w * (size_t)dib_h * 4u); /* deterministic non-zero bg */
-  for (uint32_t i = 0; i < dib_w * dib_h; ++i) {
-    dib[i * 4u + 0u] = 0x20u;
-    dib[i * 4u + 1u] = 0x1cu;
-    dib[i * 4u + 2u] = 0x18u;
-    dib[i * 4u + 3u] = 0xffu;
-  }
 
   hb_font_set_scale(hb_font, (int)(pixel_size * 64u), (int)(pixel_size * 64u));
   hb_font_set_ppem(hb_font, pixel_size, pixel_size);
@@ -197,9 +199,21 @@ static void run_case(
   *out_lines = (uint32_t)(line_idx + 1);
 }
 
+static void run_case(
+    FT_Face ft_face, hb_font_t *hb_font, hb_buffer_t *hb_buf,
+    const char *text, uint32_t pixel_size, uint32_t flags,
+    int32_t pen_x0, int32_t pen_y0, uint32_t fg_argb,
+    uint32_t dib_w, uint32_t dib_h, uint32_t max_line_width,
+    uint8_t *dib, ktx2_shaped_glyph_t *out_sg, ktx2_glyph_desc_t *out_gd,
+    uint32_t *out_count, uint32_t *out_drawn, uint32_t *out_px, int32_t *out_adv_x, uint32_t *out_lines) {
+  init_bg_dib(dib, dib_w, dib_h);
+  run_case_onto(ft_face, hb_font, hb_buf, text, pixel_size, flags, pen_x0, pen_y0, fg_argb,
+                dib_w, dib_h, max_line_width, dib, out_sg, out_gd, out_count, out_drawn, out_px, out_adv_x, out_lines);
+}
+
 int main(int argc, char **argv) {
-  if (argc < 7) {
-    fprintf(stderr, "Usage: %s <font.ttf> <out_gray.bgra> <out_lcd.bgra> <out_shaped.bin> <out_descs.bin> <out_layout.bin> <out_meta.json>\n", argv[0]);
+  if (argc < 8) {
+    fprintf(stderr, "Usage: %s <font.ttf> <out_gray.bgra> <out_lcd.bgra> <out_shaped.bin> <out_descs.bin> <out_layout.bin> <out_meta.json> [out_cyr.bgra out_dia.bgra out_ms.bgra]\n", argv[0]);
     return 1;
   }
   size_t font_len = 0;
@@ -246,6 +260,28 @@ int main(int argc, char **argv) {
   run_case(ft_face, hfont, hbuf, sample, px_sz, KTX2_FLAG_NO_KERNING, 12, 32, fg_argb, dib_w, dib_h, 480,
            dib_tmp, sg_nokern, gd_tmp, &c_nokern, &d_tmp, &p_tmp, &ax_nokern, &l_tmp);
 
+  /* Multi-script Stage B cases: Cyrillic, combining diacritics (GPOS marks), multi-size cache churn. */
+  const char *cyr_sample = "\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82, \xd0\xbc\xd0\xb8\xd1\x80! \xd0\xa8\xd1\x80\xd0\xb8\xd1\x84\xd1\x82\xd1\x8b FreeType \xd0\xb8 HarfBuzz 2027.";
+  const char *dia_sample = "e\xcc\x81 a\xcc\x80 o\xcc\x82 n\xcc\x83 u\xcc\x88 cafe\xcc\x81 naive\xcc\x88";
+  uint8_t *dib_cyr = (uint8_t *)malloc((size_t)dib_w * dib_h * 4u);
+  uint8_t *dib_dia = (uint8_t *)malloc((size_t)dib_w * dib_h * 4u);
+  uint8_t *dib_ms  = (uint8_t *)malloc((size_t)dib_w * dib_h * 4u);
+  uint32_t c_cyr = 0, d_cyr = 0, p_cyr = 0, l_cyr = 0; int32_t ax_cyr = 0;
+  uint32_t c_dia = 0, d_dia = 0, p_dia = 0, l_dia = 0; int32_t ax_dia = 0;
+  run_case(ft_face, hfont, hbuf, cyr_sample, 20u, KTX2_FLAG_GRAY, 12, 32, fg_argb, dib_w, dib_h, 0,
+           dib_cyr, sg_nokern, gd_tmp, &c_cyr, &d_cyr, &p_cyr, &ax_cyr, &l_cyr);
+  run_case(ft_face, hfont, hbuf, dia_sample, 24u, KTX2_FLAG_GRAY, 12, 48, fg_argb, dib_w, dib_h, 0,
+           dib_dia, sg_nokern, gd_tmp, &c_dia, &d_dia, &p_dia, &ax_dia, &l_dia);
+  init_bg_dib(dib_ms, dib_w, dib_h);
+  const uint32_t ms_sizes[4] = { 14u, 20u, 28u, 36u };
+  const int32_t  ms_ys[4]    = { 18, 42, 68, 92 };
+  for (uint32_t k = 0; k < 4; ++k) {
+    uint32_t tc = 0, td = 0, tp = 0, tl = 0; int32_t tax = 0;
+    run_case_onto(ft_face, hfont, hbuf, "fi AV \xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82 e\xcc\x81", ms_sizes[k], KTX2_FLAG_GRAY,
+                  12, ms_ys[k], fg_argb, dib_w, dib_h, 0,
+                  dib_ms, sg_nokern, gd_tmp, &tc, &td, &tp, &tax, &tl);
+  }
+
   ktx2_layout_report_t layout;
   ktx2_fill_layout_report(&layout);
 
@@ -254,18 +290,32 @@ int main(int argc, char **argv) {
   write_file_all(argv[4], sg,       (size_t)c_gray * sizeof(ktx2_shaped_glyph_t));
   write_file_all(argv[5], gd,       (size_t)c_gray * sizeof(ktx2_glyph_desc_t));
   write_file_all(argv[6], &layout,  sizeof(layout));
+  if (argc >= 11) {
+    write_file_all(argv[8],  dib_cyr, (size_t)dib_w * dib_h * 4u);
+    write_file_all(argv[9],  dib_dia, (size_t)dib_w * dib_h * 4u);
+    write_file_all(argv[10], dib_ms,  (size_t)dib_w * dib_h * 4u);
+  }
 
   if (argc >= 8) {
     FILE *mf = fopen(argv[7], "w");
     if (!mf) return 4;
     fprintf(mf, "{\n");
     fprintf(mf, "  \"sample\": \"%s\",\n", sample);
+    fprintf(mf, "  \"cyrillicSample\": \"%s\",\n", cyr_sample);
+    fprintf(mf, "  \"diacriticsSample\": \"%s\",\n", dia_sample);
+    fprintf(mf, "  \"multiSizeSample\": \"fi AV \\u041f\\u0440\\u0438\\u0432\\u0435\\u0442 e\\u0301\",\n");
+    fprintf(mf, "  \"multiSizePx\": [14, 20, 28, 36],\n");
+    fprintf(mf, "  \"multiSizeYs\": [18, 42, 68, 92],\n");
     fprintf(mf, "  \"width\": %u, \"height\": %u, \"pixelSize\": %u, \"maxLineWidth\": 480,\n", dib_w, dib_h, px_sz);
     fprintf(mf, "  \"penX0\": 12, \"penY0\": 32, \"fgArgb\": %u,\n", fg_argb);
     fprintf(mf, "  \"gray\": { \"glyphCount\": %u, \"glyphsDrawn\": %u, \"pixelsHit\": %u, \"advanceX26_6\": %d, \"lines\": %u },\n",
             c_gray, d_gray, p_gray, ax_gray, l_gray);
     fprintf(mf, "  \"lcd\": { \"glyphCount\": %u, \"glyphsDrawn\": %u, \"pixelsHit\": %u, \"advanceX26_6\": %d, \"lines\": %u },\n",
             c_lcd, d_lcd, p_lcd, ax_lcd, l_lcd);
+    fprintf(mf, "  \"cyrillic\": { \"glyphCount\": %u, \"glyphsDrawn\": %u, \"pixelsHit\": %u, \"advanceX26_6\": %d },\n",
+            c_cyr, d_cyr, p_cyr, ax_cyr);
+    fprintf(mf, "  \"diacritics\": { \"glyphCount\": %u, \"glyphsDrawn\": %u, \"pixelsHit\": %u, \"advanceX26_6\": %d },\n",
+            c_dia, d_dia, p_dia, ax_dia);
     fprintf(mf, "  \"noLigaturesGlyphCount\": %u,\n", c_nolig);
     fprintf(mf, "  \"noKerningAdvanceX26_6\": %d,\n", ax_nokern);
     fprintf(mf, "  \"ligatureDelta\": %d,\n", (int)c_nolig - (int)c_gray);
@@ -280,6 +330,7 @@ int main(int argc, char **argv) {
   hb_blob_destroy(blob);
   FT_Done_Face(ft_face);
   FT_Done_FreeType(ft_lib);
+  free(dib_cyr); free(dib_dia); free(dib_ms);
   free(dib_gray); free(dib_lcd); free(dib_tmp); free(font_buf);
   return 0;
 }

@@ -36,6 +36,7 @@
 
 #include "ktx2_contract_v1.h"
 #include "ktx2_core_math.h"
+#include "ktx2_inline_dtlb.h"
 
 #define KTX2_MEM1_SPLIT_SLICE  (-99)
 #define KTX2_MAX_SLICE_BYTES   65536u
@@ -193,6 +194,31 @@ static void copy_bytes(void *dst, const void *src, size_t n) {
   for (size_t i = 0u; i < n; ++i) d[i] = s[i];
 }
 
+static ktx2_inline_dtlb_state g_dtlb = {};
+
+static inline int32_t dtlb_pf_read(uint64_t va, uint64_t len) {
+  const int32_t d = ktx2_dtlb_preflight_span(&g_dtlb, va, len, 0, m1_load_u32);
+  if (d == 1) return KWFEX_CF_ST_OK;
+  if (d < 0) return d;
+  return kwfex_cf_preflight_read_span(va, len);
+}
+static inline int32_t dtlb_pf_write(uint64_t va, uint64_t len) {
+  const int32_t d = ktx2_dtlb_preflight_span(&g_dtlb, va, len, 1, m1_load_u32);
+  if (d == 1) return KWFEX_CF_ST_OK;
+  if (d < 0) return d;
+  return kwfex_cf_preflight_write_span(va, len);
+}
+static inline int32_t dtlb_sl_read(uint64_t va, int32_t max_bytes, uint64_t *out_off) {
+  const int32_t d = ktx2_dtlb_resolve_slice(&g_dtlb, va, max_bytes, 0, out_off, m1_load_u32);
+  if (d > 0 || d < 0) return d;
+  return kwfex_cf_page_slice_read_span(va, max_bytes, out_off);
+}
+static inline int32_t dtlb_sl_write(uint64_t va, int32_t max_bytes, uint64_t *out_off) {
+  const int32_t d = ktx2_dtlb_resolve_slice(&g_dtlb, va, max_bytes, 1, out_off, m1_load_u32);
+  if (d > 0 || d < 0) return d;
+  return kwfex_cf_page_slice_write_span(va, max_bytes, out_off);
+}
+
 static int32_t g_read_all(uint64_t va, void *dst, uint32_t len) {
   uint8_t *out = static_cast<uint8_t *>(dst);
   uint32_t pos = 0u;
@@ -200,7 +226,7 @@ static int32_t g_read_all(uint64_t va, void *dst, uint32_t len) {
   while (pos < len) {
     const uint32_t rem = len - pos;
     const int32_t req = static_cast<int32_t>(rem > KTX2_MAX_SLICE_BYTES ? KTX2_MAX_SLICE_BYTES : rem);
-    const int32_t n = kwfex_cf_page_slice_read_span(va + static_cast<uint64_t>(pos), req, &off);
+    const int32_t n = dtlb_sl_read(va + static_cast<uint64_t>(pos), req, &off);
     if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
     m1_copy_g2p(out + pos, off, static_cast<uint64_t>(static_cast<uint32_t>(n)));
     pos += static_cast<uint32_t>(n);
@@ -215,7 +241,7 @@ static int32_t g_write_all(uint64_t va, const void *src, uint32_t len) {
   while (pos < len) {
     const uint32_t rem = len - pos;
     const int32_t req = static_cast<int32_t>(rem > KTX2_MAX_SLICE_BYTES ? KTX2_MAX_SLICE_BYTES : rem);
-    const int32_t n = kwfex_cf_page_slice_write_span(va + static_cast<uint64_t>(pos), req, &off);
+    const int32_t n = dtlb_sl_write(va + static_cast<uint64_t>(pos), req, &off);
     if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
     m1_copy_p2g(off, in + pos, static_cast<uint64_t>(static_cast<uint32_t>(n)));
     pos += static_cast<uint32_t>(n);
@@ -281,7 +307,7 @@ static inline int32_t dst_span_slice(uint64_t va, uint32_t bytes, uint64_t dib_e
   const uint64_t rem = dib_end - page_va;
   const int32_t req = static_cast<int32_t>(rem > KTX2_MAX_SLICE_BYTES ? KTX2_MAX_SLICE_BYTES : rem);
   uint64_t off = 0u;
-  const int32_t n = kwfex_cf_page_slice_write_span(page_va, req, &off);
+  const int32_t n = dtlb_sl_write(page_va, req, &off);
   if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
   const uint64_t q_end = page_va + static_cast<uint64_t>(static_cast<uint32_t>(n));
   if (va >= page_va && va < q_end) {
@@ -295,7 +321,7 @@ static inline int32_t dst_span_slice(uint64_t va, uint32_t bytes, uint64_t dib_e
   if (page_va == va) return KTX2_MEM1_SPLIT_SLICE;
   const uint64_t rrem = dib_end - va;
   const int32_t rreq = static_cast<int32_t>(rrem > KTX2_MAX_SLICE_BYTES ? KTX2_MAX_SLICE_BYTES : rrem);
-  const int32_t rn = kwfex_cf_page_slice_write_span(va, rreq, &off);
+  const int32_t rn = dtlb_sl_write(va, rreq, &off);
   if (rn <= 0) return rn < 0 ? rn : -KWFEX_CF_ST_UNMAPPED;
   if (static_cast<uint32_t>(rn) >= bytes) {
     dst_win_insert_span(va, va + static_cast<uint64_t>(static_cast<uint32_t>(rn)), off);
@@ -650,9 +676,22 @@ extern "C" void ktx2_reset_cache(void) {
   g_cache_misses_total = 0u;
 }
 
+extern "C" void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes) {
+  ktx2_dtlb_bind(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes);
+  reset_dst_win(0u);
+}
+extern "C" uint32_t ktx2_dtlb_hits(void) { return g_dtlb.hits; }
+extern "C" uint32_t ktx2_dtlb_misses(void) { return g_dtlb.misses; }
+extern "C" uint32_t ktx2_dtlb_code_aborts(void) { return g_dtlb.code_aborts; }
+extern "C" void ktx2_dtlb_reset_stats(void) {
+  g_dtlb.hits = 0u;
+  g_dtlb.misses = 0u;
+  g_dtlb.code_aborts = 0u;
+}
+
 extern "C" int32_t ktx2_export_layout_report(uint64_t out_va) {
   ensure_init();
-  int32_t rc = kwfex_cf_preflight_write_span(out_va, sizeof(ktx2_layout_report_t));
+  int32_t rc = dtlb_pf_write(out_va, sizeof(ktx2_layout_report_t));
   if (rc != 0) return rc;
   ktx2_layout_report_t rep;
   ktx2_fill_layout_report(&rep);
@@ -680,8 +719,8 @@ extern "C" int32_t ktx2_load_font_mem(uint64_t font_va, uint32_t font_size, uint
   }
   if (font_size == 0u || font_size > KTX2_MAX_FONT_SIZE) return -KWFEX_CF_ST_OVERFLOW;
   int32_t rc = 0;
-  if ((rc = kwfex_cf_preflight_read_span(font_va, font_size)) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_write_span(out_handle_va, 8u)) != 0) return rc;
+  if ((rc = dtlb_pf_read(font_va, font_size)) != 0) return rc;
+  if ((rc = dtlb_pf_write(out_handle_va, 8u)) != 0) return rc;
 
   uint32_t slot = KTX2_MAX_FACES;
   for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
@@ -754,7 +793,7 @@ extern "C" int32_t ktx2_shape_and_blit_paragraph(uint64_t req_va) {
   }
 
   int32_t rc = 0;
-  if ((rc = kwfex_cf_preflight_read_span(req_va, sizeof(ktx2_paragraph_req_t))) != 0) return rc;
+  if ((rc = dtlb_pf_read(req_va, sizeof(ktx2_paragraph_req_t))) != 0) return rc;
   ktx2_paragraph_req_t req;
   if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
 
@@ -790,12 +829,12 @@ extern "C" int32_t ktx2_shape_and_blit_paragraph(uint64_t req_va) {
   if (!fs) return -KWFEX_CF_ST_PROT;
 
   /* Atomic whole-request preflight (COW_RO=-5, CODE_PAGE=-6, UNMAPPED=-1 -> 0 mutations!). */
-  if ((rc = kwfex_cf_preflight_write_span(req_va + KTX2_REQ_OUT_OFFSET, KTX2_REQ_OUT_BYTES)) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_read_span(req.text_va, req.text_len)) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_read_span(req.dst_dib_va, dib_bytes)) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_write_span(req.dst_dib_va, dib_bytes)) != 0) return rc;
-  if (glyphs_bytes && (rc = kwfex_cf_preflight_write_span(req.out_glyphs_va, glyphs_bytes)) != 0) return rc;
-  if (descs_bytes && (rc = kwfex_cf_preflight_write_span(req.out_metrics_va, descs_bytes)) != 0) return rc;
+  if ((rc = dtlb_pf_write(req_va + KTX2_REQ_OUT_OFFSET, KTX2_REQ_OUT_BYTES)) != 0) return rc;
+  if ((rc = dtlb_pf_read(req.text_va, req.text_len)) != 0) return rc;
+  if ((rc = dtlb_pf_read(req.dst_dib_va, dib_bytes)) != 0) return rc;
+  if ((rc = dtlb_pf_write(req.dst_dib_va, dib_bytes)) != 0) return rc;
+  if (glyphs_bytes && (rc = dtlb_pf_write(req.out_glyphs_va, glyphs_bytes)) != 0) return rc;
+  if (descs_bytes && (rc = dtlb_pf_write(req.out_metrics_va, descs_bytes)) != 0) return rc;
 
   /* Read UTF-8 input text from mem0 into private buffer. */
   if ((rc = g_read_all(req.text_va, g_text_buf, req.text_len)) != 0) return rc;

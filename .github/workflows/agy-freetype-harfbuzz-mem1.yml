@@ -84,7 +84,8 @@ jobs:
           ./out/ktx2_native_oracle "$FONT_TTF" \
             out/ktx2_oracle_gray.bgra out/ktx2_oracle_lcd.bgra \
             out/ktx2_oracle_shaped.bin out/ktx2_oracle_descs.bin \
-            out/ktx2_oracle_layout.bin out/ktx2_oracle_meta.json
+            out/ktx2_oracle_layout.bin out/ktx2_oracle_meta.json \
+            out/ktx2_oracle_cyr.bgra out/ktx2_oracle_dia.bgra out/ktx2_oracle_ms.bgra
           cat out/ktx2_oracle_meta.json
 
           # --- 2. Freestanding wasm64 LP64 FreeType 2.13.3 + HarfBuzz 10.1.0 + mem1 ---
@@ -119,6 +120,9 @@ jobs:
             --export=ktx2_reset_cache --export=ktx2_export_layout_report \
             --export=ktx2_init --export=ktx2_load_font_mem --export=ktx2_done_face \
             --export=ktx2_shape_and_blit_paragraph \
+            --export=kwfex_mem1_bind_dtlb \
+            --export=ktx2_dtlb_hits --export=ktx2_dtlb_misses \
+            --export=ktx2_dtlb_code_aborts --export=ktx2_dtlb_reset_stats \
             out/ktx2_w64/ft_*.o \
             out/ktx2_w64/hb_libc.o out/ktx2_w64/hb_w64.o \
             out/ktx2_w64/ktx2_mem1.o \
@@ -158,6 +162,9 @@ jobs:
             --oracle-descs out/ktx2_oracle_descs.bin \
             --oracle-layout out/ktx2_oracle_layout.bin \
             --oracle-meta out/ktx2_oracle_meta.json \
+            --oracle-cyr out/ktx2_oracle_cyr.bgra \
+            --oracle-dia out/ktx2_oracle_dia.bgra \
+            --oracle-ms out/ktx2_oracle_ms.bgra \
             --report out/ktx2_mem1_report.json | tee out/ktx2_mem1_summary.txt
 
       - name: Upload KTX2-MEM1 wasm64, live probe & JSON report

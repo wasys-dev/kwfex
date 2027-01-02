@@ -51,7 +51,7 @@ export function createKtx2Abi10Adapter({ ktx2Mem1Wasm, hostHooks }) {
     return op >= 9 && op <= 12;
   }
 
-  function dispatch({ memory, op, reqVa = 0n, auxVa = 0n, auxLen = 0 }) {
+  function dispatch({ memory, op, reqVa = 0n, auxVa = 0n, auxLen = 0, tlbRBase = 0n, tlbWBase = 0n }) {
     const t0 = performance.now();
     const target = ensureInstance(memory);
     const ex = target.exports;
@@ -60,25 +60,36 @@ export function createKtx2Abi10Adapter({ ktx2Mem1Wasm, hostHooks }) {
     const h0 = ex.ktx2_cache_hits();
     const m0 = ex.ktx2_cache_misses();
 
+    const hasInlineDtlb = typeof ex.kwfex_mem1_bind_dtlb === "function";
+    const bound = hasInlineDtlb && tlbRBase !== 0n && tlbWBase !== 0n;
+    if (bound) {
+      ex.kwfex_mem1_bind_dtlb(BigInt(tlbRBase), BigInt(tlbWBase), BigInt(memory.buffer.byteLength));
+    }
+
     const tw0 = performance.now();
-    if (op === KWFEX_COARSE_OP_KTX2.LOAD_FONT) {
-      opName = "KTX2_LOAD_FONT_MEM1";
-      rc = ex.ktx2_load_font_mem(BigInt(reqVa), auxLen >>> 0, BigInt(auxVa));
-    } else if (op === KWFEX_COARSE_OP_KTX2.SHAPE_PARAGRAPH) {
-      opName = "KTX2_SHAPE_PARAGRAPH_MEM1";
-      rc = ex.ktx2_shape_and_blit_paragraph(BigInt(reqVa));
-    } else if (op === KWFEX_COARSE_OP_KTX2.DONE_FACE) {
-      opName = "KTX2_DONE_FACE_MEM1";
-      rc = ex.ktx2_done_face(BigInt(auxVa));
-    } else if (op === KWFEX_COARSE_OP_KTX2.EXPORT_LAYOUT) {
-      opName = "KTX2_EXPORT_LAYOUT_MEM1";
-      rc = ex.ktx2_export_layout_report(BigInt(auxVa));
+    try {
+      if (op === KWFEX_COARSE_OP_KTX2.LOAD_FONT) {
+        opName = "KTX2_LOAD_FONT_MEM1";
+        rc = ex.ktx2_load_font_mem(BigInt(reqVa), auxLen >>> 0, BigInt(auxVa));
+      } else if (op === KWFEX_COARSE_OP_KTX2.SHAPE_PARAGRAPH) {
+        opName = "KTX2_SHAPE_PARAGRAPH_MEM1";
+        rc = ex.ktx2_shape_and_blit_paragraph(BigInt(reqVa));
+      } else if (op === KWFEX_COARSE_OP_KTX2.DONE_FACE) {
+        opName = "KTX2_DONE_FACE_MEM1";
+        rc = ex.ktx2_done_face(BigInt(auxVa));
+      } else if (op === KWFEX_COARSE_OP_KTX2.EXPORT_LAYOUT) {
+        opName = "KTX2_EXPORT_LAYOUT_MEM1";
+        rc = ex.ktx2_export_layout_report(BigInt(auxVa));
+      }
+    } finally {
+      if (bound) ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     }
     const tw1 = performance.now();
 
     return {
       opName,
       rc,
+      inlineDtlbBound: bound,
       wasmMs: tw1 - tw0,
       totalMs: tw1 - t0,
       lruHitsDelta: (ex.ktx2_cache_hits() - h0) >>> 0,
