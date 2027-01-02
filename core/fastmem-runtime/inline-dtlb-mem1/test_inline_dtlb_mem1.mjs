@@ -4110,7 +4110,7 @@ if (dtlbIl2Info) {
   const Y_HOT    = 0x00007fffd4000000n; // slot 0
   const Z_HOT    = 0x00007fffd8000000n; // slot 0 (64 MiB alias of Y_HOT)
   const M_UNMAP  = 0x00007fffb0000000n;
-  const C_EXEC   = 0x00007fffc0000000n;
+  const C_EXEC   = 0x00007fffc0001000n; // slot 1 (keeps CODE_FLAG resident while Y_HOT/Z_HOT alias slot 0)
 
   const rBases = [8192n, 8192n + 2n * DTLB_BYTES];
   const wBases = [8192n + DTLB_BYTES, 8192n + 3n * DTLB_BYTES];
@@ -4315,6 +4315,15 @@ if (dtlbIl2Info) {
 
   let execRc = 0;
   adapter.withAllBound(() => {
+    for (const va of [Y_HOT, Z_HOT]) {
+      for (const inst of [i1, i2, v1Shim]) {
+        assert.equal(inst.exports.kwfex_mem1_preflight_write_span(va, 4096n), 0);
+        assert.equal(querySpan(inst, va, 4096, true).got, 4096);
+        assert.equal(querySpan(inst, va, 4096, false).got, 4096);
+      }
+    }
+    // Re-run invalidateRange(C_EXEC) while bound to prove Y_HOT/Z_HOT stay warm at 0 JS calls
+    adapter.invalidateRange(C_EXEC, 4096n);
     adapter.resetStats();
     execRc = i1.exports.kwfex_mem1_preflight_write_span(C_EXEC, 4096n);
     assert.equal(execRc, -6);
@@ -4337,6 +4346,7 @@ if (dtlbIl2Info) {
 
   // 5) Explicit bindAll() -> unbindAll() clears ALL 3 modules
   adapter.bindAll();
+  assert.equal(i1.exports.kwfex_mem1_preflight_write_span(Y_HOT, 4096n), 0);
   assert.equal(querySpan(i1, Y_HOT, 4096, true).got, 4096);
   adapter.unbindAll();
   const unbindAllOk = querySpan(i1, Y_HOT, 4096, true).got === 0 &&
