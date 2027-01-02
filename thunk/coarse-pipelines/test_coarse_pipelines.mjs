@@ -1377,7 +1377,8 @@ if (kadMem1WasmPath) {
       afHost.writeBytes(KA_REQ, req);
       afHost.writeBytes(KA_DIB, Buffer.alloc(w * h * 4, 0x5a));
       ok(afInst.exports.kad1_decode_asset_to_dib(KA_REQ) === 0, `KAD1_MEM1 RGB24 PNG w=${w} ok`);
-      ok(Buffer.from(afHost.readBytes(KA_DIB, w * h * 4)).equals(expBgra), `KAD1_MEM1 RGB24 PNG w=${w} exact`);
+      const gotBgra = Buffer.from(afHost.readBytes(KA_DIB, w * h * 4));
+      ok(gotBgra.equals(expBgra), `KAD1_MEM1 RGB24 PNG w=${w} exact got=${gotBgra.subarray(0, 20).toString("hex")} exp=${expBgra.subarray(0, 20).toString("hex")}`);
     }
     console.log(`PASS [KAD1_MEM1_RGB24_PNG_EXACT] widths=${widths.join(",")} h=${h} fmt=BGRA parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
