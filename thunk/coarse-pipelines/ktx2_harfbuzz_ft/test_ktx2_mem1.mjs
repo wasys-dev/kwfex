@@ -31,6 +31,9 @@ const oracleU16LcdPath = opt("--oracle-u16-lcd");
 const oracleU16BatchPath = opt("--oracle-u16-batch");
 const oracleU16AdvPath = opt("--oracle-u16-advances");
 const oracleU16GidsPath = opt("--oracle-u16-gids");
+const fontBoldPath = opt("--font-bold");
+const fontMonoPath = opt("--font-mono");
+const oracleMultiFacePath = opt("--oracle-multiface");
 const reportPath = opt("--report");
 
 assert.ok(wasmPath && fontPath && oracleGrayPath && oracleLcdPath &&
@@ -230,6 +233,9 @@ const oracleU16Lcd = oracleU16LcdPath ? readFileSync(oracleU16LcdPath) : null;
 const oracleU16Batch = oracleU16BatchPath ? readFileSync(oracleU16BatchPath) : null;
 const oracleU16Adv = oracleU16AdvPath ? readFileSync(oracleU16AdvPath) : null;
 const oracleU16Gids = oracleU16GidsPath ? readFileSync(oracleU16GidsPath) : null;
+const fontBoldBytes = fontBoldPath ? readFileSync(fontBoldPath) : null;
+const fontMonoBytes = fontMonoPath ? readFileSync(fontMonoPath) : null;
+const oracleMultiFace = oracleMultiFacePath ? readFileSync(oracleMultiFacePath) : null;
 
 const DTLB_ENTRIES = 16384n;
 const DTLB_MASK = 16383n;
@@ -1585,6 +1591,161 @@ if (oracleU16Gids && Array.isArray(oracleMeta.rawGlyphIndices) && oracleMeta.u16
   };
 }
 
+/* 15. Stage H: Multi-Face Resident Font Table (MAX_FACES=8: Sans + Bold + Mono)
+ *     - Interleaved op=14 batch switching faces mid-batch (face_id in flags bits 16..18)
+ *     - ZERO cache resets & ZERO warm shape/glyph misses across ALL 3 faces
+ *     - done_face(slot 2) leaves slots 0 & 1 100% warm! */
+let stageHReport = null;
+if (fontBoldBytes && fontMonoBytes && oracleMultiFace && Array.isArray(oracleMeta.multiFaceRuns)) {
+  assert.equal(ex.ktx2_max_faces(), 8, "expected ktx2_max_faces() === 8");
+
+  const VA_FONT_BOLD = 0x11000000n;
+  const VA_FONT_MONO = 0x11400000n;
+  const VA_MF_TEXT   = 0x11800000n;
+  const VA_MF_RUNS   = 0x11801000n;
+  const VA_MF_REQ    = 0x11802000n;
+  const VA_MF_HANDLE = 0x11803000n;
+  host.allocContig(VA_FONT_BOLD, fontBoldBytes.length, 4);
+  host.allocContig(VA_FONT_MONO, fontMonoBytes.length, 4);
+  host.allocContig(VA_MF_TEXT, 4096, 4);
+  host.allocContig(VA_MF_RUNS, 4096, 4);
+  host.allocContig(VA_MF_REQ, 4096, 0);
+  host.allocContig(VA_MF_HANDLE, 4096, 0);
+  host.writeGuest(VA_FONT_BOLD, fontBoldBytes);
+  host.writeGuest(VA_FONT_MONO, fontMonoBytes);
+
+  const mfStr = oracleMeta.multiFaceText;
+  const mfBytes = new Uint8Array(mfStr.length * 2);
+  const mfDv = new DataView(mfBytes.buffer);
+  for (let i = 0; i < mfStr.length; i++) mfDv.setUint16(i * 2, mfStr.charCodeAt(i), true);
+  host.writeGuest(VA_MF_TEXT, mfBytes);
+
+  // Load slot 1 (Bold) & slot 2 (Mono) — slot 0 already holds faceHandle (Sans)!
+  const readHandle = () => new DataView(host.readGuest(VA_MF_HANDLE, 8).buffer).getBigUint64(0, true);
+  assert.equal(ex.ktx2_load_face_slot(1, VA_FONT_BOLD, fontBoldBytes.length, VA_MF_HANDLE), 0);
+  const fhBold = readHandle();
+  assert.equal(ex.ktx2_load_face_slot(2, VA_FONT_MONO, fontMonoBytes.length, VA_MF_HANDLE), 0);
+  const fhMono = readHandle();
+  assert.ok(fhBold !== 0n && fhMono !== 0n && fhBold !== faceHandle && fhMono !== faceHandle && fhBold !== fhMono);
+
+  // Verify slots 3..7 loadable (all 8 resident faces!) & slot 8 rejected (-8)
+  const extraHandles = [];
+  for (let s = 3; s < 8; s++) {
+    assert.equal(ex.ktx2_load_face_slot(s, VA_FONT, fontBytes.length, VA_MF_HANDLE), 0, `slot ${s} load failed`);
+    extraHandles.push(readHandle());
+  }
+  assert.equal(ex.ktx2_load_face_slot(8, VA_FONT, fontBytes.length, VA_MF_HANDLE), -8, "slot 8 must return -8");
+  for (const h of extraHandles) assert.equal(ex.ktx2_done_face(h), 0);
+
+  const packFaceFlags = (fid, fl) => ((fl & ~(7 << 16)) | ((fid & 7) << 16)) >>> 0;
+  function writeMfRuns(runs) {
+    const buf = new ArrayBuffer(runs.length * 48);
+    const dv = new DataView(buf);
+    for (let i = 0; i < runs.length; i++) {
+      const r = runs[i], o = i * 48;
+      dv.setBigUint64(o + 0, VA_MF_TEXT, true);
+      dv.setUint32(o + 8, mfStr.length, true);
+      dv.setUint32(o + 12, r.pixelSize, true);
+      dv.setInt32(o + 16, r.penX0, true);
+      dv.setInt32(o + 20, r.penY0, true);
+      dv.setUint32(o + 24, r.fgArgb, true);
+      dv.setUint32(o + 28, packFaceFlags(r.faceId, r.flags), true);
+      dv.setInt32(o + 32, 0, true);
+      dv.setInt32(o + 36, 0, true);
+      dv.setInt32(o + 40, oracleMeta.width, true);
+      dv.setInt32(o + 44, oracleMeta.height, true);
+    }
+    host.writeGuest(VA_MF_RUNS, new Uint8Array(buf));
+  }
+  function writeMfReq(runCount, dibVa) {
+    const buf = new ArrayBuffer(96);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_UTF16_BATCH_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, runCount, true);
+    dv.setUint32(12, KTX2_FMT_BGRA, true);
+    dv.setBigUint64(16, faceHandle, true); /* slot 0 default for faceId=0! */
+    dv.setBigUint64(24, VA_MF_RUNS, true);
+    dv.setBigUint64(32, dibVa, true);
+    dv.setUint32(40, oracleMeta.width, true);
+    dv.setUint32(44, oracleMeta.height, true);
+    dv.setUint32(48, oracleMeta.width * 4, true);
+    host.writeGuest(VA_MF_REQ, new Uint8Array(buf));
+  }
+
+  /* 15a. Bit-exact SHA-256 parity (cold & warm) on scattered 4K PFNs + 0r/0w/0pfR/0pfW */
+  ex.ktx2_reset_cache();
+  dtlbPopulateFromPageTable();
+  bindDtlb(true);
+  writeMfRuns(oracleMeta.multiFaceRuns);
+  writeMfReq(oracleMeta.multiFaceRuns.length, VA_DIB_SC);
+  host.writeGuest(VA_DIB_SC, bgDib);
+  host.resetStats();
+  assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_MF_REQ), 0, "multi-face cold batch failed");
+  assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0,
+               "multi-face batch expected 0 JS calls!");
+  const mfSha = sha256(host.readGuest(VA_DIB_SC, dibBytesLen));
+  assert.equal(mfSha, sha256(oracleMultiFace), "MULTI-FACE batch SHA-256 mismatch vs native x86-64 oracle!");
+
+  // Second run: MUST hit 0 shape misses AND 0 glyph misses across ALL 3 faces!
+  host.writeGuest(VA_DIB_SC, bgDib);
+  const sm0 = ex.ktx2_shape_cache_misses(), sh0 = ex.ktx2_shape_cache_hits();
+  const gm0 = ex.ktx2_cache_misses(), gh0 = ex.ktx2_cache_hits();
+  assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_MF_REQ), 0, "multi-face warm batch failed");
+  const mfWarmSm = ex.ktx2_shape_cache_misses() - sm0;
+  const mfWarmSh = ex.ktx2_shape_cache_hits() - sh0;
+  const mfWarmGm = ex.ktx2_cache_misses() - gm0;
+  const mfWarmGh = ex.ktx2_cache_hits() - gh0;
+  assert.equal(mfWarmSm, 0, `multi-face warm expected 0 shape misses, got ${mfWarmSm}`);
+  assert.equal(mfWarmGm, 0, `multi-face warm expected 0 glyph misses, got ${mfWarmGm}`);
+  assert.equal(sha256(host.readGuest(VA_DIB_SC, dibBytesLen)), mfSha, "multi-face warm SHA-256 mismatch!");
+
+  // Atomic COW_RO (-5) & CODE_FLAG (-6) zero-mutation on multi-face batch
+  host.writeGuest(VA_DIB, bgDib);
+  const beforeMf = sha256(host.readGuest(VA_DIB, dibBytesLen));
+  writeMfReq(oracleMeta.multiFaceRuns.length, VA_DIB);
+  host.setPageFlags(lastDibPage, PAGE_SIZE, 1); dtlbPopulateFromPageTable(); bindDtlb(true);
+  assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_MF_REQ), ST_COW_RO);
+  host.setPageFlags(lastDibPage, PAGE_SIZE, 2); dtlbPopulateFromPageTable(); bindDtlb(true);
+  assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_MF_REQ), ST_CODE_PAGE);
+  host.setPageFlags(lastDibPage, PAGE_SIZE, 0); dtlbPopulateFromPageTable(); bindDtlb(true);
+  assert.equal(sha256(host.readGuest(VA_DIB, dibBytesLen)), beforeMf, "multi-face RO/CODE mutated DIB!");
+
+  // Close slot 2 (Mono) — verify slots 0 (Sans) & 1 (Bold) stay 100% warm (0 misses!)
+  assert.equal(ex.ktx2_done_face(fhMono), 0);
+  const twoFaceRuns = oracleMeta.multiFaceRuns.filter((r) => r.faceId !== 2);
+  writeMfRuns(twoFaceRuns);
+  writeMfReq(twoFaceRuns.length, VA_DIB_SC);
+  const smP = ex.ktx2_shape_cache_misses(), gmP = ex.ktx2_cache_misses();
+  assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_MF_REQ), 0);
+  assert.equal(ex.ktx2_shape_cache_misses() - smP, 0, "done_face(slot 2) MUST NOT evict slots 0/1 shaping!");
+  assert.equal(ex.ktx2_cache_misses() - gmP, 0, "done_face(slot 2) MUST NOT evict slots 0/1 glyphs!");
+
+  // Re-referencing unloaded slot 2 MUST fail closed with -KWFEX_CF_ST_PROT (-2) & 0 mutated bytes!
+  writeMfRuns(oracleMeta.multiFaceRuns);
+  writeMfReq(oracleMeta.multiFaceRuns.length, VA_DIB);
+  assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_MF_REQ), ST_PROT, "unloaded face slot 2 must return -2");
+  assert.equal(sha256(host.readGuest(VA_DIB, dibBytesLen)), beforeMf, "unloaded face slot 2 mutated DIB!");
+
+  // Reload slot 2 for clean multi-face teardown check
+  assert.equal(ex.ktx2_done_face(fhBold), 0);
+  bindDtlb(false);
+  stageHReport = {
+    maxFaces: 8,
+    allEightSlotsVerified: true,
+    slot8Rejected: true,
+    multiFaceSha256: mfSha,
+    sha256Exact: true,
+    zeroJsWarmDtlb: { r: 0, w: 0, pfR: 0, pfW: 0 },
+    warmShapeHits: mfWarmSh,
+    warmShapeMisses: mfWarmSm,
+    warmGlyphHits: mfWarmGh,
+    warmGlyphMisses: mfWarmGm,
+    selectiveDoneFaceKeepsOthersWarm: true,
+    unloadedFaceFailClosedRc: ST_PROT,
+  };
+}
+
 assert.equal(ex.ktx2_done_face(faceHandle), 0);
 
 const report = {
@@ -1646,6 +1807,7 @@ const report = {
   stageECache: stageEReport,
   stageFMeasure: stageFReport,
   stageGBatchAndGlyphIdx: stageGReport,
+  stageHMultiFace: stageHReport,
 };
 
 if (reportPath) writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
@@ -1655,4 +1817,5 @@ const b20Tag = benchU16Batch20 ? ` b20_host_spd=${benchU16Batch20.hostSlice.spee
 const eTag = stageEReport ? ` e_coll_rej=${stageEReport.forcedHashCollisionRejects} e_cold_ms=${stageEReport.benchUiFrame20ColdVsWarmMs.cold.median} e_warm_ms=${stageEReport.benchUiFrame20ColdVsWarmMs.warm.median} e_spd=${stageEReport.benchUiFrame20ColdVsWarmMs.speedupMedian}x(${stageEReport.benchUiFrame20ColdVsWarmMs.verdict})` : "";
 const fTag = stageFReport ? ` f_m_cold_ms=${stageFReport.benchColdVsWarmMs.cold.median} f_m_warm_ms=${stageFReport.benchColdVsWarmMs.warm.median} f_m_spd=${stageFReport.benchColdVsWarmMs.speedupMedian}x(${stageFReport.benchColdVsWarmMs.verdict})` : "";
 const gTag = stageGReport ? ` g_mbatch=PASS g_eto_gid=EXACT` : "";
-console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag}${b20Tag}${eTag}${fTag}${gTag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);
+const hTag = stageHReport ? ` h_mface=EXACT(8slots,0miss)` : "";
+console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag}${b20Tag}${eTag}${fTag}${gTag}${hTag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);

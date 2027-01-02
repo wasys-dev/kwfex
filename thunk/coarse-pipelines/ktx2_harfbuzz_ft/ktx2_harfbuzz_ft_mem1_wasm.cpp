@@ -96,7 +96,7 @@ static void *bridge_ft_realloc(FT_Memory mem, long cur_size, long new_size, void
   return kwfex_ft_priv_realloc(block, new_size > 0 ? static_cast<size_t>(new_size) : 0u);
 }
 
-static constexpr uint32_t KTX2_MAX_FACES = 4u;
+static constexpr uint32_t KTX2_MAX_FACES = 8u;
 struct ktx2_face_slot_t {
   uint32_t   used;
   uint32_t   gen;
@@ -842,6 +842,7 @@ static int32_t blend_glyph_into_mem1(
 
 extern "C" uint32_t ktx2_ptr_size(void) { return static_cast<uint32_t>(sizeof(void *)); }
 extern "C" uint32_t ktx2_long_size(void) { return static_cast<uint32_t>(sizeof(long)); }
+extern "C" uint32_t ktx2_max_faces(void) { return KTX2_MAX_FACES; }
 extern "C" uint32_t ktx2_cache_hits(void) { return g_cache_hits_total; }
 extern "C" uint32_t ktx2_cache_misses(void) { return g_cache_misses_total; }
 extern "C" uint32_t ktx2_shape_cache_hits(void) { return g_shape_hits_total; }
@@ -909,22 +910,25 @@ extern "C" int32_t ktx2_init(void) {
   return KWFEX_CF_ST_OK;
 }
 
-extern "C" int32_t ktx2_load_font_mem(uint64_t font_va, uint32_t font_size, uint64_t out_handle_va) {
-  ensure_init();
-  if (!g_ft_lib || !g_hb_buf) {
-    const int32_t irc = ktx2_init();
-    if (irc != 0) return irc;
-  }
+static void free_face_slot_internal(uint32_t slot) {
+  ktx2_face_slot_t *fs = &g_faces[slot];
+  if (!fs->used) return;
+  const uint64_t fh = (static_cast<uint64_t>(fs->gen) << 32u) | static_cast<uint64_t>(slot + 1u);
+  cache_invalidate_face(fh);
+  if (fs->hb_font) hb_font_destroy(fs->hb_font);
+  if (fs->hb_face) hb_face_destroy(fs->hb_face);
+  if (fs->hb_blob) hb_blob_destroy(fs->hb_blob);
+  if (fs->ft_face) FT_Done_Face(fs->ft_face);
+  if (fs->font_buf) kwfex_ft_priv_free(fs->font_buf);
+  zero_bytes(fs, sizeof(*fs));
+}
+
+static int32_t load_font_into_slot(uint32_t slot, uint64_t font_va, uint32_t font_size, uint64_t out_handle_va) {
+  if (slot >= KTX2_MAX_FACES) return -KWFEX_CF_ST_BAD_ARG;
   if (font_size == 0u || font_size > KTX2_MAX_FONT_SIZE) return -KWFEX_CF_ST_OVERFLOW;
   int32_t rc = 0;
   if ((rc = dtlb_pf_read(font_va, font_size)) != 0) return rc;
   if ((rc = dtlb_pf_write(out_handle_va, 8u)) != 0) return rc;
-
-  uint32_t slot = KTX2_MAX_FACES;
-  for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
-    if (!g_faces[i].used) { slot = i; break; }
-  }
-  if (slot == KTX2_MAX_FACES) return -KWFEX_CF_ST_OVERFLOW;
 
   uint8_t *buf = static_cast<uint8_t *>(kwfex_ft_priv_alloc(font_size));
   if (!buf) return -KWFEX_CF_ST_OVERFLOW;
@@ -954,6 +958,8 @@ extern "C" int32_t ktx2_load_font_mem(uint64_t font_va, uint32_t font_size, uint
     return -35;
   }
 
+  if (g_faces[slot].used) free_face_slot_internal(slot);
+
   const uint32_t gen = g_next_gen++;
   if (g_next_gen == 0u) g_next_gen = 1u;
   g_faces[slot].used = 1u;
@@ -971,17 +977,34 @@ extern "C" int32_t ktx2_load_font_mem(uint64_t font_va, uint32_t font_size, uint
   return g_write_all(out_handle_va, &handle, 8u);
 }
 
+extern "C" int32_t ktx2_load_face_slot(uint32_t slot_id, uint64_t font_va, uint32_t font_size, uint64_t out_handle_va) {
+  ensure_init();
+  if (!g_ft_lib || !g_hb_buf) {
+    const int32_t irc = ktx2_init();
+    if (irc != 0) return irc;
+  }
+  return load_font_into_slot(slot_id, font_va, font_size, out_handle_va);
+}
+
+extern "C" int32_t ktx2_load_font_mem(uint64_t font_va, uint32_t font_size, uint64_t out_handle_va) {
+  ensure_init();
+  if (!g_ft_lib || !g_hb_buf) {
+    const int32_t irc = ktx2_init();
+    if (irc != 0) return irc;
+  }
+  uint32_t slot = KTX2_MAX_FACES;
+  for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
+    if (!g_faces[i].used) { slot = i; break; }
+  }
+  if (slot == KTX2_MAX_FACES) return -KWFEX_CF_ST_OVERFLOW;
+  return load_font_into_slot(slot, font_va, font_size, out_handle_va);
+}
+
 extern "C" int32_t ktx2_done_face(uint64_t face_handle) {
   ensure_init();
   ktx2_face_slot_t *fs = resolve_face(face_handle);
   if (!fs) return -KWFEX_CF_ST_PROT;
-  cache_invalidate_face(face_handle);
-  hb_font_destroy(fs->hb_font);
-  hb_face_destroy(fs->hb_face);
-  hb_blob_destroy(fs->hb_blob);
-  FT_Done_Face(fs->ft_face);
-  kwfex_ft_priv_free(fs->font_buf);
-  zero_bytes(fs, sizeof(*fs));
+  free_face_slot_internal(static_cast<uint32_t>((face_handle & 0xffffffffu) - 1u));
   return KWFEX_CF_ST_OK;
 }
 
@@ -1362,6 +1385,11 @@ extern "C" int32_t ktx2_shape_and_blit_utf16_batch_v1(uint64_t req_va) {
     const ktx2_utf16_run_t &run = g_batch_runs[r];
     if (run.text_units == 0u || run.text_units > KTX2_MAX_UTF16_UNITS) return -KWFEX_CF_ST_BAD_ARG;
     if (run.pixel_size == 0u || run.pixel_size > 128u) return -KWFEX_CF_ST_BAD_ARG;
+    const uint32_t run_fid = KTX2_UNPACK_FACE_ID(run.flags);
+    if (run_fid != 0u &&
+        (run_fid >= KTX2_MAX_FACES || !g_faces[run_fid].used || !g_faces[run_fid].ft_face || !g_faces[run_fid].hb_font)) {
+      return -KWFEX_CF_ST_PROT;
+    }
     const uint32_t tbytes = run.text_units * 2u;
     if (ranges_overlap(run.text_va, tbytes, req.dst_dib_va, dib_bytes)) return -KWFEX_CF_ST_OVERLAP;
     if ((rc = dtlb_pf_read(run.text_va, tbytes)) != 0) return rc;
@@ -1376,13 +1404,20 @@ extern "C" int32_t ktx2_shape_and_blit_utf16_batch_v1(uint64_t req_va) {
 
   for (uint32_t r = 0u; r < req.run_count; ++r) {
     const ktx2_utf16_run_t &run = g_batch_runs[r];
+    const uint32_t run_fid = KTX2_UNPACK_FACE_ID(run.flags);
+    ktx2_face_slot_t *run_fs = fs;
+    uint64_t run_fh = req.face_handle;
+    if (run_fid != 0u) {
+      run_fs = &g_faces[run_fid];
+      run_fh = (static_cast<uint64_t>(run_fs->gen) << 32u) | static_cast<uint64_t>(run_fid + 1u);
+    }
     const uint32_t tbytes = run.text_units * 2u;
     if ((rc = g_read_all(run.text_va, g_utf16_buf, tbytes)) != 0) return rc;
 
     const ktx2_shape_glyph_rec_t *recs = nullptr;
     uint32_t glyph_count = 0u;
     if ((rc = shape_text_cached(
-             req.face_handle, fs, run.pixel_size, run.flags, req.direction,
+             run_fh, run_fs, run.pixel_size, run.flags, req.direction,
              1, run.text_units, tbytes,
              reinterpret_cast<const uint8_t *>(g_utf16_buf),
              &recs, &glyph_count)) != 0) {
@@ -1414,7 +1449,7 @@ extern "C" int32_t ktx2_shape_and_blit_utf16_batch_v1(uint64_t req_va) {
       cursor_x_26_6 += x_adv;
 
       if ((rc = cache_lookup_or_raster_gid(
-               req.face_handle, fs, run.pixel_size, gid, mode,
+               run_fh, run_fs, run.pixel_size, gid, mode,
                &g_resolved[i], &total_hits, &total_misses)) != 0) {
         return rc;
       }

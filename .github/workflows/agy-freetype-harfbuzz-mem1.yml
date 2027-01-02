@@ -41,7 +41,9 @@ jobs:
           set -euo pipefail
           mkdir -p out/ft-src out/ft_native_cfg/freetype/config out/hb-src out/ktx2_w64
           FONT_TTF="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-          test -f "$FONT_TTF"
+          FONT_BOLD="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+          FONT_MONO="/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+          test -f "$FONT_TTF" && test -f "$FONT_BOLD" && test -f "$FONT_MONO"
 
           # --- FreeType 2.13.3 (FTL) ---
           FT_TAR="out/ft-src/freetype-2.13.3.tar.gz"
@@ -88,7 +90,8 @@ jobs:
             out/ktx2_oracle_cyr.bgra out/ktx2_oracle_dia.bgra out/ktx2_oracle_ms.bgra \
             out/ktx2_oracle_u16_gray.bgra out/ktx2_oracle_u16_lcd.bgra \
             out/ktx2_oracle_u16_batch.bgra out/ktx2_oracle_u16_advances.bin \
-            out/ktx2_oracle_u16_gids.bgra
+            out/ktx2_oracle_u16_gids.bgra out/ktx2_oracle_multiface.bgra \
+            "$FONT_BOLD" "$FONT_MONO"
           cat out/ktx2_oracle_meta.json
 
           # --- 2. Freestanding wasm64 LP64 FreeType 2.13.3 + HarfBuzz 10.1.0 + mem1 ---
@@ -117,14 +120,14 @@ jobs:
             -o out/ktx2_w64/ktx2_mem1.o
 
           wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=131072 \
-            --export=ktx2_ptr_size --export=ktx2_long_size \
+            --export=ktx2_ptr_size --export=ktx2_long_size --export=ktx2_max_faces \
             --export=ktx2_cache_hits --export=ktx2_cache_misses \
             --export=ktx2_shape_cache_hits --export=ktx2_shape_cache_misses \
             --export=ktx2_shape_cache_coll_rejects --export=ktx2_shape_cache_evictions \
             --export=ktx2_test_set_shape_hash_collide \
             --export=ktx2_priv_allocs --export=ktx2_priv_frees \
             --export=ktx2_reset_cache --export=ktx2_export_layout_report \
-            --export=ktx2_init --export=ktx2_load_font_mem --export=ktx2_done_face \
+            --export=ktx2_init --export=ktx2_load_font_mem --export=ktx2_load_face_slot --export=ktx2_done_face \
             --export=ktx2_shape_and_blit_paragraph \
             --export=ktx2_shape_and_blit_utf16_v1 \
             --export=ktx2_shape_and_blit_utf16_batch_v1 \
@@ -158,6 +161,8 @@ jobs:
         run: |
           set -euo pipefail
           FONT_TTF="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+          FONT_BOLD="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+          FONT_MONO="/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
           node --check thunk/coarse-pipelines/ktx2_harfbuzz_ft/test_ktx2_mem1.mjs
           node --check thunk/coarse-pipelines/ktx2_harfbuzz_ft/abi10_ktx2_adapter.mjs
           # Compile-check Stage B x86-64 live ABI 10 guest probe
@@ -183,6 +188,9 @@ jobs:
             --oracle-u16-batch out/ktx2_oracle_u16_batch.bgra \
             --oracle-u16-advances out/ktx2_oracle_u16_advances.bin \
             --oracle-u16-gids out/ktx2_oracle_u16_gids.bgra \
+            --font-bold "$FONT_BOLD" \
+            --font-mono "$FONT_MONO" \
+            --oracle-multiface out/ktx2_oracle_multiface.bgra \
             --report out/ktx2_mem1_report.json | tee out/ktx2_mem1_summary.txt
 
       - name: Upload KTX2-MEM1 wasm64, live probe & JSON report

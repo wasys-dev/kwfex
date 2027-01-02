@@ -38,6 +38,12 @@
 #define KTX2_FLAG_NO_LIGATURES  2u /* Disable OpenType liga/clig features */
 #define KTX2_FLAG_NO_KERNING    4u /* Disable OpenType kern feature */
 #define KTX2_FLAG_GLYPH_INDICES 8u /* UTF-16LE buffer holds raw uint16_t glyph IDs (ETO_GLYPH_INDEX) */
+#define KTX2_FACE_ID_SHIFT      16u /* Bits 16..18 encode resident face slot 0..7 (0 = req.face_handle) */
+#define KTX2_FACE_ID_MASK       0x7u
+#define KTX2_PACK_FACE_FLAGS(face_id, flags) \
+  (((uint32_t)(flags) & ~(KTX2_FACE_ID_MASK << KTX2_FACE_ID_SHIFT)) | \
+   (((uint32_t)(face_id) & KTX2_FACE_ID_MASK) << KTX2_FACE_ID_SHIFT))
+#define KTX2_UNPACK_FACE_ID(flags) (((uint32_t)(flags) >> KTX2_FACE_ID_SHIFT) & KTX2_FACE_ID_MASK)
 
 #define KTX2_DIR_AUTO          0u /* hb_buffer_guess_segment_properties() */
 #define KTX2_DIR_LTR           1u /* HB_DIRECTION_LTR */

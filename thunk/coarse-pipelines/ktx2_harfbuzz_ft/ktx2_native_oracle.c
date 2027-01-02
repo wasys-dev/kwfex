@@ -489,6 +489,56 @@ int main(int argc, char **argv) {
     write_file_all(argv[15], dib_gids, (size_t)dib_w * dib_h * 4u);
   }
 
+  /* Stage H: Interleaved Multi-Face (Sans + Bold + Mono) UTF-16LE batch oracle. */
+  uint8_t *dib_mf = NULL;
+  int has_mf = 0;
+  if (argc >= 19) {
+    size_t fl1 = 0, fl2 = 0;
+    uint8_t *fb1 = read_file_all(argv[17], &fl1);
+    uint8_t *fb2 = read_file_all(argv[18], &fl2);
+    if (fb1 && fb2) {
+      FT_Face ftf[3] = { ft_face, NULL, NULL };
+      hb_blob_t *hbb[2] = { NULL, NULL };
+      hb_face_t *hbf[2] = { NULL, NULL };
+      hb_font_t *hbfo[3] = { hfont, NULL, NULL };
+      if (FT_New_Memory_Face(ft_lib, fb1, (FT_Long)fl1, 0, &ftf[1]) == 0 &&
+          FT_New_Memory_Face(ft_lib, fb2, (FT_Long)fl2, 0, &ftf[2]) == 0) {
+        hbb[0] = hb_blob_create((const char *)fb1, (unsigned int)fl1, HB_MEMORY_MODE_READONLY, NULL, NULL);
+        hbf[0] = hb_face_create(hbb[0], 0u);
+        hbfo[1] = hb_font_create(hbf[0]);
+        hb_ot_font_set_funcs(hbfo[1]);
+        hbb[1] = hb_blob_create((const char *)fb2, (unsigned int)fl2, HB_MEMORY_MODE_READONLY, NULL, NULL);
+        hbf[1] = hb_face_create(hbb[1], 0u);
+        hbfo[2] = hb_font_create(hbf[1]);
+        hb_ot_font_set_funcs(hbfo[2]);
+        dib_mf = (uint8_t *)malloc((size_t)dib_w * dib_h * 4u);
+        init_bg_dib(dib_mf, dib_w, dib_h);
+        static const uint16_t mf_text[] = {
+          'U','I',' ','F','a','c','e',' ','f','i',' ','A','V',' ','0','1','2','3','!'
+        };
+        const uint32_t mf_units = (uint32_t)(sizeof(mf_text) / sizeof(mf_text[0]));
+        const struct { uint32_t fid, px, fl, fg; int32_t x, y; } mr[4] = {
+          { 0u, 16u, KTX2_FLAG_GRAY,    0xffffffffu, 10, 20 },
+          { 1u, 18u, KTX2_FLAG_LCD_RGB, 0xffffd27fu, 12, 44 },
+          { 2u, 15u, KTX2_FLAG_GRAY,    0xff7fe5ffu, 10, 68 },
+          { 0u, 16u, KTX2_FLAG_LCD_RGB, 0xffb8ff9eu, 14, 90 },
+        };
+        for (uint32_t r = 0u; r < 4u; ++r) {
+          run_case_utf16_onto(ftf[mr[r].fid], hbfo[mr[r].fid], hbuf, mf_text, mf_units,
+                              mr[r].px, mr[r].fl, mr[r].x, mr[r].y, mr[r].fg,
+                              0, 0, (int32_t)dib_w, (int32_t)dib_h, dib_w, dib_h, 0u, dib_mf);
+        }
+        write_file_all(argv[16], dib_mf, (size_t)dib_w * dib_h * 4u);
+        has_mf = 1;
+        hb_font_destroy(hbfo[1]); hb_face_destroy(hbf[0]); hb_blob_destroy(hbb[0]);
+        hb_font_destroy(hbfo[2]); hb_face_destroy(hbf[1]); hb_blob_destroy(hbb[1]);
+      }
+      if (ftf[1]) FT_Done_Face(ftf[1]);
+      if (ftf[2]) FT_Done_Face(ftf[2]);
+    }
+    free(fb1); free(fb2);
+  }
+
   if (argc >= 8) {
     FILE *mf = fopen(argv[7], "w");
     if (!mf) return 4;
@@ -528,6 +578,15 @@ int main(int argc, char **argv) {
     fprintf(mf, "  \"rawGlyphIndices\": [");
     for (uint32_t i = 0u; i < m_gcount; ++i) fprintf(mf, "%s%u", i ? "," : "", (unsigned)raw_gids[i]);
     fprintf(mf, "],\n");
+    if (has_mf) {
+      fprintf(mf, "  \"multiFaceText\": \"UI Face fi AV 0123!\",\n");
+      fprintf(mf, "  \"multiFaceRuns\": [\n");
+      fprintf(mf, "    {\"faceId\":0,\"pixelSize\":16,\"flags\":0,\"fgArgb\":4294967295,\"penX0\":10,\"penY0\":20},\n");
+      fprintf(mf, "    {\"faceId\":1,\"pixelSize\":18,\"flags\":1,\"fgArgb\":4294955647,\"penX0\":12,\"penY0\":44},\n");
+      fprintf(mf, "    {\"faceId\":2,\"pixelSize\":15,\"flags\":0,\"fgArgb\":4286572031,\"penX0\":10,\"penY0\":68},\n");
+      fprintf(mf, "    {\"faceId\":0,\"pixelSize\":16,\"flags\":1,\"fgArgb\":4290314142,\"penX0\":14,\"penY0\":90}\n");
+      fprintf(mf, "  ],\n");
+    }
     fprintf(mf, "  \"ligatureDelta\": %d,\n", (int)c_nolig - (int)c_gray);
     fprintf(mf, "  \"kerningDelta26_6\": %d\n", ax_nokern - ax_gray);
     fprintf(mf, "}\n");
@@ -540,6 +599,7 @@ int main(int argc, char **argv) {
   hb_blob_destroy(blob);
   FT_Done_Face(ft_face);
   FT_Done_FreeType(ft_lib);
+  if (dib_mf) free(dib_mf);
   free(dib_gids); free(dib_u16_batch); free(dib_u16_gray); free(dib_u16_lcd);
   free(dib_cyr); free(dib_dia); free(dib_ms);
   free(dib_gray); free(dib_lcd); free(dib_tmp); free(font_buf);
