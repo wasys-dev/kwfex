@@ -1453,6 +1453,126 @@ try {
   assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
   console.log(`KDF2_DTLB_EPOCH_WRAP_PASS epoch_skip0=1 gen_wrap32=4 resize_bump=1 code_flag_bump=1 inv1024p=selective shootdown1025p=0xffffffff mode=v8_mock_tlb_only`);
 
+  // 17f. Stage AO (#8962): 4-rect disjoint Nuklear-pane complex clip region
+  //      (SET_CLIP_RGN(nCount=4) + PatBlt + RoundRect(SOLID/NULL) + Ellipse + LineTo):
+  //      verifies gutters untouched, warm_slices=0r/0w, oracle bit-exact parity,
+  //      and aux_va unmapped / bad RGNDATA / dst COW_RO / dst CODE_FLAG fault safety.
+  const disjoint4ClipRgn = makeRgndata([
+    [2, 2, 26, 22],
+    [36, 2, 62, 22],
+    [2, 32, 26, 60],
+    [36, 32, 62, 60],
+  ]);
+  const clip4Cmds = [
+    { op: OP.SET_CLIP_RGN, aux0: 4, auxVa: AUX_VA, auxBytes: disjoint4ClipRgn.length },
+    { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00182438, brushStyle: BS.SOLID },
+    { op: OP.ROUNDRECT, l: 4, t: 4, r: 60, b: 58, aux0: 10, aux1: 10, pen: 0x00ffffff, brush: 0x00224477, brushStyle: BS.SOLID },
+    { op: OP.ROUNDRECT, l: 6, t: 6, r: 58, b: 56, aux0: 8, aux1: 8, pen: 0x0000ffcc, brush: 0x00ff00ff, brushStyle: BS.NULL },
+    { op: OP.ELLIPSE, l: 8, t: 8, r: 56, b: 54, pen: 0x00ffaa22, brush: 0x00552244, brushStyle: BS.SOLID },
+    { op: OP.LINETO, l: 2, t: 2, r: 62, b: 60, pen: 0x0066eeff },
+  ];
+  const clip4OracleOut = runTp2Oracle("clip4_panes", clip4Cmds, disjoint4ClipRgn, dstBase);
+  const clip4OracleSha = sha256(clip4OracleOut);
+  const clip4Hdr = encodeHdr({ cmdCount: clip4Cmds.length, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA });
+  const clip4CmdBytes = clip4Cmds.map(encodeCmd);
+
+  host.setMode(DST_VA, LEN, { cowRo: false, codeMarked: false });
+  host.writeBytes(DST_VA, dstBase);
+  host.writeBytes(AUX_VA, disjoint4ClipRgn);
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+  setSlot0(DST_VA, dstOff0, "OK");
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_TP2) | 0, 0);
+  new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 120n, true);
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, ASID_TP2) | 0, 0);
+  ex.kwfex_comp_reset_state();
+  ex.kwfex_comp_clip_dedup_reset();
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(clip4Hdr, hdrPtr);
+    clip4CmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128));
+  }
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, "clip4 cold dispatch failed");
+  const clip4Out = host.readBytes(DST_VA, LEN);
+  assert.equal(sha256(clip4Out), clip4OracleSha, "clip4 cold SHA mismatch");
+  // Verify vertical gutter (x=26..35) and horizontal gutter (y=22..31) are 100% untouched!
+  for (let y = 0; y < 64; y++) {
+    for (let x = 0; x < 64; x++) {
+      if ((x >= 26 && x < 36) || (y >= 22 && y < 32)) {
+        const off = (y * 64 + x) * 4;
+        for (let c = 0; c < 4; c++) {
+          assert.equal(clip4Out[off + c], dstBase[off + c], `clip4 gutter mutated at (${x},${y})`);
+        }
+      }
+    }
+  }
+  // Warm repeat: 0r/0w, dtlb_misses=0, clip_dedup_hits=1, oracle bit-exact!
+  host.resetCounts();
+  ex.kwfex_mem1_dtlb_stats_reset();
+  ex.kwfex_comp_clip_dedup_reset();
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, "clip4 warm dispatch failed");
+  const c4Warm = host.getCounts();
+  const c4Hits = ex.kwfex_mem1_dtlb_hits() >>> 0;
+  const c4Misses = ex.kwfex_mem1_dtlb_misses() >>> 0;
+  assert.equal(c4Warm.readSlices, 0, `clip4 expected 0 readSlices, got ${c4Warm.readSlices}`);
+  assert.equal(c4Warm.writeSlices, 0, `clip4 expected 0 writeSlices, got ${c4Warm.writeSlices}`);
+  assert.equal(c4Misses, 0, `clip4 expected 0 dtlbMisses, got ${c4Misses}`);
+  assert.ok(c4Hits > 0, "clip4 expected dtlbHits > 0");
+  assert.equal(ex.kwfex_comp_clip_dedup_hits() >>> 0, 1, "clip4 expected clip_dedup_hits=1");
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), clip4OracleSha, "clip4 warm SHA mismatch");
+
+  // Fault safety (a): unmapped aux_va on SET_CLIP_RGN -> rc < 0, 0 dst bytes mutated!
+  const AUX_UNMAPPED_VA = 0x00007fffc0000000n;
+  host.writeBytes(DST_VA, dstBase);
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(clip4Hdr, hdrPtr);
+    m1.set(encodeCmd({ op: OP.SET_CLIP_RGN, aux0: 4, auxVa: AUX_UNMAPPED_VA, auxBytes: disjoint4ClipRgn.length }), cmdsPtr);
+    clip4CmdBytes.slice(1).forEach((cb, i) => m1.set(cb, cmdsPtr + (i + 1) * 128));
+  }
+  const auxUnmapRc = ex.kwfex_comp_kdf2_dispatch() | 0;
+  assert.ok(auxUnmapRc < 0, `clip4 unmapped aux_va must return <0, got ${auxUnmapRc}`);
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), baseSha, "clip4 unmapped aux_va mutated dst!");
+
+  // Fault safety (b): invalid nCount=5 (>4) -> EINVAL (2), 0 dst bytes mutated!
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(clip4Hdr, hdrPtr);
+    m1.set(encodeCmd({ op: OP.SET_CLIP_RGN, aux0: 5, auxVa: AUX_VA, auxBytes: disjoint4ClipRgn.length }), cmdsPtr);
+    clip4CmdBytes.slice(1).forEach((cb, i) => m1.set(cb, cmdsPtr + (i + 1) * 128));
+  }
+  const badRgnRc = ex.kwfex_comp_kdf2_dispatch() | 0;
+  assert.equal(badRgnRc, 2, `clip4 nCount=5 must return EINVAL(2), got ${badRgnRc}`);
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), baseSha, "clip4 bad RGNDATA mutated dst!");
+
+  // Fault safety (c): COW_RO on dst_va -> -5, 0 dst bytes mutated!
+  host.setMode(DST_VA, LEN, { cowRo: true });
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE, { writeTag: () => "INVALID" });
+  ex.kwfex_mem1_cache_reset();
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(clip4Hdr, hdrPtr);
+    clip4CmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128));
+  }
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, -5, "clip4 COW_RO dst must return -5");
+  host.setMode(DST_VA, LEN, {});
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), baseSha, "clip4 COW_RO mutated dst!");
+
+  // Fault safety (d): CODE_FLAG on dst_va -> -6, 0 dst bytes mutated!
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE, { writeTag: (p) => (p === DST_VA ? "CODE_FLAG" : undefined) });
+  setSlot0(DST_VA, dstOff0, "CODE_FLAG");
+  ex.kwfex_mem1_cache_reset();
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(clip4Hdr, hdrPtr);
+    clip4CmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128));
+  }
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, -6, "clip4 CODE_FLAG dst must return -6");
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), baseSha, "clip4 CODE_FLAG mutated dst!");
+
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, ASID_TP2) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
+  console.log(`KDF2_MULTIRECT_CLIP4_PASS rects=4 ops=5 gutters_untouched=1 warm_slices=${c4Warm.readSlices}r/${c4Warm.writeSlices}w dtlb_hits=${c4Hits} dtlb_misses=${c4Misses} aux_unmapped_rc=${auxUnmapRc} dst_cow_ro=-5 dst_code_flag=-6 bad_rgn_rc=${badRgnRc} bytes_mutated=0 oracle_exact=1 mode=v8_mock_tlb_only`);
+
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",
     mode: "v8_mock_tlb_only",
