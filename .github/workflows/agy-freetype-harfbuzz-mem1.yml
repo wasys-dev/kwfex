@@ -175,27 +175,129 @@ jobs:
             -o out/ktx2_win32u_consumer_live_shim_test
           ./out/ktx2_win32u_consumer_live_shim_test
 
-          # CI-only zero-fuzz patch checks against pinned Wine 11.0 db11d0fe & GE-Proton11-20 1d4d61c6 (never committed!)
-          mkdir -p out/wine_ft_check/dlls/win32u out/ge_ft_check/dlls/win32u
-          curl -fsSL --retry 3 \
-            "https://raw.githubusercontent.com/wine-mirror/wine/db11d0fe6a169c457e23d007e20404643d067aa8/dlls/win32u/freetype.c" \
-            -o out/wine_ft_check/dlls/win32u/freetype.c
-          git -C out/wine_ft_check init -q
-          git -C out/wine_ft_check apply --verbose --check \
-            "$GITHUB_WORKSPACE/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/win32u-freetype-ktx2-hook.patch" || {
-              echo "=== WINE FREETYPE CONTEXT ==="; sed -n '3575,3590p' out/wine_ft_check/dlls/win32u/freetype.c | cat -A; exit 1;
-            }
-          echo "KTX2_WINE_FREETYPE_PATCH_STRICT_OK commit=db11d0fe"
+          # CI-only zero-fuzz patch checks + real header typecheck against pinned Wine 11.0 db11d0fe & GE-Proton11-20 1d4d61c6 (never committed!)
+          for spec in \
+            "wine:wine-mirror/wine:db11d0fe6a169c457e23d007e20404643d067aa8:win32u-freetype-ktx2-hook.patch:KTX2_WINE_FREETYPE_PATCH_STRICT_OK:db11d0fe:KTX2_WINE11_REAL_HEADER_TYPECHECK_OK" \
+            "ge:ValveSoftware/wine:1d4d61c60193012ae453001e4fe90708e13cbd49:ge-proton-freetype-ktx2-hook.patch:KTX2_GE_PROTON_FREETYPE_PATCH_STRICT_OK:1d4d61c6:KTX2_PROTON11_REAL_HEADER_TYPECHECK_OK"; do
+            IFS=':' read -r tag repo sha patch_file patch_marker short_sha tc_marker <<< "$spec"
+            dir="out/${tag}_ft_check"
+            mkdir -p "$dir/dlls/win32u"
+            curl -fsSL --retry 3 \
+              "https://raw.githubusercontent.com/${repo}/${sha}/dlls/win32u/freetype.c" \
+              -o "$dir/dlls/win32u/freetype.c"
+            curl -fsSL --retry 3 \
+              "https://raw.githubusercontent.com/${repo}/${sha}/dlls/win32u/ntgdi_private.h" \
+              -o "$dir/dlls/win32u/ntgdi_private.h"
+            git -C "$dir" init -q
+            git -C "$dir" apply --verbose --check \
+              "$GITHUB_WORKSPACE/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/${patch_file}"
+            echo "${patch_marker} commit=${short_sha}"
+            git -C "$dir" apply \
+              "$GITHUB_WORKSPACE/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/${patch_file}"
+            python3 - "$dir/dlls/win32u/freetype.c" "$dir/dlls/win32u/ntgdi_private.h" "$dir/ktx2_real_tc.c" <<'PY'
+          import re, sys
+          ft_path, hdr_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          ft = open(ft_path, "r", encoding="utf-8", errors="ignore").read()
+          hdr = open(hdr_path, "r", encoding="utf-8", errors="ignore").read()
 
-          curl -fsSL --retry 3 \
-            "https://raw.githubusercontent.com/ValveSoftware/wine/1d4d61c60193012ae453001e4fe90708e13cbd49/dlls/win32u/freetype.c" \
-            -o out/ge_ft_check/dlls/win32u/freetype.c
-          git -C out/ge_ft_check init -q
-          git -C out/ge_ft_check apply --verbose --check \
-            "$GITHUB_WORKSPACE/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ge-proton-freetype-ktx2-hook.patch" || {
-              echo "=== GE-PROTON FREETYPE CONTEXT ==="; sed -n '3612,3628p' out/ge_ft_check/dlls/win32u/freetype.c | cat -A; exit 1;
-            }
-          echo "KTX2_GE_PROTON_FREETYPE_PATCH_STRICT_OK commit=1d4d61c6"
+          def grab_struct(src, name):
+              m = re.search(rf'\bstruct\s+{name}\b\s*\{{', src)
+              if not m:
+                  raise SystemExit(f"missing struct {name}")
+              i = m.end() - 1
+              d = 0
+              for j in range(i, len(src)):
+                  if src[j] == '{': d += 1
+                  elif src[j] == '}':
+                      d -= 1
+                      if d == 0:
+                          end = src.find(';', j)
+                          return src[m.start():end+1]
+              raise SystemExit(f"unclosed struct {name}")
+
+          def grab_hook_blocks(src):
+              blocks = re.findall(r'#ifdef KWFEX_KTX2_WIN32U_HOOK\n(.*?)#endif', src, flags=re.S)
+              if len(blocks) < 4:
+                  raise SystemExit(f"expected >=4 KWFEX_KTX2_WIN32U_HOOK blocks, got {len(blocks)}")
+              return blocks
+
+          s_map = grab_struct(ft, "font_mapping")
+          s_priv = grab_struct(ft, "font_private_data")
+          s_gfont = grab_struct(hdr, "gdi_font")
+          # Keep exact upstream declarations for every field referenced by our hooks + otm/scalable
+          want_fields = ("private", "face_index", "data_ptr", "data_size", "ppem", "scalable", "otm")
+          gfont_lines = []
+          for line in s_gfont.splitlines():
+              for wf in want_fields:
+                  if re.search(rf'\b{wf}\b\s*;', line):
+                      gfont_lines.append(line)
+                      break
+          if len(gfont_lines) < len(want_fields):
+              raise SystemExit(f"missing gdi_font fields: found {gfont_lines}")
+          blocks = grab_hook_blocks(ft)
+          # blocks[0]=include, blocks[1]=kwfex_ktx2_font_handle, blocks[2]=ggo hook, blocks[3]=otm hook
+          out = f"""
+          #include <stddef.h>
+          #include <stdint.h>
+          #include "ktx2_win32u_consumer.h"
+          typedef int BOOL;
+          typedef int INT;
+          typedef unsigned int UINT;
+          typedef unsigned int DWORD;
+          typedef unsigned short WCHAR;
+          typedef unsigned short WORD;
+          typedef short SHORT;
+          typedef long LONG;
+          typedef unsigned long ULONG;
+          typedef unsigned short USHORT;
+          typedef unsigned char BYTE;
+          typedef long long LONGLONG;
+          typedef unsigned long long ULONGLONG;
+          typedef void *HANDLE;
+          typedef int NTSTATUS;
+          typedef struct {{ DWORD dwLowDateTime, dwHighDateTime; }} FILETIME;
+          typedef void *FT_Face;
+          typedef void *FT_Library;
+          typedef void *FT_Stream;
+          typedef struct {{ LONG x, y; }} POINT;
+          typedef struct {{ UINT gmBlackBoxX, gmBlackBoxY; POINT gmptGlyphOrigin; short gmCellIncX, gmCellIncY; }} GLYPHMETRICS;
+          typedef struct {{ int abcA; UINT abcB; int abcC; }} ABC;
+          typedef struct {{ UINT otmSize; }} OUTLINETEXTMETRICW;
+          typedef struct {{ int dummy; }} MAT2;
+          struct list {{ struct list *next, *prev; }};
+          struct gdi_font_face;
+          struct child_font;
+          struct font_transform;
+          #define GGO_METRICS 0u
+          #define GGO_GRAY8_BITMAP 6u
+          #define GGO_GLYPH_INDEX 0x80u
+          #define WINE_GGO_GRAY16_BITMAP 10u
+          #define TRACE(...) do {{}} while (0)
+          struct gdi_font {{
+          {chr(10).join(gfont_lines)}
+          }};
+          {s_map}
+          {s_priv}
+          {blocks[1]}
+          UINT kwfex_tc_ggo(struct gdi_font *font, UINT glyph, UINT format,
+                            GLYPHMETRICS *lpgm, ABC *abc, void *buf, UINT buflen,
+                            const MAT2 *lpmat, BOOL tategaki, BOOL matrices) {{
+            {blocks[2]}
+            return 0;
+          }}
+          BOOL kwfex_tc_otm(struct gdi_font *font) {{
+            {blocks[3]}
+            return 1;
+          }}
+          """
+          open(out_path, "w", encoding="utf-8").write(out)
+          PY
+            clang -std=c11 -O2 -Wall -Wextra -Werror -fsyntax-only -DKWFEX_KTX2_WIN32U_HOOK \
+              -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+              -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
+              "$dir/ktx2_real_tc.c"
+            echo "${tc_marker} commit=${short_sha}"
+          done
 
           node --check thunk/coarse-pipelines/common/patch_mem1.mjs
           node thunk/coarse-pipelines/common/patch_mem1.mjs \

@@ -2808,7 +2808,7 @@ assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Y, 4096, 1), 4096);
 setDtlbRW(VA_VC_Z, vcEntryZ.off, 0);
 host.writeGuest(VA_REQ, vcReqX);
 host.writeGuest(VA_REQ_Y, vcReqY);
-const VC_ITERS = 160;
+const VC_ITERS = 360;
 const vcRawMs = [], vcPerMs = [];
 let vcHostCalls = 0;
 for (let w = 0; w < 6; w++) {
