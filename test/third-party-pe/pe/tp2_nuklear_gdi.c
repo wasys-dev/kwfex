@@ -192,6 +192,25 @@ int main(int argc, char **argv) {
     }
     char fb_sha[65];
     ksha256_hex(readback, (size_t)FB_W * FB_H * 4u, fb_sha);
+    if (getenv("TP_FB_TILES") != NULL) {
+        /* Diagnostic only (opt-in): 16x16 tile FNV-1a of the final framebuffer so CI can localize
+         * a cross-arm pixel difference without committing any third-party output. */
+        fprintf(stderr, "TP_FB_TILES w=%d h=%d tile=16 ", FB_W, FB_H);
+        for (int ty = 0; ty < FB_H / 16; ++ty) {
+            for (int tx = 0; tx < FB_W / 16; ++tx) {
+                uint32_t h = 2166136261u;
+                for (int y = 0; y < 16; ++y) {
+                    for (int x = 0; x < 16; ++x) {
+                        h ^= readback[(size_t)(ty * 16 + y) * FB_W + (size_t)(tx * 16 + x)];
+                        h *= 16777619u;
+                    }
+                }
+                fprintf(stderr, "%08x", (unsigned)h);
+            }
+        }
+        fprintf(stderr, "\n");
+        fflush(stderr);
+    }
 
     qsort(frame_ms, (size_t)num_frames, sizeof(double), cmp_double);
     double p50 = frame_ms[num_frames / 2];

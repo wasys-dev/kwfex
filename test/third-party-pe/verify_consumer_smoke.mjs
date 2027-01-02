@@ -39,6 +39,7 @@ const sumKv = (lines, prefix, key) => {
 };
 
 let mismatches = 0;
+const diffNotes = [];
 const rows = [];
 rows.push("## Opt-in combined KBT1 + KTX2 + KDF2 consumer smoke (`third_party_upstream_pe`, Wine 11.0)");
 rows.push("");
@@ -55,7 +56,28 @@ for (const key of Object.keys(base.workloads)) {
   const bs = b.guest_result.final_fb_sha256;
   const ss = s.guest_result.final_fb_sha256;
   const ok = bs === ss;
-  if (!ok) mismatches++;
+  if (!ok) {
+    mismatches++;
+    const bt = b.fb_tiles16;
+    const st = s.fb_tiles16;
+    if (typeof bt === "string" && typeof st === "string" && bt.length === st.length && bt.length % 8 === 0) {
+      const cols = Math.round(Math.sqrt((bt.length / 8) * (4 / 3))); // 640x480 => 40x30 tiles
+      const diffs = [];
+      for (let i = 0; i < bt.length / 8; i++) {
+        if (bt.slice(i * 8, i * 8 + 8) !== st.slice(i * 8, i * 8 + 8)) diffs.push(i);
+      }
+      const tx = diffs.map((i) => i % cols);
+      const ty = diffs.map((i) => Math.floor(i / cols));
+      diffNotes.push(
+        `- \`${key}\`: ${diffs.length}/${bt.length / 8} differing 16x16 tiles` +
+          (diffs.length
+            ? `; px bbox x=[${Math.min(...tx) * 16}..${Math.max(...tx) * 16 + 15}] y=[${Math.min(...ty) * 16}..${Math.max(...ty) * 16 + 15}]; first tiles (tx,ty): ${diffs.slice(0, 16).map((i) => `(${i % cols},${Math.floor(i / cols)})`).join(" ")}`
+            : ""),
+      );
+    } else {
+      diffNotes.push(`- \`${key}\`: tile localization n/a (no \`fb_tiles16\` in one or both arms)`);
+    }
+  }
   const m = s.consumer_markers;
   const firstHit = (p) => (Array.isArray(m) ? m.filter((l) => l.startsWith(p)).length : "n/a");
   rows.push(
@@ -65,6 +87,11 @@ for (const key of Object.keys(base.workloads)) {
 rows.push("");
 rows.push(`**Pixel parity vs \`${baseArm}\`**: ${mismatches === 0 ? "`true` (all PEs EXACT)" : `\`false\` (${mismatches} mismatch/missing)`}`);
 rows.push("");
+if (diffNotes.length) {
+  rows.push("**Mismatch localization (`TP_FB_TILES`, 16x16 FNV-1a tiles of the final framebuffer)**:");
+  rows.push(...diffNotes);
+  rows.push("");
+}
 rows.push("*(QPC columns are informational single-trial numbers for the smoke arm; the authoritative 5-arm speedups come from the main job.)*");
 console.log(rows.join("\n"));
 if (mismatches !== 0) {

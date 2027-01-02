@@ -792,6 +792,7 @@ jobs:
             --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
             --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
             --tp6-pe "$PWD/inputs/pe/tp6_stb_truetype_gdi.exe" \
+            --fb-tiles \
             --trials 1
 
           # Smoke arm: KBT1 autobatch (DDB) + KTX2 + KDF2 consumers in one stripped win32u.so.
@@ -817,6 +818,7 @@ jobs:
             --coarse-host-module /tmp/host124/test/real-app-profile/coarse_abi10_host.mjs \
             --enable-ktx2-kdf2-env \
             --autobatch-ddb \
+            --fb-tiles \
             --trials 1
 
           # Isolation arms (same win32u.so + host, ONE consumer enabled each) to attribute any pixel mismatch.
@@ -845,6 +847,7 @@ jobs:
               --coarse-host-module /tmp/host124/test/real-app-profile/coarse_abi10_host.mjs \
               "$iso_flag" \
               --autobatch-ddb \
+              --fb-tiles \
               --trials 1
           done
 

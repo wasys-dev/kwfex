@@ -48,6 +48,7 @@ const coarseHostModule = opt("--coarse-host-module") ? resolve(opt("--coarse-hos
 const enableKtx2Env = args.includes("--enable-ktx2-kdf2-env") || args.includes("--enable-ktx2-env");
 const enableKdf2Env = args.includes("--enable-ktx2-kdf2-env") || args.includes("--enable-kdf2-env");
 const enableKtx2Kdf2Env = enableKtx2Env || enableKdf2Env;
+const fbTiles = args.includes("--fb-tiles");
 
 if (autobatchDdb && !kbt1Wasm) {
   throw new Error("--autobatch-ddb requires --kbt1-wasm");
@@ -191,6 +192,7 @@ try {
   if (kbt1Wasm) {
     envHeader.push(`export KWFEX_COARSE_PIPELINE_KIND=${[ktx2Wasm && "ktx2", kdf2Wasm && "kdf2", "kbt1"].filter(Boolean).join("+")}`);
   }
+  if (fbTiles) envHeader.push("export TP_FB_TILES=1");
   if (enableKtx2Kdf2Env) {
     envHeader.push(
       ...(enableKtx2Env ? ["export KWFEX_KTX2_WIN32U=1", "export KWFEX_KTX2_LOG_STATS=1"] : []),
@@ -301,7 +303,9 @@ try {
       const consumerStr = enableKtx2Kdf2Env
         ? ` consumer(ktx2_first_hit=${consumerLines.filter((l) => l.startsWith("KTX2_W32_FIRST_HIT")).length},ktx2_calls=${sumKv(ktx2Stats, "calls")},ktx2_ggo=${sumKv(ktx2Stats, "ggo")},ktx2_fallbacks=${sumKv(ktx2Stats, "fallbacks")},kdf2_first_hit=${consumerLines.filter((l) => l.startsWith("KDF2_W32_FIRST_HIT")).length},kdf2_calls=${sumKv(kdf2Stats, "calls")},kdf2_submitted=${sumKv(kdf2Stats, "submitted")},kdf2_fallbacks=${sumKv(kdf2Stats, "fallbacks")},kdf2_bypassed=${sumKv(kdf2Stats, "bypassed")})`
         : "";
-      trialRecords.push({ t, wall_ms: wr.ms, payload, autobatchCounters, vtableCounters, statsPath: tStatsPath, coarsePath: tCoarsePath, stderrTail: wr.err.slice(-500), consumerLines });
+      const tilesLine = fbTiles ? wr.err.split(/\r?\n/).find((l) => l.startsWith("TP_FB_TILES ")) : null;
+      const fbTilesHex = tilesLine ? tilesLine.trim().split(" ").pop() : null;
+      trialRecords.push({ t, wall_ms: wr.ms, payload, autobatchCounters, vtableCounters, statsPath: tStatsPath, coarsePath: tCoarsePath, stderrTail: wr.err.slice(-500), consumerLines, fbTilesHex });
       console.log(`TP_PE_RUN_PASS arm=${arm} workload=${job.key} trial=${t + 1}/${trials} wall_ms=${wr.ms} qpc_ms=${payload.total_workload_ms} fps=${payload.fps} sha=${payload.final_fb_sha256.slice(0, 12)} ${vtStr} ${abStr} ${hostStr}${consumerStr}`);
     }
 
@@ -322,6 +326,7 @@ try {
       vtable_counters: med.vtableCounters,
       guest_stderr_tail: med.stderrTail,
       consumer_markers: enableKtx2Kdf2Env ? med.consumerLines : null,
+      fb_tiles16: med.fbTilesHex ?? null,
       trial_summary: {
         count: trialRecords.length,
         median_ms: msList[Math.floor(msList.length / 2)],
