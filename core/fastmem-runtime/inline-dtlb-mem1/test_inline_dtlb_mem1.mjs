@@ -3790,6 +3790,7 @@ if (dtlbIl2Info) {
       for (const va of vas) {
         for (const inst of [i1, i2, v1Shim]) {
           assert.equal(inst.exports.kwfex_mem1_preflight_write_span(va, 4096n), 0);
+          assert.equal(querySpan(inst, va, 4096, true).got, 4096);
           const q = querySpan(inst, va, 4096, false);
           if (q.got > 0 && u8[Number(q.off)] !== tags[a][vas.indexOf(va)]) stale++;
         }
