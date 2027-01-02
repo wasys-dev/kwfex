@@ -1093,6 +1093,450 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
   return kwfex_wine_dib_prim_dispatch_v1(req_ptr, status_out);
 }
 
+/* Zero-copy GuestVA KPF1 batch dispatch (matches #126 kwfex_mem1_dispatch_batch_v1 ABI)
+ * fused with #123's cached batch_parsed_t (zero Phase-2 req[192]/RECT re-parsing!) AND
+ * 1-lookup coalesced tiny-widget fast path (caches dst_off/src_off when zero host misses). */
+#define KWFEX_MEM1_MAX_BATCH_COUNT 256u
+#define KWFEX_MEM1_KPF1_BYTES      192u
+
+typedef struct {
+  uint64_t dst_va;
+  uint64_t src_va;
+  uint64_t dst_off;
+  uint64_t src_off;
+  uint64_t dlen;
+  uint64_t slen;
+  uint32_t op;
+  uint32_t rw;
+  uint32_t rh;
+  uint32_t xor_m;
+  int32_t  dst_stride;
+  int32_t  src_stride;
+  uint8_t  cross_stride_overlap;
+  uint8_t  dst_contig;
+  uint8_t  src_contig;
+  uint8_t  pad;
+} batch_parsed_t;
+
+static batch_parsed_t g_batch_parsed[KWFEX_MEM1_MAX_BATCH_COUNT];
+static _Alignas(8) uint8_t g_batch_reqs[KWFEX_MEM1_MAX_BATCH_COUNT][KWFEX_MEM1_KPF1_BYTES];
+
+static inline int32_t batch_read_bytes_mem0(uint64_t va, uint8_t *dst, uint32_t len) {
+  uint32_t pos = 0u;
+  while (pos < len) {
+    uint64_t off = 0u;
+    int32_t got = cached_lookup_span(va + pos, (int32_t)(len - pos), (uint32_t)(uintptr_t)&off, g_rmru, g_rcache, 0);
+    if (got <= 0) return got < 0 ? got : -1;
+    uint32_t n = (uint32_t)got;
+    uint32_t i = 0u;
+    while (i + 8u <= n) {
+      uint64_t v = m1_load_u64(off + i);
+      __builtin_memcpy(dst + pos + i, &v, 8u);
+      i += 8u;
+    }
+    while (i < n) {
+      dst[pos + i] = (uint8_t)m1_load_u8(off + i);
+      i++;
+    }
+    pos += n;
+  }
+  return 0;
+}
+
+static inline int32_t batch_preflight_span_no_epoch(uint64_t va, uint64_t len, int is_write) {
+  uint64_t pos = 0u;
+  while (pos < len) {
+    uint64_t rem = len - pos;
+    int32_t ask = rem > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)rem;
+    uint64_t off = 0u;
+    int32_t got = is_write
+        ? cached_lookup_span(va + pos, ask, (uint32_t)(uintptr_t)&off, g_wmru, g_wcache, 1)
+        : cached_lookup_span(va + pos, ask, (uint32_t)(uintptr_t)&off, g_rmru, g_rcache, 0);
+    if (got < 0) return got;
+    if (got == 0) return -1;
+    pos += (uint64_t)(uint32_t)got;
+  }
+  return 0;
+}
+
+static inline int32_t batch_preflight_rect_no_epoch(
+    uint64_t va, int32_t stride, uint64_t row_bytes, uint32_t height, int is_write) {
+  uint64_t st = (uint64_t)(uint32_t)stride;
+  if (row_bytes == st) {
+    uint64_t total = (uint64_t)(height - 1u) * st + row_bytes;
+    return batch_preflight_span_no_epoch(va, total, is_write);
+  }
+  for (uint32_t y = 0u; y < height; ++y) {
+    int32_t rc = batch_preflight_span_no_epoch(va + (uint64_t)y * st, row_bytes, is_write);
+    if (rc != 0) return rc;
+  }
+  return 0;
+}
+
+static inline void bulk_fill32_from_off(
+    uint64_t dst_off, uint64_t d_st, uint64_t row_bytes, uint32_t height, uint32_t bgra, uint64_t dlen) {
+  int is_uniform = (((bgra & 0xffu) * 0x01010101u) == bgra);
+  if (row_bytes == d_st && is_uniform) {
+    m1_fill_b(dst_off, bgra & 0xffu, (uint32_t)dlen);
+    return;
+  }
+  uint32_t bv = bgra & 0xffu;
+  uint32_t cnt = (uint32_t)(row_bytes >> 2u);
+  for (uint32_t y = 0u; y < height; ++y) {
+    uint64_t roff = dst_off + (uint64_t)y * d_st;
+    if (is_uniform) m1_fill_b(roff, bv, (uint32_t)row_bytes);
+    else kwfex_mem1_fill_u32(roff, bgra, cnt);
+  }
+}
+
+static inline void bulk_copy32_from_off(
+    uint64_t dst_off, uint64_t d_st, uint64_t src_off, uint64_t s_st,
+    uint64_t row_bytes, uint32_t height, uint64_t dlen, int dst_ge_src) {
+  if (dst_off == src_off && d_st == s_st) return;
+  if (row_bytes == d_st && row_bytes == s_st) {
+    m1_copy_g2g(dst_off, src_off, (uint32_t)dlen);
+    return;
+  }
+  uint32_t rb = (uint32_t)row_bytes;
+  if (dst_ge_src) {
+    for (uint32_t i = height; i > 0u; --i) {
+      uint32_t y = i - 1u;
+      m1_copy_g2g(dst_off + (uint64_t)y * d_st, src_off + (uint64_t)y * s_st, rb);
+    }
+  } else {
+    for (uint32_t y = 0u; y < height; ++y) {
+      m1_copy_g2g(dst_off + (uint64_t)y * d_st, src_off + (uint64_t)y * s_st, rb);
+    }
+  }
+}
+
+static inline int32_t batch_copy_req_mem0(uint64_t req_va, uint64_t req_off, int req_contig, uint8_t *dst192) {
+  if (!req_contig) return batch_read_bytes_mem0(req_va, dst192, KWFEX_MEM1_KPF1_BYTES);
+  uint64_t *d64 = (uint64_t *)(void *)dst192;
+  for (uint32_t k = 0u; k < (KWFEX_MEM1_KPF1_BYTES / 8u); ++k) {
+    d64[k] = m1_load_u64(req_off + (uint64_t)k * 8u);
+  }
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
+  if (count == 0u) return 0;
+  if (batch_va == 0u || count > KWFEX_MEM1_MAX_BATCH_COUNT) return -1;
+  uint64_t total_desc_bytes = (uint64_t)count * (uint64_t)KWFEX_MEM1_KPF1_BYTES;
+  if (batch_va > UINT64_MAX - (total_desc_bytes - 1u)) return -1;
+
+  maybe_sync_gen();
+  epoch_bump();
+
+  /* Track DTLB misses/unbound calls across Phase 1: if zero host fallbacks happen,
+   * Phase 2 may reuse pre-resolved dst_off/src_off directly with zero re-lookup! */
+  uint64_t misses_before  = g_dtlb_stats.misses;
+  uint64_t unbound_before = g_dtlb_stats.unbound_calls;
+
+  uint64_t batch_off = 0u;
+  int batch_contig = 0;
+  if (total_desc_bytes <= (uint64_t)WIN_SIZE) {
+    int32_t dgot = dtlb_lookup_span_direct(batch_va, (int32_t)total_desc_bytes, 0, &batch_off);
+    if (dgot >= (int32_t)total_desc_bytes) {
+      batch_contig = 1;
+    }
+  }
+  if (!batch_contig) {
+    int32_t prc = batch_preflight_span_no_epoch(batch_va, total_desc_bytes, 0);
+    if (prc != 0) return prc;
+  }
+
+  /* Phase 1: parse, cache into g_batch_parsed[], snapshot blend/cross-stride reqs,
+   * and atomically preflight ALL items BEFORE mutating byte 0! */
+  for (uint32_t i = 0u; i < count; ++i) {
+    uint64_t req_va  = batch_va + (uint64_t)i * (uint64_t)KWFEX_MEM1_KPF1_BYTES;
+    uint64_t req_off = batch_off + (uint64_t)i * (uint64_t)KWFEX_MEM1_KPF1_BYTES;
+    uint32_t magic, ver, op, fmt, nrect, flags, dbpp, dfmt, drev;
+    int32_t  dw, dh, dst;
+    uint64_t rva, dbits;
+    uint32_t and_m, xor_m;
+    if (batch_contig) {
+      magic = m1_load_u32(req_off + 0u);
+      ver   = m1_load_u32(req_off + 4u);
+      op    = m1_load_u32(req_off + 8u);
+      fmt   = m1_load_u32(req_off + 12u);
+      nrect = m1_load_u32(req_off + 16u);
+      rva   = m1_load_u64(req_off + 32u);
+      and_m = m1_load_u32(req_off + 40u);
+      xor_m = m1_load_u32(req_off + 44u);
+      flags = m1_load_u32(req_off + 52u);
+      dbits = m1_load_u64(req_off + 64u);
+      dw    = (int32_t)m1_load_u32(req_off + 80u);
+      dh    = (int32_t)m1_load_u32(req_off + 84u);
+      dst   = (int32_t)m1_load_u32(req_off + 88u);
+      dbpp  = m1_load_u32(req_off + 92u);
+      dfmt  = m1_load_u32(req_off + 120u);
+      drev  = m1_load_u32(req_off + 124u);
+    } else {
+      uint8_t *tmp = g_batch_reqs[i];
+      int32_t rrc = batch_read_bytes_mem0(req_va, tmp, KWFEX_MEM1_KPF1_BYTES);
+      if (rrc != 0) return rrc;
+      magic = rd_u32_p(tmp, 0u);
+      ver   = rd_u32_p(tmp, 4u);
+      op    = rd_u32_p(tmp, 8u);
+      fmt   = rd_u32_p(tmp, 12u);
+      nrect = rd_u32_p(tmp, 16u);
+      rva   = rd_u64_p(tmp, 32u);
+      and_m = rd_u32_p(tmp, 40u);
+      xor_m = rd_u32_p(tmp, 44u);
+      flags = rd_u32_p(tmp, 52u);
+      dbits = rd_u64_p(tmp, 64u);
+      dw    = rd_i32_p(tmp, 80u);
+      dh    = rd_i32_p(tmp, 84u);
+      dst   = rd_i32_p(tmp, 88u);
+      dbpp  = rd_u32_p(tmp, 92u);
+      dfmt  = rd_u32_p(tmp, 120u);
+      drev  = rd_u32_p(tmp, 124u);
+    }
+
+    if (magic != 0x4b504631u || ver != 1u) return -1;
+    if (fmt != 0u || nrect != 1u || rva == 0u || (op != 1u && op != 2u && op != 3u) ||
+        (flags & ~3u) != 0u || dbpp != 32u || (dfmt >> 16) != 0u || drev != 0u) {
+      return 1;
+    }
+    if (dw <= 0 || dh <= 0 || dst <= 0) return -1;
+
+    uint64_t roff = 0u;
+    int32_t rl, rt, rr, rb;
+    if (cached_lookup_span(rva, 16, (uint32_t)(uintptr_t)&roff, g_rmru, g_rcache, 0) >= 16) {
+      rl = (int32_t)m1_load_u32(roff + 0u);
+      rt = (int32_t)m1_load_u32(roff + 4u);
+      rr = (int32_t)m1_load_u32(roff + 8u);
+      rb = (int32_t)m1_load_u32(roff + 12u);
+    } else {
+      int32_t rbuf[4];
+      int32_t rrc = batch_read_bytes_mem0(rva, (uint8_t *)rbuf, 16u);
+      if (rrc != 0) return rrc;
+      rl = rbuf[0]; rt = rbuf[1]; rr = rbuf[2]; rb = rbuf[3];
+    }
+    int32_t rw = rr - rl, rh = rb - rt;
+    if (rl < 0 || rt < 0 || rw <= 0 || rh <= 0 || rr > dw || rb > dh) return -1;
+
+    uint64_t d_st = (uint64_t)(uint32_t)dst;
+    uint64_t row_bytes = (uint64_t)(uint32_t)rw * 4u;
+    if (row_bytes > d_st) return -1;
+    uint64_t dy = (uint64_t)(uint32_t)rt * d_st;
+    uint64_t dx = (uint64_t)(uint32_t)rl * 4u;
+    uint64_t d_last = (uint64_t)(uint32_t)(rh - 1) * d_st;
+    if (d_last > UINT64_MAX - row_bytes) return -1;
+    uint64_t dlen = d_last + row_bytes;
+    if (dbits > UINT64_MAX - dy || dbits + dy > UINT64_MAX - dx) return -1;
+    uint64_t dva = dbits + dy + dx;
+    if (dva > UINT64_MAX - (dlen - 1u)) return -1;
+
+    batch_parsed_t *it = &g_batch_parsed[i];
+    it->dst_va = dva;
+    it->src_va = 0u;
+    it->dst_off = 0u;
+    it->src_off = 0u;
+    it->dlen = dlen;
+    it->slen = 0u;
+    it->op = op;
+    it->rw = (uint32_t)rw;
+    it->rh = (uint32_t)rh;
+    it->xor_m = xor_m;
+    it->dst_stride = dst;
+    it->src_stride = 0;
+    it->cross_stride_overlap = 0u;
+    it->dst_contig = 0u;
+    it->src_contig = 0u;
+    it->pad = 0u;
+
+    if (op == 1u) {
+      if (and_m != 0u) return 1;
+      if (dlen <= (uint64_t)WIN_SIZE) {
+        uint64_t doff = 0u;
+        int32_t wdgot = dtlb_lookup_span_direct(dva, (int32_t)dlen, 1, &doff);
+        if (wdgot == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+        if (wdgot >= (int32_t)dlen) {
+          it->dst_off = doff;
+          it->dst_contig = 1u;
+        }
+      }
+      if (!it->dst_contig) {
+        int32_t wrc = batch_preflight_rect_no_epoch(dva, dst, row_bytes, (uint32_t)rh, 1);
+        if (wrc != 0) return wrc;
+      }
+      continue;
+    }
+
+    int32_t ox, oy, rop2, sw, sh, sst;
+    uint32_t sbpp, sfmt, srev, blend_meta;
+    uint64_t sbits;
+    if (batch_contig) {
+      ox         = (int32_t)m1_load_u32(req_off + 20u);
+      oy         = (int32_t)m1_load_u32(req_off + 24u);
+      rop2       = (int32_t)m1_load_u32(req_off + 28u);
+      blend_meta = m1_load_u32(req_off + 48u);
+      sbits      = m1_load_u64(req_off + 128u);
+      sw         = (int32_t)m1_load_u32(req_off + 144u);
+      sh         = (int32_t)m1_load_u32(req_off + 148u);
+      sst        = (int32_t)m1_load_u32(req_off + 152u);
+      sbpp       = m1_load_u32(req_off + 156u);
+      sfmt       = m1_load_u32(req_off + 184u);
+      srev       = m1_load_u32(req_off + 188u);
+    } else {
+      const uint8_t *tmp = g_batch_reqs[i];
+      ox         = rd_i32_p(tmp, 20u);
+      oy         = rd_i32_p(tmp, 24u);
+      rop2       = rd_i32_p(tmp, 28u);
+      blend_meta = rd_u32_p(tmp, 48u);
+      sbits      = rd_u64_p(tmp, 128u);
+      sw         = rd_i32_p(tmp, 144u);
+      sh         = rd_i32_p(tmp, 148u);
+      sst        = rd_i32_p(tmp, 152u);
+      sbpp       = rd_u32_p(tmp, 156u);
+      sfmt       = rd_u32_p(tmp, 184u);
+      srev       = rd_u32_p(tmp, 188u);
+    }
+
+    if (op == 2u && rop2 != 13) return 1;
+    if (op == 3u) {
+      uint32_t b_op = blend_meta & 0xffu;
+      uint32_t b_fl = (blend_meta >> 8) & 0xffu;
+      uint32_t b_af = (blend_meta >> 24) & 0xffu;
+      if (b_op != 0u || b_fl != 0u || b_af > 1u) return 1;
+    }
+    if (sbpp != 32u || (sfmt >> 16) != 0u || srev != 0u) return 1;
+    int64_t sx = (int64_t)rl + ox, sy = (int64_t)rt + oy;
+    if (sw <= 0 || sh <= 0 || sst <= 0 || sx < 0 || sy < 0 || sx + rw > sw || sy + rh > sh) return 1;
+    uint64_t s_st = (uint64_t)(uint32_t)sst;
+    if (row_bytes > s_st) return -1;
+    uint64_t sy_off = (uint64_t)sy * s_st;
+    uint64_t sx_off = (uint64_t)sx * 4u;
+    uint64_t s_last = (uint64_t)(uint32_t)(rh - 1) * s_st;
+    if (s_last > UINT64_MAX - row_bytes) return -1;
+    uint64_t slen = s_last + row_bytes;
+    if (sbits > UINT64_MAX - sy_off || sbits + sy_off > UINT64_MAX - sx_off) return -1;
+    uint64_t sva = sbits + sy_off + sx_off;
+    if (sva > UINT64_MAX - (slen - 1u)) return -1;
+
+    it->src_stride = sst;
+    it->src_va = sva;
+    it->slen = slen;
+    if (op == 2u && d_st != s_st) {
+      int disjoint = (dva + dlen <= sva) || (sva + slen <= dva);
+      if (!disjoint) it->cross_stride_overlap = 1u;
+    }
+
+    if (op == 3u || it->cross_stride_overlap) {
+      if (batch_contig) {
+        int32_t crc = batch_copy_req_mem0(req_va, req_off, 1, g_batch_reqs[i]);
+        if (crc != 0) return crc;
+      }
+    }
+
+    /* 1-lookup tiny-widget fast path for dst (and dst-read when blend) + src. */
+    if (dlen <= (uint64_t)WIN_SIZE) {
+      uint64_t doff = 0u;
+      int32_t wdgot = dtlb_lookup_span_direct(dva, (int32_t)dlen, 1, &doff);
+      if (wdgot == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+      if (wdgot >= (int32_t)dlen) {
+        if (op == 3u) {
+          uint64_t droff = 0u;
+          int32_t drdgot = dtlb_lookup_span_direct(dva, (int32_t)dlen, 0, &droff);
+          if (drdgot >= (int32_t)dlen) {
+            it->dst_off = doff;
+            it->dst_contig = 1u;
+          }
+        } else {
+          it->dst_off = doff;
+          it->dst_contig = 1u;
+        }
+      }
+    }
+    if (!it->dst_contig) {
+      int32_t wrc = batch_preflight_rect_no_epoch(dva, dst, row_bytes, (uint32_t)rh, 1);
+      if (wrc != 0) return wrc;
+      if (op == 3u) {
+        int32_t drc = batch_preflight_rect_no_epoch(dva, dst, row_bytes, (uint32_t)rh, 0);
+        if (drc != 0) return drc;
+      }
+    }
+
+    if (slen <= (uint64_t)WIN_SIZE) {
+      uint64_t soff = 0u;
+      int32_t rdgot = dtlb_lookup_span_direct(sva, (int32_t)slen, 0, &soff);
+      if (rdgot >= (int32_t)slen) {
+        it->src_off = soff;
+        it->src_contig = 1u;
+      }
+    }
+    if (!it->src_contig) {
+      int32_t src_rc = batch_preflight_rect_no_epoch(sva, sst, row_bytes, (uint32_t)rh, 0);
+      if (src_rc != 0) return src_rc;
+    }
+  }
+
+  /* Phase 2: Commit ALL items using cached g_batch_parsed[] with ZERO extra
+   * epoch_bump(), ZERO req[192]/RECT re-parse, and direct mem0 offsets when no host miss occurred! */
+  int no_host_miss = (g_dtlb_stats.misses == misses_before && g_dtlb_stats.unbound_calls == unbound_before);
+  for (uint32_t i = 0u; i < count; ++i) {
+    const batch_parsed_t *it = &g_batch_parsed[i];
+    uint64_t row_bytes = (uint64_t)it->rw * 4u;
+    uint64_t d_st = (uint64_t)(uint32_t)it->dst_stride;
+    if (it->op == 1u) {
+      if (no_host_miss && it->dst_contig) {
+        bulk_fill32_from_off(it->dst_off, d_st, row_bytes, it->rh, it->xor_m, it->dlen);
+      } else {
+        int32_t rc = bulk_rect_fill32_unchecked(it->dst_va, d_st, row_bytes, it->rh, it->xor_m);
+        if (rc != 0) return rc;
+      }
+    } else if (it->op == 2u && !it->cross_stride_overlap) {
+      uint64_t s_st = (uint64_t)(uint32_t)it->src_stride;
+      if (no_host_miss && it->dst_contig && it->src_contig) {
+        bulk_copy32_from_off(
+            it->dst_off, d_st, it->src_off, s_st, row_bytes, it->rh, it->dlen, it->dst_off >= it->src_off);
+      } else if (it->dst_va == it->src_va && d_st == s_st) {
+        continue;
+      } else if (row_bytes == d_st && row_bytes == s_st) {
+        int32_t rc = bulk_copy_span_unchecked(it->dst_va, it->src_va, it->dlen);
+        if (rc != 0) return rc;
+      } else if (it->dst_va >= it->src_va) {
+        for (uint32_t k = it->rh; k > 0u; --k) {
+          uint32_t y = k - 1u;
+          int32_t rc = bulk_copy_span_unchecked(
+              it->dst_va + (uint64_t)y * d_st, it->src_va + (uint64_t)y * s_st, row_bytes);
+          if (rc != 0) return rc;
+        }
+      } else {
+        for (uint32_t y = 0u; y < it->rh; ++y) {
+          int32_t rc = bulk_copy_span_unchecked(
+              it->dst_va + (uint64_t)y * d_st, it->src_va + (uint64_t)y * s_st, row_bytes);
+          if (rc != 0) return rc;
+        }
+      }
+    } else {
+      g_dst_bound_start = g_dst_bound_end = 0u;
+      g_src_bound_start = g_src_bound_end = 0u;
+      if ((uint32_t)it->dst_stride == row_bytes && it->dst_va <= UINT64_MAX - it->dlen) {
+        g_dst_bound_start = it->dst_va;
+        g_dst_bound_end   = it->dst_va + it->dlen;
+      }
+      if ((uint32_t)it->src_stride == row_bytes && it->src_va <= UINT64_MAX - it->slen) {
+        g_src_bound_start = it->src_va;
+        g_src_bound_end   = it->src_va + it->slen;
+      }
+      int32_t st_out = 0;
+      int32_t rc = kwfex_wine_dib_prim_dispatch_v1(g_batch_reqs[i], &st_out);
+      if (rc != 0 || st_out != 0) {
+        g_dst_bound_start = g_dst_bound_end = 0u;
+        g_src_bound_start = g_src_bound_end = 0u;
+        return st_out != 0 ? st_out : -1;
+      }
+    }
+  }
+  g_dst_bound_start = g_dst_bound_end = 0u;
+  g_src_bound_start = g_src_bound_end = 0u;
+  return 0;
+}
+
 /* Multi-bpp mem1 entrypoints: always bump O(1) cache epoch before delegating to verbatim Wine 11.0. */
 __attribute__((visibility("default")))
 int32_t kwfex_mem1_blend_32_runtime_alpha(

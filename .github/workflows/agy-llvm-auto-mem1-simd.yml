@@ -154,6 +154,17 @@ jobs:
                 }
               }
             }
+            if (r.dispatchBatch && r.dispatchBatch.il2) {
+              lines.push("", "### Stage B: 128-Widget Nuklear-like Batch (`kwfex_mem1_dispatch_batch_v1`, `0r/0w/0pfR/0pfW`, `v8_mock_tlb_only`)", "", "| Arm | Layout | `128 × dispatch_v1` (ms) | `1 × dispatch_batch_v1` (ms) | Speedup | Verdict |", "|---|---|---:|---:|---:|---|");
+              for (const arm of ["il1", "il2"]) {
+                const db = r.dispatchBatch[arm];
+                if (!db) continue;
+                for (const lay of ["contig", "scattered_4k"]) {
+                  const x = db[lay];
+                  lines.push(`| \`${arm}\` | \`${lay}\` | ${x.single.median} [${x.single.min}..${x.single.max}] (t≥${x.single.min_trial_ms}ms) | ${x.batch.median} [${x.batch.min}..${x.batch.max}] (t≥${x.batch.min_trial_ms}ms) | **${x.speedup}×** | \`${x.verdict}\` |`);
+                }
+              }
+            }
             const md = lines.join("\n") + "\n";
             process.stdout.write(md);
             if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);

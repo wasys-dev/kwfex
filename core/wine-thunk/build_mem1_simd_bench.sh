@@ -34,6 +34,7 @@ clang-22 --target=wasm64-unknown-unknown -O3 -msimd128 -fno-vectorize -fno-slp-v
 
 wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
   --export=kwfex_mem1_dispatch_v1 \
+  --export=kwfex_mem1_dispatch_batch_v1 \
   --export=kwfex_mem1_cache_reset \
   --export=kwfex_mem1_bind_dtlb \
   --export=kwfex_mem1_bind_gen \
@@ -82,6 +83,7 @@ clang-22 --target=wasm64-unknown-unknown -O3 -msimd128 -fno-vectorize -fno-slp-v
   -c "$OUT/mem1/wine-simd-il2-markers.ll" -o "$OUT/mem1/wine-primitives-simd-il2.o"
 wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
   --export=kwfex_mem1_dispatch_v1 \
+  --export=kwfex_mem1_dispatch_batch_v1 \
   --export=kwfex_mem1_cache_reset \
   --export=kwfex_mem1_bind_dtlb \
   --export=kwfex_mem1_bind_gen \

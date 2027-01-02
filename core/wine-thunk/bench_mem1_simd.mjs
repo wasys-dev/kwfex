@@ -46,7 +46,7 @@ const encodeRects = (list) => {
   });
   return b;
 };
-const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, rectsVa = 0n, w, h, stride, ox = 0, oy = 0, rop2 = 0, xorM = 0, ca = 191, af = 1, flags = 0 }) => {
+const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, rectsVa = 0n, w, h, stride, sw = w, sh = h, sstride = stride, ox = 0, oy = 0, rop2 = 0, xorM = 0, ca = 191, af = 1, flags = 0 }) => {
   const b = new Uint8Array(192);
   const dv = new DataView(b.buffer);
   dv.setUint32(0, 0x4b504631, true);
@@ -66,7 +66,7 @@ const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, rectsVa = 0n, w, h, strid
   dv.setUint32(92, 32, true);
   if (srcVa !== 0n) {
     dv.setBigUint64(128, srcVa, true);
-    dv.setInt32(144, w, true); dv.setInt32(148, h, true); dv.setInt32(152, stride, true);
+    dv.setInt32(144, sw, true); dv.setInt32(148, sh, true); dv.setInt32(152, sstride, true);
     dv.setUint32(156, 32, true);
   }
   return b;
@@ -1813,6 +1813,202 @@ const subrectBench = {};
   );
 }
 
+// Stage B: Zero-copy GuestVA KPF1 batch dispatch (kwfex_mem1_dispatch_batch_v1)
+// fused with cached batch_parsed_t + 1-lookup coalesced tiny-widget fast path!
+const dispatchBatchResults = {};
+{
+  const FB_W = 512, FB_H = 256, FB_ST = FB_W * 4, FB_LEN = FB_ST * FB_H; // 512 KiB = 128 pages
+  const SW = 128, SH = 128, SST = SW * 4, SLEN = SST * SH; // 64 KiB = 16 pages
+  const N_WIDGETS = 128, KPF1_BYTES = 192;
+  // Non-aliasing VPN indices mod 64 MiB (16,384 entries): 8192..13327
+  const B_BATCH_VA = 0x00007fff6e000000n; // 24 KiB (6 pages)
+  const B_RECTS_VA = 0x00007fff6e400000n; // 4 KiB (1 page)
+  const B_DST_C    = 0x00007fff6e800000n; // 512 KiB contig
+  const B_SRC_C    = 0x000055556ec00000n; // 64 KiB contig
+  const B_DST_S    = 0x00007fff6f000000n; // 512 KiB scattered-4K
+  const B_SRC_S    = 0x000055556f400000n; // 64 KiB scattered-4K
+
+  const backInit = makePattern(FB_LEN, 0xb1010203);
+  const srcInit  = makePattern(SLEN, 0xb2020304);
+
+  const buildBatch = (dstVa, srcVa, { crossStrideLast = false } = {}) => {
+    const rectsBytes = new Uint8Array(N_WIDGETS * 16);
+    const rdv = new DataView(rectsBytes.buffer);
+    const descBytes = new Uint8Array(N_WIDGETS * KPF1_BYTES);
+    const qList = [];
+    for (let i = 0; i < N_WIDGETS; i++) {
+      const rva = B_RECTS_VA + BigInt(i * 16);
+      let rl, rt, rw, rh, q;
+      if (i === N_WIDGETS - 1) {
+        // Item 127 lives strictly in rows 192..215 (page 192*2048 = 393216, isolated from 0..126!)
+        rl = 16; rt = 192; rw = 64; rh = 24;
+        if (crossStrideLast) {
+          q = encodeKpf1({ op: 2, numRects: 1, dstVa, srcVa: dstVa, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, sw: FB_W * 2, sh: FB_H / 2, sstride: FB_ST * 2, ox: 8, oy: -96, rop2: 13, flags: 2 });
+        } else {
+          const sx = 0, sy = 0;
+          q = encodeKpf1({ op: 2, numRects: 1, dstVa, srcVa, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, sw: SW, sh: SH, sstride: SST, ox: sx - rl, oy: sy - rt, rop2: 13 });
+        }
+      } else {
+        rl = (i * 29) % 360;
+        rt = ((i * 17) % 160); // max rt+rh <= 184 < 192
+        const kind = i % 4;
+        if (kind === 0 || kind === 1) {
+          // Tiny solid widgets (uniform on kind===0, non-uniform RGB on kind===1)
+          rw = 8 + ((i * 13) % 113);  // 8..120
+          rh = 8 + ((i * 7) % 13);    // 8..20
+          const xorM = kind === 0 ? ((i & 0xff) * 0x01010101) >>> 0 : ((0x00112233 + i * 0x00030507) & 0x00ffffff) >>> 0;
+          q = encodeKpf1({ op: 1, numRects: 1, dstVa, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, xorM });
+        } else if (kind === 2) {
+          rw = 16 + ((i * 9) % 49);   // 16..64
+          rh = 16 + ((i * 5) % 9);    // 16..24
+          const sx = (i & 3) * 8, sy = ((i >> 2) & 3) * 8;
+          q = encodeKpf1({ op: 2, numRects: 1, dstVa, srcVa, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, sw: SW, sh: SH, sstride: SST, ox: sx - rl, oy: sy - rt, rop2: 13 });
+        } else {
+          rw = 16 + ((i * 7) % 49);   // 16..64
+          rh = 16 + ((i * 3) % 9);    // 16..24
+          const sx = (i & 3) * 8, sy = ((i >> 2) & 3) * 8;
+          const af = (i & 4) ? 1 : 0;
+          q = encodeKpf1({ op: 3, numRects: 1, dstVa, srcVa, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, sw: SW, sh: SH, sstride: SST, ox: sx - rl, oy: sy - rt, ca: 191, af });
+        }
+      }
+      rdv.setInt32(i * 16 + 0, rl, true);
+      rdv.setInt32(i * 16 + 4, rt, true);
+      rdv.setInt32(i * 16 + 8, rl + rw, true);
+      rdv.setInt32(i * 16 + 12, rt + rh, true);
+      descBytes.set(q, i * KPF1_BYTES);
+      qList.push(q);
+    }
+    return { rectsBytes, descBytes, qList };
+  };
+
+  const assertZeroB = (s, lbl) => {
+    assert.equal(s.readSlices, 0, `${lbl}: readSlices=${s.readSlices}`);
+    assert.equal(s.writeSlices, 0, `${lbl}: writeSlices=${s.writeSlices}`);
+    assert.equal(s.preflightReads, 0, `${lbl}: preflightReads=${s.preflightReads}`);
+    assert.equal(s.preflightWrites, 0, `${lbl}: preflightWrites=${s.preflightWrites}`);
+  };
+
+  const arms = [["il1", hostB, exB]];
+  if (hostB2 && exB2) arms.push(["il2", hostB2, exB2]);
+
+  for (const [armName, h, ex] of arms) {
+    assert.equal(typeof ex.kwfex_mem1_dispatch_batch_v1, "function", `${armName}: missing kwfex_mem1_dispatch_batch_v1`);
+    const tlb = h.allocDtlbTables();
+    ex.kwfex_mem1_bind_dtlb(tlb.tlbRBase, tlb.tlbWBase, tlb.guestMemBytes);
+    h.mapContig(B_BATCH_VA, N_WIDGETS * KPF1_BYTES);
+    h.mapContig(B_RECTS_VA, 4096);
+    h.mapContig(B_DST_C, FB_LEN);
+    h.mapContig(B_SRC_C, SLEN);
+    h.mapFragmented(B_DST_S, FB_LEN);
+    h.mapFragmented(B_SRC_S, SLEN);
+
+    // B1b: boundary guards
+    assert.equal(ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, 0), 0, `${armName} batch count=0`);
+    assert.equal(ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, 257), -1, `${armName} batch count=257`);
+    assert.equal(ex.kwfex_mem1_dispatch_batch_v1(0n, 1), -1, `${armName} batch va=0`);
+    checks++;
+
+    dispatchBatchResults[armName] = {};
+    for (const [layout, dVa, sVa] of [["contig", B_DST_C, B_SRC_C], ["scattered_4k", B_DST_S, B_SRC_S]]) {
+      const memU8 = new Uint8Array(ex.memory.buffer);
+      const memDv = new DataView(ex.memory.buffer);
+      const runSingleAll = (qList) => {
+        for (let i = 0; i < N_WIDGETS; i++) {
+          memU8.set(qList[i], 4096);
+          memDv.setInt32(4304, 0x7fffffff, true);
+          const ret = ex.kwfex_mem1_dispatch_v1(4096n, 4304n) | 0;
+          if (ret !== 0) return memDv.getInt32(4304, true) | 0;
+        }
+        return 0;
+      };
+
+      // B1: Parity incl. crossing-stride self-overlap copy on item 127
+      if (layout === "contig") {
+        const bx = buildBatch(dVa, sVa, { crossStrideLast: true });
+        h.writeBytes(B_RECTS_VA, bx.rectsBytes);
+        h.writeBytes(B_BATCH_VA, bx.descBytes);
+        h.writeBytes(dVa, backInit); h.writeBytes(sVa, srcInit);
+        h.resetStats();
+        assert.equal(runSingleAll(bx.qList), 0, `${armName} B1 cross-stride single rc`);
+        assertZeroB(h.getStats(), `${armName} B1 cross-stride single`);
+        const refHash = sha256(h.readBytes(dVa, FB_LEN));
+        h.writeBytes(dVa, backInit); h.writeBytes(sVa, srcInit);
+        h.resetStats();
+        assert.equal(ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, N_WIDGETS) | 0, 0, `${armName} B1 cross-stride batch rc`);
+        assertZeroB(h.getStats(), `${armName} B1 cross-stride batch`);
+        assert.equal(sha256(h.readBytes(dVa, FB_LEN)), refHash, `${armName} B1 cross-stride batch parity`);
+        checks++;
+      }
+
+      // B1: Standard 128-widget Nuklear-like mix parity + B3 benchmark
+      const b = buildBatch(dVa, sVa, { crossStrideLast: false });
+      h.writeBytes(B_RECTS_VA, b.rectsBytes);
+      h.writeBytes(B_BATCH_VA, b.descBytes);
+      h.writeBytes(dVa, backInit); h.writeBytes(sVa, srcInit);
+      h.resetStats();
+      assert.equal(runSingleAll(b.qList), 0, `${armName} B1 ${layout} single rc`);
+      assertZeroB(h.getStats(), `${armName} B1 ${layout} single`);
+      const singleHash = sha256(h.readBytes(dVa, FB_LEN));
+
+      h.writeBytes(dVa, backInit); h.writeBytes(sVa, srcInit);
+      h.resetStats();
+      assert.equal(ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, N_WIDGETS) | 0, 0, `${armName} B1 ${layout} batch rc`);
+      assertZeroB(h.getStats(), `${armName} B1 ${layout} batch`);
+      assert.equal(sha256(h.readBytes(dVa, FB_LEN)), singleHash, `${armName} B1 ${layout} batch parity`);
+      checks++;
+
+      // B3: 7-rep timing (minTrialMs >= 3.0 ms): 128 x dispatch_v1 vs 1 x dispatch_batch_v1
+      h.writeBytes(dVa, backInit); h.writeBytes(sVa, srcInit);
+      h.resetStats();
+      assert.equal(runSingleAll(b.qList), 0);
+      assertZeroB(h.getStats(), `${armName} B3 ${layout} single warm`);
+      const singleSp = benchStats(() => runSingleAll(b.qList), 3, 7, 3.0);
+
+      h.writeBytes(dVa, backInit); h.writeBytes(sVa, srcInit);
+      h.resetStats();
+      assert.equal(ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, N_WIDGETS) | 0, 0);
+      assertZeroB(h.getStats(), `${armName} B3 ${layout} batch warm`);
+      const batchSp = benchStats(() => ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, N_WIDGETS), 3, 7, 3.0);
+
+      const speedup = Number((singleSp.median / batchSp.median).toFixed(3));
+      const verdict = batchSp.max < singleSp.min ? "BATCH_FASTER" : singleSp.max < batchSp.min ? "SINGLE_FASTER" : "INCONCLUSIVE";
+      dispatchBatchResults[armName][layout] = { single: singleSp, batch: batchSp, speedup, verdict, widgets: N_WIDGETS };
+
+      // B2: Atomic rollback on item 127 (CODE_FLAG -6, COW_RO -5, UNMAPPED -1) -> 0 bytes mutated!
+      //     Runs AFTER B3 so B_DST_C stays 100% physically contiguous during B3 timing!
+      const faultPage = dVa + BigInt(192 * FB_ST);
+      const backHash = sha256(backInit);
+      for (const [fnm, expRc, mode] of [
+        ["code_flag", -6, { codeMarked: true }],
+        ["cow_ro", -5, { cowRo: true }],
+        ["unmapped", -1, { unmap: true }],
+      ]) {
+        h.writeBytes(dVa, backInit); h.writeBytes(sVa, srcInit);
+        if (mode.unmap) h.unmapRange(faultPage, 4096);
+        else h.setMode(faultPage, 4096, mode);
+        h.resetStats();
+        const rc = ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, N_WIDGETS) | 0;
+        assert.equal(rc, expRc, `${armName} B2 ${layout} ${fnm} rc=${rc} exp=${expRc}`);
+        if (fnm === "code_flag") assertZeroB(h.getStats(), `${armName} B2 ${layout} code_flag`);
+        assert.equal(sha256(h.readBytes(dVa, FB_LEN)), backHash, `${armName} B2 ${layout} ${fnm} 0 bytes mutated`);
+        if (mode.unmap) {
+          if (layout === "contig") h.mapContig(faultPage, 4096);
+          else h.mapFragmented(faultPage, 4096);
+        } else {
+          h.setMode(faultPage, 4096, {});
+        }
+        checks++;
+      }
+    }
+  }
+  const db2 = dispatchBatchResults.il2 || dispatchBatchResults.il1;
+  console.log(
+    `MEM1_DISPATCH_BATCH_V1=PASS widgets=${N_WIDGETS} warm_slices=0r/0w/0pfR/0pfW code_flag=-6 cow_ro=-5 unmapped=-1 ` +
+    `contig=${db2.contig.single.median}->${db2.contig.batch.median}ms(${db2.contig.speedup}x,${db2.contig.verdict},t>=${db2.contig.batch.min_trial_ms}ms) ` +
+    `scat=${db2.scattered_4k.single.median}->${db2.scattered_4k.batch.median}ms(${db2.scattered_4k.speedup}x,${db2.scattered_4k.verdict},t>=${db2.scattered_4k.batch.min_trial_ms}ms)`
+  );
+}
+
 dispA.destroy();
 
 const report = {
@@ -1839,6 +2035,7 @@ const report = {
   ...(stretchParityResults ? { stretchParity: stretchParityResults } : {}),
   multiBppInlineDtlbBench: multiBppBench,
   subrectBulk2dBench: subrectBench,
+  dispatchBatch: dispatchBatchResults,
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(`LLVM_AUTO_MEM1_SIMD=PASS checks=${checks} imports=5 env_imports=0 wasi_imports=0 copy_b2p=0 copy_p2b=0 pixel_math_changes=0`);
