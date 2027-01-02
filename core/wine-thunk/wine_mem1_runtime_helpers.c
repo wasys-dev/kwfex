@@ -37,22 +37,32 @@ M1_IMP("fill_b")     extern void m1_fill_b(uint64_t off, uint32_t byte_val, uint
 /* Entry from wine_atomic_preflight_guestva.c */
 extern int32_t kwfex_wine_dib_prim_dispatch_v1(const void *req_ptr, int32_t *status_out);
 
-/* 32-slot 64 KiB-aligned page-window cache + 1-slot MRU fast-hit */
-#define WIN_SHIFT  16u
-#define WIN_SIZE   65536u
-#define WIN_MASK   ((uint64_t)(WIN_SIZE - 1u))
-#define CACHE_SLOTS 32u
+/* 2-way set-associative 4 KiB VPN cache (128 sets x 2 ways = 256 read + 256 write slots)
+ * + 2-slot MRU fast-hit.
+ *   - 1 MiB conflict-free working set even on 100% scattered Linux 4 KiB PFNs!
+ *   - 2 ways guarantee zero DST/SRC eviction when both surfaces share low VPN bits
+ *     (e.g. DST_VA=0x7ffff0000000 & SRC_VA=0x555500400000 on 256x256 blend)!
+ *   - Single contiguous host span >= 4 KiB populates ALL covered 4 KiB VPN slots. */
+#define VPN_SHIFT   12u
+#define VPN_SIZE    4096u
+#define WIN_SIZE    65536u
+#define CACHE_SETS  128u
 
 typedef struct {
-  uint64_t va_base;   /* 64 KiB aligned start VA */
+  uint64_t va_base;   /* start VA of covered span */
   uint64_t mem_base;  /* matching mem0 offset */
   uint32_t span_len;  /* validated contiguous byte span (1..65536) */
   uint32_t epoch;     /* matches g_mem1_epoch when valid */
 } win_slot_t;
 
-static win_slot_t g_rcache[CACHE_SLOTS];
-static win_slot_t g_wcache[CACHE_SLOTS];
-static win_slot_t g_rmru[2]; /* 2-slot MRU so alternating dst/src reads never evict each other! */
+typedef struct {
+  win_slot_t way[2];
+  uint32_t   victim;
+} win_set_t;
+
+static win_set_t  g_rcache[CACHE_SETS];
+static win_set_t  g_wcache[CACHE_SETS];
+static win_slot_t g_rmru[2]; /* 2-slot MRU so alternating dst/src streams never evict each other! */
 static win_slot_t g_wmru[2];
 static uint32_t   g_mem1_epoch = 1u;
 
@@ -62,12 +72,23 @@ static uint32_t   g_mem1_epoch = 1u;
 static uint64_t g_dst_bound_start = 0u, g_dst_bound_end = 0u;
 static uint64_t g_src_bound_start = 0u, g_src_bound_end = 0u;
 
-static inline uint32_t win_hash(uint64_t va_base) {
-  uint64_t x = va_base >> WIN_SHIFT;
-  x ^= x >> 16;
-  x *= 0x7feb352dULL;
-  x ^= x >> 15;
-  return (uint32_t)x & (CACHE_SLOTS - 1u);
+static inline uint32_t vpn_set_idx(uint64_t va) {
+  return (uint32_t)(va >> VPN_SHIFT) & (CACHE_SETS - 1u);
+}
+
+static inline void set_insert(win_set_t *table, const win_slot_t *entry, uint32_t ep) {
+  win_set_t *s = &table[vpn_set_idx(entry->va_base)];
+  if (s->way[0].epoch != ep || s->way[0].va_base == entry->va_base) {
+    s->way[0] = *entry;
+    s->victim = 1u;
+  } else if (s->way[1].epoch != ep || s->way[1].va_base == entry->va_base) {
+    s->way[1] = *entry;
+    s->victim = 0u;
+  } else {
+    uint32_t v = s->victim & 1u;
+    s->way[v] = *entry;
+    s->victim = v ^ 1u;
+  }
 }
 
 static inline void epoch_bump(void) {
@@ -76,9 +97,9 @@ static inline void epoch_bump(void) {
   g_mem1_epoch++;
   if (g_mem1_epoch == 0u) {
     /* Rare wraparound: clear all slots once. */
-    for (uint32_t i = 0; i < CACHE_SLOTS; ++i) {
-      g_rcache[i].epoch = 0u;
-      g_wcache[i].epoch = 0u;
+    for (uint32_t i = 0; i < CACHE_SETS; ++i) {
+      g_rcache[i].way[0].epoch = g_rcache[i].way[1].epoch = 0u;
+      g_wcache[i].way[0].epoch = g_wcache[i].way[1].epoch = 0u;
     }
     g_rmru[0].epoch = g_rmru[1].epoch = 0u;
     g_wmru[0].epoch = g_wmru[1].epoch = 0u;
@@ -94,7 +115,7 @@ void kwfex_mem1_cache_reset(void) {
 __attribute__((always_inline))
 static inline int32_t cached_lookup_span(
     uint64_t va, int32_t max_bytes, uint32_t out_off_ptr,
-    win_slot_t *mru, win_slot_t *table, int is_write) {
+    win_slot_t *mru, win_set_t *table, int is_write) {
   if (max_bytes <= 0) return 0;
   uint64_t *out_off = (uint64_t *)(uintptr_t)out_off_ptr;
   const uint32_t ep = g_mem1_epoch;
@@ -120,19 +141,21 @@ static inline int32_t cached_lookup_span(
     }
   }
 
-  /* 2. 32-slot direct-mapped 64 KiB-aligned window cache (mixed hash) */
-  uint64_t va_base = va & ~WIN_MASK;
-  uint32_t idx = win_hash(va_base);
-  win_slot_t *sl = &table[idx];
-  if (sl->epoch == ep && va >= sl->va_base) {
-    uint64_t delta = va - sl->va_base;
-    if (delta < (uint64_t)sl->span_len) {
-      win_slot_t hit = *sl;
-      mru[1] = mru[0];
-      mru[0] = hit;
-      uint32_t avail = hit.span_len - (uint32_t)delta;
-      *out_off = hit.mem_base + delta;
-      return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
+  /* 2. 2-way 4 KiB VPN set lookup (256 slots total, zero 64 KiB-window thrash!) */
+  win_set_t *set = &table[vpn_set_idx(va)];
+  for (uint32_t w = 0u; w < 2u; ++w) {
+    win_slot_t *sl = &set->way[w];
+    if (sl->epoch == ep && va >= sl->va_base) {
+      uint64_t delta = va - sl->va_base;
+      if (delta < (uint64_t)sl->span_len) {
+        win_slot_t hit = *sl;
+        set->victim = w ^ 1u;
+        mru[1] = mru[0];
+        mru[0] = hit;
+        uint32_t avail = hit.span_len - (uint32_t)delta;
+        *out_off = hit.mem_base + delta;
+        return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
+      }
     }
   }
 
@@ -158,8 +181,8 @@ static inline int32_t cached_lookup_span(
     uint64_t bound_left = g_dst_bound_end - va;
     int32_t cap = bound_left > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)bound_left;
     if (cap > req) req = cap;
-  } else if (req > 0 && req < 4096) {
-    int32_t page_left = (int32_t)(4096u - (uint32_t)(va & 4095u));
+  } else if (req > 0 && req < (int32_t)VPN_SIZE) {
+    int32_t page_left = (int32_t)(VPN_SIZE - (uint32_t)(va & (VPN_SIZE - 1u)));
     if (page_left > req) req = page_left;
   }
   int32_t got = is_write
@@ -175,7 +198,19 @@ static inline int32_t cached_lookup_span(
     entry.epoch = ep;
     mru[1] = mru[0];
     mru[0] = entry;
-    table[idx] = entry;
+    /* Populate ALL 4 KiB VPN slots covered by this single contiguous host span! */
+    set_insert(table, &entry, ep);
+    uint32_t first_step = VPN_SIZE - (uint32_t)(va & (VPN_SIZE - 1u));
+    uint32_t pos = first_step;
+    while (pos < (uint32_t)got) {
+      win_slot_t pslot;
+      pslot.va_base = va + pos;
+      pslot.mem_base = raw_off + pos;
+      pslot.span_len = (uint32_t)got - pos;
+      pslot.epoch = ep;
+      set_insert(table, &pslot, ep);
+      pos += VPN_SIZE;
+    }
   }
   return (int32_t)((uint32_t)max_bytes < (uint32_t)got ? (uint32_t)max_bytes : (uint32_t)got);
 }

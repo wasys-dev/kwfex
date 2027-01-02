@@ -586,6 +586,56 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
   assert.ok(paddedSlices.readSlices <= 20, `padded blend readSlices=${paddedSlices.readSlices} > expected <=20`);
   console.log(`MEM1_PADDED_STRIDE_64x64=PASS readSlices=${paddedSlices.readSlices}/20 writeSlices=${paddedSlices.writeSlices}/9`);
   checks++;
+
+  // Linux-realistic scattered 4 KiB PFN multi-rect test: 128x128 (65536 B = 16 shuffled 4 KiB PFNs
+  // inside the EXACT SAME 64 KiB window with 4 KiB unmapped backing guard gaps!).
+  // Proves 0 64-KiB-bucket thrashing for multi-rect solid, copy, and blend!
+  const SW = 128, SH = 128, SST = SW * 4, SLEN = SST * SH; // 65536 B = 16 x 4 KiB pages
+  const SDST = 0x00007fff10000000n, SSRC = 0x0000555510000000n;
+  hostB.mapFragmented(SDST, SLEN);
+  hostB.mapFragmented(SSRC, SLEN);
+  const sdInit = makePattern(SLEN, 0x31415926);
+  const ssBuf = makePattern(SLEN, 0x27182818);
+  const multiRects = encodeRects([
+    [0, 0, SW, 32],
+    [0, 32, SW, 64],
+    [0, 64, SW, 96],
+    [0, 96, SW, 128],
+  ]);
+  const sPages = SLEN / 4096; // 16 pages each for dst and src
+
+  // solid (4 rects spanning 16 scattered 4 KiB dst pages)
+  const expSSol = new Uint8Array(SLEN);
+  new Uint32Array(expSSol.buffer).fill(0x0055aa33);
+  hostB.writeBytes(SDST, sdInit);
+  hostB.resetStats();
+  assert.equal(runB(encodeKpf1({ op: 1, numRects: 4, dstVa: SDST, rectsVa: RECTS_VA, w: SW, h: SH, stride: SST, xorM: 0x0055aa33 }), multiRects), 0, "scattered multirect solid rc");
+  const sSolSlices = hostB.getStats();
+  assert.equal(sha256(hostB.readBytes(SDST, SLEN)), sha256(expSSol), "scattered multirect solid parity");
+  assert.ok(sSolSlices.writeSlices <= Math.ceil(1.2 * sPages), `scattered solid writeSlices=${sSolSlices.writeSlices} > ${Math.ceil(1.2 * sPages)}`);
+  assert.ok(sSolSlices.readSlices <= 2, `scattered solid readSlices=${sSolSlices.readSlices} > 2`);
+
+  // copy (1 rect spanning 16 scattered 4 KiB dst + 16 src pages)
+  hostB.writeBytes(SDST, sdInit); hostB.writeBytes(SSRC, ssBuf);
+  hostB.resetStats();
+  assert.equal(runB(encodeKpf1({ op: 2, numRects: 1, dstVa: SDST, srcVa: SSRC, rectsVa: RECTS_VA, w: SW, h: SH, stride: SST, rop2: 13 }), encodeRects([[0, 0, SW, SH]])), 0, "scattered copy rc");
+  const sCopySlices = hostB.getStats();
+  assert.equal(sha256(hostB.readBytes(SDST, SLEN)), sha256(ssBuf), "scattered copy parity");
+  assert.ok(sCopySlices.writeSlices <= Math.ceil(1.2 * sPages), `scattered copy writeSlices=${sCopySlices.writeSlices} > ${Math.ceil(1.2 * sPages)}`);
+  assert.ok(sCopySlices.readSlices <= Math.ceil(1.2 * (sPages + 1)), `scattered copy readSlices=${sCopySlices.readSlices} > ${Math.ceil(1.2 * (sPages + 1))}`);
+
+  // blend (4 rects spanning 16 scattered 4 KiB dst + 16 src pages in same 64 KiB window!)
+  hostB.writeBytes(SDST, sdInit); hostB.writeBytes(SSRC, ssBuf);
+  hostB.resetStats();
+  assert.equal(runB(encodeKpf1({ op: 3, numRects: 4, dstVa: SDST, srcVa: SSRC, rectsVa: RECTS_VA, w: SW, h: SH, stride: SST, ca: 191, af: 1 }), multiRects), 0, "scattered multirect blend rc");
+  const sBlendSlices = hostB.getStats();
+  assert.equal(sha256(hostB.readBytes(SDST, SLEN)), sha256(blendRef(sdInit, ssBuf, SW, SH, SST, 191, 1)), "scattered multirect blend parity");
+  assert.ok(sBlendSlices.writeSlices <= Math.ceil(1.2 * sPages), `scattered blend writeSlices=${sBlendSlices.writeSlices} > ${Math.ceil(1.2 * sPages)}`);
+  assert.ok(sBlendSlices.readSlices <= Math.ceil(1.2 * (sPages * 2 + 1)), `scattered blend readSlices=${sBlendSlices.readSlices} > ${Math.ceil(1.2 * (sPages * 2 + 1))}`);
+  console.log(
+    `MEM1_SCATTERED_4K_MULTIRECT_128x128=PASS pages=${sPages}+${sPages} solid=${sSolSlices.readSlices}r/${sSolSlices.writeSlices}w copy=${sCopySlices.readSlices}r/${sCopySlices.writeSlices}w blend=${sBlendSlices.readSlices}r/${sBlendSlices.writeSlices}w`
+  );
+  checks += 3;
 }
 
 dispA.destroy();
