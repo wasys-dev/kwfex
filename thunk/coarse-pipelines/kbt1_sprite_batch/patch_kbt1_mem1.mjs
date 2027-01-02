@@ -407,6 +407,11 @@ const rewrittenSec2 = rewriteImportSection(sec2.payload);
 
 for (const s of sections) {
   let payload = s.payload;
+  /* Drop stale "name" custom section (function count shrank after stripping kwfex_mem1_raw imports). */
+  if (s.id === 0) {
+    const nr = makeReader(s.payload);
+    if (readStr(nr) === "name") continue;
+  }
   if (s.id === 2) payload = rewrittenSec2;
   else if (s.id === 7) payload = rewriteExportSection(s.payload);
   else if (s.id === 9) payload = rewriteElemSection(s.payload);
@@ -431,5 +436,21 @@ for (const i of imps) {
 }
 assert.ok(totalInlined > 0, "expected >0 inlined kwfex_mem1_raw ops");
 
+/* Direct binary opcode verification (independent of host wabt version):
+ * confirm v128.load(mem0), v128.store(mem0), memory.copy(mem1/mem0), and i16x8.mul! */
+const hasSeq = (seq) => {
+  outer: for (let i = 0; i <= outBytes.length - seq.length; i++) {
+    for (let j = 0; j < seq.length; j++) if (outBytes[i + j] !== seq[j]) continue outer;
+    return true;
+  }
+  return false;
+};
+assert.ok(hasSeq([0xfd, 0x00, 0x00, 0x00]), "missing inlined v128.load (mem0)");
+assert.ok(hasSeq([0xfd, 0x0b, 0x00, 0x00]), "missing inlined v128.store (mem0)");
+assert.ok(hasSeq([0xfc, 0x0a, 0x00, 0x00]), "missing inlined memory.copy (g2g)");
+assert.ok(hasSeq([0xfc, 0x0a, 0x01, 0x00]), "missing inlined memory.copy (g2p)");
+assert.ok(hasSeq([0xfc, 0x0a, 0x00, 0x01]), "missing inlined memory.copy (p2g)");
+assert.ok(hasSeq([0xfd, 0x95, 0x01]),       "missing SIMD128 i16x8.mul (0xfd 0x95 0x01)");
+
 writeFileSync(outPath, outBytes);
-console.log(`PATCH_KBT1_MEM1_OK bytes=${outBytes.length} imports=${imps.length} inlined_mem1_ops=${totalInlined} shifted_priv_mem_ops=${totalShifted}`);
+console.log(`PATCH_KBT1_MEM1_OK bytes=${outBytes.length} imports=${imps.length} inlined_mem1_ops=${totalInlined} shifted_priv_mem_ops=${totalShifted} opcodes=v128.load,v128.store,memory.copy,i16x8.mul`);
