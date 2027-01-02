@@ -62,6 +62,11 @@ FUNCTIONS = (
     "calc_offset",
     "calc_brush_offset",
     "pattern_rects_32",
+    "triangle_det",
+    "triangle_coords",
+    "gradient_rgb_8888",
+    "gradient_triangle_8888",
+    "gradient_rect_8888",
 )
 
 BOUNDARY = r'''/* C1 boundary overlay: H3's private 80-byte descriptor, with typed AS1 fields. */
@@ -72,6 +77,13 @@ typedef uint16_t WORD;
 typedef uint32_t DWORD;
 typedef int32_t BOOL;
 typedef int32_t INT;
+typedef int32_t LONG;
+typedef int64_t LONGLONG;
+typedef uint64_t ULONGLONG;
+typedef uint16_t USHORT;
+typedef uint16_t COLOR16;
+typedef struct { LONG x, y; COLOR16 Red, Green, Blue, Alpha; } TRIVERTEX;
+enum { GRADIENT_FILL_RECT_H = 0, GRADIENT_FILL_RECT_V = 1, GRADIENT_FILL_TRIANGLE = 2 };
 typedef uint8_t __attribute__((address_space(1))) *guest_u8_ptr;
 typedef const uint8_t __attribute__((address_space(1))) *guest_const_u8_ptr;
 typedef uint16_t __attribute__((address_space(1))) *guest_u16_ptr;
@@ -362,6 +374,15 @@ def qualify_guest_pixel_cursors(name, snippet):
              "                    start_and = (guest_u32_ptr)bits->and;\n                    start_xor = (guest_u32_ptr)bits->xor;"),
             ("                if(offset.y == brush->height)\n                {\n                    start_xor = bits->xor;",
              "                if(offset.y == brush->height)\n                {\n                    start_xor = (guest_u32_ptr)bits->xor;"),
+        ],
+        "gradient_triangle_8888": [
+            ("gradient_triangle_8888( const dib_info *dib, DWORD *ptr",
+             "gradient_triangle_8888( const dib_info *dib, guest_u32_ptr ptr"),
+            ("    DWORD *pixel;", "    guest_u32_ptr pixel;"),
+        ],
+        "gradient_rect_8888": [
+            ("    DWORD *ptr = get_pixel_ptr_32( dib, rc->left, rc->top );",
+             "    guest_u32_ptr ptr = get_pixel_ptr_32( dib, rc->left, rc->top );"),
         ],
     }
     for old, new in helper_replacements.get(name, []):
@@ -657,6 +678,11 @@ void kwfex_wine_pattern_rects_32(const dib_info *dib, int32_t num, const RECT *r
                                  const POINT *origin, const dib_info *brush,
                                  const rop_mask_bits *bits) {
   pattern_rects_32(dib, num, rc, origin, brush, bits);
+}
+__attribute__((visibility("default")))
+int32_t kwfex_wine_gradient_rect_8888(const dib_info *dib, const RECT *rc,
+                                      const TRIVERTEX *v, int32_t mode) {
+  return gradient_rect_8888(dib, rc, v, mode);
 }
 ''')
 

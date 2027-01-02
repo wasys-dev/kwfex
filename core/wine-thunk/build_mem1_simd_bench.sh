@@ -532,35 +532,6 @@ if [[ -n "${WINE_FULL_DIR:-}" ]]; then
     "$OUT/mem1/wine-kpf1-mem1-simd.wasm" \
     "$OUT/wine_dibdrv/wine-dibdrv-core-provenance.json" \
     "$OUT/dibdrv-mem1-e2e.json"
-
-  # 6b. Stage G.15 signature/callee/cursor-decl metadata for top unextracted primitives.c functions (ZERO loop body source!)
-  python3 - "$WINE_FULL_DIR/dlls/win32u/dibdrv/primitives.c" <<'PY'
-import pathlib, re, sys
-src = pathlib.Path(sys.argv[1]).read_text()
-targets = ["gradient_rect_8888", "gradient_rect_32", "convert_to_8888", "convert_to_32"]
-for name in targets:
-    m = re.search(rf'^static\s+[^\n]*\b{name}\s*\([^)]*\)\s*\{{', src, re.M)
-    if not m:
-        print(f"PRIM_META fn={name} found=0")
-        continue
-    start = m.start()
-    depth, end = 0, m.end() - 1
-    for i in range(end, len(src)):
-        if src[i] == '{': depth += 1
-        elif src[i] == '}':
-            depth -= 1
-            if depth == 0:
-                end = i + 1
-                break
-    body = src[start:end]
-    sig = " ".join(m.group(0).replace("{", "").split())
-    callees = sorted(set(re.findall(r'\b([a-z_][a-z0-9_]*)\s*\(', body)) - {name, "for", "while", "if", "switch", "sizeof", "min", "max", "assert"})
-    ptr_decls = [ln.strip() for ln in body.splitlines() if re.match(r'\s*(?:const\s+)?(?:DWORD|WORD|BYTE|INT|UINT|void|RGBQUAD)\s*\*', ln)]
-    print(f"PRIM_META fn={name} bytes={len(body)} sig={sig}")
-    print(f"PRIM_CALLEES fn={name} callees={','.join(callees[:30])}")
-    for pd in ptr_decls[:12]:
-        print(f"PRIM_PTR fn={name} decl={pd}")
-PY
 fi
 
 (cd "$OUT" && find . -maxdepth 2 -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
