@@ -1,0 +1,53 @@
+/* SPDX-License-Identifier: MIT
+ * Minimal freestanding <functional> for upstream HarfBuzz 10.1.0 (wasm64, zero libstdc++). */
+#ifndef KWFEX_HB_SHIM_FUNCTIONAL
+#define KWFEX_HB_SHIM_FUNCTIONAL
+
+#include "utility"
+
+namespace std {
+
+template <class T>
+struct less {
+  constexpr bool operator()(const T& a, const T& b) const { return a < b; }
+};
+
+template <class T>
+struct greater {
+  constexpr bool operator()(const T& a, const T& b) const { return a > b; }
+};
+
+template <class T>
+struct equal_to {
+  constexpr bool operator()(const T& a, const T& b) const { return a == b; }
+};
+
+template <class T>
+struct reference_wrapper {
+  T* ptr_;
+  constexpr reference_wrapper(T& ref) noexcept : ptr_(&ref) {}
+  constexpr operator T&() const noexcept { return *ptr_; }
+  constexpr T& get() const noexcept { return *ptr_; }
+};
+
+template <class T>
+struct hash {
+  size_t operator()(const T& v) const noexcept { return static_cast<size_t>(v); }
+};
+
+template <class Sig> class function;
+
+template <class R, class... Args>
+class function<R(Args...)> {
+  R (*fn_)(Args...) = nullptr;
+public:
+  constexpr function() noexcept = default;
+  constexpr function(nullptr_t) noexcept : fn_(nullptr) {}
+  constexpr function(R (*f)(Args...)) noexcept : fn_(f) {}
+  constexpr explicit operator bool() const noexcept { return fn_ != nullptr; }
+  R operator()(Args... args) const { return fn_(forward<Args>(args)...); }
+};
+
+} /* namespace std */
+
+#endif
