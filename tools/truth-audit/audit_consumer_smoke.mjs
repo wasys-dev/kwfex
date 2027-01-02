@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MIT
+// Pure-Node zero-dependency adversarial auditor for combined KTX2+KDF2 consumer smoke artifacts.
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+
+function parseArgs(argv) {
+  const out = { smokeDir: null, baselineDir: null, label: "pr130_smoke" };
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === "--smoke-dir") out.smokeDir = argv[++i];
+    else if (argv[i] === "--baseline-dir") out.baselineDir = argv[++i];
+    else if (argv[i] === "--label") out.label = argv[++i];
+  }
+  return out;
+}
+
+function walkFiles(dir) {
+  const results = [];
+  if (!dir) return results;
+  let entries = [];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return results;
+  }
+  for (const e of entries) {
+    const full = join(dir, e.name);
+    if (e.isDirectory()) results.push(...walkFiles(full));
+    else if (e.isFile()) results.push(full);
+  }
+  return results.sort();
+}
+
+function collectMatchingLeaves(node, prefix, keyRe, out, depth = 0) {
+  if (depth > 8 || node === null || node === undefined) return;
+  if (typeof node !== "object") {
+    if (keyRe.test(prefix)) out.push([prefix, node]);
+    return;
+  }
+  if (Array.isArray(node)) {
+    if (node.length <= 20) {
+      for (let i = 0; i < node.length; i += 1) {
+        collectMatchingLeaves(node[i], `${prefix}[${i}]`, keyRe, out, depth + 1);
+      }
+    } else if (keyRe.test(prefix)) {
+      out.push([`${prefix}.length`, node.length]);
+    }
+    return;
+  }
+  for (const [k, v] of Object.entries(node)) {
+    const p = prefix ? `${prefix}.${k}` : k;
+    collectMatchingLeaves(v, p, keyRe, out, depth + 1);
+  }
+}
+
+function collectHashes(obj) {
+  const out = [];
+  const walk = (n, p, d) => {
+    if (d > 6 || n === null || n === undefined) return;
+    if (typeof n === "string") {
+      if (/(sha|hash|fnv|digest|crc)/i.test(p) && /^[0-9a-fA-F]{8,64}$/.test(n)) {
+        out.push([p, n.toLowerCase()]);
+      }
+      return;
+    }
+    if (typeof n === "object" && !Array.isArray(n)) {
+      for (const [k, v] of Object.entries(n)) walk(v, p ? `${p}.${k}` : k, d + 1);
+    } else if (Array.isArray(n) && n.length <= 8) {
+      for (let i = 0; i < n.length; i += 1) walk(n[i], `${p}[${i}]`, d + 1);
+    }
+  };
+  walk(obj, "", 0);
+  return out;
+}
+
+function detectNonZeroStat(text, labelRe) {
+  const lines = text.split(/\r?\n/).filter((l) => labelRe.test(l));
+  if (lines.length === 0) return { present: false, nonZero: false, lines: [] };
+  let nonZero = false;
+  for (const l of lines) {
+    const pairs = [...l.matchAll(/([a-zA-Z0-9_]+)\s*=\s*(-?\d+)/g)];
+    for (const [, k, v] of pairs) {
+      const num = Number(v);
+      if (/(calls|hits|drawn|glyphs|cmds|kpf1|ops|queued|flushed|pixels|runs|batches|dispatch|entries)/i.test(k) && num > 0) {
+        nonZero = true;
+      }
+    }
+  }
+  return { present: true, nonZero, lines };
+}
+
+const args = parseArgs(process.argv.slice(2));
+if (!args.smokeDir) {
+  console.error("Usage: audit_consumer_smoke.mjs --smoke-dir <dir> [--baseline-dir <dir>] [--label <name>]");
+  process.exit(2);
+}
+
+const smokeFiles = walkFiles(args.smokeDir);
+const outLines = [];
+outLines.push(`## 5. ADVERSARIAL CONSUMER SMOKE AUDIT (\`${args.label}\`)`);
+outLines.push("");
+outLines.push(`- **Files in artifact**: ${smokeFiles.length}`);
+for (const f of smokeFiles) {
+  const sz = statSync(f).size;
+  outLines.push(`  - \`${relative(args.smokeDir, f)}\` (${sz} B)`);
+}
+outLines.push("");
+
+// --- Parse baseline hashes from #130 report ---
+const baselineByWk = {};
+if (args.baselineDir) {
+  const baseFiles = walkFiles(args.baselineDir).filter((f) => /\.json$/i.test(f));
+  const rep = baseFiles.find((f) => /proton11_multisub_profile_report\.json$/i.test(f))
+    ?? baseFiles.find((f) => /proton.*\.json$/i.test(f))
+    ?? baseFiles[0];
+  if (rep) {
+    const data = JSON.parse(readFileSync(rep, "utf8"));
+    const wks = data.workloads ?? {};
+    for (const [wk, w] of Object.entries(wks)) {
+      baselineByWk[wk] = {
+        baseline: collectHashes(w.baseline ?? {}),
+        autobatch: collectHashes(w.autobatch ?? {}),
+        coarse: collectHashes(w.coarse ?? {}),
+      };
+    }
+    outLines.push(`- **Baseline JSON**: \`${relative(args.baselineDir, rep)}\` (${Object.keys(baselineByWk).length} workloads)`);
+    for (const [wk, info] of Object.entries(baselineByWk)) {
+      if (info.baseline.length > 0) {
+        const s = info.baseline.slice(0, 4).map(([k, v]) => `${k}=${v.slice(0, 16)}`).join(", ");
+        outLines.push(`  - base \`${wk}\`: ${s}`);
+      }
+    }
+  } else {
+    outLines.push("- **Baseline JSON**: MISSING");
+  }
+  outLines.push("");
+}
+
+// --- Audit stderr/text logs ---
+const textFiles = smokeFiles.filter((f) => /\.(txt|log|out|err)$/i.test(f));
+const ktx2StatsLines = [];
+const kdf2StatsLines = [];
+const interestRe = /KTX2|KDF2|W32_STATS|Z2_AUTOBATCH|Z2_VTABLE|POST_ACCEPT|EXEC_FAULT|ro_mutated|parent_untouched|PROTON_COMBINED|SIGSEGV|FATAL|panic/i;
+
+outLines.push("### Stderr / Text Log Forensics");
+outLines.push("```text");
+for (const f of textFiles) {
+  const rel = relative(args.smokeDir, f);
+  const txt = readFileSync(f, "utf8");
+  const allLines = txt.split(/\r?\n/);
+  const matched = allLines.filter((l) => interestRe.test(l));
+  const k2 = allLines.filter((l) => /KTX2_W32_STATS/i.test(l));
+  const kf = allLines.filter((l) => /KDF2_W32_STATS/i.test(l));
+  for (const l of k2) ktx2StatsLines.push(`${rel}: ${l}`);
+  for (const l of kf) kdf2StatsLines.push(`${rel}: ${l}`);
+  if (matched.length === 0) {
+    outLines.push(`${rel}: (0 matching lines; total_lines=${allLines.length})`);
+  } else {
+    outLines.push(`${rel}: (${matched.length} matching lines; total_lines=${allLines.length})`);
+    for (const l of matched.slice(0, 60)) outLines.push(`  ${l}`);
+    if (matched.length > 60) outLines.push(`  ... (${matched.length - 60} more omitted)`);
+  }
+}
+outLines.push("```");
+outLines.push("");
+
+// --- Audit JSON files ---
+const jsonFiles = smokeFiles.filter((f) => /\.json$/i.test(f));
+const jsonKeyRe = /(ktx2|kdf2|slice|pfR|pfW|pf$|pagefault|page_fault|bound|dtlb|halt|exit|code|kind|parity|sha|fnv|digest|hash|ro_mutated|parent_untouched|error|violat|calls|queued|flushed|batches|dib|elapsed|wall_ms|qpc_ms|status|arm|workload)/i;
+const smokeHashes = [];
+let jsonKtx2NonZero = false;
+let jsonKdf2NonZero = false;
+let jsonKtx2Present = false;
+let jsonKdf2Present = false;
+
+outLines.push("### JSON Stats & Hash Forensics");
+outLines.push("```text");
+for (const f of jsonFiles) {
+  const rel = relative(args.smokeDir, f);
+  let data;
+  try {
+    data = JSON.parse(readFileSync(f, "utf8"));
+  } catch (err) {
+    outLines.push(`${rel}: PARSE_ERROR ${err.message}`);
+    continue;
+  }
+  const leaves = [];
+  collectMatchingLeaves(data, "", jsonKeyRe, leaves);
+  outLines.push(`${rel}: (${leaves.length} matching fields)`);
+  for (const [k, v] of leaves.slice(0, 120)) {
+    outLines.push(`  ${k}=${JSON.stringify(v)}`);
+    if (/ktx2/i.test(k)) {
+      jsonKtx2Present = true;
+      if (typeof v === "number" && v > 0 && /(calls|hits|drawn|glyphs|cmds|kpf1|ops|queued|flushed|pixels|runs|batches|dispatch|entries|slices)/i.test(k) && !/error|fail|miss|skip|fallback/i.test(k)) jsonKtx2NonZero = true;
+    }
+    if (/kdf2/i.test(k)) {
+      jsonKdf2Present = true;
+      if (typeof v === "number" && v > 0 && /(calls|hits|drawn|glyphs|cmds|kpf1|ops|queued|flushed|pixels|runs|batches|dispatch|entries|slices)/i.test(k) && !/error|fail|miss|skip|fallback/i.test(k)) jsonKdf2NonZero = true;
+    }
+  }
+  if (leaves.length > 120) outLines.push(`  ... (${leaves.length - 120} more omitted)`);
+  for (const [hk, hv] of collectHashes(data)) {
+    smokeHashes.push({ file: rel, key: hk, value: hv });
+  }
+}
+outLines.push("```");
+outLines.push("");
+
+// --- Cross-check pixel SHA-256 / FNV parity vs #130 baseline ---
+outLines.push("### Pixel SHA-256 / Hash Parity Check vs `#130` `proton_stock_x86`");
+if (smokeHashes.length === 0) {
+  outLines.push("- **WARNING**: Zero hash/SHA-256 fields found inside smoke JSON artifacts!");
+} else {
+  outLines.push("| Smoke File | Key | Smoke Hash | Baseline Match |");
+  outLines.push("| --- | --- | --- | --- |");
+  for (const sh of smokeHashes) {
+    let match = "NO_MATCH";
+    for (const [wk, info] of Object.entries(baselineByWk)) {
+      const hit = info.baseline.find(([, bv]) => bv === sh.value || bv.startsWith(sh.value) || sh.value.startsWith(bv));
+      if (hit) {
+        match = `EXACT_BASE(${wk}:${hit[0]})`;
+        break;
+      }
+    }
+    if (match === "NO_MATCH" && sh.file.toLowerCase().includes("tp")) {
+      match = "NO_BASE_MATCH_CHECK_WK";
+    }
+    outLines.push(`| \`${sh.file}\` | \`${sh.key}\` | \`${sh.value.slice(0, 24)}\` | \`${match}\` |`);
+  }
+}
+outLines.push("");
+
+// --- Brutally honest summary verdict ---
+const ktx2Std = detectNonZeroStat(ktx2StatsLines.join("\n"), /KTX2_W32_STATS/i);
+const kdf2Std = detectNonZeroStat(kdf2StatsLines.join("\n"), /KDF2_W32_STATS/i);
+
+outLines.push("### Brutally Honest Combined-Hook Verdict");
+outLines.push(`- **KTX2_W32_STATS in stderr**: \`present=${ktx2Std.present}\` \`count=${ktx2StatsLines.length}\` \`nonZero=${ktx2Std.nonZero}\``);
+outLines.push(`- **KDF2_W32_STATS in stderr**: \`present=${kdf2Std.present}\` \`count=${kdf2StatsLines.length}\` \`nonZero=${kdf2Std.nonZero}\``);
+outLines.push(`- **KTX2 in stats JSON**: \`present=${jsonKtx2Present}\` \`nonZero=${jsonKtx2NonZero}\``);
+outLines.push(`- **KDF2 in stats JSON**: \`present=${jsonKdf2Present}\` \`nonZero=${jsonKdf2NonZero}\``);
+outLines.push(`- **KTX2_HOOK_FIRED**: \`${(ktx2Std.nonZero || jsonKtx2NonZero) ? "YES" : "NO (0 or absent — DO NOT CLAIM FIRING)"}\``);
+outLines.push(`- **KDF2_HOOK_FIRED**: \`${(kdf2Std.nonZero || jsonKdf2NonZero) ? "YES" : "NO (0 or absent — DO NOT CLAIM FIRING)"}\``);
+outLines.push("");
+
+process.stdout.write(`${outLines.join("\n")}\n`);

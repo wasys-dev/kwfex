@@ -37,6 +37,7 @@ jobs:
           node --check tools/truth-audit/audit_truth_gates.mjs
           node --check tools/truth-audit/render_honest_dashboard.mjs
           node --check tools/truth-audit/ingest_ci_artifacts.mjs
+          node --check tools/truth-audit/audit_consumer_smoke.mjs
           node --check tools/truth-audit/test_truth_gates.mjs
           node tools/truth-audit/test_truth_gates.mjs
 
@@ -61,6 +62,13 @@ jobs:
           run-id: '53291249246'
           name: proton11-multisub-profile-report-49c932e2681db08b6ee6d3d54a7aa3e8c68e9fc0
           path: inputs/pr130
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53294968770'
+          name: proton11-consumer-smoke-a39892761ab82c191c814114c3adee707441e7a1
+          path: inputs/pr130_smoke
 
       - uses: actions/download-artifact@v4
         with:
@@ -125,4 +133,10 @@ jobs:
             --pr127 inputs/pr127 \
             --pr128 inputs/pr128 \
             --md-out unified_truth_dashboard.md \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          node tools/truth-audit/audit_consumer_smoke.mjs \
+            --smoke-dir inputs/pr130_smoke \
+            --baseline-dir inputs/pr130 \
+            --label "#130 53294968770 artifact 18464252703 (GE-Proton11-20 KTX2+KDF2 smoke)" \
             | tee -a "$GITHUB_STEP_SUMMARY"
