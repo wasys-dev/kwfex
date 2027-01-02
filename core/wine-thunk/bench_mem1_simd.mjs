@@ -1476,7 +1476,7 @@ const multiBppBench = {};
       h.resetStats();
       assert.equal(callFn(), 0, `${armName} ${lbl} rc`);
       assertZeroM(h.getStats(), `${armName} ${lbl}`);
-      return benchStats(callFn);
+      return benchStats(callFn, 5, 7, 4.0);
     };
 
     const dv0 = () => new DataView(ex.memory.buffer);
