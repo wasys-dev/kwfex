@@ -222,7 +222,7 @@ for (const f of jsonFiles) {
       ktx2LeakSeen = true;
       const delta = c - d;
       ktx2LeakedSlots += delta;
-      ktx2LeakByFile.push(`${rel}(load=${c},done=${d},delta=${delta})`);
+      ktx2LeakByFile.push({ rel, load: c, done: d, delta });
     }
   }
   // Track host_slices / dtlbPreRefillHits / dtlbPostRefillHits per workload stats file
@@ -334,7 +334,7 @@ for (const entry of kdf2StatsLines) {
   const sub = kv.submitted ?? 0;
   const byp = kv.bypassed ?? 0;
   const fb = kv.fallbacks ?? 0;
-  const ops = (kv.lineto ?? 0) + (kv.rect ?? 0) + (kv.ellipse ?? 0) + (kv.roundrect ?? 0) + (kv.poly ?? 0) + (kv.grad ?? 0);
+  const ops = (kv.patblt ?? 0) + (kv.lineto ?? 0) + (kv.rect ?? 0) + (kv.ellipse ?? 0) + (kv.roundrect ?? 0) + (kv.poly ?? 0) + (kv.grad ?? 0);
   kdf2LiveSubmitted += sub;
   const accounted = sub + byp + fb;
   if (ops > accounted) kdf2UnaccountedEntries += (ops - accounted);
@@ -343,6 +343,7 @@ for (const entry of kdf2StatsLines) {
 
 const ktx2FirstHitPids = new Set();
 const ktx2StatsPids = new Set();
+const ktx2UnexitedByStem = new Map();
 for (const entry of ktx2FirstHits) {
   const m = entry.match(/pid=(\d+)/);
   if (m) ktx2FirstHitPids.add(m[1]);
@@ -351,18 +352,39 @@ for (const entry of ktx2StatsLines) {
   const m = entry.line.match(/pid=(\d+)/);
   if (m) ktx2StatsPids.add(m[1]);
 }
+const ktx2ExitedPids = [...ktx2StatsPids].sort((a, b) => Number(a) - Number(b));
 const ktx2UnexitedPids = [...ktx2FirstHitPids].filter((p) => !ktx2StatsPids.has(p)).sort((a, b) => Number(a) - Number(b));
+const ktx2UnexitedSet = new Set(ktx2UnexitedPids);
+for (const entry of ktx2FirstHits) {
+  const m = entry.match(/pid=(\d+)/);
+  if (!m || !ktx2UnexitedSet.has(m[1])) continue;
+  const stem = entry.split(":")[0].replace(/-stderr\.txt$/i, "");
+  if (!ktx2UnexitedByStem.has(stem)) ktx2UnexitedByStem.set(stem, new Set());
+  ktx2UnexitedByStem.get(stem).add(m[1]);
+}
+let ktx2ExitedPeDelta = 0;
+let ktx2DaemonPeDelta = 0;
+const ktx2LeakDisplay = ktx2LeakByFile.map((x) => {
+  const stem = x.rel.replace(/-stats\.[^/]+$/i, "");
+  const uPids = ktx2UnexitedByStem.has(stem) ? [...ktx2UnexitedByStem.get(stem)].sort((a, b) => Number(a) - Number(b)) : [];
+  if (uPids.length > 0) {
+    ktx2DaemonPeDelta += x.delta;
+    return `${x.rel}(load=${x.load},done=${x.done},delta=${x.delta},unexited_pids=[${uPids.join(",")}])`;
+  }
+  ktx2ExitedPeDelta += x.delta;
+  return `${x.rel}(load=${x.load},done=${x.done},delta=${x.delta},exited_only=true)`;
+});
 
 outLines.push("### Brutally Honest Combined-Hook Verdict");
 outLines.push(`- **KTX2_W32_FIRST_HIT**: \`count=${ktx2FirstHits.length}\`${ktx2FirstHits.length > 0 ? ` (${ktx2FirstHits.slice(0, 5).join("; ")})` : ""}`);
-outLines.push(`- **KTX2 PID exit check**: \`first_hit_pids=[${[...ktx2FirstHitPids].join(",")}]\` \`stats_pids=[${[...ktx2StatsPids].join(",")}]\` \`unexited_pids=[${ktx2UnexitedPids.join(",")}]\`${ktx2UnexitedPids.length > 0 ? " (NOTE: may be live Wine daemon e.g. explorer/services holding face at snapshot)" : ""}`);
+outLines.push(`- **KTX2 PID exit check**: \`exited_pids=[${ktx2ExitedPids.join(",")}]\` \`unexited_pids=[${ktx2UnexitedPids.join(",")}]\` \`exited_pe_delta=${ktx2LeakSeen ? ktx2ExitedPeDelta : "n/a"}\` \`unexited_pe_delta=${ktx2LeakSeen ? ktx2DaemonPeDelta : "n/a"}\`${ktx2UnexitedPids.length > 0 ? " (unexited PIDs may be live Wine daemons holding faces at snapshot)" : ""}`);
 outLines.push(`- **KDF2_W32_FIRST_HIT**: \`count=${kdf2FirstHits.length}\`${kdf2FirstHits.length > 0 ? ` (${kdf2FirstHits.slice(0, 5).join("; ")})` : ""}`);
 outLines.push(`- **KTX2_W32_STATS in stderr**: \`present=${ktx2Std.present}\` \`count=${ktx2StatsLines.length}\` \`nonZero=${ktx2Std.nonZero}\``);
 outLines.push(`- **KDF2_W32_STATS in stderr**: \`present=${kdf2Std.present}\` \`count=${kdf2StatsLines.length}\` \`nonZero=${kdf2Std.nonZero}\``);
 outLines.push(`- **KTX2 in stats JSON**: \`present=${jsonKtx2Present}\` \`nonZero=${jsonKtx2NonZero}\``);
 outLines.push(`- **KDF2 in stats JSON**: \`present=${jsonKdf2Present}\` \`nonZero=${jsonKdf2NonZero}\``);
 outLines.push(`- **ktx2_all_pes_hit**: \`${ktx2AllPesHit}\` (checked=${ktx2Main.length}${ktx2FallbackPes.length > 0 ? `, fallback_only=[${ktx2FallbackPes.join(", ")}]` : ""})`);
-outLines.push(`- **ktx2_leaked_face_slots**: \`${ktx2LeakSeen ? ktx2LeakedSlots : "n/a"}\` (sum of \`LOAD_FONT.commits - DONE_FACE.calls\`${ktx2LeakByFile.length > 0 ? `; per_pe=[${ktx2LeakByFile.join(", ")}]` : ""})`);
+outLines.push(`- **ktx2_leaked_face_slots**: \`${ktx2LeakSeen ? ktx2LeakedSlots : "n/a"}\` (\`exited_pe_delta=${ktx2LeakSeen ? ktx2ExitedPeDelta : "n/a"}\`, \`unexited_pe_delta=${ktx2LeakSeen ? ktx2DaemonPeDelta : "n/a"}\`, sum of \`LOAD_FONT.commits - DONE_FACE.calls\`${ktx2LeakDisplay.length > 0 ? `; per_pe=[${ktx2LeakDisplay.join(", ")}]` : ""})`);
 outLines.push(`- **kdf2_live_submitted**: \`${kdf2LiveSubmitted}\` (\`kdf2_live_submitted_gt_0=${kdf2LiveSubmitted > 0}\`, \`kdf2_unaccounted_entries=${kdf2UnaccountedEntries}\`${kdf2LastRcs.length > 0 ? `, \`nonzero_last_rc=[${kdf2LastRcs.join(", ")}]\`` : ""})`);
 const sliceAlerts = sliceTelemetry.filter((s) => s.hostSlices > 100 || (s.preRefill ?? 0) > 0);
 if (sliceTelemetry.length > 0) {
