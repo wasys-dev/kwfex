@@ -2997,6 +2997,53 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   console.log(`KTX2_GGO_WINE_EXACT_OK max_gray16=${max16} max_gray8=${max8} abc_b=${m.pitch} bytes=${g16.bytes} formula=EXACT`);
 }
 
+/* 26. 50-process heap stability regression (FNV-1a font blob dedup + LRU):
+ *     - 50 sequential processes × 3 loads of same font = 150 loads (0 `-3` overflows!)
+ *     - Even processes (25) release cleanly via DONE_FACE; odd processes (25) simulate `_exit` leak (75 > 64 -> LRU!)
+ *     - Verifies bounded linear-memory growth & steady-state plateau + leak_delta=0 after cleanup. */
+{
+  const VA_50_H = VA_REQ;
+  const readH = () => new DataView(host.readGuest(VA_50_H, 8).buffer).getBigUint64(0, true);
+  const liveBefore = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
+  const memStart = ex.memory.buffer.byteLength;
+  let memMid = memStart;
+  const leaked = [];
+  let cleanExits = 0, leakedProcs = 0;
+
+  for (let p = 0; p < 50; p++) {
+    const procHandles = [];
+    for (let f = 0; f < 3; f++) {
+      assert.equal(ex.ktx2_load_font_mem(VA_FONT, fontBytes.length, VA_50_H), 0, `50proc p=${p} f=${f} overflow`);
+      procHandles.push(readH());
+    }
+    if (p % 2 === 0) {
+      for (const h of procHandles) assert.equal(ex.ktx2_done_face(h), 0, `50proc clean done p=${p}`);
+      cleanExits++;
+    } else {
+      for (const h of procHandles) leaked.push(h);
+      leakedProcs++;
+    }
+    if (p === 24) memMid = ex.memory.buffer.byteLength;
+  }
+  const memEnd = ex.memory.buffer.byteLength;
+  const totalGrowth = memEnd - memStart;
+  const steadyGrowth = memEnd - memMid;
+  assert.ok(totalGrowth <= 2 * 1024 * 1024, `50proc heap grew too much: ${totalGrowth} B`);
+  assert.ok(steadyGrowth <= 512 * 1024, `50proc steady-state heap not bounded: ${steadyGrowth} B`);
+
+  let surviving = 0, lruEvicted = 0;
+  for (const h of leaked) {
+    if (ex.ktx2_done_face(h) === 0) surviving++;
+    else lruEvicted++;
+  }
+  assert.equal(surviving, 64, `expected 64 surviving LRU slots, got ${surviving}`);
+  assert.equal(lruEvicted, 75 - 64, `expected 11 LRU-evicted handles, got ${lruEvicted}`);
+  const liveAfter = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
+  assert.equal(liveAfter, liveBefore, `50proc cleanup leaked allocs: ${liveAfter} vs ${liveBefore}`);
+  const toMib = (b) => (b / (1024 * 1024)).toFixed(2);
+  console.log(`KTX2_50PROC_HEAP_STABILITY_OK procs=50 loads=150 clean_exits=${cleanExits} leaked_procs=${leakedProcs} lru_evicted=${lruEvicted} surviving=${surviving} mem_start_mib=${toMib(memStart)} mem_mid_mib=${toMib(memMid)} mem_end_mib=${toMib(memEnd)} steady_growth_b=${steadyGrowth} leak_delta=${liveAfter - liveBefore}`);
+}
+
 const report = {
   pipeline: "KTX2_HARFBUZZ_FREETYPE_MEM1",
   environment: "v8_mock_tlb_only",
