@@ -12,7 +12,7 @@
  *   - Disjoint + self-overlapping copy_rect (down_right & up_left) on (a) & (b)
  *   - Fragmented 4 KiB PFN split-row parity (reverse non-adjacent PFNs with guard gaps)
  *   - COW_RO (-5), CODE_FLAG (-6), UNMAPPED (-1) zero-mutation abort on page 2
- *   - Exact 5 imports, 0 env.*/wasi_* imports, copy_b2p=0, copy_p2b=0
+ *   - Exact 5 imports, 0 env.* and 0 wasi_* imports, copy_b2p=0, copy_p2b=0
  *
  * Honest label: `v8_mock_tlb_only`, `liveLinuxIntegration: false`.
  */
