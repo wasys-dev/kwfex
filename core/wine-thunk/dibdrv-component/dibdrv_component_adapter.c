@@ -1505,6 +1505,8 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
   switch (cmd->op) {
     case KWFEX_KDF2_OP_PATBLT: {
       if (cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
+      const struct brush_pattern *pat_ptr = NULL;
+      struct brush_pattern pat;
       if (cmd->brush_style == KWFEX_KDF2_BS_PATTERN) {
         if (g_pat_w == 0u || g_pat_h == 0u) return KWFEX_DIB_ST_EINVAL;
         memset(g_pat_dib_packed, 0, sizeof(g_pat_dib_packed));
@@ -1517,11 +1519,18 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
         bih->biCompression = BI_RGB;
         bih->biSizeImage = g_pat_w * g_pat_h * 4u;
         memcpy(g_pat_dib_packed + sizeof(BITMAPINFOHEADER), g_pat_pixels, g_pat_w * g_pat_h * 4u);
-        g_logbrush.lbStyle = BS_DIBPATTERNPT;
+        g_logbrush.lbStyle = BS_DIBPATTERN;
         g_logbrush.lbColor = DIB_RGB_COLORS;
-        g_logbrush.lbHatch = (ULONG_PTR)g_pat_dib_packed;
+        g_logbrush.lbHatch = 0;
+        memset(&pat, 0, sizeof(pat));
+        pat.info = (BITMAPINFO *)g_pat_dib_packed;
+        pat.bits.ptr = g_pat_dib_packed + sizeof(BITMAPINFOHEADER);
+        pat.bits.is_copy = FALSE;
+        pat.bits.free = NULL;
+        pat.usage = DIB_RGB_COLORS;
+        pat_ptr = &pat;
       }
-      dibdrv_SelectBrush(&g_dst_pdev.dev, COMP_BRUSH_HANDLE, NULL);
+      dibdrv_SelectBrush(&g_dst_pdev.dev, COMP_BRUSH_HANDLE, pat_ptr);
       fill_coords(&dc, cmd->l, cmd->t, cmd->r - cmd->l, cmd->b - cmd->t);
       ok = dibdrv_PatBlt(&g_dst_pdev.dev, &dc, cmd->rop ? cmd->rop : PATCOPY);
       break;
