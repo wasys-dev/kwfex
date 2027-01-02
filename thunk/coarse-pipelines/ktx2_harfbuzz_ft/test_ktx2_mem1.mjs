@@ -35,6 +35,7 @@ const fontBoldPath = opt("--font-bold");
 const fontMonoPath = opt("--font-mono");
 const oracleMultiFacePath = opt("--oracle-multiface");
 const oracleRtlFeatPath = opt("--oracle-rtl-feat");
+const oracleMappedGidsPath = opt("--oracle-mapped-gids");
 const reportPath = opt("--report");
 
 assert.ok(wasmPath && fontPath && oracleGrayPath && oracleLcdPath &&
@@ -56,6 +57,7 @@ const KTX2_UTF16_MAGIC = 0x3631544b;
 const KTX2_UTF16_BATCH_MAGIC = 0x3631424b;
 const KTX2_MEASURE_UTF16_MAGIC = 0x36314d4b;
 const KTX2_MEASURE_BATCH_MAGIC = 0x36314d42;
+const KTX2_TEXT_METRICS_MAGIC = 0x3631544d;
 const KTX2_VERSION = 1;
 const KTX2_FLAG_GLYPH_INDICES = 8;
 const KTX2_FLAG_TNUM = 16;
@@ -242,6 +244,7 @@ const fontBoldBytes = fontBoldPath ? readFileSync(fontBoldPath) : null;
 const fontMonoBytes = fontMonoPath ? readFileSync(fontMonoPath) : null;
 const oracleMultiFace = oracleMultiFacePath ? readFileSync(oracleMultiFacePath) : null;
 const oracleRtlFeat = oracleRtlFeatPath ? readFileSync(oracleRtlFeatPath) : null;
+const oracleMappedGids = oracleMappedGidsPath ? readFileSync(oracleMappedGidsPath) : null;
 
 const DTLB_ENTRIES = 16384n;
 const DTLB_MASK = 16383n;
@@ -1868,6 +1871,218 @@ if (oracleRtlFeat && Array.isArray(oracleMeta.rtlFeatUnits) && Array.isArray(ora
   };
 }
 
+/* 17. Stage J: GetTextMetricsW + GetGlyphIndicesW (ktx2_get_text_metrics_v1, KWXC op 18) */
+let stageJReport = null;
+if (oracleMappedGids && oracleMeta.textMetrics20 && Array.isArray(oracleMeta.utf16Units)) {
+  const VA_JMREQ  = 0x11807000n;
+  const VA_JGIDS  = 0x11808000n;
+  const VA_JSURR  = 0x11809000n;
+  const VA_JFH1   = 0x1180a000n;
+  const VA_TEXT_J = 0x10807000n; /* populated by section 10 */
+  host.allocContig(VA_JMREQ, 4096, 0);
+  host.allocContig(VA_JGIDS, 4096, 0);
+  host.allocContig(VA_JSURR, 4096, 4);
+  host.allocContig(VA_JFH1, 4096, 0);
+
+  function buildMetricsReq({
+    pixelSize = 20, textUnits = 0, faceHandleArg = faceHandle,
+    textVa = 0n, outGlyphIdsVa = 0n, outGlyphIdsCap = 0, faceId = 0,
+  }) {
+    const buf = new ArrayBuffer(96);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_TEXT_METRICS_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, pixelSize, true);
+    dv.setUint32(12, textUnits, true);
+    dv.setBigUint64(16, faceHandleArg, true);
+    dv.setBigUint64(24, textVa, true);
+    dv.setBigUint64(32, outGlyphIdsVa, true);
+    dv.setUint32(40, outGlyphIdsCap, true);
+    dv.setUint32(44, faceId, true);
+    return new Uint8Array(buf);
+  }
+  function readMetricsOut(reqVa = VA_JMREQ) {
+    const dv = new DataView(host.readGuest(reqVa + 48n, 48).buffer);
+    return {
+      ascentPx: dv.getInt32(0, true),
+      descentPx: dv.getInt32(4, true),
+      heightPx: dv.getInt32(8, true),
+      maxAdvancePx: dv.getInt32(12, true),
+      underlinePosPx: dv.getInt32(16, true),
+      underlineThicknessPx: dv.getInt32(20, true),
+      ascent26_6: dv.getInt32(24, true),
+      descent26_6: dv.getInt32(28, true),
+      height26_6: dv.getInt32(32, true),
+      maxAdvance26_6: dv.getInt32(36, true),
+      glyphsMapped: dv.getUint32(40, true),
+      statusOut: dv.getInt32(44, true),
+    };
+  }
+
+  const u16LenJ = oracleMeta.utf16Units.length;
+  const tmOracle = oracleMeta.textMetrics20;
+  dtlbPopulateFromPageTable();
+  bindDtlb(true);
+
+  /* 17a. Exact FreeType metrics + bit-exact GetGlyphIndicesW SHA-256 (0r/0w/0pfR/0pfW, 0 raster/cache delta) */
+  const gmJ0 = ex.ktx2_cache_misses(), ghJ0 = ex.ktx2_cache_hits();
+  const smJ0 = ex.ktx2_shape_cache_misses(), shJ0 = ex.ktx2_shape_cache_hits();
+  host.writeGuest(VA_JGIDS, new Uint8Array(512).fill(0xaa));
+  host.writeGuest(VA_JMREQ, buildMetricsReq({
+    pixelSize: 20, textUnits: u16LenJ, textVa: VA_TEXT_J, outGlyphIdsVa: VA_JGIDS, outGlyphIdsCap: 256,
+  }));
+  host.resetStats();
+  assert.equal(ex.ktx2_get_text_metrics_v1(VA_JMREQ), 0, "ktx2_get_text_metrics_v1 failed");
+  assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0,
+               "ktx2_get_text_metrics_v1 expected 0 JS host calls under warm inline DTLB!");
+  assert.equal(ex.ktx2_cache_misses() - gmJ0, 0, "op=18 must not touch glyph cache!");
+  assert.equal(ex.ktx2_cache_hits() - ghJ0, 0, "op=18 must not touch glyph cache!");
+  assert.equal(ex.ktx2_shape_cache_misses() - smJ0, 0, "op=18 must not touch shaping cache!");
+  assert.equal(ex.ktx2_shape_cache_hits() - shJ0, 0, "op=18 must not touch shaping cache!");
+
+  const mOut = readMetricsOut();
+  assert.equal(mOut.statusOut, 0, "status_out must be 0");
+  assert.equal(mOut.ascentPx, tmOracle.ascentPx, "ascentPx mismatch");
+  assert.equal(mOut.descentPx, tmOracle.descentPx, "descentPx mismatch");
+  assert.equal(mOut.heightPx, tmOracle.heightPx, "heightPx mismatch");
+  assert.equal(mOut.maxAdvancePx, tmOracle.maxAdvancePx, "maxAdvancePx mismatch");
+  assert.equal(mOut.underlinePosPx, tmOracle.underlinePosPx, "underlinePosPx mismatch");
+  assert.equal(mOut.underlineThicknessPx, tmOracle.underlineThicknessPx, "underlineThicknessPx mismatch");
+  assert.equal(mOut.ascent26_6, tmOracle.ascent26_6, "ascent26_6 mismatch");
+  assert.equal(mOut.descent26_6, tmOracle.descent26_6, "descent26_6 mismatch");
+  assert.equal(mOut.height26_6, tmOracle.height26_6, "height26_6 mismatch");
+  assert.equal(mOut.maxAdvance26_6, tmOracle.maxAdvance26_6, "maxAdvance26_6 mismatch");
+  assert.equal(mOut.glyphsMapped, tmOracle.glyphsMapped, "glyphsMapped mismatch");
+
+  const gotGids = host.readGuest(VA_JGIDS, tmOracle.glyphsMapped * 2);
+  const mappedGidsSha = sha256(gotGids);
+  const oracleGidsSha = sha256(oracleMappedGids);
+  assert.equal(mappedGidsSha, oracleGidsSha, "GetGlyphIndicesW SHA-256 mismatch vs native FreeType oracle!");
+
+  /* 17b. Metrics-only mode (text_units=0) */
+  host.writeGuest(VA_JMREQ, buildMetricsReq({ pixelSize: 20, textUnits: 0 }));
+  assert.equal(ex.ktx2_get_text_metrics_v1(VA_JMREQ), 0, "metrics-only op=18 failed");
+  const mOnly = readMetricsOut();
+  assert.equal(mOnly.glyphsMapped, 0);
+  assert.equal(mOnly.ascent26_6, tmOracle.ascent26_6);
+  assert.equal(mOnly.descent26_6, tmOracle.descent26_6);
+
+  /* 17c. UTF-16LE surrogate pair decoding check ('A' + U+1F600 + 'z' -> 3 code points, NOT 4!) */
+  const surrU16 = new Uint16Array([0x0041, 0xd83d, 0xde00, 0x007a]);
+  host.writeGuest(VA_JSURR, new Uint8Array(surrU16.buffer));
+  host.writeGuest(VA_JMREQ, buildMetricsReq({
+    pixelSize: 20, textUnits: 4, textVa: VA_JSURR, outGlyphIdsVa: VA_JGIDS, outGlyphIdsCap: 8,
+  }));
+  assert.equal(ex.ktx2_get_text_metrics_v1(VA_JMREQ), 0, "surrogate pair op=18 failed");
+  const mSurr = readMetricsOut();
+  assert.equal(mSurr.glyphsMapped, 3, `surrogate pair must map 4 UTF-16 units -> 3 glyphs, got ${mSurr.glyphsMapped}`);
+  const surrGids = new Uint16Array(host.readGuest(VA_JGIDS, 6).buffer);
+  assert.ok(surrGids[0] > 0 && surrGids[2] > 0, "expected valid glyph IDs for 'A' and 'z' around surrogate pair");
+
+  /* 17d. face_id=1 (Bold) works cleanly without clobbering face 0 */
+  let face1MetricsOk = false;
+  if (fontBoldBytes) {
+    const VA_JFONT1 = 0x11000000n; /* already loaded in Stage H */
+    assert.equal(ex.ktx2_load_face_slot(1, VA_JFONT1, fontBoldBytes.length, VA_JFH1), 0);
+    const jFh1 = new DataView(host.readGuest(VA_JFH1, 8).buffer).getBigUint64(0, true);
+    host.writeGuest(VA_JMREQ, buildMetricsReq({ pixelSize: 20, textUnits: 0, faceId: 1 }));
+    assert.equal(ex.ktx2_get_text_metrics_v1(VA_JMREQ), 0, "face_id=1 op=18 failed");
+    const mFace1 = readMetricsOut();
+    assert.ok(mFace1.ascentPx > 0 && mFace1.descentPx < 0 && mFace1.heightPx > 0, "face_id=1 metrics invalid");
+    // Verify face 0 still exact
+    host.writeGuest(VA_JMREQ, buildMetricsReq({ pixelSize: 20, textUnits: 0, faceId: 0 }));
+    assert.equal(ex.ktx2_get_text_metrics_v1(VA_JMREQ), 0);
+    assert.equal(readMetricsOut().maxAdvance26_6, tmOracle.maxAdvance26_6, "face_id=1 clobbered face 0!");
+    assert.equal(ex.ktx2_done_face(jFh1), 0);
+    face1MetricsOk = true;
+  }
+
+  /* 17e. Atomic fault gates: UNMAPPED (-1), OVERLAP (-7), COW_RO (-5), CODE_FLAG (-6) -> 0 bytes mutated! */
+  const sentinelG = new Uint8Array(512).fill(0x5a);
+  host.writeGuest(VA_JGIDS, sentinelG);
+  const beforeG = sha256(host.readGuest(VA_JGIDS, 512));
+
+  // UNMAPPED text_va
+  host.writeGuest(VA_JMREQ, buildMetricsReq({
+    pixelSize: 20, textUnits: 4, textVa: 0x50000000n, outGlyphIdsVa: VA_JGIDS, outGlyphIdsCap: 8,
+  }));
+  assert.equal(ex.ktx2_get_text_metrics_v1(VA_JMREQ), ST_UNMAPPED, "op=18 UNMAPPED must return -1");
+  assert.equal(sha256(host.readGuest(VA_JGIDS, 512)), beforeG, "op=18 UNMAPPED mutated out_glyph_ids!");
+
+  // OVERLAP text_va and out_glyph_ids_va
+  host.writeGuest(VA_JMREQ, buildMetricsReq({
+    pixelSize: 20, textUnits: 4, textVa: VA_JGIDS, outGlyphIdsVa: VA_JGIDS, outGlyphIdsCap: 8,
+  }));
+  assert.equal(ex.ktx2_get_text_metrics_v1(VA_JMREQ), ST_OVERLAP, "op=18 OVERLAP must return -7");
+  assert.equal(sha256(host.readGuest(VA_JGIDS, 512)), beforeG, "op=18 OVERLAP mutated out_glyph_ids!");
+
+  // COW_RO out_glyph_ids_va
+  host.writeGuest(VA_JMREQ, buildMetricsReq({
+    pixelSize: 20, textUnits: u16LenJ, textVa: VA_TEXT_J, outGlyphIdsVa: VA_JGIDS, outGlyphIdsCap: 256,
+  }));
+  host.setPageFlags(VA_JGIDS, PAGE_SIZE, 1); dtlbPopulateFromPageTable(); bindDtlb(true);
+  assert.equal(ex.ktx2_get_text_metrics_v1(VA_JMREQ), ST_COW_RO, "op=18 COW_RO must return -5");
+  host.setPageFlags(VA_JGIDS, PAGE_SIZE, 0); dtlbPopulateFromPageTable(); bindDtlb(true);
+  assert.equal(sha256(host.readGuest(VA_JGIDS, 512)), beforeG, "op=18 COW_RO mutated out_glyph_ids!");
+
+  // CODE_FLAG out_glyph_ids_va
+  host.setPageFlags(VA_JGIDS, PAGE_SIZE, 2); dtlbPopulateFromPageTable(); bindDtlb(true);
+  assert.equal(ex.ktx2_get_text_metrics_v1(VA_JMREQ), ST_CODE_PAGE, "op=18 CODE_FLAG must return -6");
+  host.setPageFlags(VA_JGIDS, PAGE_SIZE, 0); dtlbPopulateFromPageTable(); bindDtlb(true);
+  assert.equal(sha256(host.readGuest(VA_JGIDS, 512)), beforeG, "op=18 CODE_FLAG mutated out_glyph_ids!");
+
+  /* 17f. Honest 5-trial [min..max] warm op=18 benchmark (hostSlice vs inlineDtlb, v8_mock_tlb_only) */
+  function benchMetricsMode(useInlineDtlb, iters) {
+    bindDtlb(useInlineDtlb);
+    host.writeGuest(VA_JMREQ, buildMetricsReq({
+      pixelSize: 20, textUnits: u16LenJ, textVa: VA_TEXT_J, outGlyphIdsVa: VA_JGIDS, outGlyphIdsCap: 256,
+    }));
+    for (let i = 0; i < 20; i++) assert.equal(ex.ktx2_get_text_metrics_v1(VA_JMREQ), 0);
+    const rawMs = [], perMs = [];
+    let hc = 0;
+    for (let t = 0; t < 5; t++) {
+      host.resetStats();
+      const t0 = performance.now();
+      for (let i = 0; i < iters; i++) assert.equal(ex.ktx2_get_text_metrics_v1(VA_JMREQ), 0);
+      const dt = performance.now() - t0;
+      rawMs.push(Number(dt.toFixed(4)));
+      perMs.push(Number((dt / iters).toFixed(4)));
+      if (t === 0) hc = host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+    }
+    const sorted = [...perMs].sort((a, b) => a - b);
+    return {
+      itersPerTrial: iters,
+      reps: 5,
+      minTrialMs: Math.min(...rawMs),
+      min: sorted[0],
+      median: sorted[2],
+      max: sorted[4],
+      hostCallsPerTrial: hc,
+      trials: perMs,
+    };
+  }
+  const METRICS_BENCH_ITERS = 3000;
+  const jmHost = benchMetricsMode(false, METRICS_BENCH_ITERS);
+  const jmDtlb = benchMetricsMode(true, METRICS_BENCH_ITERS);
+  bindDtlb(false);
+  const jmSpeedup = Number((jmHost.median / Math.max(0.0001, jmDtlb.median)).toFixed(3));
+  const jmDisjoint = (jmDtlb.max < jmHost.min) || (jmHost.max < jmDtlb.min);
+  const jmVerdict = jmDisjoint && jmDtlb.max < jmHost.min ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
+
+  stageJReport = {
+    mappedGidsSha256: mappedGidsSha,
+    sha256Exact: true,
+    metrics20: mOut,
+    zeroJsWarmDtlb: { r: 0, w: 0, pfR: 0, pfW: 0 },
+    zeroCacheDelta: true,
+    metricsOnlyModeOk: true,
+    surrogatePairUnits4ToGlyphs3: true,
+    face1MetricsOk,
+    faults: { unmappedRc: ST_UNMAPPED, overlapRc: ST_OVERLAP, cowRoRc: ST_COW_RO, codeFlagRc: ST_CODE_PAGE, mutatedBytes: 0 },
+    benchWarmMsPerCall: { hostSlice: jmHost, inlineDtlb: jmDtlb, speedupMedian: jmSpeedup, verdict: jmVerdict },
+  };
+}
+
 assert.equal(ex.ktx2_done_face(faceHandle), 0);
 
 const report = {
@@ -1931,6 +2146,7 @@ const report = {
   stageGBatchAndGlyphIdx: stageGReport,
   stageHMultiFace: stageHReport,
   stageIRtlAndFeatures: stageIReport,
+  stageJTextMetrics: stageJReport,
 };
 
 if (reportPath) writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
@@ -1942,4 +2158,5 @@ const fTag = stageFReport ? ` f_m_cold_ms=${stageFReport.benchColdVsWarmMs.cold.
 const gTag = stageGReport ? ` g_mbatch=PASS g_eto_gid=EXACT` : "";
 const hTag = stageHReport ? ` h_mface=EXACT(8slots,0miss)` : "";
 const iTag = stageIReport ? ` i_rtl_feat=EXACT(0stale)` : "";
-console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag}${b20Tag}${eTag}${fTag}${gTag}${hTag}${iTag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);
+const jTag = stageJReport ? ` j_metrics=EXACT j_host_ms=${stageJReport.benchWarmMsPerCall.hostSlice.median} j_dtlb_ms=${stageJReport.benchWarmMsPerCall.inlineDtlb.median} j_spd=${stageJReport.benchWarmMsPerCall.speedupMedian}x(${stageJReport.benchWarmMsPerCall.verdict})` : "";
+console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag}${b20Tag}${eTag}${fTag}${gTag}${hTag}${iTag}${jTag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);

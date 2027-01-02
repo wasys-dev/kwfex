@@ -20,6 +20,7 @@
 #define KTX2_UTF16_BATCH_MAGIC   0x3631424bu /* "KB16" LE (multi-run UTF-16LE batch) */
 #define KTX2_MEASURE_UTF16_MAGIC 0x36314d4bu /* "KM16" LE (UTF-16LE measure, GetTextExtentPoint32W) */
 #define KTX2_MEASURE_BATCH_MAGIC 0x36314d42u /* "BM16" LE (batched UTF-16LE measure) */
+#define KTX2_TEXT_METRICS_MAGIC  0x3631544du /* "MT16" LE (GetTextMetricsW + GetGlyphIndicesW) */
 #define KTX2_VERSION           1u
 #define KTX2_MAX_TEXT_BYTES    2048u
 #define KTX2_MAX_UTF16_UNITS   1024u /* 1024 uint16_t code units == 2048 bytes */
@@ -164,6 +165,34 @@ typedef struct ktx2_layout_report_t {
 #define KTX2_MEASURE_REQ_OUT_BYTES        24u
 #define KTX2_MEASURE_BATCH_REQ_OUT_OFFSET 32u
 #define KTX2_MEASURE_BATCH_REQ_OUT_BYTES  16u
+#define KTX2_METRICS_REQ_OUT_OFFSET       48u
+#define KTX2_METRICS_REQ_OUT_BYTES        48u
+
+/* Font metrics + GetGlyphIndicesW UTF-16LE -> glyph-ID batch request (96 bytes, LP64 identical). */
+typedef struct ktx2_text_metrics_req_t {
+  uint32_t magic;                     /* @0  KTX2_TEXT_METRICS_MAGIC ("MT16" LE) */
+  uint32_t version;                   /* @4  KTX2_VERSION (1) */
+  uint32_t pixel_size;                /* @8  Font pixel size (1..128) */
+  uint32_t text_units;                /* @12 0 = metrics only, 1..KTX2_MAX_UTF16_UNITS = map glyph IDs */
+  uint64_t face_handle;               /* @16 Default opaque face handle */
+  uint64_t text_va;                   /* @24 Optional GuestVA -> UTF-16LE code units */
+  uint64_t out_glyph_ids_va;          /* @32 Optional GuestVA -> uint16_t[] (0 = skip) */
+  uint32_t out_glyph_ids_cap;         /* @40 Max uint16_t entries writable */
+  uint32_t face_id;                   /* @44 Resident slot 0..7 (0 = use face_handle) */
+  /* Outputs written back at offset 48 (48 bytes): */
+  int32_t  out_ascent_px;             /* @48 */
+  int32_t  out_descent_px;            /* @52 (signed negative) */
+  int32_t  out_height_px;             /* @56 */
+  int32_t  out_max_advance_px;        /* @60 */
+  int32_t  out_underline_pos_px;      /* @64 */
+  int32_t  out_underline_thickness_px;/* @68 */
+  int32_t  out_ascent_26_6;           /* @72 */
+  int32_t  out_descent_26_6;          /* @76 */
+  int32_t  out_height_26_6;           /* @80 */
+  int32_t  out_max_advance_26_6;      /* @84 */
+  uint32_t out_glyphs_mapped;         /* @88 */
+  int32_t  status_out;                /* @92 Signed KWFEX_CF_ST_* status */
+} ktx2_text_metrics_req_t;
 
 /* One UTF-16LE measure item inside a batched measure call (40 bytes, LP64 identical). */
 typedef struct ktx2_measure_item_t {
@@ -271,6 +300,9 @@ static_assert(sizeof(ktx2_utf16_batch_req_t) == 96u, "ktx2_utf16_batch_req_t == 
 static_assert(sizeof(ktx2_measure_utf16_req_t) == 80u, "ktx2_measure_utf16_req_t == 80");
 static_assert(sizeof(ktx2_measure_item_t) == 40u, "ktx2_measure_item_t == 40");
 static_assert(sizeof(ktx2_measure_batch_req_t) == 48u, "ktx2_measure_batch_req_t == 48");
+static_assert(sizeof(ktx2_text_metrics_req_t) == 96u, "ktx2_text_metrics_req_t == 96");
+static_assert(offsetof(ktx2_text_metrics_req_t, out_ascent_px) == KTX2_METRICS_REQ_OUT_OFFSET, "metrics out @ 48");
+static_assert(offsetof(ktx2_text_metrics_req_t, status_out) == 92u, "metrics status_out @ 92");
 static_assert(offsetof(ktx2_measure_batch_req_t, out_items_done) == KTX2_MEASURE_BATCH_REQ_OUT_OFFSET, "mbatch out @ 32");
 static_assert(offsetof(ktx2_measure_batch_req_t, status_out) == 44u, "mbatch status_out @ 44");
 static_assert(offsetof(ktx2_measure_utf16_req_t, out_advance_26_6) == KTX2_MEASURE_REQ_OUT_OFFSET, "measure out @ 56");
@@ -293,6 +325,9 @@ _Static_assert(sizeof(ktx2_utf16_batch_req_t) == 96u, "ktx2_utf16_batch_req_t ==
 _Static_assert(sizeof(ktx2_measure_utf16_req_t) == 80u, "ktx2_measure_utf16_req_t == 80");
 _Static_assert(sizeof(ktx2_measure_item_t) == 40u, "ktx2_measure_item_t == 40");
 _Static_assert(sizeof(ktx2_measure_batch_req_t) == 48u, "ktx2_measure_batch_req_t == 48");
+_Static_assert(sizeof(ktx2_text_metrics_req_t) == 96u, "ktx2_text_metrics_req_t == 96");
+_Static_assert(offsetof(ktx2_text_metrics_req_t, out_ascent_px) == KTX2_METRICS_REQ_OUT_OFFSET, "metrics out @ 48");
+_Static_assert(offsetof(ktx2_text_metrics_req_t, status_out) == 92u, "metrics status_out @ 92");
 _Static_assert(offsetof(ktx2_measure_batch_req_t, out_items_done) == KTX2_MEASURE_BATCH_REQ_OUT_OFFSET, "mbatch out @ 32");
 _Static_assert(offsetof(ktx2_measure_batch_req_t, status_out) == 44u, "mbatch status_out @ 44");
 _Static_assert(offsetof(ktx2_measure_utf16_req_t, out_advance_26_6) == KTX2_MEASURE_REQ_OUT_OFFSET, "measure out @ 56");

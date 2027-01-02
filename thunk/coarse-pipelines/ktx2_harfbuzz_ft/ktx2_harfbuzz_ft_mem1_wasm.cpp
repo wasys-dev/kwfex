@@ -1648,3 +1648,104 @@ extern "C" int32_t ktx2_measure_utf16_batch_v1(uint64_t req_va) {
   const uint32_t out_stats[4] = { req.item_count, total_glyphs, 0u, 0u };
   return g_write_all(req_va + KTX2_MEASURE_BATCH_REQ_OUT_OFFSET, out_stats, KTX2_MEASURE_BATCH_REQ_OUT_BYTES);
 }
+
+/* Stage J: GetTextMetricsW + GetGlyphIndicesW (KWXC op 18).
+ * Exact FreeType metrics (ascent/descent/height/max_advance/underline_pos/underline_thickness)
+ * + UTF-16LE (incl. surrogate pairs) -> uint16_t glyph indices straight to mem0 via inline DTLB. */
+static uint16_t g_mapped_gids[KTX2_MAX_UTF16_UNITS];
+
+extern "C" int32_t ktx2_get_text_metrics_v1(uint64_t req_va) {
+  ensure_init();
+  if (ktx2_dtlb_poll_gen(&g_dtlb, m1_load_u32)) reset_dst_win(0u);
+  if (!g_ft_lib || !g_hb_buf) {
+    const int32_t irc = ktx2_init();
+    if (irc != 0) return irc;
+  }
+
+  int32_t rc = 0;
+  if ((rc = dtlb_pf_read(req_va, sizeof(ktx2_text_metrics_req_t))) != 0) return rc;
+  ktx2_text_metrics_req_t req;
+  if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
+
+  if (req.magic != KTX2_TEXT_METRICS_MAGIC || req.version != KTX2_VERSION) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.pixel_size == 0u || req.pixel_size > 128u) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.text_units > KTX2_MAX_UTF16_UNITS) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.face_id >= KTX2_MAX_FACES) return -KWFEX_CF_ST_BAD_ARG;
+
+  ktx2_face_slot_t *fs = nullptr;
+  if (req.face_id != 0u) {
+    fs = &g_faces[req.face_id];
+    if (!fs->used || !fs->ft_face) return -KWFEX_CF_ST_PROT;
+  } else {
+    fs = resolve_face(req.face_handle);
+    if (!fs) return -KWFEX_CF_ST_PROT;
+  }
+
+  const uint32_t text_bytes = req.text_units * 2u;
+  const uint64_t gid_bytes = (req.out_glyph_ids_va && req.text_units > 0u)
+      ? (static_cast<uint64_t>(req.out_glyph_ids_cap) * 2ull) : 0u;
+  if ((text_bytes && ranges_overlap(req.text_va, text_bytes, req_va + KTX2_METRICS_REQ_OUT_OFFSET, KTX2_METRICS_REQ_OUT_BYTES)) ||
+      (gid_bytes && text_bytes && ranges_overlap(req.text_va, text_bytes, req.out_glyph_ids_va, gid_bytes)) ||
+      (gid_bytes && ranges_overlap(req_va, sizeof(req), req.out_glyph_ids_va, gid_bytes))) {
+    return -KWFEX_CF_ST_OVERLAP;
+  }
+
+  /* Atomic preflight BEFORE mutating any guest memory. */
+  if ((rc = dtlb_pf_write(req_va + KTX2_METRICS_REQ_OUT_OFFSET, KTX2_METRICS_REQ_OUT_BYTES)) != 0) return rc;
+  if (text_bytes && (rc = dtlb_pf_read(req.text_va, text_bytes)) != 0) return rc;
+  if (gid_bytes && (rc = dtlb_pf_write(req.out_glyph_ids_va, gid_bytes)) != 0) return rc;
+
+  if (fs->ft_pixel_size != req.pixel_size) {
+    const FT_Error ferr = FT_Set_Pixel_Sizes(fs->ft_face, 0u, req.pixel_size);
+    if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+    fs->ft_pixel_size = req.pixel_size;
+  }
+
+  uint32_t mapped = 0u;
+  if (text_bytes > 0u) {
+    if ((rc = g_read_all(req.text_va, g_utf16_buf, text_bytes)) != 0) return rc;
+    for (uint32_t i = 0u; i < req.text_units; ) {
+      uint32_t cp = g_utf16_buf[i++];
+      if (cp >= 0xd800u && cp <= 0xdbffu && i < req.text_units) {
+        const uint32_t lo = g_utf16_buf[i];
+        if (lo >= 0xdc00u && lo <= 0xdfffu) {
+          cp = 0x10000u + (((cp - 0xd800u) << 10u) | (lo - 0xdc00u));
+          i++;
+        }
+      }
+      const uint16_t gid = static_cast<uint16_t>(FT_Get_Char_Index(fs->ft_face, static_cast<FT_ULong>(cp)));
+      if (req.out_glyph_ids_va && mapped < req.out_glyph_ids_cap) g_mapped_gids[mapped] = gid;
+      mapped++;
+    }
+    if (req.out_glyph_ids_va && req.out_glyph_ids_cap > 0u) {
+      const uint32_t n_write = mapped < req.out_glyph_ids_cap ? mapped : req.out_glyph_ids_cap;
+      if (n_write > 0u && (rc = g_write_all(req.out_glyph_ids_va, g_mapped_gids, n_write * 2u)) != 0) {
+        return rc;
+      }
+    }
+  }
+
+  const FT_Size_Metrics &m = fs->ft_face->size->metrics;
+  const int32_t asc = static_cast<int32_t>(m.ascender);
+  const int32_t desc = static_cast<int32_t>(m.descender);
+  const int32_t height = static_cast<int32_t>(m.height);
+  const int32_t max_adv = static_cast<int32_t>(m.max_advance);
+  const int32_t ul_pos = static_cast<int32_t>(FT_MulFix(fs->ft_face->underline_position, m.y_scale));
+  const int32_t ul_thk = static_cast<int32_t>(FT_MulFix(fs->ft_face->underline_thickness, m.y_scale));
+
+  const int32_t out_stats[12] = {
+    ktx2_round_26_6(asc),
+    ktx2_round_26_6(desc),
+    ktx2_round_26_6(height),
+    ktx2_round_26_6(max_adv),
+    ktx2_round_26_6(ul_pos),
+    ktx2_round_26_6(ul_thk),
+    asc,
+    desc,
+    height,
+    max_adv,
+    static_cast<int32_t>(mapped),
+    0 /* status_out = KWFEX_CF_ST_OK */
+  };
+  return g_write_all(req_va + KTX2_METRICS_REQ_OUT_OFFSET, out_stats, KTX2_METRICS_REQ_OUT_BYTES);
+}

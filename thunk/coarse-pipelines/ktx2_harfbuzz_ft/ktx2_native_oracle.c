@@ -579,6 +579,27 @@ int main(int argc, char **argv) {
     write_file_all(argv[19], dib_rtl, (size_t)dib_w * dib_h * 4u);
   }
 
+  /* Stage J: GetTextMetricsW + GetGlyphIndicesW oracle (20px, includes UTF-16 surrogate pair test!). */
+  FT_Set_Pixel_Sizes(ft_face, 0u, 20u);
+  const FT_Size_Metrics *jm = &ft_face->size->metrics;
+  const int32_t j_asc = (int32_t)jm->ascender, j_desc = (int32_t)jm->descender;
+  const int32_t j_h = (int32_t)jm->height, j_max = (int32_t)jm->max_advance;
+  const int32_t j_ul_pos = (int32_t)FT_MulFix(ft_face->underline_position, jm->y_scale);
+  const int32_t j_ul_thk = (int32_t)FT_MulFix(ft_face->underline_thickness, jm->y_scale);
+  uint16_t j_gids[KTX2_MAX_UTF16_UNITS];
+  uint32_t j_mapped = 0u;
+  for (uint32_t i = 0u; i < u16_units; ) {
+    uint32_t cp = u16_sample[i++];
+    if (cp >= 0xd800u && cp <= 0xdbffu && i < u16_units) {
+      uint32_t lo = u16_sample[i];
+      if (lo >= 0xdc00u && lo <= 0xdfffu) { cp = 0x10000u + (((cp - 0xd800u) << 10u) | (lo - 0xdc00u)); i++; }
+    }
+    j_gids[j_mapped++] = (uint16_t)FT_Get_Char_Index(ft_face, (FT_ULong)cp);
+  }
+  if (argc >= 21) {
+    write_file_all(argv[20], j_gids, (size_t)j_mapped * 2u);
+  }
+
   if (argc >= 8) {
     FILE *mf = fopen(argv[7], "w");
     if (!mf) return 4;
@@ -636,6 +657,10 @@ int main(int argc, char **argv) {
               rf[r].px, rf[r].fl, rf[r].fg, rf[r].x, rf[r].y, r < 3u ? "," : "");
     }
     fprintf(mf, "  ],\n");
+    fprintf(mf, "  \"textMetrics20\": { \"ascentPx\": %d, \"descentPx\": %d, \"heightPx\": %d, \"maxAdvancePx\": %d, \"underlinePosPx\": %d, \"underlineThicknessPx\": %d, \"ascent26_6\": %d, \"descent26_6\": %d, \"height26_6\": %d, \"maxAdvance26_6\": %d, \"glyphsMapped\": %u },\n",
+            ktx2_round_26_6(j_asc), ktx2_round_26_6(j_desc), ktx2_round_26_6(j_h), ktx2_round_26_6(j_max),
+            ktx2_round_26_6(j_ul_pos), ktx2_round_26_6(j_ul_thk),
+            j_asc, j_desc, j_h, j_max, j_mapped);
     fprintf(mf, "  \"ligatureDelta\": %d,\n", (int)c_nolig - (int)c_gray);
     fprintf(mf, "  \"kerningDelta26_6\": %d\n", ax_nokern - ax_gray);
     fprintf(mf, "}\n");
