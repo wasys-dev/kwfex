@@ -63,6 +63,7 @@ int kwfex_ktx2_w32_enabled(void);
 void kwfex_ktx2_w32_reset_env_cache(void);
 void kwfex_ktx2_w32_get_counters(kwfex_ktx2_w32_counters_t *out);
 void kwfex_ktx2_w32_reset_counters(void);
+void kwfex_ktx2_w32_dump_stats(void);
 
 int32_t kwfex_ktx2_w32_acquire_face(
     const void *font_mem, uint32_t font_size, uint64_t *out_handle);

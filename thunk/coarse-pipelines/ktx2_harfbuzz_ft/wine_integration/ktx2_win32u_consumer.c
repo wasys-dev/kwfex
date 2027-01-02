@@ -7,6 +7,7 @@
  */
 #include "ktx2_win32u_consumer.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(__unix__) || defined(__APPLE__)
@@ -188,12 +189,51 @@ static inline int32_t ktx2_w32_cpuid_call(
 #endif
 }
 
+static int g_ktx2_w32_log_stats_reg = 0;
+static long g_ktx2_w32_log_stats_pid = 0;
+
+void kwfex_ktx2_w32_dump_stats(void) {
+  fprintf(stderr,
+          "KTX2_W32_STATS pid=%ld calls=%llu face_loads=%llu face_hits=%llu "
+          "face_evictions=%llu fork_inv=%llu measure=%llu metrics=%llu "
+          "ggo=%llu ggo_batch=%llu ggo_glyphs=%llu abc=%llu fallbacks=%llu\n",
+          ktx2_w32_cur_pid(),
+          (unsigned long long)g_tls_cnt.calls,
+          (unsigned long long)g_tls_cnt.face_loads,
+          (unsigned long long)g_tls_cnt.face_hits,
+          (unsigned long long)g_tls_cnt.face_evictions,
+          (unsigned long long)g_tls_cnt.fork_invalidations,
+          (unsigned long long)g_tls_cnt.measure_calls,
+          (unsigned long long)g_tls_cnt.metrics_calls,
+          (unsigned long long)g_tls_cnt.ggo_calls,
+          (unsigned long long)g_tls_cnt.ggo_batch_calls,
+          (unsigned long long)g_tls_cnt.ggo_batch_glyphs,
+          (unsigned long long)g_tls_cnt.abc_calls,
+          (unsigned long long)g_tls_cnt.fallbacks);
+  fflush(stderr);
+}
+
+static void ktx2_w32_atexit_dump_stats(void) {
+  if (g_ktx2_w32_log_stats_pid != ktx2_w32_cur_pid()) return;
+  kwfex_ktx2_w32_dump_stats();
+}
+
+static inline void ktx2_w32_maybe_register_log_stats(void) {
+  const char *ls = getenv("KWFEX_KTX2_LOG_STATS");
+  if (ls && ls[0] == '1' && !g_ktx2_w32_log_stats_reg) {
+    g_ktx2_w32_log_stats_pid = ktx2_w32_cur_pid();
+    g_ktx2_w32_log_stats_reg = 1;
+    atexit(ktx2_w32_atexit_dump_stats);
+  }
+}
+
 int kwfex_ktx2_w32_enabled(void) {
   int st = g_ktx2_w32_env_state;
   if (__builtin_expect(st >= 0, 1)) return st;
 #if defined(__x86_64__) && defined(__GNUC__)
   const char *e = getenv("KWFEX_KTX2_WIN32U");
   st = (e && e[0] == '1') ? 1 : 0;
+  if (st == 1) ktx2_w32_maybe_register_log_stats();
 #else
   st = 0;
 #endif

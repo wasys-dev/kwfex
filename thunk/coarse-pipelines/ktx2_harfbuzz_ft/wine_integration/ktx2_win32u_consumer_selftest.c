@@ -91,6 +91,7 @@ int main(void) {
   if (off_cnt.calls != 0u || off_cnt.fallbacks != 0u || g_mock_calls != 0u) return 94;
 
   setenv("KWFEX_KTX2_WIN32U", "1", 1);
+  setenv("KWFEX_KTX2_LOG_STATS", "1", 1);
   kwfex_ktx2_w32_reset_env_cache();
   if (kwfex_ktx2_w32_enabled() != 1) return 10;
   if (kwfex_ktx2_w32_acquire_face(dummy, sizeof(dummy), &fh) != 0 || fh == 0u) return 11;
