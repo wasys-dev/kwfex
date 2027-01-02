@@ -38,7 +38,8 @@
 
 #define KBT1_MEM1_SPLIT_SLICE (-99)
 #define KBT1_MAX_SLICE_BYTES  65536u
-#define KBT1_ATLAS_WIN_SLOTS  4u
+#define KBT1_DST_WIN_SLOTS    32u
+#define KBT1_ATLAS_WIN_SLOTS  16u
 
 /* 4 authorized GuestVA resolver imports (exact ABI match with coarse_fastmem_v1.h). */
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
@@ -103,8 +104,15 @@ struct slice_win {
   uint64_t off;
 };
 
-static struct slice_win g_dst_win;
+static struct slice_win g_dst_last;
+static struct slice_win g_dst_win[KBT1_DST_WIN_SLOTS];
+static uint32_t g_dst_win_cnt;
+static uint32_t g_dst_win_next;
+static uint64_t g_dst_base_va;
+
+static struct slice_win g_src_last;
 static struct slice_win g_src_win[KBT1_ATLAS_WIN_SLOTS];
+static uint32_t g_src_win_cnt;
 static uint32_t g_src_win_next;
 
 static inline int ranges_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen) {
@@ -145,20 +153,62 @@ static int32_t g_write_all(uint64_t va, const void *src, uint32_t len) {
   return KWFEX_CF_ST_OK;
 }
 
-static inline int32_t dst_row_slice(uint64_t va, uint32_t bytes, uint64_t dib_end, uint64_t *out_off) {
-  if (va >= g_dst_win.va0 && va < g_dst_win.va1 && (uint64_t)bytes <= (g_dst_win.va1 - va)) {
-    *out_off = g_dst_win.off + (va - g_dst_win.va0);
-    return KWFEX_CF_ST_OK;
+static inline int win_hit(const struct slice_win *w, uint64_t va, uint32_t bytes, uint64_t *out_off) {
+  if (va >= w->va0 && va < w->va1 && (uint64_t)bytes <= (w->va1 - va)) {
+    *out_off = w->off + (va - w->va0);
+    return 1;
   }
+  return 0;
+}
+
+static inline int dst_win_lookup(uint64_t va, uint32_t bytes, uint64_t *out_off) {
+  if (win_hit(&g_dst_last, va, bytes, out_off)) return 1;
+  for (uint32_t s = 0u; s < g_dst_win_cnt; ++s) {
+    if (win_hit(&g_dst_win[s], va, bytes, out_off)) {
+      g_dst_last = g_dst_win[s];
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static inline int32_t dst_row_slice(uint64_t va, uint32_t bytes, uint64_t dib_end, uint64_t *out_off) {
+  if (dst_win_lookup(va, bytes, out_off)) return KWFEX_CF_ST_OK;
+  /* Align query down to 64 KiB DIB bucket so scattered sprites share <=16 spans per 1 MiB FB! */
+  const uint64_t q_va = g_dst_base_va + ((va - g_dst_base_va) & ~0xffffull);
+  const uint64_t q_rem = dib_end - q_va;
+  const int32_t q_req = (int32_t)(q_rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : q_rem);
+  uint64_t q_off = 0u;
+  const int32_t qn = kwfex_cf_page_slice_write_span(q_va, q_req, &q_off);
+  if (qn < 0) return qn;
+  if (qn > 0) {
+    const uint64_t q_end = q_va + (uint64_t)(uint32_t)qn;
+    if (va >= q_va && va < q_end && (uint64_t)bytes <= (q_end - va)) {
+      const uint32_t slot = g_dst_win_next & (KBT1_DST_WIN_SLOTS - 1u);
+      g_dst_win_next = slot + 1u;
+      if (g_dst_win_cnt < KBT1_DST_WIN_SLOTS) g_dst_win_cnt++;
+      g_dst_win[slot].va0 = q_va;
+      g_dst_win[slot].va1 = q_end;
+      g_dst_win[slot].off = q_off;
+      g_dst_last = g_dst_win[slot];
+      *out_off = q_off + (va - q_va);
+      return KWFEX_CF_ST_OK;
+    }
+  }
+  /* Fragmented 4 KiB PFN fallback: query exact row VA. */
   const uint64_t rem = dib_end - va;
   const int32_t req = (int32_t)(rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : rem);
   uint64_t off = 0u;
   const int32_t n = kwfex_cf_page_slice_write_span(va, req, &off);
   if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
   if ((uint32_t)n >= bytes) {
-    g_dst_win.va0 = va;
-    g_dst_win.va1 = va + (uint64_t)(uint32_t)n;
-    g_dst_win.off = off;
+    const uint32_t slot = g_dst_win_next & (KBT1_DST_WIN_SLOTS - 1u);
+    g_dst_win_next = slot + 1u;
+    if (g_dst_win_cnt < KBT1_DST_WIN_SLOTS) g_dst_win_cnt++;
+    g_dst_win[slot].va0 = va;
+    g_dst_win[slot].va1 = va + (uint64_t)(uint32_t)n;
+    g_dst_win[slot].off = off;
+    g_dst_last = g_dst_win[slot];
     *out_off = off;
     return KWFEX_CF_ST_OK;
   }
@@ -166,9 +216,10 @@ static inline int32_t dst_row_slice(uint64_t va, uint32_t bytes, uint64_t dib_en
 }
 
 static inline int32_t src_row_slice(uint64_t va, uint32_t bytes, uint64_t atlas_end, uint64_t *out_off) {
-  for (uint32_t s = 0u; s < KBT1_ATLAS_WIN_SLOTS; ++s) {
-    if (va >= g_src_win[s].va0 && va < g_src_win[s].va1 && (uint64_t)bytes <= (g_src_win[s].va1 - va)) {
-      *out_off = g_src_win[s].off + (va - g_src_win[s].va0);
+  if (win_hit(&g_src_last, va, bytes, out_off)) return KWFEX_CF_ST_OK;
+  for (uint32_t s = 0u; s < g_src_win_cnt; ++s) {
+    if (win_hit(&g_src_win[s], va, bytes, out_off)) {
+      g_src_last = g_src_win[s];
       return KWFEX_CF_ST_OK;
     }
   }
@@ -180,9 +231,11 @@ static inline int32_t src_row_slice(uint64_t va, uint32_t bytes, uint64_t atlas_
   if ((uint32_t)n >= bytes) {
     const uint32_t slot = g_src_win_next & (KBT1_ATLAS_WIN_SLOTS - 1u);
     g_src_win_next = slot + 1u;
+    if (g_src_win_cnt < KBT1_ATLAS_WIN_SLOTS) g_src_win_cnt++;
     g_src_win[slot].va0 = va;
     g_src_win[slot].va1 = va + (uint64_t)(uint32_t)n;
     g_src_win[slot].off = off;
+    g_src_last = g_src_win[slot];
     *out_off = off;
     return KWFEX_CF_ST_OK;
   }
@@ -552,9 +605,8 @@ static int32_t exec_scroll_self_m1(
     if (drc < 0 && drc != KBT1_MEM1_SPLIT_SLICE) return drc;
     int32_t src_ok = KBT1_MEM1_SPLIT_SLICE;
     if (drc == 0) {
-      /* Reuse dst_win for src if it fits (same FB!), else query read span. */
-      if (s_rva >= g_dst_win.va0 && s_rva + (uint64_t)row_bytes <= g_dst_win.va1) {
-        s_off = g_dst_win.off + (s_rva - g_dst_win.va0);
+      /* Reuse 32-slot dst_win cache for src (same FB!), else query read span. */
+      if (dst_win_lookup(s_rva, row_bytes, &s_off)) {
         src_ok = 0;
       } else {
         src_ok = src_row_slice(s_rva, row_bytes, dib_end, &s_off);
@@ -606,11 +658,10 @@ int32_t kbt1_exec_batch_mem1(uint64_t req_va) {
   }
 
   /* Clear per-batch backing-offset window caches so every new call observes live DTLB mappings. */
-  g_dst_win.va0 = 1u; g_dst_win.va1 = 0u; g_dst_win.off = 0u;
-  for (uint32_t s = 0u; s < KBT1_ATLAS_WIN_SLOTS; ++s) {
-    g_src_win[s].va0 = 1u; g_src_win[s].va1 = 0u; g_src_win[s].off = 0u;
-  }
-  g_src_win_next = 0u;
+  g_dst_last.va0 = 1u; g_dst_last.va1 = 0u; g_dst_last.off = 0u;
+  g_dst_win_cnt = 0u; g_dst_win_next = 0u; g_dst_base_va = req.dst_dib_va;
+  g_src_last.va0 = 1u; g_src_last.va1 = 0u; g_src_last.off = 0u;
+  g_src_win_cnt = 0u; g_src_win_next = 0u;
 
   const uint64_t dib_end = req.dst_dib_va + dib_bytes;
   const int32_t cx0 = req.clip_x0 < 0 ? 0 : req.clip_x0;
