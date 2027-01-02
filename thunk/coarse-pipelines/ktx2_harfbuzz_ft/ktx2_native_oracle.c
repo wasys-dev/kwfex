@@ -245,10 +245,14 @@ static void run_case_utf16_onto(
     const uint32_t abs_pitch = s->bitmap.pitch < 0 ? (uint32_t)(-s->bitmap.pitch) : (uint32_t)s->bitmap.pitch;
     const uint32_t px_w = is_lcd ? (s->bitmap.width / 3u) : s->bitmap.width;
     const int32_t gx0 = pen_x + s->bitmap_left, gy0 = pen_y - s->bitmap_top;
-    const int32_t y_lo = gy0 < clip_y0 ? clip_y0 : gy0;
-    const int32_t y_hi = (gy0 + (int32_t)s->bitmap.rows) > clip_y1 ? clip_y1 : (gy0 + (int32_t)s->bitmap.rows);
-    const int32_t x_lo = gx0 < clip_x0 ? clip_x0 : gx0;
-    const int32_t x_hi = (gx0 + (int32_t)px_w) > clip_x1 ? clip_x1 : (gx0 + (int32_t)px_w);
+    const int32_t cx0 = clip_x0 < 0 ? 0 : clip_x0;
+    const int32_t cy0 = clip_y0 < 0 ? 0 : clip_y0;
+    const int32_t cx1 = clip_x1 > (int32_t)dib_w ? (int32_t)dib_w : clip_x1;
+    const int32_t cy1 = clip_y1 > (int32_t)dib_h ? (int32_t)dib_h : clip_y1;
+    const int32_t y_lo = gy0 < cy0 ? cy0 : gy0;
+    const int32_t y_hi = (gy0 + (int32_t)s->bitmap.rows) > cy1 ? cy1 : (gy0 + (int32_t)s->bitmap.rows);
+    const int32_t x_lo = gx0 < cx0 ? cx0 : gx0;
+    const int32_t x_hi = (gx0 + (int32_t)px_w) > cx1 ? cx1 : (gx0 + (int32_t)px_w);
     if (x_lo >= x_hi || y_lo >= y_hi) continue;
     for (int32_t dy = y_lo; dy < y_hi; ++dy) {
       const uint32_t src_r = (uint32_t)(dy - gy0);
@@ -384,10 +388,10 @@ int main(int argc, char **argv) {
     int32_t pen_x0, pen_y0, clip_x0, clip_y0, clip_x1, clip_y1;
   };
   const struct oracle_batch_run b_runs[4] = {
-    { 14u, KTX2_FLAG_GRAY,    0xffffffffu, 10, 20,  8,  4, 600, 30 },
-    { 18u, KTX2_FLAG_LCD_RGB, 0xffffd27fu, 16, 46, 12, 26, 560, 56 },
-    { 22u, KTX2_FLAG_GRAY,    0xff7fe5ffu, 12, 76, 12, 54, 520, 86 },
-    { 16u, KTX2_FLAG_LCD_RGB, 0xffb8ff9eu, 20, 102, 18, 82, 580, 114 },
+    { 14u, KTX2_FLAG_GRAY,    0xffffffffu, 10, 18,  8,  4, 600, 28 },
+    { 18u, KTX2_FLAG_LCD_RGB, 0xffffd27fu, 16, 40, 12, 24, 560, 50 },
+    { 22u, KTX2_FLAG_GRAY,    0xff7fe5ffu, 12, 64, 12, 46, 520, 74 },
+    { 16u, KTX2_FLAG_LCD_RGB, 0xffb8ff9eu, 20, 86, 18, 68, 580, 95 },
   };
   for (uint32_t r = 0; r < 4u; ++r) {
     run_case_utf16_onto(ft_face, hfont, hbuf, u16_sample, u16_units,

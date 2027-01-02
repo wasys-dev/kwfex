@@ -1025,7 +1025,7 @@ if (oracleU16Batch && Array.isArray(oracleMeta.utf16Units) && Array.isArray(orac
   const runs20 = [];
   for (let i = 0; i < N_RUNS; i++) {
     const base = parityRuns[i % parityRuns.length];
-    runs20.push({ ...base, penY0: 14 + (i % 6) * 18, clip: [0, 0, oracleMeta.width, oracleMeta.height] });
+    runs20.push({ ...base, penY0: 16 + (i % 5) * 17, clip: [0, 0, oracleMeta.width, oracleMeta.height] });
   }
   host.writeGuest(VA_BATCH_RUNS, buildBatchRunsBuf(runs20));
   host.writeGuest(VA_BATCH_REQ, buildBatchReqBuf(N_RUNS, VA_DIB_SC, 0));
