@@ -15,9 +15,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define KTX2_MAGIC             0x3258544bu /* "KTX2" LE (UTF-8 paragraph) */
-#define KTX2_UTF16_MAGIC       0x3631544bu /* "KT16" LE (UTF-16LE paragraph, Win32 ExtTextOutW) */
-#define KTX2_UTF16_BATCH_MAGIC 0x3631424bu /* "KB16" LE (multi-run UTF-16LE batch) */
+#define KTX2_MAGIC               0x3258544bu /* "KTX2" LE (UTF-8 paragraph) */
+#define KTX2_UTF16_MAGIC         0x3631544bu /* "KT16" LE (UTF-16LE paragraph, Win32 ExtTextOutW) */
+#define KTX2_UTF16_BATCH_MAGIC   0x3631424bu /* "KB16" LE (multi-run UTF-16LE batch) */
+#define KTX2_MEASURE_UTF16_MAGIC 0x36314d4bu /* "KM16" LE (UTF-16LE measure, GetTextExtentPoint32W) */
 #define KTX2_VERSION           1u
 #define KTX2_MAX_TEXT_BYTES    2048u
 #define KTX2_MAX_UTF16_UNITS   1024u /* 1024 uint16_t code units == 2048 bytes */
@@ -143,10 +144,36 @@ typedef struct ktx2_layout_report_t {
   uint32_t off_req_status_out;
 } ktx2_layout_report_t;
 
-#define KTX2_REQ_OUT_OFFSET       120u
-#define KTX2_REQ_OUT_BYTES        32u
-#define KTX2_BATCH_REQ_OUT_OFFSET 64u
-#define KTX2_BATCH_REQ_OUT_BYTES  32u
+#define KTX2_REQ_OUT_OFFSET         120u
+#define KTX2_REQ_OUT_BYTES          32u
+#define KTX2_BATCH_REQ_OUT_OFFSET   64u
+#define KTX2_BATCH_REQ_OUT_BYTES    32u
+#define KTX2_MEASURE_REQ_OUT_OFFSET 56u
+#define KTX2_MEASURE_REQ_OUT_BYTES  24u
+
+/* UTF-16LE text-extent & baseline metrics request (80 bytes, LP64 identical).
+ * Matches Win32 GetTextExtentPoint32W / ScriptPlace / Nuklear nk_gdi_get_text_width.
+ * Zero rasterization; reuses collision-verified shaping cache. */
+typedef struct ktx2_measure_utf16_req_t {
+  uint32_t magic;            /* @0  KTX2_MEASURE_UTF16_MAGIC ("KM16" LE) */
+  uint32_t version;          /* @4  KTX2_VERSION (1) */
+  uint32_t text_units;       /* @8  Length in uint16_t units (1..KTX2_MAX_UTF16_UNITS) */
+  uint32_t pixel_size;       /* @12 Font pixel size (1..128) */
+  uint64_t face_handle;      /* @16 Opaque handle from ktx2_load_font_mem */
+  uint64_t text_va;          /* @24 GuestVA -> UTF-16LE code units */
+  uint64_t out_advances_va;  /* @32 Optional GuestVA -> int32_t[] (26.6 x_advance, 0 = skip) */
+  uint32_t out_advances_cap; /* @40 Max entries writable to out_advances_va */
+  uint32_t flags;            /* @44 KTX2_FLAG_NO_LIGATURES | KTX2_FLAG_NO_KERNING */
+  uint32_t direction;        /* @48 KTX2_DIR_* */
+  uint32_t reserved_zero;    /* @52 MUST be 0 */
+  /* Outputs written back at offset 56 (24 bytes): */
+  int32_t  out_advance_26_6; /* @56 Total horizontal advance (26.6 fixed) */
+  int32_t  out_width_px;     /* @60 Rounded pixel width ktx2_round_26_6(out_advance_26_6) */
+  int32_t  out_ascent_px;    /* @64 Rounded font ascender in px */
+  int32_t  out_descent_px;   /* @68 Rounded font descender in px (signed negative) */
+  uint32_t out_glyph_count;  /* @72 Total glyphs shaped by HarfBuzz */
+  int32_t  status_out;       /* @76 Signed KWFEX_CF_ST_* status */
+} ktx2_measure_utf16_req_t;
 
 /* One UTF-16LE run inside a multi-run document batch (48 bytes, LP64 identical). */
 typedef struct ktx2_utf16_run_t {
@@ -198,6 +225,9 @@ static_assert(sizeof(ktx2_paragraph_req_t) == 152u, "ktx2_paragraph_req_t == 152
 static_assert(sizeof(ktx2_layout_report_t) == 96u, "ktx2_layout_report_t == 96");
 static_assert(sizeof(ktx2_utf16_run_t) == 48u, "ktx2_utf16_run_t == 48");
 static_assert(sizeof(ktx2_utf16_batch_req_t) == 96u, "ktx2_utf16_batch_req_t == 96");
+static_assert(sizeof(ktx2_measure_utf16_req_t) == 80u, "ktx2_measure_utf16_req_t == 80");
+static_assert(offsetof(ktx2_measure_utf16_req_t, out_advance_26_6) == KTX2_MEASURE_REQ_OUT_OFFSET, "measure out @ 56");
+static_assert(offsetof(ktx2_measure_utf16_req_t, status_out) == 76u, "measure status_out @ 76");
 static_assert(offsetof(ktx2_utf16_batch_req_t, out_runs_done) == KTX2_BATCH_REQ_OUT_OFFSET, "batch out @ 64");
 static_assert(offsetof(ktx2_utf16_batch_req_t, status_out) == 92u, "batch status_out @ 92");
 static_assert(offsetof(ktx2_paragraph_req_t, dst_dib_va) == 88u, "dst_dib_va @ 88");
@@ -213,6 +243,9 @@ _Static_assert(sizeof(ktx2_paragraph_req_t) == 152u, "ktx2_paragraph_req_t == 15
 _Static_assert(sizeof(ktx2_layout_report_t) == 96u, "ktx2_layout_report_t == 96");
 _Static_assert(sizeof(ktx2_utf16_run_t) == 48u, "ktx2_utf16_run_t == 48");
 _Static_assert(sizeof(ktx2_utf16_batch_req_t) == 96u, "ktx2_utf16_batch_req_t == 96");
+_Static_assert(sizeof(ktx2_measure_utf16_req_t) == 80u, "ktx2_measure_utf16_req_t == 80");
+_Static_assert(offsetof(ktx2_measure_utf16_req_t, out_advance_26_6) == KTX2_MEASURE_REQ_OUT_OFFSET, "measure out @ 56");
+_Static_assert(offsetof(ktx2_measure_utf16_req_t, status_out) == 76u, "measure status_out @ 76");
 _Static_assert(offsetof(ktx2_utf16_batch_req_t, out_runs_done) == KTX2_BATCH_REQ_OUT_OFFSET, "batch out @ 64");
 _Static_assert(offsetof(ktx2_utf16_batch_req_t, status_out) == 92u, "batch status_out @ 92");
 _Static_assert(offsetof(ktx2_paragraph_req_t, dst_dib_va) == 88u, "dst_dib_va @ 88");

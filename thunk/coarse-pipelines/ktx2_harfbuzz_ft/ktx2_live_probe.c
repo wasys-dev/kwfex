@@ -41,6 +41,8 @@ enum kwfex_ktx2_coarse_op {
   KWFEX_COARSE_OP_KTX2_EXPORT_LAYOUT     = 12u,
   KWFEX_COARSE_OP_KTX2_SHAPE_UTF16       = 13u,
   KWFEX_COARSE_OP_KTX2_SHAPE_UTF16_BATCH = 14u,
+  /* 15u reserved for KDF2 (#128) */
+  KWFEX_COARSE_OP_KTX2_MEASURE_UTF16     = 16u,
 };
 
 struct __attribute__((packed)) kwfex_ktx2_env_v1 {
@@ -399,20 +401,71 @@ int main(int argc, char **argv) {
     if (ro_page[i] != 0xa5u) batch_ro_mut++;
   }
 
+  /* 7. Stage F: KWXC op 16 (MEASURE_UTF16, GetTextExtentPoint32W, zero raster) */
+  int32_t m_adv[64];
+  memset(m_adv, 0, sizeof(m_adv));
+  ktx2_measure_utf16_req_t mreq;
+  memset(&mreq, 0, sizeof(mreq));
+  mreq.magic = KTX2_MEASURE_UTF16_MAGIC;
+  mreq.version = KTX2_VERSION;
+  mreq.text_units = u16_probe_units;
+  mreq.pixel_size = 20u;
+  mreq.face_handle = face_handle;
+  mreq.text_va = (uint64_t)(uintptr_t)u16_probe_text;
+  mreq.out_advances_va = (uint64_t)(uintptr_t)m_adv;
+  mreq.out_advances_cap = 64u;
+  int32_t m_rc = kwfex_ktx2_call(
+      KWFEX_COARSE_OP_KTX2_MEASURE_UTF16, (uint64_t)(uintptr_t)&mreq, 0u, 0u);
+  int measure_ok = (m_rc == 0) && (mreq.out_glyph_count > 0u) &&
+                   (mreq.out_width_px > 0) && (mreq.out_ascent_px > 0) &&
+                   (mreq.out_descent_px < 0);
+
+  pid_t mrpid = fork();
+  if (mrpid < 0) return 20;
+  if (mrpid == 0) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = ro_sigsegv_handler;
+    sigaction(SIGSEGV, &sa, NULL);
+    ktx2_measure_utf16_req_t mro;
+    memset(&mro, 0, sizeof(mro));
+    mro.magic = KTX2_MEASURE_UTF16_MAGIC;
+    mro.version = KTX2_VERSION;
+    mro.text_units = u16_probe_units;
+    mro.pixel_size = 20u;
+    mro.face_handle = face_handle;
+    mro.text_va = (uint64_t)(uintptr_t)u16_probe_text;
+    mro.out_advances_va = (uint64_t)(uintptr_t)ro_page;
+    mro.out_advances_cap = 64u;
+    int32_t rc = kwfex_ktx2_call(
+        KWFEX_COARSE_OP_KTX2_MEASURE_UTF16, (uint64_t)(uintptr_t)&mro, 0u, 0u);
+    _exit(rc != 0 ? 10 : 0);
+  }
+  int mrst = 0;
+  if (waitpid(mrpid, &mrst, 0) != mrpid) return 21;
+  int measure_ro_rejected = (WIFSIGNALED(mrst) && WTERMSIG(mrst) == SIGSEGV) ||
+                            (WIFEXITED(mrst) && (WEXITSTATUS(mrst) == 42 || WEXITSTATUS(mrst) == 10));
+  size_t measure_ro_mut = 0u;
+  for (size_t i = 0u; i < ro_bytes; ++i) {
+    if (ro_page[i] != 0xa5u) measure_ro_mut++;
+  }
+
   kwfex_ktx2_call(KWFEX_COARSE_OP_KTX2_DONE_FACE, 0u, face_handle, 0u);
 
   int ok = layout_ok && (cow_child_exit == 0) && parent_untouched &&
            (cs.ptr_leaks == 0u) && ro_rejected && (ro_mut == 0u) &&
            (u16_child_exit == 0) && u16_parent_untouched &&
            (batch_child_exit == 0) && batch_parent_untouched &&
-           batch_ro_rejected && (batch_ro_mut == 0u);
+           batch_ro_rejected && (batch_ro_mut == 0u) &&
+           measure_ok && measure_ro_rejected && (measure_ro_mut == 0u);
   printf("KTX2_LIVE_PROBE_RESULT {\"ok\":%s,\"lp64_layout_ok\":%s,\"ktx2_rc\":%d,"
          "\"glyph_count\":%u,\"glyphs_drawn\":%u,\"pixels_hit\":%u,\"ptr_leaks\":%u,"
          "\"dib_fnv1a\":\"%08x\",\"cow_child_exit\":%d,\"parent_untouched\":%s,"
          "\"minflt_delta\":%ld,\"ro_mode\":\"%s\",\"ro_mutated_bytes\":%zu,"
          "\"u16_op13_exit\":%d,\"u16_parent_untouched\":%s,"
          "\"batch_op14_exit\":%d,\"batch_parent_untouched\":%s,"
-         "\"batch_ro_rejected\":%s,\"batch_ro_mutated_bytes\":%zu}\n",
+         "\"batch_ro_rejected\":%s,\"batch_ro_mutated_bytes\":%zu,"
+         "\"measure_op16_ok\":%s,\"measure_width_px\":%d,\"measure_ro_mutated_bytes\":%zu}\n",
          ok ? "true" : "false",
          layout_ok ? "true" : "false",
          (int)cs.rc, cs.glyph_count, cs.glyphs_drawn, cs.pixels_hit, cs.ptr_leaks,
@@ -421,7 +474,8 @@ int main(int argc, char **argv) {
          cs.minflt_delta, ro_mode, ro_mut,
          u16_child_exit, u16_parent_untouched ? "true" : "false",
          batch_child_exit, batch_parent_untouched ? "true" : "false",
-         batch_ro_rejected ? "true" : "false", batch_ro_mut);
+         batch_ro_rejected ? "true" : "false", batch_ro_mut,
+         measure_ok ? "true" : "false", mreq.out_width_px, measure_ro_mut);
   fflush(stdout);
 
   munmap(batch_dib, dib_bytes);

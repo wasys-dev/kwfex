@@ -29,6 +29,7 @@ const oracleMsPath = opt("--oracle-ms");
 const oracleU16GrayPath = opt("--oracle-u16-gray");
 const oracleU16LcdPath = opt("--oracle-u16-lcd");
 const oracleU16BatchPath = opt("--oracle-u16-batch");
+const oracleU16AdvPath = opt("--oracle-u16-advances");
 const reportPath = opt("--report");
 
 assert.ok(wasmPath && fontPath && oracleGrayPath && oracleLcdPath &&
@@ -48,6 +49,7 @@ const ST_OVERLAP = -7;
 const KTX2_MAGIC = 0x3258544b;
 const KTX2_UTF16_MAGIC = 0x3631544b;
 const KTX2_UTF16_BATCH_MAGIC = 0x3631424b;
+const KTX2_MEASURE_UTF16_MAGIC = 0x36314d4b;
 const KTX2_VERSION = 1;
 const KTX2_FMT_BGRA = 0;
 const KTX2_FLAG_GRAY = 0;
@@ -223,6 +225,7 @@ const oracleMs = oracleMsPath ? readFileSync(oracleMsPath) : null;
 const oracleU16Gray = oracleU16GrayPath ? readFileSync(oracleU16GrayPath) : null;
 const oracleU16Lcd = oracleU16LcdPath ? readFileSync(oracleU16LcdPath) : null;
 const oracleU16Batch = oracleU16BatchPath ? readFileSync(oracleU16BatchPath) : null;
+const oracleU16Adv = oracleU16AdvPath ? readFileSync(oracleU16AdvPath) : null;
 
 const DTLB_ENTRIES = 16384n;
 const DTLB_MASK = 16383n;
@@ -1296,6 +1299,143 @@ if (oracleU16Gray && oracleU16Lcd && oracleU16Batch && Array.isArray(oracleMeta.
   };
 }
 
+/* 13. Stage F: ktx2_measure_utf16_v1 (KWXC op 16, GetTextExtentPoint32W, zero rasterization)
+ *     - Bit-exact parity vs native x86-64 HarfBuzz 10.1.0 + FreeType 2.13.3 oracle
+ *     - ZERO glyph rasterizations (glyphCacheMisses delta === 0, glyphCacheHits delta === 0)
+ *     - 0r/0w/0pfR/0pfW inline DTLB + atomic COW_RO (-5) / CODE_FLAG (-6) / UNMAPPED (-1) / OVERLAP (-7)
+ *     - Honest 5-trial [min..max] Cold vs Warm measure benchmark (v8_mock_tlb_only) */
+let stageFReport = null;
+if (oracleU16Adv && oracleMeta.u16Measure && Array.isArray(oracleMeta.utf16Units)) {
+  const VA_MREQ = 0x1080d000n;
+  const VA_MADV = 0x1080e000n;
+  const VA_TEXT_U16_F = 0x10807000n;
+  host.allocContig(VA_MREQ, 4096, 0);
+  host.allocContig(VA_MADV, 4096, 0);
+
+  function buildMeasureReq({ textVa = VA_TEXT_U16_F, units = oracleMeta.utf16Units.length, px = 20, outAdvVa = VA_MADV, outAdvCap = 256, flags = 0 }) {
+    const buf = new ArrayBuffer(80);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_MEASURE_UTF16_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, units, true);
+    dv.setUint32(12, px, true);
+    dv.setBigUint64(16, faceHandle, true);
+    dv.setBigUint64(24, textVa, true);
+    dv.setBigUint64(32, outAdvVa, true);
+    dv.setUint32(40, outAdvCap, true);
+    dv.setUint32(44, flags, true);
+    dv.setUint32(48, 0, true);
+    dv.setUint32(52, 0, true);
+    return new Uint8Array(buf);
+  }
+
+  /* 13a. Cold parity + zero rasterization + 0r/0w/0pfR/0pfW inline DTLB */
+  ex.ktx2_reset_cache();
+  dtlbPopulateFromPageTable();
+  bindDtlb(true);
+  host.writeGuest(VA_MADV, new Uint8Array(4096).fill(0x77));
+  host.writeGuest(VA_MREQ, buildMeasureReq({}));
+  const gh0 = ex.ktx2_cache_hits(), gm0 = ex.ktx2_cache_misses();
+  const sh0 = ex.ktx2_shape_cache_hits(), sm0 = ex.ktx2_shape_cache_misses();
+  host.resetStats();
+  assert.equal(ex.ktx2_measure_utf16_v1(VA_MREQ), 0, "measure_utf16 cold failed");
+  assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0,
+               "measure_utf16 expected 0 JS host calls!");
+  assert.equal(ex.ktx2_cache_hits() - gh0, 0, "measure_utf16 must NOT touch glyph cache (hits)!");
+  assert.equal(ex.ktx2_cache_misses() - gm0, 0, "measure_utf16 must NOT rasterize glyphs (misses)!");
+  assert.equal(ex.ktx2_shape_cache_misses() - sm0, 1, "measure_utf16 cold expected 1 shaping miss");
+
+  const mout = new DataView(host.readGuest(VA_MREQ + 56n, 24).buffer);
+  const expM = oracleMeta.u16Measure;
+  assert.equal(mout.getInt32(0, true), expM.advance26_6, "measure advance26_6 mismatch");
+  assert.equal(mout.getInt32(4, true), expM.widthPx, "measure widthPx mismatch");
+  assert.equal(mout.getInt32(8, true), expM.ascentPx, "measure ascentPx mismatch");
+  assert.equal(mout.getInt32(12, true), expM.descentPx, "measure descentPx mismatch");
+  assert.equal(mout.getUint32(16, true), expM.glyphCount, "measure glyphCount mismatch");
+  assert.equal(mout.getInt32(20, true), 0, "measure status_out must be 0");
+
+  const gotAdv = host.readGuest(VA_MADV, oracleU16Adv.length);
+  const advSha = sha256(gotAdv);
+  assert.equal(advSha, sha256(oracleU16Adv), "measure per-glyph x_advances SHA-256 mismatch!");
+
+  // Warm call hits shaping cache (0 shaping misses, 0 glyph misses, 0 JS calls!)
+  const sm1 = ex.ktx2_shape_cache_misses(), sh1 = ex.ktx2_shape_cache_hits();
+  assert.equal(ex.ktx2_measure_utf16_v1(VA_MREQ), 0, "measure_utf16 warm failed");
+  assert.equal(ex.ktx2_shape_cache_hits() - sh1, 1, "measure_utf16 warm expected 1 shaping hit");
+  assert.equal(ex.ktx2_shape_cache_misses() - sm1, 0, "measure_utf16 warm expected 0 shaping misses");
+  assert.equal(ex.ktx2_cache_hits() - gh0, 0);
+  assert.equal(ex.ktx2_cache_misses() - gm0, 0);
+  void sh0;
+
+  /* 13b. Atomic faults: COW_RO (-5), CODE_FLAG (-6), UNMAPPED (-1), OVERLAP (-7) */
+  const sentinelM = new Uint8Array(4096).fill(0xc3);
+  host.writeGuest(VA_MADV, sentinelM);
+  const beforeM = sha256(host.readGuest(VA_MADV, 4096));
+  host.writeGuest(VA_MREQ, buildMeasureReq({ textVa: 0x50000000n }));
+  assert.equal(ex.ktx2_measure_utf16_v1(VA_MREQ), ST_UNMAPPED);
+  host.writeGuest(VA_MREQ, buildMeasureReq({ outAdvVa: VA_TEXT_U16_F }));
+  assert.equal(ex.ktx2_measure_utf16_v1(VA_MREQ), ST_OVERLAP);
+  host.writeGuest(VA_MREQ, buildMeasureReq({}));
+  host.setPageFlags(VA_MADV, 4096, 1); dtlbPopulateFromPageTable(); bindDtlb(true);
+  assert.equal(ex.ktx2_measure_utf16_v1(VA_MREQ), ST_COW_RO);
+  host.setPageFlags(VA_MADV, 4096, 2); dtlbPopulateFromPageTable(); bindDtlb(true);
+  assert.equal(ex.ktx2_measure_utf16_v1(VA_MREQ), ST_CODE_PAGE);
+  host.setPageFlags(VA_MADV, 4096, 0); dtlbPopulateFromPageTable(); bindDtlb(true);
+  assert.equal(sha256(host.readGuest(VA_MADV, 4096)), beforeM, "measure fault mutated out_advances!");
+
+  /* 13c. Honest 5-trial [min..max] Cold vs Warm measure benchmark (v8_mock_tlb_only, 0 JS calls) */
+  host.writeGuest(VA_MREQ, buildMeasureReq({}));
+  const MCOLD_ITERS = 30;
+  const MWARM_ITERS = 2000;
+  const mcRaw = [], mcPer = [], mwRaw = [], mwPer = [];
+  for (let t = 0; t < 5; t++) {
+    const t0 = performance.now();
+    for (let k = 0; k < MCOLD_ITERS; k++) {
+      ex.ktx2_reset_cache();
+      assert.equal(ex.ktx2_measure_utf16_v1(VA_MREQ), 0);
+    }
+    const dt = performance.now() - t0;
+    mcRaw.push(Number(dt.toFixed(4)));
+    mcPer.push(Number((dt / MCOLD_ITERS).toFixed(4)));
+  }
+  ex.ktx2_reset_cache();
+  assert.equal(ex.ktx2_measure_utf16_v1(VA_MREQ), 0);
+  for (let t = 0; t < 5; t++) {
+    host.resetStats();
+    const t0 = performance.now();
+    for (let k = 0; k < MWARM_ITERS; k++) {
+      assert.equal(ex.ktx2_measure_utf16_v1(VA_MREQ), 0);
+    }
+    const dt = performance.now() - t0;
+    mwRaw.push(Number(dt.toFixed(4)));
+    mwPer.push(Number((dt / MWARM_ITERS).toFixed(4)));
+    if (t === 0) assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0);
+  }
+  bindDtlb(false);
+  const mcSort = [...mcPer].sort((a, b) => a - b);
+  const mwSort = [...mwPer].sort((a, b) => a - b);
+  const mSpd = Number((mcSort[2] / Math.max(0.0001, mwSort[2])).toFixed(3));
+  const mDisjoint = mwSort[4] < mcSort[0] || mcSort[4] < mwSort[0];
+  stageFReport = {
+    advancesSha256: advSha,
+    metricsExact: true,
+    zeroRasterizations: true,
+    zeroJsWarmDtlb: { r: 0, w: 0, pfR: 0, pfW: 0 },
+    faults: { unmapped: ST_UNMAPPED, overlap: ST_OVERLAP, cowRo: ST_COW_RO, codePage: ST_CODE_PAGE, mutatedBytes: 0 },
+    advance26_6: expM.advance26_6,
+    widthPx: expM.widthPx,
+    ascentPx: expM.ascentPx,
+    descentPx: expM.descentPx,
+    glyphCount: expM.glyphCount,
+    benchColdVsWarmMs: {
+      cold: { itersPerTrial: MCOLD_ITERS, minTrialMs: Math.min(...mcRaw), min: mcSort[0], median: mcSort[2], max: mcSort[4], trials: mcPer },
+      warm: { itersPerTrial: MWARM_ITERS, minTrialMs: Math.min(...mwRaw), min: mwSort[0], median: mwSort[2], max: mwSort[4], trials: mwPer },
+      speedupMedian: mSpd,
+      verdict: mDisjoint && mwSort[4] < mcSort[0] ? "WARM_MEASURE_FASTER" : "INCONCLUSIVE",
+    },
+  };
+}
+
 assert.equal(ex.ktx2_done_face(faceHandle), 0);
 
 const report = {
@@ -1355,6 +1495,7 @@ const report = {
   utf16Batch: u16BatchReport,
   benchUtf16Batch20Ms: benchU16Batch20,
   stageECache: stageEReport,
+  stageFMeasure: stageFReport,
 };
 
 if (reportPath) writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
@@ -1362,4 +1503,5 @@ console.log(JSON.stringify(report, null, 2));
 const u16Tag = benchUtf16 ? ` u16_0js=PASS u16_host_ms=${benchUtf16.hostSlice.median} u16_dtlb_ms=${benchUtf16.inlineDtlb.median} u16_verdict=${benchUtf16.verdict} u16_speedup=${benchUtf16.speedupMedian}x` : "";
 const b20Tag = benchU16Batch20 ? ` b20_host_spd=${benchU16Batch20.hostSlice.speedupMedian}x(${benchU16Batch20.hostSlice.verdict}) b20_dtlb_spd=${benchU16Batch20.inlineDtlb.speedupMedian}x(${benchU16Batch20.inlineDtlb.verdict})` : "";
 const eTag = stageEReport ? ` e_coll_rej=${stageEReport.forcedHashCollisionRejects} e_cold_ms=${stageEReport.benchUiFrame20ColdVsWarmMs.cold.median} e_warm_ms=${stageEReport.benchUiFrame20ColdVsWarmMs.warm.median} e_spd=${stageEReport.benchUiFrame20ColdVsWarmMs.speedupMedian}x(${stageEReport.benchUiFrame20ColdVsWarmMs.verdict})` : "";
-console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag}${b20Tag}${eTag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);
+const fTag = stageFReport ? ` f_m_cold_ms=${stageFReport.benchColdVsWarmMs.cold.median} f_m_warm_ms=${stageFReport.benchColdVsWarmMs.warm.median} f_m_spd=${stageFReport.benchColdVsWarmMs.speedupMedian}x(${stageFReport.benchColdVsWarmMs.verdict})` : "";
+console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag}${b20Tag}${eTag}${fTag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);

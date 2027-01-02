@@ -422,6 +422,29 @@ int main(int argc, char **argv) {
     write_file_all(argv[13], dib_u16_batch, (size_t)dib_w * dib_h * 4u);
   }
 
+  /* Stage F: UTF-16LE measure oracle (GetTextExtentPoint32W, zero rasterization). */
+  FT_Set_Pixel_Sizes(ft_face, 0u, 20u);
+  hb_font_set_scale(hfont, 20 * 64, 20 * 64);
+  hb_font_set_ppem(hfont, 20u, 20u);
+  hb_buffer_reset(hbuf);
+  hb_buffer_add_utf16(hbuf, u16_sample, (int)u16_units, 0u, (int)u16_units);
+  hb_buffer_guess_segment_properties(hbuf);
+  hb_shape(hfont, hbuf, NULL, 0u);
+  unsigned int m_gcount = 0u;
+  const hb_glyph_position_t *m_gpos = hb_buffer_get_glyph_positions(hbuf, &m_gcount);
+  int32_t m_total_adv = 0;
+  int32_t m_advances[KTX2_MAX_GLYPHS];
+  for (uint32_t i = 0u; i < m_gcount; ++i) {
+    m_advances[i] = m_gpos[i].x_advance;
+    m_total_adv += m_gpos[i].x_advance;
+  }
+  const int32_t m_width_px = ktx2_round_26_6(m_total_adv);
+  const int32_t m_ascent_px = ktx2_round_26_6((int32_t)ft_face->size->metrics.ascender);
+  const int32_t m_descent_px = ktx2_round_26_6((int32_t)ft_face->size->metrics.descender);
+  if (argc >= 15) {
+    write_file_all(argv[14], m_advances, (size_t)m_gcount * 4u);
+  }
+
   if (argc >= 8) {
     FILE *mf = fopen(argv[7], "w");
     if (!mf) return 4;
@@ -456,6 +479,8 @@ int main(int argc, char **argv) {
             c_dia, d_dia, p_dia, ax_dia);
     fprintf(mf, "  \"noLigaturesGlyphCount\": %u,\n", c_nolig);
     fprintf(mf, "  \"noKerningAdvanceX26_6\": %d,\n", ax_nokern);
+    fprintf(mf, "  \"u16Measure\": { \"pixelSize\": 20, \"advance26_6\": %d, \"widthPx\": %d, \"ascentPx\": %d, \"descentPx\": %d, \"glyphCount\": %u },\n",
+            m_total_adv, m_width_px, m_ascent_px, m_descent_px, m_gcount);
     fprintf(mf, "  \"ligatureDelta\": %d,\n", (int)c_nolig - (int)c_gray);
     fprintf(mf, "  \"kerningDelta26_6\": %d\n", ax_nokern - ax_gray);
     fprintf(mf, "}\n");
