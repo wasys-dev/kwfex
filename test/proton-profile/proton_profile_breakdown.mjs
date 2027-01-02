@@ -189,6 +189,10 @@ const report = {
   wineRuntime: EXPECTED_RUNTIME,
   liveLinuxIntegration: true,
   peProvenance: "self_authored_synthetic_pe",
+  workloadClasses: {
+    self_authored_synthetic_pe: [],
+    third_party_upstream_pe: [],
+  },
   runtime: "GE-Proton11-20 x86-64 (ABI 10 Linux)",
   workloadOrigin: "self-authored synthetic Win32 PEs",
   codeFlagDirectWriteViolations: 0,
@@ -387,8 +391,11 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
     };
   }
 
+  const wkProv = bEntry.peProvenance ?? (wKey.startsWith("tp") ? "third_party_upstream_pe" : "self_authored_synthetic_pe");
+  if (!report.workloadClasses[wkProv]) report.workloadClasses[wkProv] = [];
+  report.workloadClasses[wkProv].push(wKey);
   report.workloads[wKey] = {
-    peProvenance: bEntry.peProvenance ?? (wKey.startsWith("tp") ? "third_party_upstream_pe" : "self_authored_synthetic_pe"),
+    peProvenance: wkProv,
     baseline: {
       buckets: bBuckets,
       subsystems: bSubs,
@@ -468,6 +475,16 @@ if (ddbProbe) {
   if (!ddbProbe.ok || Number(ddbProbe.ddb?.counters?.dibsection_skipped ?? 0) < 1 || Number(ddbProbe.dibsection?.counters?.dibsection_skipped ?? -1) !== 0) {
     parityFailures.push(`ddb_dibsection_probe failed: ${JSON.stringify(ddbProbe)}`);
   }
+}
+
+const hasSyn = (report.workloadClasses.self_authored_synthetic_pe?.length ?? 0) > 0;
+const hasTp = (report.workloadClasses.third_party_upstream_pe?.length ?? 0) > 0;
+if (hasSyn && hasTp) {
+  report.peProvenance = "mixed_per_workload";
+  report.workloadOrigin = "mixed: self_authored_synthetic_pe + third_party_upstream_pe (see workloadClasses)";
+} else if (hasTp) {
+  report.peProvenance = "third_party_upstream_pe";
+  report.workloadOrigin = "third-party upstream Win32 PEs";
 }
 
 writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);

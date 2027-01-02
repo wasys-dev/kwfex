@@ -22,9 +22,9 @@ if (report.wineRuntime !== "GE-Proton11-20") {
 const lines = [];
 lines.push(`## Multi-Subsystem Whole-App Profile — GE-Proton11-20 x86-64 (\`proton-x86_64\`)`);
 lines.push("");
-lines.push(`> **Runtime & workload note:** Strictly isolated **GE-Proton11-20** (\`proton-x86_64\`, \`ValveSoftware/wine@1d4d61c6\`) run on **live ABI 10 Linux**. Do **not** conflate with Wine 11.0 (\`wow64\`). All 4 PEs (\`desktop_doc_app.exe\`, \`game2d_loop_app.exe\`, \`game2d_sustained\` 300f, \`asset_pack_app.exe\`) are **self-authored synthetic Win32 PEs**.`);
+lines.push(`> **Runtime & workload note:** Strictly isolated **GE-Proton11-20** (\`proton-x86_64\`, \`ValveSoftware/wine@1d4d61c6\`) run on **live ABI 10 Linux**. Do **not** conflate with Wine 11.0 (\`wow64\`). Per-workload provenance is explicitly tagged in the \`Class\` column (\`self_authored_synthetic_pe\` for the 4 synthetic apps vs \`third_party_upstream_pe\` for \`tp1..tp4\`).`);
 lines.push("");
-lines.push(`- **Schema:** \`${report.schema}\` | **wineRuntime:** \`${report.wineRuntime}\` | **peProvenance:** \`${report.peProvenance ?? "self_authored_synthetic_pe"}\` | **Live Linux:** \`${report.liveLinuxIntegration}\` | **AutoBatch mode:** \`${report.autobatch_mode ?? "none"}\``);
+lines.push(`- **Schema:** \`${report.schema}\` | **wineRuntime:** \`${report.wineRuntime}\` | **peProvenance:** \`${report.peProvenance ?? "mixed_per_workload"}\` | **Live Linux:** \`${report.liveLinuxIntegration}\` | **AutoBatch mode:** \`${report.autobatch_mode ?? "none"}\``);
 lines.push(`- **Safety & DTLB:** \`codeFlagDirectWriteViolations=${report.codeFlagDirectWriteViolations ?? 0}\` | \`codeFlagBlocked=${report.codeFlagBlocked ?? 0}\` | \`inlineDtlbBoundCalls=${report.inlineDtlbBoundCalls ?? 0}\` | \`hostPageSliceCalls=${report.hostPageSliceCalls ?? 0}\``);
 lines.push(`- **Arms:** \`${report.baseline_arm}\` | \`${report.candidate_arm ?? "none"}\` | \`${report.llvm_arm ?? "none"}\` | \`${report.autobatch_arm ?? "none"}\` | \`${report.coarse_arm ?? "none"}\``);
 if (report.ddb_dibsection_probe) {
