@@ -1,0 +1,498 @@
+# SPDX-License-Identifier: MIT
+# Dedicated GE-Proton11-20 (proton-x86_64) multi-subsystem live ABI 10 Linux profile.
+# Strictly separated from Wine 11.0 (wow64) agy-real-app-wine-profile.yml.
+name: AGY GE-Proton11-20 Multi-Subsystem Profile
+
+on:
+  pull_request:
+    paths:
+      - 'test/proton-profile/**'
+      - '.github/workflows/agy-proton11-multisub-profile.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: agy-proton11-multisub-profile-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-pe-workloads:
+    name: Build synthetic Win32 PEs (zlib 1.3.1), provider & COW/RO probes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      ZLIB_VERSION: 1.3.1
+      ZLIB_SHA256: 9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Install MinGW-w64 cross-compiler & check proton-profile JS syntax
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update -qq
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y -q --no-install-recommends \
+            gcc-mingw-w64-x86-64-posix curl tar xz-utils make zlib1g-dev
+          for f in test/proton-profile/*.mjs; do
+            node --check "$f"
+            echo "SYNTAX_OK $f"
+          done
+
+      - name: Build static zlib 1.3.1 for Windows x86-64 (MinGW)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/zlib-src" "$RUNNER_TEMP/zlib-out"
+          curl -fsSL --retry 3 "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz" \
+            -o "$RUNNER_TEMP/zlib.tar.gz"
+          echo "${ZLIB_SHA256}  $RUNNER_TEMP/zlib.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/zlib.tar.gz" -C "$RUNNER_TEMP/zlib-src" --strip-components=1
+          CC=x86_64-w64-mingw32-gcc-posix
+          command -v "$CC" >/dev/null || CC=x86_64-w64-mingw32-gcc
+          AR=x86_64-w64-mingw32-ar
+          cd "$RUNNER_TEMP/zlib-src"
+          for src in adler32.c compress.c crc32.c deflate.c inffast.c inflate.c inftrees.c trees.c uncompr.c zutil.c; do
+            "$CC" -O2 -DNO_GZIP -c "$src" -o "$RUNNER_TEMP/zlib-out/${src%.c}.o"
+          done
+          "$AR" rcs "$RUNNER_TEMP/zlib-out/libz.a" "$RUNNER_TEMP/zlib-out"/*.o
+
+      - name: Compile synthetic Win32 PEs, C2 provider & live COW/RO probes
+        run: |
+          set -euo pipefail
+          CC=x86_64-w64-mingw32-gcc-posix
+          command -v "$CC" >/dev/null || CC=x86_64-w64-mingw32-gcc
+          mkdir -p out/proton11-pe
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I "$RUNNER_TEMP/zlib-src" -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
+            -o out/proton11-pe/desktop_doc_app.exe \
+            test/real-app-profile/pe/desktop_doc_app.c \
+            "$RUNNER_TEMP/zlib-out/libz.a" -lmsimg32 -lgdi32 -luser32
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
+            -o out/proton11-pe/game2d_loop_app.exe \
+            test/real-app-profile/pe/game2d_loop_app.c \
+            -lmsimg32 -lgdi32 -luser32
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I "$RUNNER_TEMP/zlib-src" -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
+            -o out/proton11-pe/asset_pack_app.exe \
+            test/real-app-profile/pe/asset_pack_app.c \
+            "$RUNNER_TEMP/zlib-out/libz.a" -lmsimg32 -lgdi32 -luser32
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -I test/real-app-profile/thunk -I test/real-app-profile/coarse/abi10 -I test/real-app-profile/coarse/kbt1_sprite_batch \
+            -o out/proton11-pe/libkwfex_wine_vtable_c2_provider.so \
+            test/real-app-profile/thunk/wine_c2_vtable_provider.c
+          gcc -std=c11 -O2 -static -Wall -Wextra -Werror \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
+            -o out/proton11-pe/kbt1_mem1_cow_probe \
+            test/real-app-profile/pe/kbt1_mem1_cow_probe.c
+          gcc -std=c11 -O2 -static -Wall -Wextra -Werror \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
+            -o out/proton11-pe/kad1_mem1_cow_probe \
+            test/real-app-profile/pe/kad1_mem1_cow_probe.c -lz
+          gcc -std=c11 -O2 -static -Wall -Wextra -Werror \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
+            -o out/proton11-pe/ktx1_live_probe \
+            test/real-app-profile/pe/ktx1_live_probe.c
+          sha256sum out/proton11-pe/*.exe out/proton11-pe/*.so out/proton11-pe/kbt1_mem1_cow_probe out/proton11-pe/kad1_mem1_cow_probe out/proton11-pe/ktx1_live_probe > out/proton11-pe/SHA256SUMS
+          cat out/proton11-pe/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proton11-pe-${{ github.sha }}
+          path: out/proton11-pe
+          retention-days: 14
+
+  build-proton11-win32u-overlay:
+    name: Build GE-Proton11-20 win32u.so overlay (zero-fuzz patch check)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      PROTON_OVERLAY_RUN_ID: '52880690426'
+      PROTON_OVERLAY_ARTIFACT_ID: '18296263967'
+      PROTON_OVERLAY_ARTIFACT_NAME: proton-source-overlay-646821b9b866f39914de8271a63c88af3938f592
+      PROTON_OVERLAY_DIGEST: sha256:43f608aa266a31dc357dd85843c19983dbb09be915a2cfaf5c334b49611e8ed4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify pinned GE-Proton11-20 source overlay artifact identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/wasys-dev/kwfex/actions/runs/$PROTON_OVERLAY_RUN_ID/artifacts" > "$RUNNER_TEMP/proton-src-artifacts.json"
+          jq -e --argjson id "$PROTON_OVERLAY_ARTIFACT_ID" --arg name "$PROTON_OVERLAY_ARTIFACT_NAME" --arg digest "$PROTON_OVERLAY_DIGEST" \
+            '.artifacts[] | select(.id == $id and .name == $name and .digest == $digest and .expired == false)' \
+            "$RUNNER_TEMP/proton-src-artifacts.json" >/dev/null
+
+      - name: Select vtable M1 hook patch & compute cache key
+        id: patch-key
+        run: |
+          set -euo pipefail
+          if [ -f test/proton-profile/win32u-proton11-dib-vtable-m1-hook.patch ]; then
+            PATCH_FILE="test/proton-profile/win32u-proton11-dib-vtable-m1-hook.patch"
+          else
+            PATCH_FILE="test/real-app-profile/thunk/win32u-dib-vtable-m1-hook.patch"
+          fi
+          PATCH_SHA="$(sha256sum "$PATCH_FILE" | awk '{print $1}')"
+          echo "patch_file=$PATCH_FILE" >> "$GITHUB_OUTPUT"
+          echo "patch_sha=$PATCH_SHA" >> "$GITHUB_OUTPUT"
+          echo "Selected PATCH_FILE=$PATCH_FILE sha256=$PATCH_SHA"
+
+      - uses: actions/cache@v4
+        id: pvt-cache
+        with:
+          path: out/proton11-win32u-overlay
+          key: agy-proton11-win32u-vtable-m1-1d4d61c6-${{ steps.patch-key.outputs.patch_sha }}-ftfc-u2404
+
+      - uses: actions/download-artifact@v4
+        if: steps.pvt-cache.outputs.cache-hit != 'true'
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.PROTON_OVERLAY_RUN_ID }}
+          name: ${{ env.PROTON_OVERLAY_ARTIFACT_NAME }}
+          path: inputs/proton-source-overlay
+
+      - name: Apply patch strictly (zero fuzz) and compile GE-Proton11-20 win32u.so
+        if: steps.pvt-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update -qq
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y -q --no-install-recommends \
+            flex bison gcc make pkg-config patch zstd tar libfreetype-dev libfontconfig-dev binutils
+          mkdir -p /tmp/proton-vt-src /tmp/proton-vt-build out/proton11-win32u-overlay
+          if [ -d inputs/proton-source-overlay/source-overlay/wine/dlls/win32u ]; then
+            PROTON_WINE_SRC="$PWD/inputs/proton-source-overlay/source-overlay/wine"
+          else
+            TARBALL="$(find inputs/proton-source-overlay -name 'wine-ge-proton-source.tar.zst' | head -n 1)"
+            test -n "$TARBALL"
+            tar -I zstd -xf "$TARBALL" -C /tmp/proton-vt-src
+            PROTON_WINE_SRC="/tmp/proton-vt-src/wine"
+          fi
+          test -d "$PROTON_WINE_SRC/dlls/win32u"
+          PATCH_FILE="$PWD/${{ steps.patch-key.outputs.patch_file }}"
+          echo "=== Strict zero-fuzz patch check against GE-Proton11-20 ValveSoftware/wine@1d4d61c6 ==="
+          if ! patch -d "$PROTON_WINE_SRC" --dry-run -Np1 --fuzz=0 < "$PATCH_FILE" > /tmp/proton-patch-check.log 2>&1; then
+            echo "ERROR: zero-fuzz patch check failed on GE-Proton11-20 source tree:"
+            cat /tmp/proton-patch-check.log
+            echo "=== Anchor diagnostics ==="
+            for f in dlls/win32u/dibdrv/primitives.c dlls/win32u/gdiobj.c dlls/win32u/dibdrv/bitblt.c dlls/win32u/dibdrv/dc.c; do
+              echo "--- $f (total lines: $(wc -l < "$PROTON_WINE_SRC/$f")) ---"
+              grep -nE 'dibdrv_solid_rects|dibdrv_copy_rect|dibdrv_blend_rects|dibdrv_StretchBlt|nulldrv_StretchBlt|funcs_8888|get_dib_driver_funcs|create_dib_bitmap' "$PROTON_WINE_SRC/$f" | head -n 30 || true
+            done
+            exit 1
+          fi
+          cat /tmp/proton-patch-check.log
+          patch -d "$PROTON_WINE_SRC" -Np1 --fuzz=0 < "$PATCH_FILE"
+          cd /tmp/proton-vt-build
+          "$PROTON_WINE_SRC/configure" \
+            --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
+            --without-alsa --without-pulse --without-dbus --without-gnutls --without-cups \
+            --without-sane --without-gphoto --without-usb --without-opencl --without-v4l2 \
+            --without-netapi --without-pcap --without-krb5 --without-ldap --without-ffmpeg \
+            --without-gstreamer --without-oss --without-udev --without-sdl --without-wayland \
+            --without-pcsclite \
+            >/tmp/proton-vt-cfg.log 2>&1 || { tail -n 80 /tmp/proton-vt-cfg.log; exit 1; }
+          make -j"$(nproc)" dlls/win32u/x86_64-unix/win32u.so >/tmp/proton-vt-make.log 2>&1 || \
+            make -j"$(nproc)" dlls/win32u/win32u.so >/tmp/proton-vt-make.log 2>&1 || \
+            { tail -n 100 /tmp/proton-vt-make.log; exit 1; }
+          BUILT_SO="$(find /tmp/proton-vt-build/dlls/win32u -name win32u.so | head -n 1)"
+          test -n "$BUILT_SO"
+          grep -qE "HAVE_FREETYPE|SONAME_LIBFREETYPE" /tmp/proton-vt-build/include/config.h || { echo "ERROR: FreeType missing in GE-Proton11-20 win32u build"; tail -n 40 /tmp/proton-vt-cfg.log; exit 1; }
+          readelf -h "$BUILT_SO" | grep -q 'Advanced Micro Devices X86-64'
+          cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/proton11-win32u-overlay/win32u.so"
+          sha256sum "$GITHUB_WORKSPACE/out/proton11-win32u-overlay/win32u.so" | tee "$GITHUB_WORKSPACE/out/proton11-win32u-overlay/win32u.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proton11-win32u-overlay-${{ github.sha }}
+          path: out/proton11-win32u-overlay
+          retention-days: 14
+
+  live-abi10-proton11-profile:
+    name: Live ABI 10 Linux GE-Proton11-20 5-Arm Profile
+    needs: [build-pe-workloads, build-proton11-win32u-overlay]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 58
+    env:
+      FROZEN_BUNDLE_RUN_ID: '52817083327'
+      FROZEN_BUNDLE_ARTIFACT_ID: '18270370386'
+      FROZEN_BUNDLE_ARTIFACT_NAME: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+      PROTON_DATA_RUN_ID: '52880264292'
+      PROTON_DATA_ARTIFACT_ID: '18294957493'
+      PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
+      PROTON_DATA_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
+      LLVM_RUN_ID: '53267138632'
+      LLVM_ARTIFACT_ID: '18452909107'
+      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-2ca30885be300a089023e6f1fa5bb84e3dc23eaa
+      LLVM_DIGEST: sha256:13e7b1c82f6833f107c25e9f9ed7a34a31cab2f4077fdc3864a126417fb88314
+      COARSE_RUN_ID: '53267211713'
+      COARSE_ARTIFACT_ID: '18453745124'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-84c3ea01bdba12a2e3c02ebc070c090125ca0af1
+      COARSE_DIGEST: sha256:e6f6bc87e27e6fe40d95d4917e76f7f7883c932aa24700e268127d7f3fa322f0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Verify pinned GE-Proton11-20 data overlay, #123 & #122 artifact identities
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          check_art() {
+            local run_id="$1" id="$2" name="$3" digest="$4"
+            gh api "repos/wasys-dev/kwfex/actions/runs/${run_id}/artifacts" > "$RUNNER_TEMP/art-${run_id}.json"
+            jq -e --argjson id "$id" --arg name "$name" --arg digest "$digest" \
+              '.artifacts[] | select(.id == $id and .name == $name and .digest == $digest and .expired == false)' \
+              "$RUNNER_TEMP/art-${run_id}.json" >/dev/null
+            echo "VERIFIED run=$run_id id=$id name=$name"
+          }
+          check_art "$PROTON_DATA_RUN_ID" "$PROTON_DATA_ARTIFACT_ID" "$PROTON_DATA_ARTIFACT_NAME" "$PROTON_DATA_DIGEST"
+          check_art "$LLVM_RUN_ID" "$LLVM_ARTIFACT_ID" "$LLVM_ARTIFACT_NAME" "$LLVM_DIGEST"
+          check_art "$COARSE_RUN_ID" "$COARSE_ARTIFACT_ID" "$COARSE_ARTIFACT_NAME" "$COARSE_DIGEST"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: proton11-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: proton11-win32u-overlay-${{ github.sha }}
+          path: inputs/proton11-win32u
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52933427651'
+          name: kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163
+          path: inputs/c2-kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53063478751'
+          name: wine-win32u-inline-cd-9a3154679e28e3bc96b4b2e9936348f4df4ccda6
+          path: inputs/h3-inline-cd
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.FROZEN_BUNDLE_RUN_ID }}
+          name: ${{ env.FROZEN_BUNDLE_ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.PROTON_DATA_RUN_ID }}
+          name: ${{ env.PROTON_DATA_ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/proton-data-overlay
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.LLVM_RUN_ID }}
+          name: ${{ env.LLVM_ARTIFACT_NAME }}
+          path: inputs/llvm-mem1
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.COARSE_RUN_ID }}
+          name: ${{ env.COARSE_ARTIFACT_NAME }}
+          path: inputs/coarse-pipelines
+
+      - name: Decompress reusable GE-Proton11-20 writable data overlay & run 5-arm live profile
+        timeout-minutes: 50
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update -qq
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y -q --no-install-recommends zstd fonts-dejavu-core
+          PROBE_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          test -f "$PROBE_FONT"
+
+          PROTON_DATA_IMG="$RUNNER_TEMP/proton-data-overlay/proton-x64-data.img"
+          zstd -d --sparse -f "$RUNNER_TEMP/proton-data-overlay/proton-x64-data.img.zst" -o "$PROTON_DATA_IMG"
+          ls -lh "$PROTON_DATA_IMG"
+
+          UNKERNEL="$RUNNER_TEMP/unkernel-proton11"
+          cp -a vendor/unkernel "$UNKERNEL"
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const src = fs.readFileSync(p, "utf8");
+            const anchor = "\t\tconst imports: Record<string, Record<string, unknown>> = {\n\t\t\tenv: { memory: this.memory },\n\t\t\tunkernel,\n\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n";
+            if (src.split(anchor).length !== 2) throw new Error("anchor mismatch");
+            const repl = anchor + "\t\timports.kwfex_fex = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexFastmemHost; if (!h) throw new Error(\"kwfex_fex.dispatch missing\"); return h.dispatch(this.exports, this.memory, ...args); } };\n";
+            fs.writeFileSync(p, src.replace(anchor, repl));
+          ' "$UNKERNEL/js/core/kernel.ts"
+
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          LLVM_MEM1_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-simd-il2.wasm' | head -n 1)"
+          if [ -z "$LLVM_MEM1_WASM" ]; then
+            LLVM_MEM1_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-simd.wasm' | head -n 1)"
+          fi
+          KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_mem1_w64.wasm' | head -n 1)"
+          KAD1_WASM="$(find inputs/coarse-pipelines -name 'kad1_asset_decode_mem1_w64.wasm' | head -n 1)"
+          KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_mem1_w64.wasm' | head -n 1)"
+          test -n "$C2_KERNEL64" -a -n "$LLVM_MEM1_WASM" -a -n "$KTX1_WASM" -a -n "$KAD1_WASM" -a -n "$KBT1_WASM"
+          echo "Using LLVM_MEM1_WASM=$LLVM_MEM1_WASM"
+          echo "Using KTX1_WASM=$KTX1_WASM"
+          echo "Using KAD1_WASM=$KAD1_WASM"
+          echo "Using KBT1_WASM=$KBT1_WASM"
+
+          wdir="$RUNNER_TEMP/proton11-vm-work"
+          mkdir -p "$wdir" out/proton11-multisub-profile
+
+          # Arm 1: proton_stock_x86
+          node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
+            --arm proton_stock_x86 \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --proton-data-img "$PROTON_DATA_IMG" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/proton11-multisub-profile" \
+            --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
+            --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
+            --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --trials 3
+
+          # Arm 2: proton_vtable_m1
+          NODE_OPTIONS="--import=$PWD/test/real-app-profile/thunk/abi10_vtable_m1_preload.mjs" \
+          KWFEX_WINE_VTABLE_ARM="manual_v128" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_H3_DIR="$PWD/inputs/h3-inline-cd" \
+          node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
+            --arm proton_vtable_m1 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --proton-data-img "$PROTON_DATA_IMG" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/proton11-multisub-profile" \
+            --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
+            --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
+            --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --overlay-win32u "$PWD/inputs/proton11-win32u/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --trials 3
+
+          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 4K-VPN artifact 18452909107)
+          NODE_OPTIONS="--import=$PWD/test/real-app-profile/thunk/abi10_llvm_mem1_preload.mjs" \
+          KWFEX_LLVM_MEM1_WASM="$PWD/$LLVM_MEM1_WASM" \
+          node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
+            --arm proton_llvm_auto_mem1_simd \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --proton-data-img "$PROTON_DATA_IMG" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/proton11-multisub-profile" \
+            --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
+            --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
+            --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --overlay-win32u "$PWD/inputs/proton11-win32u/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --trials 3
+
+          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 4K-VPN artifact 18453745124, DDB-safe!)
+          node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
+            --arm proton_transparent_autobatch_ddb \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --proton-data-img "$PROTON_DATA_IMG" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/proton11-multisub-profile" \
+            --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
+            --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
+            --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --overlay-win32u "$PWD/inputs/proton11-win32u/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --kbt1-wasm "$PWD/$KBT1_WASM" \
+            --autobatch-mode ddb \
+            --trials 3
+
+          # Arm 5: proton_coarse_pipeline (pinned #122 18453745124 + all 3 live Linux COW/RO probes)
+          node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
+            --arm proton_coarse_pipeline \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --proton-data-img "$PROTON_DATA_IMG" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/proton11-multisub-profile" \
+            --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
+            --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
+            --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --kbt1-cow-probe "$PWD/inputs/pe/kbt1_mem1_cow_probe" \
+            --kad1-cow-probe "$PWD/inputs/pe/kad1_mem1_cow_probe" \
+            --ktx1-live-probe "$PWD/inputs/pe/ktx1_live_probe" \
+            --probe-font "$PROBE_FONT" \
+            --ktx1-wasm "$PWD/$KTX1_WASM" \
+            --kad1-wasm "$PWD/$KAD1_WASM" \
+            --kbt1-wasm "$PWD/$KBT1_WASM" \
+            --coarse-batch \
+            --coarse-decode \
+            --coarse-zlib \
+            --trials 3
+
+          node test/proton-profile/proton_profile_breakdown.mjs \
+            --dir "$PWD/out/proton11-multisub-profile" \
+            --baseline proton_stock_x86 \
+            --candidate proton_vtable_m1 \
+            --llvm-arm proton_llvm_auto_mem1_simd \
+            --autobatch proton_transparent_autobatch_ddb \
+            --coarse proton_coarse_pipeline \
+            --out "$PWD/out/proton11-multisub-profile/proton11_multisub_profile_report.json" \
+            | tee out/proton11-multisub-profile/summary-banner.txt
+
+          node test/proton-profile/render_proton_markdown.mjs \
+            --report "$PWD/out/proton11-multisub-profile/proton11_multisub_profile_report.json" \
+            | tee out/proton11-multisub-profile/proton11_multisub_profile_summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload GE-Proton11-20 multi-subsystem profile report & raw logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proton11-multisub-profile-report-${{ github.sha }}
+          path: out/proton11-multisub-profile
+          retention-days: 14
+          if-no-files-found: warn

@@ -1,0 +1,437 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/*
+ * Whole-System Wall-Time Attribution & Parity Aggregator for GE-Proton11-20
+ * (`proton-x86_64`, ABI 10 Linux). Strictly isolated from Wine 11.0 reports:
+ * rejects any raw JSON not tagged `wineRuntime: "GE-Proton11-20"`.
+ */
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const EXPECTED_RUNTIME = "GE-Proton11-20";
+const args = process.argv.slice(2);
+const opt = (n, d = null) => {
+  const i = args.indexOf(n);
+  return i >= 0 ? args[i + 1] : d;
+};
+
+const outDir = resolve(opt("--dir", "out/proton11-multisub-profile"));
+const baselineArm = opt("--baseline", "proton_stock_x86");
+const candidateArm = opt("--candidate", null);
+const llvmArm = opt("--llvm-arm", null);
+const autobatchArm = opt("--autobatch", null);
+const coarseArm = opt("--coarse", null);
+const reportPath = resolve(opt("--out", join(outDir, "proton11_multisub_profile_report.json")));
+
+const round4 = (v) => Number(Number(v).toFixed(4));
+
+function readJsonIfExists(p) {
+  return existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : null;
+}
+
+function assertProtonRaw(raw, label) {
+  if (!raw) return null;
+  if (raw.wineRuntime !== EXPECTED_RUNTIME) {
+    throw new Error(`refusing non-GE-Proton11-20 raw JSON for ${label}: wineRuntime=${JSON.stringify(raw.wineRuntime)}`);
+  }
+  if (raw.liveLinuxIntegration !== true) {
+    throw new Error(`refusing non-live raw JSON for ${label}: liveLinuxIntegration=${JSON.stringify(raw.liveLinuxIntegration)}`);
+  }
+  return raw;
+}
+
+function assertCleanHalt(exitTuple, label) {
+  if (!exitTuple || exitTuple.code !== 0 || exitTuple.kind !== "halt" || exitTuple.reason !== "halt") {
+    throw new Error(`non-clean VM halt for ${label}: ${JSON.stringify(exitTuple)}`);
+  }
+}
+
+function buildBuckets(entry, stats, coarseStats = null) {
+  const steadyMs = Number(entry.guest_result.total_workload_ms);
+  const startupInitMs = Number(entry.startup_init_ms);
+  const processWallMs = Number(entry.process_wall_ms);
+
+  let hostCalls = 0;
+  let thunkTotalMs = 0;
+  let thunkWasmMs = 0;
+  let mmFaultCowMs = 0;
+  let cowFaults = 0;
+  let sameRipRestarts = 0;
+  let pixelStagingBytes = 0;
+  let metadataCopyBytes = 0;
+  let lruHits = 0;
+  let lruMisses = 0;
+  let codeViolations = 0;
+
+  if (stats) {
+    hostCalls += Number(stats.hostOverhead?.hostDispatchCalls ?? 0);
+    thunkTotalMs += Number(stats.totalDispatchMs ?? 0);
+    for (const op of Object.values(stats.perOp ?? {})) {
+      thunkWasmMs += Number(op.wasmMs ?? 0);
+    }
+    mmFaultCowMs += Number(stats.mmFaultCowMs ?? 0);
+    cowFaults += Number(stats.pageFaultUnwinds ?? 0);
+    sameRipRestarts += Number(stats.sameRipRestarts ?? 0);
+    pixelStagingBytes += Number(stats.copyAccounting?.pixelStagingBytes ?? 0);
+    metadataCopyBytes += Number(stats.copyAccounting?.metadataCopyBytes ?? 0);
+  }
+  if (coarseStats?.coarse) {
+    const cs = coarseStats.coarse;
+    hostCalls += Number(cs.calls ?? 0);
+    thunkTotalMs += Number(cs.hostBoundaryMs ?? 0) + Number(cs.wasmOnlyMs ?? 0);
+    thunkWasmMs += Number(cs.wasmOnlyMs ?? 0);
+    cowFaults += Number(cs.faultUnwinds ?? 0);
+    lruHits += Number(cs.lruHits ?? 0);
+    lruMisses += Number(cs.lruMisses ?? 0);
+    codeViolations += Number(cs.codeFlagDirectWriteViolations ?? 0);
+  }
+  if (codeViolations !== 0) {
+    throw new Error(`FATAL: codeFlagDirectWriteViolations=${codeViolations}`);
+  }
+
+  const clampedWasmMs = Math.min(thunkWasmMs, steadyMs);
+  const clampedFaultMs = Math.min(mmFaultCowMs, Math.max(0, steadyMs - clampedWasmMs));
+  const rawBoundaryMs = Math.max(0, thunkTotalMs - thunkWasmMs);
+  const clampedBoundaryMs = Math.min(rawBoundaryMs, Math.max(0, steadyMs - clampedWasmMs - clampedFaultMs));
+  const guestX86LinuxMs = Math.max(0, steadyMs - clampedBoundaryMs - clampedWasmMs - clampedFaultMs);
+  const sumCheck = guestX86LinuxMs + clampedBoundaryMs + clampedWasmMs + clampedFaultMs;
+  if (Math.abs(sumCheck - steadyMs) > 0.01) {
+    throw new Error(`wall-time attribution buckets do not sum to 100%: sum=${sumCheck} steady=${steadyMs}`);
+  }
+
+  return {
+    startup_init_ms: round4(startupInitMs),
+    process_wall_ms: round4(processWallMs),
+    steady_workload_ms: round4(steadyMs),
+    guest_x86_and_linux_ms: round4(guestX86LinuxMs),
+    thunk_host_boundary_ms: round4(clampedBoundaryMs),
+    thunk_wasm_compute_ms: round4(clampedWasmMs),
+    mm_fault_cow_ms: round4(clampedFaultMs),
+    bucket_sum_ms: round4(sumCheck),
+    thunk_calls: hostCalls,
+    us_per_call: hostCalls > 0 ? round4((clampedBoundaryMs * 1000.0) / hostCalls) : 0,
+    cow_faults: cowFaults,
+    same_rip_restarts: sameRipRestarts,
+    pixel_staging_bytes: pixelStagingBytes,
+    metadata_copy_bytes: metadataCopyBytes,
+    lru_hits: lruHits,
+    lru_misses: lruMisses,
+    code_flag_violations: codeViolations,
+  };
+}
+
+function subsystemBreakdown(workloadKey, g) {
+  const keys = workloadKey === "desktop_doc_app"
+    ? ["archive_inflate_ms", "image_decode_blit_ms", "text_and_ui_ms", "scroll_composite_ms", "hash_verify_ms", "setup_and_teardown_ms", "untimed_other_ms"]
+    : (workloadKey === "game2d_loop_app" || workloadKey === "game2d_sustained")
+      ? ["physics_ai_ms", "tilemap_bg_ms", "sprite_blend_ms", "hud_text_ms", "present_ms", "setup_and_teardown_ms", "untimed_other_ms"]
+      : ["png_decode_ms", "sprite_blit_ms", "ui_overlay_alpha_ms", "text_labels_ms", "hash_verify_ms"];
+  const total = Number(g.total_workload_ms);
+  const items = keys
+    .filter((k) => g[k] !== undefined || (!k.endsWith("setup_and_teardown_ms") && !k.endsWith("untimed_other_ms")))
+    .map((k) => {
+      const ms = Number(g[k] ?? 0);
+      const share = total > 0 ? ms / total : 0;
+      const amdahlCeiling = share < 0.9999 ? 1.0 / (1.0 - share) : 999.0;
+      return {
+        subsystem: k.replace(/_ms$/, ""),
+        ms: round4(ms),
+        share_pct: round4(share * 100.0),
+        amdahl_max_speedup_if_infinite: round4(amdahlCeiling),
+      };
+    });
+  items.sort((a, b) => b.ms - a.ms);
+  return items;
+}
+
+function checkWorkloadParity(wKey, bPayload, tPayload) {
+  const fbExact = bPayload.final_fb_sha256 === tPayload.final_fb_sha256;
+  let extraExact = true;
+  if (wKey === "desktop_doc_app") extraExact = bPayload.payload_sha256 === tPayload.payload_sha256;
+  else if (wKey === "asset_pack_app") extraExact = bPayload.asset_sha256 === tPayload.asset_sha256;
+  else extraExact = bPayload.checksum_state === tPayload.checksum_state;
+  return { ok: fbExact && extraExact, fbExact, extraExact };
+}
+
+const baseRaw = assertProtonRaw(readJsonIfExists(join(outDir, `${baselineArm}-raw.json`)), baselineArm);
+if (!baseRaw) throw new Error(`missing baseline raw JSON: ${baselineArm}-raw.json`);
+const baseExit = readJsonIfExists(join(outDir, `${baselineArm}-exit.json`));
+assertCleanHalt(baseExit, baselineArm);
+
+const loadArm = (armName) => {
+  if (!armName) return { raw: null, exit: null };
+  const raw = assertProtonRaw(readJsonIfExists(join(outDir, `${armName}-raw.json`)), armName);
+  const exit = readJsonIfExists(join(outDir, `${armName}-exit.json`));
+  if (raw) assertCleanHalt(exit, armName);
+  return { raw, exit };
+};
+
+const { raw: candRaw, exit: candExit } = loadArm(candidateArm);
+const { raw: llvmRaw, exit: llvmExit } = loadArm(llvmArm);
+const { raw: abRaw, exit: abExit } = loadArm(autobatchArm);
+const { raw: coarseRaw, exit: coarseExit } = loadArm(coarseArm);
+
+const report = {
+  schema: "kwfex.proton11_multisub_profile.report.v1",
+  wineRuntime: EXPECTED_RUNTIME,
+  liveLinuxIntegration: true,
+  runtime: "GE-Proton11-20 x86-64 (ABI 10 Linux)",
+  workloadOrigin: "self-authored synthetic Win32 PEs",
+  baseline_arm: baselineArm,
+  candidate_arm: candidateArm,
+  llvm_arm: llvmArm,
+  autobatch_arm: autobatchArm,
+  coarse_arm: coarseArm,
+  autobatch_mode: abRaw?.autobatch_mode ?? null,
+  elf_identity: {
+    [baselineArm]: baseRaw.elf_identity ?? null,
+    ...(candidateArm && candRaw ? { [candidateArm]: candRaw.elf_identity ?? null } : {}),
+    ...(llvmArm && llvmRaw ? { [llvmArm]: llvmRaw.elf_identity ?? null } : {}),
+    ...(autobatchArm && abRaw ? { [autobatchArm]: abRaw.elf_identity ?? null } : {}),
+    ...(coarseArm && coarseRaw ? { [coarseArm]: coarseRaw.elf_identity ?? null } : {}),
+  },
+  coarse_pipeline_slot: coarseRaw?.coarse_pipeline ?? abRaw?.coarse_pipeline ?? { status: "none" },
+  vm_halts: {
+    [baselineArm]: baseExit,
+    ...(candidateArm ? { [candidateArm]: candExit } : {}),
+    ...(llvmArm ? { [llvmArm]: llvmExit } : {}),
+    ...(autobatchArm ? { [autobatchArm]: abExit } : {}),
+    ...(coarseArm ? { [coarseArm]: coarseExit } : {}),
+  },
+  workloads: {},
+};
+
+const parityFailures = [];
+
+for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "asset_pack_app"]) {
+  const bEntry = baseRaw.workloads[wKey];
+  if (!bEntry) {
+    if (wKey === "asset_pack_app" || wKey === "game2d_sustained") continue;
+    throw new Error(`missing workload ${wKey} in ${baselineArm}`);
+  }
+  const bStats = readJsonIfExists(join(outDir, `${baselineArm}-${wKey}-stats.json`));
+  const bBuckets = buildBuckets(bEntry, bStats);
+  const bSubs = subsystemBreakdown(wKey, bEntry.guest_result);
+
+  let candSummary = null;
+  let wholeAppSpeedup = null;
+  let parityOk = null;
+  let subsystemComparison = null;
+  let game2dMetrics = null;
+  let top3Remaining = bSubs.slice(0, 3).map((s) => ({
+    name: s.subsystem,
+    ms: s.ms,
+    share_pct: s.share_pct,
+    amdahl_max_speedup_if_infinite: s.amdahl_max_speedup_if_infinite,
+  }));
+
+  if (candRaw?.workloads?.[wKey]) {
+    const cEntry = candRaw.workloads[wKey];
+    const cStats = readJsonIfExists(join(outDir, `${candidateArm}-${wKey}-stats.json`));
+    const cBuckets = buildBuckets(cEntry, cStats);
+    const cSubs = subsystemBreakdown(wKey, cEntry.guest_result);
+    const par = checkWorkloadParity(wKey, bEntry.guest_result, cEntry.guest_result);
+    parityOk = par.ok;
+    if (!parityOk) {
+      parityFailures.push(`vtable parity mismatch on ${wKey}: fbExact=${par.fbExact} extraExact=${par.extraExact}`);
+    }
+    wholeAppSpeedup = cBuckets.steady_workload_ms > 0
+      ? round4(bBuckets.steady_workload_ms / cBuckets.steady_workload_ms)
+      : null;
+    subsystemComparison = bSubs.map((bs) => {
+      const cs = cSubs.find((x) => x.subsystem === bs.subsystem);
+      const spd = cs && cs.ms > 0 ? round4(bs.ms / cs.ms) : null;
+      const status = spd === null ? "unknown" : spd >= 1.05 ? "accelerated" : spd <= 0.95 ? "regressed" : "neutral";
+      return {
+        subsystem: bs.subsystem,
+        stock_ms: bs.ms,
+        thunk_ms: cs ? cs.ms : null,
+        stock_share_pct: bs.share_pct,
+        thunk_share_pct: cs ? cs.share_pct : null,
+        speedup: spd,
+        status,
+      };
+    });
+    if (wKey === "game2d_loop_app" || wKey === "game2d_sustained") {
+      const bf = Number(bEntry.guest_result.fps ?? 0);
+      const cf = Number(cEntry.guest_result.fps ?? 0);
+      game2dMetrics = {
+        stock_fps: bf,
+        thunk_fps: cf,
+        game2d_fps_ratio: bf > 0 ? round4(cf / bf) : null,
+        stock_p50_ms: bEntry.guest_result.p50_frame_ms,
+        thunk_p50_ms: cEntry.guest_result.p50_frame_ms,
+        stock_p95_ms: bEntry.guest_result.p95_frame_ms,
+        thunk_p95_ms: cEntry.guest_result.p95_frame_ms,
+      };
+    }
+    top3Remaining = [...cSubs].sort((a, b) => b.ms - a.ms).slice(0, 3).map((s) => ({
+      name: s.subsystem,
+      ms: s.ms,
+      share_pct: s.share_pct,
+      amdahl_max_speedup_if_infinite: s.amdahl_max_speedup_if_infinite,
+    }));
+    candSummary = {
+      buckets: cBuckets,
+      subsystems: cSubs,
+      guest_result: cEntry.guest_result,
+      trial_summary: cEntry.trial_summary ?? null,
+    };
+  }
+
+  let llvmSummary = null;
+  if (llvmRaw?.workloads?.[wKey]) {
+    const lEntry = llvmRaw.workloads[wKey];
+    const lStats = readJsonIfExists(join(outDir, `${llvmArm}-${wKey}-stats.json`));
+    const lBuckets = buildBuckets(lEntry, lStats);
+    const lViol = Number(lStats?.codeFlagDirectWriteViolations ?? 0);
+    if (lViol !== 0) {
+      throw new Error(`FATAL: llvm_mem1 codeFlagDirectWriteViolations=${lViol} on ${wKey}`);
+    }
+    const par = checkWorkloadParity(wKey, bEntry.guest_result, lEntry.guest_result);
+    if (!par.ok) {
+      parityFailures.push(`llvm_mem1 parity mismatch on ${wKey}: fbExact=${par.fbExact} extraExact=${par.extraExact}`);
+    }
+    llvmSummary = {
+      buckets: lBuckets,
+      guest_result: lEntry.guest_result,
+      dtlb: lStats ? {
+        dtlbFastSliceHits: Number(lStats.dtlbFastSliceHits ?? 0),
+        dtlbSlowFallbacks: Number(lStats.dtlbSlowFallbacks ?? 0),
+        dtlbHitRatePct: Number(lStats.dtlbHitRatePct ?? 0),
+      } : null,
+      parity_ok: par.ok,
+      parity_note: par.ok ? "exact" : "MISMATCH",
+      whole_app_speedup: lBuckets.steady_workload_ms > 0 ? round4(bBuckets.steady_workload_ms / lBuckets.steady_workload_ms) : null,
+      trial_summary: lEntry.trial_summary ?? null,
+    };
+  }
+
+  let abSummary = null;
+  if (abRaw?.workloads?.[wKey]) {
+    const aEntry = abRaw.workloads[wKey];
+    const aStats = readJsonIfExists(join(outDir, `${autobatchArm}-${wKey}-stats.json`));
+    const aCoarseStats = readJsonIfExists(join(outDir, `${autobatchArm}-${wKey}-stats.coarse.json`));
+    const aBuckets = buildBuckets(aEntry, aStats, aCoarseStats);
+    const aSubs = subsystemBreakdown(wKey, aEntry.guest_result);
+    const par = checkWorkloadParity(wKey, bEntry.guest_result, aEntry.guest_result);
+    if (!par.ok) {
+      parityFailures.push(`autobatch parity mismatch on ${wKey}: fbExact=${par.fbExact} extraExact=${par.extraExact}`);
+    }
+    abSummary = {
+      buckets: aBuckets,
+      subsystems: aSubs,
+      guest_result: aEntry.guest_result,
+      coarse_calls: Number(aCoarseStats?.coarse?.calls ?? 0),
+      dtlb: aCoarseStats?.coarse ? {
+        dtlbFastSliceHits: Number(aCoarseStats.coarse.dtlbFastSliceHits ?? 0),
+        dtlbSlowFallbacks: Number(aCoarseStats.coarse.dtlbSlowFallbacks ?? 0),
+        dtlbHitRatePct: Number(aCoarseStats.coarse.dtlbHitRatePct ?? 0),
+        directCopyBytes: Number(aCoarseStats.coarse.directCopyBytes ?? 0),
+      } : null,
+      parity_ok: par.ok,
+      parity_note: par.ok ? "exact" : "MISMATCH",
+      whole_app_speedup: aBuckets.steady_workload_ms > 0 ? round4(bBuckets.steady_workload_ms / aBuckets.steady_workload_ms) : null,
+      guest_counters: aEntry.autobatch_counters ?? null,
+      trial_summary: aEntry.trial_summary ?? null,
+    };
+  }
+
+  let coarseSummary = null;
+  if (coarseRaw?.workloads?.[wKey]) {
+    const kEntry = coarseRaw.workloads[wKey];
+    const kStats = readJsonIfExists(join(outDir, `${coarseArm}-${wKey}-stats.json`));
+    const kCoarseStats = readJsonIfExists(join(outDir, `${coarseArm}-${wKey}-stats.coarse.json`));
+    const kBuckets = buildBuckets(kEntry, kStats, kCoarseStats);
+    const kSubs = subsystemBreakdown(wKey, kEntry.guest_result);
+    const par = checkWorkloadParity(wKey, bEntry.guest_result, kEntry.guest_result);
+    if (!par.ok) {
+      parityFailures.push(`coarse parity mismatch on ${wKey}: fbExact=${par.fbExact} extraExact=${par.extraExact}`);
+    }
+    coarseSummary = {
+      mode: kEntry.guest_result.mode ?? "gdi_default",
+      buckets: kBuckets,
+      subsystems: kSubs,
+      guest_result: kEntry.guest_result,
+      coarse_calls: Number(kEntry.guest_result.coarse_calls ?? 0),
+      dtlb: kCoarseStats?.coarse ? {
+        dtlbFastSliceHits: Number(kCoarseStats.coarse.dtlbFastSliceHits ?? 0),
+        dtlbSlowFallbacks: Number(kCoarseStats.coarse.dtlbSlowFallbacks ?? 0),
+        dtlbHitRatePct: Number(kCoarseStats.coarse.dtlbHitRatePct ?? 0),
+        directCopyBytes: Number(kCoarseStats.coarse.directCopyBytes ?? 0),
+      } : null,
+      parity_ok: par.ok,
+      parity_note: par.ok ? "exact" : "MISMATCH",
+      whole_app_speedup: kBuckets.steady_workload_ms > 0 ? round4(bBuckets.steady_workload_ms / kBuckets.steady_workload_ms) : null,
+      trial_summary: kEntry.trial_summary ?? null,
+    };
+  }
+
+  report.workloads[wKey] = {
+    baseline: {
+      buckets: bBuckets,
+      subsystems: bSubs,
+      guest_result: bEntry.guest_result,
+      trial_summary: bEntry.trial_summary ?? null,
+    },
+    candidate: candSummary,
+    llvm_mem1: llvmSummary,
+    autobatch: abSummary,
+    coarse: coarseSummary,
+    subsystem_comparison: subsystemComparison,
+    game2d_metrics: game2dMetrics,
+    parity_ok: parityOk,
+    amdahl_whole_app_speedup: wholeAppSpeedup,
+    top_bottleneck: bSubs[0],
+    top_3_remaining_bottlenecks: top3Remaining,
+  };
+
+  const fmtTrials = (ts) => (ts && ts.count > 1 ? ` trials=${ts.median_ms}[${ts.min_ms}..${ts.max_ms}]` : "");
+  console.log(`\n=== [GE-Proton11-20] ${wKey} ===`);
+  console.log(`baseline(${baselineArm}): steady_ms=${bBuckets.steady_workload_ms}${fmtTrials(bEntry.trial_summary)} sha=${bEntry.guest_result.final_fb_sha256.slice(0, 12)}`);
+  if (candSummary) {
+    const cb = candSummary.buckets;
+    console.log(`vtable_m1(${candidateArm}): steady_ms=${cb.steady_workload_ms}${fmtTrials(candSummary.trial_summary)} calls=${cb.thunk_calls} spd=${wholeAppSpeedup}x parity=${parityOk}`);
+  }
+  if (llvmSummary) {
+    const lb = llvmSummary.buckets;
+    console.log(`llvm_mem1(${llvmArm}): steady_ms=${lb.steady_workload_ms}${fmtTrials(llvmSummary.trial_summary)} calls=${lb.thunk_calls} dtlb=${llvmSummary.dtlb?.dtlbHitRatePct ?? "n/a"}% spd=${llvmSummary.whole_app_speedup}x parity=${llvmSummary.parity_note}`);
+  }
+  if (abSummary) {
+    const ab = abSummary.buckets;
+    console.log(`autobatch_ddb(${autobatchArm}): steady_ms=${ab.steady_workload_ms}${fmtTrials(abSummary.trial_summary)} coarse_calls=${abSummary.coarse_calls} copyB=${abSummary.dtlb?.directCopyBytes ?? "n/a"} dtlb=${abSummary.dtlb?.dtlbHitRatePct ?? "n/a"}% spd=${abSummary.whole_app_speedup}x parity=${abSummary.parity_note}`);
+  }
+  if (coarseSummary) {
+    const kb = coarseSummary.buckets;
+    console.log(`coarse(${coarseArm}): steady_ms=${kb.steady_workload_ms}${fmtTrials(coarseSummary.trial_summary)} coarse_calls=${coarseSummary.coarse_calls} copyB=${coarseSummary.dtlb?.directCopyBytes ?? "n/a"} dtlb=${coarseSummary.dtlb?.dtlbHitRatePct ?? "n/a"}% spd=${coarseSummary.whole_app_speedup}x parity=${coarseSummary.parity_note}`);
+  }
+}
+
+const cowProbe = coarseArm ? readJsonIfExists(join(outDir, `${coarseArm}-cow-probe.json`)) : null;
+if (cowProbe) {
+  report.kbt1_mem1_cow_probe = cowProbe;
+  if (!cowProbe.ok || cowProbe.ro_mutated_bytes !== 0 || !cowProbe.parent_untouched) {
+    parityFailures.push(`kbt1_mem1_cow_probe failed: ${JSON.stringify(cowProbe)}`);
+  }
+}
+const kad1CowProbe = coarseArm ? readJsonIfExists(join(outDir, `${coarseArm}-kad1-cow-probe.json`)) : null;
+if (kad1CowProbe) {
+  report.kad1_mem1_cow_probe = kad1CowProbe;
+  if (!kad1CowProbe.ok || kad1CowProbe.ro_mutated_bytes !== 0 || !kad1CowProbe.parent_untouched) {
+    parityFailures.push(`kad1_mem1_cow_probe failed: ${JSON.stringify(kad1CowProbe)}`);
+  }
+}
+const ktx1Probe = coarseArm ? readJsonIfExists(join(outDir, `${coarseArm}-ktx1-probe.json`)) : null;
+if (ktx1Probe) {
+  report.ktx1_live_probe = ktx1Probe;
+  if (!ktx1Probe.ok || ktx1Probe.ro_mutated_bytes !== 0 || !ktx1Probe.parent_untouched) {
+    parityFailures.push(`ktx1_live_probe failed: ${JSON.stringify(ktx1Probe)}`);
+  }
+}
+
+writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+if (parityFailures.length > 0) {
+  for (const msg of parityFailures) console.error(`PARITY_ERROR: ${msg}`);
+  throw new Error(`${parityFailures.length} parity failure(s) — see PARITY_ERROR lines above`);
+}
+console.log(`\nPROTON11_MULTISUB_PROFILE_REPORT=PASS wineRuntime=${EXPECTED_RUNTIME} path=${reportPath}`);
