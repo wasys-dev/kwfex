@@ -85,9 +85,40 @@ node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
 # 3b. Build (b2) interleave=2 variant (8 px/iter = 2x VF8) for apples-to-apples CI comparison!
 opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
   -mattr=+simd128 -force-vector-interleave=2 \
+  -pass-remarks='loop-vectorize' -pass-remarks-missed='loop-vectorize' -pass-remarks-analysis='loop-vectorize' \
   -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine<no-verify-fixpoint>,gvn,sccp,adce,dse,loop-mssa(licm))' \
   -S "$OUT/wine_kpf1/wine-primitives.ll" -o "$OUT/mem1/wine-simd-il2-backing.ll" \
   2>"$OUT/mem1/wine-simd-il2.log"
+grep -E 'remark:.*(blend_rects_8888|copy_rect_8888|solid_rects_8888|convert_to_8888)' "$OUT/mem1/wine-simd-il2.log" | head -n 120 | sed 's/^/G26_REMARK /' || true
+grep -E 'KWFEX_GUESTVA_AUTO_HOIST_SKIP.*(blend_rects_8888|copy_rect_8888|solid_rects_8888|convert_to_8888)' "$OUT/mem1/wine-simd-il2.log" | sed 's/^/G26_SKIP /' || true
+python3 - "$OUT/mem1/wine-simd-il2-backing.ll" <<'PY'
+import collections, re, sys
+txt = open(sys.argv[1]).read()
+for fn in ("blend_rects_8888", "copy_rect_8888", "solid_rects_8888", "kwfex_wine_convert_to_8888"):
+    m = re.search(rf"^define\b[^\n]*@{re.escape(fn)}\([^\n]*\)\s*[^\n]*\{{(.*?)^\}}", txt, re.S | re.M)
+    if not m:
+        print(f"G26_IR fn={fn} MISSING")
+        continue
+    body = m.group(1)
+    vblks = re.findall(r"(^vector\.body[^:]*:.*?)(?=^\S|\Z)", body, re.S | re.M)
+    print(f"G26_IR fn={fn} vec_blocks={len(vblks)} bytes={len(body)}")
+    for idx, vb in enumerate(vblks[:8]):
+        hdr = vb.splitlines()[0].strip()
+        cnt = collections.Counter()
+        for line in vb.splitlines()[1:]:
+            s = line.strip()
+            if not s or s.startswith(";"): continue
+            op = re.match(r"(?:%[\w.\"]+\s*=\s*)?([a-z]+)", s)
+            if op: cnt[op.group(1)] += 1
+        top = ",".join(f"{k}:{v}" for k, v in cnt.most_common(12))
+        v8i16 = len(re.findall(r"<8 x i16>", vb))
+        v16i16 = len(re.findall(r"<16 x i16>", vb))
+        v8i32 = len(re.findall(r"<8 x i32>", vb))
+        v4i32 = len(re.findall(r"<4 x i32>", vb))
+        v8i8 = len(re.findall(r"<8 x i8>", vb))
+        v16i8 = len(re.findall(r"<16 x i8>", vb))
+        print(f"G26_VB fn={fn} [{idx}] {hdr} lines={len(vb.splitlines())} v8i16={v8i16} v16i16={v16i16} v8i32={v8i32} v4i32={v4i32} v8i8={v8i8} v16i8={v16i8} ops={top}")
+PY
 KWFEX_GUESTVA_PROBE_PROFILE=up-fault-unwind \
   opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
   -passes=kwfex-guestva-lower -S "$OUT/mem1/wine-simd-il2-backing.ll" \
@@ -174,6 +205,27 @@ node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
   --in "$OUT/hand/hand-simd128-pre.wasm" \
   --out "$OUT/hand/hand-simd128-ref.wasm" \
   --require-i16x8-mul 1
+
+# Print concise SIMD opcode comparison (including hand-simd128-ref.wasm)
+node "${REPO_ROOT}/core/guestva-llvm/audit_simd_loop_codegen.mjs" \
+  "$OUT/mem1/wine-kpf1-mem1-simd-il2.wasm" \
+  "$OUT/hand/hand-simd128-ref.wasm" \
+  --out "$OUT/simd-audit-g26.json" >/dev/null 2>&1 || true
+python3 - "$OUT/simd-audit-g26.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if not p.exists(): sys.exit(0)
+d = json.loads(p.read_text())
+for k, v in d.items():
+    if isinstance(v, list):
+        for item in v:
+            if isinstance(item, dict) and ("file" in item or "module" in item or "name" in item):
+                s = {ik: iv for ik, iv in item.items() if not isinstance(iv, (list, dict))}
+                print("G26_AUDIT", json.dumps(s))
+    elif isinstance(v, dict):
+        s = {ik: iv for ik, iv in v.items() if not isinstance(iv, (list, dict))}
+        if s: print("G26_AUDIT", k, json.dumps(s))
+PY
 
 # Report LLVM auto-hoist & narrow counts for multi-bpp functions
 grep -E 'KWFEX_GUESTVA_AUTO_HOIST|KWFEX_NARROW_.*SUMMARY' "$OUT/mem1/wine-simd-il2.log" | sed 's/^/WINE_IL2_LLVM /' || true
