@@ -647,7 +647,7 @@ diff --git a/dlls/win32u/dibdrv/dc.c b/dlls/win32u/dibdrv/dc.c
 diff --git a/dlls/win32u/bitblt.c b/dlls/win32u/bitblt.c
 --- a/dlls/win32u/bitblt.c
 +++ b/dlls/win32u/bitblt.c
-@@ -593,6 +593,55 @@
+@@ -593,6 +593,74 @@
  
      if (!rop_uses_src( rop )) return NtGdiPatBlt( hdcDst, xDst, yDst, widthDst, heightDst, rop );
  
@@ -667,7 +667,6 @@ diff --git a/dlls/win32u/bitblt.c b/dlls/win32u/bitblt.c
 +            DC *d_src = get_dc_ptr( hdcSrc );
 +            if (d_src)
 +            {
-+                DIBSECTION dd, sd;
 +                if (d_dst->attr->stretch_blt_mode == COLORONCOLOR &&
 +                    !d_dst->hClipRgn && !d_dst->hMetaRgn && !d_dst->region &&
 +                    !d_src->hClipRgn && !d_src->hMetaRgn && !d_src->region &&
@@ -676,22 +675,42 @@ diff --git a/dlls/win32u/bitblt.c b/dlls/win32u/bitblt.c
 +                    d_dst->attr->wnd_org.x == 0 && d_dst->attr->wnd_org.y == 0 &&
 +                    d_dst->attr->vport_org.x == 0 && d_dst->attr->vport_org.y == 0 &&
 +                    d_src->attr->wnd_org.x == 0 && d_src->attr->wnd_org.y == 0 &&
-+                    d_src->attr->vport_org.x == 0 && d_src->attr->vport_org.y == 0 &&
-+                    NtGdiExtGetObjectW( NtGdiGetDCObject( hdcDst, NTGDI_OBJ_SURF ), sizeof(dd), &dd ) == sizeof(DIBSECTION) &&
-+                    NtGdiExtGetObjectW( NtGdiGetDCObject( hdcSrc, NTGDI_OBJ_SURF ), sizeof(sd), &sd ) == sizeof(DIBSECTION) &&
-+                    dd.dsBm.bmBits && sd.dsBm.bmBits &&
-+                    dd.dsBm.bmBitsPixel == 32 && sd.dsBm.bmBitsPixel == 32 &&
-+                    dd.dsBmih.biCompression == BI_RGB && sd.dsBmih.biCompression == BI_RGB &&
-+                    dd.dsBmih.biHeight < 0 && sd.dsBmih.biHeight < 0)
++                    d_src->attr->vport_org.x == 0 && d_src->attr->vport_org.y == 0)
 +                {
-+                    if (kwfex_ab_try_stretch_blt(
-+                            dd.dsBm.bmBits, dd.dsBm.bmWidth, dd.dsBm.bmHeight, dd.dsBm.bmWidthBytes,
-+                            sd.dsBm.bmBits, sd.dsBm.bmWidth, sd.dsBm.bmHeight, sd.dsBm.bmWidthBytes,
-+                            xDst, yDst, widthDst, heightDst, xSrc, ySrc, widthSrc, heightSrc) == 0)
++                    HGDIOBJ hd = NtGdiGetDCObject( hdcDst, NTGDI_OBJ_SURF );
++                    HGDIOBJ hs = NtGdiGetDCObject( hdcSrc, NTGDI_OBJ_SURF );
++                    if (hd && hs && hd != hs)
 +                    {
-+                        release_dc_ptr( d_src );
-+                        release_dc_ptr( d_dst );
-+                        return TRUE;
++                        BITMAPOBJ *bd = GDI_GetObjPtr( hd, NTGDI_OBJ_BITMAP );
++                        if (bd)
++                        {
++                            BITMAPOBJ *bs = GDI_GetObjPtr( hs, NTGDI_OBJ_BITMAP );
++                            if (bs)
++                            {
++                                if (is_bitmapobj_dib( bd ) && is_bitmapobj_dib( bs ) &&
++                                    bd->dib.dsBm.bmBits && bs->dib.dsBm.bmBits &&
++                                    bd->dib.dsBm.bmBitsPixel == 32 && bs->dib.dsBm.bmBitsPixel == 32 &&
++                                    bd->dib.dsBmih.biCompression == BI_RGB && bs->dib.dsBmih.biCompression == BI_RGB &&
++                                    bd->dib.dsBmih.biHeight < 0 && bs->dib.dsBmih.biHeight < 0)
++                                {
++                                    int dstr = bd->dib.dsBm.bmWidthBytes ? bd->dib.dsBm.bmWidthBytes : bd->dib.dsBm.bmWidth * 4;
++                                    int sstr = bs->dib.dsBm.bmWidthBytes ? bs->dib.dsBm.bmWidthBytes : bs->dib.dsBm.bmWidth * 4;
++                                    if (kwfex_ab_try_stretch_blt(
++                                            bd->dib.dsBm.bmBits, bd->dib.dsBm.bmWidth, bd->dib.dsBm.bmHeight, dstr,
++                                            bs->dib.dsBm.bmBits, bs->dib.dsBm.bmWidth, bs->dib.dsBm.bmHeight, sstr,
++                                            xDst, yDst, widthDst, heightDst, xSrc, ySrc, widthSrc, heightSrc) == 0)
++                                    {
++                                        GDI_ReleaseObj( hs );
++                                        GDI_ReleaseObj( hd );
++                                        release_dc_ptr( d_src );
++                                        release_dc_ptr( d_dst );
++                                        return TRUE;
++                                    }
++                                }
++                                GDI_ReleaseObj( hs );
++                            }
++                            GDI_ReleaseObj( hd );
++                        }
 +                    }
 +                }
 +                release_dc_ptr( d_src );
@@ -703,7 +722,7 @@ diff --git a/dlls/win32u/bitblt.c b/dlls/win32u/bitblt.c
      if (!(dcDst = get_dc_ptr( hdcDst ))) return FALSE;
  
      if ((dcSrc = get_dc_ptr( hdcSrc )))
-@@ -862,6 +911,56 @@
+@@ -862,6 +930,75 @@
      if(widthDest < 0 || heightDest < 0 || widthSrc < 0 || heightSrc < 0) {
          TRACE("Cannot mirror\n");
          return FALSE;
@@ -724,7 +743,6 @@ diff --git a/dlls/win32u/bitblt.c b/dlls/win32u/bitblt.c
 +            DC *dc_s = get_dc_ptr( hdcSrc );
 +            if (dc_s)
 +            {
-+                DIBSECTION dd, sd;
 +                if (!dc_dst->hClipRgn && !dc_dst->hMetaRgn && !dc_dst->region &&
 +                    !dc_s->hClipRgn && !dc_s->hMetaRgn && !dc_s->region &&
 +                    dc_dst->attr->map_mode == MM_TEXT && dc_s->attr->map_mode == MM_TEXT &&
@@ -732,25 +750,45 @@ diff --git a/dlls/win32u/bitblt.c b/dlls/win32u/bitblt.c
 +                    dc_dst->attr->wnd_org.x == 0 && dc_dst->attr->wnd_org.y == 0 &&
 +                    dc_dst->attr->vport_org.x == 0 && dc_dst->attr->vport_org.y == 0 &&
 +                    dc_s->attr->wnd_org.x == 0 && dc_s->attr->wnd_org.y == 0 &&
-+                    dc_s->attr->vport_org.x == 0 && dc_s->attr->vport_org.y == 0 &&
-+                    NtGdiExtGetObjectW( NtGdiGetDCObject( hdcDest, NTGDI_OBJ_SURF ), sizeof(dd), &dd ) == sizeof(DIBSECTION) &&
-+                    NtGdiExtGetObjectW( NtGdiGetDCObject( hdcSrc, NTGDI_OBJ_SURF ), sizeof(sd), &sd ) == sizeof(DIBSECTION) &&
-+                    dd.dsBm.bmBits && sd.dsBm.bmBits &&
-+                    dd.dsBm.bmBitsPixel == 32 && sd.dsBm.bmBitsPixel == 32 &&
-+                    dd.dsBmih.biCompression == BI_RGB && sd.dsBmih.biCompression == BI_RGB &&
-+                    dd.dsBmih.biHeight < 0 && sd.dsBmih.biHeight < 0)
++                    dc_s->attr->vport_org.x == 0 && dc_s->attr->vport_org.y == 0)
 +                {
-+                    unsigned int key_argb = ((crTransparent & 0xffu) << 16) |
-+                                            (crTransparent & 0xff00u) |
-+                                            ((crTransparent >> 16) & 0xffu);
-+                    if (kwfex_ab_try_transparent_blt(
-+                            dd.dsBm.bmBits, dd.dsBm.bmWidth, dd.dsBm.bmHeight, dd.dsBm.bmWidthBytes,
-+                            sd.dsBm.bmBits, sd.dsBm.bmWidth, sd.dsBm.bmHeight, sd.dsBm.bmWidthBytes,
-+                            xDest, yDest, xSrc, ySrc, widthDest, heightDest, key_argb) == 0)
++                    HGDIOBJ hd = NtGdiGetDCObject( hdcDest, NTGDI_OBJ_SURF );
++                    HGDIOBJ hs = NtGdiGetDCObject( hdcSrc, NTGDI_OBJ_SURF );
++                    if (hd && hs && hd != hs)
 +                    {
-+                        release_dc_ptr( dc_s );
-+                        release_dc_ptr( dc_dst );
-+                        return TRUE;
++                        BITMAPOBJ *bd = GDI_GetObjPtr( hd, NTGDI_OBJ_BITMAP );
++                        if (bd)
++                        {
++                            BITMAPOBJ *bs = GDI_GetObjPtr( hs, NTGDI_OBJ_BITMAP );
++                            if (bs)
++                            {
++                                if (is_bitmapobj_dib( bd ) && is_bitmapobj_dib( bs ) &&
++                                    bd->dib.dsBm.bmBits && bs->dib.dsBm.bmBits &&
++                                    bd->dib.dsBm.bmBitsPixel == 32 && bs->dib.dsBm.bmBitsPixel == 32 &&
++                                    bd->dib.dsBmih.biCompression == BI_RGB && bs->dib.dsBmih.biCompression == BI_RGB &&
++                                    bd->dib.dsBmih.biHeight < 0 && bs->dib.dsBmih.biHeight < 0)
++                                {
++                                    int dstr = bd->dib.dsBm.bmWidthBytes ? bd->dib.dsBm.bmWidthBytes : bd->dib.dsBm.bmWidth * 4;
++                                    int sstr = bs->dib.dsBm.bmWidthBytes ? bs->dib.dsBm.bmWidthBytes : bs->dib.dsBm.bmWidth * 4;
++                                    unsigned int key_argb = ((crTransparent & 0xffu) << 16) |
++                                                            (crTransparent & 0xff00u) |
++                                                            ((crTransparent >> 16) & 0xffu);
++                                    if (kwfex_ab_try_transparent_blt(
++                                            bd->dib.dsBm.bmBits, bd->dib.dsBm.bmWidth, bd->dib.dsBm.bmHeight, dstr,
++                                            bs->dib.dsBm.bmBits, bs->dib.dsBm.bmWidth, bs->dib.dsBm.bmHeight, sstr,
++                                            xDest, yDest, xSrc, ySrc, widthDest, heightDest, key_argb) == 0)
++                                    {
++                                        GDI_ReleaseObj( hs );
++                                        GDI_ReleaseObj( hd );
++                                        release_dc_ptr( dc_s );
++                                        release_dc_ptr( dc_dst );
++                                        return TRUE;
++                                    }
++                                }
++                                GDI_ReleaseObj( hs );
++                            }
++                            GDI_ReleaseObj( hd );
++                        }
 +                    }
 +                }
 +                release_dc_ptr( dc_s );
