@@ -70,6 +70,7 @@ const stats = {
   dtlbPostRefillHits: 0,
   dtlbSlowFallbacks: 0,
   inlineDtlbBoundCalls: 0,
+  dtlbV2BoundCalls: 0,
   hostPageSliceCalls: 0,
   codeFlagBlocked: 0,
   codeFlagDirectWriteViolations: 0,
@@ -362,10 +363,22 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   cachedPrivDv.setInt32(STATUS_OFF, SENTINEL_STATUS, true);
 
   active = { kernel, memory, cpu, ctx };
+  const bindDtlbV2 = typeof inst.exports.kwfex_mem1_bind_dtlb_v2 === "function"
+    ? inst.exports.kwfex_mem1_bind_dtlb_v2
+    : null;
   const bindDtlb = typeof inst.exports.kwfex_mem1_bind_dtlb === "function"
     ? inst.exports.kwfex_mem1_bind_dtlb
     : null;
-  if (bindDtlb) {
+  if (bindDtlbV2) {
+    if (ctx) {
+      const asid = ctx.tlbRBase !== 0 ? BigInt(ctx.tlbRBase) : 1n;
+      bindDtlbV2(BigInt(ctx.tlbRBase), BigInt(ctx.tlbWBase), BigInt(ctx.bufLen), asid);
+      stats.inlineDtlbBoundCalls++;
+      stats.dtlbV2BoundCalls++;
+    } else {
+      bindDtlbV2(0n, 0n, 0n, 0n);
+    }
+  } else if (bindDtlb) {
     if (ctx) {
       bindDtlb(BigInt(ctx.tlbRBase), BigInt(ctx.tlbWBase), BigInt(ctx.bufLen));
       stats.inlineDtlbBoundCalls++;
@@ -378,7 +391,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   try {
     ret = inst.exports.kwfex_mem1_dispatch_v1(BigInt(REQ_OFF), BigInt(STATUS_OFF)) | 0;
   } finally {
-    if (bindDtlb) bindDtlb(0n, 0n, 0n);
+    if (bindDtlbV2) bindDtlbV2(0n, 0n, 0n, 0n);
+    else if (bindDtlb) bindDtlb(0n, 0n, 0n);
     active = null;
   }
   const tw1 = performance.now();
@@ -423,6 +437,7 @@ function buildReport(label) {
     dtlbRefillBatchPages: BATCH_REFILL_PAGES,
     dtlbHitRatePct: totalSlices > 0 ? Number(((stats.dtlbFastSliceHits * 100.0) / totalSlices).toFixed(2)) : 0,
     inlineDtlbBoundCalls: stats.inlineDtlbBoundCalls,
+    dtlbV2BoundCalls: stats.dtlbV2BoundCalls,
     hostPageSliceCalls: stats.hostPageSliceCalls,
     codeFlagBlocked: stats.codeFlagBlocked,
     codeFlagDirectWriteViolations: stats.codeFlagDirectWriteViolations,
@@ -453,6 +468,7 @@ globalThis.__kwfexFastmemHost = {
     stats.dtlbPostRefillHits = 0;
     stats.dtlbSlowFallbacks = 0;
     stats.inlineDtlbBoundCalls = 0;
+    stats.dtlbV2BoundCalls = 0;
     stats.hostPageSliceCalls = 0;
     stats.codeFlagBlocked = 0;
     stats.codeFlagDirectWriteViolations = 0;

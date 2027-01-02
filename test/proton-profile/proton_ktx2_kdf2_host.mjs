@@ -153,6 +153,7 @@ export function createProtonCoarseHost({
     dtlbFastSliceHits: 0,
     dtlbSlowFallbacks: 0,
     inlineDtlbBoundCalls: 0,
+    dtlbV2BoundCalls: 0,
     codeFlagBlocked: 0,
     codeFlagDirectWriteViolations: 0,
     kdf2TrapHits: 0,
@@ -324,10 +325,22 @@ export function createProtonCoarseHost({
   }
 
   function runBound(inst, ctx, fn) {
+    const bindDtlbV2 = typeof inst.exports.kwfex_mem1_bind_dtlb_v2 === "function"
+      ? inst.exports.kwfex_mem1_bind_dtlb_v2
+      : null;
     const bindDtlb = typeof inst.exports.kwfex_mem1_bind_dtlb === "function"
       ? inst.exports.kwfex_mem1_bind_dtlb
       : null;
-    if (bindDtlb) {
+    if (bindDtlbV2) {
+      if (ctx) {
+        const asid = ctx.tlbRBase !== 0 ? BigInt(ctx.tlbRBase) : 1n;
+        bindDtlbV2(BigInt(ctx.tlbRBase), BigInt(ctx.tlbWBase), BigInt(ctx.bufLen), asid);
+        extraStats.inlineDtlbBoundCalls++;
+        extraStats.dtlbV2BoundCalls++;
+      } else {
+        bindDtlbV2(0n, 0n, 0n, 0n);
+      }
+    } else if (bindDtlb) {
       if (ctx) {
         bindDtlb(BigInt(ctx.tlbRBase), BigInt(ctx.tlbWBase), BigInt(ctx.bufLen));
         extraStats.inlineDtlbBoundCalls++;
@@ -338,7 +351,8 @@ export function createProtonCoarseHost({
     try {
       return fn();
     } finally {
-      if (bindDtlb) bindDtlb(0n, 0n, 0n);
+      if (bindDtlbV2) bindDtlbV2(0n, 0n, 0n, 0n);
+      else if (bindDtlb) bindDtlb(0n, 0n, 0n);
     }
   }
 
@@ -482,6 +496,7 @@ export function createProtonCoarseHost({
       extraStats.dtlbFastSliceHits = 0;
       extraStats.dtlbSlowFallbacks = 0;
       extraStats.inlineDtlbBoundCalls = 0;
+      extraStats.dtlbV2BoundCalls = 0;
       extraStats.codeFlagBlocked = 0;
       extraStats.codeFlagDirectWriteViolations = 0;
       extraStats.kdf2TrapHits = 0;

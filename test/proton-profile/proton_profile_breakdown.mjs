@@ -348,6 +348,7 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
         dtlbPostRefillHits: Number(lStats.dtlbPostRefillHits ?? 0),
         dtlbSlowFallbacks: Number(lStats.dtlbSlowFallbacks ?? 0),
         dtlbRefillBatchPages: Number(lStats.dtlbRefillBatchPages ?? 0),
+        dtlbV2BoundCalls: Number(lStats.dtlbV2BoundCalls ?? 0),
         dtlbHitRatePct: Number(lStats.dtlbHitRatePct ?? 0),
       } : null,
       parity_ok: par.ok,
