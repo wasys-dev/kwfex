@@ -4096,6 +4096,288 @@ if (dtlbIl2Info) {
   });
 }
 
+/* --- 28. Stage Z: Multi-module ABI 10 Wine lifecycle (fork()+COW, munmap(), PROT_EXEC, unbindAll) --- */
+const stageZ = {};
+let stageZChecks = 0;
+if (dtlbIl2Info) {
+  const querySpan = (inst, va, req, isWrite) => {
+    const ptr = 4300;
+    const got = inst.exports.kwfex_mem1_dtlb_query_span(va, req, isWrite ? 1 : 0, ptr);
+    const off = got > 0 ? new DataView(inst.exports.memory.buffer).getBigUint64(ptr, true) : 0n;
+    return { got, off };
+  };
+  const A_CONTIG = 0x00007fffa0000000n; // 32 contiguous pages
+  const Y_HOT    = 0x00007fffd4000000n; // slot 0
+  const Z_HOT    = 0x00007fffd8000000n; // slot 0 (64 MiB alias of Y_HOT)
+  const M_UNMAP  = 0x00007fffb0000000n;
+  const C_EXEC   = 0x00007fffc0000000n;
+
+  const rBases = [8192n, 8192n + 2n * DTLB_BYTES];
+  const wBases = [8192n + DTLB_BYTES, 8192n + 3n * DTLB_BYTES];
+  const pfnBase = 8192n + 4n * DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + 80n * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const dv = new DataView(memory.buffer);
+  const u8 = new Uint8Array(memory.buffer);
+  let pCursor = 0n;
+  const allocPage = (fill) => {
+    const off = pfnBase + (pCursor++) * PAGE;
+    u8.fill(fill, Number(off), Number(off + PAGE));
+    return off;
+  };
+
+  // Parent (ASID 1) and Fork Child (ASID 2) page tables
+  const parentMaps = new Map();
+  for (let i = 0; i < 32; i++) parentMaps.set(A_CONTIG + BigInt(i) * PAGE, { off: allocPage(0x11), cowRo: false, codeMarked: false });
+  parentMaps.set(Y_HOT, { off: allocPage(0x12), cowRo: false, codeMarked: false });
+  parentMaps.set(Z_HOT, { off: allocPage(0x13), cowRo: false, codeMarked: false });
+  parentMaps.set(M_UNMAP, { off: allocPage(0x44), cowRo: false, codeMarked: false });
+  parentMaps.set(C_EXEC, { off: allocPage(0x55), cowRo: false, codeMarked: false });
+
+  const childMaps = new Map();
+  // Initially share parent A_CONTIG[0] marked COW_RO!
+  childMaps.set(A_CONTIG, { off: parentMaps.get(A_CONTIG).off, cowRo: true, codeMarked: false });
+  const childYOff = allocPage(0x22), childZOff = allocPage(0x23);
+  childMaps.set(Y_HOT, { off: childYOff, cowRo: false, codeMarked: false });
+  childMaps.set(Z_HOT, { off: childZOff, cowRo: false, codeMarked: false });
+  childMaps.set(M_UNMAP, { off: allocPage(0x44), cowRo: false, codeMarked: false });
+  childMaps.set(C_EXEC, { off: allocPage(0x55), cowRo: false, codeMarked: false });
+
+  const asidMaps = [parentMaps, childMaps];
+  let activeIdx = 0;
+  let lastStatus = 0;
+  let reqPf = 0;
+  const writeSlot = (base, pva, info, isWrite) => {
+    const vpn = pva >> 12n;
+    const off = Number(base) + Number(vpn & DTLB_MASK) * 16;
+    if (!info || (isWrite && info.cowRo)) {
+      dv.setBigUint64(off, INVALID_TAG, true);
+      dv.setBigUint64(off + 8, 0n, true);
+      return;
+    }
+    const tag = (isWrite && info.codeMarked) ? (vpn | CODE_FLAG) : vpn;
+    dv.setBigUint64(off, tag, true);
+    dv.setBigUint64(off + 8, (info.off - pva) & 0xffffffffffffffffn, true);
+  };
+  const readRawSlot = (base, pva) => {
+    const off = Number(base) + Number((pva >> 12n) & DTLB_MASK) * 16;
+    return [dv.getBigUint64(off, true), dv.getBigUint64(off + 8, true)];
+  };
+
+  // Uses fallback alias exports (`kwfex_inline_tlb_{read,write}_base_v1`) to verify both naming conventions!
+  const lifecycleKernel = {
+    kwfex_inline_tlb_read_base_v1: () => rBases[activeIdx],
+    kwfex_inline_tlb_write_base_v1: () => wBases[activeIdx],
+    kwfex_gva_last_status_v1: () => lastStatus,
+    kwfex_gva_required_page_fault_v1: () => reqPf,
+    kwfex_gva_load_u8_v1: (_cpu, va) => {
+      const pva = BigInt(va) & ~PAGE_MASK;
+      const info = asidMaps[activeIdx].get(pva);
+      if (!info) { writeSlot(rBases[activeIdx], pva, null, false); lastStatus = 1; reqPf = 1; return 0; }
+      writeSlot(rBases[activeIdx], pva, info, false); lastStatus = 0; reqPf = 0;
+      return u8[Number(info.off + (BigInt(va) & PAGE_MASK))];
+    },
+    kwfex_gva_check_write_v1: (_cpu, va, _len) => {
+      const pva = BigInt(va) & ~PAGE_MASK;
+      const info = asidMaps[activeIdx].get(pva);
+      if (!info) { writeSlot(rBases[activeIdx], pva, null, false); writeSlot(wBases[activeIdx], pva, null, true); lastStatus = 1; reqPf = 1; return 1; }
+      if (info.codeMarked) { writeSlot(rBases[activeIdx], pva, info, false); writeSlot(wBases[activeIdx], pva, info, true); lastStatus = 2; reqPf = 0; return 2; }
+      if (info.cowRo) { writeSlot(rBases[activeIdx], pva, info, false); writeSlot(wBases[activeIdx], pva, info, true); lastStatus = 5; reqPf = 1; return 5; }
+      writeSlot(rBases[activeIdx], pva, info, false); writeSlot(wBases[activeIdx], pva, info, true); lastStatus = 0; reqPf = 0;
+      return 0;
+    },
+  };
+
+  const adapter = createAbi10BusAdapter({ memory, kernel: lifecycleKernel, cpu: 0, asidId: 1n });
+  let pm1 = null, pm2 = null, pm3 = null;
+  const i1 = new WebAssembly.Instance(dtlbInfo.mod, adapter.makeImportsFor("il1_v2", () => pm1));
+  const i2 = new WebAssembly.Instance(dtlbIl2Info.mod, adapter.makeImportsFor("il2_v2", () => pm2));
+  const i3Raw = new WebAssembly.Instance(dtlbInfo.mod, adapter.makeImportsFor("v1_legacy", () => pm3));
+  pm1 = i1.exports.memory; pm2 = i2.exports.memory; pm3 = i3Raw.exports.memory;
+  const v1Shim = {
+    exports: {
+      memory: i3Raw.exports.memory,
+      kwfex_mem1_bind_dtlb: i3Raw.exports.kwfex_mem1_bind_dtlb,
+      kwfex_mem1_cache_reset: i3Raw.exports.kwfex_mem1_cache_reset,
+      kwfex_mem1_preflight_read_span: i3Raw.exports.kwfex_mem1_preflight_read_span,
+      kwfex_mem1_preflight_write_span: i3Raw.exports.kwfex_mem1_preflight_write_span,
+      kwfex_mem1_dtlb_query_span: i3Raw.exports.kwfex_mem1_dtlb_query_span,
+    },
+  };
+  assert.equal(adapter.registerModule("il1_v2", i1).tier, "v2");
+  assert.equal(adapter.registerModule("il2_v2", i2).tier, "v2");
+  assert.equal(adapter.registerModule("v1_legacy", v1Shim).tier, "v1");
+
+  let stale = 0, warmJsLeaks = 0;
+  // Clear both ASIDs' DTLB tables
+  adapter.bus.refiller.clearTable();
+  adapter.bus.refiller.setBases(rBases[1], wBases[1]);
+  adapter.bus.refiller.clearTable();
+  adapter.bus.refiller.setBases(rBases[0], wBases[0]);
+  adapter.resetStats();
+
+  // 1) Parent cold 32p refill on A_CONTIG
+  let refillPages = 0;
+  const parentRes = adapter.withAbi10Dispatch(() => {
+    assert.equal(i1.exports.kwfex_mem1_preflight_write_span(A_CONTIG, 4096n), 0);
+    const st = adapter.getStats();
+    assert.equal(st.dtlbPreRefillHits, 0);
+    assert.ok(st.dtlbPostRefillHits >= 1);
+    assert.equal(st.refillPages, 32);
+    refillPages = st.refillPages;
+    for (const inst of [i1, i2, v1Shim]) {
+      assert.equal(inst.exports.kwfex_mem1_preflight_write_span(A_CONTIG + 31n * PAGE, 4096n), 0);
+      const q = querySpan(inst, A_CONTIG + 31n * PAGE, 4096, false);
+      if (q.got !== 4096 || u8[Number(q.off)] !== 0x11) stale++;
+    }
+    return 0;
+  });
+  assert.equal(parentRes.ok, true);
+  const snapParentA = u8[Number(parentMaps.get(A_CONTIG).off)];
+
+  // 2) Simulated fork(): switch to ASID 2, hit COW_RO (-5, pf=3n), split page -> 0x31, verify zero stale!
+  activeIdx = 1;
+  adapter.switchAsid(2);
+  const cowRes = adapter.withAbi10Dispatch(() => {
+    const rc = i1.exports.kwfex_mem1_preflight_write_span(A_CONTIG, 4096n);
+    assert.equal(rc, -5);
+    return rc;
+  });
+  assert.equal(cowRes.ok, false);
+  assert.equal(cowRes.pfRestart, KWFEX_ABI10_PF_RESTART);
+  assert.equal(u8[Number(parentMaps.get(A_CONTIG).off)], snapParentA, "Z1 parent COW byte untouched");
+
+  // Kernel resolves COW to new child page (0x31) + warm Y_HOT/Z_HOT in child
+  const childSplitOff = allocPage(0x31);
+  childMaps.set(A_CONTIG, { off: childSplitOff, cowRo: false, codeMarked: false });
+  writeSlot(rBases[1], A_CONTIG, childMaps.get(A_CONTIG), false);
+  writeSlot(wBases[1], A_CONTIG, childMaps.get(A_CONTIG), true);
+  let cowAfterRc = 0;
+  adapter.withAllBound(() => {
+    for (const va of [Y_HOT, Z_HOT, M_UNMAP, C_EXEC]) {
+      for (const inst of [i1, i2, v1Shim]) {
+        assert.equal(inst.exports.kwfex_mem1_preflight_write_span(va, 4096n), 0);
+        assert.equal(querySpan(inst, va, 4096, true).got, 4096);
+        assert.equal(querySpan(inst, va, 4096, false).got, 4096);
+      }
+    }
+    adapter.invalidateRange(A_CONTIG, 4096n);
+    for (const inst of [i1, i2, v1Shim]) {
+      assert.equal(inst.exports.kwfex_mem1_preflight_write_span(A_CONTIG, 4096n), 0);
+      const q = querySpan(inst, A_CONTIG, 4096, false);
+      if (q.got !== 4096 || u8[Number(q.off)] !== 0x31) stale++;
+    }
+    // Check Y_HOT & Z_HOT stayed warm with 0 JS calls on v2 modules
+    adapter.resetStats();
+    for (const inst of [i1, i2]) {
+      assert.equal(querySpan(inst, Y_HOT, 4096, true).got, 4096);
+      assert.equal(querySpan(inst, Z_HOT, 4096, true).got, 4096);
+      if (u8[Number(querySpan(inst, Y_HOT, 4096, false).off)] !== 0x22) stale++;
+      if (u8[Number(querySpan(inst, Z_HOT, 4096, false).off)] !== 0x23) stale++;
+    }
+    const stY = adapter.getStats();
+    warmJsLeaks += stY.readSlices + stY.writeSlices + stY.preflightReads + stY.preflightWrites;
+    cowAfterRc = 0;
+  });
+  assert.equal(cowAfterRc, 0);
+
+  // 3) Simulated munmap(M_UNMAP): kernel clears R/W slots -> invalidateRange -> -1 + pfRestart=3n
+  childMaps.delete(M_UNMAP);
+  writeSlot(rBases[1], M_UNMAP, null, false);
+  writeSlot(wBases[1], M_UNMAP, null, true);
+  adapter.invalidateRange(M_UNMAP, 4096n);
+  const unmapRes = adapter.withAbi10Dispatch(() => {
+    const r1 = i1.exports.kwfex_mem1_preflight_write_span(M_UNMAP, 4096n);
+    const r2 = i2.exports.kwfex_mem1_preflight_write_span(M_UNMAP, 4096n);
+    const r3 = v1Shim.exports.kwfex_mem1_preflight_write_span(M_UNMAP, 4096n);
+    assert.equal(r1, -1); assert.equal(r2, -1); assert.equal(r3, -1);
+    assert.equal(querySpan(i1, M_UNMAP, 4096, false).got, 0);
+    assert.equal(querySpan(i2, M_UNMAP, 4096, false).got, 0);
+    return r1;
+  });
+  assert.equal(unmapRes.ok, false);
+  assert.equal(unmapRes.pfRestart, KWFEX_ABI10_PF_RESTART);
+
+  // 4) Simulated mprotect(PROT_EXEC) on C_EXEC + verify invalidateRange NEVER clobbers kernel DTLB slots!
+  const cInfo = childMaps.get(C_EXEC);
+  const snapC = u8[Number(cInfo.off)];
+  cInfo.codeMarked = true;
+  writeSlot(rBases[1], C_EXEC, null, false); // deliberately invalid R + CODE_FLAG W to test skipTlbUpdate
+  writeSlot(wBases[1], C_EXEC, cInfo, true);
+  const rawRBefore = readRawSlot(rBases[1], C_EXEC);
+  const rawWBefore = readRawSlot(wBases[1], C_EXEC);
+  adapter.invalidateRange(C_EXEC, 4096n);
+  const rawRAfter = readRawSlot(rBases[1], C_EXEC);
+  const rawWAfter = readRawSlot(wBases[1], C_EXEC);
+  const kernelTlbPreserved = rawRBefore[0] === rawRAfter[0] && rawRBefore[1] === rawRAfter[1] &&
+    rawWBefore[0] === rawWAfter[0] && rawWBefore[1] === rawWAfter[1];
+  assert.equal(kernelTlbPreserved, true, "Z1 invalidateRange must never clobber kernel-owned DTLB slots");
+
+  let execRc = 0;
+  adapter.withAllBound(() => {
+    adapter.resetStats();
+    execRc = i1.exports.kwfex_mem1_preflight_write_span(C_EXEC, 4096n);
+    assert.equal(execRc, -6);
+    assert.equal(i2.exports.kwfex_mem1_preflight_write_span(C_EXEC, 4096n), -6);
+    assert.equal(v1Shim.exports.kwfex_mem1_preflight_write_span(C_EXEC, 4096n), -6);
+    assert.equal(adapter.getStats().writeSlices + adapter.getStats().preflightWrites, 0, "Z1 0 JS write fallback on PROT_EXEC");
+    if (u8[Number(cInfo.off)] !== snapC) {
+      codeFlagDirectWriteViolations++;
+      throw new Error("Z1 C_EXEC mutated!");
+    }
+    // Verify Y_HOT & Z_HOT still warm with 0 JS calls!
+    adapter.resetStats();
+    for (const inst of [i1, i2]) {
+      assert.equal(querySpan(inst, Y_HOT, 4096, true).got, 4096);
+      assert.equal(querySpan(inst, Z_HOT, 4096, true).got, 4096);
+    }
+    const stE = adapter.getStats();
+    warmJsLeaks += stE.readSlices + stE.writeSlices + stE.preflightReads + stE.preflightWrites;
+  });
+
+  // 5) Explicit bindAll() -> unbindAll() clears ALL 3 modules
+  adapter.bindAll();
+  assert.equal(querySpan(i1, Y_HOT, 4096, true).got, 4096);
+  adapter.unbindAll();
+  const unbindAllOk = querySpan(i1, Y_HOT, 4096, true).got === 0 &&
+    querySpan(i2, Y_HOT, 4096, true).got === 0 &&
+    querySpan(v1Shim, Y_HOT, 4096, true).got === 0;
+  assert.equal(unbindAllOk, true, "Z1 unbindAll cleared all 3 modules");
+  assert.equal(stale, 0, "Z1 zero stale cross-module hits");
+  assert.equal(warmJsLeaks, 0, "Z1 zero warm JS leaks");
+
+  stageZ.z1_wine_lifecycle = {
+    stale, warmJsLeaks, refillPages,
+    cowRc: cowRes.value, cowPfRestart: Number(cowRes.pfRestart),
+    unmapRc: unmapRes.value, unmapPfRestart: Number(unmapRes.pfRestart),
+    execRc, kernelTlbPreserved, unbindAllOk, mutatedBytes: 0,
+  };
+  stageZChecks++; pass();
+
+  // Z2: 5-trial post-lifecycle warm bench across all 3 modules (Y_HOT/Z_HOT, 0/0/0/0 JS calls, minTrialMs >= 2.0 ms)
+  adapter.withAllBound(() => {
+    for (const va of [Y_HOT, Z_HOT]) {
+      for (const inst of [i1, i2, v1Shim]) {
+        assert.equal(inst.exports.kwfex_mem1_preflight_write_span(va, 4096n), 0);
+        assert.equal(querySpan(inst, va, 4096, true).got, 4096);
+        assert.equal(querySpan(inst, va, 4096, false).got, 4096);
+      }
+    }
+    adapter.resetStats();
+    const z2Iters = 10000;
+    const z2Stats = measure5Trials(() => {
+      querySpan(i1, Y_HOT, 4096, true); querySpan(i2, Z_HOT, 4096, true); querySpan(v1Shim, Y_HOT, 4096, true);
+      querySpan(i1, Z_HOT, 4096, true); querySpan(i2, Y_HOT, 4096, true); querySpan(v1Shim, Z_HOT, 4096, true);
+    }, 2, 5, z2Iters);
+    const stZ2 = adapter.getStats();
+    assert.equal(stZ2.readSlices + stZ2.writeSlices + stZ2.preflightReads + stZ2.preflightWrites, 0);
+    stageZ.z2_lifecycle_warm = {
+      modules: 3, iters: z2Iters, medianMs: z2Stats.medianMs, minMs: z2Stats.minMs, maxMs: z2Stats.maxMs, totalJsCalls: 0,
+    };
+    stageZChecks++; pass();
+  });
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -4123,6 +4405,7 @@ const report = {
   stageWChecks,
   stageXChecks,
   stageYChecks,
+  stageZChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -4150,6 +4433,7 @@ const report = {
   stageW,
   stageX,
   stageY,
+  stageZ,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -4157,7 +4441,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +

@@ -319,7 +319,8 @@ export function createAbi10BusAdapter({
   const invalidateRange = (va, len) => {
     syncBasesFromKernel();
     bus.refiller.setBases(curRBase, curWBase);
-    return bus.invalidateRange(va, len);
+    // Kernel owns C2 DTLB slots verbatim; broadcast invalidation across modules only.
+    return bus.invalidateRange(va, len, { skipTlbUpdate: true });
   };
 
   const getFormattedModuleReport = (scratchPtr = 4200) => {

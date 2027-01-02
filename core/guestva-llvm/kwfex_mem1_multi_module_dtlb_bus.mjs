@@ -159,18 +159,20 @@ export function createMultiModuleDtlbBus({
     return next;
   };
 
-  const invalidateRange = (va, len) => {
+  const invalidateRange = (va, len, opts = {}) => {
     busStats.broadcastRangeInvalidations++;
     const nLen = BigInt(len);
     if (nLen <= 0n) return { totalEvicted: 0, byModule: {} };
     const base = BigInt(va);
-    const s = base & ~KWFEX_DTLB_PAGE_MASK;
-    const e = (base + nLen - 1n) & ~KWFEX_DTLB_PAGE_MASK;
-    // Update shared C2 DTLB exactly ONCE
-    for (let p = s; p <= e; p += KWFEX_DTLB_PAGE_SIZE) {
-      const info = resolvePage(p);
-      refiller.setEntry(p, info, false);
-      refiller.setEntry(p, info, true);
+    if (!opts.skipTlbUpdate) {
+      const s = base & ~KWFEX_DTLB_PAGE_MASK;
+      const e = (base + nLen - 1n) & ~KWFEX_DTLB_PAGE_MASK;
+      // Update shared C2 DTLB exactly ONCE
+      for (let p = s; p <= e; p += KWFEX_DTLB_PAGE_SIZE) {
+        const info = resolvePage(p);
+        refiller.setEntry(p, info, false);
+        refiller.setEntry(p, info, true);
+      }
     }
     // Broadcast targeted range invalidation to every resident module
     let totalEvicted = 0;
