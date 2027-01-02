@@ -412,6 +412,13 @@ export function createMultiModuleDtlbBus({
     unbindAll,
     ensureBound,
     onFaultOrExitUnbind,
+    getStickyInfo: () => ({
+      steadyBindCalls: busStats.steadyBindCalls,
+      steadyBindSkipped: busStats.steadyBindSkipped,
+      faultOrExitUnbinds: busStats.faultOrExitUnbinds,
+      activeAsid: stickyState ? stickyState.asidId.toString() : null,
+      isStickyBound: stickyState !== null,
+    }),
     withAllBound,
     switchAsid,
     bumpGen,

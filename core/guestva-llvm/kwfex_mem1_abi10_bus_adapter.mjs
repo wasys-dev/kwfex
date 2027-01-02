@@ -573,6 +573,7 @@ export function createAbi10BusAdapter({
     makeImportsFor,
     getModuleReport: bus.getModuleReport,
     getFormattedModuleReport,
+    getStickyStats: () => ({ ...bus.getStickyInfo(), stickyDepth }),
     getStats: () => ({ ...stats, moduleCount: bus.getBusStats().moduleCount }),
     resetStats,
   };
@@ -629,6 +630,7 @@ export function createAbi10CoarseAdapter({
     ensureBound: adapter.ensureBound,
     onFaultOrExitUnbind: adapter.onFaultOrExitUnbind,
     unbindAll: adapter.unbindAll,
+    getStickyStats: adapter.getStickyStats,
     getStats: adapter.getStats,
     getModuleReport: adapter.getModuleReport,
     getFormattedModuleReport: adapter.getFormattedModuleReport,
