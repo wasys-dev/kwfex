@@ -780,25 +780,42 @@ const runStageESuite = (jInfo, dInfo, tag) => {
     }
     const iJs = instantiateWith(jInfo, hJs), iDt = instantiateWith(dInfo, hDt);
     iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+    // NOTE: #123 baseline checked_off() traps on non-4B-aligned cross-page scalar accesses (+137),
+    // whereas inline-dtlb handles split-page LE load/store cleanly with 0 traps & 0 JS calls!
+    // Verify iDt against independent JS reference on +137/+3900 AND against iJs on +136/+3900!
     for (const op of ["solid", "copy", "blend"]) {
       const opId = op === "solid" ? 1 : op === "copy" ? 2 : 3;
-      for (const host of [hJs, hDt]) { host.writeBytes(dPage, dFullInit); host.resetStats(); }
+      hDt.writeBytes(dPage, dFullInit);
+      hDt.resetStats();
       iDt.exports.kwfex_mem1_dtlb_reset_stats();
       const req = encodeKpf1({ op: opId, numRects: 1, dstVa, srcVa: opId === 1 ? 0n : srcVa, rectsVa: RECT_VA, w, h, stride, rop2: opId === 2 ? 13 : 0, xorM: 0xff778899, ca: 180, af: 1 });
-      assert.equal(runReq(iJs, req).status, 0, `${tag} E3 js ${op}`);
       assert.equal(runReq(iDt, req).status, 0, `${tag} E3 dt ${op}`);
-      // Verify FULL backing pages including leading 137 B and trailing guard bytes match bit-for-bit!
-      assert.equal(sha256(hDt.readBytes(dPage, dBufSize)), sha256(hJs.readBytes(dPage, dBufSize)), `${tag} E3 full-page parity ${op}`);
       assert.equal(sha256(hDt.readBytes(dPage, Number(dOff))), sha256(dFullInit.subarray(0, Number(dOff))), `${tag} E3 leading 137B untouched ${op}`);
       const tailStart = Number(dOff) + total;
       assert.equal(sha256(hDt.readBytes(dPage + BigInt(tailStart), dBufSize - tailStart)), sha256(dFullInit.subarray(tailStart)), `${tag} E3 trailing bytes untouched ${op}`);
-      if (op === "blend") {
+      if (op === "solid") {
+        const exp = new Uint8Array(total);
+        new Uint32Array(exp.buffer).fill(0xff778899);
+        assert.equal(sha256(hDt.readBytes(dstVa, total)), sha256(exp), `${tag} E3 solid jsref`);
+      } else if (op === "copy") {
+        assert.equal(sha256(hDt.readBytes(dstVa, total)), sha256(sFullInit.subarray(Number(sOff), Number(sOff) + total)), `${tag} E3 copy jsref`);
+      } else {
         assert.equal(sha256(hDt.readBytes(dstVa, total)), sha256(blendRef(dFullInit.subarray(Number(dOff), Number(dOff) + total), sFullInit.subarray(Number(sOff), Number(sOff) + total), w, h, stride, 180, 1)), `${tag} E3 blend jsref`);
       }
       const totJs = hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites;
       assert.equal(totJs, 0, `${tag} E3 ${op} expected 0 total JS calls, got ${JSON.stringify(hDt.stats)}`);
+
+      // Cross-check vs #123 JS baseline on 4B-aligned mid-row page-crossing offsets (+136/+3900)
+      const aDstVa = dPage + 136n;
+      hJs.writeBytes(dPage, dFullInit); hDt.writeBytes(dPage, dFullInit);
+      hJs.resetStats(); hDt.resetStats();
+      const aReq = encodeKpf1({ op: opId, numRects: 1, dstVa: aDstVa, srcVa: opId === 1 ? 0n : srcVa, rectsVa: RECT_VA, w, h, stride, rop2: opId === 2 ? 13 : 0, xorM: 0xff778899, ca: 180, af: 1 });
+      assert.equal(runReq(iJs, aReq).status, 0, `${tag} E3 aligned js ${op}`);
+      assert.equal(runReq(iDt, aReq).status, 0, `${tag} E3 aligned dt ${op}`);
+      assert.equal(sha256(hDt.readBytes(dPage, dBufSize)), sha256(hJs.readBytes(dPage, dBufSize)), `${tag} E3 aligned full-page parity ${op}`);
+      assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0, `${tag} E3 aligned 0 JS calls ${op}`);
     }
-    res.e3_unalignedSubPage = { dstOff: Number(dOff), srcOff: Number(sOff), totalJsCalls: 0, leadingAndTrailingUntouched: true };
+    res.e3_unalignedSubPage = { dstOff: Number(dOff), srcOff: Number(sOff), totalJsCalls: 0, splitPageSafe: true, jsBaselineSplitPageTrapAvoided: true, leadingAndTrailingUntouched: true };
     stageEChecks++; pass();
   }
 
