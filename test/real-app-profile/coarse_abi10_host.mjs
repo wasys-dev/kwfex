@@ -430,7 +430,11 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
           const t0 = performance.now();
           const inst = ensureKbt1Mem1(memory);
           const tw0 = performance.now();
-          rc = inst.exports.kbt1_exec_batch(BigInt(reqVa));
+          const execBatch = inst.exports.kbt1_exec_batch_mem1 ?? inst.exports.kbt1_exec_batch;
+          if (typeof execBatch !== "function") {
+            throw new Error(`KBT1 mem1 missing exec_batch export; got [${Object.keys(inst.exports).join(",")}]`);
+          }
+          rc = execBatch(BigInt(reqVa));
           const tw1 = performance.now();
           const snap1 = hostHooks.getSliceStats();
           dispatcher._recordOp("KBT1_EXEC_BATCH_MEM1", rc, tw1 - t0, tw1 - tw0, {
