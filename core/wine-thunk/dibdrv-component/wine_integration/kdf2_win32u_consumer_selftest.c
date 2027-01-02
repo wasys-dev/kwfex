@@ -218,6 +218,7 @@ int main(void) {
   assert(st.bypassed == 0u && st.calls == 0u && st.submitted == 0u && st.fallbacks == 0u && m.count == 0u);
 
   assert(setenv("KWFEX_KDF2_WIN32U", "1", 1) == 0);
+  assert(setenv("KWFEX_KDF2_LOG_STATS", "1", 1) == 0);
   kwfex_kdf2_w32_init(mock_submit, &m);
   kwfex_kdf2_w32_reset_stats();
   assert(kwfex_kdf2_w32_is_enabled() == 1);
@@ -235,10 +236,13 @@ int main(void) {
   assert(m.last_cmd_op == KWFEX_KDF2_OP_GRADIENT_FILL);
   kwfex_kdf2_w32_get_stats(&st);
   assert(st.bypassed == 0u && st.calls == 6u && st.submitted == 6u && st.fallbacks == 0u && m.count == 6u);
+  assert(st.lineto_calls == 1u && st.rectangle_calls == 1u && st.ellipse_calls == 1u &&
+         st.roundrect_calls == 1u && st.polygon_calls == 1u && st.gradient_calls == 1u);
 
   assert(unsetenv("KWFEX_KDF2_WIN32U") == 0);
   kwfex_kdf2_w32_init(mock_submit, &m);
   assert(kwfex_kdf2_w32_is_enabled() == 0);
   printf("KDF2_W32_ENV_TOGGLE_OK env=KWFEX_KDF2_WIN32U unset_enabled=0 off_calls=0 off_stats_bypassed=0 on_calls=6 on_submitted=6\n");
+  /* Leave KWFEX_KDF2_LOG_STATS=1 set so process exit triggers atexit() KDF2_W32_STATS dump. */
   return 0;
 }

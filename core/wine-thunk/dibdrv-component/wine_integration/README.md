@@ -47,6 +47,9 @@ Pure-MIT consumer shim connecting Wine 11.0 (`db11d0fe6a169c457e23d007e20404643d
    - `kdf2_win32u_real_bridge.c` (with Wine `win32u` + `dibdrv` include paths)
 4. Runtime remains **default OFF** until `KWFEX_KDF2_WIN32U=1` is set in the guest env
    (CI-verified via `setenv`/`unsetenv`: `KDF2_W32_ENV_TOGGLE_OK`).
+   Optional live observability: set `KWFEX_KDF2_LOG_STATS=1` to dump `KDF2_W32_STATS`
+   (all 6 per-hook counters + `submitted`/`flushed`/`bypassed`/`fallbacks`/`faults`)
+   to `stderr` via `atexit()` (silent when unset; CI-verified: `KDF2_W32_LOG_STATS_ATEXIT_OK`).
 5. Call `kwfex_kdf2_w32_hook_gdi_flush()` on `GdiFlush` and `kwfex_kdf2_w32_hook_surface_delete(dev)` on DIB teardown.
 6. Multi-module DTLB v2 bus coexistence (`bind_dtlb_v2`, `bind_gen_v2`, `invalidate_range`, `unbindAll`) verified by `KDF2_DUAL_BUS_COEXIST_PASS`.
 

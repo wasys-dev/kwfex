@@ -34,14 +34,22 @@ typedef struct kwfex_kdf2_consumer_stats_v1 {
   uint64_t batches_flushed;
   uint64_t pid_discards;
   uint64_t surface_delete_flushes;
+  uint64_t lineto_calls;
+  uint64_t rectangle_calls;
+  uint64_t ellipse_calls;
+  uint64_t roundrect_calls;
+  uint64_t polygon_calls;
+  uint64_t gradient_calls;
 } kwfex_kdf2_consumer_stats_v1;
 
-/* Initialize/configure consumer (env `KWFEX_KDF2_WIN32U=1` enables dispatch). */
+/* Initialize/configure consumer (env `KWFEX_KDF2_WIN32U=1` enables dispatch;
+ * `KWFEX_KDF2_LOG_STATS=1` dumps `KDF2_W32_STATS` to stderr via atexit()). */
 void kwfex_kdf2_w32_init(kwfex_kdf2_submit_fn submit_fn, void *user_ctx);
 void kwfex_kdf2_w32_set_enabled(int enabled);
 int  kwfex_kdf2_w32_is_enabled(void);
 void kwfex_kdf2_w32_reset_stats(void);
 void kwfex_kdf2_w32_get_stats(kwfex_kdf2_consumer_stats_v1 *out);
+void kwfex_kdf2_w32_dump_stats(void);
 /* Optional deterministic PID override for fork()-discard selftests (0 = real getpid()). */
 void kwfex_kdf2_w32_set_pid_override(uint32_t pid);
 
