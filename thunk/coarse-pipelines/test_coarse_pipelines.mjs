@@ -3675,6 +3675,7 @@ if (kbtMem1WasmPath) {
       ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0, "AA16 reuse warm colA ok");
       const ruH0 = scatApi.kbt1_mem1_aa16_cache_hits();
       const ruM0 = scatApi.kbt1_mem1_aa16_cache_misses();
+      scatApi.kbt1_mem1_reset_op_stats();
       scatHost.writeBytes(SCAT_CMDS, ruCmds);
       scatHost.writeBytes(SCAT_REQ, ruReq);
       scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
@@ -3688,6 +3689,16 @@ if (kbtMem1WasmPath) {
       const ruMisses = scatApi.kbt1_mem1_aa16_cache_misses() - ruM0;
       ok(ruScSha === ruRefSha && ruSmSha === ruRefSha && ruHits === 17 && ruMisses === 1,
         `AA16 reuse mismatch sc=${ruScSha === ruRefSha} sm=${ruSmSha === ruRefSha} h=${ruHits} m=${ruMisses}`);
+      const opScr = scatApi.memory.buffer.byteLength - 64;
+      const opSaved = new Uint8Array(scatApi.memory.buffer, opScr, 48).slice();
+      scatApi.kbt1_mem1_get_op_stats(BigInt(opScr));
+      const opDv = new DataView(scatApi.memory.buffer, opScr, 48);
+      const opSt = [0, 8, 16, 24, 32, 40].map((off) => opDv.getBigUint64(off, true));
+      new Uint8Array(scatApi.memory.buffer, opScr, 48).set(opSaved);
+      ok(opSt[0] === 0n && opSt[1] === 0n && opSt[2] === 18n &&
+         opSt[3] === 16n && opSt[4] === 0n && opSt[5] === 1n,
+        `KBT1_MEM1 op_stats mismatch ${opSt.join(",")}`);
+      console.log(`PASS [KBT1_MEM1_OP_STATS] solid=${opSt[0]} copy=${opSt[1]} glyph_aa16=${opSt[2]} reuse_hits=${opSt[3]} other=${opSt[4]} batches=${opSt[5]} mode=v8_mock_tlb_only liveLinuxIntegration=false`);
 
       /* Case 2: Wine 11.0 oracle parity with AA16|REUSE (0B hdr) on identical background */
       const woDstInit = Buffer.from(wDstInit);
@@ -4430,13 +4441,14 @@ if (ktxMem1WasmPath && kadMem1WasmPath && kbtMem1WasmPath) {
     const [a2, s2] = readInfo();
     ok(a2 === asidHi && s2 === 2n, `${label} high-word-only u64 ASID switch ok`);
     ex.kwfex_mem1_bind_gen_v2(32n, v2Bytes, asidHi);
+    ex.kwfex_mem1_bind_gen_v2(32n, 1n, asidHi); /* #126 mode=1n compat */
     ok(ex.kwfex_mem1_dtlb_invalidate_range(0x1000n, 4096n) === 0, `${label} invalidate_range ok`);
     ex.kwfex_mem1_cache_reset();
     ex.kwfex_mem1_bind_gen_v2(0n, 0n, asidHi);
     ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, asidHi);
     new Uint8Array(ex.memory.buffer, scrOff, 24).set(saved);
   }
-  console.log("PASS [COARSE_3MOD_DTLB_V2_BUS_PARITY] mods=KTX1,KAD1,KBT1 tier=v2 asid64=1 hiword_switch=ok same_asid_churn=0 inv_range=ok cache_reset=ok asid_info=24B imports=5 mode=v8_mock_tlb_only liveLinuxIntegration=false");
+  console.log("PASS [COARSE_3MOD_DTLB_V2_BUS_PARITY] mods=KTX1,KAD1,KBT1 tier=v2 asid64=1 hiword_switch=ok same_asid_churn=0 mode1n=ok inv_range=ok cache_reset=ok asid_info=24B imports=5 mode=v8_mock_tlb_only liveLinuxIntegration=false");
 }
 if (reportOut) {
   mkdirSync(dirname(reportOut), { recursive: true });

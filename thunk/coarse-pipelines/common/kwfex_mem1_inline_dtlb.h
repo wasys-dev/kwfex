@@ -238,15 +238,20 @@ static inline void kwfex_dtlb_bind_v2(
   }
 }
 
-/* Append-only v2 gen bind with ASID awareness (zero churn if unchanged). */
+/* Append-only v2 gen bind with ASID awareness (zero churn if unchanged).
+ * Arg 2 accepts EITHER explicit guest_mem_bytes (>= 8) OR #126 mode flag (1 = enable
+ * using st->guest_mem_bytes, 0 = disable). */
 static inline void kwfex_dtlb_bind_gen_v2(
     struct kwfex_inline_dtlb_state *st,
     uint64_t gen_off,
-    uint64_t guest_mem_bytes,
+    uint64_t guest_mem_bytes_or_mode,
     uint64_t asid_id) {
   const uint64_t prev_gen = st->last_gen;
   const uint64_t prev_off = st->gen_off;
-  kwfex_dtlb_bind_gen(st, gen_off, guest_mem_bytes);
+  const uint64_t eff_bytes = (guest_mem_bytes_or_mode == 1u)
+      ? st->guest_mem_bytes
+      : guest_mem_bytes_or_mode;
+  kwfex_dtlb_bind_gen(st, gen_off, eff_bytes);
   if (asid_id != st->asid_id) {
     st->asid_id = asid_id;
     st->asid_switches++;

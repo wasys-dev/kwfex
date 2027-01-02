@@ -303,6 +303,7 @@ jobs:
             --export=kwfex_mem1_dtlb_invalidate_range --export=kwfex_mem1_cache_reset \
             --export=kwfex_mem1_dtlb_get_asid_info \
             --export=kbt1_mem1_aa16_cache_hits --export=kbt1_mem1_aa16_cache_misses \
+            --export=kbt1_mem1_get_op_stats --export=kbt1_mem1_reset_op_stats \
             --export=kbt1_mem1_gen_reloads \
             out/kbt_w64/kbt1_sprite_batch_mem1_wasm.o -o out/kbt1_sprite_batch_mem1_raw.wasm
           node --check thunk/coarse-pipelines/kbt1_sprite_batch/patch_kbt1_mem1.mjs

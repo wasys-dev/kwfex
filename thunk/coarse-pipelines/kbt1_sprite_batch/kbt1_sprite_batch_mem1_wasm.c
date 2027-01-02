@@ -1176,7 +1176,27 @@ static uint32_t g_aa16_cached_color = 0u;
 static uint8_t  g_aa16_cached_ranges[sizeof(g_aa16_ranges)] __attribute__((aligned(8)));
 static uint32_t g_aa16_cache_hits = 0u;
 static uint32_t g_aa16_cache_misses = 0u;
+static uint64_t g_op_stats[6]; /* [solid, copy, glyph_aa16, reuse_hits, other, batches] */
 static uint32_t g_pat_tile[8][8];
+
+void kbt1_mem1_reset_op_stats(void) {
+  for (uint32_t i = 0u; i < 6u; ++i) g_op_stats[i] = 0u;
+}
+
+void kbt1_mem1_get_op_stats(uint64_t out_ptr) {
+  if (out_ptr == 0u) return;
+  uint64_t *p = (uint64_t *)(uintptr_t)out_ptr;
+  for (uint32_t i = 0u; i < 6u; ++i) p[i] = g_op_stats[i];
+}
+
+static inline void record_op_stat(uint32_t op, uint32_t flags) {
+  if (op == KBT1_CMD_SOLID_RECT) g_op_stats[0]++;
+  else if (op == KBT1_CMD_BLIT_OPAQUE) g_op_stats[1]++;
+  else if (op == KBT1_CMD_GLYPH_ALPHA8 && (flags & KBT1_GLYPH_WINE_AA16)) {
+    g_op_stats[2]++;
+    if (flags & KBT1_GLYPH_REUSE_LAST_RANGES) g_op_stats[3]++;
+  } else g_op_stats[4]++;
+}
 
 typedef uint64_t __attribute__((__aligned__(1))) kbt1_u64_ua;
 typedef uint32_t __attribute__((__aligned__(1))) kbt1_u32_ua;
@@ -2301,6 +2321,7 @@ static int32_t exec_tiny_batch_mem1(
   uint32_t px_drawn = 0u;
   for (uint32_t ci = 0u; ci < n_cmds; ++ci) {
     const struct kbt1_cmd_v1 *c = &g_cmds[ci];
+    record_op_stat(c->op, c->flags);
     const int is_wine_aa16 = (c->op == KBT1_CMD_GLYPH_ALPHA8 && (c->flags & KBT1_GLYPH_WINE_AA16));
     const int reuse_aa16 = is_wine_aa16 && ((c->flags & KBT1_GLYPH_REUSE_LAST_RANGES) != 0u);
     if (is_wine_aa16) {
@@ -2387,7 +2408,9 @@ static int32_t exec_tiny_batch_mem1(
     }
   }
   const uint32_t out_stats[2] = { n_cmds, px_drawn };
-  return g_write_all(req_va + offsetof(struct kbt1_batch_req_v1, out_cmds_done), out_stats, 8u);
+  const int32_t wrc = g_write_all(req_va + offsetof(struct kbt1_batch_req_v1, out_cmds_done), out_stats, 8u);
+  if (wrc == 0) g_op_stats[5]++;
+  return wrc;
 }
 
 static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
@@ -2440,6 +2463,7 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
   uint32_t px_drawn = 0u;
   for (uint32_t ci = 0u; ci < req.cmd_count; ++ci) {
     const struct kbt1_cmd_v1 *c = &g_cmds[ci];
+    record_op_stat(c->op, c->flags);
     if (c->op == KBT1_CMD_SCROLL_SELF) {
       g_src_base_va = req.dst_dib_va;
       rc = exec_scroll_self_m1(c, req.dst_dib_va, dib_end, req.dst_width, req.dst_height,
@@ -2588,7 +2612,9 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
   }
 
   const uint32_t out_stats[2] = { req.cmd_count, px_drawn };
-  return g_write_all(req_va + offsetof(struct kbt1_batch_req_v1, out_cmds_done), out_stats, 8u);
+  const int32_t wrc = g_write_all(req_va + offsetof(struct kbt1_batch_req_v1, out_cmds_done), out_stats, 8u);
+  if (wrc == 0) g_op_stats[5]++;
+  return wrc;
 }
 
 int32_t kbt1_exec_batch_mem1(uint64_t req_va) { return exec_batch_mem1_impl(req_va, 1); }
