@@ -808,7 +808,7 @@ try {
     }
     return benchMedian(samples);
   };
-  const bIters = 120;
+  const bIters = 240;
   // KDF2 batch: inline DTLB vs host slice
   assert.equal(ex.kwfex_mem1_bind_dtlb(TLB_R_BASE, TLB_W_BASE, memBytes) | 0, 0);
   const kdf2DtlbStats = runBench(() => {
@@ -830,7 +830,7 @@ try {
   assert.equal(ex.kwfex_mem1_bind_dtlb(TLB_R_BASE, TLB_W_BASE, memBytes) | 0, 0);
   const bulkCopyStats = runBench(() => {
     ex.kwfex_mem1_bulk_rect_copy_v1(PDST_VA + BigInt(16 * PSTRIDE + 12 * 4), PSTRIDE, PSRC_VA + BigInt(8 * PSTRIDE + 20 * 4), PSTRIDE, 64, 64);
-  }, 400);
+  }, 2400);
   ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
   const kdf2Speedup = +(kdf2HostStats.med / kdf2DtlbStats.med).toFixed(3);
   const kdf2Disjoint = kdf2DtlbStats.max < kdf2HostStats.min;

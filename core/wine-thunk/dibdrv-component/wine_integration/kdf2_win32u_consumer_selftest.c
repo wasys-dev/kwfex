@@ -12,7 +12,9 @@
 typedef struct mock_ctx {
   uint32_t last_op;
   uint32_t last_cmd_op;
+  uint32_t last_batch_count;
   uint32_t count;
+  uint32_t op_seq[16];
   int32_t  next_rc;
 } mock_ctx;
 
@@ -24,9 +26,11 @@ static int32_t mock_submit(
   assert(kwxc_op == KWFEX_KWXC_OP_KDF2_DISPATCH);
   assert(h->magic == KWFEX_KDF2_MAGIC);
   assert(h->version == KWFEX_KDF2_VERSION);
-  assert(cmd_count == 1u && h->cmd_count == 1u);
+  assert(cmd_count >= 1u && h->cmd_count == cmd_count);
   m->last_op = kwxc_op;
-  m->last_cmd_op = c->op;
+  m->last_batch_count = cmd_count;
+  m->last_cmd_op = c[cmd_count - 1u].op;
+  for (uint32_t i = 0; i < cmd_count && i < 16u; ++i) m->op_seq[i] = c[i].op;
   m->count++;
   return m->next_rc;
 }
@@ -36,7 +40,7 @@ int main(void) {
   memset(&m, 0, sizeof(m));
   kwfex_kdf2_consumer_stats_v1 st;
 
-  /* 1. Default-OFF zero-cost bypass (never calls submit_fn). */
+  /* 1. Default-OFF zero-cost bypass (never calls submit_fn, never queues). */
   kwfex_kdf2_w32_init(mock_submit, &m);
   kwfex_kdf2_w32_set_enabled(0);
   kwfex_kdf2_w32_reset_stats();
@@ -46,12 +50,13 @@ int main(void) {
   assert(kwfex_kdf2_w32_try_roundrect(0x10000u, 64, 64, 256, 1, 1, 10, 10, 4, 4, 0xffu, 0x22u) == 1);
   assert(kwfex_kdf2_w32_try_polygon(0x10000u, 64, 64, 256, 0x20000u, 5, 2, 0xffu, 0x22u) == 1);
   assert(kwfex_kdf2_w32_try_gradient_rect(0x10000u, 64, 64, 256, 0x20000u, 40, 2, 1, 0) == 1);
+  assert(kwfex_kdf2_w32_queue_rectangle(0x10000u, 64, 64, 256, 1, 1, 10, 10, 0xffu, 0x22u) == 1);
+  assert(kwfex_kdf2_w32_pending_count() == 0u);
   kwfex_kdf2_w32_get_stats(&st);
-  assert(st.calls == 0u && st.submitted == 0u && st.fallbacks == 0u && m.count == 0u);
-  printf("KDF2_W32_CONSUMER_BYPASS_OK calls=%llu fallbacks=%llu\n",
-         (unsigned long long)st.calls, (unsigned long long)st.fallbacks);
+  assert(st.calls == 0u && st.submitted == 0u && st.fallbacks == 0u && st.queued_cmds == 0u && m.count == 0u);
+  printf("KDF2_W32_CONSUMER_BYPASS_OK calls=0 fallbacks=0\n");
 
-  /* 2. Enabled dispatch routes all 6 ops to KWXC op=15. */
+  /* 2. Enabled immediate dispatch routes all 6 ops to KWXC op=15. */
   kwfex_kdf2_w32_set_enabled(1);
   kwfex_kdf2_w32_reset_stats();
   assert(kwfex_kdf2_w32_try_lineto(0x10000u, 64, 64, 256, 0, 0, 10, 10, 0xffu) == 0);
@@ -66,12 +71,44 @@ int main(void) {
   assert(m.last_cmd_op == KWFEX_KDF2_OP_POLYGON);
   assert(kwfex_kdf2_w32_try_gradient_rect(0x10000u, 64, 64, 256, 0x20000u, 40, 2, 1, 0) == 0);
   assert(m.last_cmd_op == KWFEX_KDF2_OP_GRADIENT_FILL);
-  /* 3. Fault propagation (CODE_FLAG -6). */
   m.next_rc = -6;
   assert(kwfex_kdf2_w32_try_rectangle(0x10000u, 64, 64, 256, 1, 1, 10, 10, 0xffu, 0x22u) == -6);
   kwfex_kdf2_w32_get_stats(&st);
   assert(st.submitted == 6u && st.faults == 1u && m.count == 7u);
   printf("KDF2_W32_CONSUMER_DISPATCH_OK submitted=%llu faults=%llu\n",
          (unsigned long long)st.submitted, (unsigned long long)st.faults);
+
+  /* 3. TLS batching coalesces 8 mixed commands into 1 KWXC op=15 call, auto-flushes on dst switch & overflow. */
+  memset(&m, 0, sizeof(m));
+  kwfex_kdf2_w32_reset_stats();
+  assert(kwfex_kdf2_w32_queue_lineto(0x10000u, 64, 64, 256, 0, 0, 10, 10, 0xffu) == 0);
+  assert(kwfex_kdf2_w32_queue_rectangle(0x10000u, 64, 64, 256, 1, 1, 20, 20, 0xffu, 0x22u) == 0);
+  assert(kwfex_kdf2_w32_queue_ellipse(0x10000u, 64, 64, 256, 2, 2, 18, 18, 0xeeu, 0x33u) == 0);
+  assert(kwfex_kdf2_w32_queue_roundrect(0x10000u, 64, 64, 256, 4, 4, 24, 24, 6, 6, 0xddu, 0x44u) == 0);
+  assert(kwfex_kdf2_w32_queue_polygon(0x10000u, 64, 64, 256, 0x20000u, 5, 2, 0xccu, 0x55u) == 0);
+  assert(kwfex_kdf2_w32_queue_gradient_rect(0x10000u, 64, 64, 256, 0x20000u, 40, 2, 1, 0) == 0);
+  assert(kwfex_kdf2_w32_queue_lineto(0x10000u, 64, 64, 256, 10, 10, 30, 30, 0xbbu) == 0);
+  assert(kwfex_kdf2_w32_queue_rectangle(0x10000u, 64, 64, 256, 8, 8, 32, 32, 0xaau, 0x66u) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 8u && m.count == 0u);
+  assert(kwfex_kdf2_w32_flush() == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 0u && m.count == 1u && m.last_batch_count == 8u);
+  assert(m.op_seq[0] == KWFEX_KDF2_OP_LINETO && m.op_seq[5] == KWFEX_KDF2_OP_GRADIENT_FILL);
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.queued_cmds == 8u && st.batches_flushed == 1u && st.submitted == 8u && st.calls == 1u);
+  /* dst switch auto-flushes previous batch */
+  assert(kwfex_kdf2_w32_queue_rectangle(0x10000u, 64, 64, 256, 0, 0, 8, 8, 0xffu, 0x11u) == 0);
+  assert(kwfex_kdf2_w32_queue_rectangle(0x30000u, 64, 64, 256, 0, 0, 8, 8, 0xffu, 0x11u) == 0);
+  assert(m.count == 2u && kwfex_kdf2_w32_pending_count() == 1u);
+  assert(kwfex_kdf2_w32_flush() == 0 && m.count == 3u);
+  /* overflow auto-flushes at KWFEX_KDF2_W32_BATCH_CAP */
+  for (uint32_t i = 0; i < KWFEX_KDF2_W32_BATCH_CAP + 1u; ++i) {
+    assert(kwfex_kdf2_w32_queue_lineto(0x10000u, 64, 64, 256, 0, 0, 4, 4, 0xffu) == 0);
+  }
+  assert(m.count == 4u && m.last_batch_count == KWFEX_KDF2_W32_BATCH_CAP && kwfex_kdf2_w32_pending_count() == 1u);
+  /* fault propagation on flush */
+  m.next_rc = -6;
+  assert(kwfex_kdf2_w32_flush() == -6 && kwfex_kdf2_w32_pending_count() == 0u);
+  printf("KDF2_W32_CONSUMER_BATCH_OK coalesced=8 flushes=1 dst_switch_ok=1 overflow_cap=%u fault=-6\n",
+         KWFEX_KDF2_W32_BATCH_CAP);
   return 0;
 }

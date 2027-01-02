@@ -17,7 +17,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 THUNK_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${THUNK_DIR}/../.." && pwd)"
 OUT="${1:?usage: build_dibdrv_component.sh <out_dir> <wine_full_dir>}"
-WINE_DIR="${2:?usage: build_dibdrv_component.sh <out_dir> <wine_full_dir>}"
+WINE_DIR="${2:?usage: build_dibdrv_component.sh <out_dir> <wine_full_dir> [proton_wine_dir]}"
+PROTON_WINE_DIR="${3:-}"
 WINE_REF="db11d0fe6a169c457e23d007e20404643d067aa8"
 
 mkdir -p "$OUT/kpf1" "$OUT/dibdrv_w64/obj" "$OUT/dibdrv_w64/w64_inc/sys" "$OUT/dibdrv_w64/full_tu/syscompat" "$OUT/native/obj" "$OUT/native/inc"
@@ -191,10 +192,23 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" -I"${SCRIPT_DIR}/wine_i
   -o "$OUT/native/kdf2_win32u_consumer_selftest"
 "$OUT/native/kdf2_win32u_consumer_selftest"
 
-# Verify zero-fuzz patch apply against pinned Wine 11.0 (db11d0fe)
+# Verify zero-fuzz patch apply against pinned Wine 11.0 (db11d0fe) and GE-Proton11-20 (1d4d61c6)
 echo "=== WINE11 KDF2 HOOK PATCH CHECK ==="
 git -C "$WINE_DIR" apply --check "${SCRIPT_DIR}/wine_integration/win32u-dibdrv-kdf2-hook.patch"
 echo "WINE11_KDF2_HOOK_PATCH_OK"
+if [ -n "$PROTON_WINE_DIR" ] && [ -d "$PROTON_WINE_DIR/dlls/win32u/dibdrv" ]; then
+  echo "=== PROTON11 KDF2 HOOK PATCH CHECK ==="
+  if git -C "$PROTON_WINE_DIR" apply --check "${SCRIPT_DIR}/wine_integration/win32u-dibdrv-kdf2-hook.patch"; then
+    echo "PROTON11_KDF2_HOOK_PATCH_OK"
+  else
+    echo "PROTON11_KDF2_HOOK_PATCH_MISMATCH"
+    for fn in dibdrv_LineTo dibdrv_Rectangle dibdrv_Ellipse dibdrv_RoundRect dibdrv_PolyPolygon dibdrv_GradientFill; do
+      echo "--- proton $fn ---"
+      grep -rn -A 12 "^[A-Za-z_0-9 *]*\b${fn}(" "$PROTON_WINE_DIR/dlls/win32u/dibdrv/" --include='*.c' || true
+    done
+    exit 1
+  fi
+fi
 # 9. Verify 33-scenario bit-exact SHA-256 parity + fault-safety + import audit + DTLB zero-JS!
 node "${SCRIPT_DIR}/test_dibdrv_component_mem1.mjs" \
   "$OUT/wine-dibdrv-component-mem1.wasm" \

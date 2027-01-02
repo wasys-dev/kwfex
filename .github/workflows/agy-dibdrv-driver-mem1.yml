@@ -33,6 +33,17 @@ jobs:
             include
             dlls/win32u
 
+      - name: Sparse-checkout GE-Proton11-20 Wine (1d4d61c6) dibdrv for zero-fuzz patch check
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ValveSoftware/wine
+          ref: 1d4d61c60193012ae453001e4fe90708e13cbd49
+          path: vendor/proton-wine
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            dlls/win32u/dibdrv
+
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26"
@@ -64,7 +75,7 @@ jobs:
                    core/wine-thunk/build_upstream_wine_kpf1_core.sh \
                    core/wine-thunk/build_upstream_wine_dibdrv_core.sh \
                    core/wine-thunk/dibdrv-component/build_dibdrv_component.sh
-          core/wine-thunk/dibdrv-component/build_dibdrv_component.sh "$OUT" "$PWD/vendor/wine"
+          core/wine-thunk/dibdrv-component/build_dibdrv_component.sh "$OUT" "$PWD/vendor/wine" "$PWD/vendor/proton-wine"
 
           node -e '
             const fs = require("node:fs");

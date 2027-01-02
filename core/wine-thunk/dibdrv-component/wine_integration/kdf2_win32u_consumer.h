@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Pure-MIT live Wine 11.0 `win32u/dibdrv` -> ABI 10 `KWXC op=15` (`KDF2`)
- * consumer shim header.
+ * Pure-MIT live Wine 11.0 / GE-Proton11-20 `win32u/dibdrv` -> ABI 10 `KWXC op=15` (`KDF2`)
+ * consumer shim header (direct + TLS command-batching layer, zero new op numbers).
  *
  * Default OFF (`KWFEX_KDF2_WIN32U != "1"`) with a single predicted-not-taken
  * branch zero-cost bypass so non-opted-in processes pay ~0 overhead.
@@ -17,6 +17,8 @@ extern "C" {
 
 /* ABI 10 `KWXC` op reserved for KDF2 full-component dibdrv dispatch (matches #124). */
 #define KWFEX_KWXC_OP_KDF2_DISPATCH UINT32_C(15)
+/* Per-thread TLS command ring capacity (<= KWFEX_KDF2_MAX_BATCH_CMDS). */
+#define KWFEX_KDF2_W32_BATCH_CAP    UINT32_C(32)
 
 /* Optional host transport hook: returns 0 on success, <0 on fault, >0 on fallback. */
 typedef int32_t (*kwfex_kdf2_submit_fn)(
@@ -28,6 +30,8 @@ typedef struct kwfex_kdf2_consumer_stats_v1 {
   uint64_t submitted;
   uint64_t fallbacks;
   uint64_t faults;
+  uint64_t queued_cmds;
+  uint64_t batches_flushed;
 } kwfex_kdf2_consumer_stats_v1;
 
 /* Initialize/configure consumer (env `KWFEX_KDF2_WIN32U=1` enables dispatch). */
@@ -37,7 +41,7 @@ int  kwfex_kdf2_w32_is_enabled(void);
 void kwfex_kdf2_w32_reset_stats(void);
 void kwfex_kdf2_w32_get_stats(kwfex_kdf2_consumer_stats_v1 *out);
 
-/* Return 0 if handled by KDF2, 1 to fall back to stock Wine dibdrv, <0 on fault. */
+/* Immediate single-command dispatch (0 = handled, 1 = fallback, <0 = fault). */
 int32_t kwfex_kdf2_w32_try_lineto(
     uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
     int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t pen_colorref);
@@ -63,6 +67,38 @@ int32_t kwfex_kdf2_w32_try_polygon(
     uint32_t pen_colorref, uint32_t brush_colorref);
 
 int32_t kwfex_kdf2_w32_try_gradient_rect(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    uint64_t aux_va, uint32_t aux_bytes, uint32_t nvert, uint32_t ngrad, uint32_t mode);
+
+/* TLS command-batching layer (auto-flushes on dst switch, overflow, or GdiFlush). */
+int32_t kwfex_kdf2_w32_flush(void);
+uint32_t kwfex_kdf2_w32_pending_count(void);
+
+int32_t kwfex_kdf2_w32_queue_lineto(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t pen_colorref);
+
+int32_t kwfex_kdf2_w32_queue_rectangle(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    int32_t l, int32_t t, int32_t r, int32_t b,
+    uint32_t pen_colorref, uint32_t brush_colorref);
+
+int32_t kwfex_kdf2_w32_queue_ellipse(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    int32_t l, int32_t t, int32_t r, int32_t b,
+    uint32_t pen_colorref, uint32_t brush_colorref);
+
+int32_t kwfex_kdf2_w32_queue_roundrect(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    int32_t l, int32_t t, int32_t r, int32_t b, int32_t ew, int32_t eh,
+    uint32_t pen_colorref, uint32_t brush_colorref);
+
+int32_t kwfex_kdf2_w32_queue_polygon(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    uint64_t pts_va, uint32_t count, uint32_t fill_mode,
+    uint32_t pen_colorref, uint32_t brush_colorref);
+
+int32_t kwfex_kdf2_w32_queue_gradient_rect(
     uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
     uint64_t aux_va, uint32_t aux_bytes, uint32_t nvert, uint32_t ngrad, uint32_t mode);
 
