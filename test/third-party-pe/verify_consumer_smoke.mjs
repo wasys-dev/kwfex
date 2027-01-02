@@ -19,6 +19,7 @@ const baseDir = resolve(opt("--base-dir"));
 const smokeDir = resolve(opt("--smoke-dir"));
 const baseArm = opt("--base-arm", "stock_x86");
 const smokeArm = opt("--smoke-arm", "consumer_smoke_ktx2_kdf2");
+const onlyPresent = args.includes("--only-present");
 
 const load = (dir, arm) => {
   const p = join(dir, `${arm}-raw.json`);
@@ -48,6 +49,7 @@ rows.push("| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | -
 for (const key of Object.keys(base.workloads)) {
   const b = base.workloads[key];
   const s = smoke.workloads[key];
+  if (!s && onlyPresent) continue;
   if (!s) {
     rows.push(`| \`${key}\` | \`${b.guest_result.final_fb_sha256}\` | n/a | MISSING | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |`);
     mismatches++;

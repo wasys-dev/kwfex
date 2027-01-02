@@ -49,6 +49,8 @@ const enableKtx2Env = args.includes("--enable-ktx2-kdf2-env") || args.includes("
 const enableKdf2Env = args.includes("--enable-ktx2-kdf2-env") || args.includes("--enable-kdf2-env");
 const enableKtx2Kdf2Env = enableKtx2Env || enableKdf2Env;
 const fbTiles = args.includes("--fb-tiles");
+const kdf2OpMask = opt("--kdf2-op-mask");
+const onlyKeys = opt("--only") ? opt("--only").split(",") : null;
 
 if (autobatchDdb && !kbt1Wasm) {
   throw new Error("--autobatch-ddb requires --kbt1-wasm");
@@ -193,6 +195,7 @@ try {
     envHeader.push(`export KWFEX_COARSE_PIPELINE_KIND=${[ktx2Wasm && "ktx2", kdf2Wasm && "kdf2", "kbt1"].filter(Boolean).join("+")}`);
   }
   if (fbTiles) envHeader.push("export TP_FB_TILES=2");
+  if (kdf2OpMask) envHeader.push(`export KWFEX_KDF2_OP_MASK=${kdf2OpMask}`);
   if (enableKtx2Kdf2Env) {
     envHeader.push(
       ...(enableKtx2Env ? ["export KWFEX_KTX2_WIN32U=1", "export KWFEX_KTX2_LOG_STATS=1"] : []),
@@ -226,6 +229,9 @@ try {
   ].join("\n"), { user: "user", timeout: 120 });
   if (prefixPrep.code !== 0) throw new Error(`prefix prep failed: ${prefixPrep.err}`);
 
+  if (onlyKeys) {
+    for (let ji = jobs.length - 1; ji >= 0; ji--) if (!onlyKeys.some((k) => jobs[ji].key.startsWith(k))) jobs.splice(ji, 1);
+  }
   for (const job of jobs) {
     const ir = await runCmd([...envHeader, `wine /mnt/app/${job.exe} --init-only`].join("\n"), { user: "user", timeout: timeoutSecs });
     writeFileSync(join(outDir, `${arm}-${job.key}-init-stdout.txt`), ir.out);

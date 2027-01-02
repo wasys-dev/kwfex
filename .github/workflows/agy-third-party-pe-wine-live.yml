@@ -594,7 +594,7 @@ jobs:
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
       KTX2_REF: 8bb78c09260b478fa8975a8aa41b13b0d6cd7aff
-      KDF2_REF: 85fbc5f4ef9f14ce6438912531a2624a2ce085f9
+      KDF2_REF: 22bcbb6f9fbe375cc7d0e097295634db6c953677
       HOST124_REF: 17fe213528a2e92e73981cd2ed63f732a3399698
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -656,8 +656,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53312767824'
-          name: kwfex-dibdrv-component-mem1-85fbc5f4ef9f14ce6438912531a2624a2ce085f9
+          run-id: '53317163345'
+          name: kwfex-dibdrv-component-mem1-22bcbb6f9fbe375cc7d0e097295634db6c953677
           path: inputs/kdf2-mem1
 
       - name: Install Wine build deps & fetch #127/#128 consumer overlays + Wine 11.0
@@ -747,7 +747,7 @@ jobs:
           node --check test/third-party-pe/verify_consumer_smoke.mjs
 
       - name: Boot ABI 10 Linux Wine 11.0 combined consumer smoke (stock_x86 vs KBT1+KTX2+KDF2) on 6 third-party PEs
-        timeout-minutes: 35
+        timeout-minutes: 48
         run: |
           set -euo pipefail
           UNKERNEL="$RUNNER_TEMP/unkernel-tp-consumer-smoke"
@@ -849,6 +849,40 @@ jobs:
               --autobatch-ddb \
               --fb-tiles \
               --trials 1
+          done
+
+          # Op-mask bisect (tp2 only; #128 KWFEX_KDF2_OP_MASK bits: 0x01 LineTo, 0x02 Rect, 0x04 Ellipse, 0x08 RoundRect).
+          for mask in 0x01 0x02 0x04 0x08; do
+            node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+              --arm "consumer_smoke_kdf2_mask_${mask}" \
+              --kernel "$PWD/$C2_KERNEL64" \
+              --bundle "$RUNNER_TEMP/abi10-bundle" \
+              --upstream "$UNKERNEL" \
+              --work "$wdir" \
+              --out "$PWD/out/tp-consumer-smoke-report" \
+              --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+              --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+              --tp3-font "$PROBE_FONT" \
+              --overlay-win32u "$PWD/out/tp-win32u-consumer-smoke/win32u.so" \
+              --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+              --kbt1-wasm "$PWD/$KBT1_WASM" \
+              --ktx2-wasm "$PWD/$KTX2_WASM" \
+              --kdf2-wasm "$PWD/$KDF2_WASM" \
+              --coarse-host-module /tmp/host124/test/real-app-profile/coarse_abi10_host.mjs \
+              --enable-kdf2-env \
+              --kdf2-op-mask "$mask" \
+              --only tp2 \
+              --autobatch-ddb \
+              --fb-tiles \
+              --trials 1
+          done
+          for mask in 0x01 0x02 0x04 0x08; do
+            node test/third-party-pe/verify_consumer_smoke.mjs \
+              --base-dir "$PWD/out/tp-consumer-smoke-report" \
+              --smoke-dir "$PWD/out/tp-consumer-smoke-report" \
+              --smoke-arm "consumer_smoke_kdf2_mask_${mask}" \
+              --only-present \
+              | tee -a "$GITHUB_STEP_SUMMARY" || true
           done
 
           rc=0
