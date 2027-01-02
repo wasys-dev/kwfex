@@ -381,7 +381,7 @@ const sliceRatio = pureDibWriteSlices / Math.max(1, pureDibTouched);
 assert.ok(sliceRatio <= 1.15, `scattered 4 KiB cache thrashing! writeSlices=${pureDibWriteSlices}, distinct4k=${pureDibTouched}, ratio=${sliceRatio.toFixed(3)}`);
 
 /* 6. Atomic fault safety: COW_RO (-5), CODE_FLAG (-6), UNMAPPED (-1), OVERLAP (-7) */
-function assertZeroMutationOnFault(label, setupFn, expectedRc, reqOpts = {}) {
+function assertZeroMutationOnFault(label, setupFn, expectedRc, reqOpts = {}, restoreFn = null) {
   const sentinel = makeBgDib(oracleMeta.width, oracleMeta.height);
   for (let i = 0; i < 64; i++) sentinel[i] = 0xa5;
   host.setPageFlags(VA_DIB, dibBytesLen, 0);
@@ -391,6 +391,7 @@ function assertZeroMutationOnFault(label, setupFn, expectedRc, reqOpts = {}) {
   const beforeDib = sha256(host.readGuest(VA_DIB, dibBytesLen));
   setupFn();
   const rc = ex.ktx2_shape_and_blit_paragraph(VA_REQ);
+  if (restoreFn) restoreFn();
   host.setPageFlags(VA_DIB, dibBytesLen, 0);
   assert.equal(rc, expectedRc, `${label}: expected rc=${expectedRc}, got ${rc}`);
   const afterDib = sha256(host.readGuest(VA_DIB, dibBytesLen));
@@ -401,8 +402,13 @@ const lastDibPage = VA_DIB + BigInt(dibBytesLen - PAGE_SIZE);
 assertZeroMutationOnFault("COW_RO", () => host.setPageFlags(lastDibPage, PAGE_SIZE, 1), ST_COW_RO);
 assertZeroMutationOnFault("CODE_FLAG", () => host.setPageFlags(lastDibPage, PAGE_SIZE, 2), ST_CODE_PAGE);
 const savedEntry = host.pageTable.get(lastDibPage >> 12n);
-assertZeroMutationOnFault("UNMAPPED", () => host.pageTable.delete(lastDibPage >> 12n), ST_UNMAPPED);
-host.pageTable.set(lastDibPage >> 12n, savedEntry);
+assertZeroMutationOnFault(
+  "UNMAPPED",
+  () => host.pageTable.delete(lastDibPage >> 12n),
+  ST_UNMAPPED,
+  {},
+  () => host.pageTable.set(lastDibPage >> 12n, savedEntry),
+);
 assertZeroMutationOnFault("OVERLAP", () => {}, ST_OVERLAP, { textVa: VA_DIB });
 assert.equal(host.stats.codeViolations, 0, "CODE_FLAG direct write violation!");
 
