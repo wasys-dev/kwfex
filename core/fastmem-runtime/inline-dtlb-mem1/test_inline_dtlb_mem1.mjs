@@ -2604,6 +2604,317 @@ let stageQChecks = 0;
   }
 }
 
+/* --- 20. Stage R: Pure core inline-DTLB infrastructure (Multi-ASID + gen_v2 + 64p coalesce + 32p batch refill) --- */
+const stageR = {};
+let stageRChecks = 0;
+{
+  const readAsidInfo = (inst) => {
+    const ptr = 4200;
+    inst.exports.kwfex_mem1_dtlb_get_asid_info(ptr);
+    const dv = new DataView(inst.exports.memory.buffer);
+    return {
+      asidId: Number(dv.getBigUint64(ptr, true)),
+      asidSwitches: Number(dv.getBigUint64(ptr + 8, true)),
+      genInvalidations: Number(dv.getBigUint64(ptr + 16, true)),
+      dirtyEpoch: Number(dv.getBigUint64(ptr + 24, true)),
+    };
+  };
+  const querySpan = (inst, va, req, isWrite) => {
+    const ptr = 4300;
+    const got = inst.exports.kwfex_mem1_dtlb_query_span(va, req, isWrite ? 1 : 0, ptr);
+    const off = got > 0 ? new DataView(inst.exports.memory.buffer).getBigUint64(ptr, true) : 0n;
+    return { got, off };
+  };
+
+  // Self-contained 4-ASID guest memory with 4 disjoint R/W DTLB table pairs + 1p/32p refill control
+  const createMultiAsidHost = (numPages = 256) => {
+    const ASIDS = 4;
+    const tblBytes = DTLB_BYTES;
+    const genPageOff = 4096n; // 8B gen word at mem0[4096]
+    const tablesStart = 8192n; // 4 * 2 * 262,144 = 2 MiB
+    const asidR = [], asidW = [];
+    let cur = tablesStart;
+    for (let a = 0; a < ASIDS; a++) {
+      asidR.push(cur); cur += tblBytes;
+      asidW.push(cur); cur += tblBytes;
+    }
+    const pfnBase = cur;
+    const perAsidBytes = BigInt(numPages) * PAGE;
+    const totalBytes = Number(pfnBase + BigInt(ASIDS) * perAsidBytes + PAGE);
+    const memPages = Math.ceil(totalBytes / 65536);
+    const memory = new WebAssembly.Memory({ initial: memPages, maximum: memPages, address: "i64" });
+    const SHARED_VA = 0x00007fffef000000n;
+    let activeAsid = 0;
+    let refillBatch = 32;
+    const stats = { readSlices: 0, writeSlices: 0, preflightReads: 0, preflightWrites: 0, refills: 0 };
+    const state = Array.from({ length: ASIDS }, (_, a) => ({
+      base: pfnBase + BigInt(a) * perAsidBytes,
+      pages: Array.from({ length: numPages }, (_, i) => ({
+        off: pfnBase + BigInt(a) * perAsidBytes + BigInt(i) * PAGE,
+        mapped: true,
+        cowRo: false,
+        codeMarked: false,
+      })),
+    }));
+    const fillEntry = (a, idx, wr) => {
+      const dv = new DataView(memory.buffer);
+      const va = SHARED_VA + BigInt(idx) * PAGE;
+      const slot = Number((va >> 12n) & DTLB_MASK);
+      const entOff = Number(wr ? asidW[a] : asidR[a]) + slot * 16;
+      const pg = state[a].pages[idx];
+      if (!pg || !pg.mapped || (wr && pg.cowRo)) {
+        dv.setBigUint64(entOff, INVALID_TAG, true);
+        dv.setBigUint64(entOff + 8, 0n, true);
+        return;
+      }
+      const vpn = va >> 12n;
+      dv.setBigUint64(entOff, (wr && pg.codeMarked) ? (vpn | CODE_FLAG) : vpn, true);
+      dv.setBigUint64(entOff + 8, (pg.off - va) & U64_MASK, true);
+    };
+    const clearTlb = (a) => {
+      const u8 = new Uint8Array(memory.buffer);
+      const dv = new DataView(memory.buffer);
+      for (const base of [asidR[a], asidW[a]]) {
+        u8.fill(0, Number(base), Number(base + tblBytes));
+        for (let s = 0; s < DTLB_ENTRIES; s++) {
+          dv.setBigUint64(Number(base) + s * 16, INVALID_TAG, true);
+        }
+      }
+    };
+    const fillAll = (a) => {
+      for (let i = 0; i < numPages; i++) { fillEntry(a, i, false); fillEntry(a, i, true); }
+    };
+    const refillSpan = (a, startIdx, wr) => {
+      stats.refills++;
+      const end = Math.min(numPages, startIdx + refillBatch);
+      for (let i = startIdx; i < end; i++) {
+        const pg = state[a].pages[i];
+        if (!pg.mapped || (wr && (pg.cowRo || pg.codeMarked))) break;
+        fillEntry(a, i, false);
+        if (!pg.cowRo && !pg.codeMarked) fillEntry(a, i, true);
+      }
+    };
+    const bumpGen = () => {
+      const dv = new DataView(memory.buffer);
+      dv.setBigUint64(Number(genPageOff), dv.getBigUint64(Number(genPageOff), true) + 1n, true);
+    };
+    const pageSlice = (privMem, va, n, outPtr, wr) => {
+      if (wr) stats.writeSlices++; else stats.readSlices++;
+      const a = activeAsid;
+      const pbase = va & ~PAGE_MASK;
+      if (pbase < SHARED_VA || pbase >= SHARED_VA + perAsidBytes) return -1;
+      const idx = Number((pbase - SHARED_VA) >> 12n);
+      const pg = state[a].pages[idx];
+      if (!pg.mapped) return -1;
+      if (wr && pg.cowRo) return -5;
+      if (wr && pg.codeMarked) return -6;
+      refillSpan(a, idx, wr);
+      const poff = va & PAGE_MASK;
+      new DataView(privMem.buffer).setBigUint64(Number(outPtr), pg.off + poff, true);
+      return Math.min(n, Number(PAGE - poff));
+    };
+    const preflight = (va, len, wr) => {
+      if (wr) stats.preflightWrites++; else stats.preflightReads++;
+      if (len <= 0) return 0;
+      const a = activeAsid;
+      const s = va & ~PAGE_MASK, e = (va + BigInt(len) - 1n) & ~PAGE_MASK;
+      for (let p = s; p <= e; p += PAGE) {
+        if (p < SHARED_VA || p >= SHARED_VA + perAsidBytes) return -1;
+        const idx = Number((p - SHARED_VA) >> 12n);
+        const pg = state[a].pages[idx];
+        if (!pg.mapped) return -1;
+        if (wr && pg.cowRo) return -5;
+        if (wr && pg.codeMarked) return -6;
+        refillSpan(a, idx, wr);
+      }
+      return 0;
+    };
+    const makeImports = (getPrivMem) => ({
+      kwfex_guest_mem: { memory },
+      kwfex_guestva_raw: {
+        page_slice_read_span:  (va, n, outPtr) => pageSlice(getPrivMem(), va, n, outPtr, false),
+        page_slice_write_span: (va, n, outPtr) => pageSlice(getPrivMem(), va, n, outPtr, true),
+        preflight_read_span:   (va, n) => preflight(va, n, false),
+        preflight_write_span:  (va, n) => preflight(va, n, true),
+      },
+    });
+    for (let a = 0; a < ASIDS; a++) { clearTlb(a); fillAll(a); }
+    return {
+      memory, SHARED_VA, asidR, asidW, genPageOff, state, stats,
+      setActiveAsid: (a) => { activeAsid = a; },
+      setRefillBatch: (b) => { refillBatch = b; },
+      clearTlb, fillAll, fillEntry, bumpGen,
+      resetStats: () => { stats.readSlices = stats.writeSlices = stats.preflightReads = stats.preflightWrites = stats.refills = 0; },
+      makeImports,
+    };
+  };
+
+  const dMod = dtlbIl2Info || dtlbInfo;
+
+  // R1: Multi-ASID (4 processes sharing identical VA) + fork COW + munmap + mprotect(PROT_EXEC)
+  {
+    const hR = createMultiAsidHost(16);
+    const iR = instantiateWith(dMod, hR);
+    const u8 = new Uint8Array(hR.memory.buffer);
+    const pats = [0x11, 0x22, 0x33, 0x44];
+    for (let a = 0; a < 4; a++) u8.fill(pats[a], Number(hR.state[a].base), Number(hR.state[a].base + 16n * PAGE));
+
+    for (let a = 0; a < 4; a++) {
+      hR.setActiveAsid(a);
+      iR.exports.kwfex_mem1_bind_dtlb_v2(hR.asidR[a], hR.asidW[a], BigInt(hR.memory.buffer.byteLength), BigInt(a + 1));
+      iR.exports.kwfex_mem1_bind_gen_v2(hR.genPageOff, 1, BigInt(a + 1));
+      hR.resetStats();
+      const q = querySpan(iR, hR.SHARED_VA, 16 * 4096, false);
+      assert.equal(q.got, 16 * 4096, `R1 asid ${a + 1} full 16p span`);
+      assert.equal(new Uint8Array(hR.memory.buffer)[Number(q.off)], pats[a], `R1 asid ${a + 1} stale read!`);
+      assert.equal(hR.stats.readSlices + hR.stats.writeSlices + hR.stats.preflightReads + hR.stats.preflightWrites, 0);
+    }
+    const aiAfter4 = readAsidInfo(iR);
+    assert.ok(aiAfter4.asidSwitches >= 4, `R1 expected >=4 asid switches, got ${aiAfter4.asidSwitches}`);
+
+    // Same-ASID steady-state call must NOT bump dirtyEpoch or trigger genInvalidations
+    const ep0 = aiAfter4.dirtyEpoch, inv0 = aiAfter4.genInvalidations;
+    iR.exports.kwfex_mem1_bind_dtlb_v2(hR.asidR[3], hR.asidW[3], BigInt(hR.memory.buffer.byteLength), 4n);
+    iR.exports.kwfex_mem1_bind_gen_v2(hR.genPageOff, 1, 4n);
+    const aiSame = readAsidInfo(iR);
+    assert.equal(aiSame.dirtyEpoch, ep0, "R1 same-ASID bind must NOT churn dirtyEpoch");
+    assert.equal(aiSame.genInvalidations, inv0, "R1 same-ASID bind must NOT trigger invalidation");
+
+    // fork() COW: clear PROT_WRITE on ASID 4 page 2 + bump gen -> write returns -5, 0 bytes mutated
+    const snapCow = new Uint8Array(hR.memory.buffer.slice(Number(hR.state[3].base), Number(hR.state[3].base + 16n * PAGE)));
+    hR.state[3].pages[2].cowRo = true;
+    hR.fillEntry(3, 2, true);
+    hR.bumpGen();
+    assert.equal(iR.exports.kwfex_mem1_preflight_write_span(hR.SHARED_VA, 16n * PAGE), -5, "R1 fork COW expected -5");
+    assert.equal(sha256(new Uint8Array(hR.memory.buffer.slice(Number(hR.state[3].base), Number(hR.state[3].base + 16n * PAGE)))), sha256(snapCow), "R1 COW mutated!");
+    assert.ok(readAsidInfo(iR).genInvalidations >= inv0 + 1, "R1 COW genInvalidations incremented");
+
+    // munmap(): unmap ASID 4 page 5 + bump gen -> read returns -1
+    hR.state[3].pages[5].mapped = false;
+    hR.fillEntry(3, 5, false); hR.fillEntry(3, 5, true);
+    hR.bumpGen();
+    assert.equal(iR.exports.kwfex_mem1_preflight_read_span(hR.SHARED_VA, 16n * PAGE), -1, "R1 munmap expected -1");
+
+    // mprotect(PROT_EXEC): CODE_FLAG on ASID 4 page 0 + bump gen -> immediate -6, 0 write-slice fallback
+    hR.state[3].pages[0].codeMarked = true;
+    hR.fillEntry(3, 0, true);
+    hR.bumpGen();
+    hR.resetStats();
+    const cfRc = iR.exports.kwfex_mem1_preflight_write_span(hR.SHARED_VA, 4096n);
+    assert.equal(cfRc, -6, "R1 mprotect(PROT_EXEC) expected -6");
+    assert.equal(hR.stats.writeSlices + hR.stats.preflightWrites, 0, "R1 CODE_FLAG must not fall back to JS");
+    stageR.r1_multi_asid_gen_v2 = {
+      asids: 4, asidSwitches: aiAfter4.asidSwitches, sameAsidChurn: 0,
+      forkCowRc: -5, munmapRc: -1, mprotectExecRc: -6, mutatedBytes: 0,
+    };
+    stageRChecks++; pass();
+  }
+
+  // R2: 64-page (256 KiB) span coalescing + 1-page vs 32-page cold batch refill contract (256 pages = 1 MiB)
+  {
+    const NP = 256;
+    const hC = createMultiAsidHost(NP);
+    const iC = instantiateWith(dMod, hC);
+    hC.setActiveAsid(0);
+    iC.exports.kwfex_mem1_bind_dtlb_v2(hC.asidR[0], hC.asidW[0], BigInt(hC.memory.buffer.byteLength), 1n);
+
+    // 1. Warm full 64-page coalesced query in 1 call (262,144 B = 64 pages, 63 coalesced)
+    iC.exports.kwfex_mem1_dtlb_reset_stats();
+    hC.resetStats();
+    const q64 = querySpan(iC, hC.SHARED_VA, 262144, true);
+    assert.equal(q64.got, 262144, "R2 expected 64-page (262,144 B) coalesced span");
+    const st64 = readDtlbStats(iC);
+    assert.equal(st64.coalescedPages, 63, "R2 expected coalescedPages=63");
+    assert.equal(hC.stats.readSlices + hC.stats.writeSlices + hC.stats.preflightReads + hC.stats.preflightWrites, 0);
+
+    // 2. Stop boundaries: CODE_FLAG at page 17, non-contig PFN at page 9, INVALID_TAG at page 33
+    hC.state[0].pages[17].codeMarked = true; hC.fillEntry(0, 17, true);
+    assert.equal(querySpan(iC, hC.SHARED_VA, 262144, true).got, 17 * 4096, "R2 stop before CODE_FLAG@17");
+    hC.state[0].pages[17].codeMarked = false; hC.fillEntry(0, 17, true);
+
+    const origOff9 = hC.state[0].pages[9].off;
+    hC.state[0].pages[9].off = hC.state[0].pages[200].off; hC.fillEntry(0, 9, true);
+    assert.equal(querySpan(iC, hC.SHARED_VA, 262144, true).got, 9 * 4096, "R2 stop before non-contig PFN@9");
+    hC.state[0].pages[9].off = origOff9; hC.fillEntry(0, 9, true);
+
+    hC.state[0].pages[33].mapped = false; hC.fillEntry(0, 33, true);
+    assert.equal(querySpan(iC, hC.SHARED_VA, 262144, true).got, 33 * 4096, "R2 stop before INVALID_TAG@33");
+    hC.state[0].pages[33].mapped = true; hC.fillEntry(0, 33, true);
+
+    // 3. Cold 256-page (1 MiB) refill crossing count: 1p vs 32p batch
+    const runColdSweep = () => {
+      let off = 0n;
+      const end = BigInt(NP) * PAGE;
+      while (off < end) {
+        const q = querySpan(iC, hC.SHARED_VA + off, Math.min(262144, Number(end - off)), true);
+        if (q.got > 0) {
+          off += BigInt(q.got);
+        } else {
+          // Host fallback via preflight_write_span triggers refill
+          const rc = iC.exports.kwfex_mem1_preflight_write_span(hC.SHARED_VA + off, 4096n);
+          assert.equal(rc, 0, "R2 cold sweep refill rc");
+          off += PAGE;
+        }
+      }
+    };
+    hC.clearTlb(0); hC.setRefillBatch(1); hC.resetStats();
+    runColdSweep();
+    const singleRefills = hC.stats.refills;
+    hC.clearTlb(0); hC.setRefillBatch(32); hC.resetStats();
+    runColdSweep();
+    const batchRefills = hC.stats.refills;
+    assert.ok(batchRefills <= Math.ceil(NP / 32), `R2 expected <=${Math.ceil(NP / 32)} refills, got ${batchRefills}`);
+    assert.ok(singleRefills / batchRefills >= 8, `R2 expected >=8x refill reduction, got ${singleRefills}/${batchRefills}`);
+
+    // Honest 5-trial [min..max] cold refill benchmark (minTrialMs >= 2.0 ms, v8_mock_tlb_only)
+    const iters = 30;
+    const sStats = measure5Trials(() => {
+      hC.clearTlb(0); hC.setRefillBatch(1);
+      iC.exports.kwfex_mem1_cache_reset();
+      runColdSweep();
+    }, 2, 5, iters);
+    const bStats = measure5Trials(() => {
+      hC.clearTlb(0); hC.setRefillBatch(32);
+      iC.exports.kwfex_mem1_cache_reset();
+      runColdSweep();
+    }, 2, 5, iters);
+    const speedup = Number((sStats.medianMs / bStats.medianMs).toFixed(3));
+    const verdict = bStats.maxMs < sStats.minMs ? "BATCH_REFILL_FASTER" : sStats.maxMs < bStats.minMs ? "SINGLE_FASTER" : "INCONCLUSIVE";
+    stageR.r2_cold_refill_256p = {
+      pages: NP, coalesceMaxPages: 64, singleRefills, batchRefills,
+      refillReduction: Number((singleRefills / batchRefills).toFixed(1)),
+      iters, singleMs: sStats.medianMs, singleMin: sStats.minMs, singleMax: sStats.maxMs,
+      batchMs: bStats.medianMs, batchMin: bStats.minMs, batchMax: bStats.maxMs,
+      speedup, verdict,
+    };
+    stageRChecks++; pass();
+
+    // R3: Steady-state same-ASID gen_mode=0 vs gen_mode=1 overhead check (0/0/0/0 JS calls, minTrialMs >= 2.0 ms)
+    hC.fillAll(0); hC.resetStats();
+    const warmSweep = () => {
+      for (let p = 0; p < NP; p += 64) {
+        const q = querySpan(iC, hC.SHARED_VA + BigInt(p) * PAGE, 262144, true);
+        if (q.got !== 262144) throw new Error(`R3 warm miss got=${q.got}`);
+      }
+    };
+    const r3Iters = 6000;
+    iC.exports.kwfex_mem1_bind_gen_v2(0n, 0, 1n);
+    const g0Stats = measure5Trials(warmSweep, 2, 5, r3Iters);
+    iC.exports.kwfex_mem1_bind_gen_v2(hC.genPageOff, 1, 1n);
+    const g1Stats = measure5Trials(warmSweep, 2, 5, r3Iters);
+    assert.equal(hC.stats.readSlices + hC.stats.writeSlices + hC.stats.preflightReads + hC.stats.preflightWrites, 0);
+    assert.equal(readAsidInfo(iC).genInvalidations, 0, "R3 steady-state genInvalidations must be 0");
+    const r3Verdict = g1Stats.maxMs < g0Stats.minMs ? "GEN_ON_FASTER" : g0Stats.maxMs < g1Stats.minMs ? "GEN_OFF_FASTER" : "OVERHEAD_TIE";
+    stageR.r3_asid_gen_overhead = {
+      iters: r3Iters, totalJsCalls: 0, genInvalidations: 0,
+      genOffMs: g0Stats.medianMs, genOffMin: g0Stats.minMs, genOffMax: g0Stats.maxMs,
+      genOnMs: g1Stats.medianMs, genOnMin: g1Stats.minMs, genOnMax: g1Stats.maxMs,
+      verdict: r3Verdict,
+    };
+    stageRChecks++; pass();
+  }
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -2623,6 +2934,7 @@ const report = {
   stageOChecks,
   stagePChecks,
   stageQChecks,
+  stageRChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -2642,6 +2954,7 @@ const report = {
   stageO,
   stageP,
   stageQ,
+  stageR,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -2649,7 +2962,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +

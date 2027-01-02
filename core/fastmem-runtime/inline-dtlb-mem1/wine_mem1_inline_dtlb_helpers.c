@@ -77,7 +77,7 @@ static uint64_t g_dst_bound_start = 0u, g_dst_bound_end = 0u;
 static uint64_t g_src_bound_start = 0u, g_src_bound_end = 0u;
 
 /* Live direct-DTLB binding state (lives in mem1, completely isolated from mem0). */
-static kwfex_mem1_dtlb_state_v1 g_dtlb = { 0u, 0u, 0u, { 0u, 0u, 0u, 0u, 0u }, 0u, 0u, 0u, 0u, 0u };
+static kwfex_mem1_dtlb_state_v1 g_dtlb = { 0u, 0u, 0u, { 0u, 0u, 0u, 0u, 0u }, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
 
 static inline uint32_t vpn_set_idx(uint64_t va) {
   return (uint32_t)(va >> VPN_SHIFT) & (CACHE_SETS - 1u);
@@ -125,6 +125,7 @@ static inline void populate_span(
 static inline void epoch_bump(void) {
   g_dst_bound_start = g_dst_bound_end = 0u;
   g_src_bound_start = g_src_bound_end = 0u;
+  g_dtlb.dirty_epoch++;
   g_mem1_epoch++;
   if (g_mem1_epoch == 0u) {
     for (uint32_t i = 0; i < CACHE_SETS; ++i) {
@@ -198,6 +199,89 @@ void kwfex_mem1_bind_gen(uint64_t gen_off, uint32_t mode) {
 __attribute__((visibility("default")))
 uint64_t kwfex_mem1_dtlb_get_gen_invalidations(void) {
   return g_dtlb.gen_invalidations;
+}
+
+/* Stage R: ASID-aware bind_dtlb_v2 — preserves warm MRU/cache on steady-state same-ASID calls! */
+__attribute__((visibility("default")))
+void kwfex_mem1_bind_dtlb_v2(
+    uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes, uint64_t asid_id) {
+  uint64_t prev_r = g_dtlb.tlb_r_base;
+  uint64_t prev_w = g_dtlb.tlb_w_base;
+  uint64_t prev_b = g_dtlb.guest_mem_bytes;
+  uint64_t prev_a = g_dtlb.asid_id;
+  kwfex_mem1_dtlb_bind(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes);
+  if (g_dtlb.tlb_r_base != prev_r || g_dtlb.tlb_w_base != prev_w ||
+      g_dtlb.guest_mem_bytes != prev_b || asid_id != prev_a) {
+    if (asid_id != prev_a) {
+      g_dtlb.asid_id = asid_id;
+      g_dtlb.asid_switches++;
+    }
+    epoch_bump();
+  }
+}
+
+/* Stage R: ASID-aware bind_gen_v2 — zero epoch churn when (gen_off, mode, asid_id) unchanged! */
+__attribute__((visibility("default")))
+void kwfex_mem1_bind_gen_v2(uint64_t gen_off, uint32_t mode, uint64_t asid_id) {
+  uint64_t prev_a = g_dtlb.asid_id;
+  int asid_changed = (asid_id != prev_a);
+  if (asid_changed) {
+    g_dtlb.asid_id = asid_id;
+    g_dtlb.asid_switches++;
+  }
+  if (!asid_changed && mode == g_dtlb.gen_mode && gen_off == g_dtlb.gen_off) {
+    maybe_sync_gen();
+    return;
+  }
+  if (mode == 0u || gen_off == 0u || (gen_off & UINT64_C(7)) != 0u) {
+    g_dtlb.gen_mode = 0u;
+    g_dtlb.gen_off = 0u;
+    g_dtlb.last_gen = 0u;
+    epoch_bump();
+    return;
+  }
+  if (mode == 1u) {
+    if (g_dtlb.guest_mem_bytes < 8u || gen_off > g_dtlb.guest_mem_bytes - 8u) {
+      g_dtlb.gen_mode = 0u;
+      g_dtlb.gen_off = 0u;
+      if (asid_changed) epoch_bump();
+      return;
+    }
+    g_dtlb.gen_mode = 1u;
+    g_dtlb.gen_off = gen_off;
+    g_dtlb.last_gen = m1_load_u64(gen_off);
+  } else if (mode == 2u) {
+    g_dtlb.gen_mode = 2u;
+    g_dtlb.gen_off = gen_off;
+    g_dtlb.last_gen = *(const uint64_t *)(uintptr_t)gen_off;
+  } else {
+    g_dtlb.gen_mode = 0u;
+    g_dtlb.gen_off = 0u;
+    if (asid_changed) epoch_bump();
+    return;
+  }
+  epoch_bump();
+}
+
+__attribute__((visibility("default")))
+void kwfex_mem1_dtlb_get_asid_info(uint32_t out_ptr) {
+  if (!out_ptr) return;
+  uint64_t *dst = (uint64_t *)(uintptr_t)out_ptr;
+  dst[0] = g_dtlb.asid_id;
+  dst[1] = g_dtlb.asid_switches;
+  dst[2] = g_dtlb.gen_invalidations;
+  dst[3] = g_dtlb.dirty_epoch;
+}
+
+/* Stage R: Reusable direct 64-page (256 KiB) coalesced span query for #122/#123/#128. */
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_dtlb_query_span(uint64_t va, int32_t req_bytes, int32_t is_write, uint32_t out_off_ptr) {
+  if (!out_off_ptr || req_bytes <= 0) return 0;
+  maybe_sync_gen();
+  uint64_t raw_off = 0u;
+  int32_t got = kwfex_mem1_dtlb_lookup_span_direct(&g_dtlb, va, req_bytes, is_write ? 1 : 0, &raw_off);
+  if (got > 0) *(uint64_t *)(uintptr_t)out_off_ptr = raw_off;
+  return got;
 }
 
 __attribute__((visibility("default")))

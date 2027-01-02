@@ -42,6 +42,8 @@ typedef struct kwfex_mem1_dtlb_stats_v1 {
   uint64_t unbound_calls;   /* +32: lookups while tlb_base == 0 -> host fallback */
 } kwfex_mem1_dtlb_stats_v1;
 
+#define KWFEX_MEM1_DTLB_MAX_COALESCE_PAGES 64u
+
 typedef struct kwfex_mem1_dtlb_state_v1 {
   uint64_t tlb_r_base;        /* 0 = disabled (fallback to host) */
   uint64_t tlb_w_base;        /* 0 = disabled (fallback to host) */
@@ -53,6 +55,10 @@ typedef struct kwfex_mem1_dtlb_state_v1 {
   uint64_t gen_invalidations; /* count of O(1) invalidations triggered */
   uint32_t gen_mode;          /* 0 = disabled, 1 = mem0, 2 = mem1 */
   uint32_t gen_pad;
+  /* Stage R multi-ASID / multi-thread dirty-epoch safety (append-only ABI) */
+  uint64_t asid_id;           /* monotonic process/address-space id (0 = unspecified) */
+  uint64_t asid_switches;     /* count of ASID transitions triggering epoch_bump */
+  uint64_t dirty_epoch;       /* monotonic host-observable dirty/invalidation epoch */
 } kwfex_mem1_dtlb_state_v1;
 
 static inline uint64_t kwfex_mem1_dtlb_validate_base(uint64_t base, uint64_t guest_mem_bytes) {
@@ -154,7 +160,10 @@ static inline int32_t kwfex_mem1_dtlb_lookup_span(
   /* Coalesce consecutive contiguous PFNs strictly inside [va, va + max_len). */
   uint64_t cur_page_base = page_base;
   uint64_t exp_host_page = host_page;
-  while (got < max_len) {
+  uint64_t next_vpn = vpn;
+  uint64_t slot_idx = vpn & (uint64_t)KWFEX_TLB_INDEX_MASK;
+  uint32_t pages_merged = 1u;
+  while (got < max_len && pages_merged < KWFEX_MEM1_DTLB_MAX_COALESCE_PAGES) {
     if (cur_page_base > UINT64_MAX - (uint64_t)KWFEX_TLB_PAGE_SIZE) break;
     if (exp_host_page > UINT64_MAX - (uint64_t)KWFEX_TLB_PAGE_SIZE) break;
     uint64_t next_page_base = cur_page_base + (uint64_t)KWFEX_TLB_PAGE_SIZE;
@@ -162,8 +171,9 @@ static inline int32_t kwfex_mem1_dtlb_lookup_span(
     if (next_exp_host > mem_bytes || (mem_bytes - next_exp_host) < (uint64_t)KWFEX_TLB_PAGE_SIZE) {
       break;
     }
-    uint64_t next_vpn   = next_page_base >> KWFEX_TLB_PAGE_SHIFT;
-    uint64_t next_entry = tlb_base + ((next_vpn & (uint64_t)KWFEX_TLB_INDEX_MASK) << 4u);
+    next_vpn++;
+    slot_idx = (slot_idx + 1u) & (uint64_t)KWFEX_TLB_INDEX_MASK;
+    uint64_t next_entry = tlb_base + (slot_idx << 4u);
     uint64_t next_tag   = mem0_load_u64(next_entry);
     /* Strict equality excludes INVALID_TAG, wrong VPN, AND vpn | CODE_FLAG! */
     if (next_tag != next_vpn) break;
@@ -175,6 +185,7 @@ static inline int32_t kwfex_mem1_dtlb_lookup_span(
     got += (uint32_t)KWFEX_TLB_PAGE_SIZE;
     cur_page_base = next_page_base;
     exp_host_page = next_exp_host;
+    pages_merged++;
   }
 
   return (int32_t)(got < max_len ? got : max_len);
@@ -297,14 +308,18 @@ static inline int32_t kwfex_mem1_dtlb_lookup_span_direct(
 
   uint64_t cur_page_base = page_base;
   uint64_t exp_host_page = host_page;
-  while (got < max_len) {
+  uint64_t next_vpn = vpn;
+  uint64_t slot_idx = vpn & (uint64_t)KWFEX_TLB_INDEX_MASK;
+  uint32_t pages_merged = 1u;
+  while (got < max_len && pages_merged < KWFEX_MEM1_DTLB_MAX_COALESCE_PAGES) {
     if (cur_page_base > UINT64_MAX - (uint64_t)KWFEX_TLB_PAGE_SIZE) break;
     if (exp_host_page > UINT64_MAX - (uint64_t)KWFEX_TLB_PAGE_SIZE) break;
     uint64_t next_page_base = cur_page_base + (uint64_t)KWFEX_TLB_PAGE_SIZE;
     uint64_t next_exp_host  = exp_host_page + (uint64_t)KWFEX_TLB_PAGE_SIZE;
     if (next_exp_host > mem_bytes || (mem_bytes - next_exp_host) < (uint64_t)KWFEX_TLB_PAGE_SIZE) break;
-    uint64_t next_vpn   = next_page_base >> KWFEX_TLB_PAGE_SHIFT;
-    uint64_t next_entry = tlb_base + ((next_vpn & (uint64_t)KWFEX_TLB_INDEX_MASK) << 4u);
+    next_vpn++;
+    slot_idx = (slot_idx + 1u) & (uint64_t)KWFEX_TLB_INDEX_MASK;
+    uint64_t next_entry = tlb_base + (slot_idx << 4u);
     uint64_t next_tag   = KWFEX_MEM1_DTLB_LOAD_U64_DIRECT(next_entry);
     if (next_tag != next_vpn) break;
     uint64_t next_add   = KWFEX_MEM1_DTLB_LOAD_U64_DIRECT(next_entry + 8u);
@@ -313,6 +328,7 @@ static inline int32_t kwfex_mem1_dtlb_lookup_span_direct(
     got += (uint32_t)KWFEX_TLB_PAGE_SIZE;
     cur_page_base = next_page_base;
     exp_host_page = next_exp_host;
+    pages_merged++;
   }
   return (int32_t)(got < max_len ? got : max_len);
 }
