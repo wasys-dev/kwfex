@@ -642,7 +642,7 @@ int main(void) {
   GRADIENT_RECT g_r = { 0, 1 };
   /* 14a. Non-zero dib.rect (17,23): all 7 hooks bypass cleanly. */
   pdev.dib.rect.left = 17; pdev.dib.rect.top = 23;
-  pdev.dib.rect.right = 64; pdev.dib.rect.bottom = 64;
+  pdev.dib.rect.right = pdev.dib.width; pdev.dib.rect.bottom = pdev.dib.height;
   assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 20, 20) == 1);
   assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 4, 4, 20, 20) == 1);
   assert(kwfex_kdf2_w32_hook_ellipse(&pdev.dev, 4, 4, 20, 20) == 1);
