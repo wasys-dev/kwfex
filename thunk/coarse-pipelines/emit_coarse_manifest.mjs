@@ -16,6 +16,7 @@ const outPath = opt("--out");
 const ktxPath = opt("--ktx-w64");
 const ktxMem1Path = opt("--ktx-mem1-w64");
 const kadPath = opt("--kad-w64");
+const kadMem1Path = opt("--kad-mem1-w64");
 const kbtPath = opt("--kbt-w64");
 const kbtMem1Path = opt("--kbt-mem1-w64");
 assert.ok(outPath && ktxPath && kadPath && kbtPath, "missing required args");
@@ -62,6 +63,14 @@ if (ktxMem1Path) {
     ktxMem1Path,
     "KTX1_MEM1",
     "Zero-copy multi-memory kwfex_guest_mem.memory FreeType 2.13.3 text-run + KTB1 batch (FTL)",
+    { multiMemory: true, guestMemImport: "kwfex_guest_mem.memory" },
+  ));
+}
+if (kadMem1Path) {
+  modules.push(inspectModule(
+    kadMem1Path,
+    "KAD1_MEM1",
+    "Zero-copy multi-memory kwfex_guest_mem.memory libpng 1.6.44 + zlib 1.3.1 (KAB1 + KAZ1)",
     { multiMemory: true, guestMemImport: "kwfex_guest_mem.memory" },
   ));
 }

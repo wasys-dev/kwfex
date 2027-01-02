@@ -26,6 +26,7 @@ const ktxOracleBgraPath = opt("--ktx-oracle-bgra");
 const ktxOracleLcdPath = opt("--ktx-oracle-lcd-bgra");
 const ktxOracleMetaPath = opt("--ktx-oracle-meta");
 const kadWasmPath = opt("--kad-w64");
+const kadMem1WasmPath = opt("--kad-mem1-w64");
 const kadPngPath = opt("--kad-png");
 const kadZlibPath = opt("--kad-zlib");
 const kadOracleOvPath = opt("--kad-oracle-ov");
@@ -916,6 +917,174 @@ ok(sha256(kadHost.readBytes(KZ_DST, expZlibOut.length)) === expZlibSha, "KAZ1 zl
 console.log(`PASS [KAD1_ZLIB_UNCOMPRESS] in=${zlibBytes.length}B out=${expZlibOut.length}B crc32=0x${expZlibCrc.toString(16)} sha=${expZlibSha.slice(0, 12)} cow_ro=-5 code_flag=-6 liveLinuxIntegration=false`);
 
 /* ============================================================================
+ * 2b. KAD1-MEM1 — Zero-Copy Multi-Memory `kwfex_guest_mem.memory` (libpng+zlib)
+ * ============================================================================ */
+let kadMem1Report = null;
+if (kadMem1WasmPath) {
+  const amMod = new WebAssembly.Module(readFileSync(kadMem1WasmPath));
+  const amImps = WebAssembly.Module.imports(amMod);
+  ok(amImps.length === 5, `KAD1_MEM1 exact 5 imports (got ${amImps.length})`);
+  const amMemImp = amImps.find((i) => i.kind === "memory");
+  ok(amMemImp && amMemImp.module === "kwfex_guest_mem" && amMemImp.name === "memory",
+    "KAD1_MEM1 imports kwfex_guest_mem.memory");
+  for (const i of amImps) {
+    ok(i.module === "kwfex_guest_mem" || i.module === "kwfex_guestva_raw",
+      `KAD1_MEM1 forbidden import ${i.module}.${i.name}`);
+  }
+
+  const amGuestMem = new WebAssembly.Memory({ address: "i64", initial: 128n }); /* 8 MiB */
+  const amHost = new MockHost64(8 * 1024 * 1024);
+  amHost.back = new Uint8Array(amGuestMem.buffer);
+  const amBase = amHost.imports();
+  const amInst = new WebAssembly.Instance(amMod, {
+    kwfex_guest_mem: { memory: amGuestMem },
+    kwfex_guestva_raw: amBase.kwfex_guestva_raw,
+  });
+  amHost.inst = amInst;
+  const am = amInst.exports;
+  ok(am.memory !== amGuestMem, "KAD1_MEM1 private memory distinct from guest RAM");
+  ok(am.kad1_ptr_size() === 8 && am.kad1_long_size() === 8, "KAD1_MEM1 wasm64 LP64 ptr=8 long=8");
+
+  amHost.mapRange(KA_REQ, 4096);
+  amHost.mapRange(KA_SRC, Math.max(pngBytes.length, zlibBytes.length));
+  amHost.mapRange(KA_DIB, K_DIB_BYTES);
+  amHost.writeBytes(KA_SRC, pngBytes);
+  amHost.writeBytes(KA_DIB, kadBg);
+  amHost.writeBytes(KA_REQ, buildKadReq({ flags: 0, srcVa: KA_SRC, srcLen: pngBytes.length }));
+
+  /* Fault isolation: COW_RO=-5, CODE_PAGE=-6, UNMAPPED=-1, OVERLAP=-7 */
+  amHost.roPages.add(kMidPage);
+  amHost.resetCounters();
+  ok(am.kad1_decode_asset_to_dib(KA_REQ) === -5 && amHost.writeSlices === 0 &&
+     Buffer.from(amHost.readBytes(KA_DIB, K_DIB_BYTES)).equals(kadBg),
+    "KAD1_MEM1 COW-RO -5 zero mutation");
+  amHost.roPages.delete(kMidPage);
+
+  amHost.codePages.add(kMidPage);
+  amHost.resetCounters();
+  ok(am.kad1_decode_asset_to_dib(KA_REQ) === -6 && amHost.writeSlices === 0,
+    "KAD1_MEM1 CODE_PAGE -6 zero writes");
+  amHost.codePages.delete(kMidPage);
+
+  const amSavedOff = amHost.pages.get(kLastPage);
+  amHost.unmapPage(kLastPage);
+  ok(am.kad1_decode_asset_to_dib(KA_REQ) === -1, "KAD1_MEM1 UNMAPPED -1");
+  amHost.pages.set(kLastPage, amSavedOff);
+
+  amHost.writeBytes(KA_REQ, buildKadReq({ flags: 0, srcVa: KA_DIB + 64n, srcLen: 128 }));
+  ok(am.kad1_decode_asset_to_dib(KA_REQ) === -7, "KAD1_MEM1 OVERLAP -7");
+
+  /* PNG overwrite & alpha-blend exact SHA-256 parity */
+  amHost.writeBytes(KA_DIB, kadBg);
+  amHost.writeBytes(KA_REQ, buildKadReq({ flags: 0, srcVa: KA_SRC, srcLen: pngBytes.length }));
+  const amPngSamples = [];
+  for (let r = 0; r < 11; r++) {
+    amHost.resetCounters();
+    const t0 = performance.now();
+    ok(am.kad1_decode_asset_to_dib(KA_REQ) === 0, "KAD1_MEM1 PNG overwrite ok");
+    amPngSamples.push(performance.now() - t0);
+  }
+  const amPngMs = median(amPngSamples);
+  const amPngSlices = { read: amHost.readSlices, write: amHost.writeSlices };
+  ok(sha256(amHost.readBytes(KA_DIB, K_DIB_BYTES)) === kadOvSha, "KAD1_MEM1 PNG overwrite SHA-256 exact");
+
+  amHost.writeBytes(KA_DIB, kadBg);
+  amHost.writeBytes(KA_REQ, buildKadReq({ flags: 1, srcVa: KA_SRC, srcLen: pngBytes.length }));
+  ok(am.kad1_decode_asset_to_dib(KA_REQ) === 0, "KAD1_MEM1 PNG blend ok");
+  ok(sha256(amHost.readBytes(KA_DIB, K_DIB_BYTES)) === kadBlSha, "KAD1_MEM1 PNG blend SHA-256 exact");
+
+  /* KAB1 16-PNG batch + atomic COW_RO=-5 on asset #3 */
+  amHost.mapRange(KB_BATCH_REQ, 4096);
+  amHost.mapRange(KB_BATCH_ST, 4096);
+  amHost.mapRange(KB_BATCH_ITM, N_BATCH * 80);
+  amHost.mapRange(KB_BATCH_DIB, N_BATCH * K_DIB_BYTES);
+  amHost.writeBytes(KB_BATCH_ITM, batchItemsBuf);
+  amHost.writeBytes(KB_BATCH_REQ, batchReqBuf);
+  for (let i = 0; i < N_BATCH; i++) amHost.writeBytes(KB_BATCH_DIB + BigInt(i * K_DIB_BYTES), kadBg);
+  amHost.roPages.add(asset3Page);
+  ok(am.kad1_decode_batch_v1(KB_BATCH_REQ, KB_BATCH_ST) === -5, "KAD1_MEM1 KAB1 COW-RO asset #3 -> -5");
+  for (let i = 0; i < 4; i++) {
+    ok(Buffer.from(amHost.readBytes(KB_BATCH_DIB + BigInt(i * K_DIB_BYTES), K_DIB_BYTES)).equals(kadBg),
+      `KAD1_MEM1 KAB1 COW-RO asset #${i} zero bytes mutated`);
+  }
+  amHost.roPages.delete(asset3Page);
+  const amBatchSamples = [];
+  for (let r = 0; r < 5; r++) {
+    const t0 = performance.now();
+    ok(am.kad1_decode_batch_v1(KB_BATCH_REQ, KB_BATCH_ST) === 0, "KAD1_MEM1 KAB1 16-PNG batch ok");
+    amBatchSamples.push(performance.now() - t0);
+  }
+  const amBatchMs = median(amBatchSamples);
+  for (let i = 0; i < N_BATCH; i++) {
+    ok(sha256(amHost.readBytes(KB_BATCH_DIB + BigInt(i * K_DIB_BYTES), K_DIB_BYTES)) === kadOvSha,
+      `KAD1_MEM1 KAB1 asset #${i} SHA-256 exact`);
+  }
+
+  /* KAZ1 raw zlib inflate + CRC-32 + COW_RO=-5 */
+  amHost.mapRange(KZ_REQ, 4096);
+  amHost.mapRange(KZ_DST, expZlibOut.length);
+  amHost.writeBytes(KA_SRC, zlibBytes);
+  amHost.writeBytes(KZ_DST, kzZero);
+  amHost.writeBytes(KZ_REQ, kzReq);
+  amHost.roPages.add(kzMidPage);
+  ok(am.kad1_zlib_uncompress_v1(KZ_REQ) === -5 &&
+     Buffer.from(amHost.readBytes(KZ_DST, expZlibOut.length)).equals(kzZero),
+    "KAD1_MEM1 KAZ1 COW-RO -5 zero mutation");
+  amHost.roPages.delete(kzMidPage);
+  ok(am.kad1_zlib_uncompress_v1(KZ_REQ) === 0, "KAD1_MEM1 KAZ1 ok");
+  const amKzMeta = Buffer.from(amHost.readBytes(KZ_REQ + 32n, 12));
+  ok(amKzMeta.readUInt32LE(0) === expZlibOut.length &&
+     amKzMeta.readUInt32LE(4) === expZlibCrc &&
+     amKzMeta.readInt32LE(8) === 0 &&
+     sha256(amHost.readBytes(KZ_DST, expZlibOut.length)) === expZlibSha,
+    "KAD1_MEM1 KAZ1 out_len/CRC-32/SHA-256 exact");
+
+  /* Fragmented 4 KiB PFN stress test on PNG overwrite + alpha-blend */
+  const afMem = new WebAssembly.Memory({ address: "i64", initial: 128n });
+  const afHost = new MockHost64(8 * 1024 * 1024);
+  afHost.back = new Uint8Array(afMem.buffer);
+  const afBase = afHost.imports();
+  const afInst = new WebAssembly.Instance(amMod, {
+    kwfex_guest_mem: { memory: afMem },
+    kwfex_guestva_raw: afBase.kwfex_guestva_raw,
+  });
+  afHost.inst = afInst;
+  afHost.mapRange(KA_REQ, 4096);
+  afHost.mapRange(KA_SRC, pngBytes.length);
+  const nKadPages = Math.ceil(K_DIB_BYTES / 4096);
+  for (let p = nKadPages - 1; p >= 0; p--) afHost.mapRange(KA_DIB + BigInt(p * 4096), 4096);
+  afHost.writeBytes(KA_SRC, pngBytes);
+  afHost.writeBytes(KA_DIB, kadBg);
+  afHost.writeBytes(KA_REQ, buildKadReq({ flags: 0, srcVa: KA_SRC, srcLen: pngBytes.length }));
+  ok(afInst.exports.kad1_decode_asset_to_dib(KA_REQ) === 0 &&
+     sha256(afHost.readBytes(KA_DIB, K_DIB_BYTES)) === kadOvSha,
+    "KAD1_MEM1 frag4k PNG overwrite exact");
+  afHost.writeBytes(KA_DIB, kadBg);
+  afHost.writeBytes(KA_REQ, buildKadReq({ flags: 1, srcVa: KA_SRC, srcLen: pngBytes.length }));
+  ok(afInst.exports.kad1_decode_asset_to_dib(KA_REQ) === 0 &&
+     sha256(afHost.readBytes(KA_DIB, K_DIB_BYTES)) === kadBlSha,
+    "KAD1_MEM1 frag4k PNG blend exact");
+
+  const amBatchSpeedupX = kadBatchMs / Math.max(0.001, amBatchMs);
+  kadMem1Report = {
+    imports: amImps.length,
+    guestMemImport: "kwfex_guest_mem.memory",
+    copyB2pCalls: 0,
+    copyP2bCalls: 0,
+    pngMs: Number(amPngMs.toFixed(3)),
+    mem0PngMs: Number(pngMs.toFixed(3)),
+    batch16Ms: Number(amBatchMs.toFixed(3)),
+    mem0Batch16Ms: Number(kadBatchMs.toFixed(3)),
+    batch16SpeedupVsMem0X: Number(amBatchSpeedupX.toFixed(2)),
+    pngSlices: amPngSlices,
+    sharedAllocs: am.kad1_shared_allocs(),
+    sharedFrees: am.kad1_shared_frees(),
+    fragmented4kPfnParity: "exact",
+  };
+  console.log(`PASS [KAD1_MEM1_ZERO_COPY] imports=5 copy_b2p=0 copy_p2b=0 png_mem0_ms=${pngMs.toFixed(3)} png_mem1_ms=${amPngMs.toFixed(3)} batch16_mem0_ms=${kadBatchMs.toFixed(3)} batch16_mem1_ms=${amBatchMs.toFixed(3)} mem1_vs_mem0=${amBatchSpeedupX.toFixed(2)}x slices=${amPngSlices.read}r/${amPngSlices.write}w shared_allocs=${am.kad1_shared_allocs()} shared_frees=${am.kad1_shared_frees()} frag4k=exact kaz1=exact cow_ro=-5 code_flag=-6 unmapped=-1 overlap=-7 liveLinuxIntegration=false`);
+}
+
+/* ============================================================================
  * 3. KBT1 — Whole-Frame 2D Sprite/Tilemap Display-List Batch (SIMD128)
  * ============================================================================ */
 const kbtMod = new WebAssembly.Module(readFileSync(kbtWasmPath));
@@ -1618,6 +1787,7 @@ const report = {
   },
   ...(kbtMem1Report ? { kbt1Mem1: kbtMem1Report } : {}),
   ...(ktxMem1Report ? { ktx1Mem1: ktxMem1Report } : {}),
+  ...(kadMem1Report ? { kad1Mem1: kadMem1Report } : {}),
   abi10DispatcherTelemetry: tel,
 };
 if (reportOut) {
@@ -1637,6 +1807,7 @@ if (summaryMdOut) {
     `| \`KBT1\` SIMD128 | 64-cmd 512×256 frame (scalar ${kbtScalarMs.toFixed(3)} ms, **${kbtSimdSpeedup.toFixed(2)}×** SIMD) | ${cmdCount} → 1 | ${kbtFineMs.toFixed(3)} / ${kbtCoarseMs.toFixed(3)} | ${kbtModeledFineMs.toFixed(3)} → ${kbtModeledCoarseMs.toFixed(3)} (**${kbtModeledSpeedup.toFixed(1)}×**) | \`${kbtOracleSha.slice(0, 12)}\` | 6 (\`env=0\`) |`,
     ...(kbtMem1Report ? [`| \`KBT1_MEM1\` Zero-Copy | 64-cmd BGRA frame (\`copy_b2p/p2b=0\`, frag4K exact, **${kbtMem1Report.speedupVsMem0X.toFixed(2)}×** vs mem0) | ${cmdCount} → 1 | ${kbtMem1Report.mem0Bgra64Ms.toFixed(3)} (mem0) / ${kbtMem1Report.bgra64Ms.toFixed(3)} (mem1) | — | \`${pm64SimdSha.slice(0, 12)}\` | 5 (\`mem1\`, \`env=0\`) |`] : []),
     ...(ktxMem1Report ? [`| \`KTX1_MEM1\` Zero-Copy | 64-char Gray/LCD + KTB1 20-line (\`copy_b2p/p2b=0\`, frag4K exact, **${ktxMem1Report.graySpeedupVsMem0X.toFixed(2)}×** vs mem0) | ${n64} → 1 | ${ktxMem1Report.mem0GrayWarmMs.toFixed(3)} (mem0) / ${ktxMem1Report.grayWarmMs.toFixed(3)} (mem1) | — | \`${ktxOracleSha.slice(0, 12)}\` / \`${ktxOracleLcdSha.slice(0, 12)}\` | 5 (\`mem1\`, \`env=0\`) |`] : []),
+    ...(kadMem1Report ? [`| \`KAD1_MEM1\` Zero-Copy | 16× PNG + blend + KAZ1 (\`copy_b2p/p2b=0\`, frag4K exact, **${kadMem1Report.batch16SpeedupVsMem0X.toFixed(2)}×** vs mem0) | ${N_BATCH} → 1 | ${kadMem1Report.mem0Batch16Ms.toFixed(3)} (mem0) / ${kadMem1Report.batch16Ms.toFixed(3)} (mem1) | — | \`${kadOvSha.slice(0, 12)}\` / \`${expZlibSha.slice(0, 12)}\` | 5 (\`mem1\`, \`env=0\`) |`] : []),
     "",
     `Checks: **${checks}** passed | Fault isolation: \`COW_RO=-5\`, \`CODE_PAGE=-6\`, \`UNMAPPED=-1\`, \`OVERLAP=-7\` (0 DIB bytes mutated) | ABI 10 dispatcher: \`calls=${tel.calls} commits=${tel.commits} pre_accept_fb=${tel.preAcceptFallbacks} code_violations=${tel.codeFlagDirectWriteViolations}\`.`,
     "> Modeled `9.5 μs/crossing` figures add Codex's measured ABI 10 boundary tax separately to V8 compute ms and are **not** live Linux wall-time measurements.",
