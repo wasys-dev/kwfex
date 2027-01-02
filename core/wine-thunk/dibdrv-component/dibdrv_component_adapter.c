@@ -1444,6 +1444,21 @@ static void comp_draw_glyph_common(
     const POINT *origin, DWORD text_pixel, const struct intensity_range *ranges,
     const struct font_gamma_ramp *gamma_ramp, int is_subpixel) {
   if (g_fault != 0 || !dst || !rc || !glyph || !origin) return;
+  if (g_clip_count > 0u) {
+    RECT clipped[KWFEX_KDF2_MAX_CLIP_RECTS];
+    int cn = comp_clip_rect(rc, clipped, KWFEX_KDF2_MAX_CLIP_RECTS);
+    if (cn <= 0) return;
+    uint32_t old_clip = g_clip_count;
+    g_clip_count = 0u;
+    for (int i = 0; i < cn; ++i) {
+      POINT corg = { origin->x + (clipped[i].left - rc->left),
+                     origin->y + (clipped[i].top  - rc->top) };
+      comp_draw_glyph_common(dst, &clipped[i], glyph, &corg, text_pixel, ranges, gamma_ramp, is_subpixel);
+      if (g_fault != 0) break;
+    }
+    g_clip_count = old_clip;
+    return;
+  }
 #if !KWFEX_COMP_WASM64
   if (is_subpixel) funcs_8888.draw_subpixel_glyph(dst, rc, glyph, origin, text_pixel, gamma_ramp);
   else             funcs_8888.draw_glyph(dst, rc, glyph, origin, text_pixel, ranges);

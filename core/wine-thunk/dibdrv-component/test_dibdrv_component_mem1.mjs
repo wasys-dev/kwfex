@@ -381,6 +381,16 @@ const makeGlyphLcd = (w, h) => {
 const glyphAlphaBytes = makeGlyphAlpha16(16, 16);
 const glyphLcdBytes = makeGlyphLcd(16, 16);
 
+const nonConvexClipRgn = makeRgndata([
+  [4, 4, 24, 58],
+  [24, 4, 58, 22],
+  [44, 22, 60, 58],
+  [24, 42, 44, 58],
+]);
+const nonConvexAux = new Uint8Array(nonConvexClipRgn.length + glyphAlphaBytes.length + glyphLcdBytes.length);
+nonConvexAux.set(nonConvexClipRgn, 0);
+nonConvexAux.set(glyphAlphaBytes, nonConvexClipRgn.length);
+nonConvexAux.set(glyphLcdBytes, nonConvexClipRgn.length + glyphAlphaBytes.length);
 const rgnBytes = makeRgndata([[4, 4, 24, 24], [36, 8, 56, 32], [12, 40, 52, 58]]);
 const leftClipRgn = makeRgndata([[19, 12, 50, 50]]);
 const starPolyBytes = makePolyline([[32, 6], [48, 56], [8, 24], [56, 24], [16, 56]]);
@@ -482,6 +492,16 @@ const scenarios = [
     ] },
   { name: "mono_1bpp_mask_to_32bpp", engine: "verbatim_wine_dibdrv", cmds: [
       { op: OP.NON32_BATCH, aux0: 1 },
+    ] },
+  { name: "nonconvex_hrgn_all_ops", engine: "verbatim_wine_dibdrv", aux: nonConvexAux, cmds: [
+      { op: OP.SET_CLIP_RGN, aux0: 4, auxVa: AUX_VA, auxBytes: nonConvexClipRgn.length },
+      { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x001a283c },
+      { op: OP.BITBLT, l: 2, t: 2, r: 60, b: 60, sx: 0, sy: 0, rop: SRCCOPY },
+      { op: OP.ALPHABLEND, l: 0, t: 0, r: 64, b: 64, sx: 4, sy: 4, ca: 150, af: 0 },
+      { op: OP.ELLIPSE, l: 6, t: 6, r: 58, b: 58, pen: 0x00ffffff, brush: 0x00cc4422 },
+      { op: OP.GLYPH_ALPHA8, l: 16, t: 16, aux0: 16, aux1: 16, auxVa: AUX_VA + BigInt(nonConvexClipRgn.length), auxBytes: glyphAlphaBytes.length, pen: 0x00ffeeaa },
+      { op: OP.GLYPH_LCD, l: 36, t: 14, rop: 1, aux0: 16, aux1: 16, auxVa: AUX_VA + BigInt(nonConvexClipRgn.length + glyphAlphaBytes.length), auxBytes: glyphLcdBytes.length, pen: 0x00ffdd66 },
+      { op: OP.SET_CLIP_RGN, aux0: 0 },
     ] },
 ];
 
@@ -779,7 +799,7 @@ try {
   // 10. Stage E: Honest 5-trial [min..max] benchmark (v8_mock_tlb_only, liveLinuxIntegration=false)
   const benchMedian = (arr) => { const s = [...arr].sort((a, b) => a - b); return { med: s[s.length >> 1], min: s[0], max: s[s.length - 1] }; };
   const runBench = (fn, iters, reps = 5) => {
-    fn(); // warmup
+    for (let i = 0; i < iters; i++) fn(); // full-trial V8 JIT warmup (no outlier dropping)
     const samples = [];
     for (let r = 0; r < reps; r++) {
       const t0 = performance.now();
@@ -852,10 +872,10 @@ try {
   assert.equal(ui20Counts.readSlices, 0, `ui20 expected 0 readSlices, got ${ui20Counts.readSlices}`);
   assert.equal(ui20Counts.writeSlices, 0, `ui20 expected 0 writeSlices, got ${ui20Counts.writeSlices}`);
   const ui20Iters = 240;
-  // Warm up both paths once before interleaved timing
-  for (let i = 0; i < 10; i++) ex.kwfex_comp_kdf2_dispatch();
+  // Explicit full-trial V8 JIT warmup on both paths before interleaved timing (zero outlier dropping)
+  for (let i = 0; i < ui20Iters; i++) ex.kwfex_comp_kdf2_dispatch();
   assert.equal(ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n) | 0, 0);
-  for (let i = 0; i < 10; i++) ex.kwfex_comp_kdf2_dispatch();
+  for (let i = 0; i < ui20Iters; i++) ex.kwfex_comp_kdf2_dispatch();
   const hostTrials = [], dtlbTrials = [];
   for (let t = 0; t < 5; t++) {
     assert.equal(ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n) | 0, 0);
@@ -925,6 +945,37 @@ try {
     assert.equal(sha256(host.readBytes(DST_VA, LEN)), baseSha, `mix ${label} mutated dst bytes!`);
   }
   console.log(`KDF2_MIXED_SURF_GLYPH_PASS cmds=5 warm_slices=${mixCounts.readSlices}r/${mixCounts.writeSlices}w sha=${mixWasmSha.slice(0, 12)} code_flag=-6 cow_ro=-5 bytes_mutated=0 mode=v8_mock_tlb_only`);
+
+  // 13. Stage L: 4-rect non-convex HRGN clip across solid/copy/AlphaBlend/Ellipse/AA17/LCD-gamma1800
+  const ncSc = scenarios.find((s) => s.name === "nonconvex_hrgn_all_ops");
+  const ncHdr = encodeHdr({ cmdCount: ncSc.cmds.length, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA });
+  const ncCmdBytes = ncSc.cmds.map(encodeCmd);
+  host.setMode(DST_VA, LEN, { cowRo: false, codeMarked: false });
+  host.writeBytes(DST_VA, dstBase);
+  host.writeBytes(SRC_VA, srcBase);
+  host.writeBytes(AUX_VA, ncSc.aux);
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+  { const m1 = new Uint8Array(ex.memory.buffer); m1.set(ncHdr, hdrPtr); ncCmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128)); }
+  assert.equal(ex.kwfex_mem1_bind_dtlb(TLB_R_BASE, TLB_W_BASE, memBytes) | 0, 0);
+  ex.kwfex_comp_reset_state();
+  host.resetCounts();
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, "nonconvex_hrgn DTLB dispatch failed");
+  const ncCounts = host.getCounts();
+  assert.equal(ncCounts.readSlices, 0, `nonconvex expected 0 readSlices, got ${ncCounts.readSlices}`);
+  assert.equal(ncCounts.writeSlices, 0, `nonconvex expected 0 writeSlices, got ${ncCounts.writeSlices}`);
+  const ncOut = host.readBytes(DST_VA, LEN);
+  const holeOff = (32 * 64 + 34) * 4;
+  assert.deepEqual(ncOut.subarray(holeOff, holeOff + 4), dstBase.subarray(holeOff, holeOff + 4), "nonconvex hole pixel was mutated!");
+  for (const [label, mode, expRc] of [["code_flag", { codeMarked: true }, -6], ["cow_ro", { cowRo: true }, -5]]) {
+    host.setMode(DST_VA, LEN, mode);
+    host.writeBytes(DST_VA, dstBase);
+    host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+    ex.kwfex_comp_reset_state();
+    assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, expRc, `nonconvex ${label} expected ${expRc}`);
+    host.setMode(DST_VA, LEN, {});
+    assert.equal(sha256(host.readBytes(DST_VA, LEN)), baseSha, `nonconvex ${label} mutated dst bytes!`);
+  }
+  console.log(`KDF2_NONCONVEX_HRGN_PASS rects=4 ops=6 warm_slices=${ncCounts.readSlices}r/${ncCounts.writeSlices}w hole_untouched=1 code_flag=-6 cow_ro=-5 bytes_mutated=0 mode=v8_mock_tlb_only`);
 
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",

@@ -187,7 +187,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" \
 # Check whether dibdrv_ExtFloodFill accesses dib->bits.ptr directly (honest Stage F check)
 echo "=== EXTFLOODFILL ACCESS CHECK ==="
 grep -n -A 20 "dibdrv_ExtFloodFill" "$WINE_DIR/dlls/win32u/dibdrv/graphics.c" | head -n 25 || true
-# 9. Verify 32-scenario bit-exact SHA-256 parity + fault-safety + import audit + DTLB zero-JS!
+# 9. Verify 33-scenario bit-exact SHA-256 parity + fault-safety + import audit + DTLB zero-JS!
 node "${SCRIPT_DIR}/test_dibdrv_component_mem1.mjs" \
   "$OUT/wine-dibdrv-component-mem1.wasm" \
   "$OUT/dibdrv_native_oracle" \
