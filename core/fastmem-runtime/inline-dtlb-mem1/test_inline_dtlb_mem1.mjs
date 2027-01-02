@@ -2046,7 +2046,7 @@ let stageNChecks = 0;
     const hB = createDtlbMem1Host();
     const FB_W = 512, FB_H = 256, FB_ST = FB_W * 4, FB_BYTES = FB_H * FB_ST;
     const SRC_W = 64, SRC_H = 64, SRC_ST = SRC_W * 4, SRC_BYTES = SRC_H * SRC_ST;
-    const A8_VA = 0x0000555503c00000n, LCD_VA = 0x0000555504000000n;
+    const A8_VA = 0x0000555503c00000n, LCD_VA = 0x0000555504200000n;
     const BATCH_VA = 0x00007fffd6000000n, RECTS_VA = 0x00007fffd7000000n;
     const N = 125;
     hB.mapFragmented(DST_VA, FB_BYTES);
