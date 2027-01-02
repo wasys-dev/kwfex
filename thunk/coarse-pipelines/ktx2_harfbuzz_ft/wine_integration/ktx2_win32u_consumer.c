@@ -1,0 +1,274 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * KTX2-MEM1 Live Wine win32u/freetype.c Consumer Implementation (KWXC ABI 10).
+ *
+ * Compiles cleanly standalone or linked into Wine's `dlls/win32u` with
+ * `-std=c11 -Wall -Wextra -Werror`. Zero external dependencies beyond libc.
+ */
+#include "ktx2_win32u_consumer.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+struct __attribute__((packed)) kwfex_ktx2_w32_env_v1 {
+  uint32_t op;
+  uint32_t flags;
+  uint64_t req_va;
+  uint64_t aux_va;
+  uint32_t aux_len;
+  int32_t  status_out;
+};
+
+_Static_assert(sizeof(struct kwfex_ktx2_w32_env_v1) == 32u, "env == 32");
+
+static int g_ktx2_w32_env_state = -1; /* -1=uninit, 0=off, 1=on */
+static __thread kwfex_ktx2_w32_counters_t g_tls_cnt;
+
+typedef struct ktx2_w32_face_cache_t {
+  const void *font_mem;
+  uint32_t    font_size;
+  uint64_t    handle;
+} ktx2_w32_face_cache_t;
+
+static __thread ktx2_w32_face_cache_t g_tls_faces[KTX2_MAX_FACES];
+
+static inline int32_t ktx2_w32_cpuid_call(
+    uint32_t op, uint64_t req_va, uint64_t aux_va, uint32_t aux_len) {
+  struct kwfex_ktx2_w32_env_v1 env;
+  env.op = op;
+  env.flags = 0u;
+  env.req_va = req_va;
+  env.aux_va = aux_va;
+  env.aux_len = aux_len;
+  env.status_out = 0;
+
+#if defined(__x86_64__) && defined(__GNUC__)
+  uint32_t eax = KWFEX_ABI10_CPUID_COARSE_LEAF;
+  uint32_t ebx = (uint32_t)((uintptr_t)&env & 0xffffffffu);
+  uint32_t ecx = (uint32_t)((uint64_t)(uintptr_t)&env >> 32u);
+  uint32_t edx = op;
+  __asm__ volatile(
+      "cpuid"
+      : "+a"(eax), "+b"(ebx), "+c"(ecx), "+d"(edx)
+      :
+      : "memory");
+  return env.status_out != 0 ? env.status_out : (int32_t)eax;
+#else
+  (void)env;
+  return -KWFEX_CF_ST_BAD_ARG;
+#endif
+}
+
+int kwfex_ktx2_w32_enabled(void) {
+  int st = g_ktx2_w32_env_state;
+  if (__builtin_expect(st >= 0, 1)) return st;
+#if defined(__x86_64__) && defined(__GNUC__)
+  const char *e = getenv("KWFEX_KTX2_WIN32U");
+  st = (e && e[0] == '1') ? 1 : 0;
+#else
+  st = 0;
+#endif
+  g_ktx2_w32_env_state = st;
+  return st;
+}
+
+void kwfex_ktx2_w32_get_counters(kwfex_ktx2_w32_counters_t *out) {
+  if (out) *out = g_tls_cnt;
+}
+
+void kwfex_ktx2_w32_reset_counters(void) {
+  memset(&g_tls_cnt, 0, sizeof(g_tls_cnt));
+}
+
+int32_t kwfex_ktx2_w32_acquire_face(
+    const void *font_mem, uint32_t font_size, uint64_t *out_handle) {
+  if (!kwfex_ktx2_w32_enabled() || !font_mem || font_size == 0u || !out_handle) {
+    return -KWFEX_CF_ST_BAD_ARG;
+  }
+  for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
+    if (g_tls_faces[i].handle != 0u &&
+        g_tls_faces[i].font_mem == font_mem &&
+        g_tls_faces[i].font_size == font_size) {
+      g_tls_cnt.face_hits++;
+      *out_handle = g_tls_faces[i].handle;
+      return KWFEX_CF_ST_OK;
+    }
+  }
+  uint64_t h = 0u;
+  g_tls_cnt.calls++;
+  g_tls_cnt.face_loads++;
+  const int32_t rc = ktx2_w32_cpuid_call(
+      KTX2_W32_OP_LOAD_FONT, (uint64_t)(uintptr_t)font_mem, (uint64_t)(uintptr_t)&h, font_size);
+  if (rc != 0 || h == 0u) {
+    g_tls_cnt.fallbacks++;
+    return rc != 0 ? rc : -KWFEX_CF_ST_PROT;
+  }
+  for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
+    if (g_tls_faces[i].handle == 0u) {
+      g_tls_faces[i].font_mem = font_mem;
+      g_tls_faces[i].font_size = font_size;
+      g_tls_faces[i].handle = h;
+      break;
+    }
+  }
+  *out_handle = h;
+  return KWFEX_CF_ST_OK;
+}
+
+void kwfex_ktx2_w32_release_all_faces(void) {
+  if (!kwfex_ktx2_w32_enabled()) return;
+  for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
+    if (g_tls_faces[i].handle != 0u) {
+      ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[i].handle, 0u);
+      g_tls_faces[i].font_mem = NULL;
+      g_tls_faces[i].font_size = 0u;
+      g_tls_faces[i].handle = 0u;
+    }
+  }
+}
+
+int32_t kwfex_ktx2_w32_measure_utf16(
+    uint64_t face_handle, const uint16_t *text, uint32_t text_units,
+    uint32_t pixel_size, uint32_t flags, uint32_t direction,
+    int32_t *out_adv_26_6, int32_t *out_width_px,
+    int32_t *out_ascent_px, int32_t *out_descent_px,
+    int32_t *out_advances_26_6, uint32_t out_advances_cap) {
+  if (!kwfex_ktx2_w32_enabled() || face_handle == 0u || !text ||
+      text_units == 0u || text_units > KTX2_MAX_UTF16_UNITS) {
+    return -KWFEX_CF_ST_BAD_ARG;
+  }
+  ktx2_measure_utf16_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.magic = KTX2_MEASURE_UTF16_MAGIC;
+  req.version = KTX2_VERSION;
+  req.text_units = text_units;
+  req.pixel_size = pixel_size;
+  req.face_handle = face_handle;
+  req.text_va = (uint64_t)(uintptr_t)text;
+  req.out_advances_va = (uint64_t)(uintptr_t)out_advances_26_6;
+  req.out_advances_cap = out_advances_26_6 ? out_advances_cap : 0u;
+  req.flags = flags;
+  req.direction = direction;
+
+  g_tls_cnt.calls++;
+  g_tls_cnt.measure_calls++;
+  const int32_t rc = ktx2_w32_cpuid_call(
+      KTX2_W32_OP_MEASURE_UTF16, (uint64_t)(uintptr_t)&req, 0u, 0u);
+  if (rc != 0) { g_tls_cnt.fallbacks++; return rc; }
+  if (out_adv_26_6)   *out_adv_26_6   = req.out_advance_26_6;
+  if (out_width_px)   *out_width_px   = req.out_width_px;
+  if (out_ascent_px)  *out_ascent_px  = req.out_ascent_px;
+  if (out_descent_px) *out_descent_px = req.out_descent_px;
+  return KWFEX_CF_ST_OK;
+}
+
+int32_t kwfex_ktx2_w32_text_metrics(
+    uint64_t face_handle, uint32_t pixel_size,
+    const uint16_t *text, uint32_t text_units,
+    uint16_t *out_gids, uint32_t out_gids_cap,
+    ktx2_text_metrics_req_t *out_req) {
+  if (!kwfex_ktx2_w32_enabled() || face_handle == 0u || text_units > KTX2_MAX_UTF16_UNITS) {
+    return -KWFEX_CF_ST_BAD_ARG;
+  }
+  ktx2_text_metrics_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.magic = KTX2_TEXT_METRICS_MAGIC;
+  req.version = KTX2_VERSION;
+  req.pixel_size = pixel_size;
+  req.text_units = text ? text_units : 0u;
+  req.face_handle = face_handle;
+  req.text_va = (uint64_t)(uintptr_t)text;
+  req.out_glyph_ids_va = (uint64_t)(uintptr_t)out_gids;
+  req.out_glyph_ids_cap = out_gids ? out_gids_cap : 0u;
+
+  g_tls_cnt.calls++;
+  g_tls_cnt.metrics_calls++;
+  const int32_t rc = ktx2_w32_cpuid_call(
+      KTX2_W32_OP_GET_TEXT_METRICS, (uint64_t)(uintptr_t)&req, 0u, 0u);
+  if (rc != 0) { g_tls_cnt.fallbacks++; return rc; }
+  if (out_req) *out_req = req;
+  return KWFEX_CF_ST_OK;
+}
+
+int32_t kwfex_ktx2_w32_glyph_outline(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t char_or_glyph,
+    uint32_t format, uint8_t *out_bitmap, uint32_t out_bitmap_cap,
+    ktx2_glyph_outline_req_t *out_req) {
+  if (!kwfex_ktx2_w32_enabled() || face_handle == 0u) return -KWFEX_CF_ST_BAD_ARG;
+  ktx2_glyph_outline_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.magic = KTX2_GLYPH_OUTLINE_MAGIC;
+  req.version = KTX2_VERSION;
+  req.pixel_size = pixel_size;
+  req.char_or_glyph = char_or_glyph;
+  req.face_handle = face_handle;
+  req.out_bitmap_va = (uint64_t)(uintptr_t)out_bitmap;
+  req.out_bitmap_cap = out_bitmap ? out_bitmap_cap : 0u;
+  req.format = format;
+
+  g_tls_cnt.calls++;
+  g_tls_cnt.ggo_calls++;
+  const int32_t rc = ktx2_w32_cpuid_call(
+      KTX2_W32_OP_GET_GLYPH_OUTLINE, (uint64_t)(uintptr_t)&req, 0u, 0u);
+  if (rc != 0) { g_tls_cnt.fallbacks++; return rc; }
+  if (out_req) *out_req = req;
+  return KWFEX_CF_ST_OK;
+}
+
+int32_t kwfex_ktx2_w32_glyph_outline_batch(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t format,
+    ktx2_ggo_batch_item_t *items, uint32_t item_count,
+    uint8_t *out_bitmap, uint32_t out_bitmap_cap, uint32_t *out_bitmap_bytes) {
+  if (!kwfex_ktx2_w32_enabled() || face_handle == 0u || !items ||
+      item_count == 0u || item_count > KTX2_MAX_GGO_BATCH) {
+    return -KWFEX_CF_ST_BAD_ARG;
+  }
+  ktx2_ggo_batch_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.magic = KTX2_GGO_BATCH_MAGIC;
+  req.version = KTX2_VERSION;
+  req.item_count = item_count;
+  req.pixel_size = pixel_size;
+  req.face_handle = face_handle;
+  req.items_va = (uint64_t)(uintptr_t)items;
+  req.out_bitmap_va = (uint64_t)(uintptr_t)out_bitmap;
+  req.out_bitmap_cap = out_bitmap ? out_bitmap_cap : 0u;
+  req.format_and_face = format;
+
+  g_tls_cnt.calls++;
+  g_tls_cnt.ggo_batch_calls++;
+  const int32_t rc = ktx2_w32_cpuid_call(
+      KTX2_W32_OP_GET_GLYPH_OUTLINE_BATCH, (uint64_t)(uintptr_t)&req, 0u, 0u);
+  if (rc != 0) { g_tls_cnt.fallbacks++; return rc; }
+  g_tls_cnt.ggo_batch_glyphs += req.out_items_done;
+  if (out_bitmap_bytes) *out_bitmap_bytes = req.out_bitmap_bytes;
+  return KWFEX_CF_ST_OK;
+}
+
+int32_t kwfex_ktx2_w32_abc_widths(
+    uint64_t face_handle, uint32_t pixel_size,
+    uint32_t first_char, uint32_t char_count, ktx2_abc_entry_t *out_abc,
+    ktx2_kern_pair_t *kern_pairs, uint32_t kern_pair_count) {
+  if (!kwfex_ktx2_w32_enabled() || face_handle == 0u ||
+      char_count > KTX2_MAX_ABC_CHARS || kern_pair_count > KTX2_MAX_KERN_PAIRS) {
+    return -KWFEX_CF_ST_BAD_ARG;
+  }
+  ktx2_abc_widths_req_t req;
+  memset(&req, 0, sizeof(req));
+  req.magic = KTX2_ABC_WIDTHS_MAGIC;
+  req.version = KTX2_VERSION;
+  req.pixel_size = pixel_size;
+  req.first_char = first_char;
+  req.char_count = out_abc ? char_count : 0u;
+  req.kern_pair_count = kern_pairs ? kern_pair_count : 0u;
+  req.face_handle = face_handle;
+  req.out_abc_va = (uint64_t)(uintptr_t)out_abc;
+  req.kern_pairs_va = (uint64_t)(uintptr_t)kern_pairs;
+
+  g_tls_cnt.calls++;
+  g_tls_cnt.abc_calls++;
+  const int32_t rc = ktx2_w32_cpuid_call(
+      KTX2_W32_OP_GET_CHAR_ABC_WIDTHS, (uint64_t)(uintptr_t)&req, 0u, 0u);
+  if (rc != 0) { g_tls_cnt.fallbacks++; return rc; }
+  return KWFEX_CF_ST_OK;
+}

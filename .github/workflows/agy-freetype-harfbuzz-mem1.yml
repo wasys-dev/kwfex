@@ -152,6 +152,14 @@ jobs:
             out/ktx2_w64/ktx2_mem1.o \
             -o out/ktx2_harfbuzz_ft_mem1_raw.wasm
 
+          clang -std=c11 -O2 -Wall -Wextra -Werror \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.c \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer_selftest.c \
+            -o out/ktx2_win32u_consumer_selftest
+          ./out/ktx2_win32u_consumer_selftest
+
           node --check thunk/coarse-pipelines/common/patch_mem1.mjs
           node thunk/coarse-pipelines/common/patch_mem1.mjs \
             --in out/ktx2_harfbuzz_ft_mem1_raw.wasm \
