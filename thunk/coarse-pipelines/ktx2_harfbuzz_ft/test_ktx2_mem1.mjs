@@ -4060,6 +4060,221 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   console.log(`KTX2_VICTIM_5WAY_6WAY_OK way5_hits=4 inv_a1=isolated code_flag_bump=1 way6_lru_evict=A0 way6_hits=4 mode=v8_mock_tlb_only`);
 }
 
+/* 32. Atomic split-page op=16/op=18/op=21 fault safety + 96-entry lazy ASCII cmap LUT parity & bench */
+{
+  const VA_F32 = 0x12800000n;
+  const VA_R32 = VA_REQ;
+  const VA_B32 = VA_REQ_Y;
+  const VA_T32 = 0x10807000n;
+  const VA_SP1 = 0x12900000n; /* already allocated contiguous RW 8 KiB in Section 31 */
+  const VA_SP2 = 0x12901000n;
+  const savedP2 = host.pageTable.get(VA_SP2 >> 12n);
+  const readH32 = () => new DataView(host.readGuest(VA_R32, 8).buffer).getBigUint64(0, true);
+  const memLen32 = BigInt(host.guestMem.buffer.byteLength);
+  const sentinelP1 = new Uint8Array(4096).fill(0xa5);
+
+  const encodeU16 = (arr) => {
+    const buf = new ArrayBuffer(arr.length * 2);
+    const dv = new DataView(buf);
+    for (let i = 0; i < arr.length; i++) dv.setUint16(i * 2, arr[i], true);
+    return new Uint8Array(buf);
+  };
+  const writeM16 = (reqVa, fh, textVa, units, outAdvVa, outAdvCap = 16) => {
+    const buf = new ArrayBuffer(80);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_MEASURE_UTF16_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, units, true);
+    dv.setUint32(12, 20, true);
+    dv.setBigUint64(16, fh, true);
+    dv.setBigUint64(24, textVa, true);
+    dv.setBigUint64(32, outAdvVa, true);
+    dv.setUint32(40, outAdvCap, true);
+    host.writeGuest(reqVa, new Uint8Array(buf));
+  };
+  const writeM18 = (reqVa, fh, textVa, units, outGidVa, cap) => {
+    const buf = new ArrayBuffer(96);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_TEXT_METRICS_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, 20, true);
+    dv.setUint32(12, units, true);
+    dv.setBigUint64(16, fh, true);
+    dv.setBigUint64(24, textVa, true);
+    dv.setBigUint64(32, outGidVa, true);
+    dv.setUint32(40, cap, true);
+    host.writeGuest(reqVa, new Uint8Array(buf));
+  };
+  const writeA21 = (reqVa, fh, firstCh, count, outAbcVa) => {
+    const buf = new ArrayBuffer(80);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_ABC_WIDTHS_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, 20, true);
+    dv.setUint32(12, firstCh, true);
+    dv.setUint32(16, count, true);
+    dv.setUint32(20, 0, true);
+    dv.setBigUint64(24, fh, true);
+    dv.setBigUint64(32, outAbcVa, true);
+    dv.setBigUint64(40, 0n, true);
+    dv.setUint32(48, 0, true);
+    host.writeGuest(reqVa, new Uint8Array(buf));
+  };
+
+  dtlbPopulateFromPageTable();
+  ex.kwfex_mem1_bind_gen_v2(0n, 0, 13n);
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen32, 13n);
+  assert.equal(ex.ktx2_load_font_mem(VA_F32, fontBytes.length, VA_R32), 0);
+  const fh32 = readH32();
+  const str4 = encodeU16([65, 86, 84, 111]); /* "AVTo" */
+  const faults = [
+    ["cow_ro", -5, () => host.setPageFlags(VA_SP2, 4096, 1), () => host.setPageFlags(VA_SP2, 4096, 0)],
+    ["code_flag", -6, () => host.setPageFlags(VA_SP2, 4096, 2), () => host.setPageFlags(VA_SP2, 4096, 0)],
+    ["unmap", -1, () => host.pageTable.delete(VA_SP2 >> 12n), () => host.pageTable.set(VA_SP2 >> 12n, savedP2)],
+  ];
+  let sp32Slices = 0, sp32Faults = 0;
+
+  // (a) op=16: in_utf16_va straddling 4096-4 + out_advances_va straddling 4096-4
+  host.writeGuest(VA_T32, str4);
+  writeM16(VA_R32, fh32, VA_T32, 4, VA_B32, 8);
+  assert.equal(ex.ktx2_measure_utf16_v1(VA_R32), 0);
+  const ref16 = sha256(Buffer.concat([Buffer.from(host.readGuest(VA_R32 + 56n, 24)), Buffer.from(host.readGuest(VA_B32, 16))]));
+  const VA_IN16_SP = VA_SP1 + 4092n; /* 4 B in P1, 4 B in P2 */
+  host.writeGuest(VA_IN16_SP, str4);
+  writeM16(VA_R32, fh32, VA_IN16_SP, 4, VA_B32, 8);
+  host.resetStats();
+  assert.equal(ex.ktx2_measure_utf16_v1(VA_R32), 0);
+  sp32Slices += host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+  assert.equal(sha256(Buffer.concat([Buffer.from(host.readGuest(VA_R32 + 56n, 24)), Buffer.from(host.readGuest(VA_B32, 16))])), ref16, "op=16 split in_utf16 mismatch");
+  // Unmapped page 2 on in_utf16_va must return -1 with 0 mutation on VA_B32
+  host.writeGuest(VA_B32, sentinelP1);
+  host.pageTable.delete(VA_SP2 >> 12n);
+  dtlbPopulateFromPageTable();
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen32, 13n);
+  writeM16(VA_R32, fh32, VA_IN16_SP, 4, VA_B32, 8);
+  assert.equal(ex.ktx2_measure_utf16_v1(VA_R32), -1, "op=16 split in_utf16 unmap must return -1");
+  for (let i = 0; i < 4096; i++) assert.equal(host.readGuest(VA_B32, 4096)[i], 0xa5);
+  host.pageTable.set(VA_SP2 >> 12n, savedP2);
+  dtlbPopulateFromPageTable();
+  sp32Faults++;
+  // Split out_advances_va across P1 -> P2
+  const VA_OUT16_SP = VA_SP1 + 4092n;
+  host.writeGuest(VA_SP1, sentinelP1);
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen32, 13n);
+  writeM16(VA_R32, fh32, VA_T32, 4, VA_OUT16_SP, 8);
+  host.resetStats();
+  assert.equal(ex.ktx2_measure_utf16_v1(VA_R32), 0);
+  sp32Slices += host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+  assert.equal(sha256(Buffer.concat([Buffer.from(host.readGuest(VA_R32 + 56n, 24)), Buffer.from(host.readGuest(VA_OUT16_SP, 16))])), ref16, "op=16 split out_adv mismatch");
+  for (const [fn, exp, app, clr] of faults) {
+    host.writeGuest(VA_SP1, sentinelP1);
+    app(); dtlbPopulateFromPageTable();
+    ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen32, 13n);
+    writeM16(VA_R32, fh32, VA_T32, 4, VA_OUT16_SP, 8);
+    assert.equal(ex.ktx2_measure_utf16_v1(VA_R32), exp, `op=16 ${fn}`);
+    const p1 = host.readGuest(VA_SP1, 4096);
+    for (let i = 0; i < 4096; i++) assert.equal(p1[i], 0xa5, `op=16 ${fn} mutated P1@${i}`);
+    clr(); sp32Faults++;
+  }
+
+  // (b) op=18: out_metrics_va (req_va + 48) straddling 4096-4 across P1 -> P2
+  dtlbPopulateFromPageTable();
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen32, 13n);
+  writeM18(VA_R32, fh32, VA_T32, 4, VA_B32, 4);
+  assert.equal(ex.ktx2_get_text_metrics_v1(VA_R32), 0);
+  const ref18 = sha256(Buffer.concat([Buffer.from(host.readGuest(VA_R32 + 48n, 48)), Buffer.from(host.readGuest(VA_B32, 8))]));
+  const VA_REQ18_SP = VA_SP1 + 4044n; /* req_va+48 = 4092 -> out_metrics straddles P1/P2! */
+  host.writeGuest(VA_SP1, sentinelP1);
+  writeM18(VA_REQ18_SP, fh32, VA_T32, 4, VA_B32, 4);
+  host.resetStats();
+  assert.equal(ex.ktx2_get_text_metrics_v1(VA_REQ18_SP), 0);
+  sp32Slices += host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+  assert.equal(sha256(Buffer.concat([Buffer.from(host.readGuest(VA_REQ18_SP + 48n, 48)), Buffer.from(host.readGuest(VA_B32, 8))])), ref18, "op=18 split out_metrics mismatch");
+  for (const [fn, exp, app, clr] of faults) {
+    host.writeGuest(VA_SP1, sentinelP1);
+    writeM18(VA_REQ18_SP, fh32, VA_T32, 4, VA_B32, 4); /* staged before applying P2 fault */
+    app(); dtlbPopulateFromPageTable();
+    ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen32, 13n);
+    const snap = Buffer.from(host.readGuest(VA_SP1, 4096));
+    assert.equal(ex.ktx2_get_text_metrics_v1(VA_REQ18_SP), exp, `op=18 ${fn}`);
+    assert.equal(sha256(host.readGuest(VA_SP1, 4096)), sha256(snap), `op=18 ${fn} mutated P1`);
+    clr(); sp32Faults++;
+  }
+
+  // (c) op=21: out_abc_va straddling 4096-12 across P1 -> P2
+  dtlbPopulateFromPageTable();
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen32, 13n);
+  writeA21(VA_R32, fh32, 65, 4, VA_B32);
+  assert.equal(ex.ktx2_get_char_abc_widths_v1(VA_R32), 0);
+  const ref21 = sha256(host.readGuest(VA_B32, 64));
+  const VA_OUT21_SP = VA_SP1 + 4084n; /* 12 B in P1, 52 B in P2 */
+  host.writeGuest(VA_SP1, sentinelP1);
+  writeA21(VA_R32, fh32, 65, 4, VA_OUT21_SP);
+  host.resetStats();
+  assert.equal(ex.ktx2_get_char_abc_widths_v1(VA_R32), 0);
+  sp32Slices += host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+  assert.equal(sha256(host.readGuest(VA_OUT21_SP, 64)), ref21, "op=21 split out_abc mismatch");
+  for (const [fn, exp, app, clr] of faults) {
+    host.writeGuest(VA_SP1, sentinelP1);
+    app(); dtlbPopulateFromPageTable();
+    ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen32, 13n);
+    writeA21(VA_R32, fh32, 65, 4, VA_OUT21_SP);
+    assert.equal(ex.ktx2_get_char_abc_widths_v1(VA_R32), exp, `op=21 ${fn}`);
+    const p1 = host.readGuest(VA_SP1, 4096);
+    for (let i = 0; i < 4096; i++) assert.equal(p1[i], 0xa5, `op=21 ${fn} mutated P1@${i}`);
+    clr(); sp32Faults++;
+  }
+  assert.equal(sp32Slices, 0, `op=16/18/21 split-page RW expected 0 warm slices/pf, got ${sp32Slices}`);
+  console.log(`KTX2_OP16_OP18_OP21_SPLITPAGE_FAULT_OK ops=op16,op18,op21 fault_checks=${sp32Faults} faults=-5,-6,-1 mutated_p1_bytes=0 warm_slices=${sp32Slices}r/0w mode=v8_mock_tlb_only`);
+
+  // (d) 96-entry lazy ASCII cmap LUT parity (0x20..0x7F + non-ASCII fallback) + op=21 full-ASCII bench >= 3.0 ms
+  dtlbPopulateFromPageTable();
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen32, 13n);
+  const allCps = [];
+  for (let c = 0x20; c < 0x80; c++) allCps.push(c);
+  allCps.push(0x00e9, 0x041f); /* non-ASCII: é, П */
+  host.writeGuest(VA_T32, encodeU16(allCps));
+  writeM18(VA_R32, fh32, VA_T32, allCps.length, VA_B32, allCps.length);
+  assert.equal(ex.ktx2_get_text_metrics_v1(VA_R32), 0);
+  const gids1 = Buffer.from(host.readGuest(VA_B32, allCps.length * 2));
+  const dvG1 = new DataView(gids1.buffer, gids1.byteOffset, gids1.byteLength);
+  assert.ok(dvG1.getUint16((65 - 0x20) * 2, true) > 0, "'A' gid must be >0");
+  assert.ok(dvG1.getUint16(96 * 2, true) > 0 && dvG1.getUint16(97 * 2, true) > 0, "non-ASCII fallback gids must be >0");
+  // Fresh second face verifies ascii_cmap_ready resets cleanly and produces bit-exact LUT
+  assert.equal(ex.ktx2_load_font_mem(VA_F32, fontBytes.length, VA_R32), 0);
+  const fh32b = readH32();
+  writeM18(VA_R32, fh32b, VA_T32, allCps.length, VA_B32, allCps.length);
+  assert.equal(ex.ktx2_get_text_metrics_v1(VA_R32), 0);
+  assert.equal(sha256(host.readGuest(VA_B32, allCps.length * 2)), sha256(gids1), "fresh face ASCII LUT mismatch");
+
+  // Full 95-char printable ASCII op=21 ABC_WIDTHS bench (warm DTLB vs host-slice, >= 3.0 ms)
+  const A95_ITERS = 30;
+  const hm95 = [], dm95 = [];
+  let d95Slices = 0;
+  for (let t = 0; t < 5; t++) {
+    ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 13n);
+    writeA21(VA_R32, fh32, 0x20, 95, VA_B32);
+    let t0 = performance.now();
+    for (let i = 0; i < A95_ITERS; i++) assert.equal(ex.ktx2_get_char_abc_widths_v1(VA_R32), 0);
+    hm95.push(performance.now() - t0);
+    ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen32, 13n);
+    host.resetStats();
+    t0 = performance.now();
+    for (let i = 0; i < A95_ITERS; i++) assert.equal(ex.ktx2_get_char_abc_widths_v1(VA_R32), 0);
+    dm95.push(performance.now() - t0);
+    if (t === 0) d95Slices = host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+  }
+  assert.equal(d95Slices, 0, `op=21 ASCII95 warm DTLB expected 0 slices/pf, got ${d95Slices}`);
+  const h95S = [...hm95].sort((a, b) => a - b);
+  const d95S = [...dm95].sort((a, b) => a - b);
+  const ge3_95 = h95S[0] >= 3.0 && d95S[0] >= 3.0;
+  const v95 = ge3_95 && d95S[4] < h95S[0] ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
+  assert.equal(ex.ktx2_done_face(fh32b), 0);
+  assert.equal(ex.ktx2_done_face(fh32), 0);
+  ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 13n);
+  console.log(`KTX2_ASCII_CMAP_LUT_OK ascii=96 non_ascii=2 parity=EXACT fresh_face_reset=1 op21_ascii95_iters=${A95_ITERS} host_ms=${h95S[2].toFixed(3)}[${h95S[0].toFixed(3)}..${h95S[4].toFixed(3)}] dtlb_ms=${d95S[2].toFixed(3)}[${d95S[0].toFixed(3)}..${d95S[4].toFixed(3)}] speedup=${(h95S[2] / Math.max(0.0001, d95S[2])).toFixed(2)}x verdict=${v95} min_ms_ok=${ge3_95 ? 1 : 0} mode=v8_mock_tlb_only`);
+}
+
 const report = {
   pipeline: "KTX2_HARFBUZZ_FREETYPE_MEM1",
   environment: "v8_mock_tlb_only",

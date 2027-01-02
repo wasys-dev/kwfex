@@ -114,7 +114,23 @@ struct ktx2_face_slot_t {
   uint32_t   last_glyph_mode;
   uint32_t   font_size;
   uint8_t   *font_buf;
+  uint8_t    ascii_cmap_ready;
+  uint16_t   ascii_gid[96]; /* lazy 0x20..0x7F cmap LUT (192 B/face) */
 };
+
+static inline uint32_t lookup_char_index(ktx2_face_slot_t *fs, uint32_t cp) {
+  if (cp >= 0x20u && cp < 0x80u) {
+    if (__builtin_expect(!fs->ascii_cmap_ready, 0)) {
+      for (uint32_t k = 0u; k < 96u; ++k) {
+        fs->ascii_gid[k] = static_cast<uint16_t>(
+            FT_Get_Char_Index(fs->ft_face, static_cast<FT_ULong>(0x20u + k)));
+      }
+      fs->ascii_cmap_ready = 1u;
+    }
+    return static_cast<uint32_t>(fs->ascii_gid[cp - 0x20u]);
+  }
+  return static_cast<uint32_t>(FT_Get_Char_Index(fs->ft_face, static_cast<FT_ULong>(cp)));
+}
 
 static FT_MemoryRec_    g_ft_mem;
 static FT_Library       g_ft_lib = nullptr;
@@ -1154,6 +1170,7 @@ static int32_t load_font_into_slot(uint32_t slot, uint64_t font_va, uint32_t fon
   g_faces[slot].last_glyph_mode = 0u;
   g_faces[slot].font_size = font_size;
   g_faces[slot].font_buf = buf;
+  g_faces[slot].ascii_cmap_ready = 0u;
 
   const uint64_t handle = (static_cast<uint64_t>(gen) << 32u) | static_cast<uint64_t>(slot + 1u);
   g_last_face_handle = handle;
@@ -1911,7 +1928,7 @@ extern "C" int32_t ktx2_get_text_metrics_v1(uint64_t req_va) {
           i++;
         }
       }
-      const uint16_t gid = static_cast<uint16_t>(FT_Get_Char_Index(fs->ft_face, static_cast<FT_ULong>(cp)));
+      const uint16_t gid = static_cast<uint16_t>(lookup_char_index(fs, cp));
       if (req.out_glyph_ids_va && mapped < req.out_glyph_ids_cap) g_mapped_gids[mapped] = gid;
       mapped++;
     }
@@ -2011,7 +2028,7 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
   const uint32_t load_mode = wine_exact ? (is_mono ? 3u : 1u) : (is_mono ? 4u : 2u);
   const uint32_t gid = (req.format & KTX2_GGO_GLYPH_INDEX)
       ? req.char_or_glyph
-      : static_cast<uint32_t>(FT_Get_Char_Index(fs->ft_face, static_cast<FT_ULong>(req.char_or_glyph)));
+      : lookup_char_index(fs, req.char_or_glyph);
 
   FT_Error ferr = 0;
   if (!(fs->last_glyph_valid && fs->last_glyph_px == req.pixel_size &&
@@ -2300,7 +2317,7 @@ extern "C" int32_t ktx2_get_glyph_outline_batch_v1(uint64_t req_va) {
     ktx2_ggo_batch_item_t &it = g_ggo_batch_items[i];
     const uint32_t gid = use_gid
         ? it.char_or_glyph
-        : static_cast<uint32_t>(FT_Get_Char_Index(fs->ft_face, static_cast<FT_ULong>(it.char_or_glyph)));
+        : lookup_char_index(fs, it.char_or_glyph);
 
     fs->last_glyph_valid = 0u;
     FT_Error ferr = FT_Load_Glyph(fs->ft_face, gid, FT_LOAD_DEFAULT);
@@ -2460,7 +2477,7 @@ extern "C" int32_t ktx2_get_char_abc_widths_v1(uint64_t req_va) {
     }
     for (uint32_t i = 0u; i < req.char_count; ++i) {
       const uint32_t cp = req.first_char + i;
-      const uint32_t gid = static_cast<uint32_t>(FT_Get_Char_Index(fs->ft_face, static_cast<FT_ULong>(cp)));
+      const uint32_t gid = lookup_char_index(fs, cp);
       fs->last_glyph_valid = 0u;
       const FT_Error ferr = FT_Load_Glyph(fs->ft_face, gid, FT_LOAD_DEFAULT);
       if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
