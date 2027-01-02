@@ -88,6 +88,20 @@ opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
   -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine<no-verify-fixpoint>,gvn,sccp,adce,dse,loop-mssa(licm))' \
   -S "$OUT/wine_kpf1/wine-primitives.ll" -o "$OUT/mem1/wine-simd-il2-backing.ll" \
   2>"$OUT/mem1/wine-simd-il2.log"
+python3 - "$OUT/mem1/wine-simd-il2-backing.ll" <<'PY'
+import re, sys
+txt = open(sys.argv[1]).read()
+m = re.search(r"define[^\n]*@kwfex_wine_convert_to_8888\b.*?^\}", txt, re.S | re.M)
+if m:
+    fn = m.group(0)
+    for lbl in ["for.body160.i", "for.body229.i", "for.body293.i", "for.body369.i", "for.body433.i", "for.body483.i", "for.body551.i", "for.body678.i"]:
+        bm = re.search(rf"^{re.escape(lbl)}:[^\n]*\n(?:[^\n]*\n){{0,25}}", fn, re.M)
+        if bm:
+            print(f"=== CONV_IR {lbl} ===")
+            print(bm.group(0).rstrip())
+else:
+    print("CONV_IR MISSING")
+PY
 KWFEX_GUESTVA_PROBE_PROFILE=up-fault-unwind \
   opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
   -passes=kwfex-guestva-lower -S "$OUT/mem1/wine-simd-il2-backing.ll" \
