@@ -82,17 +82,20 @@ jobs:
               "## AGY LLVM Auto-mem1-SIMD (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)",
               "",
               `- **Checks**: ${r.checks} · **Imports**: ${r.importsPerMem1Module} (\`env\`=${r.envImports}, \`wasi\`=${r.wasiImports}) · **copy_b2p/p2b**: ${r.copyB2P}/${r.copyP2B} · **pixel_math_changes**: ${r.pixelMathChanges}`,
-              ...(d6 ? [`- **6/6 \`dibdrv\` mem1 E2E**: \`${d6.tus}\` TUs · ${d6.checks} checks · \`kpf1_calls\`=${d6.kpf1Calls} · \`trap_hits\`=${d6.trapHits} · \`dibdrv_imports\`=${d6.dibdrvImports} · \`prim_imports\`=${d6.primImports} · \`env/wasi\`=${d6.envImports}/${d6.wasiImports}`] : []),
+              ...(d6 ? [`- **6/6 \`dibdrv\` mem1 E2E**: \`${d6.tus}\` TUs · ${d6.checks} checks · \`kpf1_calls\`=${d6.kpf1Calls} · \`trap_hits\`=${d6.trapHits} · \`dibdrv_imports\`=${d6.dibdrvImports} · \`prim_imports\`=${d6.primImports} · \`env/wasi\`=${d6.envImports}/${d6.wasiImports} · \`dibdrv_wrapper_inlined_mem1_ops=0\` (delegates pixel loops to \`wine-kpf1-mem1-simd.wasm\` via \`KPF1\`)`] : []),
               "",
-              "| Size | Op | `mem0` LLVM (ms) | `mem1` IL1 (ms) | `mem1` IL2 (ms) | Hand SIMD128 (ms) | `mem1`/`mem0` | IL1/`hand` | IL2/`hand` |",
-              "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+              "| Size | Op | `mem0` LLVM (ms) | `mem1` IL1 (ms) | `mem1` IL2 (ms) | Hand IL1 (ms) | Hand IL2 (ms) | Hand pure (ms) | IL1/`hand_IL1` | IL2/`hand_IL2` | LLVM/`pure` |",
+              "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
             ];
             for (const [sz, d] of Object.entries(r.benchmarks)) {
               for (const op of ["solid_ms", "copy_ms", "blend_ms"]) {
                 const m = d[op];
                 const il2 = m.mem1_llvm_il2 !== undefined ? m.mem1_llvm_il2 : "—";
-                const il2r = m.il2_vs_hand !== undefined ? `${m.il2_vs_hand}×` : "—";
-                lines.push(`| ${sz} | \`${op.replace("_ms", "")}\` | ${m.mem0_llvm} | ${m.mem1_llvm} | ${il2} | ${m.hand_simd} | ${m.mem1_vs_mem0}× | ${m.llvm_vs_hand}× | ${il2r} |`);
+                const hil2 = m.hand_simd_il2 !== undefined ? m.hand_simd_il2 : "—";
+                const hpure = m.hand_pure_il2 !== undefined ? `${m.hand_pure}/${m.hand_pure_il2}` : m.hand_pure;
+                const il2r = m.il2_vs_hand_il2 !== undefined ? `${m.il2_vs_hand_il2}×` : "—";
+                const lp = m.il2_vs_pure_il2 !== undefined ? `${m.llvm_vs_pure}×/${m.il2_vs_pure_il2}×` : `${m.llvm_vs_pure}×`;
+                lines.push(`| ${sz} | \`${op.replace("_ms", "")}\` | ${m.mem0_llvm} | ${m.mem1_llvm} | ${il2} | ${m.hand_simd} | ${hil2} | ${hpure} | ${m.llvm_vs_hand}× | ${il2r} | ${lp} |`);
               }
             }
             const md = lines.join("\n") + "\n";

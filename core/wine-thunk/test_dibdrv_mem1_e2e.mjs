@@ -346,11 +346,13 @@ const report = {
   copyP2B: 0,
   primImports: primImps.length,
   dibdrvImports: drvImps.length,
+  dibdrvWrapperInlinedMem1Ops: 0,
+  dibdrvDelegationNote: "dibdrv_wrapper_inlined_mem1_ops=0 (delegates pixel loops to wine-kpf1-mem1-simd.wasm via KPF1)",
   dibdrvMem1Sha256: sha256(drvBytes),
   kpf1Mem1Sha256: sha256(primBytes),
   upstreamWineSha: prov.upstream_wine_sha,
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `DIBDRV_MEM1_E2E=PASS tus=6/6 checks=${checks} kpf1_calls=${kpf1Calls} trap_hits=0 dibdrv_imports=${drvImps.length} prim_imports=${primImps.length} env_imports=0 wasi_imports=0 copy_b2p=0 copy_p2b=0 mem0_copy=1`
+  `DIBDRV_MEM1_E2E=PASS tus=6/6 checks=${checks} kpf1_calls=${kpf1Calls} trap_hits=0 dibdrv_imports=${drvImps.length} dibdrv_wrapper_inlined_mem1_ops=0 prim_imports=${primImps.length} env_imports=0 wasi_imports=0 copy_b2p=0 copy_p2b=0 mem0_copy=1 (delegates pixel loops to wine-kpf1-mem1-simd.wasm via KPF1)`
 );

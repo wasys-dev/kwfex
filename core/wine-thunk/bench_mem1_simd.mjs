@@ -105,21 +105,46 @@ const PAGE = 4096n;
 function createMem1Host(maxPages = 4096) {
   const memory = new WebAssembly.Memory({ initial: 512n, maximum: BigInt(maxPages), address: "i64" });
   const pages = new Map(); // pageBaseVa -> { off, cowRo, codeMarked }
+  const contigRegions = []; // O(1) fast-path ONLY for un-faulted contiguous regions (invalidated on setMode/unmapRange)
   let nextOff = 4096n;
   const stats = { readSlices: 0, writeSlices: 0, preflightReads: 0, preflightWrites: 0 };
   const resetStats = () => { stats.readSlices = stats.writeSlices = stats.preflightReads = stats.preflightWrites = 0; };
 
+  const invalidateContig = (start, end) => {
+    for (let i = contigRegions.length - 1; i >= 0; i--) {
+      const r = contigRegions[i];
+      if (!(end < r.start || start >= r.end)) contigRegions.splice(i, 1);
+    }
+  };
+  const findContig = (va, len) => {
+    const end = va + len;
+    for (let i = 0; i < contigRegions.length; i++) {
+      const r = contigRegions[i];
+      if (va >= r.start && end <= r.end) return r;
+    }
+    return null;
+  };
+  const getOffset = (va) => {
+    const p = pages.get(va & ~4095n);
+    assert.ok(p, `OFFSET_UNMAPPED:0x${va.toString(16)}`);
+    return p.off + (va & 4095n);
+  };
+
   const mapContig = (va, len) => {
     const start = va & ~4095n;
-    const end = (va + BigInt(len) - 1n) & ~4095n;
-    for (let p = start; p <= end; p += PAGE) {
+    const end = ((va + BigInt(len) - 1n) & ~4095n) + PAGE;
+    invalidateContig(start, end - 1n);
+    const baseOff = nextOff;
+    for (let p = start; p < end; p += PAGE) {
       pages.set(p, { off: nextOff, cowRo: false, codeMarked: false });
       nextOff += PAGE;
     }
+    contigRegions.push({ start, end, baseOff });
   };
   const mapFragmented = (va, len) => {
     const start = va & ~4095n;
     const end = (va + BigInt(len) - 1n) & ~4095n;
+    invalidateContig(start, end);
     const list = [];
     for (let p = start; p <= end; p += PAGE) list.push(p);
     for (let i = list.length - 1; i >= 0; i--) {
@@ -130,11 +155,13 @@ function createMem1Host(maxPages = 4096) {
   const unmapRange = (va, len) => {
     const start = va & ~4095n;
     const end = (va + BigInt(len) - 1n) & ~4095n;
+    invalidateContig(start, end);
     for (let p = start; p <= end; p += PAGE) pages.delete(p);
   };
   const setMode = (va, len, { cowRo = false, codeMarked = false } = {}) => {
     const start = va & ~4095n;
     const end = (va + BigInt(len) - 1n) & ~4095n;
+    invalidateContig(start, end);
     for (let p = start; p <= end; p += PAGE) {
       const e = pages.get(p);
       assert.ok(e, `page not mapped: 0x${p.toString(16)}`);
@@ -171,6 +198,10 @@ function createMem1Host(maxPages = 4096) {
   };
   const checkSpan = (va, maxBytes, isWrite) => {
     if (maxBytes <= 0n) return { status: 0, len: 0, off: 0n };
+    const cg = findContig(va, maxBytes);
+    if (cg) {
+      return { status: 0, len: Number(maxBytes), off: cg.baseOff + (va - cg.start) };
+    }
     const p0 = pages.get(va & ~4095n);
     if (!p0) return { status: -1, len: 0, off: 0n };
     if (isWrite && p0.cowRo) return { status: -5, len: 0, off: 0n };
@@ -194,6 +225,7 @@ function createMem1Host(maxPages = 4096) {
   };
   const preflight = (va, len, isWrite) => {
     if (len <= 0n) return 0;
+    if (findContig(va, len)) return 0;
     const end = va + len - 1n;
     for (let p = va & ~4095n; p <= (end & ~4095n); p += PAGE) {
       const e = pages.get(p);
@@ -224,7 +256,7 @@ function createMem1Host(maxPages = 4096) {
       preflight_write_span: (va, len) => { stats.preflightWrites++; return preflight(va, len, true); },
     },
   });
-  return { memory, mapContig, mapFragmented, unmapRange, setMode, writeBytes, readBytes, resetStats, getStats: () => ({ ...stats }), makeImports };
+  return { memory, mapContig, mapFragmented, unmapRange, setMode, getOffset, writeBytes, readBytes, resetStats, getStats: () => ({ ...stats }), makeImports };
 }
 
 const benchMedianMs = (fn, warm = 5, reps = 11, iters = 15) => {
@@ -361,18 +393,43 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
     `${label} mem1 copy cache thrash: readSlices=${bCopySlices.readSlices} > expected <=${maxExpectedCopyReadSlices}`
   );
 
-  // Warmed median timing
+  // Also verify hand IL=2 and all *_direct pure-kernel exports produce bit-exact SHA-256!
+  const cDstOff = hostC.getOffset(DST_VA);
+  const cSrcOff = hostC.getOffset(SRC_VA);
+  hostC.writeBytes(DST_VA, dInit); hostC.writeBytes(SRC_VA, sBuf);
+  assert.equal(exC.hand_blend_8888_il2(DST_VA, SRC_VA, W, H, ST, 191), 0, `${label} blend hand_il2 rc`);
+  assert.equal(sha256(hostC.readBytes(DST_VA, LEN)), expBlendSha, `${label} blend hand_il2 parity`);
+  hostC.writeBytes(DST_VA, dInit);
+  exC.hand_solid_8888_direct(cDstOff, W, H, ST, solColor);
+  assert.equal(sha256(hostC.readBytes(DST_VA, LEN)), expSolSha, `${label} solid hand_direct parity`);
+  hostC.writeBytes(DST_VA, dInit); hostC.writeBytes(SRC_VA, sBuf);
+  exC.hand_copy_8888_direct(cDstOff, cSrcOff, W, H, ST);
+  assert.equal(sha256(hostC.readBytes(DST_VA, LEN)), expCopySha, `${label} copy hand_direct parity`);
+  hostC.writeBytes(DST_VA, dInit); hostC.writeBytes(SRC_VA, sBuf);
+  exC.hand_blend_8888_il1_direct(cDstOff, cSrcOff, W, H, ST, 191);
+  assert.equal(sha256(hostC.readBytes(DST_VA, LEN)), expBlendSha, `${label} blend hand_il1_direct parity`);
+  hostC.writeBytes(DST_VA, dInit); hostC.writeBytes(SRC_VA, sBuf);
+  exC.hand_blend_8888_il2_direct(cDstOff, cSrcOff, W, H, ST, 191);
+  assert.equal(sha256(hostC.readBytes(DST_VA, LEN)), expBlendSha, `${label} blend hand_il2_direct parity`);
+  checks += 5;
+
+  // Warmed median timing (fair O(1) contiguous mock host + pure kernel floor with 0 host calls!)
   const aSol = benchMedianMs(() => dispA.dispatch({ requestBytes: qSol, rectsBytes: rcs, rectsVa: RECTS_VA }));
   const bSol = benchMedianMs(() => runB(qSol, rcs));
   const cSol = benchMedianMs(() => exC.hand_solid_8888(DST_VA, W, H, ST, solColor));
+  const cSolPure = benchMedianMs(() => exC.hand_solid_8888_direct(cDstOff, W, H, ST, solColor));
 
   const aCp = benchMedianMs(() => dispA.dispatch({ requestBytes: qCp, rectsBytes: rcs, rectsVa: RECTS_VA }));
   const bCp = benchMedianMs(() => runB(qCp, rcs));
   const cCp = benchMedianMs(() => exC.hand_copy_8888(DST_VA, SRC_VA, W, H, ST));
+  const cCpPure = benchMedianMs(() => exC.hand_copy_8888_direct(cDstOff, cSrcOff, W, H, ST));
 
   const aBl = benchMedianMs(() => dispA.dispatch({ requestBytes: qBl, rectsBytes: rcs, rectsVa: RECTS_VA }));
   const bBl = benchMedianMs(() => runB(qBl, rcs));
   const cBl = benchMedianMs(() => exC.hand_blend_8888(DST_VA, SRC_VA, W, H, ST, 191));
+  const cBlIl2 = benchMedianMs(() => exC.hand_blend_8888_il2(DST_VA, SRC_VA, W, H, ST, 191));
+  const cBlPure = benchMedianMs(() => exC.hand_blend_8888_il1_direct(cDstOff, cSrcOff, W, H, ST, 191));
+  const cBlIl2Pure = benchMedianMs(() => exC.hand_blend_8888_il2_direct(cDstOff, cSrcOff, W, H, ST, 191));
 
   let b2Bl = null;
   if (runB2 && hostB2) {
@@ -384,10 +441,22 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
     b2Bl = benchMedianMs(() => runB2(qBl, rcs));
   }
 
+  const ratio = (num, den) => Number((num / Math.max(den, 0.0001)).toFixed(2));
   benchResults[label] = {
-    solid_ms: { mem0_llvm: aSol, mem1_llvm: bSol, hand_simd: cSol, mem1_vs_mem0: Number((aSol / bSol).toFixed(2)), llvm_vs_hand: Number((bSol / cSol).toFixed(2)) },
-    copy_ms:  { mem0_llvm: aCp,  mem1_llvm: bCp,  hand_simd: cCp,  mem1_vs_mem0: Number((aCp / bCp).toFixed(2)),   llvm_vs_hand: Number((bCp / cCp).toFixed(2)) },
-    blend_ms: { mem0_llvm: aBl,  mem1_llvm: bBl,  ...(b2Bl !== null ? { mem1_llvm_il2: b2Bl, il2_vs_hand: Number((b2Bl / cBl).toFixed(2)) } : {}), hand_simd: cBl, mem1_vs_mem0: Number((aBl / bBl).toFixed(2)), llvm_vs_hand: Number((bBl / cBl).toFixed(2)) },
+    solid_ms: { mem0_llvm: aSol, mem1_llvm: bSol, hand_simd: cSol, hand_pure: cSolPure, mem1_vs_mem0: ratio(aSol, bSol), llvm_vs_hand: ratio(bSol, cSol), llvm_vs_pure: ratio(bSol, cSolPure) },
+    copy_ms:  { mem0_llvm: aCp,  mem1_llvm: bCp,  hand_simd: cCp,  hand_pure: cCpPure,  mem1_vs_mem0: ratio(aCp, bCp),   llvm_vs_hand: ratio(bCp, cCp),   llvm_vs_pure: ratio(bCp, cCpPure) },
+    blend_ms: {
+      mem0_llvm: aBl,
+      mem1_llvm: bBl,
+      ...(b2Bl !== null ? { mem1_llvm_il2: b2Bl, il2_vs_hand_il2: ratio(b2Bl, cBlIl2), il2_vs_pure_il2: ratio(b2Bl, cBlIl2Pure) } : {}),
+      hand_simd: cBl,
+      hand_simd_il2: cBlIl2,
+      hand_pure: cBlPure,
+      hand_pure_il2: cBlIl2Pure,
+      mem1_vs_mem0: ratio(aBl, bBl),
+      llvm_vs_hand: ratio(bBl, cBl),
+      llvm_vs_pure: ratio(bBl, cBlPure),
+    },
     mem1_solid_host_slices: bSolidSlices,
     mem1_copy_host_slices: bCopySlices,
     mem1_blend_host_slices: bBlendSlices,

@@ -94,6 +94,11 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=hand_solid_8888 \
   --export=hand_copy_8888 \
   --export=hand_blend_8888 \
+  --export=hand_blend_8888_il2 \
+  --export=hand_solid_8888_direct \
+  --export=hand_copy_8888_direct \
+  --export=hand_blend_8888_il1_direct \
+  --export=hand_blend_8888_il2_direct \
   "$OUT/hand/hand_simd128_ref.o" \
   -o "$OUT/hand/hand-simd128-pre.wasm"
 
