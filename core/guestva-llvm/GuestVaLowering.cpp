@@ -3349,6 +3349,29 @@ struct ConditionalPageSliceLoop {
   SmallPtrSet<StoreInst *, 8> DstStores;
 };
 
+static bool isCondHoistableTripExpr(Value *V, Loop &L,
+                                    SmallPtrSetImpl<Instruction *> &Visited) {
+  if (L.isLoopInvariant(V)) return true;
+  auto *I = dyn_cast<Instruction>(V);
+  if (!I || !L.contains(I) || !I->getType()->isIntegerTy()) return false;
+  if (Visited.contains(I)) return true;
+  if (auto *Load = dyn_cast<LoadInst>(I)) {
+    if (pointerAS(Load->getPointerOperand()) != 0 || Load->isAtomic() ||
+        Load->isVolatile() || !Load->getType()->isIntegerTy() ||
+        !L.isLoopInvariant(Load->getPointerOperand()))
+      return false;
+  } else if (!isa<BinaryOperator>(I) && !isa<CastInst>(I) &&
+             !isa<CmpInst>(I) && !isa<SelectInst>(I)) {
+    return false;
+  }
+  Visited.insert(I);
+  for (Value *Op : I->operands()) {
+    if (isa<LoadInst>(I)) break;
+    if (!isCondHoistableTripExpr(Op, L, Visited)) return false;
+  }
+  return true;
+}
+
 static bool isCounterIndexValue(Value *V, PHINode *Counter) {
   if (V == Counter) return true;
   if (auto *Z = dyn_cast<ZExtInst>(V)) return Z->getOperand(0) == Counter;
@@ -3557,16 +3580,28 @@ bool matchConditionalNestedPageSliceLoop(Loop &L, const DataLayout &DL,
         bool HasCmp = Cmp->getOperand(0) == Update || Cmp->getOperand(1) == Update;
         Value *Bound = HasCmp ? Cmp->getOperand(Cmp->getOperand(0) == Update ? 1 : 0) : nullptr;
         SmallPtrSet<Instruction *, 8> Visited;
-        bool BoundOk = Bound && isHoistableTripExpression(Bound, L, Visited) &&
+        bool BoundOk = Bound && isCondHoistableTripExpr(Bound, L, Visited) &&
                        Bound->getType() == Phi.getType();
-        bool SignedLess = Cmp->getPredicate() == ICmpInst::ICMP_SLT &&
-                          !ExitOnTrue && Cmp->getOperand(0) == Update;
+        bool SignedLess = (Cmp->getPredicate() == ICmpInst::ICMP_SLT && !ExitOnTrue &&
+                           Cmp->getOperand(0) == Update) ||
+                          (Cmp->getPredicate() == ICmpInst::ICMP_SGE && ExitOnTrue &&
+                           Cmp->getOperand(0) == Update) ||
+                          (Cmp->getPredicate() == ICmpInst::ICMP_SGT && !ExitOnTrue &&
+                           Cmp->getOperand(1) == Update) ||
+                          (Cmp->getPredicate() == ICmpInst::ICMP_SLE && ExitOnTrue &&
+                           Cmp->getOperand(1) == Update);
+        bool UnsignedLess = (Cmp->getPredicate() == ICmpInst::ICMP_ULT && !ExitOnTrue &&
+                             Cmp->getOperand(0) == Update) ||
+                            (Cmp->getPredicate() == ICmpInst::ICMP_UGE && ExitOnTrue &&
+                             Cmp->getOperand(0) == Update) ||
+                            (Cmp->getPredicate() == ICmpInst::ICMP_UGT && !ExitOnTrue &&
+                             Cmp->getOperand(1) == Update) ||
+                            (Cmp->getPredicate() == ICmpInst::ICMP_ULE && ExitOnTrue &&
+                             Cmp->getOperand(1) == Update);
         if (One && One->isOne() && HasCmp && BoundOk &&
             (loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ) ||
              loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE) ||
-             (Cmp->getPredicate() == ICmpInst::ICMP_ULT && !ExitOnTrue &&
-              Cmp->getOperand(0) == Update) ||
-             SignedLess)) {
+             UnsignedLess || SignedLess)) {
           if (Out.Counter) {
             Reason = "cond_multiple_counters";
             return false;
@@ -3608,7 +3643,12 @@ bool matchConditionalNestedPageSliceLoop(Loop &L, const DataLayout &DL,
         }
       }
       if (!MatchedCounter) {
-        Reason = "cond_non_counter_int_phi";
+        Reason = "cond_non_counter_int_phi(pred=" +
+                 std::to_string(static_cast<unsigned>(Cmp->getPredicate())) +
+                 ",eot=" + std::to_string(ExitOnTrue ? 1 : 0) +
+                 ",cu=" + std::to_string((Cmp->getOperand(0) == Update || Cmp->getOperand(1) == Update) ? 1 : 0) +
+                 ",z=" + std::to_string((dyn_cast<ConstantInt>(Initial) && cast<ConstantInt>(Initial)->isZero()) ? 1 : 0) +
+                 ")";
         return false;
       }
     } else {
