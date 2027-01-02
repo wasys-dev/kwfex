@@ -221,7 +221,6 @@ static int g_ab_used = 0;
 static __thread uint8_t g_ab_used_tls = 0u;
 static __thread uint64_t g_ab_queued_cmds_tls = 0u;
 static __thread uint64_t g_ab_gl_queued_tls = 0u;
-static __thread uint64_t g_ab_dibsection_skipped_tls = 0u;
 
 static inline void ab_mark_used(void) {
     if (__builtin_expect(!g_ab_used_tls, 0)) {
@@ -238,10 +237,6 @@ static inline void ab_sync_tls_counters(void) {
     if (g_ab_gl_queued_tls) {
         __atomic_add_fetch(&g_ab_gl_queued, g_ab_gl_queued_tls, __ATOMIC_RELAXED);
         g_ab_gl_queued_tls = 0u;
-    }
-    if (g_ab_dibsection_skipped_tls) {
-        __atomic_add_fetch(&g_ab_dibsection_skipped, g_ab_dibsection_skipped_tls, __ATOMIC_RELAXED);
-        g_ab_dibsection_skipped_tls = 0u;
     }
 }
 
@@ -361,7 +356,7 @@ int kwfex_wine_autobatch_enqueue_v1(const void *req_ptr, int32_t *status_out) {
     const kwfex_dibdrv_surface_va_v1 *dst = &req->dst;
     if ((dst->reserved & 1u) != 0u) {
         kwfex_wine_autobatch_flush_v1();
-        g_ab_dibsection_skipped_tls++;
+        __atomic_store_n(&g_ab_dibsection_skipped, __atomic_load_n(&g_ab_dibsection_skipped, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
         return 1;
     }
     if (dst->bits_va == 0ULL || dst->bit_count != 32u || dst->compression != 0u ||
@@ -619,7 +614,7 @@ int kwfex_wine_autobatch_transparent_blt_v1(
     ab_mark_used();
     if (dst_is_dib) {
         kwfex_wine_autobatch_flush_v1();
-        g_ab_dibsection_skipped_tls++;
+        __atomic_store_n(&g_ab_dibsection_skipped, __atomic_load_n(&g_ab_dibsection_skipped, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
         return 1;
     }
     if (!dst_bits || !src_bits || dst_bits == src_bits ||
@@ -706,7 +701,7 @@ int kwfex_wine_autobatch_stretch_blt_v1(
     ab_mark_used();
     if (dst_is_dib) {
         kwfex_wine_autobatch_flush_v1();
-        g_ab_dibsection_skipped_tls++;
+        __atomic_store_n(&g_ab_dibsection_skipped, __atomic_load_n(&g_ab_dibsection_skipped, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
         return 1;
     }
     if (!dst_bits || !src_bits || dst_bits == src_bits ||
@@ -795,7 +790,7 @@ int kwfex_wine_autobatch_glyph_lcd_v1(
     ab_mark_used();
     if (dst_is_dib) {
         kwfex_wine_autobatch_flush_v1();
-        g_ab_dibsection_skipped_tls++;
+        __atomic_store_n(&g_ab_dibsection_skipped, __atomic_load_n(&g_ab_dibsection_skipped, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
         return 1;
     }
     if (!dst_bits || !glyph_bits || w <= 0 || h <= 0 || ox < 0 || oy < 0 ||
@@ -899,7 +894,7 @@ int kwfex_wine_autobatch_glyph_aa16_v1(
     ab_mark_used();
     if (dst_is_dib) {
         kwfex_wine_autobatch_flush_v1();
-        g_ab_dibsection_skipped_tls++;
+        __atomic_store_n(&g_ab_dibsection_skipped, __atomic_load_n(&g_ab_dibsection_skipped, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
         return 1;
     }
     if (!dst_bits || !glyph_bits || !ranges_17 || w <= 0 || h <= 0 || ox < 0 || oy < 0 ||
