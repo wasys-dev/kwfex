@@ -1,0 +1,128 @@
+name: AGY LLVM Auto-mem1 SIMD (verbatim Wine 11.0 primitives.c)
+
+on:
+  pull_request:
+    paths:
+      - "core/guestva-llvm/**"
+      - "core/fastmem-runtime/patch_llvm_mem1.mjs"
+      - "core/wine-thunk/wine_mem1_runtime_helpers.c"
+      - "core/wine-thunk/hand_simd128_ref.c"
+      - "core/wine-thunk/build_mem1_simd_bench.sh"
+      - "core/wine-thunk/bench_mem1_simd.mjs"
+      - "core/wine-thunk/test_dibdrv_mem1_e2e.mjs"
+      - ".github/workflows/agy-llvm-auto-mem1-simd.yml"
+  push:
+    branches:
+      - "agy/llvm-auto-mem1-simd"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  llvm-auto-mem1-simd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - name: Sparse-checkout pinned Wine 11.0 (db11d0fe) for 6/6 dibdrv TUs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: wine-mirror/wine
+          ref: db11d0fe6a169c457e23d007e20404643d067aa8
+          path: vendor/wine
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            include
+            dlls/win32u
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - name: Install clang-22 / lld-22 / llvm-22-dev / wabt / gcc / python3
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc python3 >/dev/null
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /etc/apt/sources.list.d/llvm.gpg
+          echo "deb [signed-by=/etc/apt/sources.list.d/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22-dev >/dev/null
+          clang-22 --version | head -n 1
+          opt-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+          node -v
+
+      - name: Build & benchmark verbatim Wine 11.0 LLVM Auto-mem1-SIMD vs mem0 & hand SIMD128
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/mem1_simd_out"
+          node --check core/fastmem-runtime/patch_llvm_mem1.mjs
+          node --check core/wine-thunk/bench_mem1_simd.mjs
+          node --check core/wine-thunk/test_dibdrv_mem1_e2e.mjs
+          chmod +x core/guestva-llvm/build_pass.sh \
+                   core/wine-thunk/build_upstream_wine_kpf1_core.sh \
+                   core/wine-thunk/build_upstream_wine_dibdrv_core.sh \
+                   core/wine-thunk/build_mem1_simd_bench.sh
+          WINE_FULL_DIR="$PWD/vendor/wine" core/wine-thunk/build_mem1_simd_bench.sh "$OUT"
+
+          # Render concise step summary
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const d6 = fs.existsSync(process.argv[2]) ? JSON.parse(fs.readFileSync(process.argv[2], "utf8")) : null;
+            const lines = [
+              "## AGY LLVM Auto-mem1-SIMD (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)",
+              "",
+              `- **Checks**: ${r.checks} · **Imports**: ${r.importsPerMem1Module} (\`env\`=${r.envImports}, \`wasi\`=${r.wasiImports}) · **copy_b2p/p2b**: ${r.copyB2P}/${r.copyP2B} · **pixel_math_changes**: ${r.pixelMathChanges}`,
+              ...(d6 ? [`- **6/6 \`dibdrv\` mem1 E2E**: \`${d6.tus}\` TUs · ${d6.checks} checks · \`kpf1_calls\`=${d6.kpf1Calls} · \`trap_hits\`=${d6.trapHits} · \`dibdrv_imports\`=${d6.dibdrvImports} · \`prim_imports\`=${d6.primImports} · \`env/wasi\`=${d6.envImports}/${d6.wasiImports} · \`dibdrv_wrapper_inlined_mem1_ops=0\` (delegates pixel loops to \`wine-kpf1-mem1-simd.wasm\` via \`KPF1\`)`] : []),
+              "",
+              "| Size | Op | `mem0` LLVM (ms) | `mem1` IL1 (ms) | `mem1` IL2 (ms) | Hand IL1 (ms) | Hand IL2 (ms) | Hand pure (ms) | IL1/`hand_IL1` | IL2/`hand_IL2` | LLVM/`pure` |",
+              "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ];
+            for (const [sz, d] of Object.entries(r.benchmarks)) {
+              for (const op of ["solid_ms", "copy_ms", "blend_ms"]) {
+                const m = d[op];
+                const il2 = m.mem1_llvm_il2 !== undefined ? m.mem1_llvm_il2 : "—";
+                const hil2 = m.hand_simd_il2 !== undefined ? m.hand_simd_il2 : "—";
+                const hpure = m.hand_pure_il2 !== undefined ? `${m.hand_pure}/${m.hand_pure_il2}` : m.hand_pure;
+                const il2r = m.il2_vs_hand_il2 !== undefined ? `${m.il2_vs_hand_il2}×` : "—";
+                const lp = m.il2_vs_pure_il2 !== undefined ? `${m.llvm_vs_pure}×/${m.il2_vs_pure_il2}×` : `${m.llvm_vs_pure}×`;
+                lines.push(`| ${sz} | \`${op.replace("_ms", "")}\` | ${m.mem0_llvm} | ${m.mem1_llvm} | ${il2} | ${m.hand_simd} | ${hil2} | ${hpure} | ${m.llvm_vs_hand}× | ${il2r} | ${lp} |`);
+              }
+            }
+            lines.push("", "| Size | Op | `mem1` IL1 slices (r/w) | `mem1` IL2 slices (r/w) | Hand slices (r/w) |", "|---|---|---:|---:|---:|");
+            for (const [sz, d] of Object.entries(r.benchmarks)) {
+              const fmt = (s) => s ? `${s.readSlices}/${s.writeSlices}` : "—";
+              lines.push(`| ${sz} | \`solid\` | ${fmt(d.mem1_solid_host_slices)} | — | ${fmt(d.hand_solid_host_slices)} |`);
+              lines.push(`| ${sz} | \`copy\` | ${fmt(d.mem1_copy_host_slices)} | — | ${fmt(d.hand_copy_host_slices)} |`);
+              lines.push(`| ${sz} | \`blend\` | ${fmt(d.mem1_blend_host_slices)} | ${fmt(d.mem1_il2_blend_host_slices)} | ${fmt(d.hand_blend_il2_host_slices)} |`);
+            }
+            const md = lines.join("\n") + "\n";
+            process.stdout.write(md);
+            if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+          ' "$OUT/mem1-simd-bench.json" "$OUT/dibdrv-mem1-e2e.json"
+
+      - name: Upload mem1 auto-SIMD benchmark & modules
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-llvm-auto-mem1-simd-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/mem1_simd_out/mem1-simd-bench.json
+            ${{ runner.temp }}/mem1_simd_out/dibdrv-mem1-e2e.json
+            ${{ runner.temp }}/mem1_simd_out/simd-audit-mem1.json
+            ${{ runner.temp }}/mem1_simd_out/mem1/wine-kpf1-mem1-simd.wasm
+            ${{ runner.temp }}/mem1_simd_out/mem1/wine-kpf1-mem1-simd-il2.wasm
+            ${{ runner.temp }}/mem1_simd_out/wine_dibdrv/wine-dibdrv-core-mem1-w64.wasm
+            ${{ runner.temp }}/mem1_simd_out/hand/hand-simd128-ref.wasm
+            ${{ runner.temp }}/mem1_simd_out/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: warn

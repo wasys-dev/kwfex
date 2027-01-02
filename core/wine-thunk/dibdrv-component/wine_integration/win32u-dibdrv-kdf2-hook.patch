@@ -1,0 +1,176 @@
+--- a/dlls/win32u/dibdrv/graphics.c
++++ b/dlls/win32u/dibdrv/graphics.c
+@@ -897,9 +897,13 @@
+ BOOL dibdrv_ExtTextOut( PHYSDEV dev, INT x, INT y, UINT flags,
+                         const RECT *rect, LPCWSTR str, UINT count, const INT *dx )
+ {
+     dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
+     DC *dc = get_physdev_dc( dev );
+     struct clipped_rects clipped_rects;
+     RECT bounds;
+ 
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_barrier_exttextout( PHYSDEV, UINT, const RECT *, UINT );
++    (void)kwfex_kdf2_w32_hook_barrier_exttextout( dev, flags, rect, count );
++#endif
+     if (!pdev->font) return FALSE;
+@@ -995,4 +999,8 @@
+ BOOL dibdrv_Ellipse( PHYSDEV dev, INT left, INT top, INT right, INT bottom )
+ {
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_ellipse( PHYSDEV, INT, INT, INT, INT );
++    { int _krc = kwfex_kdf2_w32_hook_ellipse( dev, left, top, right, bottom ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
++#endif
+     return dibdrv_RoundRect( dev, left, top, right, bottom, right - left, bottom - top );
+ }
+@@ -1135,11 +1143,15 @@
+ BOOL dibdrv_LineTo( PHYSDEV dev, INT x, INT y )
+ {
+     dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
+     DC *dc = get_physdev_dc( dev );
+     POINT pts[2];
+     HRGN region = 0;
+     BOOL ret;
+ 
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_lineto( PHYSDEV, INT, INT );
++    { int _krc = kwfex_kdf2_w32_hook_lineto( dev, x, y ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
++#endif
+     pts[0] = dc->attr->cur_pos;
+     pts[1].x = x;
+     pts[1].y = y;
+@@ -1178,9 +1190,13 @@
+ BOOL dibdrv_PatBlt( PHYSDEV dev, struct bitblt_coords *dst, DWORD rop )
+ {
+     dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
+     dib_brush *brush = &pdev->brush;
+     DC *dc = get_physdev_dc( dev );
+     int rop2 = get_rop2_from_rop( rop );
+     struct clipped_rects clipped_rects;
+     DWORD and = 0, xor = 0;
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_patblt( PHYSDEV, const struct bitblt_coords *, DWORD );
++    { int _krc = kwfex_kdf2_w32_hook_patblt( dev, dst, rop ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
++#endif
+     BOOL ret = TRUE;
+@@ -1247,12 +1263,16 @@
+ BOOL dibdrv_PolyPolygon( PHYSDEV dev, const POINT *pt, const INT *counts, UINT polygons )
+ {
+     dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
+     DC *dc = get_physdev_dc( dev );
+     DWORD total, i, pos;
+     RECT rc;
+     BOOL ret = TRUE;
+     POINT pt_buf[32];
+     POINT *points = pt_buf;
+     HRGN outline = 0, interior = 0;
+ 
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_polypolygon( PHYSDEV, const POINT *, const INT *, UINT );
++    { int _krc = kwfex_kdf2_w32_hook_polypolygon( dev, pt, counts, polygons ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
++#endif
+     for (i = total = 0; i < polygons; i++)
+@@ -1371,11 +1391,15 @@
+ BOOL dibdrv_Rectangle( PHYSDEV dev, INT left, INT top, INT right, INT bottom )
+ {
+     dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
+     DC *dc = get_physdev_dc( dev );
+     RECT rect;
+     POINT pts[4];
+     BOOL ret;
+     HRGN outline = 0;
+ 
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_rectangle( PHYSDEV, INT, INT, INT, INT );
++    { int _krc = kwfex_kdf2_w32_hook_rectangle( dev, left, top, right, bottom ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
++#endif
+     TRACE("(%p, %d, %d, %d, %d)\n", dev, left, top, right, bottom);
+ 
+@@ -1447,12 +1471,16 @@
+ BOOL dibdrv_RoundRect( PHYSDEV dev, INT left, INT top, INT right, INT bottom,
+                        INT ellipse_width, INT ellipse_height )
+ {
+     dibdrv_physdev *pdev = get_dibdrv_pdev( dev );
+     DC *dc = get_physdev_dc( dev );
+     RECT rect;
+     POINT pt[2], *points;
+     int i, end, count;
+     BOOL ret = TRUE;
+     HRGN outline = 0, interior = 0;
+ 
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_roundrect( PHYSDEV, INT, INT, INT, INT, INT, INT );
++    { int _krc = kwfex_kdf2_w32_hook_roundrect( dev, left, top, right, bottom, ellipse_width, ellipse_height ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
++#endif
+     if (!get_pen_device_rect( dc, pdev, &rect, left, top, right, bottom )) return TRUE;
+--- a/dlls/win32u/dibdrv/bitblt.c
++++ b/dlls/win32u/dibdrv/bitblt.c
+@@ -991,9 +991,13 @@
+ DWORD dibdrv_PutImage( PHYSDEV dev, HRGN clip, BITMAPINFO *info,
+                        const struct gdi_image_bits *bits, struct bitblt_coords *src,
+                        struct bitblt_coords *dst, DWORD rop )
+ {
+     DC *dc = get_physdev_dc( dev );
+     struct clipped_rects clipped_rects;
+     DWORD ret = ERROR_SUCCESS;
+     dib_info src_dib;
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_barrier_coords( PHYSDEV, const struct bitblt_coords * );
++    (void)kwfex_kdf2_w32_hook_barrier_coords( dev, dst );
++#endif
+     HRGN tmp_rgn = 0;
+@@ -1054,8 +1058,12 @@
+ DWORD dibdrv_BlendImage( PHYSDEV dev, BITMAPINFO *info, const struct gdi_image_bits *bits,
+                          struct bitblt_coords *src, struct bitblt_coords *dst, BLENDFUNCTION blend )
+ {
+     dibdrv_physdev *pdev = get_dibdrv_pdev( dev );
+     dib_info src_dib;
+     DWORD *masks = (DWORD *)info->bmiColors;
+ 
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_barrier_coords( PHYSDEV, const struct bitblt_coords * );
++    (void)kwfex_kdf2_w32_hook_barrier_coords( dev, dst );
++#endif
+     TRACE( "%p %p\n", dev, info );
+@@ -1407,7 +1415,11 @@
+ BOOL dibdrv_StretchBlt( PHYSDEV dst_dev, struct bitblt_coords *dst,
+                         PHYSDEV src_dev, struct bitblt_coords *src, DWORD rop )
+ {
+     DC *dc_dst = get_physdev_dc( dst_dev );
+ 
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_barrier_blt( PHYSDEV, PHYSDEV, const struct bitblt_coords * );
++    (void)kwfex_kdf2_w32_hook_barrier_blt( dst_dev, src_dev, dst );
++#endif
+     if (dst->width == 1 && src->width > 1) src->width--;
+     if (dst->height == 1 && src->height > 1) src->height--;
+@@ -1421,7 +1433,11 @@
+ BOOL dibdrv_AlphaBlend( PHYSDEV dst_dev, struct bitblt_coords *dst,
+                         PHYSDEV src_dev, struct bitblt_coords *src, BLENDFUNCTION blend )
+ {
+     DC *dc_dst = get_physdev_dc( dst_dev );
+ 
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_barrier_blt( PHYSDEV, PHYSDEV, const struct bitblt_coords * );
++    (void)kwfex_kdf2_w32_hook_barrier_blt( dst_dev, src_dev, dst );
++#endif
+     return dc_dst->nulldrv.funcs->pAlphaBlend( &dc_dst->nulldrv, dst, src_dev, src, blend );
+ }
+@@ -1432,13 +1448,17 @@
+ BOOL dibdrv_GradientFill( PHYSDEV dev, TRIVERTEX *vert_array, ULONG nvert,
+                           void *grad_array, ULONG ngrad, ULONG mode )
+ {
+     dibdrv_physdev *pdev = get_dibdrv_pdev( dev );
+     DC *dc = get_physdev_dc( dev );
+     const GRADIENT_TRIANGLE *tri = grad_array;
+     const GRADIENT_RECT *rect = grad_array;
+     unsigned int i;
+     POINT *pts;
+     TRIVERTEX vert[3];
+     RECT bounds;
+     BOOL ret = TRUE;
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_gradientfill( PHYSDEV, TRIVERTEX *, ULONG, void *, ULONG, ULONG );
++    { int _krc = kwfex_kdf2_w32_hook_gradientfill( dev, vert_array, nvert, grad_array, ngrad, mode ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
++#endif
+ 

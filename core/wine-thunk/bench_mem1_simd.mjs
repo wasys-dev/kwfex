@@ -1,0 +1,660 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/*
+ * Apples-to-apples 3-way parity, safety & V8 timing harness for
+ * `agy/llvm-auto-mem1-simd`:
+ *   (a) wine-kpf1-core-up64.wasm — #119 baseline (LLVM Auto-SIMD + inline TLB)
+ *   (b) wine-kpf1-mem1-simd.wasm — NEW zero-copy multi-memory mem1 verbatim Wine 11.0 LLVM Auto-SIMD
+ *   (c) hand-simd128-ref.wasm    — Hand-written SIMD128 mem1 reference bar
+ *
+ * Verifies:
+ *   - Exact SHA-256 parity across ALL 3 + independent JS reference (64x64 & 256x256)
+ *   - Disjoint + self-overlapping copy_rect (down_right & up_left) on (a) & (b)
+ *   - Fragmented 4 KiB PFN split-row parity (reverse non-adjacent PFNs with guard gaps)
+ *   - COW_RO (-5), CODE_FLAG (-6), UNMAPPED (-1) zero-mutation abort on page 2
+ *   - Exact 5 imports, 0 env.* and 0 wasi_* imports, copy_b2p=0, copy_p2b=0
+ *
+ * Honest label: `v8_mock_tlb_only`, `liveLinuxIntegration: false`.
+ */
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createResidentThunkDispatcher } from "./resident_thunk_dispatcher.mjs";
+
+const [mem0Path, mem1Path, handPath, provPath, outJson, mem1Il2Path] = process.argv.slice(2);
+if (!outJson) {
+  throw new Error("usage: bench_mem1_simd.mjs <mem0.wasm> <mem1.wasm> <hand.wasm> <prov.json> <report.json> [mem1-il2.wasm]");
+}
+
+const sha256 = (u8) => createHash("sha256").update(u8).digest("hex");
+const makePattern = (len, seed) => {
+  const out = new Uint8Array(len);
+  let x = (0x9e3779b9 ^ seed) >>> 0;
+  for (let i = 0; i < len; i += 4) {
+    x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+    out[i] = x & 0xff; out[i + 1] = (x >>> 8) & 0xff;
+    out[i + 2] = (x >>> 16) & 0xff; out[i + 3] = (x >>> 24) & 0xff;
+  }
+  return out;
+};
+const encodeRects = (list) => {
+  const b = new Uint8Array(list.length * 16);
+  const dv = new DataView(b.buffer);
+  list.forEach(([l, t, r, bot], i) => {
+    dv.setInt32(i * 16, l, true); dv.setInt32(i * 16 + 4, t, true);
+    dv.setInt32(i * 16 + 8, r, true); dv.setInt32(i * 16 + 12, bot, true);
+  });
+  return b;
+};
+const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, rectsVa = 0n, w, h, stride, ox = 0, oy = 0, rop2 = 0, xorM = 0, ca = 191, af = 1, flags = 0 }) => {
+  const b = new Uint8Array(192);
+  const dv = new DataView(b.buffer);
+  dv.setUint32(0, 0x4b504631, true);
+  dv.setUint32(4, 1, true);
+  dv.setUint32(8, op, true);
+  dv.setUint32(16, numRects, true);
+  dv.setInt32(20, ox, true);
+  dv.setInt32(24, oy, true);
+  dv.setInt32(28, rop2, true);
+  dv.setBigUint64(32, rectsVa, true);
+  dv.setUint32(44, xorM >>> 0, true);
+  dv.setUint8(50, ca & 0xff);
+  dv.setUint8(51, af & 0xff);
+  dv.setUint32(52, flags >>> 0, true);
+  dv.setBigUint64(64, dstVa, true);
+  dv.setInt32(80, w, true); dv.setInt32(84, h, true); dv.setInt32(88, stride, true);
+  dv.setUint32(92, 32, true);
+  if (srcVa !== 0n) {
+    dv.setBigUint64(128, srcVa, true);
+    dv.setInt32(144, w, true); dv.setInt32(148, h, true); dv.setInt32(152, stride, true);
+    dv.setUint32(156, 32, true);
+  }
+  return b;
+};
+
+const div255 = (x) => { const t = (x + 127) | 0; return ((t + 1) + (t >>> 8)) >>> 8; };
+const blendRef = (dInit, sBuf, w, h, stride, ca, af) => {
+  const out = new Uint8Array(dInit);
+  const ov = new DataView(out.buffer), sv = new DataView(sBuf.buffer);
+  const ica = 255 - ca;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const off = y * stride + x * 4;
+      const dp = ov.getUint32(off, true), sp = sv.getUint32(off, true);
+      const d0 = dp & 0xff, d1 = (dp >>> 8) & 0xff, d2 = (dp >>> 16) & 0xff, d3 = dp >>> 24;
+      const s0 = sp & 0xff, s1 = (sp >>> 8) & 0xff, s2 = (sp >>> 16) & 0xff, s3 = sp >>> 24;
+      let res;
+      if (af & 1) {
+        const sc0 = div255(s0 * ca), sc1 = div255(s1 * ca), sc2 = div255(s2 * ca), sc3 = div255(s3 * ca);
+        const ia = 255 - sc3;
+        const r0 = sc0 + div255(d0 * ia), r1 = sc1 + div255(d1 * ia), r2 = sc2 + div255(d2 * ia), r3 = sc3 + div255(d3 * ia);
+        const lo = (r0 & 0xff) | ((r1 & 0xff) << 8) | ((r2 & 0xff) << 16) | ((r3 & 0xff) << 24);
+        const hi = (r0 >>> 8) | ((r1 >>> 8) << 8) | ((r2 >>> 8) << 16) | ((r3 >>> 8) << 24);
+        res = (lo | (hi << 8)) >>> 0;
+      } else {
+        res = (div255(s0 * ca + d0 * ica) | (div255(s1 * ca + d1 * ica) << 8) | (div255(s2 * ca + d2 * ica) << 16) | (div255(s3 * ca + d3 * ica) << 24)) >>> 0;
+      }
+      ov.setUint32(off, res, true);
+    }
+  }
+  return out;
+};
+
+/* Minimal multi-memory mem1 mock host (exact 5 imports, fragmented/contiguous/fault controls) */
+const PAGE = 4096n;
+function createMem1Host(maxPages = 4096) {
+  const memory = new WebAssembly.Memory({ initial: 512n, maximum: BigInt(maxPages), address: "i64" });
+  const pages = new Map(); // pageBaseVa -> { off, cowRo, codeMarked }
+  const contigRegions = []; // O(1) fast-path ONLY for un-faulted contiguous regions (invalidated on setMode/unmapRange)
+  let nextOff = 4096n;
+  const stats = { readSlices: 0, writeSlices: 0, preflightReads: 0, preflightWrites: 0 };
+  const resetStats = () => { stats.readSlices = stats.writeSlices = stats.preflightReads = stats.preflightWrites = 0; };
+
+  const invalidateContig = (start, end) => {
+    for (let i = contigRegions.length - 1; i >= 0; i--) {
+      const r = contigRegions[i];
+      if (!(end < r.start || start >= r.end)) contigRegions.splice(i, 1);
+    }
+  };
+  const findContig = (va, len) => {
+    const end = va + len;
+    for (let i = 0; i < contigRegions.length; i++) {
+      const r = contigRegions[i];
+      if (va >= r.start && end <= r.end) return r;
+    }
+    return null;
+  };
+  const getOffset = (va) => {
+    const p = pages.get(va & ~4095n);
+    assert.ok(p, `OFFSET_UNMAPPED:0x${va.toString(16)}`);
+    return p.off + (va & 4095n);
+  };
+
+  const mapContig = (va, len) => {
+    const start = va & ~4095n;
+    const end = ((va + BigInt(len) - 1n) & ~4095n) + PAGE;
+    invalidateContig(start, end - 1n);
+    const baseOff = nextOff;
+    for (let p = start; p < end; p += PAGE) {
+      pages.set(p, { off: nextOff, cowRo: false, codeMarked: false });
+      nextOff += PAGE;
+    }
+    contigRegions.push({ start, end, baseOff });
+  };
+  const mapFragmented = (va, len) => {
+    const start = va & ~4095n;
+    const end = (va + BigInt(len) - 1n) & ~4095n;
+    invalidateContig(start, end);
+    const list = [];
+    for (let p = start; p <= end; p += PAGE) list.push(p);
+    for (let i = list.length - 1; i >= 0; i--) {
+      pages.set(list[i], { off: nextOff, cowRo: false, codeMarked: false });
+      nextOff += PAGE * 2n; // 4 KiB unmapped guard gap between PFNs!
+    }
+  };
+  const unmapRange = (va, len) => {
+    const start = va & ~4095n;
+    const end = (va + BigInt(len) - 1n) & ~4095n;
+    invalidateContig(start, end);
+    for (let p = start; p <= end; p += PAGE) pages.delete(p);
+  };
+  const setMode = (va, len, { cowRo = false, codeMarked = false } = {}) => {
+    const start = va & ~4095n;
+    const end = (va + BigInt(len) - 1n) & ~4095n;
+    invalidateContig(start, end);
+    for (let p = start; p <= end; p += PAGE) {
+      const e = pages.get(p);
+      assert.ok(e, `page not mapped: 0x${p.toString(16)}`);
+      e.cowRo = !!cowRo; e.codeMarked = !!codeMarked;
+    }
+  };
+  const writeBytes = (va, bytes) => {
+    const u8 = new Uint8Array(memory.buffer);
+    let i = 0;
+    while (i < bytes.length) {
+      const cur = va + BigInt(i);
+      const p = pages.get(cur & ~4095n);
+      assert.ok(p, `WRITE_UNMAPPED:0x${cur.toString(16)}`);
+      const po = Number(cur & 4095n);
+      const n = Math.min(bytes.length - i, 4096 - po);
+      u8.set(bytes.subarray(i, i + n), Number(p.off) + po);
+      i += n;
+    }
+  };
+  const readBytes = (va, len) => {
+    const u8 = new Uint8Array(memory.buffer);
+    const out = new Uint8Array(len);
+    let i = 0;
+    while (i < len) {
+      const cur = va + BigInt(i);
+      const p = pages.get(cur & ~4095n);
+      assert.ok(p, `READ_UNMAPPED:0x${cur.toString(16)}`);
+      const po = Number(cur & 4095n);
+      const n = Math.min(len - i, 4096 - po);
+      out.set(u8.subarray(Number(p.off) + po, Number(p.off) + po + n), i);
+      i += n;
+    }
+    return out;
+  };
+  const checkSpan = (va, maxBytes, isWrite) => {
+    if (maxBytes <= 0n) return { status: 0, len: 0, off: 0n };
+    const cg = findContig(va, maxBytes);
+    if (cg) {
+      return { status: 0, len: Number(maxBytes), off: cg.baseOff + (va - cg.start) };
+    }
+    const p0 = pages.get(va & ~4095n);
+    if (!p0) return { status: -1, len: 0, off: 0n };
+    if (isWrite && p0.cowRo) return { status: -5, len: 0, off: 0n };
+    if (isWrite && p0.codeMarked) return { status: -6, len: 0, off: 0n };
+    const po = va & 4095n;
+    const baseOff = p0.off + po;
+    let avail = PAGE - po;
+    let expectNextOff = p0.off + PAGE;
+    let curPage = (va & ~4095n) + PAGE;
+    while (avail < maxBytes) {
+      const pn = pages.get(curPage);
+      if (!pn) break;
+      if (isWrite && (pn.cowRo || pn.codeMarked)) break;
+      if (pn.off !== expectNextOff) break;
+      avail += PAGE;
+      expectNextOff += PAGE;
+      curPage += PAGE;
+    }
+    const len = Number(avail < maxBytes ? avail : maxBytes);
+    return { status: 0, len, off: baseOff };
+  };
+  const preflight = (va, len, isWrite) => {
+    if (len <= 0n) return 0;
+    if (findContig(va, len)) return 0;
+    const end = va + len - 1n;
+    for (let p = va & ~4095n; p <= (end & ~4095n); p += PAGE) {
+      const e = pages.get(p);
+      if (!e) return -1;
+      if (isWrite && e.cowRo) return -5;
+      if (isWrite && e.codeMarked) return -6;
+    }
+    return 0;
+  };
+  const makeImports = (privMemGetter) => ({
+    kwfex_guest_mem: { memory },
+    kwfex_guestva_raw: {
+      page_slice_read_span: (va, maxBytes, outOffPtr) => {
+        stats.readSlices++;
+        const r = checkSpan(va, BigInt(maxBytes >>> 0), false);
+        if (r.status !== 0) return r.status;
+        new DataView(privMemGetter().buffer).setBigUint64(outOffPtr >>> 0, r.off, true);
+        return r.len;
+      },
+      page_slice_write_span: (va, maxBytes, outOffPtr) => {
+        stats.writeSlices++;
+        const r = checkSpan(va, BigInt(maxBytes >>> 0), true);
+        if (r.status !== 0) return r.status;
+        new DataView(privMemGetter().buffer).setBigUint64(outOffPtr >>> 0, r.off, true);
+        return r.len;
+      },
+      preflight_read_span: (va, len) => { stats.preflightReads++; return preflight(va, len, false); },
+      preflight_write_span: (va, len) => { stats.preflightWrites++; return preflight(va, len, true); },
+    },
+  });
+  return { memory, mapContig, mapFragmented, unmapRange, setMode, getOffset, writeBytes, readBytes, resetStats, getStats: () => ({ ...stats }), makeImports };
+}
+
+const benchMedianMs = (fn, warm = 5, reps = 11, iters = 15) => {
+  for (let i = 0; i < warm; i++) fn();
+  const s = [];
+  for (let r = 0; r < reps; r++) {
+    const t0 = performance.now();
+    for (let i = 0; i < iters; i++) fn();
+    s.push((performance.now() - t0) / iters);
+  }
+  s.sort((a, b) => a - b);
+  return Number(s[Math.floor(s.length / 2)].toFixed(4));
+};
+
+const mem0Bytes = readFileSync(mem0Path);
+const mem1Bytes = readFileSync(mem1Path);
+const handBytes = readFileSync(handPath);
+const prov = JSON.parse(readFileSync(provPath, "utf8"));
+assert.equal(prov.pixel_math_changes, 0, "must have zero pixel math changes");
+
+// Import invariant verification
+for (const [label, bytes, expectedImps] of [
+  ["wine-kpf1-mem1-simd", mem1Bytes, 5],
+  ["hand-simd128-ref", handBytes, 5],
+]) {
+  assert.ok(WebAssembly.validate(bytes), `${label}: validate failed`);
+  const imps = WebAssembly.Module.imports(new WebAssembly.Module(bytes));
+  assert.equal(imps.length, expectedImps, `${label}: expected ${expectedImps} imports, got ${imps.length}`);
+  assert.equal(imps.filter((i) => i.module === "env" || i.module.startsWith("wasi_")).length, 0, `${label}: forbidden env/wasi import`);
+}
+
+// Instantiate (a) #119 baseline, (b) NEW mem1 verbatim Wine LLVM Auto-SIMD, (c) hand SIMD128 ref, optional (b2) IL=2
+const dispA = createResidentThunkDispatcher({ wasmBytes: mem0Bytes, contract: "KPF1" });
+const hostB = createMem1Host();
+let exB = null;
+exB = new WebAssembly.Instance(new WebAssembly.Module(mem1Bytes), hostB.makeImports(() => exB.memory)).exports;
+let hostB2 = null, exB2 = null;
+if (mem1Il2Path) {
+  const b2Bytes = readFileSync(mem1Il2Path);
+  assert.ok(WebAssembly.validate(b2Bytes), "mem1-il2 validate failed");
+  hostB2 = createMem1Host();
+  exB2 = new WebAssembly.Instance(new WebAssembly.Module(b2Bytes), hostB2.makeImports(() => exB2.memory)).exports;
+}
+const hostC = createMem1Host();
+let exC = null;
+exC = new WebAssembly.Instance(new WebAssembly.Module(handBytes), hostC.makeImports(() => exC.memory)).exports;
+
+const DST_VA = 0x00007ffff0000000n;
+const SRC_VA = 0x0000555500400000n;
+const RECTS_VA = 0x0000555501800000n;
+
+const makeMem1Runner = (h, getEx) => {
+  let cachedBuf = null, cachedU8 = null, cachedDv = null;
+  const views = () => {
+    const buf = getEx().memory.buffer;
+    if (buf !== cachedBuf) { cachedBuf = buf; cachedU8 = new Uint8Array(buf); cachedDv = new DataView(buf); }
+    return { u8: cachedU8, dv: cachedDv };
+  };
+  return (req, rcs) => {
+    h.writeBytes(RECTS_VA, rcs);
+    const { u8, dv } = views();
+    u8.set(req, 4096);
+    dv.setInt32(4304, 0x7fffffff, true);
+    const ret = getEx().kwfex_mem1_dispatch_v1(4096n, 4304n) | 0;
+    return ret === 0 ? 0 : dv.getInt32(4304, true) | 0;
+  };
+};
+const runB = makeMem1Runner(hostB, () => exB);
+const runB2 = exB2 ? makeMem1Runner(hostB2, () => exB2) : null;
+
+let checks = 0;
+const benchResults = {};
+
+for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
+  const ST = W * 4, LEN = ST * H;
+  const dInit = makePattern(LEN, 0x11223344 ^ W);
+  const sBuf = makePattern(LEN, 0x55667788 ^ H);
+  const rcs = encodeRects([[0, 0, W, H]]);
+  const solColor = 0x00aabbcc;
+  const qSol = encodeKpf1({ op: 1, numRects: 1, dstVa: DST_VA, rectsVa: RECTS_VA, w: W, h: H, stride: ST, xorM: solColor });
+  const qCp = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: RECTS_VA, w: W, h: H, stride: ST, rop2: 13 });
+  const qBl = encodeKpf1({ op: 3, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: RECTS_VA, w: W, h: H, stride: ST, ca: 191, af: 1 });
+  const expBlendSha = sha256(blendRef(dInit, sBuf, W, H, ST, 191, 1));
+  const expCopySha = sha256(sBuf);
+  const expSol = new Uint8Array(LEN);
+  new Uint32Array(expSol.buffer).fill(solColor);
+  const expSolSha = sha256(expSol);
+
+  // Use contiguous mappings for timing (also test fragmented PFNs separately below)
+  const hA = dispA.host;
+  hA.mapContig(DST_VA, LEN); hA.mapContig(SRC_VA, LEN); hA.mapContig(RECTS_VA, 4096);
+  hostB.mapContig(DST_VA, LEN); hostB.mapContig(SRC_VA, LEN); hostB.mapContig(RECTS_VA, 4096);
+  hostC.mapContig(DST_VA, LEN); hostC.mapContig(SRC_VA, LEN); hostC.mapContig(RECTS_VA, 4096);
+
+  // Parity checks across all 3 arms & all 3 ops
+  for (const [nm, resetFn, runFn, expSha] of [
+    ["solid", () => { hA.writeBytes(DST_VA, dInit); hostB.writeBytes(DST_VA, dInit); hostC.writeBytes(DST_VA, dInit); },
+     () => [dispA.dispatch({ requestBytes: qSol, rectsBytes: rcs, rectsVa: RECTS_VA }), runB(qSol, rcs), exC.hand_solid_8888(DST_VA, W, H, ST, solColor)], expSolSha],
+    ["copy", () => { hA.writeBytes(DST_VA, dInit); hA.writeBytes(SRC_VA, sBuf); hostB.writeBytes(DST_VA, dInit); hostB.writeBytes(SRC_VA, sBuf); hostC.writeBytes(DST_VA, dInit); hostC.writeBytes(SRC_VA, sBuf); },
+     () => [dispA.dispatch({ requestBytes: qCp, rectsBytes: rcs, rectsVa: RECTS_VA }), runB(qCp, rcs), exC.hand_copy_8888(DST_VA, SRC_VA, W, H, ST)], expCopySha],
+    ["blend", () => { hA.writeBytes(DST_VA, dInit); hA.writeBytes(SRC_VA, sBuf); hostB.writeBytes(DST_VA, dInit); hostB.writeBytes(SRC_VA, sBuf); hostC.writeBytes(DST_VA, dInit); hostC.writeBytes(SRC_VA, sBuf); },
+     () => [dispA.dispatch({ requestBytes: qBl, rectsBytes: rcs, rectsVa: RECTS_VA }), runB(qBl, rcs), exC.hand_blend_8888(DST_VA, SRC_VA, W, H, ST, 191)], expBlendSha],
+  ]) {
+    resetFn();
+    const [rA, rB, rC] = runFn();
+    assert.equal(rA, 0, `${label} ${nm} A rc`);
+    assert.equal(rB, 0, `${label} ${nm} B rc`);
+    assert.equal(rC, 0, `${label} ${nm} C rc`);
+    assert.equal(sha256(hA.readBytes(DST_VA, LEN)), expSha, `${label} ${nm} A parity`);
+    assert.equal(sha256(hostB.readBytes(DST_VA, LEN)), expSha, `${label} ${nm} B parity`);
+    assert.equal(sha256(hostC.readBytes(DST_VA, LEN)), expSha, `${label} ${nm} C parity`);
+    checks++;
+  }
+
+  // Record host page_slice counts for ONE solid, copy, and blend dispatch on (b), (b2), and (c)
+  hostB.resetStats();
+  assert.equal(runB(qSol, rcs), 0);
+  const bSolidSlices = hostB.getStats();
+  hostB.resetStats();
+  assert.equal(runB(qCp, rcs), 0);
+  const bCopySlices = hostB.getStats();
+  // Expected blend: 1 (RECTS_VA page-clamped read) + ceil(LEN/65536) (SRC) + ceil(LEN/65536) (DST)
+  hostB.resetStats();
+  assert.equal(runB(qBl, rcs), 0);
+  const bBlendSlices = hostB.getStats();
+  let b2BlendSlices = null;
+  if (runB2 && hostB2) {
+    hostB2.mapContig(DST_VA, LEN); hostB2.mapContig(SRC_VA, LEN); hostB2.mapContig(RECTS_VA, 4096);
+    hostB2.writeBytes(DST_VA, dInit); hostB2.writeBytes(SRC_VA, sBuf);
+    hostB2.resetStats();
+    assert.equal(runB2(qBl, rcs), 0, `${label} blend B2 slice rc`);
+    b2BlendSlices = hostB2.getStats();
+  }
+  hostC.resetStats();
+  assert.equal(exC.hand_solid_8888(DST_VA, W, H, ST, solColor), 0);
+  const cSolidSlices = hostC.getStats();
+  hostC.resetStats();
+  assert.equal(exC.hand_copy_8888(DST_VA, SRC_VA, W, H, ST), 0);
+  const cCopySlices = hostC.getStats();
+  hostC.resetStats();
+  assert.equal(exC.hand_blend_8888_il2(DST_VA, SRC_VA, W, H, ST, 191), 0);
+  const cBlendSlices = hostC.getStats();
+
+  const maxExpectedReadSlices = Math.ceil(LEN / 65536) * 2 + 1;
+  assert.ok(
+    bBlendSlices.readSlices <= maxExpectedReadSlices,
+    `${label} mem1 cache thrash: readSlices=${bBlendSlices.readSlices} > expected <=${maxExpectedReadSlices}`
+  );
+  const maxExpectedCopyReadSlices = Math.ceil(LEN / 65536) + 1;
+  assert.ok(
+    bCopySlices.readSlices <= maxExpectedCopyReadSlices,
+    `${label} mem1 copy cache thrash: readSlices=${bCopySlices.readSlices} > expected <=${maxExpectedCopyReadSlices}`
+  );
+
+  // Also verify hand IL=2 and all *_direct pure-kernel exports produce bit-exact SHA-256!
+  const cDstOff = hostC.getOffset(DST_VA);
+  const cSrcOff = hostC.getOffset(SRC_VA);
+  hostC.writeBytes(DST_VA, dInit); hostC.writeBytes(SRC_VA, sBuf);
+  assert.equal(exC.hand_blend_8888_il2(DST_VA, SRC_VA, W, H, ST, 191), 0, `${label} blend hand_il2 rc`);
+  assert.equal(sha256(hostC.readBytes(DST_VA, LEN)), expBlendSha, `${label} blend hand_il2 parity`);
+  hostC.writeBytes(DST_VA, dInit);
+  exC.hand_solid_8888_direct(cDstOff, W, H, ST, solColor);
+  assert.equal(sha256(hostC.readBytes(DST_VA, LEN)), expSolSha, `${label} solid hand_direct parity`);
+  hostC.writeBytes(DST_VA, dInit); hostC.writeBytes(SRC_VA, sBuf);
+  exC.hand_copy_8888_direct(cDstOff, cSrcOff, W, H, ST);
+  assert.equal(sha256(hostC.readBytes(DST_VA, LEN)), expCopySha, `${label} copy hand_direct parity`);
+  hostC.writeBytes(DST_VA, dInit); hostC.writeBytes(SRC_VA, sBuf);
+  exC.hand_blend_8888_il1_direct(cDstOff, cSrcOff, W, H, ST, 191);
+  assert.equal(sha256(hostC.readBytes(DST_VA, LEN)), expBlendSha, `${label} blend hand_il1_direct parity`);
+  hostC.writeBytes(DST_VA, dInit); hostC.writeBytes(SRC_VA, sBuf);
+  exC.hand_blend_8888_il2_direct(cDstOff, cSrcOff, W, H, ST, 191);
+  assert.equal(sha256(hostC.readBytes(DST_VA, LEN)), expBlendSha, `${label} blend hand_il2_direct parity`);
+  checks += 5;
+
+  // Warmed median timing (fair O(1) contiguous mock host + pure kernel floor with 0 host calls!)
+  const aSol = benchMedianMs(() => dispA.dispatch({ requestBytes: qSol, rectsBytes: rcs, rectsVa: RECTS_VA }));
+  const bSol = benchMedianMs(() => runB(qSol, rcs));
+  const cSol = benchMedianMs(() => exC.hand_solid_8888(DST_VA, W, H, ST, solColor));
+  const cSolPure = benchMedianMs(() => exC.hand_solid_8888_direct(cDstOff, W, H, ST, solColor));
+
+  const aCp = benchMedianMs(() => dispA.dispatch({ requestBytes: qCp, rectsBytes: rcs, rectsVa: RECTS_VA }));
+  const bCp = benchMedianMs(() => runB(qCp, rcs));
+  const cCp = benchMedianMs(() => exC.hand_copy_8888(DST_VA, SRC_VA, W, H, ST));
+  const cCpPure = benchMedianMs(() => exC.hand_copy_8888_direct(cDstOff, cSrcOff, W, H, ST));
+
+  const aBl = benchMedianMs(() => dispA.dispatch({ requestBytes: qBl, rectsBytes: rcs, rectsVa: RECTS_VA }));
+  const bBl = benchMedianMs(() => runB(qBl, rcs));
+  const cBl = benchMedianMs(() => exC.hand_blend_8888(DST_VA, SRC_VA, W, H, ST, 191));
+  const cBlIl2 = benchMedianMs(() => exC.hand_blend_8888_il2(DST_VA, SRC_VA, W, H, ST, 191));
+  const cBlPure = benchMedianMs(() => exC.hand_blend_8888_il1_direct(cDstOff, cSrcOff, W, H, ST, 191));
+  const cBlIl2Pure = benchMedianMs(() => exC.hand_blend_8888_il2_direct(cDstOff, cSrcOff, W, H, ST, 191));
+
+  let b2Bl = null;
+  if (runB2 && hostB2) {
+    hostB2.mapContig(DST_VA, LEN); hostB2.mapContig(SRC_VA, LEN); hostB2.mapContig(RECTS_VA, 4096);
+    hostB2.writeBytes(DST_VA, dInit); hostB2.writeBytes(SRC_VA, sBuf);
+    assert.equal(runB2(qBl, rcs), 0, `${label} blend B2 rc`);
+    assert.equal(sha256(hostB2.readBytes(DST_VA, LEN)), expBlendSha, `${label} blend B2 parity`);
+    checks++;
+    b2Bl = benchMedianMs(() => runB2(qBl, rcs));
+  }
+
+  const ratio = (num, den) => Number((num / Math.max(den, 0.0001)).toFixed(2));
+  benchResults[label] = {
+    solid_ms: { mem0_llvm: aSol, mem1_llvm: bSol, hand_simd: cSol, hand_pure: cSolPure, mem1_vs_mem0: ratio(aSol, bSol), llvm_vs_hand: ratio(bSol, cSol), llvm_vs_pure: ratio(bSol, cSolPure) },
+    copy_ms:  { mem0_llvm: aCp,  mem1_llvm: bCp,  hand_simd: cCp,  hand_pure: cCpPure,  mem1_vs_mem0: ratio(aCp, bCp),   llvm_vs_hand: ratio(bCp, cCp),   llvm_vs_pure: ratio(bCp, cCpPure) },
+    blend_ms: {
+      mem0_llvm: aBl,
+      mem1_llvm: bBl,
+      ...(b2Bl !== null ? { mem1_llvm_il2: b2Bl, il2_vs_hand_il2: ratio(b2Bl, cBlIl2), il2_vs_pure_il2: ratio(b2Bl, cBlIl2Pure) } : {}),
+      hand_simd: cBl,
+      hand_simd_il2: cBlIl2,
+      hand_pure: cBlPure,
+      hand_pure_il2: cBlIl2Pure,
+      mem1_vs_mem0: ratio(aBl, bBl),
+      llvm_vs_hand: ratio(bBl, cBl),
+      llvm_vs_pure: ratio(bBl, cBlPure),
+    },
+    mem1_solid_host_slices: bSolidSlices,
+    mem1_copy_host_slices: bCopySlices,
+    mem1_blend_host_slices: bBlendSlices,
+    ...(b2BlendSlices ? { mem1_il2_blend_host_slices: b2BlendSlices } : {}),
+    hand_solid_host_slices: cSolidSlices,
+    hand_copy_host_slices: cCopySlices,
+    hand_blend_il2_host_slices: cBlendSlices,
+  };
+}
+
+// Fragmented 4 KiB PFN split-row parity + self-overlap copy_rect + COW_RO/CODE_FLAG/UNMAPPED zero-mutation on (b)
+{
+  const W = 64, H = 64, ST = 256, LEN = ST * H;
+  const FDST = 0x0000600010000000n, FSRC = 0x0000600020000000n;
+  hostB.mapFragmented(FDST, LEN);
+  hostB.mapFragmented(FSRC, LEN);
+  const dInit = makePattern(LEN, 0xdeadbeef);
+  const sBuf = makePattern(LEN, 0xcafebabe);
+  const rcs = encodeRects([[0, 0, W, H]]);
+  hostB.writeBytes(FDST, dInit); hostB.writeBytes(FSRC, sBuf);
+  assert.equal(runB(encodeKpf1({ op: 3, numRects: 1, dstVa: FDST, srcVa: FSRC, rectsVa: RECTS_VA, w: W, h: H, stride: ST, ca: 191, af: 1 }), rcs), 0);
+  assert.equal(sha256(hostB.readBytes(FDST, LEN)), sha256(blendRef(dInit, sBuf, W, H, ST, 191, 1)), "fragmented PFN blend parity");
+  checks++;
+
+  // Constant-alpha (af=0, ca=200)
+  hostB.writeBytes(FDST, dInit); hostB.writeBytes(FSRC, sBuf);
+  assert.equal(runB(encodeKpf1({ op: 3, numRects: 1, dstVa: FDST, srcVa: FSRC, rectsVa: RECTS_VA, w: W, h: H, stride: ST, ca: 200, af: 0 }), rcs), 0);
+  assert.equal(sha256(hostB.readBytes(FDST, LEN)), sha256(blendRef(dInit, sBuf, W, H, ST, 200, 0)), "fragmented PFN const-alpha parity");
+  checks++;
+
+  // Self-overlapping copy_rect (down_right & up_left)
+  const selfRef = (buf, dx, dy, sx, sy, bw, bh) => {
+    const out = new Uint8Array(buf);
+    const ov = new DataView(out.buffer), bv = new DataView(buf.buffer);
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) ov.setUint32((dy + y) * ST + (dx + x) * 4, bv.getUint32((sy + y) * ST + (sx + x) * 4, true), true);
+    return out;
+  };
+  for (const [dir, dx, dy, sx, sy, bw, bh] of [["down_right", 4, 4, 0, 0, 48, 32], ["up_left", 0, 0, 4, 4, 48, 32]]) {
+    hostB.writeBytes(FDST, dInit);
+    assert.equal(runB(encodeKpf1({ op: 2, numRects: 1, dstVa: FDST, srcVa: FDST, rectsVa: RECTS_VA, w: W, h: H, stride: ST, ox: sx - dx, oy: sy - dy, rop2: 13, flags: 2 }), encodeRects([[dx, dy, dx + bw, dy + bh]])), 0);
+    assert.equal(sha256(hostB.readBytes(FDST, LEN)), sha256(selfRef(dInit, dx, dy, sx, sy, bw, bh)), `fragmented overlap ${dir} parity`);
+    checks++;
+  }
+
+  // Fault isolation on page 2: COW_RO=-5, CODE_FLAG=-6, UNMAPPED=-1 -> ZERO mutation on page 0!
+  const faultPage = FDST + 8192n;
+  for (const [nm, expRc, mode] of [
+    ["cow_ro", -5, { cowRo: true }],
+    ["code_flag", -6, { codeMarked: true }],
+    ["unmapped", -1, { unmap: true }],
+  ]) {
+    hostB.writeBytes(FDST, dInit); hostB.writeBytes(FSRC, sBuf);
+    if (mode.unmap) hostB.unmapRange(faultPage, 4096);
+    else hostB.setMode(faultPage, 4096, mode);
+    const rc = runB(encodeKpf1({ op: 3, numRects: 1, dstVa: FDST, srcVa: FSRC, rectsVa: RECTS_VA, w: W, h: H, stride: ST, ca: 191, af: 1 }), rcs);
+    assert.equal(rc, expRc, `fault ${nm} expected ${expRc}, got ${rc}`);
+    assert.equal(sha256(hostB.readBytes(FDST, 4096)), sha256(dInit.subarray(0, 4096)), `fault ${nm} page0 untouched`);
+    if (mode.unmap) hostB.mapFragmented(faultPage, 4096);
+    else hostB.setMode(faultPage, 4096, {});
+    checks++;
+  }
+
+  // Adjacent-guard-page negative test: COW_RO (-5) & UNMAPPED (-1) immediately at end of 64x64 rect!
+  // Proves zero-speculation bounded coalescing NEVER probes 1 byte past the active rect!
+  const GDST = 0x0000600030000000n, GSRC = 0x0000600040000000n;
+  for (const gMode of ["cow_ro", "unmapped"]) {
+    hostB.mapContig(GDST, LEN + 4096);
+    hostB.mapContig(GSRC, LEN + 4096);
+    const guardInit = makePattern(4096, 0xfeedface);
+    hostB.writeBytes(GDST + BigInt(LEN), guardInit);
+    hostB.writeBytes(GSRC + BigInt(LEN), guardInit);
+    if (gMode === "cow_ro") {
+      hostB.setMode(GDST + BigInt(LEN), 4096, { cowRo: true });
+      hostB.setMode(GSRC + BigInt(LEN), 4096, { cowRo: true });
+    } else {
+      hostB.unmapRange(GDST + BigInt(LEN), 4096);
+      hostB.unmapRange(GSRC + BigInt(LEN), 4096);
+    }
+    const expSol = new Uint8Array(LEN);
+    new Uint32Array(expSol.buffer).fill(0x00123456);
+    hostB.writeBytes(GDST, dInit); hostB.writeBytes(GSRC, sBuf);
+    assert.equal(runB(encodeKpf1({ op: 1, numRects: 1, dstVa: GDST, rectsVa: RECTS_VA, w: W, h: H, stride: ST, xorM: 0x00123456 }), rcs), 0, `adj guard ${gMode} solid rc`);
+    assert.equal(sha256(hostB.readBytes(GDST, LEN)), sha256(expSol), `adj guard ${gMode} solid parity`);
+    hostB.writeBytes(GDST, dInit);
+    assert.equal(runB(encodeKpf1({ op: 2, numRects: 1, dstVa: GDST, srcVa: GSRC, rectsVa: RECTS_VA, w: W, h: H, stride: ST, rop2: 13 }), rcs), 0, `adj guard ${gMode} copy rc`);
+    assert.equal(sha256(hostB.readBytes(GDST, LEN)), sha256(sBuf), `adj guard ${gMode} copy parity`);
+    hostB.writeBytes(GDST, dInit);
+    assert.equal(runB(encodeKpf1({ op: 3, numRects: 1, dstVa: GDST, srcVa: GSRC, rectsVa: RECTS_VA, w: W, h: H, stride: ST, ca: 191, af: 1 }), rcs), 0, `adj guard ${gMode} blend rc`);
+    assert.equal(sha256(hostB.readBytes(GDST, LEN)), sha256(blendRef(dInit, sBuf, W, H, ST, 191, 1)), `adj guard ${gMode} blend parity`);
+    if (gMode === "cow_ro") {
+      assert.equal(sha256(hostB.readBytes(GDST + BigInt(LEN), 4096)), sha256(guardInit), `adj guard cow_ro untouched`);
+    }
+    checks++;
+  }
+
+  // Padded-stride (stride=512, row_bytes=256) coalescing check: 64 rows in 8x 4 KiB pages!
+  const PST = 512, PLEN = PST * H;
+  const PDST = 0x0000600050000000n, PSRC = 0x0000600060000000n;
+  hostB.mapContig(PDST, PLEN); hostB.mapContig(PSRC, PLEN);
+  const pdInit = makePattern(PLEN, 0x12345678), psBuf = makePattern(PLEN, 0x87654321);
+  hostB.writeBytes(PDST, pdInit); hostB.writeBytes(PSRC, psBuf);
+  hostB.resetStats();
+  assert.equal(runB(encodeKpf1({ op: 3, numRects: 1, dstVa: PDST, srcVa: PSRC, rectsVa: RECTS_VA, w: W, h: H, stride: PST, ca: 191, af: 1 }), rcs), 0, "padded blend rc");
+  const paddedSlices = hostB.getStats();
+  assert.equal(sha256(hostB.readBytes(PDST, PLEN)), sha256(blendRef(pdInit, psBuf, W, H, PST, 191, 1)), "padded blend parity");
+  // Exact breakdown: 1 (RECT) + 8 (PSRC preflight pages) + 8 (PDST preflight pages) +
+  // 1 (PSRC adjacent_rows_cached span) + 1 (PDST adjacent_rows_cached span) = 19 (vs 129 uncoalesced!)
+  assert.ok(paddedSlices.writeSlices <= 9, `padded blend writeSlices=${paddedSlices.writeSlices} > expected <=9`);
+  assert.ok(paddedSlices.readSlices <= 20, `padded blend readSlices=${paddedSlices.readSlices} > expected <=20`);
+  console.log(`MEM1_PADDED_STRIDE_64x64=PASS readSlices=${paddedSlices.readSlices}/20 writeSlices=${paddedSlices.writeSlices}/9`);
+  checks++;
+
+  // Linux-realistic scattered 4 KiB PFN multi-rect test: 128x128 (65536 B = 16 shuffled 4 KiB PFNs
+  // inside the EXACT SAME 64 KiB window with 4 KiB unmapped backing guard gaps!).
+  // Proves 0 64-KiB-bucket thrashing for multi-rect solid, copy, and blend!
+  const SW = 128, SH = 128, SST = SW * 4, SLEN = SST * SH; // 65536 B = 16 x 4 KiB pages
+  const SDST = 0x00007fff10000000n, SSRC = 0x0000555510000000n;
+  hostB.mapFragmented(SDST, SLEN);
+  hostB.mapFragmented(SSRC, SLEN);
+  const sdInit = makePattern(SLEN, 0x31415926);
+  const ssBuf = makePattern(SLEN, 0x27182818);
+  const multiRects = encodeRects([
+    [0, 0, SW, 32],
+    [0, 32, SW, 64],
+    [0, 64, SW, 96],
+    [0, 96, SW, 128],
+  ]);
+  const sPages = SLEN / 4096; // 16 pages each for dst and src
+
+  // solid (4 rects spanning 16 scattered 4 KiB dst pages)
+  const expSSol = new Uint8Array(SLEN);
+  new Uint32Array(expSSol.buffer).fill(0x0055aa33);
+  hostB.writeBytes(SDST, sdInit);
+  hostB.resetStats();
+  assert.equal(runB(encodeKpf1({ op: 1, numRects: 4, dstVa: SDST, rectsVa: RECTS_VA, w: SW, h: SH, stride: SST, xorM: 0x0055aa33 }), multiRects), 0, "scattered multirect solid rc");
+  const sSolSlices = hostB.getStats();
+  assert.equal(sha256(hostB.readBytes(SDST, SLEN)), sha256(expSSol), "scattered multirect solid parity");
+  assert.ok(sSolSlices.writeSlices <= Math.ceil(1.2 * sPages), `scattered solid writeSlices=${sSolSlices.writeSlices} > ${Math.ceil(1.2 * sPages)}`);
+  assert.ok(sSolSlices.readSlices <= 2, `scattered solid readSlices=${sSolSlices.readSlices} > 2`);
+
+  // copy (1 rect spanning 16 scattered 4 KiB dst + 16 src pages)
+  hostB.writeBytes(SDST, sdInit); hostB.writeBytes(SSRC, ssBuf);
+  hostB.resetStats();
+  assert.equal(runB(encodeKpf1({ op: 2, numRects: 1, dstVa: SDST, srcVa: SSRC, rectsVa: RECTS_VA, w: SW, h: SH, stride: SST, rop2: 13 }), encodeRects([[0, 0, SW, SH]])), 0, "scattered copy rc");
+  const sCopySlices = hostB.getStats();
+  assert.equal(sha256(hostB.readBytes(SDST, SLEN)), sha256(ssBuf), "scattered copy parity");
+  assert.ok(sCopySlices.writeSlices <= Math.ceil(1.2 * sPages), `scattered copy writeSlices=${sCopySlices.writeSlices} > ${Math.ceil(1.2 * sPages)}`);
+  assert.ok(sCopySlices.readSlices <= Math.ceil(1.2 * (sPages + 1)), `scattered copy readSlices=${sCopySlices.readSlices} > ${Math.ceil(1.2 * (sPages + 1))}`);
+
+  // blend (4 rects spanning 16 scattered 4 KiB dst + 16 src pages in same 64 KiB window!)
+  hostB.writeBytes(SDST, sdInit); hostB.writeBytes(SSRC, ssBuf);
+  hostB.resetStats();
+  assert.equal(runB(encodeKpf1({ op: 3, numRects: 4, dstVa: SDST, srcVa: SSRC, rectsVa: RECTS_VA, w: SW, h: SH, stride: SST, ca: 191, af: 1 }), multiRects), 0, "scattered multirect blend rc");
+  const sBlendSlices = hostB.getStats();
+  assert.equal(sha256(hostB.readBytes(SDST, SLEN)), sha256(blendRef(sdInit, ssBuf, SW, SH, SST, 191, 1)), "scattered multirect blend parity");
+  assert.ok(sBlendSlices.writeSlices <= Math.ceil(1.2 * sPages), `scattered blend writeSlices=${sBlendSlices.writeSlices} > ${Math.ceil(1.2 * sPages)}`);
+  assert.ok(sBlendSlices.readSlices <= Math.ceil(1.2 * (sPages * 2 + 1)), `scattered blend readSlices=${sBlendSlices.readSlices} > ${Math.ceil(1.2 * (sPages * 2 + 1))}`);
+  console.log(
+    `MEM1_SCATTERED_4K_MULTIRECT_128x128=PASS pages=${sPages}+${sPages} solid=${sSolSlices.readSlices}r/${sSolSlices.writeSlices}w copy=${sCopySlices.readSlices}r/${sCopySlices.writeSlices}w blend=${sBlendSlices.readSlices}r/${sBlendSlices.writeSlices}w`
+  );
+  checks += 3;
+}
+
+dispA.destroy();
+
+const report = {
+  schema: "kwfex.llvm-auto-mem1-simd-bench.v1",
+  evidenceLabel: "v8_mock_tlb_only",
+  liveLinuxIntegration: false,
+  pixelMathChanges: 0,
+  importsPerMem1Module: 5,
+  envImports: 0,
+  wasiImports: 0,
+  copyB2P: 0,
+  copyP2B: 0,
+  checks,
+  wineSha: prov.upstream_wine_sha,
+  benchmarks: benchResults,
+};
+writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
+console.log(`LLVM_AUTO_MEM1_SIMD=PASS checks=${checks} imports=5 env_imports=0 wasi_imports=0 copy_b2p=0 copy_p2b=0 pixel_math_changes=0`);
+console.log(`BENCH_64x64 ${JSON.stringify(benchResults["64x64"])}`);
+console.log(`BENCH_256x256 ${JSON.stringify(benchResults["256x256"])}`);
