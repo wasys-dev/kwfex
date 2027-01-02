@@ -39,7 +39,21 @@
      pts[0] = dc->attr->cur_pos;
      pts[1].x = x;
      pts[1].y = y;
-@@ -1247,12 +1259,16 @@
+@@ -1178,9 +1190,13 @@
+ BOOL dibdrv_PatBlt( PHYSDEV dev, struct bitblt_coords *dst, DWORD rop )
+ {
+     dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
+     dib_brush *brush = &pdev->brush;
+     DC *dc = get_physdev_dc( dev );
+     int rop2 = get_rop2_from_rop( rop );
+     struct clipped_rects clipped_rects;
+     DWORD and = 0, xor = 0;
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_exttextout( void );
++    (void)kwfex_kdf2_w32_hook_exttextout();
++#endif
+     BOOL ret = TRUE;
+@@ -1247,12 +1263,16 @@
  BOOL dibdrv_PolyPolygon( PHYSDEV dev, const POINT *pt, const INT *counts, UINT polygons )
  {
      dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
@@ -56,7 +70,7 @@
 +    { int _krc = kwfex_kdf2_w32_hook_polypolygon( dev, pt, counts, polygons ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
 +#endif
      for (i = total = 0; i < polygons; i++)
-@@ -1371,11 +1387,15 @@
+@@ -1371,11 +1391,15 @@
  BOOL dibdrv_Rectangle( PHYSDEV dev, INT left, INT top, INT right, INT bottom )
  {
      dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
@@ -72,7 +86,7 @@
 +#endif
      TRACE("(%p, %d, %d, %d, %d)\n", dev, left, top, right, bottom);
  
-@@ -1447,12 +1467,16 @@
+@@ -1447,12 +1471,16 @@
  BOOL dibdrv_RoundRect( PHYSDEV dev, INT left, INT top, INT right, INT bottom,
                         INT ellipse_width, INT ellipse_height )
  {
@@ -91,7 +105,58 @@
      if (!get_pen_device_rect( dc, pdev, &rect, left, top, right, bottom )) return TRUE;
 --- a/dlls/win32u/dibdrv/bitblt.c
 +++ b/dlls/win32u/dibdrv/bitblt.c
-@@ -1432,13 +1432,17 @@
+@@ -991,9 +991,13 @@
+ DWORD dibdrv_PutImage( PHYSDEV dev, HRGN clip, BITMAPINFO *info,
+                        const struct gdi_image_bits *bits, struct bitblt_coords *src,
+                        struct bitblt_coords *dst, DWORD rop )
+ {
+     DC *dc = get_physdev_dc( dev );
+     struct clipped_rects clipped_rects;
+     DWORD ret = ERROR_SUCCESS;
+     dib_info src_dib;
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_exttextout( void );
++    (void)kwfex_kdf2_w32_hook_exttextout();
++#endif
+     HRGN tmp_rgn = 0;
+@@ -1054,8 +1058,12 @@
+ DWORD dibdrv_BlendImage( PHYSDEV dev, BITMAPINFO *info, const struct gdi_image_bits *bits,
+                          struct bitblt_coords *src, struct bitblt_coords *dst, BLENDFUNCTION blend )
+ {
+     dibdrv_physdev *pdev = get_dibdrv_pdev( dev );
+     dib_info src_dib;
+     DWORD *masks = (DWORD *)info->bmiColors;
+ 
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_exttextout( void );
++    (void)kwfex_kdf2_w32_hook_exttextout();
++#endif
+     TRACE( "%p %p\n", dev, info );
+@@ -1407,7 +1415,11 @@
+ BOOL dibdrv_StretchBlt( PHYSDEV dst_dev, struct bitblt_coords *dst,
+                         PHYSDEV src_dev, struct bitblt_coords *src, DWORD rop )
+ {
+     DC *dc_dst = get_physdev_dc( dst_dev );
+ 
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_exttextout( void );
++    (void)kwfex_kdf2_w32_hook_exttextout();
++#endif
+     if (dst->width == 1 && src->width > 1) src->width--;
+     if (dst->height == 1 && src->height > 1) src->height--;
+@@ -1421,7 +1433,11 @@
+ BOOL dibdrv_AlphaBlend( PHYSDEV dst_dev, struct bitblt_coords *dst,
+                         PHYSDEV src_dev, struct bitblt_coords *src, BLENDFUNCTION blend )
+ {
+     DC *dc_dst = get_physdev_dc( dst_dev );
+ 
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_exttextout( void );
++    (void)kwfex_kdf2_w32_hook_exttextout();
++#endif
+     return dc_dst->nulldrv.funcs->pAlphaBlend( &dc_dst->nulldrv, dst, src_dev, src, blend );
+ }
+@@ -1432,13 +1448,17 @@
  BOOL dibdrv_GradientFill( PHYSDEV dev, TRIVERTEX *vert_array, ULONG nvert,
                            void *grad_array, ULONG ngrad, ULONG mode )
  {
