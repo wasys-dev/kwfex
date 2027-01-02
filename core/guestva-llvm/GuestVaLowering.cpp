@@ -1647,6 +1647,7 @@ struct NestedPageSliceLoop {
   SmallVector<PHINode *, 8> Phis;
   PHINode *Counter = nullptr;
   Value *Bound = nullptr;
+  Value *Initial = nullptr;
   bool CountsDown = false;
   bool SignedBound = false;
   bool ReadOnly = false;
@@ -1988,8 +1989,15 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
     auto *Update = dyn_cast<BinaryOperator>(Back);
     if (!Update) continue;
 
-    if (auto *Zero = dyn_cast<ConstantInt>(Initial);
-        Zero && Zero->isZero() && Update->getOpcode() == Instruction::Add &&
+    bool ZeroInit = isa<ConstantInt>(Initial) &&
+        cast<ConstantInt>(Initial)->isZero();
+    bool SignedLess = Cmp->getPredicate() == ICmpInst::ICMP_SLT &&
+        !ExitOnTrue && Cmp->getOperand(0) == Update;
+    SmallPtrSet<Instruction *, 8> InitVisited;
+    bool NonZeroSignedInit = !ZeroInit && SignedLess &&
+        isHoistableTripExpression(Initial, L, InitVisited);
+    if ((ZeroInit || NonZeroSignedInit) &&
+        Update->getOpcode() == Instruction::Add &&
         (Update->getOperand(0) == Phi || Update->getOperand(1) == Phi)) {
       Value *Step = Update->getOperand(Update->getOperand(0) == Phi ? 1 : 0);
       auto *One = dyn_cast<ConstantInt>(Step);
@@ -1999,13 +2007,11 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
       SmallPtrSet<Instruction *, 8> TripVisited;
       bool BoundIsHoistable = Bound &&
           isHoistableTripExpression(Bound, L, TripVisited);
-      bool SignedLess = Cmp->getPredicate() == ICmpInst::ICMP_SLT &&
-          !ExitOnTrue && Cmp->getOperand(0) == Update;
       if (One && One->isOne() && HasUpdateCompare &&
           BoundIsHoistable && Bound->getType() == Phi->getType() &&
-          ((loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ)) ||
-           (loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE)) ||
-           (Cmp->getPredicate() == ICmpInst::ICMP_ULT && !ExitOnTrue &&
+          ((ZeroInit && loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ)) ||
+           (ZeroInit && loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE)) ||
+           (ZeroInit && Cmp->getPredicate() == ICmpInst::ICMP_ULT && !ExitOnTrue &&
             Cmp->getOperand(0) == Update) || SignedLess)) {
         if (Out.Counter) {
           Reason = "multiple_unit_stride_counters";
@@ -2013,6 +2019,7 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
         }
         Out.Counter = Phi;
         Out.Bound = Bound;
+        Out.Initial = NonZeroSignedInit ? Initial : nullptr;
         Out.CountsDown = false;
         Out.SignedBound = SignedLess;
       }
@@ -2593,6 +2600,9 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   DenseMap<Value *, Value *> TripClones;
   Value *TripBound = cloneTripExpression(Shape.Bound, *Shape.L, CheckBuilder,
                                          TripClones);
+  Value *TripInit = Shape.Initial
+      ? cloneTripExpression(Shape.Initial, *Shape.L, CheckBuilder, TripClones)
+      : ConstantInt::get(CounterState->getType(), 0);
   Value *Remaining = Shape.CountsDown
       ? static_cast<Value *>(CounterState)
       : CheckBuilder.CreateSub(TripBound, CounterState,
@@ -2601,12 +2611,14 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
       ? CheckBuilder.CreateICmpNE(CounterState,
                                   ConstantInt::get(CounterState->getType(), 0),
                                   "page.slice.inner.has.remaining")
-      : CheckBuilder.CreateICmpULT(CounterState, TripBound,
-                                   "page.slice.inner.has.remaining");
+      : (Shape.SignedBound
+             ? CheckBuilder.CreateICmpSLT(CounterState, TripBound,
+                                          "page.slice.inner.has.remaining")
+             : CheckBuilder.CreateICmpULT(CounterState, TripBound,
+                                          "page.slice.inner.has.remaining"));
   Value *NonzeroTripSeed = Shape.SignedBound
-      ? CheckBuilder.CreateICmpSGT(
-            TripBound, ConstantInt::get(TripBound->getType(), 0),
-            "page.slice.inner.positive.trip.bound")
+      ? CheckBuilder.CreateICmpSGT(TripBound, TripInit,
+                                   "page.slice.inner.positive.trip.bound")
       : CheckBuilder.CreateICmpNE(
             TripBound, ConstantInt::get(TripBound->getType(), 0),
             "page.slice.inner.nonzero.trip.seed");
