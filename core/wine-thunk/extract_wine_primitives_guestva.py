@@ -68,6 +68,7 @@ FUNCTIONS = (
     "triangle_weights",
     "gradient_triangle_8888",
     "gradient_rect_8888",
+    "convert_to_8888",
 )
 
 BOUNDARY = r'''/* C1 boundary overlay: H3's private 80-byte descriptor, with typed AS1 fields. */
@@ -186,6 +187,23 @@ static inline guest_u8_ptr get_pixel_ptr_8(const dib_info *dib, int x, int y) {
   const int64_t byte_delta = (int64_t)y * (int64_t)dib->stride + (int64_t)x;
   return (guest_u8_ptr)(dib->bits_va + byte_delta);
 }
+static inline guest_u8_ptr get_pixel_ptr_4(const dib_info *dib, int x, int y) {
+  const int64_t byte_delta = (int64_t)y * (int64_t)dib->stride + (x >> 1);
+  return (guest_u8_ptr)(dib->bits_va + byte_delta);
+}
+static inline guest_u8_ptr get_pixel_ptr_1(const dib_info *dib, int x, int y) {
+  const int64_t byte_delta = (int64_t)y * (int64_t)dib->stride + (x >> 3);
+  return (guest_u8_ptr)(dib->bits_va + byte_delta);
+}
+static inline guest_rgbquad_ptr get_dib_color_table(const dib_info *dib) {
+  return dib->color_table_va;
+}
+static inline guest_u8_ptr kwfex_guest_memset(guest_u8_ptr dst, int v, size_t n) {
+  uint8_t b = (uint8_t)v;
+  for (size_t i = 0; i < n; ++i) dst[i] = b;
+  return dst;
+}
+#define memset(d, v, n) kwfex_guest_memset((guest_u8_ptr)(d), (v), (n))
 
 /* Public Win32 GDI ROP2 truth table (R2_BLACK=1 .. R2_WHITE=16): A=(P&a1)^a2, X=(P&x1)^x2 */
 struct rop_codes { DWORD a1, a2, x1, x2; };
@@ -385,6 +403,24 @@ def qualify_guest_pixel_cursors(name, snippet):
         if count:
             snippet = updated
             edits.append(f"qualify {count} GuestVA DWORD* cursor(s) in {name}")
+    if name == "convert_to_8888":
+        for pat, rep in [
+            (r'\bDWORD\s*\*\s*dst_start\s*=\s*get_pixel_ptr_32\(dst,\s*0,\s*0\),\s*\*dst_pixel,\s*src_val;',
+             'guest_u32_ptr dst_start = get_pixel_ptr_32(dst, 0, 0), dst_pixel; DWORD src_val;'),
+            (r'\bDWORD\s*\*\s*src_start\s*=\s*get_pixel_ptr_32\(src,\s*src_rect->left,\s*src_rect->top\),\s*\*src_pixel;',
+             'guest_u32_ptr src_start = get_pixel_ptr_32(src, src_rect->left, src_rect->top), src_pixel;'),
+            (r'\bBYTE\s*\*\s*src_start\s*=\s*get_pixel_ptr_(24|8|4)\(src,\s*src_rect->left,\s*src_rect->top\),\s*\*src_pixel;',
+             r'guest_u8_ptr src_start = get_pixel_ptr_\1(src, src_rect->left, src_rect->top), src_pixel;'),
+            (r'\bWORD\s*\*\s*src_start\s*=\s*get_pixel_ptr_16\(src,\s*src_rect->left,\s*src_rect->top\),\s*\*src_pixel;',
+             'guest_u16_ptr src_start = get_pixel_ptr_16(src, src_rect->left, src_rect->top), src_pixel;'),
+            (r'\bBYTE\s*\*\s*src_start\s*=\s*get_pixel_ptr_1\(src,\s*src_rect->left,\s*src_rect->top\);',
+             'guest_u8_ptr src_start = get_pixel_ptr_1(src, src_rect->left, src_rect->top);'),
+            (r'\bconst\s+RGBQUAD\s*\*\s*color_table\s*=\s*get_dib_color_table\(\s*src\s*\);',
+             'guest_rgbquad_ptr color_table = get_dib_color_table( src );'),
+        ]:
+            snippet, c = re.subn(pat, rep, snippet)
+            if c:
+                edits.append(f"qualify {c} GuestVA cursor(s) in {name}")
     for old, new in helper_replacements.get(name, []):
         if snippet.count(old) != 1:
             raise RuntimeError(f"{name}: expected exactly one GuestVA cursor declaration: {old}")
@@ -699,6 +735,11 @@ __attribute__((visibility("default")))
 int32_t kwfex_wine_gradient_rect_8888(const dib_info *dib, const RECT *rc,
                                       const TRIVERTEX *v, int32_t mode) {
   return gradient_rect_8888(dib, rc, v, mode);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_convert_to_8888(dib_info *dst, const dib_info *src,
+                                const RECT *src_rect, int32_t dither) {
+  convert_to_8888(dst, src, src_rect, dither);
 }
 ''')
 
