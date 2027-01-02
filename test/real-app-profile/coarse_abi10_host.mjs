@@ -678,7 +678,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
             misses: snap1.misses - snap0.misses,
             codeViolations: (snap1.codeViolations || 0) - (snap0.codeViolations || 0),
           });
-        } else if (coarseOp === 14 && kdf2Mem1Mod) {
+        } else if (coarseOp === 15 && kdf2Mem1Mod) {
           active.isMem1 = true;
           const snap0 = hostHooks.getSliceStats();
           const t0 = performance.now();

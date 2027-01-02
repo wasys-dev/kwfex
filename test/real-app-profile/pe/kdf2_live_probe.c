@@ -35,7 +35,7 @@
 #include <unistd.h>
 
 #define KWFEX_ABI10_CPUID_COARSE_LEAF 0x4b575843u /* "KWXC" LE */
-#define KWFEX_COARSE_OP_KDF2_BATCH    14u
+#define KWFEX_COARSE_OP_KDF2_BATCH    15u
 
 #define KWFEX_KDF2_MAGIC              0x4b444632u /* "KDF2" LE */
 #define KWFEX_KDF2_VERSION            1u
