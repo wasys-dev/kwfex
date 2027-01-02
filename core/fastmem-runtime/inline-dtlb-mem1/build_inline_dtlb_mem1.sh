@@ -65,6 +65,7 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_bind_gen_v2 \
   --export=kwfex_mem1_dtlb_get_gen_invalidations \
   --export=kwfex_mem1_dtlb_get_asid_info \
+  --export=kwfex_mem1_dtlb_get_victim_hits \
   --export=kwfex_mem1_dtlb_query_span \
   --export=kwfex_mem1_bulk_fill_v1 \
   --export=kwfex_mem1_bulk_copy_v1 \
@@ -138,6 +139,7 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_bind_gen_v2 \
   --export=kwfex_mem1_dtlb_get_gen_invalidations \
   --export=kwfex_mem1_dtlb_get_asid_info \
+  --export=kwfex_mem1_dtlb_get_victim_hits \
   --export=kwfex_mem1_dtlb_query_span \
   --export=kwfex_mem1_bulk_fill_v1 \
   --export=kwfex_mem1_bulk_copy_v1 \
@@ -362,23 +364,45 @@ echo "WINE_AA16_ORACLE_OK bytes=$(wc -c < "$OUT/wine_aa16_oracle.bin") exh_bytes
 # 5e. Compile-check standalone core/guestva-llvm/kwfex_mem1_dtlb_core_v2.h (pure C11 -Wall -Wextra -Werror)
 cat > "$OUT/check_core_v2.c" << 'CEOF'
 #include <stdint.h>
-static uint64_t dummy_buf[65536];
-static uint64_t dummy_load_u64(uint64_t off) { return dummy_buf[(off >> 3u) & 65535u]; }
+#include <string.h>
+static uint8_t dummy_mem[1048576];
+static uint64_t dummy_load_u64(uint64_t off) {
+  uint64_t v = 0;
+  memcpy(&v, dummy_mem + off, 8);
+  return v;
+}
 #define KWFEX_MEM1_DTLB_V2_LOAD_U64(off) dummy_load_u64(off)
 #include "kwfex_mem1_dtlb_core_v2.h"
+static void set_tlb(uint64_t base, uint64_t va, uint64_t host_off, uint64_t flags) {
+  uint64_t vpn = va >> 12u;
+  uint64_t off = base + ((vpn & 16383u) << 4u);
+  uint64_t tag = vpn | flags;
+  uint64_t add = host_off - va;
+  memcpy(dummy_mem + off, &tag, 8);
+  memcpy(dummy_mem + off + 8, &add, 8);
+}
 int main(void) {
   kwfex_mem1_dtlb_core_v2_t st = { 0 };
-  (void)kwfex_mem1_dtlb_v2_bind(&st, 0, 0, 0, 1);
-  (void)kwfex_mem1_dtlb_v2_bind_gen(&st, 0, 0, 1);
-  uint64_t out = 0;
-  int32_t r = kwfex_mem1_dtlb_v2_lookup_span_direct(&st, 0x1000u, 4096, 1, &out);
-  int32_t p = kwfex_mem1_dtlb_v2_preflight_span_direct(&st, 0x1000u, 4096u, 1);
-  return (r == 0 && p == KWFEX_FM_ST_FALLBACK) ? 0 : 1;
+  uint64_t rb = 4096u, wb = rb + 262144u;
+  (void)kwfex_mem1_dtlb_v2_bind(&st, rb, wb, sizeof(dummy_mem), 1u);
+  uint64_t vaA = 0x7fffd0000000u, vaB = 0x7fffd4000000u; /* 64 MiB slot-0 alias! */
+  uint64_t offA = 600000u, offB = 604096u, out = 0u;
+  set_tlb(wb, vaA, offA, 0u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096 || out != offA) return 2;
+  /* Displace slot 0 with vaB -> vaA MUST still hit the 4-slot victim cache! */
+  set_tlb(wb, vaB, offB, 0u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaB, 4096, 1, &out) != 4096 || out != offB) return 3;
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096 || out != offA) return 4;
+  if (st.stats.victim_hits != 1u) return 5;
+  /* CODE_FLAG on vaA must invalidate victim entry & return -6 immediately! */
+  set_tlb(wb, vaA, offA, KWFEX_TLB_CODE_FLAG);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != KWFEX_FM_ST_CODE_FLAG) return 6;
+  return 0;
 }
 CEOF
 clang -std=c11 -O2 -Wall -Wextra -Werror -I"${REPO_ROOT}/core/guestva-llvm" "$OUT/check_core_v2.c" -o "$OUT/check_core_v2"
 "$OUT/check_core_v2"
-echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32"
+echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4"
 
 # 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)
 node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \

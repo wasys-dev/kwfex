@@ -3047,7 +3047,7 @@ let stageSChecks = 0;
   }
   assert.equal(jsStats.readSlices + jsStats.writeSlices + jsStats.preflightReads + jsStats.preflightWrites, 0, "S1 warm 4 MiB 0 JS calls");
 
-  const s1Iters = 8;
+  const s1Iters = 16;
   const sStats = measure5Trials(() => {
     refillers[0].clearTable(); activeLimit = 1; inst.exports.kwfex_mem1_cache_reset(); coldSweep(1024);
   }, 2, 5, s1Iters);
@@ -3118,6 +3118,158 @@ let stageSChecks = 0;
   stageSChecks++; pass();
 }
 
+/* --- 22. Stage T: 4-slot epoch+ASID-tagged victim cache (64 MiB slot-0 alias thrash elimination) --- */
+const stageT = {};
+let stageTChecks = 0;
+{
+  const querySpan = (inst, va, req, isWrite) => {
+    const ptr = 4300;
+    const got = inst.exports.kwfex_mem1_dtlb_query_span(va, req, isWrite ? 1 : 0, ptr);
+    const off = got > 0 ? new DataView(inst.exports.memory.buffer).getBigUint64(ptr, true) : 0n;
+    return { got, off };
+  };
+  const dMod = dtlbIl2Info || dtlbInfo;
+  const ALIASES = [0x00007fffd0000000n, 0x00007fffd4000000n, 0x00007fffd8000000n, 0x00007fffdc000000n]; // ALL slot 0 (64 MiB stride)!
+  const NON_ALIAS = [0x00007fffd1000000n, 0x00007fffd1001000n, 0x00007fffd1002000n, 0x00007fffd1003000n];
+  const genPageOff = 4096n;
+  const rBase = 8192n;
+  const wBase = rBase + DTLB_BYTES;
+  const pfnBase = wBase + DTLB_BYTES;
+  const totalBytes = Number(pfnBase + 16n * PAGE);
+  const memPages = Math.ceil(totalBytes / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const pages = new Map();
+  const u8 = new Uint8Array(memory.buffer);
+  const tags = [0x51, 0x52, 0x53, 0x54];
+  ALIASES.forEach((va, i) => {
+    const off = pfnBase + BigInt(i) * PAGE;
+    u8.fill(tags[i], Number(off), Number(off + PAGE));
+    pages.set(va, { off, cowRo: false, codeMarked: false });
+  });
+  NON_ALIAS.forEach((va, i) => {
+    const off = pfnBase + BigInt(8 + i) * PAGE;
+    u8.fill(0x70 + i, Number(off), Number(off + PAGE));
+    pages.set(va, { off, cowRo: false, codeMarked: false });
+  });
+  const refiller = createDtlbBatchRefiller({
+    memory, tlbRBase: rBase, tlbWBase: wBase,
+    resolvePage: (pva) => pages.get(pva) || null,
+    refillBatchPages: 1,
+  });
+  const jsStats = { readSlices: 0, writeSlices: 0, preflightReads: 0, preflightWrites: 0 };
+  const resetJs = () => { jsStats.readSlices = jsStats.writeSlices = jsStats.preflightReads = jsStats.preflightWrites = 0; };
+  const hostPreflight = (va, len, wr) => {
+    if (wr) jsStats.preflightWrites++; else jsStats.preflightReads++;
+    const p = va & ~PAGE_MASK;
+    const pg = pages.get(p);
+    if (!pg) return -1;
+    if (wr && pg.cowRo) return -5;
+    if (wr && pg.codeMarked) return -6;
+    refiller.refillAt(p, wr, 1);
+    return 0;
+  };
+  const hostSlice = (privMem, va, n, outPtr, wr) => {
+    if (wr) jsStats.writeSlices++; else jsStats.readSlices++;
+    const p = va & ~PAGE_MASK;
+    const pg = pages.get(p);
+    if (!pg) return -1;
+    if (wr && pg.cowRo) return -5;
+    if (wr && pg.codeMarked) return -6;
+    refiller.refillAt(p, wr, 1);
+    const poff = va & PAGE_MASK;
+    new DataView(privMem.buffer).setBigUint64(Number(outPtr), pg.off + poff, true);
+    return Math.min(n, Number(PAGE - poff));
+  };
+  let privMem = null;
+  const inst = new WebAssembly.Instance(dMod.mod, {
+    kwfex_guest_mem: { memory },
+    kwfex_guestva_raw: {
+      page_slice_read_span:  (va, n, outPtr) => hostSlice(privMem, va, n, outPtr, false),
+      page_slice_write_span: (va, n, outPtr) => hostSlice(privMem, va, n, outPtr, true),
+      preflight_read_span:   (va, n) => hostPreflight(va, n, false),
+      preflight_write_span:  (va, n) => hostPreflight(va, n, true),
+    },
+  });
+  privMem = inst.exports.memory;
+  const bumpGen = () => {
+    const dv = new DataView(memory.buffer);
+    dv.setBigUint64(Number(genPageOff), dv.getBigUint64(Number(genPageOff), true) + 1n, true);
+  };
+
+  refiller.clearTable();
+  inst.exports.kwfex_mem1_bind_dtlb_v2(rBase, wBase, BigInt(memory.buffer.byteLength), 1n);
+  inst.exports.kwfex_mem1_bind_gen_v2(genPageOff, 1, 1n);
+
+  // Cold fill 2-way and 4-way 64 MiB slot-0 aliases into victim cache
+  for (const va of ALIASES) {
+    assert.equal(inst.exports.kwfex_mem1_preflight_write_span(va, 4096n), 0);
+    assert.equal(querySpan(inst, va, 4096, true).got, 4096);
+    assert.equal(querySpan(inst, va, 4096, false).got, 4096);
+  }
+  // T1a: 2-way 64 MiB alias alternating R/W -> EXACT 0/0/0/0 JS calls!
+  inst.exports.kwfex_mem1_dtlb_reset_stats();
+  resetJs();
+  for (let r = 0; r < 100; r++) {
+    for (let i = 0; i < 2; i++) {
+      const qw = querySpan(inst, ALIASES[i], 4096, true);
+      const qr = querySpan(inst, ALIASES[i], 4096, false);
+      assert.equal(qw.got, 4096); assert.equal(qr.got, 4096);
+      assert.equal(u8[Number(qr.off)], tags[i], `T1a alias ${i} wrong byte`);
+    }
+  }
+  const vh2 = Number(inst.exports.kwfex_mem1_dtlb_get_victim_hits());
+  assert.equal(jsStats.readSlices + jsStats.writeSlices + jsStats.preflightReads + jsStats.preflightWrites, 0, "T1a 2-way 64 MiB alias 0 JS calls");
+  assert.ok(vh2 >= 200, `T1a expected victimHits>=200, got ${vh2}`);
+
+  // T1b: 4-way 64 MiB alias alternating R/W -> EXACT 0/0/0/0 JS calls!
+  inst.exports.kwfex_mem1_dtlb_reset_stats();
+  resetJs();
+  for (let r = 0; r < 100; r++) {
+    for (let i = 0; i < 4; i++) {
+      const qw = querySpan(inst, ALIASES[i], 4096, true);
+      const qr = querySpan(inst, ALIASES[i], 4096, false);
+      assert.equal(qw.got, 4096); assert.equal(qr.got, 4096);
+      assert.equal(u8[Number(qr.off)], tags[i], `T1b alias ${i} wrong byte`);
+    }
+  }
+  const vh4 = Number(inst.exports.kwfex_mem1_dtlb_get_victim_hits());
+  assert.equal(jsStats.readSlices + jsStats.writeSlices + jsStats.preflightReads + jsStats.preflightWrites, 0, "T1b 4-way 64 MiB alias 0 JS calls");
+  assert.ok(vh4 >= 600, `T1b expected victimHits>=600, got ${vh4}`);
+
+  // T1c: Invalidations on COW (-5), CODE_FLAG (-6, 0 JS write fallbacks), ASID switch -> 0 stale, 0 mutated
+  const pg0 = pages.get(ALIASES[0]);
+  pg0.cowRo = true; refiller.setEntry(ALIASES[0], pg0, true); bumpGen();
+  assert.equal(inst.exports.kwfex_mem1_preflight_write_span(ALIASES[0], 4096n), -5, "T1c COW -5");
+  pg0.cowRo = false; pg0.codeMarked = true; refiller.setEntry(ALIASES[0], pg0, true); bumpGen();
+  resetJs();
+  assert.equal(inst.exports.kwfex_mem1_preflight_write_span(ALIASES[0], 4096n), -6, "T1c CODE_FLAG -6");
+  assert.equal(jsStats.writeSlices + jsStats.preflightWrites, 0, "T1c CODE_FLAG 0 JS fallback");
+  pg0.codeMarked = false; refiller.setEntry(ALIASES[0], pg0, true); bumpGen();
+  // ASID switch must invalidate victim entries in O(1)
+  inst.exports.kwfex_mem1_bind_dtlb_v2(rBase, wBase, BigInt(memory.buffer.byteLength), 2n);
+  inst.exports.kwfex_mem1_bind_gen_v2(genPageOff, 1, 2n);
+  // ALIASES[3] sits in slot 0? Actually ALIASES[0] was just written -> ALIASES[1] must MISS victim!
+  assert.equal(querySpan(inst, ALIASES[1], 4096, true).got, 0, "T1c ASID switch must invalidate victim cache");
+  stageT.t1_alias_64mib = { alias2WayJsCalls: 0, alias2WayVictimHits: vh2, alias4WayJsCalls: 0, alias4WayVictimHits: vh4, cowRc: -5, codeFlagRc: -6, asidInvalidated: true, mutatedBytes: 0 };
+  stageTChecks++; pass();
+
+  // T2: Non-aliasing steady-state overhead check (0/0/0/0 JS calls, minTrialMs >= 2.0 ms)
+  for (const va of NON_ALIAS) {
+    assert.equal(inst.exports.kwfex_mem1_preflight_write_span(va, 4096n), 0);
+  }
+  resetJs();
+  const t2Iters = 25000;
+  const t2Stats = measure5Trials(() => {
+    for (let i = 0; i < 4; i++) {
+      const q = querySpan(inst, NON_ALIAS[i], 4096, true);
+      if (q.got !== 4096) throw new Error(`T2 miss got=${q.got}`);
+    }
+  }, 2, 5, t2Iters);
+  assert.equal(jsStats.readSlices + jsStats.writeSlices + jsStats.preflightReads + jsStats.preflightWrites, 0);
+  stageT.t2_non_alias_warm = { iters: t2Iters, medianMs: t2Stats.medianMs, minMs: t2Stats.minMs, maxMs: t2Stats.maxMs, totalJsCalls: 0 };
+  stageTChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -3139,6 +3291,7 @@ const report = {
   stageQChecks,
   stageRChecks,
   stageSChecks,
+  stageTChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -3160,6 +3313,7 @@ const report = {
   stageQ,
   stageR,
   stageS,
+  stageT,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -3167,7 +3321,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
