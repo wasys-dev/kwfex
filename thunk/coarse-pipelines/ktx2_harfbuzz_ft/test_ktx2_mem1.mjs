@@ -294,7 +294,7 @@ const VA_TEXT   = 0x10803000n;
 const VA_SHAPED = 0x10810000n;
 const VA_DESCS  = 0x10820000n;
 const VA_DIB    = 0x20000000n;
-const VA_DIB_SC = 0x30000000n;
+const VA_DIB_SC = 0x31000000n; /* distinct mod 64 MiB from VA_DIB */
 
 const dibBytesLen = oracleMeta.width * oracleMeta.height * 4;
 host.allocContig(VA_FONT, fontBytes.length, 4 /* RO src */);
@@ -519,12 +519,12 @@ if (oracleMs) {
 }
 
 /* 8. Zero-JS In-Wasm Direct C2 DTLB verification + adversarial safety suite */
-const VA_DIB_UNAL = 0x38000000n;
+const VA_DIB_UNAL = 0x39000000n; /* distinct mod 64 MiB from VA_DIB & VA_DIB_SC */
 const UNAL_OFF = 137n;
 host.allocScattered(VA_DIB_UNAL, dibBytesLen + 4096, 0);
 
-const VA_ALIAS_A = 0x40000000n;
-const VA_ALIAS_B = VA_ALIAS_A + (DTLB_ENTRIES << 12n); /* exact 64 MiB slot collision! */
+const VA_ALIAS_A = 0x42000000n; /* distinct mod 64 MiB from VA_DIB* */
+const VA_ALIAS_B = VA_ALIAS_A + (DTLB_ENTRIES << 12n); /* exact 64 MiB slot collision with VA_ALIAS_A! */
 host.allocContig(VA_ALIAS_A, 4096, 0);
 host.allocContig(VA_ALIAS_B, 4096, 0);
 
