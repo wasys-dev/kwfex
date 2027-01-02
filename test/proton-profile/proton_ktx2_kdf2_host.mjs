@@ -325,10 +325,9 @@ export function createProtonCoarseHost({
     }
   }
 
-  function dispatch(kernel, memory, cpu, leafOrOp, a0, a1, a2, a3, a4, a5, resultVa) {
-    const leaf = u64(leafOrOp);
-    if (leaf === KWFEX_ABI10_CPUID_COARSE_LEAF && (ktx2Mod || kdf2Mod)) {
-      const envVa = u64(a0);
+  function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
+    if (u64(a0) === KWFEX_ABI10_CPUID_COARSE_LEAF && (ktx2Mod || kdf2Mod)) {
+      const envVa = u64(a1);
       const stage = BigInt(kernel.kwfex_gva_external_stage_v1());
       const st = kernel.kwfex_gva_copy_from_v1(cpu, envVa, 32, stage) >>> 0;
       if (st === 0) {
@@ -368,9 +367,20 @@ export function createProtonCoarseHost({
           const key = `ktx2_op${coarseOp}`;
           extraStats.byOp[key] = (extraStats.byOp[key] ?? 0) + 1;
           void dt;
-          new DataView(memory.buffer, Number(stage), 32).setInt32(28, rc, true);
-          writeGuestBytesFromStage(kernel, memory, cpu, envVa, Number(stage), 32);
-          return BigInt(rc >>> 0);
+          if (rc < 0 && typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+              (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+            return BigInt(3);
+          }
+          new DataView(memory.buffer, Number(stage), 32).setInt32(28, rc | 0, true);
+          const wst = writeGuestBytesFromStage(kernel, memory, cpu, envVa + 28n, Number(stage) + 28, 4);
+          if (wst !== 0) {
+            if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+                (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+              return BigInt(3);
+            }
+            return BigInt(-1);
+          }
+          return BigInt(rc | 0);
         }
 
         if (coarseOp === KDF2_OP && kdf2Mod) {
@@ -419,14 +429,25 @@ export function createProtonCoarseHost({
           }
           extraStats.calls++;
           extraStats.byOp.kdf2_op15 = (extraStats.byOp.kdf2_op15 ?? 0) + 1;
-          new DataView(memory.buffer, Number(stage), 32).setInt32(28, rc, true);
-          writeGuestBytesFromStage(kernel, memory, cpu, envVa, Number(stage), 32);
-          return BigInt(rc >>> 0);
+          if (rc < 0 && typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+              (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+            return BigInt(3);
+          }
+          new DataView(memory.buffer, Number(stage), 32).setInt32(28, rc | 0, true);
+          const wst = writeGuestBytesFromStage(kernel, memory, cpu, envVa + 28n, Number(stage) + 28, 4);
+          if (wst !== 0) {
+            if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+                (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+              return BigInt(3);
+            }
+            return BigInt(-1);
+          }
+          return BigInt(rc | 0);
         }
       }
     }
-    if (baseHost) return baseHost.dispatch(kernel, memory, cpu, leafOrOp, a0, a1, a2, a3, a4, a5, resultVa);
-    return BigInt(1);
+    if (baseHost) return baseHost.dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa);
+    return BigInt(-8);
   }
 
   return {
