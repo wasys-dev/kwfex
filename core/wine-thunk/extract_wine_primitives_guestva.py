@@ -63,9 +63,7 @@ FUNCTIONS = (
     "calc_brush_offset",
     "pattern_rects_32",
     "triangle_det",
-    "edge_coord",
     "triangle_coords",
-    "triangle_weights",
     "gradient_rgb_8888",
     "gradient_triangle_8888",
     "gradient_rect_8888",
@@ -456,6 +454,8 @@ def main():
         "/* SPDX-License-Identifier: LGPL-2.1-or-later */\n",
         BOUNDARY,
         "\n" + find_define(lines, "ROPS_WITHOUT_COPY") + "\n",
+        "\n" + find_define(lines, "edge_coord") + "\n",
+        "\n" + find_define(lines, "triangle_weights") + "\n",
         "\nstatic const DWORD field_masks[33] =\n",
     ]
     object_start, object_end = find_block(lines, "field_masks", is_object=True)
