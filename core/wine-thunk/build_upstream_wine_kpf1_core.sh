@@ -19,6 +19,9 @@ curl -fsSL --max-time 45 \
   "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_REF}/dlls/win32u/dibdrv/primitives.c" \
   -o "$OUT_DIR/primitives.c"
 curl -fsSL --max-time 45 \
+  "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_REF}/dlls/win32u/dibdrv/dibdrv.h" \
+  -o "$OUT_DIR/dibdrv.h"
+curl -fsSL --max-time 45 \
   "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_REF}/COPYING.LIB" \
   -o "$OUT_DIR/WINE-COPYING.LIB"
 
