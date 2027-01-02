@@ -219,9 +219,9 @@ jobs:
             -lm -lgdi32 -luser32 -lmsimg32
 
           gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
-            -I test/real-app-profile/thunk -I test/real-app-profile/coarse/abi10 -I test/real-app-profile/coarse/kbt1_sprite_batch \
+            -I test/third-party-pe/thunk -I test/real-app-profile/coarse/abi10 \
             -o out/third-party-pe/libkwfex_wine_vtable_c2_provider.so \
-            test/real-app-profile/thunk/wine_c2_vtable_provider.c
+            test/third-party-pe/thunk/wine_c2_vtable_provider.c
 
           NK_H_SHA="$(sha256sum "$RUNNER_TEMP/nuklear-src/nuklear.h" | awk '{print $1}')"
           NK_GDI_SHA="$(sha256sum "$RUNNER_TEMP/nuklear-src/demo/gdi/nuklear_gdi.h" | awk '{print $1}')"
@@ -307,10 +307,10 @@ jobs:
     timeout-minutes: 55
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53279021683'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-e34469c413577b80babf7a9663e526d8b12e1e36
-      LLVM_MEM1_RUN_ID: '53278338072'
-      LLVM_MEM1_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-9b1991097d09aa12a614200b255d23377dcc422c
+      COARSE_RUN_ID: '53279334802'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-4c6702f43ffc031e56b7442bf09fa81458d64083
+      LLVM_MEM1_RUN_ID: '53279118839'
+      LLVM_MEM1_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-05eb16219845bfb8ea2a434d76a6c90c80bc7cc7
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -379,14 +379,14 @@ jobs:
         id: vt-build
         run: |
           set -euo pipefail
-          PATCH_SHA="$(sha256sum test/real-app-profile/thunk/win32u-dib-vtable-m1-hook.patch | awk '{print $1}')"
+          PATCH_SHA="$(sha256sum test/third-party-pe/thunk/win32u-dib-vtable-m1-hook.patch | awk '{print $1}')"
           echo "patch_sha=$PATCH_SHA" >> "$GITHUB_OUTPUT"
 
       - uses: actions/cache@v4
         id: vt-cache
         with:
           path: out/win32u-vtable-m1
-          key: agy-real-app-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-ab3-u2404
+          key: agy-tp-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-aa16g-u2404
 
       - name: Compile M1 vtable win32u.so overlay if cache miss
         if: steps.vt-cache.outputs.cache-hit != 'true'
@@ -399,8 +399,8 @@ jobs:
           git -C /tmp/wine-vt-src init -q
           git -C /tmp/wine-vt-src fetch -q --depth=1 https://github.com/wine-mirror/wine.git "$WINE_PIN"
           git -C /tmp/wine-vt-src checkout -q FETCH_HEAD
-          git -C /tmp/wine-vt-src apply --check "$PWD/test/real-app-profile/thunk/win32u-dib-vtable-m1-hook.patch"
-          git -C /tmp/wine-vt-src apply "$PWD/test/real-app-profile/thunk/win32u-dib-vtable-m1-hook.patch"
+          git -C /tmp/wine-vt-src apply --check "$PWD/test/third-party-pe/thunk/win32u-dib-vtable-m1-hook.patch"
+          git -C /tmp/wine-vt-src apply "$PWD/test/third-party-pe/thunk/win32u-dib-vtable-m1-hook.patch"
           cd /tmp/wine-vt-build
           /tmp/wine-vt-src/configure \
             --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
