@@ -1297,7 +1297,7 @@ KWFEX_TRAP_IMP("NtGdiDeleteObjectApp") extern BOOL kwfex_trap_NtGdiDeleteObjectA
 KWFEX_TRAP_IMP("NtGdiGetGlyphOutline") extern ULONG kwfex_trap_NtGdiGetGlyphOutline(HDC, UINT, UINT, GLYPHMETRICS *, ULONG, void *, const MAT2 *, BOOL);
 KWFEX_TRAP_IMP("NtGdiOffsetRgn") extern INT kwfex_trap_NtGdiOffsetRgn(HRGN, INT, INT);
 KWFEX_TRAP_IMP("add_rect_to_region") extern BOOL kwfex_trap_add_rect_to_region(HRGN, const RECT *);
-KWFEX_TRAP_IMP("create_polypolygon_region") extern HRGN kwfex_trap_create_polypolygon_region(const POINT *, const INT *, INT, INT);
+KWFEX_TRAP_IMP("create_polypolygon_region") extern HRGN kwfex_trap_create_polypolygon_region(const POINT *, const INT *, INT, INT, const RECT *);
 KWFEX_TRAP_IMP("free_gdi_path") extern void kwfex_trap_free_gdi_path(struct gdi_path *);
 
 void *GDI_GetObjPtr(HGDIOBJ h, DWORD t) { return kwfex_trap_GDI_GetObjPtr(h, t); }
@@ -1310,5 +1310,5 @@ BOOL NtGdiDeleteObjectApp(HANDLE o) { return kwfex_trap_NtGdiDeleteObjectApp(o);
 ULONG NtGdiGetGlyphOutline(HDC hdc, UINT ch, UINT fmt, GLYPHMETRICS *gm, ULONG sz, void *buf, const MAT2 *mat, BOOL ir) { return kwfex_trap_NtGdiGetGlyphOutline(hdc, ch, fmt, gm, sz, buf, mat, ir); }
 INT NtGdiOffsetRgn(HRGN h, INT x, INT y) { return kwfex_trap_NtGdiOffsetRgn(h, x, y); }
 BOOL add_rect_to_region(HRGN h, const RECT *r) { return kwfex_trap_add_rect_to_region(h, r); }
-HRGN create_polypolygon_region(const POINT *p, const INT *c, INT n, INT m) { return kwfex_trap_create_polypolygon_region(p, c, n, m); }
+HRGN create_polypolygon_region(const POINT *p, const INT *c, INT n, INT m, const RECT *clip) { return kwfex_trap_create_polypolygon_region(p, c, n, m, clip); }
 void free_gdi_path(struct gdi_path *p) { kwfex_trap_free_gdi_path(p); }
