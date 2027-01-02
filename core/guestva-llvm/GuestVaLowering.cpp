@@ -2258,7 +2258,12 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
       auto *UserInst = dyn_cast<Instruction>(U);
       if (!UserInst || (UserInst->getParent() != Header &&
                         !IsAllowedLiveOutUse(UserInst, &I))) {
-        Reason = "loop_computation_escapes_inner_loop";
+        Reason = std::string("loop_computation_escapes_inner_loop(") +
+                 I.getOpcodeName() + ":" + I.getName().str() + "->" +
+                 (UserInst ? (std::string(UserInst->getOpcodeName()) + "@" +
+                              UserInst->getParent()->getName().str())
+                           : std::string("noninst")) +
+                 ",exit=" + Exit->getName().str() + ")";
         return false;
       }
     }
