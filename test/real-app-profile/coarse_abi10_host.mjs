@@ -658,7 +658,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
             misses: snap1.misses - snap0.misses,
             codeViolations: (snap1.codeViolations || 0) - (snap0.codeViolations || 0),
           });
-        } else if (((coarseOp >= 9 && coarseOp <= 14) || (coarseOp >= 16 && coarseOp <= 20)) && ktx2Mem1Mod) {
+        } else if (((coarseOp >= 9 && coarseOp <= 14) || (coarseOp >= 16 && coarseOp <= 21)) && ktx2Mem1Mod) {
           active.isMem1 = true;
           const snap0 = hostHooks.getSliceStats();
           const t0 = performance.now();
@@ -699,9 +699,12 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
             } else if (coarseOp === 19) {
               opName = "KTX2_GET_GLYPH_OUTLINE_MEM1";
               return ex.ktx2_get_glyph_outline_metrics_v1(BigInt(reqVa));
-            } else {
+            } else if (coarseOp === 20) {
               opName = "KTX2_GET_GLYPH_OUTLINE_BATCH_MEM1";
               return ex.ktx2_get_glyph_outline_batch_v1(BigInt(reqVa));
+            } else {
+              opName = "KTX2_GET_CHAR_ABC_WIDTHS_MEM1";
+              return ex.ktx2_get_char_abc_widths_v1(BigInt(reqVa));
             }
           });
           const tw1 = performance.now();
