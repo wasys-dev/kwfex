@@ -93,6 +93,7 @@ export function createAbi10BusAdapter({
     writeSlices: 0,
     preflightReads: 0,
     preflightWrites: 0,
+    hostPreflightHits: 0,
     dtlbPreRefillHits: 0,
     dtlbPostRefillHits: 0,
     refillCalls: 0,
@@ -244,7 +245,7 @@ export function createAbi10BusAdapter({
     return Math.min(Number(maxBytes), Number(KWFEX_DTLB_PAGE_SIZE - poff));
   };
 
-  const preflight = (va, len, isWrite) => {
+  const preflight = (va, len, isWrite, fromHost = false) => {
     if (isWrite) stats.preflightWrites++; else stats.preflightReads++;
     const lenBig = typeof len === "bigint" ? len : BigInt(Math.floor(Number(len)));
     if (lenBig <= 0n) return 0;
@@ -262,6 +263,7 @@ export function createAbi10BusAdapter({
       }
       if (ent.valid) {
         if (didRefill) stats.dtlbPostRefillHits++;
+        else if (fromHost) stats.hostPreflightHits++;
         else stats.dtlbPreRefillHits++;
         continue;
       }
@@ -362,11 +364,49 @@ export function createAbi10BusAdapter({
     return out;
   };
 
+  const preflightSpan = (va, len, isWrite = false) => {
+    syncBasesFromKernel();
+    return preflight(va, len, Boolean(isWrite), true);
+  };
+
+  const validateRefillInvariants = () => {
+    const violations = [];
+    if (stats.dtlbPreRefillHits > 0) {
+      violations.push(`unexpected_pre_refill_hits:${stats.dtlbPreRefillHits}`);
+    }
+    if (stats.refillPages > stats.refillCalls * maxBatch) {
+      violations.push(`refill_pages_exceed_batch:${stats.refillPages}>${stats.refillCalls * maxBatch}`);
+    }
+    if (stats.lastFaultRc === -6 && stats.codeFlagRejects === 0) {
+      violations.push("code_flag_rc_without_reject_counter");
+    }
+    const stickyRpf = (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1;
+    if (stickyRpf && stats.lastPfRestart !== KWFEX_ABI10_PF_RESTART) {
+      violations.push("unhandled_sticky_rpf");
+    }
+    return {
+      ok: violations.length === 0,
+      violations,
+      maxBatchPages: maxBatch,
+      refillCalls: stats.refillCalls,
+      refillPages: stats.refillPages,
+      hostPreflightHits: stats.hostPreflightHits,
+      dtlbPreRefillHits: stats.dtlbPreRefillHits,
+      dtlbPostRefillHits: stats.dtlbPostRefillHits,
+      codeFlagRejects: stats.codeFlagRejects,
+      cowRoRejects: stats.cowRoRejects,
+      unmappedRejects: stats.unmappedRejects,
+      pfRestarts: stats.pfRestarts,
+      stickyRpf,
+    };
+  };
+
   const resetStats = () => {
     stats.readSlices = 0;
     stats.writeSlices = 0;
     stats.preflightReads = 0;
     stats.preflightWrites = 0;
+    stats.hostPreflightHits = 0;
     stats.dtlbPreRefillHits = 0;
     stats.dtlbPostRefillHits = 0;
     stats.refillCalls = 0;
@@ -389,6 +429,8 @@ export function createAbi10BusAdapter({
     unbindAll: bus.unbindAll,
     withAllBound,
     withAbi10Dispatch,
+    preflightSpan,
+    validateRefillInvariants,
     switchAsid,
     bumpGen: bus.bumpGen,
     invalidateRange,
@@ -442,6 +484,8 @@ export function createAbi10CoarseAdapter({
     adapter,
     instances,
     dispatch: (fn, opts) => adapter.withAbi10Dispatch(fn, opts),
+    preflightSpan: adapter.preflightSpan,
+    validateRefillInvariants: adapter.validateRefillInvariants,
     switchAsid: adapter.switchAsid,
     invalidateRange: adapter.invalidateRange,
     unbindAll: adapter.unbindAll,

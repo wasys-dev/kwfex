@@ -5633,6 +5633,110 @@ if (dtlbIl2Info) {
   stageAJChecks++; pass();
 }
 
+/* --- 39. Stage AK: preflightSpan() + validateRefillInvariants() drop-in host helpers --- */
+const stageAK = {};
+let stageAKChecks = 0;
+if (dtlbIl2Info) {
+  const BASE = 0x00007fff40000000n;
+  const COW_VA = BASE + PAGE;
+  const CODE_VA = BASE + 2n * PAGE;
+  const rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + 6n * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const dv = new DataView(memory.buffer);
+  const writeSlot = (base, pva, tag, addVal) => {
+    const off = Number(base) + Number((pva >> 12n) & DTLB_MASK) * 16;
+    dv.setBigUint64(off, tag, true);
+    dv.setBigUint64(off + 8, addVal, true);
+  };
+  let lastStatus = 0, reqPf = 0;
+  const k = {
+    kwfex_c2_dtlb_r_base_v1: () => rBase,
+    kwfex_c2_dtlb_w_base_v1: () => wBase,
+    kwfex_gva_last_status_v1: () => lastStatus,
+    kwfex_gva_required_page_fault_v1: () => reqPf,
+    kwfex_gva_load_u8_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p === BASE || p === COW_VA || p === CODE_VA) {
+        const idx = (p - BASE) / PAGE;
+        writeSlot(rBase, p, p >> 12n, (pfnBase + idx * PAGE - p) & 0xffffffffffffffffn);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      writeSlot(rBase, p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 0;
+    },
+    kwfex_gva_check_write_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p === BASE) {
+        const a = (pfnBase - p) & 0xffffffffffffffffn;
+        writeSlot(rBase, p, p >> 12n, a); writeSlot(wBase, p, p >> 12n, a);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      if (p === COW_VA) {
+        writeSlot(rBase, p, p >> 12n, (pfnBase + PAGE - p) & 0xffffffffffffffffn);
+        writeSlot(wBase, p, INVALID_TAG, 0n);
+        lastStatus = 5; reqPf = 1; return 5;
+      }
+      if (p === CODE_VA) {
+        writeSlot(rBase, p, p >> 12n, (pfnBase + 2n * PAGE - p) & 0xffffffffffffffffn);
+        writeSlot(wBase, p, (p >> 12n) | CODE_FLAG, 0n);
+        lastStatus = 2; reqPf = 0; return 2;
+      }
+      writeSlot(wBase, p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 1;
+    },
+  };
+  const coarse = createAbi10CoarseAdapter({
+    memory, kernel: k, cpu: 0, asidId: 0xc00000001n,
+    modules: { kpf1: dtlbIl2Info.mod },
+  });
+  const probeMem = new WebAssembly.Memory({ initial: 1n, maximum: 1n, address: "i64" });
+  const rawImps = coarse.adapter.makeImportsFor("probe", () => probeMem).kwfex_guestva_raw;
+  coarse.adapter.bus.refiller.clearTable();
+
+  // (1) Cold + warm direct preflightSpan + zero-length no-op
+  coarse.adapter.resetStats();
+  lastStatus = 0; reqPf = 0;
+  assert.equal(coarse.preflightSpan(BASE, 0, true), 0);
+  assert.equal(coarse.preflightSpan(BASE, PAGE, true), 0);
+  assert.equal(coarse.preflightSpan(BASE, PAGE, true), 0);
+  const invWarm = coarse.validateRefillInvariants();
+  assert.equal(invWarm.ok, true, "AK1 warm host preflightSpan preserves clean invariants");
+  assert.equal(invWarm.hostPreflightHits, 1, "AK1 warm host hit separated from Wasm bypass");
+  assert.equal(invWarm.dtlbPreRefillHits, 0);
+  assert.equal(invWarm.refillPages, 1);
+
+  // (2) COW_RO (-5) and CODE_FLAG (-6) keep invariants valid
+  coarse.adapter.resetStats();
+  lastStatus = 0; reqPf = 0;
+  assert.equal(coarse.preflightSpan(COW_VA, PAGE, true), -5);
+  assert.equal(coarse.validateRefillInvariants().ok, true);
+  coarse.adapter.resetStats();
+  lastStatus = 0; reqPf = 0;
+  assert.equal(coarse.preflightSpan(CODE_VA, PAGE, true), -6);
+  const invCode = coarse.validateRefillInvariants();
+  assert.equal(invCode.ok, true);
+  assert.equal(invCode.codeFlagRejects, 1);
+
+  // (3) Negative traps: dangling sticky rpf=1 & simulated Wasm DTLB bypass
+  coarse.adapter.resetStats();
+  lastStatus = 0; reqPf = 1;
+  const invSticky = coarse.validateRefillInvariants();
+  assert.equal(invSticky.ok, false);
+  assert.equal(invSticky.violations.includes("unhandled_sticky_rpf"), true);
+
+  coarse.adapter.resetStats();
+  lastStatus = 0; reqPf = 0;
+  assert.equal(rawImps.preflight_write_span(BASE, PAGE), 0);
+  const invBypass = coarse.validateRefillInvariants();
+  assert.equal(invBypass.ok, false);
+  assert.equal(invBypass.violations.some((v) => v.startsWith("unexpected_pre_refill_hits:")), true);
+
+  stageAK.ak1_preflight_span_and_invariants = {
+    warmOk: invWarm.ok, hostPreflightHits: invWarm.hostPreflightHits,
+    cowRc: -5, codeRc: -6, stickyTrapCaught: true, bypassTrapCaught: true,
+  };
+  stageAKChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -5671,6 +5775,7 @@ const report = {
   stageAHChecks,
   stageAIChecks,
   stageAJChecks,
+  stageAKChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -5709,6 +5814,7 @@ const report = {
   stageAH,
   stageAI,
   stageAJ,
+  stageAK,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -5716,7 +5822,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
