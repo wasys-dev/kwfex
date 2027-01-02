@@ -73,8 +73,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53318114235'
-          name: proton11-consumer-smoke-5380f3fa1749a3fa081931622b20d71d8aa76950
+          run-id: '53321349031'
+          name: proton11-consumer-smoke-a52cd2825a7d363d5f9a27ceb1a4b3fae4c984f8
           path: inputs/pr130_smoke
 
       - uses: actions/download-artifact@v4
@@ -101,15 +101,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53321687107'
-          name: kwfex-ktx2-mem1-791e2a5b975ed2f53e1e4de9acb22d6ab276f600
+          run-id: '53322201336'
+          name: kwfex-ktx2-mem1-8f9a9aa973c4d2a6f9d795a2b805747f69460fa1
           path: inputs/pr127
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53321476364'
-          name: kwfex-dibdrv-component-mem1-b87d98cfd5b54fa3e0f572a5a50a941a381b53fe
+          run-id: '53321905114'
+          name: kwfex-dibdrv-component-mem1-60c717a5bb8c05e1175a2168a3ed7874baaf8d73
           path: inputs/pr128
 
       - name: Audit sanitized CI snapshots (#122, #123, #124, #126, #128) & render unified live+component dashboard
@@ -146,7 +146,7 @@ jobs:
             --smoke-dir inputs/pr130_smoke \
             --baseline-dir inputs/pr130 \
             --alt-baseline-dir inputs/pr129 \
-            --label "#130 53318114235 artifact 18474985065 (GE-Proton11-20 KTX2+KDF2 smoke v8 T.3)" \
+            --label "#130 53321349031 artifact 18474773810 (GE-Proton11-20 KTX2+KDF2 smoke U.7 5/5 EXACT)" \
             | tee -a "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           node tools/truth-audit/audit_consumer_smoke.mjs \
