@@ -72,6 +72,7 @@ int main(void) {
     FillRect(dib_dc, &rc, br_red);
 
     /* 3. TransparentBlt chroma-key parity check (magenta RGB(255,0,255) skipped) */
+    GdiFlush();
     for (int y = 0; y < SZ; ++y) {
         for (int x = 0; x < SZ; ++x) {
             src_bits[y * SZ + x] = ((x + y) & 1) ? 0x00ff00ffu : 0x0033cc77u;
@@ -80,6 +81,8 @@ int main(void) {
     RECT trc = { 0, 0, 32, 32 };
     FillRect(dib_dc, &trc, br_grn); /* RGB(0x22, 0xaa, 0x55) background */
     TransparentBlt(dib_dc, 0, 0, 32, 32, src_dc, 0, 0, 32, 32, RGB(255, 0, 255));
+    /* Flush queued reads of src_bits before overwriting src_bits for StretchBlt! */
+    GdiFlush();
 
     /* 4. StretchBlt (COLORONCOLOR) wine-exact parity check (scale up + scale down) */
     for (int y = 0; y < SZ; ++y) {
