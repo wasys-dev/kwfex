@@ -3517,7 +3517,8 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   }
   assert.equal(baseHashes[0], baseHashes[3], "LTR baseline self-consistency");
 
-  // Force 200 alternating hb_shape() cache-miss calls on persistent g_hb_buf -> 0 steady-state leaks, 0 mem growth, EXACT parity!
+  // Force 800 alternating hb_shape() cache-miss calls (160/trial -> >= 3.0 ms) on persistent g_hb_buf
+  // -> 0 steady-state leaks, 0 mem growth, EXACT parity!
   let liveWarm = 0;
   let memWarm = 0;
   const kp28 = [["A", "V"], ["T", "o"], ["W", "a"], ["V", "A"]];
@@ -3525,7 +3526,7 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   let op16Slices = 0, op21Slices = 0;
   for (let t = 0; t < 5; t++) {
     const t0 = performance.now();
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 160; i++) {
       const idx = i & 3;
       const [txt, fl] = runs[idx];
       ex.ktx2_reset_cache();
@@ -3555,11 +3556,47 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   assert.equal(op21Slices, 0, `op=21 warm DTLB expected 0 slices/pf, got ${op21Slices}`);
   assert.equal(liveEnd, liveWarm, `hb_buf reuse steady-state leaked priv allocs: ${liveEnd} vs ${liveWarm}`);
   assert.equal(memGrowth, 0, `hb_buf reuse grew linear memory by ${memGrowth} B`);
+
+  // Interleaved >= 3.0 ms host-slice vs warm-DTLB bench for op=16 (MEASURE_UTF16) and op=21 (ABC_WIDTHS)
+  const benchAb = (iters, fn) => {
+    const hm = [], dm = [];
+    let dSlices = 0;
+    for (let t = 0; t < 5; t++) {
+      ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 8n);
+      let t0 = performance.now();
+      for (let i = 0; i < iters; i++) assert.equal(fn(), 0);
+      hm.push(performance.now() - t0);
+
+      ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen28, 8n);
+      host.resetStats();
+      t0 = performance.now();
+      for (let i = 0; i < iters; i++) assert.equal(fn(), 0);
+      dm.push(performance.now() - t0);
+      if (t === 0) dSlices = host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+    }
+    assert.equal(dSlices, 0, `expected 0 warm DTLB slices/pf, got ${dSlices}`);
+    const hs = [...hm].sort((a, b) => a - b);
+    const ds = [...dm].sort((a, b) => a - b);
+    const ge3 = hs[0] >= 3.0 && ds[0] >= 3.0;
+    const disjoint = ds[4] < hs[0] || hs[4] < ds[0];
+    const verdict = ge3 && disjoint && ds[4] < hs[0] ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
+    return { hs, ds, ge3, verdict, spd: (hs[2] / Math.max(0.0001, ds[2])).toFixed(2) };
+  };
+  const M16_ITERS = 10000;
+  writeMeasure28(encodeU16(runs[0][0]), runs[0][0].length, runs[0][1]);
+  assert.equal(ex.ktx2_measure_utf16_v1(VA_R28), 0); /* warm shaping cache */
+  const b16 = benchAb(M16_ITERS, () => ex.ktx2_measure_utf16_v1(VA_R28));
+  const A21_ITERS = 20;
+  writeAbc28(kp28);
+  assert.equal(ex.ktx2_get_char_abc_widths_v1(VA_R28), 0);
+  const b21 = benchAb(A21_ITERS, () => ex.ktx2_get_char_abc_widths_v1(VA_R28));
+
   assert.equal(ex.ktx2_done_face(fh28), 0);
   const livePostDone = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
   assert.equal(livePostDone, livePre28, `hb_buf/shape_plan not freed on DONE_FACE: ${livePostDone} vs ${livePre28}`);
   ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 8n);
-  console.log(`KTX2_HB_BUF_REUSE_AND_ZERO_SLICE_OK misses=200 parity=EXACT steady_delta=${liveEnd - liveWarm} post_done_delta=${livePostDone - livePre28} mem_growth_b=${memGrowth} op16_warm_slices=${op16Slices} op21_warm_slices=${op21Slices} med_ms=${s28[2].toFixed(3)}[${s28[0].toFixed(3)}..${s28[4].toFixed(3)}] min_ms_ok=${s28[0] >= 3.0 ? 1 : 0} mode=v8_mock_tlb_only`);
+  console.log(`KTX2_HB_BUF_REUSE_AND_ZERO_SLICE_OK misses=800 parity=EXACT steady_delta=${liveEnd - liveWarm} post_done_delta=${livePostDone - livePre28} mem_growth_b=${memGrowth} op16_warm_slices=${op16Slices} op21_warm_slices=${op21Slices} med_ms=${s28[2].toFixed(3)}[${s28[0].toFixed(3)}..${s28[4].toFixed(3)}] min_ms_ok=${s28[0] >= 3.0 ? 1 : 0} mode=v8_mock_tlb_only`);
+  console.log(`KTX2_OP16_OP21_DTLB_BENCH_OK op16_iters=${M16_ITERS} op16_host_ms=${b16.hs[2].toFixed(3)}[${b16.hs[0].toFixed(3)}..${b16.hs[4].toFixed(3)}] op16_dtlb_ms=${b16.ds[2].toFixed(3)}[${b16.ds[0].toFixed(3)}..${b16.ds[4].toFixed(3)}] op16_spd=${b16.spd}x op16_verdict=${b16.verdict} op21_iters=${A21_ITERS} op21_host_ms=${b21.hs[2].toFixed(3)}[${b21.hs[0].toFixed(3)}..${b21.hs[4].toFixed(3)}] op21_dtlb_ms=${b21.ds[2].toFixed(3)}[${b21.ds[0].toFixed(3)}..${b21.ds[4].toFixed(3)}] op21_spd=${b21.spd}x op21_verdict=${b21.verdict} min_ms_ok=${b16.ge3 && b21.ge3 ? 1 : 0} mode=v8_mock_tlb_only`);
 }
 
 const report = {
