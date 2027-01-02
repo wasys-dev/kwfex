@@ -317,6 +317,11 @@ int32_t kwfex_mem1_has_active_gen(void) {
   return (g_gen_mode != 0u && g_dtlb_r_base != 0u && g_dtlb_w_base != 0u) ? 1 : 0;
 }
 
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_is_dtlb_bound(void) {
+  return (g_dtlb_r_base != 0u && g_dtlb_w_base != 0u) ? 1 : 0;
+}
+
 static inline uint64_t read_gen_word(void) {
   if (g_gen_mode == 1u) return m1_load_u64(g_gen_off);
   if (g_gen_mode == 2u) return *(const volatile uint64_t *)(uintptr_t)g_gen_off;

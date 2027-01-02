@@ -23,6 +23,17 @@ extern "C" {
 #define KWFEX_KDF2_W32_CLIP_MAX_RECTS  UINT32_C(4)
 #define KWFEX_KDF2_W32_CLIP_BYTES      (UINT32_C(32) + KWFEX_KDF2_W32_CLIP_MAX_RECTS * UINT32_C(16))
 
+/* Stage AL (#8930): KWFEX_KDF2_OP_MASK bits for live per-op bisection (default 0xff). */
+#define KWFEX_KDF2_OPMASK_LINETO     UINT32_C(0x01)
+#define KWFEX_KDF2_OPMASK_RECTANGLE  UINT32_C(0x02)
+#define KWFEX_KDF2_OPMASK_ELLIPSE    UINT32_C(0x04)
+#define KWFEX_KDF2_OPMASK_ROUNDRECT  UINT32_C(0x08)
+#define KWFEX_KDF2_OPMASK_POLYGON    UINT32_C(0x10)
+#define KWFEX_KDF2_OPMASK_GRADIENT   UINT32_C(0x20)
+#define KWFEX_KDF2_OPMASK_BS_NULL    UINT32_C(0x40)
+#define KWFEX_KDF2_OPMASK_PATBLT     UINT32_C(0x80)
+#define KWFEX_KDF2_OPMASK_ALL        UINT32_C(0xff)
+
 /* Optional host transport hook: returns 0 on success, <0 on fault, >0 on fallback. */
 typedef int32_t (*kwfex_kdf2_submit_fn)(
     uint32_t kwxc_op, const void *batch_hdr, const void *cmds, uint32_t cmd_count, void *user_ctx);
@@ -64,6 +75,9 @@ int  kwfex_kdf2_w32_is_enabled(void);
 int  kwfex_kdf2_w32_is_ready(void);
 int  kwfex_kdf2_w32_is_default_submit(void);
 int  kwfex_kdf2_w32_sync_flush_enabled(void);
+void kwfex_kdf2_w32_set_op_mask(uint32_t mask);
+uint32_t kwfex_kdf2_w32_get_op_mask(void);
+int  kwfex_kdf2_w32_op_allowed(uint32_t op_bit, uint32_t brush_style);
 void kwfex_kdf2_w32_note_bypass(void);
 void kwfex_kdf2_w32_note_dib_sync_flush(void);
 void kwfex_kdf2_w32_reset_stats(void);

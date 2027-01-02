@@ -482,5 +482,36 @@ int main(void) {
          st.barrier_flushes == 1u && st.fallbacks == 0u && st.faults == 0u);
   printf("KDF2_%s_PATBLT_COALESCE_OK patblt=2 oob_clamped=1 env_calls=2 patinvert_fb=1 hatch_fb=1 dib_fb=1 bar_fl=1 clip_dedup=3\n",
          KDF2_E2E_FLAVOR);
+
+  /* 11. Stage AL (#8930): KWFEX_KDF2_OP_MASK per-op bisection cleanly isolates
+   *     LineTo / Ellipse / RoundRect / BS_NULL / PatBlt with draw-order barriers. */
+  kwfex_kdf2_w32_reset_stats();
+  uint32_t env_pre_al = ctx.env_calls;
+  dc.hBitmap = (HBITMAP)(uintptr_t)0x3001u;
+  pdev.clip = 0;
+  pdev.brush.style = BS_SOLID;
+  kwfex_kdf2_w32_set_op_mask(KWFEX_KDF2_OPMASK_ALL & ~KWFEX_KDF2_OPMASK_LINETO);
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 22, 20, 4, 4) == 0);
+  /* Masked-off LineTo flushes queued RoundRect first and returns 1 (no dangling clip!). */
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 20, 20) == 1);
+  assert(ctx.env_calls == env_pre_al + 1u && kwfex_kdf2_w32_pending_count() == 0u);
+  /* Mask off BS_NULL -> BS_SOLID RoundRect queues, BS_NULL RoundRect bypasses! */
+  kwfex_kdf2_w32_set_op_mask(KWFEX_KDF2_OPMASK_ALL & ~KWFEX_KDF2_OPMASK_BS_NULL);
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 22, 20, 4, 4) == 0);
+  pdev.brush.style = BS_NULL;
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 22, 20, 4, 4) == 1);
+  assert(ctx.env_calls == env_pre_al + 2u && kwfex_kdf2_w32_pending_count() == 0u);
+  pdev.brush.style = BS_SOLID;
+  /* Mask off PatBlt -> bypasses 1 cleanly! */
+  kwfex_kdf2_w32_set_op_mask(KWFEX_KDF2_OPMASK_ALL & ~KWFEX_KDF2_OPMASK_PATBLT);
+  assert(kwfex_kdf2_w32_hook_patblt(&pdev.dev, &b_pat_in, PATCOPY) == 1);
+  /* Mask off Ellipse -> bypasses 1 cleanly! */
+  kwfex_kdf2_w32_set_op_mask(KWFEX_KDF2_OPMASK_ALL & ~KWFEX_KDF2_OPMASK_ELLIPSE);
+  assert(kwfex_kdf2_w32_hook_ellipse(&pdev.dev, 8, 8, 22, 20) == 1);
+  kwfex_kdf2_w32_set_op_mask(KWFEX_KDF2_OPMASK_ALL);
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.bypassed == 3u && st.barrier_flushes == 2u && st.fallbacks == 0u && st.faults == 0u);
+  printf("KDF2_%s_OP_MASK_BISECT_OK lineto_mask=1 bs_null_mask=1 patblt_mask=1 ellipse_mask=1 bar_fl=2 bypassed=3\n",
+         KDF2_E2E_FLAVOR);
   return 0;
 }

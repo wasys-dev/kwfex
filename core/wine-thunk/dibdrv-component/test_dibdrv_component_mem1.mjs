@@ -638,6 +638,7 @@ try {
   // 3. CODE_FLAG -> -6 with 0 JS page_slice calls & 0 bytes mutated!
   host.writeBytes(DST_VA, dstBase);
   host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE, { writeTag: (p) => (p === DST_VA ? "CODE_FLAG" : undefined) });
+  ex.kwfex_mem1_cache_reset();
   ex.kwfex_mem1_dtlb_stats_reset();
   host.resetCounts();
   ex.kwfex_comp_reset_state();
@@ -656,6 +657,7 @@ try {
   // 4. INVALID_TAG on COW_RO page -> falls back cleanly to host -> -5, 0 bytes mutated!
   host.setMode(DST_VA, LEN, { cowRo: true });
   host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE, { writeTag: () => "INVALID" });
+  ex.kwfex_mem1_cache_reset();
   ex.kwfex_comp_reset_state();
   {
     const m1 = new Uint8Array(ex.memory.buffer);
@@ -1381,6 +1383,41 @@ try {
   assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, ASID_TP2) | 0, 0);
   assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
   console.log(`KDF2_PATBLT_COALESCE_ORACLE_PASS oob_clamped=1 warm_slices=${pcWarm.readSlices}r/${pcWarm.writeSlices}w dtlb_hits=${pcHits} dtlb_misses=${pcMisses} oracle_exact=1 mode=v8_mock_tlb_only`);
+
+  // 17d. Stage AL (#8930): bind_dtlb_v2 with g_gen_mode == 0 (matches live C2 kernel!)
+  //      must preserve warm DTLB across repeated kwfex_comp_reset_state() + dispatch!
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, ASID_TP2) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_TP2) | 0, 0);
+  host.writeBytes(DST_VA, dstBase);
+  host.writeBytes(AUX_VA, rgnBytes);
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(tp2Hdr, hdrPtr);
+    tp2CmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128));
+  }
+  ex.kwfex_comp_reset_state();
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, "no-gen cold failed");
+  host.resetCounts();
+  ex.kwfex_mem1_dtlb_stats_reset();
+  for (let i = 0; i < 5; i++) {
+    ex.kwfex_comp_reset_state();
+    {
+      const m1 = new Uint8Array(ex.memory.buffer);
+      m1.set(tp2Hdr, hdrPtr);
+      tp2CmdBytes.forEach((cb, i2) => m1.set(cb, cmdsPtr + i2 * 128));
+    }
+    assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, `no-gen warm loop ${i} failed`);
+  }
+  const ngWarm = host.getCounts();
+  const ngHits = ex.kwfex_mem1_dtlb_hits() >>> 0;
+  const ngMisses = ex.kwfex_mem1_dtlb_misses() >>> 0;
+  assert.equal(ngWarm.readSlices, 0, `no-gen bind_dtlb_v2 expected 0 readSlices, got ${ngWarm.readSlices}`);
+  assert.equal(ngWarm.writeSlices, 0, `no-gen bind_dtlb_v2 expected 0 writeSlices, got ${ngWarm.writeSlices}`);
+  assert.equal(ngMisses, 0, `no-gen bind_dtlb_v2 expected 0 dtlbMisses, got ${ngMisses}`);
+  assert.ok(ngHits > 0, "no-gen bind_dtlb_v2 expected dtlbHits > 0");
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), tp2OracleSha, "no-gen bind_dtlb_v2 SHA mismatch");
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
+  console.log(`KDF2_DTLB_V2_NO_GEN_PRESERVED_PASS calls=5 gen_mode=0 warm_slices=${ngWarm.readSlices}r/${ngWarm.writeSlices}w dtlb_hits=${ngHits} dtlb_misses=${ngMisses} oracle_exact=1 mode=v8_mock_tlb_only`);
 
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",

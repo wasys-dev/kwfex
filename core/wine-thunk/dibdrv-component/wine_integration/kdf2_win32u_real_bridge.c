@@ -118,6 +118,11 @@ static int maybe_sync_flush(int32_t rc, int32_t is_dibsection) {
 
 int kwfex_kdf2_w32_hook_lineto(PHYSDEV dev, INT x, INT y) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
+  if (!kwfex_kdf2_w32_op_allowed(KWFEX_KDF2_OPMASK_LINETO, BS_SOLID)) {
+    (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
+    kwfex_kdf2_w32_note_bypass();
+    return 1;
+  }
   uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
   kwfex_kdf2_dib_view_v1 v;
   if (!extract_view(dev, &v, clip_buf)) { kwfex_kdf2_w32_note_bypass(); return 1; }
@@ -129,6 +134,11 @@ int kwfex_kdf2_w32_hook_rectangle(PHYSDEV dev, INT left, INT top, INT right, INT
   uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
   kwfex_kdf2_dib_view_v1 v;
   if (!extract_view(dev, &v, clip_buf)) { kwfex_kdf2_w32_note_bypass(); return 1; }
+  if (!kwfex_kdf2_w32_op_allowed(KWFEX_KDF2_OPMASK_RECTANGLE, v.brush_style)) {
+    (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
+    kwfex_kdf2_w32_note_bypass();
+    return 1;
+  }
   return maybe_sync_flush(kwfex_kdf2_glue_rectangle(&v, (int32_t)left, (int32_t)top, (int32_t)right, (int32_t)bottom), v.is_dibsection);
 }
 
@@ -137,6 +147,11 @@ int kwfex_kdf2_w32_hook_ellipse(PHYSDEV dev, INT left, INT top, INT right, INT b
   uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
   kwfex_kdf2_dib_view_v1 v;
   if (!extract_view(dev, &v, clip_buf)) { kwfex_kdf2_w32_note_bypass(); return 1; }
+  if (!kwfex_kdf2_w32_op_allowed(KWFEX_KDF2_OPMASK_ELLIPSE, v.brush_style)) {
+    (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
+    kwfex_kdf2_w32_note_bypass();
+    return 1;
+  }
   return maybe_sync_flush(kwfex_kdf2_glue_ellipse(&v, (int32_t)left, (int32_t)top, (int32_t)right, (int32_t)bottom), v.is_dibsection);
 }
 
@@ -147,6 +162,11 @@ int kwfex_kdf2_w32_hook_roundrect(
   uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
   kwfex_kdf2_dib_view_v1 v;
   if (!extract_view(dev, &v, clip_buf)) { kwfex_kdf2_w32_note_bypass(); return 1; }
+  if (!kwfex_kdf2_w32_op_allowed(KWFEX_KDF2_OPMASK_ROUNDRECT, v.brush_style)) {
+    (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
+    kwfex_kdf2_w32_note_bypass();
+    return 1;
+  }
   return maybe_sync_flush(kwfex_kdf2_glue_roundrect(
       &v, (int32_t)left, (int32_t)top, (int32_t)right, (int32_t)bottom,
       (int32_t)ellipse_width, (int32_t)ellipse_height), v.is_dibsection);
@@ -159,6 +179,11 @@ int kwfex_kdf2_w32_hook_polypolygon(
   uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
   kwfex_kdf2_dib_view_v1 v;
   if (!extract_view(dev, &v, clip_buf) || v.clip_rect_count > 0u) {
+    kwfex_kdf2_w32_note_bypass();
+    return 1;
+  }
+  if (!kwfex_kdf2_w32_op_allowed(KWFEX_KDF2_OPMASK_POLYGON, v.brush_style)) {
+    (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
     kwfex_kdf2_w32_note_bypass();
     return 1;
   }
@@ -175,6 +200,11 @@ int kwfex_kdf2_w32_hook_gradientfill(
     PHYSDEV dev, TRIVERTEX *vert_array, ULONG nvert,
     void *grad_array, ULONG ngrad, ULONG mode) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
+  if (!kwfex_kdf2_w32_op_allowed(KWFEX_KDF2_OPMASK_GRADIENT, BS_SOLID)) {
+    (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
+    kwfex_kdf2_w32_note_bypass();
+    return 1;
+  }
   if (!vert_array || !grad_array) { kwfex_kdf2_w32_note_bypass(); return 1; }
   if (mode != GRADIENT_FILL_RECT_H && mode != GRADIENT_FILL_RECT_V) { kwfex_kdf2_w32_note_bypass(); return 1; }
   if (nvert < 2u || nvert > 16u || ngrad == 0u || ngrad > 8u) { kwfex_kdf2_w32_note_bypass(); return 1; }
@@ -253,7 +283,7 @@ int kwfex_kdf2_w32_hook_barrier_blt(
 
 int kwfex_kdf2_w32_hook_patblt(PHYSDEV dev, const struct bitblt_coords *dst, DWORD rop) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
-  if (rop == PATCOPY && dst) {
+  if (rop == PATCOPY && dst && kwfex_kdf2_w32_op_allowed(KWFEX_KDF2_OPMASK_PATBLT, BS_SOLID)) {
     uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
     kwfex_kdf2_dib_view_v1 v;
     if (extract_view_common(dev, 0, &v, clip_buf) &&

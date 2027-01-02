@@ -20,6 +20,7 @@
 static int g_kdf2_w32_init_done = 0;
 static int g_kdf2_w32_enabled = 0;
 static int g_kdf2_w32_sync_flush = 0;
+static uint32_t g_kdf2_w32_op_mask = KWFEX_KDF2_OPMASK_ALL;
 static int g_kdf2_w32_log_stats_reg = 0;
 static int g_kdf2_w32_stats_dumped = 0;
 static int g_kdf2_w32_first_hit_logged = 0;
@@ -198,6 +199,16 @@ static void ensure_env_init(void) {
   g_kdf2_w32_enabled = (env && env[0] == '1' && env[1] == '\0') ? 1 : 0;
   const char *sync_env = getenv("KWFEX_KDF2_SYNC_FLUSH");
   g_kdf2_w32_sync_flush = (sync_env && sync_env[0] == '1' && sync_env[1] == '\0') ? 1 : 0;
+  const char *mask_env = getenv("KWFEX_KDF2_OP_MASK");
+  if (mask_env && mask_env[0] != '\0') {
+    char *endp = NULL;
+    unsigned long m = strtoul(mask_env, &endp, 0);
+    if (endp && endp != mask_env && *endp == '\0') {
+      g_kdf2_w32_op_mask = (uint32_t)(m & 0xfful);
+    }
+  } else {
+    g_kdf2_w32_op_mask = KWFEX_KDF2_OPMASK_ALL;
+  }
   /* Auto-bind C2 #118 envelope dispatcher when live Wine win32u.so loads
    * with KWFEX_KDF2_WIN32U=1 and no explicit kwfex_kdf2_w32_init() call. */
   if (g_kdf2_w32_enabled && !g_submit_fn) {
@@ -286,6 +297,25 @@ int kwfex_kdf2_w32_is_default_submit(void) {
 int kwfex_kdf2_w32_sync_flush_enabled(void) {
   ensure_env_init();
   return g_kdf2_w32_sync_flush;
+}
+
+void kwfex_kdf2_w32_set_op_mask(uint32_t mask) {
+  g_kdf2_w32_op_mask = mask & KWFEX_KDF2_OPMASK_ALL;
+}
+
+uint32_t kwfex_kdf2_w32_get_op_mask(void) {
+  ensure_env_init();
+  return g_kdf2_w32_op_mask;
+}
+
+int kwfex_kdf2_w32_op_allowed(uint32_t op_bit, uint32_t brush_style) {
+  ensure_env_init();
+  if ((g_kdf2_w32_op_mask & op_bit) == 0u) return 0;
+  if (brush_style == KWFEX_KDF2_BS_NULL &&
+      (g_kdf2_w32_op_mask & KWFEX_KDF2_OPMASK_BS_NULL) == 0u) {
+    return 0;
+  }
+  return 1;
 }
 
 void kwfex_kdf2_w32_note_bypass(void) {

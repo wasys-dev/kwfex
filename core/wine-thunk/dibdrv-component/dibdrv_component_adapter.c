@@ -35,6 +35,7 @@
 extern int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out);
 extern void    kwfex_mem1_cache_reset(void);
 extern int32_t kwfex_mem1_has_active_gen(void);
+extern int32_t kwfex_mem1_is_dtlb_bound(void);
 extern int32_t kwfex_mem1_bulk_rect_copy_v1(uint64_t dst_va, int32_t dst_stride, uint64_t src_va, int32_t src_stride, int32_t width_px, int32_t height_px);
 extern int32_t kwfex_mem1_page_slice_read_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
 extern int32_t kwfex_mem1_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
@@ -163,6 +164,7 @@ static inline int32_t comp_guest_read_bytes(uint64_t va, void *dst, uint32_t len
 }
 static inline void kwfex_mem1_cache_reset(void) {}
 static inline int32_t kwfex_mem1_has_active_gen(void) { return 0; }
+static inline int32_t kwfex_mem1_is_dtlb_bound(void) { return 0; }
 #endif
 
 /* ============================================================================
@@ -2230,9 +2232,9 @@ __attribute__((visibility("default"))) void     kwfex_comp_clip_dedup_reset(void
 
 __attribute__((visibility("default")))
 void kwfex_comp_reset_state(void) {
-  /* Stage AI.2 (#8886/#8888): skip DTLB wipe inside reset_state() when gen_v2 + dtlb_v2
-   * are active (generation word guarantees coherency across op=15 calls). */
-  if (!kwfex_mem1_has_active_gen()) kwfex_mem1_cache_reset();
+  /* Stage AL (#8930): preserve bound inline DTLB even when g_gen_mode == 0
+   * (live C2 kernel uses bind_dtlb_v2 and owns invalidation explicitly). */
+  if (!kwfex_mem1_is_dtlb_bound()) kwfex_mem1_cache_reset();
   g_fault = 0;
   g_in_module_kpf1_calls = 0u;
   g_mem0_pixel_ops = 0u;
@@ -2257,9 +2259,8 @@ int32_t kwfex_comp_kdf2_dispatch(void) {
     g_kdf2_res.status = KWFEX_DIB_ST_EINVAL;
     return KWFEX_DIB_ST_EINVAL;
   }
-  /* Stage AI: skip redundant software-cache epoch bump when gen_v2 + dtlb_v2
-   * are active (generation word handles invalidation coherently across calls). */
-  if (!kwfex_mem1_has_active_gen()) kwfex_mem1_cache_reset();
+  /* Stage AL (#8930): preserve bound inline DTLB even when g_gen_mode == 0. */
+  if (!kwfex_mem1_is_dtlb_bound()) kwfex_mem1_cache_reset();
   g_rect_scratch_va = g_kdf2_hdr.rect_scratch_va;
   g_rect_scratch_cap = g_rect_scratch_va ? 4096u : 0u;
   g_in_module_kpf1_calls = 0u;
