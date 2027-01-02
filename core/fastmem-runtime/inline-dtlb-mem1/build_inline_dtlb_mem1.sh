@@ -504,13 +504,15 @@ int main(void) {
   if (kwfex_mem1_dtlb_v2_invalidate_range(&st, va_wrap, 0x2000u) != 0xffffffffu) return 49;
   if (st.dirty_epoch != ep_wr + 1u) return 50;
   /* Stage AR1: kwfex_mem1_dtlb_v2_has_active_gen() reflects active vs cleared gen_v2 state */
-  if (kwfex_mem1_dtlb_v2_has_active_gen(&st) != 0) return 51;
+  if (kwfex_mem1_dtlb_v2_has_active_gen(&st) != 1) return 51; /* still active from AP1 */
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 0u, 0u, 7u) != 1) return 52;
+  if (kwfex_mem1_dtlb_v2_has_active_gen(&st) != 0) return 53;
   gval = 42u;
   memcpy(dummy_mem + 2048u, &gval, 8);
-  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2048u, 1u, 7u) != 1) return 52;
-  if (kwfex_mem1_dtlb_v2_has_active_gen(&st) != 1) return 53;
-  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 0u, 0u, 7u) != 1) return 54;
-  if (kwfex_mem1_dtlb_v2_has_active_gen(&st) != 0) return 55;
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2048u, 1u, 7u) != 1) return 54;
+  if (kwfex_mem1_dtlb_v2_has_active_gen(&st) != 1) return 55;
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 0u, 0u, 7u) != 1) return 56;
+  if (kwfex_mem1_dtlb_v2_has_active_gen(&st) != 0) return 57;
   return 0;
 }
 CEOF
