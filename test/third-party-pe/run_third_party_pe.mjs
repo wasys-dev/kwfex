@@ -234,13 +234,17 @@ try {
       const vtStr = vtableCounters
         ? `vt(acc=${vtableCounters.accepted},fb=${vtableCounters.pre_accept_fb},x86=${vtableCounters.stock_x86},ab=${vtableCounters.autobatch})`
         : "vt=none";
+      const abCoreKeys = new Set(["queued", "batches", "dibsection_skipped", "ineligible", "errors"]);
+      const abExtra = autobatchCounters
+        ? Object.entries(autobatchCounters).filter(([k]) => !abCoreKeys.has(k)).map(([k, v]) => `${k}=${v}`).join(",")
+        : "";
       const abStr = autobatchCounters
-        ? `ab(q=${autobatchCounters.queued},b=${autobatchCounters.batches},dibSkip=${autobatchCounters.dibsection_skipped},inel=${autobatchCounters.ineligible},err=${autobatchCounters.errors})`
+        ? `ab(q=${autobatchCounters.queued},b=${autobatchCounters.batches},dibSkip=${autobatchCounters.dibsection_skipped},inel=${autobatchCounters.ineligible},err=${autobatchCounters.errors}${abExtra ? `,${abExtra}` : ""})`
         : "ab=none";
       const hostStr = coarseObj?.coarse
         ? `kbt1(calls=${coarseObj.coarse.calls},wasmMs=${coarseObj.coarse.wasmMs},bound=${coarseObj.coarse.inlineDtlbBoundCalls},slices=${coarseObj.coarse.hostPageSliceCalls},pfR=${coarseObj.coarse.preflightReadCalls},pfW=${coarseObj.coarse.preflightWriteCalls})`
         : statsObj?.inlineDtlbBoundCalls !== undefined
-          ? `llvm_il(calls=${statsObj.calls},wasmMs=${statsObj.wasmMs},bound=${statsObj.inlineDtlbBoundCalls},ilHits=${statsObj.inlineDtlbHits},slices=${statsObj.hostPageSliceCalls},pfR=${statsObj.preflightReadCalls},pfW=${statsObj.preflightWriteCalls})`
+          ? `llvm_il(calls=${statsObj.calls},wasmMs=${statsObj.wasmMs},bound=${statsObj.inlineDtlbBoundCalls},ilHits=${statsObj.inlineDtlbHits},slices=${statsObj.hostPageSliceCalls},pre=${statsObj.dtlbPreRefillHits},post=${statsObj.dtlbPostRefillHits},refill=${statsObj.batchRefillCalls}/${statsObj.batchRefillPages},pfR=${statsObj.preflightReadCalls},pfW=${statsObj.preflightWriteCalls})`
           : statsObj?.stats
             ? `m1(calls=${statsObj.stats.calls ?? 0},wasmMs=${statsObj.stats.wasmMs ?? 0},fast=${statsObj.stats.dtlbFastSliceHits ?? 0})`
             : "host=none";

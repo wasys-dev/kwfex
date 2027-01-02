@@ -22,6 +22,7 @@ const DTLB_MASK_BIG = 16383n;
 const INVALID_TAG = 0xffffffffffffffffn;
 const CODE_FLAG = 1n << 63n;
 const MAX_DIRECT_SLICE_BYTES = 65536;
+const MAX_BATCH_REFILL_PAGES = 16;
 const REQ_OFF = 4096;
 const STATUS_OFF = 4304;
 const DTLB_STATS_OFF = 4352;
@@ -100,7 +101,11 @@ const stats = {
   preflightReadCalls: 0,
   preflightWriteCalls: 0,
   dtlbFastSliceHits: 0,
+  dtlbPreRefillHits: 0,
+  dtlbPostRefillHits: 0,
   dtlbSlowFallbacks: 0,
+  batchRefillCalls: 0,
+  batchRefillPages: 0,
   codeFlagDirectWriteViolations: 0,
   copyB: 0,
   pixelStagingBytes: 0,
@@ -168,17 +173,32 @@ function ensureInst(memory) {
         const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
         if (nMax === 0) return 0;
         if (ctx) {
-          let res = resolveDirectSlice(ctx, va, nMax, false);
+          const baseVa = u64(va);
+          let res = resolveDirectSlice(ctx, baseVa, nMax, false);
+          let refilled = false;
           if (!res.hit) {
-            kernel.kwfex_gva_load_u8_v1(cpu, u64(va));
-            if ((kernel.kwfex_gva_last_status_v1() >>> 0) === 0) {
-              res = resolveDirectSlice(ctx, va, nMax, false);
+            refilled = true;
+            const firstPage = baseVa & ~PAGE_MASK_BIG;
+            const endPage = (baseVa + BigInt(nMax - 1)) & ~PAGE_MASK_BIG;
+            const maxPages = Math.min(MAX_BATCH_REFILL_PAGES, Number((endPage - firstPage) >> 12n) + 1);
+            stats.batchRefillCalls++;
+            for (let p = 0; p < maxPages; p++) {
+              const pAddr = firstPage + BigInt(p) * PAGE_BYTES_BIG;
+              if (lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbRBase, pAddr, false).hit) break;
+              kernel.kwfex_gva_load_u8_v1(cpu, p === 0 ? baseVa : pAddr);
+              stats.batchRefillPages++;
+              if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) break;
+              if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+                  (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) break;
             }
+            res = resolveDirectSlice(ctx, baseVa, nMax, false);
           }
           if (res.hit) {
             ensurePrivViews(instRef.exports.memory);
             cachedPrivDv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
             stats.dtlbFastSliceHits++;
+            if (refilled) stats.dtlbPostRefillHits++;
+            else stats.dtlbPreRefillHits++;
             return res.len;
           }
         }
@@ -194,11 +214,35 @@ function ensureInst(memory) {
         if (ctx) {
           let res = resolveDirectSlice(ctx, dstVa, nMax, true);
           if (res.faultCode === -6) { stats.dtlbSlowFallbacks++; return -6; }
+          let refilled = false;
           if (!res.hit) {
-            const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, Math.min(nMax, PAGE_BYTES)) >>> 0;
-            if (cst !== 0) {
-              stats.dtlbSlowFallbacks++;
-              return cst === 2 ? -6 : cst === 5 ? -5 : -1;
+            refilled = true;
+            const firstPage = dstVa & ~PAGE_MASK_BIG;
+            const endPage = (dstVa + BigInt(nMax - 1)) & ~PAGE_MASK_BIG;
+            const maxPages = Math.min(MAX_BATCH_REFILL_PAGES, Number((endPage - firstPage) >> 12n) + 1);
+            stats.batchRefillCalls++;
+            for (let p = 0; p < maxPages; p++) {
+              const pAddr = firstPage + BigInt(p) * PAGE_BYTES_BIG;
+              const probe = lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbWBase, pAddr, true);
+              if (probe.faultCode === -6) {
+                if (p === 0) { stats.dtlbSlowFallbacks++; return -6; }
+                break;
+              }
+              if (probe.hit) break;
+              const qVa = p === 0 ? dstVa : pAddr;
+              const qOff = Number(qVa & PAGE_MASK_BIG);
+              const qLen = Math.min(nMax - (p === 0 ? 0 : Number(pAddr - dstVa)), PAGE_BYTES - qOff);
+              const cst = kernel.kwfex_gva_check_write_v1(cpu, qVa, Math.max(1, qLen)) >>> 0;
+              stats.batchRefillPages++;
+              if (cst !== 0) {
+                if (p === 0) {
+                  stats.dtlbSlowFallbacks++;
+                  return cst === 2 ? -6 : cst === 5 ? -5 : -1;
+                }
+                break;
+              }
+              if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+                  (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) break;
             }
             res = resolveDirectSlice(ctx, dstVa, nMax, true);
           }
@@ -207,6 +251,8 @@ function ensureInst(memory) {
             ensurePrivViews(instRef.exports.memory);
             cachedPrivDv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
             stats.dtlbFastSliceHits++;
+            if (refilled) stats.dtlbPostRefillHits++;
+            else stats.dtlbPreRefillHits++;
             return res.len;
           }
         }
@@ -385,7 +431,11 @@ function buildReport(label) {
     preflightReadCalls: stats.preflightReadCalls,
     preflightWriteCalls: stats.preflightWriteCalls,
     dtlbFastSliceHits: stats.dtlbFastSliceHits,
+    dtlbPreRefillHits: stats.dtlbPreRefillHits,
+    dtlbPostRefillHits: stats.dtlbPostRefillHits,
     dtlbSlowFallbacks: stats.dtlbSlowFallbacks,
+    batchRefillCalls: stats.batchRefillCalls,
+    batchRefillPages: stats.batchRefillPages,
     dtlbHitRatePct: totalSlices > 0 ? Number(((stats.dtlbFastSliceHits * 100.0) / totalSlices).toFixed(2)) : 0,
     codeFlagDirectWriteViolations: stats.codeFlagDirectWriteViolations,
     copyB: 0,
@@ -425,7 +475,11 @@ globalThis.__kwfexFastmemHost = {
     stats.preflightReadCalls = 0;
     stats.preflightWriteCalls = 0;
     stats.dtlbFastSliceHits = 0;
+    stats.dtlbPreRefillHits = 0;
+    stats.dtlbPostRefillHits = 0;
     stats.dtlbSlowFallbacks = 0;
+    stats.batchRefillCalls = 0;
+    stats.batchRefillPages = 0;
     stats.codeFlagDirectWriteViolations = 0;
     stats.metadataCopyBytes = 0;
   },

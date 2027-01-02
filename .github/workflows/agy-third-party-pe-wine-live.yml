@@ -260,10 +260,10 @@ jobs:
     timeout-minutes: 55
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53273874033'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-a4899666f100c1b09e8d5a75ed59308a7a5f8e1e
-      LLVM_MEM1_RUN_ID: '53272368441'
-      LLVM_MEM1_ARTIFACT_NAME: kwfex-inline-dtlb-mem1-bf98e677009dd24c4c3519e38483186f3b87cb59
+      COARSE_RUN_ID: '53275665217'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-d32a722df8c42ed5a4985103dfed981f65c79350
+      LLVM_MEM1_RUN_ID: '53276093568'
+      LLVM_MEM1_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-c91bd62b6082d22f93ec8acd3981b833db69780b
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -388,7 +388,13 @@ jobs:
 
           C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
           KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_mem1_w64.wasm' | head -n 1)"
-          LLVM_INLINE_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-inline-dtlb-il2.wasm' | head -n 1)"
+          LLVM_INLINE_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-simd-il2.wasm' | head -n 1)"
+          if [ -z "$LLVM_INLINE_WASM" ]; then
+            LLVM_INLINE_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-inline-dtlb-il2.wasm' | head -n 1)"
+          fi
+          if [ -z "$LLVM_INLINE_WASM" ]; then
+            LLVM_INLINE_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-simd.wasm' | head -n 1)"
+          fi
           if [ -z "$LLVM_INLINE_WASM" ]; then
             LLVM_INLINE_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-inline-dtlb.wasm' | head -n 1)"
           fi

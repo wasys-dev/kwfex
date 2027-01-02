@@ -11,6 +11,8 @@
  *   - codeFlagDirectWriteViolations == 0
  *   - errors == 0
  *   - clean VM halt tuple (code=0, kind=halt, reason=halt)
+ * Reports exact [min..max] trial spreads + disjoint WIN/REGRESSION/INCONCLUSIVE
+ * verdicts, flush reasons, and preRefill/postRefill DTLB splits.
  * Never silently coerces missing telemetry (`null`) to `0` — emits `"n/a"`.
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -50,7 +52,7 @@ for (const a of arms) {
 const upstreamManifest = loadJson(join(dir, "upstream-manifest.json"));
 const workloadKeys = Object.keys(armData.stock_x86.workloads);
 const report = {
-  schema: "kwfex.third_party_pe.report.v2",
+  schema: "kwfex.third_party_pe.report.v3",
   workload_class: "third_party_upstream_pe",
   liveLinuxIntegration: true,
   arms,
@@ -70,18 +72,28 @@ const sumStatsField = (obj, k) => {
 };
 
 const fmtNumOrNa = (v) => (v === null || v === undefined ? "n/a" : String(v));
+const abCoreKeys = new Set(["queued", "batches", "dibsection_skipped", "ineligible", "errors"]);
+
+const verdictVsStock = (arm, minMs, maxMs, stockMinMs, stockMaxMs) => {
+  if (arm === "stock_x86") return "BASELINE";
+  if (maxMs < stockMinMs) return "WIN";
+  if (minMs > stockMaxMs) return "REGRESSION";
+  return "INCONCLUSIVE";
+};
 
 const mdLines = [
   "## Genuine Third-Party Open-Source Windows PEs (`third_party_upstream_pe` · Live ABI 10 Linux Wine 11.0)",
   "",
-  "| Workload | Target | Upstream | Arm | Median QPC (ms) | FPS | Speedup | `fb_sha256` | `vt(acc/fb/x86)` | `wasm_ms` | `dtlb_fast`/`bound`/`slices`/`ilHits` | `guest_ab(q/b/dibSkip/inel)` | `copyB` | `err` | `cfViol` |",
-  "| --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | ---: | --- | --- | ---: | ---: | ---: |",
+  "| Workload | Target | Upstream | Arm | Median QPC `[min..max]` (ms) | FPS | Speedup | Verdict | `fb_sha256` | `vt(acc/fb/x86)` | `wasm_ms` | `pre/post/bound/slices/ilHits` | `guest_ab(q/b/dibSkip/inel)` | `ab_extra` | `copyB` | `err` | `cfViol` |",
+  "| --- | --- | --- | --- | --- | ---: | ---: | --- | --- | --- | ---: | --- | --- | --- | ---: | ---: | ---: |",
 ];
 
 for (const wk of workloadKeys) {
   const baseW = armData.stock_x86.workloads[wk];
   const baseSha = baseW.guest_result.final_fb_sha256;
   const baseMs = Number(baseW.trial_summary.median_ms);
+  const baseMinMs = Number(baseW.trial_summary.min_ms);
+  const baseMaxMs = Number(baseW.trial_summary.max_ms);
   const target = baseW.guest_result.target ?? "unknown";
   const wEntry = {
     upstream: baseW.guest_result.upstream,
@@ -99,8 +111,11 @@ for (const wk of workloadKeys) {
     }
     const sha = aw.guest_result.final_fb_sha256;
     const ms = Number(aw.trial_summary.median_ms);
+    const minMs = Number(aw.trial_summary.min_ms);
+    const maxMs = Number(aw.trial_summary.max_ms);
     const fps = Number(aw.trial_summary.median_fps);
     const speedup = ms > 0 ? Number((baseMs / ms).toFixed(3)) : 0;
+    const verdict = verdictVsStock(a, minMs, maxMs, baseMinMs, baseMaxMs);
     const stats = loadJson(join(dir, `${a}-${wk}-stats.json`));
     const coarse = loadJson(join(dir, `${a}-${wk}-stats.coarse.json`));
     const copyB = sumStatsField(stats, "copyB") + sumStatsField(coarse, "copyB");
@@ -111,7 +126,8 @@ for (const wk of workloadKeys) {
     const abErr = ab && ab.errors !== undefined ? Number(ab.errors) : null;
     const cfViol = Number(sobj?.codeFlagDirectWriteViolations ?? cobj?.codeFlagDirectWriteViolations ?? 0);
     const wasmMs = cobj?.wasmMs !== undefined ? Number(cobj.wasmMs) : sobj?.wasmMs !== undefined ? Number(sobj.wasmMs) : null;
-    const dtlbFast = cobj?.dtlbFastSliceHits !== undefined ? Number(cobj.dtlbFastSliceHits) : sobj?.dtlbFastSliceHits !== undefined ? Number(sobj.dtlbFastSliceHits) : null;
+    const preRefill = sobj?.dtlbPreRefillHits !== undefined ? Number(sobj.dtlbPreRefillHits) : null;
+    const postRefill = sobj?.dtlbPostRefillHits !== undefined ? Number(sobj.dtlbPostRefillHits) : null;
     const inlineBound = cobj?.inlineDtlbBoundCalls !== undefined
       ? Number(cobj.inlineDtlbBoundCalls)
       : sobj?.inlineDtlbBoundCalls !== undefined
@@ -125,13 +141,20 @@ for (const wk of workloadKeys) {
     const inlineHits = sobj?.inlineDtlbHits !== undefined ? Number(sobj.inlineDtlbHits) : null;
     const ddbOk = sha === baseSha;
 
+    const abExtraObj = ab
+      ? Object.fromEntries(Object.entries(ab).filter(([k]) => !abCoreKeys.has(k)))
+      : null;
+    const abExtraCell = abExtraObj && Object.keys(abExtraObj).length
+      ? Object.entries(abExtraObj).map(([k, v]) => `${k}=${v}`).join(",")
+      : "n/a";
+
     const vtCell = vt ? `${fmtNumOrNa(vt.accepted)}/${fmtNumOrNa(vt.pre_accept_fb)}/${fmtNumOrNa(vt.stock_x86)}` : "n/a";
     const abCell = ab
       ? `${fmtNumOrNa(ab.queued)}/${fmtNumOrNa(ab.batches)}/${fmtNumOrNa(ab.dibsection_skipped)}/${fmtNumOrNa(ab.ineligible)}`
       : "n/a";
-    const dtlbCell = (dtlbFast === null && inlineBound === null && hostSlices === null && inlineHits === null)
+    const dtlbCell = (preRefill === null && postRefill === null && inlineBound === null && hostSlices === null && inlineHits === null)
       ? "n/a"
-      : `${fmtNumOrNa(dtlbFast)}/${fmtNumOrNa(inlineBound)}/${fmtNumOrNa(hostSlices)}/${fmtNumOrNa(inlineHits)}`;
+      : `${fmtNumOrNa(preRefill)}/${fmtNumOrNa(postRefill)}/${fmtNumOrNa(inlineBound)}/${fmtNumOrNa(hostSlices)}/${fmtNumOrNa(inlineHits)}`;
 
     if (!ddbOk) {
       report.parity_ok = false;
@@ -152,28 +175,35 @@ for (const wk of workloadKeys) {
 
     wEntry.arms[a] = {
       median_ms: ms,
+      min_ms: minMs,
+      max_ms: maxMs,
       median_fps: fps,
       speedup_vs_stock: speedup,
+      verdict,
       final_fb_sha256: sha,
       pixel_parity: ddbOk,
       copyB,
       autobatch_errors: abErr,
       codeFlagDirectWriteViolations: cfViol,
       wasm_ms: wasmMs,
-      dtlb_fast_hits: dtlbFast,
+      dtlb_pre_refill_hits: preRefill,
+      dtlb_post_refill_hits: postRefill,
       inline_dtlb_bound_calls: inlineBound,
       host_page_slice_calls: hostSlices,
       inline_dtlb_hits: inlineHits,
+      batch_refill_calls: sobj?.batchRefillCalls ?? null,
+      batch_refill_pages: sobj?.batchRefillPages ?? null,
       preflight_read_calls: cobj?.preflightReadCalls ?? sobj?.preflightReadCalls ?? null,
       preflight_write_calls: cobj?.preflightWriteCalls ?? sobj?.preflightWriteCalls ?? null,
       vtable_counters: vt,
       autobatch_counters: ab,
+      autobatch_extra_counters: abExtraObj,
     };
 
     const wasmCell = wasmMs === null ? "n/a" : wasmMs.toFixed(2);
     const errCell = abErr === null ? "n/a" : String(abErr);
     mdLines.push(
-      `| \`${wk}\` | \`${target}\` | ${aw.guest_result.upstream} | \`${a}\` | ${ms.toFixed(2)} | ${fps.toFixed(2)} | ${speedup.toFixed(3)}x | \`${sha.slice(0, 12)}\` | \`${vtCell}\` | ${wasmCell} | \`${dtlbCell}\` | \`${abCell}\` | ${copyB} | ${errCell} | ${cfViol} |`
+      `| \`${wk}\` | \`${target}\` | ${aw.guest_result.upstream} | \`${a}\` | ${ms.toFixed(2)} \`[${minMs.toFixed(2)}..${maxMs.toFixed(2)}]\` | ${fps.toFixed(2)} | ${speedup.toFixed(3)}x | \`${verdict}\` | \`${sha.slice(0, 12)}\` | \`${vtCell}\` | ${wasmCell} | \`${dtlbCell}\` | \`${abCell}\` | \`${abExtraCell}\` | ${copyB} | ${errCell} | ${cfViol} |`
     );
   }
   report.workloads[wk] = wEntry;
