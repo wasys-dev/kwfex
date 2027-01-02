@@ -359,6 +359,27 @@ clang -O2 -Wall -Wextra -Werror "$OUT/wine_aa16_oracle.c" -o "$OUT/wine_aa16_ora
 "$OUT/wine_aa16_oracle" "$OUT/wine_aa16_oracle.bin" "$OUT/wine_aa16_exhaustive.bin"
 echo "WINE_AA16_ORACLE_OK bytes=$(wc -c < "$OUT/wine_aa16_oracle.bin") exh_bytes=$(wc -c < "$OUT/wine_aa16_exhaustive.bin")"
 
+# 5e. Compile-check standalone core/guestva-llvm/kwfex_mem1_dtlb_core_v2.h (pure C11 -Wall -Wextra -Werror)
+cat > "$OUT/check_core_v2.c" << 'CEOF'
+#include <stdint.h>
+static uint64_t dummy_buf[65536];
+static uint64_t dummy_load_u64(uint64_t off) { return dummy_buf[(off >> 3u) & 65535u]; }
+#define KWFEX_MEM1_DTLB_V2_LOAD_U64(off) dummy_load_u64(off)
+#include "kwfex_mem1_dtlb_core_v2.h"
+int main(void) {
+  kwfex_mem1_dtlb_core_v2_t st = { 0 };
+  (void)kwfex_mem1_dtlb_v2_bind(&st, 0, 0, 0, 1);
+  (void)kwfex_mem1_dtlb_v2_bind_gen(&st, 0, 0, 1);
+  uint64_t out = 0;
+  int32_t r = kwfex_mem1_dtlb_v2_lookup_span_direct(&st, 0x1000u, 4096, 1, &out);
+  int32_t p = kwfex_mem1_dtlb_v2_preflight_span_direct(&st, 0x1000u, 4096u, 1);
+  return (r == 0 && p == KWFEX_FM_ST_FALLBACK) ? 0 : 1;
+}
+CEOF
+clang -std=c11 -O2 -Wall -Wextra -Werror -I"${REPO_ROOT}/core/guestva-llvm" "$OUT/check_core_v2.c" -o "$OUT/check_core_v2"
+"$OUT/check_core_v2"
+echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32"
+
 # 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)
 node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
   "$OUT/js_base/wine-kpf1-mem1-js-baseline.wasm" \
