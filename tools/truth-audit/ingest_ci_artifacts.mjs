@@ -68,7 +68,7 @@ lines.push("> Strictly partitioned by runtime & workload class. Overlapping `[mi
 lines.push("");
 
 // --- 1. PR #124 LIVE Wine 11.0 Synthetic ---
-lines.push("## 1. LIVE ABI 10 LINUX — `Wine 11.0` Self-Authored Synthetic PEs (`#124` `53273072399`)");
+lines.push("## 1. LIVE ABI 10 LINUX — `Wine 11.0` Self-Authored Synthetic PEs (`#124` `53285806865`)");
 lines.push("");
 const p124 = findFile(dir124, "real_app_profile_report.json");
 if (p124) {
@@ -115,7 +115,7 @@ if (p124) {
 lines.push("");
 
 // --- 2. PR #129 LIVE Wine 11.0 Third-Party PEs ---
-lines.push("## 2. LIVE ABI 10 LINUX — `Wine 11.0` Third-Party Upstream PEs (`#129` `53281135676`, 6 PEs `tp1..tp6`)");
+lines.push("## 2. LIVE ABI 10 LINUX — `Wine 11.0` Third-Party Upstream PEs (`#129` `53285745855`, 6 PEs `tp1..tp6`)");
 lines.push("");
 const p129 = findFile(dir129, "third_party_pe_report.json");
 if (p129) {
@@ -167,7 +167,7 @@ if (p129) {
 lines.push("");
 
 // --- 3. PR #130 LIVE GE-Proton11-20 Multi-Subsystem ---
-lines.push("## 3. LIVE ABI 10 LINUX — `GE-Proton11-20` Multi-Subsystem (`#130` `53276606367`)");
+lines.push("## 3. LIVE ABI 10 LINUX — `GE-Proton11-20` Multi-Subsystem (`#130` `53285747708`)");
 lines.push("");
 const p130 = dir130 ? (findFile(dir130, "proton11_multisub_profile_report.json") ?? findFile(dir130, "proton11_multisub_report.json") ?? findMatching(dir130, /proton.*\.json$/i)[0]) : null;
 if (p130) {
@@ -215,10 +215,10 @@ const p122 = dir122 ? (findFile(dir122, "coarse_pipelines_report.json") ?? findM
 if (p122) {
   const r = JSON.parse(readFileSync(p122, "utf8"));
   const info = `schema=${r.schema ?? "coarse"} liveLinux=${r.liveLinuxIntegration ?? false}`;
-  lines.push(`| \`#122\` | \`53286122808\` | \`${p122.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#122\` | \`53288051689\` | \`${p122.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR122_OK file=${p122.split("/").pop()} ${info}`);
 } else if (dir122) {
-  lines.push("| `#122` | `53286122808` | _(artifact checked; no top-level JSON report)_ | `see CI log PARTIAL_PAGE_INV + AA16_REUSE_LAST_RANGES` |");
+  lines.push("| `#122` | `53288051689` | _(artifact checked; no top-level JSON report)_ | `see CI log COARSE_3MOD_DTLB_V2_BUS_PARITY + BULK_FILL_GEN 1.63x` |");
 }
 
 const p123 = dir123 ? (findFile(dir123, "mem1-simd-bench.json") ?? findMatching(dir123, /report.*\.json$/i)[0] ?? findMatching(dir123, /\.json$/i)[0]) : null;
@@ -226,23 +226,23 @@ if (p123) {
   const r = JSON.parse(readFileSync(p123, "utf8"));
   const sp = r.stretchParity?.checks ? Object.entries(r.stretchParity.checks).map(([k, v]) => `${k}=${v}`).join(",") : "—";
   const info = `liveLinux=${r.liveLinuxIntegration ?? false} stretch=[${sp}] pixelMathChanges=${r.pixelMathChanges ?? 0}`;
-  lines.push(`| \`#123\` | \`53285833233\` | \`${p123.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#123\` | \`53288054265\` | \`${p123.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR123_OK file=${p123.split("/").pop()} ${info}`);
 } else if (dir123) {
-  lines.push("| `#123` | `53285833233` | _(not found)_ | — |");
+  lines.push("| `#123` | `53288054265` | _(not found)_ | — |");
 }
 
 const p126 = findMatching(dir126, /report.*\.json$/i)[0] ?? findMatching(dir126, /\.json$/i)[0];
 if (p126) {
   const r = JSON.parse(readFileSync(p126, "utf8"));
   const imps = r.inlineDtlb?.imports ?? r.imports ?? "?";
-  const stg = [["E", r.stageEChecks], ["G", r.stageGChecks], ["H", r.stageHChecks], ["I", r.stageIChecks], ["K", r.stageKChecks], ["L", r.stageLChecks], ["M", r.stageMChecks], ["N", r.stageNChecks], ["O", r.stageOChecks], ["P", r.stagePChecks], ["Q", r.stageQChecks], ["R", r.stageRChecks], ["S", r.stageSChecks], ["T", r.stageTChecks], ["U", r.stageUChecks], ["V", r.stageVChecks], ["W", r.stageWChecks], ["X", r.stageXChecks], ["Y", r.stageYChecks], ["Z", r.stageZChecks]]
+  const stg = [["E", r.stageEChecks], ["G", r.stageGChecks], ["H", r.stageHChecks], ["I", r.stageIChecks], ["K", r.stageKChecks], ["L", r.stageLChecks], ["M", r.stageMChecks], ["N", r.stageNChecks], ["O", r.stageOChecks], ["P", r.stagePChecks], ["Q", r.stageQChecks], ["R", r.stageRChecks], ["S", r.stageSChecks], ["T", r.stageTChecks], ["U", r.stageUChecks], ["V", r.stageVChecks], ["W", r.stageWChecks], ["X", r.stageXChecks], ["Y", r.stageYChecks], ["Z", r.stageZChecks], ["AA", r.stageAAChecks]]
     .filter(([, v]) => v !== undefined).map(([k, v]) => `${k}=${v}`).join(" ");
   const info = `checks=${r.checks ?? r.totalChecks ?? "?"} il2=${r.il2Checks ?? "?"} ${stg} imports=${imps} codeFlagViol=${r.codeFlagDirectWriteViolations ?? "?"}`;
-  lines.push(`| \`#126\` | \`53286467693\` | \`${p126.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#126\` | \`53287730604\` | \`${p126.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR126_OK file=${p126.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#126` | `53286467693` | _(not found)_ | — |");
+  lines.push("| `#126` | `53287730604` | _(not found)_ | — |");
 }
 
 const p127 = findMatching(dir127, /report.*\.json$/i)[0] ?? findMatching(dir127, /meta.*\.json$/i)[0] ?? findMatching(dir127, /\.json$/i)[0];
@@ -253,10 +253,10 @@ if (p127) {
   const bg = r.bindGen ? `m1=${r.bindGen.mode1Mem0Bumped}/m2=${r.bindGen.mode2Mem1Bumped}` : "—";
   const u16 = r.utf16ZeroJs ? "ok" : "—";
   const info = `env=${r.environment ?? r.env_kind ?? "v8_mock_tlb_only"} imports=${impCount} lp64=${lp64} utf16_0js=${u16} bindGen=${bg}`;
-  lines.push(`| \`#127\` | \`53286271450\` | \`${p127.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#127\` | \`53288110182\` | \`${p127.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR127_OK file=${p127.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#127` | `53286271450` | _(not found)_ | — |");
+  lines.push("| `#127` | `53288110182` | _(not found)_ | — |");
 }
 
 const p128 = findFile(dir128, "dibdrv-component-mem1-report.json") ?? findMatching(dir128, /\.json$/i)[0];
@@ -269,10 +269,10 @@ if (p128) {
   const traps = r.win32uTrapImports ?? r.win32u_traps ?? "?";
   const trapsHit = r.trapHits ?? r.traps_hit ?? "?";
   const info = `scenarios=${r.scenariosPassed ?? sc.length}/${r.scenariosTotal ?? sc.length} traps=${traps} traps_hit=${trapsHit} engines=[${engStr}]`;
-  lines.push(`| \`#128\` | \`53286599912\` | \`${p128.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#128\` | \`53287952270\` | \`${p128.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR128_OK file=${p128.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#128` | `53286599912` | _(not found)_ | — |");
+  lines.push("| `#128` | `53287952270` | _(not found)_ | — |");
 }
 
 const md = `${lines.join("\n")}\n`;
