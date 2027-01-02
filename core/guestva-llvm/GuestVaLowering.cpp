@@ -5048,6 +5048,10 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
                            : CB.CreateICmpULT(CntState, TripBnd));
   Value *SeedOk = HasRem;
   SmallVector<Value *, 2> EndAuxStartVAs, EndAuxReqBs, EndAuxElems, EndAuxInitIdxs;
+  auto MarkSliceVA = [&](Value *V) {
+    if (auto *I = dyn_cast<Instruction>(V))
+      I->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+  };
   if (!EndPtrMode) {
     Value *BrushW = cloneTripExpression(Shape.BrushWidth, *Shape.L, CB, Clones);
     BrushWI32 = BrushW->getType()->isIntegerTy(32)
@@ -5066,10 +5070,10 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
     for (const WrapAuxStream &A : Shape.Aux)
       if (A.Phi == Shape.EndRefPhi) { RefAux = &A; break; }
     Value *RefStartVA = CB.CreatePtrToInt(RefAux->ResetBase, I64, "wrap.end.refstart.va");
-    cast<Instruction>(RefStartVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+    MarkSliceVA(RefStartVA);
     Value *ClonedEnd = cloneTripExpression(Shape.EndRefBase, *Shape.L, CB, Clones);
     Value *RawEndVA = CB.CreatePtrToInt(ClonedEnd, I64, "wrap.end.raw.va");
-    cast<Instruction>(RawEndVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+    MarkSliceVA(RawEndVA);
     Value *RefEndVA = Shape.EndRefInclusive
         ? CB.CreateAdd(RawEndVA, ConstantInt::get(I64, RefAux->ElementBytes))
         : RawEndVA;
@@ -5081,9 +5085,9 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
       unsigned AShift = 0;
       while ((1u << AShift) < A.ElementBytes) ++AShift;
       Value *StartVA = CB.CreatePtrToInt(A.ResetBase, I64, "wrap.end.start.va");
-      cast<Instruction>(StartVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+      MarkSliceVA(StartVA);
       Value *InitVA = CB.CreatePtrToInt(StatePhis.lookup(A.Phi), I64, "wrap.end.init.va");
-      cast<Instruction>(InitVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+      MarkSliceVA(InitVA);
       Value *LenB = SharedLenB;
       Value *EndVA = CB.CreateAdd(StartVA, LenB);
       Value *InitD = CB.CreateSub(InitVA, StartVA);
@@ -5117,7 +5121,7 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
   Value *Cap32 = CntTy->getBitWidth() == 32 ? Capped : SB.CreateTrunc(Capped, I32);
   Value *DstReqB = SB.CreateMul(Cap32, ConstantInt::get(I32, Shape.Dst.ElementBytes));
   Value *DstVA = SB.CreatePtrToInt(StatePhis.lookup(Shape.Dst.Phi), I64, "wrap.dst.va");
-  cast<Instruction>(DstVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+  MarkSliceVA(DstVA);
   // Verify each AuxInit == ResetBase + OxState * AuxElemBytes (in OxPhi mode).
   Value *InitMatch = ConstantInt::getTrue(C);
   SmallVector<Value *, 2> AuxVAs, AuxReqBs;
@@ -5125,9 +5129,9 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
     if (!EndPtrMode) {
       const WrapAuxStream &A = Shape.Aux[K];
       Value *BaseVA = SB.CreatePtrToInt(A.ResetBase, I64, "wrap.aux.base.va");
-      cast<Instruction>(BaseVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+      MarkSliceVA(BaseVA);
       Value *CurVA = SB.CreatePtrToInt(StatePhis.lookup(A.Phi), I64, "wrap.aux.cur.va");
-      cast<Instruction>(CurVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+      MarkSliceVA(CurVA);
       Value *ExpVA = SB.CreateAdd(
           BaseVA, SB.CreateMul(SB.CreateZExt(OxStateI32, I64),
                                ConstantInt::get(I64, A.ElementBytes)));

@@ -38,7 +38,7 @@ opt-22 -verify-each -load-pass-plugin "$PASS_SO" \
   -mattr=+simd128 \
   -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine<no-verify-fixpoint>,gvn,sccp,adce,dse,loop-mssa(licm))' \
   -S "$OUT_DIR/wine-primitives.ll" -o "$OUT_DIR/wine-simd-backing.ll" \
-  2>"$OUT_DIR/wine-simd.log"
+  2>"$OUT_DIR/wine-simd.log" || { tail -n 80 "$OUT_DIR/wine-simd.log" >&2; exit 1; }
 
 KWFEX_GUESTVA_REPORT="$OUT_DIR/wine-simd-provenance.json" \
   opt-22 -verify-each -load-pass-plugin "$PASS_SO" \
