@@ -370,6 +370,20 @@ jobs:
             -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
             -c thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.c \
             -o out/ktx2_win32u_consumer_c2.o
+          # Verify flat dlls/win32u/ drop-in (no ../ includes for Wine tools/makedep)
+          rm -rf out/ktx2_flat_win32u && mkdir -p out/ktx2_flat_win32u
+          cp thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_contract_v1.h \
+             thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.h \
+             thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.c \
+             out/ktx2_flat_win32u/
+          if grep -rnE '#include[[:space:]]*"\.\./' out/ktx2_flat_win32u/; then
+            echo "FAIL: relative ../ include breaks Wine tools/makedep"; exit 1
+          fi
+          clang -std=c11 -O2 -Wall -Wextra -Werror -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I out/ktx2_flat_win32u \
+            -c out/ktx2_flat_win32u/ktx2_win32u_consumer.c \
+            -o out/ktx2_flat_win32u/ktx2_win32u_consumer.o
+          echo "KTX2_W32_FLAT_DROPIN_OK"
           for tu_spec in \
             "vendor/wine:win32u-freetype-ktx2-hook.patch:KTX2_WINE11_PATCHED_TU_COMPILE_OK:db11d0fe" \
             "vendor/proton-wine:ge-proton-freetype-ktx2-hook.patch:KTX2_PROTON11_PATCHED_TU_COMPILE_OK:1d4d61c6"; do

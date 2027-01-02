@@ -19,7 +19,7 @@
 #define KWFEX_KTX2_WIN32U_CONSUMER_H
 
 #include <stdint.h>
-#include "../ktx2_contract_v1.h"
+#include "ktx2_contract_v1.h"
 
 #ifdef __cplusplus
 extern "C" {
