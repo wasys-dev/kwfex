@@ -5363,6 +5363,7 @@ struct FixedStrideLoop {
   Value *Bound = nullptr;
   uint64_t CounterStep = 1;
   bool CountsDown = false;
+  bool CountsDownZeroIncl = false;
   bool SignedBound = false;
   PHINode *DstPhi = nullptr;
   PHINode *SrcPhi = nullptr;
@@ -5409,6 +5410,7 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
   Out.Bound = nullptr;
   Out.CounterStep = 1;
   Out.CountsDown = false;
+  Out.CountsDownZeroIncl = false;
   Out.SignedBound = false;
   Out.DstPhi = nullptr;
   Out.SrcPhi = nullptr;
@@ -5525,9 +5527,13 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
     } else if (StepC && StepC->isMinusOne() && HasUpdCmp) {
       Value *Other = Cmp->getOperand(Cmp->getOperand(0) == Upd ? 1 : 0);
       auto *ZeroC = dyn_cast<ConstantInt>(Other);
-      if (ZeroC && ZeroC->isZero() &&
+      bool DownCmpOk = ZeroC && ZeroC->isZero() &&
           (loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ) ||
-           loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE))) {
+           loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE) ||
+           (!ExitOnTrue && Cmp->getOperand(0) == Upd &&
+            (Cmp->getPredicate() == ICmpInst::ICMP_UGT ||
+             Cmp->getPredicate() == ICmpInst::ICMP_SGT)));
+      if (DownCmpOk) {
         Out.Counter = CntPhi;
         Out.CounterBack = Upd;
         Out.Bound = ZeroC;
@@ -5537,7 +5543,16 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
     } else if (StepC && StepC->isMinusOne() && HasPhiCmp) {
       Value *Other = Cmp->getOperand(Cmp->getOperand(0) == CntPhi ? 1 : 0);
       auto *ZeroC = dyn_cast<ConstantInt>(Other);
-      if (ZeroC && ZeroC->isZero() &&
+      if (ZeroC && ZeroC->isZero() && !ExitOnTrue &&
+          Cmp->getOperand(0) == CntPhi &&
+          Cmp->getPredicate() == ICmpInst::ICMP_SGT) {
+        Out.Counter = CntPhi;
+        Out.CounterBack = Upd;
+        Out.Bound = ZeroC;
+        Out.CountsDown = true;
+        Out.CountsDownZeroIncl = true;
+        MatchedCnt = true;
+      } else if (ZeroC && ZeroC->isZero() &&
           (loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ) ||
            loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE))) {
         // Bottom-tested x-- != 0: handled conservatively only for Upd-compare; skip.
@@ -5550,22 +5565,50 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
     if (StepC && StepC->isOne() && HasUpdCmp) {
       Value *Other = Cmp->getOperand(Cmp->getOperand(0) == Upd ? 1 : 0);
       auto *ZeroC = dyn_cast<ConstantInt>(Other);
-      if (ZeroC && ZeroC->isZero() &&
+      bool DownCmpOk = ZeroC && ZeroC->isZero() &&
           (loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ) ||
-           loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE))) {
+           loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE) ||
+           (!ExitOnTrue && Cmp->getOperand(0) == Upd &&
+            (Cmp->getPredicate() == ICmpInst::ICMP_UGT ||
+             Cmp->getPredicate() == ICmpInst::ICMP_SGT)));
+      if (DownCmpOk) {
         Out.Counter = CntPhi;
         Out.CounterBack = Upd;
         Out.Bound = ZeroC;
         Out.CountsDown = true;
         MatchedCnt = true;
       }
+    } else if (StepC && StepC->isOne() && HasPhiCmp) {
+      Value *Other = Cmp->getOperand(Cmp->getOperand(0) == CntPhi ? 1 : 0);
+      auto *ZeroC = dyn_cast<ConstantInt>(Other);
+      if (ZeroC && ZeroC->isZero() && !ExitOnTrue &&
+          Cmp->getOperand(0) == CntPhi &&
+          Cmp->getPredicate() == ICmpInst::ICMP_SGT) {
+        Out.Counter = CntPhi;
+        Out.CounterBack = Upd;
+        Out.Bound = ZeroC;
+        Out.CountsDown = true;
+        Out.CountsDownZeroIncl = true;
+        MatchedCnt = true;
+      }
     }
   }
   if (!MatchedCnt) {
+    int64_t StepSigned = 0;
+    if (Upd->getOpcode() == Instruction::Add || Upd->getOpcode() == Instruction::Sub) {
+      Value *SO = (Upd->getOperand(0) == CntPhi) ? Upd->getOperand(1) : Upd->getOperand(0);
+      if (auto *SC = dyn_cast<ConstantInt>(SO); SC && SC->getValue().getActiveBits() <= 16)
+        StepSigned = SC->getSExtValue();
+      else if (auto *SC = dyn_cast<ConstantInt>(SO); SC && SC->getValue().isNegative() && SC->getValue().getSignificantBits() <= 16)
+        StepSigned = SC->getSExtValue();
+    }
     Reason = "fs_counter_unrecognized(pred=" +
              std::to_string(static_cast<unsigned>(Cmp->getPredicate())) +
              ",eot=" + std::to_string(ExitOnTrue ? 1 : 0) +
-             ",updcmp=" + std::to_string(HasUpdCmp ? 1 : 0) + ")";
+             ",updcmp=" + std::to_string(HasUpdCmp ? 1 : 0) +
+             ",phicmp=" + std::to_string(HasPhiCmp ? 1 : 0) +
+             ",op=" + std::string(Upd->getOpcode() == Instruction::Sub ? "sub" : "add") +
+             ",step=" + std::to_string(StepSigned) + ")";
     return false;
   }
 
@@ -5719,6 +5762,8 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
   BasicBlock *Preheader = Shape.Preheader;
   BasicBlock *Exit = Shape.Exit;
   BasicBlock *Check = BasicBlock::Create(C, "fs.slice.check", &F, Header);
+  BasicBlock *NoRem = Shape.CountsDownZeroIncl
+      ? BasicBlock::Create(C, "fs.slice.norem", &F, Header) : nullptr;
   BasicBlock *SliceReq = BasicBlock::Create(C, "fs.slice.req", &F, Header);
   BasicBlock *FastInit = BasicBlock::Create(C, "fs.slice.fast.init", &F, Header);
   BasicBlock *FastPre = BasicBlock::Create(C, "fs.slice.fast.pre", &F, Header);
@@ -5747,31 +5792,52 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
     StatePhis[Phi] = S;
     S->addIncoming(Phi->getIncomingValue(Phi->getBasicBlockIndex(Preheader)), Preheader);
   }
+  PHINode *IsFirst = nullptr;
+  if (NoRem) {
+    IsFirst = CB.CreatePHI(Type::getInt1Ty(C), 2, "fs.is.first");
+    IsFirst->addIncoming(ConstantInt::getTrue(C), Preheader);
+  }
   PHINode *CntState = StatePhis.lookup(Shape.Counter);
   DenseMap<Value *, Value *> Clones;
   Value *TripBnd = cloneTripExpression(Shape.Bound, *Shape.L, CB, Clones);
   Value *Rem = Shape.CountsDown
       ? static_cast<Value *>(CntState)
       : CB.CreateSub(TripBnd, CntState, "fs.rem");
-  Value *HasRem = Shape.CountsDown
-      ? CB.CreateICmpNE(CntState, ConstantInt::get(CntState->getType(), 0))
-      : (Shape.SignedBound ? CB.CreateICmpSLT(CntState, TripBnd)
-                           : CB.CreateICmpULT(CntState, TripBnd));
-  // Always exit directly when !HasRem (never fall into bottom-tested Header).
-  CB.CreateCondBr(HasRem, SliceReq, Exit);
+  Value *HasRem = Shape.CountsDownZeroIncl
+      ? CB.CreateICmpSGE(CntState, ConstantInt::get(CntState->getType(), 0))
+      : (Shape.CountsDown
+             ? CB.CreateICmpNE(CntState, ConstantInt::get(CntState->getType(), 0))
+             : (Shape.SignedBound ? CB.CreateICmpSLT(CntState, TripBnd)
+                                  : CB.CreateICmpULT(CntState, TripBnd)));
+  // Always exit directly when !HasRem (for CountsDownZeroIncl, fall back only on first trip < 0).
+  if (NoRem) {
+    CB.CreateCondBr(HasRem, SliceReq, NoRem);
+    IRBuilder<>(NoRem).CreateCondBr(IsFirst, Header, Exit);
+  } else {
+    CB.CreateCondBr(HasRem, SliceReq, Exit);
+  }
+  BasicBlock *ExitPred = NoRem ? NoRem : Check;
 
   IRBuilder<> SB(SliceReq);
   auto *CntTy = cast<IntegerType>(CntState->getType());
   const uint64_t Stride = Shape.StrideBytes;
   const uint64_t MaxChunk = 65536u / Stride;
-  Value *RemIters = (Shape.CountsDown || Shape.CounterStep == 1)
-      ? Rem
-      : SB.CreateAdd(
-            SB.CreateUDiv(SB.CreateSub(Rem, ConstantInt::get(CntTy, 1)),
-                          ConstantInt::get(CntTy, Shape.CounterStep)),
-            ConstantInt::get(CntTy, 1), "fs.rem.iters");
   Value *Cap = ConstantInt::get(CntTy, MaxChunk);
-  Value *Capped = SB.CreateSelect(SB.CreateICmpUGT(RemIters, Cap), Cap, RemIters);
+  Value *Capped = nullptr;
+  if (Shape.CountsDownZeroIncl) {
+    // CntState >= 0 guaranteed here; avoid signed overflow at INT_MAX.
+    Capped = SB.CreateSelect(
+        SB.CreateICmpSGE(CntState, Cap), Cap,
+        SB.CreateAdd(CntState, ConstantInt::get(CntTy, 1)));
+  } else {
+    Value *RemIters = (Shape.CountsDown || Shape.CounterStep == 1)
+        ? Rem
+        : SB.CreateAdd(
+              SB.CreateUDiv(SB.CreateSub(Rem, ConstantInt::get(CntTy, 1)),
+                            ConstantInt::get(CntTy, Shape.CounterStep)),
+              ConstantInt::get(CntTy, 1), "fs.rem.iters");
+    Capped = SB.CreateSelect(SB.CreateICmpUGT(RemIters, Cap), Cap, RemIters);
+  }
   Value *Cap32 = CntTy->getBitWidth() == 32 ? Capped : SB.CreateTrunc(Capped, I32);
   Value *ReqBytes = SB.CreateMul(Cap32, ConstantInt::get(I32, Stride));
   Value *DstVA = SB.CreatePtrToInt(StatePhis.lookup(Shape.DstPhi), I64, "fs.dst.va");
@@ -5911,17 +5977,19 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
           FD.CreateGEP(I8, StatePhis.lookup(Phi), ChunkBytes64), FastDone);
     }
   }
+  if (IsFirst) IsFirst->addIncoming(ConstantInt::getFalse(C), FastDone);
   FD.CreateBr(Check);
 
   for (PHINode *Phi : Shape.Phis) {
     Value *LatchV = Phi->getIncomingValue(Phi->getBasicBlockIndex(Header));
     while (Phi->getNumIncomingValues()) Phi->removeIncomingValue(0u, false);
     Phi->addIncoming(LatchV, Header);
+    if (NoRem) Phi->addIncoming(StatePhis.lookup(Phi), NoRem);
     Phi->addIncoming(StatePhis.lookup(Phi), SliceReq);
     Phi->addIncoming(StatePhis.lookup(Phi), FastInit);
 
     // Rewrite any post-loop uses of Phi or LatchV (e.g. solid_24 exit ptr LCSSA)
-    // through an Exit PHI fed by LatchV (Header) and StatePhi (Check -> Exit).
+    // through an Exit PHI fed by LatchV (Header) and StatePhi (ExitPred -> Exit).
     auto rewriteExternalUses = [&](Value *OrigV) {
       if (!OrigV || isa<Constant>(OrigV)) return;
       SmallVector<Use *, 4> ExtUses;
@@ -5929,8 +5997,8 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
         auto *UI = dyn_cast<Instruction>(U.getUser());
         if (!UI || UI->getParent() == Header) continue;
         if (auto *EP = dyn_cast<PHINode>(UI); EP && EP->getParent() == Exit) {
-          if (EP->getBasicBlockIndex(Check) < 0)
-            EP->addIncoming(StatePhis.lookup(Phi), Check);
+          if (EP->getBasicBlockIndex(ExitPred) < 0)
+            EP->addIncoming(StatePhis.lookup(Phi), ExitPred);
           continue;
         }
         ExtUses.push_back(&U);
@@ -5939,17 +6007,17 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
       PHINode *ExitVal = PHINode::Create(Phi->getType(), 2,
                                          Phi->getName() + ".fs.exit", Exit->begin());
       ExitVal->addIncoming(OrigV, Header);
-      ExitVal->addIncoming(StatePhis.lookup(Phi), Check);
+      ExitVal->addIncoming(StatePhis.lookup(Phi), ExitPred);
       for (Use *U : ExtUses) U->set(ExitVal);
     };
     rewriteExternalUses(LatchV);
   }
-  // Ensure any remaining Exit PHIs (e.g. invariant/constant) carry an edge from Check.
+  // Ensure any remaining Exit PHIs (e.g. invariant/constant) carry an edge from ExitPred.
   for (PHINode &ExitPhi : Exit->phis()) {
-    if (ExitPhi.getBasicBlockIndex(Check) >= 0) continue;
+    if (ExitPhi.getBasicBlockIndex(ExitPred) >= 0) continue;
     int HIdx = ExitPhi.getBasicBlockIndex(Header);
     if (HIdx >= 0)
-      ExitPhi.addIncoming(ExitPhi.getIncomingValue(HIdx), Check);
+      ExitPhi.addIncoming(ExitPhi.getIncomingValue(HIdx), ExitPred);
   }
 }
 
