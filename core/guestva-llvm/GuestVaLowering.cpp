@@ -4606,8 +4606,7 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
     } else if (Phi.getType()->isIntegerTy(32) || Phi.getType()->isIntegerTy(64)) {
       bool MatchedCnt = false;
       if (auto *Upd = dyn_cast<BinaryOperator>(Back)) {
-        if (auto *Zero = dyn_cast<ConstantInt>(Init);
-            Zero && Zero->isZero() && Upd->getOpcode() == Instruction::Add &&
+        if (Upd->getOpcode() == Instruction::Add &&
             (Upd->getOperand(0) == &Phi || Upd->getOperand(1) == &Phi)) {
           auto *One = dyn_cast<ConstantInt>(
               Upd->getOperand(Upd->getOperand(0) == &Phi ? 1 : 0));
@@ -4616,6 +4615,8 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
           SmallPtrSet<Instruction *, 8> Vis;
           bool BndOk = Bnd && isCondHoistableTripExpr(Bnd, L, Vis) &&
                        Bnd->getType() == Phi.getType();
+          bool IsZeroInit = dyn_cast<ConstantInt>(Init) &&
+                            cast<ConstantInt>(Init)->isZero();
           bool SignedLess = (Cmp->getPredicate() == ICmpInst::ICMP_SLT && !ExitOnTrue &&
                              Cmp->getOperand(0) == Upd) ||
                             (Cmp->getPredicate() == ICmpInst::ICMP_SGE && ExitOnTrue &&
@@ -4633,8 +4634,8 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
                               (Cmp->getPredicate() == ICmpInst::ICMP_ULE && ExitOnTrue &&
                                Cmp->getOperand(1) == Upd);
           if (One && One->isOne() && HasCmp && BndOk &&
-              (loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ) ||
-               loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE) ||
+              ((IsZeroInit && (loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ) ||
+                               loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE))) ||
                UnsignedLess || SignedLess)) {
             Out.Counter = &Phi; Out.CounterBack = Back; Out.Bound = Bnd;
             Out.CountsDown = false; Out.SignedBound = SignedLess; MatchedCnt = true;
@@ -4674,11 +4675,22 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
   if (!Out.Counter || IntNonCounter.size() != 1 || PtrPhis.size() < 2 || PtrPhis.size() > 3) {
     unsigned CmpOnPtr = (Cmp->getOperand(0)->getType()->isPointerTy() ||
                          Cmp->getOperand(1)->getType()->isPointerTy()) ? 1u : 0u;
-    std::string IntInfo = "none";
-    if (!IntNonCounter.empty()) {
-      Value *IB = IntNonCounter[0]->getIncomingValue(
-          IntNonCounter[0]->getBasicBlockIndex(Header));
-      IntInfo = isa<SelectInst>(IB) ? "sel" : (isa<BinaryOperator>(IB) ? "bin" : "other");
+    std::string PtrInfo;
+    for (PHINode *P : PtrPhis) {
+      Value *PB = P->getIncomingValue(P->getBasicBlockIndex(Header));
+      if (!PtrInfo.empty()) PtrInfo += ";";
+      if (isa<GetElementPtrInst>(PB)) PtrInfo += "gep";
+      else if (auto *S = dyn_cast<SelectInst>(PB)) {
+        PtrInfo += "sel(";
+        PtrInfo += isa<ICmpInst>(S->getCondition())
+            ? std::to_string(static_cast<unsigned>(cast<ICmpInst>(S->getCondition())->getPredicate()))
+            : "nc";
+        PtrInfo += ",";
+        PtrInfo += isa<GetElementPtrInst>(S->getTrueValue()) ? "g" : (L.isLoopInvariant(S->getTrueValue()) ? "inv" : "o");
+        PtrInfo += ",";
+        PtrInfo += isa<GetElementPtrInst>(S->getFalseValue()) ? "g" : (L.isLoopInvariant(S->getFalseValue()) ? "inv" : "o");
+        PtrInfo += ")";
+      } else PtrInfo += "other";
     }
     Reason = "wrap_counts(cnt=" + std::to_string(Out.Counter ? 1 : 0) +
              ",ints=" + std::to_string(IntNonCounter.size()) +
@@ -4686,7 +4698,7 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
              ",pred=" + std::to_string(static_cast<unsigned>(Cmp->getPredicate())) +
              ",eot=" + std::to_string(ExitOnTrue ? 1 : 0) +
              ",cp=" + std::to_string(CmpOnPtr) +
-             ",ib=" + IntInfo + ")";
+             ",pinfo=" + PtrInfo + ")";
     return false;
   }
 
