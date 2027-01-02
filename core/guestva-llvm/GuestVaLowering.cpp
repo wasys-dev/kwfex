@@ -5369,6 +5369,8 @@ struct FixedStrideLoop {
   PHINode *DstPhi = nullptr;
   PHINode *SrcPhi = nullptr;
   uint64_t StrideBytes = 0;
+  bool Backwards = false;
+  uint64_t EndOffBytes = 0;
   bool ReadsDst = false;
   SmallVector<FixedStrideAccess, 12> Accesses;
   DenseMap<Instruction *, unsigned> AccessIndex;
@@ -5399,6 +5401,33 @@ static bool resolveFixedStridePtr(Value *Ptr, const DataLayout &DL,
   return false;
 }
 
+static bool resolveFixedStridePtrSigned(
+    Value *Ptr, const DataLayout &DL,
+    const SmallPtrSetImpl<PHINode *> &PtrPhiSet,
+    PHINode *&OutBase, int64_t &OutOff) {
+  if (!Ptr || pointerAS(Ptr) != 1) return false;
+  int64_t Total = 0;
+  Value *Cur = Ptr;
+  for (unsigned Depth = 0; Depth < 4; ++Depth) {
+    if (auto *P = dyn_cast<PHINode>(Cur); P && PtrPhiSet.contains(P)) {
+      OutBase = P;
+      OutOff = Total;
+      return true;
+    }
+    auto *GEP = dyn_cast<GetElementPtrInst>(Cur);
+    if (!GEP || GEP->getPointerAddressSpace() != 1) return false;
+    const unsigned IdxBits = DL.getIndexSizeInBits(1);
+    APInt StepOff(IdxBits, 0);
+    if (!GEP->accumulateConstantOffset(DL, StepOff) ||
+        StepOff.getSignificantBits() > 16)
+      return false;
+    Total += StepOff.getSExtValue();
+    if (Total < -64 || Total > 64) return false;
+    Cur = GEP->getPointerOperand();
+  }
+  return false;
+}
+
 static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
                                  FixedStrideLoop &Out, std::string &Reason) {
   Out.L = nullptr;
@@ -5416,6 +5445,8 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
   Out.DstPhi = nullptr;
   Out.SrcPhi = nullptr;
   Out.StrideBytes = 0;
+  Out.Backwards = false;
+  Out.EndOffBytes = 0;
   Out.ReadsDst = false;
   Out.Accesses.clear();
   Out.AccessIndex.clear();
@@ -5640,9 +5671,11 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
     return false;
   }
 
-  // Every AS1 pointer PHI must step by the exact same constant non-unit stride (3..16).
+  // Every AS1 pointer PHI must step by the exact same constant stride
+  // (forward non-unit 3..16 excluding 4/8, or backward 1..16).
   SmallPtrSet<PHINode *, 4> PtrPhiSet;
   uint64_t CommonStride = 0;
+  bool AnyNeg = false, AnyPos = false;
   for (PHINode *P : PtrPhis) {
     auto *Step = dyn_cast<GetElementPtrInst>(P->getIncomingValue(P->getBasicBlockIndex(Header)));
     if (!Step || Step->getPointerOperand() != P || Step->getPointerAddressSpace() != 1) {
@@ -5655,19 +5688,32 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
       Reason = "fs_ptr_stride_nonconst";
       return false;
     }
+    uint64_t S = 0;
     if (StepOff.isNegative()) {
-      Reason = (StepOff.getSignificantBits() <= 16)
-          ? ("fs_ptr_stride_neg(" + std::to_string(StepOff.getSExtValue()) + ")")
-          : "fs_ptr_stride_neg";
-      return false;
+      if (StepOff.getSignificantBits() > 16) {
+        Reason = "fs_ptr_stride_neg";
+        return false;
+      }
+      S = static_cast<uint64_t>(-StepOff.getSExtValue());
+      AnyNeg = true;
+      if (S < 1 || S > 16) {
+        Reason = "fs_ptr_stride_neg_range(" + std::to_string(S) + ")";
+        return false;
+      }
+    } else {
+      if (StepOff.getActiveBits() > 16) {
+        Reason = "fs_ptr_stride_nonconst";
+        return false;
+      }
+      S = StepOff.getZExtValue();
+      AnyPos = true;
+      if (S < 3 || S > 16 || S == 4 || S == 8) {
+        Reason = "fs_ptr_stride_range(" + std::to_string(S) + ")";
+        return false;
+      }
     }
-    if (StepOff.getActiveBits() > 16) {
-      Reason = "fs_ptr_stride_nonconst";
-      return false;
-    }
-    uint64_t S = StepOff.getZExtValue();
-    if (S < 3 || S > 16 || S == 4 || S == 8) {
-      Reason = "fs_ptr_stride_range(" + std::to_string(S) + ")";
+    if (AnyNeg && AnyPos) {
+      Reason = "fs_ptr_stride_dir_mismatch";
       return false;
     }
     if (!CommonStride) CommonStride = S;
@@ -5678,18 +5724,31 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
     PtrPhiSet.insert(P);
   }
   Out.StrideBytes = CommonStride;
+  Out.Backwards = AnyNeg;
+  Out.EndOffBytes = CommonStride;
 
-  // Validate instructions and record every guest load/store offset in [0, StrideBytes).
+  // Validate instructions and record every guest load/store offset in
+  // [0, StrideBytes) (or [-StrideBytes, 0) for pre-decrement backward loops).
   PHINode *DstPhi = nullptr;
+  SmallVector<int64_t, 12> RawOffs;
+  const int64_t StrideS = static_cast<int64_t>(CommonStride);
   for (Instruction &I : *Header) {
     if (isa<PHINode>(&I) || isa<DbgInfoIntrinsic>(&I) || &I == Br) continue;
     if (auto *G = dyn_cast<GetElementPtrInst>(&I)) {
       if (G->getPointerAddressSpace() == 1) {
         PHINode *Base = nullptr;
-        uint64_t Off = 0;
-        if (!resolveFixedStridePtr(G, DL, PtrPhiSet, Base, Off)) {
-          Reason = "fs_extra_guest_gep";
-          return false;
+        if (Out.Backwards) {
+          int64_t SOff = 0;
+          if (!resolveFixedStridePtrSigned(G, DL, PtrPhiSet, Base, SOff)) {
+            Reason = "fs_extra_guest_gep";
+            return false;
+          }
+        } else {
+          uint64_t Off = 0;
+          if (!resolveFixedStridePtr(G, DL, PtrPhiSet, Base, Off)) {
+            Reason = "fs_extra_guest_gep";
+            return false;
+          }
         }
       }
       continue;
@@ -5703,15 +5762,26 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
       if (AS == 1) {
         unsigned AB = guestAccessBytes(Ld->getType());
         PHINode *Base = nullptr;
-        uint64_t Off = 0;
-        if (!AB || !resolveFixedStridePtr(Ld->getPointerOperand(), DL, PtrPhiSet, Base, Off) ||
-            Off + AB > CommonStride) {
-          Reason = "fs_bad_guest_load";
-          return false;
+        int64_t SOff = 0;
+        if (Out.Backwards) {
+          if (!AB || !resolveFixedStridePtrSigned(Ld->getPointerOperand(), DL, PtrPhiSet, Base, SOff) ||
+              SOff < -StrideS || SOff + static_cast<int64_t>(AB) > StrideS) {
+            Reason = "fs_bad_guest_load";
+            return false;
+          }
+        } else {
+          uint64_t Off = 0;
+          if (!AB || !resolveFixedStridePtr(Ld->getPointerOperand(), DL, PtrPhiSet, Base, Off) ||
+              Off + AB > CommonStride) {
+            Reason = "fs_bad_guest_load";
+            return false;
+          }
+          SOff = static_cast<int64_t>(Off);
         }
         unsigned Idx = static_cast<unsigned>(Out.Accesses.size());
         Out.AccessIndex[Ld] = Idx;
-        Out.Accesses.push_back({Ld, Base, Off, AB, false, false});
+        Out.Accesses.push_back({Ld, Base, static_cast<uint64_t>(SOff >= 0 ? SOff : 0), AB, false, false});
+        RawOffs.push_back(SOff);
       } else if (AS != 0 || Ld->getType()->isPointerTy()) {
         Reason = "fs_bad_private_load";
         return false;
@@ -5725,12 +5795,23 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
       }
       unsigned AB = guestAccessBytes(St->getValueOperand()->getType());
       PHINode *Base = nullptr;
-      uint64_t Off = 0;
-      if (pointerAS(St->getPointerOperand()) != 1 || !AB ||
-          !resolveFixedStridePtr(St->getPointerOperand(), DL, PtrPhiSet, Base, Off) ||
-          Off + AB > CommonStride) {
-        Reason = "fs_bad_guest_store";
-        return false;
+      int64_t SOff = 0;
+      if (Out.Backwards) {
+        if (pointerAS(St->getPointerOperand()) != 1 || !AB ||
+            !resolveFixedStridePtrSigned(St->getPointerOperand(), DL, PtrPhiSet, Base, SOff) ||
+            SOff < -StrideS || SOff + static_cast<int64_t>(AB) > StrideS) {
+          Reason = "fs_bad_guest_store";
+          return false;
+        }
+      } else {
+        uint64_t Off = 0;
+        if (pointerAS(St->getPointerOperand()) != 1 || !AB ||
+            !resolveFixedStridePtr(St->getPointerOperand(), DL, PtrPhiSet, Base, Off) ||
+            Off + AB > CommonStride) {
+          Reason = "fs_bad_guest_store";
+          return false;
+        }
+        SOff = static_cast<int64_t>(Off);
       }
       if (!DstPhi) DstPhi = Base;
       else if (DstPhi != Base) {
@@ -5739,7 +5820,8 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
       }
       unsigned Idx = static_cast<unsigned>(Out.Accesses.size());
       Out.AccessIndex[St] = Idx;
-      Out.Accesses.push_back({St, Base, Off, AB, true, true});
+      Out.Accesses.push_back({St, Base, static_cast<uint64_t>(SOff >= 0 ? SOff : 0), AB, true, true});
+      RawOffs.push_back(SOff);
       continue;
     }
     if (!isa<BinaryOperator>(&I) && !isa<CastInst>(&I) &&
@@ -5759,6 +5841,22 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
   if (!DstPhi) {
     Reason = "fs_no_dst_store";
     return false;
+  }
+  if (Out.Backwards) {
+    bool AllPost = true, AllPre = true;
+    for (size_t K = 0; K < Out.Accesses.size(); ++K) {
+      int64_t R = RawOffs[K];
+      int64_t AB = static_cast<int64_t>(Out.Accesses[K].AccessBytes);
+      AllPost &= (R >= 0 && R + AB <= StrideS);
+      AllPre &= (R >= -StrideS && R + AB <= 0);
+    }
+    if (!AllPost && !AllPre) {
+      Reason = "fs_back_mixed_off";
+      return false;
+    }
+    Out.EndOffBytes = AllPost ? CommonStride : 0;
+    for (size_t K = 0; K < Out.Accesses.size(); ++K)
+      Out.Accesses[K].ByteOff = static_cast<uint64_t>(RawOffs[K] + (AllPost ? 0 : StrideS));
   }
   Out.DstPhi = DstPhi;
   for (PHINode *P : PtrPhis)
@@ -5916,34 +6014,88 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
   Value *Cap32 = CntTy->getBitWidth() == 32 ? Capped : SB.CreateTrunc(Capped, I32);
   Value *ReqBytes = SB.CreateMul(Cap32, ConstantInt::get(I32, Stride));
   Value *DstVA = SB.CreatePtrToInt(StatePhis.lookup(Shape.DstPhi), I64, "fs.dst.va");
-  MarkSliceVA(DstVA);
+  Value *DstStartVA = DstVA;
+  Value *SrcStartVA = nullptr;
+  Value *SafeBytes = ReqBytes;
+  Value *SafeElems = nullptr;
+  Value *Ok = nullptr;
+  Value *SpanB = nullptr;
+  if (Shape.Backwards) {
+    Value *EndOffC = ConstantInt::get(I64, Shape.EndOffBytes);
+    Value *DstEndVA = Shape.EndOffBytes ? SB.CreateAdd(DstVA, EndOffC, "fs.dst.end") : DstVA;
+    Value *DstRawPO = SB.CreateAnd(DstEndVA, ConstantInt::get(I64, 4095));
+    Value *DstPO64 = SB.CreateSelect(
+        SB.CreateAnd(SB.CreateICmpEQ(DstRawPO, ConstantInt::get(I64, 0)),
+                     SB.CreateICmpUGE(DstEndVA, ConstantInt::get(I64, 4096))),
+        ConstantInt::get(I64, 4096), DstRawPO);
+    Value *SafeCap = SB.CreateSelect(SB.CreateICmpULT(SB.CreateTrunc(DstPO64, I32), ReqBytes),
+                                     SB.CreateTrunc(DstPO64, I32), ReqBytes);
+    Value *SrcEndVA = nullptr;
+    if (Shape.SrcPhi) {
+      Value *SrcVA = SB.CreatePtrToInt(StatePhis.lookup(Shape.SrcPhi), I64, "fs.src.va");
+      SrcEndVA = Shape.EndOffBytes ? SB.CreateAdd(SrcVA, EndOffC, "fs.src.end") : SrcVA;
+      Value *SrcRawPO = SB.CreateAnd(SrcEndVA, ConstantInt::get(I64, 4095));
+      Value *SrcPO64 = SB.CreateSelect(
+          SB.CreateAnd(SB.CreateICmpEQ(SrcRawPO, ConstantInt::get(I64, 0)),
+                       SB.CreateICmpUGE(SrcEndVA, ConstantInt::get(I64, 4096))),
+          ConstantInt::get(I64, 4096), SrcRawPO);
+      Value *SrcPO32 = SB.CreateTrunc(SrcPO64, I32);
+      SafeCap = SB.CreateSelect(SB.CreateICmpULT(SrcPO32, SafeCap), SrcPO32, SafeCap);
+    }
+    SafeElems = SB.CreateUDiv(SafeCap, ConstantInt::get(I32, Stride), "fs.back.elems");
+    SafeBytes = SB.CreateMul(SafeElems, ConstantInt::get(I32, Stride), "fs.back.bytes");
+    Value *SafeBytes64 = SB.CreateZExt(SafeBytes, I64);
+    DstStartVA = SB.CreateSub(DstEndVA, SafeBytes64, "fs.dst.start");
+    if (Shape.SrcPhi)
+      SrcStartVA = SB.CreateSub(SrcEndVA, SafeBytes64, "fs.src.start");
+    Ok = SB.CreateICmpUGT(SafeElems, ConstantInt::get(I32, 0));
+  } else if (Shape.SrcPhi) {
+    SrcStartVA = SB.CreatePtrToInt(StatePhis.lookup(Shape.SrcPhi), I64, "fs.src.va");
+  }
+  MarkSliceVA(DstStartVA);
   for (unsigned Idx = 0; Idx < 3; ++Idx)
     SB.CreateStore(ConstantInt::get(I64, 0), OffPtr(Idx, SB));
-  Value *DWB = SB.CreateCall(WriteSlice, {DstVA, ReqBytes, SB.CreatePtrToInt(OffPtr(0, SB), I32)});
-  DWB = SB.CreateSelect(SB.CreateICmpULE(DWB, ReqBytes), DWB, ConstantInt::get(I32, 0));
-  Value *SpanB = DWB;
-  Value *Ok = SB.CreateICmpUGT(DWB, ConstantInt::get(I32, 0));
+  Value *DWB = SB.CreateCall(WriteSlice, {DstStartVA, SafeBytes, SB.CreatePtrToInt(OffPtr(0, SB), I32)});
+  if (Shape.Backwards) {
+    Ok = SB.CreateAnd(Ok, SB.CreateICmpEQ(DWB, SafeBytes));
+    SpanB = SafeBytes;
+  } else {
+    DWB = SB.CreateSelect(SB.CreateICmpULE(DWB, SafeBytes), DWB, ConstantInt::get(I32, 0));
+    SpanB = DWB;
+    Ok = SB.CreateICmpUGT(DWB, ConstantInt::get(I32, 0));
+  }
   if (Shape.ReadsDst) {
-    Value *DRB = SB.CreateCall(ReadSlice, {DstVA, ReqBytes, SB.CreatePtrToInt(OffPtr(1, SB), I32)});
-    DRB = SB.CreateSelect(SB.CreateICmpULE(DRB, ReqBytes), DRB, ConstantInt::get(I32, 0));
+    Value *DRB = SB.CreateCall(ReadSlice, {DstStartVA, SafeBytes, SB.CreatePtrToInt(OffPtr(1, SB), I32)});
     Value *SameD = SB.CreateICmpEQ(SB.CreateLoad(I64, OffPtr(0, SB)),
                                    SB.CreateLoad(I64, OffPtr(1, SB)));
-    SpanB = SB.CreateSelect(SB.CreateICmpULT(DRB, SpanB), DRB, SpanB);
-    Ok = SB.CreateAnd(Ok, SB.CreateAnd(SameD, SB.CreateICmpUGT(SpanB, ConstantInt::get(I32, 0))));
+    if (Shape.Backwards) {
+      Ok = SB.CreateAnd(Ok, SB.CreateAnd(SameD, SB.CreateICmpEQ(DRB, SafeBytes)));
+    } else {
+      DRB = SB.CreateSelect(SB.CreateICmpULE(DRB, SafeBytes), DRB, ConstantInt::get(I32, 0));
+      SpanB = SB.CreateSelect(SB.CreateICmpULT(DRB, SpanB), DRB, SpanB);
+      Ok = SB.CreateAnd(Ok, SB.CreateAnd(SameD, SB.CreateICmpUGT(SpanB, ConstantInt::get(I32, 0))));
+    }
   }
   if (Shape.SrcPhi) {
-    Value *SrcVA = SB.CreatePtrToInt(StatePhis.lookup(Shape.SrcPhi), I64, "fs.src.va");
-    MarkSliceVA(SrcVA);
-    Value *SRB = SB.CreateCall(ReadSlice, {SrcVA, ReqBytes, SB.CreatePtrToInt(OffPtr(2, SB), I32)});
-    SRB = SB.CreateSelect(SB.CreateICmpULE(SRB, ReqBytes), SRB, ConstantInt::get(I32, 0));
-    SpanB = SB.CreateSelect(SB.CreateICmpULT(SRB, SpanB), SRB, SpanB);
-    Ok = SB.CreateAnd(Ok, SB.CreateICmpUGT(SpanB, ConstantInt::get(I32, 0)));
+    MarkSliceVA(SrcStartVA);
+    Value *SRB = SB.CreateCall(ReadSlice, {SrcStartVA, SafeBytes, SB.CreatePtrToInt(OffPtr(2, SB), I32)});
+    if (Shape.Backwards) {
+      Ok = SB.CreateAnd(Ok, SB.CreateICmpEQ(SRB, SafeBytes));
+    } else {
+      SRB = SB.CreateSelect(SB.CreateICmpULE(SRB, SafeBytes), SRB, ConstantInt::get(I32, 0));
+      SpanB = SB.CreateSelect(SB.CreateICmpULT(SRB, SpanB), SRB, SpanB);
+      Ok = SB.CreateAnd(Ok, SB.CreateICmpUGT(SpanB, ConstantInt::get(I32, 0)));
+    }
   }
   SB.CreateCondBr(Ok, FastInit, Header);
 
   IRBuilder<> FIB(FastInit);
-  Value *ChunkElems = FIB.CreateUDiv(SpanB, ConstantInt::get(I32, Stride), "fs.chunk.elems");
-  Value *ChunkBytes = FIB.CreateMul(ChunkElems, ConstantInt::get(I32, Stride));
+  Value *ChunkElems = Shape.Backwards
+      ? SafeElems
+      : FIB.CreateUDiv(SpanB, ConstantInt::get(I32, Stride), "fs.chunk.elems");
+  Value *ChunkBytes = Shape.Backwards
+      ? SafeBytes
+      : FIB.CreateMul(ChunkElems, ConstantInt::get(I32, Stride));
   Value *DstOff = FIB.CreateLoad(I64, OffPtr(0, FIB));
   Value *NonOvl = FIB.CreateICmpUGT(ChunkElems, ConstantInt::get(I32, 0));
   auto *DstRoot = cast<Instruction>(FIB.CreateIntToPtr(DstOff, BackingPtrTy, "fs.dst.root"));
@@ -5954,15 +6106,26 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
     Value *CB64 = FIB.CreateZExt(ChunkBytes, I64);
     Value *Disj = FIB.CreateOr(FIB.CreateICmpULE(FIB.CreateAdd(DstOff, CB64), SOff),
                                FIB.CreateICmpULE(FIB.CreateAdd(SOff, CB64), DstOff));
-    NonOvl = FIB.CreateAnd(NonOvl, Disj);
+    if (Shape.Backwards && PureCopy) {
+      // Exact backward overlapping memmove: dst >= src on the same physical 4 KiB page.
+      Value *SameDelta = FIB.CreateICmpEQ(FIB.CreateSub(DstOff, SOff),
+                                          FIB.CreateSub(DstStartVA, SrcStartVA));
+      Value *BackOvlOk = FIB.CreateAnd(FIB.CreateICmpUGE(DstStartVA, SrcStartVA), SameDelta);
+      NonOvl = FIB.CreateAnd(NonOvl, FIB.CreateOr(Disj, BackOvlOk));
+    } else {
+      NonOvl = FIB.CreateAnd(NonOvl, Disj);
+    }
     SrcRoot = cast<Instruction>(FIB.CreateIntToPtr(SOff, BackingPtrTy, "fs.src.root"));
     SrcRoot->setMetadata("kwfex.backing.slice.root", MDNode::get(C, {}));
   }
   FIB.CreateCondBr(NonOvl, FastPre, Header);
   if (PureCopy) {
     IRBuilder<> FPB(FastPre);
-    FPB.CreateMemCpy(DstRoot, Align(1), SrcRoot, Align(1),
-                     FPB.CreateZExt(ChunkBytes, I64, "fs.copy.bytes64"));
+    Value *CopyBytes64 = FPB.CreateZExt(ChunkBytes, I64, "fs.copy.bytes64");
+    if (Shape.Backwards)
+      FPB.CreateMemMove(DstRoot, Align(1), SrcRoot, Align(1), CopyBytes64);
+    else
+      FPB.CreateMemCpy(DstRoot, Align(1), SrcRoot, Align(1), CopyBytes64);
     FPB.CreateBr(FastDone);
   } else {
     IRBuilder<>(FastPre).CreateBr(FastHdr);
@@ -5980,7 +6143,10 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
     MDNode *SList = MDNode::get(C, {SS});
 
     IRBuilder<> FB(FastBody);
-    Value *ElemByteOff = FB.CreateMul(FB.CreateZExt(FIdx, I64), ConstantInt::get(I64, Stride));
+    Value *ElemIdx = Shape.Backwards
+        ? FB.CreateSub(FB.CreateSub(ChunkElems, ConstantInt::get(I32, 1)), FIdx)
+        : static_cast<Value *>(FIdx);
+    Value *ElemByteOff = FB.CreateMul(FB.CreateZExt(ElemIdx, I64), ConstantInt::get(I64, Stride));
     SmallPtrSet<Instruction *, 4> SkipInsts;
     if (auto *CBInst = dyn_cast_or_null<Instruction>(Shape.CounterBack))
       SkipInsts.insert(CBInst);
@@ -6055,8 +6221,9 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
       StatePhis.lookup(Phi)->addIncoming(
           Shape.CountsDown ? FD.CreateSub(Cur, Step) : FD.CreateAdd(Cur, Step), FastDone);
     } else if (Phi == Shape.DstPhi || Phi == Shape.SrcPhi) {
+      Value *Delta = Shape.Backwards ? FD.CreateNeg(ChunkBytes64) : ChunkBytes64;
       StatePhis.lookup(Phi)->addIncoming(
-          FD.CreateGEP(I8, StatePhis.lookup(Phi), ChunkBytes64), FastDone);
+          FD.CreateGEP(I8, StatePhis.lookup(Phi), Delta), FastDone);
     }
   }
   if (IsFirst) IsFirst->addIncoming(ConstantInt::getFalse(C), FastDone);
@@ -6211,6 +6378,8 @@ public:
         errs() << "KWFEX_GUESTVA_AUTO_HOIST_FIXED_STRIDE fn=" << F.getName()
                << " loop=" << FS.Header->getName()
                << " stride_bytes=" << FS.StrideBytes
+               << " backwards=" << (FS.Backwards ? 1 : 0)
+               << " end_off=" << FS.EndOffBytes
                << " cnt_step=" << FS.CounterStep
                << " has_src=" << (FS.SrcPhi ? 1 : 0)
                << " reads_dst=" << (FS.ReadsDst ? 1 : 0)

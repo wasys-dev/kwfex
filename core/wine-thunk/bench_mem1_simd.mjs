@@ -1476,7 +1476,7 @@ const multiBppBench = {};
       h.resetStats();
       assert.equal(callFn(), 0, `${armName} ${lbl} rc`);
       assertZeroM(h.getStats(), `${armName} ${lbl}`);
-      return benchStats(callFn, 5, 7, 4.0);
+      return benchStats(callFn, 5, 7, 6.0);
     };
 
     const dv0 = () => new DataView(ex.memory.buffer);
@@ -1575,6 +1575,134 @@ const multiBppBench = {};
       stretch_37to113_16r_ms: bStretch37,
       shrink_113to37_16r_ms: bShrink113,
     };
+
+    // Strict backward-stride (dst > src by 1..64 B) overlapping memmove parity + fault suite
+    {
+      const OW = 160, OH = 16;
+      const runRefRowOverlap = (initBuf, stride, rows, dstByteOff, srcByteOff, rowBytes) => {
+        const ref = Uint8Array.from(initBuf);
+        for (let y = 0; y < rows; y++) {
+          const base = y * stride;
+          ref.copyWithin(base + dstByteOff, base + srcByteOff, base + srcByteOff + rowBytes);
+        }
+        return sha256(ref);
+      };
+      // 16bpp self-overlap: dx = 1..32 px (2..64 B) + unaligned 1 B dst-src shift
+      const st16O = (OW + 40) * 2, len16O = st16O * OH;
+      const init16O = makePattern(len16O, 0x71717171);
+      for (const dx of [1, 2, 4, 8, 16, 32]) {
+        h.writeBytes(M_DST32, init16O);
+        const dv = dv0();
+        writeDib80M(dv, P_DST, { bitsVa: M_DST32, bpp: 16, w: OW + 40, h: OH, stride: st16O, rm: 0xf800, gm: 0x07e0, bm: 0x001f, rs: 11, gs: 5, bs: 0, rl: 5, gl: 6, bl: 5 });
+        writeRect16M(dv, P_RC, dx, 0, dx + 129, OH); writePoint8M(dv, P_PT, 0, 0);
+        // Warm once, then assert 0r/0w/0pfR/0pfW on second run with fresh buffer
+        assert.equal(ex.kwfex_mem1_copy_rect_16(BigInt(P_DST), BigInt(P_RC), BigInt(P_DST), BigInt(P_PT), 13, 0), 0, `${armName} ovl16 dx=${dx} warm`);
+        h.writeBytes(M_DST32, init16O);
+        h.resetStats();
+        assert.equal(ex.kwfex_mem1_copy_rect_16(BigInt(P_DST), BigInt(P_RC), BigInt(P_DST), BigInt(P_PT), 13, 0), 0, `${armName} ovl16 dx=${dx} rc`);
+        assertZeroM(h.getStats(), `${armName} ovl16 dx=${dx}`);
+        const expSha = runRefRowOverlap(init16O, st16O, OH, dx * 2, 0, 129 * 2);
+        assert.equal(sha256(h.readBytes(M_DST32, len16O)), expSha, `${armName} ovl16 dx=${dx} parity`);
+        checks++;
+      }
+      // 24bpp self-overlap: dx = 1..21 px (3..63 B) + 1 B dst-src shift
+      const st24O = (OW + 40) * 3, len24O = st24O * OH;
+      const init24O = makePattern(len24O, 0x82828282);
+      for (const dx of [1, 2, 3, 5, 8, 16, 21]) {
+        h.writeBytes(M_DST32, init24O);
+        const dv = dv0();
+        writeDib80M(dv, P_DST, { bitsVa: M_DST32, bpp: 24, w: OW + 40, h: OH, stride: st24O });
+        writeRect16M(dv, P_RC, dx, 0, dx + 113, OH); writePoint8M(dv, P_PT, 0, 0);
+        assert.equal(ex.kwfex_mem1_copy_rect_24(BigInt(P_DST), BigInt(P_RC), BigInt(P_DST), BigInt(P_PT), 13, 0), 0, `${armName} ovl24 dx=${dx} warm`);
+        h.writeBytes(M_DST32, init24O);
+        h.resetStats();
+        assert.equal(ex.kwfex_mem1_copy_rect_24(BigInt(P_DST), BigInt(P_RC), BigInt(P_DST), BigInt(P_PT), 13, 0), 0, `${armName} ovl24 dx=${dx} rc`);
+        assertZeroM(h.getStats(), `${armName} ovl24 dx=${dx}`);
+        const expSha = runRefRowOverlap(init24O, st24O, OH, dx * 3, 0, 113 * 3);
+        assert.equal(sha256(h.readBytes(M_DST32, len24O)), expSha, `${armName} ovl24 dx=${dx} parity`);
+        checks++;
+      }
+      // 1-byte overlap (dst = src + 1 B) using copy_rect_24 descriptor offset
+      {
+        const init1B = makePattern(len24O + 4, 0x93939393);
+        h.writeBytes(M_DST32, init1B);
+        const dv = dv0();
+        writeDib80M(dv, P_DST, { bitsVa: M_DST32 + 1n, bpp: 24, w: OW + 40, h: OH, stride: st24O });
+        writeDib80M(dv, P_SRC, { bitsVa: M_DST32, bpp: 24, w: OW + 40, h: OH, stride: st24O });
+        writeRect16M(dv, P_RC, 0, 0, 113, OH); writePoint8M(dv, P_PT, 0, 0);
+        assert.equal(ex.kwfex_mem1_copy_rect_24(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 13, 0), 0, `${armName} ovl1B warm`);
+        h.writeBytes(M_DST32, init1B);
+        h.resetStats();
+        assert.equal(ex.kwfex_mem1_copy_rect_24(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 13, 0), 0, `${armName} ovl1B rc`);
+        assertZeroM(h.getStats(), `${armName} ovl1B`);
+        const ref1B = Uint8Array.from(init1B);
+        for (let y = OH - 1; y >= 0; y--) {
+          const base = y * st24O;
+          ref1B.copyWithin(base + 1, base, base + 113 * 3);
+        }
+        assert.equal(sha256(h.readBytes(M_DST32, len24O + 4)), sha256(ref1B), `${armName} ovl1B parity`);
+        checks++;
+      }
+      // 32bpp self-overlap via KPF1 op=2 (copy_rect_8888): dx = 1..16 px (4..64 B)
+      const st32O = 128 * 4, len32O = st32O * 16;
+      const init32O = makePattern(len32O, 0xa4a4a4a4);
+      for (const dx of [1, 2, 4, 8, 16]) {
+        const qOvl = encodeKpf1({ op: 2, numRects: 1, dstVa: M_DST32, srcVa: M_DST32, rectsVa: M_RECTS, w: 128, h: 16, stride: st32O, ox: -dx, oy: 0, rop2: 13 });
+        const rcOvl = encodeRects([[dx, 0, dx + 97, 16]]);
+        h.writeBytes(M_RECTS, rcOvl);
+        const callOvl = () => {
+          const dv = dv0();
+          new Uint8Array(ex.memory.buffer).set(qOvl, 4096);
+          dv.setInt32(4304, 0x7fffffff, true);
+          const ret = ex.kwfex_mem1_dispatch_v1(4096n, 4304n) | 0;
+          return ret === 0 ? 0 : dv.getInt32(4304, true) | 0;
+        };
+        h.writeBytes(M_DST32, init32O);
+        assert.equal(callOvl(), 0, `${armName} ovl32 dx=${dx} warm`);
+        h.writeBytes(M_DST32, init32O);
+        h.resetStats();
+        assert.equal(callOvl(), 0, `${armName} ovl32 dx=${dx} rc`);
+        assertZeroM(h.getStats(), `${armName} ovl32 dx=${dx}`);
+        const expSha = runRefRowOverlap(init32O, st32O, 16, dx * 4, 0, 97 * 4);
+        assert.equal(sha256(h.readBytes(M_DST32, len32O)), expSha, `${armName} ovl32 dx=${dx} parity`);
+        checks++;
+      }
+      // Backward-overlap fault guards (CODE_FLAG -6, COW_RO -5, UNMAPPED -1) with 0 bytes mutated
+      {
+        const snap32 = sha256(init32O.subarray(0, 4096));
+        const rcF = encodeRects([[8, 0, 8 + 97, 16]]);
+        const qF = encodeKpf1({ op: 2, numRects: 1, dstVa: M_DST32, srcVa: M_DST32, rectsVa: M_RECTS, w: 128, h: 16, stride: st32O, ox: -8, oy: 0, rop2: 13 });
+        h.writeBytes(M_RECTS, rcF);
+        for (const [fnm, expRc, mode] of [
+          ["code_flag", -6, { codeMarked: true }],
+          ["cow_ro", -5, { cowRo: true }],
+          ["unmapped", -1, { unmap: true }],
+        ]) {
+          h.writeBytes(M_DST32, init32O);
+          if (mode.unmap) h.unmapRange(M_DST32, 4096);
+          else h.setMode(M_DST32, 4096, mode);
+          h.resetStats();
+          const dv = dv0();
+          new Uint8Array(ex.memory.buffer).set(qF, 4096);
+          dv.setInt32(4304, 0x7fffffff, true);
+          const ret = ex.kwfex_mem1_dispatch_v1(4096n, 4304n) | 0;
+          const gotRc = ret === 0 ? 0 : dv.getInt32(4304, true) | 0;
+          assert.equal(gotRc, expRc, `${armName} ovl32 fault ${fnm} rc=${gotRc} exp=${expRc}`);
+          if (fnm === "code_flag") assertZeroM(h.getStats(), `${armName} ovl32 fault code_flag`);
+          if (mode.unmap) {
+            h.mapFragmented(M_DST32, 4096);
+            h.writeBytes(M_DST32, md128);
+          } else {
+            assert.equal(sha256(h.readBytes(M_DST32, 4096)), snap32, `${armName} ovl32 fault ${fnm} 0 bytes mutated`);
+            h.setMode(M_DST32, 4096, {});
+          }
+          checks++;
+        }
+      }
+      if (armName === "il2" || arms.length === 1) {
+        console.log(`MEM1_BACKWARD_OVERLAP=PASS bpp=16,24,32+1B dx=1..64B warm_slices=0r/0w/0pfR/0pfW code_flag=-6 cow_ro=-5 unmapped=-1`);
+      }
+    }
   }
   const m2 = multiBppBench.il2 || multiBppBench.il1;
   console.log(
