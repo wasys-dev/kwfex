@@ -20,6 +20,7 @@ const INVALID_TAG = 0xffffffffffffffffn;
 const CODE_FLAG = 1n << 63n;
 const MAX_STAGE_BYTES = 4096;
 const MAX_DIRECT_SLICE_BYTES = 262144;
+const MAX_BATCH_REFILL_PAGES = 32;
 
 const u64 = (v) => BigInt.asUintN(64, typeof v === "bigint" ? v : BigInt(v));
 
@@ -131,14 +132,36 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
     wasmMs: 0,
     hostBoundaryMs: 0,
     inlineDtlbExported: false,
+    inlineDtlbV2Exported: false,
     inlineDtlbBoundCalls: 0,
+    inlineDtlbV2BoundCalls: 0,
+    asidSwitches: 0,
     hostPageSliceCalls: 0,
     dtlbFastSliceHits: 0,
+    dtlbPreRefillHits: 0,
+    dtlbPostRefillHits: 0,
     dtlbSlowFallbacks: 0,
+    batchRefillCalls: 0,
+    batchRefillPages: 0,
     preflightReadCalls: 0,
     preflightWriteCalls: 0,
     copyB: 0,
     codeFlagDirectWriteViolations: 0,
+  };
+
+  const asidByBases = new Map();
+  let nextAsid = 1n;
+  let lastAsid = 0n;
+  const resolveAsid = (rBase, wBase) => {
+    const key = `${rBase}:${wBase}`;
+    let id = asidByBases.get(key);
+    if (id === undefined) {
+      id = nextAsid++;
+      asidByBases.set(key, id);
+    }
+    if (lastAsid !== 0n && lastAsid !== id) stats.asidSwitches++;
+    lastAsid = id;
+    return id;
   };
 
   const readU8 = (va) => active.kernel.kwfex_gva_load_u8_v1(active.cpu, u64(va)) & 0xff;
@@ -172,18 +195,33 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
           if (nMax === 0) return 0;
           const { kernel, cpu, fastCtx } = active;
           if (fastCtx) {
-            let direct = resolveDirectSlice(fastCtx, va, nMax, false);
+            const baseVa = u64(va);
+            let direct = resolveDirectSlice(fastCtx, baseVa, nMax, false);
+            let refilled = false;
             if (!direct.hit) {
-              // Cold miss: probe 1 byte to populate DTLB, then retry direct lookup once.
-              readU8(va);
-              if ((kernel.kwfex_gva_last_status_v1() >>> 0) === 0) {
-                direct = resolveDirectSlice(fastCtx, va, nMax, false);
+              // Cold miss: 32-page contiguous batch refill, then retry direct lookup once.
+              refilled = true;
+              const firstPage = baseVa & ~PAGE_MASK_BIG;
+              const endPage = (baseVa + BigInt(nMax - 1)) & ~PAGE_MASK_BIG;
+              const maxPages = Math.min(MAX_BATCH_REFILL_PAGES, Number((endPage - firstPage) >> 12n) + 1);
+              stats.batchRefillCalls++;
+              for (let p = 0; p < maxPages; p++) {
+                const pAddr = firstPage + BigInt(p) * PAGE_BYTES_BIG;
+                if (lookupDtlbPage(fastCtx.dv, fastCtx.bufLen, fastCtx.tlbRBase, pAddr, false).hit) break;
+                readU8(p === 0 ? baseVa : pAddr);
+                stats.batchRefillPages++;
+                if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) break;
+                if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+                    (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) break;
               }
+              direct = resolveDirectSlice(fastCtx, baseVa, nMax, false);
             }
             if (direct.hit) {
               ensurePrivViews();
               cachedPrivDv.setBigUint64(Number(outOffPtr), BigInt(direct.hostOff), true);
               stats.dtlbFastSliceHits++;
+              if (refilled) stats.dtlbPostRefillHits++;
+              else stats.dtlbPreRefillHits++;
               return direct.len;
             }
           }
@@ -203,11 +241,35 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
               stats.dtlbSlowFallbacks++;
               return -6;
             }
+            let refilled = false;
             if (!direct.hit) {
-              const cst = kernel.kwfex_gva_check_write_v1(cpu, addr, Math.min(nMax, PAGE_BYTES)) >>> 0;
-              if (cst !== 0) {
-                stats.dtlbSlowFallbacks++;
-                return cst === 2 ? -6 : cst === 5 ? -5 : -1;
+              refilled = true;
+              const firstPage = addr & ~PAGE_MASK_BIG;
+              const endPage = (addr + BigInt(nMax - 1)) & ~PAGE_MASK_BIG;
+              const maxPages = Math.min(MAX_BATCH_REFILL_PAGES, Number((endPage - firstPage) >> 12n) + 1);
+              stats.batchRefillCalls++;
+              for (let p = 0; p < maxPages; p++) {
+                const pAddr = firstPage + BigInt(p) * PAGE_BYTES_BIG;
+                const probe = lookupDtlbPage(fastCtx.dv, fastCtx.bufLen, fastCtx.tlbWBase, pAddr, true);
+                if (probe.faultCode === -6) {
+                  if (p === 0) { stats.dtlbSlowFallbacks++; return -6; }
+                  break;
+                }
+                if (probe.hit) break;
+                const qVa = p === 0 ? addr : pAddr;
+                const qOff = Number(qVa & PAGE_MASK_BIG);
+                const qLen = Math.min(nMax - (p === 0 ? 0 : Number(pAddr - addr)), PAGE_BYTES - qOff);
+                const cst = kernel.kwfex_gva_check_write_v1(cpu, qVa, Math.max(1, qLen)) >>> 0;
+                stats.batchRefillPages++;
+                if (cst !== 0) {
+                  if (p === 0) {
+                    stats.dtlbSlowFallbacks++;
+                    return cst === 2 ? -6 : cst === 5 ? -5 : -1;
+                  }
+                  break;
+                }
+                if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+                    (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) break;
               }
               direct = resolveDirectSlice(fastCtx, addr, nMax, true);
             }
@@ -220,6 +282,8 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
               ensurePrivViews();
               cachedPrivDv.setBigUint64(Number(outOffPtr), BigInt(direct.hostOff), true);
               stats.dtlbFastSliceHits++;
+              if (refilled) stats.dtlbPostRefillHits++;
+              else stats.dtlbPreRefillHits++;
               return direct.len;
             }
           }
@@ -319,6 +383,7 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
       privMem = boundInst.exports.memory ?? null;
       cachedPrivBuf = null;
       stats.inlineDtlbExported = typeof boundInst.exports.kwfex_mem1_bind_dtlb === "function";
+      stats.inlineDtlbV2Exported = typeof boundInst.exports.kwfex_mem1_bind_dtlb_v2 === "function";
     }
     return boundInst;
   }
@@ -362,20 +427,30 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
 
         const inst = ensureInst(memory);
         const ex = inst.exports;
+        const bindFnV2 = typeof ex.kwfex_mem1_bind_dtlb_v2 === "function" ? ex.kwfex_mem1_bind_dtlb_v2 : null;
         const bindFn = typeof ex.kwfex_mem1_bind_dtlb === "function" ? ex.kwfex_mem1_bind_dtlb : null;
+        const canBindV2 = Boolean(bindFnV2 && fastCtx);
+        const asidId = canBindV2 ? resolveAsid(fastCtx.tlbRBase, fastCtx.tlbWBase) : 0n;
         let bound = false;
+        let boundV2 = false;
         let rc = -1;
         stats.calls++;
         const tw0 = performance.now();
         try {
-          if (bindFn && fastCtx) {
+          if (canBindV2) {
+            bindFnV2(BigInt(fastCtx.tlbRBase), BigInt(fastCtx.tlbWBase), BigInt(fastCtx.bufLen), asidId);
+            boundV2 = true;
+            stats.inlineDtlbBoundCalls++;
+            stats.inlineDtlbV2BoundCalls++;
+          } else if (bindFn && fastCtx) {
             bindFn(BigInt(fastCtx.tlbRBase), BigInt(fastCtx.tlbWBase), BigInt(fastCtx.bufLen));
             bound = true;
             stats.inlineDtlbBoundCalls++;
           }
           rc = ex.kbt1_exec_batch_mem1(BigInt(reqVa)) | 0;
         } finally {
-          if (bound) bindFn(0n, 0n, 0n);
+          if (boundV2) bindFnV2(0n, 0n, 0n, asidId);
+          else if (bound) bindFn(0n, 0n, 0n);
         }
         const tw1 = performance.now();
         stats.wasmMs += tw1 - tw0;
@@ -418,6 +493,10 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
       const totalSlices = stats.dtlbFastSliceHits + stats.dtlbSlowFallbacks;
       return {
         ...stats,
+        dtlbTier: stats.inlineDtlbV2Exported ? "v2" : stats.inlineDtlbExported ? "v1" : "none",
+        inlineDtlbV2BoundCalls: stats.inlineDtlbV2Exported ? stats.inlineDtlbV2BoundCalls : null,
+        asidSwitches: stats.inlineDtlbV2Exported ? stats.asidSwitches : null,
+        refillBatchSize: MAX_BATCH_REFILL_PAGES,
         wasmMs: Number(stats.wasmMs.toFixed(3)),
         hostBoundaryMs: Number(stats.hostBoundaryMs.toFixed(3)),
         dtlbHitRatePct: totalSlices > 0 ? Number(((stats.dtlbFastSliceHits * 100.0) / totalSlices).toFixed(2)) : 0,
@@ -428,12 +507,14 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
       if (path) {
         const coarsePath = path.replace(/\.json$/, ".coarse.json");
         mkdirSync(dirname(coarsePath), { recursive: true });
-        writeFileSync(coarsePath, `${JSON.stringify({ label, coarse: { ...stats, wasmMs: Number(stats.wasmMs.toFixed(3)), hostBoundaryMs: Number(stats.hostBoundaryMs.toFixed(3)) } }, null, 2)}\n`);
+        writeFileSync(coarsePath, `${JSON.stringify({ label, coarse: { ...stats, dtlbTier: stats.inlineDtlbV2Exported ? "v2" : stats.inlineDtlbExported ? "v1" : "none", inlineDtlbV2BoundCalls: stats.inlineDtlbV2Exported ? stats.inlineDtlbV2BoundCalls : null, asidSwitches: stats.inlineDtlbV2Exported ? stats.asidSwitches : null, refillBatchSize: MAX_BATCH_REFILL_PAGES, wasmMs: Number(stats.wasmMs.toFixed(3)), hostBoundaryMs: Number(stats.hostBoundaryMs.toFixed(3)) } }, null, 2)}\n`);
       }
       stats.calls = 0; stats.commits = 0; stats.faultUnwinds = 0;
       stats.wasmMs = 0; stats.hostBoundaryMs = 0;
-      stats.inlineDtlbBoundCalls = 0; stats.hostPageSliceCalls = 0;
-      stats.dtlbFastSliceHits = 0; stats.dtlbSlowFallbacks = 0;
+      stats.inlineDtlbBoundCalls = 0; stats.inlineDtlbV2BoundCalls = 0; stats.asidSwitches = 0;
+      stats.hostPageSliceCalls = 0;
+      stats.dtlbFastSliceHits = 0; stats.dtlbPreRefillHits = 0; stats.dtlbPostRefillHits = 0;
+      stats.dtlbSlowFallbacks = 0; stats.batchRefillCalls = 0; stats.batchRefillPages = 0;
       stats.preflightReadCalls = 0; stats.preflightWriteCalls = 0;
       stats.copyB = 0; stats.codeFlagDirectWriteViolations = 0;
     },

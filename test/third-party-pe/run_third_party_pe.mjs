@@ -253,9 +253,9 @@ try {
         ? `ab(q=${autobatchCounters.queued},b=${autobatchCounters.batches},dibSkip=${autobatchCounters.dibsection_skipped},inel=${autobatchCounters.ineligible},err=${autobatchCounters.errors}${abExtra ? `,${abExtra}` : ""})`
         : "ab=none";
       const hostStr = coarseObj?.coarse
-        ? `kbt1(calls=${coarseObj.coarse.calls},wasmMs=${coarseObj.coarse.wasmMs},bound=${coarseObj.coarse.inlineDtlbBoundCalls},slices=${coarseObj.coarse.hostPageSliceCalls},pfR=${coarseObj.coarse.preflightReadCalls},pfW=${coarseObj.coarse.preflightWriteCalls})`
+        ? `kbt1(calls=${coarseObj.coarse.calls},wasmMs=${coarseObj.coarse.wasmMs},bound=${coarseObj.coarse.inlineDtlbBoundCalls},v2=${coarseObj.coarse.inlineDtlbV2BoundCalls ?? "n/a"},asid=${coarseObj.coarse.asidSwitches ?? "n/a"},slices=${coarseObj.coarse.hostPageSliceCalls},pre=${coarseObj.coarse.dtlbPreRefillHits ?? "n/a"},post=${coarseObj.coarse.dtlbPostRefillHits ?? "n/a"},refill=${coarseObj.coarse.batchRefillCalls ?? "n/a"}/${coarseObj.coarse.batchRefillPages ?? "n/a"},pfR=${coarseObj.coarse.preflightReadCalls},pfW=${coarseObj.coarse.preflightWriteCalls})`
         : statsObj?.inlineDtlbBoundCalls !== undefined
-          ? `llvm_il(calls=${statsObj.calls},wasmMs=${statsObj.wasmMs},bound=${statsObj.inlineDtlbBoundCalls},ilHits=${statsObj.inlineDtlbHits ?? "n/a"},slices=${statsObj.hostPageSliceCalls},pre=${statsObj.dtlbPreRefillHits},post=${statsObj.dtlbPostRefillHits},refill=${statsObj.batchRefillCalls}/${statsObj.batchRefillPages},pfR=${statsObj.preflightReadCalls},pfW=${statsObj.preflightWriteCalls})`
+          ? `llvm_il(calls=${statsObj.calls},wasmMs=${statsObj.wasmMs},bound=${statsObj.inlineDtlbBoundCalls},v2=${statsObj.inlineDtlbV2BoundCalls ?? "n/a"},asid=${statsObj.asidSwitches ?? "n/a"},ilHits=${statsObj.inlineDtlbHits ?? "n/a"},slices=${statsObj.hostPageSliceCalls},pre=${statsObj.dtlbPreRefillHits},post=${statsObj.dtlbPostRefillHits},refill=${statsObj.batchRefillCalls}/${statsObj.batchRefillPages},pfR=${statsObj.preflightReadCalls},pfW=${statsObj.preflightWriteCalls})`
           : statsObj?.stats
             ? `m1(calls=${statsObj.stats.calls ?? 0},wasmMs=${statsObj.stats.wasmMs ?? 0},fast=${statsObj.stats.dtlbFastSliceHits ?? 0})`
             : "host=none";

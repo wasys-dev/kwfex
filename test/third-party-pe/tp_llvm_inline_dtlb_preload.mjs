@@ -90,9 +90,12 @@ const stats = {
   totalDispatchMs: 0,
   wasmMs: 0,
   inlineDtlbExported: false,
+  inlineDtlbV2Exported: false,
   inlineDtlbStatsExported: false,
   inlineDtlbBoundCalls: 0,
+  inlineDtlbV2BoundCalls: 0,
   inlineDtlbFallbackCalls: 0,
+  asidSwitches: 0,
   inlineDtlbHits: 0,
   inlineDtlbCoalescedPages: 0,
   inlineDtlbMisses: 0,
@@ -319,8 +322,26 @@ function ensureInst(memory) {
   boundMemory = memory;
   cachedPrivBuf = null;
   stats.inlineDtlbExported = typeof instRef.exports.kwfex_mem1_bind_dtlb === "function";
+  stats.inlineDtlbV2Exported = typeof instRef.exports.kwfex_mem1_bind_dtlb_v2 === "function";
   stats.inlineDtlbStatsExported = typeof instRef.exports.kwfex_mem1_dtlb_get_stats === "function";
   return instRef;
+}
+
+const asidByBases = new Map();
+let nextAsid = 1n;
+let lastAsid = 0n;
+function resolveAsid(rBase, wBase) {
+  const key = `${rBase}:${wBase}`;
+  let id = asidByBases.get(key);
+  if (id === undefined) {
+    id = nextAsid++;
+    asidByBases.set(key, id);
+  }
+  if (lastAsid !== 0n && lastAsid !== id) {
+    stats.asidSwitches++;
+  }
+  lastAsid = id;
+  return id;
 }
 
 function getFastCtx(kernel, memory, cpu) {
@@ -366,13 +387,20 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   cachedPrivU8.set(cachedGuestU8.subarray(stageOff, stageOff + 192), REQ_OFF);
   cachedPrivDv.setInt32(STATUS_OFF, 0x7fffffff, true);
 
+  const bindFnV2 = typeof ex.kwfex_mem1_bind_dtlb_v2 === "function" ? ex.kwfex_mem1_bind_dtlb_v2 : null;
   const bindFn = typeof ex.kwfex_mem1_bind_dtlb === "function" ? ex.kwfex_mem1_bind_dtlb : null;
-  const canBind = Boolean(bindFn && ctx);
+  const canBindV2 = Boolean(bindFnV2 && ctx);
+  const canBind = Boolean((bindFnV2 || bindFn) && ctx);
+  const asidId = canBindV2 ? resolveAsid(ctx.tlbRBase, ctx.tlbWBase) : 0n;
   active = { kernel, cpu, ctx };
   const tw0 = performance.now();
   let ret;
   try {
-    if (canBind) {
+    if (canBindV2) {
+      bindFnV2(BigInt(ctx.tlbRBase), BigInt(ctx.tlbWBase), BigInt(ctx.bufLen), asidId);
+      stats.inlineDtlbBoundCalls++;
+      stats.inlineDtlbV2BoundCalls++;
+    } else if (canBind) {
       bindFn(BigInt(ctx.tlbRBase), BigInt(ctx.tlbWBase), BigInt(ctx.bufLen));
       stats.inlineDtlbBoundCalls++;
     } else {
@@ -380,7 +408,9 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     }
     ret = ex.kwfex_mem1_dispatch_v1(BigInt(REQ_OFF), BigInt(STATUS_OFF)) | 0;
   } finally {
-    if (canBind) {
+    if (canBindV2) {
+      bindFnV2(0n, 0n, 0n, asidId);
+    } else if (canBind) {
       bindFn(0n, 0n, 0n);
     }
     active = null;
@@ -422,9 +452,13 @@ function buildReport(label) {
     totalDispatchMs: Number(stats.totalDispatchMs.toFixed(4)),
     wasmMs: Number(stats.wasmMs.toFixed(4)),
     inlineDtlbExported: stats.inlineDtlbExported,
+    inlineDtlbV2Exported: stats.inlineDtlbV2Exported,
+    dtlbTier: stats.inlineDtlbV2Exported ? "v2" : stats.inlineDtlbExported ? "v1" : "none",
     inlineDtlbStatsExported: stats.inlineDtlbStatsExported,
     inlineDtlbBoundCalls: stats.inlineDtlbBoundCalls,
+    inlineDtlbV2BoundCalls: stats.inlineDtlbV2Exported ? stats.inlineDtlbV2BoundCalls : null,
     inlineDtlbFallbackCalls: stats.inlineDtlbFallbackCalls,
+    asidSwitches: stats.inlineDtlbV2Exported ? stats.asidSwitches : null,
     inlineDtlbHits: stats.inlineDtlbStatsExported ? stats.inlineDtlbHits : null,
     inlineDtlbCoalescedPages: stats.inlineDtlbStatsExported ? stats.inlineDtlbCoalescedPages : null,
     inlineDtlbMisses: stats.inlineDtlbStatsExported ? stats.inlineDtlbMisses : null,
@@ -469,7 +503,9 @@ globalThis.__kwfexFastmemHost = {
     stats.totalDispatchMs = 0;
     stats.wasmMs = 0;
     stats.inlineDtlbBoundCalls = 0;
+    stats.inlineDtlbV2BoundCalls = 0;
     stats.inlineDtlbFallbackCalls = 0;
+    stats.asidSwitches = 0;
     stats.inlineDtlbHits = 0;
     stats.inlineDtlbCoalescedPages = 0;
     stats.inlineDtlbMisses = 0;
