@@ -3146,6 +3146,68 @@ if (kbtMem1WasmPath) {
     const s64MinTrial = Math.min(...spr64ScS, ...spr64SmS);
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     console.log(`PASS [KBT1_MEM1_SPRITE64_SIMD2X] ops=transparent_blt+blend_src_alpha sprites=64x${SPR64_ITERS} warm=0r/0w/0pf sha=${spr64SimdSha.slice(0, 12)} scalar_ms=${s64ScM.toFixed(3)}[${Math.min(...spr64ScS).toFixed(3)}..${Math.max(...spr64ScS).toFixed(3)}] simd2x_ms=${s64SmM.toFixed(3)}[${Math.min(...spr64SmS).toFixed(3)}..${Math.max(...spr64SmS).toFixed(3)}] minTrialMs=${s64MinTrial.toFixed(3)} simd_vs_scalar=${(s64ScM / Math.max(0.001, s64SmM)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+    /* Nuklear tiny-batch benchmark: 2000 calls x 2 cmds/batch (64x20 SOLID_RECT + BLIT_OPAQUE)
+     * on stride=2048 scattered 4K PFNs (0r/0w/0pfR/0pfW, atomic CODE_FLAG -6 zero mutation). */
+    const nkCmds = Buffer.alloc(2 * 64);
+    nkCmds.writeUInt32LE(1, 0); /* SOLID_RECT */
+    nkCmds.writeInt32LE(16, 8); nkCmds.writeInt32LE(16, 12);
+    nkCmds.writeUInt32LE(64, 16); nkCmds.writeUInt32LE(20, 20);
+    nkCmds.writeUInt32LE(0xff336699, 24);
+    nkCmds.writeUInt32LE(2, 64 + 0); /* BLIT_OPAQUE */
+    nkCmds.writeInt32LE(96, 64 + 8); nkCmds.writeInt32LE(24, 64 + 12);
+    nkCmds.writeUInt32LE(64, 64 + 16); nkCmds.writeUInt32LE(20, 64 + 20);
+    nkCmds.writeUInt32LE(0, 64 + 28); /* src_fmt=BGRA @28 */
+    nkCmds.writeBigUInt64LE(SCAT_SPR, 64 + 32);
+    nkCmds.writeUInt32LE(SCAT_SPR_STRIDE, 64 + 40);
+    nkCmds.writeUInt32LE(SCAT_SPR_W, 64 + 56); nkCmds.writeUInt32LE(SCAT_SPR_H, 64 + 60);
+    const nkReq = Buffer.from(buildKbtReq(2, SCAT_CMDS));
+    nkReq.writeBigUInt64LE(SCAT_DST, 24);
+    scatHost.writeBytes(SCAT_CMDS, nkCmds);
+    scatHost.writeBytes(SCAT_REQ, nkReq);
+    scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1_scalar(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "KBT1_MEM1 nuklear tiny-batch scalar 0/0/0/0 ok");
+    const nkScSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "KBT1_MEM1 nuklear tiny-batch simd 0/0/0/0 ok");
+    const nkSmSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+    ok(nkSmSha === nkScSha, "KBT1_MEM1 nuklear tiny-batch SHA-256 exact");
+    /* CODE_FLAG on untouched midScatPage still fails closed with -6 and 0 mutation! */
+    writeDtlbEntry(tlbWBase, midScatPage, midVpn | DTLB_CODE_FLAG, midOff);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -6 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0 &&
+       Buffer.from(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)).equals(kbtOracleFrame),
+      "KBT1_MEM1 nuklear tiny-batch CODE_FLAG -6 zero mutation");
+    writeDtlbEntry(tlbWBase, midScatPage, midVpn, midOff);
+
+    const NK_CALLS = 2000;
+    const nkJsS = [], nkDtS = [];
+    for (let r = 0; r < 5; r++) {
+      scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+      const t0 = performance.now();
+      for (let k = 0; k < NK_CALLS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      nkJsS.push(performance.now() - t0);
+      scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+      const t1 = performance.now();
+      for (let k = 0; k < NK_CALLS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      nkDtS.push(performance.now() - t1);
+    }
+    const nkJsM = median(nkJsS), nkDtM = median(nkDtS);
+    const nkMinTrial = Math.min(...nkJsS, ...nkDtS);
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    console.log(`PASS [KBT1_MEM1_NUKLEAR_TINY2] calls=${NK_CALLS}x2cmds warm=0r/0w/0pf code_flag=-6 sha=${nkSmSha.slice(0, 12)} js_hosted_ms=${nkJsM.toFixed(3)}[${Math.min(...nkJsS).toFixed(3)}..${Math.max(...nkJsS).toFixed(3)}] inline_dtlb_ms=${nkDtM.toFixed(3)}[${Math.min(...nkDtS).toFixed(3)}..${Math.max(...nkDtS).toFixed(3)}] minTrialMs=${nkMinTrial.toFixed(3)} dtlb_vs_js=${(nkJsM / Math.max(0.001, nkDtM)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
   /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:
