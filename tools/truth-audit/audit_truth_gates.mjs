@@ -776,6 +776,7 @@ function main() {
   const args = process.argv.slice(2);
   let strictTimerFloor = false;
   let scanSrc = null;
+  let scanSrcWarnOnly = false;
   const files = [];
 
   for (let i = 0; i < args.length; i++) {
@@ -783,8 +784,10 @@ function main() {
       strictTimerFloor = true;
     } else if (args[i] === "--scan-src") {
       scanSrc = args[++i];
+    } else if (args[i] === "--scan-src-warn") {
+      scanSrcWarnOnly = true;
     } else if (args[i] === "--help" || args[i] === "-h") {
-      console.log("Usage: node audit_truth_gates.mjs [--strict-timer-floor] [--scan-src <dir>] <report.json>...");
+      console.log("Usage: node audit_truth_gates.mjs [--strict-timer-floor] [--scan-src <dir>] [--scan-src-warn] <report.json>...");
       process.exit(0);
     } else {
       files.push(args[i]);
@@ -805,9 +808,10 @@ function main() {
 
   if (scanSrc) {
     const findings = auditSourceTree(resolve(scanSrc));
-    console.log(`TRUTH_SRC_SCAN ${findings.length === 0 ? "PASS" : "FAIL"} dir=${scanSrc} findings=${findings.length}`);
-    for (const fn of findings) console.log(`  FAIL [${fn.code}] ${fn.file}: ${fn.message}`);
-    if (findings.length > 0) failed = true;
+    const status = findings.length === 0 ? "PASS" : (scanSrcWarnOnly ? "WARN" : "FAIL");
+    console.log(`TRUTH_SRC_SCAN ${status} dir=${scanSrc} findings=${findings.length}`);
+    for (const fn of findings) console.log(`  ${scanSrcWarnOnly ? "WARN" : "FAIL"} [${fn.code}] ${fn.file}: ${fn.message}`);
+    if (findings.length > 0 && !scanSrcWarnOnly) failed = true;
   }
 
   process.exit(failed ? 1 : 0);
