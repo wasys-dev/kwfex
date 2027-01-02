@@ -3134,19 +3134,21 @@ if (kbtMem1WasmPath) {
        scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
       "KBT1_MEM1 burst256 64x64 inline DTLB 0/0/0/0 ok");
     const b256Js = [], b256Dt = [];
+    const B256_ITERS = 16;
     for (let r = 0; r < 5; r++) {
       scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
       const t0 = performance.now();
-      for (let k = 0; k < 4; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      for (let k = 0; k < B256_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
       b256Js.push(performance.now() - t0);
       scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
       const t1 = performance.now();
-      for (let k = 0; k < 4; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      for (let k = 0; k < B256_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
       b256Dt.push(performance.now() - t1);
     }
     const bJm = median(b256Js), bDm = median(b256Dt);
+    const bMinTrial = Math.min(...b256Js, ...b256Dt);
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
-    console.log(`PASS [KBT1_MEM1_BURST256_64X64] rects=256x4 stretch_clip=2(0r/0w/0pf) js_hosted_ms=${bJm.toFixed(3)}[${Math.min(...b256Js).toFixed(3)}..${Math.max(...b256Js).toFixed(3)}] inline_dtlb_ms=${bDm.toFixed(3)}[${Math.min(...b256Dt).toFixed(3)}..${Math.max(...b256Dt).toFixed(3)}] dtlb_vs_js=${(bJm / Math.max(0.001, bDm)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+    console.log(`PASS [KBT1_MEM1_BURST256_64X64] rects=256x${B256_ITERS} stretch_clip=2(0r/0w/0pf) js_hosted_ms=${bJm.toFixed(3)}[${Math.min(...b256Js).toFixed(3)}..${Math.max(...b256Js).toFixed(3)}] inline_dtlb_ms=${bDm.toFixed(3)}[${Math.min(...b256Dt).toFixed(3)}..${Math.max(...b256Dt).toFixed(3)}] minTrialMs=${bMinTrial.toFixed(3)} dtlb_vs_js=${(bJm / Math.max(0.001, bDm)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
 
     /* 64-sprite game2d burst: 2x unrolled v128 TRANSPARENT_BLT (op=8) + BLEND_SRC_ALPHA (op=9)
      * mixing BGRA->BGRA, RGBA->BGRA, ca=255, and ca=192 on scattered 4K PFNs (0r/0w/0pfR/0pfW). */
@@ -3701,6 +3703,47 @@ if (kbtMem1WasmPath) {
       "KBT1_MEM1 PAT_BLT UNMAPPED -1 zero mutation");
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     console.log(`PASS [KBT1_MEM1_PAT_BLT] ops=tile8x8+mono_hatch+patinvert+dstinvert warm=0r/0w/0pf code_flag=-6 cow_ro=-5 unmapped=-1 sha=${patSmSha.slice(0, 12)} parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+    /* Stage Q: Core inline-DTLB v2 adoption (ASID tracking + zero same-ASID churn + 64-page incremental coalesce) */
+    const sw0 = scatApi.kbt1_mem1_asid_switches();
+    const ep0 = scatApi.kbt1_mem1_dirty_epoch();
+    scatApi.kwfex_mem1_bind_dtlb_v2(tlbRBase, tlbWBase, memBytes, 1n);
+    const sw1 = scatApi.kbt1_mem1_asid_switches();
+    const ep1 = scatApi.kbt1_mem1_dirty_epoch();
+    ok(sw1 === sw0 + 1 && ep1 === ep0 + 1, "KBT1_MEM1 DTLB v2 initial ASID=1 switch bumps epoch");
+    scatApi.kwfex_mem1_bind_dtlb_v2(tlbRBase, tlbWBase, memBytes, 1n);
+    ok(scatApi.kbt1_mem1_asid_switches() === sw1 && scatApi.kbt1_mem1_dirty_epoch() === ep1,
+      "KBT1_MEM1 DTLB v2 same-ASID rebind zero churn");
+    scatHost.writeBytes(SCAT_CMDS, patCmds);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "KBT1_MEM1 DTLB v2 ASID=1 warm 0/0/0/0 ok");
+    for (let asid = 2n; asid <= 4n; asid++) {
+      scatApi.kwfex_mem1_bind_dtlb_v2(tlbRBase, tlbWBase, memBytes, asid);
+    }
+    ok(scatApi.kbt1_mem1_asid_switches() === sw1 + 3 && scatApi.kbt1_mem1_dirty_epoch() === ep1 + 3,
+      "KBT1_MEM1 DTLB v2 ASID 2..4 tracked");
+    scatApi.kwfex_mem1_bind_dtlb_v2(tlbRBase, tlbWBase, memBytes, 4n);
+    ok(scatApi.kbt1_mem1_asid_switches() === sw1 + 3 && scatApi.kbt1_mem1_dirty_epoch() === ep1 + 3,
+      "KBT1_MEM1 DTLB v2 ASID=4 same-ASID zero churn");
+    /* Cross-ASID mprotect(PROT_EXEC) CODE_FLAG -6 + fork() COW -5 zero mutation */
+    writeDtlbEntry(tlbWBase, midScatPage, midVpn | DTLB_CODE_FLAG, midOff);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -6 &&
+       sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === patInitSha,
+      "KBT1_MEM1 DTLB v2 cross-ASID CODE_FLAG -6 zero mutation");
+    writeDtlbEntry(tlbWBase, midScatPage, midVpn, midOff);
+    scatApi.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 4n);
+    scatHost.roPages.add(midScatPage);
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -5 &&
+       sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === patInitSha,
+      "KBT1_MEM1 DTLB v2 cross-ASID COW_RO -5 zero mutation");
+    scatHost.roPages.delete(midScatPage);
+    scatApi.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n);
+    console.log("PASS [KBT1_MEM1_DTLB_V2_ASID_64P] asid=1..4 same_asid_churn=0 coalesce_max=64p(256KiB) warm=0r/0w/0pf code_flag=-6 cow_ro=-5 stale=0 mode=v8_mock_tlb_only liveLinuxIntegration=false");
   }
 
   /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:

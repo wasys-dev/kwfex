@@ -187,7 +187,7 @@ static uint32_t g_dst_epoch = 0u;
 static slice_win_t g_dst_mru[2];
 static slice_win_t g_dst_win[KAD1_DST_WIN_SLOTS];
 static uint64_t g_dst_base_va = 0u;
-static kwfex_inline_dtlb_state g_dtlb = { 0u, 0u, 0u, 0u, 0u, 0u };
+static kwfex_inline_dtlb_state g_dtlb = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
 
 extern "C" void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes) {
   kwfex_dtlb_bind(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes);

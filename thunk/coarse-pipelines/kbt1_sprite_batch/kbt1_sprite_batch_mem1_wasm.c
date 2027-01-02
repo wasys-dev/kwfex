@@ -38,7 +38,7 @@
 #define KWFEX_CF_ST_BAD_ARG    8
 
 #define KBT1_MEM1_SPLIT_SLICE (-99)
-#define KBT1_MAX_SLICE_BYTES  65536u
+#define KBT1_MAX_SLICE_BYTES  262144u /* 64 contiguous 4 KiB pages (Stage Q) */
 #define KBT1_DST_WIN_SLOTS    1024u /* 4 MiB (= KBT1_MAX_DIB_BYTES) zero-conflict VPN map */
 #define KBT1_ATLAS_WIN_SLOTS  1024u /* 4 MiB zero-conflict VPN map for scattered 4 KiB PFNs */
 #define KBT1_PF_TAB_SLOTS     2048u /* Reduces SplitMix collisions across 160+ scattered 4K pages */
@@ -132,6 +132,18 @@ static struct kwfex_inline_dtlb_state g_dtlb;
 void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes) {
   kwfex_dtlb_bind(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes);
 }
+
+void kwfex_mem1_bind_dtlb_v2(
+    uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes, uint64_t asid_id) {
+  kwfex_dtlb_bind_v2(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes, asid_id);
+}
+
+void kwfex_mem1_bind_gen_v2(uint64_t gen_off, uint64_t guest_mem_bytes, uint64_t asid_id) {
+  kwfex_dtlb_bind_gen_v2(&g_dtlb, gen_off, guest_mem_bytes, asid_id);
+}
+
+uint32_t kbt1_mem1_asid_switches(void) { return g_dtlb.asid_switches; }
+uint32_t kbt1_mem1_dirty_epoch(void) { return g_dtlb.dirty_epoch; }
 
 void kwfex_mem1_bind_gen(uint64_t gen_off, uint64_t guest_mem_bytes) {
   kwfex_dtlb_bind_gen(&g_dtlb, gen_off, guest_mem_bytes);

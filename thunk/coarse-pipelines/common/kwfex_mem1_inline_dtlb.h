@@ -26,8 +26,9 @@
 #define KWFEX_C2_DTLB_MASK        16383ull
 #define KWFEX_C2_DTLB_TABLE_BYTES (KWFEX_C2_DTLB_ENTRIES * 16ull)
 #define KWFEX_C2_DTLB_CODE_FLAG   (1ull << 63u)
-#define KWFEX_C2_DTLB_MAX_SLICE   65536u
-#define KWFEX_C2_DTLB_ST_CODE     (-6)
+#define KWFEX_C2_DTLB_MAX_COALESCE_PAGES 64u
+#define KWFEX_C2_DTLB_MAX_SLICE          (KWFEX_C2_DTLB_MAX_COALESCE_PAGES * 4096u)
+#define KWFEX_C2_DTLB_ST_CODE            (-6)
 
 struct kwfex_inline_dtlb_state {
   uint64_t tlb_r_base;
@@ -36,6 +37,10 @@ struct kwfex_inline_dtlb_state {
   uint64_t gen_off;
   uint64_t last_gen;
   uint32_t gen_reloads;
+  /* Append-only Stage Q fields (matches #126 kwfex_mem1_dtlb_core_v2.h): */
+  uint64_t asid_id;
+  uint32_t asid_switches;
+  uint32_t dirty_epoch;
 };
 
 #ifdef __cplusplus
@@ -90,6 +95,40 @@ static inline void kwfex_dtlb_bind_gen(
   }
 }
 
+/* Append-only v2 bind with ASID tracking: bumps asid_switches & dirty_epoch
+ * ONLY when asid_id changes (zero churn on steady-state same-ASID calls). */
+static inline void kwfex_dtlb_bind_v2(
+    struct kwfex_inline_dtlb_state *st,
+    uint64_t tlb_r_base,
+    uint64_t tlb_w_base,
+    uint64_t guest_mem_bytes,
+    uint64_t asid_id) {
+  kwfex_dtlb_bind(st, tlb_r_base, tlb_w_base, guest_mem_bytes);
+  if (asid_id != st->asid_id) {
+    st->asid_id = asid_id;
+    st->asid_switches++;
+    st->dirty_epoch++;
+  }
+}
+
+/* Append-only v2 gen bind with ASID awareness (zero churn if unchanged). */
+static inline void kwfex_dtlb_bind_gen_v2(
+    struct kwfex_inline_dtlb_state *st,
+    uint64_t gen_off,
+    uint64_t guest_mem_bytes,
+    uint64_t asid_id) {
+  const uint64_t prev_gen = st->last_gen;
+  const uint64_t prev_off = st->gen_off;
+  kwfex_dtlb_bind_gen(st, gen_off, guest_mem_bytes);
+  if (asid_id != st->asid_id) {
+    st->asid_id = asid_id;
+    st->asid_switches++;
+    st->dirty_epoch++;
+  } else if (st->gen_off != prev_off || st->last_gen != prev_gen) {
+    st->dirty_epoch++;
+  }
+}
+
 /* Returns 1 if host bumped the generation word since last observation. */
 static inline int kwfex_dtlb_check_gen(struct kwfex_inline_dtlb_state *st) {
   if (st->gen_off == 0u) return 0;
@@ -97,6 +136,7 @@ static inline int kwfex_dtlb_check_gen(struct kwfex_inline_dtlb_state *st) {
   if (cur != st->last_gen) {
     st->last_gen = cur;
     st->gen_reloads++;
+    st->dirty_epoch++;
     return 1;
   }
   return 0;
@@ -134,9 +174,9 @@ static inline int32_t kwfex_dtlb_lookup_page(
   return 1;
 }
 
-/* Resolves and coalesces contiguous DTLB-backed physical pages up to
- * min(max_bytes, 64 KiB). Returns >0 (byte count), -6 (CODE_FLAG write),
- * or 0 (miss -> fall back to host page_slice_*_span). */
+/* Resolves and coalesces up to 64 contiguous DTLB-backed physical pages
+ * (256 KiB) using incremental slot_idx = (slot_idx + 1) & MASK (zero per-page
+ * shift/mask re-hash). Returns >0 (byte count), -6 (CODE_FLAG write), or 0. */
 static inline int32_t kwfex_dtlb_resolve_slice(
     const struct kwfex_inline_dtlb_state *st,
     uint64_t va,
@@ -146,6 +186,9 @@ static inline int32_t kwfex_dtlb_resolve_slice(
   if (max_bytes <= 0) return 0;
   const uint32_t n_max = (uint32_t)max_bytes > KWFEX_C2_DTLB_MAX_SLICE
       ? KWFEX_C2_DTLB_MAX_SLICE : (uint32_t)max_bytes;
+  const uint64_t tlb_base = is_write ? st->tlb_w_base : st->tlb_r_base;
+  const uint64_t mem_lim = st->guest_mem_bytes;
+  if (tlb_base == 0u || mem_lim < 4096ull) return 0;
   const uint64_t page_base0 = va & ~4095ull;
   const uint32_t page_off0 = (uint32_t)(va & 4095ull);
   uint64_t host_page0 = 0u;
@@ -156,21 +199,29 @@ static inline int32_t kwfex_dtlb_resolve_slice(
   uint32_t total = 4096u - page_off0;
   if (total >= n_max) return (int32_t)n_max;
 
-  uint64_t next_va = page_base0 + 4096ull;
+  const uint64_t vpn0 = page_base0 >> 12u;
+  uint64_t next_vpn = vpn0 + 1ull;
+  uint64_t slot_idx = (vpn0 + 1ull) & KWFEX_C2_DTLB_MASK;
   uint64_t expected_host = host_page0 + 4096ull;
-  while (total < n_max && next_va != 0u) {
-    uint64_t next_host = 0u;
-    const int32_t rc = kwfex_dtlb_lookup_page(st, next_va, is_write, &next_host);
-    if (rc != 1 || next_host != expected_host) break;
+  uint32_t pages = 1u;
+  while (total < n_max && pages < KWFEX_C2_DTLB_MAX_COALESCE_PAGES && next_vpn != 0u) {
+    const uint64_t entry_off = tlb_base + (slot_idx << 4u);
+    if (entry_off < tlb_base || entry_off > mem_lim || mem_lim - entry_off < 16ull) break;
+    const uint64_t tag = m1_load_u64(entry_off);
+    if (tag != next_vpn) break;
+    const uint64_t next_host = (next_vpn << 12u) + m1_load_u64(entry_off + 8u);
+    if (next_host != expected_host || next_host > mem_lim || mem_lim - next_host < 4096ull) break;
     const uint32_t rem = n_max - total;
     total += (rem < 4096u) ? rem : 4096u;
-    next_va += 4096ull;
+    next_vpn++;
+    slot_idx = (slot_idx + 1ull) & KWFEX_C2_DTLB_MASK;
     expected_host += 4096ull;
+    pages++;
   }
   return (int32_t)total;
 }
 
-/* Preflights [va, va+len) entirely in mem0 DTLB when all pages are warm.
+/* Preflights [va, va+len) entirely in mem0 DTLB using incremental slot stepping.
  * Returns:  1 = ALL pages authorized (0 JS host calls!)
  *          -6 = write hits CODE_FLAG page (fail closed immediately!)
  *           0 = unbound / overflow / any miss (fall back to host preflight). */
@@ -180,25 +231,31 @@ static inline int32_t kwfex_dtlb_preflight_span(
     uint64_t len,
     int is_write) {
   const uint64_t tlb_base = is_write ? st->tlb_w_base : st->tlb_r_base;
-  if (tlb_base == 0u) return 0;
+  const uint64_t mem_lim = st->guest_mem_bytes;
+  if (tlb_base == 0u || mem_lim < 4096ull) return 0;
   if (len == 0u) return 1;
   const uint64_t end = va + len;
   if (end < va) return 0;
-  const uint64_t p0 = va & ~4095ull;
-  const uint64_t p_last = (end - 1ull) & ~4095ull;
-  uint64_t hp = 0u;
-  for (uint64_t p = p0; ; p += 4096ull) {
-    const int32_t rc = kwfex_dtlb_lookup_page(st, p, is_write, &hp);
-    if (rc != 1) return rc; /* -6 or 0 */
-    if (p == p_last) break;
+  uint64_t vpn = va >> 12u;
+  const uint64_t vpn_last = (end - 1ull) >> 12u;
+  uint64_t slot_idx = vpn & KWFEX_C2_DTLB_MASK;
+  for (;;) {
+    const uint64_t entry_off = tlb_base + (slot_idx << 4u);
+    if (entry_off < tlb_base || entry_off > mem_lim || mem_lim - entry_off < 16ull) return 0;
+    const uint64_t tag = m1_load_u64(entry_off);
+    if (is_write && tag == (vpn | KWFEX_C2_DTLB_CODE_FLAG)) return KWFEX_C2_DTLB_ST_CODE;
+    if (tag != vpn) return 0;
+    const uint64_t host_page = (vpn << 12u) + m1_load_u64(entry_off + 8u);
+    if (host_page > mem_lim || mem_lim - host_page < 4096ull) return 0;
+    if (vpn == vpn_last) break;
+    vpn++;
+    slot_idx = (slot_idx + 1ull) & KWFEX_C2_DTLB_MASK;
   }
   return 1;
 }
 
-/* Checks BOTH read & write C2 DTLB tables in a single pass per 4 KiB page.
- * Returns:  1 = ALL pages R+W authorized (0 JS host calls!)
- *          -6 = write hits CODE_FLAG page (fail closed immediately!)
- *           0 = unbound / overflow / any miss (fall back to host preflight). */
+/* Checks BOTH read & write C2 DTLB tables in a single pass per 4 KiB page
+ * using incremental slot_idx stepping (zero per-page shift/mask re-hash). */
 static inline int32_t kwfex_dtlb_preflight_rw_span(
     const struct kwfex_inline_dtlb_state *st,
     uint64_t va,
@@ -207,14 +264,14 @@ static inline int32_t kwfex_dtlb_preflight_rw_span(
   if (len == 0u) return 1;
   const uint64_t end = va + len;
   if (end < va) return 0;
-  const uint64_t p0 = va & ~4095ull;
-  const uint64_t p_last = (end - 1ull) & ~4095ull;
+  uint64_t vpn = va >> 12u;
+  const uint64_t vpn_last = (end - 1ull) >> 12u;
+  uint64_t slot_idx = vpn & KWFEX_C2_DTLB_MASK;
   const uint64_t r_base = st->tlb_r_base;
   const uint64_t w_base = st->tlb_w_base;
   const uint64_t mem_lim = st->guest_mem_bytes;
-  for (uint64_t p = p0; ; p += 4096ull) {
-    const uint64_t vpn = p >> 12u;
-    const uint64_t slot_off = (vpn & KWFEX_C2_DTLB_MASK) << 4u;
+  for (;;) {
+    const uint64_t slot_off = slot_idx << 4u;
     const uint64_t r_ent = r_base + slot_off;
     const uint64_t w_ent = w_base + slot_off;
     const uint64_t w_tag = m1_load_u64(w_ent);
@@ -222,13 +279,16 @@ static inline int32_t kwfex_dtlb_preflight_rw_span(
     if (w_tag != vpn) return 0;
     const uint64_t r_tag = m1_load_u64(r_ent);
     if (r_tag != vpn) return 0;
+    const uint64_t p = vpn << 12u;
     const uint64_t w_hp = p + m1_load_u64(w_ent + 8u);
     const uint64_t r_hp = p + m1_load_u64(r_ent + 8u);
     if (w_hp > mem_lim || mem_lim - w_hp < 4096ull ||
         r_hp > mem_lim || mem_lim - r_hp < 4096ull) {
       return 0;
     }
-    if (p == p_last) break;
+    if (vpn == vpn_last) break;
+    vpn++;
+    slot_idx = (slot_idx + 1ull) & KWFEX_C2_DTLB_MASK;
   }
   return 1;
 }
