@@ -459,6 +459,9 @@ jobs:
           TP5_PE="$(find inputs/third-party-pe -name 'tp5_microui_gdi.exe' | head -n 1 || true)"
           TP5_FLAG=()
           if [ -n "$TP5_PE" ]; then TP5_FLAG=(--tp5-pe "$PWD/$TP5_PE"); fi
+          TP6_PE="$(find inputs/third-party-pe -name 'tp6_stb_truetype_gdi.exe' | head -n 1 || true)"
+          TP6_FLAG=()
+          if [ -n "$TP6_PE" ]; then TP6_FLAG=(--tp6-pe "$PWD/$TP6_PE"); fi
           KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_mem1_w64.wasm' | head -n 1)"
           KAD1_WASM="$(find inputs/coarse-pipelines -name 'kad1_asset_decode_mem1_w64.wasm' | head -n 1)"
           KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_mem1_w64.wasm' | head -n 1)"
@@ -493,6 +496,7 @@ jobs:
             --tp3-pe "$PWD/$TP3_PE" \
             --tp4-pe "$PWD/$TP4_PE" \
             "${TP5_FLAG[@]}" \
+            "${TP6_FLAG[@]}" \
             --probe-font "$PROBE_FONT" \
             --trials 3
 
@@ -517,6 +521,7 @@ jobs:
             --tp3-pe "$PWD/$TP3_PE" \
             --tp4-pe "$PWD/$TP4_PE" \
             "${TP5_FLAG[@]}" \
+            "${TP6_FLAG[@]}" \
             --probe-font "$PROBE_FONT" \
             --overlay-win32u "$PWD/inputs/proton11-win32u/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
@@ -541,6 +546,7 @@ jobs:
             --tp3-pe "$PWD/$TP3_PE" \
             --tp4-pe "$PWD/$TP4_PE" \
             "${TP5_FLAG[@]}" \
+            "${TP6_FLAG[@]}" \
             --probe-font "$PROBE_FONT" \
             --overlay-win32u "$PWD/inputs/proton11-win32u/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
@@ -563,6 +569,7 @@ jobs:
             --tp3-pe "$PWD/$TP3_PE" \
             --tp4-pe "$PWD/$TP4_PE" \
             "${TP5_FLAG[@]}" \
+            "${TP6_FLAG[@]}" \
             --probe-font "$PROBE_FONT" \
             --overlay-win32u "$PWD/inputs/proton11-win32u/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \

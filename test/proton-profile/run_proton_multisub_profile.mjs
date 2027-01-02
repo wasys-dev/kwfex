@@ -43,6 +43,7 @@ const tp2Pe = opt("--tp2-pe") ? resolve(opt("--tp2-pe")) : null;
 const tp3Pe = opt("--tp3-pe") ? resolve(opt("--tp3-pe")) : null;
 const tp4Pe = opt("--tp4-pe") ? resolve(opt("--tp4-pe")) : null;
 const tp5Pe = opt("--tp5-pe") ? resolve(opt("--tp5-pe")) : null;
+const tp6Pe = opt("--tp6-pe") ? resolve(opt("--tp6-pe")) : null;
 const kbt1CowProbe = opt("--kbt1-cow-probe") ? resolve(opt("--kbt1-cow-probe")) : null;
 const kad1CowProbe = opt("--kad1-cow-probe") ? resolve(opt("--kad1-cow-probe")) : null;
 const ktx1LiveProbe = opt("--ktx1-live-probe") ? resolve(opt("--ktx1-live-probe")) : null;
@@ -144,6 +145,7 @@ if (tp2Pe) cpAsset(tp2Pe, "tp2_nuklear_gdi.exe");
 if (tp3Pe) cpAsset(tp3Pe, "tp3_miniz_stb_gdi.exe");
 if (tp4Pe) cpAsset(tp4Pe, "tp4_nanosvg_gdi.exe");
 if (tp5Pe) cpAsset(tp5Pe, "tp5_microui_gdi.exe");
+if (tp6Pe) cpAsset(tp6Pe, "tp6_stb_truetype_gdi.exe");
 if (kbt1CowProbe) cpAsset(kbt1CowProbe, "kbt1_mem1_cow_probe");
 if (kad1CowProbe) cpAsset(kad1CowProbe, "kad1_mem1_cow_probe");
 if (ktx1LiveProbe) cpAsset(ktx1LiveProbe, "ktx1_live_probe");
@@ -326,6 +328,9 @@ try {
   }
   if (tp5Pe) {
     jobs.push({ key: "tp5_microui_gdi", exe: "tp5_microui_gdi.exe", extraArgs: [], initMarker: "TP5_MICROUI_INIT_ONLY=PASS", resPrefix: "TP_PE_RESULT ", peProvenance: "third_party_upstream_pe" });
+  }
+  if (tp6Pe) {
+    jobs.push({ key: "tp6_stb_truetype_gdi", exe: "tp6_stb_truetype_gdi.exe", extraArgs: probeFont ? ["--font", "Z:/mnt/app/probe_font.ttf"] : [], initMarker: "TP6_STBTT_INIT_ONLY=PASS", resPrefix: "TP_PE_RESULT ", peProvenance: "third_party_upstream_pe" });
   }
 
   const prefixPrep = await runCmd([

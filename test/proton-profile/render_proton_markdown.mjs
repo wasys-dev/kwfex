@@ -92,11 +92,11 @@ if (abCounterEntries.length > 0) {
   lines.push("");
   lines.push(`### Transparent AutoBatch Guest Flush Breakdown (\`--autobatch-mode ${report.autobatch_mode ?? "unknown"}\`)`);
   lines.push("");
-  lines.push("| Workload | Queued | Batches | Flushed | `dst_sw` | `hazard` | `overflow` | `barrier` | `scroll` | `ineligible` | `dibsection_skipped` | Errors |");
-  lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+  lines.push("| Workload | Queued | Batches | Flushed | `dst_sw` | `hazard` | `overflow` | `barrier` | `scroll` | `gl_q` | `gl_fb` | `ineligible` | `dibsection_skipped` | Errors |");
+  lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
   for (const [wKey, w] of abCounterEntries) {
     const gc = w.autobatch.guest_counters;
-    lines.push(`| \`${wKey}\` | ${gc.queued ?? 0} | ${gc.batches ?? 0} | ${gc.flushed ?? 0} | ${gc.dst_sw ?? 0} | ${gc.hazard ?? 0} | ${gc.overflow ?? 0} | ${gc.barrier ?? 0} | ${gc.scroll ?? 0} | ${gc.ineligible ?? 0} | ${gc.dibsection_skipped ?? 0} | ${gc.errors ?? 0} |`);
+    lines.push(`| \`${wKey}\` | ${gc.queued ?? 0} | ${gc.batches ?? 0} | ${gc.flushed ?? 0} | ${gc.dst_sw ?? 0} | ${gc.hazard ?? 0} | ${gc.overflow ?? 0} | ${gc.barrier ?? 0} | ${gc.scroll ?? 0} | ${gc.gl_queued ?? 0} | ${gc.gl_fallback ?? 0} | ${gc.ineligible ?? 0} | ${gc.dibsection_skipped ?? 0} | ${gc.errors ?? 0} |`);
   }
 }
 

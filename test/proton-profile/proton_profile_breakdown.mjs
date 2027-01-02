@@ -225,7 +225,7 @@ const report = {
 
 const parityFailures = [];
 
-for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "asset_pack_app", "tp1_sdl2_sprite", "tp2_nuklear_gdi", "tp3_miniz_stb_gdi", "tp4_nanosvg_gdi", "tp5_microui_gdi"]) {
+for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "asset_pack_app", "tp1_sdl2_sprite", "tp2_nuklear_gdi", "tp3_miniz_stb_gdi", "tp4_nanosvg_gdi", "tp5_microui_gdi", "tp6_stb_truetype_gdi"]) {
   const bEntry = baseRaw.workloads[wKey];
   if (!bEntry) {
     if (wKey === "asset_pack_app" || wKey === "game2d_sustained" || wKey.startsWith("tp")) continue;
