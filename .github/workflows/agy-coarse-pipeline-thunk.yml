@@ -182,8 +182,9 @@ jobs:
             --export=kad1_zlib_uncompress_v1 \
             out/png_w64/*.o out/zlib_w64/*.o -o out/kad1_asset_decode_w64.wasm
 
-          # 2c. KAD1-MEM1 zero-copy multi-memory libpng 1.6.44 + zlib 1.3.1 (-O3 -msimd128 -flto + CI-only SIMD unfilter hook)
-          mkdir -p out/zlib_mem1_w64 out/png_mem1_w64 out/png_mem1_src
+          # 2c. KAD1-MEM1 zero-copy multi-memory libpng 1.6.44 + zlib 1.3.1 (-O3 -msimd128 -flto + CI-only SIMD unfilter & adler32 hooks)
+          mkdir -p out/zlib_mem1_w64 out/zlib_mem1_src out/png_mem1_w64 out/png_mem1_src
+          cp -r "$Z_ROOT"/* out/zlib_mem1_src/
           cp -r "$PNG_ROOT"/* out/png_mem1_src/
           python3 - << 'PYEOF'
           import re
@@ -196,22 +197,34 @@ jobs:
           src = src[:m.start()] + hook + src[m.end():]
           open(p, "w", encoding="utf-8").write(src)
           print("PNG_SIMD_FILTER_HOOK_OK")
+
+          zp = "out/zlib_mem1_src/adler32.c"
+          zsrc = open(zp, "r", encoding="utf-8").read()
+          zm = re.search(r"(adler32_z\s*\([^)]*\)\s*\{)", zsrc)
+          if not zm:
+              zm = re.search(r"(uLong\s+ZEXPORT\s+adler32_z\s*\([^)]*\)\s*\{)", zsrc)
+          if not zm:
+              raise SystemExit("FATAL: failed to locate adler32_z in zlib adler32.c")
+          zhook = zm.group(1) + "\n    { extern unsigned long kwfex_adler32_simd(unsigned long, const unsigned char *, size_t); if (buf != 0 && len >= 32) return kwfex_adler32_simd(adler, buf, len); }\n"
+          zsrc = zsrc[:zm.start()] + zhook + zsrc[zm.end():]
+          open(zp, "w", encoding="utf-8").write(zsrc)
+          print("ZLIB_SIMD_ADLER32_HOOK_OK")
           PYEOF
-          Z_MEM1_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O3 -msimd128 -funroll-loops -flto -mno-atomics -DZ_SOLO -DSTDC -I "$Z_SHIM" -I "$Z_ROOT")
+          Z_MEM1_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O3 -msimd128 -funroll-loops -flto -mno-atomics -DZ_SOLO -DSTDC -I "$Z_SHIM" -I out/zlib_mem1_src)
           clang "${Z_MEM1_FLAGS[@]}" -Wall -Wextra -Werror -c "$Z_SHIM/zlib_real_libc.c" -o out/zlib_mem1_w64/z_libc.o
           for s in "${Z_SRCS[@]}"; do
-            clang "${Z_MEM1_FLAGS[@]}" -Wno-unused-parameter -c "$Z_ROOT/$s" -o "out/zlib_mem1_w64/${s%.c}.o"
+            clang "${Z_MEM1_FLAGS[@]}" -Wno-unused-parameter -c "out/zlib_mem1_src/$s" -o "out/zlib_mem1_w64/${s%.c}.o"
           done
-          P_MEM1_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O3 -msimd128 -funroll-loops -flto -mno-atomics -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -I out/png_shim -I "$P_SHIM" -I "$Z_SHIM" -I "$Z_ROOT" -I out/png_mem1_src)
+          P_MEM1_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O3 -msimd128 -funroll-loops -flto -mno-atomics -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -I out/png_shim -I "$P_SHIM" -I "$Z_SHIM" -I out/zlib_mem1_src -I out/png_mem1_src)
           clang "${P_MEM1_FLAGS[@]}" -Wall -Wextra -Werror -c "$P_SHIM/png_real_libc.c" -o out/png_mem1_w64/p_libc.o
           for s in "${PNG_SRCS[@]}"; do
             clang "${P_MEM1_FLAGS[@]}" -Wno-unused-parameter -Wno-unused-function -c "out/png_mem1_src/$s" -o "out/png_mem1_w64/${s%.c}.o"
           done
           clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
             -fno-exceptions -fno-rtti -fno-threadsafe-statics -O3 -msimd128 -funroll-loops -flto -mno-atomics -Wall -Wextra -Werror \
-            -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -DKWFEX_PNG_SIMD_FILTER=1 \
+            -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -DKWFEX_PNG_SIMD_FILTER=1 -DKWFEX_ZLIB_SIMD_ADLER32=1 \
             -I out/png_shim -I "$P_SHIM" -I "$Z_SHIM" \
-            -isystem "$Z_ROOT" -isystem out/png_mem1_src \
+            -isystem out/zlib_mem1_src -isystem out/png_mem1_src \
             -I thunk/coarse-pipelines/common -I thunk/coarse-pipelines/kad1_asset_decode \
             -c thunk/coarse-pipelines/kad1_asset_decode/kad1_asset_decode_mem1_wasm.cpp \
             -o out/png_mem1_w64/kad1_asset_decode_mem1_wasm.o
@@ -269,6 +282,7 @@ jobs:
             --export=kwfex_mem1_bind_dtlb --export=kwfex_mem1_bind_gen \
             --export=kwfex_mem1_bind_dtlb_v2 --export=kwfex_mem1_bind_gen_v2 \
             --export=kbt1_mem1_asid_switches --export=kbt1_mem1_dirty_epoch \
+            --export=kbt1_mem1_dtlb_victim_warm \
             --export=kbt1_mem1_gen_reloads \
             out/kbt_w64/kbt1_sprite_batch_mem1_wasm.o -o out/kbt1_sprite_batch_mem1_raw.wasm
           node --check thunk/coarse-pipelines/kbt1_sprite_batch/patch_kbt1_mem1.mjs

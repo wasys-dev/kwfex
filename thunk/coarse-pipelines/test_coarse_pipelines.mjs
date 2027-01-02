@@ -3744,6 +3744,68 @@ if (kbtMem1WasmPath) {
     scatHost.roPages.delete(midScatPage);
     scatApi.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n);
     console.log("PASS [KBT1_MEM1_DTLB_V2_ASID_64P] asid=1..4 same_asid_churn=0 coalesce_max=64p(256KiB) warm=0r/0w/0pf code_flag=-6 cow_ro=-5 stale=0 mode=v8_mock_tlb_only liveLinuxIntegration=false");
+
+    /* Stage R: 4-slot fully-associative epoch+ASID-tagged victim cache eliminating
+     * 64 MiB direct-mapped DTLB slot aliasing (0x7fffd0000000 vs 0x7fffd4000000 -> 0r/0w/0pf!). */
+    const ALIAS_A = 0x7fff_d000_0000n;
+    const ALIAS_B = 0x7fff_d400_0000n; /* exactly +64 MiB -> IDENTICAL DTLB slot 0! */
+    const aliasOffA = scatHost.pages.get(SCAT_DST);
+    const aliasOffB = scatHost.pages.get(SCAT_SPR);
+    const aliasSrc = Buffer.alloc(64);
+    for (let i = 0; i < 64; i++) aliasSrc[i] = (0x33 + i * 7) & 0xff;
+    new Uint8Array(scatMem.buffer, Number(aliasOffA), 64).fill(0xaa);
+    new Uint8Array(scatMem.buffer, Number(aliasOffB), 64).set(aliasSrc);
+    /* Direct-mapped C2 DTLB holds ONLY ALIAS_B in slot 0; ALIAS_A sits in victim cache! */
+    writeDtlbEntry(tlbRBase, ALIAS_A, ALIAS_A >> 12n, aliasOffA);
+    writeDtlbEntry(tlbWBase, ALIAS_A, ALIAS_A >> 12n, aliasOffA);
+    scatApi.kwfex_mem1_bind_dtlb_v2(tlbRBase, tlbWBase, memBytes, 7n);
+    genDv.setBigUint64(Number(GEN_OFF), 100n, true);
+    scatApi.kwfex_mem1_bind_gen_v2(GEN_OFF, memBytes, 7n);
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_A, aliasOffA, 0);
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_A, aliasOffA, 1);
+    /* Overwrite shared slot 0 with ALIAS_B (simulated conflict eviction, same gen). */
+    writeDtlbEntry(tlbRBase, ALIAS_B, ALIAS_B >> 12n, aliasOffB);
+    writeDtlbEntry(tlbWBase, ALIAS_B, ALIAS_B >> 12n, aliasOffB);
+    /* Single batch writes ALIAS_A (victim hit!) reading ALIAS_B (slot-0 hit!) -> 0r/0w/0pf! */
+    const alCmd = Buffer.alloc(64);
+    alCmd.writeUInt32LE(2, 0); /* BLIT_OPAQUE */
+    alCmd.writeUInt32LE(8, 16); alCmd.writeUInt32LE(2, 20);
+    alCmd.writeUInt32LE(0, 28);
+    alCmd.writeBigUInt64LE(ALIAS_B, 32); alCmd.writeUInt32LE(32, 40);
+    alCmd.writeUInt32LE(8, 56); alCmd.writeUInt32LE(2, 60);
+    const alReq = Buffer.alloc(80);
+    alReq.writeUInt32LE(0x3154424b, 0); alReq.writeUInt32LE(1, 4);
+    alReq.writeUInt32LE(1, 8); alReq.writeUInt32LE(0, 12);
+    alReq.writeBigUInt64LE(SCAT_CMDS, 16); alReq.writeBigUInt64LE(ALIAS_A, 24);
+    alReq.writeUInt32LE(8, 32); alReq.writeUInt32LE(2, 36); alReq.writeUInt32LE(32, 40);
+    alReq.writeInt32LE(0, 48); alReq.writeInt32LE(0, 52); alReq.writeInt32LE(8, 56); alReq.writeInt32LE(2, 60);
+    scatHost.writeBytes(SCAT_CMDS, alCmd);
+    scatHost.writeBytes(SCAT_REQ, alReq);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0 &&
+       Buffer.from(scatMem.buffer, Number(aliasOffA), 64).equals(aliasSrc),
+      "KBT1_MEM1 64 MiB victim cache 0/0/0/0 parity exact");
+    /* Bump gen -> victim cache cleared IMMEDIATELY; CODE_FLAG -6 on ALIAS_A fails closed! */
+    genDv.setBigUint64(Number(GEN_OFF), 101n, true);
+    writeDtlbEntry(tlbWBase, ALIAS_A, (ALIAS_A >> 12n) | DTLB_CODE_FLAG, aliasOffA);
+    new Uint8Array(scatMem.buffer, Number(aliasOffA), 64).fill(0x55);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -6 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       new Uint8Array(scatMem.buffer, Number(aliasOffA), 64)[0] === 0x55,
+      "KBT1_MEM1 gen bump clears victim cache -> CODE_FLAG -6 zero mutation");
+    /* Restore & ASID switch -> victim cache cleared IMMEDIATELY (0 stale cross-ASID leak!). */
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_A, aliasOffA, 0);
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_A, aliasOffA, 1);
+    scatApi.kwfex_mem1_bind_dtlb_v2(tlbRBase, tlbWBase, memBytes, 8n);
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -6 &&
+       new Uint8Array(scatMem.buffer, Number(aliasOffA), 64)[0] === 0x55,
+      "KBT1_MEM1 ASID switch clears victim cache -> zero stale leak");
+    scatApi.kwfex_mem1_bind_gen_v2(0n, 0n, 0n);
+    scatApi.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n);
+    console.log("PASS [KBT1_MEM1_DTLB_VICTIM_64MB_ALIAS] alias=0x7fffd0000000/0x7fffd4000000 warm=0r/0w/0pf gen_clear_code_flag=-6 asid_clear=ok stale=0 mode=v8_mock_tlb_only liveLinuxIntegration=false");
   }
 
   /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:

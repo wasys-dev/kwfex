@@ -29,6 +29,15 @@
 #define KWFEX_C2_DTLB_MAX_COALESCE_PAGES 64u
 #define KWFEX_C2_DTLB_MAX_SLICE          (KWFEX_C2_DTLB_MAX_COALESCE_PAGES * 4096u)
 #define KWFEX_C2_DTLB_ST_CODE            (-6)
+#define KWFEX_C2_DTLB_VICTIM_SLOTS       4u
+
+struct kwfex_dtlb_victim_slot {
+  uint64_t vpn;
+  uint64_t host_page;
+  uint64_t asid_id;
+  uint32_t epoch;
+  uint32_t is_write;
+};
 
 struct kwfex_inline_dtlb_state {
   uint64_t tlb_r_base;
@@ -37,10 +46,13 @@ struct kwfex_inline_dtlb_state {
   uint64_t gen_off;
   uint64_t last_gen;
   uint32_t gen_reloads;
-  /* Append-only Stage Q fields (matches #126 kwfex_mem1_dtlb_core_v2.h): */
+  /* Append-only Stage Q/R fields (matches #126 kwfex_mem1_dtlb_core_v2.h): */
   uint64_t asid_id;
   uint32_t asid_switches;
   uint32_t dirty_epoch;
+  uint32_t victim_next;
+  uint32_t victim_pad;
+  struct kwfex_dtlb_victim_slot victim[KWFEX_C2_DTLB_VICTIM_SLOTS];
 };
 
 #ifdef __cplusplus
@@ -62,6 +74,68 @@ static inline int kwfex_dtlb_valid_table(uint64_t base, uint64_t guest_mem_bytes
          ((guest_mem_bytes - base) >= KWFEX_C2_DTLB_TABLE_BYTES);
 }
 
+static inline void kwfex_dtlb_clear_victim(struct kwfex_inline_dtlb_state *st) {
+  for (uint32_t i = 0u; i < KWFEX_C2_DTLB_VICTIM_SLOTS; ++i) {
+    st->victim[i].epoch = 0u;
+    st->victim[i].vpn = 0u;
+    st->victim[i].host_page = 0u;
+  }
+  st->victim_next = 0u;
+}
+
+static inline void kwfex_dtlb_victim_insert(
+    struct kwfex_inline_dtlb_state *st,
+    uint64_t page_base,
+    uint64_t host_page,
+    int is_write) {
+  if (st->dirty_epoch == 0u) st->dirty_epoch = 1u;
+  if (st->guest_mem_bytes < 4096ull ||
+      host_page > st->guest_mem_bytes ||
+      st->guest_mem_bytes - host_page < 4096ull) {
+    return;
+  }
+  const uint64_t vpn = page_base >> 12u;
+  const uint32_t wr = is_write ? 1u : 0u;
+  for (uint32_t i = 0u; i < KWFEX_C2_DTLB_VICTIM_SLOTS; ++i) {
+    if (st->victim[i].epoch == st->dirty_epoch &&
+        st->victim[i].asid_id == st->asid_id &&
+        st->victim[i].vpn == vpn &&
+        st->victim[i].is_write == wr) {
+      st->victim[i].host_page = host_page;
+      return;
+    }
+  }
+  const uint32_t idx = st->victim_next & (KWFEX_C2_DTLB_VICTIM_SLOTS - 1u);
+  st->victim_next = (idx + 1u) & (KWFEX_C2_DTLB_VICTIM_SLOTS - 1u);
+  st->victim[idx].vpn = vpn;
+  st->victim[idx].host_page = host_page;
+  st->victim[idx].asid_id = st->asid_id;
+  st->victim[idx].epoch = st->dirty_epoch;
+  st->victim[idx].is_write = wr;
+}
+
+static inline int kwfex_dtlb_victim_lookup(
+    const struct kwfex_inline_dtlb_state *st,
+    uint64_t vpn,
+    int is_write,
+    uint64_t *out_host_page) {
+  if (st->dirty_epoch == 0u || st->tlb_r_base == 0u || st->guest_mem_bytes < 4096ull) return 0;
+  const uint32_t wr = is_write ? 1u : 0u;
+  for (uint32_t i = 0u; i < KWFEX_C2_DTLB_VICTIM_SLOTS; ++i) {
+    const struct kwfex_dtlb_victim_slot *v = &st->victim[i];
+    if (v->epoch == st->dirty_epoch &&
+        v->asid_id == st->asid_id &&
+        v->vpn == vpn &&
+        v->is_write == wr &&
+        v->host_page <= st->guest_mem_bytes &&
+        st->guest_mem_bytes - v->host_page >= 4096ull) {
+      *out_host_page = v->host_page;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static inline void kwfex_dtlb_bind(
     struct kwfex_inline_dtlb_state *st,
     uint64_t tlb_r_base,
@@ -69,9 +143,16 @@ static inline void kwfex_dtlb_bind(
     uint64_t guest_mem_bytes) {
   const int r_ok = kwfex_dtlb_valid_table(tlb_r_base, guest_mem_bytes);
   const int w_ok = kwfex_dtlb_valid_table(tlb_w_base, guest_mem_bytes);
-  st->tlb_r_base = r_ok ? tlb_r_base : 0u;
-  st->tlb_w_base = w_ok ? tlb_w_base : 0u;
-  st->guest_mem_bytes = (r_ok || w_ok) ? guest_mem_bytes : 0u;
+  const uint64_t new_r = r_ok ? tlb_r_base : 0u;
+  const uint64_t new_w = w_ok ? tlb_w_base : 0u;
+  const uint64_t new_m = (r_ok || w_ok) ? guest_mem_bytes : 0u;
+  if (new_r != st->tlb_r_base || new_w != st->tlb_w_base || new_m != st->guest_mem_bytes) {
+    kwfex_dtlb_clear_victim(st);
+  }
+  st->tlb_r_base = new_r;
+  st->tlb_w_base = new_w;
+  st->guest_mem_bytes = new_m;
+  if (st->dirty_epoch == 0u) st->dirty_epoch = 1u;
 }
 
 /* Optional O(1) host generation-word binding (matches #126 contract):
@@ -108,6 +189,7 @@ static inline void kwfex_dtlb_bind_v2(
     st->asid_id = asid_id;
     st->asid_switches++;
     st->dirty_epoch++;
+    kwfex_dtlb_clear_victim(st);
   }
 }
 
@@ -124,8 +206,10 @@ static inline void kwfex_dtlb_bind_gen_v2(
     st->asid_id = asid_id;
     st->asid_switches++;
     st->dirty_epoch++;
+    kwfex_dtlb_clear_victim(st);
   } else if (st->gen_off != prev_off || st->last_gen != prev_gen) {
     st->dirty_epoch++;
+    kwfex_dtlb_clear_victim(st);
   }
 }
 
@@ -137,12 +221,14 @@ static inline int kwfex_dtlb_check_gen(struct kwfex_inline_dtlb_state *st) {
     st->last_gen = cur;
     st->gen_reloads++;
     st->dirty_epoch++;
+    kwfex_dtlb_clear_victim(st);
     return 1;
   }
   return 0;
 }
 
-/* Resolves one 4 KiB guest page directly via C2 ABI 10 DTLB in mem0.
+/* Resolves one 4 KiB guest page directly via C2 ABI 10 DTLB in mem0,
+ * with 4-slot epoch+ASID-tagged victim cache fallback for 64 MiB slot aliases.
  * Returns:  1 = hit (*out_host_page valid, >=4096 bytes in bounds)
  *          -6 = write to CODE_FLAG page (fail closed immediately!)
  *           0 = miss / unbound / INVALID_TAG / RO / COW / OOB (host fallback) */
@@ -164,14 +250,16 @@ static inline int32_t kwfex_dtlb_lookup_page(
   if (is_write && tag == (vpn | KWFEX_C2_DTLB_CODE_FLAG)) {
     return KWFEX_C2_DTLB_ST_CODE;
   }
-  if (tag != vpn) return 0;
-  const uint64_t add = m1_load_u64(entry_off + 8u);
-  const uint64_t host_page = page_base + add;
-  if (host_page > st->guest_mem_bytes || st->guest_mem_bytes - host_page < 4096ull) {
-    return 0;
+  if (tag == vpn) {
+    const uint64_t add = m1_load_u64(entry_off + 8u);
+    const uint64_t host_page = page_base + add;
+    if (host_page > st->guest_mem_bytes || st->guest_mem_bytes - host_page < 4096ull) {
+      return 0;
+    }
+    *out_host_page = host_page;
+    return 1;
   }
-  *out_host_page = host_page;
-  return 1;
+  return kwfex_dtlb_victim_lookup(st, vpn, is_write, out_host_page);
 }
 
 /* Resolves and coalesces up to 64 contiguous DTLB-backed physical pages
@@ -244,9 +332,13 @@ static inline int32_t kwfex_dtlb_preflight_span(
     if (entry_off < tlb_base || entry_off > mem_lim || mem_lim - entry_off < 16ull) return 0;
     const uint64_t tag = m1_load_u64(entry_off);
     if (is_write && tag == (vpn | KWFEX_C2_DTLB_CODE_FLAG)) return KWFEX_C2_DTLB_ST_CODE;
-    if (tag != vpn) return 0;
-    const uint64_t host_page = (vpn << 12u) + m1_load_u64(entry_off + 8u);
-    if (host_page > mem_lim || mem_lim - host_page < 4096ull) return 0;
+    if (tag == vpn) {
+      const uint64_t host_page = (vpn << 12u) + m1_load_u64(entry_off + 8u);
+      if (host_page > mem_lim || mem_lim - host_page < 4096ull) return 0;
+    } else {
+      uint64_t v_hp = 0u;
+      if (!kwfex_dtlb_victim_lookup(st, vpn, is_write, &v_hp)) return 0;
+    }
     if (vpn == vpn_last) break;
     vpn++;
     slot_idx = (slot_idx + 1ull) & KWFEX_C2_DTLB_MASK;
@@ -255,7 +347,7 @@ static inline int32_t kwfex_dtlb_preflight_span(
 }
 
 /* Checks BOTH read & write C2 DTLB tables in a single pass per 4 KiB page
- * using incremental slot_idx stepping (zero per-page shift/mask re-hash). */
+ * using incremental slot_idx stepping + 4-slot victim fallback. */
 static inline int32_t kwfex_dtlb_preflight_rw_span(
     const struct kwfex_inline_dtlb_state *st,
     uint64_t va,
@@ -274,17 +366,23 @@ static inline int32_t kwfex_dtlb_preflight_rw_span(
     const uint64_t slot_off = slot_idx << 4u;
     const uint64_t r_ent = r_base + slot_off;
     const uint64_t w_ent = w_base + slot_off;
+    const uint64_t p = vpn << 12u;
     const uint64_t w_tag = m1_load_u64(w_ent);
     if (w_tag == (vpn | KWFEX_C2_DTLB_CODE_FLAG)) return KWFEX_C2_DTLB_ST_CODE;
-    if (w_tag != vpn) return 0;
+    if (w_tag == vpn) {
+      const uint64_t w_hp = p + m1_load_u64(w_ent + 8u);
+      if (w_hp > mem_lim || mem_lim - w_hp < 4096ull) return 0;
+    } else {
+      uint64_t v_hp = 0u;
+      if (!kwfex_dtlb_victim_lookup(st, vpn, 1, &v_hp)) return 0;
+    }
     const uint64_t r_tag = m1_load_u64(r_ent);
-    if (r_tag != vpn) return 0;
-    const uint64_t p = vpn << 12u;
-    const uint64_t w_hp = p + m1_load_u64(w_ent + 8u);
-    const uint64_t r_hp = p + m1_load_u64(r_ent + 8u);
-    if (w_hp > mem_lim || mem_lim - w_hp < 4096ull ||
-        r_hp > mem_lim || mem_lim - r_hp < 4096ull) {
-      return 0;
+    if (r_tag == vpn) {
+      const uint64_t r_hp = p + m1_load_u64(r_ent + 8u);
+      if (r_hp > mem_lim || mem_lim - r_hp < 4096ull) return 0;
+    } else {
+      uint64_t v_hp = 0u;
+      if (!kwfex_dtlb_victim_lookup(st, vpn, 0, &v_hp)) return 0;
     }
     if (vpn == vpn_last) break;
     vpn++;

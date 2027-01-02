@@ -145,6 +145,10 @@ void kwfex_mem1_bind_gen_v2(uint64_t gen_off, uint64_t guest_mem_bytes, uint64_t
 uint32_t kbt1_mem1_asid_switches(void) { return g_dtlb.asid_switches; }
 uint32_t kbt1_mem1_dirty_epoch(void) { return g_dtlb.dirty_epoch; }
 
+void kbt1_mem1_dtlb_victim_warm(uint64_t page_va, uint64_t host_off, uint32_t is_write) {
+  kwfex_dtlb_victim_insert(&g_dtlb, page_va & ~4095ull, host_off & ~4095ull, is_write ? 1 : 0);
+}
+
 void kwfex_mem1_bind_gen(uint64_t gen_off, uint64_t guest_mem_bytes) {
   kwfex_dtlb_bind_gen(&g_dtlb, gen_off, guest_mem_bytes);
 }

@@ -115,6 +115,71 @@ extern "C" {
   }
 #endif
 
+#ifdef KWFEX_ZLIB_SIMD_ADLER32
+  /* Pure-MIT Wasm SIMD128 Adler-32 (RFC 1950 §8.2; zero zlib source).
+   * Processes 128 x 16B = 2048B blocks per mod-65521 (max intermediate < 6.7e8 << 2^32). */
+  unsigned long kwfex_adler32_simd(unsigned long adler, const unsigned char *buf, size_t len) {
+    uint32_t s1 = static_cast<uint32_t>(adler & 0xffffu);
+    uint32_t s2 = static_cast<uint32_t>((adler >> 16u) & 0xffffu);
+    if (len == 1u) {
+      s1 += buf[0];
+      if (s1 >= 65521u) s1 -= 65521u;
+      s2 += s1;
+      if (s2 >= 65521u) s2 -= 65521u;
+      return static_cast<unsigned long>(s1 | (s2 << 16u));
+    }
+    if (len == 0u) return static_cast<unsigned long>(s1 | (s2 << 16u));
+#ifdef __wasm_simd128__
+    const v128_t w_lo = wasm_i16x8_make(16, 15, 14, 13, 12, 11, 10, 9);
+    const v128_t w_hi = wasm_i16x8_make(8, 7, 6, 5, 4, 3, 2, 1);
+    while (len >= 16u) {
+      const size_t blocks = (len / 16u) > 128u ? 128u : (len / 16u);
+      const size_t chunk = blocks * 16u;
+      v128_t acc_s1 = wasm_i32x4_splat(0);
+      v128_t acc_s2 = wasm_i32x4_splat(0);
+      v128_t ps = wasm_i32x4_splat(0);
+      for (size_t b = 0u; b < blocks; ++b) {
+        const v128_t v = wasm_v128_load(buf + b * 16u);
+        const v128_t lo = wasm_u16x8_extend_low_u8x16(v);
+        const v128_t hi = wasm_u16x8_extend_high_u8x16(v);
+        const v128_t sb = wasm_i16x8_add(lo, hi);
+        const v128_t pw = wasm_i16x8_add(wasm_i16x8_mul(lo, w_lo), wasm_i16x8_mul(hi, w_hi));
+        ps = wasm_i32x4_add(ps, acc_s1);
+        acc_s1 = wasm_i32x4_add(acc_s1, wasm_u32x4_extend_low_u16x8(sb));
+        acc_s1 = wasm_i32x4_add(acc_s1, wasm_u32x4_extend_high_u16x8(sb));
+        acc_s2 = wasm_i32x4_add(acc_s2, wasm_u32x4_extend_low_u16x8(pw));
+        acc_s2 = wasm_i32x4_add(acc_s2, wasm_u32x4_extend_high_u16x8(pw));
+      }
+      const uint32_t sum_s1 = static_cast<uint32_t>(
+          wasm_i32x4_extract_lane(acc_s1, 0) + wasm_i32x4_extract_lane(acc_s1, 1) +
+          wasm_i32x4_extract_lane(acc_s1, 2) + wasm_i32x4_extract_lane(acc_s1, 3));
+      const uint32_t sum_ps = static_cast<uint32_t>(
+          wasm_i32x4_extract_lane(ps, 0) + wasm_i32x4_extract_lane(ps, 1) +
+          wasm_i32x4_extract_lane(ps, 2) + wasm_i32x4_extract_lane(ps, 3));
+      const uint32_t sum_s2 = static_cast<uint32_t>(
+          wasm_i32x4_extract_lane(acc_s2, 0) + wasm_i32x4_extract_lane(acc_s2, 1) +
+          wasm_i32x4_extract_lane(acc_s2, 2) + wasm_i32x4_extract_lane(acc_s2, 3));
+      s2 = (s2 + s1 * static_cast<uint32_t>(chunk) + sum_ps * 16u + sum_s2) % 65521u;
+      s1 = (s1 + sum_s1) % 65521u;
+      buf += chunk;
+      len -= chunk;
+    }
+#endif
+    while (len > 0u) {
+      const size_t n = len > 2048u ? 2048u : len;
+      for (size_t i = 0u; i < n; ++i) {
+        s1 += buf[i];
+        s2 += s1;
+      }
+      s1 %= 65521u;
+      s2 %= 65521u;
+      buf += n;
+      len -= n;
+    }
+    return static_cast<unsigned long>(s1 | (s2 << 16u));
+  }
+#endif
+
   __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
   int32_t kwfex_cf_preflight_read_span(uint64_t va, uint64_t len);
 
@@ -187,7 +252,7 @@ static uint32_t g_dst_epoch = 0u;
 static slice_win_t g_dst_mru[2];
 static slice_win_t g_dst_win[KAD1_DST_WIN_SLOTS];
 static uint64_t g_dst_base_va = 0u;
-static kwfex_inline_dtlb_state g_dtlb = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+static kwfex_inline_dtlb_state g_dtlb = {};
 
 extern "C" void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes) {
   kwfex_dtlb_bind(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes);
