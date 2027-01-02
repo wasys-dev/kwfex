@@ -165,6 +165,8 @@ let origFuncImportCount = 0;
 let newFuncImportCount = 0;
 let oldRawReadSpanIdx = -1;
 let oldRawWriteSpanIdx = -1;
+let oldRawPreflightReadIdx = -1;
+let oldRawPreflightWriteIdx = -1;
 
 const sec2 = sections.find((s) => s.id === 2);
 assert.ok(sec2, "missing import section");
@@ -203,6 +205,8 @@ const keptImports = [[
       } else if (mod === "kwfex_guestva_raw" && KEPT_HOST_IMPORTS.has(name)) {
         if (name === "page_slice_read_span") oldRawReadSpanIdx = oldIdx;
         if (name === "page_slice_write_span") oldRawWriteSpanIdx = oldIdx;
+        if (name === "preflight_read_span") oldRawPreflightReadIdx = oldIdx;
+        if (name === "preflight_write_span") oldRawPreflightWriteIdx = oldIdx;
         oldToNewFunc.set(oldIdx, newFuncImportCount++);
         keptImports.push([...r.buf.subarray(start, r.pos)]);
       } else if (passthroughModules.has(mod)) {
@@ -222,6 +226,8 @@ const keptImports = [[
 const cachedReadOldIdx = exportFuncByName.get("kwfex_mem1_page_slice_read_span") ?? -1;
 const cachedWriteOldIdx = exportFuncByName.get("kwfex_mem1_page_slice_write_span") ?? -1;
 const cachedRwOldIdx = exportFuncByName.get("kwfex_mem1_page_slice_rw_span") ?? -1;
+const cachedPreflightReadOldIdx = exportFuncByName.get("kwfex_mem1_preflight_read_span") ?? -1;
+const cachedPreflightWriteOldIdx = exportFuncByName.get("kwfex_mem1_preflight_write_span") ?? -1;
 
 function remapFuncIdx(oldIdx) {
   if (redirectFuncOldIdx.has(oldIdx)) return remapFuncIdx(redirectFuncOldIdx.get(oldIdx));
@@ -328,7 +334,9 @@ function rewriteCodeBody(bodyBytes, oldFuncIdx) {
   const isCacheHelper =
     oldFuncIdx === cachedReadOldIdx ||
     oldFuncIdx === cachedWriteOldIdx ||
-    oldFuncIdx === cachedRwOldIdx;
+    oldFuncIdx === cachedRwOldIdx ||
+    oldFuncIdx === cachedPreflightReadOldIdx ||
+    oldFuncIdx === cachedPreflightWriteOldIdx;
   const r = makeReader(bodyBytes);
   const out = [];
   const localGroups = readUleb(r, 32);
@@ -357,6 +365,12 @@ function rewriteCodeBody(bodyBytes, oldFuncIdx) {
         cacheRedirectCount++;
       } else if (!isCacheHelper && cachedWriteOldIdx >= 0 && oldIdx === oldRawWriteSpanIdx) {
         out.push(op, ...encUleb(remapFuncIdx(cachedWriteOldIdx)));
+        cacheRedirectCount++;
+      } else if (!isCacheHelper && cachedPreflightReadOldIdx >= 0 && oldIdx === oldRawPreflightReadIdx) {
+        out.push(op, ...encUleb(remapFuncIdx(cachedPreflightReadOldIdx)));
+        cacheRedirectCount++;
+      } else if (!isCacheHelper && cachedPreflightWriteOldIdx >= 0 && oldIdx === oldRawPreflightWriteIdx) {
+        out.push(op, ...encUleb(remapFuncIdx(cachedPreflightWriteOldIdx)));
         cacheRedirectCount++;
       } else {
         out.push(op, ...encUleb(remapFuncIdx(oldIdx)));

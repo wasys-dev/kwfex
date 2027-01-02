@@ -1,0 +1,360 @@
+name: AGY In-Wasm Direct C2 DTLB on mem0 (mem1)
+
+on:
+  pull_request:
+    paths:
+      - "core/fastmem-runtime/inline-dtlb-mem1/**"
+      - "core/fastmem-runtime/patch_llvm_mem1.mjs"
+      - "core/contracts/kwfex_fastmem_tlb_contract_v1.h"
+      - ".github/workflows/agy-wasm-inline-dtlb-mem1.yml"
+  push:
+    branches:
+      - "agy/wasm-inline-dtlb-mem1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inline-dtlb-mem1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - name: Install clang-22 / lld-22 / llvm-22-dev / wabt / gcc / python3
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc python3 >/dev/null
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /etc/apt/sources.list.d/llvm.gpg
+          echo "deb [signed-by=/etc/apt/sources.list.d/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22-dev >/dev/null
+          clang-22 --version | head -n 1
+          opt-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+          node -v
+
+      - name: Build & verify In-Wasm Direct C2 DTLB on mem0
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/inline_dtlb_mem1_out"
+          node --check core/fastmem-runtime/inline-dtlb-mem1/test_inline_dtlb_mem1.mjs
+          chmod +x core/guestva-llvm/build_pass.sh \
+                   core/wine-thunk/build_upstream_wine_kpf1_core.sh \
+                   core/fastmem-runtime/inline-dtlb-mem1/build_inline_dtlb_mem1.sh
+          core/fastmem-runtime/inline-dtlb-mem1/build_inline_dtlb_mem1.sh "$OUT"
+
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const lines = [
+              "## AGY In-Wasm Direct C2 DTLB on `mem0` (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)",
+              "",
+              `- **Checks**: ${r.checks} (E: ${r.stageEChecks ?? 0}, G: ${r.stageGChecks ?? 0}, H: ${r.stageHChecks ?? 0}, I: ${r.stageIChecks ?? 0}, K: ${r.stageKChecks ?? 0}, L: ${r.stageLChecks ?? 0}, M: ${r.stageMChecks ?? 0}, N: ${r.stageNChecks ?? 0}, O: ${r.stageOChecks ?? 0}, P: ${r.stagePChecks ?? 0}, Q: ${r.stageQChecks ?? 0}, R: ${r.stageRChecks ?? 0}, S: ${r.stageSChecks ?? 0}, T: ${r.stageTChecks ?? 0}, U: ${r.stageUChecks ?? 0}, V: ${r.stageVChecks ?? 0}, W: ${r.stageWChecks ?? 0}, X: ${r.stageXChecks ?? 0}, Y: ${r.stageYChecks ?? 0}, Z: ${r.stageZChecks ?? 0}, AA: ${r.stageAAChecks ?? 0}, AB: ${r.stageABChecks ?? 0}, AC: ${r.stageACChecks ?? 0}, AD: ${r.stageADChecks ?? 0}, AE: ${r.stageAEChecks ?? 0}, AF: ${r.stageAFChecks ?? 0}, AG: ${r.stageAGChecks ?? 0}, AH: ${r.stageAHChecks ?? 0}, AI: ${r.stageAIChecks ?? 0}, AJ: ${r.stageAJChecks ?? 0}, AK: ${r.stageAKChecks ?? 0}, AL: ${r.stageALChecks ?? 0}, AM: ${r.stageAMChecks ?? 0}, AN: ${r.stageANChecks ?? 0}, AQ: ${r.stageAQChecks ?? 0}, AR: ${r.stageARChecks ?? 0}, AS: ${r.stageASChecks ?? 0}, AT: ${r.stageATChecks ?? 0}, AU: ${r.stageAUChecks ?? 0}, AV: ${r.stageAVChecks ?? 0}, AW: ${r.stageAWChecks ?? 0}, AX: ${r.stageAXChecks ?? 0}, AY: ${r.stageAYChecks ?? 0}, AZ: ${r.stageAZChecks ?? 0}, BA: ${r.stageBAChecks ?? 0}, BB: ${r.stageBBChecks ?? 0}, BC: ${r.stageBCChecks ?? 0}, BD: ${r.stageBDChecks ?? 0}, BE: ${r.stageBEChecks ?? 0}, IL2: ${r.il2Checks ?? 0}) · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
+              `- **CODE_FLAG (-6)**: \`status=${r.codeFlagTest.status}\`, \`directRc=${r.codeFlagTest.directRc}\`, \`jsWriteSlicesOnDirect=${r.codeFlagTest.jsWriteSlicesOnDirect}\`, \`codeFlagAborts=${r.codeFlagTest.codeFlagAborts}\``,
+              "",
+              "| Variant | 256×256 Layout | Op | JS median [min..max] (ms) | JS slices (r/w/pfR/pfW) | Direct DTLB median [min..max] (ms) | DTLB slices | Speedup | Verdict |",
+              "|---|---|---|---:|---:|---:|---:|---:|---|",
+            ];
+            for (const [tag, suite] of [["IL1", r.benchmarks256x256], ["IL2", r.benchmarks256x256Il2]]) {
+              if (!suite) continue;
+              for (const [layout, ops] of Object.entries(suite)) {
+                for (const [op, b] of Object.entries(ops)) {
+                  const j = `${b.jsBaseMs} [${b.jsBaseMinMs}..${b.jsBaseMaxMs}]`;
+                  const d = `${b.inlineDtlbMs} [${b.inlineDtlbMinMs}..${b.inlineDtlbMaxMs}]`;
+                  const js = `${b.jsBaseSlices.read}/${b.jsBaseSlices.write}/${b.jsBaseSlices.pfRead ?? 0}/${b.jsBaseSlices.pfWrite ?? 0}`;
+                  const ds = `${b.inlineDtlbSlices.read}/${b.inlineDtlbSlices.write}/${b.inlineDtlbSlices.pfRead ?? 0}/${b.inlineDtlbSlices.pfWrite ?? 0}`;
+                  lines.push(`| \`${tag}\` | \`${layout}\` | \`${op}\` | ${j} | ${js} | ${d} | ${ds} | **${b.speedup}×** | \`${b.verdict}\` |`);
+                }
+              }
+            }
+            if (r.handPureFloor256x256) {
+              const hf = r.handPureFloor256x256;
+              lines.push("", `- **Hand SIMD128 Pure Floor (256×256 contig, 0 lookup)**: \`solid\` ${hf.solid.medianMs} [${hf.solid.minMs}..${hf.solid.maxMs}] · \`copy\` ${hf.copy.medianMs} [${hf.copy.minMs}..${hf.copy.maxMs}] · \`blendIl2\` ${hf.blendIl2.medianMs} [${hf.blendIl2.minMs}..${hf.blendIl2.maxMs}]`);
+            }
+            if (r.stageG && r.stageG.g4_bulkBench) {
+              lines.push("", "### Stage G4: `mem0` Bulk `memory.copy`/`memory.fill` vs `IL2 v128` vs JS (`5` trials, `0/0/0/0` JS calls)", "",
+                "| Size | Layout | Op | JS [min..max] | IL2 `v128` [min..max] | Bulk `mem0` [min..max] | Bulk/v128 | Bulk/JS | Verdict |",
+                "|---|---|---|---:|---:|---:|---:|---:|---|");
+              for (const [sz, layouts] of Object.entries(r.stageG.g4_bulkBench)) {
+                for (const [lo, ops] of Object.entries(layouts)) {
+                  for (const [op, b] of Object.entries(ops)) {
+                    lines.push(`| ${sz} | \`${lo}\` | \`${op}\` | ${b.jsMs} [${b.jsMin}..${b.jsMax}] | ${b.il2V128Ms} [${b.il2V128Min}..${b.il2V128Max}] | ${b.bulkMs} [${b.bulkMin}..${b.bulkMax}] | **${b.bulkVsV128}×** | **${b.bulkVsJs}×** | \`${b.bulkVsV128Verdict}\` |`);
+                  }
+                }
+              }
+            }
+            if (r.stageH && r.stageH.h3_strided2dBench) {
+              lines.push("", "### Stage H3: 2D Strided Rect Bulk vs `IL2 v128` vs JS (`5` trials, `0/0/0/0` JS calls, `pad=64B`)", "",
+                "| Size | Layout | Op | JS [min..max] | IL2 `v128` [min..max] | Bulk2D [min..max] | Bulk2D/v128 | Bulk2D/JS | Verdict |",
+                "|---|---|---|---:|---:|---:|---:|---:|---|");
+              for (const [sz, layouts] of Object.entries(r.stageH.h3_strided2dBench)) {
+                for (const [lo, ops] of Object.entries(layouts)) {
+                  for (const [op, b] of Object.entries(ops)) {
+                    lines.push(`| ${sz} | \`${lo}\` | \`${op}\` | ${b.jsMs} [${b.jsMin}..${b.jsMax}] | ${b.il2V128Ms} [${b.il2V128Min}..${b.il2V128Max}] | ${b.bulk2dMs} [${b.bulk2dMin}..${b.bulk2dMax}] | **${b.bulkVsV128}×** | **${b.bulkVsJs}×** | \`${b.verdict}\` |`);
+                  }
+                }
+              }
+            }
+            if (r.stageI && r.stageI.paddedBlendDiagnosis) {
+              lines.push("", "### Stage I: Padded-Stride & Sprite Sub-Rect `blend` Diagnosis (`IL2`, `0/0/0/0` JS calls)", "",
+                "| Case | Rect | Stride | AF | JS [min..max] | Inline-DTLB [min..max] | ns/px | Speedup | Verdict |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---|");
+              for (const [nm, b] of Object.entries(r.stageI.paddedBlendDiagnosis)) {
+                lines.push(`| \`${nm}\` | ${b.rw}×${b.rh} | ${b.stride} | ${b.af} | ${b.jsMs} [${b.jsMin}..${b.jsMax}] | ${b.dtlbMs} [${b.dtlbMin}..${b.dtlbMax}] | ${b.nsPerPx} | **${b.speedup}×** | \`${b.verdict}\` |`);
+              }
+            }
+            if (r.stageL && r.stageL.l3_nuklear128_il2) {
+              const l3 = r.stageL.l3_nuklear128_il2;
+              lines.push("", `### Stage L3: 128-Widget Nuklear-like Frame (\`IL2\`, \`0/0/0/0\` JS calls, \`iters=${l3.iters}\`, \`v8_mock_tlb_only\`)`, "",
+                "| Path | median [min..max] (ms) | Speedup | Verdict |",
+                "|---|---:|---:|---|",
+                `| \`128 × dispatch_v1\` | ${l3.singleMs} [${l3.singleMin}..${l3.singleMax}] | 1.000× | baseline |`,
+                `| \`1 × dispatch_batch_v1\` | ${l3.batchMs} [${l3.batchMin}..${l3.batchMax}] | **${l3.speedup}×** | \`${l3.verdict}\` |`);
+            }
+            if (r.stageM && r.stageM.m2_glyph64_il2) {
+              const m2 = r.stageM.m2_glyph64_il2;
+              lines.push("", `- **Stage M2 (\`kwfex_mem1_glyph_alpha8_v1\`, \`${m2.glyphs}\` × \`${m2.size}\`, \`iters=${m2.iters}\`, \`0/0/0/0\` JS calls)**: **${m2.medianMs} ms [${m2.minMs}..${m2.maxMs}]** (\`v8_mock_tlb_only\`)`);
+            }
+            if (r.stageN && r.stageN.n3_mixed125_il2) {
+              const n3 = r.stageN.n3_mixed125_il2;
+              lines.push("", `- **Stage N3 (zero-barrier mixed \`[solid, a8, copy, lcd, blend]\`, \`${n3.items}\` items, \`iters=${n3.iters}\`, \`0/0/0/0\` JS calls)**: separate \`${n3.separateMs} [${n3.separateMin}..${n3.separateMax}]\` ms -> batch **\`${n3.batchMs} [${n3.batchMin}..${n3.batchMax}]\` ms** (**${n3.speedup}×**, \`${n3.verdict}\`)`);
+            }
+            if (r.stageO && r.stageO.o3_aa16_64_il2) {
+              const o3 = r.stageO.o3_aa16_64_il2;
+              lines.push("", `- **Stage O3 (\`kwfex_mem1_glyph_wine_aa16_v1\` vs native Wine 11.0 \`draw_glyph_8888\` oracle, \`${o3.glyphs}\` × \`${o3.size}\`, \`iters=${o3.iters}\`, \`0/0/0/0\` JS calls)**: **${o3.medianMs} ms [${o3.minMs}..${o3.maxMs}]** (\`v8_mock_tlb_only\`)`);
+            }
+            if (r.stageP && r.stageP.p2_mixed125_il2) {
+              const p2 = r.stageP.p2_mixed125_il2;
+              lines.push("", `- **Stage P2 (zero-barrier mixed \`[solid, wine_aa16, copy, lcd_zero_a, blend]\`, \`${p2.items}\` items, \`iters=${p2.iters}\`, \`0/0/0/0\` JS calls)**: separate \`${p2.separateMs} [${p2.separateMin}..${p2.separateMax}]\` ms -> batch **\`${p2.batchMs} [${p2.batchMin}..${p2.batchMax}]\` ms** (**${p2.speedup}×**, \`${p2.verdict}\`)`);
+            }
+            if (r.stageQ && r.stageQ.q3_ops1to7_140_il2) {
+              const q3 = r.stageQ.q3_ops1to7_140_il2;
+              lines.push("", `- **Stage Q3 (full \`ops 1..7\` \`[solid, copy, blend, aa16, lcd_zero_a, pat_blt, stretch]\`, \`${q3.items}\` items, \`iters=${q3.iters}\`, \`0/0/0/0\` JS calls)**: separate \`${q3.separateMs} [${q3.separateMin}..${q3.separateMax}]\` ms -> batch **\`${q3.batchMs} [${q3.batchMin}..${q3.batchMax}]\` ms** (**${q3.speedup}×**, \`${q3.verdict}\`)`);
+            }
+            if (r.stageR && r.stageR.r2_cold_refill_256p) {
+              const r2 = r.stageR.r2_cold_refill_256p;
+              lines.push("", `- **Stage R2 (64-page coalesce + cold 256-page \`1 MiB\` refill)**: \`1p=${r2.singleRefills}\` vs \`32p=${r2.batchRefills}\` (**${r2.refillReduction}×** fewer crossings); \`${r2.singleMs} [${r2.singleMin}..${r2.singleMax}]\` -> **\`${r2.batchMs} [${r2.batchMin}..${r2.batchMax}]\` ms** (**${r2.speedup}×**, \`${r2.verdict}\`)`);
+            }
+            if (r.stageR && r.stageR.r3_asid_gen_overhead) {
+              const r3 = r.stageR.r3_asid_gen_overhead;
+              lines.push("", `- **Stage R3 (steady-state same-ASID \`gen_mode=0\` vs \`gen_mode=1\`, \`0/0/0/0\` JS calls, \`iters=${r3.iters}\`)**: off \`${r3.genOffMs} [${r3.genOffMin}..${r3.genOffMax}]\` vs on \`${r3.genOnMs} [${r3.genOnMin}..${r3.genOnMax}]\` ms (\`${r3.verdict}\`)`);
+            }
+            if (r.stageS && r.stageS.s1_refill_4mib) {
+              const s1 = r.stageS.s1_refill_4mib;
+              lines.push("", `- **Stage S1 (\`kwfex_dtlb_batch_refill_32p.mjs\` cold \`1 MiB\` + \`4 MiB\`)**: \`256p: 1p=${s1.single256}/32p=${s1.batch256}\`, \`1024p: 1p=${s1.single1024}/32p=${s1.batch1024}\` (**${s1.ratio1024}×** fewer crossings); \`4 MiB\` \`${s1.singleMs} [${s1.singleMin}..${s1.singleMax}]\` -> **\`${s1.batchMs} [${s1.batchMin}..${s1.batchMax}]\` ms** (**${s1.speedup}×**, \`${s1.verdict}\`)`);
+            }
+            if (r.stageS && r.stageS.s2_stress_256) {
+              const s2 = r.stageS.s2_stress_256;
+              lines.push("", `- **Stage S2 (cross-ASID \`fork()\` COW + \`mprotect(PROT_EXEC)\` stress, \`${s2.rounds}\` rounds × \`${s2.asids}\` ASIDs)**: \`stale=${s2.stale}\`, \`codeFlagViolations=${s2.codeFlagViolations}\`, \`cowFaults=${s2.cowFaults}\`, \`execFaults=${s2.execFaults}\`, \`mutatedBytes=0\``);
+            }
+            if (r.stageT && r.stageT.t1_alias_64mib) {
+              const t1 = r.stageT.t1_alias_64mib;
+              lines.push("", `- **Stage T1 (4-slot victim cache, 2-way & 4-way \`64 MiB\` slot-0 alias)**: \`2w_js=${t1.alias2WayJsCalls} (vh=${t1.alias2WayVictimHits})\`, \`4w_js=${t1.alias4WayJsCalls} (vh=${t1.alias4WayVictimHits})\`, \`cow=${t1.cowRc}\`, \`codeFlag=${t1.codeFlagRc}\`, \`asidInvalidated=${t1.asidInvalidated}\``);
+            }
+            if (r.stageT && r.stageT.t2_non_alias_warm) {
+              const t2 = r.stageT.t2_non_alias_warm;
+              lines.push("", `- **Stage T2 (non-aliasing warm \`query_span\`, \`iters=${t2.iters}\`, \`0/0/0/0\` JS calls)**: **${t2.medianMs} ms [${t2.minMs}..${t2.maxMs}]**`);
+            }
+            if (r.stageU && r.stageU.u1_targeted_inv) {
+              const u1 = r.stageU.u1_targeted_inv;
+              lines.push("", `- **Stage U1 (targeted \`invalidate_range(X)\` keeping \`64 MiB\`-aliased \`Y/Z\` warm)**: \`cow=${u1.xCowRc}\`, \`codeFlag=${u1.xCodeFlagRc}\`, \`yz_js=${u1.yzWarmJsCalls}\`, \`evicted=${u1.evictedCow}\`, \`mutatedBytes=0\``);
+            }
+            if (r.stageU && r.stageU.u2_host_v2) {
+              const u2 = r.stageU.u2_host_v2;
+              lines.push("", `- **Stage U2 (\`kwfex_mem1_dtlb_host_v2.mjs\` unbind-on-throw + pre/post split + warm \`Y/Z\`, \`iters=${u2.iters}\`)**: \`unbind=${u2.unbindOnThrowOk}\`, \`pre=${u2.preRefillHits}/post=${u2.postRefillHits}\`, **${u2.medianMs} ms [${u2.minMs}..${u2.maxMs}]** (\`0/0/0/0\` JS calls)`);
+            }
+            if (r.stageV && r.stageV.v1_compat_shim) {
+              const v1 = r.stageV.v1_compat_shim;
+              lines.push("", `- **Stage V1 (v1-only compat shim via \`host_v2.mjs\`)**: \`tier=${v1.tier}\`, \`nullCounters=${v1.nullCountersExact}\`, \`naStrings=${v1.naStringsExact}\`, \`pre=${v1.pre}/post=${v1.post}\`, \`unbind=${v1.unbindOnThrowOk}\``);
+            }
+            if (r.stageV && r.stageV.v2_scattered_4mib_stress) {
+              const v2 = r.stageV.v2_scattered_4mib_stress;
+              lines.push("", `- **Stage V2 (\`4 MiB\` scattered-4K \`invalidate_range\` stress, \`${v2.rounds}\` rounds)**: \`stale=${v2.stale}\`, \`cow=${v2.cowFaults}\`, \`exec=${v2.execFaults}\`, \`unmap=${v2.unmapFaults}\`, \`mutatedBytes=0\`, warm **${v2.medianMs} ms [${v2.minMs}..${v2.maxMs}]** (\`0/0/0/0\` JS calls)`);
+            }
+            if (r.stageW && r.stageW.w1_multi_module_bus) {
+              const w1 = r.stageW.w1_multi_module_bus;
+              lines.push("", `- **Stage W1 (multi-module DTLB bus \`IL1+IL2\`, \`invalidateRange(X)\`)**: \`cow=${w1.cowIl1}/${w1.cowIl2}\`, \`codeFlag=${w1.codeFlagIl1}/${w1.codeFlagIl2}\`, \`yz_js=${w1.yzWarmJsCalls}\`, \`evicted=${w1.evictedIl1}/${w1.evictedIl2}\`, \`genBumpSynced=${w1.genBumpSynced}\``);
+            }
+            if (r.stageW && r.stageW.w2_multi_module_warm) {
+              const w2 = r.stageW.w2_multi_module_warm;
+              lines.push("", `- **Stage W2 (multi-module warm \`Y/Z\`, \`iters=${w2.iters}\`, \`0/0/0/0\` JS calls)**: **${w2.medianMs} ms [${w2.minMs}..${w2.maxMs}]** (\`unbindAll=${w2.unbindAllOnThrowOk}\`)`);
+            }
+            if (r.stageX && r.stageX.x1_hetero_bus) {
+              const x1 = r.stageX.x1_hetero_bus;
+              lines.push("", `- **Stage X1 (3-module hetero \`IL1v2+IL2v2+v1\` bus, \`${x1.rounds}\` rounds × \`${x1.asids}\` ASIDs)**: \`stale=${x1.stale}\`, \`cow=${x1.cowFaults}\`, \`exec=${x1.execFaults}\`, \`v2_yz_js=${x1.v2WarmJsCalls}\`, \`v1Null=${x1.v1NullCountersExact}\`, \`mutatedBytes=0\``);
+            }
+            if (r.stageX && r.stageX.x2_hetero_warm) {
+              const x2 = r.stageX.x2_hetero_warm;
+              lines.push("", `- **Stage X2 (3-module hetero warm \`Y/Z\`, \`iters=${x2.iters}\`, \`0/0/0/0\` JS calls)**: **${x2.medianMs} ms [${x2.minMs}..${x2.maxMs}]**`);
+            }
+            if (r.stageY && r.stageY.y1_abi10_adapter) {
+              const y1 = r.stageY.y1_abi10_adapter;
+              lines.push("", `- **Stage Y1 (ABI 10 \`unkernel\` bus adapter, \`IL1v2+IL2v2+v1\`)**: \`pre=${y1.preRefillHits}/post=${y1.postRefillHits}\`, \`pfRestart=${y1.pfRestart}n\`, \`codeFlag=${y1.codeFlagRc}\`, \`cowRo=${y1.cowRoRc}\`, \`unmapped=${y1.unmappedRc}\`, \`refillPages=${y1.refillPages}\`, \`v1Na=${y1.v1NaStringsExact}\`, \`unbindAll=${y1.unbindAllOnThrowOk}\`, \`mutatedBytes=0\``);
+            }
+            if (r.stageY && r.stageY.y2_abi10_warm) {
+              const y2 = r.stageY.y2_abi10_warm;
+              lines.push("", `- **Stage Y2 (ABI 10 bus warm \`Y/Z\`, \`iters=${y2.iters}\`, \`0/0/0/0\` JS calls)**: **${y2.medianMs} ms [${y2.minMs}..${y2.maxMs}]**`);
+            }
+            if (r.stageZ && r.stageZ.z1_wine_lifecycle) {
+              const z1 = r.stageZ.z1_wine_lifecycle;
+              lines.push("", `- **Stage Z1 (Wine ABI 10 lifecycle: \`fork()\`+COW+\`munmap()\`+\`PROT_EXEC\`+\`unbindAll\`)**: \`stale=${z1.stale}\`, \`warmJsLeaks=${z1.warmJsLeaks}\`, \`refill32=${z1.refillPages}\`, \`cow=${z1.cowRc}/pf=${z1.cowPfRestart}n\`, \`unmap=${z1.unmapRc}/pf=${z1.unmapPfRestart}n\`, \`exec=${z1.execRc}\`, \`skipTlbClobber=${z1.kernelTlbPreserved}\`, \`unbindAll=${z1.unbindAllOk}\`, \`mutatedBytes=0\``);
+            }
+            if (r.stageZ && r.stageZ.z2_lifecycle_warm) {
+              const z2 = r.stageZ.z2_lifecycle_warm;
+              lines.push("", `- **Stage Z2 (post-lifecycle warm \`Y/Z\`, \`iters=${z2.iters}\`, \`0/0/0/0\` JS calls)**: **${z2.medianMs} ms [${z2.minMs}..${z2.maxMs}]**`);
+            }
+            if (r.stageAA && r.stageAA.aa1_four_slot_u64_asid) {
+              const aa1 = r.stageAA.aa1_four_slot_u64_asid;
+              lines.push("", `- **Stage AA1 (4-slot \`KWXC+KPF1+KTX2+KDF2\` bus, high-word \`u64\` ASID + dual \`get_asid_info\` ABI)**: \`slots=${aa1.slots}\`, \`asid64=${aa1.asid64Exact}\`, \`packedU64=${aa1.packedU64Ok}\`, \`outPtrStruct=${aa1.outPtrStructOk}\`, \`ktx2GenNa=${aa1.ktx2GenNa}\`, \`stale=${aa1.stale}\`, \`cow=${aa1.cowRc}\`, \`exec=${aa1.execRc}\`, \`unbindAll=${aa1.unbindAllOk}\`, \`mutatedBytes=0\``);
+            }
+            if (r.stageAA && r.stageAA.aa2_four_slot_warm) {
+              const aa2 = r.stageAA.aa2_four_slot_warm;
+              lines.push("", `- **Stage AA2 (4-slot warm \`Y/Z\`, \`iters=${aa2.iters}\`, \`0/0/0/0\` JS calls)**: **${aa2.medianMs} ms [${aa2.minMs}..${aa2.maxMs}]**`);
+            }
+            if (r.stageAB && r.stageAB.ab1_gen_arg2_and_24b) {
+              const ab1 = r.stageAB.ab1_gen_arg2_and_24b;
+              lines.push("", `- **Stage AB1 (\`#122\` \`genArg2=memBytes\` + \`asidInfoBytes=24\` bus parity)**: \`genArg2Exact=${ab1.genArg2Exact}\`, \`abi24=${ab1.abi24}\`, \`dirtyEpochNa=${ab1.dirtyEpochNa}\`, \`genInvalidations=${ab1.genInvalidations}\`, \`unbindAll=${ab1.unbindAllOk}\``);
+            }
+            if (r.stageAC && r.stageAC.ac1_four_telemetry_abis) {
+              const ac1 = r.stageAC.ac1_four_telemetry_abis;
+              lines.push("", `- **Stage AC1 (all 4 telemetry ABIs + \`v1_legacy\` on one bus)**: \`abis=${ac1.abis}\`, \`splitGettersOk=${ac1.splitGettersOk}\`, \`zeroNullCoercions=${ac1.zeroNullCoercions}\`, \`unbindAll=${ac1.unbindAllOk}\``);
+            }
+            if (r.stageAD && r.stageAD.ad1_coarse_adapter) {
+              const ad1 = r.stageAD.ad1_coarse_adapter;
+              lines.push("", `- **Stage AD1 (\`createAbi10CoarseAdapter\` <10-line drop-in)**: \`modules=${ad1.modules}\`, \`presetsOk=${ad1.presetsOk}\`, \`cowPf=${ad1.cowPfRestart}n\`, \`codeFlag=${ad1.codeFlagRc}\`, \`unbindAll=${ad1.unbindAllOk}\``);
+            }
+            if (r.stageAE && r.stageAE.ae1_partial_tail_sticky_pf) {
+              const ae1 = r.stageAE.ae1_partial_tail_sticky_pf;
+              lines.push("", `- **Stage AE1 (partial-tail \`1p/3p/31p/32p\` speculative refill, sticky-fault clear)**: \`runs=${ae1.runs}\`, \`falsePfRestarts=${ae1.falsePfRestarts}\`, \`trueTailFaults=${ae1.trueTailFaults}\`, \`mutatedBytes=0\``);
+            }
+            if (r.stageAF && r.stageAF.af1_fb640x480_cold_trace) {
+              const af1 = r.stageAF.af1_fb640x480_cold_trace;
+              lines.push("", `- **Stage AF1 (\`640×480\` \`300p\` cold write-before-read + \`32p\` refill trace)**: \`refillCalls=${af1.refillCalls}\`, \`refillPages=${af1.refillPages}\`, \`readFaults=${af1.readFaults}\`, \`falsePf=${af1.falsePfRestarts}\`, \`warmJs=${af1.warmJsCalls}\`, \`stale=${af1.stale}\`, \`guardPf=${af1.guardPfRestart}n\`, \`unbindAll=${af1.unbindAllOk}\``);
+            }
+            if (r.stageAG && r.stageAG.ag1_4mod_300p_mixed_trace) {
+              const ag1 = r.stageAG.ag1_4mod_300p_mixed_trace;
+              lines.push("", `- **Stage AG1 (4-mod \`KBT1+KPF1+KTX2+KDF2\` \`300p\` cold mixed R/W + ASID/\`gen_v2\`)**: \`refillCalls=${ag1.refillCalls}\`, \`falsePf=${ag1.falsePfRestarts}\`, \`warmJs=${ag1.warmJsCalls}\`, \`stale=${ag1.stale}\`, \`genSynced=${ag1.genSynced}\`, \`guardPf=${ag1.guardPfRestart}n\`, \`unbindAll=${ag1.unbindAllOk}\``);
+            }
+            if (r.stageAH && r.stageAH.ah1_5proc_asid_and_wo300p) {
+              const ah1 = r.stageAH.ah1_5proc_asid_and_wo300p;
+              lines.push("", `- **Stage AH1 (5-proc \`u64\` ASID churn + \`SKIP_INIT_READ\` \`300p\` WO trace)**: \`procs=${ah1.procs}\`, \`churnRefills=${ah1.churnRefills}\`, \`stale=${ah1.stale}\`, \`woRefills=${ah1.woRefillCalls}\`, \`woReadCalls=${ah1.woReadCalls}\`, \`woWarmJs=${ah1.woWarmJs}\`, \`falsePf=${ah1.falsePfRestarts}\`, \`guardPf=${ah1.guardPfRestart}n\`, \`unbindAll=${ah1.unbindAllOk}\``);
+            }
+            if (r.stageAI && r.stageAI.ai1_no_oob_speculative_probe) {
+              const ai1 = r.stageAI.ai1_no_oob_speculative_probe;
+              lines.push("", `- **Stage AI1 (bounded refill — zero OOB speculative probes past \`[va, va+n)\`)**: \`cases=${ai1.cases}\`, \`oobGuardProbes=${ai1.oobGuardProbes}\`, \`stickyFaults=${ai1.stickyFaults}\`, \`falsePf=${ai1.falsePfRestarts}\`, \`interiorFaults=${ai1.interiorFaults}\`, \`mutatedBytes=${ai1.mutatedBytes}\`, \`unbindAll=${ai1.unbindAllOk}\``);
+            }
+            if (r.stageAJ && r.stageAJ.aj1_unaligned_cross_page_suite) {
+              const aj1 = r.stageAJ.aj1_unaligned_cross_page_suite;
+              lines.push("", `- **Stage AJ1 (unaligned cross-page \`0x800+0x1000\` × cold/COW/CODE/unmapped + \`rpf==1\` trap)**: \`modes=${aj1.modes}\`, \`exactRefill=${aj1.exactRefillChecks}\`, \`lastAddr=${aj1.lastAddrChecks}\`, \`rpfTrap=${aj1.rpfTrapOk}\`, \`oobGuard=${aj1.oobGuardProbes}\`, \`crossLenViol=${aj1.probeLenViolations}\`, \`stickyFaults=${aj1.stickyFaults}\`, \`falsePf=${aj1.falsePfRestarts}\`, \`mutatedBytes=${aj1.mutatedBytes}\`, \`unbindAll=${aj1.unbindAllOk}\``);
+            }
+            if (r.stageAK && r.stageAK.ak1_preflight_span_and_invariants) {
+              const ak1 = r.stageAK.ak1_preflight_span_and_invariants;
+              lines.push("", `- **Stage AK1 (\`preflightSpan()\` + \`validateRefillInvariants()\` helpers)**: \`warmOk=${ak1.warmOk}\`, \`hostPreflightHits=${ak1.hostPreflightHits}\`, \`cow=${ak1.cowRc}\`, \`code=${ak1.codeRc}\`, \`stickyTrap=${ak1.stickyTrapCaught}\`, \`bypassTrap=${ak1.bypassTrapCaught}\``);
+            }
+            if (r.stageAL && r.stageAL.al1_unified_telemetry_schema) {
+              const al1 = r.stageAL.al1_unified_telemetry_schema;
+              lines.push("", `- **Stage AL1 (unified \`getBusTelemetrySchema()\` JSON contract)**: \`schema=${al1.schema}\`, \`keys=${al1.keys}\`, \`modules=${al1.moduleCount}\`, \`refills=${al1.batchRefillCalls}\`, \`hostPreflightHits=${al1.hostPreflightHits}\`, \`invariantsOk=${al1.invariantsOk}\`, \`kbt1Abi24Na=${al1.kbt1Abi24Na}\`, \`jsonSafe=${al1.jsonSafe}\``);
+            }
+            if (r.stageAM && r.stageAM.am1_validate_telemetry_schema) {
+              const am1 = r.stageAM.am1_validate_telemetry_schema;
+              lines.push("", `- **Stage AM1 (\`validateBusTelemetrySchema()\` self-check)**: \`validOk=${am1.validOk}\`, \`missingKeyTrap=${am1.missingKeyTrap}\`, \`badPfTypeTrap=${am1.badPfTypeTrap}\`, \`invFailTrap=${am1.invFailTrap}\`, \`badModKeyTrap=${am1.badModKeyTrap}\``);
+            }
+            if (r.stageAN && r.stageAN.an1_telemetry_roundtrip_and_codeflag_zero) {
+              const an1 = r.stageAN.an1_telemetry_roundtrip_and_codeflag_zero;
+              lines.push("", `- **Stage AN1 (4-mod telemetry JSON round-trip + \`codeFlagViolations===0\`)**: \`schemaOk=${an1.schemaOk}\`, \`modules=${an1.modules}\`, \`codeFlagBlocked=${an1.codeFlagBlocked}\`, \`cowRoBlocked=${an1.cowRoBlocked}\`, \`lastPfRestart=${an1.lastPfRestart}\`, \`codeFlagViolations=${an1.codeFlagViolations}\`, \`kbt1Abi24Na=${an1.kbt1Abi24Na}\``);
+            }
+            if (r.stageAQ && r.stageAQ.aq1_3inst_shared_gen_fanout) {
+              const aq1 = r.stageAQ.aq1_3inst_shared_gen_fanout;
+              lines.push("", `- **Stage AQ1 (3-inst \`KBT1+KTX2+KDF2\` shared DTLB + \`gen_word\` O(1) fanout)**: \`instances=${aq1.instances}\`, \`rounds=${aq1.rounds}\`, \`warmJs=${aq1.warmJsCalls}\`, \`stale=${aq1.stale}\`, \`genSynced=${aq1.genSynced}\`, \`mutatedBytes=${aq1.mutatedBytes}\`, \`unbindAll=${aq1.unbindAllOk}\``);
+            }
+            if (r.stageAR && r.stageAR.ar1_asid_fork_isolation) {
+              const ar1 = r.stageAR.ar1_asid_fork_isolation;
+              lines.push("", `- **Stage AR1 (3-inst \`fork()/ASID\` COW isolation + C11/C++17/wasm64 drop-in)**: \`instances=${ar1.instances}\`, \`rounds=${ar1.rounds}\`, \`cow=${ar1.cowRc}/pf=${ar1.cowPfRestart}n\`, \`stale=${ar1.stale}\`, \`mutatedParent=${ar1.mutatedParentBytes}\`, \`unbindAll=${ar1.unbindAllOk}\``);
+            }
+            if (r.stageAS && r.stageAS.as1_wraparound_contract) {
+              const as1 = r.stageAS.as1_wraparound_contract;
+              lines.push("", `- **Stage AS1 (32-bit \`gen_word\`/\`dirty_epoch\` wraparound + unbind/rebind/warm)**: \`steps=${as1.steps}\`, \`instances=${as1.instances}\`, \`genInvOk=${as1.genInvOk}\`, \`stale=${as1.stale}\`, \`unbindOk=${as1.unbindOk}\`, \`rebindWarmOk=${as1.rebindWarmOk}\`, \`mutatedBytes=${as1.mutatedBytes}\``);
+            }
+            if (r.stageAT && r.stageAT.at1_is_bound_gen0_contract) {
+              const at1 = r.stageAT.at1_is_bound_gen0_contract;
+              lines.push("", `- **Stage AT1 (\`is_bound(st)\` + \`gen_mode==0\` live C2 kernel bus contract)**: \`instances=${at1.instances}\`, \`warmRounds=${at1.warmRounds}\`, \`warmJs=${at1.warmJsCalls}\`, \`epochPreserved=${at1.epochPreserved}\`, \`invEvicted=${at1.invEvicted}\`, \`asidEvicted=${at1.asidEvicted}\`, \`unbindOk=${at1.unbindOk}\`, \`rebindWarmOk=${at1.rebindWarmOk}\`, \`stale=${at1.stale}\``);
+            }
+            if (r.stageAU && r.stageAU.au1_sticky_asid_bus) {
+              const au1 = r.stageAU.au1_sticky_asid_bus;
+              lines.push("", `- **Stage AU1 (sticky same-ASID \`ensureBound()\` + fail-closed \`onFaultOrExitUnbind()\`)**: \`instances=${au1.instances}\`, \`steadyBindCalls=${au1.steadyStateBindCalls}\`, \`steadyBindSkipped=${au1.steadyBindSkipped}\`, \`warmJs=${au1.warmJsCalls}\`, \`cow=${au1.cowRc}\`, \`unbindAfterCow=${au1.unbindAfterCowOk}\`, \`rebindWarm=${au1.rebindWarmOk}\`, \`stale=${au1.stale}\`, \`mutatedBytes=${au1.mutatedBytes}\``);
+            }
+            if (r.stageAV && r.stageAV.av1_sticky_asid_fault_matrix) {
+              const av1 = r.stageAV.av1_sticky_asid_fault_matrix;
+              lines.push("", `- **Stage AV1 (sticky fault/shootdown/thrash matrix)**: \`code=${av1.codeRc}/unbind=${av1.unbindAfterCodeOk}\`, \`unmap=${av1.unmapRc}/unbind=${av1.unbindAfterUnmapOk}\`, \`sel1024=${av1.sel1024Ok}\`, \`shoot1025=${av1.shoot1025Ok}\`, \`thrash=${av1.thrashSwitches}\`, \`stale=${av1.stale}\`, \`mutatedBytes=${av1.mutatedBytes}\``);
+            }
+            if (r.stageAV && r.stageAV.av1_sticky_vs_percall_bench) {
+              const avb = r.stageAV.av1_sticky_vs_percall_bench;
+              lines.push(`- **Stage AV1 A/B (\`withAllBound\` vs \`ensureBound\`, \`${avb.mode}\`, \`iters=${avb.iters}\`, \`trials=${avb.trials}\`)**: \`perCall=${avb.perCallMs}ms[${avb.perCallMinMs}..${avb.perCallMaxMs}]\` vs \`sticky=${avb.stickyMs}ms[${avb.stickyMinMs}..${avb.stickyMaxMs}]\` (\`speedup=${avb.speedup}x\`, \`disjoint=${avb.disjoint}\`, \`verdict=${avb.verdict}\`)`);
+            }
+            if (r.stageAW && r.stageAW.aw1_abi10_interleaved_sticky_lifecycle) {
+              const aw1 = r.stageAW.aw1_abi10_interleaved_sticky_lifecycle;
+              lines.push("", `- **Stage AW1 (ABI 10 interleaved \`KBT1/KDF2/KTX2\` sticky lifecycle, \`gen_mode==0\`)**: \`rounds=${aw1.rounds}\`, \`steadyBindCalls=${aw1.steadyBindCalls}\`, \`warmJs=${aw1.warmJsCalls}\`, \`preRefillHits=${aw1.preRefillHits}\`, \`cow=${aw1.cowRc}/${aw1.unbindAfterCowOk}\`, \`code=${aw1.codeRc}/${aw1.unbindAfterCodeOk}\`, \`exitUnbind=${aw1.exitUnbindOk}\`, \`stale=${aw1.stale}\`, \`mutatedBytes=${aw1.mutatedBytes}\``);
+            }
+            if (r.stageAX && r.stageAX.ax1_sticky_reentrancy_and_resize) {
+              const ax1 = r.stageAX.ax1_sticky_reentrancy_and_resize;
+              lines.push("", `- **Stage AX1 (sticky re-entrancy + \`guestBytes\` resize + table reloc)**: \`innerBound=${ax1.innerStayedBound}\`, \`nestedBinds=${ax1.nestedBindCalls}\`, \`innerCow=${ax1.innerCowUnbound}\`, \`innerThrow=${ax1.innerThrowUnbound}\`, \`outerCode=${ax1.outerCodeUnbound}\`, \`resize=${ax1.resizeBindCalls}/${ax1.resizeEpochBumped}/${ax1.postResizeSteadyBinds}\`, \`reloc=${ax1.relocBindCalls}/${ax1.relocEpochBumped}/${ax1.postRelocSteadyBinds}\`, \`stale=${ax1.stale}\``);
+            }
+            if (r.stageAY && r.stageAY.ay1_sticky_failclosed_matrix) {
+              const ay1 = r.stageAY.ay1_sticky_failclosed_matrix;
+              lines.push("", `- **Stage AY1 (fail-closed \`ensureBound\` invalid matrix + mid-session unregister)**: \`rejected=${ay1.rejectedAll}/${ay1.badCases}\`, \`ktx2Unbound=${ay1.ktx2Unbound}\`, \`othersWarm=${ay1.othersWarm}\``);
+            }
+            if (r.stageAZ && r.stageAZ.az1_multiprocess_sticky_soak) {
+              const az1 = r.stageAZ.az1_multiprocess_sticky_soak;
+              lines.push("", `- **Stage AZ1 (16-proc ASID 1..16 sticky soak + \`getStickyStats()\`)**: \`procs=${az1.procs}\`, \`bursts=${az1.burstDispatches}\`, \`steadyBinds=${az1.steadyBindCalls}\`, \`skipped=${az1.steadyBindSkipped}\`, \`cow=${az1.cowFaults}\`, \`code=${az1.codeFaults}\`, \`leaked=${az1.leakedBindings}\`, \`stale=${az1.stale}\`, \`mutatedParent=${az1.mutatedParentBytes}\`, \`jsonSafe=${az1.jsonSafe}\``);
+            }
+            if (r.stageBA && r.stageBA.ba1_alias_victim_stress) {
+              const ba1 = r.stageBA.ba1_alias_victim_stress;
+              lines.push("", `- **Stage BA1 (64 MiB-alias 4/5/6-way inclusive victim stress)**: \`aliases=${ba1.aliases}\`, \`instances=${ba1.instances}\`, \`victimProbesOk=${ba1.victimProbesOk}/3\`, \`cow=${ba1.cowRc}/${ba1.cowUnbound}\`, \`code=${ba1.codeRc}/${ba1.codeUnbound}\`, \`stale=${ba1.stale}\`, \`mutatedBytes=${ba1.mutatedBytes}\``);
+            }
+            if (r.stageBB && r.stageBB.bb1_tlbgen_sticky_invalidation) {
+              const bb1 = r.stageBB.bb1_tlbgen_sticky_invalidation;
+              lines.push("", `- **Stage BB1 (\`tlbGen\` sticky-key invalidation, fork-sibling fix)**: \`instances=${bb1.instances}\`, \`steadyBinds=${bb1.steadyBindsSameGen}\`, \`skipped=${bb1.steadySkippedSameGen}\`, \`bumpBinds=${bb1.bumpBindCalls}\`, \`evictedChild1=${bb1.evictedChild1Victim}\`, \`tlbGen=${bb1.tlbGen}\`, \`stale=${bb1.stale}\``);
+            }
+            if (r.stageBC && r.stageBC.bc1_tlbgen_wrap_and_fallback) {
+              const bc1 = r.stageBC.bc1_tlbgen_wrap_and_fallback;
+              lines.push("", `- **Stage BC1 (\`tlbGen\` 32-bit wrap incl. \`0n\` + no-\`cache_reset\` unbind fallback)**: \`steps=${bc1.steps}\`, \`evicted=${bc1.evictedSteps}/3\`, \`zeroDistinct=${bc1.zeroDistinctFromNull}\`, \`noResetUnbinds=${bc1.noResetUnbinds}\`, \`stale=${bc1.stale}\`, \`mutatedBytes=${bc1.mutatedBytes}\``);
+            }
+            if (r.stageBD && r.stageBD.bd1_refill32_table_wrap_boundary) {
+              const bd1 = r.stageBD.bd1_refill32_table_wrap_boundary;
+              lines.push("", `- **Stage BD1 (16384-slot table wrap boundary \`16380..16383->0..59\`)**: \`startIdx=${bd1.startIdx}\`, \`coalesce=${bd1.coalescePages}p\`, \`oobGuard=${bd1.oobGuardProbes}\`, \`warmJs=${bd1.warmJsCalls}\`, \`code=${bd1.codeRc}/epochBumped=${bd1.epochBumped}\`, \`mutatedBytes=${bd1.mutatedBytes}\``);
+            }
+            if (r.stageBE && r.stageBE.be1_unaligned_subpage_tail_contract) {
+              const be1 = r.stageBE.be1_unaligned_subpage_tail_contract;
+              lines.push("", `- **Stage BE1 (unaligned sub-page tail + \`len=0\` + straddling u16/u32 faults)**: \`tail1=${be1.tail1Ok}\`, \`len0=${be1.len0Ok}\`, \`faultChecks=${be1.faultChecks}/6\`, \`codeEpochBumped=${be1.codeEpochBumped}\`, \`mutatedBytes=${be1.mutatedBytes}\``);
+            }
+            const md = lines.join("\n") + "\n";
+            process.stdout.write(md);
+            if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+          ' "$OUT/inline-dtlb-mem1-report.json"
+
+      - name: Upload inline DTLB mem1 modules & report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-inline-dtlb-mem1-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/inline_dtlb_mem1_out/inline-dtlb-mem1-report.json
+            ${{ runner.temp }}/inline_dtlb_mem1_out/simd-audit-inline-dtlb.json
+            ${{ runner.temp }}/inline_dtlb_mem1_out/js_base/wine-kpf1-mem1-js-baseline.wasm
+            ${{ runner.temp }}/inline_dtlb_mem1_out/js_base/wine-kpf1-mem1-js-baseline-il2.wasm
+            ${{ runner.temp }}/inline_dtlb_mem1_out/inline_dtlb/wine-kpf1-mem1-inline-dtlb.wasm
+            ${{ runner.temp }}/inline_dtlb_mem1_out/inline_dtlb/wine-kpf1-mem1-inline-dtlb-il2.wasm
+            ${{ runner.temp }}/inline_dtlb_mem1_out/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: warn
