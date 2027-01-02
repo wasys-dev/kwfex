@@ -1,0 +1,66 @@
+diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -70,5 +70,9 @@
+ #include "ntgdi_private.h"
+ #include "wine/debug.h"
+ #include "wine/list.h"
++#ifdef KWFEX_KTX2_WIN32U_HOOK
++#include "ktx2_win32u_consumer.h"
++static inline uint64_t kwfex_ktx2_font_handle( struct gdi_font *font ) { (void)font; return 0; }
++#endif
+ 
+ #ifdef SONAME_LIBFREETYPE
+@@ -3115,5 +3119,37 @@
+           font->matrix.eM21, font->matrix.eM22);
+ 
+     format &= ~GGO_UNHINTED;
+ 
+     matrices = get_transform_matrices( font, tategaki, lpmat, transform_matrices );
++#ifdef KWFEX_KTX2_WIN32U_HOOK
++    if (kwfex_ktx2_w32_enabled() && !lpmat && !tategaki && !matrices)
++    {
++        uint64_t kh = kwfex_ktx2_font_handle( font );
++        uint32_t base_fmt = format & ~GGO_GLYPH_INDEX;
++        uint32_t kfmt = 0xffffffffu;
++        if (base_fmt == GGO_METRICS) kfmt = KTX2_GGO_METRICS;
++        else if (base_fmt == GGO_GRAY8_BITMAP) kfmt = KTX2_GGO_GRAY8_BITMAP;
++        else if (base_fmt == WINE_GGO_GRAY16_BITMAP) kfmt = KTX2_GGO_WINE_AA16;
++        if (kh && kfmt != 0xffffffffu)
++        {
++            ktx2_glyph_outline_req_t kreq;
++            if (format & GGO_GLYPH_INDEX) kfmt |= KTX2_GGO_GLYPH_INDEX;
++            if (kwfex_ktx2_w32_glyph_outline( kh, (uint32_t)font->ppem, glyph, kfmt,
++                                              buf, buflen, &kreq ) == 0)
++            {
++                if (lpgm)
++                {
++                    lpgm->gmBlackBoxX = kreq.out_black_box_x;
++                    lpgm->gmBlackBoxY = kreq.out_black_box_y;
++                    lpgm->gmptGlyphOrigin.x = kreq.out_origin_x;
++                    lpgm->gmptGlyphOrigin.y = kreq.out_origin_y;
++                    lpgm->gmCellIncX = (short)kreq.out_cell_inc_x;
++                    lpgm->gmCellIncY = (short)kreq.out_cell_inc_y;
++                }
++                if (abc) { abc->abcA = kreq.out_origin_x; abc->abcB = kreq.out_black_box_x;
++                           abc->abcC = kreq.out_cell_inc_x - kreq.out_origin_x - (int)kreq.out_black_box_x; }
++                return kreq.out_bitmap_bytes;
++            }
++        }
++    }
++#endif
+@@ -3324,5 +3360,14 @@
+     TRACE("font=%p\n", font);
+ 
+     if (!font->scalable) return FALSE;
+     if (font->otm.otmSize) return TRUE;  /* already set */
++#ifdef KWFEX_KTX2_WIN32U_HOOK
++    if (kwfex_ktx2_w32_enabled())
++    {
++        uint64_t kh = kwfex_ktx2_font_handle( font );
++        ktx2_text_metrics_req_t ktm;
++        if (kh && kwfex_ktx2_w32_text_metrics( kh, (uint32_t)font->ppem, NULL, 0, NULL, 0, &ktm ) == 0)
++            TRACE("ktx2 op=18 asc=%d desc=%d h=%d\n", ktm.out_ascent_px, ktm.out_descent_px, ktm.out_height_px);
++    }
++#endif
+ 

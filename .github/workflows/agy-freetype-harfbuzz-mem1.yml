@@ -160,6 +160,16 @@ jobs:
             -o out/ktx2_win32u_consumer_selftest
           ./out/ktx2_win32u_consumer_selftest
 
+          # CI-only zero-fuzz patch check against pinned Wine 11.0 db11d0fe (never committed!)
+          mkdir -p out/wine_ft_check/dlls/win32u
+          curl -fsSL --retry 3 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/db11d0fe6a169c457e23d007e20404643d067aa8/dlls/win32u/freetype.c" \
+            -o out/wine_ft_check/dlls/win32u/freetype.c
+          git -C out/wine_ft_check init -q
+          git -C out/wine_ft_check apply --check \
+            "$GITHUB_WORKSPACE/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/win32u-freetype-ktx2-hook.patch"
+          echo "KTX2_WINE_FREETYPE_PATCH_STRICT_OK commit=db11d0fe"
+
           node --check thunk/coarse-pipelines/common/patch_mem1.mjs
           node thunk/coarse-pipelines/common/patch_mem1.mjs \
             --in out/ktx2_harfbuzz_ft_mem1_raw.wasm \

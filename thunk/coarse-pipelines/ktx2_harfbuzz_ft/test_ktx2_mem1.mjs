@@ -1266,7 +1266,7 @@ if (oracleU16Gray && oracleU16Lcd && oracleU16Batch && Array.isArray(oracleMeta.
   dtlbPopulateFromPageTable();
   bindDtlb(true);
 
-  const COLD_ITERS = 4;
+  const COLD_ITERS = 6;
   const WARM_ITERS = 20;
   // Cold benchmark (reset both shaping & glyph caches before every frame!)
   const coldRaw = [], coldPer = [];
