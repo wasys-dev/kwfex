@@ -62,7 +62,7 @@ const encodeRects = (list) => {
   });
   return b;
 };
-const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, rectsVa = 0n, w, h, stride, ox = 0, oy = 0, rop2 = 0, xorM = 0, ca = 191, af = 1, flags = 0 }) => {
+const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, rectsVa = 0n, w, h, stride, srcW = w, srcH = h, srcStride = stride, ox = 0, oy = 0, rop2 = 0, xorM = 0, ca = 191, af = 1, flags = 0 }) => {
   const b = new Uint8Array(192);
   const dv = new DataView(b.buffer);
   dv.setUint32(0, 0x4b504631, true);
@@ -82,7 +82,7 @@ const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, rectsVa = 0n, w, h, strid
   dv.setUint32(92, 32, true);
   if (srcVa !== 0n) {
     dv.setBigUint64(128, srcVa, true);
-    dv.setInt32(144, w, true); dv.setInt32(148, h, true); dv.setInt32(152, stride, true);
+    dv.setInt32(144, srcW, true); dv.setInt32(148, srcH, true); dv.setInt32(152, srcStride, true);
     dv.setUint32(156, 32, true);
   }
   return b;
@@ -117,14 +117,34 @@ const blendRef = (dInit, sBuf, w, h, stride, ca, af) => {
 };
 
 /* Real C2 ABI 10 16,384-entry DTLB resident inside mem0 */
-function createDtlbMem1Host(maxPages = 4096) {
+function createDtlbMem1Host(maxPages = 4096, opts = {}) {
   const memory = new WebAssembly.Memory({ initial: 512n, maximum: BigInt(maxPages), address: "i64", shared: false });
-  const tlbRBase = 64n;
-  const tlbWBase = tlbRBase + DTLB_BYTES;
-  let nextOff = tlbWBase + DTLB_BYTES;
+  const tlbRBase = opts.tlbRBase ?? 64n;
+  const tlbWBase = opts.tlbWBase ?? (tlbRBase + DTLB_BYTES);
+  const maxTlbEnd = (tlbRBase > tlbWBase ? tlbRBase : tlbWBase) + DTLB_BYTES;
+  let nextOff = opts.dataBase ?? (maxTlbEnd > 64n + 2n * DTLB_BYTES ? maxTlbEnd : (tlbWBase + DTLB_BYTES));
+  const trackRefillSplit = Boolean(opts.trackRefillSplit);
+  const refillOnMiss = Boolean(opts.refillOnMiss);
   const pages = new Map();
-  const stats = { readSlices: 0, writeSlices: 0, preflightReads: 0, preflightWrites: 0 };
-  const resetStats = () => { stats.readSlices = stats.writeSlices = stats.preflightReads = stats.preflightWrites = 0; };
+  const stats = {
+    readSlices: 0,
+    writeSlices: 0,
+    preflightReads: 0,
+    preflightWrites: 0,
+    dtlbPreRefillHits: 0,
+    dtlbPostRefillHits: 0,
+  };
+  const resetStats = () => {
+    stats.readSlices = stats.writeSlices = stats.preflightReads = stats.preflightWrites = 0;
+    stats.dtlbPreRefillHits = stats.dtlbPostRefillHits = 0;
+  };
+  const ensureCap = (needBytes) => {
+    const cur = BigInt(memory.buffer.byteLength);
+    if (needBytes <= cur) return;
+    const grow = (needBytes - cur + 65535n) >> 16n;
+    memory.grow(grow);
+  };
+  ensureCap(maxTlbEnd + PAGE);
 
   const resetTlb = () => {
     const dv = new DataView(memory.buffer);
@@ -134,6 +154,21 @@ function createDtlbMem1Host(maxPages = 4096) {
     }
   };
   resetTlb();
+
+  const probeDtlbHit = (pageBase, isWrite) => {
+    const bufLen = memory.buffer.byteLength;
+    const base = isWrite ? tlbWBase : tlbRBase;
+    const vpn = pageBase >> 12n;
+    const slot = Number(vpn & DTLB_MASK);
+    const off = Number(base) + slot * 16;
+    if (off < 0 || off + 16 > bufLen) return false;
+    const dv = new DataView(memory.buffer);
+    const tag = dv.getBigUint64(off, true);
+    if (tag !== vpn) return false;
+    const add = dv.getBigUint64(off + 8, true);
+    const hostPage = Number(BigInt.asUintN(64, pageBase + add));
+    return Number.isSafeInteger(hostPage) && hostPage >= 0 && hostPage + 4096 <= bufLen;
+  };
 
   const fillTlb = (pageBase, wr) => {
     const p = pages.get(pageBase);
@@ -148,13 +183,6 @@ function createDtlbMem1Host(maxPages = 4096) {
     const vpn = pageBase >> 12n;
     dv.setBigUint64(off, (wr && p.codeMarked) ? (vpn | CODE_FLAG) : vpn, true);
     dv.setBigUint64(off + 8, (p.off - pageBase) & U64_MASK, true);
-  };
-
-  const ensureCap = (needBytes) => {
-    const cur = BigInt(memory.buffer.byteLength);
-    if (needBytes <= cur) return;
-    const grow = (needBytes - cur + 65535n) >> 16n;
-    memory.grow(grow);
   };
 
   const mapContig = (va, len, { cowRo = false, codeMarked = false } = {}) => {
@@ -264,10 +292,17 @@ function createDtlbMem1Host(maxPages = 4096) {
     if (maxBytes <= 0) return 0;
     const pageBase = va & ~PAGE_MASK;
     const pageOff = va & PAGE_MASK;
+    if (trackRefillSplit && probeDtlbHit(pageBase, isWrite)) {
+      stats.dtlbPreRefillHits++;
+    }
     const first = pages.get(pageBase);
     if (!first) return -1;
     if (isWrite && first.cowRo) return -5;
     if (isWrite && first.codeMarked) return -6;
+    if (trackRefillSplit && refillOnMiss && !probeDtlbHit(pageBase, isWrite)) {
+      fillTlb(pageBase, isWrite);
+      if (probeDtlbHit(pageBase, isWrite)) stats.dtlbPostRefillHits++;
+    }
     let span = PAGE - pageOff;
     let prevOff = first.off;
     while (span < BigInt(maxBytes)) {
@@ -1407,6 +1442,107 @@ if (jsIl2Info && dtlbIl2Info) {
   }
 }
 
+/* --- 13. Stage K: Live ABI 10 Linux layout + high-bit user VA + refill-split regression (K1..K2) --- */
+const stageK = {};
+let stageKChecks = 0;
+{
+  const abi10Opts = {
+    tlbRBase: 0x00240008n, // 8B-aligned non-page-aligned high offset (separated from tlbWBase)
+    tlbWBase: 0x00300018n,
+    dataBase: 0x00380000n,
+    trackRefillSplit: true,
+    refillOnMiss: true,
+  };
+  const backVa = 0x00007fffef100000n;
+  const frontVa = 0x00007ffff7c00000n;
+  const sprVa = 0x0000555501000000n;
+  const rectVa = 0x00007fffd1234000n;
+  const FB_W = 512, FB_H = 512, FB_STRIDE = FB_W * 4, FB_BYTES = FB_H * FB_STRIDE; // 256 pages each
+  const SPR_W = 64, SPR_H = 64, SPR_STRIDE = SPR_W * 4, SPR_BYTES = SPR_H * SPR_STRIDE; // 4 pages
+  const backInit = makePattern(FB_BYTES, 0xc101);
+  const frontInit = makePattern(FB_BYTES, 0xc102);
+  const sprInit = makePattern(SPR_BYTES, 0xc103);
+  const rectPan = encodeRects([[0, 32, 508, 512]]);
+  const rectSpr = encodeRects([[128, 160, 192, 224]]);
+  const rectHud = encodeRects([[0, 0, 512, 32]]);
+  const rectFull = encodeRects([[0, 0, 512, 512]]);
+
+  const variants = [
+    ["il1", jsInfo, dtlbInfo],
+    ...(jsIl2Info && dtlbIl2Info ? [["il2", jsIl2Info, dtlbIl2Info]] : []),
+  ];
+  for (const [label, jMod, dMod] of variants) {
+    // K1: High-offset non-contiguous ABI 10 DTLB bases + 0x00007fff... 512x512 game2d_sustained op mix (0/0/0/0 warm)
+    const hJs = createDtlbMem1Host(4096, abi10Opts);
+    const hDt = createDtlbMem1Host(4096, abi10Opts);
+    for (const h of [hJs, hDt]) {
+      h.mapFragmented(backVa, FB_BYTES);
+      h.mapFragmented(frontVa, FB_BYTES);
+      h.mapFragmented(sprVa, SPR_BYTES);
+      h.mapContig(rectVa, 4096);
+      h.writeBytes(backVa, backInit);
+      h.writeBytes(frontVa, frontInit);
+      h.writeBytes(sprVa, sprInit);
+    }
+    const iJs = instantiateWith(jMod, hJs);
+    const iDt = instantiateWith(dMod, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+    const ops = [
+      ["pan_overlap_copy", rectPan, encodeKpf1({ op: 2, numRects: 1, dstVa: backVa, srcVa: backVa, rectsVa: rectVa, w: FB_W, h: FB_H, stride: FB_STRIDE, ox: 4, oy: 0, rop2: 13 })],
+      ["sprite_blend", rectSpr, encodeKpf1({ op: 3, numRects: 1, dstVa: backVa, srcVa: sprVa, rectsVa: rectVa, w: FB_W, h: FB_H, stride: FB_STRIDE, srcW: SPR_W, srcH: SPR_H, srcStride: SPR_STRIDE, ox: -128, oy: -160, ca: 192, af: 1 })],
+      ["hud_solid", rectHud, encodeKpf1({ op: 1, numRects: 1, dstVa: backVa, rectsVa: rectVa, w: FB_W, h: FB_H, stride: FB_STRIDE, xorM: 0xff224466 })],
+      ["present_copy", rectFull, encodeKpf1({ op: 2, numRects: 1, dstVa: frontVa, srcVa: backVa, rectsVa: rectVa, w: FB_W, h: FB_H, stride: FB_STRIDE, rop2: 13 })],
+    ];
+    for (const [opName, rBuf, req] of ops) {
+      hJs.writeBytes(rectVa, rBuf);
+      hDt.writeBytes(rectVa, rBuf);
+      hDt.resetStats();
+      const rJs = runReq(iJs, req);
+      const rDt = runReq(iDt, req);
+      assert.equal(rJs.status, 0, `K1 ${label} ${opName} js status=${rJs.status}`);
+      assert.equal(rDt.status, 0, `K1 ${label} ${opName} dt status=${rDt.status}`);
+      const targetVa = opName === "present_copy" ? frontVa : backVa;
+      assert.equal(
+        sha256(hDt.readBytes(targetVa, FB_BYTES)),
+        sha256(hJs.readBytes(targetVa, FB_BYTES)),
+        `K1 ${label} ${opName} SHA-256 mismatch`
+      );
+      const totalJs = hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites;
+      assert.equal(totalJs, 0, `K1 ${label} ${opName} expected 0/0/0/0 JS calls on warm ABI 10 DTLB, got ${JSON.stringify(hDt.stats)}`);
+      assert.equal(hDt.stats.dtlbPreRefillHits, 0, `K1 ${label} ${opName} Wasm bypassed valid DTLB!`);
+    }
+    stageK[`k1_${label}`] = { tlbRBase: `0x${abi10Opts.tlbRBase.toString(16)}`, tlbWBase: `0x${abi10Opts.tlbWBase.toString(16)}`, ops: 4, totalJsCalls: 0, dtlbPreRefillHits: 0, exactSha256: true };
+    stageKChecks++; pass();
+
+    // K2: Evicted half-DTLB refill-split regression (dtlbPreRefillHits === 0, dtlbPostRefillHits > 0, then warm 0/0/0/0)
+    hJs.writeBytes(backVa, backInit);
+    hDt.writeBytes(backVa, backInit);
+    hJs.writeBytes(rectVa, rectFull);
+    hDt.writeBytes(rectVa, rectFull);
+    for (let pg = 0; pg < 256; pg += 2) {
+      hDt.evictDtlbEntry(backVa + BigInt(pg) * PAGE, false);
+      hDt.evictDtlbEntry(backVa + BigInt(pg) * PAGE, true);
+    }
+    const qPresent = ops[3][2];
+    hDt.resetStats();
+    assert.equal(runReq(iJs, qPresent).status, 0);
+    assert.equal(runReq(iDt, qPresent).status, 0);
+    assert.equal(sha256(hDt.readBytes(frontVa, FB_BYTES)), sha256(hJs.readBytes(frontVa, FB_BYTES)), `K2 ${label} refill parity`);
+    assert.equal(hDt.stats.dtlbPreRefillHits, 0, `K2 ${label} valid-in-DTLB page fell through to JS!`);
+    assert.ok(hDt.stats.dtlbPostRefillHits > 0, `K2 ${label} expected evicted pages to count as dtlbPostRefillHits`);
+    const postRefills = hDt.stats.dtlbPostRefillHits;
+    const coldJs = hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites;
+    // Immediate warm re-run MUST hit 0/0/0/0 JS calls after refill
+    hDt.resetStats();
+    assert.equal(runReq(iDt, qPresent).status, 0);
+    const warmAfter = hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites;
+    assert.equal(warmAfter, 0, `K2 ${label} warm re-run after refill expected 0 JS calls, got ${warmAfter}`);
+    assert.equal(hDt.stats.dtlbPreRefillHits, 0, `K2 ${label} warm re-run bypassed DTLB!`);
+    stageK[`k2_${label}`] = { coldJsCalls: coldJs, dtlbPreRefillHits: 0, dtlbPostRefillHits: postRefills, warmAfterJsCalls: warmAfter, exactSha256: true };
+    stageKChecks++; pass();
+  }
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -1419,6 +1555,7 @@ const report = {
   stageGChecks,
   stageHChecks,
   stageIChecks,
+  stageKChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -1431,6 +1568,7 @@ const report = {
   stageG,
   stageH,
   stageI,
+  stageK,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -1438,7 +1576,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
