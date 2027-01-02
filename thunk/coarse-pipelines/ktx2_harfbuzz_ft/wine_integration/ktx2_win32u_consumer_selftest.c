@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef KWFEX_KTX2_W32_CALL_OVERRIDE
@@ -68,6 +69,41 @@ int32_t kwfex_ktx2_w32_mock_call(uint32_t op, uint64_t req_va, uint64_t aux_va, 
     return 0;
   }
   return -2;
+}
+
+static uint64_t fp_bench_byte(const uint8_t *p, uint32_t sz) {
+  uint64_t h = 14695981039346656037ull;
+  h ^= (uint64_t)sz; h *= 1099511628211ull;
+  const uint32_t head = sz < 256u ? sz : 256u;
+  for (uint32_t i = 0u; i < head; ++i) { h ^= (uint64_t)p[i]; h *= 1099511628211ull; }
+  if (sz > 256u) {
+    const uint32_t tail_off = sz > 512u ? (sz - 256u) : 256u;
+    for (uint32_t i = tail_off; i < sz; ++i) { h ^= (uint64_t)p[i]; h *= 1099511628211ull; }
+  }
+  return h;
+}
+
+static uint64_t fp_bench_word(const uint8_t *p, uint32_t sz) {
+  uint64_t h = 14695981039346656037ull;
+  h ^= (uint64_t)sz; h *= 1099511628211ull;
+  const uint32_t head = sz < 256u ? sz : 256u;
+  uint32_t i = 0u;
+  for (; i + 8u <= head; i += 8u) { uint64_t w = 0u; memcpy(&w, p + i, 8u); h ^= w; h *= 1099511628211ull; }
+  for (; i < head; ++i) { h ^= (uint64_t)p[i]; h *= 1099511628211ull; }
+  if (sz > 256u) {
+    const uint32_t tail_off = sz > 512u ? (sz - 256u) : 256u;
+    const uint32_t tlen = sz - tail_off;
+    uint32_t j = 0u;
+    for (; j + 8u <= tlen; j += 8u) { uint64_t w = 0u; memcpy(&w, p + tail_off + j, 8u); h ^= w; h *= 1099511628211ull; }
+    for (; j < tlen; ++j) { h ^= (uint64_t)p[tail_off + j]; h *= 1099511628211ull; }
+  }
+  return h;
+}
+
+static double now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
 }
 #endif
 
@@ -310,6 +346,70 @@ int main(void) {
   printf("KTX2_W32_METRICS_CACHE_OK hits=%llu misses=%llu mock_cpuid_saved=%llu\n",
          (unsigned long long)mc.metrics_cache_hits, (unsigned long long)mc.metrics_cache_misses,
          (unsigned long long)mc.metrics_cache_hits);
+
+  /* Word-at-a-time FNV-1a fingerprint boundary safety (head/tail/non-multiple-of-8) +
+   * MRU face-slot switching + honest interleaved CLOCK_MONOTONIC microbench. */
+  uint8_t fp_buf[640], fp_odd[519];
+  memset(fp_buf, 0x42, sizeof(fp_buf));
+  memset(fp_odd, 0x43, sizeof(fp_odd));
+  const uint32_t probe_offs[4] = { 0u, 255u, sizeof(fp_buf) - 256u, sizeof(fp_buf) - 1u };
+  for (uint32_t k = 0u; k < 4u; ++k) {
+    uint64_t hf = 0u;
+    if (kwfex_ktx2_w32_acquire_face(fp_buf, sizeof(fp_buf), &hf) != 0 || hf == 0u) return 100 + (int)k;
+    if (kwfex_ktx2_w32_get_cached_face(fp_buf, sizeof(fp_buf)) != hf) return 104 + (int)k;
+    fp_buf[probe_offs[k]] ^= 0x01u;
+    if (kwfex_ktx2_w32_get_cached_face(fp_buf, sizeof(fp_buf)) != 0u) return 108 + (int)k;
+    kwfex_ktx2_w32_evict_font_mem(fp_buf);
+  }
+  uint64_t h_odd = 0u;
+  if (kwfex_ktx2_w32_acquire_face(fp_odd, sizeof(fp_odd), &h_odd) != 0 || h_odd == 0u) return 112;
+  fp_odd[sizeof(fp_odd) - 1u] ^= 0x80u;
+  if (kwfex_ktx2_w32_get_cached_face(fp_odd, sizeof(fp_odd)) != 0u) return 113;
+  kwfex_ktx2_w32_evict_font_mem(fp_odd);
+
+  /* MRU switching across 2 resident faces stays exact. */
+  uint64_t hs1 = 0u, hs2 = 0u;
+  if (kwfex_ktx2_w32_acquire_face(fp_buf, sizeof(fp_buf), &hs1) != 0) return 114;
+  if (kwfex_ktx2_w32_acquire_face(fp_odd, sizeof(fp_odd), &hs2) != 0) return 115;
+  if (kwfex_ktx2_w32_acquire_face(fp_buf, sizeof(fp_buf), &fh) != 0 || fh != hs1) return 116;
+  if (kwfex_ktx2_w32_acquire_face(fp_odd, sizeof(fp_odd), &fh) != 0 || fh != hs2) return 117;
+  kwfex_ktx2_w32_evict_font_mem(fp_buf);
+  kwfex_ktx2_w32_evict_font_mem(fp_odd);
+
+  /* Interleaved 5-trial CLOCK_MONOTONIC microbench (minTrialMs >= 2.0 ms). */
+  uint8_t *bench_font = (uint8_t *)malloc(757u * 1024u);
+  if (!bench_font) return 118;
+  for (uint32_t i = 0u; i < 757u * 1024u; ++i) bench_font[i] = (uint8_t)(i * 131u + 17u);
+  const uint32_t ITERS = 100000u;
+  double byte_ms[5], word_ms[5];
+  volatile uint64_t sink = 0u;
+  for (int t = 0; t < 5; ++t) {
+    double t0 = now_ms();
+    uint64_t acc = 0u;
+    for (uint32_t i = 0u; i < ITERS; ++i) { acc ^= fp_bench_byte(bench_font, 757u * 1024u); bench_font[0] ^= (uint8_t)(i & 1u); }
+    byte_ms[t] = now_ms() - t0;
+    sink ^= acc;
+
+    t0 = now_ms();
+    acc = 0u;
+    for (uint32_t i = 0u; i < ITERS; ++i) { acc ^= fp_bench_word(bench_font, 757u * 1024u); bench_font[0] ^= (uint8_t)(i & 1u); }
+    word_ms[t] = now_ms() - t0;
+    sink ^= acc;
+  }
+  free(bench_font);
+  (void)sink;
+  for (int a = 0; a < 5; ++a) {
+    for (int b = a + 1; b < 5; ++b) {
+      if (byte_ms[b] < byte_ms[a]) { double tmp = byte_ms[a]; byte_ms[a] = byte_ms[b]; byte_ms[b] = tmp; }
+      if (word_ms[b] < word_ms[a]) { double tmp = word_ms[a]; word_ms[a] = word_ms[b]; word_ms[b] = tmp; }
+    }
+  }
+  const int disjoint = (word_ms[4] < byte_ms[0]) || (byte_ms[4] < word_ms[0]);
+  const int ge2 = (byte_ms[0] >= 2.0) && (word_ms[0] >= 2.0);
+  const char *verdict = (disjoint && ge2 && word_ms[4] < byte_ms[0]) ? "WORD_FP_FASTER" : "INCONCLUSIVE";
+  printf("KTX2_W32_FP_BENCH_OK iters=%u byte_ms=%.3f[%.3f..%.3f] word_ms=%.3f[%.3f..%.3f] speedup=%.2fx verdict=%s mode=host_c11_only boundary_probes=5\n",
+         ITERS, byte_ms[2], byte_ms[0], byte_ms[4], word_ms[2], word_ms[0], word_ms[4],
+         byte_ms[2] / (word_ms[2] > 0.0001 ? word_ms[2] : 0.0001), verdict);
   return 0;
 #else
   (void)fh2;
