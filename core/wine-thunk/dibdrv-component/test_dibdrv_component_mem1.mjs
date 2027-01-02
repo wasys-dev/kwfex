@@ -328,8 +328,8 @@ const scenarios = [
   { name: "bitblt_srccopy_self_overlap", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.BITBLT, flags: FLAG_SELF_COPY, l: 12, t: 12, r: 44, b: 44, sx: 8, sy: 8, rop: SRCCOPY }] },
   { name: "alphablend_const_alpha", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.ALPHABLEND, l: 8, t: 8, r: 56, b: 56, sx: 4, sy: 4, ca: 160, af: 0 }] },
   { name: "alphablend_ac_src_alpha", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.ALPHABLEND, l: 4, t: 4, r: 60, b: 60, sx: 4, sy: 4, ca: 220, af: 1 }] },
-  { name: "stretchblt_scale_up_16_to_48", engine: "pure_mit_mem0_helper", cmds: [{ op: OP.STRETCHBLT, l: 8, t: 8, r: 56, b: 56, sx: 4, sy: 4, sw: 16, sh: 16, rop: SRCCOPY }] },
-  { name: "stretchblt_scale_down_48_to_24", engine: "pure_mit_mem0_helper", cmds: [{ op: OP.STRETCHBLT, l: 16, t: 16, r: 40, b: 40, sx: 8, sy: 8, sw: 48, sh: 48, rop: SRCCOPY }] },
+  { name: "stretchblt_scale_up_16_to_48", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.STRETCHBLT, l: 8, t: 8, r: 56, b: 56, sx: 4, sy: 4, sw: 16, sh: 16, rop: SRCCOPY }] },
+  { name: "stretchblt_scale_down_48_to_24", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.STRETCHBLT, l: 16, t: 16, r: 40, b: 40, sx: 8, sy: 8, sw: 48, sh: 48, rop: SRCCOPY }] },
   { name: "lineto_diagonal_and_hv", engine: "verbatim_wine_dibdrv", cmds: [
       { op: OP.LINETO, l: 2, t: 2, r: 61, b: 61, pen: 0x0000ff88 },
       { op: OP.LINETO, l: 2, t: 32, r: 61, b: 32, pen: 0x00ff3300 },
@@ -355,7 +355,7 @@ const scenarios = [
       { op: OP.SELECT_BRUSH, brushStyle: BS.PATTERN, aux0: 8, aux1: 8, auxVa: AUX_VA, auxBytes: patBytes.length },
       { op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, brushStyle: BS.PATTERN },
     ] },
-  { name: "kdf2_resident_batch", engine: "hybrid_wine_plus_stretch", cmds: [
+  { name: "kdf2_resident_batch", engine: "verbatim_wine_dibdrv", cmds: [
       { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00201008 },
       { op: OP.RECTANGLE, l: 4, t: 4, r: 60, b: 60, pen: 0x00eecc44, brush: 0x00334455 },
       { op: OP.LINETO, l: 4, t: 4, r: 59, b: 59, pen: 0x0000ff88 },

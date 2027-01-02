@@ -180,13 +180,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" \
   "${SCRIPT_DIR}/dibdrv_kdf2_live_probe.c" -o "$OUT/native/dibdrv_kdf2_live_probe"
 "$OUT/native/dibdrv_kdf2_live_probe" --dump-req "$OUT/native/live_probe.req"
 
-# Inspect exact Wine 11.0 stretch_params & pattern-brush hooks for Stage D Part 2
-echo "=== STAGE D2 SIGNATURES ==="
-grep -n -A 10 "struct stretch_params" "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" || true
-grep -n -A 6 "stretch_row_8888\|shrink_row_8888" "$WINE_DIR/dlls/win32u/dibdrv/primitives.c" | head -n 20 || true
-grep -n -A 25 "BS_PATTERN\|create_brush_dib" "$WINE_DIR/dlls/win32u/dibdrv/objects.c" | head -n 35 || true
-
-# 9. Run 18-scenario bit-exact SHA-256 parity + fault-safety + import audit + DTLB zero-JS!
+# 9. Verify 18-scenario bit-exact SHA-256 parity + fault-safety + import audit + DTLB zero-JS!
 node "${SCRIPT_DIR}/test_dibdrv_component_mem1.mjs" \
   "$OUT/wine-dibdrv-component-mem1.wasm" \
   "$OUT/dibdrv_native_oracle" \

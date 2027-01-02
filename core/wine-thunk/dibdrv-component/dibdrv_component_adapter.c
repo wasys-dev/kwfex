@@ -1069,6 +1069,94 @@ static void comp_pattern_rects(const dib_info *dib, int num, const RECT *rc,
 #endif
 }
 
+static void comp_scale_row_common(
+    const dib_info *dst_dib, const POINT *dst_start,
+    const dib_info *src_dib, const POINT *src_start,
+    const struct stretch_params *params, int mode, BOOL keep_dst, int is_shrink) {
+  if (g_fault != 0 || !dst_dib || !src_dib || !dst_start || !src_start || !params || params->length == 0u)
+    return;
+#if !KWFEX_COMP_WASM64
+  if (is_shrink) funcs_8888.shrink_row(dst_dib, dst_start, src_dib, src_start, params, mode, keep_dst);
+  else           funcs_8888.stretch_row(dst_dib, dst_start, src_dib, src_start, params, mode, keep_dst);
+  g_mem0_pixel_ops++;
+  return;
+#else
+  int len = (int)params->length;
+  int dx0 = dst_start->x;
+  int dx1 = dst_start->x + (len - 1) * params->dst_inc;
+  int dmin = dx0 < dx1 ? dx0 : dx1;
+  int dmax = dx0 > dx1 ? dx0 : dx1;
+  int dw = dmax - dmin + 1;
+  if (dst_start->y < 0 || dst_start->y >= dst_dib->height || dmin < 0 || dmax >= dst_dib->width ||
+      dw <= 0 || dw > 512 || src_start->y < 0 || src_start->y >= src_dib->height ||
+      src_dib->width <= 0 || src_dib->width > 512 || dst_dib->stride <= 0 || src_dib->stride <= 0) {
+    g_fault = KWFEX_DIB_ST_EINVAL;
+    return;
+  }
+  uint64_t drow_va = (uint64_t)(uintptr_t)dst_dib->bits.ptr +
+                     (uint64_t)(uint32_t)dst_start->y * (uint64_t)(uint32_t)dst_dib->stride +
+                     (uint64_t)(uint32_t)dmin * 4u;
+  uint64_t srow_va = (uint64_t)(uintptr_t)src_dib->bits.ptr +
+                     (uint64_t)(uint32_t)src_start->y * (uint64_t)(uint32_t)src_dib->stride;
+  int32_t pf = comp_preflight_write(drow_va, (uint64_t)(uint32_t)dw * 4u);
+  if (pf != 0) { g_fault = pf; return; }
+  pf = comp_preflight_read(srow_va, (uint64_t)(uint32_t)src_dib->width * 4u);
+  if (pf != 0) { g_fault = pf; return; }
+
+  uint32_t src_buf[512];
+  uint32_t dst_buf[512];
+  for (int x = 0; x < src_dib->width; ++x) {
+    int32_t rc = comp_guest_read_u32(srow_va + (uint64_t)(uint32_t)x * 4u, &src_buf[x]);
+    if (rc != 0) { g_fault = rc; return; }
+  }
+  if (keep_dst) {
+    for (int x = 0; x < dw; ++x) {
+      int32_t rc = comp_guest_read_u32(drow_va + (uint64_t)(uint32_t)x * 4u, &dst_buf[x]);
+      if (rc != 0) { g_fault = rc; return; }
+    }
+  } else {
+    memset(dst_buf, 0, (size_t)dw * 4u);
+  }
+  dib_info ldst = *dst_dib;
+  ldst.bits.ptr = dst_buf;
+  ldst.stride = dw * 4;
+  ldst.width = dw;
+  ldst.height = 1;
+  ldst.rect.left = 0; ldst.rect.top = 0; ldst.rect.right = dw; ldst.rect.bottom = 1;
+  POINT ldpt = { dst_start->x - dmin, 0 };
+
+  dib_info lsrc = *src_dib;
+  lsrc.bits.ptr = src_buf;
+  lsrc.stride = src_dib->width * 4;
+  lsrc.height = 1;
+  lsrc.rect.left = 0; lsrc.rect.top = 0; lsrc.rect.right = src_dib->width; lsrc.rect.bottom = 1;
+  POINT lspt = { src_start->x, 0 };
+
+  if (is_shrink) funcs_8888.shrink_row(&ldst, &ldpt, &lsrc, &lspt, params, mode, keep_dst);
+  else           funcs_8888.stretch_row(&ldst, &ldpt, &lsrc, &lspt, params, mode, keep_dst);
+
+  for (int x = 0; x < dw; ++x) {
+    int32_t rc = comp_guest_write_u32(drow_va + (uint64_t)(uint32_t)x * 4u, dst_buf[x]);
+    if (rc != 0) { g_fault = rc; return; }
+  }
+  g_mem0_pixel_ops++;
+#endif
+}
+
+static void comp_stretch_row(
+    const dib_info *dst_dib, const POINT *dst_start,
+    const dib_info *src_dib, const POINT *src_start,
+    const struct stretch_params *params, int mode, BOOL keep_dst) {
+  comp_scale_row_common(dst_dib, dst_start, src_dib, src_start, params, mode, keep_dst, 0);
+}
+
+static void comp_shrink_row(
+    const dib_info *dst_dib, const POINT *dst_start,
+    const dib_info *src_dib, const POINT *src_start,
+    const struct stretch_params *params, int mode, BOOL keep_dst) {
+  comp_scale_row_common(dst_dib, dst_start, src_dib, src_start, params, mode, keep_dst, 1);
+}
+
 static void init_comp_funcs_8888(void) {
   static int initialized;
   if (initialized) return;
@@ -1078,6 +1166,8 @@ static void init_comp_funcs_8888(void) {
   g_comp_funcs_8888.copy_rect     = comp_copy_rect;
   g_comp_funcs_8888.blend_rects   = comp_blend_rects;
   g_comp_funcs_8888.pattern_rects = comp_pattern_rects;
+  g_comp_funcs_8888.stretch_row   = comp_stretch_row;
+  g_comp_funcs_8888.shrink_row    = comp_shrink_row;
   initialized = 1;
 }
 
@@ -1340,11 +1430,6 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
       if (!src_va || cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
       int dw = cmd->r - cmd->l, dh = cmd->b - cmd->t;
       int sw = cmd->sw ? cmd->sw : dw, sh = cmd->sh ? cmd->sh : dh;
-      if (sw != dw || sh != dh) {
-        return comp_exec_stretchblt_scale_mem0(
-            dst_va, dw_s, dh_s, dst_st, src_va, sw_s, sh_s, src_st,
-            cmd->l, cmd->t, dw, dh, cmd->sx, cmd->sy, sw, sh);
-      }
       fill_coords(&dc, cmd->l, cmd->t, dw, dh);
       fill_coords(&sc, cmd->sx, cmd->sy, sw, sh);
       ok = dibdrv_StretchBlt(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, cmd->rop ? cmd->rop : SRCCOPY);
