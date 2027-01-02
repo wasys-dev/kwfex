@@ -40,6 +40,10 @@ int32_t kwfex_ktx2_w32_mock_call(uint32_t op, uint64_t req_va, uint64_t aux_va, 
     ktx2_text_metrics_req_t *r = (ktx2_text_metrics_req_t *)(uintptr_t)req_va;
     if (r->magic != KTX2_TEXT_METRICS_MAGIC) return -1;
     r->out_ascent_px = 19; r->out_descent_px = -5; r->out_height_px = 23;
+    r->out_max_advance_px = 18; r->out_underline_pos_px = -3; r->out_underline_thickness_px = 1;
+    r->out_ascent_26_6 = 1216; r->out_descent_26_6 = -320;
+    r->out_height_26_6 = 1472; r->out_max_advance_26_6 = 1152;
+    r->out_glyphs_mapped = r->text_units;
     return 0;
   }
   if (op == KTX2_W32_OP_GET_GLYPH_OUTLINE) {
@@ -225,6 +229,87 @@ int main(void) {
   printf("KTX2_W32_GGO_CACHE_OK hits=%llu misses=%llu mock_cpuid_saved=%llu\n",
          (unsigned long long)gc.ggo_cache_hits, (unsigned long long)gc.ggo_cache_misses,
          (unsigned long long)gc.ggo_cache_hits);
+
+  /* Guest-side TLS op=18 (KTX2_GET_TEXT_METRICS_MEM1) cache keyed by (face_handle, pixel_size):
+   *   - repeated metrics-only calls hit locally with 0 extra KWXC crossings & full field parity
+   *   - distinct pixel_size misses
+   *   - distinct face_handle misses
+   *   - glyph-ID mapping call (text != NULL, text_units > 0) bypasses read & warms metrics cache
+   *     with sanitized zeroed text_va/out_glyph_ids_va/out_glyphs_mapped
+   *   - evict_font_mem() & fork() invalidate cached entries cleanly */
+  kwfex_ktx2_w32_reset_counters();
+  uint8_t mfont1[64], mfont2[64];
+  memset(mfont1, 0x31, sizeof(mfont1));
+  memset(mfont2, 0x32, sizeof(mfont2));
+  uint64_t mh1 = 0u, mh2 = 0u;
+  if (kwfex_ktx2_w32_acquire_face(mfont1, sizeof(mfont1), &mh1) != 0 || mh1 == 0u) return 71;
+  if (kwfex_ktx2_w32_acquire_face(mfont2, sizeof(mfont2), &mh2) != 0 || mh2 == 0u) return 72;
+  uint32_t m_mc0 = g_mock_calls;
+  ktx2_text_metrics_req_t tm1, tm2;
+  /* 1. First metrics-only call (mh1, 20): miss */
+  if (kwfex_ktx2_w32_text_metrics(mh1, 20u, NULL, 0u, NULL, 0u, &tm1) != 0) return 73;
+  if (g_mock_calls != m_mc0 + 1u || tm1.out_ascent_px != 19 || tm1.out_descent_px != -5 || tm1.out_height_px != 23) return 74;
+  /* 2. Repeat metrics-only calls (mh1, 20): HIT locally (0 extra KWXC!) */
+  for (int i = 0; i < 2; ++i) {
+    memset(&tm2, 0xaa, sizeof(tm2));
+    if (kwfex_ktx2_w32_text_metrics(mh1, 20u, NULL, 0u, NULL, 0u, &tm2) != 0) return 75;
+    if (g_mock_calls != m_mc0 + 1u) return 76;
+    if (tm2.out_ascent_px != tm1.out_ascent_px || tm2.out_descent_px != tm1.out_descent_px ||
+        tm2.out_height_px != tm1.out_height_px || tm2.out_max_advance_px != tm1.out_max_advance_px ||
+        tm2.out_underline_pos_px != tm1.out_underline_pos_px ||
+        tm2.out_underline_thickness_px != tm1.out_underline_thickness_px ||
+        tm2.out_ascent_26_6 != tm1.out_ascent_26_6 || tm2.out_descent_26_6 != tm1.out_descent_26_6 ||
+        tm2.out_height_26_6 != tm1.out_height_26_6 || tm2.out_max_advance_26_6 != tm1.out_max_advance_26_6 ||
+        tm2.text_va != 0u || tm2.out_glyph_ids_va != 0u || tm2.out_glyph_ids_cap != 0u ||
+        tm2.text_units != 0u || tm2.out_glyphs_mapped != 0u) return 77;
+  }
+  /* 3. Different pixel_size (mh1, 24): miss */
+  if (kwfex_ktx2_w32_text_metrics(mh1, 24u, NULL, 0u, NULL, 0u, &tm2) != 0) return 78;
+  if (g_mock_calls != m_mc0 + 2u) return 79;
+  /* 4. Different face_handle (mh2, 20): miss */
+  if (kwfex_ktx2_w32_text_metrics(mh2, 20u, NULL, 0u, NULL, 0u, &tm2) != 0) return 80;
+  if (g_mock_calls != m_mc0 + 3u) return 81;
+  /* 5. Glyph-ID mapping call (mh1, 32, u16, 2): bypasses read, warms cache cleanly */
+  uint16_t mgids[2] = {0, 0};
+  if (kwfex_ktx2_w32_text_metrics(mh1, 32u, u16, 2u, mgids, 2u, &tm2) != 0) return 82;
+  if (g_mock_calls != m_mc0 + 4u || tm2.out_glyphs_mapped != 2u) return 83;
+  /* Follow-up metrics-only call on (mh1, 32): HIT with sanitized zero fields! */
+  if (kwfex_ktx2_w32_text_metrics(mh1, 32u, NULL, 0u, NULL, 0u, &tm2) != 0) return 84;
+  if (g_mock_calls != m_mc0 + 4u || tm2.text_va != 0u || tm2.out_glyph_ids_va != 0u ||
+      tm2.out_glyph_ids_cap != 0u || tm2.text_units != 0u || tm2.out_glyphs_mapped != 0u) return 85;
+  /* 6. fork() drops cached op=18 entries in child with 0 DONE_FACE calls */
+  g_mock_done_calls = 0u;
+  pid_t mpid = fork();
+  if (mpid < 0) return 86;
+  if (mpid == 0) {
+    uint32_t child_mc0 = g_mock_calls;
+    ktx2_text_metrics_req_t ctm;
+    if (kwfex_ktx2_w32_text_metrics(mh1, 20u, NULL, 0u, NULL, 0u, &ctm) != 0) _exit(40);
+    if (g_mock_calls != child_mc0 + 1u || g_mock_done_calls != 0u) _exit(41);
+    kwfex_ktx2_w32_counters_t mcc;
+    kwfex_ktx2_w32_get_counters(&mcc);
+    if (mcc.fork_invalidations != 1u || mcc.metrics_cache_hits != 3u || mcc.metrics_cache_misses != 5u) _exit(42);
+    _exit(0);
+  }
+  int mws = 0;
+  waitpid(mpid, &mws, 0);
+  if (!WIFEXITED(mws) || WEXITSTATUS(mws) != 0) return 87;
+  /* 7. evict_font_mem(mfont1) invalidates mh1's op=18 entries -> next call misses, mh2 stays warm! */
+  kwfex_ktx2_w32_evict_font_mem(mfont1);
+  if (kwfex_ktx2_w32_acquire_face(mfont1, sizeof(mfont1), &mh1) != 0 || mh1 == 0u) return 88;
+  uint32_t m_ev_mc0 = g_mock_calls;
+  if (kwfex_ktx2_w32_text_metrics(mh1, 20u, NULL, 0u, NULL, 0u, &tm2) != 0) return 89;
+  if (g_mock_calls != m_ev_mc0 + 1u) return 95;
+  if (kwfex_ktx2_w32_text_metrics(mh2, 20u, NULL, 0u, NULL, 0u, &tm2) != 0) return 96;
+  if (g_mock_calls != m_ev_mc0 + 1u) return 97;
+  kwfex_ktx2_w32_evict_font_mem(mfont1);
+  kwfex_ktx2_w32_evict_font_mem(mfont2);
+  kwfex_ktx2_w32_counters_t mc;
+  kwfex_ktx2_w32_get_counters(&mc);
+  if (mc.metrics_cache_hits != 4u || mc.metrics_cache_misses != 5u) return 98;
+  printf("KTX2_W32_METRICS_CACHE_OK hits=%llu misses=%llu mock_cpuid_saved=%llu\n",
+         (unsigned long long)mc.metrics_cache_hits, (unsigned long long)mc.metrics_cache_misses,
+         (unsigned long long)mc.metrics_cache_hits);
   return 0;
 #else
   (void)fh2;
