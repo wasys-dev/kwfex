@@ -1405,6 +1405,33 @@ if (kadMem1WasmPath) {
     af.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     const afJm = median(afJsS), afDm = median(afDtS);
     console.log(`PASS [KAD1_MEM1_INLINE_DTLB_ZERO_JS] entries=16384 kab16_slices=0r/0w kab16_pf=0r/0w kaz1_slices=0r/0w kaz1_pf=0r/0w js_hosted_ms=${afJm.toFixed(3)}[${Math.min(...afJsS).toFixed(3)}..${Math.max(...afJsS).toFixed(3)}] inline_dtlb_ms=${afDm.toFixed(3)}[${Math.min(...afDtS).toFixed(3)}..${Math.max(...afDtS).toFixed(3)}] dtlb_vs_js=${(afJm / Math.max(0.001, afDm)).toFixed(2)}x code_flag=-6 ro_fallback=-5 unbind_fallback=ok parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+    /* Stage N: KAD1_MEM1 bump-arena + DIB preflight dedup — 5-trial fine (16 calls) vs coarse (1 batch) */
+    af.kwfex_mem1_bind_dtlb(afTlbRBase, afTlbWBase, BigInt(afMem.buffer.byteLength));
+    const afAllocs0 = af.kad1_shared_allocs();
+    const afFrees0 = af.kad1_shared_frees();
+    ok(afAllocs0 === afFrees0, `KAD1_MEM1 balanced alloc/free ${afAllocs0} != ${afFrees0}`);
+    ok(af.kad1_mem1_arena_fallbacks() === 0, `KAD1_MEM1 arena fallbacks=${af.kad1_mem1_arena_fallbacks()}`);
+    afHost.resetCounters();
+    ok(af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa) === 0 &&
+       afHost.readSlices === 0 && afHost.writeSlices === 0 &&
+       afHost.preflightReads === 0 && afHost.preflightWrites === 0,
+      "KAD1_MEM1 batch16 arena inline DTLB 0/0/0/0 ok");
+    const afFineS = [], afCoarseS = [];
+    for (let r = 0; r < 5; r++) {
+      const t0 = performance.now();
+      for (let i = 0; i < N_BATCH; i++) af.kad1_decode_asset_to_dib(afBatchItmVa + BigInt(i * 80));
+      afFineS.push(performance.now() - t0);
+      const t1 = performance.now();
+      af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa);
+      afCoarseS.push(performance.now() - t1);
+    }
+    const afFineM = median(afFineS), afCoarseM = median(afCoarseS);
+    const afMinTrial = Math.min(...afFineS, ...afCoarseS);
+    ok(af.kad1_shared_allocs() === af.kad1_shared_frees(), "KAD1_MEM1 post-bench alloc/free balanced");
+    ok(af.kad1_mem1_arena_fallbacks() === 0, "KAD1_MEM1 post-bench zero arena fallbacks");
+    af.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    console.log(`PASS [KAD1_MEM1_BATCH16_ARENA] warm=0r/0w/0pf arena_fb=0 fine16_ms=${afFineM.toFixed(3)}[${Math.min(...afFineS).toFixed(3)}..${Math.max(...afFineS).toFixed(3)}] coarse1_ms=${afCoarseM.toFixed(3)}[${Math.min(...afCoarseS).toFixed(3)}..${Math.max(...afCoarseS).toFixed(3)}] minTrialMs=${afMinTrial.toFixed(3)} coarse_vs_fine=${(afFineM / Math.max(0.001, afCoarseM)).toFixed(2)}x allocs=${af.kad1_shared_allocs()} frees=${af.kad1_shared_frees()} mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
   const amBatchSpeedupX = kadBatchMs / Math.max(0.001, amBatchMs);

@@ -42,8 +42,13 @@
 extern "C" {
   void *kwfex_z_priv_alloc(void *opaque, unsigned int items, unsigned int size);
   void  kwfex_z_priv_free(void *opaque, void *addr);
+  void  kwfex_z_arena_begin(void);
+  void  kwfex_z_arena_reset(void);
+  void  kwfex_z_arena_end(void);
+  uint32_t kwfex_z_arena_fallbacks(void);
   uint32_t kwfex_z_priv_alloc_count(void);
   uint32_t kwfex_z_priv_free_count(void);
+  void *memcpy(void *dst, const void *src, size_t n);
 
   __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
   int32_t kwfex_cf_preflight_read_span(uint64_t va, uint64_t len);
@@ -301,7 +306,7 @@ static inline v128_t blend_pair_u16x8(v128_t d16, v128_t s16, v128_t v255, v128_
 static void mem_read_fn(png_structp png_ptr, png_bytep data, png_size_t length) {
   (void)png_ptr;
   if (length > g_io_len - g_io_pos) { g_io_err = 1u; return; }
-  for (png_size_t i = 0u; i < length; ++i) data[i] = g_src_buf[g_io_pos + static_cast<uint32_t>(i)];
+  memcpy(data, g_src_buf + g_io_pos, length);
   g_io_pos += static_cast<uint32_t>(length);
 }
 static void noop_err_fn(png_structp p, png_const_charp m) { (void)p; (void)m; g_io_err = 1u; }
@@ -382,6 +387,7 @@ extern "C" uint32_t kad1_ptr_size(void) { return static_cast<uint32_t>(sizeof(vo
 extern "C" uint32_t kad1_long_size(void) { return static_cast<uint32_t>(sizeof(long)); }
 extern "C" uint32_t kad1_shared_allocs(void) { return kwfex_z_priv_alloc_count(); }
 extern "C" uint32_t kad1_shared_frees(void) { return kwfex_z_priv_free_count(); }
+extern "C" uint32_t kad1_mem1_arena_fallbacks(void) { return kwfex_z_arena_fallbacks(); }
 
 static int32_t validate_and_preflight_one(const kad1_decode_req_v1 *req, uint64_t entry_va) {
   if (req->magic != KAD1_MAGIC || req->version != KAD1_VERSION) return -KWFEX_CF_ST_BAD_ARG;
@@ -531,7 +537,10 @@ extern "C" int32_t kad1_decode_asset_to_dib(uint64_t req_va) {
   if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
   if ((rc = validate_and_preflight_one(&req, req_va)) != 0) return rc;
   reset_dst_win(req.dst_dib_va);
-  return execute_one_validated_mem1(&req, req_va, nullptr);
+  kwfex_z_arena_begin();
+  rc = execute_one_validated_mem1(&req, req_va, nullptr);
+  kwfex_z_arena_end();
+  return rc;
 }
 
 extern "C" int32_t kad1_decode_batch_v1(uint64_t batch_req_va, uint64_t status_out_va) {
@@ -567,25 +576,86 @@ extern "C" int32_t kad1_decode_batch_v1(uint64_t batch_req_va, uint64_t status_o
     return rc;
   }
 
+  /* Dedup shared dst_dib preflight across items in the same batch (e.g. 16-PNG atlas
+   * sharing one 1 MiB DIB: 1 scan instead of 16, still atomic before byte 0!). */
+  uint64_t pf_dib_va = ~0ull, pf_dib_bytes = 0u;
+  int pf_dib_has_r = 0;
   for (uint32_t i = 0u; i < breq.count; ++i) {
+    const kad1_decode_req_v1 *req = &g_batch_items[i];
     const uint64_t eva = breq.items_va + static_cast<uint64_t>(i) * sizeof(kad1_decode_req_v1);
-    if ((rc = validate_and_preflight_one(&g_batch_items[i], eva)) != 0) {
+    if (req->magic != KAD1_MAGIC || req->version != KAD1_VERSION ||
+        req->dst_fmt > KAD1_FMT_RGBA ||
+        req->dst_width == 0u || req->dst_width > KAD1_MAX_DIM ||
+        req->dst_height == 0u || req->dst_height > KAD1_MAX_DIM ||
+        req->dst_stride < req->dst_width * 4u) {
+      rc = -KWFEX_CF_ST_BAD_ARG;
       if (status_ok) g_write_all(status_out_va, &rc, 4u);
       return rc;
+    }
+    const uint64_t dib_bytes = static_cast<uint64_t>(req->dst_stride) * static_cast<uint64_t>(req->dst_height);
+    if (req->src_len == 0u || req->src_len > KAD1_MAX_SRC_BYTES || dib_bytes > KAD1_MAX_DIB_BYTES) {
+      rc = -KWFEX_CF_ST_OVERFLOW;
+      if (status_ok) g_write_all(status_out_va, &rc, 4u);
+      return rc;
+    }
+    if (ranges_overlap(req->src_va, req->src_len, req->dst_dib_va, dib_bytes)) {
+      rc = -KWFEX_CF_ST_OVERLAP;
+      if (status_ok) g_write_all(status_out_va, &rc, 4u);
+      return rc;
+    }
+    if ((rc = dtlb_preflight_w(eva + offsetof(kad1_decode_req_v1, out_img_width), 12u)) != 0 ||
+        (rc = dtlb_preflight_r(req->src_va, req->src_len)) != 0) {
+      if (status_ok) g_write_all(status_out_va, &rc, 4u);
+      return rc;
+    }
+    const int do_blend = (req->flags & KAD1_FLAG_ALPHA_BLEND) != 0u;
+    const int same_dib = (req->dst_dib_va == pf_dib_va && dib_bytes == pf_dib_bytes);
+    if (!same_dib) {
+      if (do_blend) {
+        const int32_t rw_rc = kwfex_dtlb_preflight_rw_span(&g_dtlb, req->dst_dib_va, dib_bytes);
+        if (rw_rc < 0) { rc = rw_rc; if (status_ok) g_write_all(status_out_va, &rc, 4u); return rc; }
+        if (rw_rc != 1) {
+          if ((rc = dtlb_preflight_r(req->dst_dib_va, dib_bytes)) != 0 ||
+              (rc = dtlb_preflight_w(req->dst_dib_va, dib_bytes)) != 0) {
+            if (status_ok) g_write_all(status_out_va, &rc, 4u);
+            return rc;
+          }
+        }
+        pf_dib_has_r = 1;
+      } else {
+        if ((rc = dtlb_preflight_w(req->dst_dib_va, dib_bytes)) != 0) {
+          if (status_ok) g_write_all(status_out_va, &rc, 4u);
+          return rc;
+        }
+        pf_dib_has_r = 0;
+      }
+      pf_dib_va = req->dst_dib_va;
+      pf_dib_bytes = dib_bytes;
+    } else if (do_blend && !pf_dib_has_r) {
+      if ((rc = dtlb_preflight_r(req->dst_dib_va, dib_bytes)) != 0) {
+        if (status_ok) g_write_all(status_out_va, &rc, 4u);
+        return rc;
+      }
+      pf_dib_has_r = 1;
     }
   }
 
   /* Bump g_dst_epoch ONCE per batch hypercall so multi-asset atlas decodes
-   * sharing a DIB reuse the 1024-slot 4 KiB VPN cache (zero cross-call stale tags). */
+   * sharing a DIB reuse the 1024-slot 4 KiB VPN cache (zero cross-call stale tags).
+   * Scoped O(1) bump-arena eliminates freelist scans & z_coalesce across items! */
   reset_dst_win(g_batch_items[0].dst_dib_va);
+  kwfex_z_arena_begin();
   uint32_t total_bytes = 0u;
   for (uint32_t i = 0u; i < breq.count; ++i) {
+    kwfex_z_arena_reset();
     const uint64_t eva = breq.items_va + static_cast<uint64_t>(i) * sizeof(kad1_decode_req_v1);
     if ((rc = execute_one_validated_mem1(&g_batch_items[i], eva, &total_bytes)) != 0) {
+      kwfex_z_arena_end();
       if (status_ok) g_write_all(status_out_va, &rc, 4u);
       return rc;
     }
   }
+  kwfex_z_arena_end();
 
   const uint32_t out_stats[2] = { breq.count, total_bytes };
   rc = g_write_all(batch_req_va + offsetof(kad1_batch_req_v1, out_decoded), out_stats, 8u);
@@ -638,7 +708,9 @@ extern "C" int32_t kad1_zlib_uncompress_v1(uint64_t req_va) {
   strm.next_out = g_img_buf;
   strm.avail_out = req.dst_cap;
 
+  kwfex_z_arena_begin();
   if (inflateInit(&strm) != Z_OK) {
+    kwfex_z_arena_end();
     rc = -40;
     g_write_all(req_va + offsetof(kad1_zlib_req_v1, status_out), &rc, 4u);
     return rc;
@@ -646,6 +718,7 @@ extern "C" int32_t kad1_zlib_uncompress_v1(uint64_t req_va) {
   const int zrc = inflate(&strm, Z_FINISH);
   const uint32_t out_len = static_cast<uint32_t>(strm.total_out);
   inflateEnd(&strm);
+  kwfex_z_arena_end();
   if (zrc != Z_STREAM_END) {
     rc = -41;
     g_write_all(req_va + offsetof(kad1_zlib_req_v1, status_out), &rc, 4u);
