@@ -6699,11 +6699,11 @@ static void buildSubByteReadLoop(Function &F, const SubByteReadLoop &Shape) {
 
   FunctionType *SliceTy = FunctionType::get(I32, {I64, I32, I32}, false);
   FunctionCallee WriteSlice = addWasmImport(
-      M, "__kwfex_page_slice_write_span", "kwfex_page_slice",
-      "write_span", SliceTy);
+      M, "__kwfex_auto_page_slice_write_span", "kwfex_guestva_raw",
+      "page_slice_write_span", SliceTy);
   FunctionCallee ReadSlice = addWasmImport(
-      M, "__kwfex_page_slice_read_span", "kwfex_page_slice",
-      "read_span", SliceTy);
+      M, "__kwfex_auto_page_slice_read_span", "kwfex_guestva_raw",
+      "page_slice_read_span", SliceTy);
 
   BasicBlock *Preheader = Shape.Preheader;
   BasicBlock *Header = Shape.Header;
