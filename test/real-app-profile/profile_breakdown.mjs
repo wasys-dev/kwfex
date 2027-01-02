@@ -550,6 +550,24 @@ if (ddbProbeRes) {
   }
 }
 
+const baseGlyphProbe = readJsonIfExists(join(outDir, `${baselineArm}-glyph-probe.json`));
+const abGlyphProbe = autobatchArm ? readJsonIfExists(join(outDir, `${autobatchArm}-glyph-probe.json`)) : null;
+if (baseGlyphProbe && abGlyphProbe) {
+  const fnvExact = baseGlyphProbe.res?.fb_fnv === abGlyphProbe.res?.fb_fnv;
+  const glQueued = abGlyphProbe.counters?.gl_queued ?? null;
+  const glFallback = abGlyphProbe.counters?.gl_fallback ?? null;
+  const ok = Boolean(baseGlyphProbe.ok && abGlyphProbe.ok && fnvExact && abGlyphProbe.counters != null && abGlyphProbe.counters.errors === 0 && glQueued != null && glQueued >= 1);
+  report.glyph_rect_probe = { ok, fnv_exact: fnvExact, baseline: baseGlyphProbe, autobatch: abGlyphProbe };
+  console.log(
+    `\nGLYPH_RECT_PROBE ok=${ok} fnv_exact=${fnvExact} base_fnv=${baseGlyphProbe.res?.fb_fnv} ab_fnv=${abGlyphProbe.res?.fb_fnv} ` +
+    `gl_queued=${glQueued ?? "n/a"} gl_fallback=${glFallback ?? "n/a"} batches=${abGlyphProbe.counters?.batches ?? "n/a"} ` +
+    `barrier=${abGlyphProbe.counters?.barrier ?? "n/a"}`,
+  );
+  if (!ok) {
+    parityFailures.push(`glyph_rect_probe failed: fnvExact=${fnvExact} gl_queued=${glQueued} gl_fallback=${glFallback}`);
+  }
+}
+
 const ktx1Probe = coarseArm ? readJsonIfExists(join(outDir, `${coarseArm}-ktx1-probe.json`)) : null;
 if (ktx1Probe) {
   report.ktx1_live_probe = ktx1Probe;

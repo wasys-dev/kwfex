@@ -29,6 +29,7 @@ const assetPe = opt("--asset-pe") ? resolve(opt("--asset-pe")) : null;
 const kbt1CowProbe = opt("--kbt1-cow-probe") ? resolve(opt("--kbt1-cow-probe")) : null;
 const kad1CowProbe = opt("--kad1-cow-probe") ? resolve(opt("--kad1-cow-probe")) : null;
 const ddbProbe = opt("--ddb-probe") ? resolve(opt("--ddb-probe")) : null;
+const glyphProbe = opt("--glyph-probe") ? resolve(opt("--glyph-probe")) : null;
 const ktx1LiveProbe = opt("--ktx1-live-probe") ? resolve(opt("--ktx1-live-probe")) : null;
 const ktx2LiveProbe = opt("--ktx2-live-probe") ? resolve(opt("--ktx2-live-probe")) : null;
 const kdf2LiveProbe = opt("--kdf2-live-probe") ? resolve(opt("--kdf2-live-probe")) : null;
@@ -128,6 +129,7 @@ if (assetPe) cpAsset(assetPe, "asset_pack_app.exe");
 if (kbt1CowProbe) cpAsset(kbt1CowProbe, "kbt1_mem1_cow_probe");
 if (kad1CowProbe) cpAsset(kad1CowProbe, "kad1_mem1_cow_probe");
 if (ddbProbe) cpAsset(ddbProbe, "ddb_dibsection_probe.exe");
+if (glyphProbe) cpAsset(glyphProbe, "glyph_rect_probe.exe");
 if (ktx1LiveProbe) cpAsset(ktx1LiveProbe, "ktx1_live_probe");
 if (ktx2LiveProbe) cpAsset(ktx2LiveProbe, "ktx2_live_probe");
 if (kdf2LiveProbe) cpAsset(kdf2LiveProbe, "kdf2_live_probe");
@@ -447,6 +449,48 @@ try {
       throw new Error(`ddb_dibsection_probe gating failed (${arm}): ${JSON.stringify(report)}`);
     }
     console.log(`DDB_DIBSECTION_PROBE_PASS arm=${arm} ddb_skipped=${ddbRun.counters.dibsection_skipped} ddb_queued=${ddbRun.counters.queued} ddb_tb_queued=${ddbRun.counters.tb_queued} ddb_sb_queued=${ddbRun.counters.sb_queued} dib_skipped=${dibRun.counters.dibsection_skipped} dib_queued=${dibRun.counters.queued} dib_tb_queued=${dibRun.counters.tb_queued} dib_sb_queued=${dibRun.counters.sb_queued} sb_fnv=${dibRun.res.sb_fnv}`);
+  }
+
+  if (glyphProbe) {
+    const parseAbCounters = (errStr) => {
+      const m = errStr.match(/Z2_AUTOBATCH_GUEST_COUNTERS ([^\r\n]+)/);
+      if (!m) return null;
+      const obj = {};
+      for (const tok of m[1].trim().split(/\s+/)) {
+        const eq = tok.indexOf("=");
+        if (eq > 0) {
+          const v = Number(tok.slice(eq + 1));
+          obj[tok.slice(0, eq)] = Number.isFinite(v) ? v : tok.slice(eq + 1);
+        }
+      }
+      return obj;
+    };
+    const gr = await runCmd([
+      "set -euo pipefail",
+      "export PATH=/opt/wine/wow64/bin:$PATH",
+      "export WINEARCH=win64",
+      "export WINEPREFIX=/tmp/z2-wineprefix",
+      "export WINEDEBUG=-all",
+      "export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d",
+      ...(overlayWin32u ? ["export KWFEX_WINE_DIB_VTABLE_THUNK=1", "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/real-app/provider.so"] : []),
+      ...(autobatch ? ["export KWFEX_WINE_AUTOBATCH=ddb"] : []),
+      "wine /mnt/app/glyph_rect_probe.exe",
+    ].join("\n"), { user: "user", timeout: 90 });
+    writeFileSync(join(outDir, `${arm}-glyph-probe-stdout.txt`), gr.out);
+    writeFileSync(join(outDir, `${arm}-glyph-probe-stderr.txt`), gr.err);
+    const gline = gr.out.split(/\r?\n/).find((l) => l.startsWith("GLYPH_RECT_PROBE_RESULT "));
+    if (gr.code !== 0 || !gline) {
+      throw new Error(`glyph_rect_probe failed (${arm}): code=${gr.code}\n${gr.out}\n${gr.err}`);
+    }
+    const gres = JSON.parse(gline.slice("GLYPH_RECT_PROBE_RESULT ".length));
+    const gcounters = parseAbCounters(gr.err);
+    const greport = { ok: Boolean(gres.ok), res: gres, counters: gcounters };
+    writeFileSync(join(outDir, `${arm}-glyph-probe.json`), `${JSON.stringify(greport, null, 2)}\n`);
+    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_glyph_probe`, join(outDir, `${arm}-glyph-probe-stats.json`));
+    if (autobatch && (gcounters == null || gcounters.errors !== 0)) {
+      throw new Error(`glyph_rect_probe autobatch counter failure (${arm}): ${JSON.stringify(greport)}`);
+    }
+    console.log(`GLYPH_RECT_PROBE_PASS arm=${arm} fb_fnv=${gres.fb_fnv} gl_queued=${gcounters?.gl_queued ?? "n/a"} gl_fallback=${gcounters?.gl_fallback ?? "n/a"} barrier=${gcounters?.barrier ?? "n/a"}`);
   }
 
   if (ktx1LiveProbe) {

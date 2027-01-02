@@ -300,6 +300,7 @@ jobs:
             --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
             --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
             --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --glyph-probe "$PWD/inputs/pe/glyph_rect_probe.exe" \
             --trials 3
 
           NODE_OPTIONS="--import=$PWD/test/real-app-profile/thunk/abi10_vtable_m1_preload.mjs" \
@@ -373,6 +374,7 @@ jobs:
             --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
             --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
             --ddb-probe "$PWD/inputs/pe/ddb_dibsection_probe.exe" \
+            --glyph-probe "$PWD/inputs/pe/glyph_rect_probe.exe" \
             --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --kbt1-wasm "$PWD/$KBT1_WASM" \
