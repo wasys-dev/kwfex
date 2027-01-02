@@ -24,6 +24,10 @@ __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read_
 extern int32_t __kwfex_auto_page_slice_read_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write_span")))
 extern int32_t __kwfex_auto_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
+extern int32_t __kwfex_auto_preflight_read_span(uint64_t va, int32_t len);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_write_span")))
+extern int32_t __kwfex_auto_preflight_write_span(uint64_t va, int32_t len);
 
 /* Direct mem0 ops inlined by patch_llvm_mem1.mjs (zero call overhead!) */
 #define M1_IMP(nm) __attribute__((import_module("kwfex_mem1_raw"), import_name(nm)))
@@ -137,7 +141,7 @@ void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t gue
 
 __attribute__((visibility("default")))
 void kwfex_mem1_dtlb_reset_stats(void) {
-  kwfex_mem1_dtlb_reset_stats(&g_dtlb);
+  kwfex_mem1_dtlb_state_reset_stats(&g_dtlb);
 }
 
 __attribute__((visibility("default")))
@@ -265,6 +269,24 @@ int32_t kwfex_mem1_page_slice_read_span(uint64_t va, int32_t max_bytes, uint32_t
 __attribute__((visibility("default"), noinline))
 int32_t kwfex_mem1_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr) {
   return cached_lookup_span(va, max_bytes, out_off_ptr, g_wmru, g_wcache, 1);
+}
+
+__attribute__((visibility("default"), noinline))
+int32_t kwfex_mem1_preflight_read_span(uint64_t va, int32_t len) {
+  int32_t rc = kwfex_mem1_dtlb_preflight_span(&g_dtlb, mem0_rd64_trampoline, va, len, 0);
+  if (rc == KWFEX_FM_ST_FALLBACK) {
+    return __kwfex_auto_preflight_read_span(va, len);
+  }
+  return rc;
+}
+
+__attribute__((visibility("default"), noinline))
+int32_t kwfex_mem1_preflight_write_span(uint64_t va, int32_t len) {
+  int32_t rc = kwfex_mem1_dtlb_preflight_span(&g_dtlb, mem0_rd64_trampoline, va, len, 1);
+  if (rc == KWFEX_FM_ST_FALLBACK) {
+    return __kwfex_auto_preflight_write_span(va, len);
+  }
+  return rc;
 }
 
 __attribute__((visibility("default"), noinline))

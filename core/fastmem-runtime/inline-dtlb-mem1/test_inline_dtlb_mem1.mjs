@@ -393,14 +393,14 @@ for (const layout of ["contig", "scattered_4k"]) {
       }
 
       const dStats = readDtlbStats(iDt);
-      assert.equal(hDt.stats.readSlices, 0, `${layout} ${dim} ${op} unexpected JS readSlices=${hDt.stats.readSlices}`);
-      assert.equal(hDt.stats.writeSlices, 0, `${layout} ${dim} ${op} unexpected JS writeSlices=${hDt.stats.writeSlices}`);
+      const totalJsCalls = hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites;
+      assert.equal(totalJsCalls, 0, `${layout} ${dim} ${op} expected 0 TOTAL JS host calls, got ${JSON.stringify(hDt.stats)}`);
       assert.ok(dStats.hits > 0, `${layout} ${dim} ${op} expected dtlb hits > 0`);
       assert.equal(dStats.misses, 0);
       assert.equal(dStats.codeFlagAborts, 0);
       warmHostCalls[`${layout}_${dim}_${op}`] = {
-        jsBase: { read: hJs.stats.readSlices, write: hJs.stats.writeSlices },
-        inlineDtlb: { read: hDt.stats.readSlices, write: hDt.stats.writeSlices, ...dStats },
+        jsBase: { read: hJs.stats.readSlices, write: hJs.stats.writeSlices, pfRead: hJs.stats.preflightReads, pfWrite: hJs.stats.preflightWrites },
+        inlineDtlb: { read: hDt.stats.readSlices, write: hDt.stats.writeSlices, pfRead: hDt.stats.preflightReads, pfWrite: hDt.stats.preflightWrites, totalJsCalls, ...dStats },
       };
       pass();
     }
@@ -434,8 +434,7 @@ for (const layout of ["contig", "scattered_4k"]) {
   assert.equal(runReq(iDt, req).status, 0);
   assert.equal(sha256(hDt.readBytes(DST_VA, total)), sha256(hJs.readBytes(DST_VA, total)));
   assert.equal(sha256(hDt.readBytes(DST_VA + BigInt(total), 4096)), sha256(guardInit));
-  assert.equal(hDt.stats.readSlices, 0);
-  assert.equal(hDt.stats.writeSlices, 0);
+  assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0);
   pass();
 }
 
@@ -463,19 +462,25 @@ let codeFlagTest = {};
   if (sha256(dAfter) !== sha256(dInit)) codeFlagDirectWriteViolations++;
   assert.equal(codeFlagDirectWriteViolations, 0, "CODE_FLAG write mutated guest memory!");
   assert.equal(r.status, -6, `expected -6 CODE_FLAG, got status=${r.status} rc=${r.rc}`);
+  assert.equal(hDt.stats.preflightWrites, 0, "CODE_FLAG preflight MUST abort inside Wasm with 0 JS preflightWrites!");
+  assert.equal(hDt.stats.writeSlices, 0, "CODE_FLAG dispatch MUST NOT call JS writeSlices!");
+  assert.ok(ds.codeFlagAborts >= 1, "expected codeFlagAborts >= 1 during dispatch preflight");
   // Direct span check on page 2 MUST abort -6 directly inside Wasm with ZERO JS writeSlices!
   hDt.resetStats();
   iDt.exports.kwfex_mem1_dtlb_reset_stats();
   const directRc = iDt.exports.kwfex_mem1_page_slice_write_span(DST_VA + 8192n, 4096, 8704);
+  const directPfRc = iDt.exports.kwfex_mem1_preflight_write_span(DST_VA, total);
   const dsDirect = readDtlbStats(iDt);
   assert.equal(directRc, -6, `direct write_span on CODE_FLAG must return -6, got ${directRc}`);
+  assert.equal(directPfRc, -6, `direct preflight_write_span on CODE_FLAG must return -6, got ${directPfRc}`);
   assert.equal(hDt.stats.writeSlices, 0, "CODE_FLAG direct abort must NOT bypass to JS host!");
-  assert.ok(dsDirect.codeFlagAborts >= 1, "expected codeFlagAborts >= 1");
+  assert.equal(hDt.stats.preflightWrites, 0, "CODE_FLAG preflight abort must NOT bypass to JS host!");
+  assert.ok(dsDirect.codeFlagAborts >= 2, "expected codeFlagAborts >= 2");
   // Coalescing from page 1 (RW) across page 2 (CODE_FLAG) MUST stop strictly at 4096 B!
   const crossRc = iDt.exports.kwfex_mem1_page_slice_write_span(DST_VA + 4096n, 8192, 8704);
   assert.equal(crossRc, 4096, `coalesce MUST stop before CODE_FLAG page 2, got ${crossRc}`);
   assert.equal(hDt.stats.writeSlices, 0, "page 1 RW + stop before page 2 CODE_FLAG must use 0 JS calls!");
-  codeFlagTest = { status: r.status, directRc, crossBoundaryCoalesceStop: crossRc, jsWriteSlicesOnDirect: hDt.stats.writeSlices, codeFlagAborts: dsDirect.codeFlagAborts, preflightCodeFlagStatus: r.status, dispatchMisses: ds.misses, violations: codeFlagDirectWriteViolations };
+  codeFlagTest = { status: r.status, directRc, directPfRc, crossBoundaryCoalesceStop: crossRc, jsWriteSlicesOnDirect: hDt.stats.writeSlices, jsPreflightWritesOnDirect: hDt.stats.preflightWrites, codeFlagAborts: dsDirect.codeFlagAborts, preflightCodeFlagStatus: r.status, dispatchMisses: ds.misses, violations: codeFlagDirectWriteViolations };
   pass();
 }
 
@@ -491,12 +496,16 @@ let codeFlagTest = {};
   hDt.resetStats();
   const iDt = instantiateWith(dtlbInfo, hDt);
   iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
-  // Direct write_span to COW_RO (INVALID_TAG in W table) -> host returns -5
+  // Direct write_span & preflight_write_span to COW_RO (INVALID_TAG in W table) -> host returns -5
   assert.equal(iDt.exports.kwfex_mem1_page_slice_write_span(DST_VA + 4096n, 4096, 8704), -5);
   assert.equal(hDt.stats.writeSlices, 1);
-  // Direct write_span to UNMAPPED -> host returns -1
+  assert.equal(iDt.exports.kwfex_mem1_preflight_write_span(DST_VA, 8192), -5);
+  assert.equal(hDt.stats.preflightWrites, 1);
+  // Direct write_span & preflight_write_span to UNMAPPED -> host returns -1
   assert.equal(iDt.exports.kwfex_mem1_page_slice_write_span(DST_VA + 65536n, 4096, 8704), -1);
   assert.equal(hDt.stats.writeSlices, 2);
+  assert.equal(iDt.exports.kwfex_mem1_preflight_write_span(DST_VA + 65536n, 4096), -1);
+  assert.equal(hDt.stats.preflightWrites, 2);
   assert.equal(sha256(hDt.readBytes(DST_VA, 8192)), sha256(init));
   pass();
 }
@@ -584,15 +593,14 @@ for (const layout of ["contig", "scattered_4k"]) {
     const t0 = performance.now();
     for (let k = 0; k < iters; k++) runReq(iJs, req);
     const jsMs = Number((performance.now() - t0).toFixed(3));
-    const jsSlices = { read: hJs.stats.readSlices, write: hJs.stats.writeSlices };
+    const jsSlices = { read: hJs.stats.readSlices, write: hJs.stats.writeSlices, pfRead: hJs.stats.preflightReads, pfWrite: hJs.stats.preflightWrites };
 
     hDt.resetStats();
     const t1 = performance.now();
     for (let k = 0; k < iters; k++) runReq(iDt, req);
     const dtlbMs = Number((performance.now() - t1).toFixed(3));
-    const dtSlices = { read: hDt.stats.readSlices, write: hDt.stats.writeSlices };
-    assert.equal(dtSlices.read, 0);
-    assert.equal(dtSlices.write, 0);
+    const dtSlices = { read: hDt.stats.readSlices, write: hDt.stats.writeSlices, pfRead: hDt.stats.preflightReads, pfWrite: hDt.stats.preflightWrites };
+    assert.equal(dtSlices.read + dtSlices.write + dtSlices.pfRead + dtSlices.pfWrite, 0);
     bench[layout][op] = {
       iters,
       jsBaseMs: jsMs,

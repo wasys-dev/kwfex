@@ -72,7 +72,7 @@ static inline void kwfex_mem1_dtlb_bind(
   st->guest_mem_bytes = (rb != 0u || wb != 0u) ? guest_mem_bytes : 0u;
 }
 
-static inline void kwfex_mem1_dtlb_reset_stats(kwfex_mem1_dtlb_state_v1 *st) {
+static inline void kwfex_mem1_dtlb_state_reset_stats(kwfex_mem1_dtlb_state_v1 *st) {
   if (!st) return;
   st->stats.hits = 0u;
   st->stats.coalesced_pages = 0u;
@@ -172,6 +172,68 @@ static inline int32_t kwfex_mem1_dtlb_lookup_span(
   }
 
   return (int32_t)(got < max_len ? got : max_len);
+}
+
+/*
+ * Direct in-Wasm C2 DTLB preflight validation over [va, va + len).
+ *
+ * Return value:
+ *    0 : KWFEX_FM_ST_OK        — ALL 4 KiB pages hit tag == vpn inside mem0 (0 JS calls!)
+ *   -6 : KWFEX_FM_ST_CODE_FLAG — write hit vpn | CODE_FLAG (fail closed, 0 JS calls!)
+ *    1 : KWFEX_FM_ST_FALLBACK  — unbound / miss / overflow / OOB -> delegate to host!
+ */
+static inline int32_t kwfex_mem1_dtlb_preflight_span(
+    kwfex_mem1_dtlb_state_v1 *st,
+    uint64_t (*mem0_load_u64)(uint64_t off),
+    uint64_t va,
+    int32_t len,
+    int is_write) {
+  if (len <= 0) return KWFEX_FM_ST_OK;
+  if (!st) return KWFEX_FM_ST_FALLBACK;
+  uint64_t tlb_base = is_write ? st->tlb_w_base : st->tlb_r_base;
+  uint64_t mem_bytes = st->guest_mem_bytes;
+  if (tlb_base == 0u || mem_bytes < (uint64_t)KWFEX_TLB_TABLE_BYTES ||
+      tlb_base > mem_bytes || (mem_bytes - tlb_base) < (uint64_t)KWFEX_TLB_TABLE_BYTES) {
+    st->stats.unbound_calls++;
+    return KWFEX_FM_ST_FALLBACK;
+  }
+
+  uint64_t span_last = (uint64_t)(len - 1);
+  if (va > UINT64_MAX - span_last) {
+    st->stats.misses++;
+    return KWFEX_FM_ST_FALLBACK;
+  }
+  uint64_t start_page = va & ~KWFEX_TLB_PAGE_MASK;
+  uint64_t end_page   = (va + span_last) & ~KWFEX_TLB_PAGE_MASK;
+
+  uint64_t p = start_page;
+  for (;;) {
+    uint64_t vpn       = p >> KWFEX_TLB_PAGE_SHIFT;
+    uint64_t entry_off = tlb_base + ((vpn & (uint64_t)KWFEX_TLB_INDEX_MASK) << 4u);
+    uint64_t tag       = mem0_load_u64(entry_off);
+    if (is_write && tag == (vpn | KWFEX_TLB_CODE_FLAG)) {
+      st->stats.code_flag_aborts++;
+      return KWFEX_FM_ST_CODE_FLAG;
+    }
+    if (tag != vpn) {
+      st->stats.misses++;
+      return KWFEX_FM_ST_FALLBACK;
+    }
+    uint64_t add       = mem0_load_u64(entry_off + 8u);
+    uint64_t host_page = p + add;
+    if (host_page > mem_bytes || (mem_bytes - host_page) < (uint64_t)KWFEX_TLB_PAGE_SIZE) {
+      st->stats.misses++;
+      return KWFEX_FM_ST_FALLBACK;
+    }
+    st->stats.hits++;
+    if (p == end_page) break;
+    if (p > UINT64_MAX - (uint64_t)KWFEX_TLB_PAGE_SIZE) {
+      st->stats.misses++;
+      return KWFEX_FM_ST_FALLBACK;
+    }
+    p += (uint64_t)KWFEX_TLB_PAGE_SIZE;
+  }
+  return KWFEX_FM_ST_OK;
 }
 
 #ifdef __cplusplus
