@@ -62,6 +62,12 @@ FUNCTIONS = (
     "calc_offset",
     "calc_brush_offset",
     "pattern_rects_32",
+    "gradient_rgb_8888",
+    "triangle_coords",
+    "triangle_det",
+    "triangle_weights",
+    "gradient_triangle_8888",
+    "gradient_rect_8888",
 )
 
 BOUNDARY = r'''/* C1 boundary overlay: H3's private 80-byte descriptor, with typed AS1 fields. */
@@ -72,6 +78,15 @@ typedef uint16_t WORD;
 typedef uint32_t DWORD;
 typedef int32_t BOOL;
 typedef int32_t INT;
+typedef int32_t LONG;
+typedef int64_t INT64;
+typedef uint64_t UINT64;
+typedef int64_t LONGLONG;
+typedef uint64_t ULONGLONG;
+typedef uint16_t USHORT;
+typedef uint16_t COLOR16;
+typedef struct { LONG x, y; COLOR16 Red, Green, Blue, Alpha; } TRIVERTEX;
+enum { GRADIENT_FILL_RECT_H = 0, GRADIENT_FILL_RECT_V = 1, GRADIENT_FILL_TRIANGLE = 2 };
 typedef uint8_t __attribute__((address_space(1))) *guest_u8_ptr;
 typedef const uint8_t __attribute__((address_space(1))) *guest_const_u8_ptr;
 typedef uint16_t __attribute__((address_space(1))) *guest_u16_ptr;
@@ -119,6 +134,12 @@ typedef struct {
   guest_u8_ptr xor;
 } rop_mask_bits;
 #define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
+static inline void *kwfex_priv_memcpy(void *d, const void *s, size_t n) {
+  BYTE *dp = (BYTE *)d; const BYTE *sp = (const BYTE *)s;
+  for (size_t i = 0; i < n; i++) dp[i] = sp[i];
+  return d;
+}
 #define assert(_expr) ((void)0)
 typedef struct kwfex_wine_dib_guest_info_v1 {
   guest_u8_ptr bits_va;           /* offset 0: 64-bit GuestVA field */
@@ -364,6 +385,15 @@ def qualify_guest_pixel_cursors(name, snippet):
              "                if(offset.y == brush->height)\n                {\n                    start_xor = (guest_u32_ptr)bits->xor;"),
         ],
     }
+    if name == "gradient_rect_8888":
+        updated, count = re.subn(r'\bDWORD\s*\*\s*([a-z_][a-z0-9_]*)', r'guest_u32_ptr \1', snippet)
+        if count:
+            snippet = updated
+            edits.append(f"qualify {count} GuestVA DWORD* cursor(s) in {name}")
+        updated, count_mc = re.subn(r'\bmemcpy\s*\(', 'kwfex_priv_memcpy(', snippet)
+        if count_mc:
+            snippet = updated
+            edits.append(f"route {count_mc} private struct memcpy(s) in {name}")
     for old, new in helper_replacements.get(name, []):
         if snippet.count(old) != 1:
             raise RuntimeError(f"{name}: expected exactly one GuestVA cursor declaration: {old}")
@@ -427,6 +457,36 @@ def main():
 
     upstream = []
     for name in FUNCTIONS:
+        if name == "triangle_coords":
+            src_all = "".join(lines)
+            me = re.search(r'(?m)^[^\n;]*\bedge_coord\s*\([^;]*\)\s*\{', src_all)
+            if not me:
+                # Fallback: grab contiguous lines defining edge_coord (even if static inline or split header)
+                ml = [i for i, ln in enumerate(lines) if "edge_coord(" in ln and "return" not in ln and not ln.strip().startswith("if") and not ln.strip().startswith("*")]
+                if not ml:
+                    raise RuntimeError("expected one upstream definition of edge_coord")
+                es = ml[0]
+                if es > 0 and "static" in lines[es - 1]:
+                    es -= 1
+                depth, opened, ee = 0, False, es
+                for idx in range(es, len(lines)):
+                    for ch in lines[idx]:
+                        if ch == "{": depth += 1; opened = True
+                        elif ch == "}": depth -= 1
+                    if opened and depth == 0:
+                        ee = idx + 1
+                        break
+                output.append("\n" + "".join(lines[es:ee]) + "\n")
+            else:
+                es = me.start()
+                depth, opened, ee = 0, False, me.end() - 1
+                for idx in range(ee, len(src_all)):
+                    if src_all[idx] == "{": depth += 1; opened = True
+                    elif src_all[idx] == "}": depth -= 1
+                    if opened and depth == 0:
+                        ee = idx + 1
+                        break
+                output.append("\n" + src_all[es:ee] + "\n")
         start, end = find_block(lines, name)
         original_snippet = "".join(lines[start:end + 1])
         snippet, type_edits = qualify_guest_pixel_cursors(name, original_snippet)
@@ -657,6 +717,11 @@ void kwfex_wine_pattern_rects_32(const dib_info *dib, int32_t num, const RECT *r
                                  const POINT *origin, const dib_info *brush,
                                  const rop_mask_bits *bits) {
   pattern_rects_32(dib, num, rc, origin, brush, bits);
+}
+__attribute__((visibility("default")))
+int32_t kwfex_wine_gradient_rect_8888(const dib_info *dib, const RECT *rc,
+                                      const TRIVERTEX *v, int32_t mode) {
+  return gradient_rect_8888(dib, rc, v, mode);
 }
 ''')
 
