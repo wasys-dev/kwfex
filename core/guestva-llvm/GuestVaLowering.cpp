@@ -6150,37 +6150,30 @@ public:
         std::string InnerReason;
         if (!matchNestedPageSliceLoop(*L, M.getDataLayout(), Inner, InnerReason)) {
           if (VectorizableBacking &&
-              F.getName() == "kwfex_wine_pattern_rects_32" &&
               InnerReason == "guest_pointer_phi_stride_not_unit_width" &&
               L->getBlocks().size() == 1) {
-            WrapSrcPatternLoop Wrap;
-            std::string WrapReason;
-            if (matchWrapSrcPatternLoop(*L, M.getDataLayout(), Wrap, WrapReason)) {
-              MatchedWrapLoops.push_back(std::move(Wrap));
-              continue;
+            if (F.getName() == "kwfex_wine_pattern_rects_32") {
+              WrapSrcPatternLoop Wrap;
+              std::string WrapReason;
+              if (matchWrapSrcPatternLoop(*L, M.getDataLayout(), Wrap, WrapReason)) {
+                MatchedWrapLoops.push_back(std::move(Wrap));
+                continue;
+              }
             }
-            errs() << "KWFEX_GUESTVA_AUTO_HOIST_SKIP fn=" << F.getName()
-                   << " loop=" << L->getHeader()->getName()
-                   << " reason=" << InnerReason
-                   << " wrap_reason=" << (WrapReason.empty() ? "unknown" : WrapReason) << "\n";
-            continue;
-          }
-          if (VectorizableBacking &&
-              (F.getName() == "kwfex_wine_solid_24" ||
-               F.getName() == "kwfex_wine_copy_rect_24") &&
-              InnerReason == "guest_pointer_phi_stride_not_unit_width" &&
-              L->getBlocks().size() == 1) {
             FixedStrideLoop FS;
             std::string FSReason;
             if (matchFixedStrideLoop(*L, M.getDataLayout(), FS, FSReason)) {
               MatchedFixedStrideLoops.push_back(std::move(FS));
               continue;
             }
-            errs() << "KWFEX_GUESTVA_AUTO_HOIST_SKIP fn=" << F.getName()
-                   << " loop=" << L->getHeader()->getName()
-                   << " reason=" << InnerReason
-                   << " fs_reason=" << (FSReason.empty() ? "unknown" : FSReason) << "\n";
-            continue;
+            if (F.getName() == "kwfex_wine_solid_24" ||
+                F.getName() == "kwfex_wine_copy_rect_24") {
+              errs() << "KWFEX_GUESTVA_AUTO_HOIST_SKIP fn=" << F.getName()
+                     << " loop=" << L->getHeader()->getName()
+                     << " reason=" << InnerReason
+                     << " fs_reason=" << (FSReason.empty() ? "unknown" : FSReason) << "\n";
+              continue;
+            }
           }
           if (VectorizableBacking && InnerReason == "innermost_loop_not_single_block") {
             ConditionalPageSliceLoop Cond;
