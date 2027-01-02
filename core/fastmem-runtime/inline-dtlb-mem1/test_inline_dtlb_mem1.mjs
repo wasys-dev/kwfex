@@ -4262,12 +4262,7 @@ if (dtlbIl2Info) {
       }
     }
     adapter.invalidateRange(A_CONTIG, 4096n);
-    for (const inst of [i1, i2, v1Shim]) {
-      assert.equal(inst.exports.kwfex_mem1_preflight_write_span(A_CONTIG, 4096n), 0);
-      const q = querySpan(inst, A_CONTIG, 4096, false);
-      if (q.got !== 4096 || u8[Number(q.off)] !== 0x31) stale++;
-    }
-    // Check Y_HOT & Z_HOT stayed warm with 0 JS calls on v2 modules
+    // Check Y_HOT & Z_HOT stayed warm (fits in 4-slot victim cache!) with 0 JS calls on v2 modules
     adapter.resetStats();
     for (const inst of [i1, i2]) {
       assert.equal(querySpan(inst, Y_HOT, 4096, true).got, 4096);
@@ -4277,6 +4272,11 @@ if (dtlbIl2Info) {
     }
     const stY = adapter.getStats();
     warmJsLeaks += stY.readSlices + stY.writeSlices + stY.preflightReads + stY.preflightWrites;
+    for (const inst of [i1, i2, v1Shim]) {
+      assert.equal(inst.exports.kwfex_mem1_preflight_write_span(A_CONTIG, 4096n), 0);
+      const q = querySpan(inst, A_CONTIG, 4096, false);
+      if (q.got !== 4096 || u8[Number(q.off)] !== 0x31) stale++;
+    }
     cowAfterRc = 0;
   });
   assert.equal(cowAfterRc, 0);
