@@ -229,14 +229,38 @@ int main(void) {
   waitpid(pid, &ws, 0);
   if (!WIFEXITED(ws) || WEXITSTATUS(ws) != 0) return 48;
 
-  /* 8. C2 envelope fail-closed check (rdx != 1 -> -8). */
+  /* 8. C2 envelope fail-graceful check (rdx != 1 -> -8): clean fallback to native FreeType,
+   *    0 crashes, 0 cached handles leaked, 0 spurious DONE_FACE calls! */
+  kwfex_ktx2_w32_release_all_faces();
+  g_op11_dones = 0u;
   g_force_rdx_fail = 1;
+  uint8_t fail_buf[640];
+  memset(fail_buf, 0x77, sizeof(fail_buf));
+  fm.data = fail_buf;
+  fm.size = sizeof(fail_buf);
+  priv.mapping = &fm;
+  font.data_ptr = fail_buf;
+  font.data_size = sizeof(fail_buf);
+  kwfex_ktx2_w32_counters_t fb_before, fb_after;
+  kwfex_ktx2_w32_get_counters(&fb_before);
+  if (kwfex_ktx2_font_handle(&font) != 0u) return 49;
+  if (kwfex_ktx2_w32_get_cached_face(fail_buf, sizeof(fail_buf)) != 0u) return 52;
+  if (kwfex_tc_ggo(&font, 'A', WINE_GGO_GRAY16_BITMAP, &gm, &abc, bmp, sizeof(bmp), NULL, 0, 0) != 0u) return 53;
+  kwfex_tc_otm(&font);
+  kwfex_tc_unmap(&fm);
+  kwfex_ktx2_w32_get_counters(&fb_after);
+  if (fb_after.fallbacks < fb_before.fallbacks + 3u) return 54;
+  if (g_op11_dones != 0u) return 55;
   uint64_t h_fail = 0u;
-  if (kwfex_ktx2_w32_acquire_face(map_buf, sizeof(map_buf), &h_fail) != -8) return 49;
+  if (kwfex_ktx2_w32_acquire_face(fail_buf, sizeof(fail_buf), &h_fail) != -8 || h_fail != 0u) return 56;
   g_force_rdx_fail = 0;
 
+  /* Recover cleanly once C2 envelope becomes ready again. */
+  uint64_t h_rec = kwfex_ktx2_font_handle(&font);
+  if (h_rec == 0u) return 57;
   kwfex_ktx2_w32_release_all_faces();
-  printf("%s env_calls=%u op9=%u op11=%u op18=%u ggo=4/4 fork_inv=1 rdx_fail=-8\n",
-         KWFEX_HOOK_TAG, g_env_calls, g_op9_loads, g_op11_dones, g_op18_calls);
+  printf("%s env_calls=%u op9=%u op11=%u op18=%u ggo=4/4 fork_inv=1 rdx_fail=-8 fail_graceful=ok(fb=%llu,leak=0)\n",
+         KWFEX_HOOK_TAG, g_env_calls, g_op9_loads, g_op11_dones, g_op18_calls,
+         (unsigned long long)(fb_after.fallbacks - fb_before.fallbacks));
   return 0;
 }
