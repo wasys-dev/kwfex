@@ -1,0 +1,737 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * KBT1-MEM1 — True Zero-Copy Multi-Memory Whole-Frame 2D Sprite/Tilemap Batch
+ * (wasm64 + SIMD128 + direct guest RAM `kwfex_guest_mem.memory`).
+ *
+ * Eliminates the 134 MB copy_b2p/copy_p2b bounce observed on live ABI 10 Linux
+ * Wine 11.0 (53220903286):
+ *   - 5 imports total after patch_kbt1_mem1.mjs:
+ *       1. kwfex_guest_mem.memory  (memory64, min=0, non-shared -> memidx 0)
+ *       2. kwfex_guestva_raw.preflight_read_span
+ *       3. kwfex_guestva_raw.preflight_write_span
+ *       4. kwfex_guestva_raw.page_slice_read_span
+ *       5. kwfex_guestva_raw.page_slice_write_span
+ *   - ZERO env.* / WASI / kwfex_backing_raw imports!
+ *   - ZERO g_dst_buf (1 MiB) / g_atlas_buf (512 KiB) full-surface bounces!
+ *   - Reads/writes framebuffer & atlas pixels directly inside guest RAM using
+ *     inline v128.load/v128.store (SIMD128 i16x8 Porter-Duff & Win32 premul)
+ *     and native Wasm memory.copy (`memmove`-safe even for overlapping SCROLL_SELF).
+ *   - Atomic whole-batch preflight BEFORE first pixel mutation: COW_RO=-5,
+ *     CODE_PAGE=-6, UNMAPPED=-1, OVERLAP=-7 -> 0 guest bytes mutated!
+ *   - Split-page fallback handles arbitrarily fragmented 4 KiB PFNs bit-exactly.
+ */
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __wasm_simd128__
+#include <wasm_simd128.h>
+#endif
+
+#include "kbt1_contract_v1.h"
+
+#define KWFEX_CF_ST_OK         0
+#define KWFEX_CF_ST_UNMAPPED   1
+#define KWFEX_CF_ST_OVERFLOW   3
+#define KWFEX_CF_ST_COW_RO     5
+#define KWFEX_CF_ST_CODE_PAGE  6
+#define KWFEX_CF_ST_OVERLAP    7
+#define KWFEX_CF_ST_BAD_ARG    8
+
+#define KBT1_MEM1_SPLIT_SLICE (-99)
+#define KBT1_MAX_SLICE_BYTES  65536u
+#define KBT1_DST_WIN_SLOTS    32u
+#define KBT1_ATLAS_WIN_SLOTS  16u
+
+/* 4 authorized GuestVA resolver imports (exact ABI match with coarse_fastmem_v1.h). */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
+extern int32_t kwfex_cf_preflight_read_span(uint64_t va, uint64_t len);
+
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_write_span")))
+extern int32_t kwfex_cf_preflight_write_span(uint64_t va, uint64_t len);
+
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read_span")))
+extern int32_t kwfex_cf_page_slice_read_span(uint64_t va, int32_t max_bytes, uint64_t *out_off);
+
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write_span")))
+extern int32_t kwfex_cf_page_slice_write_span(uint64_t va, int32_t max_bytes, uint64_t *out_off);
+
+/* Stripped & inlined by patch_kbt1_mem1.mjs directly as raw memidx=0
+ * (`kwfex_guest_mem.memory`) WebAssembly instructions — ZERO JS calls! */
+__attribute__((import_module("kwfex_mem1_raw"), import_name("load_u32")))
+extern uint32_t m1_load_u32(uint64_t guest_off);
+
+__attribute__((import_module("kwfex_mem1_raw"), import_name("store_u32")))
+extern void m1_store_u32(uint64_t guest_off, uint32_t val);
+
+#ifdef __wasm_simd128__
+__attribute__((import_module("kwfex_mem1_raw"), import_name("load_v128")))
+extern v128_t m1_load_v128(uint64_t guest_off);
+
+__attribute__((import_module("kwfex_mem1_raw"), import_name("store_v128")))
+extern void m1_store_v128(uint64_t guest_off, v128_t val);
+#endif
+
+__attribute__((import_module("kwfex_mem1_raw"), import_name("copy_g2p")))
+extern void m1_copy_g2p(void *dst_priv, uint64_t src_guest_off, uint64_t len);
+
+__attribute__((import_module("kwfex_mem1_raw"), import_name("copy_p2g")))
+extern void m1_copy_p2g(uint64_t dst_guest_off, const void *src_priv, uint64_t len);
+
+__attribute__((import_module("kwfex_mem1_raw"), import_name("copy_g2g")))
+extern void m1_copy_g2g(uint64_t dst_guest_off, uint64_t src_guest_off, uint64_t len);
+
+/* Freestanding memcpy/memset so Clang never emits env.memcpy / env.memset. */
+void *memcpy(void *dst, const void *src, size_t n) {
+  volatile uint8_t *d = (volatile uint8_t *)dst;
+  const uint8_t *s = (const uint8_t *)src;
+  for (size_t i = 0u; i < n; ++i) d[i] = s[i];
+  return dst;
+}
+void *memset(void *dst, int c, size_t n) {
+  volatile uint8_t *d = (volatile uint8_t *)dst;
+  const uint8_t v = (uint8_t)c;
+  for (size_t i = 0u; i < n; ++i) d[i] = v;
+  return dst;
+}
+
+static struct kbt1_cmd_v1 g_cmds[KBT1_MAX_CMDS];
+static uint8_t g_src_row[KBT1_MAX_DIB_W * 4u] __attribute__((aligned(16)));
+static uint8_t g_dst_row[KBT1_MAX_DIB_W * 4u] __attribute__((aligned(16)));
+
+/* Per-batch contiguous backing-offset slice caches (cleared on every batch entry). */
+struct slice_win {
+  uint64_t va0;
+  uint64_t va1;
+  uint64_t off;
+};
+
+static struct slice_win g_dst_last;
+static struct slice_win g_dst_win[KBT1_DST_WIN_SLOTS];
+static uint32_t g_dst_win_cnt;
+static uint32_t g_dst_win_next;
+static uint64_t g_dst_base_va;
+
+static struct slice_win g_src_last;
+static struct slice_win g_src_win[KBT1_ATLAS_WIN_SLOTS];
+static uint32_t g_src_win_cnt;
+static uint32_t g_src_win_next;
+
+static inline int ranges_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen) {
+  if (alen == 0u || blen == 0u) return 0;
+  const uint64_t a_end = a + alen;
+  const uint64_t b_end = b + blen;
+  if (a_end < a || b_end < b) return 1;
+  return (a < b_end) && (b < a_end);
+}
+
+static int32_t g_read_all(uint64_t va, void *dst, uint32_t len) {
+  uint8_t *out = (uint8_t *)dst;
+  uint32_t pos = 0u;
+  uint64_t off = 0u;
+  while (pos < len) {
+    const uint32_t rem = len - pos;
+    const int32_t req = (int32_t)(rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : rem);
+    const int32_t n = kwfex_cf_page_slice_read_span(va + (uint64_t)pos, req, &off);
+    if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
+    m1_copy_g2p(out + pos, off, (uint64_t)(uint32_t)n);
+    pos += (uint32_t)n;
+  }
+  return KWFEX_CF_ST_OK;
+}
+
+static int32_t g_write_all(uint64_t va, const void *src, uint32_t len) {
+  const uint8_t *in = (const uint8_t *)src;
+  uint32_t pos = 0u;
+  uint64_t off = 0u;
+  while (pos < len) {
+    const uint32_t rem = len - pos;
+    const int32_t req = (int32_t)(rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : rem);
+    const int32_t n = kwfex_cf_page_slice_write_span(va + (uint64_t)pos, req, &off);
+    if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
+    m1_copy_p2g(off, in + pos, (uint64_t)(uint32_t)n);
+    pos += (uint32_t)n;
+  }
+  return KWFEX_CF_ST_OK;
+}
+
+static inline int win_hit(const struct slice_win *w, uint64_t va, uint32_t bytes, uint64_t *out_off) {
+  if (va >= w->va0 && va < w->va1 && (uint64_t)bytes <= (w->va1 - va)) {
+    *out_off = w->off + (va - w->va0);
+    return 1;
+  }
+  return 0;
+}
+
+static inline int dst_win_lookup(uint64_t va, uint32_t bytes, uint64_t *out_off) {
+  if (win_hit(&g_dst_last, va, bytes, out_off)) return 1;
+  for (uint32_t s = 0u; s < g_dst_win_cnt; ++s) {
+    if (win_hit(&g_dst_win[s], va, bytes, out_off)) {
+      g_dst_last = g_dst_win[s];
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static inline int32_t dst_row_slice(uint64_t va, uint32_t bytes, uint64_t dib_end, uint64_t *out_off) {
+  if (dst_win_lookup(va, bytes, out_off)) return KWFEX_CF_ST_OK;
+  /* Align query down to 64 KiB DIB bucket so scattered sprites share <=16 spans per 1 MiB FB! */
+  const uint64_t q_va = g_dst_base_va + ((va - g_dst_base_va) & ~0xffffull);
+  const uint64_t q_rem = dib_end - q_va;
+  const int32_t q_req = (int32_t)(q_rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : q_rem);
+  uint64_t q_off = 0u;
+  const int32_t qn = kwfex_cf_page_slice_write_span(q_va, q_req, &q_off);
+  if (qn < 0) return qn;
+  if (qn > 0) {
+    const uint64_t q_end = q_va + (uint64_t)(uint32_t)qn;
+    if (va >= q_va && va < q_end && (uint64_t)bytes <= (q_end - va)) {
+      const uint32_t slot = g_dst_win_next & (KBT1_DST_WIN_SLOTS - 1u);
+      g_dst_win_next = slot + 1u;
+      if (g_dst_win_cnt < KBT1_DST_WIN_SLOTS) g_dst_win_cnt++;
+      g_dst_win[slot].va0 = q_va;
+      g_dst_win[slot].va1 = q_end;
+      g_dst_win[slot].off = q_off;
+      g_dst_last = g_dst_win[slot];
+      *out_off = q_off + (va - q_va);
+      return KWFEX_CF_ST_OK;
+    }
+  }
+  /* Fragmented 4 KiB PFN fallback: query exact row VA. */
+  const uint64_t rem = dib_end - va;
+  const int32_t req = (int32_t)(rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : rem);
+  uint64_t off = 0u;
+  const int32_t n = kwfex_cf_page_slice_write_span(va, req, &off);
+  if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
+  if ((uint32_t)n >= bytes) {
+    const uint32_t slot = g_dst_win_next & (KBT1_DST_WIN_SLOTS - 1u);
+    g_dst_win_next = slot + 1u;
+    if (g_dst_win_cnt < KBT1_DST_WIN_SLOTS) g_dst_win_cnt++;
+    g_dst_win[slot].va0 = va;
+    g_dst_win[slot].va1 = va + (uint64_t)(uint32_t)n;
+    g_dst_win[slot].off = off;
+    g_dst_last = g_dst_win[slot];
+    *out_off = off;
+    return KWFEX_CF_ST_OK;
+  }
+  return KBT1_MEM1_SPLIT_SLICE;
+}
+
+static inline int32_t src_row_slice(uint64_t va, uint32_t bytes, uint64_t atlas_end, uint64_t *out_off) {
+  if (win_hit(&g_src_last, va, bytes, out_off)) return KWFEX_CF_ST_OK;
+  for (uint32_t s = 0u; s < g_src_win_cnt; ++s) {
+    if (win_hit(&g_src_win[s], va, bytes, out_off)) {
+      g_src_last = g_src_win[s];
+      return KWFEX_CF_ST_OK;
+    }
+  }
+  const uint64_t rem = atlas_end - va;
+  const int32_t req = (int32_t)(rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : rem);
+  uint64_t off = 0u;
+  const int32_t n = kwfex_cf_page_slice_read_span(va, req, &off);
+  if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
+  if ((uint32_t)n >= bytes) {
+    const uint32_t slot = g_src_win_next & (KBT1_ATLAS_WIN_SLOTS - 1u);
+    g_src_win_next = slot + 1u;
+    if (g_src_win_cnt < KBT1_ATLAS_WIN_SLOTS) g_src_win_cnt++;
+    g_src_win[slot].va0 = va;
+    g_src_win[slot].va1 = va + (uint64_t)(uint32_t)n;
+    g_src_win[slot].off = off;
+    g_src_last = g_src_win[slot];
+    *out_off = off;
+    return KWFEX_CF_ST_OK;
+  }
+  return KBT1_MEM1_SPLIT_SLICE;
+}
+
+static inline uint32_t pack_color(uint32_t argb, uint32_t fmt) {
+  const uint32_t a = (argb >> 24u) & 0xffu;
+  const uint32_t r = (argb >> 16u) & 0xffu;
+  const uint32_t g = (argb >> 8u) & 0xffu;
+  const uint32_t b = argb & 0xffu;
+  if (fmt == KBT1_FMT_BGRA) return b | (g << 8u) | (r << 16u) | (a << 24u);
+  return r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+
+static inline uint32_t blend_px_u32(uint32_t dpx, uint32_t spx, uint32_t dst_fmt, uint32_t src_fmt, uint32_t const_a, int use_const_a) {
+  const uint32_t sa = (spx >> 24u) & 0xffu;
+  const uint32_t eff_a = use_const_a ? ((sa * const_a + 127u) / 255u) : sa;
+  if (eff_a == 0u) return dpx;
+  const uint32_t inv_a = 255u - eff_a;
+  const uint32_t sr = (src_fmt == KBT1_FMT_BGRA) ? ((spx >> 16u) & 0xffu) : (spx & 0xffu);
+  const uint32_t sg = (spx >> 8u) & 0xffu;
+  const uint32_t sb = (src_fmt == KBT1_FMT_BGRA) ? (spx & 0xffu) : ((spx >> 16u) & 0xffu);
+  const uint32_t dr = (dst_fmt == KBT1_FMT_BGRA) ? ((dpx >> 16u) & 0xffu) : (dpx & 0xffu);
+  const uint32_t dg = (dpx >> 8u) & 0xffu;
+  const uint32_t db = (dst_fmt == KBT1_FMT_BGRA) ? (dpx & 0xffu) : ((dpx >> 16u) & 0xffu);
+  const uint32_t da = (dpx >> 24u) & 0xffu;
+  const uint32_t or_ = (sr * eff_a + dr * inv_a + 127u) / 255u;
+  const uint32_t og_ = (sg * eff_a + dg * inv_a + 127u) / 255u;
+  const uint32_t ob_ = (sb * eff_a + db * inv_a + 127u) / 255u;
+  const uint32_t oa_ = eff_a + (da * inv_a + 127u) / 255u;
+  if (dst_fmt == KBT1_FMT_BGRA) return ob_ | (og_ << 8u) | (or_ << 16u) | (oa_ << 24u);
+  return or_ | (og_ << 8u) | (ob_ << 16u) | (oa_ << 24u);
+}
+
+static inline uint32_t blend_premul_px_u32(uint32_t dpx, uint32_t spx, uint32_t dst_fmt, uint32_t src_fmt, uint32_t flags) {
+  const uint32_t const_a = flags & 0xffu;
+  if (const_a == 0u) return dpx;
+  const int const_only = (flags & KBT1_PREMUL_FLAG_CONST_ONLY) != 0u;
+  const uint32_t bias = (flags & KBT1_PREMUL_FLAG_TRUNC255) ? 0u : 127u;
+  if (const_only) {
+    /* Exact Wine 11.0 AlphaFormat=0: single-round (s*ca + d*(255-ca))/255 across all 4 channels! */
+    const uint32_t ica = 255u - const_a;
+    const uint32_t sr0 = (src_fmt == KBT1_FMT_BGRA) ? ((spx >> 16u) & 0xffu) : (spx & 0xffu);
+    const uint32_t sg0 = (spx >> 8u) & 0xffu;
+    const uint32_t sb0 = (src_fmt == KBT1_FMT_BGRA) ? (spx & 0xffu) : ((spx >> 16u) & 0xffu);
+    const uint32_t sa0 = (spx >> 24u) & 0xffu;
+    const uint32_t dr = (dst_fmt == KBT1_FMT_BGRA) ? ((dpx >> 16u) & 0xffu) : (dpx & 0xffu);
+    const uint32_t dg = (dpx >> 8u) & 0xffu;
+    const uint32_t db = (dst_fmt == KBT1_FMT_BGRA) ? (dpx & 0xffu) : ((dpx >> 16u) & 0xffu);
+    const uint32_t da = (dpx >> 24u) & 0xffu;
+    const uint32_t or_ = (sr0 * const_a + dr * ica + bias) / 255u;
+    const uint32_t og_ = (sg0 * const_a + dg * ica + bias) / 255u;
+    const uint32_t ob_ = (sb0 * const_a + db * ica + bias) / 255u;
+    const uint32_t oa_ = (sa0 * const_a + da * ica + bias) / 255u;
+    if (dst_fmt == KBT1_FMT_BGRA) return ob_ | (og_ << 8u) | (or_ << 16u) | (oa_ << 24u);
+    return or_ | (og_ << 8u) | (ob_ << 16u) | (oa_ << 24u);
+  }
+  const uint32_t sa = const_only ? 255u : ((spx >> 24u) & 0xffu);
+  if (!const_only && sa == 0u) return dpx;
+  const uint32_t sa_eff = (const_a == 255u) ? sa : ((sa * const_a + bias) / 255u);
+  const uint32_t sr0 = (src_fmt == KBT1_FMT_BGRA) ? ((spx >> 16u) & 0xffu) : (spx & 0xffu);
+  const uint32_t sg0 = (spx >> 8u) & 0xffu;
+  const uint32_t sb0 = (src_fmt == KBT1_FMT_BGRA) ? (spx & 0xffu) : ((spx >> 16u) & 0xffu);
+  if (sa_eff == 255u && const_a == 255u) {
+    const uint32_t oa = const_only ? 255u : sa;
+    if (dst_fmt == KBT1_FMT_BGRA) return sb0 | (sg0 << 8u) | (sr0 << 16u) | (oa << 24u);
+    return sr0 | (sg0 << 8u) | (sb0 << 16u) | (oa << 24u);
+  }
+  const uint32_t inv_a = 255u - sa_eff;
+  const uint32_t dr = (dst_fmt == KBT1_FMT_BGRA) ? ((dpx >> 16u) & 0xffu) : (dpx & 0xffu);
+  const uint32_t dg = (dpx >> 8u) & 0xffu;
+  const uint32_t db = (dst_fmt == KBT1_FMT_BGRA) ? (dpx & 0xffu) : ((dpx >> 16u) & 0xffu);
+  const uint32_t da = (dpx >> 24u) & 0xffu;
+  const uint32_t sr = (const_a == 255u) ? sr0 : ((sr0 * const_a + bias) / 255u);
+  const uint32_t sg = (const_a == 255u) ? sg0 : ((sg0 * const_a + bias) / 255u);
+  const uint32_t sb = (const_a == 255u) ? sb0 : ((sb0 * const_a + bias) / 255u);
+  uint32_t or_ = sr + (dr * inv_a + bias) / 255u;
+  uint32_t og_ = sg + (dg * inv_a + bias) / 255u;
+  uint32_t ob_ = sb + (db * inv_a + bias) / 255u;
+  uint32_t oa_ = sa_eff + (da * inv_a + bias) / 255u;
+  if (or_ > 255u) or_ = 255u;
+  if (og_ > 255u) og_ = 255u;
+  if (ob_ > 255u) ob_ = 255u;
+  if (oa_ > 255u) oa_ = 255u;
+  if (dst_fmt == KBT1_FMT_BGRA) return ob_ | (og_ << 8u) | (or_ << 16u) | (oa_ << 24u);
+  return or_ | (og_ << 8u) | (ob_ << 16u) | (oa_ << 24u);
+}
+
+#ifdef __wasm_simd128__
+static inline v128_t div255_round_u16x8(v128_t x) {
+  const v128_t t = wasm_i16x8_add(x, wasm_i16x8_splat(128));
+  return wasm_u16x8_shr(wasm_i16x8_add(t, wasm_u16x8_shr(t, 8)), 8);
+}
+static inline v128_t div255_trunc_u16x8(v128_t x) {
+  const v128_t t = wasm_i16x8_add(wasm_i16x8_add(x, wasm_i16x8_splat(1)), wasm_u16x8_shr(x, 8));
+  return wasm_u16x8_shr(t, 8);
+}
+static inline v128_t blend_pair_u16x8(
+    v128_t d16, v128_t s16, v128_t v255, v128_t v_const_a, v128_t alpha_mask, int use_const_a) {
+  const v128_t sa = wasm_i16x8_shuffle(s16, s16, 3, 3, 3, 3, 7, 7, 7, 7);
+  const v128_t eff_a = use_const_a ? div255_round_u16x8(wasm_i16x8_mul(sa, v_const_a)) : sa;
+  const v128_t inv_a = wasm_i16x8_sub(v255, eff_a);
+  const v128_t d_inv = wasm_i16x8_mul(d16, inv_a);
+  const v128_t rgb = div255_round_u16x8(wasm_i16x8_add(wasm_i16x8_mul(s16, eff_a), d_inv));
+  const v128_t a_out = wasm_i16x8_add(eff_a, div255_round_u16x8(d_inv));
+  return wasm_v128_bitselect(a_out, rgb, alpha_mask);
+}
+static inline v128_t blend_premul_pair_u16x8(
+    v128_t d16, v128_t s16, v128_t v255, v128_t v_const_a, int use_const_a) {
+  const v128_t s_eff = use_const_a ? div255_round_u16x8(wasm_i16x8_mul(s16, v_const_a)) : s16;
+  const v128_t sa_eff = wasm_i16x8_shuffle(s_eff, s_eff, 3, 3, 3, 3, 7, 7, 7, 7);
+  const v128_t inv_a = wasm_i16x8_sub(v255, sa_eff);
+  return wasm_i16x8_add(s_eff, div255_round_u16x8(wasm_i16x8_mul(d16, inv_a)));
+}
+#endif
+
+/* Direct zero-copy mem1 row kernels (operate straight on kwfex_guest_mem.memory!). */
+static inline void fill_row_m1(uint64_t d_off, uint32_t count, uint32_t px) {
+  uint32_t i = 0u;
+#ifdef __wasm_simd128__
+  const v128_t v = wasm_i32x4_splat((int32_t)px);
+  for (; i + 4u <= count; i += 4u) {
+    m1_store_v128(d_off + (uint64_t)i * 4u, v);
+  }
+#endif
+  for (; i < count; ++i) m1_store_u32(d_off + (uint64_t)i * 4u, px);
+}
+
+static inline void copy_opaque_m1(uint64_t d_off, uint64_t s_off, uint32_t count, uint32_t dst_fmt, uint32_t src_fmt) {
+  if (dst_fmt == src_fmt) {
+    m1_copy_g2g(d_off, s_off, (uint64_t)count * 4u);
+    return;
+  }
+  uint32_t i = 0u;
+#ifdef __wasm_simd128__
+  for (; i + 4u <= count; i += 4u) {
+    const v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
+    const v128_t sw = wasm_i8x16_shuffle(sv, sv, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    m1_store_v128(d_off + (uint64_t)i * 4u, sw);
+  }
+#endif
+  for (; i < count; ++i) {
+    const uint32_t spx = m1_load_u32(s_off + (uint64_t)i * 4u);
+    const uint32_t sw = ((spx & 0xffu) << 16u) | ((spx >> 16u) & 0xffu) | (spx & 0xff00ff00u);
+    m1_store_u32(d_off + (uint64_t)i * 4u, sw);
+  }
+}
+
+static inline void blend_premul_m1(uint64_t d_off, uint64_t s_off, uint32_t count, uint32_t dst_fmt, uint32_t src_fmt, uint32_t flags) {
+  const uint32_t ca = flags & 0xffu;
+  if (ca == 0u) return;
+  const int const_only = (flags & KBT1_PREMUL_FLAG_CONST_ONLY) != 0u;
+  const int trunc255 = (flags & KBT1_PREMUL_FLAG_TRUNC255) != 0u;
+  uint32_t i = 0u;
+#ifdef __wasm_simd128__
+  if (!const_only && !trunc255) {
+    const v128_t v255 = wasm_i16x8_splat(255);
+    const v128_t v_ca = wasm_i16x8_splat((int16_t)ca);
+    const v128_t a_byte_mask = wasm_i32x4_splat((int32_t)0xff000000u);
+    const int use_ca = (ca != 255u);
+    if (dst_fmt == src_fmt) {
+      if (!use_ca) {
+        for (; i + 4u <= count; i += 4u) {
+          const uint64_t doff = d_off + (uint64_t)i * 4u;
+          const v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
+          const v128_t ab = wasm_v128_and(sv, a_byte_mask);
+          if (!wasm_v128_any_true(ab)) continue;
+          if (wasm_i32x4_all_true(wasm_i32x4_eq(ab, a_byte_mask))) {
+            m1_store_v128(doff, sv);
+            continue;
+          }
+          const v128_t dv = m1_load_v128(doff);
+          const v128_t lo = blend_premul_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), wasm_u16x8_extend_low_u8x16(sv), v255, v255, 0);
+          const v128_t hi = blend_premul_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), wasm_u16x8_extend_high_u8x16(sv), v255, v255, 0);
+          m1_store_v128(doff, wasm_u8x16_narrow_i16x8(lo, hi));
+        }
+      } else {
+        for (; i + 4u <= count; i += 4u) {
+          const uint64_t doff = d_off + (uint64_t)i * 4u;
+          const v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
+          if (!wasm_v128_any_true(wasm_v128_and(sv, a_byte_mask))) continue;
+          const v128_t dv = m1_load_v128(doff);
+          const v128_t lo = blend_premul_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), wasm_u16x8_extend_low_u8x16(sv), v255, v_ca, 1);
+          const v128_t hi = blend_premul_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), wasm_u16x8_extend_high_u8x16(sv), v255, v_ca, 1);
+          m1_store_v128(doff, wasm_u8x16_narrow_i16x8(lo, hi));
+        }
+      }
+    } else {
+      for (; i + 4u <= count; i += 4u) {
+        const uint64_t doff = d_off + (uint64_t)i * 4u;
+        v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
+        const v128_t ab = wasm_v128_and(sv, a_byte_mask);
+        if (!wasm_v128_any_true(ab)) continue;
+        sv = wasm_i8x16_shuffle(sv, sv, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+        if (!use_ca && wasm_i32x4_all_true(wasm_i32x4_eq(ab, a_byte_mask))) {
+          m1_store_v128(doff, sv);
+          continue;
+        }
+        const v128_t dv = m1_load_v128(doff);
+        const v128_t lo = blend_premul_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), wasm_u16x8_extend_low_u8x16(sv), v255, v_ca, use_ca);
+        const v128_t hi = blend_premul_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), wasm_u16x8_extend_high_u8x16(sv), v255, v_ca, use_ca);
+        m1_store_v128(doff, wasm_u8x16_narrow_i16x8(lo, hi));
+      }
+    }
+  } else if (const_only && dst_fmt == src_fmt) {
+    /* Exact Wine 11.0 AlphaFormat=0 single-round zero-copy SIMD128 path (2x fewer div255!). */
+    const v128_t v_ca = wasm_i16x8_splat((int16_t)ca);
+    const v128_t v_inv = wasm_i16x8_splat((int16_t)(255u - ca));
+    for (; i + 4u <= count; i += 4u) {
+      const uint64_t doff = d_off + (uint64_t)i * 4u;
+      const v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
+      if (ca == 255u) {
+        m1_store_v128(doff, sv);
+        continue;
+      }
+      const v128_t dv = m1_load_v128(doff);
+      const v128_t sum_lo = wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(sv), v_ca),
+                                           wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(dv), v_inv));
+      const v128_t sum_hi = wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(sv), v_ca),
+                                           wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(dv), v_inv));
+      const v128_t lo = trunc255 ? div255_trunc_u16x8(sum_lo) : div255_round_u16x8(sum_lo);
+      const v128_t hi = trunc255 ? div255_trunc_u16x8(sum_hi) : div255_round_u16x8(sum_hi);
+      m1_store_v128(doff, wasm_u8x16_narrow_i16x8(lo, hi));
+    }
+  }
+#endif
+  for (; i < count; ++i) {
+    const uint64_t doff = d_off + (uint64_t)i * 4u;
+    const uint32_t spx = m1_load_u32(s_off + (uint64_t)i * 4u);
+    const uint32_t dpx = m1_load_u32(doff);
+    const uint32_t out = blend_premul_px_u32(dpx, spx, dst_fmt, src_fmt, flags);
+    if (out != dpx) m1_store_u32(doff, out);
+  }
+}
+
+static inline void blend_row_m1(uint64_t d_off, uint64_t s_off, uint32_t count, uint32_t dst_fmt, uint32_t src_fmt, uint32_t const_a, int use_const_a) {
+  uint32_t i = 0u;
+#ifdef __wasm_simd128__
+  const v128_t v255 = wasm_i16x8_splat(255);
+  const v128_t v_ca = wasm_i16x8_splat((int16_t)(const_a & 0xffu));
+  const v128_t a_mask = wasm_i16x8_make(0, 0, 0, -1, 0, 0, 0, -1);
+  const v128_t a_byte_mask = wasm_i32x4_splat((int32_t)0xff000000u);
+  const int full_op = (!use_const_a || (const_a & 0xffu) == 255u);
+  if (dst_fmt == src_fmt) {
+    for (; i + 4u <= count; i += 4u) {
+      const uint64_t doff = d_off + (uint64_t)i * 4u;
+      const v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
+      const v128_t ab = wasm_v128_and(sv, a_byte_mask);
+      if (!wasm_v128_any_true(ab)) continue;
+      if (full_op && wasm_i32x4_all_true(wasm_i32x4_eq(ab, a_byte_mask))) {
+        m1_store_v128(doff, sv);
+        continue;
+      }
+      const v128_t dv = m1_load_v128(doff);
+      const v128_t lo = blend_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), wasm_u16x8_extend_low_u8x16(sv), v255, v_ca, a_mask, use_const_a);
+      const v128_t hi = blend_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), wasm_u16x8_extend_high_u8x16(sv), v255, v_ca, a_mask, use_const_a);
+      m1_store_v128(doff, wasm_u8x16_narrow_i16x8(lo, hi));
+    }
+  } else {
+    for (; i + 4u <= count; i += 4u) {
+      const uint64_t doff = d_off + (uint64_t)i * 4u;
+      v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
+      const v128_t ab = wasm_v128_and(sv, a_byte_mask);
+      if (!wasm_v128_any_true(ab)) continue;
+      sv = wasm_i8x16_shuffle(sv, sv, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+      if (full_op && wasm_i32x4_all_true(wasm_i32x4_eq(ab, a_byte_mask))) {
+        m1_store_v128(doff, sv);
+        continue;
+      }
+      const v128_t dv = m1_load_v128(doff);
+      const v128_t lo = blend_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), wasm_u16x8_extend_low_u8x16(sv), v255, v_ca, a_mask, use_const_a);
+      const v128_t hi = blend_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), wasm_u16x8_extend_high_u8x16(sv), v255, v_ca, a_mask, use_const_a);
+      m1_store_v128(doff, wasm_u8x16_narrow_i16x8(lo, hi));
+    }
+  }
+#endif
+  for (; i < count; ++i) {
+    const uint64_t doff = d_off + (uint64_t)i * 4u;
+    const uint32_t spx = m1_load_u32(s_off + (uint64_t)i * 4u);
+    const uint32_t dpx = m1_load_u32(doff);
+    const uint32_t out = blend_px_u32(dpx, spx, dst_fmt, src_fmt, const_a, use_const_a);
+    if (out != dpx) m1_store_u32(doff, out);
+  }
+}
+
+/* Split-page fallback helper (private row staging via zero-JS memory.copy!). */
+static int32_t exec_row_split_fallback(
+    const struct kbt1_cmd_v1 *c, uint64_t dst_rva, uint64_t src_rva, uint32_t cw, uint32_t dst_fmt) {
+  int32_t rc = 0;
+  const uint32_t row_bytes = cw * 4u;
+  if (c->op == KBT1_CMD_SOLID_RECT) {
+    const uint32_t px = pack_color(c->color_argb, dst_fmt);
+    uint32_t *dw = (uint32_t *)g_dst_row;
+    for (uint32_t i = 0u; i < cw; ++i) dw[i] = px;
+    return g_write_all(dst_rva, g_dst_row, row_bytes);
+  }
+  if ((rc = g_read_all(src_rva, g_src_row, row_bytes)) != 0) return rc;
+  const uint32_t *sw = (const uint32_t *)g_src_row;
+  uint32_t *dw = (uint32_t *)g_dst_row;
+  if (c->op == KBT1_CMD_BLIT_OPAQUE) {
+    if (dst_fmt == c->src_fmt) {
+      return g_write_all(dst_rva, g_src_row, row_bytes);
+    }
+    for (uint32_t i = 0u; i < cw; ++i) {
+      const uint32_t spx = sw[i];
+      dw[i] = ((spx & 0xffu) << 16u) | ((spx >> 16u) & 0xffu) | (spx & 0xff00ff00u);
+    }
+    return g_write_all(dst_rva, g_dst_row, row_bytes);
+  }
+  if ((rc = g_read_all(dst_rva, g_dst_row, row_bytes)) != 0) return rc;
+  if (c->op == KBT1_CMD_BLIT_ALPHA_OVER) {
+    for (uint32_t i = 0u; i < cw; ++i) dw[i] = blend_px_u32(dw[i], sw[i], dst_fmt, c->src_fmt, 255u, 0);
+  } else if (c->op == KBT1_CMD_BLIT_PREMUL_ALPHA) {
+    for (uint32_t i = 0u; i < cw; ++i) dw[i] = blend_premul_px_u32(dw[i], sw[i], dst_fmt, c->src_fmt, c->flags);
+  } else {
+    for (uint32_t i = 0u; i < cw; ++i) dw[i] = blend_px_u32(dw[i], sw[i], dst_fmt, c->src_fmt, c->flags & 0xffu, 1);
+  }
+  return g_write_all(dst_rva, g_dst_row, row_bytes);
+}
+
+static int32_t validate_cmd(const struct kbt1_cmd_v1 *c, uint64_t dst_va, uint64_t dst_bytes) {
+  if (c->op < KBT1_CMD_SOLID_RECT || c->op > KBT1_CMD_BLIT_PREMUL_ALPHA) return -KWFEX_CF_ST_BAD_ARG;
+  if (c->op == KBT1_CMD_SOLID_RECT || c->op == KBT1_CMD_SCROLL_SELF) return KWFEX_CF_ST_OK;
+  if (c->src_fmt > KBT1_FMT_RGBA) return -KWFEX_CF_ST_BAD_ARG;
+  if (c->src_atlas_w == 0u || c->src_atlas_h == 0u || c->src_stride < c->src_atlas_w * 4u) {
+    return -KWFEX_CF_ST_BAD_ARG;
+  }
+  if (c->src_x > c->src_atlas_w || c->src_y > c->src_atlas_h ||
+      c->width > c->src_atlas_w - c->src_x || c->height > c->src_atlas_h - c->src_y) {
+    return -KWFEX_CF_ST_BAD_ARG;
+  }
+  const uint64_t atlas_bytes = (uint64_t)c->src_stride * (uint64_t)c->src_atlas_h;
+  if (atlas_bytes > KBT1_MAX_SRC_BYTES) return -KWFEX_CF_ST_OVERFLOW;
+  if (ranges_overlap(c->src_va, atlas_bytes, dst_va, dst_bytes)) return -KWFEX_CF_ST_OVERLAP;
+  return kwfex_cf_preflight_read_span(c->src_va, atlas_bytes);
+}
+
+static int32_t exec_scroll_self_m1(
+    const struct kbt1_cmd_v1 *c, uint64_t dst_va, uint64_t dib_end,
+    uint32_t dst_w, uint32_t dst_h, uint32_t dst_stride,
+    int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1, uint32_t *out_px) {
+  const int32_t dx = c->dst_x - (int32_t)c->src_x;
+  const int32_t dy = c->dst_y - (int32_t)c->src_y;
+  if (dx == 0 && dy == 0) return KWFEX_CF_ST_OK;
+  int32_t x_lo = c->dst_x < cx0 ? cx0 : c->dst_x;
+  int32_t y_lo = c->dst_y < cy0 ? cy0 : c->dst_y;
+  int32_t x_hi = (c->dst_x + (int32_t)c->width) > cx1 ? cx1 : (c->dst_x + (int32_t)c->width);
+  int32_t y_hi = (c->dst_y + (int32_t)c->height) > cy1 ? cy1 : (c->dst_y + (int32_t)c->height);
+  if (x_lo - dx < 0) x_lo = dx;
+  if (y_lo - dy < 0) y_lo = dy;
+  if (x_hi - dx > (int32_t)dst_w) x_hi = (int32_t)dst_w + dx;
+  if (y_hi - dy > (int32_t)dst_h) y_hi = (int32_t)dst_h + dy;
+  if (x_lo >= x_hi || y_lo >= y_hi) return KWFEX_CF_ST_OK;
+  const uint32_t cw = (uint32_t)(x_hi - x_lo);
+  const uint32_t row_bytes = cw * 4u;
+
+  const int32_t y_start = (dy > 0) ? (y_hi - 1) : y_lo;
+  const int32_t y_end   = (dy > 0) ? (y_lo - 1) : y_hi;
+  const int32_t y_step  = (dy > 0) ? -1 : 1;
+
+  for (int32_t y = y_start; y != y_end; y += y_step) {
+    const uint64_t d_rva = dst_va + (uint64_t)(uint32_t)y * dst_stride + (uint64_t)(uint32_t)x_lo * 4u;
+    const uint64_t s_rva = dst_va + (uint64_t)(uint32_t)(y - dy) * dst_stride + (uint64_t)(uint32_t)(x_lo - dx) * 4u;
+    uint64_t d_off = 0u, s_off = 0u;
+    const int32_t drc = dst_row_slice(d_rva, row_bytes, dib_end, &d_off);
+    if (drc < 0 && drc != KBT1_MEM1_SPLIT_SLICE) return drc;
+    int32_t src_ok = KBT1_MEM1_SPLIT_SLICE;
+    if (drc == 0) {
+      /* Reuse 32-slot dst_win cache for src (same FB!), else query read span. */
+      if (dst_win_lookup(s_rva, row_bytes, &s_off)) {
+        src_ok = 0;
+      } else {
+        src_ok = src_row_slice(s_rva, row_bytes, dib_end, &s_off);
+        if (src_ok < 0 && src_ok != KBT1_MEM1_SPLIT_SLICE) return src_ok;
+      }
+    }
+    if (drc == 0 && src_ok == 0) {
+      /* Wasm memory.copy guarantees exact memmove semantics even for overlapping intra-row scroll! */
+      m1_copy_g2g(d_off, s_off, (uint64_t)row_bytes);
+    } else {
+      int32_t rc = g_read_all(s_rva, g_dst_row, row_bytes);
+      if (rc != 0) return rc;
+      rc = g_write_all(d_rva, g_dst_row, row_bytes);
+      if (rc != 0) return rc;
+    }
+    *out_px += cw;
+  }
+  return KWFEX_CF_ST_OK;
+}
+
+uint32_t kbt1_mem1_ptr_size(void) { return (uint32_t)sizeof(void *); }
+uint32_t kbt1_mem1_long_size(void) { return (uint32_t)sizeof(long); }
+
+int32_t kbt1_exec_batch_mem1(uint64_t req_va) {
+  int32_t rc = 0;
+  if ((rc = kwfex_cf_preflight_read_span(req_va, sizeof(struct kbt1_batch_req_v1))) != 0) return rc;
+  if ((rc = kwfex_cf_preflight_write_span(req_va + offsetof(struct kbt1_batch_req_v1, out_cmds_done), 8u)) != 0) return rc;
+
+  struct kbt1_batch_req_v1 req;
+  if ((rc = g_read_all(req_va, &req, (uint32_t)sizeof(req))) != 0) return rc;
+  if (req.magic != KBT1_MAGIC || req.version != KBT1_VERSION) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.cmd_count == 0u || req.cmd_count > KBT1_MAX_CMDS) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.dst_fmt > KBT1_FMT_RGBA) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.dst_width == 0u || req.dst_width > KBT1_MAX_DIB_W ||
+      req.dst_height == 0u || req.dst_height > KBT1_MAX_DIB_H ||
+      req.dst_stride < req.dst_width * 4u) return -KWFEX_CF_ST_BAD_ARG;
+  const uint64_t dib_bytes = (uint64_t)req.dst_stride * (uint64_t)req.dst_height;
+  if (dib_bytes > KBT1_MAX_DIB_BYTES) return -KWFEX_CF_ST_OVERFLOW;
+  const uint64_t cmds_bytes = (uint64_t)req.cmd_count * sizeof(struct kbt1_cmd_v1);
+  if (ranges_overlap(req.cmds_va, cmds_bytes, req.dst_dib_va, dib_bytes)) return -KWFEX_CF_ST_OVERLAP;
+
+  /* Whole-batch atomic preflight BEFORE any guest framebuffer mutation! */
+  if ((rc = kwfex_cf_preflight_read_span(req.cmds_va, cmds_bytes)) != 0) return rc;
+  if ((rc = kwfex_cf_preflight_read_span(req.dst_dib_va, dib_bytes)) != 0) return rc;
+  if ((rc = kwfex_cf_preflight_write_span(req.dst_dib_va, dib_bytes)) != 0) return rc;
+  if ((rc = g_read_all(req.cmds_va, g_cmds, (uint32_t)cmds_bytes)) != 0) return rc;
+  for (uint32_t i = 0u; i < req.cmd_count; ++i) {
+    if ((rc = validate_cmd(&g_cmds[i], req.dst_dib_va, dib_bytes)) != 0) return rc;
+  }
+
+  /* Clear per-batch backing-offset window caches so every new call observes live DTLB mappings. */
+  g_dst_last.va0 = 1u; g_dst_last.va1 = 0u; g_dst_last.off = 0u;
+  g_dst_win_cnt = 0u; g_dst_win_next = 0u; g_dst_base_va = req.dst_dib_va;
+  g_src_last.va0 = 1u; g_src_last.va1 = 0u; g_src_last.off = 0u;
+  g_src_win_cnt = 0u; g_src_win_next = 0u;
+
+  const uint64_t dib_end = req.dst_dib_va + dib_bytes;
+  const int32_t cx0 = req.clip_x0 < 0 ? 0 : req.clip_x0;
+  const int32_t cy0 = req.clip_y0 < 0 ? 0 : req.clip_y0;
+  const int32_t cx1 = req.clip_x1 > (int32_t)req.dst_width ? (int32_t)req.dst_width : req.clip_x1;
+  const int32_t cy1 = req.clip_y1 > (int32_t)req.dst_height ? (int32_t)req.dst_height : req.clip_y1;
+
+  uint32_t px_drawn = 0u;
+  for (uint32_t ci = 0u; ci < req.cmd_count; ++ci) {
+    const struct kbt1_cmd_v1 *c = &g_cmds[ci];
+    if (c->op == KBT1_CMD_SCROLL_SELF) {
+      rc = exec_scroll_self_m1(c, req.dst_dib_va, dib_end, req.dst_width, req.dst_height,
+                               req.dst_stride, cx0, cy0, cx1, cy1, &px_drawn);
+      if (rc != 0) return rc;
+      continue;
+    }
+
+    int32_t x_lo = c->dst_x < cx0 ? cx0 : c->dst_x;
+    int32_t y_lo = c->dst_y < cy0 ? cy0 : c->dst_y;
+    int32_t x_hi = (c->dst_x + (int32_t)c->width) > cx1 ? cx1 : (c->dst_x + (int32_t)c->width);
+    int32_t y_hi = (c->dst_y + (int32_t)c->height) > cy1 ? cy1 : (c->dst_y + (int32_t)c->height);
+    if (x_lo >= x_hi || y_lo >= y_hi) continue;
+
+    const uint32_t cw = (uint32_t)(x_hi - x_lo);
+    const uint32_t row_bytes = cw * 4u;
+    const uint32_t sx_off = (uint32_t)(x_lo - c->dst_x);
+
+    if (c->op == KBT1_CMD_SOLID_RECT) {
+      const uint32_t px = pack_color(c->color_argb, req.dst_fmt);
+      for (int32_t dy = y_lo; dy < y_hi; ++dy) {
+        const uint64_t d_rva = req.dst_dib_va + (uint64_t)(uint32_t)dy * req.dst_stride + (uint64_t)(uint32_t)x_lo * 4u;
+        uint64_t d_off = 0u;
+        const int32_t drc = dst_row_slice(d_rva, row_bytes, dib_end, &d_off);
+        if (drc == 0) fill_row_m1(d_off, cw, px);
+        else if (drc == KBT1_MEM1_SPLIT_SLICE) {
+          if ((rc = exec_row_split_fallback(c, d_rva, 0u, cw, req.dst_fmt)) != 0) return rc;
+        } else return drc;
+        px_drawn += cw;
+      }
+      continue;
+    }
+
+    const uint64_t atlas_end = c->src_va + (uint64_t)c->src_stride * (uint64_t)c->src_atlas_h;
+    for (int32_t dy = y_lo; dy < y_hi; ++dy) {
+      const uint32_t sy = c->src_y + (uint32_t)(dy - c->dst_y);
+      const uint64_t d_rva = req.dst_dib_va + (uint64_t)(uint32_t)dy * req.dst_stride + (uint64_t)(uint32_t)x_lo * 4u;
+      const uint64_t s_rva = c->src_va + (uint64_t)sy * c->src_stride + (uint64_t)(c->src_x + sx_off) * 4u;
+      uint64_t d_off = 0u, s_off = 0u;
+      const int32_t drc = dst_row_slice(d_rva, row_bytes, dib_end, &d_off);
+      if (drc < 0 && drc != KBT1_MEM1_SPLIT_SLICE) return drc;
+      const int32_t src_rc = (drc == 0) ? src_row_slice(s_rva, row_bytes, atlas_end, &s_off) : KBT1_MEM1_SPLIT_SLICE;
+      if (src_rc < 0 && src_rc != KBT1_MEM1_SPLIT_SLICE) return src_rc;
+
+      if (drc == 0 && src_rc == 0) {
+        if (c->op == KBT1_CMD_BLIT_OPAQUE) {
+          copy_opaque_m1(d_off, s_off, cw, req.dst_fmt, c->src_fmt);
+        } else if (c->op == KBT1_CMD_BLIT_ALPHA_OVER) {
+          blend_row_m1(d_off, s_off, cw, req.dst_fmt, c->src_fmt, 255u, 0);
+        } else if (c->op == KBT1_CMD_BLIT_PREMUL_ALPHA) {
+          blend_premul_m1(d_off, s_off, cw, req.dst_fmt, c->src_fmt, c->flags);
+        } else {
+          blend_row_m1(d_off, s_off, cw, req.dst_fmt, c->src_fmt, c->flags & 0xffu, 1);
+        }
+      } else {
+        if ((rc = exec_row_split_fallback(c, d_rva, s_rva, cw, req.dst_fmt)) != 0) return rc;
+      }
+      px_drawn += cw;
+    }
+  }
+
+  const uint32_t out_stats[2] = { req.cmd_count, px_drawn };
+  return g_write_all(req_va + offsetof(struct kbt1_batch_req_v1, out_cmds_done), out_stats, 8u);
+}
