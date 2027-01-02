@@ -324,7 +324,7 @@ function createMem1Host(maxPages = 4096) {
 // Truth-gate compliant multi-trial timer: auto-calibrates `iters` so EVERY single
 // trial lasts >= targetTrialMs (2.0 ms, well above sub-us timer floor!) and records
 // median, min, max, reps, and iters.
-const benchStats = (fn, warm = 5, reps = 7, targetTrialMs = 2.0) => {
+const benchStats = (fn, warm = 5, reps = 7, targetTrialMs = 3.0) => {
   for (let i = 0; i < warm; i++) fn();
   let iters = 16;
   while (iters < 65536) {
@@ -1712,6 +1712,61 @@ const subrectBench = {};
     assert.equal(ex.kwfex_mem1_bulk_rect_copy_v1(SR_DST, 512, SR_SRC, 256, 32, 8), 0, `${armName} disjoint diff-stride copy`);
     assertZeroS(h.getStats(), `${armName} disjoint diff-stride copy`);
     checks++;
+
+    // 6. Direct-call stale-MRU CODE_FLAG regression guard (#8438 H1):
+    //    warm call -> flip CODE_FLAG WITHOUT rebind -> direct call MUST return -6 & mutate 0 bytes!
+    h.writeBytes(SR_DST, fbInit);
+    assert.equal(ex.kwfex_mem1_bulk_rect_fill32_v1(SR_DST, FB_ST, 32, 8, 0x00112233), 0);
+    h.writeBytes(SR_DST, fbInit);
+    h.setMode(SR_DST, 4096, { codeMarked: true });
+    h.resetStats();
+    assert.equal(ex.kwfex_mem1_bulk_rect_fill32_v1(SR_DST, FB_ST, 32, 8, 0x00445566), -6, `${armName} direct fill stale-MRU CODE_FLAG`);
+    assertZeroS(h.getStats(), `${armName} direct fill stale-MRU CODE_FLAG`);
+    assert.equal(sha256(h.readBytes(SR_DST, 4096)), sha256(fbInit.subarray(0, 4096)), `${armName} direct fill CODE_FLAG untouched`);
+    assert.equal(ex.kwfex_mem1_bulk_rect_copy_v1(SR_DST, FB_ST, SR_SRC, FB_ST, 32, 8), -6, `${armName} direct copy stale-MRU CODE_FLAG`);
+    assertZeroS(h.getStats(), `${armName} direct copy stale-MRU CODE_FLAG`);
+    h.setMode(SR_DST, 4096, {});
+    checks++;
+
+    // 7. Multi-rect clipped Bulk2D solid (via kwfex_mem1_dispatch_v1) & multi-rect copy (kwfex_mem1_bulk_multi_copy32_v1)
+    //    + CODE_FLAG (-6) on LAST clip rect (rect[3]) -> 0 bytes mutated across rects 0..2!
+    const mrList = [[8, 8, 72, 40], [100, 48, 164, 80], [200, 96, 264, 128], [16, 160, 80, 192]];
+    const mrBytes = encodeRects(mrList);
+    const mrSolColor = 0x00773399;
+    const refMrSol = new Uint8Array(fbInit);
+    const rsv = new DataView(refMrSol.buffer);
+    for (const [l, t, r, b] of mrList) for (let y = t; y < b; y++) for (let x = l; x < r; x++) rsv.setUint32(y * FB_ST + x * 4, mrSolColor, true);
+    h.writeBytes(SR_DST, fbInit);
+    h.resetStats();
+    assert.equal(runSub(encodeKpf1({ op: 1, numRects: 4, dstVa: SR_DST, rectsVa: SR_RC, w: FB_W, h: FB_H, stride: FB_ST, xorM: mrSolColor }), mrBytes), 0, `${armName} multirect solid rc`);
+    assertZeroS(h.getStats(), `${armName} multirect solid`);
+    assert.equal(sha256(h.readBytes(SR_DST, FB_LEN)), sha256(refMrSol), `${armName} multirect solid parity`);
+
+    const refMrCp = new Uint8Array(fbInit);
+    const rcv = new DataView(refMrCp.buffer), scv = new DataView(fbSrc.buffer);
+    for (const [l, t, r, b] of mrList) for (let y = t; y < b; y++) for (let x = l; x < r; x++) rcv.setUint32(y * FB_ST + x * 4, scv.getUint32(y * FB_ST + x * 4, true), true);
+    const P_MR = 8768;
+    new Uint8Array(ex.memory.buffer).set(mrBytes, P_MR);
+    h.writeBytes(SR_DST, fbInit); h.writeBytes(SR_SRC, fbSrc);
+    h.resetStats();
+    assert.equal(ex.kwfex_mem1_bulk_multi_copy32_v1(SR_DST, FB_W, FB_H, FB_ST, SR_SRC, FB_W, FB_H, FB_ST, 0, 0, 4, BigInt(P_MR)), 0, `${armName} multirect copy rc`);
+    assertZeroS(h.getStats(), `${armName} multirect copy`);
+    assert.equal(sha256(h.readBytes(SR_DST, FB_LEN)), sha256(refMrCp), `${armName} multirect copy parity`);
+
+    // CODE_FLAG on last clip rect (row 160 -> offset 160 * 2048 = 327680, exact 4K page boundary)
+    const lastRectPage = SR_DST + BigInt(160 * FB_ST);
+    h.writeBytes(SR_DST, fbInit);
+    h.setMode(lastRectPage, 4096, { codeMarked: true });
+    h.resetStats();
+    assert.equal(runSub(encodeKpf1({ op: 1, numRects: 4, dstVa: SR_DST, rectsVa: SR_RC, w: FB_W, h: FB_H, stride: FB_ST, xorM: mrSolColor }), mrBytes), -6, `${armName} multirect solid last-rect CODE_FLAG`);
+    assertZeroS(h.getStats(), `${armName} multirect solid last-rect CODE_FLAG`);
+    assert.equal(sha256(h.readBytes(SR_DST, FB_LEN)), sha256(fbInit), `${armName} multirect solid last-rect 0 bytes mutated`);
+    h.resetStats();
+    assert.equal(ex.kwfex_mem1_bulk_multi_copy32_v1(SR_DST, FB_W, FB_H, FB_ST, SR_SRC, FB_W, FB_H, FB_ST, 0, 0, 4, BigInt(P_MR)), -6, `${armName} multirect copy last-rect CODE_FLAG`);
+    assertZeroS(h.getStats(), `${armName} multirect copy last-rect CODE_FLAG`);
+    assert.equal(sha256(h.readBytes(SR_DST, FB_LEN)), sha256(fbInit), `${armName} multirect copy last-rect 0 bytes mutated`);
+    h.setMode(lastRectPage, 4096, {});
+    checks += 4;
   }
   const s2 = subrectBench.il2 || subrectBench.il1;
   console.log(

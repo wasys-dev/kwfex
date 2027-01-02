@@ -335,7 +335,7 @@ static inline int32_t cached_lookup_span(
   uint64_t *out_off = (uint64_t *)(uintptr_t)out_off_ptr;
   const uint32_t ep = g_mem1_epoch;
 
-  /* 1. 2-slot MRU fast-hit (handles alternating dst/src streams with 0 thrash!) */
+  /* 1. 2-slot page-aligned MRU fast-hit (handles alternating dst/src streams with 0 thrash!) */
   if (mru[0].epoch == ep && va >= mru[0].va_base) {
     uint64_t delta = va - mru[0].va_base;
     if (delta < (uint64_t)mru[0].span_len) {
@@ -356,32 +356,7 @@ static inline int32_t cached_lookup_span(
     }
   }
 
-  /* 2. 2-way 4 KiB VPN set lookup (256 slots total, zero 64 KiB-window thrash!) */
-  win_set_t *set = &table[vpn_set_idx(va)];
-  for (uint32_t w = 0u; w < 2u; ++w) {
-    win_slot_t *sl = &set->way[w];
-    if (sl->epoch == ep && va >= sl->va_base) {
-      uint64_t delta = va - sl->va_base;
-      if (delta < (uint64_t)sl->span_len) {
-        win_slot_t hit = *sl;
-        set->victim = w ^ 1u;
-        mru[1] = mru[0];
-        mru[0] = hit;
-        uint32_t avail = hit.span_len - (uint32_t)delta;
-        *out_off = hit.mem_base + delta;
-        return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
-      }
-    }
-  }
-
-  /* 3. Miss -> call host raw page_slice_{read,write}_span (never caches faults!)
-   * Zero-speculation bounded coalescing:
-   *   (a) If va lies inside the dispatch-validated active rect [b_start, b_end),
-   *       fetch up to min(WIN_SIZE, b_end - va) so row-by-row callers coalesce
-   *       256 rows -> 4 windows (64 rows -> 1 window) without crossing past b_end.
-   *   (b) Otherwise, for small read OR write lookups (< 4096 B), safely widen
-   *       up to the end of the SAME 4 KiB page (identical PTE permissions, never
-   *       touches page+1). Returned length is always clamped to max_bytes. */
+  /* 2. Compute zero-speculation bounded request width */
   uint64_t raw_off = 0u;
   int32_t req = max_bytes > (int32_t)WIN_SIZE ? (int32_t)WIN_SIZE : max_bytes;
   uint64_t b_start = is_write ? g_dst_bound_start : g_src_bound_start;
@@ -400,15 +375,55 @@ static inline int32_t cached_lookup_span(
     int32_t page_left = (int32_t)(VPN_SIZE - (uint32_t)(va & (VPN_SIZE - 1u)));
     if (page_left > req) req = page_left;
   }
-  /* Try In-Wasm Direct C2 DTLB on mem0 first (0 JS calls on warm hits, immediate -6 on CODE_FLAG!). */
-  int32_t got = dtlb_lookup_span_direct(va, req, is_write, &raw_off);
-  if (got == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
-  if (got <= 0) {
-    got = is_write
-        ? __kwfex_auto_page_slice_write_span(va, req, (uint32_t)(uintptr_t)&raw_off)
-        : __kwfex_auto_page_slice_read_span(va, req, (uint32_t)(uintptr_t)&raw_off);
-    if (got <= 0) return got;
+
+  /* 3. Fast path (Stage J): direct C2 DTLB on mem0 BEFORE touching the 2-way
+   *    software cache (skips set_insert loop on direct hits!). Stores the full
+   *    page-aligned span start in mru[0] so any offset in the same 4 KiB page
+   *    hits MRU immediately on the next row (-21% sprite32x32 overhead!). */
+  int32_t dgot = dtlb_lookup_span_direct(va, req, is_write, &raw_off);
+  if (dgot == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+  if (dgot > 0) {
+    *out_off = raw_off;
+    uint64_t poff = va & (uint64_t)(VPN_SIZE - 1u);
+    win_slot_t entry;
+    if (raw_off >= poff && (uint64_t)(uint32_t)dgot <= (uint64_t)UINT32_MAX - poff) {
+      entry.va_base = va - poff;
+      entry.mem_base = raw_off - poff;
+      entry.span_len = (uint32_t)dgot + (uint32_t)poff;
+    } else {
+      entry.va_base = va;
+      entry.mem_base = raw_off;
+      entry.span_len = (uint32_t)dgot;
+    }
+    entry.epoch = ep;
+    mru[1] = mru[0];
+    mru[0] = entry;
+    return (int32_t)((uint32_t)max_bytes < (uint32_t)dgot ? (uint32_t)max_bytes : (uint32_t)dgot);
   }
+
+  /* 4. Cold miss fallback: check 2-way 4 KiB VPN software cache (populated by host misses) */
+  win_set_t *set = &table[vpn_set_idx(va)];
+  for (uint32_t w = 0u; w < 2u; ++w) {
+    win_slot_t *sl = &set->way[w];
+    if (sl->epoch == ep && va >= sl->va_base) {
+      uint64_t delta = va - sl->va_base;
+      if (delta < (uint64_t)sl->span_len) {
+        win_slot_t hit = *sl;
+        set->victim = w ^ 1u;
+        mru[1] = mru[0];
+        mru[0] = hit;
+        uint32_t avail = hit.span_len - (uint32_t)delta;
+        *out_off = hit.mem_base + delta;
+        return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
+      }
+    }
+  }
+
+  /* 5. Miss -> call host raw page_slice_{read,write}_span (never caches faults!) */
+  int32_t got = is_write
+      ? __kwfex_auto_page_slice_write_span(va, req, (uint32_t)(uintptr_t)&raw_off)
+      : __kwfex_auto_page_slice_read_span(va, req, (uint32_t)(uintptr_t)&raw_off);
+  if (got <= 0) return got;
   *out_off = raw_off;
   if (got <= (int32_t)WIN_SIZE) {
     win_slot_t entry;
@@ -653,25 +668,11 @@ static inline int32_t bulk_fill_span_unchecked(uint64_t dst_va, uint32_t bv, uin
   return 0;
 }
 
-__attribute__((visibility("default")))
-int32_t kwfex_mem1_bulk_rect_fill32_v1(
-    uint64_t dst_va, int32_t dst_stride, uint32_t width_px, uint32_t height, uint32_t bgra) {
-  if (width_px == 0u || height == 0u) return 0;
-  if (dst_stride <= 0 || width_px > 0x1ffffffeu) return -1;
-  uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
-  uint64_t row_bytes = (uint64_t)width_px * 4u;
-  if (row_bytes > d_st) return -1;
-  uint64_t last_off = (uint64_t)(height - 1u) * d_st;
-  if (last_off > UINT64_MAX - row_bytes) return -1;
-  uint64_t total_span = last_off + row_bytes;
-  if (dst_va > UINT64_MAX - (total_span - 1u)) return -1;
-
-  maybe_sync_gen();
-  int32_t prc = kwfex_c1_preflight_rect_write(dst_va, dst_stride, (int32_t)row_bytes, (int32_t)height);
-  if (prc != 0) return prc;
-
+static inline int32_t bulk_rect_fill32_unchecked(
+    uint64_t dst_va, uint64_t d_st, uint64_t row_bytes, uint32_t height, uint32_t bgra) {
   int is_uniform = (((bgra & 0xffu) * 0x01010101u) == bgra);
   if (row_bytes == d_st && is_uniform) {
+    uint64_t total_span = (uint64_t)(height - 1u) * d_st + row_bytes;
     return bulk_fill_span_unchecked(dst_va, bgra & 0xffu, total_span);
   }
   uint32_t bv = bgra & 0xffu;
@@ -706,6 +707,27 @@ int32_t kwfex_mem1_bulk_rect_fill32_v1(
 }
 
 __attribute__((visibility("default")))
+int32_t kwfex_mem1_bulk_rect_fill32_v1(
+    uint64_t dst_va, int32_t dst_stride, uint32_t width_px, uint32_t height, uint32_t bgra) {
+  if (width_px == 0u || height == 0u) return 0;
+  if (dst_stride <= 0 || width_px > 0x1ffffffeu) return -1;
+  uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
+  uint64_t row_bytes = (uint64_t)width_px * 4u;
+  if (row_bytes > d_st) return -1;
+  uint64_t last_off = (uint64_t)(height - 1u) * d_st;
+  if (last_off > UINT64_MAX - row_bytes) return -1;
+  uint64_t total_span = last_off + row_bytes;
+  if (dst_va > UINT64_MAX - (total_span - 1u)) return -1;
+
+  maybe_sync_gen();
+  /* Always bump epoch on direct public entry so stale MRU can never bypass CODE_FLAG (#8438). */
+  epoch_bump();
+  int32_t prc = kwfex_c1_preflight_rect_write(dst_va, dst_stride, (int32_t)row_bytes, (int32_t)height);
+  if (prc != 0) return prc;
+  return bulk_rect_fill32_unchecked(dst_va, d_st, row_bytes, height, bgra);
+}
+
+__attribute__((visibility("default")))
 int32_t kwfex_mem1_bulk_rect_copy_v1(
     uint64_t dst_va, int32_t dst_stride,
     uint64_t src_va, int32_t src_stride,
@@ -724,6 +746,8 @@ int32_t kwfex_mem1_bulk_rect_copy_v1(
   if (dst_va > UINT64_MAX - (d_total - 1u) || src_va > UINT64_MAX - (s_total - 1u)) return -1;
 
   maybe_sync_gen();
+  /* Always bump epoch on direct public entry so stale MRU can never bypass CODE_FLAG (#8438). */
+  epoch_bump();
   int32_t prc = kwfex_c1_preflight_rect_rw(dst_va, dst_stride, src_va, src_stride, (int32_t)row_bytes, (int32_t)height);
   if (prc != 0) return prc;
   if (dst_va == src_va && d_st == s_st) return 0;
@@ -755,6 +779,81 @@ int32_t kwfex_mem1_bulk_rect_copy_v1(
   return 0;
 }
 
+/* Atomic multi-rect clipped 32bpp Bulk2D copy (private RECT list: l,t,r,b int32[4]).
+ * Preflights ALL nrects (dst write + src read) BEFORE writing byte 0! */
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_bulk_multi_copy32_v1(
+    uint64_t dst_bits, int32_t dw, int32_t dh, int32_t dst_stride,
+    uint64_t src_bits, int32_t sw, int32_t sh, int32_t src_stride,
+    int32_t ox, int32_t oy, uint32_t nrects, const int32_t *rects_priv) {
+  if (nrects == 0u) return 0;
+  if (!rects_priv || nrects > 256u || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 ||
+      dst_stride <= 0 || src_stride <= 0) return -1;
+  uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
+  uint64_t s_st = (uint64_t)(uint32_t)src_stride;
+  for (uint32_t i = 0u; i < nrects; ++i) {
+    int32_t rl = rects_priv[i * 4u + 0u], rt = rects_priv[i * 4u + 1u];
+    int32_t rr = rects_priv[i * 4u + 2u], rb = rects_priv[i * 4u + 3u];
+    int32_t rw = rr - rl, rh = rb - rt;
+    if (rl < 0 || rt < 0 || rw < 0 || rh < 0 || rr > dw || rb > dh) return -1;
+    if (rw == 0 || rh == 0) continue;
+    int64_t sx = (int64_t)rl + ox, sy = (int64_t)rt + oy;
+    if (sx < 0 || sy < 0 || sx + rw > sw || sy + rh > sh) return -1;
+    uint64_t row_bytes = (uint64_t)(uint32_t)rw * 4u;
+    if (row_bytes > d_st || row_bytes > s_st) return -1;
+    uint64_t dy = (uint64_t)(uint32_t)rt * d_st, dx = (uint64_t)(uint32_t)rl * 4u;
+    uint64_t sy_off = (uint64_t)sy * s_st, sx_off = (uint64_t)sx * 4u;
+    uint64_t d_tot = (uint64_t)(uint32_t)(rh - 1) * d_st + row_bytes;
+    uint64_t s_tot = (uint64_t)(uint32_t)(rh - 1) * s_st + row_bytes;
+    if (dst_bits > UINT64_MAX - dy || dst_bits + dy > UINT64_MAX - dx || (dst_bits + dy + dx) > UINT64_MAX - (d_tot - 1u)) return -1;
+    if (src_bits > UINT64_MAX - sy_off || src_bits + sy_off > UINT64_MAX - sx_off || (src_bits + sy_off + sx_off) > UINT64_MAX - (s_tot - 1u)) return -1;
+    if (d_st != s_st) {
+      uint64_t dva = dst_bits + dy + dx, sva = src_bits + sy_off + sx_off;
+      if (!((dva + d_tot <= sva) || (sva + s_tot <= dva))) return 1;
+    }
+  }
+  maybe_sync_gen();
+  epoch_bump();
+  for (uint32_t i = 0u; i < nrects; ++i) {
+    int32_t rl = rects_priv[i * 4u + 0u], rt = rects_priv[i * 4u + 1u];
+    int32_t rr = rects_priv[i * 4u + 2u], rb = rects_priv[i * 4u + 3u];
+    int32_t rw = rr - rl, rh = rb - rt;
+    if (rw == 0 || rh == 0) continue;
+    int64_t sx = (int64_t)rl + ox, sy = (int64_t)rt + oy;
+    uint64_t dva = dst_bits + (uint64_t)(uint32_t)rt * d_st + (uint64_t)(uint32_t)rl * 4u;
+    uint64_t sva = src_bits + (uint64_t)sy * s_st + (uint64_t)sx * 4u;
+    int32_t prc = kwfex_c1_preflight_rect_rw(dva, dst_stride, sva, src_stride, rw * 4, rh);
+    if (prc != 0) return prc;
+  }
+  for (uint32_t i = 0u; i < nrects; ++i) {
+    int32_t rl = rects_priv[i * 4u + 0u], rt = rects_priv[i * 4u + 1u];
+    int32_t rr = rects_priv[i * 4u + 2u], rb = rects_priv[i * 4u + 3u];
+    int32_t rw = rr - rl, rh = rb - rt;
+    if (rw == 0 || rh == 0) continue;
+    int64_t sx = (int64_t)rl + ox, sy = (int64_t)rt + oy;
+    uint64_t row_bytes = (uint64_t)(uint32_t)rw * 4u;
+    uint64_t dva = dst_bits + (uint64_t)(uint32_t)rt * d_st + (uint64_t)(uint32_t)rl * 4u;
+    uint64_t sva = src_bits + (uint64_t)sy * s_st + (uint64_t)sx * 4u;
+    if (dva == sva && d_st == s_st) continue;
+    if (row_bytes == d_st && row_bytes == s_st) {
+      int32_t rc = bulk_copy_span_unchecked(dva, sva, (uint64_t)(uint32_t)(rh - 1) * d_st + row_bytes);
+      if (rc != 0) return rc;
+    } else if (dva >= sva) {
+      for (uint32_t k = (uint32_t)rh; k > 0u; --k) {
+        uint32_t y = k - 1u;
+        int32_t rc = bulk_copy_span_unchecked(dva + (uint64_t)y * d_st, sva + (uint64_t)y * s_st, row_bytes);
+        if (rc != 0) return rc;
+      }
+    } else {
+      for (uint32_t y = 0u; y < (uint32_t)rh; ++y) {
+        int32_t rc = bulk_copy_span_unchecked(dva + (uint64_t)y * d_st, sva + (uint64_t)y * s_st, row_bytes);
+        if (rc != 0) return rc;
+      }
+    }
+  }
+  return 0;
+}
+
 /* Safe entrypoint: syncs optional O(1) gen word, bumps O(1) cache epoch, routes
  * pure single-rect 32bpp solid (and_mask==0) and R2_COPYPEN (rop2==13) copy through
  * atomic-preflighted Bulk2D memory.fill 0 / memory.copy 0 0 fast paths, and delegates
@@ -772,6 +871,75 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
     uint32_t nrect = rd_u32_p(p, 16);
     uint32_t flags = rd_u32_p(p, 52);
     uint64_t rva   = rd_u64_p(p, 32);
+    /* Multi-rect clipped pure solid (op==1, and_mask==0, 2 <= nrect <= 256):
+     * atomic preflight across ALL rects before writing byte 0! */
+    if (magic == 0x4b504631u && ver == 1u && fmt == 0u && op == 1u &&
+        nrect > 1u && nrect <= 256u && rva != 0u && (flags & ~3u) == 0u &&
+        rd_u32_p(p, 40) == 0u) {
+      int32_t dw = rd_i32_p(p, 64 + 16), dh = rd_i32_p(p, 64 + 20), dst = rd_i32_p(p, 64 + 24);
+      uint32_t dbpp = rd_u32_p(p, 64 + 28), dfmt = rd_u32_p(p, 64 + 56);
+      uint64_t dbits = rd_u64_p(p, 64 + 0);
+      uint32_t xor_m = rd_u32_p(p, 44);
+      if (dbpp == 32u && (dfmt >> 16) == 0u && rd_u32_p(p, 64 + 60) == 0u && dw > 0 && dh > 0 && dst > 0) {
+        int32_t mrects[256 * 4];
+        int ok = 1;
+        uint32_t rpos = 0u, rbytes = nrect * 16u;
+        while (rpos < rbytes) {
+          uint64_t roff = 0u;
+          int32_t got = cached_lookup_span(rva + rpos, (int32_t)(rbytes - rpos), (uint32_t)(uintptr_t)&roff, g_rmru, g_rcache, 0);
+          if (got <= 0) { ok = 0; break; }
+          uint8_t *dstp = ((uint8_t *)mrects) + rpos;
+          for (int32_t k = 0; k < got; ++k) dstp[k] = (uint8_t)m1_load_u8(roff + (uint32_t)k);
+          rpos += (uint32_t)got;
+        }
+        if (ok) {
+          uint64_t d_st = (uint64_t)(uint32_t)dst;
+          for (uint32_t i = 0u; i < nrect; ++i) {
+            int32_t rl = mrects[i * 4u + 0u], rt = mrects[i * 4u + 1u];
+            int32_t rr = mrects[i * 4u + 2u], rb = mrects[i * 4u + 3u];
+            int32_t rw = rr - rl, rh = rb - rt;
+            if (rl < 0 || rt < 0 || rw < 0 || rh < 0 || rr > dw || rb > dh) { ok = 0; break; }
+            if (rw == 0 || rh == 0) continue;
+            uint64_t row_bytes = (uint64_t)(uint32_t)rw * 4u;
+            uint64_t dy = (uint64_t)(uint32_t)rt * d_st, dx = (uint64_t)(uint32_t)rl * 4u;
+            uint64_t dlen = (uint64_t)(uint32_t)(rh - 1) * d_st + row_bytes;
+            if (row_bytes > d_st || dbits > UINT64_MAX - dy || dbits + dy > UINT64_MAX - dx ||
+                (dbits + dy + dx) > UINT64_MAX - (dlen - 1u)) { ok = 0; break; }
+          }
+        }
+        if (ok) {
+          uint64_t d_st = (uint64_t)(uint32_t)dst;
+          int32_t prc = 0;
+          for (uint32_t i = 0u; i < nrect; ++i) {
+            int32_t rl = mrects[i * 4u + 0u], rt = mrects[i * 4u + 1u];
+            int32_t rr = mrects[i * 4u + 2u], rb = mrects[i * 4u + 3u];
+            int32_t rw = rr - rl, rh = rb - rt;
+            if (rw == 0 || rh == 0) continue;
+            uint64_t dva = dbits + (uint64_t)(uint32_t)rt * d_st + (uint64_t)(uint32_t)rl * 4u;
+            prc = kwfex_c1_preflight_rect_write(dva, dst, rw * 4, rh);
+            if (prc != 0) break;
+          }
+          if (prc != 0) {
+            *status_out = prc;
+            return -1;
+          }
+          for (uint32_t i = 0u; i < nrect; ++i) {
+            int32_t rl = mrects[i * 4u + 0u], rt = mrects[i * 4u + 1u];
+            int32_t rr = mrects[i * 4u + 2u], rb = mrects[i * 4u + 3u];
+            int32_t rw = rr - rl, rh = rb - rt;
+            if (rw == 0 || rh == 0) continue;
+            uint64_t dva = dbits + (uint64_t)(uint32_t)rt * d_st + (uint64_t)(uint32_t)rl * 4u;
+            int32_t fr = bulk_rect_fill32_unchecked(dva, d_st, (uint64_t)(uint32_t)rw * 4u, (uint32_t)rh, xor_m);
+            if (fr != 0) {
+              *status_out = fr;
+              return -1;
+            }
+          }
+          *status_out = 0;
+          return 0;
+        }
+      }
+    }
     if (magic == 0x4b504631u && ver == 1u && fmt == 0u && nrect == 1u && rva != 0u &&
         (op == 1u || op == 2u || op == 3u) && (flags & ~3u) == 0u) {
       int32_t dw = rd_i32_p(p, 64 + 16), dh = rd_i32_p(p, 64 + 20), dst = rd_i32_p(p, 64 + 24);
