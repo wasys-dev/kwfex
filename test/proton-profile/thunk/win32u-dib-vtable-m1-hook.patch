@@ -13,7 +13,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,24 +8041,649 @@
+@@ -8036,24 +8041,702 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -531,6 +531,59 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +/* Coherency flush barriers for all unbatched funcs_8888 pixel accessors. */
 +static void kwfex_ab_solid_line_32(const dib_info *dib, const POINT *start, const struct line_params *params, DWORD and, DWORD xor)
 +{
++    if (!kwfex_vt_busy && and == 0 && dib && start && params &&
++        dib->bits.ptr && dib->bit_count == 32 && dib->stride > 0 && params->length > 0 &&
++        params->length <= (unsigned int)dib->width + (unsigned int)dib->height &&
++        kwfex_vt_get_fn())
++    {
++        int abm = __atomic_load_n(&kwfex_ab_mode, __ATOMIC_ACQUIRE);
++        if (abm >= 1 && kwfex_ab_enq_fn)
++        {
++            int rx = 0, ry = 0, rw = 0, rh = 0;
++            int axis_ok = 0;
++            int no_minor = (params->length == 1) ||
++                           (params->err_start + params->bias <= 0 && params->err_add_2 <= 0);
++            if (params->x_major && (params->y_inc == 0 || no_minor) &&
++                (params->x_inc == 1 || params->x_inc == -1))
++            {
++                rw = (int)params->length;
++                rh = 1;
++                rx = (params->x_inc > 0) ? start->x : (start->x - rw + 1);
++                ry = start->y;
++                axis_ok = 1;
++            }
++            else if (!params->x_major && (params->x_inc == 0 || no_minor) &&
++                     (params->y_inc == 1 || params->y_inc == -1))
++            {
++                rw = 1;
++                rh = (int)params->length;
++                rx = start->x;
++                ry = (params->y_inc > 0) ? start->y : (start->y - rh + 1);
++                axis_ok = 1;
++            }
++            if (axis_ok && rx >= 0 && ry >= 0 &&
++                rx + rw <= dib->width && ry + rh <= dib->height)
++            {
++                RECT rc;
++                kwfex_vt_prim_req_v1 req;
++                rc.left = rx;
++                rc.top = ry;
++                rc.right = rx + rw;
++                rc.bottom = ry + rh;
++                memset(&req, 0, sizeof(req));
++                req.magic = 0x4b504631u;
++                req.version = 1u;
++                req.op = 1u; /* KWFEX_DIB_OP_SOLID_RECTS */
++                req.fmt_id = 0u;
++                req.num_rects = 1u;
++                req.rects_va = (uint64_t)(uintptr_t)&rc;
++                req.and_mask = 0u;
++                req.xor_mask = (uint32_t)xor;
++                kwfex_vt_fill_surface(&req.dst, dib);
++                if (kwfex_ab_try_enqueue(&req, abm)) return;
++            }
++        }
++    }
 +    if (dib) kwfex_autobatch_flush_if_dst2(dib->bits.ptr, NULL);
 +    solid_line_32(dib, start, params, and, xor);
 +}

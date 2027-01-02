@@ -40,6 +40,7 @@ enum {
 #define KBT1_GLYPH_PRESERVE_DST_ALPHA 0x1u /* Keep destination byte 3 unchanged */
 #define KBT1_GLYPH_WINE_AA16          0x2u /* Exact Wine 11.0 0..16 aa_color + 128 B ranges[17] header at src_va */
 #define KBT1_GLYPH_ZERO_DST_ALPHA     0x4u /* Force destination byte 3 to 0 (Wine 11.0 0x00RRGGBB) */
+#define KBT1_GLYPH_REUSE_LAST_RANGES  0x8u /* With WINE_AA16: src_va points directly to mask (0 B hdr), reuse batch ranges */
 #define KBT1_WINE_AA16_HDR_BYTES      128u /* 17 * 6 B intensity_range (102 B) + 26 B zero pad */
 
 struct __attribute__((packed)) kbt1_wine_aa16_range_v1 {

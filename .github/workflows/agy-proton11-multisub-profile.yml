@@ -169,7 +169,7 @@ jobs:
         id: pvt-cache
         with:
           path: out/proton11-win32u-overlay
-          key: agy-proton11-win32u-vtable-m1-1d4d61c6-${{ steps.patch-key.outputs.patch_sha }}-ftfc-u2404
+          key: agy-proton11-win32u-vtable-m1-1d4d61c6-${{ steps.patch-key.outputs.patch_sha }}-ftfc-strip-u2404
 
       - uses: actions/download-artifact@v4
         if: steps.pvt-cache.outputs.cache-hit != 'true'
@@ -264,7 +264,9 @@ jobs:
           grep -qE "HAVE_FREETYPE|SONAME_LIBFREETYPE" /tmp/proton-vt-build/include/config.h || { echo "ERROR: FreeType missing in GE-Proton11-20 win32u build"; tail -n 40 /tmp/proton-vt-cfg.log; exit 1; }
           grep -qE "SONAME_LIBEGL" /tmp/proton-vt-build/include/config.h || { echo "ERROR: EGL missing in GE-Proton11-20 win32u build"; tail -n 40 /tmp/proton-vt-cfg.log; exit 1; }
           readelf -h "$BUILT_SO" | grep -q 'Advanced Micro Devices X86-64'
+          strip --strip-unneeded "$BUILT_SO"
           cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/proton11-win32u-overlay/win32u.so"
+          ls -lh "$GITHUB_WORKSPACE/out/proton11-win32u-overlay/win32u.so"
           sha256sum "$GITHUB_WORKSPACE/out/proton11-win32u-overlay/win32u.so" | tee "$GITHUB_WORKSPACE/out/proton11-win32u-overlay/win32u.sha256"
 
       - uses: actions/upload-artifact@v4
@@ -286,10 +288,10 @@ jobs:
       PROTON_DATA_ARTIFACT_ID: '18294957493'
       PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
       PROTON_DATA_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
-      LLVM_RUN_ID: '53281508551'
-      LLVM_ARTIFACT_ID: '18458579444'
-      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-3ce628aaeb6b259fe58915407bd458be05f5ea94
-      LLVM_DIGEST: sha256:f52a9930b00c614b49375cd8f2a73b3cb67b26ab86962eddb0b85d273cc7b8f2
+      LLVM_RUN_ID: '53282580443'
+      LLVM_ARTIFACT_ID: '18459188095'
+      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-10aa2732318164a0a90b0b8f15493111755f189f
+      LLVM_DIGEST: sha256:2927ecd0ade03b5bc878805c578ec35774d407cd5eaddcd1109cd19eeb986466
       COARSE_RUN_ID: '53281576514'
       COARSE_ARTIFACT_ID: '18459093150'
       COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-bd155fef29d2d20c13a7a7b98e9e9539d40339ce
@@ -531,7 +533,7 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 run 53281508551 / artifact 18458579444, 3.61x glyphs + 2.36x mixed_128)
+          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 run 53282580443 / artifact 18459188095, 40 auto-hoisted loops)
           NODE_OPTIONS="--import=$PWD/test/proton-profile/proton_llvm_mem1_preload.mjs" \
           KWFEX_LLVM_MEM1_WASM="$PWD/$LLVM_MEM1_WASM" \
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
