@@ -3375,7 +3375,7 @@ if (kbtMem1WasmPath) {
        scatHost.preflightReads === 0 && scatHost.preflightWrites === 0 &&
        sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === scrJsSha,
       "SCROLL_SELF batch inline DTLB exact (0/0/0/0)");
-    const SCR_ITERS = 30;
+    const SCR_ITERS = 160;
     const scrJsS = [], scrDtS = [];
     for (let r = 0; r < 5; r++) {
       scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
