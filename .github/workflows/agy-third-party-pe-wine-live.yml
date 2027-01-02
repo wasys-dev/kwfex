@@ -310,8 +310,8 @@ jobs:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
       COARSE_RUN_ID: '53282028343'
       COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-ad06f2cafbc22fb7a2863d59d2ce3a60b32d3d91
-      LLVM_MEM1_RUN_ID: '53281508551'
-      LLVM_MEM1_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-3ce628aaeb6b259fe58915407bd458be05f5ea94
+      LLVM_MEM1_RUN_ID: '53282580443'
+      LLVM_MEM1_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-10aa2732318164a0a90b0b8f15493111755f189f
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -387,7 +387,7 @@ jobs:
         id: vt-cache
         with:
           path: out/win32u-vtable-m1
-          key: agy-tp-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-aa16g-u2404
+          key: agy-tp-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-aa16g-strip-u2404
 
       - name: Compile M1 vtable win32u.so overlay if cache miss
         if: steps.vt-cache.outputs.cache-hit != 'true'
@@ -417,8 +417,11 @@ jobs:
           BUILT_SO="$(find /tmp/wine-vt-build/dlls/win32u -name win32u.so | head -n 1)"
           test -n "$BUILT_SO"
           cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
+          ls -lh "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
+          strip --strip-unneeded "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
+          ls -lh "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
 
-      - name: Boot ABI 10 Linux Wine 11.0 (4 arms x 3 trials) and verify pixel parity
+      - name: Boot ABI 10 Linux Wine 11.0 (5 arms x 3 trials) and verify pixel parity
         timeout-minutes: 45
         run: |
           set -euo pipefail
@@ -476,6 +479,24 @@ jobs:
             --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
             --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
             --tp6-pe "$PWD/inputs/pe/tp6_stb_truetype_gdi.exe" \
+            --trials 3
+
+          # Arm 1b: stock_on_c2_win32u (diagnostic control: C2 kernel + stripped patched win32u.so, hooks OFF)
+          node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+            --arm stock_on_c2_win32u \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/third-party-pe-report" \
+            --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+            --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+            --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
+            --tp3-font "$PROBE_FONT" \
+            --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
+            --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
+            --tp6-pe "$PWD/inputs/pe/tp6_stb_truetype_gdi.exe" \
+            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
             --trials 3
 
           # Arm 2: vtable_m1 (fine-grained zero-copy mem1 Wasm)

@@ -27,7 +27,7 @@ const opt = (n, d = null) => {
 const dir = resolve(opt("--dir"));
 const outPath = resolve(opt("--out"));
 const mdPath = opt("--md") ? resolve(opt("--md")) : null;
-const candidateArms = ["stock_x86", "vtable_m1", "llvm_mem1_inline_dtlb", "transparent_autobatch_ddb"];
+const candidateArms = ["stock_x86", "stock_on_c2_win32u", "vtable_m1", "llvm_mem1_inline_dtlb", "transparent_autobatch_ddb"];
 const arms = candidateArms.filter((a) => existsSync(join(dir, `${a}-raw.json`)));
 
 if (!arms.includes("stock_x86")) {
