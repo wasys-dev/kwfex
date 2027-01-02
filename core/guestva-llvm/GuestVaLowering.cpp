@@ -4616,11 +4616,28 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
           SmallPtrSet<Instruction *, 8> Vis;
           bool BndOk = Bnd && isCondHoistableTripExpr(Bnd, L, Vis) &&
                        Bnd->getType() == Phi.getType();
+          bool SignedLess = (Cmp->getPredicate() == ICmpInst::ICMP_SLT && !ExitOnTrue &&
+                             Cmp->getOperand(0) == Upd) ||
+                            (Cmp->getPredicate() == ICmpInst::ICMP_SGE && ExitOnTrue &&
+                             Cmp->getOperand(0) == Upd) ||
+                            (Cmp->getPredicate() == ICmpInst::ICMP_SGT && !ExitOnTrue &&
+                             Cmp->getOperand(1) == Upd) ||
+                            (Cmp->getPredicate() == ICmpInst::ICMP_SLE && ExitOnTrue &&
+                             Cmp->getOperand(1) == Upd);
+          bool UnsignedLess = (Cmp->getPredicate() == ICmpInst::ICMP_ULT && !ExitOnTrue &&
+                               Cmp->getOperand(0) == Upd) ||
+                              (Cmp->getPredicate() == ICmpInst::ICMP_UGE && ExitOnTrue &&
+                               Cmp->getOperand(0) == Upd) ||
+                              (Cmp->getPredicate() == ICmpInst::ICMP_UGT && !ExitOnTrue &&
+                               Cmp->getOperand(1) == Upd) ||
+                              (Cmp->getPredicate() == ICmpInst::ICMP_ULE && ExitOnTrue &&
+                               Cmp->getOperand(1) == Upd);
           if (One && One->isOne() && HasCmp && BndOk &&
               (loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ) ||
-               loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE))) {
+               loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE) ||
+               UnsignedLess || SignedLess)) {
             Out.Counter = &Phi; Out.CounterBack = Back; Out.Bound = Bnd;
-            Out.CountsDown = false; MatchedCnt = true;
+            Out.CountsDown = false; Out.SignedBound = SignedLess; MatchedCnt = true;
           }
         }
         if (!MatchedCnt) {
@@ -4655,9 +4672,21 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
     }
   }
   if (!Out.Counter || IntNonCounter.size() != 1 || PtrPhis.size() < 2 || PtrPhis.size() > 3) {
+    unsigned CmpOnPtr = (Cmp->getOperand(0)->getType()->isPointerTy() ||
+                         Cmp->getOperand(1)->getType()->isPointerTy()) ? 1u : 0u;
+    std::string IntInfo = "none";
+    if (!IntNonCounter.empty()) {
+      Value *IB = IntNonCounter[0]->getIncomingValue(
+          IntNonCounter[0]->getBasicBlockIndex(Header));
+      IntInfo = isa<SelectInst>(IB) ? "sel" : (isa<BinaryOperator>(IB) ? "bin" : "other");
+    }
     Reason = "wrap_counts(cnt=" + std::to_string(Out.Counter ? 1 : 0) +
              ",ints=" + std::to_string(IntNonCounter.size()) +
-             ",ptrs=" + std::to_string(PtrPhis.size()) + ")";
+             ",ptrs=" + std::to_string(PtrPhis.size()) +
+             ",pred=" + std::to_string(static_cast<unsigned>(Cmp->getPredicate())) +
+             ",eot=" + std::to_string(ExitOnTrue ? 1 : 0) +
+             ",cp=" + std::to_string(CmpOnPtr) +
+             ",ib=" + IntInfo + ")";
     return false;
   }
 
