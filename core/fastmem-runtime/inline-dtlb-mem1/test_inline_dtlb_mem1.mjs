@@ -2354,9 +2354,9 @@ if (wineAa16ExhPath && wineAa16OraclePath) {
       const kind = k % 5;
       let q;
       if (kind === 0) q = encodeKpf1({ op: 1, numRects: 1, dstVa: DST_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, xorM: (0xff203040 + k) >>> 0 });
-      else if (kind === 1) q = encodeKpf1({ op: 4, numRects: 1, dstVa: DST_VA, srcVa: AA_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: OW, srcH: OH, srcStride: OW, srcBpp: 8, ox: gx, oy: gy, xorM: 0xd8ffeeaa, flags: KPF1_GLYPH_WINE_AA16 });
-      else if (kind === 2) q = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: FB_W, srcH: FB_H, srcStride: FB_ST, ox: 0, oy: 0 });
-      else if (kind === 3) q = encodeKpf1({ op: 5, numRects: 1, dstVa: DST_VA, srcVa: LCD_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: OW, srcH: OH, srcStride: OW * 4, srcBpp: 32, ox: gx, oy: gy, xorM: 0xffeeddcc, flags: KPF1_GLYPH_ZERO_DST_ALPHA });
+      else if (kind === 1) q = encodeKpf1({ op: 4, numRects: 1, dstVa: DST_VA, srcVa: AA_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: OW, srcH: OH, srcStride: OW, srcBpp: 8, ox: -gx, oy: -gy, xorM: 0xd8ffeeaa, flags: KPF1_GLYPH_WINE_AA16 });
+      else if (kind === 2) q = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: FB_W, srcH: FB_H, srcStride: FB_ST, ox: 0, oy: 0, rop2: 13 });
+      else if (kind === 3) q = encodeKpf1({ op: 5, numRects: 1, dstVa: DST_VA, srcVa: LCD_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: OW, srcH: OH, srcStride: OW * 4, srcBpp: 32, ox: -gx, oy: -gy, xorM: 0xffeeddcc, flags: KPF1_GLYPH_ZERO_DST_ALPHA });
       else q = encodeKpf1({ op: 3, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: FB_W, srcH: FB_H, srcStride: FB_ST, ox: 0, oy: 0, ca: 180 });
       batchBuf.set(q, k * 192);
     }
