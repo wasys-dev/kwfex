@@ -497,7 +497,7 @@ const scenarios = [
       { op: OP.SET_CLIP_RGN, aux0: 4, auxVa: AUX_VA, auxBytes: nonConvexClipRgn.length },
       { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x001a283c },
       { op: OP.BITBLT, l: 2, t: 2, r: 60, b: 60, sx: 0, sy: 0, rop: SRCCOPY },
-      { op: OP.ALPHABLEND, l: 0, t: 0, r: 64, b: 64, sx: 4, sy: 4, ca: 150, af: 0 },
+      { op: OP.ALPHABLEND, l: 4, t: 4, r: 60, b: 60, sx: 4, sy: 4, ca: 150, af: 0 },
       { op: OP.ELLIPSE, l: 6, t: 6, r: 58, b: 58, pen: 0x00ffffff, brush: 0x00cc4422 },
       { op: OP.GLYPH_ALPHA8, l: 16, t: 16, aux0: 16, aux1: 16, auxVa: AUX_VA + BigInt(nonConvexClipRgn.length), auxBytes: glyphAlphaBytes.length, pen: 0x00ffeeaa },
       { op: OP.GLYPH_LCD, l: 36, t: 14, rop: 1, aux0: 16, aux1: 16, auxVa: AUX_VA + BigInt(nonConvexClipRgn.length + glyphAlphaBytes.length), auxBytes: glyphLcdBytes.length, pen: 0x00ffdd66 },
