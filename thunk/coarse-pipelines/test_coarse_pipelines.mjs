@@ -4092,6 +4092,83 @@ if (kbtMem1WasmPath) {
     scatApi.kwfex_mem1_bind_gen_v2(0n, 0n, 0n);
     scatApi.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n);
     console.log("PASS [KBT1_MEM1_DTLB_INVALIDATE_RANGE] evicted_x=2 yz_warm=0r/0w/0pf x_stale_blocked=-1 mode=v8_mock_tlb_only liveLinuxIntegration=false");
+
+    /* Stage V: Partial-page unaligned / cross-page / wraparound invalidate_range + mid-span munmap */
+    scatApi.kwfex_mem1_bind_dtlb_v2(tlbRBase, tlbWBase, memBytes, 10n);
+    genDv.setBigUint64(Number(GEN_OFF), 300n, true);
+    scatApi.kwfex_mem1_bind_gen_v2(GEN_OFF, memBytes, 10n);
+    /* Case 1: len=0 evicts 0 and preserves ALIAS_A warm */
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_A, aliasOffA, 0);
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_A, aliasOffA, 1);
+    ok(scatApi.kbt1_mem1_dtlb_invalidate_range(ALIAS_A + 137n, 0n) === 0,
+      "KBT1_MEM1 invalidate_range len=0 evicts 0");
+    /* Case 2: unaligned intra-page [ALIAS_A+137, +256) evicts exact 2 R+W slots, preserves ALIAS_C */
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_C, aliasOffC, 0);
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_C, aliasOffC, 1);
+    ok(scatApi.kbt1_mem1_dtlb_invalidate_range(ALIAS_A + 137n, 256n) === 2,
+      "KBT1_MEM1 partial-page unaligned invalidate evicted exact 2 slots");
+    scatHost.writeBytes(SCAT_REQ, alReqC);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "KBT1_MEM1 partial-page invalidate preserved ALIAS_C 0/0/0/0");
+    scatHost.writeBytes(SCAT_REQ, alReq);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -1 &&
+       (scatHost.preflightReads > 0 || scatHost.preflightWrites > 0),
+      "KBT1_MEM1 partial-page invalidated ALIAS_A blocked -> -1");
+    /* Case 3: cross-page straddle [ALIAS_A+4080, +32) evicts BOTH page 0 and page 1 (4 slots) */
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_A, aliasOffA, 0);
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_A, aliasOffA, 1);
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_A + 4096n, aliasOffB, 0);
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_A + 4096n, aliasOffB, 1);
+    ok(scatApi.kbt1_mem1_dtlb_invalidate_range(ALIAS_A + 4080n, 32n) === 4,
+      "KBT1_MEM1 cross-page straddle invalidate evicted exact 4 slots");
+    /* Case 4: 64-bit wraparound fails safe and clears all 4 victim slots */
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_A, aliasOffA, 0);
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_C, aliasOffC, 1);
+    ok(scatApi.kbt1_mem1_dtlb_invalidate_range(0xffff_ffff_ffff_ff00n, 0x200n) === 4,
+      "KBT1_MEM1 wraparound invalidate fails safe clearing all 4 slots");
+    scatHost.writeBytes(SCAT_REQ, alReqC);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -1,
+      "KBT1_MEM1 wraparound invalidate cleared ALIAS_C -> -1");
+    /* Case 5: partial mid-span munmap (page 17 of 64-page contiguous SCAT_DST) -> atomic -1, 0 mutation */
+    const midSpanPage = SCAT_DST + 17n * 4096n;
+    const midSpanVpn = midSpanPage >> 12n;
+    const midSpanOff = scatHost.pages.get(midSpanPage);
+    const savedSpanPage = new Uint8Array(scatHost.readBytes(midSpanPage, 4096));
+    const midSpanReq = Buffer.from(buildKbtReq(1, SCAT_CMDS));
+    midSpanReq.writeBigUInt64LE(SCAT_DST, 24);
+    const midSpanCmd = Buffer.alloc(64);
+    midSpanCmd.writeUInt32LE(1, 0);
+    midSpanCmd.writeInt32LE(0, 8); midSpanCmd.writeInt32LE(0, 12);
+    midSpanCmd.writeUInt32LE(KB_W, 16); midSpanCmd.writeUInt32LE(KB_H, 20);
+    midSpanCmd.writeUInt32LE(0xffaabbcc, 24);
+    scatHost.writeBytes(SCAT_CMDS, midSpanCmd);
+    scatHost.writeBytes(SCAT_REQ, midSpanReq);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    const midBeforeSha = sha256(kbtOracleFrame);
+    writeDtlbEntry(tlbRBase, midSpanPage, DTLB_INVALID, 0n);
+    writeDtlbEntry(tlbWBase, midSpanPage, DTLB_INVALID, 0n);
+    scatHost.pages.delete(midSpanPage);
+    const midRc = scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+    scatHost.pages.set(midSpanPage, midSpanOff);
+    ok(midRc === -1 &&
+       sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === midBeforeSha,
+      "KBT1_MEM1 mid-span partial munmap atomic -1 zero mutation");
+    scatHost.writeBytes(midSpanPage, savedSpanPage);
+    writeDtlbEntry(tlbRBase, midSpanPage, midSpanVpn, midSpanOff);
+    writeDtlbEntry(tlbWBase, midSpanPage, midSpanVpn, midSpanOff);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "KBT1_MEM1 mid-span remap restored 0/0/0/0");
+    scatApi.kwfex_mem1_bind_gen_v2(0n, 0n, 0n);
+    scatApi.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n);
+    console.log("PASS [KBT1_MEM1_DTLB_PARTIAL_PAGE_INV] len0=0 unaligned=2(yz=0r/0w/0pf) straddle=4 wraparound=4 midspan_munmap=-1(0mut,remap=0r/0w/0pf) mode=v8_mock_tlb_only liveLinuxIntegration=false");
   }
 
   /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:

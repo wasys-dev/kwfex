@@ -394,6 +394,10 @@ static inline int32_t kwfex_dtlb_preflight_rw_span(
     const uint64_t slot_off = slot_idx << 4u;
     const uint64_t r_ent = r_base + slot_off;
     const uint64_t w_ent = w_base + slot_off;
+    if (r_ent < r_base || r_ent > mem_lim || mem_lim - r_ent < 16ull ||
+        w_ent < w_base || w_ent > mem_lim || mem_lim - w_ent < 16ull) {
+      return 0;
+    }
     const uint64_t p = vpn << 12u;
     const uint64_t w_tag = m1_load_u64(w_ent);
     if (w_tag == (vpn | KWFEX_C2_DTLB_CODE_FLAG)) return KWFEX_C2_DTLB_ST_CODE;
