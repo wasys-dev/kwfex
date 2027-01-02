@@ -40,6 +40,7 @@ const INLINE_MEM1_OPS = new Map([
   ["copy_g2p",   [0xfc, 0x0a, 0x01, 0x00]], /* memory.copy dst=priv(1) src=guest(0) */
   ["copy_p2g",   [0xfc, 0x0a, 0x00, 0x01]], /* memory.copy dst=guest(0) src=priv(1) */
   ["copy_g2g",   [0xfc, 0x0a, 0x00, 0x00]], /* memory.copy dst=guest(0) src=guest(0) */
+  ["fill_g",     [0xfc, 0x0b, 0x00]],       /* memory.fill dst=guest(0) */
 ]);
 
 const enc = new TextEncoder();
@@ -452,6 +453,7 @@ assert.ok(hasSeq([0xfd, 0x0b, 0x00, 0x00]), "missing inlined v128.store (mem0)")
 assert.ok(hasSeq([0xfc, 0x0a, 0x00, 0x00]), "missing inlined memory.copy (g2g)");
 assert.ok(hasSeq([0xfc, 0x0a, 0x01, 0x00]), "missing inlined memory.copy (g2p)");
 assert.ok(hasSeq([0xfc, 0x0a, 0x00, 0x01]), "missing inlined memory.copy (p2g)");
+assert.ok(hasSeq([0xfc, 0x0b, 0x00]),       "missing inlined memory.fill (mem0)");
 assert.ok(hasSeq([0xfd, 0x95, 0x01]),       "missing SIMD128 i16x8.mul (0xfd 0x95 0x01)");
 assert.ok(hasSeq([0xfd, 0x52]),             "missing SIMD128 v128.bitselect (0xfd 0x52)");
 

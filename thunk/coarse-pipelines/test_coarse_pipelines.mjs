@@ -2851,6 +2851,67 @@ if (kbtMem1WasmPath) {
       "KBT1_MEM1 Stage E3 vaA SHA-256 exact");
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     console.log("PASS [KBT1_MEM1_STRETCH_WINE_EXACT_AND_STAGE_E] stretch_cases=5(0r/0w/0pf) e1_unaligned=+137/+3900(0r/0w) e2_mid_code_flag=-6 e3_64mb_alias=safe parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false");
+
+    /* Bulk-memory memory.fill 0 + O(1) kwfex_mem1_bind_gen + 5-trial [min..max] benchmark */
+    const GEN_OFF = 32n; /* 8-byte aligned unused slot at start of mem0 (below tlbRBase=4096) */
+    const genDv = new DataView(scatMem.buffer);
+    genDv.setBigUint64(Number(GEN_OFF), 1n, true);
+    ok(typeof scatApi.kwfex_mem1_bind_gen === "function" && typeof scatApi.kbt1_mem1_gen_reloads === "function",
+      "KBT1_MEM1 exports kwfex_mem1_bind_gen & kbt1_mem1_gen_reloads");
+    /* Restore full valid DTLB for SCAT_DST, SCAT_REQ, SCAT_CMDS */
+    for (const [pva, off] of scatHost.pages.entries()) {
+      if (pva >= SCAT_DST && pva < SCAT_DST + BigInt(KB_DIB_BYTES)) {
+        writeDtlbEntry(tlbRBase, pva, pva >> 12n, off);
+        writeDtlbEntry(tlbWBase, pva, pva >> 12n, off);
+      } else if (pva === SCAT_REQ || pva === SCAT_CMDS) {
+        writeDtlbEntry(tlbRBase, pva, pva >> 12n, off);
+        writeDtlbEntry(tlbWBase, pva, pva >> 12n, off);
+      }
+    }
+    scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+    scatApi.kwfex_mem1_bind_gen(GEN_OFF, memBytes);
+
+    /* Full-width uniform-byte SOLID_RECT (0xffffffff white) -> memory.fill 0 */
+    const fillReq = Buffer.from(buildKbtReq(1, SCAT_CMDS));
+    fillReq.writeBigUInt64LE(SCAT_DST, 24);
+    const fillCmdUnif = Buffer.alloc(64);
+    fillCmdUnif.writeUInt32LE(1, 0); fillCmdUnif.writeUInt32LE(KB_W, 16); fillCmdUnif.writeUInt32LE(KB_H, 20);
+    fillCmdUnif.writeUInt32LE(0xffffffff, 24);
+    const fillCmdGen = Buffer.from(fillCmdUnif);
+    fillCmdGen.writeUInt32LE(0xff336699, 24);
+    const whiteRef = new Uint8Array(KB_DIB_BYTES); whiteRef.fill(0xff);
+    scatHost.writeBytes(SCAT_REQ, fillReq);
+    scatHost.writeBytes(SCAT_CMDS, fillCmdUnif);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0 &&
+       sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === sha256(whiteRef),
+      "KBT1_MEM1 full-width memory.fill 0 white exact (0/0/0/0)");
+    ok(scatApi.kbt1_mem1_gen_reloads() === 0, "gen_reloads=0 when gen unchanged");
+    genDv.setBigUint64(Number(GEN_OFF), 2n, true);
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 && scatApi.kbt1_mem1_gen_reloads() === 1,
+      "gen_reloads=1 after host bumped gen word");
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 && scatApi.kbt1_mem1_gen_reloads() === 1,
+      "gen_reloads stays 1 when gen unchanged");
+    scatApi.kwfex_mem1_bind_gen(0n, 0n);
+
+    /* 5-trial [min..max] full-FB 512x256 clear: v128 general vs memory.fill 0 uniform byte */
+    const v128S = [], bulkS = [];
+    for (let r = 0; r < 5; r++) {
+      scatHost.writeBytes(SCAT_CMDS, fillCmdGen);
+      const t0 = performance.now();
+      for (let k = 0; k < 20; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      v128S.push(performance.now() - t0);
+      scatHost.writeBytes(SCAT_CMDS, fillCmdUnif);
+      const t1 = performance.now();
+      for (let k = 0; k < 20; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      bulkS.push(performance.now() - t1);
+    }
+    const vm = median(v128S), bm = median(bulkS);
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    console.log(`PASS [KBT1_MEM1_BULK_FILL_GEN] clear512x256x20_v128_ms=${vm.toFixed(3)}[${Math.min(...v128S).toFixed(3)}..${Math.max(...v128S).toFixed(3)}] bulk_fill_ms=${bm.toFixed(3)}[${Math.min(...bulkS).toFixed(3)}..${Math.max(...bulkS).toFixed(3)}] bulk_vs_v128=${(vm / Math.max(0.001, bm)).toFixed(2)}x gen_reload=ok mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
   /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:

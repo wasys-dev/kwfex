@@ -81,6 +81,9 @@ extern void m1_copy_p2g(uint64_t dst_guest_off, const void *src_priv, uint64_t l
 __attribute__((import_module("kwfex_mem1_raw"), import_name("copy_g2g")))
 extern void m1_copy_g2g(uint64_t dst_guest_off, uint64_t src_guest_off, uint64_t len);
 
+__attribute__((import_module("kwfex_mem1_raw"), import_name("fill_g")))
+extern void m1_fill_g(uint64_t dst_guest_off, uint32_t byte_val, uint64_t len);
+
 /* Freestanding memcpy/memset so Clang never emits env.memcpy / env.memset. */
 void *memcpy(void *dst, const void *src, size_t n) {
   volatile uint8_t *d = (volatile uint8_t *)dst;
@@ -129,6 +132,12 @@ static struct kwfex_inline_dtlb_state g_dtlb;
 void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes) {
   kwfex_dtlb_bind(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes);
 }
+
+void kwfex_mem1_bind_gen(uint64_t gen_off, uint64_t guest_mem_bytes) {
+  kwfex_dtlb_bind_gen(&g_dtlb, gen_off, guest_mem_bytes);
+}
+
+uint32_t kbt1_mem1_gen_reloads(void) { return g_dtlb.gen_reloads; }
 
 static inline uint32_t splitmix_slot(uint64_t key, uint32_t mask) {
   uint32_t h = (uint32_t)(key ^ (key >> 32u));
@@ -538,7 +547,21 @@ static inline v128_t blend_premul_pair_u16x8(
 #endif
 
 /* Direct zero-copy mem1 row kernels (operate straight on kwfex_guest_mem.memory!). */
+static inline int is_uniform_byte_u32(uint32_t px, uint32_t *out_byte) {
+  const uint32_t b0 = px & 0xffu;
+  if (px == (b0 * 0x01010101u)) {
+    *out_byte = b0;
+    return 1;
+  }
+  return 0;
+}
+
 static inline void fill_row_m1(uint64_t d_off, uint32_t count, uint32_t px) {
+  uint32_t fill_b = 0u;
+  if (is_uniform_byte_u32(px, &fill_b)) {
+    m1_fill_g(d_off, fill_b, (uint64_t)count * 4u);
+    return;
+  }
   uint32_t i = 0u;
 #ifdef __wasm_simd128__
   const v128_t v = wasm_i32x4_splat((int32_t)px);
@@ -1348,6 +1371,7 @@ uint32_t kbt1_mem1_long_size(void) { return (uint32_t)sizeof(long); }
 static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
   int32_t rc = 0;
   /* Bump O(1) batch epoch BEFORE any preflight so ZERO tags survive across calls! */
+  (void)kwfex_dtlb_check_gen(&g_dtlb);
   reset_batch_caches(0u);
   if ((rc = preflight_read_span_dedup(req_va, sizeof(struct kbt1_batch_req_v1))) != 0) return rc;
   if ((rc = preflight_write_span_dedup(req_va + offsetof(struct kbt1_batch_req_v1, out_cmds_done), 8u)) != 0) return rc;
@@ -1411,6 +1435,25 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
 
     if (c->op == KBT1_CMD_SOLID_RECT) {
       const uint32_t px = pack_color(c->color_argb, req.dst_fmt);
+      const uint32_t ch = (uint32_t)(y_hi - y_lo);
+      uint32_t fill_b = 0u;
+      /* Full-width uniform-byte bulk fill (memory.fill 0) collapses H rows -> 1 op per 64 KiB span. */
+      if (row_bytes == req.dst_stride && is_uniform_byte_u32(px, &fill_b)) {
+        uint64_t cur_va = req.dst_dib_va + (uint64_t)(uint32_t)y_lo * req.dst_stride;
+        uint64_t rem = (uint64_t)ch * (uint64_t)req.dst_stride;
+        while (rem > 0u) {
+          const uint32_t chunk = rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : (uint32_t)rem;
+          uint64_t d_off = 0u;
+          int32_t n = kwfex_dtlb_resolve_slice(&g_dtlb, cur_va, (int32_t)chunk, 1, &d_off);
+          if (n == 0) n = kwfex_cf_page_slice_write_span(cur_va, (int32_t)chunk, &d_off);
+          if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
+          m1_fill_g(d_off, fill_b, (uint64_t)(uint32_t)n);
+          cur_va += (uint64_t)(uint32_t)n;
+          rem -= (uint64_t)(uint32_t)n;
+        }
+        px_drawn += cw * ch;
+        continue;
+      }
       for (int32_t dy = y_lo; dy < y_hi; ++dy) {
         const uint64_t d_rva = req.dst_dib_va + (uint64_t)(uint32_t)dy * req.dst_stride + (uint64_t)(uint32_t)x_lo * 4u;
         uint64_t d_off = 0u;

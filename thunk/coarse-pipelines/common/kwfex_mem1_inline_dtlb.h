@@ -33,6 +33,9 @@ struct kwfex_inline_dtlb_state {
   uint64_t tlb_r_base;
   uint64_t tlb_w_base;
   uint64_t guest_mem_bytes;
+  uint64_t gen_off;
+  uint64_t last_gen;
+  uint32_t gen_reloads;
 };
 
 #ifdef __cplusplus
@@ -64,6 +67,37 @@ static inline void kwfex_dtlb_bind(
   st->tlb_r_base = r_ok ? tlb_r_base : 0u;
   st->tlb_w_base = w_ok ? tlb_w_base : 0u;
   st->guest_mem_bytes = (r_ok || w_ok) ? guest_mem_bytes : 0u;
+}
+
+/* Optional O(1) host generation-word binding (matches #126 contract):
+ * gen_off == 0 disables generation polling. */
+static inline void kwfex_dtlb_bind_gen(
+    struct kwfex_inline_dtlb_state *st,
+    uint64_t gen_off,
+    uint64_t guest_mem_bytes) {
+  if (gen_off != 0u &&
+      (gen_off & 7ull) == 0u &&
+      gen_off <= guest_mem_bytes &&
+      (guest_mem_bytes - gen_off) >= 8ull) {
+    st->gen_off = gen_off;
+    st->guest_mem_bytes = guest_mem_bytes;
+    st->last_gen = m1_load_u64(gen_off);
+  } else {
+    st->gen_off = 0u;
+    st->last_gen = 0u;
+  }
+}
+
+/* Returns 1 if host bumped the generation word since last observation. */
+static inline int kwfex_dtlb_check_gen(struct kwfex_inline_dtlb_state *st) {
+  if (st->gen_off == 0u) return 0;
+  const uint64_t cur = m1_load_u64(st->gen_off);
+  if (cur != st->last_gen) {
+    st->last_gen = cur;
+    st->gen_reloads++;
+    return 1;
+  }
+  return 0;
 }
 
 /* Resolves one 4 KiB guest page directly via C2 ABI 10 DTLB in mem0.

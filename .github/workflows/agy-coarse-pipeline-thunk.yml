@@ -239,7 +239,8 @@ jobs:
           wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=65536 \
             --export=kbt1_mem1_ptr_size --export=kbt1_mem1_long_size \
             --export=kbt1_exec_batch_mem1 --export=kbt1_exec_batch_mem1_scalar \
-            --export=kwfex_mem1_bind_dtlb \
+            --export=kwfex_mem1_bind_dtlb --export=kwfex_mem1_bind_gen \
+            --export=kbt1_mem1_gen_reloads \
             out/kbt_w64/kbt1_sprite_batch_mem1_wasm.o -o out/kbt1_sprite_batch_mem1_raw.wasm
           node --check thunk/coarse-pipelines/kbt1_sprite_batch/patch_kbt1_mem1.mjs
           node thunk/coarse-pipelines/kbt1_sprite_batch/patch_kbt1_mem1.mjs \
