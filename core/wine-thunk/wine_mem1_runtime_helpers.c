@@ -572,11 +572,8 @@ static inline int32_t cached_lookup_span(
   if (mru[1].epoch == ep && va >= mru[1].va_base) {
     uint64_t delta = va - mru[1].va_base;
     if (delta < (uint64_t)mru[1].span_len) {
-      win_slot_t hit = mru[1];
-      mru[1] = mru[0];
-      mru[0] = hit;
-      uint32_t avail = hit.span_len - (uint32_t)delta;
-      *out_off = hit.mem_base + delta;
+      uint32_t avail = mru[1].span_len - (uint32_t)delta;
+      *out_off = mru[1].mem_base + delta;
       return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
     }
   }
@@ -1191,6 +1188,61 @@ int32_t kwfex_mem1_bulk_multi_copy32_v1(
   return 0;
 }
 
+typedef struct {
+  int32_t left, top, right, bottom;
+} batch_rect_t;
+
+typedef struct {
+  int32_t x, y;
+} batch_point_t;
+
+typedef struct {
+  uint64_t bits_va;
+  uint64_t color_table_va;
+  int32_t  bit_count;
+  int32_t  width;
+  int32_t  height;
+  int32_t  stride;
+  uint32_t compression;
+  uint32_t red_mask;
+  uint32_t green_mask;
+  uint32_t blue_mask;
+  int32_t  red_shift;
+  int32_t  green_shift;
+  int32_t  blue_shift;
+  int32_t  red_len;
+  int32_t  green_len;
+  int32_t  blue_len;
+  uint32_t access_perms;
+  uint32_t reserved;
+} batch_dib_info_t;
+
+_Static_assert(sizeof(batch_dib_info_t) == 80u, "batch_dib_info_t must match Wine dib_info (80 B)");
+_Static_assert(__builtin_offsetof(batch_dib_info_t, bits_va) == 0u, "bits_va ABI");
+_Static_assert(__builtin_offsetof(batch_dib_info_t, color_table_va) == 8u, "color_table_va ABI");
+_Static_assert(__builtin_offsetof(batch_dib_info_t, stride) == 28u, "stride ABI");
+
+static inline void batch_surface_to_dib(batch_dib_info_t *out, const uint8_t *req, uint32_t base) {
+  out->bits_va        = rd_u64_p(req, base + 0u);
+  out->color_table_va = rd_u64_p(req, base + 8u);
+  out->bit_count      = (int32_t)rd_u32_p(req, base + 28u);
+  out->width          = rd_i32_p(req, base + 16u);
+  out->height         = rd_i32_p(req, base + 20u);
+  out->stride         = rd_i32_p(req, base + 24u);
+  out->compression    = rd_u32_p(req, base + 32u);
+  out->red_mask       = rd_u32_p(req, base + 36u);
+  out->green_mask     = rd_u32_p(req, base + 40u);
+  out->blue_mask      = rd_u32_p(req, base + 44u);
+  out->red_shift      = (int32_t)req[base + 52u];
+  out->green_shift    = (int32_t)req[base + 53u];
+  out->blue_shift     = (int32_t)req[base + 54u];
+  out->red_len        = (int32_t)req[base + 55u];
+  out->green_len      = (int32_t)req[base + 56u];
+  out->blue_len       = (int32_t)req[base + 57u];
+  out->access_perms   = 3u;
+  out->reserved       = 0u;
+}
+
 /* Safe entrypoint: syncs optional O(1) gen word, bumps O(1) cache epoch, routes
  * pure single-rect 32bpp solid (and_mask==0) and R2_COPYPEN (rop2==13) copy through
  * atomic-preflighted Bulk2D memory.fill 0 / memory.copy 0 0 fast paths, and delegates
@@ -1352,6 +1404,57 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
                 uint64_t sy_off = (uint64_t)sy * (uint64_t)(uint32_t)sst;
                 uint64_t sx_off = (uint64_t)sx * 4u;
                 uint64_t slen   = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)sst + (uint64_t)rw * 4u;
+                uint64_t s_st   = (uint64_t)(uint32_t)sst;
+                /* Fast path 3 (G.29): hoist entire 2D blend rect (contiguous OR strided)
+                 * onto ONE span check per plane when <= WIN_SIZE (256 KiB / 64p).
+                 * Eliminates 192 blend_preflight probes & 126 dead set_insert calls while
+                 * running 100% verbatim Wine 11.0 blend_8888_runtime_alpha! */
+                if (op == 3u && p[48] == 0u && p[49] == 0u && p[51] <= 1u &&
+                    (flags & 3u) == 0u &&
+                    rd_u32_p(p, 64 + 32) == 0u && rd_u32_p(p, 128 + 32) == 0u &&
+                    row_bytes <= d_st && row_bytes <= s_st &&
+                    dlen <= (uint64_t)WIN_SIZE && slen <= (uint64_t)WIN_SIZE &&
+                    dbits <= UINT64_MAX - dy && dbits + dy <= UINT64_MAX - dx &&
+                    (dbits + dy + dx) <= UINT64_MAX - (dlen - 1u) &&
+                    sbits <= UINT64_MAX - sy_off && sbits + sy_off <= UINT64_MAX - sx_off &&
+                    (sbits + sy_off + sx_off) <= UINT64_MAX - (slen - 1u)) {
+                  uint64_t dstart = dbits + dy + dx;
+                  uint64_t sstart = sbits + sy_off + sx_off;
+                  uint64_t doff = 0u, droff = 0u, soff = 0u;
+                  int dtlb_b = (g_dtlb_r_base != 0u || g_dtlb_w_base != 0u);
+                  int32_t dwg = dtlb_b
+                      ? dtlb_lookup_span_direct(dstart, (int32_t)dlen, 1, &doff)
+                      : __kwfex_auto_page_slice_write_span(dstart, (int32_t)dlen, (uint32_t)(uintptr_t)&doff);
+                  if (dwg == KWFEX_FM_ST_CODE_FLAG) { *status_out = KWFEX_FM_ST_CODE_FLAG; return -1; }
+                  if (dwg >= (int32_t)dlen) {
+                    int32_t drg = dtlb_b
+                        ? dtlb_lookup_span_direct(dstart, (int32_t)dlen, 0, &droff)
+                        : __kwfex_auto_page_slice_read_span(dstart, (int32_t)dlen, (uint32_t)(uintptr_t)&droff);
+                    if (drg >= (int32_t)dlen && doff == droff) {
+                      int32_t srg = dtlb_b
+                          ? dtlb_lookup_span_direct(sstart, (int32_t)slen, 0, &soff)
+                          : __kwfex_auto_page_slice_read_span(sstart, (int32_t)slen, (uint32_t)(uintptr_t)&soff);
+                      if (srg >= (int32_t)slen &&
+                          (doff + dlen <= soff || soff + slen <= doff)) {
+                        uint32_t ep = g_mem1_epoch;
+                        g_wmru[0] = (win_slot_t){ dstart, doff, (uint32_t)dlen, ep };
+                        g_rmru[0] = (win_slot_t){ sstart, soff, (uint32_t)slen, ep };
+                        g_rmru[1] = (win_slot_t){ dstart, droff, (uint32_t)dlen, ep };
+                        g_dst_bound_start = dstart; g_dst_bound_end = dstart + dlen;
+                        g_src_bound_start = sstart; g_src_bound_end = sstart + slen;
+                        batch_dib_info_t dst_dib, src_dib;
+                        batch_surface_to_dib(&dst_dib, p, 64u);
+                        batch_surface_to_dib(&src_dib, p, 128u);
+                        batch_rect_t r = { rl, rt, rr, rb };
+                        batch_point_t off = { ox, oy };
+                        kwfex_wine_blend_8888_runtime_alpha(
+                            &dst_dib, &r, &src_dib, &off, (uint32_t)p[50], (uint32_t)p[51]);
+                        *status_out = 0;
+                        return 0;
+                      }
+                    }
+                  }
+                }
                 if (sst == rw * 4 && sbits <= UINT64_MAX - sy_off && sbits + sy_off <= UINT64_MAX - sx_off) {
                   uint64_t sstart = sbits + sy_off + sx_off;
                   if (sstart <= UINT64_MAX - slen) {
@@ -1376,14 +1479,6 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
 #define KWFEX_MEM1_KPF1_BYTES      192u
 
 typedef struct {
-  int32_t left, top, right, bottom;
-} batch_rect_t;
-
-typedef struct {
-  int32_t x, y;
-} batch_point_t;
-
-typedef struct {
   uint64_t and_va;
   uint64_t xor_va;
 } batch_rop_mask_bits_t;
@@ -1393,53 +1488,6 @@ typedef struct {
   uint32_t length;
   int32_t  dst_inc, src_inc;
 } batch_stretch_params_t;
-
-typedef struct {
-  uint64_t bits_va;
-  uint64_t color_table_va;
-  int32_t  bit_count;
-  int32_t  width;
-  int32_t  height;
-  int32_t  stride;
-  uint32_t compression;
-  uint32_t red_mask;
-  uint32_t green_mask;
-  uint32_t blue_mask;
-  int32_t  red_shift;
-  int32_t  green_shift;
-  int32_t  blue_shift;
-  int32_t  red_len;
-  int32_t  green_len;
-  int32_t  blue_len;
-  uint32_t access_perms;
-  uint32_t reserved;
-} batch_dib_info_t;
-
-_Static_assert(sizeof(batch_dib_info_t) == 80u, "batch_dib_info_t must match Wine dib_info (80 B)");
-_Static_assert(__builtin_offsetof(batch_dib_info_t, bits_va) == 0u, "bits_va ABI");
-_Static_assert(__builtin_offsetof(batch_dib_info_t, color_table_va) == 8u, "color_table_va ABI");
-_Static_assert(__builtin_offsetof(batch_dib_info_t, stride) == 28u, "stride ABI");
-
-static inline void batch_surface_to_dib(batch_dib_info_t *out, const uint8_t *req, uint32_t base) {
-  out->bits_va        = rd_u64_p(req, base + 0u);
-  out->color_table_va = rd_u64_p(req, base + 8u);
-  out->bit_count      = (int32_t)rd_u32_p(req, base + 28u);
-  out->width          = rd_i32_p(req, base + 16u);
-  out->height         = rd_i32_p(req, base + 20u);
-  out->stride         = rd_i32_p(req, base + 24u);
-  out->compression    = rd_u32_p(req, base + 32u);
-  out->red_mask       = rd_u32_p(req, base + 36u);
-  out->green_mask     = rd_u32_p(req, base + 40u);
-  out->blue_mask      = rd_u32_p(req, base + 44u);
-  out->red_shift      = (int32_t)req[base + 52u];
-  out->green_shift    = (int32_t)req[base + 53u];
-  out->blue_shift     = (int32_t)req[base + 54u];
-  out->red_len        = (int32_t)req[base + 55u];
-  out->green_len      = (int32_t)req[base + 56u];
-  out->blue_len       = (int32_t)req[base + 57u];
-  out->access_perms   = 3u;
-  out->reserved       = 0u;
-}
 
 typedef struct {
   uint64_t dst_va;
