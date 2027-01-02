@@ -127,7 +127,7 @@ int main(int argc, char **argv) {
       KWFEX_COARSE_OP_KTX2_EXPORT_LAYOUT, 0u, (uint64_t)(uintptr_t)&host_layout, sizeof(host_layout));
   int layout_ok = (layout_rc == 0) && (memcmp(&native_layout, &host_layout, sizeof(native_layout)) == 0);
 
-  /* 2. Load font into resident KTX2-MEM1 instance */
+  /* 2. Load 2 resident fonts (slot 0 + slot 1) exercising MAX_FACES=8 */
   uint64_t face_handle = 0u;
   int32_t load_rc = kwfex_ktx2_call(
       KWFEX_COARSE_OP_KTX2_LOAD_FONT,
@@ -138,6 +138,18 @@ int main(int argc, char **argv) {
     fprintf(stderr, "KTX2_LIVE_PROBE: LOAD_FONT failed rc=%d\n", (int)load_rc);
     free(font_buf);
     return 3;
+  }
+  const char *font2_path = (argc >= 3) ? argv[2] : "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
+  uint32_t font2_len = 0u;
+  uint8_t *font2_buf = load_font_file(font2_path, &font2_len);
+  uint64_t face_handle_1 = 0u;
+  if (font2_buf) {
+    int32_t l2_rc = kwfex_ktx2_call(
+        KWFEX_COARSE_OP_KTX2_LOAD_FONT,
+        (uint64_t)(uintptr_t)font2_buf,
+        (uint64_t)(uintptr_t)&face_handle_1,
+        font2_len);
+    if (l2_rc != 0) face_handle_1 = 0u;
   }
 
   const char *text = "WAVE To AV fi fl ffi office waffle KTX2 live Linux!";
@@ -343,7 +355,10 @@ int main(int argc, char **argv) {
     b_runs[r].pen_x0 = 8 + (int32_t)r * 4;
     b_runs[r].pen_y0 = b_y[r];
     b_runs[r].fg_argb = 0xffffffffu;
-    b_runs[r].flags = b_fl[r];
+    uint32_t rf = b_fl[r];
+    if (r == 1u && face_handle_1 != 0u) rf = KTX2_PACK_FACE_FLAGS(1u, rf);
+    if (r == 3u) rf |= KTX2_FLAG_DIR_RTL;
+    b_runs[r].flags = rf;
     b_runs[r].clip_x0 = 0; b_runs[r].clip_y0 = 0; b_runs[r].clip_x1 = (int32_t)dib_w; b_runs[r].clip_y1 = (int32_t)dib_h;
   }
 
@@ -471,6 +486,9 @@ int main(int argc, char **argv) {
   int mbatch_ok = (mb_rc == 0) && (mbreq.out_items_done == 4u) &&
                   (mitems[0].out_width_px > 0) && (mitems[3].out_width_px > mitems[0].out_width_px);
 
+  if (face_handle_1 != 0u) {
+    kwfex_ktx2_call(KWFEX_COARSE_OP_KTX2_DONE_FACE, 0u, face_handle_1, 0u);
+  }
   kwfex_ktx2_call(KWFEX_COARSE_OP_KTX2_DONE_FACE, 0u, face_handle, 0u);
 
   int ok = layout_ok && (cow_child_exit == 0) && parent_untouched &&
@@ -487,7 +505,7 @@ int main(int argc, char **argv) {
          "\"batch_op14_exit\":%d,\"batch_parent_untouched\":%s,"
          "\"batch_ro_rejected\":%s,\"batch_ro_mutated_bytes\":%zu,"
          "\"measure_op16_ok\":%s,\"measure_width_px\":%d,\"measure_ro_mutated_bytes\":%zu,"
-         "\"mbatch_op17_ok\":%s}\n",
+         "\"mbatch_op17_ok\":%s,\"dual_face_loaded\":%s}\n",
          ok ? "true" : "false",
          layout_ok ? "true" : "false",
          (int)cs.rc, cs.glyph_count, cs.glyphs_drawn, cs.pixels_hit, cs.ptr_leaks,
@@ -498,13 +516,14 @@ int main(int argc, char **argv) {
          batch_child_exit, batch_parent_untouched ? "true" : "false",
          batch_ro_rejected ? "true" : "false", batch_ro_mut,
          measure_ok ? "true" : "false", mreq.out_width_px, measure_ro_mut,
-         mbatch_ok ? "true" : "false");
+         mbatch_ok ? "true" : "false", face_handle_1 != 0u ? "true" : "false");
   fflush(stdout);
 
   munmap(batch_dib, dib_bytes);
   munmap(u16_dib, dib_bytes);
   munmap(ro_page, ro_bytes);
   munmap(cow_dib, dib_bytes);
+  if (font2_buf) free(font2_buf);
   free(font_buf);
   return ok ? 0 : 1;
 }

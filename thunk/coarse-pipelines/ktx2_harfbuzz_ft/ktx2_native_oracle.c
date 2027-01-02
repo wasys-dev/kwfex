@@ -210,7 +210,24 @@ static void run_case_utf16_onto(
   hb_buffer_reset(hb_buf);
   hb_buffer_add_utf16(hb_buf, u16, (int)unit_count, 0u, (int)unit_count);
   hb_buffer_guess_segment_properties(hb_buf);
-  hb_shape(hb_font, hb_buf, NULL, 0u);
+  if (flags & KTX2_FLAG_DIR_RTL) hb_buffer_set_direction(hb_buf, HB_DIRECTION_RTL);
+  else if (flags & KTX2_FLAG_DIR_LTR) hb_buffer_set_direction(hb_buf, HB_DIRECTION_LTR);
+  hb_feature_t feats[5];
+  unsigned int nfeats = 0u;
+  if (flags & KTX2_FLAG_NO_LIGATURES) {
+    feats[nfeats++] = (hb_feature_t){ HB_TAG('l','i','g','a'), 0u, 0u, (unsigned int)-1 };
+    feats[nfeats++] = (hb_feature_t){ HB_TAG('c','l','i','g'), 0u, 0u, (unsigned int)-1 };
+  }
+  if (flags & KTX2_FLAG_NO_KERNING) {
+    feats[nfeats++] = (hb_feature_t){ HB_TAG('k','e','r','n'), 0u, 0u, (unsigned int)-1 };
+  }
+  if (flags & KTX2_FLAG_TNUM) {
+    feats[nfeats++] = (hb_feature_t){ HB_TAG('t','n','u','m'), 1u, 0u, (unsigned int)-1 };
+  }
+  if (flags & KTX2_FLAG_NO_CALT) {
+    feats[nfeats++] = (hb_feature_t){ HB_TAG('c','a','l','t'), 0u, 0u, (unsigned int)-1 };
+  }
+  hb_shape(hb_font, hb_buf, nfeats ? feats : NULL, nfeats);
 
   unsigned int gcount = 0u;
   const hb_glyph_info_t *ginfo = hb_buffer_get_glyph_infos(hb_buf, &gcount);
@@ -539,6 +556,29 @@ int main(int argc, char **argv) {
     free(fb1); free(fb2);
   }
 
+  /* Stage I: OpenType feature tags (tnum/calt/liga/kern) + explicit RTL/BiDi oracle. */
+  static const uint16_t rtl_text[] = {
+    'W','A','V','E',' ','f','i',' ','f','l',' ','0','1','2','3',' ',
+    0x05E9,0x05DC,0x05D5,0x05DD /* Hebrew shalom */
+  };
+  const uint32_t rtl_units = (uint32_t)(sizeof(rtl_text) / sizeof(rtl_text[0]));
+  uint8_t *dib_rtl = (uint8_t *)malloc((size_t)dib_w * dib_h * 4u);
+  init_bg_dib(dib_rtl, dib_w, dib_h);
+  const struct { uint32_t px, fl, fg; int32_t x, y; } rf[4] = {
+    { 16u, KTX2_FLAG_GRAY | KTX2_FLAG_DIR_LTR, 0xffffffffu, 12, 18 },
+    { 16u, KTX2_FLAG_LCD_RGB | KTX2_FLAG_DIR_LTR | KTX2_FLAG_TNUM, 0xffffd27fu, 12, 42 },
+    { 16u, KTX2_FLAG_GRAY | KTX2_FLAG_DIR_RTL, 0xff7fe5ffu, 12, 66 },
+    { 16u, KTX2_FLAG_LCD_RGB | KTX2_FLAG_DIR_RTL | KTX2_FLAG_NO_LIGATURES | KTX2_FLAG_NO_KERNING | KTX2_FLAG_NO_CALT, 0xffb8ff9eu, 12, 90 },
+  };
+  for (uint32_t r = 0u; r < 4u; ++r) {
+    run_case_utf16_onto(ft_face, hfont, hbuf, rtl_text, rtl_units,
+                        rf[r].px, rf[r].fl, rf[r].x, rf[r].y, rf[r].fg,
+                        0, 0, (int32_t)dib_w, (int32_t)dib_h, dib_w, dib_h, 0u, dib_rtl);
+  }
+  if (argc >= 20) {
+    write_file_all(argv[19], dib_rtl, (size_t)dib_w * dib_h * 4u);
+  }
+
   if (argc >= 8) {
     FILE *mf = fopen(argv[7], "w");
     if (!mf) return 4;
@@ -587,6 +627,15 @@ int main(int argc, char **argv) {
       fprintf(mf, "    {\"faceId\":0,\"pixelSize\":16,\"flags\":1,\"fgArgb\":4290314142,\"penX0\":14,\"penY0\":90}\n");
       fprintf(mf, "  ],\n");
     }
+    fprintf(mf, "  \"rtlFeatUnits\": [");
+    for (uint32_t i = 0u; i < rtl_units; ++i) fprintf(mf, "%s%u", i ? "," : "", (unsigned)rtl_text[i]);
+    fprintf(mf, "],\n");
+    fprintf(mf, "  \"rtlFeatRuns\": [\n");
+    for (uint32_t r = 0u; r < 4u; ++r) {
+      fprintf(mf, "    {\"pixelSize\":%u,\"flags\":%u,\"fgArgb\":%u,\"penX0\":%d,\"penY0\":%d}%s\n",
+              rf[r].px, rf[r].fl, rf[r].fg, rf[r].x, rf[r].y, r < 3u ? "," : "");
+    }
+    fprintf(mf, "  ],\n");
     fprintf(mf, "  \"ligatureDelta\": %d,\n", (int)c_nolig - (int)c_gray);
     fprintf(mf, "  \"kerningDelta26_6\": %d\n", ax_nokern - ax_gray);
     fprintf(mf, "}\n");
@@ -599,6 +648,7 @@ int main(int argc, char **argv) {
   hb_blob_destroy(blob);
   FT_Done_Face(ft_face);
   FT_Done_FreeType(ft_lib);
+  free(dib_rtl);
   if (dib_mf) free(dib_mf);
   free(dib_gids); free(dib_u16_batch); free(dib_u16_gray); free(dib_u16_lcd);
   free(dib_cyr); free(dib_dia); free(dib_ms);

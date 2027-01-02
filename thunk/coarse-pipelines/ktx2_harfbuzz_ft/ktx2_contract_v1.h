@@ -38,6 +38,10 @@
 #define KTX2_FLAG_NO_LIGATURES  2u /* Disable OpenType liga/clig features */
 #define KTX2_FLAG_NO_KERNING    4u /* Disable OpenType kern feature */
 #define KTX2_FLAG_GLYPH_INDICES 8u /* UTF-16LE buffer holds raw uint16_t glyph IDs (ETO_GLYPH_INDEX) */
+#define KTX2_FLAG_TNUM          16u /* Enable OpenType 'tnum' tabular numerals */
+#define KTX2_FLAG_NO_CALT       32u /* Disable OpenType 'calt' contextual alternates */
+#define KTX2_FLAG_DIR_RTL       64u /* Force explicit per-run HB_DIRECTION_RTL */
+#define KTX2_FLAG_DIR_LTR       128u /* Force explicit per-run HB_DIRECTION_LTR */
 #define KTX2_FACE_ID_SHIFT      16u /* Bits 16..18 encode resident face slot 0..7 (0 = req.face_handle) */
 #define KTX2_FACE_ID_MASK       0x7u
 #define KTX2_PACK_FACE_FLAGS(face_id, flags) \

@@ -1018,14 +1018,17 @@ static int32_t shape_text_cached(
     int is_utf16, uint32_t text_units_or_bytes, uint32_t text_bytes,
     const uint8_t *raw_bytes,
     const ktx2_shape_glyph_rec_t **out_recs, uint32_t *out_count) {
-  const uint32_t feat = req_flags & (KTX2_FLAG_NO_LIGATURES | KTX2_FLAG_NO_KERNING);
+  const uint32_t feat = req_flags & (KTX2_FLAG_NO_LIGATURES | KTX2_FLAG_NO_KERNING |
+                                     KTX2_FLAG_TNUM | KTX2_FLAG_NO_CALT);
+  const uint32_t eff_dir = (req_flags & KTX2_FLAG_DIR_RTL) ? KTX2_DIR_RTL
+                         : ((req_flags & KTX2_FLAG_DIR_LTR) ? KTX2_DIR_LTR : direction);
   const uint32_t u16_tag = is_utf16 ? 1u : 0u;
   const int cacheable = (text_bytes <= KTX2_SHAPE_MAX_ITEM_BYTES);
 
   uint32_t h = 0u, base_slot = 0u;
   if (cacheable) {
     g_shape_clock++;
-    h = ktx2_shape_hash(face_handle, pixel_size, feat, direction, u16_tag, raw_bytes, text_bytes);
+    h = ktx2_shape_hash(face_handle, pixel_size, feat, eff_dir, u16_tag, raw_bytes, text_bytes);
     base_slot = (h & (KTX2_SHAPE_SETS - 1u)) * KTX2_SHAPE_WAYS;
     for (uint32_t w = 0u; w < KTX2_SHAPE_WAYS; ++w) {
       ktx2_shape_entry_t *e = &g_shape_cache[base_slot + w];
@@ -1034,7 +1037,7 @@ static int32_t shape_text_cached(
         if (e->face_handle == face_handle &&
             e->pixel_size == pixel_size &&
             e->feature_flags == feat &&
-            e->direction == direction &&
+            e->direction == eff_dir &&
             e->is_utf16 == u16_tag &&
             e->text_bytes == text_bytes &&
             bytes_equal(g_shape_text_pool + e->text_off, raw_bytes, text_bytes)) {
@@ -1067,11 +1070,11 @@ static int32_t shape_text_cached(
     hb_buffer_add_utf8(g_hb_buf, reinterpret_cast<const char *>(raw_bytes),
                        static_cast<int>(text_units_or_bytes), 0u, static_cast<int>(text_units_or_bytes));
   }
-  if (direction == KTX2_DIR_LTR) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_LTR);
-  else if (direction == KTX2_DIR_RTL) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_RTL);
   hb_buffer_guess_segment_properties(g_hb_buf);
+  if (eff_dir == KTX2_DIR_LTR) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_LTR);
+  else if (eff_dir == KTX2_DIR_RTL) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_RTL);
 
-  hb_feature_t features[3];
+  hb_feature_t features[5];
   unsigned int num_features = 0u;
   if (feat & KTX2_FLAG_NO_LIGATURES) {
     features[num_features++] = { HB_TAG('l','i','g','a'), 0u, 0u, static_cast<unsigned int>(-1) };
@@ -1079,6 +1082,12 @@ static int32_t shape_text_cached(
   }
   if (feat & KTX2_FLAG_NO_KERNING) {
     features[num_features++] = { HB_TAG('k','e','r','n'), 0u, 0u, static_cast<unsigned int>(-1) };
+  }
+  if (feat & KTX2_FLAG_TNUM) {
+    features[num_features++] = { HB_TAG('t','n','u','m'), 1u, 0u, static_cast<unsigned int>(-1) };
+  }
+  if (feat & KTX2_FLAG_NO_CALT) {
+    features[num_features++] = { HB_TAG('c','a','l','t'), 0u, 0u, static_cast<unsigned int>(-1) };
   }
   hb_shape(fs->hb_font, g_hb_buf, num_features ? features : nullptr, num_features);
 
@@ -1122,7 +1131,7 @@ static int32_t shape_text_cached(
     e->face_handle = face_handle;
     e->pixel_size = pixel_size;
     e->feature_flags = feat;
-    e->direction = direction;
+    e->direction = eff_dir;
     e->is_utf16 = u16_tag;
     e->text_bytes = text_bytes;
     e->text_off = text_off;

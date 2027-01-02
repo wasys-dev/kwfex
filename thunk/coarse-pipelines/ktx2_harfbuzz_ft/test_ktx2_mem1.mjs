@@ -34,6 +34,7 @@ const oracleU16GidsPath = opt("--oracle-u16-gids");
 const fontBoldPath = opt("--font-bold");
 const fontMonoPath = opt("--font-mono");
 const oracleMultiFacePath = opt("--oracle-multiface");
+const oracleRtlFeatPath = opt("--oracle-rtl-feat");
 const reportPath = opt("--report");
 
 assert.ok(wasmPath && fontPath && oracleGrayPath && oracleLcdPath &&
@@ -57,6 +58,10 @@ const KTX2_MEASURE_UTF16_MAGIC = 0x36314d4b;
 const KTX2_MEASURE_BATCH_MAGIC = 0x36314d42;
 const KTX2_VERSION = 1;
 const KTX2_FLAG_GLYPH_INDICES = 8;
+const KTX2_FLAG_TNUM = 16;
+const KTX2_FLAG_NO_CALT = 32;
+const KTX2_FLAG_DIR_RTL = 64;
+const KTX2_FLAG_DIR_LTR = 128;
 const KTX2_FMT_BGRA = 0;
 const KTX2_FLAG_GRAY = 0;
 const KTX2_FLAG_LCD_RGB = 1;
@@ -236,6 +241,7 @@ const oracleU16Gids = oracleU16GidsPath ? readFileSync(oracleU16GidsPath) : null
 const fontBoldBytes = fontBoldPath ? readFileSync(fontBoldPath) : null;
 const fontMonoBytes = fontMonoPath ? readFileSync(fontMonoPath) : null;
 const oracleMultiFace = oracleMultiFacePath ? readFileSync(oracleMultiFacePath) : null;
+const oracleRtlFeat = oracleRtlFeatPath ? readFileSync(oracleRtlFeatPath) : null;
 
 const DTLB_ENTRIES = 16384n;
 const DTLB_MASK = 16383n;
@@ -1746,6 +1752,119 @@ if (fontBoldBytes && fontMonoBytes && oracleMultiFace && Array.isArray(oracleMet
   };
 }
 
+/* 16. Stage I: OpenType feature tags (tnum/calt/liga/kern) + explicit RTL/BiDi (HB_DIRECTION_RTL) */
+let stageIReport = null;
+if (oracleRtlFeat && Array.isArray(oracleMeta.rtlFeatUnits) && Array.isArray(oracleMeta.rtlFeatRuns)) {
+  const VA_RF_TEXT = 0x11804000n;
+  const VA_RF_RUNS = 0x11805000n;
+  const VA_RF_REQ  = 0x11806000n;
+  host.allocContig(VA_RF_TEXT, 4096, 4);
+  host.allocContig(VA_RF_RUNS, 4096, 4);
+  host.allocContig(VA_RF_REQ, 4096, 0);
+
+  const rfUnits = oracleMeta.rtlFeatUnits;
+  const rfBytes = new Uint8Array(rfUnits.length * 2);
+  const rfDv = new DataView(rfBytes.buffer);
+  for (let i = 0; i < rfUnits.length; i++) rfDv.setUint16(i * 2, rfUnits[i], true);
+  host.writeGuest(VA_RF_TEXT, rfBytes);
+
+  function writeRfRuns(runs) {
+    const buf = new ArrayBuffer(runs.length * 48);
+    const dv = new DataView(buf);
+    for (let i = 0; i < runs.length; i++) {
+      const r = runs[i], o = i * 48;
+      dv.setBigUint64(o + 0, VA_RF_TEXT, true);
+      dv.setUint32(o + 8, rfUnits.length, true);
+      dv.setUint32(o + 12, r.pixelSize, true);
+      dv.setInt32(o + 16, r.penX0, true);
+      dv.setInt32(o + 20, r.penY0, true);
+      dv.setUint32(o + 24, r.fgArgb, true);
+      dv.setUint32(o + 28, r.flags >>> 0, true);
+      dv.setInt32(o + 32, 0, true);
+      dv.setInt32(o + 36, 0, true);
+      dv.setInt32(o + 40, oracleMeta.width, true);
+      dv.setInt32(o + 44, oracleMeta.height, true);
+    }
+    host.writeGuest(VA_RF_RUNS, new Uint8Array(buf));
+  }
+  function writeRfReq(count, dibVa) {
+    const buf = new ArrayBuffer(96);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_UTF16_BATCH_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, count, true);
+    dv.setUint32(12, KTX2_FMT_BGRA, true);
+    dv.setBigUint64(16, faceHandle, true);
+    dv.setBigUint64(24, VA_RF_RUNS, true);
+    dv.setBigUint64(32, dibVa, true);
+    dv.setUint32(40, oracleMeta.width, true);
+    dv.setUint32(44, oracleMeta.height, true);
+    dv.setUint32(48, oracleMeta.width * 4, true);
+    host.writeGuest(VA_RF_REQ, new Uint8Array(buf));
+  }
+
+  /* 16a. Bit-exact SHA-256 parity vs native HarfBuzz 10.1.0 + FreeType 2.13.3 oracle */
+  ex.ktx2_reset_cache();
+  dtlbPopulateFromPageTable();
+  bindDtlb(true);
+  writeRfRuns(oracleMeta.rtlFeatRuns);
+  writeRfReq(oracleMeta.rtlFeatRuns.length, VA_DIB_SC);
+  host.writeGuest(VA_DIB_SC, bgDib);
+  host.resetStats();
+  assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_RF_REQ), 0, "rtl/feat batch failed");
+  assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0,
+               "rtl/feat batch expected 0 JS calls!");
+  const rfSha = sha256(host.readGuest(VA_DIB_SC, dibBytesLen));
+  assert.equal(rfSha, sha256(oracleRtlFeat), "RTL/Feature batch SHA-256 mismatch vs native oracle!");
+
+  // Second run: all 4 (LTR, LTR+tnum, RTL, RTL+nolig+nokern+nocalt) MUST hit cache cleanly (0 misses!)
+  host.writeGuest(VA_DIB_SC, bgDib);
+  const sm0 = ex.ktx2_shape_cache_misses(), sh0 = ex.ktx2_shape_cache_hits();
+  assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_RF_REQ), 0);
+  const rfWarmSm = ex.ktx2_shape_cache_misses() - sm0;
+  const rfWarmSh = ex.ktx2_shape_cache_hits() - sh0;
+  assert.equal(rfWarmSm, 0, `rtl/feat warm expected 0 shape misses, got ${rfWarmSm}`);
+  assert.equal(rfWarmSh, 4, `rtl/feat warm expected 4 distinct cached entries, got ${rfWarmSh}`);
+  assert.equal(sha256(host.readGuest(VA_DIB_SC, dibBytesLen)), rfSha);
+
+  /* 16b. Explicit LTR vs RTL separation (MUST produce distinct DIBs & zero stale hits!) */
+  const renderSingleFlag = (fl) => {
+    host.writeGuest(VA_DIB_SC, bgDib);
+    host.writeGuest(VA_REQ, buildReq({
+      magic: KTX2_UTF16_MAGIC, textLen: rfUnits.length, flags: fl,
+      dibVa: VA_DIB_SC, textVa: VA_RF_TEXT, outGlyphsVa: 0n, outDescsVa: 0n, outCap: 0,
+      pixelSize: 16, penX0: 12, penY0: 32, maxLineWidth: 0,
+    }));
+    assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
+    return sha256(host.readGuest(VA_DIB_SC, dibBytesLen));
+  };
+  const shaLtr1 = renderSingleFlag(KTX2_FLAG_GRAY | KTX2_FLAG_DIR_LTR);
+  const shaRtl1 = renderSingleFlag(KTX2_FLAG_GRAY | KTX2_FLAG_DIR_RTL);
+  assert.notEqual(shaLtr1, shaRtl1, "LTR and RTL MUST produce distinct shaped DIBs!");
+  assert.equal(renderSingleFlag(KTX2_FLAG_GRAY | KTX2_FLAG_DIR_LTR), shaLtr1, "stale cache hit on LTR after RTL!");
+  assert.equal(renderSingleFlag(KTX2_FLAG_GRAY | KTX2_FLAG_DIR_RTL), shaRtl1, "stale cache hit on RTL after LTR!");
+
+  // Verify tnum & no_calt flags create distinct shaping cache entries (0 stale hits!)
+  const smF0 = ex.ktx2_shape_cache_misses();
+  renderSingleFlag(KTX2_FLAG_GRAY | KTX2_FLAG_DIR_LTR | KTX2_FLAG_TNUM);
+  renderSingleFlag(KTX2_FLAG_GRAY | KTX2_FLAG_DIR_LTR | KTX2_FLAG_NO_CALT);
+  assert.equal(ex.ktx2_shape_cache_misses() - smF0, 2, "tnum and no_calt MUST use distinct shaping cache keys!");
+  // Confirm warm LTR untouched
+  assert.equal(renderSingleFlag(KTX2_FLAG_GRAY | KTX2_FLAG_DIR_LTR), shaLtr1);
+
+  bindDtlb(false);
+  stageIReport = {
+    rtlFeatSha256: rfSha,
+    sha256Exact: true,
+    zeroJsWarmDtlb: { r: 0, w: 0, pfR: 0, pfW: 0 },
+    warmShapeHits: rfWarmSh,
+    warmShapeMisses: rfWarmSm,
+    ltrRtlDistinct: true,
+    tnumAndNoCaltSeparated: true,
+    zeroStaleCacheHits: true,
+  };
+}
+
 assert.equal(ex.ktx2_done_face(faceHandle), 0);
 
 const report = {
@@ -1808,6 +1927,7 @@ const report = {
   stageFMeasure: stageFReport,
   stageGBatchAndGlyphIdx: stageGReport,
   stageHMultiFace: stageHReport,
+  stageIRtlAndFeatures: stageIReport,
 };
 
 if (reportPath) writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
@@ -1818,4 +1938,5 @@ const eTag = stageEReport ? ` e_coll_rej=${stageEReport.forcedHashCollisionRejec
 const fTag = stageFReport ? ` f_m_cold_ms=${stageFReport.benchColdVsWarmMs.cold.median} f_m_warm_ms=${stageFReport.benchColdVsWarmMs.warm.median} f_m_spd=${stageFReport.benchColdVsWarmMs.speedupMedian}x(${stageFReport.benchColdVsWarmMs.verdict})` : "";
 const gTag = stageGReport ? ` g_mbatch=PASS g_eto_gid=EXACT` : "";
 const hTag = stageHReport ? ` h_mface=EXACT(8slots,0miss)` : "";
-console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag}${b20Tag}${eTag}${fTag}${gTag}${hTag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);
+const iTag = stageIReport ? ` i_rtl_feat=EXACT(0stale)` : "";
+console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag}${b20Tag}${eTag}${fTag}${gTag}${hTag}${iTag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);
