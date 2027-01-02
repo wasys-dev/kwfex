@@ -2878,20 +2878,26 @@ dtlbPopulateFromPageTable();
 ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 0x100000007n);
 const hi0 = ex.kwfex_mem1_dtlb_get_asid_info();
 const hiSw0 = Number(hi0 & 0xffffffffn), hiEp0 = Number(hi0 >> 32n);
-// Same 64-bit ASID MUST NOT churn switches or epoch
+// Changing (gen_off, mode) at same 64-bit ASID bumps epoch once (core_v2.h:270-271),
+// while steady-state repeat bind_gen_v2(same gen_off, mode, asid) MUST NOT churn switches or epoch
+ex.kwfex_mem1_bind_gen_v2(genOffN, 1, 0x100000007n);
+const hiGen = ex.kwfex_mem1_dtlb_get_asid_info();
+const hiEpGen = Number(hiGen >> 32n);
+assert.equal(Number(hiGen & 0xffffffffn), hiSw0, "64-bit same ASID must not switch");
+assert.equal(hiEpGen, hiEp0 + 1, "gen_off/mode change must bump epoch once");
 ex.kwfex_mem1_bind_gen_v2(genOffN, 1, 0x100000007n);
 const hiSame = ex.kwfex_mem1_dtlb_get_asid_info();
-assert.equal(Number(hiSame & 0xffffffffn), hiSw0, "64-bit same ASID must not switch");
-assert.equal(Number(hiSame >> 32n), hiEp0, "64-bit same ASID must not bump epoch");
+assert.equal(Number(hiSame & 0xffffffffn), hiSw0, "64-bit same ASID repeat must not switch");
+assert.equal(Number(hiSame >> 32n), hiEpGen, "64-bit same (gen_off,mode,asid) repeat must not bump epoch");
 // High-word-only change (0x100000007n -> 0x200000007n) MUST switch cleanly (no 32-bit truncation!)
 ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 0x200000007n);
 const hiChg = ex.kwfex_mem1_dtlb_get_asid_info();
 assert.equal(Number(hiChg & 0xffffffffn), hiSw0 + 1, "64-bit high-word ASID change must increment switches");
-assert.equal(Number(hiChg >> 32n), hiEp0 + 1, "64-bit high-word ASID change must bump epoch");
+assert.equal(Number(hiChg >> 32n), hiEpGen + 1, "64-bit high-word ASID change must bump epoch");
 // cache_reset() bumps epoch cleanly for v1-style bumpGen() fallback
 ex.kwfex_mem1_cache_reset();
 const postCr = ex.kwfex_mem1_dtlb_get_asid_info();
-assert.equal(Number(postCr >> 32n), hiEp0 + 2, "cache_reset() must bump dirty_epoch");
+assert.equal(Number(postCr >> 32n), hiEpGen + 2, "cache_reset() must bump dirty_epoch");
 // Unbind matching #126 unbindOne() signature: (0n, 0n, 0n, curAsid)
 ex.kwfex_mem1_bind_gen_v2(0n, 0, 0x200000007n);
 ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0x200000007n);
