@@ -12,7 +12,7 @@
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,16 +8041,379 @@
+@@ -8036,24 +8041,385 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -414,7 +414,7 @@
  };
 --- a/dlls/win32u/gdiobj.c
 +++ b/dlls/win32u/gdiobj.c
-@@ -857,10 +857,12 @@
+@@ -857,9 +857,11 @@
  BOOL WINAPI NtGdiDeleteObjectApp( HGDIOBJ obj )
  {
 +    extern void kwfex_autobatch_flush_all(void);
@@ -426,7 +426,7 @@
      pthread_mutex_lock( &gdi_lock );
      if (!(entry = handle_entry( obj )))
      {
-@@ -1005,9 +1007,11 @@
+@@ -1005,8 +1007,10 @@
  /***********************************************************************
   *           NtGdiFlush    (win32u.@)
   */
@@ -439,7 +439,7 @@
  
 --- a/dlls/win32u/dibdrv/bitblt.c
 +++ b/dlls/win32u/dibdrv/bitblt.c
-@@ -888,11 +888,13 @@
+@@ -888,10 +888,12 @@
  DWORD dibdrv_GetImage( PHYSDEV dev, BITMAPINFO *info, struct gdi_image_bits *bits,
                         struct bitblt_coords *src )
  {
@@ -460,7 +460,7 @@
      DC *dc = get_physdev_dc( dev );
      struct clipped_rects clipped_rects;
      DWORD ret = ERROR_SUCCESS;
-@@ -1000,6 +1003,7 @@
+@@ -1000,5 +1003,6 @@
      dibdrv_physdev *pdev = get_dibdrv_pdev( dev );
      BOOL stretch = (src->width != dst->width) || (src->height != dst->height);
  
