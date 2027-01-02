@@ -421,7 +421,8 @@ export function createAbi10BusAdapter({
     if (opts.asidId !== undefined) curAsid = BigInt(opts.asidId);
     const nextGenOff = opts.genOff !== undefined ? BigInt(opts.genOff) : BigInt(genOff);
     const nextGenMode = opts.genMode !== undefined ? Number(opts.genMode) : Number(genMode);
-    bus.ensureBound(curAsid, curRBase, curWBase, BigInt(memory.buffer.byteLength), nextGenOff, nextGenMode);
+    const nextTlbGen = opts.tlbGen !== undefined && opts.tlbGen !== null ? BigInt(opts.tlbGen) : 0n;
+    bus.ensureBound(curAsid, curRBase, curWBase, BigInt(memory.buffer.byteLength), nextGenOff, nextGenMode, nextTlbGen);
     stickyDepth++;
     let value;
     try {

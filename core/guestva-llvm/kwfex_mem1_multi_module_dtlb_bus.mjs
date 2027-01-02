@@ -146,8 +146,8 @@ export function createMultiModuleDtlbBus({
     unbindAll();
   };
 
-  const ensureBound = (asidOrOpts, rBase, wBase, guestBytes, gOff, gMode) => {
-    let nextAsid, nextRBase, nextWBase, nextBytes, nextGenOff, nextGenMode;
+  const ensureBound = (asidOrOpts, rBase, wBase, guestBytes, gOff, gMode, tlbGenArg) => {
+    let nextAsid, nextRBase, nextWBase, nextBytes, nextGenOff, nextGenMode, nextTlbGen;
     if (asidOrOpts !== null && typeof asidOrOpts === "object") {
       nextAsid = asidOrOpts.asidId !== undefined ? BigInt(asidOrOpts.asidId) : curAsid;
       nextRBase = asidOrOpts.tlbRBase !== undefined ? BigInt(asidOrOpts.tlbRBase) : curRBase;
@@ -155,14 +155,19 @@ export function createMultiModuleDtlbBus({
       nextBytes = asidOrOpts.guestBytes !== undefined ? BigInt(asidOrOpts.guestBytes) : BigInt(memory.buffer.byteLength);
       nextGenOff = asidOrOpts.genOff !== undefined ? BigInt(asidOrOpts.genOff) : curGenOff;
       nextGenMode = asidOrOpts.genMode !== undefined ? Number(asidOrOpts.genMode) : curGenMode;
+      nextTlbGen = asidOrOpts.tlbGen !== undefined && asidOrOpts.tlbGen !== null ? BigInt(asidOrOpts.tlbGen) : 0n;
     } else {
       // Zero-allocation positional fast path for steady-state dispatches.
+      // Note (#9025): on multi-process fork() hosts where tlbRBase/tlbWBase are per-vCPU,
+      // callers MUST supply a real per-process asidId (mm/cr3), live gen_word (genMode=1),
+      // or monotonic host tlbGen — never a constant placeholder across fork siblings.
       nextAsid = asidOrOpts !== undefined ? BigInt(asidOrOpts) : curAsid;
       nextRBase = rBase !== undefined ? BigInt(rBase) : curRBase;
       nextWBase = wBase !== undefined ? BigInt(wBase) : curWBase;
       nextBytes = guestBytes !== undefined ? BigInt(guestBytes) : BigInt(memory.buffer.byteLength);
       nextGenOff = gOff !== undefined ? BigInt(gOff) : curGenOff;
       nextGenMode = gMode !== undefined ? Number(gMode) : curGenMode;
+      nextTlbGen = tlbGenArg !== undefined && tlbGenArg !== null ? BigInt(tlbGenArg) : 0n;
     }
     const maxTableBase = nextBytes >= KWFEX_DTLB_TABLE_BYTES ? nextBytes - KWFEX_DTLB_TABLE_BYTES : -1n;
     const badTable =
@@ -183,15 +188,25 @@ export function createMultiModuleDtlbBus({
       stickyState.wBase === nextWBase &&
       stickyState.guestBytes === nextBytes &&
       stickyState.genOff === nextGenOff &&
-      stickyState.genMode === nextGenMode
+      stickyState.genMode === nextGenMode &&
+      stickyState.tlbGen === nextTlbGen
     ) {
       busStats.steadyBindSkipped++;
       return false;
     }
+    const tlbGenChanged = Boolean(stickyState && stickyState.tlbGen !== nextTlbGen);
     if (stickyState && stickyState.asidId !== nextAsid) {
       busStats.asidSwitches++;
     }
     busStats.steadyBindCalls++;
+    if (tlbGenChanged) {
+      // Same (asid, rBase, wBase, guestBytes) does NOT bump dirty_epoch in bind_dtlb_v2;
+      // explicitly flush every module's software victim/shadow cache on host tlbGen change!
+      busStats.genBumps++;
+      for (const entry of modules.values()) {
+        if (entry.caps.hasCacheReset) entry.inst.exports.kwfex_mem1_cache_reset();
+      }
+    }
     bindAll({
       asidId: nextAsid,
       tlbRBase: nextRBase,
@@ -206,6 +221,7 @@ export function createMultiModuleDtlbBus({
       guestBytes: nextBytes,
       genOff: nextGenOff,
       genMode: nextGenMode,
+      tlbGen: nextTlbGen,
     };
     return true;
   };
@@ -417,6 +433,7 @@ export function createMultiModuleDtlbBus({
       steadyBindSkipped: busStats.steadyBindSkipped,
       faultOrExitUnbinds: busStats.faultOrExitUnbinds,
       activeAsid: stickyState ? stickyState.asidId.toString() : null,
+      tlbGen: stickyState ? stickyState.tlbGen.toString() : null,
       isStickyBound: stickyState !== null,
     }),
     withAllBound,
