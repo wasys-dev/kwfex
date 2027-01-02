@@ -900,6 +900,9 @@ jobs:
             --without-pcsclite \
             CFLAGS="-O2 -I$PROTON_WINE_SRC/dlls/win32u -I$PROTON_WINE_SRC/dlls/win32u/dibdrv -DKWFEX_KTX2_WIN32U_HOOK -DKWFEX_KDF2_WIN32U_HOOK -DKWFEX_COARSE_USE_C2_ENVELOPE" \
             >/tmp/proton-k-cfg.log 2>&1 || { tail -n 80 /tmp/proton-k-cfg.log; exit 1; }
+          grep -q ktx2_win32u_consumer.o /tmp/proton-k-build/Makefile || { echo "ERROR: ktx2_win32u_consumer.o missing from Unix Makefile (needs #pragma makedep unix)"; exit 1; }
+          grep -q kdf2_win32u_real_bridge.o /tmp/proton-k-build/Makefile || { echo "ERROR: kdf2_win32u_real_bridge.o missing from Unix Makefile (needs #pragma makedep unix)"; exit 1; }
+          echo "MAKEDEP_UNIX_OBJS_OK"
           make -j"$(nproc)" dlls/win32u/x86_64-unix/win32u.so >/tmp/proton-k-make.log 2>&1 || \
             make -j"$(nproc)" dlls/win32u/win32u.so >/tmp/proton-k-make.log 2>&1 || \
             { tail -n 100 /tmp/proton-k-make.log; exit 1; }
