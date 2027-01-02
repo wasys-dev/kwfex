@@ -80,8 +80,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53319112347'
-          name: kwfex-coarse-pipelines-fa693dc16284dc5ef6ae45ed39d7d5fbde0aa539
+          run-id: '53319481133'
+          name: kwfex-coarse-pipelines-dd8754921718b83941b5b95b25ec795b471d99d3
           path: inputs/pr122
 
       - uses: actions/download-artifact@v4
