@@ -219,10 +219,10 @@ const p122 = dir122 ? (findFile(dir122, "coarse_pipelines_report.json") ?? findM
 if (p122) {
   const r = JSON.parse(readFileSync(p122, "utf8"));
   const info = `schema=${r.schema ?? "coarse"} liveLinux=${r.liveLinuxIntegration ?? false}`;
-  lines.push(`| \`#122\` | \`53312377180\` | \`${p122.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#122\` | \`53313172644\` | \`${p122.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR122_OK file=${p122.split("/").pop()} ${info}`);
 } else if (dir122) {
-  lines.push("| `#122` | `53312377180` | _(artifact checked; no top-level JSON report)_ | `see CI log KTX1 KTB20 1.17x + KAD1 DECODE_DIB 1.07x + PAT_BLT 7.24x` |");
+  lines.push("| `#122` | `53313172644` | _(artifact checked; no top-level JSON report)_ | `see CI log KAD1 2.10x + PAT_BLT 7.71x + SPRITE64 6.46x` |");
 }
 
 const p123 = dir123 ? (findFile(dir123, "mem1-simd-bench.json") ?? findMatching(dir123, /report.*\.json$/i)[0] ?? findMatching(dir123, /\.json$/i)[0]) : null;
@@ -240,13 +240,13 @@ const p126 = findMatching(dir126, /report.*\.json$/i)[0] ?? findMatching(dir126,
 if (p126) {
   const r = JSON.parse(readFileSync(p126, "utf8"));
   const imps = r.inlineDtlb?.imports ?? r.imports ?? "?";
-  const stg = [["E", r.stageEChecks], ["G", r.stageGChecks], ["H", r.stageHChecks], ["I", r.stageIChecks], ["K", r.stageKChecks], ["L", r.stageLChecks], ["M", r.stageMChecks], ["N", r.stageNChecks], ["O", r.stageOChecks], ["P", r.stagePChecks], ["Q", r.stageQChecks], ["R", r.stageRChecks], ["S", r.stageSChecks], ["T", r.stageTChecks], ["U", r.stageUChecks], ["V", r.stageVChecks], ["W", r.stageWChecks], ["X", r.stageXChecks], ["Y", r.stageYChecks], ["Z", r.stageZChecks], ["AA", r.stageAAChecks], ["AB", r.stageABChecks], ["AC", r.stageACChecks], ["AD", r.stageADChecks], ["AE", r.stageAEChecks], ["AF", r.stageAFChecks], ["AG", r.stageAGChecks], ["AH", r.stageAHChecks], ["AI", r.stageAIChecks], ["AJ", r.stageAJChecks], ["AK", r.stageAKChecks], ["AL", r.stageALChecks], ["AM", r.stageAMChecks], ["AN", r.stageANChecks]]
+  const stg = [["E", r.stageEChecks], ["G", r.stageGChecks], ["H", r.stageHChecks], ["I", r.stageIChecks], ["K", r.stageKChecks], ["L", r.stageLChecks], ["M", r.stageMChecks], ["N", r.stageNChecks], ["O", r.stageOChecks], ["P", r.stagePChecks], ["Q", r.stageQChecks], ["R", r.stageRChecks], ["S", r.stageSChecks], ["T", r.stageTChecks], ["U", r.stageUChecks], ["V", r.stageVChecks], ["W", r.stageWChecks], ["X", r.stageXChecks], ["Y", r.stageYChecks], ["Z", r.stageZChecks], ["AA", r.stageAAChecks], ["AB", r.stageABChecks], ["AC", r.stageACChecks], ["AD", r.stageADChecks], ["AE", r.stageAEChecks], ["AF", r.stageAFChecks], ["AG", r.stageAGChecks], ["AH", r.stageAHChecks], ["AI", r.stageAIChecks], ["AJ", r.stageAJChecks], ["AK", r.stageAKChecks], ["AL", r.stageALChecks], ["AM", r.stageAMChecks], ["AN", r.stageANChecks], ["AO", r.stageAOChecks]]
     .filter(([, v]) => v !== undefined).map(([k, v]) => `${k}=${v}`).join(" ");
   const info = `checks=${r.checks ?? r.totalChecks ?? "?"} il2=${r.il2Checks ?? "?"} ${stg} imports=${imps} codeFlagViol=${r.codeFlagDirectWriteViolations ?? "?"}`;
-  lines.push(`| \`#126\` | \`53310690018\` | \`${p126.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#126\` | \`53313250325\` | \`${p126.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR126_OK file=${p126.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#126` | `53310690018` | _(not found)_ | — |");
+  lines.push("| `#126` | `53313250325` | _(not found)_ | — |");
 }
 
 const p127 = findMatching(dir127, /report.*\.json$/i)[0] ?? findMatching(dir127, /meta.*\.json$/i)[0] ?? findMatching(dir127, /\.json$/i)[0];

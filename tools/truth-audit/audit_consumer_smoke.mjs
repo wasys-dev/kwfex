@@ -199,6 +199,7 @@ let jsonKtx2Present = false;
 let jsonKdf2Present = false;
 let ktx2LeakedSlots = 0;
 let ktx2LeakSeen = false;
+const ktx2LeakByFile = [];
 const sliceTelemetry = [];
 
 outLines.push("### JSON Stats & Hash Forensics");
@@ -214,12 +215,14 @@ for (const f of jsonFiles) {
   }
   const leaves = [];
   collectMatchingLeaves(data, "", jsonKeyRe, leaves);
-  if (/-t0-stats\.coarse\.json$/i.test(rel) || /-glyph-probe-stats\.coarse\.json$/i.test(rel)) {
+  if (/-t0-stats\.coarse\.json$/i.test(rel) || /-glyph-probe-stats\.coarse\.json$/i.test(rel) || /-t0-stats\.ktx2_kdf2\.json$/i.test(rel)) {
     const c = data?.coarse?.byOp?.KTX2_LOAD_FONT_MEM1?.commits;
     const d = data?.coarse?.byOp?.KTX2_DONE_FACE_MEM1?.calls ?? 0;
     if (typeof c === "number") {
       ktx2LeakSeen = true;
-      ktx2LeakedSlots += (c - d);
+      const delta = c - d;
+      ktx2LeakedSlots += delta;
+      ktx2LeakByFile.push(`${rel}(load=${c},done=${d},delta=${delta})`);
     }
   }
   // Track host_slices / dtlbPreRefillHits / dtlbPostRefillHits per workload stats file
@@ -346,7 +349,7 @@ outLines.push(`- **KDF2_W32_STATS in stderr**: \`present=${kdf2Std.present}\` \`
 outLines.push(`- **KTX2 in stats JSON**: \`present=${jsonKtx2Present}\` \`nonZero=${jsonKtx2NonZero}\``);
 outLines.push(`- **KDF2 in stats JSON**: \`present=${jsonKdf2Present}\` \`nonZero=${jsonKdf2NonZero}\``);
 outLines.push(`- **ktx2_all_pes_hit**: \`${ktx2AllPesHit}\` (checked=${ktx2Main.length}${ktx2FallbackPes.length > 0 ? `, fallback_only=[${ktx2FallbackPes.join(", ")}]` : ""})`);
-outLines.push(`- **ktx2_leaked_face_slots**: \`${ktx2LeakSeen ? ktx2LeakedSlots : "n/a"}\` (sum of \`LOAD_FONT.commits - DONE_FACE.calls\`)`);
+outLines.push(`- **ktx2_leaked_face_slots**: \`${ktx2LeakSeen ? ktx2LeakedSlots : "n/a"}\` (sum of \`LOAD_FONT.commits - DONE_FACE.calls\`${ktx2LeakByFile.length > 0 ? `; per_pe=[${ktx2LeakByFile.join(", ")}]` : ""})`);
 outLines.push(`- **kdf2_live_submitted**: \`${kdf2LiveSubmitted}\` (\`kdf2_live_submitted_gt_0=${kdf2LiveSubmitted > 0}\`, \`kdf2_unaccounted_entries=${kdf2UnaccountedEntries}\`${kdf2LastRcs.length > 0 ? `, \`nonzero_last_rc=[${kdf2LastRcs.join(", ")}]\`` : ""})`);
 const sliceAlerts = sliceTelemetry.filter((s) => s.hostSlices > 100 || (s.preRefill ?? 0) > 0);
 if (sliceTelemetry.length > 0) {
