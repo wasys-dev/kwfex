@@ -66,8 +66,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53311427927'
-          name: proton11-multisub-profile-report-c440e5cd09362c515d88cde9570f126d2d196041
+          run-id: '53314964794'
+          name: proton11-multisub-profile-report-a046f76e9e3c44d2027943bf41e499986036266a
           path: inputs/pr130
 
       - uses: actions/download-artifact@v4
@@ -108,8 +108,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53317163345'
-          name: kwfex-dibdrv-component-mem1-22bcbb6f9fbe375cc7d0e097295634db6c953677
+          run-id: '53317620254'
+          name: kwfex-dibdrv-component-mem1-16dbc6fc2a71fa142cba38fa6fa0d868619318b7
           path: inputs/pr128
 
       - name: Audit sanitized CI snapshots (#122, #123, #124, #126, #128) & render unified live+component dashboard
