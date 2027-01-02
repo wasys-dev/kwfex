@@ -1769,6 +1769,37 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
       ok = dibdrv_PolyPolyline(&g_dst_pdev.dev, pts, counts, npoly);
       break;
     }
+    case KWFEX_KDF2_OP_PIE: {
+      if (cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
+      g_dst_attr.arc_direction = AD_COUNTERCLOCKWISE;
+      dibdrv_SelectPen(&g_dst_pdev.dev, COMP_PEN_HANDLE, NULL);
+      dibdrv_SelectBrush(&g_dst_pdev.dev, COMP_BRUSH_HANDLE, NULL);
+      ok = dibdrv_Pie(&g_dst_pdev.dev, cmd->l, cmd->t, cmd->r, cmd->b,
+                      cmd->sx, cmd->sy, cmd->sw, cmd->sh);
+      break;
+    }
+    case KWFEX_KDF2_OP_GRADIENT_FILL: {
+      uint32_t nvert = cmd->aux0, ngrad = cmd->aux1;
+      if (nvert < 2u || nvert > 16u || ngrad == 0u || ngrad > 8u || cmd->aux_va == 0u)
+        return KWFEX_DIB_ST_EINVAL;
+      if (cmd->rop != GRADIENT_FILL_RECT_H && cmd->rop != GRADIENT_FILL_RECT_V)
+        return KWFEX_DIB_ST_EINVAL;
+      uint32_t v_bytes = nvert * (uint32_t)sizeof(TRIVERTEX);
+      uint32_t g_bytes = ngrad * (uint32_t)sizeof(GRADIENT_RECT);
+      if (cmd->aux_bytes < v_bytes + g_bytes) return KWFEX_DIB_ST_EINVAL;
+      TRIVERTEX verts[16];
+      GRADIENT_RECT rects[8];
+      int32_t rc = comp_guest_read_bytes(cmd->aux_va, verts, v_bytes);
+      if (rc != 0) return rc;
+      rc = comp_guest_read_bytes(cmd->aux_va + v_bytes, rects, g_bytes);
+      if (rc != 0) return rc;
+      for (uint32_t i = 0u; i < ngrad; ++i) {
+        if (rects[i].UpperLeft >= nvert || rects[i].LowerRight >= nvert)
+          return KWFEX_DIB_ST_EINVAL;
+      }
+      ok = dibdrv_GradientFill(&g_dst_pdev.dev, verts, nvert, rects, ngrad, cmd->rop);
+      break;
+    }
     case KWFEX_KDF2_OP_EXTFLOODFILL: {
       return comp_exec_extfloodfill_mem0(
           &g_dst_pdev.dib, cmd->l, cmd->t, cmd->brush_colorref, cmd->pen_colorref, cmd->rop);

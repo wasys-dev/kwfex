@@ -188,9 +188,11 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" \
 echo "=== EXTFLOODFILL ACCESS CHECK ==="
 grep -n -A 20 "dibdrv_ExtFloodFill" "$WINE_DIR/dlls/win32u/dibdrv/graphics.c" | head -n 25 || true
 echo "=== ARC/CHORD/POLYPOLYLINE DECLS ==="
-grep -nE "dibdrv_(Arc|Chord|PolyPolyline)\b" "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" || true
+grep -nE "dibdrv_(Arc|Chord|PolyPolyline|Pie|GradientFill)\b" "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" || true
+echo "=== GRADIENT_FILL IMPL CHECK ==="
+grep -n -A 25 "dibdrv_GradientFill" "$WINE_DIR/dlls/win32u/dibdrv/graphics.c" | head -n 30 || true
 
-# 9. Verify 22-scenario bit-exact SHA-256 parity + fault-safety + import audit + DTLB zero-JS!
+# 9. Verify 24-scenario bit-exact SHA-256 parity + fault-safety + import audit + DTLB zero-JS!
 node "${SCRIPT_DIR}/test_dibdrv_component_mem1.mjs" \
   "$OUT/wine-dibdrv-component-mem1.wasm" \
   "$OUT/dibdrv_native_oracle" \

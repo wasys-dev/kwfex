@@ -36,6 +36,8 @@ export const KDF2_OP = Object.freeze({
   ARC: 14,
   CHORD: 15,
   POLYPOLYLINE: 16,
+  PIE: 17,
+  GRADIENT_FILL: 18,
 });
 
 export const KDF2_FLAG = Object.freeze({

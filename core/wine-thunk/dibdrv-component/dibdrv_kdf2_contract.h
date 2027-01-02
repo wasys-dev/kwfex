@@ -50,6 +50,8 @@ extern "C" {
 #define KWFEX_KDF2_OP_ARC           UINT32_C(14)
 #define KWFEX_KDF2_OP_CHORD         UINT32_C(15)
 #define KWFEX_KDF2_OP_POLYPOLYLINE  UINT32_C(16)
+#define KWFEX_KDF2_OP_PIE           UINT32_C(17)
+#define KWFEX_KDF2_OP_GRADIENT_FILL UINT32_C(18)
 
 /* Command flags. */
 #define KWFEX_KDF2_FLAG_SELF_COPY       UINT32_C(1)

@@ -179,7 +179,7 @@ const OP = {
   PATBLT: 1, ALPHABLEND: 2, STRETCHBLT: 3, BITBLT: 4, RECTANGLE: 5,
   LINETO: 6, POLYLINE: 7, ELLIPSE: 8, ROUNDRECT: 9, EXTFLOODFILL: 10,
   SET_CLIP_RGN: 11, SELECT_BRUSH: 12, POLYGON: 13, ARC: 14, CHORD: 15,
-  POLYPOLYLINE: 16,
+  POLYPOLYLINE: 16, PIE: 17, GRADIENT_FILL: 18,
 };
 const FLAG_SELF_COPY = 1;
 const BS = { SOLID: 0, NULL: 1, HATCHED: 2, PATTERN: 3 };
@@ -328,6 +328,39 @@ const makePolyPolyline = (polylines) => {
   return { bytes: b, npts: flatPts.length, npoly: polylines.length };
 };
 
+const makeGradientRects = (verts, rects) => {
+  const vBytes = verts.length * 16;
+  const b = new Uint8Array(vBytes + rects.length * 8);
+  const dv = new DataView(b.buffer);
+  verts.forEach((v, i) => {
+    const o = i * 16;
+    dv.setInt32(o + 0, v[0], true);
+    dv.setInt32(o + 4, v[1], true);
+    dv.setUint16(o + 8, v[2] & 0xffff, true);
+    dv.setUint16(o + 10, v[3] & 0xffff, true);
+    dv.setUint16(o + 12, v[4] & 0xffff, true);
+    dv.setUint16(o + 14, (v[5] ?? 0) & 0xffff, true);
+  });
+  rects.forEach((r, i) => {
+    const o = vBytes + i * 8;
+    dv.setUint32(o + 0, r[0], true);
+    dv.setUint32(o + 4, r[1], true);
+  });
+  return { bytes: b, nvert: verts.length, ngrad: rects.length };
+};
+
+const gradH = makeGradientRects([
+  [4, 4, 0x1000, 0x3000, 0xcc00, 0],
+  [60, 30, 0x1000, 0xee00, 0xff00, 0],
+], [[0, 1]]);
+const gradV = makeGradientRects([
+  [4, 34, 0xff00, 0x8800, 0x1100, 0],
+  [60, 60, 0xcc00, 0x2200, 0xdd00, 0],
+], [[0, 1]]);
+const gradHVBytes = new Uint8Array(gradH.bytes.length + gradV.bytes.length);
+gradHVBytes.set(gradH.bytes, 0);
+gradHVBytes.set(gradV.bytes, gradH.bytes.length);
+
 const rgnBytes = makeRgndata([[4, 4, 24, 24], [36, 8, 56, 32], [12, 40, 52, 58]]);
 const leftClipRgn = makeRgndata([[19, 12, 50, 50]]);
 const starPolyBytes = makePolyline([[32, 6], [48, 56], [8, 24], [56, 24], [16, 56]]);
@@ -395,6 +428,13 @@ const scenarios = [
     ] },
   { name: "polypolyline_multi_stroke", engine: "verbatim_wine_dibdrv", aux: multiStroke.bytes, cmds: [
       { op: OP.POLYPOLYLINE, aux0: multiStroke.npts, aux1: multiStroke.npoly, auxVa: AUX_VA, auxBytes: multiStroke.bytes.length, pen: 0x00ffaa22 },
+    ] },
+  { name: "pie_wedge_fill", engine: "verbatim_wine_dibdrv", cmds: [
+      { op: OP.PIE, l: 8, t: 8, r: 56, b: 56, sx: 56, sy: 32, sw: 20, sh: 8, pen: 0x00ffffff, brush: 0x0033aa66 },
+    ] },
+  { name: "gradient_fill_h_and_v", engine: "verbatim_wine_dibdrv", aux: gradHVBytes, cmds: [
+      { op: OP.GRADIENT_FILL, aux0: gradH.nvert, aux1: gradH.ngrad, rop: 0, auxVa: AUX_VA, auxBytes: gradH.bytes.length },
+      { op: OP.GRADIENT_FILL, aux0: gradV.nvert, aux1: gradV.ngrad, rop: 1, auxVa: AUX_VA + BigInt(gradH.bytes.length), auxBytes: gradV.bytes.length },
     ] },
 ];
 
@@ -763,19 +803,32 @@ try {
   const ui20Counts = host.getCounts();
   assert.equal(ui20Counts.readSlices, 0, `ui20 expected 0 readSlices, got ${ui20Counts.readSlices}`);
   assert.equal(ui20Counts.writeSlices, 0, `ui20 expected 0 writeSlices, got ${ui20Counts.writeSlices}`);
-  let ui20Iters = 10;
-  while (ui20Iters < 2000) {
-    const t0 = performance.now();
-    for (let i = 0; i < ui20Iters; i++) ex.kwfex_comp_kdf2_dispatch();
-    if (performance.now() - t0 >= 2.5) break;
-    ui20Iters *= 2;
-  }
-  const ui20DtlbStats = runBench(() => { ex.kwfex_comp_kdf2_dispatch(); }, ui20Iters, 5);
+  const ui20Iters = 80;
+  // Warm up both paths once before interleaved timing
+  for (let i = 0; i < 10; i++) ex.kwfex_comp_kdf2_dispatch();
   assert.equal(ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n) | 0, 0);
-  const ui20HostStats = runBench(() => { ex.kwfex_comp_kdf2_dispatch(); }, ui20Iters, 5);
+  for (let i = 0; i < 10; i++) ex.kwfex_comp_kdf2_dispatch();
+  const hostTrials = [], dtlbTrials = [];
+  for (let t = 0; t < 5; t++) {
+    assert.equal(ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n) | 0, 0);
+    const th0 = performance.now();
+    for (let i = 0; i < ui20Iters; i++) ex.kwfex_comp_kdf2_dispatch();
+    hostTrials.push(performance.now() - th0);
+    assert.equal(ex.kwfex_mem1_bind_dtlb(TLB_R_BASE, TLB_W_BASE, memBytes) | 0, 0);
+    const td0 = performance.now();
+    for (let i = 0; i < ui20Iters; i++) ex.kwfex_comp_kdf2_dispatch();
+    dtlbTrials.push(performance.now() - td0);
+  }
+  const summarizeTrials = (arr) => {
+    const s = [...arr].sort((a, b) => a - b);
+    return { min: s[0], med: s[Math.floor(s.length / 2)], max: s[s.length - 1] };
+  };
+  const ui20HostStats = summarizeTrials(hostTrials);
+  const ui20DtlbStats = summarizeTrials(dtlbTrials);
   const ui20Speedup = +(ui20HostStats.med / ui20DtlbStats.med).toFixed(3);
+  const ui20MinTrial = Math.min(ui20HostStats.min, ui20DtlbStats.min);
   const ui20Verdict = ui20DtlbStats.max < ui20HostStats.min ? "INLINE_DTLB_FASTER" : (ui20HostStats.max < ui20DtlbStats.min ? "HOST_FASTER" : "INCONCLUSIVE");
-  console.log(`KDF2_UI20_BENCH_PASS cmds=20 iters=${ui20Iters} warm_slices=${ui20Counts.readSlices}r/${ui20Counts.writeSlices}w host_ms=${ui20HostStats.med.toFixed(3)}[${ui20HostStats.min.toFixed(3)}..${ui20HostStats.max.toFixed(3)}] dtlb_ms=${ui20DtlbStats.med.toFixed(3)}[${ui20DtlbStats.min.toFixed(3)}..${ui20DtlbStats.max.toFixed(3)}] speedup=${ui20Speedup}x verdict=${ui20Verdict} mode=v8_mock_tlb_only`);
+  console.log(`KDF2_UI20_BENCH_PASS cmds=20 iters=${ui20Iters} interleaved=1 warm_slices=${ui20Counts.readSlices}r/${ui20Counts.writeSlices}w min_trial_ms=${ui20MinTrial.toFixed(3)} host_ms=${ui20HostStats.med.toFixed(3)}[${ui20HostStats.min.toFixed(3)}..${ui20HostStats.max.toFixed(3)}] dtlb_ms=${ui20DtlbStats.med.toFixed(3)}[${ui20DtlbStats.min.toFixed(3)}..${ui20DtlbStats.max.toFixed(3)}] speedup=${ui20Speedup}x verdict=${ui20Verdict} mode=v8_mock_tlb_only`);
 
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",
