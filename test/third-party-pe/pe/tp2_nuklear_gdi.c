@@ -34,28 +34,6 @@ static int cmp_double(const void *a, const void *b) {
     return (da > db) - (da < db);
 }
 
-static HDC create_root_32bit_dc(HBITMAP *out_proto) {
-    HDC mem = CreateCompatibleDC(NULL);
-    if (!mem) return NULL;
-    BITMAPINFO bmi;
-    memset(&bmi, 0, sizeof(bmi));
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = 16;
-    bmi.bmiHeader.biHeight = -16;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    void *bits = NULL;
-    HBITMAP proto = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
-    if (!proto) {
-        DeleteDC(mem);
-        return NULL;
-    }
-    SelectObject(mem, proto);
-    *out_proto = proto;
-    return mem;
-}
-
 int main(int argc, char **argv) {
     int init_only = 0;
     int num_frames = DEFAULT_FRAMES;
@@ -68,16 +46,19 @@ int main(int argc, char **argv) {
         }
     }
 
-    HBITMAP proto_bmp = NULL;
-    HDC root_dc = create_root_32bit_dc(&proto_bmp);
-    HDC ddb_dc = CreateCompatibleDC(root_dc);
-    if (!root_dc || !ddb_dc) {
-        fprintf(stderr, "CreateCompatibleDC failed\n");
+    /* Use real desktop/screen DC so CreateCompatibleBitmap produces a TRUE Win32 DDB,
+     * matching real Windows apps & upstream nuklear_gdi.h (is_bitmapobj_dib == 0). */
+    HDC screen_dc = GetDC(NULL);
+    if (!screen_dc) {
+        fprintf(stderr, "GetDC(NULL) failed\n");
         return 2;
     }
-    HBITMAP ddb_bmp = CreateCompatibleBitmap(root_dc, FB_W, FB_H);
-    if (!ddb_bmp) {
-        fprintf(stderr, "CreateCompatibleBitmap failed\n");
+    int screen_bpp = GetDeviceCaps(screen_dc, BITSPIXEL);
+    HDC ddb_dc = CreateCompatibleDC(screen_dc);
+    HBITMAP ddb_bmp = CreateCompatibleBitmap(screen_dc, FB_W, FB_H);
+    ReleaseDC(NULL, screen_dc);
+    if (!ddb_dc || !ddb_bmp) {
+        fprintf(stderr, "CreateCompatibleDC/CreateCompatibleBitmap failed (screen_bpp=%d)\n", screen_bpp);
         return 3;
     }
     SelectObject(ddb_dc, ddb_bmp);
@@ -94,14 +75,12 @@ int main(int argc, char **argv) {
     }
 
     if (init_only) {
-        printf("TP2_NUKLEAR_INIT_ONLY=PASS nuklear_version=4.12.8\n");
+        printf("TP2_NUKLEAR_INIT_ONLY=PASS nuklear_version=4.12.8 screen_bpp=%d\n", screen_bpp);
         fflush(stdout);
         nk_gdi_shutdown();
         nk_gdifont_del(font);
         DeleteObject(ddb_bmp);
-        DeleteObject(proto_bmp);
         DeleteDC(ddb_dc);
-        DeleteDC(root_dc);
         return 0;
     }
 
@@ -223,10 +202,10 @@ int main(int argc, char **argv) {
 
     printf("TP_PE_RESULT {\"workload\":\"tp2_nuklear_gdi\",\"class\":\"third_party_upstream_pe\","
            "\"upstream\":\"Nuklear 4.12.8 (Public Domain/MIT)\",\"frames\":%d,"
-           "\"fb_w\":%d,\"fb_h\":%d,\"target\":\"ddb\","
+           "\"fb_w\":%d,\"fb_h\":%d,\"target\":\"ddb\",\"screen_bpp\":%d,"
            "\"total_workload_ms\":%.3f,\"fps\":%.2f,\"p50_frame_ms\":%.3f,\"p95_frame_ms\":%.3f,"
            "\"final_fb_sha256\":\"%s\"}\n",
-           num_frames, FB_W, FB_H, total_ms, fps, p50, p95, fb_sha);
+           num_frames, FB_W, FB_H, screen_bpp, total_ms, fps, p50, p95, fb_sha);
     fflush(stdout);
 
     free(readback);
@@ -234,8 +213,6 @@ int main(int argc, char **argv) {
     nk_gdi_shutdown();
     nk_gdifont_del(font);
     DeleteObject(ddb_bmp);
-    DeleteObject(proto_bmp);
     DeleteDC(ddb_dc);
-    DeleteDC(root_dc);
     return 0;
 }

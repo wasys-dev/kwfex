@@ -146,7 +146,7 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
   function readGuestBytesToStage(kernel, memory, cpu, va, stageOff, len) {
     ensureGuestViews(memory.buffer);
     if (typeof kernel.kwfex_gva_copy_from_v1 === "function") {
-      return kernel.kwfex_gva_copy_from_v1(cpu, u64(va), BigInt(stageOff), len) >>> 0;
+      return kernel.kwfex_gva_copy_from_v1(cpu, u64(va), len >>> 0, BigInt(stageOff)) >>> 0;
     }
     for (let i = 0; i < len; i++) {
       cachedGuestU8[stageOff + i] = kernel.kwfex_gva_load_u8_v1(cpu, u64(va) + BigInt(i)) & 0xff;
@@ -158,7 +158,7 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
   function writeGuestBytesFromStage(kernel, memory, cpu, va, stageOff, len) {
     ensureGuestViews(memory.buffer);
     if (typeof kernel.kwfex_gva_copy_to_v1 === "function") {
-      return kernel.kwfex_gva_copy_to_v1(cpu, u64(va), BigInt(stageOff), len) >>> 0;
+      return kernel.kwfex_gva_copy_to_v1(cpu, u64(va), len >>> 0, BigInt(stageOff)) >>> 0;
     }
     return 1;
   }
@@ -170,9 +170,16 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
           stats.hostPageSliceCalls++;
           const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
           if (nMax === 0) return 0;
-          const { kernel, memory, cpu, fastCtx } = active;
+          const { kernel, cpu, fastCtx } = active;
           if (fastCtx) {
-            const direct = resolveDirectSlice(fastCtx, va, nMax, false);
+            let direct = resolveDirectSlice(fastCtx, va, nMax, false);
+            if (!direct.hit) {
+              // Cold miss: probe 1 byte to populate DTLB, then retry direct lookup once.
+              readU8(va);
+              if ((kernel.kwfex_gva_last_status_v1() >>> 0) === 0) {
+                direct = resolveDirectSlice(fastCtx, va, nMax, false);
+              }
+            }
             if (direct.hit) {
               ensurePrivViews();
               cachedPrivDv.setBigUint64(Number(outOffPtr), BigInt(direct.hostOff), true);
@@ -180,15 +187,9 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
               return direct.len;
             }
           }
-          const stage = u64(kernel.kwfex_gva_stage_offset_v1());
-          const addr = u64(va);
-          const n = Math.min(PAGE_BYTES - Number(addr & PAGE_MASK_BIG), Math.min(nMax, MAX_STAGE_BYTES));
-          const st = readGuestBytesToStage(kernel, memory, cpu, addr, Number(stage), n);
-          if (st !== 0) return -1;
-          ensurePrivViews();
-          cachedPrivDv.setBigUint64(Number(outOffPtr), stage, true);
+          // mem1 reads directly from kwfex_guest_mem.memory — never bounce through external_stage_v1.
           stats.dtlbSlowFallbacks++;
-          return n;
+          return -1;
         },
         page_slice_write_span: (va, maxBytes, outOffPtr) => {
           stats.hostPageSliceCalls++;
@@ -197,8 +198,23 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
           const { kernel, cpu, fastCtx } = active;
           const addr = u64(va);
           if (fastCtx) {
-            const direct = resolveDirectSlice(fastCtx, addr, nMax, true);
-            if (direct.faultCode === -6) return -6;
+            let direct = resolveDirectSlice(fastCtx, addr, nMax, true);
+            if (direct.faultCode === -6) {
+              stats.dtlbSlowFallbacks++;
+              return -6;
+            }
+            if (!direct.hit) {
+              const cst = kernel.kwfex_gva_check_write_v1(cpu, addr, Math.min(nMax, PAGE_BYTES)) >>> 0;
+              if (cst !== 0) {
+                stats.dtlbSlowFallbacks++;
+                return cst === 2 ? -6 : cst === 5 ? -5 : -1;
+              }
+              direct = resolveDirectSlice(fastCtx, addr, nMax, true);
+            }
+            if (direct.faultCode === -6) {
+              stats.dtlbSlowFallbacks++;
+              return -6;
+            }
             if (direct.hit) {
               pendingWrite = { va: addr, backOff: BigInt(direct.hostOff), len: direct.len, isDirect: true };
               ensurePrivViews();
@@ -207,15 +223,9 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
               return direct.len;
             }
           }
-          const stage = u64(kernel.kwfex_gva_stage_offset_v1());
-          const n = Math.min(PAGE_BYTES - Number(addr & PAGE_MASK_BIG), Math.min(nMax, MAX_STAGE_BYTES));
-          const wst = kernel.kwfex_gva_check_write_v1(cpu, addr, n) >>> 0;
-          if (wst !== 0) return wst === 2 ? -6 : wst === 5 ? -5 : -1;
-          pendingWrite = { va: addr, backOff: stage, len: n, isDirect: false };
-          ensurePrivViews();
-          cachedPrivDv.setBigUint64(Number(outOffPtr), stage, true);
+          // mem1 never writes through external_stage_v1 — fail closed on unresolved write span.
           stats.dtlbSlowFallbacks++;
-          return n;
+          return -1;
         },
         preflight_read_span: (va, len) => {
           stats.preflightReadCalls++;
@@ -336,8 +346,13 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
       active = { kernel, memory, cpu, fastCtx };
       pendingWrite = null;
       try {
-        const stage = u64(kernel.kwfex_gva_stage_offset_v1());
+        const stage = BigInt(kernel.kwfex_gva_external_stage_v1());
         if (readGuestBytesToStage(kernel, memory, cpu, envVa, Number(stage), 32) !== 0) {
+          if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+              (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+            stats.faultUnwinds++;
+            return BigInt(3);
+          }
           return BigInt(-1);
         }
         ensureGuestViews(memory.buffer);

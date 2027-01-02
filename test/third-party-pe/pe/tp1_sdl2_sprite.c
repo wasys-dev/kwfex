@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: MIT
  * Workload TP-1: Genuine unmodified upstream SDL2 2.30.11 (zlib license)
  * software renderer driving 100 alpha-blended moving sprites x 120 frames,
- * presenting every frame onto a real Win32 DDB (CreateCompatibleBitmap) via
- * BitBlt/AlphaBlend. Headless (no X11 required on Wine 11.0).
+ * presenting every frame onto a CreateCompatibleBitmap created from a
+ * DIBSection-selected DC (intentionally kept as a real-world DIBSection safety
+ * regression test verifying KWFEX_WINE_AUTOBATCH=ddb skips DIBSections cleanly).
  *
  * NOTE: Zero SDL2 source code is committed to this repo; CI downloads the
  * pinned SDL2-2.30.11.tar.gz release tarball and verifies its SHA-256.
@@ -294,7 +295,7 @@ int main(int argc, char **argv) {
 
     printf("TP_PE_RESULT {\"workload\":\"tp1_sdl2_sprite\",\"class\":\"third_party_upstream_pe\","
            "\"upstream\":\"SDL2 %u.%u.%u (zlib)\",\"frames\":%d,\"sprites\":%d,"
-           "\"fb_w\":%d,\"fb_h\":%d,\"target\":\"ddb\","
+           "\"fb_w\":%d,\"fb_h\":%d,\"target\":\"dibsection_via_proto_dc\","
            "\"total_workload_ms\":%.3f,\"fps\":%.2f,\"p50_frame_ms\":%.3f,\"p95_frame_ms\":%.3f,"
            "\"final_fb_sha256\":\"%s\"}\n",
            ver.major, ver.minor, ver.patch, num_frames, NUM_SPRITES,

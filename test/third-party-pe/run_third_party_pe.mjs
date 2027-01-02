@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: MIT
 /*
  * Live ABI 10 Linux + Wine 11.0 runner for genuine unmodified third-party
- * open-source Windows PEs (TP-1: SDL2 2.30.11, TP-2: Nuklear 4.12.8).
+ * open-source Windows PEs (TP-1: SDL2 2.30.11, TP-2: Nuklear 4.12.8,
+ * TP-3: miniz 3.1.2 + stb, TP-4: NanoSVG).
  *
  * Arms:
  *   - stock_x86: unmodified Wine 11.0 baseline
  *   - vtable_m1: fine-grained zero-copy mem1 Wasm (win32u vtable hook)
+ *   - llvm_mem1_inline_dtlb: PR #126 inline-DTLB LLVM mem1 Wasm (kwfex_mem1_bind_dtlb)
  *   - transparent_autobatch_ddb: KWFEX_WINE_AUTOBATCH=ddb (DDB-safe default)
  */
 import { spawnSync } from "node:child_process";
@@ -30,6 +32,7 @@ const tp1Pe = resolve(opt("--tp1-pe"));
 const tp2Pe = resolve(opt("--tp2-pe"));
 const tp3Pe = opt("--tp3-pe") ? resolve(opt("--tp3-pe")) : null;
 const tp3Font = opt("--tp3-font") ? resolve(opt("--tp3-font")) : null;
+const tp4Pe = opt("--tp4-pe") ? resolve(opt("--tp4-pe")) : null;
 const trials = Math.max(1, Number(opt("--trials", "3")) | 0);
 const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u")) : null;
 const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
@@ -77,6 +80,7 @@ cpAsset(tp1Pe, "tp1_sdl2_sprite.exe");
 cpAsset(tp2Pe, "tp2_nuklear_gdi.exe");
 if (tp3Pe) cpAsset(tp3Pe, "tp3_miniz_stb_gdi.exe");
 if (tp3Font) cpAsset(tp3Font, "dejavu_sans.ttf");
+if (tp4Pe) cpAsset(tp4Pe, "tp4_nanosvg_gdi.exe");
 if (overlayWin32u) cpAsset(overlayWin32u, "win32u_overlay.so");
 if (providerSo) cpAsset(providerSo, "win32u_provider.so");
 
@@ -172,6 +176,9 @@ try {
     const fArg = tp3Font ? " --font Z:/mnt/app/dejavu_sans.ttf" : "";
     jobs.push({ key: "tp3_miniz_stb_gdi", exe: "tp3_miniz_stb_gdi.exe", extraArgs: fArg, initMarker: "TP3_MINIZ_STB_INIT_ONLY=PASS" });
   }
+  if (tp4Pe) {
+    jobs.push({ key: "tp4_nanosvg_gdi", exe: "tp4_nanosvg_gdi.exe", extraArgs: "", initMarker: "TP4_NANOSVG_INIT_ONLY=PASS" });
+  }
 
   const prefixPrep = await runCmd([
     ...envHeader,
@@ -231,10 +238,12 @@ try {
         ? `ab(q=${autobatchCounters.queued},b=${autobatchCounters.batches},dibSkip=${autobatchCounters.dibsection_skipped},inel=${autobatchCounters.ineligible},err=${autobatchCounters.errors})`
         : "ab=none";
       const hostStr = coarseObj?.coarse
-        ? `kbt1(calls=${coarseObj.coarse.calls},wasmMs=${coarseObj.coarse.wasmMs},bound=${coarseObj.coarse.inlineDtlbBoundCalls},slices=${coarseObj.coarse.hostPageSliceCalls})`
-        : statsObj?.stats
-          ? `m1(calls=${statsObj.stats.calls ?? 0},wasmMs=${statsObj.stats.wasmMs ?? 0},fast=${statsObj.stats.dtlbFastSliceHits ?? 0})`
-          : "host=none";
+        ? `kbt1(calls=${coarseObj.coarse.calls},wasmMs=${coarseObj.coarse.wasmMs},bound=${coarseObj.coarse.inlineDtlbBoundCalls},slices=${coarseObj.coarse.hostPageSliceCalls},pfR=${coarseObj.coarse.preflightReadCalls},pfW=${coarseObj.coarse.preflightWriteCalls})`
+        : statsObj?.inlineDtlbBoundCalls !== undefined
+          ? `llvm_il(calls=${statsObj.calls},wasmMs=${statsObj.wasmMs},bound=${statsObj.inlineDtlbBoundCalls},ilHits=${statsObj.inlineDtlbHits},slices=${statsObj.hostPageSliceCalls},pfR=${statsObj.preflightReadCalls},pfW=${statsObj.preflightWriteCalls})`
+          : statsObj?.stats
+            ? `m1(calls=${statsObj.stats.calls ?? 0},wasmMs=${statsObj.stats.wasmMs ?? 0},fast=${statsObj.stats.dtlbFastSliceHits ?? 0})`
+            : "host=none";
       trialRecords.push({ t, wall_ms: wr.ms, payload, autobatchCounters, vtableCounters, statsPath: tStatsPath, coarsePath: tCoarsePath, stderrTail: wr.err.slice(-500) });
       console.log(`TP_PE_RUN_PASS arm=${arm} workload=${job.key} trial=${t + 1}/${trials} wall_ms=${wr.ms} qpc_ms=${payload.total_workload_ms} fps=${payload.fps} sha=${payload.final_fb_sha256.slice(0, 12)} ${vtStr} ${abStr} ${hostStr}`);
     }

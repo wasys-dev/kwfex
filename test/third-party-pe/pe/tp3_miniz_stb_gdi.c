@@ -62,28 +62,6 @@ static int cmp_double(const void *a, const void *b) {
     return (da > db) - (da < db);
 }
 
-static HDC create_root_32bit_dc(HBITMAP *out_proto) {
-    HDC mem = CreateCompatibleDC(NULL);
-    if (!mem) return NULL;
-    BITMAPINFO bmi;
-    memset(&bmi, 0, sizeof(bmi));
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = 16;
-    bmi.bmiHeader.biHeight = -16;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    void *bits = NULL;
-    HBITMAP proto = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
-    if (!proto) {
-        DeleteDC(mem);
-        return NULL;
-    }
-    SelectObject(mem, proto);
-    *out_proto = proto;
-    return mem;
-}
-
 static HBITMAP create_dib32(HDC hdc, int w, int h, uint32_t **out_bits) {
     BITMAPINFO bmi;
     memset(&bmi, 0, sizeof(bmi));
@@ -199,20 +177,24 @@ int main(int argc, char **argv) {
         return 6;
     }
 
-    /* Setup headless 32-bit root DC + real Win32 DDB target */
-    HBITMAP proto_bmp = NULL;
-    HDC root_dc = create_root_32bit_dc(&proto_bmp);
-    HDC ddb_dc = CreateCompatibleDC(root_dc);
-    HDC spr_dc = CreateCompatibleDC(root_dc);
-    HDC banner_dc = CreateCompatibleDC(root_dc);
-    if (!root_dc || !ddb_dc || !spr_dc || !banner_dc) return 7;
-
-    HBITMAP ddb_bmp = CreateCompatibleBitmap(root_dc, FB_W, FB_H);
+    /* Setup real desktop/screen DC for TRUE Win32 DDB target (is_bitmapobj_dib == 0),
+     * while keeping spr_dib & banner_dib as 32-bit DIBSection source textures. */
+    HDC screen_dc = GetDC(NULL);
+    if (!screen_dc) {
+        fprintf(stderr, "GetDC(NULL) failed\n");
+        return 7;
+    }
+    int screen_bpp = GetDeviceCaps(screen_dc, BITSPIXEL);
+    HDC ddb_dc = CreateCompatibleDC(screen_dc);
+    HDC spr_dc = CreateCompatibleDC(screen_dc);
+    HDC banner_dc = CreateCompatibleDC(screen_dc);
+    HBITMAP ddb_bmp = CreateCompatibleBitmap(screen_dc, FB_W, FB_H);
     uint32_t *spr_bits = NULL;
-    HBITMAP spr_dib = create_dib32(root_dc, TEX_SZ * NUM_TEX, TEX_SZ, &spr_bits);
+    HBITMAP spr_dib = create_dib32(screen_dc, TEX_SZ * NUM_TEX, TEX_SZ, &spr_bits);
     uint32_t *banner_bits = NULL;
-    HBITMAP banner_dib = create_dib32(root_dc, 384, 48, &banner_bits);
-    if (!ddb_bmp || !spr_dib || !banner_dib || !spr_bits || !banner_bits) return 8;
+    HBITMAP banner_dib = create_dib32(screen_dc, 384, 48, &banner_bits);
+    ReleaseDC(NULL, screen_dc);
+    if (!ddb_dc || !spr_dc || !banner_dc || !ddb_bmp || !spr_dib || !banner_dib || !spr_bits || !banner_bits) return 8;
     SelectObject(ddb_dc, ddb_bmp);
     SelectObject(spr_dc, spr_dib);
     SelectObject(banner_dc, banner_dib);
@@ -354,11 +336,11 @@ int main(int argc, char **argv) {
     printf("TP_PE_RESULT {\"workload\":\"tp3_miniz_stb_gdi\",\"class\":\"third_party_upstream_pe\","
            "\"upstream\":\"miniz %s (MIT) + stb_image/stb_truetype (PD/MIT)\",\"frames\":%d,"
            "\"bundle_raw_bytes\":%lu,\"bundle_comp_bytes\":%lu,"
-           "\"fb_w\":%d,\"fb_h\":%d,\"target\":\"ddb\","
+           "\"fb_w\":%d,\"fb_h\":%d,\"target\":\"ddb\",\"screen_bpp\":%d,"
            "\"total_workload_ms\":%.3f,\"fps\":%.2f,\"p50_frame_ms\":%.3f,\"p95_frame_ms\":%.3f,"
            "\"final_fb_sha256\":\"%s\"}\n",
            MZ_VERSION, num_frames, (unsigned long)raw_bundle.len, (unsigned long)comp_len,
-           FB_W, FB_H, total_ms, fps, p50, p95, fb_sha);
+           FB_W, FB_H, screen_bpp, total_ms, fps, p50, p95, fb_sha);
     fflush(stdout);
 
     DeleteObject(bg_brush);
@@ -371,10 +353,8 @@ int main(int argc, char **argv) {
     DeleteObject(banner_dib);
     DeleteObject(spr_dib);
     DeleteObject(ddb_bmp);
-    DeleteObject(proto_bmp);
     DeleteDC(banner_dc);
     DeleteDC(spr_dc);
     DeleteDC(ddb_dc);
-    DeleteDC(root_dc);
     return 0;
 }
