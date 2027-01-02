@@ -1179,6 +1179,14 @@ try {
   assert.equal(readAliasOn(ex2, outOffPtr2, ALIAS_C), offC);
   assert.equal(ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0, gA0 + 1);
   assert.equal(ex2.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0, gB0 + 1);
+  // Stage AH (#8871 CORE_V2_HDR parity): same-tuple bind_gen_v2 polls gen word immediately,
+  // invalid bind_gen clears g_gen_mode/g_gen_off fail-closed, >=1024p invalidate returns 0xffffffff.
+  new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 22n, true);
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, ASID_B) | 0, 0);
+  assert.equal(ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0, gA0 + 2, "same-tuple bind_gen_v2 must poll gen word immediately");
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 99, ASID_B) | 0, -1);
+  assert.equal(ex.kwfex_mem1_dtlb_invalidate_range(ALIAS_A, 1024n * 4096n) >>> 0, 0xffffffff, "large range must return O(1) shootdown sentinel");
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, ASID_B) | 0, 0);
   // unbindAll
   assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, ASID_B) | 0, 0);
   assert.equal(ex2.kwfex_mem1_bind_gen_v2(0n, 0, ASID_B) | 0, 0);

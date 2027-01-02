@@ -247,10 +247,21 @@ static inline int range_overlaps(uint64_t a_start, uint64_t a_len, uint64_t b_st
 
 /* Stage P: Selective range invalidation — evicts ONLY MRU, 2-way cache, and
  * victim-cache entries overlapping [va, va + len - 1], leaving unrelated hot
- * 64 MiB-aliased surfaces warm at 0r/0w/0pf JS calls. */
+ * 64 MiB-aliased surfaces warm at 0r/0w/0pf JS calls. Falls back to O(1)
+ * epoch_bump() shootdown for large ranges (>= 1024 pages), matching core_v2.h. */
 __attribute__((visibility("default")))
-void kwfex_mem1_dtlb_invalidate_range(uint64_t va, uint64_t len) {
-  if (len == 0u) return;
+uint32_t kwfex_mem1_dtlb_invalidate_range(uint64_t va, uint64_t len) {
+  if (len == 0u) return 0u;
+  uint64_t first_vpn = va >> 12u;
+  uint64_t last_va = (len - 1u > UINT64_MAX - va) ? UINT64_MAX : (va + len - 1u);
+  uint64_t last_vpn = last_va >> 12u;
+  if (last_vpn >= first_vpn && (last_vpn - first_vpn) >= 1023u) {
+    epoch_bump();
+    g_dst_bound_start = g_dst_bound_end = 0u;
+    g_src_bound_start = g_src_bound_end = 0u;
+    return 0xffffffffu;
+  }
+  uint32_t evicted = 0u;
   uint64_t end = (va > UINT64_MAX - len) ? UINT64_MAX : (va + len);
   if (g_dst_bound_end > g_dst_bound_start &&
       range_overlaps(g_dst_bound_start, g_dst_bound_end - g_dst_bound_start, va, end)) {
@@ -264,16 +275,19 @@ void kwfex_mem1_dtlb_invalidate_range(uint64_t va, uint64_t len) {
     if (g_rmru[i].epoch == g_mem1_epoch &&
         range_overlaps(g_rmru[i].va_base, g_rmru[i].span_len, va, end)) {
       g_rmru[i].epoch = 0u;
+      evicted++;
     }
     if (g_wmru[i].epoch == g_mem1_epoch &&
         range_overlaps(g_wmru[i].va_base, g_wmru[i].span_len, va, end)) {
       g_wmru[i].epoch = 0u;
+      evicted++;
     }
   }
   for (uint32_t i = 0u; i < VICTIM_SLOTS; ++i) {
     if (g_victim[i].epoch == g_mem1_epoch &&
         range_overlaps(g_victim[i].va_base, g_victim[i].span_len, va, end)) {
       g_victim[i].epoch = 0u;
+      evicted++;
     }
   }
   for (uint32_t s = 0u; s < CACHE_SETS; ++s) {
@@ -281,13 +295,16 @@ void kwfex_mem1_dtlb_invalidate_range(uint64_t va, uint64_t len) {
       if (g_rcache[s].way[w].epoch == g_mem1_epoch &&
           range_overlaps(g_rcache[s].way[w].va_base, g_rcache[s].way[w].span_len, va, end)) {
         g_rcache[s].way[w].epoch = 0u;
+        evicted++;
       }
       if (g_wcache[s].way[w].epoch == g_mem1_epoch &&
           range_overlaps(g_wcache[s].way[w].va_base, g_wcache[s].way[w].span_len, va, end)) {
         g_wcache[s].way[w].epoch = 0u;
+        evicted++;
       }
     }
   }
+  return evicted;
 }
 
 __attribute__((visibility("default")))
@@ -319,10 +336,11 @@ int32_t kwfex_mem1_bind_gen(uint64_t gen_off, uint32_t mode) {
     g_gen_off = 0u;
     return 0;
   }
-  if ((gen_off & 7u) != 0u) return -1;
-  if (mode == 1u) {
-    if (g_dtlb_mem_bytes < 8u || gen_off > g_dtlb_mem_bytes - 8u) return -1;
-  } else if (mode != 2u) {
+  if ((gen_off & 7u) != 0u ||
+      (mode == 1u && (g_dtlb_mem_bytes < 8u || gen_off > g_dtlb_mem_bytes - 8u)) ||
+      (mode != 1u && mode != 2u)) {
+    g_gen_mode = 0u;
+    g_gen_off = 0u;
     return -1;
   }
   g_gen_off = gen_off;
@@ -333,7 +351,10 @@ int32_t kwfex_mem1_bind_gen(uint64_t gen_off, uint32_t mode) {
 
 __attribute__((visibility("default")))
 int32_t kwfex_mem1_bind_gen_v2(uint64_t gen_off, uint32_t mode, uint64_t asid_id) {
-  if (g_gen_off == gen_off && g_gen_mode == mode && g_dtlb_asid == asid_id) return 0;
+  if (g_gen_off == gen_off && g_gen_mode == mode && g_dtlb_asid == asid_id) {
+    dtlb_check_gen();
+    return 0;
+  }
   if (g_dtlb_asid != asid_id) {
     g_asid_switches++;
     g_dtlb_asid = asid_id;
