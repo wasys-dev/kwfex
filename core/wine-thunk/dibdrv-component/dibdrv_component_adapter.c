@@ -238,6 +238,10 @@ int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap) {
   if (buf && n > 0u) buf[0] = '\0';
   return 0;
 }
+#endif
+
+/* Pure-MIT Unicode case-folding helpers shared by wasm64 & native x86-64 oracle
+ * (Wine 11.0 graphics.c:add_cached_font references both symbols). */
 WCHAR WINAPI RtlUpcaseUnicodeChar(WCHAR ch) {
   if (ch >= (WCHAR)'a' && ch <= (WCHAR)'z') return (WCHAR)(ch - ('a' - 'A'));
   return ch;
@@ -250,7 +254,6 @@ int ntdll_wcsicmp(const WCHAR *s1, const WCHAR *s2) {
   }
   return (int)RtlUpcaseUnicodeChar(*s1) - (int)RtlUpcaseUnicodeChar(*s2);
 }
-#endif
 
 /* Silent Wine debug-channel sinks (same on wasm64 and native oracle). */
 unsigned char __cdecl __wine_dbg_get_channel_flags(struct __wine_debug_channel *c) { (void)c; return 0; }
@@ -708,79 +711,34 @@ static void comp_submit_kpf1_in_module(kwfex_dibdrv_prim_req_v1 *q, const RECT *
     }
     return;
   }
-#endif
-  /* Fallback (native oracle or no rect_scratch_va): execute directly on mem0/RAM. */
+  /* Fail closed if wasm64 caller did not provide disjoint rect_scratch_va. */
+  g_fault = KWFEX_DIB_ST_EINVAL;
+#else
+  /* Native x86-64 oracle: delegate directly to VERBATIM Wine 11.0 `funcs_8888.*`
+   * on real native RAM (zero custom blend/copy/solid reimplementation!). */
   if (q->op == KWFEX_DIB_OP_SOLID_RECTS) {
-    comp_apply_solid_rop_mem0(&g_dst_pdev.dib, num, rcs, q->and_mask, q->xor_mask);
+    funcs_8888.solid_rects(&g_dst_pdev.dib, num, rcs, q->and_mask, q->xor_mask);
+    g_mem0_pixel_ops++;
     return;
   }
   if (q->op == KWFEX_DIB_OP_COPY_RECT) {
-    int32_t pf = comp_preflight_rect_list(&g_dst_pdev.dib, num, rcs, 1);
-    if (pf != 0) { g_fault = pf; return; }
-    uint64_t db = q->dst.bits_va, sb = q->src.bits_va;
-    int32_t ds = q->dst.stride, ss = q->src.stride;
     for (int i = 0; i < num; ++i) {
-      int l = rcs[i].left, t = rcs[i].top, r = rcs[i].right, b = rcs[i].bottom;
-      int rev_y = (db == sb && q->offset_y < 0);
-      int rev_x = (db == sb && q->offset_y == 0 && q->offset_x < 0);
-      for (int yi = 0; yi < b - t; ++yi) {
-        int y = rev_y ? (b - 1 - yi) : (t + yi);
-        int sy = y + q->offset_y;
-        for (int xi = 0; xi < r - l; ++xi) {
-          int x = rev_x ? (r - 1 - xi) : (l + xi);
-          int sx = x + q->offset_x;
-          uint32_t px = 0u;
-          int32_t rc = comp_guest_read_u32(sb + (uint64_t)(uint32_t)sy * (uint64_t)(uint32_t)ss + (uint64_t)(uint32_t)sx * 4u, &px);
-          if (rc != 0) { g_fault = rc; return; }
-          rc = comp_guest_write_u32(db + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)ds + (uint64_t)(uint32_t)x * 4u, px);
-          if (rc != 0) { g_fault = rc; return; }
-        }
-      }
+      POINT orig = { rcs[i].left + q->offset_x, rcs[i].top + q->offset_y };
+      int ovl = (q->dst.bits_va == q->src.bits_va) ? 1 : 0;
+      const dib_info *sdib = ovl ? &g_dst_pdev.dib : &g_src_pdev.dib;
+      funcs_8888.copy_rect(&g_dst_pdev.dib, &rcs[i], sdib, &orig, q->rop2 ? q->rop2 : R2_COPYPEN, ovl);
     }
     g_mem0_pixel_ops++;
     return;
   }
   if (q->op == KWFEX_DIB_OP_BLEND_RECTS) {
-    int32_t pf = comp_preflight_rect_list(&g_dst_pdev.dib, num, rcs, 1);
-    if (pf != 0) { g_fault = pf; return; }
-    uint64_t db = q->dst.bits_va, sb = q->src.bits_va;
-    int32_t ds = q->dst.stride, ss = q->src.stride;
-    uint32_t ca = q->const_alpha;
-    uint32_t af = q->alpha_fmt;
-    for (int i = 0; i < num; ++i) {
-      int l = rcs[i].left, t = rcs[i].top, r = rcs[i].right, b = rcs[i].bottom;
-      for (int y = t; y < b; ++y) {
-        for (int x = l; x < r; ++x) {
-          uint64_t dva = db + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)ds + (uint64_t)(uint32_t)x * 4u;
-          uint64_t sva = sb + (uint64_t)(uint32_t)(y + q->offset_y) * (uint64_t)(uint32_t)ss + (uint64_t)(uint32_t)(x + q->offset_x) * 4u;
-          uint32_t sp = 0u, dp = 0u;
-          int32_t rc = comp_guest_read_u32(sva, &sp);
-          if (rc != 0) { g_fault = rc; return; }
-          rc = comp_guest_read_u32(dva, &dp);
-          if (rc != 0) { g_fault = rc; return; }
-          uint32_t sa = af ? ((sp >> 24) & 0xffu) : 255u;
-          uint32_t a = (sa * ca + 127u) / 255u;
-          uint32_t inv = 255u - a;
-          uint32_t sb_c = ((sp & 0xffu) * ca + 127u) / 255u;
-          uint32_t sg_c = (((sp >> 8) & 0xffu) * ca + 127u) / 255u;
-          uint32_t sr_c = (((sp >> 16) & 0xffu) * ca + 127u) / 255u;
-          uint32_t sa_c = af ? a : ((sa * ca + 127u) / 255u);
-          uint32_t dr = sr_c + (((dp >> 16) & 0xffu) * inv + 127u) / 255u;
-          uint32_t dg = sg_c + (((dp >> 8) & 0xffu) * inv + 127u) / 255u;
-          uint32_t db_c = sb_c + ((dp & 0xffu) * inv + 127u) / 255u;
-          uint32_t da = sa_c + (((dp >> 24) & 0xffu) * inv + 127u) / 255u;
-          if (dr > 255u) dr = 255u;
-          if (dg > 255u) dg = 255u;
-          if (db_c > 255u) db_c = 255u;
-          if (da > 255u) da = 255u;
-          uint32_t out = (da << 24) | (dr << 16) | (dg << 8) | db_c;
-          rc = comp_guest_write_u32(dva, out);
-          if (rc != 0) { g_fault = rc; return; }
-        }
-      }
-    }
+    POINT off = { q->offset_x, q->offset_y };
+    BLENDFUNCTION bf = { (BYTE)q->blend_op, (BYTE)q->blend_flags, q->const_alpha, q->alpha_fmt };
+    funcs_8888.blend_rects(&g_dst_pdev.dib, num, rcs, &g_src_pdev.dib, &off, bf);
     g_mem0_pixel_ops++;
+    return;
   }
+#endif
 }
 
 static void comp_solid_rects(const dib_info *dib, int num, const RECT *rc, DWORD and_m, DWORD xor_m) {
@@ -1354,7 +1312,7 @@ int main(int argc, char **argv) {
   }
   fclose(fr);
   size_t dsz = fread(dst_buf, 1, sizeof(dst_buf), fd); fclose(fd);
-  (void)fread(src_buf, 1, sizeof(src_buf), fs); fclose(fs);
+  size_t ssz = fread(src_buf, 1, sizeof(src_buf), fs); (void)ssz; fclose(fs);
 
   g_kdf2_hdr.dst_va = (uint64_t)(uintptr_t)dst_buf;
   g_kdf2_hdr.src_va = (uint64_t)(uintptr_t)src_buf;
