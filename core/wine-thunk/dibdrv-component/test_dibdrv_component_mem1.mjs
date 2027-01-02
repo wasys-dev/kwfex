@@ -1187,7 +1187,8 @@ try {
   assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, ASID_B) | 0, 0);
   assert.equal(ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0, gA0 + 2, "same-tuple bind_gen_v2 must poll gen word immediately");
   assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 99, ASID_B) | 0, -1);
-  assert.equal(ex.kwfex_mem1_dtlb_invalidate_range(ALIAS_A, 1024n * 4096n) >>> 0, 0xffffffff, "large range must return O(1) shootdown sentinel");
+  assert.notEqual(ex.kwfex_mem1_dtlb_invalidate_range(ALIAS_A, 1024n * 4096n) >>> 0, 0xffffffff, "1024p range must stay selective");
+  assert.equal(ex.kwfex_mem1_dtlb_invalidate_range(ALIAS_A, 1025n * 4096n) >>> 0, 0xffffffff, "1025p range must return O(1) shootdown sentinel");
   assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, ASID_B) | 0, 0);
   // unbindAll
   assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, ASID_B) | 0, 0);
@@ -1418,6 +1419,39 @@ try {
   assert.equal(sha256(host.readBytes(DST_VA, LEN)), tp2OracleSha, "no-gen bind_dtlb_v2 SHA mismatch");
   assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
   console.log(`KDF2_DTLB_V2_NO_GEN_PRESERVED_PASS calls=5 gen_mode=0 warm_slices=${ngWarm.readSlices}r/${ngWarm.writeSlices}w dtlb_hits=${ngHits} dtlb_misses=${ngMisses} oracle_exact=1 mode=v8_mock_tlb_only`);
+
+  // 17e. Stage AM (#8945): AS1/AT1 epoch & gen_word wraparound parity + guest_mem_bytes resize + CODE_FLAG epoch bump.
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_TP2) | 0, 0);
+  // (a) 32-bit epoch wraparound skips 0u sentinel cleanly!
+  ex.kwfex_mem1_dtlb_set_epoch_for_test(0xfffffffe);
+  ex.kwfex_mem1_cache_reset();
+  assert.equal(ex.kwfex_mem1_dtlb_get_epoch() >>> 0, 0xffffffff, "epoch -> 0xffffffff");
+  ex.kwfex_mem1_cache_reset();
+  assert.equal(ex.kwfex_mem1_dtlb_get_epoch() >>> 0, 1, "epoch wrap must skip 0u sentinel -> 1");
+  // (b) 32-bit gen_word wraparound (0xfffffffe -> 0xffffffff -> 0 -> 1) triggers +4 invalidations!
+  const dvG = new DataView(host.memory.buffer);
+  dvG.setBigUint64(Number(GEN_V2_OFF), 0xfffffffen, true);
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, ASID_TP2) | 0, 0);
+  const gWrap0 = ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0;
+  for (const gv of [0xffffffffn, 0n, 1n, 2n]) {
+    dvG.setBigUint64(Number(GEN_V2_OFF), gv, true);
+    assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, ASID_TP2) | 0, 0);
+  }
+  assert.equal(ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0, gWrap0 + 4, "gen_word 32-bit wrap invalidations");
+  // (c) guest_mem_bytes resize bumps epoch even with identical (r, w, asid)!
+  const epResize0 = ex.kwfex_mem1_dtlb_get_epoch() >>> 0;
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes - 4096n, ASID_TP2) | 0, 0);
+  assert.notEqual(ex.kwfex_mem1_dtlb_get_epoch() >>> 0, epResize0, "guest_mem_bytes resize must bump epoch");
+  // (d) CODE_FLAG (-6) bumps epoch immediately and leaves 0 bytes mutated!
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE, { writeTag: (p) => (p === DST_VA ? "CODE_FLAG" : undefined) });
+  setSlot0(DST_VA, dstOff0, "CODE_FLAG");
+  ex.kwfex_mem1_cache_reset();
+  const epCf0 = ex.kwfex_mem1_dtlb_get_epoch() >>> 0;
+  assert.equal(ex.kwfex_mem1_page_slice_write_span(DST_VA, 4096, outOffPtr) | 0, -6);
+  assert.notEqual(ex.kwfex_mem1_dtlb_get_epoch() >>> 0, epCf0, "CODE_FLAG must bump epoch");
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, ASID_TP2) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
+  console.log(`KDF2_DTLB_EPOCH_WRAP_PASS epoch_skip0=1 gen_wrap32=4 resize_bump=1 code_flag_bump=1 inv1024p=selective shootdown1025p=0xffffffff mode=v8_mock_tlb_only`);
 
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",

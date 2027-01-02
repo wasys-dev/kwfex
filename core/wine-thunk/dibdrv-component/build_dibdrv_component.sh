@@ -91,6 +91,8 @@ wasm-ld-22 -mwasm64 --no-entry --gc-sections --allow-undefined --export-memory \
   --export=kwfex_mem1_dtlb_get_asid_switches \
   --export=kwfex_mem1_dtlb_invalidate_range \
   --export=kwfex_mem1_dtlb_code_flag_blocked \
+  --export=kwfex_mem1_dtlb_get_epoch \
+  --export=kwfex_mem1_dtlb_set_epoch_for_test \
   --export=kwfex_mem1_bind_gen \
   --export=kwfex_mem1_bind_gen_v2 \
   --export=kwfex_mem1_dtlb_get_gen_invalidations \

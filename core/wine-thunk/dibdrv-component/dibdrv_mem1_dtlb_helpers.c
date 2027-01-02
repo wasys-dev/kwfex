@@ -238,6 +238,8 @@ __attribute__((visibility("default"))) uint32_t kwfex_mem1_dtlb_misses(void) { r
 __attribute__((visibility("default"))) uint32_t kwfex_mem1_dtlb_victim_hits(void) { return g_dtlb_victim_hits; }
 __attribute__((visibility("default"))) uint32_t kwfex_mem1_dtlb_get_asid_switches(void) { return g_asid_switches; }
 __attribute__((visibility("default"))) uint32_t kwfex_mem1_dtlb_code_flag_blocked(void) { return g_dtlb_code_flag_blocked; }
+__attribute__((visibility("default"))) uint32_t kwfex_mem1_dtlb_get_epoch(void) { return g_mem1_epoch; }
+__attribute__((visibility("default"))) void     kwfex_mem1_dtlb_set_epoch_for_test(uint32_t ep) { g_mem1_epoch = ep ? ep : 1u; }
 
 static inline int range_overlaps(uint64_t a_start, uint64_t a_len, uint64_t b_start, uint64_t b_end) {
   if (a_len == 0u) return 0;
@@ -255,7 +257,7 @@ uint32_t kwfex_mem1_dtlb_invalidate_range(uint64_t va, uint64_t len) {
   uint64_t first_vpn = va >> 12u;
   uint64_t last_va = (len - 1u > UINT64_MAX - va) ? UINT64_MAX : (va + len - 1u);
   uint64_t last_vpn = last_va >> 12u;
-  if (last_vpn >= first_vpn && (last_vpn - first_vpn) >= 1023u) {
+  if (last_vpn >= first_vpn && (last_vpn - first_vpn) >= 1024u) {
     epoch_bump();
     g_dst_bound_start = g_dst_bound_end = 0u;
     g_src_bound_start = g_src_bound_end = 0u;
@@ -496,7 +498,7 @@ static inline int32_t dtlb_lookup_span(
   uint64_t tag = m1_load_u64(ent_off);
   if (is_write && tag == (vpn | KWFEX_TLB_CODE_FLAG)) {
     g_dtlb_code_flag_blocked++;
-    victim_clear();
+    epoch_bump();
     return -6;
   }
   if (tag != vpn || tag == KWFEX_TLB_INVALID_TAG) {
