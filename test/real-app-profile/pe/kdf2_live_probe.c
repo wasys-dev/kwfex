@@ -3,17 +3,13 @@
  * Live ABI 10 Linux guest probe for the unified 6/6 Wine 11.0 `dib_driver`
  * zero-copy multi-memory `mem1` component (`KDF2`, CPUID leaf 0x4b575843).
  *
- * Canonical 8-command KDF2 batch matches PR #128 `dibdrv_kdf2_live_probe.c`
- * byte-for-byte (`hdr=64 B`, `cmd=128 B`, `res=32 B`, zero raw pointers in
- * private memory, pure MIT, zero Wine GPL/LGPL source):
- *   1. PatBlt (PATCOPY)
- *   2. PatBlt (PATINVERT)
- *   3. Rectangle
- *   4. Ellipse
- *   5. RoundRect
- *   6. LineTo
- *   7. AlphaBlend
- *   8. BitBlt (SELF_COPY)
+ * Canonical 15-command KDF2 batch extends PR #128 `dibdrv_kdf2_live_probe.c`
+ * (`hdr=64 B`, `cmd=128 B`, `res=32 B`, zero raw pointers in private memory,
+ * pure MIT, zero Wine GPL/LGPL source):
+ *   1..8: PatBlt (PATCOPY/PATINVERT), Rectangle, Ellipse, RoundRect, LineTo,
+ *         AlphaBlend, BitBlt (SELF_COPY)
+ *   9..10: GLYPH_ALPHA8 (19), GLYPH_LCD (20)
+ *   11..15: NON32_BATCH (21) across 24/16/15/8/1bpp into dedicated non32_dst
  *
  * Subtests on real Linux ABI 10:
  *   - fork() COW isolation: child executes KDF2 batch on MAP_PRIVATE DIB;
@@ -49,13 +45,14 @@
 #define KWFEX_KDF2_OP_ROUNDRECT       9u
 #define KWFEX_KDF2_OP_GLYPH_ALPHA8    19u
 #define KWFEX_KDF2_OP_GLYPH_LCD       20u
+#define KWFEX_KDF2_OP_NON32_BATCH     21u
 #define KWFEX_KDF2_FLAG_SELF_COPY     1u
 
 #define PROBE_W                       64
 #define PROBE_H                       64
 #define PROBE_STRIDE                  (PROBE_W * 4)
 #define PROBE_BYTES                   (PROBE_STRIDE * PROBE_H)
-#define PROBE_CMDS                    10u
+#define PROBE_CMDS                    15u
 #define GLYPH_W                       16u
 #define GLYPH_H                       16u
 #define GLYPH_ALPHA_BYTES             (GLYPH_W * GLYPH_H)
@@ -179,7 +176,8 @@ static void fill_canonical_batch(
     struct kwfex_kdf2_batch_hdr_v1 *hdr,
     struct kwfex_kdf2_cmd_v1 *cmds,
     uint64_t dst_va, uint64_t src_va, uint64_t scratch_va,
-    uint64_t glyph_a_va, uint64_t glyph_lcd_va) {
+    uint64_t glyph_a_va, uint64_t glyph_lcd_va,
+    uint64_t non32_dst_va) {
     memset(hdr, 0, sizeof(*hdr));
     memset(cmds, 0, PROBE_CMDS * sizeof(*cmds));
     hdr->magic = KWFEX_KDF2_MAGIC;
@@ -249,18 +247,28 @@ static void fill_canonical_batch(
     cmds[9].aux_va = glyph_lcd_va;
     cmds[9].aux_bytes = GLYPH_LCD_BYTES;
     cmds[9].pen_colorref = 0x00ffdd66u;
+
+    static const uint32_t k_non32_bpps[5] = { 24u, 16u, 15u, 8u, 1u };
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        cmds[10u + i].op = KWFEX_KDF2_OP_NON32_BATCH;
+        cmds[10u + i].dst_va = non32_dst_va;
+        cmds[10u + i].aux0 = k_non32_bpps[i];
+    }
 }
 
 struct child_info {
     int32_t  rc;
     struct kwfex_kdf2_result_v1 res;
     uint64_t dst_fnv;
+    uint64_t non32_fnv;
     long     minflt_delta;
 };
 
 int main(void) {
     uint32_t *dst = (uint32_t *)mmap(NULL, PROBE_BYTES, PROT_READ | PROT_WRITE,
                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint32_t *non32_dst = (uint32_t *)mmap(NULL, PROBE_BYTES, PROT_READ | PROT_WRITE,
+                                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     uint32_t *src = (uint32_t *)mmap(NULL, PROBE_BYTES, PROT_READ | PROT_WRITE,
                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     uint8_t *scratch = (uint8_t *)mmap(NULL, 4096u, PROT_READ | PROT_WRITE,
@@ -269,10 +277,11 @@ int main(void) {
                                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     uint8_t *ro_page = (uint8_t *)mmap(NULL, PROBE_BYTES, PROT_READ | PROT_WRITE,
                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (dst == MAP_FAILED || src == MAP_FAILED || scratch == MAP_FAILED ||
-        glyph_page == MAP_FAILED || ro_page == MAP_FAILED) {
+    if (dst == MAP_FAILED || non32_dst == MAP_FAILED || src == MAP_FAILED ||
+        scratch == MAP_FAILED || glyph_page == MAP_FAILED || ro_page == MAP_FAILED) {
         return 2;
     }
+    memset(non32_dst, 0x3cu, PROBE_BYTES);
     memset(scratch, 0, 4096u);
     memset(glyph_page, 0, 4096u);
     uint8_t *glyph_a = glyph_page;
@@ -291,6 +300,7 @@ int main(void) {
     if (mprotect(ro_page, PROBE_BYTES, PROT_READ) != 0) return 3;
 
     uint64_t init_dst_fnv = fnv1a_64((const uint8_t *)dst, PROBE_BYTES);
+    uint64_t init_non32_fnv = fnv1a_64((const uint8_t *)non32_dst, PROBE_BYTES);
 
     struct {
         struct kwfex_kdf2_batch_hdr_v1 hdr;
@@ -301,7 +311,8 @@ int main(void) {
                          (uint64_t)(uintptr_t)src,
                          (uint64_t)(uintptr_t)scratch,
                          (uint64_t)(uintptr_t)glyph_a,
-                         (uint64_t)(uintptr_t)glyph_lcd);
+                         (uint64_t)(uintptr_t)glyph_lcd,
+                         (uint64_t)(uintptr_t)non32_dst);
 
     /* 1. fork() COW isolation test */
     int pfd[2];
@@ -320,6 +331,7 @@ int main(void) {
         ci.rc = rc;
         ci.res = res;
         ci.dst_fnv = fnv1a_64((const uint8_t *)dst, PROBE_BYTES);
+        ci.non32_fnv = fnv1a_64((const uint8_t *)non32_dst, PROBE_BYTES);
         ci.minflt_delta = r1.ru_minflt - r0.ru_minflt;
         if (write(pfd[1], &ci, sizeof(ci)) != (ssize_t)sizeof(ci)) _exit(22);
         close(pfd[1]);
@@ -336,7 +348,8 @@ int main(void) {
     int st = 0;
     if (waitpid(pid, &st, 0) != pid) return 6;
     int cow_child_exit = WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
-    int parent_untouched = (fnv1a_64((const uint8_t *)dst, PROBE_BYTES) == init_dst_fnv);
+    int parent_untouched = (fnv1a_64((const uint8_t *)dst, PROBE_BYTES) == init_dst_fnv) &&
+                           (fnv1a_64((const uint8_t *)non32_dst, PROBE_BYTES) == init_non32_fnv);
 
     /* 2. PROT_READ zero-mutation test */
     fill_canonical_batch(&pkg.hdr, pkg.cmds,
@@ -344,7 +357,8 @@ int main(void) {
                          (uint64_t)(uintptr_t)src,
                          (uint64_t)(uintptr_t)scratch,
                          (uint64_t)(uintptr_t)glyph_a,
-                         (uint64_t)(uintptr_t)glyph_lcd);
+                         (uint64_t)(uintptr_t)glyph_lcd,
+                         (uint64_t)(uintptr_t)ro_page);
     pid_t rpid = fork();
     if (rpid < 0) return 7;
     if (rpid == 0) {
@@ -371,13 +385,15 @@ int main(void) {
     }
 
     int dst_changed = (ci.dst_fnv != init_dst_fnv);
-    int ok = (cow_child_exit == 0) && parent_untouched && dst_changed &&
+    int non32_changed = (ci.non32_fnv != init_non32_fnv);
+    int ok = (cow_child_exit == 0) && parent_untouched && dst_changed && non32_changed &&
              (ci.res.cmds_completed == PROBE_CMDS) && (ci.res.trap_hits == 0u) &&
              ro_rejected && (ro_mut == 0u);
 
     printf("KDF2_LIVE_PROBE_RESULT {\"ok\":%s,\"kdf2_rc\":%d,\"cmds_completed\":%u,"
            "\"in_module_kpf1_calls\":%u,\"mem0_pixel_ops\":%u,\"trap_hits\":%u,"
-           "\"dst_changed\":%s,\"dst_fnv\":\"%016llx\",\"cow_child_exit\":%d,"
+           "\"dst_changed\":%s,\"dst_fnv\":\"%016llx\","
+           "\"non32_changed\":%s,\"non32_fnv\":\"%016llx\",\"cow_child_exit\":%d,"
            "\"parent_untouched\":%s,\"minflt_delta\":%ld,\"ro_mode\":\"%s\","
            "\"ro_mutated_bytes\":%zu}\n",
            ok ? "true" : "false",
@@ -388,6 +404,8 @@ int main(void) {
            ci.res.trap_hits,
            dst_changed ? "true" : "false",
            (unsigned long long)ci.dst_fnv,
+           non32_changed ? "true" : "false",
+           (unsigned long long)ci.non32_fnv,
            cow_child_exit,
            parent_untouched ? "true" : "false",
            ci.minflt_delta,
@@ -399,6 +417,7 @@ int main(void) {
     munmap(glyph_page, 4096u);
     munmap(scratch, 4096u);
     munmap(src, PROBE_BYTES);
+    munmap(non32_dst, PROBE_BYTES);
     munmap(dst, PROBE_BYTES);
     return ok ? 0 : 1;
 }

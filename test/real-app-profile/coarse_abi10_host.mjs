@@ -642,7 +642,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
             misses: snap1.misses - snap0.misses,
             codeViolations: (snap1.codeViolations || 0) - (snap0.codeViolations || 0),
           });
-        } else if (((coarseOp >= 9 && coarseOp <= 14) || (coarseOp >= 16 && coarseOp <= 18)) && ktx2Mem1Mod) {
+        } else if (((coarseOp >= 9 && coarseOp <= 14) || (coarseOp >= 16 && coarseOp <= 20)) && ktx2Mem1Mod) {
           active.isMem1 = true;
           const snap0 = hostHooks.getSliceStats();
           const t0 = performance.now();
@@ -677,9 +677,15 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
             } else if (coarseOp === 17) {
               opName = "KTX2_MEASURE_UTF16_BATCH_MEM1";
               return ex.ktx2_measure_utf16_batch_v1(BigInt(reqVa));
-            } else {
+            } else if (coarseOp === 18) {
               opName = "KTX2_GET_TEXT_METRICS_MEM1";
               return ex.ktx2_get_text_metrics_v1(BigInt(reqVa));
+            } else if (coarseOp === 19) {
+              opName = "KTX2_GET_GLYPH_OUTLINE_MEM1";
+              return ex.ktx2_get_glyph_outline_metrics_v1(BigInt(reqVa));
+            } else {
+              opName = "KTX2_GET_GLYPH_OUTLINE_BATCH_MEM1";
+              return ex.ktx2_get_glyph_outline_batch_v1(BigInt(reqVa));
             }
           });
           const tw1 = performance.now();
