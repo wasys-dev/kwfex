@@ -5162,6 +5162,152 @@ if (dtlbIl2Info) {
   stageAGChecks++; pass();
 }
 
+/* --- 36. Stage AH: 5-sequential-process u64 ASID churn (4 mods) + SKIP_INIT_READ WO 300p trace --- */
+const stageAH = {};
+let stageAHChecks = 0;
+if (dtlbIl2Info) {
+  const PROCS = 5;
+  const PROC_PAGES = 64; // 2 * 32p refills per process -> exact 10 refills total
+  const WO_PAGES = 300;  // 640x480x4 write-only cold surface -> exact 10 refills, 0 read calls
+  const BASE = 0x00007fff70000000n;
+  const WO_BASE = 0x00007fff80000000n;
+  const rBases = [];
+  const wBases = [];
+  for (let p = 0; p < PROCS; p++) {
+    rBases.push(8192n + BigInt(p * 2) * DTLB_BYTES);
+    wBases.push(8192n + BigInt(p * 2 + 1) * DTLB_BYTES);
+  }
+  const pfnBase = 8192n + BigInt(PROCS * 2) * DTLB_BYTES;
+  const totalPages = PROCS * PROC_PAGES + WO_PAGES + 4;
+  const memPages = Math.ceil(Number(pfnBase + BigInt(totalPages) * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const dv = new DataView(memory.buffer);
+  const u8 = new Uint8Array(memory.buffer);
+  const procOff = (p, i) => pfnBase + BigInt(p * PROC_PAGES + i) * PAGE;
+  const procTag = (p) => (0x11 * (p + 1)) & 0xff;
+  const woOff = (i) => pfnBase + BigInt(PROCS * PROC_PAGES + i) * PAGE;
+  for (let p = 0; p < PROCS; p++) {
+    for (let i = 0; i < PROC_PAGES; i++) u8[Number(procOff(p, i))] = procTag(p);
+  }
+  for (let i = 0; i < WO_PAGES; i++) u8[Number(woOff(i))] = (i + 0xa0) & 0xff;
+
+  const writeSlot = (base, pva, tag, addVal) => {
+    const off = Number(base) + Number((pva >> 12n) & DTLB_MASK) * 16;
+    dv.setBigUint64(off, tag, true);
+    dv.setBigUint64(off + 8, addVal, true);
+  };
+  let curP = 0, lastStatus = 0, reqPf = 0, woReadCalls = 0;
+  const k = {
+    kwfex_c2_dtlb_r_base_v1: () => rBases[curP],
+    kwfex_c2_dtlb_w_base_v1: () => wBases[curP],
+    kwfex_gva_last_status_v1: () => lastStatus,
+    kwfex_gva_required_page_fault_v1: () => reqPf,
+    kwfex_gva_load_u8_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p >= WO_BASE && p < WO_BASE + BigInt(WO_PAGES + 1) * PAGE) woReadCalls++;
+      if (p >= BASE && p < BASE + BigInt(PROC_PAGES) * PAGE) {
+        const idx = Number((p - BASE) / PAGE);
+        const po = procOff(curP, idx);
+        writeSlot(rBases[curP], p, p >> 12n, (po - p) & 0xffffffffffffffffn);
+        lastStatus = 0; reqPf = 0; return u8[Number(po)];
+      }
+      writeSlot(rBases[curP], p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 0;
+    },
+    kwfex_gva_check_write_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p >= BASE && p < BASE + BigInt(PROC_PAGES) * PAGE) {
+        const idx = Number((p - BASE) / PAGE);
+        const po = procOff(curP, idx);
+        const a = (po - p) & 0xffffffffffffffffn;
+        writeSlot(rBases[curP], p, p >> 12n, a); writeSlot(wBases[curP], p, p >> 12n, a);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      if (p >= WO_BASE && p < WO_BASE + BigInt(WO_PAGES) * PAGE) {
+        const idx = Number((p - WO_BASE) / PAGE);
+        const po = woOff(idx);
+        const a = (po - p) & 0xffffffffffffffffn;
+        writeSlot(rBases[curP], p, p >> 12n, a); writeSlot(wBases[curP], p, p >> 12n, a);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      writeSlot(wBases[curP], p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 1;
+    },
+  };
+  const coarse = createAbi10CoarseAdapter({
+    memory, kernel: k, cpu: 0, asidId: 0x100000001n,
+    modules: { kbt1: dtlbInfo.mod, kpf1: dtlbIl2Info.mod, ktx2: dtlbInfo.mod, kdf2: dtlbIl2Info.mod },
+  });
+  for (let p = 0; p < PROCS; p++) {
+    coarse.adapter.bus.refiller.setBases(rBases[p], wBases[p]);
+    coarse.adapter.bus.refiller.clearTable();
+  }
+  const allInsts = Object.values(coarse.instances);
+  let churnRefills = 0, stale = 0, falsePfRestarts = 0;
+
+  // (a) 5 sequential processes with high-word-only u64 ASIDs (identical low 32 bits = 1)
+  for (let p = 0; p < PROCS; p++) {
+    curP = p;
+    coarse.switchAsid((BigInt(p + 1) << 32n) | 1n);
+    coarse.adapter.resetStats();
+    const res = coarse.dispatch(() => {
+      for (let i = 0; i < PROC_PAGES; i++) {
+        const pva = BASE + BigInt(i) * PAGE;
+        for (const inst of allInsts) assert.equal(inst.exports.kwfex_mem1_preflight_write_span(pva, 4096n), 0);
+      }
+      for (const i of [0, 31, 63]) {
+        const pva = BASE + BigInt(i) * PAGE;
+        for (const inst of allInsts) {
+          assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(pva, 4096, 0, 4300), 4096);
+          const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
+          if (u8[Number(off)] !== procTag(p)) stale++;
+        }
+      }
+      return coarse.getStats().refillCalls;
+    });
+    if (!res.ok || res.pfRestart !== 0n) falsePfRestarts++;
+    churnRefills += res.value;
+  }
+  assert.equal(churnRefills, PROCS * Math.ceil(PROC_PAGES / 32), "AH1 exact 10 refills across 5 procs");
+  assert.equal(stale, 0, "AH1 zero stale cross-process hits");
+
+  // (b) KBT1_FLAG_SKIP_INIT_READ write-only cold 300p preflight trace (0 read calls, 0 warm JS calls)
+  curP = 0;
+  coarse.switchAsid(0x900000001n);
+  coarse.adapter.resetStats();
+  woReadCalls = 0;
+  let woRefillCalls = 0, woWarmJs = 0;
+  const woRes = coarse.dispatch(() => {
+    for (let i = 0; i < WO_PAGES; i++) {
+      assert.equal(coarse.instances.kbt1.exports.kwfex_mem1_preflight_write_span(WO_BASE + BigInt(i) * PAGE, 4096n), 0);
+    }
+    const st = coarse.getStats();
+    woRefillCalls = st.refillCalls;
+    assert.equal(st.refillPages, WO_PAGES);
+    coarse.adapter.resetStats();
+    for (let i = 0; i < WO_PAGES; i++) {
+      assert.equal(coarse.instances.kbt1.exports.kwfex_mem1_preflight_write_span(WO_BASE + BigInt(i) * PAGE, 4096n), 0);
+    }
+    const sw = coarse.getStats();
+    woWarmJs = sw.readSlices + sw.writeSlices + sw.preflightReads + sw.preflightWrites;
+    return 0;
+  });
+  if (!woRes.ok || woRes.pfRestart !== 0n) falsePfRestarts++;
+  assert.equal(woReadCalls, 0, "AH1 SKIP_INIT_READ 0 read faults");
+  assert.equal(woRefillCalls, Math.ceil(WO_PAGES / 32), "AH1 exact 10 refills for 300p WO");
+  assert.equal(woWarmJs, 0, "AH1 0 warm JS calls on 300p WO");
+  assert.equal(falsePfRestarts, 0, "AH1 0 false pfRestart");
+
+  const gRes = coarse.dispatch(() => coarse.instances.kbt1.exports.kwfex_mem1_preflight_write_span(WO_BASE + BigInt(WO_PAGES) * PAGE, 4096n));
+  assert.equal(gRes.ok, false); assert.equal(gRes.value, -1); assert.equal(gRes.pfRestart, KWFEX_ABI10_PF_RESTART);
+  const unbindAllOk = allInsts.every((inst) => inst.exports.kwfex_mem1_dtlb_query_span(WO_BASE, 4096, 1, 4300) === 0);
+  assert.equal(unbindAllOk, true);
+
+  stageAH.ah1_5proc_asid_and_wo300p = {
+    procs: PROCS, churnRefills, stale, woRefillCalls, woReadCalls, woWarmJs,
+    falsePfRestarts, guardPfRestart: Number(gRes.pfRestart), unbindAllOk,
+  };
+  stageAHChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -5197,6 +5343,7 @@ const report = {
   stageAEChecks,
   stageAFChecks,
   stageAGChecks,
+  stageAHChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -5232,6 +5379,7 @@ const report = {
   stageAE,
   stageAF,
   stageAG,
+  stageAH,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -5239,7 +5387,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
