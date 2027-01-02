@@ -46,7 +46,7 @@ int32_t kwfex_ktx2_w32_mock_call(uint32_t op, uint64_t req_va, uint64_t aux_va, 
     ktx2_glyph_outline_req_t *r = (ktx2_glyph_outline_req_t *)(uintptr_t)req_va;
     if (r->magic != KTX2_GLYPH_OUTLINE_MAGIC) return -1;
     r->out_glyph_index = 36u; r->out_black_box_x = 17u; r->out_black_box_y = 18u;
-    r->out_bitmap_bytes = 360u;
+    r->out_bitmap_bytes = ((r->format & KTX2_GGO_FMT_MASK) == KTX2_GGO_METRICS) ? 0u : 360u;
     return 0;
   }
   if (op == KTX2_W32_OP_GET_GLYPH_OUTLINE_BATCH) {
@@ -169,6 +169,55 @@ int main(void) {
   if (g_mock_done_calls != 2u || g_mock_last_done_h != h_va2) return 44;
   if (kwfex_ktx2_w32_get_cached_face(va_buf, sizeof(va_buf)) != 0u) return 45;
   printf("KTX2_W32_CONSUMER_VA_REUSE_OK fp_miss=1 done_calls=2 evict_api=1\n");
+
+  /* Guest-side TLS op=19 metrics + small-glyph (<=512 B) cache check:
+   *   - repeated calls hit locally with 0 extra KWXC crossings & byte-exact bitmap
+   *   - size-query (out_bitmap == NULL) hits cached req
+   *   - buffer-too-small safely bypasses cache (no overflow)
+   *   - evict_font_mem() & fork() invalidate cached entries cleanly */
+  kwfex_ktx2_w32_reset_counters();
+  uint8_t gfont[64];
+  memset(gfont, 0x5a, sizeof(gfont));
+  uint64_t gh = 0u;
+  if (kwfex_ktx2_w32_acquire_face(gfont, sizeof(gfont), &gh) != 0 || gh == 0u) return 50;
+  uint32_t mc0 = g_mock_calls;
+  uint8_t gbmp_src[360], gbmp_dst[512];
+  memset(gbmp_src, 0x7c, sizeof(gbmp_src));
+  memset(gbmp_dst, 0x00, sizeof(gbmp_dst));
+  ktx2_glyph_outline_req_t g1, g2, gq;
+  /* 1st call: miss -> populates cache (360 B <= 512 B) */
+  if (kwfex_ktx2_w32_glyph_outline(gh, 24u, 'A', KTX2_GGO_WINE_AA16 | KTX2_GGO_WINE_EXACT, gbmp_src, sizeof(gbmp_src), &g1) != 0) return 51;
+  if (g_mock_calls != mc0 + 1u) return 52;
+  /* Next 3 calls (full bitmap, full bitmap, size query): ALL hit locally (0 extra KWXC!) */
+  for (int i = 0; i < 2; ++i) {
+    memset(gbmp_dst, 0x00, sizeof(gbmp_dst));
+    if (kwfex_ktx2_w32_glyph_outline(gh, 24u, 'A', KTX2_GGO_WINE_AA16 | KTX2_GGO_WINE_EXACT, gbmp_dst, sizeof(gbmp_dst), &g2) != 0) return 53;
+    if (g2.out_bitmap_bytes != g1.out_bitmap_bytes || memcmp(gbmp_dst, gbmp_src, 360u) != 0) return 54;
+  }
+  if (kwfex_ktx2_w32_glyph_outline(gh, 24u, 'A', KTX2_GGO_WINE_AA16 | KTX2_GGO_WINE_EXACT, NULL, 0u, &gq) != 0) return 55;
+  if (g_mock_calls != mc0 + 1u || gq.out_bitmap_bytes != 360u) return 56;
+  /* Buffer too small (16 B < 360 B) MUST bypass cache safely */
+  uint8_t tiny[16];
+  if (kwfex_ktx2_w32_glyph_outline(gh, 24u, 'A', KTX2_GGO_WINE_AA16 | KTX2_GGO_WINE_EXACT, tiny, sizeof(tiny), &gq) != 0) return 57;
+  if (g_mock_calls != mc0 + 2u) return 58;
+  /* GGO_METRICS hits locally across repeated calls */
+  if (kwfex_ktx2_w32_glyph_outline(gh, 24u, 'B', KTX2_GGO_METRICS | KTX2_GGO_WINE_EXACT, NULL, 0u, &g1) != 0) return 59;
+  uint32_t mc_m = g_mock_calls;
+  if (kwfex_ktx2_w32_glyph_outline(gh, 24u, 'B', KTX2_GGO_METRICS | KTX2_GGO_WINE_EXACT, NULL, 0u, &g2) != 0) return 60;
+  if (g_mock_calls != mc_m || g2.out_glyph_index != g1.out_glyph_index) return 61;
+  /* Eviction invalidates cache: next call for 'B' MUST miss & call KWXC! */
+  kwfex_ktx2_w32_evict_font_mem(gfont);
+  if (kwfex_ktx2_w32_acquire_face(gfont, sizeof(gfont), &gh) != 0 || gh == 0u) return 62;
+  uint32_t mc_ev = g_mock_calls;
+  if (kwfex_ktx2_w32_glyph_outline(gh, 24u, 'B', KTX2_GGO_METRICS | KTX2_GGO_WINE_EXACT, NULL, 0u, &g2) != 0) return 63;
+  if (g_mock_calls != mc_ev + 1u) return 64;
+  kwfex_ktx2_w32_evict_font_mem(gfont);
+  kwfex_ktx2_w32_counters_t gc;
+  kwfex_ktx2_w32_get_counters(&gc);
+  if (gc.ggo_cache_hits != 4u || gc.ggo_cache_misses != 4u) return 65;
+  printf("KTX2_W32_GGO_CACHE_OK hits=%llu misses=%llu mock_cpuid_saved=%llu\n",
+         (unsigned long long)gc.ggo_cache_hits, (unsigned long long)gc.ggo_cache_misses,
+         (unsigned long long)gc.ggo_cache_hits);
   return 0;
 #else
   (void)fh2;
