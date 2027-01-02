@@ -54,25 +54,32 @@ static int extract_view(PHYSDEV dev, kwfex_kdf2_dib_view_v1 *out) {
   return 1;
 }
 
+static int maybe_sync_flush(int32_t rc) {
+  if (rc == 0 && kwfex_kdf2_w32_is_default_submit()) {
+    return (int)kwfex_kdf2_w32_flush();
+  }
+  return (int)rc;
+}
+
 int kwfex_kdf2_w32_hook_lineto(PHYSDEV dev, INT x, INT y) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
   kwfex_kdf2_dib_view_v1 v;
-  if (!extract_view(dev, &v)) return 1;
-  return (int)kwfex_kdf2_glue_lineto(&v, (int32_t)x, (int32_t)y);
+  if (!extract_view(dev, &v)) { kwfex_kdf2_w32_note_bypass(); return 1; }
+  return maybe_sync_flush(kwfex_kdf2_glue_lineto(&v, (int32_t)x, (int32_t)y));
 }
 
 int kwfex_kdf2_w32_hook_rectangle(PHYSDEV dev, INT left, INT top, INT right, INT bottom) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
   kwfex_kdf2_dib_view_v1 v;
-  if (!extract_view(dev, &v)) return 1;
-  return (int)kwfex_kdf2_glue_rectangle(&v, (int32_t)left, (int32_t)top, (int32_t)right, (int32_t)bottom);
+  if (!extract_view(dev, &v)) { kwfex_kdf2_w32_note_bypass(); return 1; }
+  return maybe_sync_flush(kwfex_kdf2_glue_rectangle(&v, (int32_t)left, (int32_t)top, (int32_t)right, (int32_t)bottom));
 }
 
 int kwfex_kdf2_w32_hook_ellipse(PHYSDEV dev, INT left, INT top, INT right, INT bottom) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
   kwfex_kdf2_dib_view_v1 v;
-  if (!extract_view(dev, &v)) return 1;
-  return (int)kwfex_kdf2_glue_ellipse(&v, (int32_t)left, (int32_t)top, (int32_t)right, (int32_t)bottom);
+  if (!extract_view(dev, &v)) { kwfex_kdf2_w32_note_bypass(); return 1; }
+  return maybe_sync_flush(kwfex_kdf2_glue_ellipse(&v, (int32_t)left, (int32_t)top, (int32_t)right, (int32_t)bottom));
 }
 
 int kwfex_kdf2_w32_hook_roundrect(
@@ -80,18 +87,18 @@ int kwfex_kdf2_w32_hook_roundrect(
     INT ellipse_width, INT ellipse_height) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
   kwfex_kdf2_dib_view_v1 v;
-  if (!extract_view(dev, &v)) return 1;
-  return (int)kwfex_kdf2_glue_roundrect(
+  if (!extract_view(dev, &v)) { kwfex_kdf2_w32_note_bypass(); return 1; }
+  return maybe_sync_flush(kwfex_kdf2_glue_roundrect(
       &v, (int32_t)left, (int32_t)top, (int32_t)right, (int32_t)bottom,
-      (int32_t)ellipse_width, (int32_t)ellipse_height);
+      (int32_t)ellipse_width, (int32_t)ellipse_height));
 }
 
 int kwfex_kdf2_w32_hook_polypolygon(
     PHYSDEV dev, const POINT *pt, const INT *counts, UINT polygons) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
-  if (!pt || !counts || polygons != 1u || counts[0] < 3) return 1;
+  if (!pt || !counts || polygons != 1u || counts[0] < 3) { kwfex_kdf2_w32_note_bypass(); return 1; }
   kwfex_kdf2_dib_view_v1 v;
-  if (!extract_view(dev, &v)) return 1;
+  if (!extract_view(dev, &v)) { kwfex_kdf2_w32_note_bypass(); return 1; }
   DC *dc = get_physdev_dc(dev);
   int32_t frc = kwfex_kdf2_w32_flush();
   if (frc < 0) return (int)frc;
@@ -105,11 +112,11 @@ int kwfex_kdf2_w32_hook_gradientfill(
     PHYSDEV dev, TRIVERTEX *vert_array, ULONG nvert,
     void *grad_array, ULONG ngrad, ULONG mode) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
-  if (!vert_array || !grad_array) return 1;
-  if (mode != GRADIENT_FILL_RECT_H && mode != GRADIENT_FILL_RECT_V) return 1;
-  if (nvert < 2u || nvert > 16u || ngrad == 0u || ngrad > 8u) return 1;
+  if (!vert_array || !grad_array) { kwfex_kdf2_w32_note_bypass(); return 1; }
+  if (mode != GRADIENT_FILL_RECT_H && mode != GRADIENT_FILL_RECT_V) { kwfex_kdf2_w32_note_bypass(); return 1; }
+  if (nvert < 2u || nvert > 16u || ngrad == 0u || ngrad > 8u) { kwfex_kdf2_w32_note_bypass(); return 1; }
   kwfex_kdf2_dib_view_v1 v;
-  if (!extract_view(dev, &v)) return 1;
+  if (!extract_view(dev, &v)) { kwfex_kdf2_w32_note_bypass(); return 1; }
   uint8_t aux[16u * 16u + 8u * 8u];
   uint32_t vbytes = (uint32_t)nvert * 16u;
   uint32_t gbytes = (uint32_t)ngrad * 8u;

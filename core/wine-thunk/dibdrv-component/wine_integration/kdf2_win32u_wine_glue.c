@@ -27,21 +27,21 @@ static int view_is_fast_32bpp(const kwfex_kdf2_dib_view_v1 *v) {
 
 int32_t kwfex_kdf2_glue_lineto(const kwfex_kdf2_dib_view_v1 *v, int32_t x1, int32_t y1) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
-  if (!view_is_fast_32bpp(v)) return 1;
+  if (!view_is_fast_32bpp(v)) { kwfex_kdf2_w32_note_bypass(); return 1; }
   return kwfex_kdf2_w32_queue_lineto(
       v->dst_va, v->dst_w, v->dst_h, v->dst_stride, v->cur_x, v->cur_y, x1, y1, v->pen_colorref);
 }
 
 int32_t kwfex_kdf2_glue_rectangle(const kwfex_kdf2_dib_view_v1 *v, int32_t l, int32_t t, int32_t r, int32_t b) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
-  if (!view_is_fast_32bpp(v) || l >= r || t >= b) return 1;
+  if (!view_is_fast_32bpp(v) || l >= r || t >= b) { kwfex_kdf2_w32_note_bypass(); return 1; }
   return kwfex_kdf2_w32_queue_rectangle(
       v->dst_va, v->dst_w, v->dst_h, v->dst_stride, l, t, r, b, v->pen_colorref, v->brush_colorref);
 }
 
 int32_t kwfex_kdf2_glue_ellipse(const kwfex_kdf2_dib_view_v1 *v, int32_t l, int32_t t, int32_t r, int32_t b) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
-  if (!view_is_fast_32bpp(v) || l >= r || t >= b) return 1;
+  if (!view_is_fast_32bpp(v) || l >= r || t >= b) { kwfex_kdf2_w32_note_bypass(); return 1; }
   return kwfex_kdf2_w32_queue_ellipse(
       v->dst_va, v->dst_w, v->dst_h, v->dst_stride, l, t, r, b, v->pen_colorref, v->brush_colorref);
 }
@@ -49,7 +49,7 @@ int32_t kwfex_kdf2_glue_ellipse(const kwfex_kdf2_dib_view_v1 *v, int32_t l, int3
 int32_t kwfex_kdf2_glue_roundrect(
     const kwfex_kdf2_dib_view_v1 *v, int32_t l, int32_t t, int32_t r, int32_t b, int32_t ew, int32_t eh) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
-  if (!view_is_fast_32bpp(v) || l >= r || t >= b) return 1;
+  if (!view_is_fast_32bpp(v) || l >= r || t >= b) { kwfex_kdf2_w32_note_bypass(); return 1; }
   return kwfex_kdf2_w32_queue_roundrect(
       v->dst_va, v->dst_w, v->dst_h, v->dst_stride, l, t, r, b, ew, eh, v->pen_colorref, v->brush_colorref);
 }
@@ -57,7 +57,7 @@ int32_t kwfex_kdf2_glue_roundrect(
 int32_t kwfex_kdf2_glue_polygon(
     const kwfex_kdf2_dib_view_v1 *v, uint64_t pts_va, uint32_t count, uint32_t fill_mode) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
-  if (!view_is_fast_32bpp(v)) return 1;
+  if (!view_is_fast_32bpp(v)) { kwfex_kdf2_w32_note_bypass(); return 1; }
   return kwfex_kdf2_w32_queue_polygon(
       v->dst_va, v->dst_w, v->dst_h, v->dst_stride, pts_va, count, fill_mode, v->pen_colorref, v->brush_colorref);
 }
@@ -65,7 +65,7 @@ int32_t kwfex_kdf2_glue_polygon(
 int32_t kwfex_kdf2_glue_gradient_rect(
     const kwfex_kdf2_dib_view_v1 *v, uint64_t aux_va, uint32_t aux_bytes, uint32_t nvert, uint32_t ngrad, uint32_t mode) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
-  if (!view_is_fast_32bpp(v)) return 1;
+  if (!view_is_fast_32bpp(v)) { kwfex_kdf2_w32_note_bypass(); return 1; }
   return kwfex_kdf2_w32_queue_gradient_rect(
       v->dst_va, v->dst_w, v->dst_h, v->dst_stride, aux_va, aux_bytes, nvert, ngrad, mode);
 }

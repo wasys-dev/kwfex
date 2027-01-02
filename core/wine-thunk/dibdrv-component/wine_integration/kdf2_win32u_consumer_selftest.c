@@ -60,8 +60,9 @@ int main(void) {
    *    even when kwfex_kdf2_w32_init() was never called! */
   assert(setenv("KWFEX_KDF2_WIN32U", "1", 1) == 0);
   assert(kwfex_kdf2_w32_is_ready() == 1);
+  assert(kwfex_kdf2_w32_is_default_submit() == 1);
   assert(unsetenv("KWFEX_KDF2_WIN32U") == 0);
-  printf("KDF2_W32_AUTO_INIT_OK ready=1\n");
+  printf("KDF2_W32_AUTO_INIT_OK ready=1 default_submit=1\n");
 
   /* 1. Default-OFF zero-cost bypass (never calls submit_fn, never queues). */
   kwfex_kdf2_w32_init(mock_submit, &m);

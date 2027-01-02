@@ -81,6 +81,9 @@ void kwfex_kdf2_w32_dump_stats(void) {
 
 static void kdf2_w32_log_stats_atexit(void) {
   if (g_kdf2_w32_stats_dumped) return;
+  if (g_kdf2_w32_enabled && g_tls_count > 0u) {
+    (void)kwfex_kdf2_w32_flush();
+  }
   const char *log_env = getenv("KWFEX_KDF2_LOG_STATS");
   if (log_env && log_env[0] == '1' && log_env[1] == '\0') {
     g_kdf2_w32_stats_dumped = 1;
@@ -130,11 +133,24 @@ static int32_t default_c2_envelope_submit(
     uint32_t kwxc_op, const void *batch_hdr, const void *cmds, uint32_t cmd_count, void *user_ctx) {
   (void)user_ctx;
 #if defined(KWFEX_COARSE_USE_C2_ENVELOPE) && defined(__x86_64__)
+  if (cmd_count == 0u || cmd_count > KWFEX_KDF2_W32_BATCH_CAP) return 1;
+  /* Exact live KWXC op=15 wire contract matching coarse_abi10_host.mjs:
+   *   req_va  = contiguous [hdr(64 B), cmds[cmd_count](128 B each)]
+   *   aux_va  = 32-byte kwfex_kdf2_result_v1 OUT buffer (NOT cmds!)
+   *   aux_len = cmd_count (1..32, NOT byte length!) */
+  static _Thread_local struct {
+    kwfex_kdf2_batch_hdr_v1 hdr;
+    kwfex_kdf2_cmd_v1       cmds[KWFEX_KDF2_W32_BATCH_CAP];
+  } tls_pkg;
+  kwfex_kdf2_result_v1 res;
+  memset(&res, 0, sizeof(res));
+  memcpy(&tls_pkg.hdr, batch_hdr, sizeof(tls_pkg.hdr));
+  memcpy(tls_pkg.cmds, cmds, (size_t)cmd_count * sizeof(tls_pkg.cmds[0]));
   return kwfex_kdf2_c2_cpuid_submit(
       kwxc_op,
-      (uint64_t)(uintptr_t)batch_hdr,
-      (uint64_t)(uintptr_t)cmds,
-      cmd_count * (uint32_t)sizeof(kwfex_kdf2_cmd_v1));
+      (uint64_t)(uintptr_t)&tls_pkg,
+      (uint64_t)(uintptr_t)&res,
+      cmd_count);
 #else
   (void)kwxc_op; (void)batch_hdr; (void)cmds; (void)cmd_count;
   return 1;
@@ -164,6 +180,15 @@ int kwfex_kdf2_w32_is_enabled(void) {
 int kwfex_kdf2_w32_is_ready(void) {
   ensure_env_init();
   return (g_kdf2_w32_enabled && g_submit_fn != NULL) ? 1 : 0;
+}
+
+int kwfex_kdf2_w32_is_default_submit(void) {
+  ensure_env_init();
+  return (g_submit_fn == default_c2_envelope_submit) ? 1 : 0;
+}
+
+void kwfex_kdf2_w32_note_bypass(void) {
+  g_stats.bypassed++;
 }
 
 void kwfex_kdf2_w32_reset_stats(void) {
@@ -258,6 +283,7 @@ static int32_t queue_cmd(
     uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
     const kwfex_kdf2_cmd_v1 *cmd) {
   if (__builtin_expect(!g_kdf2_w32_enabled || !g_submit_fn, 1)) {
+    g_stats.bypassed++;
     return 1;
   }
   check_fork_pid();

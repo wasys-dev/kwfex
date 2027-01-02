@@ -230,9 +230,9 @@ int main(void) {
     pdev = saved_pdev;
   }
   kwfex_kdf2_w32_get_stats(&st);
-  assert(ctx.env_calls == env_calls_before && st.fallbacks == 0u && st.faults == 0u);
+  assert(ctx.env_calls == env_calls_before && st.bypassed == 36u && st.fallbacks == 0u && st.faults == 0u);
   assert(memcmp(fb, fb_snap, sizeof(fb)) == 0);
-  printf("KDF2_%s_OPTIN_SAFETY_OK getimage_flush=1 bypass_cases=6 hooks=6 env_calls_delta=0 bytes_mutated=0\n",
+  printf("KDF2_%s_OPTIN_SAFETY_OK getimage_flush=1 bypass_cases=6 hooks=6 bypassed=36 env_calls_delta=0 bytes_mutated=0\n",
          KDF2_E2E_FLAVOR);
   return 0;
 }

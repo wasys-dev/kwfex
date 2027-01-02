@@ -48,6 +48,8 @@ void kwfex_kdf2_w32_init(kwfex_kdf2_submit_fn submit_fn, void *user_ctx);
 void kwfex_kdf2_w32_set_enabled(int enabled);
 int  kwfex_kdf2_w32_is_enabled(void);
 int  kwfex_kdf2_w32_is_ready(void);
+int  kwfex_kdf2_w32_is_default_submit(void);
+void kwfex_kdf2_w32_note_bypass(void);
 void kwfex_kdf2_w32_reset_stats(void);
 void kwfex_kdf2_w32_get_stats(kwfex_kdf2_consumer_stats_v1 *out);
 void kwfex_kdf2_w32_dump_stats(void);
