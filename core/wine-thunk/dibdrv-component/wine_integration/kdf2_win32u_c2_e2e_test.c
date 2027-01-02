@@ -45,7 +45,6 @@ void *GDI_GetObjPtr(HGDIOBJ handle, DWORD type) {
   return NULL;
 }
 void GDI_ReleaseObj(HGDIOBJ handle) { (void)handle; }
-void lp_to_dp(DC *dc, POINT *points, INT count) { (void)dc; (void)points; (void)count; }
 
 DWORD WINAPI NtGdiGetRegionData(HRGN hrgn, DWORD count, RGNDATA *data) {
   uintptr_t h = (uintptr_t)hrgn;
@@ -602,7 +601,9 @@ int main(void) {
          g_bidir_order[3] == 4u && g_bidir_order[4] == 5u && g_bidir_order[5] == 6u);
   g_bidir_mode = 0;
   kwfex_kdf2_w32_set_pre_flush_fn(NULL);
-  /* ExtTextOut barrier filtering checks (count=0 noop, disjoint ETO_OPAQUE/CLIPPED skip, overlap/GM_ADVANCED flush). */
+  /* ExtTextOut barrier filtering checks (rect is already device coords from
+   * NtGdiExtTextOutW: count=0 noop, disjoint ETO_OPAQUE/CLIPPED skip even in
+   * GM_ADVANCED, overlap + unclipped text with count>0 flush). */
   kwfex_kdf2_w32_reset_stats();
   pdev.pen_brush.colorref = 0x0011aa22u; pdev.brush.colorref = 0x0033bb44u;
   assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 22, 20, 4, 4) == 0);
@@ -610,18 +611,18 @@ int main(void) {
   RECT rc_ovlp = { 12, 12, 28, 24 };
   assert(kwfex_kdf2_w32_hook_barrier_exttextout(&pdev.dev, 0u, NULL, 0u) == 0);
   assert(kwfex_kdf2_w32_hook_barrier_exttextout(&pdev.dev, ETO_OPAQUE, &rc_disj, 0u) == 0);
+  attr.graphics_mode = GM_ADVANCED;
   assert(kwfex_kdf2_w32_hook_barrier_exttextout(&pdev.dev, ETO_CLIPPED, &rc_disj, 4u) == 0);
+  attr.graphics_mode = GM_COMPATIBLE;
   assert(kwfex_kdf2_w32_pending_count() == 1u);
   assert(kwfex_kdf2_w32_hook_barrier_exttextout(&pdev.dev, ETO_OPAQUE, &rc_ovlp, 0u) == 0);
   assert(kwfex_kdf2_w32_pending_count() == 0u);
   assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 22, 20, 4, 4) == 0);
-  attr.graphics_mode = GM_ADVANCED;
-  assert(kwfex_kdf2_w32_hook_barrier_exttextout(&pdev.dev, ETO_CLIPPED, &rc_disj, 4u) == 0);
-  attr.graphics_mode = GM_COMPATIBLE;
+  assert(kwfex_kdf2_w32_hook_barrier_exttextout(&pdev.dev, 0u, &rc_disj, 4u) == 0);
   assert(kwfex_kdf2_w32_pending_count() == 0u);
   kwfex_kdf2_w32_get_stats(&st);
   assert(st.barrier_skipped_box == 2u && st.barrier_flushes == 2u && st.fallbacks == 0u && st.faults == 0u);
-  printf("KDF2_%s_BIDIR_KBT1_INTERLEAVE_OK ops=6 order=1,2,3,4,5,6 kbt1_flushes=3 eto_skip_box=2 eto_fl=2\n",
+  printf("KDF2_%s_BIDIR_KBT1_INTERLEAVE_OK ops=6 order=1,2,3,4,5,6 kbt1_flushes=3 eto_skip_box=2 eto_fl=2 devcoords=1\n",
          KDF2_E2E_FLAVOR);
   return 0;
 }
