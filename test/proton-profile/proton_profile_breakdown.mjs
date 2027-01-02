@@ -520,6 +520,10 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
   const fmtDtlbLog = (d) => (!d ? "n/a" : d.dtlbInWasm ? "in-wasm" : `${d.dtlbHitRatePct ?? "n/a"}%`);
   console.log(`\n=== [GE-Proton11-20] ${wKey} ===`);
   console.log(`baseline(${baselineArm}): steady_ms=${bBuckets.steady_workload_ms}${fmtTrials(bEntry.trial_summary)} sha=${bEntry.guest_result.final_fb_sha256}`);
+  if (ctrlSummary) {
+    const ctb = ctrlSummary.buckets;
+    console.log(`control(${controlArm}): steady_ms=${ctb.steady_workload_ms}${fmtTrials(ctrlSummary.trial_summary)} delta_ms=${ctrlSummary.delta_vs_stock_ms} spd=${ctrlSummary.whole_app_speedup}x parity=${ctrlSummary.parity_note}`);
+  }
   if (candSummary) {
     const cb = candSummary.buckets;
     console.log(`vtable_m1(${candidateArm}): steady_ms=${cb.steady_workload_ms}${fmtTrials(candSummary.trial_summary)} calls=${cb.thunk_calls} spd=${wholeAppSpeedup}x parity=${parityOk}`);

@@ -13,7 +13,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,24 +8041,702 @@
+@@ -8036,24 +8041,764 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -532,51 +532,113 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +static void kwfex_ab_solid_line_32(const dib_info *dib, const POINT *start, const struct line_params *params, DWORD and, DWORD xor)
 +{
 +    if (!kwfex_vt_busy && and == 0 && dib && start && params &&
-+        dib->bits.ptr && dib->bit_count == 32 && dib->stride > 0 && params->length > 0 &&
-+        params->length <= (unsigned int)dib->width + (unsigned int)dib->height &&
++        dib->bits.ptr && dib->bit_count == 32 && dib->stride > 0 && (int)params->length > 0 &&
 +        kwfex_vt_get_fn())
 +    {
 +        int abm = __atomic_load_n(&kwfex_ab_mode, __ATOMIC_ACQUIRE);
 +        if (abm >= 1 && kwfex_ab_enq_fn)
 +        {
-+            int rx = 0, ry = 0, rw = 0, rh = 0;
-+            int axis_ok = 0;
-+            int no_minor = (params->length == 1) ||
-+                           (params->err_start + params->bias <= 0 && params->err_add_2 <= 0);
-+            if (params->x_major && (params->y_inc == 0 || no_minor) &&
-+                (params->x_inc == 1 || params->x_inc == -1))
++            int len = (int)params->length;
++            int no_step = (len == 1) ||
++                          ((int64_t)params->err_start + (int64_t)params->bias <= 0 &&
++                           params->err_add_2 <= 0);
++            RECT lrcs[64];
++            uint32_t nruns = 0;
++            int ok = 0;
++            if (params->x_major && (params->x_inc == 1 || params->x_inc == -1) &&
++                (params->y_inc == 0 || no_step))
 +            {
-+                rw = (int)params->length;
-+                rh = 1;
-+                rx = (params->x_inc > 0) ? start->x : (start->x - rw + 1);
-+                ry = start->y;
-+                axis_ok = 1;
++                int x0 = (params->x_inc == 1) ? start->x : (start->x - len + 1);
++                lrcs[0].left = x0; lrcs[0].right = x0 + len;
++                lrcs[0].top = start->y; lrcs[0].bottom = start->y + 1;
++                ok = (lrcs[0].left >= 0 && lrcs[0].top >= 0 &&
++                      lrcs[0].right <= dib->width && lrcs[0].bottom <= dib->height);
++                nruns = ok ? 1u : 0u;
 +            }
-+            else if (!params->x_major && (params->x_inc == 0 || no_minor) &&
-+                     (params->y_inc == 1 || params->y_inc == -1))
++            else if (!params->x_major && (params->y_inc == 1 || params->y_inc == -1) &&
++                     (params->x_inc == 0 || no_step))
 +            {
-+                rw = 1;
-+                rh = (int)params->length;
-+                rx = start->x;
-+                ry = (params->y_inc > 0) ? start->y : (start->y - rh + 1);
-+                axis_ok = 1;
++                int y0 = (params->y_inc == 1) ? start->y : (start->y - len + 1);
++                lrcs[0].left = start->x; lrcs[0].right = start->x + 1;
++                lrcs[0].top = y0; lrcs[0].bottom = y0 + len;
++                ok = (lrcs[0].left >= 0 && lrcs[0].top >= 0 &&
++                      lrcs[0].right <= dib->width && lrcs[0].bottom <= dib->height);
++                nruns = ok ? 1u : 0u;
 +            }
-+            if (axis_ok && rx >= 0 && ry >= 0 &&
-+                rx + rw <= dib->width && ry + rh <= dib->height)
++            else if (len <= 1024 &&
++                     params->x_inc >= -1 && params->x_inc <= 1 &&
++                     params->y_inc >= -1 && params->y_inc <= 1 &&
++                     (params->x_major ? params->x_inc != 0 : params->y_inc != 0))
 +            {
-+                RECT rc;
++                /* Exact GE-Proton11-20 1d4d61c6 solid_line_32 Bresenham run-merger -> 1px SOLID_RECTs. */
++                int x = start->x, y = start->y;
++                int r0 = x, r1 = x, rfixed = y;
++                int64_t err = params->err_start;
++                int i;
++                ok = 1;
++                for (i = 0; i < len; ++i)
++                {
++                    if (x < 0 || y < 0 || x >= dib->width || y >= dib->height) { ok = 0; break; }
++                    if (params->x_major)
++                    {
++                        if (i == 0) { r0 = r1 = x; rfixed = y; }
++                        else if (y == rfixed) { if (x < r0) r0 = x; if (x > r1) r1 = x; }
++                        else
++                        {
++                            if (nruns >= 64u) { ok = 0; break; }
++                            lrcs[nruns].left = r0; lrcs[nruns].right = r1 + 1;
++                            lrcs[nruns].top = rfixed; lrcs[nruns].bottom = rfixed + 1;
++                            nruns++;
++                            r0 = r1 = x; rfixed = y;
++                        }
++                        if (err + (int64_t)params->bias > 0) { y += params->y_inc; err += params->err_add_1; }
++                        else { err += params->err_add_2; }
++                        x += params->x_inc;
++                    }
++                    else
++                    {
++                        if (i == 0) { r0 = r1 = y; rfixed = x; }
++                        else if (x == rfixed) { if (y < r0) r0 = y; if (y > r1) r1 = y; }
++                        else
++                        {
++                            if (nruns >= 64u) { ok = 0; break; }
++                            lrcs[nruns].left = rfixed; lrcs[nruns].right = rfixed + 1;
++                            lrcs[nruns].top = r0; lrcs[nruns].bottom = r1 + 1;
++                            nruns++;
++                            r0 = r1 = y; rfixed = x;
++                        }
++                        if (err + (int64_t)params->bias > 0) { x += params->x_inc; err += params->err_add_1; }
++                        else { err += params->err_add_2; }
++                        y += params->y_inc;
++                    }
++                }
++                if (ok)
++                {
++                    if (nruns >= 64u) ok = 0;
++                    else if (params->x_major)
++                    {
++                        lrcs[nruns].left = r0; lrcs[nruns].right = r1 + 1;
++                        lrcs[nruns].top = rfixed; lrcs[nruns].bottom = rfixed + 1;
++                        nruns++;
++                    }
++                    else
++                    {
++                        lrcs[nruns].left = rfixed; lrcs[nruns].right = rfixed + 1;
++                        lrcs[nruns].top = r0; lrcs[nruns].bottom = r1 + 1;
++                        nruns++;
++                    }
++                }
++            }
++            if (ok && nruns > 0u)
++            {
 +                kwfex_vt_prim_req_v1 req;
-+                rc.left = rx;
-+                rc.top = ry;
-+                rc.right = rx + rw;
-+                rc.bottom = ry + rh;
 +                memset(&req, 0, sizeof(req));
 +                req.magic = 0x4b504631u;
 +                req.version = 1u;
 +                req.op = 1u; /* KWFEX_DIB_OP_SOLID_RECTS */
 +                req.fmt_id = 0u;
-+                req.num_rects = 1u;
-+                req.rects_va = (uint64_t)(uintptr_t)&rc;
++                req.num_rects = nruns;
++                req.rects_va = (uint64_t)(uintptr_t)lrcs;
 +                req.and_mask = 0u;
 +                req.xor_mask = (uint32_t)xor;
 +                kwfex_vt_fill_surface(&req.dst, dib);

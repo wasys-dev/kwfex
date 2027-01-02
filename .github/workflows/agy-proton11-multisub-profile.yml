@@ -298,10 +298,10 @@ jobs:
       LLVM_ARTIFACT_ID: '18461613835'
       LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-b2e0998dfaa564c9858b1e1d447c698357579ed2
       LLVM_DIGEST: sha256:3a023b40783165a7d1f927912acca52d5d43318816571aabfdb06421d0adb51a
-      COARSE_RUN_ID: '53289488822'
-      COARSE_ARTIFACT_ID: '18462831277'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-eca77dd6e8261453e2281adf0033645db1765cd4
-      COARSE_DIGEST: sha256:ced4d3fe996d7b21cbd9b809c138920910b8d5a8c87304d7203d7f66f94b4b63
+      COARSE_RUN_ID: '53290965962'
+      COARSE_ARTIFACT_ID: '18463570254'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-40a4ce7c36f095ea20728df4d18a65243c1e7bd0
+      COARSE_DIGEST: sha256:08e80a5e2e1b89e126c1f91dce68dff4575f64fbb327bd87859451052897aee6
       TP_PE_RUN_ID: '53278842769'
       TP_PE_ARTIFACT_ID: '18458290997'
       TP_PE_ARTIFACT_NAME: third-party-pe-d1aa3704daed2e4b20a28325d18c5df46f047ec5
@@ -590,7 +590,7 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 run 53289488822 / artifact 18462831277, KBT1_MAX_CMDS=1024u + kbt1_mem1_get_op_stats + DTLB v2)
+          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 run 53290965962 / artifact 18463570254, Stage Z w-before-r preflight + KBT1_MAX_CMDS=1024u + op_stats)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_transparent_autobatch_ddb \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -616,7 +616,7 @@ jobs:
             --autobatch-mode ddb \
             --trials 3
 
-          # Arm 5: proton_coarse_pipeline (pinned #122 18462831277 + #127 KTX2 18462801038 + #128 KDF2 18462191870 + all 5 live probes)
+          # Arm 5: proton_coarse_pipeline (pinned #122 18463570254 + #127 KTX2 18462801038 + #128 KDF2 18462191870 + all 5 live probes)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_coarse_pipeline \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -687,10 +687,10 @@ jobs:
       PROTON_DATA_ARTIFACT_ID: '18294957493'
       PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
       PROTON_DATA_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
-      COARSE_RUN_ID: '53289488822'
-      COARSE_ARTIFACT_ID: '18462831277'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-eca77dd6e8261453e2281adf0033645db1765cd4
-      COARSE_DIGEST: sha256:ced4d3fe996d7b21cbd9b809c138920910b8d5a8c87304d7203d7f66f94b4b63
+      COARSE_RUN_ID: '53290965962'
+      COARSE_ARTIFACT_ID: '18463570254'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-40a4ce7c36f095ea20728df4d18a65243c1e7bd0
+      COARSE_DIGEST: sha256:08e80a5e2e1b89e126c1f91dce68dff4575f64fbb327bd87859451052897aee6
       TP_PE_RUN_ID: '53278842769'
       TP_PE_ARTIFACT_ID: '18458290997'
       TP_PE_ARTIFACT_NAME: third-party-pe-d1aa3704daed2e4b20a28325d18c5df46f047ec5
