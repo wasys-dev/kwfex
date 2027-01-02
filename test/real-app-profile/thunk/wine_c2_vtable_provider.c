@@ -211,6 +211,7 @@ static uint64_t g_ab_dibsection_skipped = 0;
 static uint64_t g_ab_tb_queued = 0;
 static uint64_t g_ab_sb_queued = 0;
 static uint64_t g_ab_gl_queued = 0;
+static uint64_t g_ab_gl_fallback = 0;
 static uint64_t g_ab_exec_errors = 0;
 static int g_ab_used = 0;
 
@@ -219,7 +220,7 @@ static void __attribute__((destructor)) kwfex_ab_dump_counters(void) {
         fprintf(stderr,
                 "Z2_AUTOBATCH_GUEST_COUNTERS queued=%llu batches=%llu flushed=%llu "
                 "dst_sw=%llu hazard=%llu overflow=%llu barrier=%llu scroll=%llu "
-                "ineligible=%llu dibsection_skipped=%llu tb_queued=%llu sb_queued=%llu gl_queued=%llu errors=%llu\n",
+                "ineligible=%llu dibsection_skipped=%llu tb_queued=%llu sb_queued=%llu gl_queued=%llu gl_fallback=%llu errors=%llu\n",
                 (unsigned long long)g_ab_queued_cmds,
                 (unsigned long long)g_ab_flushed_batches,
                 (unsigned long long)g_ab_flushed_cmds,
@@ -233,6 +234,7 @@ static void __attribute__((destructor)) kwfex_ab_dump_counters(void) {
                 (unsigned long long)g_ab_tb_queued,
                 (unsigned long long)g_ab_sb_queued,
                 (unsigned long long)g_ab_gl_queued,
+                (unsigned long long)g_ab_gl_fallback,
                 (unsigned long long)g_ab_exec_errors);
         fflush(stderr);
     }
@@ -720,6 +722,7 @@ int kwfex_wine_autobatch_glyph_lcd_v1(
         (uint64_t)(uint32_t)ox > (uint64_t)(uint32_t)glyph_stride / 4u ||
         (uint64_t)(uint32_t)w > (uint64_t)(uint32_t)glyph_stride / 4u - (uint64_t)(uint32_t)ox) {
         kwfex_wine_autobatch_flush_v1();
+        __atomic_add_fetch(&g_ab_gl_fallback, 1u, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_ab_ineligible_fb, 1u, __ATOMIC_RELAXED);
         return 1;
     }
@@ -727,6 +730,7 @@ int kwfex_wine_autobatch_glyph_lcd_v1(
     const uint64_t copy_bytes64 = row_bytes64 * (uint64_t)(uint32_t)h;
     if (copy_bytes64 == 0u || copy_bytes64 > KWFEX_AB_GLYPH_ARENA_BYTES) {
         kwfex_wine_autobatch_flush_v1();
+        __atomic_add_fetch(&g_ab_gl_fallback, 1u, __ATOMIC_RELAXED);
         __atomic_add_fetch(&g_ab_ineligible_fb, 1u, __ATOMIC_RELAXED);
         return 1;
     }

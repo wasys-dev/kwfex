@@ -96,6 +96,10 @@ jobs:
             -o out/real-app-pe/ddb_dibsection_probe.exe \
             test/real-app-profile/pe/ddb_dibsection_probe.c \
             -lmsimg32 -lgdi32 -luser32
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
+            -o out/real-app-pe/glyph_rect_probe.exe \
+            test/real-app-profile/pe/glyph_rect_probe.c \
+            -lgdi32 -luser32
           gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
             -I test/real-app-profile/thunk -I test/real-app-profile/coarse/abi10 -I test/real-app-profile/coarse/kbt1_sprite_batch \
             -o out/real-app-pe/libkwfex_wine_vtable_c2_provider.so \
