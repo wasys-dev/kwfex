@@ -199,7 +199,7 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" -I"${SCRIPT_DIR}/wine_i
 "$OUT/native/kdf2_win32u_consumer_selftest"
 
 echo "=== KDF2 REAL WINE 11.0 HEADER TYPECHECK ==="
-gcc "${NAT_FLAGS[@]}" -Wall -Wextra -Werror -I"${SCRIPT_DIR}/wine_integration" \
+gcc "${NAT_FLAGS[@]}" -Wall -Wextra -Wno-unused-parameter -Werror -I"${SCRIPT_DIR}/wine_integration" \
   -c "${SCRIPT_DIR}/wine_integration/kdf2_win32u_real_bridge.c" \
   -o "$OUT/native/obj/kdf2_win32u_real_bridge.o"
 echo "KDF2_WINE11_REAL_HEADER_TYPECHECK_OK"
