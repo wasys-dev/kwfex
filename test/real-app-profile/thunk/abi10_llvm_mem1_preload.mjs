@@ -225,7 +225,7 @@ function ensureInst(memory) {
           if (res.faultCode === -6) { stats.codeFlagBlocked++; stats.dtlbSlowFallbacks++; return -6; }
           if (!res.hit) {
             refilled = true;
-            const firstChunk = Math.min(nMax, PAGE_BYTES);
+            const firstChunk = Math.min(nMax, PAGE_BYTES - Number(dstVa & PAGE_MASK_BIG));
             const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, firstChunk) >>> 0;
             if (cst !== 0) {
               if (cst === 2) stats.codeFlagBlocked++;
@@ -248,7 +248,7 @@ function ensureInst(memory) {
                 break;
               }
             }
-            if (tailStopped) kernel.kwfex_gva_check_write_v1(cpu, dstVa, firstChunk);
+            if (tailStopped) kernel.kwfex_gva_check_write_v1(cpu, dstVa, 1);
             ensureGuestViews(memory.buffer);
             ctx.dv = cachedGuestDv;
             ctx.bufLen = cachedGuestBuf.byteLength;

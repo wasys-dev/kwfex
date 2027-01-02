@@ -295,7 +295,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
                 return -6;
               }
               if (!res.hit && active.isMem1) {
-                const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, Math.min(nMax, PAGE_BYTES)) >>> 0;
+                const firstChunk = Math.min(nMax, PAGE_BYTES - Number(dstVa & PAGE_MASK_BIG));
+                const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, firstChunk) >>> 0;
                 if (cst !== 0) {
                   sliceStats.misses++;
                   return cst === 2 ? -6 : cst === 5 ? -5 : -1;
@@ -310,8 +311,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
                     break;
                   }
                 }
-                // Clear sticky kernel fault flags left by speculative tail probe (#8704).
-                if (tailStopped) kernel.kwfex_gva_check_write_v1(cpu, dstVa, Math.min(nMax, PAGE_BYTES));
+                // Clear sticky kernel fault flags left by speculative tail probe (#8704, #8795).
+                if (tailStopped) kernel.kwfex_gva_check_write_v1(cpu, dstVa, 1);
                 res = resolveDirectSlice(ctx, dstVa, nMax, true);
               }
               if (res.faultCode === -6) {
