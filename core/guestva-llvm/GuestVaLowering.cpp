@@ -6434,6 +6434,390 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
   }
 }
 
+struct SubByteReadLoop {
+  Loop *L = nullptr;
+  BasicBlock *Header = nullptr;
+  BasicBlock *Preheader = nullptr;
+  BasicBlock *Exit = nullptr;
+  PHINode *CntPhi = nullptr;
+  Value *CntBack = nullptr;
+  Value *Bound = nullptr;
+  bool SignedBound = false;
+  PHINode *PosPhi = nullptr;
+  Value *PosInit = nullptr;
+  Value *PosBack = nullptr;
+  unsigned BitShift = 0; // 1 (4bpp), 2 (2bpp), or 3 (1bpp)
+  Value *DstBase = nullptr;
+  Value *SrcBase = nullptr;
+  unsigned DstElemBytes = 0;
+  Type *DstElemType = nullptr;
+  StoreInst *DstStore = nullptr;
+  LoadInst *SrcLoad = nullptr;
+  GetElementPtrInst *DstGep = nullptr;
+  GetElementPtrInst *SrcGep = nullptr;
+};
+
+static bool unwrapShiftedPos(Value *Idx, PHINode *PosPhi, unsigned &OutShift) {
+  Value *Cur = Idx;
+  while (auto *Cast = dyn_cast<CastInst>(Cur)) {
+    if (!isa<ZExtInst>(Cast) && !isa<SExtInst>(Cast)) return false;
+    Cur = Cast->getOperand(0);
+  }
+  auto *Shr = dyn_cast<BinaryOperator>(Cur);
+  if (!Shr || Shr->getOpcode() != Instruction::LShr ||
+      Shr->getOperand(0) != PosPhi)
+    return false;
+  auto *SC = dyn_cast<ConstantInt>(Shr->getOperand(1));
+  if (!SC || SC->getValue().getActiveBits() > 4) return false;
+  uint64_t K = SC->getZExtValue();
+  if (K != 1 && K != 2 && K != 3) return false;
+  OutShift = static_cast<unsigned>(K);
+  return true;
+}
+
+static bool matchSubByteReadLoop(Loop &L, const DataLayout &DL,
+                                 SubByteReadLoop &Out, std::string &Reason) {
+  if (!L.isInnermost() || L.getBlocks().size() != 1) {
+    Reason = "sb_not_single_block";
+    return false;
+  }
+  BasicBlock *Header = L.getHeader();
+  BasicBlock *Preheader = L.getLoopPreheader();
+  BasicBlock *Exit = L.getExitBlock();
+  if (!Header || !Preheader || !Exit || L.getLoopLatch() != Header ||
+      Exit->getSinglePredecessor() != Header || !Exit->phis().empty()) {
+    Reason = "sb_bad_cfg";
+    return false;
+  }
+  auto *Br = dyn_cast<BranchInst>(Header->getTerminator());
+  if (!Br || !Br->isConditional()) {
+    Reason = "sb_no_cond_br";
+    return false;
+  }
+  auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+  if (!Cmp || (Br->getSuccessor(0) != Header && Br->getSuccessor(1) != Header)) {
+    Reason = "sb_bad_cmp";
+    return false;
+  }
+  bool ExitOnTrue = (Br->getSuccessor(0) == Exit);
+
+  SmallVector<PHINode *, 4> IntPhis;
+  for (PHINode &Phi : Header->phis()) {
+    if (Phi.getNumIncomingValues() != 2 ||
+        Phi.getBasicBlockIndex(Preheader) < 0 ||
+        Phi.getBasicBlockIndex(Header) < 0) {
+      Reason = "sb_bad_phi";
+      return false;
+    }
+    if (!Phi.getType()->isIntegerTy(32) && !Phi.getType()->isIntegerTy(64)) {
+      Reason = "sb_non_int_phi";
+      return false;
+    }
+    IntPhis.push_back(&Phi);
+  }
+  if (IntPhis.size() != 2) {
+    Reason = "sb_need_2_int_phis";
+    return false;
+  }
+  auto isUnitAdd = [&](PHINode *P, Value *&OutUpd) -> bool {
+    Value *B = P->getIncomingValue(P->getBasicBlockIndex(Header));
+    auto *BO = dyn_cast<BinaryOperator>(B);
+    if (!BO || BO->getOpcode() != Instruction::Add) return false;
+    if (BO->getOperand(0) == P) {
+      auto *C1 = dyn_cast<ConstantInt>(BO->getOperand(1));
+      if (C1 && C1->isOne()) { OutUpd = BO; return true; }
+    } else if (BO->getOperand(1) == P) {
+      auto *C1 = dyn_cast<ConstantInt>(BO->getOperand(0));
+      if (C1 && C1->isOne()) { OutUpd = BO; return true; }
+    }
+    return false;
+  };
+  PHINode *CntPhi = nullptr, *PosPhi = nullptr;
+  Value *CntUpd = nullptr, *PosUpd = nullptr;
+  for (unsigned k = 0; k < 2; ++k) {
+    PHINode *Cand = IntPhis[k];
+    PHINode *Other = IntPhis[1 - k];
+    Value *U0 = nullptr, *U1 = nullptr;
+    if (!isUnitAdd(Cand, U0) || !isUnitAdd(Other, U1)) continue;
+    auto *InitC = dyn_cast<ConstantInt>(Cand->getIncomingValue(Cand->getBasicBlockIndex(Preheader)));
+    if (!InitC || !InitC->isZero()) continue;
+    if (Cmp->getOperand(0) != U0 && Cmp->getOperand(1) != U0) continue;
+    Value *Bnd = Cmp->getOperand(Cmp->getOperand(0) == U0 ? 1 : 0);
+    bool SignedLess = (Cmp->getPredicate() == ICmpInst::ICMP_SLT && !ExitOnTrue &&
+                       Cmp->getOperand(0) == U0);
+    bool UnsignedLess = (Cmp->getPredicate() == ICmpInst::ICMP_ULT && !ExitOnTrue &&
+                         Cmp->getOperand(0) == U0);
+    bool NeExit = loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE);
+    SmallPtrSet<Instruction *, 8> Vis;
+    if (!Bnd || Bnd->getType() != Cand->getType() ||
+        !isCondHoistableTripExpr(Bnd, L, Vis) ||
+        !(SignedLess || UnsignedLess || NeExit))
+      continue;
+    Value *PInit = Other->getIncomingValue(Other->getBasicBlockIndex(Preheader));
+    if (!L.isLoopInvariant(PInit)) continue;
+    CntPhi = Cand; CntUpd = U0;
+    PosPhi = Other; PosUpd = U1;
+    Out.Bound = Bnd;
+    Out.SignedBound = SignedLess;
+    Out.PosInit = PInit;
+    break;
+  }
+  if (!CntPhi || !PosPhi) {
+    Reason = "sb_bad_counters";
+    return false;
+  }
+
+  LoadInst *SrcLoad = nullptr;
+  StoreInst *DstStore = nullptr;
+  GetElementPtrInst *SrcGep = nullptr, *DstGep = nullptr;
+  unsigned BitShift = 0;
+  for (Instruction &I : *Header) {
+    if (isa<PHINode>(&I) || isa<DbgInfoIntrinsic>(&I) || &I == Br) continue;
+    if (auto *G = dyn_cast<GetElementPtrInst>(&I)) {
+      if (G->getPointerAddressSpace() == 1) {
+        if (G->getNumIndices() != 1 || !L.isLoopInvariant(G->getPointerOperand())) {
+          Reason = "sb_bad_guest_gep";
+          return false;
+        }
+      }
+      continue;
+    }
+    if (auto *Ld = dyn_cast<LoadInst>(&I)) {
+      if (Ld->isAtomic() || Ld->isVolatile()) {
+        Reason = "sb_atomic_or_volatile";
+        return false;
+      }
+      unsigned AS = pointerAS(Ld->getPointerOperand());
+      if (AS == 1) {
+        if (SrcLoad || !Ld->getType()->isIntegerTy(8)) {
+          Reason = "sb_bad_guest_load";
+          return false;
+        }
+        auto *G = dyn_cast<GetElementPtrInst>(Ld->getPointerOperand());
+        if (!G || G->getNumIndices() != 1 ||
+            !G->getSourceElementType()->isIntegerTy(8) ||
+            !L.isLoopInvariant(G->getPointerOperand()) ||
+            !unwrapShiftedPos(*G->idx_begin(), PosPhi, BitShift)) {
+          Reason = "sb_bad_src_index";
+          return false;
+        }
+        SrcLoad = Ld;
+        SrcGep = G;
+      } else if (AS != 0 || Ld->getType()->isPointerTy()) {
+        Reason = "sb_bad_private_load";
+        return false;
+      } else if (!L.isLoopInvariant(Ld->getPointerOperand())) {
+        const Value *Obj = getUnderlyingObject(Ld->getPointerOperand());
+        if (!isa<AllocaInst>(Obj) &&
+            !(isa<GlobalVariable>(Obj) && cast<GlobalVariable>(Obj)->isConstant())) {
+          Reason = "sb_bad_private_lut";
+          return false;
+        }
+      }
+      continue;
+    }
+    if (auto *St = dyn_cast<StoreInst>(&I)) {
+      if (DstStore || St->isAtomic() || St->isVolatile() ||
+          pointerAS(St->getPointerOperand()) != 1) {
+        Reason = "sb_bad_guest_store";
+        return false;
+      }
+      unsigned AB = guestAccessBytes(St->getValueOperand()->getType());
+      auto *G = dyn_cast<GetElementPtrInst>(St->getPointerOperand());
+      if (!AB || !G || G->getNumIndices() != 1 ||
+          !L.isLoopInvariant(G->getPointerOperand()) ||
+          *G->idx_begin() != CntPhi ||
+          DL.getTypeStoreSize(G->getSourceElementType()) != AB) {
+        Reason = "sb_bad_dst_index";
+        return false;
+      }
+      DstStore = St;
+      DstGep = G;
+      Out.DstElemBytes = AB;
+      Out.DstElemType = St->getValueOperand()->getType();
+      continue;
+    }
+    if (!isa<BinaryOperator>(&I) && !isa<CastInst>(&I) &&
+        !isa<CmpInst>(&I) && !isa<SelectInst>(&I) && !isa<FreezeInst>(&I)) {
+      Reason = "sb_bad_inst";
+      return false;
+    }
+    if (&I == CntUpd || &I == PosUpd) continue;
+    for (User *U : I.users()) {
+      auto *UI = dyn_cast<Instruction>(U);
+      if (UI && UI->getParent() != Header) {
+        Reason = "sb_value_escapes";
+        return false;
+      }
+    }
+  }
+  if (!SrcLoad || !DstStore) {
+    Reason = "sb_missing_src_or_dst";
+    return false;
+  }
+  Out.L = &L;
+  Out.Header = Header;
+  Out.Preheader = Preheader;
+  Out.Exit = Exit;
+  Out.CntPhi = CntPhi;
+  Out.CntBack = CntUpd;
+  Out.PosPhi = PosPhi;
+  Out.PosBack = PosUpd;
+  Out.BitShift = BitShift;
+  Out.DstBase = DstGep->getPointerOperand();
+  Out.SrcBase = SrcGep->getPointerOperand();
+  Out.DstStore = DstStore;
+  Out.SrcLoad = SrcLoad;
+  Out.DstGep = DstGep;
+  Out.SrcGep = SrcGep;
+  return true;
+}
+
+static void buildSubByteReadLoop(Function &F, const SubByteReadLoop &Shape) {
+  Module &M = *F.getParent();
+  LLVMContext &C = F.getContext();
+  Type *I8 = Type::getInt8Ty(C);
+  Type *I32 = Type::getInt32Ty(C);
+  Type *I64 = Type::getInt64Ty(C);
+  PointerType *BackingPtrTy = PointerType::get(C, 2);
+
+  FunctionType *SliceTy = FunctionType::get(I32, {I64, I32, I32}, false);
+  FunctionCallee WriteSlice = addWasmImport(
+      M, "__kwfex_page_slice_write_span", "kwfex_page_slice",
+      "write_span", SliceTy);
+  FunctionCallee ReadSlice = addWasmImport(
+      M, "__kwfex_page_slice_read_span", "kwfex_page_slice",
+      "read_span", SliceTy);
+
+  BasicBlock *Preheader = Shape.Preheader;
+  BasicBlock *Header = Shape.Header;
+  BasicBlock *Exit = Shape.Exit;
+  BasicBlock *Check = BasicBlock::Create(C, "sb.slice.check", &F, Header);
+  BasicBlock *FastInit = BasicBlock::Create(C, "sb.slice.fast.init", &F, Header);
+  BasicBlock *FastHdr = BasicBlock::Create(C, "sb.slice.fast.hdr", &F, Header);
+  BasicBlock *FastBody = BasicBlock::Create(C, "sb.slice.fast.body", &F, Header);
+
+  IRBuilder<> EntryB(&*F.getEntryBlock().getFirstInsertionPt());
+  ArrayType *OffArrTy = ArrayType::get(I64, 2);
+  AllocaInst *Offsets = EntryB.CreateAlloca(OffArrTy, nullptr, "sb.slice.offs");
+  auto OffPtr = [&](unsigned Idx, IRBuilder<> &B) -> Value * {
+    return B.CreateInBoundsGEP(OffArrTy, Offsets,
+                               {ConstantInt::get(I32, 0), ConstantInt::get(I32, Idx)});
+  };
+  auto MarkSliceVA = [&](Value *V) {
+    if (auto *I = dyn_cast<Instruction>(V))
+      I->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+  };
+
+  cast<BranchInst>(Preheader->getTerminator())->setSuccessor(0, Check);
+  IRBuilder<> CB(Check);
+  DenseMap<Value *, Value *> Clones;
+  Value *TripBnd = cloneTripExpression(Shape.Bound, *Shape.L, CB, Clones);
+  auto *CntTy = cast<IntegerType>(Shape.CntPhi->getType());
+  auto *PosTy = cast<IntegerType>(Shape.PosPhi->getType());
+  Value *PosOk = Shape.SignedBound
+      ? CB.CreateICmpSGT(TripBnd, ConstantInt::get(CntTy, 0))
+      : CB.CreateICmpNE(TripBnd, ConstantInt::get(CntTy, 0));
+  Value *Cap = ConstantInt::get(CntTy, 65536u / Shape.DstElemBytes);
+  Value *InCap = CB.CreateICmpULE(TripBnd, Cap);
+  Value *Cap32 = CntTy->getBitWidth() == 32 ? TripBnd : CB.CreateTrunc(TripBnd, I32);
+  Value *DstReqBytes = CB.CreateMul(Cap32, ConstantInt::get(I32, Shape.DstElemBytes));
+  Value *PosInitPos = Shape.PosInit;
+  Value *Pos0_64 = PosTy->getBitWidth() == 64
+      ? PosInitPos : CB.CreateZExt(PosInitPos, I64);
+  Value *LastIdx64 = CB.CreateZExt(CB.CreateSub(Cap32, ConstantInt::get(I32, 1)), I64);
+  Value *SrcByte0 = CB.CreateLShr(Pos0_64, ConstantInt::get(I64, Shape.BitShift));
+  Value *SrcByteLast = CB.CreateLShr(CB.CreateAdd(Pos0_64, LastIdx64),
+                                     ConstantInt::get(I64, Shape.BitShift));
+  Value *SrcReqBytes = CB.CreateTrunc(
+      CB.CreateAdd(CB.CreateSub(SrcByteLast, SrcByte0), ConstantInt::get(I64, 1)), I32);
+  Value *DstVA = CB.CreatePtrToInt(Shape.DstBase, I64, "sb.dst.va");
+  MarkSliceVA(DstVA);
+  Value *SrcBaseVA = CB.CreatePtrToInt(Shape.SrcBase, I64, "sb.src.base.va");
+  MarkSliceVA(SrcBaseVA);
+  Value *SrcStartVA = CB.CreateAdd(SrcBaseVA, SrcByte0, "sb.src.va");
+  MarkSliceVA(SrcStartVA);
+  CB.CreateStore(ConstantInt::get(I64, 0), OffPtr(0, CB));
+  CB.CreateStore(ConstantInt::get(I64, 0), OffPtr(1, CB));
+  Value *DWB = CB.CreateCall(WriteSlice, {DstVA, DstReqBytes, CB.CreatePtrToInt(OffPtr(0, CB), I32)});
+  Value *SRB = CB.CreateCall(ReadSlice, {SrcStartVA, SrcReqBytes, CB.CreatePtrToInt(OffPtr(1, CB), I32)});
+  Value *DstOff = CB.CreateLoad(I64, OffPtr(0, CB));
+  Value *SrcOff = CB.CreateLoad(I64, OffPtr(1, CB));
+  Value *DCB64 = CB.CreateZExt(DstReqBytes, I64);
+  Value *SCB64 = CB.CreateZExt(SrcReqBytes, I64);
+  Value *Disj = CB.CreateOr(CB.CreateICmpULE(CB.CreateAdd(DstOff, DCB64), SrcOff),
+                            CB.CreateICmpULE(CB.CreateAdd(SrcOff, SCB64), DstOff));
+  Value *Ok = CB.CreateAnd(CB.CreateAnd(PosOk, InCap),
+                           CB.CreateAnd(CB.CreateAnd(CB.CreateICmpEQ(DWB, DstReqBytes),
+                                                     CB.CreateICmpEQ(SRB, SrcReqBytes)),
+                                        Disj));
+  CB.CreateCondBr(Ok, FastInit, Header);
+
+  IRBuilder<> FIB(FastInit);
+  auto *DstRoot = cast<Instruction>(FIB.CreateIntToPtr(DstOff, BackingPtrTy, "sb.dst.root"));
+  DstRoot->setMetadata("kwfex.backing.slice.root", MDNode::get(C, {}));
+  auto *SrcRoot = cast<Instruction>(FIB.CreateIntToPtr(SrcOff, BackingPtrTy, "sb.src.root"));
+  SrcRoot->setMetadata("kwfex.backing.slice.root", MDNode::get(C, {}));
+  FIB.CreateBr(FastHdr);
+
+  IRBuilder<> FH(FastHdr);
+  PHINode *FIdx = FH.CreatePHI(I32, 2, "sb.fidx");
+  FIdx->addIncoming(ConstantInt::get(I32, 0), FastInit);
+  FH.CreateCondBr(FH.CreateICmpULT(FIdx, Cap32), FastBody, Exit);
+
+  IRBuilder<> FB(FastBody);
+  DenseMap<Value *, Value *> ValMap;
+  Value *FIdxCnt = CntTy->getBitWidth() == 32 ? static_cast<Value *>(FIdx)
+                                              : FB.CreateZExt(FIdx, CntTy);
+  Value *FIdxPos = PosTy->getBitWidth() == 32 ? static_cast<Value *>(FIdx)
+                                              : FB.CreateZExt(FIdx, PosTy);
+  Value *CurPos = FB.CreateAdd(PosInitPos, FIdxPos);
+  ValMap[Shape.CntPhi] = FIdxCnt;
+  ValMap[Shape.PosPhi] = CurPos;
+
+  SmallVector<Instruction *, 32> ToRemap;
+  for (Instruction &I : *Header) {
+    if (isa<PHINode>(&I) || isa<DbgInfoIntrinsic>(&I) || &I == Header->getTerminator()) continue;
+    if (&I == Shape.CntBack || &I == Shape.PosBack) continue;
+    if (&I == Shape.DstGep || &I == Shape.SrcGep) continue;
+    if (&I == Shape.SrcLoad) {
+      Value *CurPos64 = PosTy->getBitWidth() == 64 ? CurPos : FB.CreateZExt(CurPos, I64);
+      Value *BIdx = FB.CreateSub(
+          FB.CreateLShr(CurPos64, ConstantInt::get(I64, Shape.BitShift)), SrcByte0);
+      Value *SPtr = FB.CreateGEP(I8, SrcRoot, BIdx);
+      auto *BL = FB.CreateLoad(I8, SPtr, Shape.SrcLoad->getName() + ".backing");
+      BL->setAlignment(Align(1));
+      ValMap[Shape.SrcLoad] = BL;
+      continue;
+    }
+    if (&I == Shape.DstStore) {
+      Value *DPtr = FB.CreateGEP(Shape.DstElemType, DstRoot, FIdx);
+      auto *BS = FB.CreateStore(Shape.DstStore->getValueOperand(), DPtr);
+      BS->setAlignment(Shape.DstStore->getAlign());
+      ToRemap.push_back(BS);
+      continue;
+    }
+    if (auto *BrI = dyn_cast<BranchInst>(Header->getTerminator());
+        BrI && &I == BrI->getCondition())
+      continue;
+    Instruction *Cl = I.clone();
+    FB.Insert(Cl);
+    ValMap[&I] = Cl;
+    ToRemap.push_back(Cl);
+  }
+  for (Instruction *Cl : ToRemap)
+    for (unsigned Op = 0; Op != Cl->getNumOperands(); ++Op)
+      Cl->setOperand(Op, loopMappedValue(Cl->getOperand(Op), ValMap));
+  FIdx->addIncoming(FB.CreateAdd(FIdx, ConstantInt::get(I32, 1)), FastBody);
+  BranchInst *FastBack = FB.CreateBr(FastHdr);
+  setLoopVectorization(FastBack, false, true);
+
+  Shape.CntPhi->setIncomingValue(Shape.CntPhi->getBasicBlockIndex(Preheader),
+                                 ConstantInt::get(CntTy, 0));
+  Shape.CntPhi->setIncomingBlock(Shape.CntPhi->getBasicBlockIndex(Preheader), Check);
+  Shape.PosPhi->setIncomingBlock(Shape.PosPhi->getBasicBlockIndex(Preheader), Check);
+}
+
 class GuestVaHoistPageSlicePass : public PassInfoMixin<GuestVaHoistPageSlicePass> {
   bool VectorizableBacking;
   bool PackedByteU32Candidate;
@@ -6486,6 +6870,7 @@ public:
       SmallVector<ConditionalPageSliceLoop, 8> MatchedCondLoops;
       SmallVector<WrapSrcPatternLoop, 4> MatchedWrapLoops;
       SmallVector<FixedStrideLoop, 4> MatchedFixedStrideLoops;
+      SmallVector<SubByteReadLoop, 4> MatchedSubByteLoops;
       for (Loop *L : Innermost) {
         NestedPageSliceLoop Inner;
         std::string InnerReason;
@@ -6507,7 +6892,7 @@ public:
               MatchedFixedStrideLoops.push_back(std::move(FS));
               continue;
             }
-            errs() << "KWFEX_GUESTVA_AUTO_HOIST_SKIP fn=" << F.getName()
+              errs() << "KWFEX_GUESTVA_AUTO_HOIST_SKIP fn=" << F.getName()
                    << " loop=" << L->getHeader()->getName()
                    << " reason=" << InnerReason
                    << " fs_reason=" << (FSReason.empty() ? "unknown" : FSReason) << "\n";
@@ -6520,11 +6905,21 @@ public:
               MatchedCondLoops.push_back(std::move(Cond));
               continue;
             }
-            errs() << "KWFEX_GUESTVA_AUTO_HOIST_SKIP fn=" << F.getName()
+              errs() << "KWFEX_GUESTVA_AUTO_HOIST_SKIP fn=" << F.getName()
                    << " loop=" << L->getHeader()->getName()
                    << " reason=" << InnerReason
                    << " cond_reason=" << (CondReason.empty() ? "unknown" : CondReason) << "\n";
             continue;
+          }
+          if (VectorizableBacking &&
+              InnerReason == "non-unit-or-unrooted-guest-gep_in_inner_loop" &&
+              L->getBlocks().size() == 1) {
+            SubByteReadLoop SB;
+            std::string SBReason;
+            if (matchSubByteReadLoop(*L, M.getDataLayout(), SB, SBReason)) {
+              MatchedSubByteLoops.push_back(std::move(SB));
+              continue;
+            }
           }
           errs() << "KWFEX_GUESTVA_AUTO_HOIST_SKIP fn=" << F.getName()
                  << " loop=" << L->getHeader()->getName()
@@ -6549,6 +6944,16 @@ public:
                << " reads_dst=" << (FS.ReadsDst ? 1 : 0)
                << " accesses=" << FS.Accesses.size()
                << " bulk_copy=" << (isPureCopyFixedStride(FS) ? 1 : 0)
+               << " checked_fallback=1\n";
+      }
+      for (const SubByteReadLoop &SB : MatchedSubByteLoops) {
+        buildSubByteReadLoop(F, SB);
+        ++Hoisted;
+        ++ReadWrite;
+        errs() << "KWFEX_GUESTVA_AUTO_HOIST_SUBBYTE fn=" << F.getName()
+               << " loop=" << SB.Header->getName()
+               << " dst_width_bytes=" << SB.DstElemBytes
+               << " src_bit_shift=" << SB.BitShift
                << " checked_fallback=1\n";
       }
       for (const WrapSrcPatternLoop &Wrap : MatchedWrapLoops) {
