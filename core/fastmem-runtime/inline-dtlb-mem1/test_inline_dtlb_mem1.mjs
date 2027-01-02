@@ -1964,7 +1964,7 @@ let stageNChecks = 0;
     const FB_W = 256, FB_H = 128, FB_ST = FB_W * 4, FB_BYTES = FB_H * FB_ST;
     const SRC_W = 64, SRC_H = 64, SRC_ST = SRC_W * 4, SRC_BYTES = SRC_H * SRC_ST;
     const A8_VA = 0x0000555503400000n, LCD_VA = 0x0000555503800000n;
-    const BATCH_VA = 0x00007fffd4000000n, RECTS_VA = 0x00007fffd5000000n;
+    const BATCH_VA = 0x00007fffd4800000n, RECTS_VA = 0x00007fffd5000000n;
     const FAULT_VA = 0x00007fffef700000n;
     const fbInit = makePattern(FB_BYTES, 0xf201), srcInit = makePattern(SRC_BYTES, 0xf202);
     const a8Buf = makeA8Mask(24, 16, 24, 0x11);
