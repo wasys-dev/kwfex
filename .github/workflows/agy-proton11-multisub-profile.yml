@@ -292,10 +292,10 @@ jobs:
       LLVM_ARTIFACT_ID: '18461030523'
       LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-4b12677fd8a75d6e3eece61657e4e7c1ec322925
       LLVM_DIGEST: sha256:0ad3ecbbafa0925608ad67042e038ec709c07e10de450147b71412d9c1471862
-      COARSE_RUN_ID: '53281576514'
-      COARSE_ARTIFACT_ID: '18459093150'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-bd155fef29d2d20c13a7a7b98e9e9539d40339ce
-      COARSE_DIGEST: sha256:fc777cffc4b100e464ab6a7a28277a5923d1f50a163bbce8af06b6ca0250422e
+      COARSE_RUN_ID: '53285456822'
+      COARSE_ARTIFACT_ID: '18461060746'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-69ffeabe3aec60fc92e40bf0bd8393561ab31015
+      COARSE_DIGEST: sha256:0a0e3b560e15ca0115f7036937b11e1ca9809a82fe33921492498b35ffdc0d93
       TP_PE_RUN_ID: '53278842769'
       TP_PE_ARTIFACT_ID: '18458290997'
       TP_PE_ARTIFACT_NAME: third-party-pe-d1aa3704daed2e4b20a28325d18c5df46f047ec5
@@ -304,10 +304,10 @@ jobs:
       KTX2_ARTIFACT_ID: '18460087411'
       KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-3b5921401e865296e794c8757c8d5f95c2b3c2e7
       KTX2_DIGEST: sha256:6967f68757093918bd20bfeeab0b35f143b8f48e768565d48992490e8c842c49
-      KDF2_RUN_ID: '53283986381'
-      KDF2_ARTIFACT_ID: '18460476636'
-      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-08bfca7778f8021fe28b7fb6b7ab063202ca50e7
-      KDF2_DIGEST: sha256:140a18f151f0f61da20ce1641b034a105b9e373c3a43c3901d1116c2ad6428a0
+      KDF2_RUN_ID: '53285529463'
+      KDF2_ARTIFACT_ID: '18459819048'
+      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-51de993d69948bc3836f563a81cd4f04e5e6cea6
+      KDF2_DIGEST: sha256:47b58870f44f74617e4c3b1efc5d366992d043b6c4814465a43b1d627b8a4339
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -558,7 +558,7 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 run 53281576514 / artifact 18459093150, STRETCH exact + 1.75x KAD1 + 1.82x AA16)
+          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 Stage U 53285456822 / artifact 18461060746, REUSE_LAST_RANGES=0x8u)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_transparent_autobatch_ddb \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -584,7 +584,7 @@ jobs:
             --autobatch-mode ddb \
             --trials 3
 
-          # Arm 5: proton_coarse_pipeline (pinned #122 + #127 KTX2 18460087411 C2-env + #128 KDF2 + all 5 live COW/RO probes)
+          # Arm 5: proton_coarse_pipeline (pinned #122 18461060746 + #127 KTX2 18460087411 C2-env + #128 KDF2 18459819048 C2-env + all 5 live probes)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_coarse_pipeline \
             --kernel "$PWD/$C2_KERNEL64" \
