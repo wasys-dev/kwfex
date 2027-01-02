@@ -3689,7 +3689,13 @@ if (kbtMem1WasmPath) {
       ok(ruScSha === ruRefSha && ruSmSha === ruRefSha && ruHits === 17 && ruMisses === 1,
         `AA16 reuse mismatch sc=${ruScSha === ruRefSha} sm=${ruSmSha === ruRefSha} h=${ruHits} m=${ruMisses}`);
 
-      /* Case 2: Wine 11.0 oracle parity with AA16|REUSE (0B hdr) */
+      /* Case 2: Wine 11.0 oracle parity with AA16|REUSE (0B hdr) on identical background */
+      const woDstInit = Buffer.from(wDstInit);
+      for (let y = 0; y < GL_H; y++) {
+        const srcOff = ((14 + y) * KB_W + 16) * 4;
+        const dstOff = ((14 + y) * KB_W + 108) * 4;
+        woDstInit.copy(woDstInit, dstOff, srcOff, srcOff + GL_W * 4);
+      }
       const woCmds = Buffer.alloc(2 * 64);
       writeAa16Cmd(woCmds, 0, 2, 16, 14, colA, GL_A8_VA);
       writeAa16Cmd(woCmds, 1, 0x0a, 108, 14, colA, GL_MASK_A_VA);
@@ -3697,7 +3703,7 @@ if (kbtMem1WasmPath) {
       woReq.writeBigUInt64LE(SCAT_DST, 24);
       scatHost.writeBytes(SCAT_CMDS, woCmds);
       scatHost.writeBytes(SCAT_REQ, woReq);
-      scatHost.writeBytes(SCAT_DST, wDstInit);
+      scatHost.writeBytes(SCAT_DST, woDstInit);
       scatHost.resetCounters();
       ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
          scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
