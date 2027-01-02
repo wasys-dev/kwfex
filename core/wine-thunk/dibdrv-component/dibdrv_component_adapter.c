@@ -715,12 +715,13 @@ static BOOL shim_nulldrv_StretchBlt(
   struct gdi_image_bits bits;
   memset(&bits, 0, sizeof(bits));
   DWORD err = dibdrv_GetImage(src_dev, info, &bits, src);
-  if (err != ERROR_SUCCESS) return FALSE;
+  if (err != ERROR_SUCCESS) { if (g_fault == 0) g_fault = -(3000 + (int32_t)err); return FALSE; }
   err = dibdrv_PutImage(dst_dev->next, 0, info, &bits, src, dst, rop);
   if (err == ERROR_BAD_FORMAT && info->bmiHeader.biBitCount == 32 &&
       info->bmiHeader.biCompression == BI_BITFIELDS) {
     err = dibdrv_PutImage(dst_dev->next, 0, info, &bits, src, dst, rop);
   }
+  if (err != ERROR_SUCCESS && g_fault == 0) g_fault = -(4000 + (int32_t)err);
   return (err == ERROR_SUCCESS);
 }
 
