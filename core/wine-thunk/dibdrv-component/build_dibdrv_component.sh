@@ -212,21 +212,40 @@ gcc "${NAT_FLAGS[@]}" -Wall -Wextra -Wno-unused-parameter -Werror -I"${SCRIPT_DI
   -o "$OUT/native/kdf2_win32u_real_bridge_test"
 "$OUT/native/kdf2_win32u_real_bridge_test"
 
+gcc "${NAT_FLAGS[@]}" -Wall -Wextra -Wno-unused-parameter -Werror -DKWFEX_COARSE_USE_C2_ENVELOPE \
+  -DKDF2_E2E_FLAVOR='"WINE11"' -I"${SCRIPT_DIR}/wine_integration" \
+  "${SCRIPT_DIR}/wine_integration/kdf2_win32u_consumer.c" \
+  "${SCRIPT_DIR}/wine_integration/kdf2_win32u_wine_glue.c" \
+  "${SCRIPT_DIR}/wine_integration/kdf2_win32u_real_bridge.c" \
+  "${SCRIPT_DIR}/wine_integration/kdf2_win32u_c2_e2e_test.c" \
+  -o "$OUT/native/kdf2_win32u_c2_e2e_wine11"
+"$OUT/native/kdf2_win32u_c2_e2e_wine11"
+
 if [ -n "$PROTON_WINE_DIR" ] && [ -d "$PROTON_WINE_DIR/include" ] && [ -d "$PROTON_WINE_DIR/dlls/win32u" ]; then
-  echo "=== KDF2 REAL GE-PROTON11-20 HEADER TYPECHECK ==="
+  echo "=== KDF2 REAL GE-PROTON11-20 HEADER TYPECHECK + C2 E2E ==="
   # Proton 1d4d61c6 redefines SEND_HWMSG_INJECTED (0x01 vs 1) between server_protocol.h & ntuser.h;
   # keep all real type/signature/pointer/return errors fatal!
-  gcc -std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 \
-    -Wall -Wextra -Wno-unused-parameter \
-    -Werror=implicit-function-declaration -Werror=incompatible-pointer-types \
-    -Werror=int-conversion -Werror=return-type -Werror=discarded-qualifiers \
-    -I"$OUT/native/inc" \
-    -I"$PROTON_WINE_DIR/dlls/win32u" -I"$PROTON_WINE_DIR/dlls/win32u/dibdrv" \
-    -I"$PROTON_WINE_DIR/include" -I"$PROTON_WINE_DIR/include/wine" \
-    -I"${REPO_ROOT}/core/contracts" -I"${SCRIPT_DIR}" -I"${SCRIPT_DIR}/wine_integration" \
+  PROTON_FLAGS=(
+    -std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64
+    -Wall -Wextra -Wno-unused-parameter
+    -Werror=implicit-function-declaration -Werror=incompatible-pointer-types
+    -Werror=int-conversion -Werror=return-type -Werror=discarded-qualifiers
+    -I"$OUT/native/inc"
+    -I"$PROTON_WINE_DIR/dlls/win32u" -I"$PROTON_WINE_DIR/dlls/win32u/dibdrv"
+    -I"$PROTON_WINE_DIR/include" -I"$PROTON_WINE_DIR/include/wine"
+    -I"${REPO_ROOT}/core/contracts" -I"${SCRIPT_DIR}" -I"${SCRIPT_DIR}/wine_integration"
+  )
+  gcc "${PROTON_FLAGS[@]}" \
     -c "${SCRIPT_DIR}/wine_integration/kdf2_win32u_real_bridge.c" \
     -o "$OUT/native/obj/kdf2_win32u_real_bridge_proton.o"
   echo "KDF2_PROTON11_REAL_HEADER_TYPECHECK_OK"
+  gcc "${PROTON_FLAGS[@]}" -DKWFEX_COARSE_USE_C2_ENVELOPE -DKDF2_E2E_FLAVOR='"PROTON11"' \
+    "${SCRIPT_DIR}/wine_integration/kdf2_win32u_consumer.c" \
+    "${SCRIPT_DIR}/wine_integration/kdf2_win32u_wine_glue.c" \
+    "${SCRIPT_DIR}/wine_integration/kdf2_win32u_real_bridge.c" \
+    "${SCRIPT_DIR}/wine_integration/kdf2_win32u_c2_e2e_test.c" \
+    -o "$OUT/native/kdf2_win32u_c2_e2e_proton11"
+  "$OUT/native/kdf2_win32u_c2_e2e_proton11"
 fi
 
 # Verify zero-fuzz patch apply against pinned Wine 11.0 (db11d0fe) and GE-Proton11-20 (1d4d61c6)

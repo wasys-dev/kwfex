@@ -1,0 +1,197 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Pure-MIT end-to-end C11 host-side roundtrip test of the KDF2 Wine 11.0 /
+ * GE-Proton11-20 `win32u/dibdrv` consumer bridge compiled with
+ * `-DKWFEX_COARSE_USE_C2_ENVELOPE` against real upstream headers + a mock
+ * C2 envelope dispatcher.
+ *
+ * Proves:
+ *   1. Default-OFF zero-cost bypass (`calls == 0`, `fallbacks == 0`)
+ *   2. ALL 6 `dib_driver` hooks dispatch via the full bridge->glue->consumer->C2
+ *      envelope chain (`env=32 B`, `args40=40 B`, `cenv=32 B`, `magic=KWXC`,
+ *      `op=15`) with `0` x86 fallback leaks
+ *   3. `CODE_FLAG -6`, `COW_RO -5`, and `rdx != 1ULL -> -8` propagate cleanly
+ *      without clearing/corrupting destination pixels (`bytes_mutated == 0`)
+ *      and without falling back to x86 (`rc < 0`, never `1`)
+ *   4. `fork()` PID-change discards stale parent batch; `surface_delete` flushes
+ *      narrowly; `GradientFill` & `PolyPolygon` keep aux/points live synchronously
+ *
+ * ZERO Wine LGPL source copied into git.
+ */
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ntgdi_private.h"
+#include "dibdrv.h"
+#include "dibdrv_kdf2_contract.h"
+#include "kdf2_c2_envelope.h"
+#include "kdf2_win32u_consumer.h"
+
+const struct gdi_dc_funcs null_driver;
+
+extern int kwfex_kdf2_w32_hook_lineto(PHYSDEV dev, INT x, INT y);
+extern int kwfex_kdf2_w32_hook_rectangle(PHYSDEV dev, INT left, INT top, INT right, INT bottom);
+extern int kwfex_kdf2_w32_hook_ellipse(PHYSDEV dev, INT left, INT top, INT right, INT bottom);
+extern int kwfex_kdf2_w32_hook_roundrect(PHYSDEV dev, INT l, INT t, INT r, INT b, INT ew, INT eh);
+extern int kwfex_kdf2_w32_hook_polypolygon(PHYSDEV dev, const POINT *pt, const INT *counts, UINT polygons);
+extern int kwfex_kdf2_w32_hook_gradientfill(PHYSDEV dev, TRIVERTEX *v, ULONG nv, void *g, ULONG ng, ULONG mode);
+extern int kwfex_kdf2_w32_hook_gdi_flush(void);
+extern int kwfex_kdf2_w32_hook_surface_delete(PHYSDEV dev);
+
+typedef struct mock_c2_ctx {
+  uint32_t env_calls;
+  uint32_t total_cmds;
+  uint32_t ops[16];
+  uint64_t next_rdx;
+  int32_t  next_status;
+  uint64_t last_dst_va;
+  uint32_t last_cmd_count;
+  uint32_t grad_ok;
+} mock_c2_ctx;
+
+static int32_t mock_c2_env_submit(
+    uint32_t kwxc_op, const void *batch_hdr, const void *cmds, uint32_t cmd_count, void *user_ctx) {
+  mock_c2_ctx *ctx = (mock_c2_ctx *)user_ctx;
+  kwfex_kdf2_c2_coarse_env_v1 cenv;
+  kwfex_kdf2_c2_coarse_args40 args;
+  kwfex_kdf2_c2_call_envelope_v env;
+  uint64_t status_out = 0ULL;
+
+  kwfex_kdf2_c2_build_envelope(
+      kwxc_op,
+      (uint64_t)(uintptr_t)batch_hdr,
+      (uint64_t)(uintptr_t)cmds,
+      cmd_count * (uint32_t)sizeof(kwfex_kdf2_cmd_v1),
+      &cenv, &args, &env, &status_out);
+
+  assert(env.magic == KWFEX_KDF2_C2_FT_CALL_MAGIC);
+  assert(env.version == KWFEX_KDF2_C2_FT_CALL_VERSION);
+  assert(env.op == 1u && env.args_bytes == 40u);
+  assert(args.magic == KWFEX_KDF2_CPUID_COARSE_LEAF && args.op == KWFEX_KWXC_OP_KDF2_DISPATCH);
+  assert(cenv.op == KWFEX_KWXC_OP_KDF2_DISPATCH);
+  assert(cenv.aux_len == cmd_count * (uint32_t)sizeof(kwfex_kdf2_cmd_v1));
+
+  const kwfex_kdf2_batch_hdr_v1 *h = (const kwfex_kdf2_batch_hdr_v1 *)(uintptr_t)cenv.req_va;
+  const kwfex_kdf2_cmd_v1 *c = (const kwfex_kdf2_cmd_v1 *)(uintptr_t)cenv.aux_va;
+  assert(h->magic == KWFEX_KDF2_MAGIC && h->version == KWFEX_KDF2_VERSION && h->cmd_count == cmd_count);
+
+  ctx->env_calls++;
+  ctx->last_dst_va = h->dst_va;
+  ctx->last_cmd_count = cmd_count;
+
+  /* Simulate atomic kernel preflight fault (0 bytes mutated!). */
+  cenv.status_out = ctx->next_status;
+  int32_t rc = kwfex_kdf2_c2_decode_result(0ULL, ctx->next_rdx, cenv.status_out);
+  if (rc != 0) return rc;
+
+  for (uint32_t i = 0; i < cmd_count; ++i) {
+    if (ctx->total_cmds < 16u) ctx->ops[ctx->total_cmds] = c[i].op;
+    ctx->total_cmds++;
+    if (c[i].op == KWFEX_KDF2_OP_GRADIENT_FILL && c[i].aux_va != 0u) {
+      const TRIVERTEX *vt = (const TRIVERTEX *)(uintptr_t)c[i].aux_va;
+      const GRADIENT_RECT *gr = (const GRADIENT_RECT *)(uintptr_t)(c[i].aux_va + c[i].aux0 * 16u);
+      if (vt[0].Red == 0xee00u && vt[1].Green == 0x7700u && gr[0].UpperLeft == 0u && gr[0].LowerRight == 1u) {
+        ctx->grad_ok = 1u;
+      }
+    }
+  }
+  return 0;
+}
+
+int main(void) {
+  static uint8_t fb[64 * 48 * 4];
+  static uint8_t fb_snap[64 * 48 * 4];
+  for (size_t i = 0; i < sizeof(fb); ++i) fb[i] = (uint8_t)((i * 37u + 11u) & 0xffu);
+  memcpy(fb_snap, fb, sizeof(fb));
+
+  static DC dc;
+  static DC_ATTR attr;
+  static dibdrv_physdev pdev;
+  memset(&dc, 0, sizeof(dc));
+  memset(&attr, 0, sizeof(attr));
+  memset(&pdev, 0, sizeof(pdev));
+  dc.attr = &attr;
+  dc.nulldrv.funcs = &null_driver;
+  pdev.dev.next = &dc.nulldrv;
+  attr.map_mode = MM_TEXT;
+  attr.graphics_mode = GM_COMPATIBLE;
+  attr.rop_mode = R2_COPYPEN;
+  attr.poly_fill_mode = ALTERNATE;
+  attr.cur_pos.x = 2; attr.cur_pos.y = 3;
+  pdev.dib.bits.ptr = fb;
+  pdev.dib.width = 64; pdev.dib.height = 48; pdev.dib.stride = 256; pdev.dib.bit_count = 32;
+  pdev.pen_style = PS_SOLID; pdev.pen_width = 1; pdev.pen_uses_region = FALSE;
+  pdev.pen_brush.style = BS_SOLID; pdev.pen_brush.colorref = 0x0011aa22u;
+  pdev.brush.style = BS_SOLID; pdev.brush.colorref = 0x0033bb44u;
+
+  mock_c2_ctx ctx;
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.next_rdx = 1ULL;
+  kwfex_kdf2_consumer_stats_v1 st;
+
+  /* 1. Default-OFF bypass */
+  kwfex_kdf2_w32_init(mock_c2_env_submit, &ctx);
+  kwfex_kdf2_w32_set_enabled(0);
+  kwfex_kdf2_w32_reset_stats();
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 0, 0, 10, 10) == 1);
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(ctx.env_calls == 0u && st.calls == 0u && st.fallbacks == 0u);
+
+  /* 2. All 6 dib_driver hooks through C2 envelope (0 x86 fallback leaks!) */
+  kwfex_kdf2_w32_set_enabled(1);
+  kwfex_kdf2_w32_reset_stats();
+  kwfex_kdf2_w32_set_pid_override(2001u);
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 12, 14) == 0);
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 1, 2, 30, 20) == 0);
+  assert(kwfex_kdf2_w32_hook_ellipse(&pdev.dev, 3, 4, 28, 22) == 0);
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 4, 5, 32, 24, 6, 6) == 0);
+  POINT pts[3] = { { 1, 1 }, { 15, 3 }, { 8, 18 } };
+  INT cnt = 3;
+  assert(kwfex_kdf2_w32_hook_polypolygon(&pdev.dev, pts, &cnt, 1u) == 0);
+  TRIVERTEX vt[2]; memset(vt, 0, sizeof(vt));
+  vt[0].Red = 0xee00u; vt[1].x = 20; vt[1].y = 12; vt[1].Green = 0x7700u;
+  GRADIENT_RECT gr = { 0u, 1u };
+  assert(kwfex_kdf2_w32_hook_gradientfill(&pdev.dev, vt, 2u, &gr, 1u, GRADIENT_FILL_RECT_V) == 0);
+  assert(kwfex_kdf2_w32_hook_gdi_flush() == 0);
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.fallbacks == 0u && st.faults == 0u && ctx.total_cmds == 6u && ctx.grad_ok == 1u);
+  assert(ctx.last_dst_va == (uint64_t)(uintptr_t)fb);
+  assert(ctx.ops[0] == KWFEX_KDF2_OP_LINETO && ctx.ops[1] == KWFEX_KDF2_OP_RECTANGLE &&
+         ctx.ops[2] == KWFEX_KDF2_OP_ELLIPSE && ctx.ops[3] == KWFEX_KDF2_OP_ROUNDRECT &&
+         ctx.ops[4] == KWFEX_KDF2_OP_POLYGON && ctx.ops[5] == KWFEX_KDF2_OP_GRADIENT_FILL);
+
+  /* 3. Atomic CODE_FLAG (-6), COW_RO (-5), and envelope miss (rdx=0 -> -8) with 0 fallback leaks & 0 bytes mutated! */
+  ctx.next_rdx = 1ULL; ctx.next_status = -6;
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 0, 0, 16, 16) == 0);
+  assert(kwfex_kdf2_w32_hook_gdi_flush() == -6);
+  assert(kwfex_kdf2_w32_pending_count() == 0u && memcmp(fb, fb_snap, sizeof(fb)) == 0);
+
+  ctx.next_rdx = 1ULL; ctx.next_status = -5;
+  assert(kwfex_kdf2_w32_hook_ellipse(&pdev.dev, 2, 2, 18, 18) == 0);
+  assert(kwfex_kdf2_w32_hook_surface_delete(&pdev.dev) == -5);
+  assert(kwfex_kdf2_w32_pending_count() == 0u && memcmp(fb, fb_snap, sizeof(fb)) == 0);
+
+  ctx.next_rdx = 0ULL; ctx.next_status = 0;
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 9, 9) == 0);
+  assert(kwfex_kdf2_w32_hook_gdi_flush() == -8);
+  assert(kwfex_kdf2_w32_pending_count() == 0u && memcmp(fb, fb_snap, sizeof(fb)) == 0);
+
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.fallbacks == 0u && st.faults == 3u);
+
+  /* 4. fork() PID change drops stale parent commands with 0 child submit! */
+  ctx.next_rdx = 1ULL; ctx.next_status = 0;
+  uint32_t calls_before_fork = ctx.env_calls;
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 1, 1, 8, 8) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 1u);
+  kwfex_kdf2_w32_set_pid_override(2002u);
+  assert(kwfex_kdf2_w32_hook_gdi_flush() == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 0u && ctx.env_calls == calls_before_fork);
+  kwfex_kdf2_w32_set_pid_override(0u);
+
+  printf("KDF2_%s_C2_E2E_ROUNDTRIP_OK hooks=6 fallbacks=0 code_flag=-6 cow_ro=-5 env_miss=-8 fork_discard=1 bytes_mutated=0\n",
+         KDF2_E2E_FLAVOR);
+  return 0;
+}

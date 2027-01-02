@@ -9,6 +9,11 @@ Pure-MIT consumer shim connecting Wine 11.0 (`db11d0fe6a169c457e23d007e20404643d
 - **Patch**: `win32u-dibdrv-kdf2-hook.patch` — optional compile-time `#ifdef KWFEX_KDF2_WIN32U_HOOK`
   hooks checked with zero-fuzz `git -C <dir> apply --check` in CI against **both** Wine 11.0
   `db11d0fe6a169c457e23d007e20404643d067aa8` and GE-Proton11-20 `ValveSoftware/wine@1d4d61c60193012ae453001e4fe90708e13cbd49`.
+- **Dual C2-envelope E2E roundtrip**: `kdf2_win32u_c2_e2e_test.c` runs the full
+  `bridge -> glue -> consumer -> kdf2_c2_envelope.h` chain under `-DKWFEX_COARSE_USE_C2_ENVELOPE`
+  against BOTH Wine 11.0 `db11d0fe` and GE-Proton11-20 `1d4d61c6` real headers + mock C2 dispatcher
+  (`KDF2_WINE11_C2_E2E_ROUNDTRIP_OK`, `KDF2_PROTON11_C2_E2E_ROUNDTRIP_OK`, proving `0` x86 fallback leaks,
+  `CODE_FLAG -6`/`COW_RO -5`/`env_miss -8` rollback, `fork()` discard, and `bytes_mutated=0`).
 - **C2 #118 envelope alignment**: `kdf2_c2_envelope.h` wraps `KWXC op=15` inside the live 6-register
   envelope (`RAX=0x40004b57`, `RCX=0x4b564b32`, `arm=2`, `op=1`, `args40=40 B`, `rdx==1ULL` check)
   under `-DKWFEX_COARSE_USE_C2_ENVELOPE` in both `kdf2_win32u_consumer.c` and `dibdrv_kdf2_live_probe.c`

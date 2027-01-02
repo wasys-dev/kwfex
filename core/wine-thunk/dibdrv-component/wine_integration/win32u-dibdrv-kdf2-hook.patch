@@ -5,7 +5,7 @@
  {
 +#ifdef KWFEX_KDF2_WIN32U_HOOK
 +    extern int kwfex_kdf2_w32_hook_ellipse( PHYSDEV, INT, INT, INT, INT );
-+    if (kwfex_kdf2_w32_hook_ellipse( dev, left, top, right, bottom ) == 0) return TRUE;
++    { int _krc = kwfex_kdf2_w32_hook_ellipse( dev, left, top, right, bottom ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
 +#endif
      return dibdrv_RoundRect( dev, left, top, right, bottom, right - left, bottom - top );
  }
@@ -20,7 +20,7 @@
  
 +#ifdef KWFEX_KDF2_WIN32U_HOOK
 +    extern int kwfex_kdf2_w32_hook_lineto( PHYSDEV, INT, INT );
-+    if (kwfex_kdf2_w32_hook_lineto( dev, x, y ) == 0) return TRUE;
++    { int _krc = kwfex_kdf2_w32_hook_lineto( dev, x, y ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
 +#endif
      pts[0] = dc->attr->cur_pos;
      pts[1].x = x;
@@ -39,7 +39,7 @@
  
 +#ifdef KWFEX_KDF2_WIN32U_HOOK
 +    extern int kwfex_kdf2_w32_hook_polypolygon( PHYSDEV, const POINT *, const INT *, UINT );
-+    if (kwfex_kdf2_w32_hook_polypolygon( dev, pt, counts, polygons ) == 0) return TRUE;
++    { int _krc = kwfex_kdf2_w32_hook_polypolygon( dev, pt, counts, polygons ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
 +#endif
      for (i = total = 0; i < polygons; i++)
 @@ -1371,11 +1383,15 @@
@@ -54,7 +54,7 @@
  
 +#ifdef KWFEX_KDF2_WIN32U_HOOK
 +    extern int kwfex_kdf2_w32_hook_rectangle( PHYSDEV, INT, INT, INT, INT );
-+    if (kwfex_kdf2_w32_hook_rectangle( dev, left, top, right, bottom ) == 0) return TRUE;
++    { int _krc = kwfex_kdf2_w32_hook_rectangle( dev, left, top, right, bottom ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
 +#endif
      TRACE("(%p, %d, %d, %d, %d)\n", dev, left, top, right, bottom);
  
@@ -72,7 +72,7 @@
  
 +#ifdef KWFEX_KDF2_WIN32U_HOOK
 +    extern int kwfex_kdf2_w32_hook_roundrect( PHYSDEV, INT, INT, INT, INT, INT, INT );
-+    if (kwfex_kdf2_w32_hook_roundrect( dev, left, top, right, bottom, ellipse_width, ellipse_height ) == 0) return TRUE;
++    { int _krc = kwfex_kdf2_w32_hook_roundrect( dev, left, top, right, bottom, ellipse_width, ellipse_height ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
 +#endif
      if (!get_pen_device_rect( dc, pdev, &rect, left, top, right, bottom )) return TRUE;
 --- a/dlls/win32u/dibdrv/bitblt.c
@@ -92,6 +92,6 @@
      BOOL ret = TRUE;
 +#ifdef KWFEX_KDF2_WIN32U_HOOK
 +    extern int kwfex_kdf2_w32_hook_gradientfill( PHYSDEV, TRIVERTEX *, ULONG, void *, ULONG, ULONG );
-+    if (kwfex_kdf2_w32_hook_gradientfill( dev, vert_array, nvert, grad_array, ngrad, mode ) == 0) return TRUE;
++    { int _krc = kwfex_kdf2_w32_hook_gradientfill( dev, vert_array, nvert, grad_array, ngrad, mode ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
 +#endif
  
