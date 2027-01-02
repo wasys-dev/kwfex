@@ -30,6 +30,7 @@ const kbt1CowProbe = opt("--kbt1-cow-probe") ? resolve(opt("--kbt1-cow-probe")) 
 const kad1CowProbe = opt("--kad1-cow-probe") ? resolve(opt("--kad1-cow-probe")) : null;
 const ddbProbe = opt("--ddb-probe") ? resolve(opt("--ddb-probe")) : null;
 const ktx1LiveProbe = opt("--ktx1-live-probe") ? resolve(opt("--ktx1-live-probe")) : null;
+const ktx2LiveProbe = opt("--ktx2-live-probe") ? resolve(opt("--ktx2-live-probe")) : null;
 const probeFont = opt("--probe-font") ? resolve(opt("--probe-font")) : null;
 const trials = Math.max(1, Number(opt("--trials", "1")) | 0);
 const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u")) : null;
@@ -48,6 +49,7 @@ const coarseText = args.includes("--coarse-text");
 const coarseZlib = args.includes("--coarse-zlib");
 const fontPath = opt("--font-path", null);
 let ktx1Wasm = opt("--ktx1-wasm") ? resolve(opt("--ktx1-wasm")) : null;
+let ktx2Wasm = opt("--ktx2-wasm") ? resolve(opt("--ktx2-wasm")) : null;
 let kad1Wasm = opt("--kad1-wasm") ? resolve(opt("--kad1-wasm")) : null;
 let kbt1Wasm = opt("--kbt1-wasm") ? resolve(opt("--kbt1-wasm")) : null;
 const timeoutSecs = Number(opt("--timeout", "360"));
@@ -80,11 +82,12 @@ if (coarseText && !ktx1Wasm) {
 if (coarseZlib && !kad1Wasm) {
   throw new Error("--coarse-zlib requires --kad1-wasm (or --coarse-pipeline-wasm with --coarse-pipeline-kind kad1)");
 }
-const hasCoarseHost = Boolean(ktx1Wasm || kad1Wasm || kbt1Wasm);
+const hasCoarseHost = Boolean(ktx1Wasm || ktx2Wasm || kad1Wasm || kbt1Wasm);
 if (hasCoarseHost) {
   const { createCoarseAbi10Host } = await import("./coarse_abi10_host.mjs");
   globalThis.__kwfexFastmemHost = createCoarseAbi10Host({
     ktx1Path: ktx1Wasm,
+    ktx2Path: ktx2Wasm,
     kad1Path: kad1Wasm,
     kbt1Path: kbt1Wasm,
     fallbackHost: globalThis.__kwfexFastmemHost ?? null,
@@ -123,6 +126,7 @@ if (kbt1CowProbe) cpAsset(kbt1CowProbe, "kbt1_mem1_cow_probe");
 if (kad1CowProbe) cpAsset(kad1CowProbe, "kad1_mem1_cow_probe");
 if (ddbProbe) cpAsset(ddbProbe, "ddb_dibsection_probe.exe");
 if (ktx1LiveProbe) cpAsset(ktx1LiveProbe, "ktx1_live_probe");
+if (ktx2LiveProbe) cpAsset(ktx2LiveProbe, "ktx2_live_probe");
 if (probeFont) cpAsset(probeFont, "probe_font.ttf");
 if (overlayWin32u) cpAsset(overlayWin32u, "win32u_overlay.so");
 if (providerSo) cpAsset(providerSo, "win32u_provider.so");
@@ -174,8 +178,9 @@ const rawTiming = {
   coarse_pipeline: hasCoarseHost
     ? {
         status: "attached",
-        kind: coarsePipelineKind ?? [ktx1Wasm && "ktx1", kad1Wasm && "kad1", kbt1Wasm && "kbt1"].filter(Boolean).join("+"),
+        kind: coarsePipelineKind ?? [ktx1Wasm && "ktx1", ktx2Wasm && "ktx2", kad1Wasm && "kad1", kbt1Wasm && "kbt1"].filter(Boolean).join("+"),
         ktx1Wasm: ktx1Wasm ?? null,
+        ktx2Wasm: ktx2Wasm ?? null,
         kad1Wasm: kad1Wasm ?? null,
         kbt1Wasm: kbt1Wasm ?? null,
         coarseBatch,
@@ -418,9 +423,11 @@ try {
       ddbRun.res.ok &&
       dibRun.res.ok &&
       (ddbRun.counters?.dibsection_skipped ?? 0) >= 1 &&
+      (ddbRun.counters?.tb_queued ?? -1) === 0 &&
       (ddbRun.counters?.errors ?? 0) === 0 &&
       (dibRun.counters?.dibsection_skipped ?? -1) === 0 &&
       (dibRun.counters?.queued ?? 0) >= 2 &&
+      (dibRun.counters?.tb_queued ?? 0) >= 1 &&
       (dibRun.counters?.errors ?? 0) === 0,
     );
     const report = { ok, ddb: ddbRun, dibsection: dibRun };
@@ -428,7 +435,7 @@ try {
     if (!ok) {
       throw new Error(`ddb_dibsection_probe gating failed (${arm}): ${JSON.stringify(report)}`);
     }
-    console.log(`DDB_DIBSECTION_PROBE_PASS arm=${arm} ddb_skipped=${ddbRun.counters?.dibsection_skipped} ddb_queued=${ddbRun.counters?.queued} dib_skipped=${dibRun.counters?.dibsection_skipped} dib_queued=${dibRun.counters?.queued}`);
+    console.log(`DDB_DIBSECTION_PROBE_PASS arm=${arm} ddb_skipped=${ddbRun.counters?.dibsection_skipped} ddb_queued=${ddbRun.counters?.queued} ddb_tb_queued=${ddbRun.counters?.tb_queued} dib_skipped=${dibRun.counters?.dibsection_skipped} dib_queued=${dibRun.counters?.queued} dib_tb_queued=${dibRun.counters?.tb_queued}`);
   }
 
   if (ktx1LiveProbe) {
@@ -447,6 +454,24 @@ try {
       throw new Error(`ktx1_live_probe failed (${arm}): code=${kr.code} ${JSON.stringify(kpayload)}`);
     }
     console.log(`KTX1_LIVE_PROBE_PASS arm=${arm} gray=${kpayload.gray_glyphs} lcd=${kpayload.lcd_glyphs} ktb1_runs=${kpayload.ktb1_runs} minflt_delta=${kpayload.minflt_delta} ro_mode=${kpayload.ro_mode}`);
+  }
+
+  if (ktx2LiveProbe) {
+    const k2arg = probeFont ? " /mnt/app/probe_font.ttf" : "";
+    const k2r = await runCmd(`cp -f /mnt/app/ktx2_live_probe /tmp/ktx2_live_probe && chmod +x /tmp/ktx2_live_probe && /tmp/ktx2_live_probe${k2arg}`, { user: "user", timeout: 90 });
+    writeFileSync(join(outDir, `${arm}-ktx2-probe-stdout.txt`), k2r.out);
+    writeFileSync(join(outDir, `${arm}-ktx2-probe-stderr.txt`), k2r.err);
+    const k2line = k2r.out.split(/\r?\n/).find((l) => l.startsWith("KTX2_LIVE_PROBE_RESULT "));
+    if (!k2line) {
+      throw new Error(`ktx2_live_probe missing result marker (${arm}): code=${k2r.code}\n${k2r.out}\n${k2r.err}`);
+    }
+    const k2payload = JSON.parse(k2line.slice("KTX2_LIVE_PROBE_RESULT ".length));
+    writeFileSync(join(outDir, `${arm}-ktx2-probe.json`), `${JSON.stringify(k2payload, null, 2)}\n`);
+    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_ktx2_probe`, join(outDir, `${arm}-ktx2-probe-stats.json`));
+    if (k2r.code !== 0 || !k2payload.ok || k2payload.ro_mutated_bytes !== 0 || !k2payload.parent_untouched || k2payload.ptr_leaks !== 0) {
+      throw new Error(`ktx2_live_probe failed (${arm}): code=${k2r.code} ${JSON.stringify(k2payload)}`);
+    }
+    console.log(`KTX2_LIVE_PROBE_PASS arm=${arm} glyphs=${k2payload.glyph_count} drawn=${k2payload.glyphs_drawn} pixels=${k2payload.pixels_hit} ptr_leaks=${k2payload.ptr_leaks} dib_fnv1a=${k2payload.dib_fnv1a} minflt_delta=${k2payload.minflt_delta} ro_mode=${k2payload.ro_mode}`);
   }
 
   await runCmd([...envHeader, "wineserver -k || true"].join("\n"), { user: "user", timeout: 30 }).catch(() => {});

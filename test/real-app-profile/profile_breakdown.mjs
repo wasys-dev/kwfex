@@ -538,8 +538,9 @@ if (ddbProbeRes) {
   report.ddb_dibsection_probe = ddbProbeRes;
   console.log(
     `\nDDB_DIBSECTION_PROBE ok=${ddbProbeRes.ok} ddb_mode_skipped=${ddbProbeRes.ddb?.counters?.dibsection_skipped ?? "?"} ` +
-    `ddb_mode_queued=${ddbProbeRes.ddb?.counters?.queued ?? "?"} dib_mode_skipped=${ddbProbeRes.dibsection?.counters?.dibsection_skipped ?? "?"} ` +
-    `dib_mode_queued=${ddbProbeRes.dibsection?.counters?.queued ?? "?"}`,
+    `ddb_mode_queued=${ddbProbeRes.ddb?.counters?.queued ?? "?"} ddb_tb_queued=${ddbProbeRes.ddb?.counters?.tb_queued ?? "?"} ` +
+    `dib_mode_skipped=${ddbProbeRes.dibsection?.counters?.dibsection_skipped ?? "?"} ` +
+    `dib_mode_queued=${ddbProbeRes.dibsection?.counters?.queued ?? "?"} dib_tb_queued=${ddbProbeRes.dibsection?.counters?.tb_queued ?? "?"}`,
   );
   if (!ddbProbeRes.ok) {
     parityFailures.push(`ddb_dibsection_probe failed: ${JSON.stringify(ddbProbeRes)}`);
@@ -557,6 +558,33 @@ if (ktx1Probe) {
   );
   if (!ktx1Probe.ok || ktx1Probe.ro_mutated_bytes !== 0 || !ktx1Probe.parent_untouched) {
     parityFailures.push(`ktx1_live_probe failed: ${JSON.stringify(ktx1Probe)}`);
+  }
+}
+
+const ktx2Probe = coarseArm ? readJsonIfExists(join(outDir, `${coarseArm}-ktx2-probe.json`)) : null;
+if (ktx2Probe) {
+  const ktx2Stats = readJsonIfExists(join(outDir, `${coarseArm}-ktx2-probe-stats.coarse.json`));
+  const k2c = ktx2Stats?.coarse ?? null;
+  report.ktx2_live_probe = {
+    ...ktx2Probe,
+    ...(k2c ? {
+      inline_dtlb_bound: Number(k2c.inlineDtlbBoundCalls ?? 0) > 0,
+      inlineDtlbBoundCalls: Number(k2c.inlineDtlbBoundCalls ?? 0),
+      hostPageSliceCalls: Number(k2c.hostPageSliceCalls ?? 0),
+      hostPageSliceReadCalls: Number(k2c.hostPageSliceReadCalls ?? 0),
+      hostPageSliceWriteCalls: Number(k2c.hostPageSliceWriteCalls ?? 0),
+      hostPreflightCalls: Number(k2c.hostPreflightCalls ?? 0),
+    } : {}),
+  };
+  console.log(
+    `\nKTX2_LIVE_PROBE ok=${ktx2Probe.ok} lp64=${ktx2Probe.lp64_layout_ok} glyphs=${ktx2Probe.glyph_count} ` +
+    `drawn=${ktx2Probe.glyphs_drawn} pixels=${ktx2Probe.pixels_hit} ptr_leaks=${ktx2Probe.ptr_leaks} ` +
+    `dib_fnv1a=${ktx2Probe.dib_fnv1a} cow_child_exit=${ktx2Probe.cow_child_exit} parent_untouched=${ktx2Probe.parent_untouched} ` +
+    `minflt_delta=${ktx2Probe.minflt_delta} ro_mode=${ktx2Probe.ro_mode} ro_mutated_bytes=${ktx2Probe.ro_mutated_bytes}` +
+    (k2c ? ` inline_dtlb_bound=${Number(k2c.inlineDtlbBoundCalls ?? 0) > 0} host_slices=${k2c.hostPageSliceCalls}(r=${k2c.hostPageSliceReadCalls}/w=${k2c.hostPageSliceWriteCalls}/pf=${k2c.hostPreflightCalls})` : ""),
+  );
+  if (!ktx2Probe.ok || ktx2Probe.ro_mutated_bytes !== 0 || !ktx2Probe.parent_untouched || ktx2Probe.ptr_leaks !== 0) {
+    parityFailures.push(`ktx2_live_probe failed: ${JSON.stringify(ktx2Probe)}`);
   }
 }
 

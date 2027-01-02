@@ -198,6 +198,13 @@ jobs:
           name: kwfex-llvm-auto-mem1-simd-a77b8f778d863daec64fc263356d167718689c15
           path: inputs/llvm-mem1
 
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53272365241'
+          name: kwfex-ktx2-mem1-f209a7b65e9577c97cc07f78105be21d243790ab
+          path: inputs/ktx2-mem1
+
       - name: Compute M1 vtable win32u.so cache key
         id: vt-build
         run: |
@@ -358,7 +365,12 @@ jobs:
             --autobatch-mode dibsection \
             --trials 3
 
-          # Arm 4: explicit coarse-pipeline upper bound + all 3 live Linux COW/RO probes.
+          KTX2_WASM="$(find inputs/ktx2-mem1 -name 'ktx2_harfbuzz_ft_mem1_w64.wasm' | head -n 1)"
+          KTX2_PROBE="$(find inputs/ktx2-mem1 -name 'ktx2_live_probe' | head -n 1)"
+          echo "Using KTX2_WASM=$KTX2_WASM KTX2_PROBE=$KTX2_PROBE"
+          test -n "$KTX2_WASM" -a -n "$KTX2_PROBE"
+
+          # Arm 4: explicit coarse-pipeline upper bound + all 4 live Linux COW/RO probes (KBT1/KAD1/KTX1/KTX2).
           node --experimental-strip-types test/real-app-profile/run_real_app_profile.mjs \
             --arm coarse_pipeline \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -372,8 +384,10 @@ jobs:
             --kbt1-cow-probe "$PWD/inputs/pe/kbt1_mem1_cow_probe" \
             --kad1-cow-probe "$PWD/inputs/pe/kad1_mem1_cow_probe" \
             --ktx1-live-probe "$PWD/inputs/pe/ktx1_live_probe" \
+            --ktx2-live-probe "$PWD/$KTX2_PROBE" \
             --probe-font "$PROBE_FONT" \
             --ktx1-wasm "$PWD/$KTX1_WASM" \
+            --ktx2-wasm "$PWD/$KTX2_WASM" \
             --kad1-wasm "$PWD/$KAD1_WASM" \
             --kbt1-wasm "$PWD/$KBT1_WASM" \
             --coarse-batch \
