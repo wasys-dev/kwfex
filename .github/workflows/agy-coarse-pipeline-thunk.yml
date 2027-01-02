@@ -205,7 +205,7 @@ jobs:
               zm = re.search(r"(uLong\s+ZEXPORT\s+adler32_z\s*\([^)]*\)\s*\{)", zsrc)
           if not zm:
               raise SystemExit("FATAL: failed to locate adler32_z in zlib adler32.c")
-          zhook = zm.group(1) + "\n    { extern unsigned long kwfex_adler32_simd(unsigned long, const unsigned char *, size_t); if (buf != 0 && len >= 32) return kwfex_adler32_simd(adler, buf, len); }\n"
+          zhook = zm.group(1) + "\n    { extern unsigned long kwfex_adler32_simd(unsigned long, const unsigned char *, z_size_t); if (buf != 0 && len >= 32) return kwfex_adler32_simd(adler, buf, len); }\n"
           zsrc = zsrc[:zm.start()] + zhook + zsrc[zm.end():]
           open(zp, "w", encoding="utf-8").write(zsrc)
           print("ZLIB_SIMD_ADLER32_HOOK_OK")
