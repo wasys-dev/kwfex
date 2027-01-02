@@ -1729,6 +1729,46 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
       ok = dibdrv_PolyPolygon(&g_dst_pdev.dev, pts, &count, 1u);
       break;
     }
+    case KWFEX_KDF2_OP_ARC: {
+      if (cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
+      g_dst_attr.arc_direction = AD_COUNTERCLOCKWISE;
+      dibdrv_SelectPen(&g_dst_pdev.dev, COMP_PEN_HANDLE, NULL);
+      ok = dibdrv_Arc(&g_dst_pdev.dev, cmd->l, cmd->t, cmd->r, cmd->b,
+                      cmd->sx, cmd->sy, cmd->sw, cmd->sh);
+      break;
+    }
+    case KWFEX_KDF2_OP_CHORD: {
+      if (cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
+      g_dst_attr.arc_direction = AD_COUNTERCLOCKWISE;
+      dibdrv_SelectPen(&g_dst_pdev.dev, COMP_PEN_HANDLE, NULL);
+      dibdrv_SelectBrush(&g_dst_pdev.dev, COMP_BRUSH_HANDLE, NULL);
+      ok = dibdrv_Chord(&g_dst_pdev.dev, cmd->l, cmd->t, cmd->r, cmd->b,
+                        cmd->sx, cmd->sy, cmd->sw, cmd->sh);
+      break;
+    }
+    case KWFEX_KDF2_OP_POLYPOLYLINE: {
+      uint32_t npts = cmd->aux0, npoly = cmd->aux1;
+      if (npts < 2u || npts > KWFEX_KDF2_MAX_POLY_PTS || npoly == 0u || npoly > 16u || cmd->aux_va == 0u)
+        return KWFEX_DIB_ST_EINVAL;
+      uint32_t pts_bytes = npts * (uint32_t)sizeof(POINT);
+      uint32_t cnt_bytes = npoly * (uint32_t)sizeof(DWORD);
+      if (cmd->aux_bytes < pts_bytes + cnt_bytes) return KWFEX_DIB_ST_EINVAL;
+      POINT pts[KWFEX_KDF2_MAX_POLY_PTS];
+      DWORD counts[16];
+      int32_t rc = comp_guest_read_bytes(cmd->aux_va, pts, pts_bytes);
+      if (rc != 0) return rc;
+      rc = comp_guest_read_bytes(cmd->aux_va + pts_bytes, counts, cnt_bytes);
+      if (rc != 0) return rc;
+      uint32_t sum = 0u;
+      for (uint32_t i = 0u; i < npoly; ++i) {
+        if (counts[i] < 2u || counts[i] > npts - sum) return KWFEX_DIB_ST_EINVAL;
+        sum += counts[i];
+      }
+      if (sum != npts) return KWFEX_DIB_ST_EINVAL;
+      dibdrv_SelectPen(&g_dst_pdev.dev, COMP_PEN_HANDLE, NULL);
+      ok = dibdrv_PolyPolyline(&g_dst_pdev.dev, pts, counts, npoly);
+      break;
+    }
     case KWFEX_KDF2_OP_EXTFLOODFILL: {
       return comp_exec_extfloodfill_mem0(
           &g_dst_pdev.dib, cmd->l, cmd->t, cmd->brush_colorref, cmd->pen_colorref, cmd->rop);

@@ -178,7 +178,8 @@ function createSharedMem1Host(maxPages = 4096) {
 const OP = {
   PATBLT: 1, ALPHABLEND: 2, STRETCHBLT: 3, BITBLT: 4, RECTANGLE: 5,
   LINETO: 6, POLYLINE: 7, ELLIPSE: 8, ROUNDRECT: 9, EXTFLOODFILL: 10,
-  SET_CLIP_RGN: 11, SELECT_BRUSH: 12, POLYGON: 13,
+  SET_CLIP_RGN: 11, SELECT_BRUSH: 12, POLYGON: 13, ARC: 14, CHORD: 15,
+  POLYPOLYLINE: 16,
 };
 const FLAG_SELF_COPY = 1;
 const BS = { SOLID: 0, NULL: 1, HATCHED: 2, PATTERN: 3 };
@@ -317,10 +318,24 @@ const makeChecker8x8 = () => {
   return b;
 };
 
+const makePolyPolyline = (polylines) => {
+  const flatPts = polylines.flat();
+  const ptsBytes = flatPts.length * 8;
+  const b = new Uint8Array(ptsBytes + polylines.length * 4);
+  const dv = new DataView(b.buffer);
+  flatPts.forEach((p, i) => { dv.setInt32(i * 8, p[0], true); dv.setInt32(i * 8 + 4, p[1], true); });
+  polylines.forEach((pl, i) => { dv.setUint32(ptsBytes + i * 4, pl.length, true); });
+  return { bytes: b, npts: flatPts.length, npoly: polylines.length };
+};
+
 const rgnBytes = makeRgndata([[4, 4, 24, 24], [36, 8, 56, 32], [12, 40, 52, 58]]);
 const leftClipRgn = makeRgndata([[19, 12, 50, 50]]);
 const starPolyBytes = makePolyline([[32, 6], [48, 56], [8, 24], [56, 24], [16, 56]]);
 const polyBytes = makePolyline([[6, 6], [58, 10], [48, 56], [10, 44], [6, 6]]);
+const multiStroke = makePolyPolyline([
+  [[4, 8], [20, 40], [36, 12], [58, 36]],
+  [[8, 54], [32, 30], [56, 56]],
+]);
 const patBytes = makeChecker8x8();
 
 const scenarios = [
@@ -373,6 +388,13 @@ const scenarios = [
       { op: OP.STRETCHBLT, l: 8, t: 8, r: 56, b: 56, sx: 4, sy: 4, sw: 16, sh: 16, rop: SRCCOPY },
       { op: OP.STRETCHBLT, l: 8, t: 8, r: 32, b: 32, sx: 8, sy: 8, sw: 48, sh: 48, rop: SRCCOPY },
       { op: OP.SET_CLIP_RGN, aux0: 0 },
+    ] },
+  { name: "arc_and_chord", engine: "verbatim_wine_dibdrv", cmds: [
+      { op: OP.ARC, l: 6, t: 6, r: 42, b: 42, sx: 42, sy: 24, sw: 6, sh: 24, pen: 0x0000ffcc },
+      { op: OP.CHORD, l: 22, t: 22, r: 58, b: 58, sx: 58, sy: 40, sw: 22, sh: 22, pen: 0x00ffffff, brush: 0x002266cc },
+    ] },
+  { name: "polypolyline_multi_stroke", engine: "verbatim_wine_dibdrv", aux: multiStroke.bytes, cmds: [
+      { op: OP.POLYPOLYLINE, aux0: multiStroke.npts, aux1: multiStroke.npoly, auxVa: AUX_VA, auxBytes: multiStroke.bytes.length, pen: 0x00ffaa22 },
     ] },
 ];
 

@@ -383,23 +383,8 @@ static inline int32_t cached_lookup_span(
     }
   }
 
-  win_set_t *set = &table[vpn_set_idx(va)];
-  for (uint32_t w = 0u; w < 2u; ++w) {
-    win_slot_t *sl = &set->way[w];
-    if (sl->epoch == ep && va >= sl->va_base) {
-      uint64_t delta = va - sl->va_base;
-      if (delta < (uint64_t)sl->span_len) {
-        win_slot_t hit = *sl;
-        set->victim = w ^ 1u;
-        mru[1] = mru[0];
-        mru[0] = hit;
-        uint32_t avail = hit.span_len - (uint32_t)delta;
-        *out_off = hit.mem_base + delta;
-        return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
-      }
-    }
-  }
-
+  /* Stage G: Page-aligned MRU direct DTLB fast path (ported from #123 #8461):
+   * try inline DTLB BEFORE 2-way software cache loop; skip set_insert on hit. */
   uint64_t raw_off = 0u;
   int32_t req = max_bytes > (int32_t)WIN_SIZE ? (int32_t)WIN_SIZE : max_bytes;
   uint64_t b_start = is_write ? g_dst_bound_start : g_src_bound_start;
@@ -418,14 +403,43 @@ static inline int32_t cached_lookup_span(
     if (page_left > req) req = page_left;
   }
 
-  /* Try zero-JS inline DTLB BEFORE host page_slice call! */
   int32_t got = dtlb_lookup_span(va, req, is_write, &raw_off);
   if (got == -6) return -6;
-  if (got == 0) {
-    got = is_write
-        ? __kwfex_auto_page_slice_write_span(va, req, (uint32_t)(uintptr_t)&raw_off)
-        : __kwfex_auto_page_slice_read_span(va, req, (uint32_t)(uintptr_t)&raw_off);
+  if (got > 0) {
+    *out_off = raw_off;
+    uint64_t poff = va & (VPN_SIZE - 1u);
+    if (raw_off >= poff) {
+      win_slot_t entry;
+      entry.va_base = va - poff;
+      entry.mem_base = raw_off - poff;
+      entry.span_len = (uint32_t)got + (uint32_t)poff;
+      entry.epoch = ep;
+      mru[1] = mru[0];
+      mru[0] = entry;
+    }
+    return (int32_t)((uint32_t)max_bytes < (uint32_t)got ? (uint32_t)max_bytes : (uint32_t)got);
   }
+
+  win_set_t *set = &table[vpn_set_idx(va)];
+  for (uint32_t w = 0u; w < 2u; ++w) {
+    win_slot_t *sl = &set->way[w];
+    if (sl->epoch == ep && va >= sl->va_base) {
+      uint64_t delta = va - sl->va_base;
+      if (delta < (uint64_t)sl->span_len) {
+        win_slot_t hit = *sl;
+        set->victim = w ^ 1u;
+        mru[1] = mru[0];
+        mru[0] = hit;
+        uint32_t avail = hit.span_len - (uint32_t)delta;
+        *out_off = hit.mem_base + delta;
+        return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
+      }
+    }
+  }
+
+  got = is_write
+      ? __kwfex_auto_page_slice_write_span(va, req, (uint32_t)(uintptr_t)&raw_off)
+      : __kwfex_auto_page_slice_read_span(va, req, (uint32_t)(uintptr_t)&raw_off);
   if (got <= 0) return got;
   *out_off = raw_off;
   if (got <= (int32_t)WIN_SIZE) {
@@ -602,6 +616,31 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
               if (dstart <= UINT64_MAX - dlen) {
                 g_dst_bound_start = dstart;
                 g_dst_bound_end   = dstart + dlen;
+              }
+            }
+            /* Stage G: 1-lookup coalesced tiny-widget fast path (solid fill, 32bpp, <= 64 KiB):
+             * one DTLB lookup covers the full widget; immediate -6 on CODE_FLAG, zero speculation. */
+            if (op == 1u && flags == 0u && rd_u32_p(p, 40) == 0u &&
+                dbits <= UINT64_MAX - drow && dbits + drow <= UINT64_MAX - dcol) {
+              uint64_t dstart = dbits + drow + dcol;
+              if (dstart <= UINT64_MAX - dlen && dlen <= (uint64_t)WIN_SIZE) {
+                dtlb_check_gen();
+                uint64_t doff = 0u;
+                int32_t dgot = dtlb_lookup_span(dstart, (int32_t)dlen, 1, &doff);
+                if (dgot == -6) { *status_out = -6; return -6; }
+                if (dgot >= (int32_t)dlen) {
+                  uint32_t color = rd_u32_p(p, 44);
+                  if (dst == rw * 4) {
+                    kwfex_mem1_fill_u32(doff, color, (uint32_t)(rw * rh));
+                  } else {
+                    for (int32_t y = 0; y < rh; ++y) {
+                      kwfex_mem1_fill_u32(doff + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dst,
+                                          color, (uint32_t)rw);
+                    }
+                  }
+                  *status_out = 0;
+                  return 0;
+                }
               }
             }
             if ((op == 2u || op == 3u) && rd_u32_p(p, 128 + 28) == 32u &&
