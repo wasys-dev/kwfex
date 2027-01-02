@@ -511,6 +511,10 @@ static inline uint32_t kbt1_div255_round_u32(uint32_t x) {
   const uint32_t t = x + 128u;
   return (t + (t >> 8u)) >> 8u;
 }
+static inline uint32_t kbt1_div255_bias_u32(uint32_t x, uint32_t bias) {
+  const uint32_t t = x + bias + 1u;
+  return (t + (t >> 8u)) >> 8u;
+}
 
 static inline uint32_t blend_px_u32(uint32_t dpx, uint32_t spx, uint32_t dst_fmt, uint32_t src_fmt, uint32_t const_a, int use_const_a) {
   const uint32_t sa = (spx >> 24u) & 0xffu;
@@ -548,16 +552,16 @@ static inline uint32_t blend_premul_px_u32(uint32_t dpx, uint32_t spx, uint32_t 
     const uint32_t dg = (dpx >> 8u) & 0xffu;
     const uint32_t db = (dst_fmt == KBT1_FMT_BGRA) ? (dpx & 0xffu) : ((dpx >> 16u) & 0xffu);
     const uint32_t da = (dpx >> 24u) & 0xffu;
-    const uint32_t or_ = (sr0 * const_a + dr * ica + bias) / 255u;
-    const uint32_t og_ = (sg0 * const_a + dg * ica + bias) / 255u;
-    const uint32_t ob_ = (sb0 * const_a + db * ica + bias) / 255u;
-    const uint32_t oa_ = (sa0 * const_a + da * ica + bias) / 255u;
+    const uint32_t or_ = kbt1_div255_bias_u32(sr0 * const_a + dr * ica, bias);
+    const uint32_t og_ = kbt1_div255_bias_u32(sg0 * const_a + dg * ica, bias);
+    const uint32_t ob_ = kbt1_div255_bias_u32(sb0 * const_a + db * ica, bias);
+    const uint32_t oa_ = kbt1_div255_bias_u32(sa0 * const_a + da * ica, bias);
     if (dst_fmt == KBT1_FMT_BGRA) return ob_ | (og_ << 8u) | (or_ << 16u) | (oa_ << 24u);
     return or_ | (og_ << 8u) | (ob_ << 16u) | (oa_ << 24u);
   }
   const uint32_t sa = const_only ? 255u : ((spx >> 24u) & 0xffu);
   if (!const_only && sa == 0u) return dpx;
-  const uint32_t sa_eff = (const_a == 255u) ? sa : ((sa * const_a + bias) / 255u);
+  const uint32_t sa_eff = (const_a == 255u) ? sa : kbt1_div255_bias_u32(sa * const_a, bias);
   const uint32_t sr0 = (src_fmt == KBT1_FMT_BGRA) ? ((spx >> 16u) & 0xffu) : (spx & 0xffu);
   const uint32_t sg0 = (spx >> 8u) & 0xffu;
   const uint32_t sb0 = (src_fmt == KBT1_FMT_BGRA) ? (spx & 0xffu) : ((spx >> 16u) & 0xffu);
@@ -571,13 +575,13 @@ static inline uint32_t blend_premul_px_u32(uint32_t dpx, uint32_t spx, uint32_t 
   const uint32_t dg = (dpx >> 8u) & 0xffu;
   const uint32_t db = (dst_fmt == KBT1_FMT_BGRA) ? (dpx & 0xffu) : ((dpx >> 16u) & 0xffu);
   const uint32_t da = (dpx >> 24u) & 0xffu;
-  const uint32_t sr = (const_a == 255u) ? sr0 : ((sr0 * const_a + bias) / 255u);
-  const uint32_t sg = (const_a == 255u) ? sg0 : ((sg0 * const_a + bias) / 255u);
-  const uint32_t sb = (const_a == 255u) ? sb0 : ((sb0 * const_a + bias) / 255u);
-  uint32_t or_ = sr + (dr * inv_a + bias) / 255u;
-  uint32_t og_ = sg + (dg * inv_a + bias) / 255u;
-  uint32_t ob_ = sb + (db * inv_a + bias) / 255u;
-  uint32_t oa_ = sa_eff + (da * inv_a + bias) / 255u;
+  const uint32_t sr = (const_a == 255u) ? sr0 : kbt1_div255_bias_u32(sr0 * const_a, bias);
+  const uint32_t sg = (const_a == 255u) ? sg0 : kbt1_div255_bias_u32(sg0 * const_a, bias);
+  const uint32_t sb = (const_a == 255u) ? sb0 : kbt1_div255_bias_u32(sb0 * const_a, bias);
+  uint32_t or_ = sr + kbt1_div255_bias_u32(dr * inv_a, bias);
+  uint32_t og_ = sg + kbt1_div255_bias_u32(dg * inv_a, bias);
+  uint32_t ob_ = sb + kbt1_div255_bias_u32(db * inv_a, bias);
+  uint32_t oa_ = sa_eff + kbt1_div255_bias_u32(da * inv_a, bias);
   if (or_ > 255u) or_ = 255u;
   if (og_ > 255u) og_ = 255u;
   if (ob_ > 255u) ob_ = 255u;
@@ -1239,19 +1243,19 @@ static inline uint32_t blend_src_alpha_px_u32(
   const uint32_t sg0 = (spx >> 8u) & 0xffu;
   const uint32_t sb0 = (src_fmt == KBT1_FMT_BGRA) ? (spx & 0xffu) : ((spx >> 16u) & 0xffu);
   const uint32_t sa0 = (spx >> 24u) & 0xffu;
-  const uint32_t sc_r = (ca == 255u) ? sr0 : ((sr0 * ca + 127u) / 255u);
-  const uint32_t sc_g = (ca == 255u) ? sg0 : ((sg0 * ca + 127u) / 255u);
-  const uint32_t sc_b = (ca == 255u) ? sb0 : ((sb0 * ca + 127u) / 255u);
-  const uint32_t sc_a = (ca == 255u) ? sa0 : ((sa0 * ca + 127u) / 255u);
+  const uint32_t sc_r = (ca == 255u) ? sr0 : kbt1_div255_round_u32(sr0 * ca);
+  const uint32_t sc_g = (ca == 255u) ? sg0 : kbt1_div255_round_u32(sg0 * ca);
+  const uint32_t sc_b = (ca == 255u) ? sb0 : kbt1_div255_round_u32(sb0 * ca);
+  const uint32_t sc_a = (ca == 255u) ? sa0 : kbt1_div255_round_u32(sa0 * ca);
   const uint32_t ia = 255u - sc_a;
   const uint32_t dr = (dst_fmt == KBT1_FMT_BGRA) ? ((dpx >> 16u) & 0xffu) : (dpx & 0xffu);
   const uint32_t dg = (dpx >> 8u) & 0xffu;
   const uint32_t db = (dst_fmt == KBT1_FMT_BGRA) ? (dpx & 0xffu) : ((dpx >> 16u) & 0xffu);
   const uint32_t da = (dpx >> 24u) & 0xffu;
-  uint32_t or_ = sc_r + (dr * ia + 127u) / 255u;
-  uint32_t og_ = sc_g + (dg * ia + 127u) / 255u;
-  uint32_t ob_ = sc_b + (db * ia + 127u) / 255u;
-  uint32_t oa_ = sc_a + (da * ia + 127u) / 255u;
+  uint32_t or_ = sc_r + kbt1_div255_round_u32(dr * ia);
+  uint32_t og_ = sc_g + kbt1_div255_round_u32(dg * ia);
+  uint32_t ob_ = sc_b + kbt1_div255_round_u32(db * ia);
+  uint32_t oa_ = sc_a + kbt1_div255_round_u32(da * ia);
   if (or_ > 255u) or_ = 255u;
   if (og_ > 255u) og_ = 255u;
   if (ob_ > 255u) ob_ = 255u;
@@ -1778,7 +1782,7 @@ static inline uint32_t glyph_alpha8_px_u32(
   if (cov == 0u) return dpx;
   const uint32_t fg_a = (fg_argb >> 24u) & 0xffu;
   if (fg_a == 0u) return dpx;
-  const uint32_t eff_a = (fg_a == 255u) ? cov : ((cov * fg_a + 127u) / 255u);
+  const uint32_t eff_a = (fg_a == 255u) ? cov : kbt1_div255_round_u32(cov * fg_a);
   if (eff_a == 0u) return dpx;
   const uint32_t inv_a = 255u - eff_a;
   const uint32_t fg_r = (fg_argb >> 16u) & 0xffu;
@@ -1912,10 +1916,10 @@ static inline void glyph_alpha8_m1(
           cov3 = m1_load_u8_safe(soff + 3u);
           if ((cov0 | cov1 | cov2 | cov3) == 0u) { i += 4u; continue; }
         }
-        const uint32_t ea0 = (cov0 * fg_a + 127u) / 255u;
-        const uint32_t ea1 = (cov1 * fg_a + 127u) / 255u;
-        const uint32_t ea2 = (cov2 * fg_a + 127u) / 255u;
-        const uint32_t ea3 = (cov3 * fg_a + 127u) / 255u;
+        const uint32_t ea0 = kbt1_div255_round_u32(cov0 * fg_a);
+        const uint32_t ea1 = kbt1_div255_round_u32(cov1 * fg_a);
+        const uint32_t ea2 = kbt1_div255_round_u32(cov2 * fg_a);
+        const uint32_t ea3 = kbt1_div255_round_u32(cov3 * fg_a);
         if ((ea0 | ea1 | ea2 | ea3) == 0u) { i += 4u; continue; }
         const v128_t ev = wasm_i32x4_splat((int32_t)(ea0 | (ea1 << 8u) | (ea2 << 16u) | (ea3 << 24u)));
         a_lo = wasm_i8x16_swizzle(ev, sw_lo);
