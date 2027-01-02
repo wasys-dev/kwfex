@@ -60,6 +60,8 @@ extern void kwfex_wine_pattern_rects_32(
     const void *brush, const void *bits);
 extern int32_t kwfex_wine_gradient_rect_8888(
     const void *dib, const void *rc, const void *v, int32_t mode);
+extern void kwfex_wine_convert_to_8888(
+    void *dst, const void *src, const void *src_rect, int32_t dither);
 extern void kwfex_wine_stretch_row_32(
     const void *dst, const void *dst_start, const void *src, const void *src_start,
     const void *params, int32_t mode, int32_t keep_dst);
@@ -2342,5 +2344,43 @@ int32_t kwfex_mem1_gradient_rect_8888(
   int32_t wrc = batch_preflight_rect_seeded(dva, d->stride, d_rb, (uint32_t)rh, 1, 0u, 0u);
   if (wrc != 0) return wrc;
   kwfex_wine_gradient_rect_8888(dib, rc_ptr, verts_ptr, mode);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_convert_to_8888(
+    void *dst, const void *src, const void *src_rect, int32_t dither) {
+  if (!dst || !src || !src_rect) return -1;
+  maybe_sync_gen();
+  epoch_bump();
+  const batch_dib_info_t *d = (const batch_dib_info_t *)dst;
+  const batch_dib_info_t *s = (const batch_dib_info_t *)src;
+  const batch_rect_t *rc = (const batch_rect_t *)src_rect;
+  if (d->bit_count != 32 || d->stride <= 0 || s->stride <= 0) return -1;
+  int32_t bpp = s->bit_count;
+  if (bpp != 32 && bpp != 24 && bpp != 16 && bpp != 8 && bpp != 4 && bpp != 1)
+    return -1;
+  int32_t rw = rc->right - rc->left, rh = rc->bottom - rc->top;
+  if (rw < 0 || rh < 0 || rc->left < 0 || rc->top < 0 ||
+      rc->right > s->width || rc->bottom > s->height ||
+      rw > d->width || rh > d->height)
+    return -1;
+  if (rw == 0 || rh == 0) return 0;
+  uint64_t d_rb = (uint64_t)(uint32_t)rw * 4u;
+  int32_t wrc = batch_preflight_rect_seeded(d->bits_va, d->stride, d_rb, (uint32_t)rh, 1, 0u, 0u);
+  if (wrc != 0) return wrc;
+  uint64_t s_start_byte = ((uint64_t)(uint32_t)rc->left * (uint64_t)(uint32_t)bpp) >> 3;
+  uint64_t s_end_byte = (((uint64_t)(uint32_t)rc->right * (uint64_t)(uint32_t)bpp) + 7u) >> 3;
+  uint64_t s_rb = s_end_byte - s_start_byte;
+  uint64_t sva = s->bits_va + (uint64_t)(uint32_t)rc->top * (uint64_t)(uint32_t)s->stride + s_start_byte;
+  int32_t rrc = batch_preflight_rect_seeded(sva, s->stride, s_rb, (uint32_t)rh, 0, 0u, 0u);
+  if (rrc != 0) return rrc;
+  if (bpp <= 8) {
+    if (!s->color_table_va) return -1;
+    uint64_t ct_bytes = (uint64_t)(1u << (uint32_t)bpp) * 4u;
+    int32_t crc = batch_preflight_rect_seeded(s->color_table_va, (int32_t)ct_bytes, ct_bytes, 1u, 0, 0u, 0u);
+    if (crc != 0) return crc;
+  }
+  kwfex_wine_convert_to_8888(dst, src, src_rect, dither);
   return 0;
 }

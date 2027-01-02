@@ -2755,6 +2755,78 @@ if (patStretchOraclePath) {
           checks++;
         }
       }
+
+      // Stage G.17: verbatim Wine 11.0 convert_to_8888 native x86-64 oracle parity (32/24/16/8/4/1bpp) + faults + bench
+      {
+        const P_CT_VA = 0x000055556fd00000n;
+        h.mapContig(P_CT_VA, 4096);
+        const palBytes = makePattern(256 * 4, 0x21222324);
+        h.writeBytes(P_CT_VA, palBytes);
+        const CW = 64, CH = 48, CDL = CW * 4 * CH;
+        const cInit = makePattern(CDL, 0x35363738);
+        const writeConvDib = (dvw, off, bitsVa, ctVa, bpp, stride) => {
+          for (let i = 0; i < 80; i += 4) dvw.setUint32(off + i, 0, true);
+          dvw.setBigUint64(off + 0, bitsVa, true);
+          dvw.setBigUint64(off + 8, ctVa, true);
+          dvw.setInt32(off + 16, bpp, true);
+          dvw.setInt32(off + 20, CW, true);
+          dvw.setInt32(off + 24, CH, true);
+          dvw.setInt32(off + 28, stride, true);
+          if (bpp === 32) {
+            dvw.setUint32(off + 36, 0x00ff0000, true); dvw.setUint32(off + 40, 0x0000ff00, true); dvw.setUint32(off + 44, 0x000000ff, true);
+            dvw.setInt32(off + 48, 16, true); dvw.setInt32(off + 52, 8, true); dvw.setInt32(off + 56, 0, true);
+            dvw.setInt32(off + 60, 8, true); dvw.setInt32(off + 64, 8, true); dvw.setInt32(off + 68, 8, true);
+          } else if (bpp === 16) {
+            dvw.setUint32(off + 36, 0x7c00, true); dvw.setUint32(off + 40, 0x03e0, true); dvw.setUint32(off + 44, 0x001f, true);
+            dvw.setInt32(off + 48, 10, true); dvw.setInt32(off + 52, 5, true); dvw.setInt32(off + 56, 0, true);
+            dvw.setInt32(off + 60, 5, true); dvw.setInt32(off + 64, 5, true); dvw.setInt32(off + 68, 5, true);
+          }
+        };
+        for (const cbpp of [32, 24, 16, 8, 4, 1]) {
+          const cnm = `conv_${cbpp}`;
+          const expEntry = oracle.cases.find((c) => c.case === cnm);
+          assert.ok(expEntry, `missing oracle case ${cnm}`);
+          const sstride = Math.floor((CW * cbpp + 7) / 8);
+          const sInit = makePattern(sstride * CH, 0x45464748);
+          const dvw = new DataView(ex.memory.buffer);
+          writeConvDib(dvw, P_DST, B_DST_S, 0n, 32, CW * 4);
+          writeConvDib(dvw, P_SRC, P_SR_SRC, cbpp <= 8 ? P_CT_VA : 0n, cbpp, sstride);
+          const rx0 = (cbpp === 4 || cbpp === 1) ? 3 : 0;
+          const ry0 = (cbpp === 4 || cbpp === 1) ? 2 : 0;
+          const rx1 = (cbpp === 4 || cbpp === 1) ? 61 : 64;
+          const ry1 = (cbpp === 4 || cbpp === 1) ? 46 : 48;
+          dvw.setInt32(P_RC + 0, rx0, true); dvw.setInt32(P_RC + 4, ry0, true);
+          dvw.setInt32(P_RC + 8, rx1, true); dvw.setInt32(P_RC + 12, ry1, true);
+          h.writeBytes(P_SR_SRC, sInit);
+          h.writeBytes(B_DST_S, cInit);
+          assert.equal(ex.kwfex_mem1_convert_to_8888(BigInt(P_DST), BigInt(P_SRC), BigInt(P_RC), 0) | 0, 0, `${armName} ${cnm} warm rc`);
+          h.writeBytes(B_DST_S, cInit);
+          h.resetStats();
+          assert.equal(ex.kwfex_mem1_convert_to_8888(BigInt(P_DST), BigInt(P_SRC), BigInt(P_RC), 0) | 0, 0, `${armName} ${cnm} rc`);
+          assertZeroD(h.getStats(), `${armName} ${cnm} 0r/0w/0pf`);
+          assert.equal(sha256(h.readBytes(B_DST_S, CDL)), expEntry.sha256, `${armName} ${cnm} native oracle parity`);
+          dTimings[`${armName}_${cnm}_ms`] = benchStats(() => ex.kwfex_mem1_convert_to_8888(BigInt(P_DST), BigInt(P_SRC), BigInt(P_RC), 0) | 0, 5, 7, 6.0);
+          dChecks[`${armName}_${cnm}`] = "EXACT";
+          checks++;
+        }
+        const cSnap = sha256(cInit.subarray(0, 4096));
+        for (const [fnm, expRc, mode] of [["code_flag", -6, { codeMarked: true }], ["cow_ro", -5, { cowRo: true }], ["unmapped", -1, { unmap: true }]]) {
+          h.writeBytes(B_DST_S, cInit);
+          if (mode.unmap) h.unmapRange(B_DST_S, 4096);
+          else h.setMode(B_DST_S, 4096, mode);
+          const dvw = new DataView(ex.memory.buffer);
+          writeConvDib(dvw, P_DST, B_DST_S, 0n, 32, CW * 4);
+          writeConvDib(dvw, P_SRC, P_SR_SRC, 0n, 32, CW * 4);
+          dvw.setInt32(P_RC + 0, 0, true); dvw.setInt32(P_RC + 4, 0, true);
+          dvw.setInt32(P_RC + 8, CW, true); dvw.setInt32(P_RC + 12, CH, true);
+          h.resetStats();
+          assert.equal(ex.kwfex_mem1_convert_to_8888(BigInt(P_DST), BigInt(P_SRC), BigInt(P_RC), 0) | 0, expRc, `${armName} conv fault ${fnm}`);
+          if (fnm === "code_flag") assertZeroD(h.getStats(), `${armName} conv fault code_flag`);
+          if (mode.unmap) h.mapFragmented(B_DST_S, 4096);
+          else { assert.equal(sha256(h.readBytes(B_DST_S, 4096)), cSnap, `${armName} conv fault ${fnm} untouched`); h.setMode(B_DST_S, 4096, {}); }
+          checks++;
+        }
+      }
     }
   }
   stageDPatStretch = { oracle: oracle.oracle, checks: dChecks, timings: dTimings };
@@ -2762,8 +2834,10 @@ if (patStretchOraclePath) {
   const pAX = dTimings.il2_pat_andxor_ms || dTimings.il1_pat_andxor_ms;
   const gH = dTimings.il2_grad_h_ms || dTimings.il1_grad_h_ms;
   const gV = dTimings.il2_grad_v_ms || dTimings.il1_grad_v_ms;
+  const cv = (b) => dTimings[`il2_conv_${b}_ms`] || dTimings[`il1_conv_${b}_ms`];
   console.log(`MEM1_STAGE_D_PAT_STRETCH=PASS oracle_cases=6 ops=1..7 arms=il1,il2 warm_slices=0r/0w/0pfR/0pfW code_flag=-6 cow_ro=-5 unmapped=-1 pat_copy=${pC.median}[${pC.min}..${pC.max}]ms pat_andxor=${pAX.median}[${pAX.min}..${pAX.max}]ms`);
   console.log(`MEM1_GRADIENT_RECT_8888=PASS oracle_cases=2 arms=il1,il2 warm_slices=0r/0w/0pfR/0pfW code_flag=-6 cow_ro=-5 unmapped=-1 grad_h=${gH.median}[${gH.min}..${gH.max}]ms(t>=${gH.min_trial_ms}ms) grad_v=${gV.median}[${gV.min}..${gV.max}]ms(t>=${gV.min_trial_ms}ms)`);
+  console.log(`MEM1_CONVERT_TO_8888=PASS oracle_cases=6 arms=il1,il2 warm_slices=0r/0w/0pfR/0pfW code_flag=-6 cow_ro=-5 unmapped=-1 c32=${cv(32).median}(t>=${cv(32).min_trial_ms}ms) c24=${cv(24).median}(t>=${cv(24).min_trial_ms}ms) c16=${cv(16).median}(t>=${cv(16).min_trial_ms}ms) c8=${cv(8).median}(t>=${cv(8).min_trial_ms}ms) c4=${cv(4).median}(t>=${cv(4).min_trial_ms}ms) c1=${cv(1).median}(t>=${cv(1).min_trial_ms}ms)`);
   console.log(`MEM1_DTLB_V2=PASS coalesce=64p alias=64MiB victim_hits>0 inv_range=ok asid_churn=0 il1=(${dChecks.il1_dtlb_v2})${dChecks.il2_dtlb_v2 ? ` il2=(${dChecks.il2_dtlb_v2})` : ""}`);
 }
 

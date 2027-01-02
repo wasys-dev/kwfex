@@ -40,6 +40,7 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_pattern_rects_32_v1 \
   --export=kwfex_mem1_stretch_rect_32_v1 \
   --export=kwfex_mem1_gradient_rect_8888 \
+  --export=kwfex_mem1_convert_to_8888 \
   --export=kwfex_mem1_cache_reset \
   --export=kwfex_mem1_bind_dtlb \
   --export=kwfex_mem1_bind_dtlb_v2 \
@@ -101,6 +102,7 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_pattern_rects_32_v1 \
   --export=kwfex_mem1_stretch_rect_32_v1 \
   --export=kwfex_mem1_gradient_rect_8888 \
+  --export=kwfex_mem1_convert_to_8888 \
   --export=kwfex_mem1_cache_reset \
   --export=kwfex_mem1_bind_dtlb \
   --export=kwfex_mem1_bind_dtlb_v2 \
@@ -403,17 +405,35 @@ def grab(name, lines=src_lines):
         if o and d == 0:
             return "".join(lines[s:e+1])
     raise RuntimeError(name)
+def grab_obj(name, lines=src_lines):
+    pat = re.compile(r"^static const (?:DWORD|BYTE|WORD|UINT|INT|int|unsigned char|unsigned int|char)\s+" + re.escape(name) + r"\s*\[")
+    idx = [i for i, l in enumerate(lines) if pat.match(l)]
+    if not idx and lines is src_lines:
+        lines = hdr_lines
+        idx = [i for i, l in enumerate(lines) if pat.match(l)]
+    assert len(idx) == 1, f"expected 1 obj {name}, got {len(idx)}"
+    s = idx[0]; e = s
+    while e < len(lines) and ";" not in lines[e]:
+        e += 1
+    return "".join(lines[s:e+1])
 hdr = r'''#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 typedef uint8_t BYTE; typedef uint16_t WORD; typedef uint32_t DWORD; typedef int32_t BOOL; typedef int32_t INT;
 typedef int32_t LONG; typedef int64_t INT64; typedef uint64_t UINT64; typedef uint16_t USHORT; typedef uint16_t COLOR16;
+typedef struct { BYTE rgbBlue, rgbGreen, rgbRed, rgbReserved; } RGBQUAD;
 typedef struct { LONG x, y; COLOR16 Red, Green, Blue, Alpha; } TRIVERTEX;
 enum { GRADIENT_FILL_RECT_H = 0, GRADIENT_FILL_RECT_V = 1, GRADIENT_FILL_TRIANGLE = 2 };
 typedef struct { int32_t left, top, right, bottom; } RECT;
 typedef struct { int32_t x, y; } POINT;
-typedef struct { BYTE *bits; int32_t width, height, stride; } dib_info;
+typedef struct {
+  BYTE *bits; int32_t width, height, stride;
+  const RGBQUAD *color_table;
+  int32_t bit_count;
+  uint32_t compression, red_mask, green_mask, blue_mask;
+  int32_t red_shift, green_shift, blue_shift, red_len, green_len, blue_len;
+} dib_info;
 typedef struct { void *and; void *xor; } rop_mask_bits;
 struct stretch_params { int err_start, err_add_1, err_add_2; unsigned int length; int dst_inc, src_inc; };
 struct rop_codes { DWORD a1, a2, x1, x2; };
@@ -423,6 +443,7 @@ static inline void get_rop_codes(INT rop, struct rop_codes *c) {
   static const DWORD x[16][2] = {{0,0},{~0u,~0u},{0,0},{~0u,~0u},{~0u,0},{0,~0u},{~0u,0},{0,~0u},{0,0},{~0u,~0u},{0,0},{~0u,~0u},{~0u,0},{0,~0u},{~0u,0},{0,~0u}};
   c->a1 = a[rop-1][0]; c->a2 = a[rop-1][1]; c->x1 = x[rop-1][0]; c->x2 = x[rop-1][1];
 }
+#define BI_RGB 0u
 #define STRETCH_ANDSCANS 1
 #define STRETCH_ORSCANS 2
 #define STRETCH_DELETESCANS 3
@@ -430,8 +451,27 @@ static inline void get_rop_codes(INT rop, struct rop_codes *c) {
 #define FALSE 0
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define max(a, b) ((a) > (b) ? (a) : (b))
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 static inline DWORD *get_pixel_ptr_32(const dib_info *d, int x, int y) {
   return (DWORD *)(d->bits + (int64_t)y * d->stride + (int64_t)x * 4);
+}
+static inline BYTE *get_pixel_ptr_24(const dib_info *d, int x, int y) {
+  return d->bits + (int64_t)y * d->stride + (int64_t)x * 3;
+}
+static inline WORD *get_pixel_ptr_16(const dib_info *d, int x, int y) {
+  return (WORD *)(d->bits + (int64_t)y * d->stride + (int64_t)x * 2);
+}
+static inline BYTE *get_pixel_ptr_8(const dib_info *d, int x, int y) {
+  return d->bits + (int64_t)y * d->stride + (int64_t)x;
+}
+static inline BYTE *get_pixel_ptr_4(const dib_info *d, int x, int y) {
+  return d->bits + (int64_t)y * d->stride + (x >> 1);
+}
+static inline BYTE *get_pixel_ptr_1(const dib_info *d, int x, int y) {
+  return d->bits + (int64_t)y * d->stride + (x >> 3);
+}
+static inline const RGBQUAD *get_dib_color_table(const dib_info *d) {
+  return d->color_table;
 }
 '''
 main = r'''
@@ -507,17 +547,40 @@ int main(int argc, char **argv) {
     fwrite(dbuf, 1, (size_t)dlen, stdout);
     return 0;
   }
+  int cbpp = 0;
+  if (sscanf(argv[1], "conv_%d", &cbpp) == 1) {
+    int sw = 64, sh = 48, dlen = sw * 4 * sh;
+    int sstride = (sw * cbpp + 7) / 8;
+    uint32_t slen = (uint32_t)(sstride * sh);
+    RGBQUAD pal[256];
+    make_pat((uint8_t *)pal, sizeof(pal), 0x21222324u);
+    make_pat(dbuf, (uint32_t)dlen, 0x35363738u);
+    make_pat(sbuf, slen, 0x45464748u);
+    dib_info dd = { dbuf, sw, sh, sw * 4, NULL, 32, BI_RGB, 0x00ff0000u, 0x0000ff00u, 0x000000ffu, 16, 8, 0, 8, 8, 8 };
+    dib_info sd = { sbuf, sw, sh, sstride, cbpp <= 8 ? pal : NULL, cbpp, BI_RGB, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    if (cbpp == 32) { sd.red_mask = 0x00ff0000u; sd.green_mask = 0x0000ff00u; sd.blue_mask = 0x000000ffu; sd.red_shift = 16; sd.green_shift = 8; sd.blue_shift = 0; sd.red_len = sd.green_len = sd.blue_len = 8; }
+    else if (cbpp == 16) { sd.red_mask = 0x7c00u; sd.green_mask = 0x03e0u; sd.blue_mask = 0x001fu; sd.red_shift = 10; sd.green_shift = 5; sd.blue_shift = 0; sd.red_len = sd.green_len = sd.blue_len = 5; }
+    RECT rc = (cbpp == 4 || cbpp == 1) ? (RECT){ 3, 2, 61, 46 } : (RECT){ 0, 0, 64, 48 };
+    convert_to_8888(&dd, &sd, &rc, 0);
+    fwrite(dbuf, 1, (size_t)dlen, stdout);
+    return 0;
+  }
   return 3;
 }
 '''
-body = hdr + grab("edge_coord", hdr_lines) + "\n" + "\n".join(grab(n) for n in ("memset_32", "do_rop_32", "do_rop_codes_32", "rop_codes_from_stretch_mode", "stretch_row_32", "shrink_row_32", "calc_offset", "calc_brush_offset", "pattern_rects_32", "gradient_rgb_8888", "triangle_coords", "triangle_det", "triangle_weights", "gradient_triangle_8888", "gradient_rect_8888")) + main
+conv_src = grab("convert_to_8888")
+conv_src = conv_src.replace("src->funcs == &funcs_8888", "(src->compression == BI_RGB && src->red_mask == 0x00ff0000u && src->green_mask == 0x0000ff00u && src->blue_mask == 0x000000ffu)")
+conv_src = conv_src.replace("src->funcs == &funcs_555", "(src->compression == BI_RGB && src->red_mask == 0x7c00u && src->green_mask == 0x03e0u && src->blue_mask == 0x001fu)")
+conv_src = conv_src.replace("src->rect.left", "0")
+pm1_src = grab_obj("pixel_masks_1")
+body = hdr + grab_obj("field_masks") + "\n" + pm1_src + "\n" + grab("edge_coord", hdr_lines) + "\n" + "\n".join(grab(n) for n in ("get_field", "memset_32", "do_rop_32", "do_rop_codes_32", "rop_codes_from_stretch_mode", "stretch_row_32", "shrink_row_32", "calc_offset", "calc_brush_offset", "pattern_rects_32", "gradient_rgb_8888", "triangle_coords", "triangle_det", "triangle_weights", "gradient_triangle_8888", "gradient_rect_8888")) + "\n" + conv_src + main
 pathlib.Path(sys.argv[2]).write_text(body)
 PY
 gcc -O2 "$OUT/mem1/pat_stretch_oracle.c" -o "$OUT/mem1/pat_stretch_oracle"
 python3 - "$OUT/mem1/pat_stretch_oracle" "$OUT/pat-stretch-oracle.json" <<'PY'
 import hashlib, json, subprocess, sys
 exe, out = sys.argv[1], sys.argv[2]
-names = ["pat_copy", "pat_andxor", "sr_16x16_48x32_3", "sr_16x16_48x32_1", "sr_48x32_19x13_3", "sr_48x32_19x13_2", "grad_h", "grad_v"]
+names = ["pat_copy", "pat_andxor", "sr_16x16_48x32_3", "sr_16x16_48x32_1", "sr_48x32_19x13_3", "sr_48x32_19x13_2", "grad_h", "grad_v", "conv_32", "conv_24", "conv_16", "conv_8", "conv_4", "conv_1"]
 cases = []
 for nm in names:
     raw = subprocess.check_output([exe, nm])
