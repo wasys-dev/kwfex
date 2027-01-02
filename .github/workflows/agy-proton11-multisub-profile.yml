@@ -294,10 +294,10 @@ jobs:
       PROTON_DATA_ARTIFACT_ID: '18294957493'
       PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
       PROTON_DATA_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
-      LLVM_RUN_ID: '53289922990'
-      LLVM_ARTIFACT_ID: '18461613835'
-      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-b2e0998dfaa564c9858b1e1d447c698357579ed2
-      LLVM_DIGEST: sha256:3a023b40783165a7d1f927912acca52d5d43318816571aabfdb06421d0adb51a
+      LLVM_RUN_ID: '53292055978'
+      LLVM_ARTIFACT_ID: '18462304323'
+      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-3e65d490a565d791e7d1bae0277a45ab0ac1c5f3
+      LLVM_DIGEST: sha256:1f2a9a0652eb8fe8e4f2e5e51bd7d9fd9c709227ab40b6f91f484565247c150b
       COARSE_RUN_ID: '53290965962'
       COARSE_ARTIFACT_ID: '18463570254'
       COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-40a4ce7c36f095ea20728df4d18a65243c1e7bd0
@@ -565,7 +565,7 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 run 53289922990 / artifact 18461613835, loops=44 + DTLB v2)
+          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 run 53292055978 / artifact 18462304323, loops=45 + DTLB v2)
           NODE_OPTIONS="--import=$PWD/test/proton-profile/proton_llvm_mem1_preload.mjs" \
           KWFEX_LLVM_MEM1_WASM="$PWD/$LLVM_MEM1_WASM" \
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \

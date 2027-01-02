@@ -176,11 +176,21 @@ function ensureInst(memory) {
             wasCold = true;
             const addr = u64(va);
             const pages = Math.min(BATCH_REFILL_PAGES, Math.ceil(nMax / PAGE_BYTES));
+            let tailStopped = false;
             for (let i = 0; i < pages; i++) {
               const pAddr = addr + BigInt(i * PAGE_BYTES);
               if (i > 0 && lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbRBase, pAddr & ~PAGE_MASK_BIG, false).hit) continue;
               kernel.kwfex_gva_load_u8_v1(cpu, pAddr);
-              if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) break;
+              if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) {
+                if (i > 0) tailStopped = true;
+                break;
+              }
+              ensureGuestViews(memory.buffer);
+              ctx.dv = cachedGuestDv;
+              ctx.bufLen = cachedGuestBuf.byteLength;
+            }
+            if (tailStopped) {
+              kernel.kwfex_gva_load_u8_v1(cpu, addr);
               ensureGuestViews(memory.buffer);
               ctx.dv = cachedGuestDv;
               ctx.bufLen = cachedGuestBuf.byteLength;
@@ -224,13 +234,20 @@ function ensureInst(memory) {
             ctx.dv = cachedGuestDv;
             ctx.bufLen = cachedGuestBuf.byteLength;
             const pages = Math.min(BATCH_REFILL_PAGES, Math.ceil(nMax / PAGE_BYTES));
+            let tailStopped = false;
             for (let i = 1; i < pages; i++) {
               const pAddr = dstVa + BigInt(i * PAGE_BYTES);
               const lres = lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbWBase, pAddr & ~PAGE_MASK_BIG, true);
               if (lres.faultCode === -6) break;
               if (lres.hit) continue;
               const nst = kernel.kwfex_gva_check_write_v1(cpu, pAddr, Math.min(PAGE_BYTES, nMax - i * PAGE_BYTES)) >>> 0;
-              if (nst !== 0) break;
+              if (nst !== 0) { tailStopped = true; break; }
+              ensureGuestViews(memory.buffer);
+              ctx.dv = cachedGuestDv;
+              ctx.bufLen = cachedGuestBuf.byteLength;
+            }
+            if (tailStopped) {
+              kernel.kwfex_gva_check_write_v1(cpu, dstVa, Math.min(nMax, PAGE_BYTES));
               ensureGuestViews(memory.buffer);
               ctx.dv = cachedGuestDv;
               ctx.bufLen = cachedGuestBuf.byteLength;
