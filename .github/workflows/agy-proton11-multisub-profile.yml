@@ -1029,7 +1029,7 @@ jobs:
               const kdf2Calls = Object.entries(byOp).filter(([k]) => k.startsWith("kdf2_")).reduce((a, [, v]) => a + Number(v || 0), 0);
               totalKtx2 += ktx2Calls;
               totalKdf2 += kdf2Calls;
-              console.log("SMOKE_PARITY wk=" + wk + " ok=" + ok + " mode=" + mode + " sha=" + sSha + " ktx2=" + ktx2Calls + " kdf2=" + kdf2Calls + " host_slices=" + ((ex && ex.hostPageSliceCalls) || 0) + " pre=" + ((ex && ex.dtlbPreRefillHits) || 0) + " post=" + ((ex && ex.dtlbPostRefillHits) || 0) + " v2=" + ((ex && ex.dtlbV2BoundCalls) || 0) + " traps=" + ((ex && ex.kdf2TrapHits) || 0) + " byOp=" + JSON.stringify(byOp));
+              console.log("SMOKE_PARITY wk=" + wk + " ok=" + ok + " mode=" + mode + " sha=" + sSha + " ktx2=" + ktx2Calls + " kdf2=" + kdf2Calls + " host_slices=" + ((ex && ex.hostPageSliceCalls) || 0) + " pre=" + ((ex && ex.dtlbPreRefillHits) || 0) + " post=" + ((ex && ex.dtlbPostRefillHits) || 0) + " v2=" + ((ex && ex.dtlbV2BoundCalls) || 0) + " skip=" + ((ex && ex.steadyBindSkipped) || 0) + " unb=" + ((ex && ex.faultOrExitUnbinds) || 0) + " traps=" + ((ex && ex.kdf2TrapHits) || 0) + " byOp=" + JSON.stringify(byOp));
             }
             console.log("SMOKE_HOOK_TOTALS ktx2_calls=" + totalKtx2 + " kdf2_calls=" + totalKdf2 + " sha_failures=" + failures);
             if (failures > 0) process.exit(1);

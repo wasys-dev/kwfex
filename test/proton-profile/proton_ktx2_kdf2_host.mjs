@@ -193,6 +193,8 @@ export function createProtonCoarseHost({
     dtlbSlowFallbacks: 0,
     inlineDtlbBoundCalls: 0,
     dtlbV2BoundCalls: 0,
+    steadyBindSkipped: 0,
+    faultOrExitUnbinds: 0,
     codeFlagBlocked: 0,
     codeFlagDirectWriteViolations: 0,
     kdf2TrapHits: 0,
@@ -472,40 +474,86 @@ export function createProtonCoarseHost({
     return instRef;
   }
 
-  function runBound(inst, ctx, fn) {
+  function getInstBinds(inst) {
     let binds = instBindCache.get(inst);
     if (!binds) {
       binds = {
         v2: typeof inst.exports.kwfex_mem1_bind_dtlb_v2 === "function" ? inst.exports.kwfex_mem1_bind_dtlb_v2 : null,
         v1: typeof inst.exports.kwfex_mem1_bind_dtlb === "function" ? inst.exports.kwfex_mem1_bind_dtlb : null,
+        sticky: null,
       };
       instBindCache.set(inst, binds);
     }
+    return binds;
+  }
+
+  function unbindInst(inst) {
+    if (!inst) return;
+    const binds = getInstBinds(inst);
+    if (binds.sticky) {
+      extraStats.faultOrExitUnbinds++;
+      binds.sticky = null;
+    }
+    if (binds.v2) binds.v2(0n, 0n, 0n, 0n);
+    else if (binds.v1) binds.v1(0n, 0n, 0n);
+  }
+
+  function unbindAllSticky() {
+    unbindInst(kbt1Inst);
+    unbindInst(ktx2Inst);
+    unbindInst(kdf2Inst);
+  }
+
+  function runBound(inst, ctx, fn) {
+    const binds = getInstBinds(inst);
     const bindDtlbV2 = binds.v2;
     const bindDtlb = binds.v1;
+    // Stage U.4 (#126 AU1/AV1 sticky ensureBound + fail-closed onFaultOrExitUnbind):
+    // Calling bind_dtlb_v2(0,0,0,0) in finally toggles asid -> 0 -> asid and triggers
+    // epoch_bump() on every single op=15 dispatch. Keep unchanged v2 bindings sticky,
+    // and immediately unbind on missing ctx, ASID/table change, fault (rc < 0), throw,
+    // or workload exit (snapshotAndReset).
     if (bindDtlbV2) {
       if (ctx) {
         const asid = ctx.tlbRBase !== 0 ? BigInt(ctx.tlbRBase) : 1n;
-        bindDtlbV2(BigInt(ctx.tlbRBase), BigInt(ctx.tlbWBase), BigInt(ctx.bufLen), asid);
-        extraStats.inlineDtlbBoundCalls++;
-        extraStats.dtlbV2BoundCalls++;
-      } else {
-        bindDtlbV2(0n, 0n, 0n, 0n);
+        const rBase = BigInt(ctx.tlbRBase);
+        const wBase = BigInt(ctx.tlbWBase);
+        const bufLen = BigInt(ctx.bufLen);
+        const s = binds.sticky;
+        if (s && s.rBase === rBase && s.wBase === wBase && s.bufLen === bufLen && s.asid === asid) {
+          extraStats.steadyBindSkipped++;
+        } else {
+          bindDtlbV2(rBase, wBase, bufLen, asid);
+          binds.sticky = { rBase, wBase, bufLen, asid };
+          extraStats.inlineDtlbBoundCalls++;
+          extraStats.dtlbV2BoundCalls++;
+        }
+        try {
+          const res = fn();
+          if (typeof res === "number" && res < 0) unbindInst(inst);
+          return res;
+        } catch (err) {
+          unbindInst(inst);
+          throw err;
+        }
       }
-    } else if (bindDtlb) {
+      unbindInst(inst);
+      return fn();
+    }
+    if (bindDtlb) {
       if (ctx) {
         bindDtlb(BigInt(ctx.tlbRBase), BigInt(ctx.tlbWBase), BigInt(ctx.bufLen));
         extraStats.inlineDtlbBoundCalls++;
       } else {
         bindDtlb(0n, 0n, 0n);
       }
+      try {
+        return fn();
+      } finally {
+        bindDtlb(0n, 0n, 0n);
+      }
     }
-    try {
-      return fn();
-    } finally {
-      if (bindDtlbV2) bindDtlbV2(0n, 0n, 0n, 0n);
-      else if (bindDtlb) bindDtlb(0n, 0n, 0n);
-    }
+    return fn();
   }
 
   function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
@@ -679,6 +727,7 @@ export function createProtonCoarseHost({
   return {
     dispatch,
     snapshotAndReset: (label, path) => {
+      unbindAllSticky();
       if (baseHost?.snapshotAndReset) baseHost.snapshotAndReset(label, path);
       if (path && (kbt1Mod || ktx2Mod || kdf2Mod)) {
         const kbt1OpStats = readAndResetKbt1OpStats();
@@ -694,9 +743,13 @@ export function createProtonCoarseHost({
       extraStats.kbt1HostBoundaryMs = 0;
       extraStats.hostPageSliceCalls = 0;
       extraStats.dtlbFastSliceHits = 0;
+      extraStats.dtlbPreRefillHits = 0;
+      extraStats.dtlbPostRefillHits = 0;
       extraStats.dtlbSlowFallbacks = 0;
       extraStats.inlineDtlbBoundCalls = 0;
       extraStats.dtlbV2BoundCalls = 0;
+      extraStats.steadyBindSkipped = 0;
+      extraStats.faultOrExitUnbinds = 0;
       extraStats.codeFlagBlocked = 0;
       extraStats.codeFlagDirectWriteViolations = 0;
       extraStats.kdf2TrapHits = 0;
