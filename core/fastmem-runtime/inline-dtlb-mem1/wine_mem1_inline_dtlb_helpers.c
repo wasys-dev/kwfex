@@ -29,6 +29,7 @@ M1_IMP("store_u16")  extern void m1_store_u16(uint64_t off, uint32_t v);
 M1_IMP("store_u32")  extern void m1_store_u32(uint64_t off, uint32_t v);
 M1_IMP("store_u64")  extern void m1_store_u64(uint64_t off, uint64_t v);
 M1_IMP("store_v128") extern void m1_store_v128(uint64_t off, v128_t v);
+M1_IMP("copy_g2g")   extern void m1_copy_g2g(uint64_t dst, uint64_t src, uint32_t len);
 M1_IMP("fill_b")     extern void m1_fill_b(uint64_t off, uint32_t byte_val, uint32_t len);
 
 /* Guarantee zero call_indirect in inline DTLB hot path! */
@@ -75,7 +76,7 @@ static uint64_t g_dst_bound_start = 0u, g_dst_bound_end = 0u;
 static uint64_t g_src_bound_start = 0u, g_src_bound_end = 0u;
 
 /* Live direct-DTLB binding state (lives in mem1, completely isolated from mem0). */
-static kwfex_mem1_dtlb_state_v1 g_dtlb = { 0u, 0u, 0u, { 0u, 0u, 0u, 0u, 0u } };
+static kwfex_mem1_dtlb_state_v1 g_dtlb = { 0u, 0u, 0u, { 0u, 0u, 0u, 0u, 0u }, 0u, 0u, 0u, 0u, 0u };
 
 static inline uint32_t vpn_set_idx(uint64_t va) {
   return (uint32_t)(va >> VPN_SHIFT) & (CACHE_SETS - 1u);
@@ -135,11 +136,67 @@ static inline void epoch_bump(void) {
   }
 }
 
+/* O(1) generation-word check: bumps epoch whenever host bumps *gen_off. */
+static inline void maybe_sync_gen(void) {
+  if (g_dtlb.gen_mode == 0u || g_dtlb.gen_off == 0u) return;
+  uint64_t cur = 0u;
+  if (g_dtlb.gen_mode == 1u) {
+    if (g_dtlb.guest_mem_bytes < 8u || g_dtlb.gen_off > g_dtlb.guest_mem_bytes - 8u) return;
+    cur = m1_load_u64(g_dtlb.gen_off);
+  } else if (g_dtlb.gen_mode == 2u) {
+    cur = *(const uint64_t *)(uintptr_t)g_dtlb.gen_off;
+  } else {
+    return;
+  }
+  if (cur != g_dtlb.last_gen) {
+    g_dtlb.last_gen = cur;
+    g_dtlb.gen_invalidations++;
+    epoch_bump();
+  }
+}
+
 /* Always bump epoch on rebind so zero stale VPN entries survive across bindings. */
 __attribute__((visibility("default")))
 void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes) {
   kwfex_mem1_dtlb_bind(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes);
   epoch_bump();
+}
+
+/* Optional Stage G single-word generation counter binding (0=off, 1=mem0, 2=mem1). */
+__attribute__((visibility("default")))
+void kwfex_mem1_bind_gen(uint64_t gen_off, uint32_t mode) {
+  if (mode == 0u || gen_off == 0u || (gen_off & UINT64_C(7)) != 0u) {
+    g_dtlb.gen_mode = 0u;
+    g_dtlb.gen_off = 0u;
+    g_dtlb.last_gen = 0u;
+    epoch_bump();
+    return;
+  }
+  if (mode == 1u) {
+    if (g_dtlb.guest_mem_bytes < 8u || gen_off > g_dtlb.guest_mem_bytes - 8u) {
+      g_dtlb.gen_mode = 0u;
+      g_dtlb.gen_off = 0u;
+      return;
+    }
+    g_dtlb.gen_mode = 1u;
+    g_dtlb.gen_off = gen_off;
+    g_dtlb.last_gen = m1_load_u64(gen_off);
+  } else if (mode == 2u) {
+    g_dtlb.gen_mode = 2u;
+    g_dtlb.gen_off = gen_off;
+    g_dtlb.last_gen = *(const uint64_t *)(uintptr_t)gen_off;
+  } else {
+    g_dtlb.gen_mode = 0u;
+    g_dtlb.gen_off = 0u;
+    return;
+  }
+  g_dtlb.gen_invalidations = 0u;
+  epoch_bump();
+}
+
+__attribute__((visibility("default")))
+uint64_t kwfex_mem1_dtlb_get_gen_invalidations(void) {
+  return g_dtlb.gen_invalidations;
 }
 
 __attribute__((visibility("default")))
@@ -171,6 +228,7 @@ static inline int32_t cached_lookup_span(
     uint64_t va, int32_t max_bytes, uint32_t out_off_ptr,
     win_slot_t *mru, win_set_t *table, int is_write) {
   if (max_bytes <= 0) return 0;
+  maybe_sync_gen();
   uint64_t *out_off = (uint64_t *)(uintptr_t)out_off_ptr;
   const uint32_t ep = g_mem1_epoch;
 
@@ -423,8 +481,101 @@ static inline uint64_t rd_u64_p(const uint8_t *p, uint32_t off) {
   uint64_t v; __builtin_memcpy(&v, p + off, 8); return v;
 }
 
+/*
+ * Stage G atomic-preflighted bulk-memory `mem0` fast paths:
+ *   - Uses `memory.fill 0` (m1_fill_b) and `memory.copy 0 0` (m1_copy_g2g) on
+ *     `kwfex_guest_mem.memory` (`memidx=0`, zero private-buffer bounce!).
+ *   - Atomic preflight across ALL touched 4 KiB pages BEFORE writing 1 byte:
+ *     returns -6 (CODE_FLAG), -5 (COW_RO), or -1 (UNMAPPED) with 0 mutation.
+ *   - Direction-safe overlap handling (memmove semantics) across scattered 4K
+ *     PFNs and arbitrary unaligned byte offsets.
+ */
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_bulk_fill_v1(uint64_t dst_va, uint32_t byte_val, uint64_t len) {
+  if (len == 0u) return 0;
+  if (dst_va > UINT64_MAX - (len - 1u)) return -1;
+  maybe_sync_gen();
+  int32_t prc = kwfex_mem1_preflight_write_span(dst_va, len);
+  if (prc != 0) return prc;
+  uint32_t bv = byte_val & 0xffu;
+  uint64_t pos = 0u;
+  while (pos < len) {
+    uint64_t rem = len - pos;
+    int32_t ask = rem > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)rem;
+    uint64_t dst_off = 0u;
+    int32_t got = cached_lookup_span(dst_va + pos, ask, (uint32_t)(uintptr_t)&dst_off, g_wmru, g_wcache, 1);
+    if (got <= 0) return got;
+    m1_fill_b(dst_off, bv, (uint32_t)got);
+    pos += (uint64_t)(uint32_t)got;
+  }
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_bulk_copy_v1(uint64_t dst_va, uint64_t src_va, uint64_t len) {
+  if (len == 0u || dst_va == src_va) return 0;
+  if (dst_va > UINT64_MAX - (len - 1u)) return -1;
+  if (src_va > UINT64_MAX - (len - 1u)) return -1;
+  maybe_sync_gen();
+  int32_t wrc = kwfex_mem1_preflight_write_span(dst_va, len);
+  if (wrc != 0) return wrc;
+  int32_t rrc = kwfex_mem1_preflight_read_span(src_va, len);
+  if (rrc != 0) return rrc;
+
+  int overlap_backward = (dst_va > src_va) && (dst_va - src_va < len);
+  if (!overlap_backward) {
+    uint64_t pos = 0u;
+    while (pos < len) {
+      uint64_t rem = len - pos;
+      int32_t ask = rem > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)rem;
+      uint64_t dst_off = 0u, src_off = 0u;
+      int32_t wg = cached_lookup_span(dst_va + pos, ask, (uint32_t)(uintptr_t)&dst_off, g_wmru, g_wcache, 1);
+      if (wg <= 0) return wg;
+      int32_t rg = cached_lookup_span(src_va + pos, wg, (uint32_t)(uintptr_t)&src_off, g_rmru, g_rcache, 0);
+      if (rg <= 0) return rg;
+      uint32_t n = (uint32_t)(rg < wg ? rg : wg);
+      m1_copy_g2g(dst_off, src_off, n);
+      pos += (uint64_t)n;
+    }
+  } else {
+    uint64_t rem = len;
+    while (rem > 0u) {
+      uint64_t d_last = dst_va + rem - 1u;
+      uint64_t s_last = src_va + rem - 1u;
+      uint64_t d_avail = (d_last & (uint64_t)(VPN_SIZE - 1u)) + 1u;
+      uint64_t s_avail = (s_last & (uint64_t)(VPN_SIZE - 1u)) + 1u;
+      uint64_t chunk = rem;
+      if (d_avail < chunk) chunk = d_avail;
+      if (s_avail < chunk) chunk = s_avail;
+      uint64_t d_start = dst_va + rem - chunk;
+      uint64_t s_start = src_va + rem - chunk;
+      uint64_t dst_off = 0u, src_off = 0u;
+      int32_t wg = cached_lookup_span(d_start, (int32_t)chunk, (uint32_t)(uintptr_t)&dst_off, g_wmru, g_wcache, 1);
+      if (wg <= 0) return wg;
+      int32_t rg = cached_lookup_span(s_start, wg, (uint32_t)(uintptr_t)&src_off, g_rmru, g_rcache, 0);
+      if (rg <= 0) return rg;
+      uint32_t n = (uint32_t)(rg < wg ? rg : wg);
+      /* Copy the trailing slice strictly within [d_start, d_start + chunk) */
+      if ((uint64_t)n < chunk) {
+        uint64_t step = chunk - (uint64_t)n;
+        d_start += step;
+        s_start += step;
+        wg = cached_lookup_span(d_start, (int32_t)n, (uint32_t)(uintptr_t)&dst_off, g_wmru, g_wcache, 1);
+        if (wg <= 0) return wg;
+        rg = cached_lookup_span(s_start, wg, (uint32_t)(uintptr_t)&src_off, g_rmru, g_rcache, 0);
+        if (rg <= 0) return rg;
+        n = (uint32_t)(rg < wg ? rg : wg);
+      }
+      m1_copy_g2g(dst_off, src_off, n);
+      rem -= (uint64_t)n;
+    }
+  }
+  return 0;
+}
+
 __attribute__((visibility("default")))
 int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
+  maybe_sync_gen();
   epoch_bump();
   if (req_ptr && status_out) {
     const uint8_t *p = (const uint8_t *)req_ptr;

@@ -43,10 +43,16 @@ typedef struct kwfex_mem1_dtlb_stats_v1 {
 } kwfex_mem1_dtlb_stats_v1;
 
 typedef struct kwfex_mem1_dtlb_state_v1 {
-  uint64_t tlb_r_base;      /* 0 = disabled (fallback to host) */
-  uint64_t tlb_w_base;      /* 0 = disabled (fallback to host) */
-  uint64_t guest_mem_bytes; /* live mem0 byte size at bind time */
+  uint64_t tlb_r_base;        /* 0 = disabled (fallback to host) */
+  uint64_t tlb_w_base;        /* 0 = disabled (fallback to host) */
+  uint64_t guest_mem_bytes;   /* live mem0 byte size at bind time */
   kwfex_mem1_dtlb_stats_v1 stats;
+  /* Stage G optional O(1) generation-word invalidation (append-only ABI) */
+  uint64_t gen_off;           /* 8B-aligned offset in mem0 (mode 1) or mem1 (mode 2) */
+  uint64_t last_gen;          /* last observed generation stamp */
+  uint64_t gen_invalidations; /* count of O(1) invalidations triggered */
+  uint32_t gen_mode;          /* 0 = disabled, 1 = mem0, 2 = mem1 */
+  uint32_t gen_pad;
 } kwfex_mem1_dtlb_state_v1;
 
 static inline uint64_t kwfex_mem1_dtlb_validate_base(uint64_t base, uint64_t guest_mem_bytes) {

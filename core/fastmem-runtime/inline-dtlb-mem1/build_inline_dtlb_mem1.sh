@@ -54,6 +54,10 @@ clang-22 --target=wasm64-unknown-unknown -std=c11 -O3 -msimd128 -ffreestanding -
 wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
   --export=kwfex_mem1_dispatch_v1 \
   --export=kwfex_mem1_bind_dtlb \
+  --export=kwfex_mem1_bind_gen \
+  --export=kwfex_mem1_dtlb_get_gen_invalidations \
+  --export=kwfex_mem1_bulk_fill_v1 \
+  --export=kwfex_mem1_bulk_copy_v1 \
   --export=kwfex_mem1_dtlb_reset_stats \
   --export=kwfex_mem1_dtlb_get_stats \
   --export=kwfex_mem1_cache_reset \
@@ -109,6 +113,10 @@ node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
 wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
   --export=kwfex_mem1_dispatch_v1 \
   --export=kwfex_mem1_bind_dtlb \
+  --export=kwfex_mem1_bind_gen \
+  --export=kwfex_mem1_dtlb_get_gen_invalidations \
+  --export=kwfex_mem1_bulk_fill_v1 \
+  --export=kwfex_mem1_bulk_copy_v1 \
   --export=kwfex_mem1_dtlb_reset_stats \
   --export=kwfex_mem1_dtlb_get_stats \
   --export=kwfex_mem1_cache_reset \
@@ -173,8 +181,12 @@ I8X16_OPS=$(grep -c "i8x16\." "$OUT/inline_dtlb_il2.wat" || true)
 V128_LD=$(grep -c "v128\.load" "$OUT/inline_dtlb_il2.wat" || true)
 V128_ST=$(grep -c "v128\.store" "$OUT/inline_dtlb_il2.wat" || true)
 I64_LD=$(grep -c "i64\.load" "$OUT/inline_dtlb_il2.wat" || true)
-echo "WAT_AUDIT_IL2 call_indirect=${CALL_IND} i16x8=${I16X8_OPS} i32x4=${I32X4_OPS} i8x16=${I8X16_OPS} v128_ld=${V128_LD} v128_st=${V128_ST} i64_ld=${I64_LD}"
+MEM_COPY0=$(grep -c "memory\.copy" "$OUT/inline_dtlb_il2.wat" || true)
+MEM_FILL0=$(grep -c "memory\.fill" "$OUT/inline_dtlb_il2.wat" || true)
+echo "WAT_AUDIT_IL2 call_indirect=${CALL_IND} i16x8=${I16X8_OPS} i32x4=${I32X4_OPS} i8x16=${I8X16_OPS} v128_ld=${V128_LD} v128_st=${V128_ST} i64_ld=${I64_LD} mem_copy=${MEM_COPY0} mem_fill=${MEM_FILL0}"
 test "$CALL_IND" -eq 0
+test "$MEM_COPY0" -ge 1
+test "$MEM_FILL0" -ge 1
 rm -f "$OUT/inline_dtlb_il2.wat"
 
 # 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)

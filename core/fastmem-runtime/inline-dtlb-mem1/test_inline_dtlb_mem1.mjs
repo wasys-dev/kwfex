@@ -981,6 +981,186 @@ if (handRefPath) {
   );
 }
 
+/* --- 10. Stage G: O(1) Generation-Word Invalidation + Bulk memory.copy/fill 0 Fast Path (G1..G4) --- */
+const stageG = {};
+let stageGChecks = 0;
+if (dtlbIl2Info) {
+  // G1. Generation word bump between direct page_slice calls WITHOUT unbind invalidates MRU & reloads remapped PFN!
+  {
+    const hDt = createDtlbMem1Host();
+    hDt.mapContig(SRC_VA, 4096);
+    const pA = makePattern(4096, 0x9101), pB = makePattern(4096, 0x9102), pC = makePattern(4096, 0x9103);
+    hDt.writeBytes(SRC_VA, pA);
+    const genOffMem0 = 0n; // inside mem0 header [0..64), 8B-aligned, strictly before tlbRBase=64
+    new DataView(hDt.memory.buffer).setBigUint64(Number(genOffMem0), 1n, true);
+    const iDt = instantiateWith(dtlbIl2Info, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+    iDt.exports.kwfex_mem1_bind_gen(genOffMem0, 1);
+
+    // Call 1: populate MRU with pA via direct DTLB (0 JS calls)
+    hDt.resetStats();
+    assert.equal(iDt.exports.kwfex_mem1_page_slice_read_span(SRC_VA, 4096, 8704), 4096);
+    const off1 = new DataView(iDt.exports.memory.buffer).getBigUint64(8704, true);
+    assert.equal(hDt.stats.readSlices, 0);
+    assert.equal(sha256(new Uint8Array(hDt.memory.buffer, Number(off1), 4096)), sha256(pA));
+
+    // Confirm warm MRU hits WITHOUT touching DTLB (even if DTLB is evicted without bumping gen)
+    hDt.remapEvictedPageToFreshPfn(SRC_VA, pB);
+    hDt.resetStats();
+    assert.equal(iDt.exports.kwfex_mem1_page_slice_read_span(SRC_VA, 4096, 8704), 4096);
+    const offStaleCheck = new DataView(iDt.exports.memory.buffer).getBigUint64(8704, true);
+    assert.equal(offStaleCheck, off1, "G1 precondition: MRU holds old PFN before gen bump");
+
+    // Now bump single u64 generation word in mem0 (NO unbind/rebind!) -> MUST invalidate MRU & reload pB from host!
+    new DataView(hDt.memory.buffer).setBigUint64(Number(genOffMem0), 2n, true);
+    hDt.resetStats();
+    assert.equal(iDt.exports.kwfex_mem1_page_slice_read_span(SRC_VA, 4096, 8704), 4096);
+    const off2 = new DataView(iDt.exports.memory.buffer).getBigUint64(8704, true);
+    assert.notEqual(off2, off1, "G1 mem0 gen bump failed to invalidate stale MRU!");
+    assert.equal(hDt.stats.readSlices, 1, "G1 mem0 gen bump must miss evicted DTLB & reload from host");
+    assert.equal(sha256(new Uint8Array(hDt.memory.buffer, Number(off2), 4096)), sha256(pB));
+    assert.equal(Number(iDt.exports.kwfex_mem1_dtlb_get_gen_invalidations()), 1);
+
+    // Repeat with mode=2 (gen word in private mem1)
+    const genOffMem1 = 8960n;
+    new DataView(iDt.exports.memory.buffer).setBigUint64(Number(genOffMem1), 10n, true);
+    iDt.exports.kwfex_mem1_bind_gen(genOffMem1, 2);
+    hDt.remapPageToFreshPfn(SRC_VA, pC);
+    assert.equal(iDt.exports.kwfex_mem1_page_slice_read_span(SRC_VA, 4096, 8704), 4096);
+    new DataView(iDt.exports.memory.buffer).setBigUint64(Number(genOffMem1), 11n, true);
+    hDt.remapEvictedPageToFreshPfn(SRC_VA, pA);
+    hDt.resetStats();
+    assert.equal(iDt.exports.kwfex_mem1_page_slice_read_span(SRC_VA, 4096, 8704), 4096);
+    const off3 = new DataView(iDt.exports.memory.buffer).getBigUint64(8704, true);
+    assert.equal(hDt.stats.readSlices, 1, "G1 mem1 gen bump must reload from host");
+    assert.equal(sha256(new Uint8Array(hDt.memory.buffer, Number(off3), 4096)), sha256(pA));
+    assert.equal(Number(iDt.exports.kwfex_mem1_dtlb_get_gen_invalidations()), 1);
+    iDt.exports.kwfex_mem1_bind_gen(0n, 0); // back to disabled (backward compat)
+    stageG.g1_genWordInvalidation = { mem0GenInvalidated: true, mem1GenInvalidated: true, disableBackwardCompat: true };
+    stageGChecks++; pass();
+  }
+
+  // G2. Bulk memory.copy 0 0 overlapping (forward & backward) + unaligned cross-4K on scattered PFNs
+  {
+    const hDt = createDtlbMem1Host();
+    const basePage = 0x7ffff0400000n;
+    const bufBytes = 6 * 4096; // 24 KiB scattered 4K pages
+    hDt.mapFragmented(basePage, bufBytes);
+    const init = makePattern(bufBytes, 0x9201);
+    const iDt = instantiateWith(dtlbIl2Info, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+
+    const testCases = [
+      ["forward_overlap_unaligned", 137, 137 + 1777, 12345],
+      ["backward_overlap_unaligned", 137 + 1777, 137, 12345],
+      ["backward_overlap_small_shift", 4090, 4087, 8199],
+      ["same_va_noop", 500, 500, 4096],
+    ];
+    for (const [name, dOff, sOff, len] of testCases) {
+      hDt.writeBytes(basePage, init);
+      const ref = new Uint8Array(init);
+      ref.copyWithin(dOff, sOff, sOff + len);
+      hDt.resetStats();
+      const rc = iDt.exports.kwfex_mem1_bulk_copy_v1(basePage + BigInt(dOff), basePage + BigInt(sOff), BigInt(len));
+      assert.equal(rc, 0, `G2 ${name} rc=${rc}`);
+      assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0, `G2 ${name} expected 0 JS calls`);
+      assert.equal(sha256(hDt.readBytes(basePage, bufBytes)), sha256(ref), `G2 ${name} SHA-256 mismatch vs Uint8Array.copyWithin`);
+    }
+    // Disjoint unaligned +137 <- +3900 cross-4K
+    const sPage = 0x555501200000n;
+    hDt.mapFragmented(sPage, bufBytes);
+    const sInit = makePattern(bufBytes, 0x9202);
+    hDt.writeBytes(basePage, init);
+    hDt.writeBytes(sPage, sInit);
+    const refDisj = new Uint8Array(init);
+    refDisj.set(sInit.subarray(3900, 3900 + 16384), 137);
+    hDt.resetStats();
+    assert.equal(iDt.exports.kwfex_mem1_bulk_copy_v1(basePage + 137n, sPage + 3900n, 16384n), 0);
+    assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0);
+    assert.equal(sha256(hDt.readBytes(basePage, bufBytes)), sha256(refDisj), "G2 disjoint unaligned mismatch");
+    stageG.g2_overlapAndUnalignedBulkCopy = { casesPassed: 5, totalJsCalls: 0, exactSha256: true };
+    stageGChecks++; pass();
+  }
+
+  // G3. Bulk memory.fill 0 & memory.copy 0 0 hitting CODE_FLAG / COW_RO on page 3 of 8 -> 0 bytes mutated!
+  {
+    const hDt = createDtlbMem1Host();
+    const total = 8 * 4096;
+    hDt.mapContig(DST_VA, total);
+    hDt.mapContig(SRC_VA, total);
+    hDt.setMode(DST_VA + 3n * 4096n, 4096, { codeMarked: true });
+    const dInit = makePattern(total, 0x9301), sInit = makePattern(total, 0x9302);
+    hDt.writeBytes(DST_VA, dInit);
+    hDt.writeBytes(SRC_VA, sInit);
+    const iDt = instantiateWith(dtlbIl2Info, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+    hDt.resetStats();
+    const fillRc = iDt.exports.kwfex_mem1_bulk_fill_v1(DST_VA, 0xaa, BigInt(total));
+    const copyRc = iDt.exports.kwfex_mem1_bulk_copy_v1(DST_VA, SRC_VA, BigInt(total));
+    if (sha256(hDt.readBytes(DST_VA, total)) !== sha256(dInit)) codeFlagDirectWriteViolations++;
+    assert.equal(codeFlagDirectWriteViolations, 0, "G3 bulk op mutated memory on CODE_FLAG!");
+    assert.equal(fillRc, -6, `G3 bulk_fill CODE_FLAG expected -6, got ${fillRc}`);
+    assert.equal(copyRc, -6, `G3 bulk_copy CODE_FLAG expected -6, got ${copyRc}`);
+    assert.equal(hDt.stats.writeSlices + hDt.stats.preflightWrites, 0, "G3 CODE_FLAG must not bypass to JS");
+    // Also COW_RO on page 3 -> -5, 0 bytes mutated across ALL 8 pages!
+    hDt.setMode(DST_VA + 3n * 4096n, 4096, { cowRo: true });
+    assert.equal(iDt.exports.kwfex_mem1_bulk_fill_v1(DST_VA, 0xbb, BigInt(total)), -5);
+    assert.equal(iDt.exports.kwfex_mem1_bulk_copy_v1(DST_VA, SRC_VA, BigInt(total)), -5);
+    assert.equal(sha256(hDt.readBytes(DST_VA, total)), sha256(dInit), "G3 COW_RO mutated pages 0..2!");
+    stageG.g3_bulkFaultAtomicity = { fillCodeFlagRc: fillRc, copyCodeFlagRc: copyRc, jsWriteAndPfOnCodeFlag: 0, cowRoMutatedBytes: 0, violations: codeFlagDirectWriteViolations };
+    stageGChecks++; pass();
+  }
+
+  // G4. Honest 5-trial [min..max] benchmark: IL2 v128 vs mem0 bulk memory.copy/fill vs JS-hosted (64x64 & 256x256)
+  const g4Bench = {};
+  for (const dim of [64, 256]) {
+    const stride = dim * 4, total = dim * stride;
+    const iters = dim === 64 ? 1000 : 250;
+    const dInit = makePattern(total, 0x9401 ^ dim), sInit = makePattern(total, 0x9402 ^ dim);
+    const rectBuf = encodeRects([[0, 0, dim, dim]]);
+    g4Bench[`${dim}x${dim}`] = {};
+    for (const layout of ["contig", "scattered_4k"]) {
+      const hJs = createDtlbMem1Host(), hDt = createDtlbMem1Host();
+      const mapFn = (h, va, sz) => (layout === "contig" ? h.mapContig(va, sz) : h.mapFragmented(va, sz));
+      for (const h of [hJs, hDt]) {
+        mapFn(h, DST_VA, total); mapFn(h, SRC_VA, total); h.mapContig(RECT_VA, 4096);
+        h.writeBytes(RECT_VA, rectBuf); h.writeBytes(DST_VA, dInit); h.writeBytes(SRC_VA, sInit);
+      }
+      const iJs = instantiateWith(jsIl2Info, hJs), iDt = instantiateWith(dtlbIl2Info, hDt);
+      iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+      const reqSol = encodeKpf1({ op: 1, numRects: 1, dstVa: DST_VA, rectsVa: RECT_VA, w: dim, h: dim, stride, xorM: 0x33333333 });
+      const reqCp = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: RECT_VA, w: dim, h: dim, stride, rop2: 13 });
+      const cmp = (jsS, vS, bS) => {
+        const ov = vS.minMs <= bS.maxMs && bS.minMs <= vS.maxMs;
+        return {
+          iters,
+          jsMs: jsS.medianMs, jsMin: jsS.minMs, jsMax: jsS.maxMs,
+          il2V128Ms: vS.medianMs, il2V128Min: vS.minMs, il2V128Max: vS.maxMs,
+          bulkMs: bS.medianMs, bulkMin: bS.minMs, bulkMax: bS.maxMs,
+          bulkVsV128: Number((vS.medianMs / Math.max(bS.medianMs, 0.001)).toFixed(3)),
+          bulkVsJs: Number((jsS.medianMs / Math.max(bS.medianMs, 0.001)).toFixed(3)),
+          bulkVsV128Verdict: ov ? "INCONCLUSIVE" : (bS.medianMs < vS.medianMs ? "BULK_FASTER" : "V128_FASTER"),
+        };
+      };
+      const jsSol = measure5Trials(() => runReq(iJs, reqSol), 10, 5, iters);
+      const vSol = measure5Trials(() => runReq(iDt, reqSol), 10, 5, iters);
+      hDt.resetStats();
+      const bSol = measure5Trials(() => iDt.exports.kwfex_mem1_bulk_fill_v1(DST_VA, 0x33, BigInt(total)), 10, 5, iters);
+      assert.equal(hDt.stats.writeSlices + hDt.stats.preflightWrites, 0);
+
+      const jsCp = measure5Trials(() => runReq(iJs, reqCp), 10, 5, iters);
+      const vCp = measure5Trials(() => runReq(iDt, reqCp), 10, 5, iters);
+      hDt.resetStats();
+      const bCp = measure5Trials(() => iDt.exports.kwfex_mem1_bulk_copy_v1(DST_VA, SRC_VA, BigInt(total)), 10, 5, iters);
+      assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0);
+
+      g4Bench[`${dim}x${dim}`][layout] = { solid: cmp(jsSol, vSol, bSol), copy: cmp(jsCp, vCp, bCp) };
+    }
+  }
+  stageG.g4_bulkBench = g4Bench;
+  stageGChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -990,6 +1170,7 @@ const report = {
   checks,
   il2Checks,
   stageEChecks,
+  stageGChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -999,6 +1180,7 @@ const report = {
   } : {}),
   codeFlagTest,
   stageESummary,
+  stageG,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -1006,7 +1188,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
