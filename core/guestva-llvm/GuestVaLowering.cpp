@@ -6992,8 +6992,10 @@ static bool matchNibble4bppReadLoop(Loop &L, const DataLayout &DL,
       continue;
     }
     if (auto *Ld = dyn_cast<LoadInst>(&I)) {
-      if (LutLd || Ld->isAtomic() || Ld->isVolatile() || pointerAS(Ld->getPointerOperand()) != 0 ||
-          !Ld->getType()->isIntegerTy(32))
+      if (Ld->isAtomic() || Ld->isVolatile() || pointerAS(Ld->getPointerOperand()) != 0)
+        return false;
+      if (L.isLoopInvariant(Ld->getPointerOperand())) continue;
+      if (LutLd || !Ld->getType()->isIntegerTy(32))
         return false;
       LutLd = Ld;
       continue;
