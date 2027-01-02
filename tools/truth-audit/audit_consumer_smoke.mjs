@@ -341,8 +341,21 @@ for (const entry of kdf2StatsLines) {
   if (kv.last_rc !== undefined && kv.last_rc !== 0) kdf2LastRcs.push(`${entry.rel}:${kv.last_rc}`);
 }
 
+const ktx2FirstHitPids = new Set();
+const ktx2StatsPids = new Set();
+for (const entry of ktx2FirstHits) {
+  const m = entry.match(/pid=(\d+)/);
+  if (m) ktx2FirstHitPids.add(m[1]);
+}
+for (const entry of ktx2StatsLines) {
+  const m = entry.line.match(/pid=(\d+)/);
+  if (m) ktx2StatsPids.add(m[1]);
+}
+const ktx2UnexitedPids = [...ktx2FirstHitPids].filter((p) => !ktx2StatsPids.has(p)).sort((a, b) => Number(a) - Number(b));
+
 outLines.push("### Brutally Honest Combined-Hook Verdict");
 outLines.push(`- **KTX2_W32_FIRST_HIT**: \`count=${ktx2FirstHits.length}\`${ktx2FirstHits.length > 0 ? ` (${ktx2FirstHits.slice(0, 5).join("; ")})` : ""}`);
+outLines.push(`- **KTX2 PID exit check**: \`first_hit_pids=[${[...ktx2FirstHitPids].join(",")}]\` \`stats_pids=[${[...ktx2StatsPids].join(",")}]\` \`unexited_pids=[${ktx2UnexitedPids.join(",")}]\`${ktx2UnexitedPids.length > 0 ? " (NOTE: may be live Wine daemon e.g. explorer/services holding face at snapshot)" : ""}`);
 outLines.push(`- **KDF2_W32_FIRST_HIT**: \`count=${kdf2FirstHits.length}\`${kdf2FirstHits.length > 0 ? ` (${kdf2FirstHits.slice(0, 5).join("; ")})` : ""}`);
 outLines.push(`- **KTX2_W32_STATS in stderr**: \`present=${ktx2Std.present}\` \`count=${ktx2StatsLines.length}\` \`nonZero=${ktx2Std.nonZero}\``);
 outLines.push(`- **KDF2_W32_STATS in stderr**: \`present=${kdf2Std.present}\` \`count=${kdf2StatsLines.length}\` \`nonZero=${kdf2Std.nonZero}\``);

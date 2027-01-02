@@ -52,8 +52,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53313165607'
-          name: consumer-smoke-report-ddf1c9426ac6342b7b2044bc8a9d542c59203d65
+          run-id: '53315700899'
+          name: consumer-smoke-report-f079f5492ea0d03bdfba2e564b1ae1afaeaf3ebd
           path: inputs/pr124_smoke
 
       - uses: actions/download-artifact@v4
@@ -73,15 +73,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53311427927'
-          name: proton11-consumer-smoke-c440e5cd09362c515d88cde9570f126d2d196041
+          run-id: '53314964794'
+          name: proton11-consumer-smoke-a046f76e9e3c44d2027943bf41e499986036266a
           path: inputs/pr130_smoke
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53315709648'
-          name: kwfex-coarse-pipelines-b1a954182f6163a2fc7ee6189efc5cb8a652b407
+          run-id: '53316627030'
+          name: kwfex-coarse-pipelines-3aac3425e84ac3e58ee95680aab7e86b5d8312a1
           path: inputs/pr122
 
       - uses: actions/download-artifact@v4
@@ -146,11 +146,11 @@ jobs:
             --smoke-dir inputs/pr130_smoke \
             --baseline-dir inputs/pr130 \
             --alt-baseline-dir inputs/pr129 \
-            --label "#130 53311427927 artifact 18471716888 (GE-Proton11-20 KTX2+KDF2 smoke v6)" \
+            --label "#130 53314964794 artifact 18471968904 (GE-Proton11-20 KTX2+KDF2 smoke v7)" \
             | tee -a "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           node tools/truth-audit/audit_consumer_smoke.mjs \
             --smoke-dir inputs/pr124_smoke \
             --baseline-dir inputs/pr124 \
-            --label "#124 53313165607 artifact 18470804503 (Wine 11.0 KTX2+KDF2 smoke v7)" \
+            --label "#124 53315700899 artifact 18472832758 (Wine 11.0 KTX2+KDF2 smoke v8)" \
             | tee -a "$GITHUB_STEP_SUMMARY"
