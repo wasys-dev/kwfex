@@ -1419,9 +1419,65 @@ if (kadMem1WasmPath) {
         ok(Buffer.from(afHost.readBytes(KA_DIB, w * h * 4)).equals(expBgra), "KAD1_MEM1 RGB24 PNG filters=0..4 exact");
       }
     }
+    /* Mixed RFC 2083 filters 0..4 (NONE/SUB4/UP/AVG4/PAETH4) on 32bpp RGBA -> exercises every SIMD128 unfilter branch! */
+    const makeRgbaPng = (w, h, rgba) => {
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8; ihdr[9] = 6; /* 8-bit RGBA */
+      const stride = w * 4;
+      const raw = Buffer.alloc(h * (1 + stride));
+      const paeth = (a, b, c) => {
+        const p = a + b - c;
+        const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        return (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+      };
+      for (let y = 0; y < h; y++) {
+        const ft = y % 5;
+        const rowOff = y * (1 + stride);
+        raw[rowOff] = ft;
+        for (let x = 0; x < stride; x++) {
+          const cur = rgba[y * stride + x];
+          const a = x >= 4 ? rgba[y * stride + x - 4] : 0;
+          const b = y > 0 ? rgba[(y - 1) * stride + x] : 0;
+          const c = (y > 0 && x >= 4) ? rgba[(y - 1) * stride + x - 4] : 0;
+          let pred = 0;
+          if (ft === 1) pred = a;
+          else if (ft === 2) pred = b;
+          else if (ft === 3) pred = (a + b) >>> 1;
+          else if (ft === 4) pred = paeth(a, b, c);
+          raw[rowOff + 1 + x] = (cur - pred) & 0xff;
+        }
+      }
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        chunk("IHDR", ihdr),
+        chunk("IDAT", deflateSync(raw)),
+        chunk("IEND", Buffer.alloc(0)),
+      ]);
+    };
+    const r32Widths = [1, 2, 3, 4, 5, 19];
+    for (const w of r32Widths) {
+      const rgba = Buffer.alloc(w * h * 4);
+      const expBgra = Buffer.alloc(w * h * 4);
+      for (let i = 0; i < w * h; i++) {
+        const r = (i * 41 + w * 17) & 0xff, g = (i * 61 + w * 11) & 0xff;
+        const b = (i * 89 + w * 5) & 0xff, a = (i * 29 + 0x80) & 0xff;
+        rgba[i * 4 + 0] = r; rgba[i * 4 + 1] = g; rgba[i * 4 + 2] = b; rgba[i * 4 + 3] = a;
+        expBgra[i * 4 + 0] = b; expBgra[i * 4 + 1] = g; expBgra[i * 4 + 2] = r; expBgra[i * 4 + 3] = a;
+      }
+      const pbuf = makeRgbaPng(w, h, rgba);
+      afHost.writeBytes(KA_SRC, pbuf);
+      const req = buildKadReq({ flags: 0, srcVa: KA_SRC, srcLen: pbuf.length });
+      req.writeUInt32LE(w, 48); req.writeUInt32LE(h, 52); req.writeUInt32LE(w * 4, 56);
+      afHost.writeBytes(KA_REQ, req);
+      afHost.writeBytes(KA_DIB, Buffer.alloc(w * h * 4, 0x77));
+      ok(afInst.exports.kad1_decode_asset_to_dib(KA_REQ) === 0, `KAD1_MEM1 RGBA32 filters w=${w} ok`);
+      ok(Buffer.from(afHost.readBytes(KA_DIB, w * h * 4)).equals(expBgra), `KAD1_MEM1 RGBA32 filters w=${w} exact`);
+    }
     afHost.writeBytes(KA_SRC, pngBytes);
     afHost.writeBytes(KA_DIB, kadBg);
     console.log(`PASS [KAD1_MEM1_RGB24_PNG_EXACT] widths=${widths.join(",")} h=${h} fmt=BGRA+RGBA filters=0..4 parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+    console.log(`PASS [KAD1_MEM1_RGBA32_SIMD_FILTERS_EXACT] widths=${r32Widths.join(",")} h=${h} filters=NONE,SUB4,UP,AVG4,PAETH4 parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
   /* Adversarial 16384-entry C2 ABI 10 Inline DTLB test on KAD1_MEM1 (kab16_shared + KAZ1 zlib) */
@@ -5184,13 +5240,16 @@ if (ktxMem1WasmPath && kadMem1WasmPath && kbtMem1WasmPath) {
     const [, , gBadOff] = readInfo();
     ok(gBadOff === gWrap1, `${label} bind_gen_v2 unaligned fails closed (${gWrap1}->${gBadOff})`);
     ex.kwfex_mem1_bind_dtlb_v2(v2RBase + 3n, v2WBase, v2Bytes, 1n); /* unaligned r_base -> safe unbind */
+    ex.kwfex_mem1_bind_dtlb_v2(v2RBase, 0n, v2Bytes, 1n); /* partial w_base=0 */
+    ex.kwfex_mem1_bind_dtlb_v2(v2RBase, v2WBase, 0n, 1n); /* guest_mem_bytes=0 */
+    ex.kwfex_mem1_bind_dtlb_v2(v2RBase, v2WBase, 4096n, 1n); /* undersized table */
     ok(ex.kwfex_mem1_dtlb_invalidate_range(0x1000n, 4096n) === 0, `${label} post-bad-bind inv ok`);
     ex.kwfex_mem1_cache_reset();
     ex.kwfex_mem1_bind_gen_v2(0n, 0n, 1n);
     ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 1n);
     new Uint8Array(ex.memory.buffer, scrOff, 24).set(saved);
   }
-  console.log("PASS [COARSE_3MOD_DTLB_V2_BUS_PARITY] mods=KTX1,KAD1,KBT1 tier=v2 asid64=1 hiword_switch=ok same_asid_churn=0 mode1n=ok live_gen_sync=ok gen_u64_wrap=ok asid64_wrap=ok gen_mode0=ok bad_bind_fc=ok inv1024p=selective shootdown1025p=0xffffffff inv_range=ok cache_reset=ok asid_info=24B imports=5 mode=v8_mock_tlb_only liveLinuxIntegration=false");
+  console.log("PASS [COARSE_3MOD_DTLB_V2_BUS_PARITY] mods=KTX1,KAD1,KBT1 tier=v2 asid64=1 hiword_switch=ok same_asid_churn=0 mode1n=ok live_gen_sync=ok gen_u64_wrap=ok asid64_wrap=ok gen_mode0=ok bad_bind_fc=ok partial_zero_small=ok inv1024p=selective shootdown1025p=0xffffffff inv_range=ok cache_reset=ok asid_info=24B imports=5 mode=v8_mock_tlb_only liveLinuxIntegration=false");
 }
 if (reportOut) {
   mkdirSync(dirname(reportOut), { recursive: true });
