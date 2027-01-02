@@ -982,15 +982,20 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
  *     100% of `blend` (`op==3`) via verbatim Wine 11.0 `primitives.c`
  *     (`pixelMathChanges=0`).
  */
-#define KWFEX_MEM1_MAX_BATCH_COUNT 256u
-#define KWFEX_MEM1_KPF1_BYTES      192u
+#define KWFEX_MEM1_MAX_BATCH_COUNT    256u
+#define KWFEX_MEM1_KPF1_BYTES         192u
+#define KPF1_GLYPH_PRESERVE_DST_ALPHA 0x1u
+#define KPF1_GLYPH_WINE_AA16          0x2u /* op=4: Wine 11.0 0..16 intensity map; mask_va = 128B ranges[17] hdr + mask */
+#define KPF1_GLYPH_ZERO_DST_ALPHA     0x4u
+#define KPF1_WINE_AA16_HDR_BYTES      128u
 
 typedef struct {
   uint32_t op;
+  uint32_t kpf1_flags;
   uint32_t rw, rh;
   int32_t  dst_stride, src_stride;
   uint32_t xor_m;
-  uint64_t dst_va, src_va;
+  uint64_t dst_va, src_va, hdr_va;
   uint64_t dlen, slen;
   uint64_t fast_dst_off, fast_src_off;
   uint8_t  fast_ok;
@@ -1054,8 +1059,9 @@ static inline int32_t parse_and_validate_kpf1(const uint8_t req[KWFEX_MEM1_KPF1_
   uint32_t nrect = rd_u32_p(req, 16);
   uint32_t flags = rd_u32_p(req, 52);
   uint64_t rva   = rd_u64_p(req, 32);
+  uint32_t flag_mask = (op == 4u || op == 5u) ? ~7u : ~3u;
   if (magic != 0x4b504631u || ver != 1u || fmt != 0u || nrect != 1u || rva == 0u ||
-      (op < 1u || op > 5u) || (flags & ~3u) != 0u) {
+      (op < 1u || op > 5u) || (flags & flag_mask) != 0u) {
     return 1;
   }
   int32_t dw = rd_i32_p(req, 64 + 16), dh = rd_i32_p(req, 64 + 20), dst = rd_i32_p(req, 64 + 24);
@@ -1089,6 +1095,7 @@ static inline int32_t parse_and_validate_kpf1(const uint8_t req[KWFEX_MEM1_KPF1_
   if (dva > UINT64_MAX - (dlen - 1u)) return -1;
 
   out->op = op;
+  out->kpf1_flags = flags;
   out->rw = (uint32_t)rw;
   out->rh = (uint32_t)rh;
   out->dst_stride = dst;
@@ -1096,6 +1103,7 @@ static inline int32_t parse_and_validate_kpf1(const uint8_t req[KWFEX_MEM1_KPF1_
   out->xor_m = rd_u32_p(req, 44);
   out->dst_va = dva;
   out->src_va = 0u;
+  out->hdr_va = 0u;
   out->dlen = dlen;
   out->slen = 0u;
   out->fast_dst_off = 0u;
@@ -1125,8 +1133,15 @@ static inline int32_t parse_and_validate_kpf1(const uint8_t req[KWFEX_MEM1_KPF1_
   uint64_t s_last = (uint64_t)(uint32_t)(rh - 1) * s_st;
   if (s_last > UINT64_MAX - s_row) return -1;
   uint64_t slen = s_last + s_row;
-  if (sbits > UINT64_MAX - sy_off || sbits + sy_off > UINT64_MAX - sx_off) return -1;
-  uint64_t sva = sbits + sy_off + sx_off;
+  uint64_t hdr_off = 0u;
+  if (op == 4u && (flags & KPF1_GLYPH_WINE_AA16) != 0u) {
+    if (sbits == 0u || sbits > UINT64_MAX - (uint64_t)KPF1_WINE_AA16_HDR_BYTES) return -1;
+    out->hdr_va = sbits;
+    hdr_off = (uint64_t)KPF1_WINE_AA16_HDR_BYTES;
+  }
+  uint64_t sbase = sbits + hdr_off;
+  if (sbase > UINT64_MAX - sy_off || sbase + sy_off > UINT64_MAX - sx_off) return -1;
+  uint64_t sva = sbase + sy_off + sx_off;
   if (sva > UINT64_MAX - (slen - 1u)) return -1;
 
   out->src_stride = sst;
@@ -1142,6 +1157,11 @@ static inline int32_t parse_and_validate_kpf1(const uint8_t req[KWFEX_MEM1_KPF1_
 static inline int32_t glyph_alpha8_exec(
     uint64_t dst_va, int32_t dst_stride,
     uint64_t mask_va, int32_t mask_stride,
+    uint32_t width_px, uint32_t height,
+    uint32_t fg_bgra);
+static inline int32_t glyph_wine_aa16_exec(
+    uint64_t dst_va, int32_t dst_stride,
+    uint64_t hdr_va, uint64_t mask_va, int32_t mask_stride,
     uint32_t width_px, uint32_t height,
     uint32_t fg_bgra);
 static inline int32_t glyph_subpixel_lcd_exec(
@@ -1207,6 +1227,10 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
       if (drc != 0) return drc;
     }
     if (it->op >= 2u) {
+      if (it->op == 4u && (it->kpf1_flags & KPF1_GLYPH_WINE_AA16) != 0u) {
+        int32_t hrc = kwfex_mem1_preflight_read_span(it->hdr_va, (uint64_t)KPF1_WINE_AA16_HDR_BYTES);
+        if (hrc != 0) return hrc;
+      }
       uint32_t s_row = (it->op == 4u) ? it->rw : row_bytes;
       int32_t src_rc = preflight_rect_plane_no_epoch(it->src_va, it->src_stride, s_row, it->rh, 0);
       if (src_rc != 0) return src_rc;
@@ -1234,7 +1258,9 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
         if (rc != 0) return rc;
       }
     } else if (it->op == 4u) {
-      int32_t rc = glyph_alpha8_exec(it->dst_va, it->dst_stride, it->src_va, it->src_stride, it->rw, it->rh, it->xor_m);
+      int32_t rc = (it->kpf1_flags & KPF1_GLYPH_WINE_AA16) != 0u
+          ? glyph_wine_aa16_exec(it->dst_va, it->dst_stride, it->hdr_va, it->src_va, it->src_stride, it->rw, it->rh, it->xor_m)
+          : glyph_alpha8_exec(it->dst_va, it->dst_stride, it->src_va, it->src_stride, it->rw, it->rh, it->xor_m);
       if (rc != 0) return rc;
     } else if (it->op == 5u) {
       int32_t rc = glyph_subpixel_lcd_exec(it->dst_va, it->dst_stride, it->src_va, it->src_stride, it->rw, it->rh, it->xor_m);
@@ -1399,6 +1425,154 @@ int32_t kwfex_mem1_glyph_alpha8_v1(
   int32_t mrc = preflight_rect_plane_no_epoch(mask_va, mask_stride, (uint32_t)m_row, height, 0);
   if (mrc != 0) return mrc;
   return glyph_alpha8_exec(dst_va, dst_stride, mask_va, mask_stride, width_px, height, fg_bgra);
+}
+
+/*
+ * Stage O pure-MIT Wine 11.0 `draw_glyph_8888` 0..16 intensity-range compositor:
+ *   - `hdr_va` holds `ranges[17]` (17 * 6 = 102 B, padded to 128 B).
+ *   - `cov <= 1` leaves dst unchanged; `cov >= 16` writes `fg_bgra` verbatim;
+ *     `2 <= cov <= 15` evaluates per-channel `wine_aa_color` returning 0x00RRGGBB.
+ *   - Cross-checked bit-exact against CI-compiled native Wine 11.0 db11d0fe oracle.
+ */
+static inline uint32_t wine_aa_color_u32(uint32_t dst, uint32_t text, uint32_t min_c, uint32_t max_c) {
+  if (dst == text) return dst;
+  if (dst > text) {
+    uint32_t diff = dst - text;
+    uint32_t range = max_c - text;
+    return (text + (diff * range) / (255u - text)) & 0xffu;
+  } else {
+    uint32_t diff = text - dst;
+    uint32_t range = text - min_c;
+    return (text - (diff * range) / text) & 0xffu;
+  }
+}
+
+static inline int32_t glyph_wine_aa16_exec(
+    uint64_t dst_va, int32_t dst_stride,
+    uint64_t hdr_va, uint64_t mask_va, int32_t mask_stride,
+    uint32_t width_px, uint32_t height,
+    uint32_t fg_bgra) {
+  uint8_t raw_ranges[102];
+  if (read_bytes_from_mem0(hdr_va, raw_ranges, 102u) != 0) return -1;
+  uint32_t r_min[17], r_max[17], g_min[17], g_max[17], b_min[17], b_max[17];
+  for (uint32_t i = 0u; i < 17u; ++i) {
+    r_min[i] = raw_ranges[i * 6u + 0u];
+    r_max[i] = raw_ranges[i * 6u + 1u];
+    g_min[i] = raw_ranges[i * 6u + 2u];
+    g_max[i] = raw_ranges[i * 6u + 3u];
+    b_min[i] = raw_ranges[i * 6u + 4u];
+    b_max[i] = raw_ranges[i * 6u + 5u];
+  }
+  uint32_t tb = fg_bgra & 0xffu;
+  uint32_t tg = (fg_bgra >> 8u) & 0xffu;
+  uint32_t tr = (fg_bgra >> 16u) & 0xffu;
+  uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
+  uint64_t m_st = (uint64_t)(uint32_t)mask_stride;
+
+  for (uint32_t y = 0u; y < height; ++y) {
+    uint64_t dst_row_va = dst_va + (uint64_t)y * d_st;
+    uint64_t msk_row_va = mask_va + (uint64_t)y * m_st;
+    uint32_t x = 0u;
+    while (x < width_px) {
+      uint32_t rem_px = width_px - x;
+      uint64_t d_off = 0u, m_off = 0u;
+      int32_t dg = cached_lookup_span(dst_row_va + (uint64_t)x * 4u, (int32_t)(rem_px * 4u),
+                                      (uint32_t)(uintptr_t)&d_off, g_wmru, g_wcache, 1);
+      if (dg <= 0) return dg;
+      int32_t mg = cached_lookup_span(msk_row_va + (uint64_t)x, (int32_t)rem_px,
+                                      (uint32_t)(uintptr_t)&m_off, g_rmru, g_rcache, 0);
+      if (mg <= 0) return mg;
+      uint32_t n_px = (uint32_t)dg >> 2u;
+      if ((uint32_t)mg < n_px) n_px = (uint32_t)mg;
+      if (n_px == 0u) {
+        uint32_t cov = m1_load_u8(m_off);
+        if (cov >= 16u) {
+          split_store_le(dst_row_va + (uint64_t)x * 4u, 4u, (uint64_t)fg_bgra);
+        } else if (cov >= 2u) {
+          uint32_t dp = (uint32_t)split_load_le(dst_row_va + (uint64_t)x * 4u, 4u);
+          uint32_t out = wine_aa_color_u32(dp & 0xffu, tb, b_min[cov], b_max[cov]) |
+                         (wine_aa_color_u32((dp >> 8u) & 0xffu, tg, g_min[cov], g_max[cov]) << 8u) |
+                         (wine_aa_color_u32((dp >> 16u) & 0xffu, tr, r_min[cov], r_max[cov]) << 16u);
+          split_store_le(dst_row_va + (uint64_t)x * 4u, 4u, (uint64_t)out);
+        }
+        x++;
+        continue;
+      }
+      uint32_t i = 0u;
+      while (i + 4u <= n_px) {
+        uint32_t m4 = m1_load_u32(m_off + i);
+        if (m4 != 0u) {
+          for (uint32_t k = 0u; k < 4u; ++k) {
+            uint32_t cov = (m4 >> (k * 8u)) & 0xffu;
+            if (cov <= 1u) continue;
+            uint64_t po = d_off + (uint64_t)(i + k) * 4u;
+            if (cov >= 16u) {
+              m1_store_u32(po, fg_bgra);
+            } else {
+              uint32_t dp = m1_load_u32(po);
+              uint32_t out = wine_aa_color_u32(dp & 0xffu, tb, b_min[cov], b_max[cov]) |
+                             (wine_aa_color_u32((dp >> 8u) & 0xffu, tg, g_min[cov], g_max[cov]) << 8u) |
+                             (wine_aa_color_u32((dp >> 16u) & 0xffu, tr, r_min[cov], r_max[cov]) << 16u);
+              m1_store_u32(po, out);
+            }
+          }
+        }
+        i += 4u;
+      }
+      while (i < n_px) {
+        uint32_t cov = m1_load_u8(m_off + i);
+        if (cov >= 16u) {
+          m1_store_u32(d_off + (uint64_t)i * 4u, fg_bgra);
+        } else if (cov >= 2u) {
+          uint64_t po = d_off + (uint64_t)i * 4u;
+          uint32_t dp = m1_load_u32(po);
+          uint32_t out = wine_aa_color_u32(dp & 0xffu, tb, b_min[cov], b_max[cov]) |
+                         (wine_aa_color_u32((dp >> 8u) & 0xffu, tg, g_min[cov], g_max[cov]) << 8u) |
+                         (wine_aa_color_u32((dp >> 16u) & 0xffu, tr, r_min[cov], r_max[cov]) << 16u);
+          m1_store_u32(po, out);
+        }
+        i++;
+      }
+      x += n_px;
+    }
+  }
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_glyph_wine_aa16_v1(
+    uint64_t dst_va, int32_t dst_stride,
+    uint64_t hdr_and_mask_va, int32_t mask_stride,
+    uint32_t width_px, uint32_t height,
+    uint32_t fg_bgra) {
+  if (width_px == 0u || height == 0u) return 0;
+  if (hdr_and_mask_va == 0u || dst_stride <= 0 || mask_stride <= 0 || width_px > 0x1ffffffeu) return -1;
+  if (hdr_and_mask_va > UINT64_MAX - (uint64_t)KPF1_WINE_AA16_HDR_BYTES) return -1;
+  uint64_t mask_va = hdr_and_mask_va + (uint64_t)KPF1_WINE_AA16_HDR_BYTES;
+  uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
+  uint64_t m_st = (uint64_t)(uint32_t)mask_stride;
+  uint64_t d_row = (uint64_t)width_px * 4u;
+  uint64_t m_row = (uint64_t)width_px;
+  if (d_row > d_st || m_row > m_st) return -1;
+  uint64_t d_last = (uint64_t)(height - 1u) * d_st;
+  uint64_t m_last = (uint64_t)(height - 1u) * m_st;
+  if (d_last > UINT64_MAX - d_row || m_last > UINT64_MAX - m_row) return -1;
+  uint64_t d_total = d_last + d_row;
+  uint64_t m_total = m_last + m_row;
+  if (dst_va > UINT64_MAX - (d_total - 1u) || mask_va > UINT64_MAX - (m_total - 1u)) return -1;
+
+  maybe_sync_gen();
+  epoch_bump();
+
+  int32_t hrc = kwfex_mem1_preflight_read_span(hdr_and_mask_va, (uint64_t)KPF1_WINE_AA16_HDR_BYTES);
+  if (hrc != 0) return hrc;
+  int32_t wrc = preflight_rect_plane_no_epoch(dst_va, dst_stride, (uint32_t)d_row, height, 1);
+  if (wrc != 0) return wrc;
+  int32_t drc = preflight_rect_plane_no_epoch(dst_va, dst_stride, (uint32_t)d_row, height, 0);
+  if (drc != 0) return drc;
+  int32_t mrc = preflight_rect_plane_no_epoch(mask_va, mask_stride, (uint32_t)m_row, height, 0);
+  if (mrc != 0) return mrc;
+  return glyph_wine_aa16_exec(dst_va, dst_stride, hdr_and_mask_va, mask_va, mask_stride, width_px, height, fg_bgra);
 }
 
 /*

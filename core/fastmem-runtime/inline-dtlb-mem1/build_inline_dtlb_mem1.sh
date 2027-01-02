@@ -55,6 +55,7 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_dispatch_v1 \
   --export=kwfex_mem1_dispatch_batch_v1 \
   --export=kwfex_mem1_glyph_alpha8_v1 \
+  --export=kwfex_mem1_glyph_wine_aa16_v1 \
   --export=kwfex_mem1_glyph_subpixel_lcd_v1 \
   --export=kwfex_mem1_bind_dtlb \
   --export=kwfex_mem1_bind_gen \
@@ -121,6 +122,7 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_dispatch_v1 \
   --export=kwfex_mem1_dispatch_batch_v1 \
   --export=kwfex_mem1_glyph_alpha8_v1 \
+  --export=kwfex_mem1_glyph_wine_aa16_v1 \
   --export=kwfex_mem1_glyph_subpixel_lcd_v1 \
   --export=kwfex_mem1_bind_dtlb \
   --export=kwfex_mem1_bind_gen \
@@ -205,6 +207,72 @@ test "$MEM_COPY0" -ge 1
 test "$MEM_FILL0" -ge 1
 rm -f "$OUT/inline_dtlb_il2.wat"
 
+# 5d. Build CI-only native Wine 11.0 db11d0fe draw_glyph_8888 (aa_color) oracle (ZERO LGPL in repo!)
+python3 - "$OUT/wine_kpf1/primitives.c" "$OUT/wine_aa16_oracle.c" << 'PYEOF'
+import re, sys
+psrc = open(sys.argv[1], "r", encoding="utf-8").read()
+m_aa = re.search(r"static inline [^\n]*aa_color\s*\([^)]*\)\s*\{.*?\n\}", psrc, re.S)
+if not m_aa:
+    raise SystemExit("ERROR: aa_color not found in Wine 11.0 primitives.c")
+code = f"""#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint8_t BYTE;
+typedef uint32_t DWORD;
+struct intensity_range {{ BYTE r_min, r_max, g_min, g_max, b_min, b_max; }};
+{m_aa.group(0)}
+static inline DWORD aa_rgb(BYTE r_d, BYTE g_d, BYTE b_d, DWORD text, const struct intensity_range *range) {{
+    return (DWORD)aa_color(b_d, (BYTE)text, range->b_min, range->b_max)
+         | ((DWORD)aa_color(g_d, (BYTE)(text >> 8), range->g_min, range->g_max) << 8)
+         | ((DWORD)aa_color(r_d, (BYTE)(text >> 16), range->r_min, range->r_max) << 16);
+}}
+int main(int argc, char **argv) {{
+    if (argc != 2) return 2;
+    FILE *f = fopen(argv[1], "wb");
+    if (!f) return 3;
+    const DWORD dst0 = 0xff203040u;
+    const DWORD text_px = 0xd8ffeeaau;
+    struct intensity_range ranges[17];
+    memset(ranges, 0, sizeof(ranges));
+    const BYTE tr = (BYTE)(text_px >> 16), tg = (BYTE)(text_px >> 8), tb = (BYTE)text_px;
+    for (int i = 0; i < 17; i++) {{
+        ranges[i].r_min = (BYTE)((tr * (16 - i)) / 16);
+        ranges[i].r_max = (BYTE)(tr + ((255 - tr) * (16 - i)) / 16);
+        ranges[i].g_min = (BYTE)((tg * (16 - i)) / 16);
+        ranges[i].g_max = (BYTE)(tg + ((255 - tg) * (16 - i)) / 16);
+        ranges[i].b_min = (BYTE)((tb * (16 - i)) / 16);
+        ranges[i].b_max = (BYTE)(tb + ((255 - tb) * (16 - i)) / 16);
+    }}
+    fwrite(ranges, 1, sizeof(ranges), f);
+    BYTE pad[128 - sizeof(ranges)]; memset(pad, 0, sizeof(pad));
+    fwrite(pad, 1, sizeof(pad), f);
+    BYTE mask[24 * 48];
+    DWORD init_dst[24 * 48], out_dst[24 * 48];
+    for (int y = 0; y < 24; y++) {{
+        for (int x = 0; x < 48; x++) {{
+            int idx = y * 48 + x;
+            BYTE cov = (BYTE)((x + y * 3) % 18);
+            DWORD dst = dst0 ^ (DWORD)((x * 3 + y * 5) & 0x3f);
+            mask[idx] = cov;
+            init_dst[idx] = dst;
+            if (cov <= 1) out_dst[idx] = dst;
+            else if (cov >= 16) out_dst[idx] = text_px;
+            else out_dst[idx] = aa_rgb((BYTE)(dst >> 16), (BYTE)(dst >> 8), (BYTE)dst, text_px, &ranges[cov]);
+        }}
+    }}
+    fwrite(mask, 1, sizeof(mask), f);
+    fwrite(init_dst, 4, 24 * 48, f);
+    fwrite(out_dst, 4, 24 * 48, f);
+    fclose(f);
+    return 0;
+}}
+"""
+open(sys.argv[2], "w", encoding="utf-8").write(code)
+PYEOF
+clang -O2 -Wall -Wextra -Werror "$OUT/wine_aa16_oracle.c" -o "$OUT/wine_aa16_oracle"
+"$OUT/wine_aa16_oracle" "$OUT/wine_aa16_oracle.bin"
+echo "WINE_AA16_ORACLE_OK bytes=$(wc -c < "$OUT/wine_aa16_oracle.bin")"
+
 # 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)
 node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
   "$OUT/js_base/wine-kpf1-mem1-js-baseline.wasm" \
@@ -213,6 +281,7 @@ node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
   "$OUT/inline-dtlb-mem1-report.json" \
   "$OUT/js_base/wine-kpf1-mem1-js-baseline-il2.wasm" \
   "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb-il2.wasm" \
-  "$OUT/hand/hand-simd128-ref.wasm"
+  "$OUT/hand/hand-simd128-ref.wasm" \
+  "$OUT/wine_aa16_oracle.bin"
 
 (cd "$OUT" && find . -maxdepth 2 -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)

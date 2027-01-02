@@ -28,9 +28,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 
-const [jsBasePath, inlineDtlbPath, provPath, outJson, jsBaseIl2Path, inlineDtlbIl2Path, handRefPath] = process.argv.slice(2);
+const [jsBasePath, inlineDtlbPath, provPath, outJson, jsBaseIl2Path, inlineDtlbIl2Path, handRefPath, wineAa16OraclePath] = process.argv.slice(2);
 if (!outJson) {
-  throw new Error("usage: test_inline_dtlb_mem1.mjs <js-base.wasm> <inline-dtlb.wasm> <prov.json> <report.json> [js-base-il2.wasm] [inline-dtlb-il2.wasm] [hand-simd128-ref.wasm]");
+  throw new Error("usage: test_inline_dtlb_mem1.mjs <js-base.wasm> <inline-dtlb.wasm> <prov.json> <report.json> [js-base-il2.wasm] [inline-dtlb-il2.wasm] [hand-simd128-ref.wasm] [wine-aa16-oracle.bin]");
 }
 
 const PAGE = 4096n;
@@ -2108,6 +2108,123 @@ let stageNChecks = 0;
   }
 }
 
+/* --- 17. Stage O: Wine 11.0 0..16 intensity-range glyph parity (KPF1_GLYPH_WINE_AA16 = 0x2) --- */
+const stageO = {};
+let stageOChecks = 0;
+if (wineAa16OraclePath) {
+  const oracleBuf = readFileSync(wineAa16OraclePath);
+  const OW = 48, OH = 24, O_PX = OW * OH;
+  assert.equal(oracleBuf.byteLength, 128 + O_PX + O_PX * 4 + O_PX * 4, "wine_aa16_oracle.bin size mismatch");
+  const hdrAndMask = new Uint8Array(oracleBuf.subarray(0, 128 + O_PX));
+  const initDst = new Uint8Array(oracleBuf.subarray(128 + O_PX, 128 + O_PX + O_PX * 4));
+  const refOut = new Uint8Array(oracleBuf.subarray(128 + O_PX + O_PX * 4, 128 + O_PX + O_PX * 8));
+  const refSha = sha256(refOut);
+  const TEXT_PX = 0xd8ffeeaa;
+  const KPF1_GLYPH_WINE_AA16 = 0x2;
+
+  const variants = [
+    ["il1", dtlbInfo],
+    ...(dtlbIl2Info ? [["il2", dtlbIl2Info]] : []),
+  ];
+  for (const [label, dMod] of variants) {
+    // O1: Standalone kwfex_mem1_glyph_wine_aa16_v1 bit-exact vs CI-compiled native Wine 11.0 draw_glyph_8888
+    const hDt = createDtlbMem1Host();
+    const dstVa = 0x00007fffef400000n;
+    const aaVa = 0x0000555504600000n;
+    const dstBytes = O_PX * 4;
+    hDt.mapFragmented(dstVa, dstBytes + 4096);
+    hDt.mapFragmented(aaVa, 4096);
+    hDt.writeBytes(dstVa, initDst);
+    hDt.writeBytes(aaVa, hdrAndMask);
+    const iDt = instantiateWith(dMod, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+    hDt.resetStats();
+    const rc = iDt.exports.kwfex_mem1_glyph_wine_aa16_v1(dstVa, OW * 4, aaVa, OW, OW, OH, TEXT_PX >>> 0);
+    assert.equal(rc, 0, `O1 ${label} rc=${rc}`);
+    assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0, `O1 ${label} 0 JS calls`);
+    assert.equal(sha256(hDt.readBytes(dstVa, dstBytes)), refSha, `O1 ${label} SHA-256 mismatch vs native Wine 11.0 draw_glyph_8888`);
+    stageO[`o1_oracle_${label}`] = { sha256: refSha.slice(0, 12), totalJsCalls: 0, exactMatchVsWine11: true };
+    stageOChecks++; pass();
+
+    // O2: Batch op=4 flags=KPF1_GLYPH_WINE_AA16 in mixed [solid -> wine_aa16 -> copy] + last-item CODE_FLAG/COW_RO/UNMAPPED
+    const hBat = createDtlbMem1Host();
+    const BATCH_VA = 0x00007fffd4c00000n, RECTS_VA = 0x00007fffd5400000n, FAULT_VA = 0x00007fffef800000n;
+    const FB_BYTES = O_PX * 4;
+    hBat.mapFragmented(dstVa, FB_BYTES + 4096);
+    hBat.mapFragmented(aaVa, 4096);
+    hBat.mapFragmented(BATCH_VA, 4096);
+    hBat.mapFragmented(RECTS_VA, 4096);
+    hBat.mapContig(FAULT_VA, 4096);
+    hBat.writeBytes(dstVa, initDst);
+    hBat.writeBytes(aaVa, hdrAndMask);
+    const rects = encodeRects([[0, 0, OW, OH], [0, 0, OW, OH]]);
+    hBat.writeBytes(RECTS_VA, rects);
+    const qAa = encodeKpf1({ op: 4, numRects: 1, dstVa, srcVa: aaVa, rectsVa: RECTS_VA, w: OW, h: OH, stride: OW * 4, srcW: OW, srcH: OH, srcStride: OW, srcBpp: 8, ox: 0, oy: 0, xorM: TEXT_PX >>> 0, flags: KPF1_GLYPH_WINE_AA16 });
+    const qSol = encodeKpf1({ op: 1, numRects: 1, dstVa, rectsVa: RECTS_VA + 16n, w: OW, h: OH, stride: OW * 4, xorM: 0xff112233 });
+    const iBat = instantiateWith(dMod, hBat);
+    iBat.exports.kwfex_mem1_bind_dtlb(hBat.tlbRBase, hBat.tlbWBase, BigInt(hBat.memory.buffer.byteLength));
+    hBat.writeBytes(BATCH_VA, qAa);
+    hBat.resetStats();
+    assert.equal(iBat.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, 1), 0, `O2 ${label} batch aa16 rc`);
+    assert.equal(hBat.stats.readSlices + hBat.stats.writeSlices + hBat.stats.preflightReads + hBat.stats.preflightWrites, 0, `O2 ${label} 0 JS calls`);
+    assert.equal(sha256(hBat.readBytes(dstVa, FB_BYTES)), refSha, `O2 ${label} batch aa16 SHA-256 mismatch vs Wine 11.0`);
+
+    // Atomic fault on LAST item (op=4 flags=WINE_AA16 on CODE_FLAG/COW_RO/UNMAPPED) -> 0 bytes mutated on prior solid!
+    const snap = makePattern(FB_BYTES, 0xf801);
+    const snapF = makePattern(4096, 0xf802);
+    for (const [fName, targetVa, expRc, setup] of [
+      ["code_flag", FAULT_VA, -6, () => hBat.setMode(FAULT_VA, 4096, { codeMarked: true })],
+      ["cow_ro", FAULT_VA, -5, () => hBat.setMode(FAULT_VA, 4096, { cowRo: true })],
+      ["unmapped", FAULT_VA + 65536n, -1, () => {}],
+    ]) {
+      hBat.setMode(FAULT_VA, 4096, {});
+      hBat.writeBytes(dstVa, snap);
+      hBat.writeBytes(FAULT_VA, snapF);
+      setup();
+      const qBad = encodeKpf1({ op: 4, numRects: 1, dstVa: targetVa, srcVa: aaVa, rectsVa: RECTS_VA, w: OW, h: OH, stride: OW * 4, srcW: OW, srcH: OH, srcStride: OW, srcBpp: 8, ox: 0, oy: 0, xorM: TEXT_PX >>> 0, flags: KPF1_GLYPH_WINE_AA16 });
+      const b2 = new Uint8Array(384);
+      b2.set(qSol, 0); b2.set(qBad, 192);
+      hBat.writeBytes(BATCH_VA, b2);
+      hBat.resetStats();
+      const brc = iBat.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, 2);
+      assert.equal(brc, expRc, `O2 ${label} ${fName} expected ${expRc}, got ${brc}`);
+      if (sha256(hBat.readBytes(dstVa, FB_BYTES)) !== sha256(snap) ||
+          sha256(hBat.readBytes(FAULT_VA, 4096)) !== sha256(snapF)) {
+        if (fName === "code_flag") codeFlagDirectWriteViolations++;
+        throw new Error(`O2 ${label} ${fName} mutated prior items!`);
+      }
+      if (fName === "code_flag") assert.equal(hBat.stats.writeSlices + hBat.stats.preflightWrites, 0);
+    }
+    stageO[`o2_batch_${label}`] = { exactMatchVsWine11: true, totalJsCalls: 0, faults: 3, mutatedBytes: 0 };
+    stageOChecks++; pass();
+  }
+
+  // O3: Honest 5-trial [min..max] benchmark (64 x 48x24 Wine AA16 glyphs, IL2, 0/0/0/0 JS calls, minTrialMs >= 2.0 ms)
+  if (dtlbIl2Info) {
+    const hB = createDtlbMem1Host();
+    const dstVa = 0x00007fffef400000n, aaVa = 0x0000555504600000n;
+    const FB_W = 512, FB_H = 128, FB_ST = FB_W * 4, FB_BYTES = FB_H * FB_ST;
+    hB.mapFragmented(dstVa, FB_BYTES);
+    hB.mapFragmented(aaVa, 4096);
+    hB.writeBytes(dstVa, makePattern(FB_BYTES, 0xf901));
+    hB.writeBytes(aaVa, hdrAndMask);
+    const iB = instantiateWith(dtlbIl2Info, hB);
+    iB.exports.kwfex_mem1_bind_dtlb(hB.tlbRBase, hB.tlbWBase, BigInt(hB.memory.buffer.byteLength));
+    const iters = 30;
+    hB.resetStats();
+    const oStats = measure5Trials(() => {
+      for (let g = 0; g < 64; g++) {
+        const x = (g * 7) % (FB_W - OW);
+        const y = (g * 11) % (FB_H - OH);
+        iB.exports.kwfex_mem1_glyph_wine_aa16_v1(dstVa + BigInt(y * FB_ST + x * 4), FB_ST, aaVa, OW, OW, OH, TEXT_PX >>> 0);
+      }
+    }, 3, 5, iters);
+    assert.equal(hB.stats.readSlices + hB.stats.writeSlices + hB.stats.preflightReads + hB.stats.preflightWrites, 0);
+    stageO.o3_aa16_64_il2 = { glyphs: 64, size: `${OW}x${OH}`, iters, medianMs: oStats.medianMs, minMs: oStats.minMs, maxMs: oStats.maxMs, totalJsCalls: 0 };
+    stageOChecks++; pass();
+  }
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -2124,6 +2241,7 @@ const report = {
   stageLChecks,
   stageMChecks,
   stageNChecks,
+  stageOChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -2140,6 +2258,7 @@ const report = {
   stageL,
   stageM,
   stageN,
+  stageO,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -2147,7 +2266,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
