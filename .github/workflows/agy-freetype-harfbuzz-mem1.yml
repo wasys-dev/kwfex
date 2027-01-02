@@ -87,7 +87,8 @@ jobs:
             out/ktx2_oracle_layout.bin out/ktx2_oracle_meta.json \
             out/ktx2_oracle_cyr.bgra out/ktx2_oracle_dia.bgra out/ktx2_oracle_ms.bgra \
             out/ktx2_oracle_u16_gray.bgra out/ktx2_oracle_u16_lcd.bgra \
-            out/ktx2_oracle_u16_batch.bgra out/ktx2_oracle_u16_advances.bin
+            out/ktx2_oracle_u16_batch.bgra out/ktx2_oracle_u16_advances.bin \
+            out/ktx2_oracle_u16_gids.bgra
           cat out/ktx2_oracle_meta.json
 
           # --- 2. Freestanding wasm64 LP64 FreeType 2.13.3 + HarfBuzz 10.1.0 + mem1 ---
@@ -128,6 +129,7 @@ jobs:
             --export=ktx2_shape_and_blit_utf16_v1 \
             --export=ktx2_shape_and_blit_utf16_batch_v1 \
             --export=ktx2_measure_utf16_v1 \
+            --export=ktx2_measure_utf16_batch_v1 \
             --export=kwfex_mem1_bind_dtlb \
             --export=kwfex_mem1_bind_gen \
             --export=kwfex_mem1_dtlb_get_gen_invalidations \
@@ -180,6 +182,7 @@ jobs:
             --oracle-u16-lcd out/ktx2_oracle_u16_lcd.bgra \
             --oracle-u16-batch out/ktx2_oracle_u16_batch.bgra \
             --oracle-u16-advances out/ktx2_oracle_u16_advances.bin \
+            --oracle-u16-gids out/ktx2_oracle_u16_gids.bgra \
             --report out/ktx2_mem1_report.json | tee out/ktx2_mem1_summary.txt
 
       - name: Upload KTX2-MEM1 wasm64, live probe & JSON report

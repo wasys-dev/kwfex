@@ -136,6 +136,7 @@ struct ktx2_cache_entry_t {
   int32_t  bitmap_top;
   uint32_t byte_len;
   uint32_t bitmap_crc32;
+  int32_t  advance_x_26_6;
   uint32_t pool_off;
   uint32_t last_use;
 };
@@ -211,6 +212,7 @@ struct ktx2_resolved_glyph_t {
   int32_t  bitmap_top;
   uint32_t byte_len;
   uint32_t bitmap_crc32;
+  int32_t  advance_x_26_6;
   const uint8_t *pixels;
 };
 static ktx2_resolved_glyph_t g_resolved[KTX2_MAX_GLYPHS];
@@ -485,6 +487,7 @@ static int32_t cache_lookup_or_raster_gid(
       out->bitmap_left = e->bitmap_left; out->bitmap_top = e->bitmap_top;
       out->byte_len = e->byte_len;
       out->bitmap_crc32 = e->bitmap_crc32;
+      out->advance_x_26_6 = e->advance_x_26_6;
       out->pixels = e->byte_len > 0u ? (g_cache_pool + e->pool_off) : nullptr;
       (*run_hits)++; g_cache_hits_total++;
       return KWFEX_CF_ST_OK;
@@ -515,6 +518,7 @@ static int32_t cache_lookup_or_raster_gid(
   const uint32_t byte_len = s->bitmap.rows * abs_pitch;
   const uint32_t crc = (byte_len > 0u && s->bitmap.buffer)
       ? ktx2_crc32_bytes(s->bitmap.buffer, byte_len) : 0u;
+  const int32_t adv_x = static_cast<int32_t>(s->advance.x);
 
   if (byte_len > KTX2_CACHE_POOL_BYTES) {
     if (byte_len > sizeof(g_fallback_bmp)) return -KWFEX_CF_ST_OVERFLOW;
@@ -522,7 +526,7 @@ static int32_t cache_lookup_or_raster_gid(
     out->glyph_id = glyph_id; out->pixel_mode = s->bitmap.pixel_mode;
     out->width = s->bitmap.width; out->rows = s->bitmap.rows; out->pitch = s->bitmap.pitch;
     out->bitmap_left = s->bitmap_left; out->bitmap_top = s->bitmap_top;
-    out->byte_len = byte_len; out->bitmap_crc32 = crc;
+    out->byte_len = byte_len; out->bitmap_crc32 = crc; out->advance_x_26_6 = adv_x;
     out->pixels = byte_len > 0u ? g_fallback_bmp : nullptr;
     return KWFEX_CF_ST_OK;
   }
@@ -536,7 +540,7 @@ static int32_t cache_lookup_or_raster_gid(
       out->glyph_id = glyph_id; out->pixel_mode = s->bitmap.pixel_mode;
       out->width = s->bitmap.width; out->rows = s->bitmap.rows; out->pitch = s->bitmap.pitch;
       out->bitmap_left = s->bitmap_left; out->bitmap_top = s->bitmap_top;
-      out->byte_len = byte_len; out->bitmap_crc32 = crc;
+      out->byte_len = byte_len; out->bitmap_crc32 = crc; out->advance_x_26_6 = adv_x;
       out->pixels = byte_len > 0u ? g_fallback_bmp : nullptr;
       return KWFEX_CF_ST_OK;
     }
@@ -553,13 +557,13 @@ static int32_t cache_lookup_or_raster_gid(
   e->glyph_id = glyph_id; e->mode = mode; e->pixel_mode = s->bitmap.pixel_mode;
   e->width = s->bitmap.width; e->rows = s->bitmap.rows; e->pitch = s->bitmap.pitch;
   e->bitmap_left = s->bitmap_left; e->bitmap_top = s->bitmap_top;
-  e->byte_len = byte_len; e->bitmap_crc32 = crc;
+  e->byte_len = byte_len; e->bitmap_crc32 = crc; e->advance_x_26_6 = adv_x;
   e->pool_off = pool_off; e->last_use = g_cache_clock;
 
   out->glyph_id = e->glyph_id; out->pixel_mode = e->pixel_mode;
   out->width = e->width; out->rows = e->rows; out->pitch = e->pitch;
   out->bitmap_left = e->bitmap_left; out->bitmap_top = e->bitmap_top;
-  out->byte_len = e->byte_len; out->bitmap_crc32 = e->bitmap_crc32;
+  out->byte_len = e->byte_len; out->bitmap_crc32 = e->bitmap_crc32; out->advance_x_26_6 = e->advance_x_26_6;
   out->pixels = byte_len > 0u ? (g_cache_pool + pool_off) : nullptr;
   return KWFEX_CF_ST_OK;
 }
@@ -1183,14 +1187,20 @@ static int32_t execute_shape_and_blit_internal(uint64_t req_va, int is_utf16) {
     if ((rc = g_read_all(req.text_va, g_text_buf, text_bytes)) != 0) return rc;
   }
 
-  /* Run real upstream HarfBuzz 10.1.0 hb_shape() via collision-verified shaping cache. */
+  /* Stage G: KTX2_FLAG_GLYPH_INDICES bypasses HarfBuzz shaping (ETO_GLYPH_INDEX). */
+  const int raw_gids = is_utf16 && ((req.flags & KTX2_FLAG_GLYPH_INDICES) != 0u);
   const ktx2_shape_glyph_rec_t *recs = nullptr;
   uint32_t glyph_count = 0u;
-  const uint8_t *raw_text = is_utf16 ? reinterpret_cast<const uint8_t *>(g_utf16_buf) : g_text_buf;
-  if ((rc = shape_text_cached(
-           req.face_handle, fs, req.pixel_size, req.flags, req.direction,
-           is_utf16, req.text_len, text_bytes, raw_text, &recs, &glyph_count)) != 0) {
-    return rc;
+  if (raw_gids) {
+    glyph_count = req.text_len;
+    if (glyph_count > KTX2_MAX_GLYPHS) return -KWFEX_CF_ST_OVERFLOW;
+  } else {
+    const uint8_t *raw_text = is_utf16 ? reinterpret_cast<const uint8_t *>(g_utf16_buf) : g_text_buf;
+    if ((rc = shape_text_cached(
+             req.face_handle, fs, req.pixel_size, req.flags, req.direction,
+             is_utf16, req.text_len, text_bytes, raw_text, &recs, &glyph_count)) != 0) {
+      return rc;
+    }
   }
 
   /* Resolve & rasterize glyphs via real upstream FreeType 2.13.3 + 512-slot glyph cache. */
@@ -1203,12 +1213,17 @@ static int32_t execute_shape_and_blit_internal(uint64_t req_va, int is_utf16) {
   uint32_t run_hits = 0u, run_misses = 0u, glyphs_drawn = 0u, pixels_hit = 0u;
 
   for (uint32_t i = 0u; i < glyph_count; ++i) {
-    const uint32_t gid = recs[i].glyph_id;
-    const uint32_t cl  = recs[i].cluster;
-    const int32_t x_adv = recs[i].x_advance;
-    const int32_t y_adv = recs[i].y_advance;
-    const int32_t x_off = recs[i].x_offset;
-    const int32_t y_off = recs[i].y_offset;
+    const uint32_t gid = raw_gids ? static_cast<uint32_t>(g_utf16_buf[i]) : recs[i].glyph_id;
+    const uint32_t cl  = raw_gids ? i : recs[i].cluster;
+    if ((rc = cache_lookup_or_raster_gid(
+             req.face_handle, fs, req.pixel_size, gid, mode,
+             &g_resolved[i], &run_hits, &run_misses)) != 0) {
+      return rc;
+    }
+    const int32_t x_adv = raw_gids ? g_resolved[i].advance_x_26_6 : recs[i].x_advance;
+    const int32_t y_adv = raw_gids ? 0 : recs[i].y_advance;
+    const int32_t x_off = raw_gids ? 0 : recs[i].x_offset;
+    const int32_t y_off = raw_gids ? 0 : recs[i].y_offset;
 
     if (max_w_26_6 > 0 && cursor_x_26_6 > 0 && (cursor_x_26_6 + x_adv) > max_w_26_6) {
       cursor_x_26_6 = 0;
@@ -1229,11 +1244,6 @@ static int32_t execute_shape_and_blit_internal(uint64_t req_va, int is_utf16) {
 
     cursor_x_26_6 += x_adv;
 
-    if ((rc = cache_lookup_or_raster_gid(
-             req.face_handle, fs, req.pixel_size, gid, mode,
-             &g_resolved[i], &run_hits, &run_misses)) != 0) {
-      return rc;
-    }
     if (g_resolved[i].width > 0u && g_resolved[i].rows > 0u) glyphs_drawn++;
 
     g_descs[i].glyph_id      = g_resolved[i].glyph_id;
@@ -1512,4 +1522,85 @@ extern "C" int32_t ktx2_measure_utf16_v1(uint64_t req_va) {
     0 /* status_out = KWFEX_CF_ST_OK */
   };
   return g_write_all(req_va + KTX2_MEASURE_REQ_OUT_OFFSET, out_stats, KTX2_MEASURE_REQ_OUT_BYTES);
+}
+
+/* Stage G: Batched UTF-16LE measure (KWXC op 17, GetTextExtentPoint32W batch).
+ * 100% atomic multi-item preflight; zero rasterizations; 0r/0w/0pfR/0pfW inline DTLB. */
+static ktx2_measure_item_t g_measure_items[KTX2_MAX_BATCH_RUNS];
+
+extern "C" int32_t ktx2_measure_utf16_batch_v1(uint64_t req_va) {
+  ensure_init();
+  if (ktx2_dtlb_poll_gen(&g_dtlb, m1_load_u32)) reset_dst_win(0u);
+  if (!g_ft_lib || !g_hb_buf) {
+    const int32_t irc = ktx2_init();
+    if (irc != 0) return irc;
+  }
+
+  int32_t rc = 0;
+  if ((rc = dtlb_pf_read(req_va, sizeof(ktx2_measure_batch_req_t))) != 0) return rc;
+  ktx2_measure_batch_req_t req;
+  if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
+
+  if (req.magic != KTX2_MEASURE_BATCH_MAGIC || req.version != KTX2_VERSION) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.item_count == 0u || req.item_count > KTX2_MAX_BATCH_RUNS) return -KWFEX_CF_ST_BAD_ARG;
+
+  const uint64_t items_bytes = static_cast<uint64_t>(req.item_count) * sizeof(ktx2_measure_item_t);
+  if (ranges_overlap(req_va, sizeof(req), req.items_va, items_bytes)) return -KWFEX_CF_ST_OVERLAP;
+
+  ktx2_face_slot_t *fs = resolve_face(req.face_handle);
+  if (!fs) return -KWFEX_CF_ST_PROT;
+
+  if ((rc = dtlb_pf_write(req_va + KTX2_MEASURE_BATCH_REQ_OUT_OFFSET, KTX2_MEASURE_BATCH_REQ_OUT_BYTES)) != 0) return rc;
+  if ((rc = dtlb_pf_read(req.items_va, items_bytes)) != 0) return rc;
+  if ((rc = dtlb_pf_write(req.items_va, items_bytes)) != 0) return rc;
+  if ((rc = g_read_all(req.items_va, g_measure_items, static_cast<uint32_t>(items_bytes))) != 0) return rc;
+
+  /* Atomic validation & read-preflight across ALL items BEFORE mutating any output. */
+  for (uint32_t i = 0u; i < req.item_count; ++i) {
+    const ktx2_measure_item_t &it = g_measure_items[i];
+    if (it.text_units == 0u || it.text_units > KTX2_MAX_UTF16_UNITS) return -KWFEX_CF_ST_BAD_ARG;
+    if (it.pixel_size == 0u || it.pixel_size > 128u) return -KWFEX_CF_ST_BAD_ARG;
+    if (it.direction > KTX2_DIR_RTL) return -KWFEX_CF_ST_BAD_ARG;
+    const uint32_t tbytes = it.text_units * 2u;
+    if (ranges_overlap(it.text_va, tbytes, req.items_va, items_bytes) ||
+        ranges_overlap(it.text_va, tbytes, req_va + KTX2_MEASURE_BATCH_REQ_OUT_OFFSET, KTX2_MEASURE_BATCH_REQ_OUT_BYTES)) {
+      return -KWFEX_CF_ST_OVERLAP;
+    }
+    if ((rc = dtlb_pf_read(it.text_va, tbytes)) != 0) return rc;
+  }
+
+  uint32_t total_glyphs = 0u;
+  for (uint32_t i = 0u; i < req.item_count; ++i) {
+    ktx2_measure_item_t &it = g_measure_items[i];
+    const uint32_t tbytes = it.text_units * 2u;
+    if ((rc = g_read_all(it.text_va, g_utf16_buf, tbytes)) != 0) return rc;
+
+    if (fs->ft_pixel_size != it.pixel_size) {
+      const FT_Error ferr = FT_Set_Pixel_Sizes(fs->ft_face, 0u, it.pixel_size);
+      if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+      fs->ft_pixel_size = it.pixel_size;
+    }
+
+    const ktx2_shape_glyph_rec_t *recs = nullptr;
+    uint32_t gcount = 0u;
+    if ((rc = shape_text_cached(
+             req.face_handle, fs, it.pixel_size, it.flags, it.direction,
+             1, it.text_units, tbytes,
+             reinterpret_cast<const uint8_t *>(g_utf16_buf),
+             &recs, &gcount)) != 0) {
+      return rc;
+    }
+
+    int32_t total_adv = 0;
+    for (uint32_t g = 0u; g < gcount; ++g) total_adv += recs[g].x_advance;
+    it.out_advance_26_6 = total_adv;
+    it.out_width_px = ktx2_round_26_6(total_adv);
+    it.out_ascent_px = ktx2_round_26_6(static_cast<int32_t>(fs->ft_face->size->metrics.ascender));
+    it.out_descent_px = ktx2_round_26_6(static_cast<int32_t>(fs->ft_face->size->metrics.descender));
+    total_glyphs += gcount;
+  }
+
+  if ((rc = g_write_all(req.items_va, g_measure_items, static_cast<uint32_t>(items_bytes))) != 0) return rc;
+  const uint32_t out_stats[4] = { req.item_count, total_glyphs, 0u, 0u };
+  return g_write_all(req_va + KTX2_MEASURE_BATCH_REQ_OUT_OFFSET, out_stats, KTX2_MEASURE_BATCH_REQ_OUT_BYTES);
 }

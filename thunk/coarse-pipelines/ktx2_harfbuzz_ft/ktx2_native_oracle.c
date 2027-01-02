@@ -445,6 +445,50 @@ int main(int argc, char **argv) {
     write_file_all(argv[14], m_advances, (size_t)m_gcount * 4u);
   }
 
+  /* Stage G: KTX2_FLAG_GLYPH_INDICES (ETO_GLYPH_INDEX) FreeType-only oracle! */
+  const hb_glyph_info_t *m_ginfo = hb_buffer_get_glyph_infos(hbuf, &m_gcount);
+  uint16_t raw_gids[KTX2_MAX_GLYPHS];
+  for (uint32_t i = 0u; i < m_gcount; ++i) raw_gids[i] = (uint16_t)m_ginfo[i].codepoint;
+  uint8_t *dib_gids = (uint8_t *)malloc((size_t)dib_w * dib_h * 4u);
+  init_bg_dib(dib_gids, dib_w, dib_h);
+  FT_Set_Pixel_Sizes(ft_face, 0u, 20u);
+  {
+    const uint32_t fg_a = (fg_argb >> 24u) & 0xffu, fg_r = (fg_argb >> 16u) & 0xffu;
+    const uint32_t fg_g = (fg_argb >> 8u) & 0xffu, fg_b = fg_argb & 0xffu;
+    int32_t cx = 0;
+    uint32_t *dw = (uint32_t *)dib_gids;
+    for (uint32_t i = 0u; i < m_gcount; ++i) {
+      FT_Load_Glyph(ft_face, (FT_UInt)raw_gids[i], FT_LOAD_NO_BITMAP);
+      FT_GlyphSlot s = ft_face->glyph;
+      FT_Render_Glyph(s, FT_RENDER_MODE_NORMAL);
+      const int32_t px = 12 + ktx2_round_26_6(cx);
+      const int32_t py = 32;
+      cx += (int32_t)s->advance.x;
+      if (s->bitmap.width == 0u || s->bitmap.rows == 0u || !s->bitmap.buffer) continue;
+      const uint32_t ap = s->bitmap.pitch < 0 ? (uint32_t)(-s->bitmap.pitch) : (uint32_t)s->bitmap.pitch;
+      const int32_t gx0 = px + s->bitmap_left, gy0 = py - s->bitmap_top;
+      const int32_t y_lo = gy0 < 0 ? 0 : gy0;
+      const int32_t y_hi = (gy0 + (int32_t)s->bitmap.rows) > (int32_t)dib_h ? (int32_t)dib_h : (gy0 + (int32_t)s->bitmap.rows);
+      const int32_t x_lo = gx0 < 0 ? 0 : gx0;
+      const int32_t x_hi = (gx0 + (int32_t)s->bitmap.width) > (int32_t)dib_w ? (int32_t)dib_w : (gx0 + (int32_t)s->bitmap.width);
+      for (int32_t dy = y_lo; dy < y_hi; ++dy) {
+        const uint32_t sr = (uint32_t)(dy - gy0);
+        const uint8_t *srow = s->bitmap.pitch >= 0 ? (s->bitmap.buffer + sr * ap) : (s->bitmap.buffer + (s->bitmap.rows - 1u - sr) * ap);
+        for (int32_t dx = x_lo; dx < x_hi; ++dx) {
+          const uint8_t cov = srow[(uint32_t)(dx - gx0)];
+          if (cov == 0u) continue;
+          const uint32_t ea = ktx2_div255_round((uint32_t)cov * fg_a);
+          if (ea == 0u) continue;
+          const uint32_t idx = (uint32_t)dy * dib_w + (uint32_t)dx;
+          dw[idx] = ktx2_blend_px_gray_u32(dw[idx], KTX2_FMT_BGRA, fg_r, fg_g, fg_b, ea);
+        }
+      }
+    }
+  }
+  if (argc >= 16) {
+    write_file_all(argv[15], dib_gids, (size_t)dib_w * dib_h * 4u);
+  }
+
   if (argc >= 8) {
     FILE *mf = fopen(argv[7], "w");
     if (!mf) return 4;
@@ -481,6 +525,9 @@ int main(int argc, char **argv) {
     fprintf(mf, "  \"noKerningAdvanceX26_6\": %d,\n", ax_nokern);
     fprintf(mf, "  \"u16Measure\": { \"pixelSize\": 20, \"advance26_6\": %d, \"widthPx\": %d, \"ascentPx\": %d, \"descentPx\": %d, \"glyphCount\": %u },\n",
             m_total_adv, m_width_px, m_ascent_px, m_descent_px, m_gcount);
+    fprintf(mf, "  \"rawGlyphIndices\": [");
+    for (uint32_t i = 0u; i < m_gcount; ++i) fprintf(mf, "%s%u", i ? "," : "", (unsigned)raw_gids[i]);
+    fprintf(mf, "],\n");
     fprintf(mf, "  \"ligatureDelta\": %d,\n", (int)c_nolig - (int)c_gray);
     fprintf(mf, "  \"kerningDelta26_6\": %d\n", ax_nokern - ax_gray);
     fprintf(mf, "}\n");
@@ -493,7 +540,7 @@ int main(int argc, char **argv) {
   hb_blob_destroy(blob);
   FT_Done_Face(ft_face);
   FT_Done_FreeType(ft_lib);
-  free(dib_u16_batch); free(dib_u16_gray); free(dib_u16_lcd);
+  free(dib_gids); free(dib_u16_batch); free(dib_u16_gray); free(dib_u16_lcd);
   free(dib_cyr); free(dib_dia); free(dib_ms);
   free(dib_gray); free(dib_lcd); free(dib_tmp); free(font_buf);
   return 0;
