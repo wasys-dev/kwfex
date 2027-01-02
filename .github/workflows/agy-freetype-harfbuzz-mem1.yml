@@ -58,7 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -q --no-install-recommends clang lld llvm wabt xz-utils fonts-dejavu-core
+          sudo apt-get install -y -q --no-install-recommends clang lld llvm wabt xz-utils fonts-dejavu-core libfreetype-dev
 
       - name: Fetch pinned FreeType 2.13.3 + HarfBuzz 10.1.0 & build KTX2-MEM1 + native oracle
         run: |
@@ -376,7 +376,7 @@ jobs:
                 -Werror=implicit-function-declaration -Werror=incompatible-pointer-types \
                 -Werror=int-conversion -Werror=return-type -Werror=discarded-qualifiers \
                 -I out/wine_tu_inc -I "$wdir/dlls/win32u" -I "$wdir/include" -I "$wdir/include/wine" \
-                -I out/ft-src/freetype-2.13.3/include \
+                -I /usr/include/freetype2 \
                 -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
                 -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
                 -c "$wdir/dlls/win32u/freetype.c" -o "$obj"
