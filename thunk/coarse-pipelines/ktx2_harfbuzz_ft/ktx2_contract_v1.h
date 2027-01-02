@@ -21,6 +21,14 @@
 #define KTX2_MEASURE_UTF16_MAGIC 0x36314d4bu /* "KM16" LE (UTF-16LE measure, GetTextExtentPoint32W) */
 #define KTX2_MEASURE_BATCH_MAGIC 0x36314d42u /* "BM16" LE (batched UTF-16LE measure) */
 #define KTX2_TEXT_METRICS_MAGIC  0x3631544du /* "MT16" LE (GetTextMetricsW + GetGlyphIndicesW) */
+#define KTX2_GLYPH_OUTLINE_MAGIC 0x39314f47u /* "GO19" LE (GetGlyphOutlineW metrics/bitmap/aa16) */
+#define KTX2_GGO_METRICS         0u
+#define KTX2_GGO_NATIVE          2u
+#define KTX2_GGO_GRAY8_BITMAP    6u
+#define KTX2_GGO_WINE_AA16       10u
+#define KTX2_GGO_FMT_MASK        0x001fu
+#define KTX2_GGO_GLYPH_INDEX     0x0080u /* bypass FT_Get_Char_Index */
+#define KTX2_MAX_GGO_BITMAP      16384u  /* 128x128 DWORD-aligned max */
 #define KTX2_VERSION           1u
 #define KTX2_MAX_TEXT_BYTES    2048u
 #define KTX2_MAX_UTF16_UNITS   1024u /* 1024 uint16_t code units == 2048 bytes */
@@ -167,6 +175,38 @@ typedef struct ktx2_layout_report_t {
 #define KTX2_MEASURE_BATCH_REQ_OUT_BYTES  16u
 #define KTX2_METRICS_REQ_OUT_OFFSET       48u
 #define KTX2_METRICS_REQ_OUT_BYTES        48u
+#define KTX2_GGO_REQ_OUT_OFFSET           56u
+#define KTX2_GGO_REQ_OUT_BYTES            56u
+
+/* Win32/Wine GetGlyphOutlineW request (112 bytes, LP64 identical). */
+typedef struct ktx2_glyph_outline_req_t {
+  uint32_t magic;            /* @0  KTX2_GLYPH_OUTLINE_MAGIC ("GO19" LE) */
+  uint32_t version;          /* @4  KTX2_VERSION (1) */
+  uint32_t pixel_size;       /* @8  Font pixel size (1..128) */
+  uint32_t char_or_glyph;    /* @12 Unicode codepoint OR glyph_id (when KTX2_GGO_GLYPH_INDEX) */
+  uint64_t face_handle;      /* @16 Default opaque face handle */
+  uint64_t out_bitmap_va;    /* @24 Optional GuestVA -> uint8_t[] bitmap (0 = size query only) */
+  uint32_t out_bitmap_cap;   /* @32 Max bytes writable to out_bitmap_va */
+  uint32_t format;           /* @36 KTX2_GGO_* | optional KTX2_GGO_GLYPH_INDEX */
+  uint32_t face_id;          /* @40 Resident slot 0..7 (0 = use face_handle) */
+  uint32_t reserved_zero;    /* @44 MUST be 0 */
+  uint64_t aux_zero;         /* @48 MUST be 0 */
+  /* Outputs written back at offset 56 (56 bytes): */
+  uint32_t out_glyph_index;  /* @56 Resolved glyph index */
+  uint32_t out_black_box_x;  /* @60 gmBlackBoxX (px) */
+  uint32_t out_black_box_y;  /* @64 gmBlackBoxY (px) */
+  int32_t  out_origin_x;     /* @68 gmptGlyphOrigin.x (px, bitmap_left) */
+  int32_t  out_origin_y;     /* @72 gmptGlyphOrigin.y (px, bitmap_top) */
+  int32_t  out_cell_inc_x;   /* @76 gmCellIncX (rounded px) */
+  int32_t  out_cell_inc_y;   /* @80 gmCellIncY (rounded px) */
+  int32_t  out_cbox_x_min;   /* @84 FT_Outline_Get_CBox xMin (26.6) */
+  int32_t  out_cbox_y_min;   /* @88 FT_Outline_Get_CBox yMin (26.6) */
+  int32_t  out_cbox_x_max;   /* @92 FT_Outline_Get_CBox xMax (26.6) */
+  int32_t  out_cbox_y_max;   /* @96 FT_Outline_Get_CBox yMax (26.6) */
+  uint32_t out_bitmap_pitch; /* @100 DWORD-aligned row pitch ((w + 3) & ~3) */
+  uint32_t out_bitmap_bytes; /* @104 Required/written bitmap bytes (pitch * h) */
+  int32_t  status_out;       /* @108 Signed KWFEX_CF_ST_* status */
+} ktx2_glyph_outline_req_t;
 
 /* Font metrics + GetGlyphIndicesW UTF-16LE -> glyph-ID batch request (96 bytes, LP64 identical). */
 typedef struct ktx2_text_metrics_req_t {
@@ -303,6 +343,9 @@ static_assert(sizeof(ktx2_measure_batch_req_t) == 48u, "ktx2_measure_batch_req_t
 static_assert(sizeof(ktx2_text_metrics_req_t) == 96u, "ktx2_text_metrics_req_t == 96");
 static_assert(offsetof(ktx2_text_metrics_req_t, out_ascent_px) == KTX2_METRICS_REQ_OUT_OFFSET, "metrics out @ 48");
 static_assert(offsetof(ktx2_text_metrics_req_t, status_out) == 92u, "metrics status_out @ 92");
+static_assert(sizeof(ktx2_glyph_outline_req_t) == 112u, "ktx2_glyph_outline_req_t == 112");
+static_assert(offsetof(ktx2_glyph_outline_req_t, out_glyph_index) == KTX2_GGO_REQ_OUT_OFFSET, "ggo out @ 56");
+static_assert(offsetof(ktx2_glyph_outline_req_t, status_out) == 108u, "ggo status_out @ 108");
 static_assert(offsetof(ktx2_measure_batch_req_t, out_items_done) == KTX2_MEASURE_BATCH_REQ_OUT_OFFSET, "mbatch out @ 32");
 static_assert(offsetof(ktx2_measure_batch_req_t, status_out) == 44u, "mbatch status_out @ 44");
 static_assert(offsetof(ktx2_measure_utf16_req_t, out_advance_26_6) == KTX2_MEASURE_REQ_OUT_OFFSET, "measure out @ 56");
@@ -328,6 +371,9 @@ _Static_assert(sizeof(ktx2_measure_batch_req_t) == 48u, "ktx2_measure_batch_req_
 _Static_assert(sizeof(ktx2_text_metrics_req_t) == 96u, "ktx2_text_metrics_req_t == 96");
 _Static_assert(offsetof(ktx2_text_metrics_req_t, out_ascent_px) == KTX2_METRICS_REQ_OUT_OFFSET, "metrics out @ 48");
 _Static_assert(offsetof(ktx2_text_metrics_req_t, status_out) == 92u, "metrics status_out @ 92");
+_Static_assert(sizeof(ktx2_glyph_outline_req_t) == 112u, "ktx2_glyph_outline_req_t == 112");
+_Static_assert(offsetof(ktx2_glyph_outline_req_t, out_glyph_index) == KTX2_GGO_REQ_OUT_OFFSET, "ggo out @ 56");
+_Static_assert(offsetof(ktx2_glyph_outline_req_t, status_out) == 108u, "ggo status_out @ 108");
 _Static_assert(offsetof(ktx2_measure_batch_req_t, out_items_done) == KTX2_MEASURE_BATCH_REQ_OUT_OFFSET, "mbatch out @ 32");
 _Static_assert(offsetof(ktx2_measure_batch_req_t, status_out) == 44u, "mbatch status_out @ 44");
 _Static_assert(offsetof(ktx2_measure_utf16_req_t, out_advance_26_6) == KTX2_MEASURE_REQ_OUT_OFFSET, "measure out @ 56");

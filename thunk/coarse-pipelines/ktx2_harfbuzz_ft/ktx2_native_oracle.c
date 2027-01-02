@@ -16,6 +16,7 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_OUTLINE_H
 
 #include <hb.h>
 #include <hb-ot.h>
@@ -600,6 +601,41 @@ int main(int argc, char **argv) {
     write_file_all(argv[20], j_gids, (size_t)j_mapped * 2u);
   }
 
+  /* Stage K: GetGlyphOutlineW oracle ('A' @ 24px: GGO_METRICS, GGO_NATIVE CBox, GGO_GRAY8_BITMAP, GGO_WINE_AA16). */
+  FT_Set_Pixel_Sizes(ft_face, 0u, 24u);
+  const uint32_t k_cp = 0x41u; /* 'A' */
+  const uint32_t k_gid = (uint32_t)FT_Get_Char_Index(ft_face, (FT_ULong)k_cp);
+  FT_Load_Glyph(ft_face, k_gid, FT_LOAD_DEFAULT);
+  FT_GlyphSlot kslot = ft_face->glyph;
+  FT_BBox k_cbox = { 0, 0, 0, 0 };
+  if (kslot->format == FT_GLYPH_FORMAT_OUTLINE) {
+    FT_Outline_Get_CBox(&kslot->outline, &k_cbox);
+  }
+  const int32_t k_inc_x = ktx2_round_26_6((int32_t)kslot->advance.x);
+  const int32_t k_inc_y = ktx2_round_26_6((int32_t)kslot->advance.y);
+  const uint32_t k_met_bw = (uint32_t)ktx2_round_26_6((int32_t)kslot->metrics.width);
+  const uint32_t k_met_bh = (uint32_t)ktx2_round_26_6((int32_t)kslot->metrics.height);
+  const int32_t k_met_ox = ktx2_round_26_6((int32_t)kslot->metrics.horiBearingX);
+  const int32_t k_met_oy = ktx2_round_26_6((int32_t)kslot->metrics.horiBearingY);
+  FT_Render_Glyph(kslot, FT_RENDER_MODE_NORMAL);
+  const FT_Bitmap *kbmp = &kslot->bitmap;
+  const uint32_t k_bw = kbmp->width, k_bh = kbmp->rows;
+  const uint32_t k_pitch = (k_bw + 3u) & ~3u;
+  const uint32_t k_bytes = k_pitch * k_bh;
+  const int32_t k_ox = kslot->bitmap_left, k_oy = kslot->bitmap_top;
+  uint8_t *k_gray8 = (uint8_t *)calloc(k_bytes ? k_bytes : 1u, 1u);
+  uint8_t *k_aa16  = (uint8_t *)calloc(k_bytes ? k_bytes : 1u, 1u);
+  for (uint32_t y = 0u; y < k_bh; ++y) {
+    const uint8_t *srow = kbmp->buffer +
+        (kbmp->pitch < 0 ? (int)(k_bh - 1u - y) * (-kbmp->pitch) : (int)y * kbmp->pitch);
+    for (uint32_t x = 0u; x < k_bw; ++x) {
+      k_gray8[y * k_pitch + x] = (uint8_t)(((uint32_t)srow[x] * 64u + 127u) / 255u);
+      k_aa16[y * k_pitch + x]  = (uint8_t)(((uint32_t)srow[x] * 16u + 127u) / 255u);
+    }
+  }
+  if (argc >= 22) write_file_all(argv[21], k_gray8, k_bytes);
+  if (argc >= 23) write_file_all(argv[22], k_aa16, k_bytes);
+
   if (argc >= 8) {
     FILE *mf = fopen(argv[7], "w");
     if (!mf) return 4;
@@ -661,6 +697,11 @@ int main(int argc, char **argv) {
             ktx2_round_26_6(j_asc), ktx2_round_26_6(j_desc), ktx2_round_26_6(j_h), ktx2_round_26_6(j_max),
             ktx2_round_26_6(j_ul_pos), ktx2_round_26_6(j_ul_thk),
             j_asc, j_desc, j_h, j_max, j_mapped);
+    fprintf(mf, "  \"glyphOutline24\": { \"codepoint\": %u, \"pixelSize\": 24, \"glyphIndex\": %u, \"metricsBw\": %u, \"metricsBh\": %u, \"metricsOx\": %d, \"metricsOy\": %d, \"bw\": %u, \"bh\": %u, \"ox\": %d, \"oy\": %d, \"incX\": %d, \"incY\": %d, \"cbox\": [%d,%d,%d,%d], \"pitch\": %u, \"bytes\": %u },\n",
+            k_cp, k_gid, k_met_bw, k_met_bh, k_met_ox, k_met_oy,
+            k_bw, k_bh, k_ox, k_oy, k_inc_x, k_inc_y,
+            (int)k_cbox.xMin, (int)k_cbox.yMin, (int)k_cbox.xMax, (int)k_cbox.yMax,
+            k_pitch, k_bytes);
     fprintf(mf, "  \"ligatureDelta\": %d,\n", (int)c_nolig - (int)c_gray);
     fprintf(mf, "  \"kerningDelta26_6\": %d\n", ax_nokern - ax_gray);
     fprintf(mf, "}\n");
@@ -674,6 +715,7 @@ int main(int argc, char **argv) {
   FT_Done_Face(ft_face);
   FT_Done_FreeType(ft_lib);
   free(dib_rtl);
+  free(k_gray8); free(k_aa16);
   if (dib_mf) free(dib_mf);
   free(dib_gids); free(dib_u16_batch); free(dib_u16_gray); free(dib_u16_lcd);
   free(dib_cyr); free(dib_dia); free(dib_ms);

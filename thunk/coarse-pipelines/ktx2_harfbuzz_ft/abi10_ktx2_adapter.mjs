@@ -4,7 +4,7 @@
  *
  * Plugs directly into PR #124's `coarse_abi10_host.mjs` contract (exact 5 imports:
  * `kwfex_guest_mem.memory` + 4 `kwfex_guestva_raw.*`, zero `env.*`/`wasi_*`),
- * handling non-colliding KTX2 op selectors 9..14, 16..18 alongside KTX1/KAD1/KBT1/KDF2 (15).
+ * handling non-colliding KTX2 op selectors 9..14, 16..19 alongside KTX1/KAD1/KBT1/KDF2 (15).
  */
 import { performance } from "node:perf_hooks";
 
@@ -19,6 +19,7 @@ export const KWFEX_COARSE_OP_KTX2 = Object.freeze({
   MEASURE_UTF16:       16,
   MEASURE_UTF16_BATCH: 17,
   GET_TEXT_METRICS:    18,
+  GET_GLYPH_OUTLINE:   19,
 });
 
 function assertStrictKtx2Imports(mod) {
@@ -54,7 +55,7 @@ export function createKtx2Abi10Adapter({ ktx2Mem1Wasm, hostHooks }) {
   }
 
   function handlesOp(op) {
-    return (op >= 9 && op <= 14) || (op >= 16 && op <= 18);
+    return (op >= 9 && op <= 14) || (op >= 16 && op <= 19);
   }
 
   function dispatch({ memory, op, reqVa = 0n, auxVa = 0n, auxLen = 0, tlbRBase = 0n, tlbWBase = 0n }) {
@@ -101,6 +102,9 @@ export function createKtx2Abi10Adapter({ ktx2Mem1Wasm, hostHooks }) {
       } else if (op === KWFEX_COARSE_OP_KTX2.GET_TEXT_METRICS) {
         opName = "KTX2_GET_TEXT_METRICS_MEM1";
         rc = ex.ktx2_get_text_metrics_v1(BigInt(reqVa));
+      } else if (op === KWFEX_COARSE_OP_KTX2.GET_GLYPH_OUTLINE) {
+        opName = "KTX2_GET_GLYPH_OUTLINE_MEM1";
+        rc = ex.ktx2_get_glyph_outline_metrics_v1(BigInt(reqVa));
       }
     } finally {
       if (bound) ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n);

@@ -36,6 +36,8 @@ const fontMonoPath = opt("--font-mono");
 const oracleMultiFacePath = opt("--oracle-multiface");
 const oracleRtlFeatPath = opt("--oracle-rtl-feat");
 const oracleMappedGidsPath = opt("--oracle-mapped-gids");
+const oracleGgoGray8Path = opt("--oracle-ggo-gray8");
+const oracleGgoAa16Path = opt("--oracle-ggo-aa16");
 const reportPath = opt("--report");
 
 assert.ok(wasmPath && fontPath && oracleGrayPath && oracleLcdPath &&
@@ -58,6 +60,12 @@ const KTX2_UTF16_BATCH_MAGIC = 0x3631424b;
 const KTX2_MEASURE_UTF16_MAGIC = 0x36314d4b;
 const KTX2_MEASURE_BATCH_MAGIC = 0x36314d42;
 const KTX2_TEXT_METRICS_MAGIC = 0x3631544d;
+const KTX2_GLYPH_OUTLINE_MAGIC = 0x39314f47;
+const KTX2_GGO_METRICS = 0;
+const KTX2_GGO_NATIVE = 2;
+const KTX2_GGO_GRAY8_BITMAP = 6;
+const KTX2_GGO_WINE_AA16 = 10;
+const KTX2_GGO_GLYPH_INDEX = 0x80;
 const KTX2_VERSION = 1;
 const KTX2_FLAG_GLYPH_INDICES = 8;
 const KTX2_FLAG_TNUM = 16;
@@ -245,6 +253,8 @@ const fontMonoBytes = fontMonoPath ? readFileSync(fontMonoPath) : null;
 const oracleMultiFace = oracleMultiFacePath ? readFileSync(oracleMultiFacePath) : null;
 const oracleRtlFeat = oracleRtlFeatPath ? readFileSync(oracleRtlFeatPath) : null;
 const oracleMappedGids = oracleMappedGidsPath ? readFileSync(oracleMappedGidsPath) : null;
+const oracleGgoGray8 = oracleGgoGray8Path ? readFileSync(oracleGgoGray8Path) : null;
+const oracleGgoAa16 = oracleGgoAa16Path ? readFileSync(oracleGgoAa16Path) : null;
 
 const DTLB_ENTRIES = 16384n;
 const DTLB_MASK = 16383n;
@@ -2083,6 +2093,210 @@ if (oracleMappedGids && oracleMeta.textMetrics20 && Array.isArray(oracleMeta.utf
   };
 }
 
+/* 18. Stage K: Win32/Wine GetGlyphOutlineW (ktx2_get_glyph_outline_metrics_v1, KWXC op 19) */
+let stageKReport = null;
+if (oracleGgoGray8 && oracleGgoAa16 && oracleMeta.glyphOutline24) {
+  const VA_KREQ = 0x1180b000n;
+  const VA_KBMP = 0x1180c000n;
+  host.allocContig(VA_KREQ, 4096, 0);
+  host.allocContig(VA_KBMP, 4096, 0);
+
+  function buildGgoReq({
+    pixelSize = 24, charOrGlyph = 0x41, faceHandleArg = faceHandle,
+    outBitmapVa = 0n, outBitmapCap = 0, format = KTX2_GGO_METRICS, faceId = 0,
+  }) {
+    const buf = new ArrayBuffer(112);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_GLYPH_OUTLINE_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, pixelSize, true);
+    dv.setUint32(12, charOrGlyph, true);
+    dv.setBigUint64(16, faceHandleArg, true);
+    dv.setBigUint64(24, outBitmapVa, true);
+    dv.setUint32(32, outBitmapCap, true);
+    dv.setUint32(36, format, true);
+    dv.setUint32(40, faceId, true);
+    return new Uint8Array(buf);
+  }
+  function readGgoOut(reqVa = VA_KREQ) {
+    const dv = new DataView(host.readGuest(reqVa + 56n, 56).buffer);
+    return {
+      glyphIndex: dv.getUint32(0, true),
+      blackBoxX: dv.getUint32(4, true),
+      blackBoxY: dv.getUint32(8, true),
+      originX: dv.getInt32(12, true),
+      originY: dv.getInt32(16, true),
+      cellIncX: dv.getInt32(20, true),
+      cellIncY: dv.getInt32(24, true),
+      cbox: [dv.getInt32(28, true), dv.getInt32(32, true), dv.getInt32(36, true), dv.getInt32(40, true)],
+      bitmapPitch: dv.getUint32(44, true),
+      bitmapBytes: dv.getUint32(48, true),
+      statusOut: dv.getInt32(52, true),
+    };
+  }
+
+  const go = oracleMeta.glyphOutline24;
+  dtlbPopulateFromPageTable();
+  bindDtlb(true);
+
+  /* 18a. GGO_METRICS + GGO_NATIVE CBox/advance (0r/0w/0pfR/0pfW) */
+  host.writeGuest(VA_KREQ, buildGgoReq({ pixelSize: go.pixelSize, charOrGlyph: go.codepoint, format: KTX2_GGO_METRICS }));
+  host.resetStats();
+  assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_KREQ), 0, "GGO_METRICS failed");
+  assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0);
+  const kMet = readGgoOut();
+  assert.equal(kMet.glyphIndex, go.glyphIndex);
+  assert.equal(kMet.blackBoxX, go.metricsBw);
+  assert.equal(kMet.blackBoxY, go.metricsBh);
+  assert.equal(kMet.originX, go.metricsOx);
+  assert.equal(kMet.originY, go.metricsOy);
+  assert.equal(kMet.cellIncX, go.incX);
+  assert.equal(kMet.cellIncY, go.incY);
+  assert.deepEqual(kMet.cbox, go.cbox);
+
+  host.writeGuest(VA_KREQ, buildGgoReq({ pixelSize: go.pixelSize, charOrGlyph: go.codepoint, format: KTX2_GGO_NATIVE }));
+  assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_KREQ), 0, "GGO_NATIVE failed");
+  assert.deepEqual(readGgoOut().cbox, go.cbox);
+
+  /* 18b. GGO_GRAY8_BITMAP (0..64) bit-exact SHA-256 vs native FreeType 2.13.3 oracle */
+  host.writeGuest(VA_KBMP, new Uint8Array(4096).fill(0xcc));
+  host.writeGuest(VA_KREQ, buildGgoReq({
+    pixelSize: go.pixelSize, charOrGlyph: go.codepoint,
+    outBitmapVa: VA_KBMP, outBitmapCap: 4096, format: KTX2_GGO_GRAY8_BITMAP,
+  }));
+  host.resetStats();
+  assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_KREQ), 0, "GGO_GRAY8_BITMAP failed");
+  assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0);
+  const kG8 = readGgoOut();
+  assert.equal(kG8.blackBoxX, go.bw);
+  assert.equal(kG8.blackBoxY, go.bh);
+  assert.equal(kG8.originX, go.ox);
+  assert.equal(kG8.originY, go.oy);
+  assert.equal(kG8.bitmapPitch, go.pitch);
+  assert.equal(kG8.bitmapBytes, go.bytes);
+  const gotG8 = host.readGuest(VA_KBMP, go.bytes);
+  const ggoGray8Sha = sha256(gotG8);
+  assert.equal(ggoGray8Sha, sha256(oracleGgoGray8), "GGO_GRAY8_BITMAP SHA-256 mismatch!");
+  assert.ok(gotG8.every((b) => b <= 64), "GGO_GRAY8_BITMAP pixel > 64!");
+
+  /* 18c. GGO_WINE_AA16 (0..16) bit-exact SHA-256 + GGO_GLYPH_INDEX + size query */
+  host.writeGuest(VA_KBMP, new Uint8Array(4096).fill(0xdd));
+  host.writeGuest(VA_KREQ, buildGgoReq({
+    pixelSize: go.pixelSize, charOrGlyph: go.codepoint,
+    outBitmapVa: VA_KBMP, outBitmapCap: 4096, format: KTX2_GGO_WINE_AA16,
+  }));
+  host.resetStats();
+  assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_KREQ), 0, "GGO_WINE_AA16 failed");
+  assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0);
+  const gotAa16 = host.readGuest(VA_KBMP, go.bytes);
+  const ggoAa16Sha = sha256(gotAa16);
+  assert.equal(ggoAa16Sha, sha256(oracleGgoAa16), "GGO_WINE_AA16 SHA-256 mismatch!");
+  assert.ok(gotAa16.every((b) => b <= 16), "GGO_WINE_AA16 pixel > 16!");
+
+  // Raw glyph index mode
+  host.writeGuest(VA_KBMP, new Uint8Array(4096).fill(0x11));
+  host.writeGuest(VA_KREQ, buildGgoReq({
+    pixelSize: go.pixelSize, charOrGlyph: go.glyphIndex,
+    outBitmapVa: VA_KBMP, outBitmapCap: 4096, format: KTX2_GGO_WINE_AA16 | KTX2_GGO_GLYPH_INDEX,
+  }));
+  assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_KREQ), 0);
+  assert.equal(sha256(host.readGuest(VA_KBMP, go.bytes)), ggoAa16Sha, "GGO_GLYPH_INDEX mismatch!");
+
+  // Size-query mode (outBitmapVa=0)
+  host.writeGuest(VA_KREQ, buildGgoReq({
+    pixelSize: go.pixelSize, charOrGlyph: go.codepoint,
+    outBitmapVa: 0n, outBitmapCap: 0, format: KTX2_GGO_WINE_AA16,
+  }));
+  assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_KREQ), 0);
+  assert.equal(readGgoOut().bitmapBytes, go.bytes);
+
+  /* 18d. Atomic fault safety: UNMAPPED (-1), OVERLAP (-7), COW_RO (-5), CODE_FLAG (-6) -> 0 bytes mutated! */
+  const sentinelK = new Uint8Array(4096).fill(0x7e);
+  host.writeGuest(VA_KBMP, sentinelK);
+  const beforeK = sha256(host.readGuest(VA_KBMP, 4096));
+
+  // UNMAPPED out_bitmap_va
+  host.writeGuest(VA_KREQ, buildGgoReq({
+    pixelSize: go.pixelSize, charOrGlyph: go.codepoint,
+    outBitmapVa: 0x50000000n, outBitmapCap: 4096, format: KTX2_GGO_WINE_AA16,
+  }));
+  assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_KREQ), ST_UNMAPPED, "op=19 UNMAPPED must return -1");
+
+  // OVERLAP req_va and out_bitmap_va
+  host.writeGuest(VA_KREQ, buildGgoReq({
+    pixelSize: go.pixelSize, charOrGlyph: go.codepoint,
+    outBitmapVa: VA_KREQ, outBitmapCap: 4096, format: KTX2_GGO_WINE_AA16,
+  }));
+  assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_KREQ), ST_OVERLAP, "op=19 OVERLAP must return -7");
+
+  // COW_RO out_bitmap_va
+  host.writeGuest(VA_KREQ, buildGgoReq({
+    pixelSize: go.pixelSize, charOrGlyph: go.codepoint,
+    outBitmapVa: VA_KBMP, outBitmapCap: 4096, format: KTX2_GGO_WINE_AA16,
+  }));
+  host.setPageFlags(VA_KBMP, PAGE_SIZE, 1); dtlbPopulateFromPageTable(); bindDtlb(true);
+  assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_KREQ), ST_COW_RO, "op=19 COW_RO must return -5");
+  host.setPageFlags(VA_KBMP, PAGE_SIZE, 0); dtlbPopulateFromPageTable(); bindDtlb(true);
+  assert.equal(sha256(host.readGuest(VA_KBMP, 4096)), beforeK, "op=19 COW_RO mutated bitmap!");
+
+  // CODE_FLAG out_bitmap_va
+  host.setPageFlags(VA_KBMP, PAGE_SIZE, 2); dtlbPopulateFromPageTable(); bindDtlb(true);
+  assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_KREQ), ST_CODE_PAGE, "op=19 CODE_FLAG must return -6");
+  host.setPageFlags(VA_KBMP, PAGE_SIZE, 0); dtlbPopulateFromPageTable(); bindDtlb(true);
+  assert.equal(sha256(host.readGuest(VA_KBMP, 4096)), beforeK, "op=19 CODE_FLAG mutated bitmap!");
+
+  /* 18e. Honest 5-trial [min..max] warm op=19 GGO_WINE_AA16 benchmark (v8_mock_tlb_only) */
+  function benchGgoMode(useInlineDtlb, iters) {
+    bindDtlb(useInlineDtlb);
+    host.writeGuest(VA_KREQ, buildGgoReq({
+      pixelSize: go.pixelSize, charOrGlyph: go.codepoint,
+      outBitmapVa: VA_KBMP, outBitmapCap: 4096, format: KTX2_GGO_WINE_AA16,
+    }));
+    for (let i = 0; i < 10; i++) assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_KREQ), 0);
+    const rawMs = [], perMs = [];
+    let hc = 0;
+    for (let t = 0; t < 5; t++) {
+      host.resetStats();
+      const t0 = performance.now();
+      for (let i = 0; i < iters; i++) assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_KREQ), 0);
+      const dt = performance.now() - t0;
+      rawMs.push(Number(dt.toFixed(4)));
+      perMs.push(Number((dt / iters).toFixed(4)));
+      if (t === 0) hc = host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+    }
+    const sorted = [...perMs].sort((a, b) => a - b);
+    return {
+      itersPerTrial: iters,
+      reps: 5,
+      minTrialMs: Math.min(...rawMs),
+      min: sorted[0],
+      median: sorted[2],
+      max: sorted[4],
+      hostCallsPerTrial: hc,
+      trials: perMs,
+    };
+  }
+  const GGO_BENCH_ITERS = 600;
+  const ggoHost = benchGgoMode(false, GGO_BENCH_ITERS);
+  const ggoDtlb = benchGgoMode(true, GGO_BENCH_ITERS);
+  bindDtlb(false);
+  const ggoSpeedup = Number((ggoHost.median / Math.max(0.0001, ggoDtlb.median)).toFixed(3));
+  const ggoDisjoint = (ggoDtlb.max < ggoHost.min) || (ggoHost.max < ggoDtlb.min);
+  const ggoVerdict = ggoDisjoint && ggoDtlb.max < ggoHost.min ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
+
+  stageKReport = {
+    gray8Sha256: ggoGray8Sha,
+    aa16Sha256: ggoAa16Sha,
+    sha256Exact: true,
+    glyphOutline24: kG8,
+    sizeQueryModeOk: true,
+    glyphIndexModeOk: true,
+    zeroJsWarmDtlb: { r: 0, w: 0, pfR: 0, pfW: 0 },
+    faults: { unmappedRc: ST_UNMAPPED, overlapRc: ST_OVERLAP, cowRoRc: ST_COW_RO, codeFlagRc: ST_CODE_PAGE, mutatedBytes: 0 },
+    benchWarmMsPerCall: { hostSlice: ggoHost, inlineDtlb: ggoDtlb, speedupMedian: ggoSpeedup, verdict: ggoVerdict },
+  };
+}
+
 assert.equal(ex.ktx2_done_face(faceHandle), 0);
 
 const report = {
@@ -2147,6 +2361,7 @@ const report = {
   stageHMultiFace: stageHReport,
   stageIRtlAndFeatures: stageIReport,
   stageJTextMetrics: stageJReport,
+  stageKGlyphOutline: stageKReport,
 };
 
 if (reportPath) writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
@@ -2159,4 +2374,5 @@ const gTag = stageGReport ? ` g_mbatch=PASS g_eto_gid=EXACT` : "";
 const hTag = stageHReport ? ` h_mface=EXACT(8slots,0miss)` : "";
 const iTag = stageIReport ? ` i_rtl_feat=EXACT(0stale)` : "";
 const jTag = stageJReport ? ` j_metrics=EXACT j_host_ms=${stageJReport.benchWarmMsPerCall.hostSlice.median} j_dtlb_ms=${stageJReport.benchWarmMsPerCall.inlineDtlb.median} j_spd=${stageJReport.benchWarmMsPerCall.speedupMedian}x(${stageJReport.benchWarmMsPerCall.verdict})` : "";
-console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag}${b20Tag}${eTag}${fTag}${gTag}${hTag}${iTag}${jTag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);
+const kTag = stageKReport ? ` k_ggo=EXACT k_host_ms=${stageKReport.benchWarmMsPerCall.hostSlice.median} k_dtlb_ms=${stageKReport.benchWarmMsPerCall.inlineDtlb.median} k_spd=${stageKReport.benchWarmMsPerCall.speedupMedian}x(${stageKReport.benchWarmMsPerCall.verdict})` : "";
+console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag}${b20Tag}${eTag}${fTag}${gTag}${hTag}${iTag}${jTag}${kTag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);

@@ -30,6 +30,7 @@
 #include FT_FREETYPE_H
 #include FT_SYSTEM_H
 #include FT_MODULE_H
+#include FT_OUTLINE_H
 
 #include <hb.h>
 #include <hb-ot.h>
@@ -1748,4 +1749,134 @@ extern "C" int32_t ktx2_get_text_metrics_v1(uint64_t req_va) {
     0 /* status_out = KWFEX_CF_ST_OK */
   };
   return g_write_all(req_va + KTX2_METRICS_REQ_OUT_OFFSET, out_stats, KTX2_METRICS_REQ_OUT_BYTES);
+}
+
+/* Stage K: Win32/Wine GetGlyphOutlineW (KWXC op 19).
+ * Supports GGO_METRICS, GGO_NATIVE (bbox/advance), GGO_GRAY8_BITMAP (0..64),
+ * GGO_WINE_AA16 (0..16), plus optional KTX2_GGO_GLYPH_INDEX (0x80).
+ * Writes DWORD-aligned glyph bitmap straight to GuestVA via inline DTLB. */
+static uint8_t g_ggo_buf[KTX2_MAX_GGO_BITMAP];
+
+extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
+  ensure_init();
+  if (ktx2_dtlb_poll_gen(&g_dtlb, m1_load_u32)) reset_dst_win(0u);
+  if (!g_ft_lib || !g_hb_buf) {
+    const int32_t irc = ktx2_init();
+    if (irc != 0) return irc;
+  }
+
+  int32_t rc = 0;
+  if ((rc = dtlb_pf_read(req_va, sizeof(ktx2_glyph_outline_req_t))) != 0) return rc;
+  ktx2_glyph_outline_req_t req;
+  if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
+
+  if (req.magic != KTX2_GLYPH_OUTLINE_MAGIC || req.version != KTX2_VERSION) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.pixel_size == 0u || req.pixel_size > 128u) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.face_id >= KTX2_MAX_FACES) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.reserved_zero != 0u || req.aux_zero != 0u) return -KWFEX_CF_ST_BAD_ARG;
+
+  const uint32_t fmt = req.format & KTX2_GGO_FMT_MASK;
+  if (fmt != KTX2_GGO_METRICS && fmt != KTX2_GGO_NATIVE &&
+      fmt != KTX2_GGO_GRAY8_BITMAP && fmt != KTX2_GGO_WINE_AA16) {
+    return -KWFEX_CF_ST_BAD_ARG;
+  }
+  const int needs_bitmap = (fmt == KTX2_GGO_GRAY8_BITMAP || fmt == KTX2_GGO_WINE_AA16);
+
+  ktx2_face_slot_t *fs = nullptr;
+  if (req.face_id != 0u) {
+    fs = &g_faces[req.face_id];
+    if (!fs->used || !fs->ft_face) return -KWFEX_CF_ST_PROT;
+  } else {
+    fs = resolve_face(req.face_handle);
+    if (!fs) return -KWFEX_CF_ST_PROT;
+  }
+
+  /* Atomic overlap & output-header preflight BEFORE mutating guest memory. */
+  if (needs_bitmap && req.out_bitmap_va != 0u && req.out_bitmap_cap > 0u) {
+    if (ranges_overlap(req_va, sizeof(req), req.out_bitmap_va, req.out_bitmap_cap)) {
+      return -KWFEX_CF_ST_OVERLAP;
+    }
+  }
+  if ((rc = dtlb_pf_write(req_va + KTX2_GGO_REQ_OUT_OFFSET, KTX2_GGO_REQ_OUT_BYTES)) != 0) return rc;
+
+  if (fs->ft_pixel_size != req.pixel_size) {
+    const FT_Error ferr = FT_Set_Pixel_Sizes(fs->ft_face, 0u, req.pixel_size);
+    if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+    fs->ft_pixel_size = req.pixel_size;
+  }
+
+  const uint32_t gid = (req.format & KTX2_GGO_GLYPH_INDEX)
+      ? req.char_or_glyph
+      : static_cast<uint32_t>(FT_Get_Char_Index(fs->ft_face, static_cast<FT_ULong>(req.char_or_glyph)));
+
+  FT_Error ferr = FT_Load_Glyph(fs->ft_face, gid, FT_LOAD_DEFAULT);
+  if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+
+  FT_GlyphSlot slot = fs->ft_face->glyph;
+  FT_BBox cbox = { 0, 0, 0, 0 };
+  if (slot->format == FT_GLYPH_FORMAT_OUTLINE) {
+    FT_Outline_Get_CBox(&slot->outline, &cbox);
+  }
+
+  const int32_t cell_inc_x = ktx2_round_26_6(static_cast<int32_t>(slot->advance.x));
+  const int32_t cell_inc_y = ktx2_round_26_6(static_cast<int32_t>(slot->advance.y));
+  uint32_t bw = 0u, bh = 0u, pitch = 0u, bytes = 0u;
+  int32_t origin_x = 0, origin_y = 0;
+
+  if (needs_bitmap) {
+    ferr = FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
+    if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+    const FT_Bitmap &bmp = slot->bitmap;
+    bw = bmp.width;
+    bh = bmp.rows;
+    origin_x = slot->bitmap_left;
+    origin_y = slot->bitmap_top;
+    pitch = (bw + 3u) & ~3u;
+    const uint64_t total64 = static_cast<uint64_t>(pitch) * static_cast<uint64_t>(bh);
+    if (total64 > KTX2_MAX_GGO_BITMAP) return -KWFEX_CF_ST_OVERFLOW;
+    bytes = static_cast<uint32_t>(total64);
+
+    if (req.out_bitmap_va != 0u && bytes > 0u) {
+      if (req.out_bitmap_cap < bytes) return -KWFEX_CF_ST_OVERFLOW;
+      if ((rc = dtlb_pf_write(req.out_bitmap_va, bytes)) != 0) return rc;
+      if (bmp.pixel_mode != FT_PIXEL_MODE_GRAY) return -45;
+      const uint32_t levels = (fmt == KTX2_GGO_WINE_AA16) ? 16u : 64u;
+      for (uint32_t y = 0u; y < bh; ++y) {
+        const uint8_t *srow = bmp.buffer +
+            (bmp.pitch < 0 ? static_cast<int>(bh - 1u - y) * (-bmp.pitch)
+                           : static_cast<int>(y) * bmp.pitch);
+        uint8_t *drow = g_ggo_buf + y * pitch;
+        for (uint32_t x = 0u; x < bw; ++x) {
+          drow[x] = static_cast<uint8_t>((static_cast<uint32_t>(srow[x]) * levels + 127u) / 255u);
+        }
+        for (uint32_t x = bw; x < pitch; ++x) drow[x] = 0u;
+      }
+      if ((rc = g_write_all(req.out_bitmap_va, g_ggo_buf, bytes)) != 0) return rc;
+    }
+  } else {
+    bw = static_cast<uint32_t>(ktx2_round_26_6(static_cast<int32_t>(slot->metrics.width)));
+    bh = static_cast<uint32_t>(ktx2_round_26_6(static_cast<int32_t>(slot->metrics.height)));
+    origin_x = ktx2_round_26_6(static_cast<int32_t>(slot->metrics.horiBearingX));
+    origin_y = ktx2_round_26_6(static_cast<int32_t>(slot->metrics.horiBearingY));
+    pitch = (bw + 3u) & ~3u;
+    bytes = pitch * bh;
+  }
+
+  const int32_t out_stats[14] = {
+    static_cast<int32_t>(gid),
+    static_cast<int32_t>(bw),
+    static_cast<int32_t>(bh),
+    origin_x,
+    origin_y,
+    cell_inc_x,
+    cell_inc_y,
+    static_cast<int32_t>(cbox.xMin),
+    static_cast<int32_t>(cbox.yMin),
+    static_cast<int32_t>(cbox.xMax),
+    static_cast<int32_t>(cbox.yMax),
+    static_cast<int32_t>(pitch),
+    static_cast<int32_t>(bytes),
+    0 /* status_out = KWFEX_CF_ST_OK */
+  };
+  return g_write_all(req_va + KTX2_GGO_REQ_OUT_OFFSET, out_stats, KTX2_GGO_REQ_OUT_BYTES);
 }
