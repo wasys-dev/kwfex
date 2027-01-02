@@ -2225,7 +2225,9 @@ __attribute__((visibility("default"))) void     kwfex_comp_clip_dedup_reset(void
 
 __attribute__((visibility("default")))
 void kwfex_comp_reset_state(void) {
-  kwfex_mem1_cache_reset();
+  /* Stage AI.2 (#8886/#8888): skip DTLB wipe inside reset_state() when gen_v2 + dtlb_v2
+   * are active (generation word guarantees coherency across op=15 calls). */
+  if (!kwfex_mem1_has_active_gen()) kwfex_mem1_cache_reset();
   g_fault = 0;
   g_in_module_kpf1_calls = 0u;
   g_mem0_pixel_ops = 0u;

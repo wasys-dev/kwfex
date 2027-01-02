@@ -1240,6 +1240,10 @@ try {
   host.writeBytes(SRC_VA, srcBase);
   host.writeBytes(AUX_VA, rgnBytes);
   host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+  // Restore DST_VA page 0 in DTLB slot 0 (step 14 mapped 64 MiB-aliased ALIAS_A/B/C after DST_VA).
+  const dstOff0 = host.getPageOff(DST_VA);
+  assert.ok(dstOff0 !== undefined, "tp2 DST_VA page 0 mapped");
+  setSlot0(DST_VA, dstOff0, "OK");
   assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_TP2) | 0, 0, "tp2 bind_dtlb_v2 failed");
   new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 100n, true);
   assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, ASID_TP2) | 0, 0, "tp2 bind_gen_v2 failed");
@@ -1300,6 +1304,43 @@ try {
   assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, ASID_TP2) | 0, 0);
   assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
   console.log(`KDF2_TP2_CLIP_ZERO_SLICE_PASS batches=20 warm_batches=19 warm_slices=${tp2Warm.readSlices}r/${tp2Warm.writeSlices}w warm_pf=${tp2Warm.preflightReads}r/${tp2Warm.preflightWrites}w dtlb_hits=${tp2Hits} dtlb_misses=${tp2Misses} clip_dedup_hits=${tp2DedupHits} changed_clip_ok=1 gen_v2_inv=1 oracle_exact=1 mode=v8_mock_tlb_only`);
+
+  // 17b. Stage AI.2 (#8886/#8888): repeated kwfex_comp_reset_state() + dispatch under gen_v2
+  // must NOT wipe DTLB (matches live #124/#129/#130 host call pattern!).
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_TP2) | 0, 0);
+  new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 102n, true);
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, ASID_TP2) | 0, 0);
+  host.writeBytes(DST_VA, dstBase);
+  host.writeBytes(AUX_VA, rgnBytes);
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(tp2Hdr, hdrPtr);
+    tp2CmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128));
+  }
+  ex.kwfex_comp_reset_state();
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0);
+  host.resetCounts();
+  ex.kwfex_mem1_dtlb_stats_reset();
+  for (let i = 0; i < 5; i++) {
+    ex.kwfex_comp_reset_state();
+    {
+      const m1 = new Uint8Array(ex.memory.buffer);
+      m1.set(tp2Hdr, hdrPtr);
+      tp2CmdBytes.forEach((cb, i2) => m1.set(cb, cmdsPtr + i2 * 128));
+    }
+    assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, `reset_state warm loop ${i} failed`);
+  }
+  const rsWarm = host.getCounts();
+  const rsHits = ex.kwfex_mem1_dtlb_hits() >>> 0;
+  const rsMisses = ex.kwfex_mem1_dtlb_misses() >>> 0;
+  assert.equal(rsWarm.readSlices, 0, `reset_state under gen_v2 expected 0 readSlices, got ${rsWarm.readSlices}`);
+  assert.equal(rsWarm.writeSlices, 0, `reset_state under gen_v2 expected 0 writeSlices, got ${rsWarm.writeSlices}`);
+  assert.equal(rsMisses, 0, `reset_state under gen_v2 expected 0 dtlbMisses, got ${rsMisses}`);
+  assert.ok(rsHits > 0, "reset_state under gen_v2 expected dtlbHits > 0");
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), tp2OracleSha, "reset_state under gen_v2 SHA mismatch");
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, ASID_TP2) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
+  console.log(`KDF2_RESET_STATE_PRESERVES_DTLB_PASS calls=5 warm_slices=${rsWarm.readSlices}r/${rsWarm.writeSlices}w dtlb_hits=${rsHits} dtlb_misses=${rsMisses} oracle_exact=1 mode=v8_mock_tlb_only`);
 
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",
