@@ -45,6 +45,11 @@ int __cxa_atexit(void (*func)(void *), void *arg, void *dso) {
   (void)func; (void)arg; (void)dso;
   return 0;
 }
+/* HarfBuzz 10.1.0 HB_TINY omits hb_blob_create_from_file_or_fail definition. */
+__attribute__((weak)) void *hb_blob_create_from_file_or_fail(const char *filename) {
+  (void)filename;
+  return NULL;
+}
 
 /* HarfBuzz compile-time custom allocator hooks (-DHB_CUSTOM_MALLOC) */
 void *hb_malloc_impl(size_t size) { return kwfex_ft_priv_alloc(size); }

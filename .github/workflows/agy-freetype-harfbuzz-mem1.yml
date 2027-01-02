@@ -67,7 +67,6 @@ jobs:
 
           HB_COMMON_DEFS=(
             -DHB_NO_MT -DHB_TINY -DHB_DISABLE_DEPRECATED
-            -DHB_NO_OPEN -DHB_NO_MMAP -DHB_NO_ERRNO -DHB_NO_ATEXIT
             -DHB_NO_PRAGMA_GCC_DIAGNOSTIC_ERROR
           )
 
@@ -146,6 +145,13 @@ jobs:
           set -euo pipefail
           FONT_TTF="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
           node --check thunk/coarse-pipelines/ktx2_harfbuzz_ft/test_ktx2_mem1.mjs
+          node --check thunk/coarse-pipelines/ktx2_harfbuzz_ft/abi10_ktx2_adapter.mjs
+          # Compile-check Stage B x86-64 live ABI 10 guest probe
+          clang -std=c11 -O2 -Wall -Wextra -Werror \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_live_probe.c \
+            -o out/ktx2_live_probe
+          ls -lh out/ktx2_live_probe
           node thunk/coarse-pipelines/ktx2_harfbuzz_ft/test_ktx2_mem1.mjs \
             --wasm out/ktx2_harfbuzz_ft_mem1_w64.wasm \
             --font "$FONT_TTF" \

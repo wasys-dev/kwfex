@@ -23,6 +23,15 @@
 #include "ktx2_contract_v1.h"
 #include "ktx2_core_math.h"
 
+/* FreeType smooth.c stubs when ftdebug.c is omitted. */
+void FT_Trace_Disable(void) {}
+void FT_Trace_Enable(void) {}
+/* HarfBuzz 10.1.0 HB_TINY disables file-backed blob creation in hb-blob.cc. */
+__attribute__((weak)) hb_blob_t *hb_blob_create_from_file_or_fail(const char *filename) {
+  (void)filename;
+  return NULL;
+}
+
 static uint8_t *read_file_all(const char *path, size_t *out_len) {
   FILE *f = fopen(path, "rb");
   if (!f) return NULL;
