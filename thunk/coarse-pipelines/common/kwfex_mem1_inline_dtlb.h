@@ -239,11 +239,12 @@ static inline void kwfex_dtlb_bind_v2(
     uint64_t tlb_w_base,
     uint64_t guest_mem_bytes,
     uint64_t asid_id) {
+  const uint32_t ep_before = st->dirty_epoch;
   kwfex_dtlb_bind(st, tlb_r_base, tlb_w_base, guest_mem_bytes);
   if (asid_id != st->asid_id) {
     st->asid_id = asid_id;
     st->asid_switches++;
-    kwfex_dtlb_bump_epoch(st);
+    if (st->dirty_epoch == ep_before) kwfex_dtlb_bump_epoch(st);
   }
 }
 
