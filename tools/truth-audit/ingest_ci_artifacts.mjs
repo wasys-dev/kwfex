@@ -76,7 +76,11 @@ if (p124) {
   lines.push(`- **Schema**: \`${r.schema ?? "unknown"}\` | **liveLinuxIntegration**: \`${r.liveLinuxIntegration}\` | **pe_provenance**: \`self_authored_synthetic_pe\``);
   if (r.ddb_dibsection_probe) {
     const dp = r.ddb_dibsection_probe;
-    lines.push(`- **DDB vs DIBSection Probe**: \`ok=${dp.ok}\` | \`ddb_mode_skipped=${dp.ddb_mode_skipped}\` | \`ddb_mode_queued=${dp.ddb_mode_queued}\` | \`dib_mode_skipped=${dp.dib_mode_skipped}\` | \`dib_mode_queued=${dp.dib_mode_queued}\``);
+    const dpFields = Object.entries(dp)
+      .filter(([, v]) => v === null || typeof v !== "object")
+      .map(([k, v]) => `\`${k}=${v}\``)
+      .join(" | ");
+    lines.push(`- **DDB vs DIBSection Probe**: ${dpFields || `\`ok=${dp.ok}\``}`);
   }
   lines.push("");
   lines.push("| Workload | Arm | Median `[min..max]` (ms) | vs Stock | DTLB Hit % | `copyB` | Parity | Flags |");
@@ -167,7 +171,7 @@ if (p129) {
 lines.push("");
 
 // --- 3. PR #130 LIVE GE-Proton11-20 Multi-Subsystem ---
-lines.push("## 3. LIVE ABI 10 LINUX — `GE-Proton11-20` Multi-Subsystem (`#130` `53301738197`)");
+lines.push("## 3. LIVE ABI 10 LINUX — `GE-Proton11-20` Multi-Subsystem (`#130` `53305490048`)");
 lines.push("");
 const p130 = dir130 ? (findFile(dir130, "proton11_multisub_profile_report.json") ?? findFile(dir130, "proton11_multisub_report.json") ?? findMatching(dir130, /proton.*\.json$/i)[0]) : null;
 if (p130) {
@@ -215,10 +219,10 @@ const p122 = dir122 ? (findFile(dir122, "coarse_pipelines_report.json") ?? findM
 if (p122) {
   const r = JSON.parse(readFileSync(p122, "utf8"));
   const info = `schema=${r.schema ?? "coarse"} liveLinux=${r.liveLinuxIntegration ?? false}`;
-  lines.push(`| \`#122\` | \`53305954213\` | \`${p122.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#122\` | \`53307749860\` | \`${p122.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR122_OK file=${p122.split("/").pop()} ${info}`);
 } else if (dir122) {
-  lines.push("| `#122` | `53305954213` | _(artifact checked; no top-level JSON report)_ | `see CI log BURST256 1.35x + STRETCH_AND_PREMUL 1.19x` |");
+  lines.push("| `#122` | `53307749860` | _(artifact checked; no top-level JSON report)_ | `see CI log SCROLL_SELF 12.08x + STRETCH_AND_PREMUL 1.21x` |");
 }
 
 const p123 = dir123 ? (findFile(dir123, "mem1-simd-bench.json") ?? findMatching(dir123, /report.*\.json$/i)[0] ?? findMatching(dir123, /\.json$/i)[0]) : null;
@@ -253,10 +257,10 @@ if (p127) {
   const bg = r.bindGen ? `m1=${r.bindGen.mode1Mem0Bumped}/m2=${r.bindGen.mode2Mem1Bumped}` : "—";
   const u16 = r.utf16ZeroJs ? "ok" : "—";
   const info = `env=${r.environment ?? r.env_kind ?? "v8_mock_tlb_only"} imports=${impCount} lp64=${lp64} utf16_0js=${u16} bindGen=${bg}`;
-  lines.push(`| \`#127\` | \`53306393371\` | \`${p127.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#127\` | \`53307404758\` | \`${p127.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR127_OK file=${p127.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#127` | `53306393371` | _(not found)_ | — |");
+  lines.push("| `#127` | `53307404758` | _(not found)_ | — |");
 }
 
 const p128 = findFile(dir128, "dibdrv-component-mem1-report.json") ?? findMatching(dir128, /\.json$/i)[0];
