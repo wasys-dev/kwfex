@@ -1835,7 +1835,10 @@ bool hasPackedByteChannelDivisionPattern(const NestedPageSliceLoop &Shape) {
   // extraction and exact /255 arithmetic may try VF=8 over i32 elements (two
   // v128 vectors per vector iteration). It does not reinterpret pixels as
   // u16x8 and says nothing about guest mapping, aliasing, or permission.
-  return HasDiv255 && ConstantByteShifts == 7;
+  const bool ShiftsOk = (Shape.Dst.ElementBytes == 2)
+      ? ((ConstantByteShifts & 3) == 3)
+      : (ConstantByteShifts == 7);
+  return HasDiv255 && ShiftsOk;
 }
 
 unsigned fastVectorWidth(const NestedPageSliceLoop &Shape,
