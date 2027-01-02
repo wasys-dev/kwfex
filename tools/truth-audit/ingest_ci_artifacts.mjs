@@ -167,7 +167,7 @@ if (p129) {
 lines.push("");
 
 // --- 3. PR #130 LIVE GE-Proton11-20 Multi-Subsystem ---
-lines.push("## 3. LIVE ABI 10 LINUX — `GE-Proton11-20` Multi-Subsystem (`#130` `53291249246`)");
+lines.push("## 3. LIVE ABI 10 LINUX — `GE-Proton11-20` Multi-Subsystem (`#130` `53294968770`)");
 lines.push("");
 const p130 = dir130 ? (findFile(dir130, "proton11_multisub_profile_report.json") ?? findFile(dir130, "proton11_multisub_report.json") ?? findMatching(dir130, /proton.*\.json$/i)[0]) : null;
 if (p130) {
@@ -215,10 +215,10 @@ const p122 = dir122 ? (findFile(dir122, "coarse_pipelines_report.json") ?? findM
 if (p122) {
   const r = JSON.parse(readFileSync(p122, "utf8"));
   const info = `schema=${r.schema ?? "coarse"} liveLinux=${r.liveLinuxIntegration ?? false}`;
-  lines.push(`| \`#122\` | \`53296090580\` | \`${p122.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#122\` | \`53297476902\` | \`${p122.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR122_OK file=${p122.split("/").pop()} ${info}`);
 } else if (dir122) {
-  lines.push("| `#122` | `53296090580` | _(artifact checked; no top-level JSON report)_ | `see CI log bgra64 3.55x + COLD_WRITE_FIRST_PF 2.00x` |");
+  lines.push("| `#122` | `53297476902` | _(artifact checked; no top-level JSON report)_ | `see CI log bgra64 3.55x + COLD_WRITE_FIRST_PF 2.00x` |");
 }
 
 const p123 = dir123 ? (findFile(dir123, "mem1-simd-bench.json") ?? findMatching(dir123, /report.*\.json$/i)[0] ?? findMatching(dir123, /\.json$/i)[0]) : null;
@@ -253,10 +253,10 @@ if (p127) {
   const bg = r.bindGen ? `m1=${r.bindGen.mode1Mem0Bumped}/m2=${r.bindGen.mode2Mem1Bumped}` : "—";
   const u16 = r.utf16ZeroJs ? "ok" : "—";
   const info = `env=${r.environment ?? r.env_kind ?? "v8_mock_tlb_only"} imports=${impCount} lp64=${lp64} utf16_0js=${u16} bindGen=${bg}`;
-  lines.push(`| \`#127\` | \`53296636238\` | \`${p127.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#127\` | \`53297790204\` | \`${p127.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR127_OK file=${p127.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#127` | `53296636238` | _(not found)_ | — |");
+  lines.push("| `#127` | `53297790204` | _(not found)_ | — |");
 }
 
 const p128 = findFile(dir128, "dibdrv-component-mem1-report.json") ?? findMatching(dir128, /\.json$/i)[0];
