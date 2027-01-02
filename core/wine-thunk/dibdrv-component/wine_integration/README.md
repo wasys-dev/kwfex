@@ -34,3 +34,16 @@ Pure-MIT consumer shim connecting Wine 11.0 (`db11d0fe6a169c457e23d007e20404643d
 - Verified in CI with `gcc -std=c11 -O2 -Wall -Wextra -Werror` (`KDF2_W32_CONSUMER_BYPASS_OK`).
 - **`extfloodfill_surface`**: Wine 11.0 `is_interior()` (`graphics.c:1000-1009`) calls `dib->funcs->get_pixel()`
   (never raw `dib->bits.ptr`), so `KDF2_OP_EXTFLOODFILL` runs verbatim `dibdrv_ExtFloodFill` (**`33/33 verbatim_wine_dibdrv`**).
+
+## Live Opt-In Build Contract (`#124` / `#130` `win32u.so`)
+
+1. Apply `win32u-dibdrv-kdf2-hook.patch` (zero-fuzz on Wine 11.0 `db11d0fe` & GE-Proton11-20 `1d4d61c6`).
+2. Compile Wine's `dlls/win32u/dibdrv/{graphics.c,bitblt.c}` with `-DKWFEX_KDF2_WIN32U_HOOK`
+   (CI-verified: `KDF2_WINE11_PATCHED_TU_COMPILE_OK tus=2 hooks=6`, exact `nm` symbol parity).
+3. Link the 3 pure-MIT objects compiled with `-DKWFEX_COARSE_USE_C2_ENVELOPE -Icore/wine-thunk/dibdrv-component -Icore/wine-thunk/dibdrv-component/wine_integration`:
+   - `kdf2_win32u_consumer.c`
+   - `kdf2_win32u_wine_glue.c`
+   - `kdf2_win32u_real_bridge.c` (with Wine `win32u` + `dibdrv` include paths)
+4. Runtime remains **default OFF** until `KWFEX_KDF2_WIN32U=1` is set in the guest env.
+5. Call `kwfex_kdf2_w32_hook_gdi_flush()` on `GdiFlush` and `kwfex_kdf2_w32_hook_surface_delete(dev)` on DIB teardown.
+6. Multi-module DTLB v2 bus coexistence (`bind_dtlb_v2`, `bind_gen_v2`, `invalidate_range`, `unbindAll`) verified by `KDF2_DUAL_BUS_COEXIST_PASS`.

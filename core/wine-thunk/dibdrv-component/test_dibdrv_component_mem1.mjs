@@ -1102,6 +1102,78 @@ try {
   assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0) | 0, 0);
   console.log(`KDF2_DTLB_INVALIDATE_RANGE_PASS hot_preserved=B,C warm_slices=${irWarm.readSlices}r/${irWarm.writeSlices}w target_code_flag=-6 bytes_mutated=0 mode=v8_mock_tlb_only`);
 
+  // 16. Stage U1: Dual resident Wasm instances sharing one mem0 + DTLB v2 bus protocol
+  let ex2 = null;
+  ex2 = new WebAssembly.Instance(compMod, {
+    kwfex_guest_mem: { memory: host.memory },
+    kwfex_guestva_raw: host.makeRawImports(() => ex2.memory),
+    kwfex_win32u_trap: trapImports,
+  }).exports;
+  const outOffPtr2 = Number(ex2.kwfex_comp_kdf2_hdr_ptr());
+  const readAliasOn = (inst, ptr, va) => {
+    const got = inst.kwfex_mem1_page_slice_read_span(va, 4096, ptr) | 0;
+    assert.equal(got, 4096, `dual-bus read_span failed for 0x${va.toString(16)}: ${got}`);
+    return new DataView(inst.memory.buffer).getBigUint64(ptr, true);
+  };
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 10) | 0, 0);
+  assert.equal(ex2.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 10) | 0, 0);
+  setSlot0(ALIAS_A, offA, "OK");
+  assert.equal(readAliasOn(ex, outOffPtr, ALIAS_A), offA);
+  assert.equal(readAliasOn(ex2, outOffPtr2, ALIAS_A), offA);
+  setSlot0(ALIAS_B, offB, "OK");
+  assert.equal(readAliasOn(ex, outOffPtr, ALIAS_B), offB);
+  assert.equal(readAliasOn(ex2, outOffPtr2, ALIAS_B), offB);
+  setSlot0(ALIAS_C, offC, "OK");
+  assert.equal(readAliasOn(ex, outOffPtr, ALIAS_C), offC);
+  assert.equal(readAliasOn(ex2, outOffPtr2, ALIAS_C), offC);
+  // Broadcast invalidate_range(ALIAS_A, 4096): BOTH instances keep B & C warm at 0r/0w!
+  host.resetCounts();
+  ex.kwfex_mem1_dtlb_invalidate_range(ALIAS_A, 4096n);
+  ex2.kwfex_mem1_dtlb_invalidate_range(ALIAS_A, 4096n);
+  assert.equal(readAliasOn(ex, outOffPtr, ALIAS_B), offB);
+  assert.equal(readAliasOn(ex, outOffPtr, ALIAS_C), offC);
+  assert.equal(readAliasOn(ex2, outOffPtr2, ALIAS_B), offB);
+  assert.equal(readAliasOn(ex2, outOffPtr2, ALIAS_C), offC);
+  const busWarm = host.getCounts();
+  assert.equal(busWarm.readSlices, 0, `dual-bus expected 0 readSlices, got ${busWarm.readSlices}`);
+  assert.equal(busWarm.writeSlices, 0, `dual-bus expected 0 writeSlices, got ${busWarm.writeSlices}`);
+  // CODE_FLAG -> BOTH return -6 with 0 writeSlices & 0 bytes mutated!
+  host.setMode(ALIAS_A, 4096, { codeMarked: true });
+  setSlot0(ALIAS_A, offA, "CODE_FLAG");
+  host.resetCounts();
+  assert.equal(ex.kwfex_mem1_page_slice_write_span(ALIAS_A, 4096, outOffPtr) | 0, -6);
+  assert.equal(ex2.kwfex_mem1_page_slice_write_span(ALIAS_A, 4096, outOffPtr2) | 0, -6);
+  assert.equal(host.getCounts().writeSlices, 0);
+  host.setMode(ALIAS_A, 4096, {});
+  assert.equal(sha256(host.readBytes(ALIAS_A, 4096)), sha256(aInit));
+  // ASID switch 10 -> 11 + COW_RO -> BOTH return -5 with 0 bytes mutated!
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 11) | 0, 0);
+  assert.equal(ex2.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 11) | 0, 0);
+  host.setMode(ALIAS_A, 4096, { cowRo: true });
+  setSlot0(ALIAS_A, offA, "INVALID");
+  assert.equal(ex.kwfex_mem1_page_slice_write_span(ALIAS_A, 4096, outOffPtr) | 0, -5);
+  assert.equal(ex2.kwfex_mem1_page_slice_write_span(ALIAS_A, 4096, outOffPtr2) | 0, -5);
+  host.setMode(ALIAS_A, 4096, {});
+  assert.equal(sha256(host.readBytes(ALIAS_A, 4096)), sha256(aInit));
+  // Shared gen_v2 bump invalidates BOTH instances cleanly!
+  new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 20n, true);
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, 11) | 0, 0);
+  assert.equal(ex2.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, 11) | 0, 0);
+  const gA0 = ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0;
+  const gB0 = ex2.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0;
+  new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 21n, true);
+  setSlot0(ALIAS_C, offC, "OK");
+  assert.equal(readAliasOn(ex, outOffPtr, ALIAS_C), offC);
+  assert.equal(readAliasOn(ex2, outOffPtr2, ALIAS_C), offC);
+  assert.equal(ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0, gA0 + 1);
+  assert.equal(ex2.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0, gB0 + 1);
+  // unbindAll
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, 11) | 0, 0);
+  assert.equal(ex2.kwfex_mem1_bind_gen_v2(0n, 0, 11) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0) | 0, 0);
+  assert.equal(ex2.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0) | 0, 0);
+  console.log(`KDF2_DUAL_BUS_COEXIST_PASS insts=2 hot_preserved=B,C warm_slices=${busWarm.readSlices}r/${busWarm.writeSlices}w code_flag=-6,-6 cow_ro=-5,-5 gen_v2_synced=1 unbind_all=1 bytes_mutated=0 mode=v8_mock_tlb_only`);
+
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",
     mode: "v8_mock_tlb_only",
