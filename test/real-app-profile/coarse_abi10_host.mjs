@@ -178,6 +178,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
     hostPageSliceWriteCalls: 0,
     hostPreflightCalls: 0,
     dtlbRefillBatchPages: 32,
+    dtlbV2BoundCalls: 0,
     kdf2TrapHits: 0,
   };
 
@@ -587,10 +588,22 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
         const auxLen = dv.getUint32(24, true);
         let rc;
         const runWithOptionalInlineDtlb = (inst, fn) => {
+          const bindDtlbV2 = typeof inst.exports.kwfex_mem1_bind_dtlb_v2 === "function"
+            ? inst.exports.kwfex_mem1_bind_dtlb_v2
+            : null;
           const bindDtlb = typeof inst.exports.kwfex_mem1_bind_dtlb === "function"
             ? inst.exports.kwfex_mem1_bind_dtlb
             : null;
-          if (bindDtlb) {
+          if (bindDtlbV2) {
+            if (active.fastCtx) {
+              const asid = active.fastCtx.tlbRBase !== 0 ? BigInt(active.fastCtx.tlbRBase) : 1n;
+              bindDtlbV2(BigInt(active.fastCtx.tlbRBase), BigInt(active.fastCtx.tlbWBase), BigInt(active.fastCtx.bufLen), asid);
+              sliceStats.inlineDtlbBoundCalls++;
+              sliceStats.dtlbV2BoundCalls++;
+            } else {
+              bindDtlbV2(0n, 0n, 0n, 0n);
+            }
+          } else if (bindDtlb) {
             if (active.fastCtx) {
               bindDtlb(BigInt(active.fastCtx.tlbRBase), BigInt(active.fastCtx.tlbWBase), BigInt(active.fastCtx.bufLen));
               sliceStats.inlineDtlbBoundCalls++;
@@ -601,7 +614,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
           try {
             return fn();
           } finally {
-            if (bindDtlb) bindDtlb(0n, 0n, 0n);
+            if (bindDtlbV2) bindDtlbV2(0n, 0n, 0n, 0n);
+            else if (bindDtlb) bindDtlb(0n, 0n, 0n);
           }
         };
         if (coarseOp === 5 && kbt1Mem1Mod) {
@@ -843,6 +857,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
       hostPageSliceReadCalls: sliceStats.hostPageSliceReadCalls,
       hostPageSliceWriteCalls: sliceStats.hostPageSliceWriteCalls,
       hostPreflightCalls: sliceStats.hostPreflightCalls,
+      dtlbRefillBatchPages: sliceStats.dtlbRefillBatchPages,
+      dtlbV2BoundCalls: sliceStats.dtlbV2BoundCalls,
       kdf2TrapHits: sliceStats.kdf2TrapHits,
       us_per_call: t.calls > 0 ? Number(((t.hostBoundaryMs * 1000.0) / t.calls).toFixed(4)) : 0,
     };
@@ -875,6 +891,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
       sliceStats.hostPageSliceReadCalls = 0;
       sliceStats.hostPageSliceWriteCalls = 0;
       sliceStats.hostPreflightCalls = 0;
+      sliceStats.dtlbV2BoundCalls = 0;
       sliceStats.kdf2TrapHits = 0;
     },
   };
