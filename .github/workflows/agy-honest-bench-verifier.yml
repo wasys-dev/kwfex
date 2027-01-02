@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: agy-truth-audit-${{ github.ref }}
@@ -35,10 +36,47 @@ jobs:
           set -euo pipefail
           node --check tools/truth-audit/audit_truth_gates.mjs
           node --check tools/truth-audit/render_honest_dashboard.mjs
+          node --check tools/truth-audit/ingest_ci_artifacts.mjs
           node --check tools/truth-audit/test_truth_gates.mjs
           node tools/truth-audit/test_truth_gates.mjs
 
-      - name: Audit sanitized CI snapshots (#122, #123, #124, #126, #128) & render honest dashboard
+      - name: Download verified artifacts from #124, #129, #126, #127, #128 (CI-only)
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53270256815'
+          name: real-app-profile-report-2cd3b54071eb52aa12e5aa0184d058549fe15fca
+          path: inputs/pr124
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53270607748'
+          name: third-party-pe-report-c9d30382648c5db056536934d3a95cce31153153
+          path: inputs/pr129
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53272368441'
+          name: kwfex-inline-dtlb-mem1-bf98e677009dd24c4c3519e38483186f3b87cb59
+          path: inputs/pr126
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53272365241'
+          name: kwfex-ktx2-mem1-f209a7b65e9577c97cc07f78105be21d243790ab
+          path: inputs/pr127
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53272409181'
+          name: kwfex-dibdrv-component-mem1-fcb1015f63226a9dbebcc6481c042304ee0c3e6b
+          path: inputs/pr128
+
+      - name: Audit sanitized CI snapshots (#122, #123, #124, #126, #128) & render unified live+component dashboard
         run: |
           set -euo pipefail
           node tools/truth-audit/audit_truth_gates.mjs \
@@ -55,3 +93,12 @@ jobs:
             tools/truth-audit/fixtures/pr126_53271209236_sanitized.json \
             tools/truth-audit/fixtures/pr128_53271026990_sanitized.json \
             >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          node tools/truth-audit/ingest_ci_artifacts.mjs \
+            --pr124 inputs/pr124 \
+            --pr129 inputs/pr129 \
+            --pr126 inputs/pr126 \
+            --pr127 inputs/pr127 \
+            --pr128 inputs/pr128 \
+            --md-out unified_truth_dashboard.md \
+            | tee -a "$GITHUB_STEP_SUMMARY"

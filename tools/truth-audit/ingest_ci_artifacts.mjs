@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MIT
+// Pure-Node zero-dependency CI artifact ingester & honest cross-PR dashboard.
+// Runs ONLY inside GitHub Actions CI after `actions/download-artifact@v4`.
+// Strictly partitions:
+//   1. LIVE ABI 10 LINUX (Wine 11.0 — Self-Authored Synthetic PEs, #124)
+//   2. LIVE ABI 10 LINUX (Wine 11.0 — Third-Party Upstream PEs SDL2+Nuklear, #129)
+//   3. LIVE ABI 10 LINUX (GE-Proton11-20 — placeholder until green)
+//   4. V8 MOCK TLB ONLY (#126 Inline DTLB, #127 KTX2 FT+HB, #128 6/6 dibdrv)
+// Explicitly flags overlapping [min..max] intervals as INCONCLUSIVE and DDB queued=0!
+
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { classifyTrialComparison } from "./audit_truth_gates.mjs";
+
+function findFile(dir, name) {
+  if (!dir || !existsSync(dir)) return null;
+  const walk = (cur) => {
+    for (const ent of readdirSync(cur)) {
+      const full = join(cur, ent);
+      const st = statSync(full);
+      if (st.isDirectory()) {
+        const hit = walk(full);
+        if (hit) return hit;
+      } else if (ent === name) {
+        return full;
+      }
+    }
+    return null;
+  };
+  return walk(dir);
+}
+
+function findMatching(dir, re) {
+  const out = [];
+  if (!dir || !existsSync(dir)) return out;
+  const walk = (cur) => {
+    for (const ent of readdirSync(cur)) {
+      const full = join(cur, ent);
+      const st = statSync(full);
+      if (st.isDirectory()) walk(full);
+      else if (re.test(ent)) out.push(full);
+    }
+  };
+  walk(dir);
+  return out.sort();
+}
+
+const args = process.argv.slice(2);
+const opt = (flag) => {
+  const i = args.indexOf(flag);
+  return i >= 0 ? args[i + 1] : null;
+};
+
+const dir124 = opt("--pr124");
+const dir129 = opt("--pr129");
+const dir126 = opt("--pr126");
+const dir127 = opt("--pr127");
+const dir128 = opt("--pr128");
+const mdOut = opt("--md-out");
+
+const lines = [];
+lines.push("# KWFEX Unified Honest CI Truth Dashboard (Live + Component Artifacts)");
+lines.push("");
+lines.push("> Strictly partitioned by runtime & workload class. Overlapping `[min..max]` trial intervals are flagged **`INCONCLUSIVE`**. `DDB queued=0` on third-party PEs is flagged explicitly rather than obscured.");
+lines.push("");
+
+// --- 1. PR #124 LIVE Wine 11.0 Synthetic ---
+lines.push("## 1. LIVE ABI 10 LINUX — `Wine 11.0` Self-Authored Synthetic PEs (`#124` `53270256815`)");
+lines.push("");
+const p124 = findFile(dir124, "real_app_profile_report.json");
+if (p124) {
+  const r = JSON.parse(readFileSync(p124, "utf8"));
+  lines.push(`- **Schema**: \`${r.schema ?? "unknown"}\` | **liveLinuxIntegration**: \`${r.liveLinuxIntegration}\` | **pe_provenance**: \`self_authored_synthetic_pe\``);
+  if (r.ddb_dibsection_probe) {
+    const dp = r.ddb_dibsection_probe;
+    lines.push(`- **DDB vs DIBSection Probe**: \`ok=${dp.ok}\` | \`ddb_mode_skipped=${dp.ddb_mode_skipped}\` | \`ddb_mode_queued=${dp.ddb_mode_queued}\` | \`dib_mode_skipped=${dp.dib_mode_skipped}\` | \`dib_mode_queued=${dp.dib_mode_queued}\``);
+  }
+  lines.push("");
+  lines.push("| Workload | Arm | Median `[min..max]` (ms) | vs Stock | DTLB Hit % | `copyB` | Parity | Flags |");
+  lines.push("| --- | --- | ---: | :---: | ---: | ---: | :---: | --- |");
+  for (const [wk, w] of Object.entries(r.workloads ?? {})) {
+    const base = w.baseline?.trial_summary;
+    const bArg = base ? { trial_count: base.count, median_ms: base.median_ms, min_ms: base.min_ms, max_ms: base.max_ms } : null;
+    for (const [akey, label] of [["baseline", "stock_x86"], ["candidate", "vtable_m1"], ["llvm_mem1", "llvm_auto_mem1_simd"], ["autobatch", "transparent_autobatch"], ["coarse", "coarse_pipeline"]]) {
+      const a = w[akey];
+      if (!a?.trial_summary) continue;
+      const ts = a.trial_summary;
+      const cArg = { trial_count: ts.count, median_ms: ts.median_ms, min_ms: ts.min_ms, max_ms: ts.max_ms };
+      const cls = akey === "baseline" ? { verdict: "BASELINE", speedup: 1 } : classifyTrialComparison({ baseline: bArg, candidate: cArg });
+      const dtlb = a.dtlb?.dtlbHitRatePct !== undefined ? `${a.dtlb.dtlbHitRatePct}%` : "—";
+      const copyB = a.buckets?.pixel_staging_bytes ?? a.dtlb?.directCopyBytes ?? 0;
+      const parity = akey === "baseline" ? "ref" : (a.parity_note ?? (w.parity_ok ? "exact" : "MISMATCH"));
+      const flags = [];
+      if (cls.verdict === "INCONCLUSIVE") flags.push("INCONCLUSIVE");
+      if (akey === "autobatch" && a.guest_counters?.dibsection_skipped === 0) flags.push("opt_in_dibsection");
+      lines.push(`| \`${wk}\` | \`${label}\` | ${ts.median_ms} [${ts.min_ms}..${ts.max_ms}] | ${cls.speedup ?? "—"}× (${cls.verdict}) | ${dtlb} | ${copyB} | \`${parity}\` | ${flags.join(", ") || "—"} |`);
+    }
+  }
+} else {
+  lines.push("_Artifact JSON `real_app_profile_report.json` not found._");
+}
+lines.push("");
+
+// --- 2. PR #129 LIVE Wine 11.0 Third-Party PEs ---
+lines.push("## 2. LIVE ABI 10 LINUX — `Wine 11.0` Third-Party Upstream PEs (`#129` `53270607748`)");
+lines.push("");
+const p129 = findFile(dir129, "third_party_pe_report.json");
+if (p129) {
+  const r = JSON.parse(readFileSync(p129, "utf8"));
+  lines.push(`- **Schema**: \`${r.schema ?? "unknown"}\` | **parity_ok**: \`${r.parity_ok}\` | **invariants_ok**: \`${r.invariants_ok}\` | **pe_provenance**: \`third_party_upstream_pe\``);
+  lines.push("");
+  lines.push("| Workload | Upstream | Arm | Median (ms) | FPS | vs Stock | `queued` | `dib_skip` | `ineligible` | Flags |");
+  lines.push("| --- | --- | --- | ---: | ---: | :---: | ---: | ---: | ---: | --- |");
+  for (const [wk, w] of Object.entries(r.workloads ?? {})) {
+    for (const [arm, a] of Object.entries(w.arms ?? {})) {
+      const ac = a.autobatch_counters;
+      const queued = ac?.queued ?? 0;
+      const dibSkip = ac?.dibsection_skipped ?? "n/a";
+      const inelig = ac?.ineligible ?? "n/a";
+      const flags = [];
+      if (arm.includes("autobatch") && queued === 0) flags.push("DDB_QUEUED_ZERO");
+      if (arm.includes("autobatch") && !ac) flags.push("NO_AUTOBATCH_STDERR");
+      lines.push(`| \`${wk}\` | ${w.upstream ?? "—"} | \`${arm}\` | ${a.median_ms} | ${a.median_fps} | ${a.speedup_vs_stock}× | ${queued} | ${dibSkip} | ${inelig} | ${flags.join(", ") || "—"} |`);
+    }
+  }
+  const stderrs = findMatching(dir129, /transparent_autobatch_ddb.*stderr\.txt$/);
+  if (stderrs.length > 0) {
+    lines.push("");
+    lines.push("### `#129` Forensic `Z2_AUTOBATCH_GUEST_COUNTERS` / `Z2_VTABLE_M1_GUEST_COUNTERS` Raw Lines");
+    lines.push("```text");
+    for (const sf of stderrs) {
+      const txt = readFileSync(sf, "utf8");
+      const matched = txt.split(/\r?\n/).filter((l) => /Z2_AUTOBATCH|Z2_VTABLE|POST_ACCEPT|EXEC_FAULT/.test(l));
+      const base = sf.split("/").pop();
+      lines.push(`${base}: ${matched.length > 0 ? matched.join(" | ") : "(no guest counter lines emitted)"}`);
+    }
+    lines.push("```");
+  }
+} else {
+  lines.push("_Artifact JSON `third_party_pe_report.json` not found._");
+}
+lines.push("");
+
+// --- 3. V8 MOCK TLB ONLY (#126, #127, #128) ---
+lines.push("## 3. V8 MOCK TLB ONLY (`liveLinuxIntegration: false`)");
+lines.push("");
+lines.push("| PR | Run | Report File | Key Verified Metrics |");
+lines.push("| --- | --- | --- | --- |");
+
+const p126 = findMatching(dir126, /report.*\.json$/i)[0] ?? findMatching(dir126, /\.json$/i)[0];
+if (p126) {
+  const r = JSON.parse(readFileSync(p126, "utf8"));
+  const info = `checks=${r.checks ?? r.totalChecks ?? "?"} il2=${r.il2Checks ?? "?"} stageE=${r.stageEChecks ?? "?"} imports=${r.imports ?? "?"} codeFlagViol=${r.codeFlagDirectWriteViolations ?? "?"}`;
+  lines.push(`| \`#126\` | \`53272368441\` | \`${p126.split("/").pop()}\` | \`${info}\` |`);
+  console.log(`INGEST_PR126_OK file=${p126.split("/").pop()} ${info}`);
+} else {
+  lines.push("| `#126` | `53272368441` | _(not found)_ | — |");
+}
+
+const p127 = findMatching(dir127, /report.*\.json$/i)[0] ?? findMatching(dir127, /meta.*\.json$/i)[0] ?? findMatching(dir127, /\.json$/i)[0];
+if (p127) {
+  const r = JSON.parse(readFileSync(p127, "utf8"));
+  const info = `env=${r.environment ?? r.env_kind ?? "v8_mock_tlb_only"} imports=${r.imports ?? "?"} lp64=${r.lp64Layout ?? r.lp64 ?? "?"}`;
+  lines.push(`| \`#127\` | \`53272365241\` | \`${p127.split("/").pop()}\` | \`${info}\` |`);
+  console.log(`INGEST_PR127_OK file=${p127.split("/").pop()} ${info}`);
+} else {
+  lines.push("| `#127` | `53272365241` | _(not found)_ | — |");
+}
+
+const p128 = findFile(dir128, "dibdrv-component-mem1-report.json") ?? findMatching(dir128, /\.json$/i)[0];
+if (p128) {
+  const r = JSON.parse(readFileSync(p128, "utf8"));
+  const sc = Array.isArray(r.scenarios) ? r.scenarios : [];
+  const counts = {};
+  for (const s of sc) counts[s.engine ?? "unknown"] = (counts[s.engine ?? "unknown"] ?? 0) + 1;
+  const engStr = Object.entries(counts).map(([k, v]) => `${k}=${v}`).join(",");
+  const info = `scenarios=${sc.length || r.scenarios_passed || "?"} traps=${r.win32u_traps ?? "?"} traps_hit=${r.traps_hit ?? "?"} engines=[${engStr}]`;
+  lines.push(`| \`#128\` | \`53272409181\` | \`${p128.split("/").pop()}\` | \`${info}\` |`);
+  console.log(`INGEST_PR128_OK file=${p128.split("/").pop()} ${info}`);
+} else {
+  lines.push("| `#128` | `53272409181` | _(not found)_ | — |");
+}
+
+const md = `${lines.join("\n")}\n`;
+if (mdOut) writeFileSync(resolve(mdOut), md);
+process.stdout.write(md);
+console.error(`UNIFIED_INGEST_DASHBOARD=PASS pr124=${Boolean(p124)} pr129=${Boolean(p129)} pr126=${Boolean(p126)} pr127=${Boolean(p127)} pr128=${Boolean(p128)}`);
