@@ -135,8 +135,8 @@ jobs:
     timeout-minutes: 58
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53271651394'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-ab0a6a79a77c9a7ea74c1caa27858b5e6caea977
+      COARSE_RUN_ID: '53274873909'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-caabff78dfb8b821edf6bd6bf3169c93d0cbbbcf
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -197,8 +197,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53272642327'
-          name: kwfex-llvm-auto-mem1-simd-a77b8f778d863daec64fc263356d167718689c15
+          run-id: '53274906975'
+          name: kwfex-llvm-auto-mem1-simd-367253a6affc46e605e66ce81bdc58b4821f4f3e
           path: inputs/llvm-mem1
 
       - uses: actions/download-artifact@v4
