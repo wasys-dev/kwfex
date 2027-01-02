@@ -4838,6 +4838,14 @@ if (kbtMem1WasmPath) {
     ok(midRc === -1 &&
        sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === midBeforeSha,
       "KBT1_MEM1 mid-span partial munmap atomic -1 zero mutation");
+    scatHost.writeBytes(midSpanPage, savedSpanPage);
+    writeDtlbEntry(tlbRBase, midSpanPage, midSpanVpn, midSpanOff);
+    writeDtlbEntry(tlbWBase, midSpanPage, midSpanVpn, midSpanOff);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "KBT1_MEM1 mid-span remap restored 0/0/0/0");
     /* Case 6 (Stage BF): DTLB table-end wraparound (indices 16380..16383 -> 0..3)
      * — verifies warm 0r/0w/0pf, idx=0 unmapped guard (-1, 0 mut), and idx=0 CODE_FLAG (-6, 0 mut). */
     const WRAP_VA = 0x80_03ff_c000n; /* vpn & 0x3fff === 16380 */
@@ -4918,14 +4926,6 @@ if (kbtMem1WasmPath) {
     }
     scatHost.writeBytes(SCAT_DST, wrapSavedPages);
     console.log("PASS [KBT1_MEM1_DTLB_TABLE_WRAP_OK] slots=16380..16383->0..3 warm=0r/0w/0pf idx0_unmap=-1 idx0_code_flag=-6 mutated_bytes=0 mode=v8_mock_tlb_only liveLinuxIntegration=false");
-    scatHost.writeBytes(midSpanPage, savedSpanPage);
-    writeDtlbEntry(tlbRBase, midSpanPage, midSpanVpn, midSpanOff);
-    writeDtlbEntry(tlbWBase, midSpanPage, midSpanVpn, midSpanOff);
-    scatHost.resetCounters();
-    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
-       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
-       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
-      "KBT1_MEM1 mid-span remap restored 0/0/0/0");
     scatApi.kwfex_mem1_bind_gen_v2(0n, 0n, 0n);
     scatApi.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n);
     console.log("PASS [KBT1_MEM1_DTLB_PARTIAL_PAGE_INV] len0=0 unaligned=2(yz=0r/0w/0pf) straddle=4 wraparound=4 midspan_munmap=-1(0mut,remap=0r/0w/0pf) mode=v8_mock_tlb_only liveLinuxIntegration=false");
