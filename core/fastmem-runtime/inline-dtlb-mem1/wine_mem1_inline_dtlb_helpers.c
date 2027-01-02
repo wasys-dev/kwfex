@@ -25,9 +25,9 @@ extern int32_t __kwfex_auto_page_slice_read_span(uint64_t va, int32_t max_bytes,
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write_span")))
 extern int32_t __kwfex_auto_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
-extern int32_t __kwfex_auto_preflight_read_span(uint64_t va, int32_t len);
+extern int32_t kwfex_raw_preflight_read_span(uint64_t va, uint64_t len);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_write_span")))
-extern int32_t __kwfex_auto_preflight_write_span(uint64_t va, int32_t len);
+extern int32_t kwfex_raw_preflight_write_span(uint64_t va, uint64_t len);
 
 /* Direct mem0 ops inlined by patch_llvm_mem1.mjs (zero call overhead!) */
 #define M1_IMP(nm) __attribute__((import_module("kwfex_mem1_raw"), import_name(nm)))
@@ -163,7 +163,7 @@ void kwfex_mem1_cache_reset(void) {
 /* Thin non-inline wrapper required so kwfex_mem1_dtlb_lookup_span can take its
  * address cleanly? NO: use a static inline helper invoking m1_load_u64 directly
  * so patch_llvm_mem1.mjs NEVER sees a non-call ref to an inlined import! */
-static uint64_t mem0_rd64_trampoline(uint64_t off) {
+static inline uint64_t mem0_rd64_trampoline(uint64_t off) {
   return m1_load_u64(off);
 }
 
@@ -272,19 +272,19 @@ int32_t kwfex_mem1_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_
 }
 
 __attribute__((visibility("default"), noinline))
-int32_t kwfex_mem1_preflight_read_span(uint64_t va, int32_t len) {
+int32_t kwfex_mem1_preflight_read_span(uint64_t va, uint64_t len) {
   int32_t rc = kwfex_mem1_dtlb_preflight_span(&g_dtlb, mem0_rd64_trampoline, va, len, 0);
   if (rc == KWFEX_FM_ST_FALLBACK) {
-    return __kwfex_auto_preflight_read_span(va, len);
+    return kwfex_raw_preflight_read_span(va, len);
   }
   return rc;
 }
 
 __attribute__((visibility("default"), noinline))
-int32_t kwfex_mem1_preflight_write_span(uint64_t va, int32_t len) {
+int32_t kwfex_mem1_preflight_write_span(uint64_t va, uint64_t len) {
   int32_t rc = kwfex_mem1_dtlb_preflight_span(&g_dtlb, mem0_rd64_trampoline, va, len, 1);
   if (rc == KWFEX_FM_ST_FALLBACK) {
-    return __kwfex_auto_preflight_write_span(va, len);
+    return kwfex_raw_preflight_write_span(va, len);
   }
   return rc;
 }
@@ -393,11 +393,15 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
           int32_t rb = (int32_t)m1_load_u32(roff + 12u);
           int32_t rw = rr - rl, rh = rb - rt;
           if (rl >= 0 && rt >= 0 && rw > 0 && rh > 0 && rr <= dw && rb <= dh) {
-            uint64_t dstart = dbits + (uint64_t)rt * (uint64_t)(uint32_t)dst + (uint64_t)rl * 4u;
-            uint64_t dlen   = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)dst + (uint64_t)rw * 4u;
-            if (dst == rw * 4 && dstart <= UINT64_MAX - dlen) {
-              g_dst_bound_start = dstart;
-              g_dst_bound_end   = dstart + dlen;
+            uint64_t dy   = (uint64_t)rt * (uint64_t)(uint32_t)dst;
+            uint64_t dx   = (uint64_t)rl * 4u;
+            uint64_t dlen = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)dst + (uint64_t)rw * 4u;
+            if (dst == rw * 4 && dbits <= UINT64_MAX - dy && dbits + dy <= UINT64_MAX - dx) {
+              uint64_t dstart = dbits + dy + dx;
+              if (dstart <= UINT64_MAX - dlen) {
+                g_dst_bound_start = dstart;
+                g_dst_bound_end   = dstart + dlen;
+              }
             }
             if ((op == 2u || op == 3u) && rd_u32_p(p, 128 + 28) == 32u &&
                 (rd_u32_p(p, 128 + 56) >> 16) == 0u && rd_u32_p(p, 128 + 60) == 0u) {
@@ -406,11 +410,15 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
               uint64_t sbits = rd_u64_p(p, 128 + 0);
               int64_t sx = (int64_t)rl + ox, sy = (int64_t)rt + oy;
               if (sw > 0 && sh > 0 && sst > 0 && sx >= 0 && sy >= 0 && sx + rw <= sw && sy + rh <= sh) {
-                uint64_t sstart = sbits + (uint64_t)sy * (uint64_t)(uint32_t)sst + (uint64_t)sx * 4u;
+                uint64_t sy_off = (uint64_t)sy * (uint64_t)(uint32_t)sst;
+                uint64_t sx_off = (uint64_t)sx * 4u;
                 uint64_t slen   = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)sst + (uint64_t)rw * 4u;
-                if (sst == rw * 4 && sstart <= UINT64_MAX - slen) {
-                  g_src_bound_start = sstart;
-                  g_src_bound_end   = sstart + slen;
+                if (sst == rw * 4 && sbits <= UINT64_MAX - sy_off && sbits + sy_off <= UINT64_MAX - sx_off) {
+                  uint64_t sstart = sbits + sy_off + sx_off;
+                  if (sstart <= UINT64_MAX - slen) {
+                    g_src_bound_start = sstart;
+                    g_src_bound_end   = sstart + slen;
+                  }
                 }
               }
             }

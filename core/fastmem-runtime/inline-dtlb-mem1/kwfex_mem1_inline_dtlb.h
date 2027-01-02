@@ -186,9 +186,9 @@ static inline int32_t kwfex_mem1_dtlb_preflight_span(
     kwfex_mem1_dtlb_state_v1 *st,
     uint64_t (*mem0_load_u64)(uint64_t off),
     uint64_t va,
-    int32_t len,
+    uint64_t len,
     int is_write) {
-  if (len <= 0) return KWFEX_FM_ST_OK;
+  if (len == 0u) return KWFEX_FM_ST_OK;
   if (!st) return KWFEX_FM_ST_FALLBACK;
   uint64_t tlb_base = is_write ? st->tlb_w_base : st->tlb_r_base;
   uint64_t mem_bytes = st->guest_mem_bytes;
@@ -198,7 +198,7 @@ static inline int32_t kwfex_mem1_dtlb_preflight_span(
     return KWFEX_FM_ST_FALLBACK;
   }
 
-  uint64_t span_last = (uint64_t)(len - 1);
+  uint64_t span_last = len - 1u;
   if (va > UINT64_MAX - span_last) {
     st->stats.misses++;
     return KWFEX_FM_ST_FALLBACK;

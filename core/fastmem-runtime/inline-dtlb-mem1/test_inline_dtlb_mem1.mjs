@@ -469,7 +469,7 @@ let codeFlagTest = {};
   hDt.resetStats();
   iDt.exports.kwfex_mem1_dtlb_reset_stats();
   const directRc = iDt.exports.kwfex_mem1_page_slice_write_span(DST_VA + 8192n, 4096, 8704);
-  const directPfRc = iDt.exports.kwfex_mem1_preflight_write_span(DST_VA, total);
+  const directPfRc = iDt.exports.kwfex_mem1_preflight_write_span(DST_VA, BigInt(total));
   const dsDirect = readDtlbStats(iDt);
   assert.equal(directRc, -6, `direct write_span on CODE_FLAG must return -6, got ${directRc}`);
   assert.equal(directPfRc, -6, `direct preflight_write_span on CODE_FLAG must return -6, got ${directPfRc}`);
@@ -499,12 +499,12 @@ let codeFlagTest = {};
   // Direct write_span & preflight_write_span to COW_RO (INVALID_TAG in W table) -> host returns -5
   assert.equal(iDt.exports.kwfex_mem1_page_slice_write_span(DST_VA + 4096n, 4096, 8704), -5);
   assert.equal(hDt.stats.writeSlices, 1);
-  assert.equal(iDt.exports.kwfex_mem1_preflight_write_span(DST_VA, 8192), -5);
+  assert.equal(iDt.exports.kwfex_mem1_preflight_write_span(DST_VA, 8192n), -5);
   assert.equal(hDt.stats.preflightWrites, 1);
   // Direct write_span & preflight_write_span to UNMAPPED -> host returns -1
   assert.equal(iDt.exports.kwfex_mem1_page_slice_write_span(DST_VA + 65536n, 4096, 8704), -1);
   assert.equal(hDt.stats.writeSlices, 2);
-  assert.equal(iDt.exports.kwfex_mem1_preflight_write_span(DST_VA + 65536n, 4096), -1);
+  assert.equal(iDt.exports.kwfex_mem1_preflight_write_span(DST_VA + 65536n, 4096n), -1);
   assert.equal(hDt.stats.preflightWrites, 2);
   assert.equal(sha256(hDt.readBytes(DST_VA, 8192)), sha256(init));
   pass();
