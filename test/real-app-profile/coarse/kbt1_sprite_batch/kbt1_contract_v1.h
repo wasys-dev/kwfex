@@ -12,7 +12,7 @@
 
 #define KBT1_MAGIC         0x3154424bu /* "KBT1" LE */
 #define KBT1_VERSION       1u
-#define KBT1_MAX_CMDS      256u
+#define KBT1_MAX_CMDS      1024u
 #define KBT1_MAX_DIB_W     2048u
 #define KBT1_MAX_DIB_H     2048u
 #define KBT1_MAX_DIB_BYTES (4u * 1024u * 1024u)
