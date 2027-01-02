@@ -3921,6 +3921,145 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   console.log(`KTX2_CROSS_ASID_STICKY_OK asids=1,2 ops=op18,op19,op21 fused_op19_fmts=5 split_parity=EXACT stale=0 mutated_bytes=0 warm_slices=${asidSlices}r/0w mode=v8_mock_tlb_only`);
 }
 
+/* 31. Atomic split-page op=19 fault safety (5 fmts x 3 offsets x {-5,-6,-1}) + 5-way/6-way victim rotation */
+{
+  const VA_F31 = 0x12800000n;
+  const VA_R31 = VA_REQ;
+  const VA_B31 = VA_REQ_Y;
+  const VA_SP_P1 = 0x12900000n;
+  const VA_SP_P2 = 0x12901000n;
+  const KTX2_GGO_WINE_EXACT = 0x0100;
+  const readH31 = () => new DataView(host.readGuest(VA_R31, 8).buffer).getBigUint64(0, true);
+  const memLen31 = BigInt(host.guestMem.buffer.byteLength);
+  host.allocContig(VA_SP_P1, 8192, 0);
+  const savedP2 = host.pageTable.get(VA_SP_P2 >> 12n);
+  const writeGgo31 = (fh, fmt, dstVa, cap = 512) => {
+    const buf = new ArrayBuffer(112);
+    const dv = new DataView(buf);
+    dv.setUint32(0, 0x39314f47, true);
+    dv.setUint32(4, 1, true);
+    dv.setUint32(8, 24, true);
+    dv.setUint32(12, 65, true); /* 'A' (mono>=72 B, gray>=360 B -> all straddle off >= 4096-17) */
+    dv.setBigUint64(16, fh, true);
+    dv.setBigUint64(24, dstVa, true);
+    dv.setUint32(32, cap, true);
+    dv.setUint32(36, fmt | KTX2_GGO_WINE_EXACT, true);
+    host.writeGuest(VA_R31, new Uint8Array(buf));
+  };
+
+  dtlbPopulateFromPageTable();
+  ex.kwfex_mem1_bind_gen_v2(0n, 0, 11n);
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen31, 11n);
+  assert.equal(ex.ktx2_load_font_mem(VA_F31, fontBytes.length, VA_R31), 0);
+  const fh31 = readH31();
+  const fmts31 = [1, 4, 5, 6, 10]; /* BITMAP, GRAY2, GRAY4, GRAY8, GRAY16 */
+  const offs31 = [4096 - 17, 4096 - 4, 4096 - 1];
+  const sentinelP1 = new Uint8Array(4096).fill(0xaa);
+  let parityChecks = 0, faultChecks = 0, spSlices = 0;
+
+  for (const fmt of fmts31) {
+    // Reference on single contiguous page
+    writeGgo31(fh31, fmt, VA_B31, 4096);
+    assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_R31), 0);
+    const bytes = new DataView(host.readGuest(VA_R31 + 104n, 4).buffer).getUint32(0, true);
+    const refSha = sha256(host.readGuest(VA_B31, bytes));
+
+    for (const off of offs31) {
+      const spVa = VA_SP_P1 + BigInt(off);
+      assert.ok(bytes > (4096 - off), `fmt=${fmt} off=${off} bytes=${bytes} must straddle page boundary`);
+      // 1. Both pages RW -> bit-exact parity + 0 warm slices/pf
+      host.writeGuest(VA_SP_P1, sentinelP1);
+      host.writeGuest(VA_SP_P2, sentinelP1);
+      dtlbPopulateFromPageTable();
+      ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen31, 11n);
+      writeGgo31(fh31, fmt, spVa, 512);
+      host.resetStats();
+      assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_R31), 0);
+      spSlices += host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+      assert.equal(sha256(host.readGuest(spVa, bytes)), refSha, `split-page parity mismatch fmt=${fmt} off=${off}`);
+      parityChecks++;
+
+      // 2. Page 1 RW + Page 2 in {-5 COW_RO, -6 CODE_FLAG, -1 UNMAPPED} -> exact rc + 0 bytes mutated on Page 1
+      for (const [fName, expRc, applyFault, clearFault] of [
+        ["cow_ro", -5, () => host.setPageFlags(VA_SP_P2, 4096, 1), () => host.setPageFlags(VA_SP_P2, 4096, 0)],
+        ["code_flag", -6, () => host.setPageFlags(VA_SP_P2, 4096, 2), () => host.setPageFlags(VA_SP_P2, 4096, 0)],
+        ["unmap", -1, () => host.pageTable.delete(VA_SP_P2 >> 12n), () => host.pageTable.set(VA_SP_P2 >> 12n, savedP2)],
+      ]) {
+        host.writeGuest(VA_SP_P1, sentinelP1);
+        applyFault();
+        dtlbPopulateFromPageTable();
+        ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen31, 11n);
+        writeGgo31(fh31, fmt, spVa, 512);
+        const rc = ex.ktx2_get_glyph_outline_metrics_v1(VA_R31);
+        assert.equal(rc, expRc, `split-page fmt=${fmt} off=${off} ${fName}: expected ${expRc}, got ${rc}`);
+        const p1After = host.readGuest(VA_SP_P1, 4096);
+        for (let i = 0; i < 4096; i++) {
+          assert.equal(p1After[i], 0xaa, `split-page fmt=${fmt} off=${off} ${fName} mutated P1 byte ${i}`);
+        }
+        clearFault();
+        faultChecks++;
+      }
+    }
+  }
+  assert.equal(spSlices, 0, `split-page warm RW expected 0 slices/pf, got ${spSlices}`);
+  console.log(`KTX2_OP19_SPLITPAGE_FAULT_OK fmts=5 offsets=3 parity_checks=${parityChecks} fault_checks=${faultChecks} faults=-5,-6,-1 mutated_p1_bytes=0 warm_slices=${spSlices}r/0w mode=v8_mock_tlb_only`);
+
+  // (b) 5-way (1 direct + 4 victim) and 6-way (LRU eviction) 64 MiB-aliased GuestVA victim rotation
+  const ALIAS_BASE = 0x12a00000n; /* distinct free mod-64 MiB slot 0x02a00000 */
+  const aliases = Array.from({ length: 6 }, (_, i) => ALIAS_BASE + (BigInt(i) * (DTLB_ENTRIES << 12n)));
+  const offPool = [
+    host.pageTable.get(VA_B31 >> 12n).off,
+    host.pageTable.get(VA_SP_P1 >> 12n).off,
+    host.pageTable.get(VA_SP_P2 >> 12n).off,
+    host.pageTable.get(VA_VC_X >> 12n).off,
+    host.pageTable.get(VA_VC_Y >> 12n).off,
+    host.pageTable.get(VA_VC_Z >> 12n).off,
+  ];
+  const setAliasW = (va, off, tagOrFlag = 0n) => {
+    const dv = new DataView(host.guestMem.buffer);
+    const vpn = va >> 12n;
+    const slot = Number(vpn & DTLB_MASK);
+    dv.setBigUint64(Number(TLB_W_BASE) + slot * 16, vpn | tagOrFlag, true);
+    dv.setBigUint64(Number(TLB_W_BASE) + slot * 16 + 8, BigInt.asUintN(64, off - (vpn << 12n)), true);
+  };
+  dtlbPopulateFromPageTable();
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen31, 12n);
+  // 5-way: insert A0..A4 -> A4 direct, A0..A3 in 4 victim slots
+  for (let i = 0; i < 5; i++) {
+    setAliasW(aliases[i], offPool[i]);
+    assert.equal(ex.kwfex_mem1_dtlb_query_span(aliases[i], 4096, 1), 4096);
+  }
+  const vh5a = ex.kwfex_mem1_dtlb_get_victim_hits();
+  for (let i = 0; i < 4; i++) assert.equal(ex.kwfex_mem1_dtlb_query_span(aliases[i], 4096, 1), 4096, `5-way A${i} must hit victim`);
+  assert.equal(ex.kwfex_mem1_dtlb_get_victim_hits(), vh5a + 4, "5-way expected exact +4 victim hits");
+  assert.equal(ex.kwfex_mem1_dtlb_query_span(aliases[4], 4096, 1), 4096, "5-way A4 must hit direct slot");
+  // Selective invalidate_range(A1) evicts only A1 while keeping A0,A2,A3 warm
+  assert.ok(ex.kwfex_mem1_dtlb_invalidate_range(aliases[1], 4096n) >= 1, "invalidate_range(A1) must evict A1");
+  assert.equal(ex.kwfex_mem1_dtlb_query_span(aliases[1], 4096, 1), 0, "A1 must miss after invalidate_range");
+  for (const idx of [0, 2, 3]) assert.equal(ex.kwfex_mem1_dtlb_query_span(aliases[idx], 4096, 1), 4096, `A${idx} must remain warm`);
+  // CODE_FLAG (-6) on direct slot bumps dirty_epoch fail-closed
+  const epPreCode = BigInt.asUintN(32, ex.kwfex_mem1_dtlb_get_asid_info() >> 32n);
+  setAliasW(aliases[4], offPool[4], DTLB_CODE_FLAG);
+  assert.equal(ex.kwfex_mem1_dtlb_query_span(aliases[4], 4096, 1), -6, "CODE_FLAG on aliased slot must return -6");
+  assert.equal(BigInt.asUintN(32, ex.kwfex_mem1_dtlb_get_asid_info() >> 32n), epPreCode + 1n, "CODE_FLAG must bump epoch");
+  // 6-way: insert A0..A5 -> A5 direct, A1..A4 in victim, A0 cleanly LRU-evicted
+  for (let i = 0; i < 6; i++) {
+    setAliasW(aliases[i], offPool[i]);
+    assert.equal(ex.kwfex_mem1_dtlb_query_span(aliases[i], 4096, 1), 4096);
+  }
+  const vh6a = ex.kwfex_mem1_dtlb_get_victim_hits();
+  assert.equal(ex.kwfex_mem1_dtlb_query_span(aliases[0], 4096, 1), 0, "6-way A0 must be LRU-evicted");
+  assert.equal(ex.kwfex_mem1_dtlb_get_victim_hits(), vh6a, "6-way evicted A0 must add 0 victim hits");
+  for (let i = 1; i < 5; i++) assert.equal(ex.kwfex_mem1_dtlb_query_span(aliases[i], 4096, 1), 4096, `6-way A${i} must hit victim`);
+  assert.equal(ex.kwfex_mem1_dtlb_get_victim_hits(), vh6a + 4, "6-way A1..A4 must add +4 victim hits");
+  assert.equal(ex.kwfex_mem1_dtlb_query_span(aliases[5], 4096, 1), 4096, "6-way A5 must hit direct slot");
+
+  dtlbPopulateFromPageTable();
+  assert.equal(ex.ktx2_done_face(fh31), 0);
+  ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 12n);
+  console.log(`KTX2_VICTIM_5WAY_6WAY_OK way5_hits=4 inv_a1=isolated code_flag_bump=1 way6_lru_evict=A0 way6_hits=4 mode=v8_mock_tlb_only`);
+}
+
 const report = {
   pipeline: "KTX2_HARFBUZZ_FREETYPE_MEM1",
   environment: "v8_mock_tlb_only",
