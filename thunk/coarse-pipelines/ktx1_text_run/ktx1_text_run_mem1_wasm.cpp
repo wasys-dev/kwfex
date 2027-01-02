@@ -105,6 +105,7 @@ struct ktx1_face_slot_t {
   uint32_t gen;
   FT_Face  face;
   uint32_t font_size;
+  uint32_t last_pixel_size;
   uint8_t *font_buf;
 };
 
@@ -437,8 +438,12 @@ static int32_t cache_lookup_or_raster(
 
   (*run_misses)++; g_cache_misses_total++;
   const int is_lcd = (mode == KTX1_FLAG_LCD_RGB);
-  FT_Error ferr = FT_Set_Pixel_Sizes(fs->face, 0u, pixel_size);
-  if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+  FT_Error ferr = 0;
+  if (fs->last_pixel_size != pixel_size) {
+    ferr = FT_Set_Pixel_Sizes(fs->face, 0u, pixel_size);
+    if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+    fs->last_pixel_size = pixel_size;
+  }
   ferr = FT_Load_Char(fs->face, static_cast<FT_ULong>(codepoint),
                       is_lcd ? (FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_LCD) : FT_LOAD_NO_BITMAP);
   if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
@@ -852,7 +857,8 @@ extern "C" int32_t ktx1_load_font_mem(uint64_t font_va, uint32_t font_size, uint
   const uint32_t gen = g_next_gen++;
   if (g_next_gen == 0u) g_next_gen = 1u;
   g_faces[slot].used = 1u; g_faces[slot].gen = gen;
-  g_faces[slot].face = face; g_faces[slot].font_size = font_size; g_faces[slot].font_buf = buf;
+  g_faces[slot].face = face; g_faces[slot].font_size = font_size;
+  g_faces[slot].last_pixel_size = 0u; g_faces[slot].font_buf = buf;
 
   const uint64_t handle = (static_cast<uint64_t>(gen) << 32u) | static_cast<uint64_t>(slot + 1u);
   return g_write_all(out_handle_va, &handle, 8u);
