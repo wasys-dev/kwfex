@@ -13,7 +13,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,24 +8041,385 @@
+@@ -8036,24 +8041,399 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -79,6 +79,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +static uint64_t kwfex_vt_post_accept_err = 0;
 +static __thread int kwfex_vt_busy = 0;
 +static __thread int kwfex_ab_has_pending = 0;
++static __thread uint64_t kwfex_ab_pending_dst = 0;
 +
 +void kwfex_autobatch_flush_all(void);
 +void kwfex_autobatch_flush_all(void)
@@ -87,12 +88,23 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    {
 +        kwfex_ab_flush_fn_t fn = kwfex_ab_flush_fn;
 +        kwfex_ab_has_pending = 0;
++        kwfex_ab_pending_dst = 0;
 +        if (fn)
 +        {
 +            kwfex_vt_busy = 1;
 +            fn();
 +            kwfex_vt_busy = 0;
 +        }
++    }
++}
++
++void kwfex_autobatch_flush_if_dst(uint64_t surface_bits_va);
++void kwfex_autobatch_flush_if_dst(uint64_t surface_bits_va)
++{
++    if (__builtin_expect(kwfex_ab_has_pending, 0) && !kwfex_vt_busy &&
++        surface_bits_va != 0 && surface_bits_va == kwfex_ab_pending_dst)
++    {
++        kwfex_autobatch_flush_all();
 +    }
 +}
 +
@@ -208,10 +220,12 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    if (rc == 0)
 +    {
 +        kwfex_ab_has_pending = 1;
++        kwfex_ab_pending_dst = req->dst.bits_va;
 +        __atomic_add_fetch(&kwfex_vt_accepted_calls, 1, __ATOMIC_RELAXED);
 +        return 1;
 +    }
 +    kwfex_ab_has_pending = 0;
++    kwfex_ab_pending_dst = 0;
 +    __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
 +    return 0;
 +}
@@ -354,7 +368,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +}
 +static DWORD kwfex_ab_get_pixel_32(const dib_info *dib, int x, int y)
 +{
-+    kwfex_autobatch_flush_all();
++    kwfex_autobatch_flush_if_dst((uint64_t)(uintptr_t)dib->bits.ptr);
 +    return get_pixel_32(dib, x, y);
 +}
 +static void kwfex_ab_convert_to_8888(dib_info *dst, const dib_info *src, const RECT *src_rect, BOOL dither)
@@ -416,19 +430,39 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 diff --git a/dlls/win32u/gdiobj.c b/dlls/win32u/gdiobj.c
 --- a/dlls/win32u/gdiobj.c
 +++ b/dlls/win32u/gdiobj.c
-@@ -857,9 +857,11 @@
+@@ -857,8 +857,10 @@
  BOOL WINAPI NtGdiDeleteObjectApp( HGDIOBJ obj )
  {
 +    extern void kwfex_autobatch_flush_all(void);
      GDI_HANDLE_ENTRY *entry;
      const struct gdi_obj_funcs *funcs = NULL;
      struct gdi_obj_header *header;
++    int is_bitmap = 0;
  
-+    kwfex_autobatch_flush_all();
      pthread_mutex_lock( &gdi_lock );
      if (!(entry = handle_entry( obj )))
+@@ -876,6 +878,7 @@
+     }
+ 
+     obj = entry_to_handle( entry );  /* make it a full handle */
++    is_bitmap = ((entry->ExtType << NTGDI_HANDLE_TYPE_SHIFT) == NTGDI_OBJ_BITMAP);
+ 
+     if (header->selcount)
      {
-@@ -1005,8 +1007,10 @@
+@@ -887,7 +890,11 @@
+     pthread_mutex_unlock( &gdi_lock );
+ 
+     TRACE("%p\n", obj );
+ 
+-    if (funcs && funcs->pDeleteObject) return funcs->pDeleteObject( obj );
++    if (funcs && funcs->pDeleteObject)
++    {
++        if (is_bitmap) kwfex_autobatch_flush_all();
++        return funcs->pDeleteObject( obj );
++    }
+     return TRUE;
+ }
+@@ -1005,8 +1012,10 @@
  /***********************************************************************
   *           NtGdiFlush    (win32u.@)
   */
@@ -446,40 +480,12 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
  DWORD dibdrv_GetImage( PHYSDEV dev, BITMAPINFO *info, struct gdi_image_bits *bits,
                         struct bitblt_coords *src )
  {
-+    extern void kwfex_autobatch_flush_all(void);
++    extern void kwfex_autobatch_flush_if_dst(uint64_t surface_bits_va);
      dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
  
      TRACE( "%p %p\n", dev, info );
  
-+    kwfex_autobatch_flush_all();
++    kwfex_autobatch_flush_if_dst((uint64_t)(uintptr_t)pdev->dib.bits.ptr);
      return get_image_dib_info( &pdev->dib, info, bits, src );
  }
  
-@@ -992,6 +994,7 @@
-                        const struct gdi_image_bits *bits, struct bitblt_coords *src,
-                        struct bitblt_coords *dst, DWORD rop )
- {
-+    extern void kwfex_autobatch_flush_all(void);
-     DC *dc = get_physdev_dc( dev );
-     struct clipped_rects clipped_rects;
-     DWORD ret = ERROR_SUCCESS;
-@@ -1000,5 +1003,6 @@
-     dibdrv_physdev *pdev = get_dibdrv_pdev( dev );
-     BOOL stretch = (src->width != dst->width) || (src->height != dst->height);
- 
-     TRACE( "%p %p\n", dev, info );
-+    kwfex_autobatch_flush_all();
- 
-@@ -1054,10 +1058,12 @@
- DWORD dibdrv_BlendImage( PHYSDEV dev, BITMAPINFO *info, const struct gdi_image_bits *bits,
-                          struct bitblt_coords *src, struct bitblt_coords *dst, BLENDFUNCTION blend )
- {
-+    extern void kwfex_autobatch_flush_all(void);
-     dibdrv_physdev *pdev = get_dibdrv_pdev( dev );
-     dib_info src_dib;
-     DWORD *masks = (DWORD *)info->bmiColors;
- 
-     TRACE( "%p %p\n", dev, info );
-+    kwfex_autobatch_flush_all();
- 
-     if (info->bmiHeader.biPlanes != 1) goto update_format;

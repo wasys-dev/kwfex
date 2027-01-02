@@ -272,6 +272,12 @@ int kwfex_wine_autobatch_flush_v1(void) {
     return ab_flush_internal(1);
 }
 
+int kwfex_wine_autobatch_flush_if_dst_v1(uint64_t surface_bits_va) {
+    if (g_ab.count == 0u || surface_bits_va == 0ULL) return 0;
+    if (g_ab.dst_dib_va != surface_bits_va) return 0;
+    return ab_flush_internal(1);
+}
+
 int kwfex_wine_autobatch_pending_v1(void) {
     return g_ab.count != 0u ? 1 : 0;
 }

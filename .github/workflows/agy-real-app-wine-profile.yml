@@ -197,7 +197,7 @@ jobs:
         id: vt-cache
         with:
           path: out/win32u-vtable-m1
-          key: agy-real-app-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-ab1-u2404
+          key: agy-real-app-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-ab2-u2404
 
       - name: Compile M1 vtable win32u.so overlay (with FreeType+Fontconfig parity) if cache miss
         if: steps.vt-cache.outputs.cache-hit != 'true'
