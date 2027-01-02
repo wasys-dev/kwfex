@@ -159,3 +159,15 @@ jobs:
             --oracle-layout out/ktx2_oracle_layout.bin \
             --oracle-meta out/ktx2_oracle_meta.json \
             --report out/ktx2_mem1_report.json | tee out/ktx2_mem1_summary.txt
+
+      - name: Upload KTX2-MEM1 wasm64, live probe & JSON report
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-ktx2-mem1-${{ github.sha }}
+          path: |
+            out/ktx2_harfbuzz_ft_mem1_w64.wasm
+            out/ktx2_live_probe
+            out/ktx2_mem1_report.json
+            out/ktx2_mem1_summary.txt
+            out/ktx2_oracle_meta.json
+          if-no-files-found: error

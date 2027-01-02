@@ -147,7 +147,6 @@ static uint32_t g_cache_misses_total = 0u;
 static uint8_t             g_text_buf[KTX2_MAX_TEXT_BYTES];
 static ktx2_shaped_glyph_t g_shaped[KTX2_MAX_GLYPHS];
 static ktx2_glyph_desc_t   g_descs[KTX2_MAX_GLYPHS];
-static uint8_t             g_row_buf[KTX2_MAX_DIB_W * 4u] __attribute__((aligned(16)));
 static uint8_t             g_fallback_bmp[64u * 1024u];
 
 struct ktx2_resolved_glyph_t {
@@ -566,32 +565,72 @@ static int32_t blend_glyph_into_mem1(
         }
       }
     } else {
-      /* Fragmented 4 KiB PFN split-row fallback via private g_row_buf. */
-      int32_t rc = g_read_all(rva, g_row_buf, span_bytes);
-      if (rc != 0) return rc;
-      uint32_t *dw = reinterpret_cast<uint32_t *>(g_row_buf);
-      for (int32_t dx = x_lo; dx < x_hi; ++dx) {
-        const uint32_t sc = static_cast<uint32_t>(dx - gx0);
-        const uint32_t di = static_cast<uint32_t>(dx - x_lo);
-        if (is_lcd) {
-          const uint32_t ar = ktx2_div255_round(static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a);
-          const uint32_t ag = ktx2_div255_round(static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a);
-          const uint32_t ab = ktx2_div255_round(static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a);
-          const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
-          if (amax == 0u) continue;
-          dw[di] = ktx2_blend_px_lcd_u32(dw[di], dst_fmt, fg_r, fg_g, fg_b, ar, ag, ab, amax);
-          pixels_hit++;
-        } else {
-          const uint8_t cov = srow[sc];
-          if (cov == 0u) continue;
-          const uint32_t eff_a = ktx2_div255_round(static_cast<uint32_t>(cov) * fg_a);
-          if (eff_a == 0u) continue;
-          dw[di] = ktx2_blend_px_gray_u32(dw[di], dst_fmt, fg_r, fg_g, fg_b, eff_a);
-          pixels_hit++;
+      /* Fragmented 4 KiB PFN split-row path: walk per-page slices through the
+       * 1024-slot VPN cache directly in mem0 (0 bounce copies, 1.00x slice ratio!). */
+      uint32_t pos_px = 0u;
+      while (pos_px < span_w) {
+        const uint64_t cva = rva + static_cast<uint64_t>(pos_px) * 4u;
+        const uint32_t page_rem = static_cast<uint32_t>(4096ull - (cva & 4095ull));
+        const uint32_t avail_px = page_rem / 4u;
+        if (avail_px == 0u) {
+          /* Single unaligned pixel straddling a 4 KiB boundary. */
+          uint32_t dpx = 0u;
+          int32_t rc = g_read_all(cva, &dpx, 4u);
+          if (rc != 0) return rc;
+          const uint32_t sc = static_cast<uint32_t>((x_lo + static_cast<int32_t>(pos_px)) - gx0);
+          if (is_lcd) {
+            const uint32_t ar = ktx2_div255_round(static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a);
+            const uint32_t ag = ktx2_div255_round(static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a);
+            const uint32_t ab = ktx2_div255_round(static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a);
+            const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
+            if (amax != 0u) {
+              dpx = ktx2_blend_px_lcd_u32(dpx, dst_fmt, fg_r, fg_g, fg_b, ar, ag, ab, amax);
+              rc = g_write_all(cva, &dpx, 4u);
+              if (rc != 0) return rc;
+              pixels_hit++;
+            }
+          } else {
+            const uint8_t cov = srow[sc];
+            if (cov != 0u) {
+              const uint32_t eff_a = ktx2_div255_round(static_cast<uint32_t>(cov) * fg_a);
+              if (eff_a != 0u) {
+                dpx = ktx2_blend_px_gray_u32(dpx, dst_fmt, fg_r, fg_g, fg_b, eff_a);
+                rc = g_write_all(cva, &dpx, 4u);
+                if (rc != 0) return rc;
+                pixels_hit++;
+              }
+            }
+          }
+          pos_px++;
+          continue;
         }
+        const uint32_t rem_px = span_w - pos_px;
+        const uint32_t take_px = rem_px < avail_px ? rem_px : avail_px;
+        uint64_t coff = 0u;
+        const int32_t crc = dst_span_slice(cva, take_px * 4u, dib_end, &coff);
+        if (crc != 0) return crc;
+        for (uint32_t k = 0u; k < take_px; ++k) {
+          const uint32_t sc = static_cast<uint32_t>((x_lo + static_cast<int32_t>(pos_px + k)) - gx0);
+          const uint64_t poff = coff + static_cast<uint64_t>(k) * 4u;
+          if (is_lcd) {
+            const uint32_t ar = ktx2_div255_round(static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a);
+            const uint32_t ag = ktx2_div255_round(static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a);
+            const uint32_t ab = ktx2_div255_round(static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a);
+            const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
+            if (amax == 0u) continue;
+            m1_store_u32(poff, ktx2_blend_px_lcd_u32(m1_load_u32(poff), dst_fmt, fg_r, fg_g, fg_b, ar, ag, ab, amax));
+            pixels_hit++;
+          } else {
+            const uint8_t cov = srow[sc];
+            if (cov == 0u) continue;
+            const uint32_t eff_a = ktx2_div255_round(static_cast<uint32_t>(cov) * fg_a);
+            if (eff_a == 0u) continue;
+            m1_store_u32(poff, ktx2_blend_px_gray_u32(m1_load_u32(poff), dst_fmt, fg_r, fg_g, fg_b, eff_a));
+            pixels_hit++;
+          }
+        }
+        pos_px += take_px;
       }
-      rc = g_write_all(rva, g_row_buf, span_bytes);
-      if (rc != 0) return rc;
     }
   }
   *out_pixels_hit += pixels_hit;
