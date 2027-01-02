@@ -92,6 +92,10 @@ jobs:
             -o out/real-app-pe/asset_pack_app.exe \
             test/real-app-profile/pe/asset_pack_app.c \
             "$RUNNER_TEMP/zlib-out/libz.a" -lmsimg32 -lgdi32 -luser32
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
+            -o out/real-app-pe/ddb_dibsection_probe.exe \
+            test/real-app-profile/pe/ddb_dibsection_probe.c \
+            -lgdi32 -luser32
           gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
             -I test/real-app-profile/thunk -I test/real-app-profile/coarse/abi10 -I test/real-app-profile/coarse/kbt1_sprite_batch \
             -o out/real-app-pe/libkwfex_wine_vtable_c2_provider.so \
@@ -128,8 +132,8 @@ jobs:
     timeout-minutes: 58
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53263204637'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-de1af6da8b52b02e14e38ee42cf9cfdd0724596d
+      COARSE_RUN_ID: '53267211713'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-84c3ea01bdba12a2e3c02ebc070c090125ca0af1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -190,8 +194,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53265030354'
-          name: kwfex-llvm-auto-mem1-simd-257485ff3ad223a90aeae780da53f9a25052e82f
+          run-id: '53267138632'
+          name: kwfex-llvm-auto-mem1-simd-2ca30885be300a089023e6f1fa5bb84e3dc23eaa
           path: inputs/llvm-mem1
 
       - name: Compute M1 vtable win32u.so cache key
@@ -347,6 +351,7 @@ jobs:
             --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
             --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
             --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --ddb-probe "$PWD/inputs/pe/ddb_dibsection_probe.exe" \
             --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --kbt1-wasm "$PWD/$KBT1_WASM" \

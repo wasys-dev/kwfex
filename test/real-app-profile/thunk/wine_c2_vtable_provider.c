@@ -33,7 +33,7 @@
 #define KWFEX_R2_COPYPEN          13
 #define KWFEX_AC_SRC_OVER         0U
 #define KWFEX_AC_SRC_ALPHA        1U
-#define KWFEX_AUTOBATCH_CAP       64U
+#define KWFEX_AUTOBATCH_CAP       256U
 
 struct c2_call_envelope_v {
     uint32_t magic;

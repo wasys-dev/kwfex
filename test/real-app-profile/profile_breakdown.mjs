@@ -503,6 +503,19 @@ if (kad1CowProbe) {
   }
 }
 
+const ddbProbeRes = autobatchArm ? readJsonIfExists(join(outDir, `${autobatchArm}-ddb-probe.json`)) : null;
+if (ddbProbeRes) {
+  report.ddb_dibsection_probe = ddbProbeRes;
+  console.log(
+    `\nDDB_DIBSECTION_PROBE ok=${ddbProbeRes.ok} ddb_mode_skipped=${ddbProbeRes.ddb?.counters?.dibsection_skipped ?? "?"} ` +
+    `ddb_mode_queued=${ddbProbeRes.ddb?.counters?.queued ?? "?"} dib_mode_skipped=${ddbProbeRes.dibsection?.counters?.dibsection_skipped ?? "?"} ` +
+    `dib_mode_queued=${ddbProbeRes.dibsection?.counters?.queued ?? "?"}`,
+  );
+  if (!ddbProbeRes.ok) {
+    parityFailures.push(`ddb_dibsection_probe failed: ${JSON.stringify(ddbProbeRes)}`);
+  }
+}
+
 const ktx1Probe = coarseArm ? readJsonIfExists(join(outDir, `${coarseArm}-ktx1-probe.json`)) : null;
 if (ktx1Probe) {
   report.ktx1_live_probe = ktx1Probe;

@@ -47,6 +47,10 @@ if (report.ktx1_live_probe) {
   const kp = report.ktx1_live_probe;
   lines.push(`- **Live Linux \`KTX1/KTB1\` (FreeType 2.13.3) Probe:** \`ok=${kp.ok}\` | \`gray=${kp.gray_glyphs}\` (\`warm=${kp.gray_warm_hits}\`) | \`lcd=${kp.lcd_glyphs}\` | \`ktb1_runs=${kp.ktb1_runs}\` | \`parent_untouched=${kp.parent_untouched}\` | \`minflt_delta=${kp.minflt_delta}\` | \`ro_mode=${kp.ro_mode}\` | \`ro_mutated_bytes=${kp.ro_mutated_bytes}\``);
 }
+if (report.ddb_dibsection_probe) {
+  const dp = report.ddb_dibsection_probe;
+  lines.push(`- **Live Wine 11.0 \`ddb\` vs \`dibsection\` Gating Probe:** \`ok=${dp.ok}\` | \`ddb\` (\`skipped=${dp.ddb?.counters?.dibsection_skipped ?? "?"}\`, \`queued=${dp.ddb?.counters?.queued ?? "?"}\`) | \`dibsection\` (\`skipped=${dp.dibsection?.counters?.dibsection_skipped ?? "?"}\`, \`queued=${dp.dibsection?.counters?.queued ?? "?"}\`)`);
+}
 lines.push("");
 lines.push("### End-to-End Whole-App Summary");
 lines.push("");

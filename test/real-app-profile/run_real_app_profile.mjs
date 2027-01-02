@@ -28,6 +28,7 @@ const gamePe = resolve(opt("--game-pe"));
 const assetPe = opt("--asset-pe") ? resolve(opt("--asset-pe")) : null;
 const kbt1CowProbe = opt("--kbt1-cow-probe") ? resolve(opt("--kbt1-cow-probe")) : null;
 const kad1CowProbe = opt("--kad1-cow-probe") ? resolve(opt("--kad1-cow-probe")) : null;
+const ddbProbe = opt("--ddb-probe") ? resolve(opt("--ddb-probe")) : null;
 const ktx1LiveProbe = opt("--ktx1-live-probe") ? resolve(opt("--ktx1-live-probe")) : null;
 const probeFont = opt("--probe-font") ? resolve(opt("--probe-font")) : null;
 const trials = Math.max(1, Number(opt("--trials", "1")) | 0);
@@ -120,6 +121,7 @@ cpAsset(gamePe, "game2d_loop_app.exe");
 if (assetPe) cpAsset(assetPe, "asset_pack_app.exe");
 if (kbt1CowProbe) cpAsset(kbt1CowProbe, "kbt1_mem1_cow_probe");
 if (kad1CowProbe) cpAsset(kad1CowProbe, "kad1_mem1_cow_probe");
+if (ddbProbe) cpAsset(ddbProbe, "ddb_dibsection_probe.exe");
 if (ktx1LiveProbe) cpAsset(ktx1LiveProbe, "ktx1_live_probe");
 if (probeFont) cpAsset(probeFont, "probe_font.ttf");
 if (overlayWin32u) cpAsset(overlayWin32u, "win32u_overlay.so");
@@ -370,6 +372,63 @@ try {
       throw new Error(`kad1_mem1_cow_probe failed (${arm}): code=${dr.code} ${JSON.stringify(dpayload)}`);
     }
     console.log(`KAD1_MEM1_COW_PROBE_PASS arm=${arm} kad1_rc=${dpayload.kad1_rc} kaz1_rc=${dpayload.kaz1_rc} minflt_delta=${dpayload.minflt_delta} ro=${dpayload.kad1_ro_mode}/${dpayload.kaz1_ro_mode}`);
+  }
+
+  if (ddbProbe) {
+    const parseAbCounters = (errStr) => {
+      const m = errStr.match(/Z2_AUTOBATCH_GUEST_COUNTERS ([^\r\n]+)/);
+      if (!m) return null;
+      const obj = {};
+      for (const tok of m[1].trim().split(/\s+/)) {
+        const eq = tok.indexOf("=");
+        if (eq > 0) {
+          const v = Number(tok.slice(eq + 1));
+          obj[tok.slice(0, eq)] = Number.isFinite(v) ? v : tok.slice(eq + 1);
+        }
+      }
+      return obj;
+    };
+    const runMode = async (mode) => {
+      const r = await runCmd([
+        "set -euo pipefail",
+        "export PATH=/opt/wine/wow64/bin:$PATH",
+        "export WINEARCH=win64",
+        "export WINEPREFIX=/tmp/z2-wineprefix",
+        "export WINEDEBUG=-all",
+        "export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d",
+        "export KWFEX_WINE_DIB_VTABLE_THUNK=1",
+        "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/real-app/provider.so",
+        `export KWFEX_WINE_AUTOBATCH=${mode}`,
+        "wine /mnt/app/ddb_dibsection_probe.exe",
+      ].join("\n"), { user: "user", timeout: 90 });
+      writeFileSync(join(outDir, `${arm}-ddb-probe-${mode}-stdout.txt`), r.out);
+      writeFileSync(join(outDir, `${arm}-ddb-probe-${mode}-stderr.txt`), r.err);
+      const line = r.out.split(/\r?\n/).find((l) => l.startsWith("DDB_DIBSECTION_PROBE_RESULT "));
+      if (r.code !== 0 || !line) {
+        throw new Error(`ddb_dibsection_probe (${mode}) failed: code=${r.code}\n${r.out}\n${r.err}`);
+      }
+      const res = JSON.parse(line.slice("DDB_DIBSECTION_PROBE_RESULT ".length));
+      const counters = parseAbCounters(r.err);
+      globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_ddb_probe_${mode}`, join(outDir, `${arm}-ddb-probe-${mode}-stats.json`));
+      return { res, counters };
+    };
+    const ddbRun = await runMode("ddb");
+    const dibRun = await runMode("dibsection");
+    const ok = Boolean(
+      ddbRun.res.ok &&
+      dibRun.res.ok &&
+      (ddbRun.counters?.dibsection_skipped ?? 0) >= 1 &&
+      (ddbRun.counters?.errors ?? 0) === 0 &&
+      (dibRun.counters?.dibsection_skipped ?? -1) === 0 &&
+      (dibRun.counters?.queued ?? 0) >= 2 &&
+      (dibRun.counters?.errors ?? 0) === 0,
+    );
+    const report = { ok, ddb: ddbRun, dibsection: dibRun };
+    writeFileSync(join(outDir, `${arm}-ddb-probe.json`), `${JSON.stringify(report, null, 2)}\n`);
+    if (!ok) {
+      throw new Error(`ddb_dibsection_probe gating failed (${arm}): ${JSON.stringify(report)}`);
+    }
+    console.log(`DDB_DIBSECTION_PROBE_PASS arm=${arm} ddb_skipped=${ddbRun.counters?.dibsection_skipped} ddb_queued=${ddbRun.counters?.queued} dib_skipped=${dibRun.counters?.dibsection_skipped} dib_queued=${dibRun.counters?.queued}`);
   }
 
   if (ktx1LiveProbe) {
