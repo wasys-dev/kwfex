@@ -4838,6 +4838,86 @@ if (kbtMem1WasmPath) {
     ok(midRc === -1 &&
        sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === midBeforeSha,
       "KBT1_MEM1 mid-span partial munmap atomic -1 zero mutation");
+    /* Case 6 (Stage BF): DTLB table-end wraparound (indices 16380..16383 -> 0..3)
+     * — verifies warm 0r/0w/0pf, idx=0 unmapped guard (-1, 0 mut), and idx=0 CODE_FLAG (-6, 0 mut). */
+    const WRAP_VA = 0x80_03ff_c000n; /* vpn & 0x3fff === 16380 */
+    const WRAP_W = 16, WRAP_H = 512, WRAP_BYTES = WRAP_W * WRAP_H * 4; /* 32 KiB = 8 pages */
+    const wrapSavedPages = new Uint8Array(scatHost.readBytes(SCAT_DST, WRAP_BYTES));
+    const wrapSavedR = [], wrapSavedW = [];
+    const tlbDvW = new DataView(scatMem.buffer);
+    for (let i = 0; i < 8; i++) {
+      const slot = Number(((WRAP_VA >> 12n) + BigInt(i)) & DTLB_MASK);
+      const rOff = Number(tlbRBase) + slot * 16;
+      const wOff = Number(tlbWBase) + slot * 16;
+      wrapSavedR.push([slot, tlbDvW.getBigUint64(rOff, true), tlbDvW.getBigUint64(rOff + 8, true)]);
+      wrapSavedW.push([slot, tlbDvW.getBigUint64(wOff, true), tlbDvW.getBigUint64(wOff + 8, true)]);
+      const pVa = WRAP_VA + BigInt(i) * 4096n;
+      const pOff = scatHost.pages.get(SCAT_DST + BigInt(i) * 4096n);
+      scatHost.pages.set(pVa, pOff);
+      writeDtlbEntry(tlbRBase, pVa, pVa >> 12n, pOff);
+      writeDtlbEntry(tlbWBase, pVa, pVa >> 12n, pOff);
+    }
+    const wrapReq = Buffer.alloc(80);
+    wrapReq.writeUInt32LE(0x3154424b, 0);
+    wrapReq.writeUInt32LE(1, 4);
+    wrapReq.writeUInt32LE(1, 8);
+    wrapReq.writeUInt32LE(0, 12); /* BGRA */
+    wrapReq.writeBigUInt64LE(SCAT_CMDS, 16);
+    wrapReq.writeBigUInt64LE(WRAP_VA, 24);
+    wrapReq.writeUInt32LE(WRAP_W, 32);
+    wrapReq.writeUInt32LE(WRAP_H, 36);
+    wrapReq.writeUInt32LE(WRAP_W * 4, 40);
+    wrapReq.writeInt32LE(0, 48); wrapReq.writeInt32LE(0, 52);
+    wrapReq.writeInt32LE(WRAP_W, 56); wrapReq.writeInt32LE(WRAP_H, 60);
+    const wrapCmd = Buffer.alloc(64);
+    wrapCmd.writeUInt32LE(1, 0);
+    wrapCmd.writeInt32LE(0, 8); wrapCmd.writeInt32LE(0, 12);
+    wrapCmd.writeUInt32LE(WRAP_W, 16); wrapCmd.writeUInt32LE(WRAP_H, 20);
+    wrapCmd.writeUInt32LE(0xff112233, 24);
+    scatHost.writeBytes(SCAT_CMDS, wrapCmd);
+    scatHost.writeBytes(SCAT_REQ, wrapReq);
+    const wrapZero = Buffer.alloc(WRAP_BYTES, 0x55);
+    scatHost.writeBytes(WRAP_VA, wrapZero);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "KBT1_MEM1 DTLB table-wrap 16380..16383->0..3 warm 0r/0w/0pf ok");
+    const wrapOut = Buffer.from(scatHost.readBytes(WRAP_VA, WRAP_BYTES));
+    ok(wrapOut.readUInt32LE(0) === 0xff112233 && wrapOut.readUInt32LE(16384) === 0xff112233 &&
+       wrapOut.readUInt32LE(WRAP_BYTES - 4) === 0xff112233,
+      "KBT1_MEM1 DTLB table-wrap pixel parity exact across idx 16380 & idx 0 & idx 3");
+    /* idx 0 unmapped -> -1, 0 bytes mutated on idx 16380..16383 */
+    const wrapP4Va = WRAP_VA + 16384n; /* slot 0 */
+    const wrapP4Off = scatHost.pages.get(wrapP4Va);
+    scatHost.writeBytes(WRAP_VA, wrapZero);
+    writeDtlbEntry(tlbRBase, wrapP4Va, DTLB_INVALID, 0n);
+    writeDtlbEntry(tlbWBase, wrapP4Va, DTLB_INVALID, 0n);
+    scatHost.pages.delete(wrapP4Va);
+    const wrapUnmapRc = scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+    scatHost.pages.set(wrapP4Va, wrapP4Off);
+    ok(wrapUnmapRc === -1 && Buffer.from(scatHost.readBytes(WRAP_VA, WRAP_BYTES)).equals(wrapZero),
+      "KBT1_MEM1 DTLB table-wrap idx=0 unmapped atomic -1 zero mutation");
+    /* idx 0 CODE_FLAG -> -6, 0 bytes mutated */
+    writeDtlbEntry(tlbRBase, wrapP4Va, wrapP4Va >> 12n, wrapP4Off);
+    writeDtlbEntry(tlbWBase, wrapP4Va, (wrapP4Va >> 12n) | DTLB_CODE_FLAG, wrapP4Off);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -6 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       Buffer.from(scatHost.readBytes(WRAP_VA, WRAP_BYTES)).equals(wrapZero),
+      "KBT1_MEM1 DTLB table-wrap idx=0 CODE_FLAG -6 fail-closed zero mutation");
+    /* Restore saved DTLB slots & SCAT_DST pages */
+    for (let i = 0; i < 8; i++) {
+      scatHost.pages.delete(WRAP_VA + BigInt(i) * 4096n);
+      const [slot, rt, ra] = wrapSavedR[i];
+      const [, wt, wa] = wrapSavedW[i];
+      tlbDvW.setBigUint64(Number(tlbRBase) + slot * 16, rt, true);
+      tlbDvW.setBigUint64(Number(tlbRBase) + slot * 16 + 8, ra, true);
+      tlbDvW.setBigUint64(Number(tlbWBase) + slot * 16, wt, true);
+      tlbDvW.setBigUint64(Number(tlbWBase) + slot * 16 + 8, wa, true);
+    }
+    scatHost.writeBytes(SCAT_DST, wrapSavedPages);
+    console.log("PASS [KBT1_MEM1_DTLB_TABLE_WRAP_OK] slots=16380..16383->0..3 warm=0r/0w/0pf idx0_unmap=-1 idx0_code_flag=-6 mutated_bytes=0 mode=v8_mock_tlb_only liveLinuxIntegration=false");
     scatHost.writeBytes(midSpanPage, savedSpanPage);
     writeDtlbEntry(tlbRBase, midSpanPage, midSpanVpn, midSpanOff);
     writeDtlbEntry(tlbWBase, midSpanPage, midSpanVpn, midSpanOff);
