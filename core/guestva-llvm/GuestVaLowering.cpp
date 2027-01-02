@@ -4489,6 +4489,619 @@ void buildConditionalNestedPageSliceLoop(Function &F,
   }
 }
 
+struct WrapAuxStream {
+  PHINode *Phi = nullptr;
+  Value *ResetBase = nullptr;
+  GetElementPtrInst *StepGEP = nullptr;
+  SelectInst *WrapSelect = nullptr;
+  Type *ElementType = nullptr;
+  unsigned ElementBytes = 0;
+  SmallPtrSet<LoadInst *, 4> Loads;
+};
+
+struct WrapSrcPatternLoop {
+  Loop *L = nullptr;
+  BasicBlock *Header = nullptr;
+  BasicBlock *Preheader = nullptr;
+  BasicBlock *Exit = nullptr;
+  SmallVector<PHINode *, 8> Phis;
+  PHINode *Counter = nullptr;
+  Value *CounterBack = nullptr;
+  Value *Bound = nullptr;
+  bool CountsDown = false;
+  bool SignedBound = false;
+  PHINode *OxPhi = nullptr;
+  SelectInst *OxWrapSelect = nullptr;
+  Value *BrushWidth = nullptr;
+  bool ReadsDst = false;
+  NestedPageSliceLoop::GuestStream Dst;
+  SmallPtrSet<LoadInst *, 4> DstLoads;
+  SmallPtrSet<StoreInst *, 4> DstStores;
+  SmallVector<WrapAuxStream, 2> Aux;
+};
+
+static bool sameWrapCmp(ICmpInst *A, ICmpInst *B, bool &Inverted) {
+  if (!A || !B) return false;
+  if (A == B) {
+    Inverted = false;
+    return true;
+  }
+  auto SameOps = (A->getOperand(0) == B->getOperand(0) &&
+                  A->getOperand(1) == B->getOperand(1)) ||
+                 (A->getOperand(0) == B->getOperand(1) &&
+                  A->getOperand(1) == B->getOperand(0));
+  if (!SameOps) return false;
+  if (A->getPredicate() == B->getPredicate()) {
+    Inverted = false;
+    return true;
+  }
+  if (A->getInversePredicate() == B->getPredicate()) {
+    Inverted = true;
+    return true;
+  }
+  return false;
+}
+
+static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
+                                    WrapSrcPatternLoop &Out,
+                                    std::string &Reason) {
+  Out = WrapSrcPatternLoop{};
+  if (!L.isInnermost() || L.getBlocks().size() != 1) {
+    Reason = "wrap_not_single_block";
+    return false;
+  }
+  BasicBlock *Header = L.getHeader();
+  BasicBlock *Preheader = L.getLoopPreheader();
+  BasicBlock *Exit = L.getExitBlock();
+  if (!Header || !Preheader || !Exit || L.getLoopLatch() != Header) {
+    Reason = "wrap_missing_canonical_blocks";
+    return false;
+  }
+  if (!Exit->phis().empty()) {
+    Reason = "wrap_exit_has_phis";
+    return false;
+  }
+  auto *PreBr = dyn_cast<BranchInst>(Preheader->getTerminator());
+  auto *Br = dyn_cast<BranchInst>(Header->getTerminator());
+  if (!PreBr || !PreBr->isUnconditional() || PreBr->getSuccessor(0) != Header ||
+      !Br || !Br->isConditional()) {
+    Reason = "wrap_bad_branches";
+    return false;
+  }
+  bool ExitOnTrue = false;
+  if (Br->getSuccessor(0) == Exit && Br->getSuccessor(1) == Header) ExitOnTrue = true;
+  else if (Br->getSuccessor(1) == Exit && Br->getSuccessor(0) == Header) ExitOnTrue = false;
+  else {
+    Reason = "wrap_bad_exit_edge";
+    return false;
+  }
+  auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
+  if (!Cmp) {
+    Reason = "wrap_latch_not_icmp";
+    return false;
+  }
+
+  SmallVector<PHINode *, 4> IntNonCounter;
+  SmallVector<PHINode *, 4> PtrPhis;
+  for (PHINode &Phi : Header->phis()) {
+    int PreIdx = Phi.getBasicBlockIndex(Preheader);
+    int BackIdx = Phi.getBasicBlockIndex(Header);
+    if (PreIdx < 0 || BackIdx < 0 || Phi.getNumIncomingValues() != 2) {
+      Reason = "wrap_phi_noncanonical";
+      return false;
+    }
+    Value *Init = Phi.getIncomingValue(PreIdx);
+    Value *Back = Phi.getIncomingValue(BackIdx);
+    if (!L.isLoopInvariant(Init)) {
+      Reason = "wrap_phi_init_not_invariant";
+      return false;
+    }
+    Out.Phis.push_back(&Phi);
+    if (Phi.getType()->isPointerTy()) {
+      if (pointerAS(&Phi) != 1 || pointerAS(Init) != 1) {
+        Reason = "wrap_ptr_phi_not_as1";
+        return false;
+      }
+      PtrPhis.push_back(&Phi);
+    } else if (Phi.getType()->isIntegerTy(32) || Phi.getType()->isIntegerTy(64)) {
+      bool MatchedCnt = false;
+      if (auto *Upd = dyn_cast<BinaryOperator>(Back)) {
+        if (auto *Zero = dyn_cast<ConstantInt>(Init);
+            Zero && Zero->isZero() && Upd->getOpcode() == Instruction::Add &&
+            (Upd->getOperand(0) == &Phi || Upd->getOperand(1) == &Phi)) {
+          auto *One = dyn_cast<ConstantInt>(
+              Upd->getOperand(Upd->getOperand(0) == &Phi ? 1 : 0));
+          bool HasCmp = Cmp->getOperand(0) == Upd || Cmp->getOperand(1) == Upd;
+          Value *Bnd = HasCmp ? Cmp->getOperand(Cmp->getOperand(0) == Upd ? 1 : 0) : nullptr;
+          SmallPtrSet<Instruction *, 8> Vis;
+          bool BndOk = Bnd && isCondHoistableTripExpr(Bnd, L, Vis) &&
+                       Bnd->getType() == Phi.getType();
+          if (One && One->isOne() && HasCmp && BndOk &&
+              (loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ) ||
+               loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE))) {
+            Out.Counter = &Phi; Out.CounterBack = Back; Out.Bound = Bnd;
+            Out.CountsDown = false; MatchedCnt = true;
+          }
+        }
+        if (!MatchedCnt) {
+          bool IsDec = false;
+          if (Upd->getOpcode() == Instruction::Sub && Upd->getOperand(0) == &Phi) {
+            auto *One = dyn_cast<ConstantInt>(Upd->getOperand(1));
+            IsDec = One && One->isOne();
+          } else if (Upd->getOpcode() == Instruction::Add &&
+                     (Upd->getOperand(0) == &Phi || Upd->getOperand(1) == &Phi)) {
+            auto *M1 = dyn_cast<ConstantInt>(
+                Upd->getOperand(Upd->getOperand(0) == &Phi ? 1 : 0));
+            IsDec = M1 && M1->isMinusOne();
+          }
+          bool HasUpd = Cmp->getOperand(0) == Upd || Cmp->getOperand(1) == Upd;
+          auto *Z = HasUpd ? dyn_cast<ConstantInt>(
+              Cmp->getOperand(Cmp->getOperand(0) == Upd ? 1 : 0)) : nullptr;
+          bool HasPhi = Cmp->getOperand(0) == &Phi || Cmp->getOperand(1) == &Phi;
+          auto *O = HasPhi ? dyn_cast<ConstantInt>(
+              Cmp->getOperand(Cmp->getOperand(0) == &Phi ? 1 : 0)) : nullptr;
+          bool CmpEx = loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ) ||
+                       loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE);
+          if (IsDec && CmpEx && ((Z && Z->isZero()) || (O && O->isOne()))) {
+            Out.Counter = &Phi; Out.CounterBack = Back; Out.Bound = Init;
+            Out.CountsDown = true; MatchedCnt = true;
+          }
+        }
+      }
+      if (!MatchedCnt) IntNonCounter.push_back(&Phi);
+    } else {
+      Reason = "wrap_phi_type_unsupported";
+      return false;
+    }
+  }
+  if (!Out.Counter || IntNonCounter.size() != 1 || PtrPhis.size() < 2 || PtrPhis.size() > 3) {
+    Reason = "wrap_counts(cnt=" + std::to_string(Out.Counter ? 1 : 0) +
+             ",ints=" + std::to_string(IntNonCounter.size()) +
+             ",ptrs=" + std::to_string(PtrPhis.size()) + ")";
+    return false;
+  }
+
+  // Match wrap-index PHI: ox_next = select (ox + 1 == brush_w), 0, ox + 1
+  PHINode *OxPhi = IntNonCounter[0];
+  auto *OxSel = dyn_cast<SelectInst>(OxPhi->getIncomingValue(OxPhi->getBasicBlockIndex(Header)));
+  if (!OxSel) {
+    Reason = "wrap_ox_not_select";
+    return false;
+  }
+  auto *OxCmp = dyn_cast<ICmpInst>(OxSel->getCondition());
+  if (!OxCmp) {
+    Reason = "wrap_ox_cond_not_icmp";
+    return false;
+  }
+  auto *ZeroC = dyn_cast<ConstantInt>(OxSel->getTrueValue());
+  bool ResetOnTrue = ZeroC && ZeroC->isZero();
+  if (!ResetOnTrue) {
+    ZeroC = dyn_cast<ConstantInt>(OxSel->getFalseValue());
+    if (!ZeroC || !ZeroC->isZero()) {
+      Reason = "wrap_ox_reset_not_zero";
+      return false;
+    }
+  }
+  Value *OxIncV = ResetOnTrue ? OxSel->getFalseValue() : OxSel->getTrueValue();
+  auto *OxInc = dyn_cast<BinaryOperator>(OxIncV);
+  if (!OxInc || OxInc->getOpcode() != Instruction::Add ||
+      (OxInc->getOperand(0) != OxPhi && OxInc->getOperand(1) != OxPhi)) {
+    Reason = "wrap_ox_not_add1";
+    return false;
+  }
+  auto *OxOne = dyn_cast<ConstantInt>(OxInc->getOperand(OxInc->getOperand(0) == OxPhi ? 1 : 0));
+  if (!OxOne || !OxOne->isOne()) {
+    Reason = "wrap_ox_step_not_1";
+    return false;
+  }
+  bool OxEq = (ResetOnTrue && OxCmp->getPredicate() == ICmpInst::ICMP_EQ) ||
+              (!ResetOnTrue && OxCmp->getPredicate() == ICmpInst::ICMP_NE);
+  if (!OxEq || (OxCmp->getOperand(0) != OxInc && OxCmp->getOperand(1) != OxInc)) {
+    Reason = "wrap_ox_cmp_not_eq_width";
+    return false;
+  }
+  Value *BrushW = OxCmp->getOperand(OxCmp->getOperand(0) == OxInc ? 1 : 0);
+  SmallPtrSet<Instruction *, 8> WVis;
+  if (!isCondHoistableTripExpr(BrushW, L, WVis) || !BrushW->getType()->isIntegerTy()) {
+    Reason = "wrap_brush_width_not_hoistable";
+    return false;
+  }
+  Out.OxPhi = OxPhi;
+  Out.OxWrapSelect = OxSel;
+  Out.BrushWidth = BrushW;
+
+  // Classify pointer PHIs: 1 unit-stride Dst + 1..2 Select-wrapped Aux streams.
+  PHINode *DstPhi = nullptr;
+  SmallPtrSet<GetElementPtrInst *, 8> AllowedGEPs;
+  for (PHINode *P : PtrPhis) {
+    Value *Back = P->getIncomingValue(P->getBasicBlockIndex(Header));
+    if (auto *GEP = dyn_cast<GetElementPtrInst>(Back)) {
+      if (GEP->getPointerOperand() != P || !isUnitGuestPointerStep(GEP, DL) || DstPhi) {
+        Reason = "wrap_dst_ptr_bad";
+        return false;
+      }
+      DstPhi = P;
+      AllowedGEPs.insert(GEP);
+    } else if (auto *Sel = dyn_cast<SelectInst>(Back)) {
+      auto *SCmp = dyn_cast<ICmpInst>(Sel->getCondition());
+      bool Inv = false;
+      if (!sameWrapCmp(OxCmp, SCmp, Inv)) {
+        Reason = "wrap_aux_cond_mismatch";
+        return false;
+      }
+      bool AuxResetOnTrue = Inv ? !ResetOnTrue : ResetOnTrue;
+      Value *ResetV = AuxResetOnTrue ? Sel->getTrueValue() : Sel->getFalseValue();
+      Value *StepV  = AuxResetOnTrue ? Sel->getFalseValue() : Sel->getTrueValue();
+      auto *StepG = dyn_cast<GetElementPtrInst>(StepV);
+      if (!StepG || StepG->getPointerOperand() != P ||
+          !isUnitGuestPointerStep(StepG, DL) ||
+          !L.isLoopInvariant(ResetV) || pointerAS(ResetV) != 1) {
+        Reason = "wrap_aux_step_or_reset_bad";
+        return false;
+      }
+      WrapAuxStream A;
+      A.Phi = P;
+      A.ResetBase = ResetV;
+      A.StepGEP = StepG;
+      A.WrapSelect = Sel;
+      A.ElementType = StepG->getSourceElementType();
+      A.ElementBytes = guestAccessBytes(A.ElementType);
+      if (!A.ElementBytes) {
+        Reason = "wrap_aux_elem_bad";
+        return false;
+      }
+      AllowedGEPs.insert(StepG);
+      Out.Aux.push_back(std::move(A));
+    } else {
+      Reason = "wrap_ptr_phi_unrecognized";
+      return false;
+    }
+  }
+  if (!DstPhi || Out.Aux.empty() || Out.Aux.size() > 2) {
+    Reason = "wrap_stream_count_bad";
+    return false;
+  }
+
+  // Validate instructions and classify loads/stores.
+  for (Instruction &I : *Header) {
+    if (isa<PHINode>(&I) || isa<DbgInfoIntrinsic>(&I) || &I == Br) continue;
+    if (auto *G = dyn_cast<GetElementPtrInst>(&I)) {
+      if (G->getPointerAddressSpace() == 1 && !AllowedGEPs.contains(G)) {
+        Reason = "wrap_extra_guest_gep";
+        return false;
+      }
+      continue;
+    }
+    if (auto *Ld = dyn_cast<LoadInst>(&I)) {
+      if (Ld->isAtomic() || Ld->isVolatile()) {
+        Reason = "wrap_atomic_or_volatile";
+        return false;
+      }
+      unsigned AS = pointerAS(Ld->getPointerOperand());
+      if (AS == 1) {
+        unsigned AB = guestAccessBytes(Ld->getType());
+        if (!AB) { Reason = "wrap_load_type_bad"; return false; }
+        if (Ld->getPointerOperand() == DstPhi) {
+          if (!Out.Dst.valid())
+            Out.Dst = {DstPhi, nullptr, false, Ld->getType(), AB};
+          else if (Out.Dst.ElementBytes != AB) {
+            Reason = "wrap_dst_width_mismatch"; return false;
+          }
+          Out.ReadsDst = true;
+          Out.DstLoads.insert(Ld);
+        } else {
+          bool Found = false;
+          for (WrapAuxStream &A : Out.Aux) {
+            if (Ld->getPointerOperand() == A.Phi && A.ElementBytes == AB) {
+              A.Loads.insert(Ld);
+              Found = true;
+              break;
+            }
+          }
+          if (!Found) { Reason = "wrap_load_ptr_bad"; return false; }
+        }
+      } else if (AS != 0 || Ld->getType()->isPointerTy()) {
+        Reason = "wrap_bad_private_load";
+        return false;
+      }
+      continue;
+    }
+    if (auto *St = dyn_cast<StoreInst>(&I)) {
+      unsigned AB = guestAccessBytes(St->getValueOperand()->getType());
+      if (pointerAS(St->getPointerOperand()) != 1 || St->isAtomic() ||
+          St->isVolatile() || !AB || St->getPointerOperand() != DstPhi) {
+        Reason = "wrap_bad_store";
+        return false;
+      }
+      if (!Out.Dst.valid())
+        Out.Dst = {DstPhi, nullptr, false, St->getValueOperand()->getType(), AB};
+      else if (Out.Dst.ElementBytes != AB) {
+        Reason = "wrap_dst_store_width_mismatch"; return false;
+      }
+      Out.DstStores.insert(St);
+      continue;
+    }
+    if (!isa<BinaryOperator>(&I) && !isa<CastInst>(&I) &&
+        !isa<CmpInst>(&I) && !isa<SelectInst>(&I) && !isa<FreezeInst>(&I)) {
+      Reason = "wrap_bad_inst";
+      return false;
+    }
+    for (User *U : I.users()) {
+      auto *UI = dyn_cast<Instruction>(U);
+      if (UI && UI->getParent() != Header) {
+        Reason = "wrap_value_escapes";
+        return false;
+      }
+    }
+  }
+  if (Out.DstStores.empty() || !Out.Dst.valid()) {
+    Reason = "wrap_no_dst_store";
+    return false;
+  }
+  for (const WrapAuxStream &A : Out.Aux) {
+    if (A.Loads.empty()) {
+      Reason = "wrap_aux_unused";
+      return false;
+    }
+  }
+  Out.L = &L;
+  Out.Header = Header;
+  Out.Preheader = Preheader;
+  Out.Exit = Exit;
+  return true;
+}
+
+static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape) {
+  Module &M = *F.getParent();
+  LLVMContext &C = M.getContext();
+  Type *I32 = Type::getInt32Ty(C);
+  Type *I64 = Type::getInt64Ty(C);
+  PointerType *BackingPtrTy = PointerType::get(C, 2);
+  FunctionType *SpanTy = FunctionType::get(I32, {I64, I32, I32}, false);
+  FunctionCallee ReadSlice = addWasmImport(
+      M, "__kwfex_auto_page_slice_read_span", "kwfex_guestva_raw",
+      "page_slice_read_span", SpanTy);
+  FunctionCallee WriteSlice = addWasmImport(
+      M, "__kwfex_auto_page_slice_write_span", "kwfex_guestva_raw",
+      "page_slice_write_span", SpanTy);
+
+  BasicBlock *Header = Shape.Header;
+  BasicBlock *Preheader = Shape.Preheader;
+  BasicBlock *Exit = Shape.Exit;
+  BasicBlock *Check = BasicBlock::Create(C, "wrap.slice.check", &F, Header);
+  BasicBlock *Ready = BasicBlock::Create(C, "wrap.slice.ready", &F, Header);
+  BasicBlock *SliceReq = BasicBlock::Create(C, "wrap.slice.req", &F, Header);
+  BasicBlock *FastInit = BasicBlock::Create(C, "wrap.slice.fast.init", &F, Header);
+  BasicBlock *FastPre = BasicBlock::Create(C, "wrap.slice.fast.pre", &F, Header);
+  BasicBlock *FastHdr = BasicBlock::Create(C, "wrap.slice.fast.hdr", &F, Header);
+  BasicBlock *FastBody = BasicBlock::Create(C, "wrap.slice.fast.body", &F, Header);
+  BasicBlock *FastDone = BasicBlock::Create(C, "wrap.slice.fast.done", &F, Header);
+
+  IRBuilder<> EntryB(&*F.getEntryBlock().getFirstInsertionPt());
+  ArrayType *OffArrTy = ArrayType::get(I64, 4); // [dstW, dstR, aux0R, aux1R]
+  AllocaInst *Offsets = EntryB.CreateAlloca(OffArrTy, nullptr, "wrap.slice.offs");
+
+  cast<BranchInst>(Preheader->getTerminator())->setSuccessor(0, Check);
+
+  DenseMap<PHINode *, PHINode *> StatePhis;
+  IRBuilder<> CB(Check);
+  for (PHINode *Phi : Shape.Phis) {
+    PHINode *S = CB.CreatePHI(Phi->getType(), 2, Phi->getName() + ".wrap.state");
+    StatePhis[Phi] = S;
+    S->addIncoming(Phi->getIncomingValue(Phi->getBasicBlockIndex(Preheader)), Preheader);
+  }
+  PHINode *CntState = StatePhis.lookup(Shape.Counter);
+  PHINode *OxState = StatePhis.lookup(Shape.OxPhi);
+  DenseMap<Value *, Value *> Clones;
+  Value *TripBnd = cloneTripExpression(Shape.Bound, *Shape.L, CB, Clones);
+  Value *BrushW = cloneTripExpression(Shape.BrushWidth, *Shape.L, CB, Clones);
+  Value *BrushWI32 = BrushW->getType()->isIntegerTy(32)
+      ? BrushW : CB.CreateTrunc(BrushW, I32, "wrap.bw32");
+  Value *OxStateI32 = OxState->getType()->isIntegerTy(32)
+      ? static_cast<Value *>(OxState) : CB.CreateTrunc(OxState, I32, "wrap.ox32");
+  Value *Rem = Shape.CountsDown
+      ? static_cast<Value *>(CntState)
+      : CB.CreateSub(TripBnd, CntState, "wrap.rem");
+  Value *HasRem = Shape.CountsDown
+      ? CB.CreateICmpNE(CntState, ConstantInt::get(CntState->getType(), 0))
+      : CB.CreateICmpULT(CntState, TripBnd);
+  Value *NzTrip = CB.CreateICmpNE(TripBnd, ConstantInt::get(TripBnd->getType(), 0));
+  Value *ValidBW = CB.CreateAnd(
+      CB.CreateICmpSGT(BrushWI32, ConstantInt::get(I32, 0)),
+      CB.CreateICmpSLE(BrushWI32, ConstantInt::get(I32, 4096)));
+  Value *ValidOx = CB.CreateAnd(
+      CB.CreateICmpSGE(OxStateI32, ConstantInt::get(I32, 0)),
+      CB.CreateICmpSLT(OxStateI32, BrushWI32));
+  Value *SeedOk = CB.CreateAnd(NzTrip, CB.CreateAnd(ValidBW, ValidOx));
+  CB.CreateCondBr(SeedOk, Ready, Header);
+
+  IRBuilder<> RB(Ready);
+  RB.CreateCondBr(HasRem, SliceReq, Exit);
+
+  IRBuilder<> SB(SliceReq);
+  auto *CntTy = cast<IntegerType>(CntState->getType());
+  const unsigned MaxChunk = 65536u / Shape.Dst.ElementBytes;
+  Value *Cap = ConstantInt::get(CntTy, MaxChunk);
+  Value *Capped = SB.CreateSelect(SB.CreateICmpUGT(Rem, Cap), Cap, Rem);
+  Value *Cap32 = CntTy->getBitWidth() == 32 ? Capped : SB.CreateTrunc(Capped, I32);
+  Value *DstReqB = SB.CreateMul(Cap32, ConstantInt::get(I32, Shape.Dst.ElementBytes));
+  Value *DstVA = SB.CreatePtrToInt(StatePhis.lookup(Shape.Dst.Phi), I64, "wrap.dst.va");
+  cast<Instruction>(DstVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+  // Verify each AuxInit == ResetBase + OxState * AuxElemBytes
+  Value *InitMatch = ConstantInt::getTrue(C);
+  SmallVector<Value *, 2> AuxVAs, AuxReqBs;
+  for (unsigned K = 0; K < Shape.Aux.size(); ++K) {
+    const WrapAuxStream &A = Shape.Aux[K];
+    Value *BaseVA = SB.CreatePtrToInt(A.ResetBase, I64, "wrap.aux.base.va");
+    cast<Instruction>(BaseVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+    Value *CurVA = SB.CreatePtrToInt(StatePhis.lookup(A.Phi), I64, "wrap.aux.cur.va");
+    cast<Instruction>(CurVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+    Value *ExpVA = SB.CreateAdd(
+        BaseVA, SB.CreateMul(SB.CreateZExt(OxStateI32, I64),
+                             ConstantInt::get(I64, A.ElementBytes)));
+    InitMatch = SB.CreateAnd(InitMatch, SB.CreateICmpEQ(CurVA, ExpVA));
+    AuxVAs.push_back(BaseVA);
+    AuxReqBs.push_back(SB.CreateMul(BrushWI32, ConstantInt::get(I32, A.ElementBytes)));
+  }
+  auto OffPtr = [&](unsigned Idx, IRBuilder<> &B) -> Value * {
+    return B.CreateInBoundsGEP(OffArrTy, Offsets,
+                               {ConstantInt::get(I32, 0), ConstantInt::get(I32, Idx)});
+  };
+  for (unsigned Idx = 0; Idx < 4; ++Idx)
+    SB.CreateStore(ConstantInt::get(I64, 0), OffPtr(Idx, SB));
+  Value *DWB = SB.CreateCall(WriteSlice, {DstVA, DstReqB, SB.CreatePtrToInt(OffPtr(0, SB), I32)});
+  DWB = SB.CreateSelect(SB.CreateICmpULE(DWB, DstReqB), DWB, ConstantInt::get(I32, 0));
+  Value *SpanB = DWB;
+  Value *Ok = SB.CreateAnd(InitMatch, SB.CreateICmpUGT(DWB, ConstantInt::get(I32, 0)));
+  if (Shape.ReadsDst) {
+    Value *DRB = SB.CreateCall(ReadSlice, {DstVA, DstReqB, SB.CreatePtrToInt(OffPtr(1, SB), I32)});
+    DRB = SB.CreateSelect(SB.CreateICmpULE(DRB, DstReqB), DRB, ConstantInt::get(I32, 0));
+    Value *SameD = SB.CreateICmpEQ(SB.CreateLoad(I64, OffPtr(0, SB)),
+                                   SB.CreateLoad(I64, OffPtr(1, SB)));
+    SpanB = SB.CreateSelect(SB.CreateICmpULT(DRB, SpanB), DRB, SpanB);
+    Ok = SB.CreateAnd(Ok, SB.CreateAnd(SameD, SB.CreateICmpUGT(SpanB, ConstantInt::get(I32, 0))));
+  }
+  for (unsigned K = 0; K < Shape.Aux.size(); ++K) {
+    Value *AB = SB.CreateCall(ReadSlice, {AuxVAs[K], AuxReqBs[K],
+                                          SB.CreatePtrToInt(OffPtr(2 + K, SB), I32)});
+    Ok = SB.CreateAnd(Ok, SB.CreateICmpEQ(AB, AuxReqBs[K]));
+  }
+  SB.CreateCondBr(Ok, FastInit, Header);
+
+  IRBuilder<> FIB(FastInit);
+  unsigned EShift = 0;
+  while ((1u << EShift) < Shape.Dst.ElementBytes) ++EShift;
+  Value *ChunkElems = FIB.CreateLShr(SpanB, ConstantInt::get(I32, EShift), "wrap.chunk.elems");
+  Value *ChunkBytes = FIB.CreateShl(ChunkElems, ConstantInt::get(I32, EShift));
+  Value *DstOff = FIB.CreateLoad(I64, OffPtr(0, FIB));
+  Value *NonOvl = FIB.CreateICmpUGT(ChunkElems, ConstantInt::get(I32, 0));
+  auto *DstRoot = cast<Instruction>(FIB.CreateIntToPtr(DstOff, BackingPtrTy, "wrap.dst.root"));
+  DstRoot->setMetadata("kwfex.backing.slice.root", MDNode::get(C, {}));
+  SmallVector<Value *, 2> AuxRoots;
+  for (unsigned K = 0; K < Shape.Aux.size(); ++K) {
+    Value *AOff = FIB.CreateLoad(I64, OffPtr(2 + K, FIB));
+    Value *DstEnd = FIB.CreateAdd(DstOff, FIB.CreateZExt(ChunkBytes, I64));
+    Value *AuxEnd = FIB.CreateAdd(AOff, FIB.CreateZExt(AuxReqBs[K], I64));
+    Value *Disj = FIB.CreateOr(FIB.CreateICmpULE(DstEnd, AOff),
+                               FIB.CreateICmpULE(AuxEnd, DstOff));
+    NonOvl = FIB.CreateAnd(NonOvl, Disj);
+    auto *ARoot = cast<Instruction>(FIB.CreateIntToPtr(AOff, BackingPtrTy, "wrap.aux.root"));
+    ARoot->setMetadata("kwfex.backing.slice.root", MDNode::get(C, {}));
+    AuxRoots.push_back(ARoot);
+  }
+  FIB.CreateCondBr(NonOvl, FastPre, Header);
+  IRBuilder<>(FastPre).CreateBr(FastHdr);
+
+  IRBuilder<> FH(FastHdr);
+  PHINode *FIdx = FH.CreatePHI(I32, 2, "wrap.fidx");
+  FIdx->addIncoming(ConstantInt::get(I32, 0), FastPre);
+  PHINode *FOx = FH.CreatePHI(Shape.OxPhi->getType(), 2, "wrap.fox");
+  FOx->addIncoming(OxState, FastPre);
+  FH.CreateCondBr(FH.CreateICmpULT(FIdx, ChunkElems), FastBody, FastDone);
+
+  MDBuilder MDB(C);
+  MDNode *Dom = MDB.createAnonymousAliasScopeDomain("kwfex wrap validated page slice");
+  MDNode *DS = MDB.createAnonymousAliasScope(Dom, "dst");
+  MDNode *AS = MDB.createAnonymousAliasScope(Dom, "aux");
+  MDNode *DList = MDNode::get(C, {DS});
+  MDNode *AList = MDNode::get(C, {AS});
+
+  IRBuilder<> FB(FastBody);
+  Value *RawDst = FB.CreateGEP(Shape.Dst.ElementType, DstRoot, FB.CreateZExt(FIdx, I64));
+  SmallVector<Value *, 2> RawAux;
+  Value *FOx64 = FB.CreateZExt(FOx, I64);
+  for (unsigned K = 0; K < Shape.Aux.size(); ++K)
+    RawAux.push_back(FB.CreateGEP(Shape.Aux[K].ElementType, AuxRoots[K], FOx64));
+
+  SmallPtrSet<Instruction *, 8> SkipInsts;
+  for (const WrapAuxStream &A : Shape.Aux) {
+    SkipInsts.insert(A.StepGEP);
+    SkipInsts.insert(A.WrapSelect);
+  }
+  DenseMap<Value *, Value *> ValMap;
+  ValMap[Shape.OxPhi] = FOx;
+  SmallVector<Instruction *, 32> ToRemap;
+  for (Instruction &I : *Header) {
+    if (isa<PHINode>(&I) || isa<DbgInfoIntrinsic>(&I) || &I == Header->getTerminator()) continue;
+    if (SkipInsts.contains(&I)) continue;
+    if (auto *G = dyn_cast<GetElementPtrInst>(&I); G && G->getPointerAddressSpace() == 1) continue;
+    if (auto *Ld = dyn_cast<LoadInst>(&I); Ld && pointerAS(Ld->getPointerOperand()) == 1) {
+      if (Shape.DstLoads.contains(Ld)) {
+        auto *BL = FB.CreateLoad(Ld->getType(), RawDst, Ld->getName() + ".backing");
+        BL->setAlignment(Ld->getAlign());
+        BL->setMetadata(LLVMContext::MD_alias_scope, DList);
+        BL->setMetadata(LLVMContext::MD_noalias, AList);
+        ValMap[Ld] = BL;
+        continue;
+      }
+      for (unsigned K = 0; K < Shape.Aux.size(); ++K) {
+        if (Shape.Aux[K].Loads.contains(Ld)) {
+          auto *BL = FB.CreateLoad(Ld->getType(), RawAux[K], Ld->getName() + ".backing");
+          BL->setAlignment(Ld->getAlign());
+          BL->setMetadata(LLVMContext::MD_alias_scope, AList);
+          BL->setMetadata(LLVMContext::MD_noalias, DList);
+          ValMap[Ld] = BL;
+          break;
+        }
+      }
+      continue;
+    }
+    if (auto *St = dyn_cast<StoreInst>(&I); St && Shape.DstStores.contains(St)) {
+      auto *BS = FB.CreateStore(St->getValueOperand(), RawDst);
+      BS->setAlignment(St->getAlign());
+      BS->setMetadata(LLVMContext::MD_alias_scope, DList);
+      BS->setMetadata(LLVMContext::MD_noalias, AList);
+      ToRemap.push_back(BS);
+      continue;
+    }
+    Instruction *Cl = I.clone();
+    FB.Insert(Cl);
+    ValMap[&I] = Cl;
+    ToRemap.push_back(Cl);
+  }
+  for (Instruction *Cl : ToRemap)
+    for (unsigned Op = 0; Op != Cl->getNumOperands(); ++Op)
+      Cl->setOperand(Op, loopMappedValue(Cl->getOperand(Op), ValMap));
+  FIdx->addIncoming(FB.CreateAdd(FIdx, ConstantInt::get(I32, 1)), FastBody);
+  FOx->addIncoming(loopMappedValue(Shape.OxWrapSelect, ValMap), FastBody);
+  FB.CreateBr(FastHdr);
+
+  IRBuilder<> FD(FastDone);
+  for (PHINode *Phi : Shape.Phis) {
+    if (Phi == Shape.Counter) {
+      Value *Step = Phi->getType()->isIntegerTy(32)
+          ? static_cast<Value *>(ChunkElems)
+          : FD.CreateZExt(ChunkElems, Phi->getType());
+      Value *Cur = StatePhis.lookup(Phi);
+      Value *Next = Shape.CountsDown ? FD.CreateSub(Cur, Step) : FD.CreateAdd(Cur, Step);
+      StatePhis.lookup(Phi)->addIncoming(Next, FastDone);
+    } else if (Phi == Shape.OxPhi) {
+      StatePhis.lookup(Phi)->addIncoming(FOx, FastDone);
+    } else if (Phi == Shape.Dst.Phi) {
+      StatePhis.lookup(Phi)->addIncoming(
+          FD.CreateGEP(Shape.Dst.ElementType, StatePhis.lookup(Phi), ChunkElems), FastDone);
+    } else {
+      for (const WrapAuxStream &A : Shape.Aux) {
+        if (Phi == A.Phi) {
+          StatePhis.lookup(Phi)->addIncoming(
+              FD.CreateGEP(A.ElementType, A.ResetBase, FD.CreateZExt(FOx, I64)), FastDone);
+          break;
+        }
+      }
+    }
+  }
+  FD.CreateBr(Check);
+
+  for (PHINode *Phi : Shape.Phis) {
+    Value *LatchV = Phi->getIncomingValue(Phi->getBasicBlockIndex(Header));
+    while (Phi->getNumIncomingValues()) Phi->removeIncomingValue(0u, false);
+    Phi->addIncoming(LatchV, Header);
+    Phi->addIncoming(StatePhis.lookup(Phi), Check);
+    Phi->addIncoming(StatePhis.lookup(Phi), SliceReq);
+    Phi->addIncoming(StatePhis.lookup(Phi), FastInit);
+  }
+}
+
 class GuestVaHoistPageSlicePass : public PassInfoMixin<GuestVaHoistPageSlicePass> {
   bool VectorizableBacking;
   bool PackedByteU32Candidate;
@@ -4539,14 +5152,28 @@ public:
 
       SmallVector<NestedPageSliceLoop, 8> MatchedLoops;
       SmallVector<ConditionalPageSliceLoop, 8> MatchedCondLoops;
+      SmallVector<WrapSrcPatternLoop, 4> MatchedWrapLoops;
       for (Loop *L : Innermost) {
         NestedPageSliceLoop Inner;
         std::string InnerReason;
         if (!matchNestedPageSliceLoop(*L, M.getDataLayout(), Inner, InnerReason)) {
           if (VectorizableBacking &&
-              (InnerReason == "innermost_loop_not_single_block" ||
-               (F.getName() == "kwfex_wine_pattern_rects_32" &&
-                InnerReason == "guest_pointer_phi_stride_not_unit_width"))) {
+              F.getName() == "kwfex_wine_pattern_rects_32" &&
+              InnerReason == "guest_pointer_phi_stride_not_unit_width" &&
+              L->getBlocks().size() == 1) {
+            WrapSrcPatternLoop Wrap;
+            std::string WrapReason;
+            if (matchWrapSrcPatternLoop(*L, M.getDataLayout(), Wrap, WrapReason)) {
+              MatchedWrapLoops.push_back(std::move(Wrap));
+              continue;
+            }
+            errs() << "KWFEX_GUESTVA_AUTO_HOIST_SKIP fn=" << F.getName()
+                   << " loop=" << L->getHeader()->getName()
+                   << " reason=" << InnerReason
+                   << " wrap_reason=" << (WrapReason.empty() ? "unknown" : WrapReason) << "\n";
+            continue;
+          }
+          if (VectorizableBacking && InnerReason == "innermost_loop_not_single_block") {
             ConditionalPageSliceLoop Cond;
             std::string CondReason;
             if (matchConditionalNestedPageSliceLoop(*L, M.getDataLayout(), Cond, CondReason)) {
@@ -4566,6 +5193,17 @@ public:
           continue;
         }
         MatchedLoops.push_back(std::move(Inner));
+      }
+      for (const WrapSrcPatternLoop &Wrap : MatchedWrapLoops) {
+        buildWrapSrcPatternLoop(F, Wrap);
+        ++Hoisted;
+        ++ReadWrite;
+        errs() << "KWFEX_GUESTVA_AUTO_HOIST_WRAP fn=" << F.getName()
+               << " loop=" << Wrap.Header->getName()
+               << " dst_width_bytes=" << Wrap.Dst.ElementBytes
+               << " aux_streams=" << Wrap.Aux.size()
+               << " reads_dst=" << (Wrap.ReadsDst ? 1 : 0)
+               << " checked_fallback=1\n";
       }
       for (const ConditionalPageSliceLoop &Cond : MatchedCondLoops) {
         buildConditionalNestedPageSliceLoop(F, Cond);
