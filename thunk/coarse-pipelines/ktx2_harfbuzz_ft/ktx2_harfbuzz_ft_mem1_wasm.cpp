@@ -1880,3 +1880,150 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
   };
   return g_write_all(req_va + KTX2_GGO_REQ_OUT_OFFSET, out_stats, KTX2_GGO_REQ_OUT_BYTES);
 }
+
+/* Stage L: Batched Win32/Wine GetGlyphOutlineW (KWXC op 20).
+ * Processes 1..64 glyphs in ONE Wasm call / ONE poll_gen() with 100% atomic preflight
+ * (neither items_va nor out_bitmap_va is mutated on any fault/overflow). */
+static ktx2_ggo_batch_item_t g_ggo_batch_items[KTX2_MAX_GGO_BATCH];
+static uint8_t g_ggo_batch_bmp[KTX2_MAX_GGO_BATCH_BITMAP];
+
+extern "C" int32_t ktx2_get_glyph_outline_batch_v1(uint64_t req_va) {
+  ensure_init();
+  if (ktx2_dtlb_poll_gen(&g_dtlb, m1_load_u32)) reset_dst_win(0u);
+  if (!g_ft_lib || !g_hb_buf) {
+    const int32_t irc = ktx2_init();
+    if (irc != 0) return irc;
+  }
+
+  int32_t rc = 0;
+  if ((rc = dtlb_pf_read(req_va, sizeof(ktx2_ggo_batch_req_t))) != 0) return rc;
+  ktx2_ggo_batch_req_t req;
+  if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
+
+  if (req.magic != KTX2_GGO_BATCH_MAGIC || req.version != KTX2_VERSION) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.item_count == 0u || req.item_count > KTX2_MAX_GGO_BATCH) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.pixel_size == 0u || req.pixel_size > 128u) return -KWFEX_CF_ST_BAD_ARG;
+
+  const uint32_t fmt_raw = req.format_and_face & 0xffu;
+  const uint32_t fmt = fmt_raw & KTX2_GGO_FMT_MASK;
+  const uint32_t use_gid = fmt_raw & KTX2_GGO_GLYPH_INDEX;
+  const uint32_t face_id = (req.format_and_face >> 16u) & 0x7u;
+  if ((req.format_and_face & ~0x000700ffu) != 0u) return -KWFEX_CF_ST_BAD_ARG;
+  if (fmt != KTX2_GGO_METRICS && fmt != KTX2_GGO_NATIVE &&
+      fmt != KTX2_GGO_GRAY8_BITMAP && fmt != KTX2_GGO_WINE_AA16) {
+    return -KWFEX_CF_ST_BAD_ARG;
+  }
+  const int needs_bitmap = (fmt == KTX2_GGO_GRAY8_BITMAP || fmt == KTX2_GGO_WINE_AA16);
+
+  ktx2_face_slot_t *fs = nullptr;
+  if (face_id != 0u) {
+    fs = &g_faces[face_id];
+    if (!fs->used || !fs->ft_face) return -KWFEX_CF_ST_PROT;
+  } else {
+    fs = resolve_face(req.face_handle);
+    if (!fs) return -KWFEX_CF_ST_PROT;
+  }
+
+  const uint64_t items_bytes = static_cast<uint64_t>(req.item_count) * sizeof(ktx2_ggo_batch_item_t);
+  if (ranges_overlap(req_va, sizeof(req), req.items_va, items_bytes) ||
+      (needs_bitmap && req.out_bitmap_va != 0u && req.out_bitmap_cap > 0u &&
+       (ranges_overlap(req_va, sizeof(req), req.out_bitmap_va, req.out_bitmap_cap) ||
+        ranges_overlap(req.items_va, items_bytes, req.out_bitmap_va, req.out_bitmap_cap)))) {
+    return -KWFEX_CF_ST_OVERLAP;
+  }
+
+  /* Atomic preflight BEFORE mutating any guest memory. */
+  if ((rc = dtlb_pf_read(req.items_va, items_bytes)) != 0) return rc;
+  if ((rc = dtlb_pf_write(req.items_va, items_bytes)) != 0) return rc;
+  if ((rc = dtlb_pf_write(req_va + KTX2_GGO_BATCH_OUT_OFFSET, KTX2_GGO_BATCH_OUT_BYTES)) != 0) return rc;
+
+  if ((rc = g_read_all(req.items_va, g_ggo_batch_items, static_cast<uint32_t>(items_bytes))) != 0) return rc;
+
+  if (fs->ft_pixel_size != req.pixel_size) {
+    const FT_Error ferr = FT_Set_Pixel_Sizes(fs->ft_face, 0u, req.pixel_size);
+    if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+    fs->ft_pixel_size = req.pixel_size;
+  }
+
+  uint32_t cursor = 0u;
+  const uint32_t levels = (fmt == KTX2_GGO_WINE_AA16) ? 16u : 64u;
+  for (uint32_t i = 0u; i < req.item_count; ++i) {
+    ktx2_ggo_batch_item_t &it = g_ggo_batch_items[i];
+    const uint32_t gid = use_gid
+        ? it.char_or_glyph
+        : static_cast<uint32_t>(FT_Get_Char_Index(fs->ft_face, static_cast<FT_ULong>(it.char_or_glyph)));
+
+    FT_Error ferr = FT_Load_Glyph(fs->ft_face, gid, FT_LOAD_DEFAULT);
+    if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+    FT_GlyphSlot slot = fs->ft_face->glyph;
+    FT_BBox cbox = { 0, 0, 0, 0 };
+    if (slot->format == FT_GLYPH_FORMAT_OUTLINE) FT_Outline_Get_CBox(&slot->outline, &cbox);
+
+    it.out_glyph_index = gid;
+    it.out_cell_inc_x = ktx2_round_26_6(static_cast<int32_t>(slot->advance.x));
+    it.out_cell_inc_y = ktx2_round_26_6(static_cast<int32_t>(slot->advance.y));
+    it.out_cbox_x_min = static_cast<int32_t>(cbox.xMin);
+    it.out_cbox_y_min = static_cast<int32_t>(cbox.yMin);
+    it.out_cbox_x_max = static_cast<int32_t>(cbox.xMax);
+    it.out_cbox_y_max = static_cast<int32_t>(cbox.yMax);
+
+    if (needs_bitmap) {
+      ferr = FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
+      if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+      const FT_Bitmap &bmp = slot->bitmap;
+      const uint32_t bw = bmp.width, bh = bmp.rows;
+      const uint32_t pitch = (bw + 3u) & ~3u;
+      const uint64_t bytes64 = static_cast<uint64_t>(pitch) * static_cast<uint64_t>(bh);
+      if (bytes64 > KTX2_MAX_GGO_BITMAP) return -KWFEX_CF_ST_OVERFLOW;
+      const uint32_t bytes = static_cast<uint32_t>(bytes64);
+      if (bytes > (KTX2_MAX_GGO_BATCH_BITMAP - cursor)) return -KWFEX_CF_ST_OVERFLOW;
+      if (req.out_bitmap_va != 0u && bytes > req.out_bitmap_cap - (cursor <= req.out_bitmap_cap ? cursor : req.out_bitmap_cap)) {
+        return -KWFEX_CF_ST_OVERFLOW;
+      }
+      if (req.out_bitmap_va != 0u && (cursor + bytes) > req.out_bitmap_cap) return -KWFEX_CF_ST_OVERFLOW;
+
+      it.out_black_box_x = bw;
+      it.out_black_box_y = bh;
+      it.out_origin_x = slot->bitmap_left;
+      it.out_origin_y = slot->bitmap_top;
+      it.out_bitmap_off = cursor;
+      it.out_bitmap_meta = (pitch << 16u) | (bytes & 0xffffu);
+
+      if (req.out_bitmap_va != 0u && bytes > 0u) {
+        if (bmp.pixel_mode != FT_PIXEL_MODE_GRAY) return -45;
+        for (uint32_t y = 0u; y < bh; ++y) {
+          const uint8_t *srow = bmp.buffer +
+              (bmp.pitch < 0 ? static_cast<int>(bh - 1u - y) * (-bmp.pitch)
+                             : static_cast<int>(y) * bmp.pitch);
+          uint8_t *drow = g_ggo_batch_bmp + cursor + y * pitch;
+          for (uint32_t x = 0u; x < bw; ++x) {
+            drow[x] = static_cast<uint8_t>((static_cast<uint32_t>(srow[x]) * levels + 127u) / 255u);
+          }
+          for (uint32_t x = bw; x < pitch; ++x) drow[x] = 0u;
+        }
+      }
+      cursor += bytes;
+    } else {
+      const uint32_t bw = static_cast<uint32_t>(ktx2_round_26_6(static_cast<int32_t>(slot->metrics.width)));
+      const uint32_t bh = static_cast<uint32_t>(ktx2_round_26_6(static_cast<int32_t>(slot->metrics.height)));
+      const uint32_t pitch = (bw + 3u) & ~3u;
+      const uint32_t bytes = pitch * bh;
+      it.out_black_box_x = bw;
+      it.out_black_box_y = bh;
+      it.out_origin_x = ktx2_round_26_6(static_cast<int32_t>(slot->metrics.horiBearingX));
+      it.out_origin_y = ktx2_round_26_6(static_cast<int32_t>(slot->metrics.horiBearingY));
+      it.out_bitmap_off = cursor;
+      it.out_bitmap_meta = (pitch << 16u) | (bytes & 0xffffu);
+      cursor += bytes;
+    }
+  }
+
+  /* Preflight packed bitmap arena BEFORE writing ANY guest buffer (100% atomic!). */
+  if (needs_bitmap && req.out_bitmap_va != 0u && cursor > 0u) {
+    if ((rc = dtlb_pf_write(req.out_bitmap_va, cursor)) != 0) return rc;
+    if ((rc = g_write_all(req.out_bitmap_va, g_ggo_batch_bmp, cursor)) != 0) return rc;
+  }
+  if ((rc = g_write_all(req.items_va, g_ggo_batch_items, static_cast<uint32_t>(items_bytes))) != 0) return rc;
+  const uint32_t out_stats[4] = { req.item_count, cursor, 0u, 0u };
+  return g_write_all(req_va + KTX2_GGO_BATCH_OUT_OFFSET, out_stats, KTX2_GGO_BATCH_OUT_BYTES);
+}

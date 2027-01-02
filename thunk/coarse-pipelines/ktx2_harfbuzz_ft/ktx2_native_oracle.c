@@ -636,6 +636,52 @@ int main(int argc, char **argv) {
   if (argc >= 22) write_file_all(argv[21], k_gray8, k_bytes);
   if (argc >= 23) write_file_all(argv[22], k_aa16, k_bytes);
 
+  /* Stage L: 64-glyph batched GetGlyphOutlineW GGO_WINE_AA16 oracle (20px, ASCII 0x21..0x60). */
+  FT_Set_Pixel_Sizes(ft_face, 0u, 20u);
+  ktx2_ggo_batch_item_t lb_items[KTX2_MAX_GGO_BATCH];
+  memset(lb_items, 0, sizeof(lb_items));
+  uint8_t *lb_bmp = (uint8_t *)calloc(KTX2_MAX_GGO_BATCH_BITMAP, 1u);
+  uint32_t lb_cursor = 0u;
+  for (uint32_t i = 0u; i < KTX2_MAX_GGO_BATCH; ++i) {
+    const uint32_t cp = 0x21u + i;
+    const uint32_t gid = (uint32_t)FT_Get_Char_Index(ft_face, (FT_ULong)cp);
+    FT_Load_Glyph(ft_face, gid, FT_LOAD_DEFAULT);
+    FT_GlyphSlot ls = ft_face->glyph;
+    FT_BBox lcb = { 0, 0, 0, 0 };
+    if (ls->format == FT_GLYPH_FORMAT_OUTLINE) FT_Outline_Get_CBox(&ls->outline, &lcb);
+    FT_Render_Glyph(ls, FT_RENDER_MODE_NORMAL);
+    const FT_Bitmap *lb = &ls->bitmap;
+    const uint32_t bw = lb->width, bh = lb->rows;
+    const uint32_t pitch = (bw + 3u) & ~3u;
+    const uint32_t bytes = pitch * bh;
+    lb_items[i].char_or_glyph = cp;
+    lb_items[i].out_glyph_index = gid;
+    lb_items[i].out_black_box_x = bw;
+    lb_items[i].out_black_box_y = bh;
+    lb_items[i].out_origin_x = ls->bitmap_left;
+    lb_items[i].out_origin_y = ls->bitmap_top;
+    lb_items[i].out_cell_inc_x = ktx2_round_26_6((int32_t)ls->advance.x);
+    lb_items[i].out_cell_inc_y = ktx2_round_26_6((int32_t)ls->advance.y);
+    lb_items[i].out_cbox_x_min = (int32_t)lcb.xMin;
+    lb_items[i].out_cbox_y_min = (int32_t)lcb.yMin;
+    lb_items[i].out_cbox_x_max = (int32_t)lcb.xMax;
+    lb_items[i].out_cbox_y_max = (int32_t)lcb.yMax;
+    lb_items[i].out_bitmap_off = lb_cursor;
+    lb_items[i].out_bitmap_meta = (pitch << 16u) | (bytes & 0xffffu);
+    if (bytes > 0u && lb_cursor + bytes <= KTX2_MAX_GGO_BATCH_BITMAP) {
+      for (uint32_t y = 0u; y < bh; ++y) {
+        const uint8_t *srow = lb->buffer +
+            (lb->pitch < 0 ? (int)(bh - 1u - y) * (-lb->pitch) : (int)y * lb->pitch);
+        for (uint32_t x = 0u; x < bw; ++x) {
+          lb_bmp[lb_cursor + y * pitch + x] = (uint8_t)(((uint32_t)srow[x] * 16u + 127u) / 255u);
+        }
+      }
+    }
+    lb_cursor += bytes;
+  }
+  if (argc >= 24) write_file_all(argv[23], lb_bmp, lb_cursor);
+  if (argc >= 25) write_file_all(argv[24], lb_items, sizeof(lb_items));
+
   if (argc >= 8) {
     FILE *mf = fopen(argv[7], "w");
     if (!mf) return 4;
@@ -702,6 +748,8 @@ int main(int argc, char **argv) {
             k_bw, k_bh, k_ox, k_oy, k_inc_x, k_inc_y,
             (int)k_cbox.xMin, (int)k_cbox.yMin, (int)k_cbox.xMax, (int)k_cbox.yMax,
             k_pitch, k_bytes);
+    fprintf(mf, "  \"ggoBatch64\": { \"itemCount\": %u, \"pixelSize\": 20, \"bitmapBytes\": %u },\n",
+            KTX2_MAX_GGO_BATCH, lb_cursor);
     fprintf(mf, "  \"ligatureDelta\": %d,\n", (int)c_nolig - (int)c_gray);
     fprintf(mf, "  \"kerningDelta26_6\": %d\n", ax_nokern - ax_gray);
     fprintf(mf, "}\n");
@@ -715,6 +763,7 @@ int main(int argc, char **argv) {
   FT_Done_Face(ft_face);
   FT_Done_FreeType(ft_lib);
   free(dib_rtl);
+  free(lb_bmp);
   free(k_gray8); free(k_aa16);
   if (dib_mf) free(dib_mf);
   free(dib_gids); free(dib_u16_batch); free(dib_u16_gray); free(dib_u16_lcd);
