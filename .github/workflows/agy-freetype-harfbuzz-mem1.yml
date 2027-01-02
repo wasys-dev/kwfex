@@ -229,7 +229,7 @@ jobs:
           gfont_lines = []
           for line in s_gfont.splitlines():
               for wf in want_fields:
-                  if re.search(rf'\b{wf}\b\s*;', line):
+                  if re.search(rf'\b{wf}\b\s*[:;]', line):
                       gfont_lines.append(line)
                       break
           if len(gfont_lines) < len(want_fields):
@@ -253,6 +253,7 @@ jobs:
           typedef unsigned char BYTE;
           typedef long long LONGLONG;
           typedef unsigned long long ULONGLONG;
+          typedef size_t SIZE_T;
           typedef void *HANDLE;
           typedef int NTSTATUS;
           typedef struct {{ DWORD dwLowDateTime, dwHighDateTime; }} FILETIME;
@@ -320,11 +321,19 @@ jobs:
           FONT_MONO="/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
           node --check thunk/coarse-pipelines/ktx2_harfbuzz_ft/test_ktx2_mem1.mjs
           node --check thunk/coarse-pipelines/ktx2_harfbuzz_ft/abi10_ktx2_adapter.mjs
-          # Compile-check Stage B x86-64 live ABI 10 guest probe
-          clang -std=c11 -O2 -Wall -Wextra -Werror \
+          # Compile-check Stage B x86-64 live ABI 10 guest probe (C2 #118 envelope + raw KWXC syntax)
+          clang -std=c11 -O2 -Wall -Wextra -Werror -fsyntax-only \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_live_probe.c
+          clang -std=c11 -O2 -Wall -Wextra -Werror -fsyntax-only -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.c
+          clang -std=c11 -O2 -Wall -Wextra -Werror -DKWFEX_COARSE_USE_C2_ENVELOPE \
             -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
             thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_live_probe.c \
             -o out/ktx2_live_probe
+          echo "KTX2_C2_ENVELOPE_PROBE_OK"
           ls -lh out/ktx2_live_probe
           node thunk/coarse-pipelines/ktx2_harfbuzz_ft/test_ktx2_mem1.mjs \
             --wasm out/ktx2_harfbuzz_ft_mem1_w64.wasm \

@@ -76,7 +76,63 @@ static inline int32_t kwfex_ktx2_call(
   env.aux_len = aux_len;
   env.status_out = 0;
 
-#if defined(__x86_64__) && defined(__GNUC__)
+#if defined(__x86_64__) && defined(__GNUC__) && defined(KWFEX_COARSE_USE_C2_ENVELOPE)
+  /* C2 #118 live kernel envelope (exact match to c2_coarse_call.h):
+   * RAX=0x40004b57, RBX=1, RCX=0x4b564b32, RDX=&c2_env, RSI=&status_out, RDI=2. */
+  struct kwfex_c2_call_envelope_v {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t op;
+    uint32_t args_bytes;
+    uint64_t args_va;
+    uint64_t result_va;
+  };
+  struct kwfex_c2_coarse_args40 {
+    uint64_t magic;
+    uint64_t env_va;
+    uint64_t aux_va;
+    uint32_t aux_len;
+    uint32_t op;
+    uint64_t flags;
+  };
+  _Static_assert(sizeof(struct kwfex_c2_call_envelope_v) == 32u, "c2 env == 32");
+  _Static_assert(sizeof(struct kwfex_c2_coarse_args40) == 40u, "c2 args40 == 40");
+
+  struct kwfex_c2_coarse_args40 args;
+  args.magic = (uint64_t)KWFEX_ABI10_CPUID_COARSE_LEAF;
+  args.env_va = (uint64_t)(uintptr_t)&env;
+  args.aux_va = aux_va;
+  args.aux_len = aux_len;
+  args.op = op;
+  args.flags = 0ULL;
+
+  uint64_t status_out = 0ULL;
+  struct kwfex_c2_call_envelope_v c2env;
+  c2env.magic = 0x4b574654U;
+  c2env.version = 1U;
+  c2env.op = 1U;
+  c2env.args_bytes = (uint32_t)sizeof(args);
+  c2env.args_va = (uint64_t)(uintptr_t)&args;
+  c2env.result_va = (uint64_t)(uintptr_t)&status_out;
+
+  register uint64_t rax __asm__("rax") = 0x40004b57ULL;
+  register uint64_t rbx __asm__("rbx") = 1ULL;
+  register uint64_t rcx __asm__("rcx") = 0x4b564b32ULL;
+  register uint64_t rdx __asm__("rdx") = (uint64_t)(uintptr_t)&c2env;
+  register uint64_t rsi __asm__("rsi") = (uint64_t)(uintptr_t)&status_out;
+  register uint64_t rdi __asm__("rdi") = 2ULL;
+  register uint64_t r8  __asm__("r8")  = 0ULL;
+  register uint64_t r9  __asm__("r9")  = 0ULL;
+  register uint64_t r10 __asm__("r10") = 0ULL;
+  __asm__ volatile(
+      "cpuid"
+      : "+r"(rax), "+r"(rbx), "+r"(rcx), "+r"(rdx),
+        "+r"(rsi), "+r"(rdi), "+r"(r8), "+r"(r9), "+r"(r10)
+      :
+      : "r11", "memory", "cc");
+  if (rdx != 1ULL) return -8;
+  return env.status_out != 0 ? env.status_out : (int32_t)(uint32_t)(rax & 0xffffffffULL);
+#elif defined(__x86_64__) && defined(__GNUC__)
   uint32_t eax = KWFEX_ABI10_CPUID_COARSE_LEAF;
   uint32_t ebx = (uint32_t)((uintptr_t)&env & 0xffffffffu);
   uint32_t ecx = (uint32_t)((uint64_t)(uintptr_t)&env >> 32u);
