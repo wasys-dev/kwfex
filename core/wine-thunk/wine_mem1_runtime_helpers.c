@@ -14,6 +14,7 @@
  */
 #include <stdint.h>
 #include <wasm_simd128.h>
+#include "../contracts/kwfex_fastmem_tlb_contract_v1.h"
 
 /* 4 kept host imports (plus kwfex_guest_mem.memory inserted at memidx=0) */
 __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read_span")))
@@ -81,6 +82,110 @@ static win_slot_t g_rmru[2]; /* 2-slot MRU so alternating dst/src streams never 
 static win_slot_t g_wmru[2];
 static uint32_t   g_mem1_epoch = 1u;
 
+/* Optional In-Wasm Direct C2 ABI 10 DTLB on mem0 (0 = disabled -> host fallback).
+ * Bases MUST be supplied by the host via kwfex_mem1_bind_dtlb (never hardcoded).
+ * Calling kwfex_mem1_bind_dtlb(0, 0, 0) disables direct DTLB cleanly. */
+typedef struct {
+  uint64_t hits;             /* +0:  direct mem0 DTLB page-0 hits */
+  uint64_t coalesced_pages;  /* +8:  extra contiguous PFNs merged in-Wasm */
+  uint64_t misses;           /* +16: tag != vpn / bounds / overflow -> host fallback */
+  uint64_t code_flag_aborts; /* +24: write hit vpn | CODE_FLAG -> immediate -6 */
+  uint64_t unbound_calls;    /* +32: lookups while tlb_base == 0 -> host fallback */
+} mem1_dtlb_stats_t;
+
+static uint64_t          g_dtlb_r_base = 0u;
+static uint64_t          g_dtlb_w_base = 0u;
+static uint64_t          g_dtlb_mem_bytes = 0u;
+static mem1_dtlb_stats_t g_dtlb_stats;
+
+static inline uint64_t dtlb_validate_base(uint64_t base, uint64_t guest_mem_bytes) {
+  if (base == 0u) return 0u;
+  if (guest_mem_bytes < (uint64_t)KWFEX_TLB_TABLE_BYTES) return 0u;
+  if (base > guest_mem_bytes) return 0u;
+  if ((guest_mem_bytes - base) < (uint64_t)KWFEX_TLB_TABLE_BYTES) return 0u;
+  if ((base & UINT64_C(7)) != 0u) return 0u;
+  return base;
+}
+
+/* Direct mem0 DTLB lookup using m1_load_u64 directly (inlined to i64.load mem0,
+ * zero call_indirect trampoline!).
+ *   > 0 : validated contiguous byte span [va, va + ret) at mem0[*out_off]
+ *   -6  : KWFEX_FM_ST_CODE_FLAG (write hit vpn | CODE_FLAG — ZERO write, ZERO JS bypass!)
+ *    0  : unbound / miss / bounds / overflow -> fall back to host page_slice_*_span. */
+static inline int32_t dtlb_lookup_span_direct(
+    uint64_t va, int32_t req_bytes, int is_write, uint64_t *out_off) {
+  if (!out_off || req_bytes <= 0) return 0;
+  uint64_t tlb_base = is_write ? g_dtlb_w_base : g_dtlb_r_base;
+  uint64_t mem_bytes = g_dtlb_mem_bytes;
+  if (tlb_base == 0u || mem_bytes < (uint64_t)KWFEX_TLB_PAGE_SIZE) {
+    g_dtlb_stats.unbound_calls++;
+    return 0;
+  }
+  if (tlb_base > mem_bytes || (mem_bytes - tlb_base) < (uint64_t)KWFEX_TLB_TABLE_BYTES) {
+    g_dtlb_stats.misses++;
+    return 0;
+  }
+
+  uint64_t page_base = va & ~KWFEX_TLB_PAGE_MASK;
+  uint64_t page_off  = va &  KWFEX_TLB_PAGE_MASK;
+  uint64_t vpn       = page_base >> KWFEX_TLB_PAGE_SHIFT;
+  uint64_t entry_off = tlb_base + ((vpn & (uint64_t)KWFEX_TLB_INDEX_MASK) << 4u);
+  uint64_t tag       = m1_load_u64(entry_off);
+
+  if (is_write && tag == (vpn | KWFEX_TLB_CODE_FLAG)) {
+    g_dtlb_stats.code_flag_aborts++;
+    return KWFEX_FM_ST_CODE_FLAG; /* -6: ZERO write, ZERO JS bypass! */
+  }
+  if (tag != vpn) {
+    g_dtlb_stats.misses++;
+    return 0;
+  }
+
+  uint64_t add       = m1_load_u64(entry_off + 8u);
+  uint64_t host_page = page_base + add; /* mod 2^64 inverse of (host_page - page_base) */
+  if (host_page > mem_bytes || (mem_bytes - host_page) < (uint64_t)KWFEX_TLB_PAGE_SIZE) {
+    g_dtlb_stats.misses++;
+    return 0;
+  }
+
+  g_dtlb_stats.hits++;
+  *out_off = host_page + page_off;
+
+  uint32_t max_len = (uint32_t)req_bytes;
+  uint32_t got = (uint32_t)KWFEX_TLB_PAGE_SIZE - (uint32_t)page_off;
+  if (got >= max_len) {
+    return (int32_t)max_len;
+  }
+
+  /* Coalesce consecutive contiguous PFNs strictly inside [va, va + max_len). */
+  uint64_t cur_page_base = page_base;
+  uint64_t exp_host_page = host_page;
+  while (got < max_len) {
+    if (cur_page_base > UINT64_MAX - (uint64_t)KWFEX_TLB_PAGE_SIZE) break;
+    if (exp_host_page > UINT64_MAX - (uint64_t)KWFEX_TLB_PAGE_SIZE) break;
+    uint64_t next_page_base = cur_page_base + (uint64_t)KWFEX_TLB_PAGE_SIZE;
+    uint64_t next_exp_host  = exp_host_page + (uint64_t)KWFEX_TLB_PAGE_SIZE;
+    if (next_exp_host > mem_bytes || (mem_bytes - next_exp_host) < (uint64_t)KWFEX_TLB_PAGE_SIZE) {
+      break;
+    }
+    uint64_t next_vpn   = next_page_base >> KWFEX_TLB_PAGE_SHIFT;
+    uint64_t next_entry = tlb_base + ((next_vpn & (uint64_t)KWFEX_TLB_INDEX_MASK) << 4u);
+    uint64_t next_tag   = m1_load_u64(next_entry);
+    /* Strict equality excludes INVALID_TAG, wrong VPN, AND next_vpn | CODE_FLAG! */
+    if (next_tag != next_vpn) break;
+    uint64_t next_add  = m1_load_u64(next_entry + 8u);
+    uint64_t next_host = next_page_base + next_add;
+    if (next_host != next_exp_host) break;
+
+    g_dtlb_stats.coalesced_pages++;
+    got += (uint32_t)KWFEX_TLB_PAGE_SIZE;
+    cur_page_base = next_page_base;
+    exp_host_page = next_exp_host;
+  }
+
+  return (int32_t)(got < max_len ? got : max_len);
+}
+
 /* Dispatch-scoped validated active rect bounds (reset on every kwfex_mem1_dispatch_v1 entry).
  * Allows bounded coalescing up to min(WIN_SIZE, bound_end - va) WITHOUT ever probing 1 byte
  * outside the active rectangle (adjacent COW_RO / UNMAPPED guard pages stay 100% untouched!). */
@@ -125,6 +230,31 @@ static inline void epoch_bump(void) {
 __attribute__((visibility("default")))
 void kwfex_mem1_cache_reset(void) {
   epoch_bump();
+}
+
+__attribute__((visibility("default")))
+void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes) {
+  uint64_t rb = dtlb_validate_base(tlb_r_base, guest_mem_bytes);
+  uint64_t wb = dtlb_validate_base(tlb_w_base, guest_mem_bytes);
+  g_dtlb_r_base = rb;
+  g_dtlb_w_base = wb;
+  g_dtlb_mem_bytes = (rb != 0u || wb != 0u) ? guest_mem_bytes : 0u;
+  /* Always invalidate cached VPN entries on bind/rebind/unbind. */
+  epoch_bump();
+}
+
+__attribute__((visibility("default")))
+void kwfex_mem1_dtlb_reset_stats(void) {
+  g_dtlb_stats.hits = 0u;
+  g_dtlb_stats.coalesced_pages = 0u;
+  g_dtlb_stats.misses = 0u;
+  g_dtlb_stats.code_flag_aborts = 0u;
+  g_dtlb_stats.unbound_calls = 0u;
+}
+
+__attribute__((visibility("default")))
+uint64_t kwfex_mem1_dtlb_stats_ptr(void) {
+  return (uint64_t)(uintptr_t)&g_dtlb_stats;
 }
 
 __attribute__((always_inline))
@@ -200,10 +330,15 @@ static inline int32_t cached_lookup_span(
     int32_t page_left = (int32_t)(VPN_SIZE - (uint32_t)(va & (VPN_SIZE - 1u)));
     if (page_left > req) req = page_left;
   }
-  int32_t got = is_write
-      ? __kwfex_auto_page_slice_write_span(va, req, (uint32_t)(uintptr_t)&raw_off)
-      : __kwfex_auto_page_slice_read_span(va, req, (uint32_t)(uintptr_t)&raw_off);
-  if (got <= 0) return got;
+  /* Try In-Wasm Direct C2 DTLB on mem0 first (0 JS calls on warm hits, immediate -6 on CODE_FLAG!). */
+  int32_t got = dtlb_lookup_span_direct(va, req, is_write, &raw_off);
+  if (got == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+  if (got <= 0) {
+    got = is_write
+        ? __kwfex_auto_page_slice_write_span(va, req, (uint32_t)(uintptr_t)&raw_off)
+        : __kwfex_auto_page_slice_read_span(va, req, (uint32_t)(uintptr_t)&raw_off);
+    if (got <= 0) return got;
+  }
   *out_off = raw_off;
   if (got <= (int32_t)WIN_SIZE) {
     win_slot_t entry;

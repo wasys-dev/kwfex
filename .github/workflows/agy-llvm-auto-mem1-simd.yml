@@ -105,6 +105,16 @@ jobs:
               lines.push(`| ${sz} | \`copy\` | ${fmt(d.mem1_copy_host_slices)} | — | ${fmt(d.hand_copy_host_slices)} |`);
               lines.push(`| ${sz} | \`blend\` | ${fmt(d.mem1_blend_host_slices)} | ${fmt(d.mem1_il2_blend_host_slices)} | ${fmt(d.hand_blend_il2_host_slices)} |`);
             }
+            if (r.inlineDtlb && r.inlineDtlb.modules) {
+              lines.push("", `### In-Wasm Direct C2 DTLB (\`warm_slices=${r.inlineDtlb.warmSlicesCheck}\`, \`codeFlagDirectWriteViolations=${r.inlineDtlb.codeFlagDirectWriteViolations}\`)`, "", "| Module | Op (scattered-4K 256×256) | JS-hosted (ms) | Inline-DTLB (ms) | Speedup |", "|---|---|---:|---:|---:|");
+              for (const [arm, md] of Object.entries(r.inlineDtlb.modules)) {
+                const sc = md.scattered_4k_256x256;
+                for (const op of ["solid_ms", "copy_ms", "blend_ms"]) {
+                  const m = sc[op];
+                  lines.push(`| \`${arm}\` | \`${op.replace("_ms", "")}\` | ${m.js_hosted} | ${m.inline_dtlb} | ${m.speedup}× |`);
+                }
+              }
+            }
             const md = lines.join("\n") + "\n";
             process.stdout.write(md);
             if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);

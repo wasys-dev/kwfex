@@ -100,15 +100,69 @@ const blendRef = (dInit, sBuf, w, h, stride, ca, af) => {
   return out;
 };
 
-/* Minimal multi-memory mem1 mock host (exact 5 imports, fragmented/contiguous/fault controls) */
+/* Minimal multi-memory mem1 mock host (exact 5 imports, fragmented/contiguous/fault controls
+ * + optional Linux ABI 10 16,384-entry C2 DTLB tables allocated cleanly inside mem0). */
 const PAGE = 4096n;
+const TLB_ENTRIES = 16384n;
+const TLB_INDEX_MASK = 16383n;
+const TLB_TABLE_BYTES = 262144n;
+const TLB_INVALID_TAG = 0xffffffffffffffffn;
+const TLB_CODE_FLAG = 0x8000000000000000n;
+const U64_MASK = 0xffffffffffffffffn;
+
 function createMem1Host(maxPages = 4096) {
   const memory = new WebAssembly.Memory({ initial: 512n, maximum: BigInt(maxPages), address: "i64" });
   const pages = new Map(); // pageBaseVa -> { off, cowRo, codeMarked }
   const contigRegions = []; // O(1) fast-path ONLY for un-faulted contiguous regions (invalidated on setMode/unmapRange)
   let nextOff = 4096n;
+  let tlbRBase = 0n;
+  let tlbWBase = 0n;
   const stats = { readSlices: 0, writeSlices: 0, preflightReads: 0, preflightWrites: 0 };
   const resetStats = () => { stats.readSlices = stats.writeSlices = stats.preflightReads = stats.preflightWrites = 0; };
+
+  const writeDtlbEntry = (base, pageVa, tag, add) => {
+    const vpn = pageVa >> 12n;
+    const entryOff = Number(base + ((vpn & TLB_INDEX_MASK) << 4n));
+    const dv = new DataView(memory.buffer);
+    dv.setBigUint64(entryOff, tag, true);
+    dv.setBigUint64(entryOff + 8, add & U64_MASK, true);
+  };
+  const syncDtlbPage = (pageVa, entry) => {
+    if (tlbRBase === 0n && tlbWBase === 0n) return;
+    if (!entry) {
+      if (tlbRBase !== 0n) writeDtlbEntry(tlbRBase, pageVa, TLB_INVALID_TAG, 0n);
+      if (tlbWBase !== 0n) writeDtlbEntry(tlbWBase, pageVa, TLB_INVALID_TAG, 0n);
+      return;
+    }
+    const vpn = pageVa >> 12n;
+    const add = (entry.off - pageVa) & U64_MASK;
+    if (tlbRBase !== 0n) writeDtlbEntry(tlbRBase, pageVa, vpn, add);
+    if (tlbWBase !== 0n) {
+      if (entry.codeMarked) writeDtlbEntry(tlbWBase, pageVa, vpn | TLB_CODE_FLAG, 0n);
+      else if (entry.cowRo) writeDtlbEntry(tlbWBase, pageVa, TLB_INVALID_TAG, 0n);
+      else writeDtlbEntry(tlbWBase, pageVa, vpn, add);
+    }
+  };
+  const allocDtlbTables = () => {
+    if (tlbRBase !== 0n) return { tlbRBase, tlbWBase, guestMemBytes: BigInt(memory.buffer.byteLength) };
+    // Align to 4 KiB (strictly satisfies 8B align) and reserve 2 * 256 KiB in mem0.
+    nextOff = (nextOff + 4095n) & ~4095n;
+    tlbRBase = nextOff;
+    tlbWBase = nextOff + TLB_TABLE_BYTES;
+    nextOff += TLB_TABLE_BYTES * 2n;
+    assert.ok(nextOff <= BigInt(memory.buffer.byteLength), "mem0 too small for C2 DTLB tables");
+    const dv = new DataView(memory.buffer);
+    for (let i = 0n; i < TLB_ENTRIES; i++) {
+      const off = Number(i << 4n);
+      dv.setBigUint64(Number(tlbRBase) + off, TLB_INVALID_TAG, true);
+      dv.setBigUint64(Number(tlbRBase) + off + 8, 0n, true);
+      dv.setBigUint64(Number(tlbWBase) + off, TLB_INVALID_TAG, true);
+      dv.setBigUint64(Number(tlbWBase) + off + 8, 0n, true);
+    }
+    for (const [p, e] of pages.entries()) syncDtlbPage(p, e);
+    return { tlbRBase, tlbWBase, guestMemBytes: BigInt(memory.buffer.byteLength) };
+  };
+  const getDtlbInfo = () => ({ tlbRBase, tlbWBase, guestMemBytes: BigInt(memory.buffer.byteLength) });
 
   const invalidateContig = (start, end) => {
     for (let i = contigRegions.length - 1; i >= 0; i--) {
@@ -136,7 +190,9 @@ function createMem1Host(maxPages = 4096) {
     invalidateContig(start, end - 1n);
     const baseOff = nextOff;
     for (let p = start; p < end; p += PAGE) {
-      pages.set(p, { off: nextOff, cowRo: false, codeMarked: false });
+      const e = { off: nextOff, cowRo: false, codeMarked: false };
+      pages.set(p, e);
+      syncDtlbPage(p, e);
       nextOff += PAGE;
     }
     contigRegions.push({ start, end, baseOff });
@@ -148,7 +204,9 @@ function createMem1Host(maxPages = 4096) {
     const list = [];
     for (let p = start; p <= end; p += PAGE) list.push(p);
     for (let i = list.length - 1; i >= 0; i--) {
-      pages.set(list[i], { off: nextOff, cowRo: false, codeMarked: false });
+      const e = { off: nextOff, cowRo: false, codeMarked: false };
+      pages.set(list[i], e);
+      syncDtlbPage(list[i], e);
       nextOff += PAGE * 2n; // 4 KiB unmapped guard gap between PFNs!
     }
   };
@@ -156,7 +214,10 @@ function createMem1Host(maxPages = 4096) {
     const start = va & ~4095n;
     const end = (va + BigInt(len) - 1n) & ~4095n;
     invalidateContig(start, end);
-    for (let p = start; p <= end; p += PAGE) pages.delete(p);
+    for (let p = start; p <= end; p += PAGE) {
+      pages.delete(p);
+      syncDtlbPage(p, null);
+    }
   };
   const setMode = (va, len, { cowRo = false, codeMarked = false } = {}) => {
     const start = va & ~4095n;
@@ -166,6 +227,7 @@ function createMem1Host(maxPages = 4096) {
       const e = pages.get(p);
       assert.ok(e, `page not mapped: 0x${p.toString(16)}`);
       e.cowRo = !!cowRo; e.codeMarked = !!codeMarked;
+      syncDtlbPage(p, e);
     }
   };
   const writeBytes = (va, bytes) => {
@@ -256,7 +318,7 @@ function createMem1Host(maxPages = 4096) {
       preflight_write_span: (va, len) => { stats.preflightWrites++; return preflight(va, len, true); },
     },
   });
-  return { memory, mapContig, mapFragmented, unmapRange, setMode, getOffset, writeBytes, readBytes, resetStats, getStats: () => ({ ...stats }), makeImports };
+  return { memory, mapContig, mapFragmented, unmapRange, setMode, getOffset, writeBytes, readBytes, resetStats, getStats: () => ({ ...stats }), allocDtlbTables, getDtlbInfo, makeImports };
 }
 
 // Truth-gate compliant multi-trial timer: auto-calibrates `iters` so EVERY single
@@ -891,6 +953,342 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
   console.log("MEM1_MULTI_BPP=PASS blend32_modes=6 blend555_modes=4 blend565_modes=4 solid16=565,555 copy16=565 solid24=bgr24 copy24=bgr24 faults=cow_ro,code_flag");
 }
 
+// In-Wasm Direct C2 ABI 10 DTLB (kwfex_mem1_bind_dtlb) parity, fail-closed safety &
+// 7-rep scattered-4K-PFN JS-hosted vs Inline-DTLB timing comparison on BOTH IL=1 and IL=2!
+const inlineDtlbResults = {
+  codeFlagDirectWriteViolations: 0,
+  warmSlicesCheck: "0r/0w/0pfR/0pfW",
+  modules: {},
+};
+{
+  const readDtlbStats = (ex) => {
+    const ptr = Number(ex.kwfex_mem1_dtlb_stats_ptr());
+    const dv = new DataView(ex.memory.buffer);
+    return {
+      hits: Number(dv.getBigUint64(ptr + 0, true)),
+      coalesced_pages: Number(dv.getBigUint64(ptr + 8, true)),
+      misses: Number(dv.getBigUint64(ptr + 16, true)),
+      code_flag_aborts: Number(dv.getBigUint64(ptr + 24, true)),
+      unbound_calls: Number(dv.getBigUint64(ptr + 32, true)),
+    };
+  };
+  const writeDib80D = (dv, off, { bitsVa, bpp, w, h, stride, rm = 0x00ff0000, gm = 0x0000ff00, bm = 0x000000ff, rs = 16, gs = 8, bs = 0, rl = 8, gl = 8, bl = 8 }) => {
+    for (let i = 0; i < 80; i += 4) dv.setUint32(off + i, 0, true);
+    dv.setBigUint64(off + 0, bitsVa, true);
+    dv.setBigUint64(off + 8, 0n, true);
+    dv.setInt32(off + 16, bpp, true);
+    dv.setInt32(off + 20, w, true);
+    dv.setInt32(off + 24, h, true);
+    dv.setInt32(off + 28, stride, true);
+    dv.setUint32(off + 32, 0, true);
+    dv.setUint32(off + 36, rm >>> 0, true);
+    dv.setUint32(off + 40, gm >>> 0, true);
+    dv.setUint32(off + 44, bm >>> 0, true);
+    dv.setInt32(off + 48, rs, true);
+    dv.setInt32(off + 52, gs, true);
+    dv.setInt32(off + 56, bs, true);
+    dv.setInt32(off + 60, rl, true);
+    dv.setInt32(off + 64, gl, true);
+    dv.setInt32(off + 68, bl, true);
+    dv.setUint32(off + 72, 3, true);
+    dv.setUint32(off + 76, 0, true);
+  };
+  const writeRect16D = (dv, off, l, t, r, b) => {
+    dv.setInt32(off + 0, l, true); dv.setInt32(off + 4, t, true);
+    dv.setInt32(off + 8, r, true); dv.setInt32(off + 12, b, true);
+  };
+  const writePoint8D = (dv, off, x, y) => {
+    dv.setInt32(off + 0, x, true); dv.setInt32(off + 4, y, true);
+  };
+  const blend565RefD = (dIn16, sIn32, w, h, st16, st32, ca, af) => {
+    const out = new Uint8Array(dIn16);
+    const ov = new DataView(out.buffer), sv = new DataView(sIn32.buffer);
+    const d255 = (x) => Math.floor((x + 127) / 255);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const doff = y * st16 + x * 2, soff = y * st32 + x * 4;
+      const dp = ov.getUint16(doff, true), sp = sv.getUint32(soff, true);
+      const r5 = (dp >>> 11) & 0x1f, g6 = (dp >>> 5) & 0x3f, b5 = dp & 0x1f;
+      const dr = (r5 << 3) | (r5 >>> 2), dg = (g6 << 2) | (g6 >>> 4), db = (b5 << 3) | (b5 >>> 2);
+      const sb = sp & 0xff, sg = (sp >>> 8) & 0xff, sr = (sp >>> 16) & 0xff, sa = (sp >>> 24) & 0xff;
+      let rb, rg, rr;
+      if (af & 1) {
+        const scb = d255(sb * ca), scg = d255(sg * ca), scr = d255(sr * ca), sca = d255(sa * ca);
+        const ia = 255 - sca;
+        rb = scb + d255(db * ia); rg = scg + d255(dg * ia); rr = scr + d255(dr * ia);
+      } else {
+        const ia = 255 - ca;
+        rb = d255(sb * ca + db * ia); rg = d255(sg * ca + dg * ia); rr = d255(sr * ca + dr * ia);
+      }
+      const val = ((rb | (rg << 8) | (rr << 16)) >>> 0);
+      const px = (((val >>> 16) & 0xf8) << 8) | (((val >>> 8) & 0xfc) << 3) | ((val & 0xf8) >>> 3);
+      ov.setUint16(doff, px & 0xffff, true);
+    }
+    return out;
+  };
+  const assertZeroHost = (s, label) => {
+    assert.equal(s.readSlices, 0, `${label}: expected readSlices=0, got ${s.readSlices}`);
+    assert.equal(s.writeSlices, 0, `${label}: expected writeSlices=0, got ${s.writeSlices}`);
+    assert.equal(s.preflightReads, 0, `${label}: expected preflightReads=0, got ${s.preflightReads}`);
+    assert.equal(s.preflightWrites, 0, `${label}: expected preflightWrites=0, got ${s.preflightWrites}`);
+  };
+  const ratioD = (num, den) => Number((num / Math.max(den, 0.0001)).toFixed(2));
+
+  // Dedicated non-aliasing 64 MiB-mod DTLB slots for scattered-4K-PFN Inline-DTLB verification
+  const IDST   = 0x00007fff60000000n; // idx 0..63
+  const ISRC   = 0x0000555560400000n; // idx 1024..1087
+  const IDST16 = 0x00007fff61000000n; // idx 4096..4097
+  const IDST24 = 0x00007fff62000000n; // idx 8192..8194
+  const ISRC24 = 0x0000555562400000n; // idx 9216..9218
+  const IDST_F = 0x00007fff63000000n; // idx 12288..12291 (fault/unbind surface)
+  const ISRC_F = 0x0000555563400000n; // idx 13312..13315
+  const IRECTS = 0x0000555563800000n; // idx 14336
+
+  const arms = [["il1", hostB, exB, runB]];
+  if (hostB2 && exB2 && runB2) arms.push(["il2", hostB2, exB2, runB2]);
+
+  for (const [armName, h, ex, runFn] of arms) {
+    assert.equal(typeof ex.kwfex_mem1_bind_dtlb, "function", `${armName}: missing kwfex_mem1_bind_dtlb export`);
+    const tlb = h.allocDtlbTables();
+
+    const W = 256, H = 256, ST = W * 4, LEN = ST * H; // 256 KiB = 64 scattered 4 KiB PFNs each!
+    const dInit = makePattern(LEN, 0x77112233);
+    const sBuf  = makePattern(LEN, 0x88445566);
+    const rcs   = encodeRects([[0, 0, W, H]]);
+    const solColor = 0x003377bb;
+    const qSol = encodeKpf1({ op: 1, numRects: 1, dstVa: IDST, rectsVa: IRECTS, w: W, h: H, stride: ST, xorM: solColor });
+    const qCp  = encodeKpf1({ op: 2, numRects: 1, dstVa: IDST, srcVa: ISRC, rectsVa: IRECTS, w: W, h: H, stride: ST, rop2: 13 });
+    const qBl  = encodeKpf1({ op: 3, numRects: 1, dstVa: IDST, srcVa: ISRC, rectsVa: IRECTS, w: W, h: H, stride: ST, ca: 191, af: 1 });
+    const expSol = new Uint8Array(LEN);
+    new Uint32Array(expSol.buffer).fill(solColor);
+    const expSolSha   = sha256(expSol);
+    const expCopySha  = sha256(sBuf);
+    const expBlendSha = sha256(blendRef(dInit, sBuf, W, H, ST, 191, 1));
+
+    const runWithRects = (req, rcBytes) => {
+      h.writeBytes(IRECTS, rcBytes);
+      const dv = new DataView(ex.memory.buffer);
+      new Uint8Array(ex.memory.buffer).set(req, 4096);
+      dv.setInt32(4304, 0x7fffffff, true);
+      const ret = ex.kwfex_mem1_dispatch_v1(4096n, 4304n) | 0;
+      return ret === 0 ? 0 : dv.getInt32(4304, true) | 0;
+    };
+
+    h.mapFragmented(IDST, LEN);
+    h.mapFragmented(ISRC, LEN);
+    h.mapContig(IRECTS, 4096);
+
+    // 1. JS-hosted (unbound) 7-rep baseline on scattered 4K 256x256
+    ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    h.writeBytes(IDST, dInit); h.writeBytes(ISRC, sBuf);
+    assert.equal(runWithRects(qSol, rcs), 0);
+    assert.equal(sha256(h.readBytes(IDST, LEN)), expSolSha, `${armName} js solid parity`);
+    h.writeBytes(IDST, dInit); h.writeBytes(ISRC, sBuf);
+    assert.equal(runWithRects(qCp, rcs), 0);
+    assert.equal(sha256(h.readBytes(IDST, LEN)), expCopySha, `${armName} js copy parity`);
+    h.writeBytes(IDST, dInit); h.writeBytes(ISRC, sBuf);
+    assert.equal(runWithRects(qBl, rcs), 0);
+    assert.equal(sha256(h.readBytes(IDST, LEN)), expBlendSha, `${armName} js blend parity`);
+    const jsSolS = benchStats(() => runWithRects(qSol, rcs));
+    const jsCpS  = benchStats(() => runWithRects(qCp, rcs));
+    const jsBlS  = benchStats(() => runWithRects(qBl, rcs));
+
+    // 2. Bind C2 ABI 10 DTLB -> verify 0r/0w/0pfR/0pfW warm calls + exact 64-hex SHA-256 parity!
+    ex.kwfex_mem1_bind_dtlb(tlb.tlbRBase, tlb.tlbWBase, tlb.guestMemBytes);
+    ex.kwfex_mem1_dtlb_reset_stats();
+
+    h.writeBytes(IDST, dInit); h.resetStats();
+    assert.equal(runWithRects(qSol, rcs), 0, `${armName} dtlb solid rc`);
+    assertZeroHost(h.getStats(), `${armName} dtlb solid 256x256`);
+    assert.equal(sha256(h.readBytes(IDST, LEN)), expSolSha, `${armName} dtlb solid 256x256 parity`);
+
+    h.writeBytes(IDST, dInit); h.writeBytes(ISRC, sBuf); h.resetStats();
+    assert.equal(runWithRects(qCp, rcs), 0, `${armName} dtlb copy rc`);
+    assertZeroHost(h.getStats(), `${armName} dtlb copy 256x256`);
+    assert.equal(sha256(h.readBytes(IDST, LEN)), expCopySha, `${armName} dtlb copy 256x256 parity`);
+
+    h.writeBytes(IDST, dInit); h.writeBytes(ISRC, sBuf); h.resetStats();
+    assert.equal(runWithRects(qBl, rcs), 0, `${armName} dtlb blend rc`);
+    assertZeroHost(h.getStats(), `${armName} dtlb blend 256x256`);
+    assert.equal(sha256(h.readBytes(IDST, LEN)), expBlendSha, `${armName} dtlb blend 256x256 parity`);
+    const warmStats8888 = readDtlbStats(ex);
+    assert.ok(warmStats8888.hits > 0 && warmStats8888.misses === 0, `${armName} expected DTLB hits>0 & misses=0, got ${JSON.stringify(warmStats8888)}`);
+    checks += 3;
+
+    // 7-rep Inline-DTLB timing on the EXACT same scattered 4K 256x256 surface
+    const dtlbSolS = benchStats(() => runWithRects(qSol, rcs));
+    const dtlbCpS  = benchStats(() => runWithRects(qCp, rcs));
+    const dtlbBlS  = benchStats(() => runWithRects(qBl, rcs));
+
+    // 3. Multi-bpp warm 0r/0w parity (blend_565, solid_24, copy_24) on scattered 4K PFNs
+    const MW = 64, MH = 64;
+    const MST16 = MW * 2, MLEN16 = MST16 * MH;
+    const MST24 = MW * 3, MLEN24 = MST24 * MH;
+    const MST32 = MW * 4, MLEN32 = MST32 * MH;
+    const P_DST = 8192, P_SRC = 8272, P_RC = 8352, P_PT = 8368;
+    h.mapFragmented(IDST16, MLEN16);
+    h.mapFragmented(IDST24, MLEN24);
+    h.mapFragmented(ISRC24, MLEN24);
+    const md16 = makePattern(MLEN16, 0x13579bdf);
+    const ms32 = sBuf.subarray(0, MLEN32);
+    const md24 = makePattern(MLEN24, 0x2468ace0);
+    const ms24 = makePattern(MLEN24, 0x11335577);
+
+    // blend_565
+    h.writeBytes(IDST16, md16);
+    {
+      const dv = new DataView(ex.memory.buffer);
+      writeDib80D(dv, P_DST, { bitsVa: IDST16, bpp: 16, w: MW, h: MH, stride: MST16, rm: 0xf800, gm: 0x07e0, bm: 0x001f, rs: 11, gs: 5, bs: 0, rl: 5, gl: 6, bl: 5 });
+      writeDib80D(dv, P_SRC, { bitsVa: ISRC, bpp: 32, w: MW, h: MH, stride: MST32 });
+      writeRect16D(dv, P_RC, 0, 0, MW, MH);
+      writePoint8D(dv, P_PT, 0, 0);
+    }
+    h.resetStats();
+    assert.equal(ex.kwfex_mem1_blend_565_runtime_alpha(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 191, 1), 0, `${armName} dtlb blend_565 rc`);
+    assertZeroHost(h.getStats(), `${armName} dtlb blend_565`);
+    const exp565Sha = sha256(blend565RefD(md16, ms32, MW, MH, MST16, MST32, 191, 1));
+    assert.equal(sha256(h.readBytes(IDST16, MLEN16)), exp565Sha, `${armName} dtlb blend_565 parity`);
+
+    // solid_24
+    h.writeBytes(IDST24, md24);
+    {
+      const dv = new DataView(ex.memory.buffer);
+      writeDib80D(dv, P_DST, { bitsVa: IDST24, bpp: 24, w: MW, h: MH, stride: MST24 });
+      writeRect16D(dv, P_RC, 0, 0, MW, MH);
+    }
+    h.resetStats();
+    assert.equal(ex.kwfex_mem1_solid_24(BigInt(P_DST), BigInt(P_RC), 0, 0x003388cc), 0, `${armName} dtlb solid_24 rc`);
+    assertZeroHost(h.getStats(), `${armName} dtlb solid_24`);
+    const expSol24 = new Uint8Array(MLEN24);
+    for (let i = 0; i < MLEN24; i += 3) { expSol24[i] = 0xcc; expSol24[i + 1] = 0x88; expSol24[i + 2] = 0x33; }
+    const expSol24Sha = sha256(expSol24);
+    assert.equal(sha256(h.readBytes(IDST24, MLEN24)), expSol24Sha, `${armName} dtlb solid_24 parity`);
+
+    // copy_24
+    h.writeBytes(IDST24, md24); h.writeBytes(ISRC24, ms24);
+    {
+      const dv = new DataView(ex.memory.buffer);
+      writeDib80D(dv, P_DST, { bitsVa: IDST24, bpp: 24, w: MW, h: MH, stride: MST24 });
+      writeDib80D(dv, P_SRC, { bitsVa: ISRC24, bpp: 24, w: MW, h: MH, stride: MST24 });
+      writeRect16D(dv, P_RC, 0, 0, MW, MH);
+      writePoint8D(dv, P_PT, 0, 0);
+    }
+    h.resetStats();
+    assert.equal(ex.kwfex_mem1_copy_rect_24(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 13, 0), 0, `${armName} dtlb copy_24 rc`);
+    assertZeroHost(h.getStats(), `${armName} dtlb copy_24`);
+    const expCp24Sha = sha256(ms24);
+    assert.equal(sha256(h.readBytes(IDST24, MLEN24)), expCp24Sha, `${armName} dtlb copy_24 parity`);
+    checks += 3;
+
+    // 4. Fail-closed fault isolation (CODE_FLAG=-6 with 0 JS calls, COW_RO=-5, UNMAPPED=-1) + unbind safety
+    const FLEN = 64 * 64 * 4;
+    h.mapFragmented(IDST_F, FLEN);
+    h.mapFragmented(ISRC_F, FLEN);
+    const fdInit = makePattern(FLEN, 0xabcdef01);
+    const fsBuf  = makePattern(FLEN, 0x01fedcba);
+    const frcs   = encodeRects([[0, 0, 64, 64]]);
+    const fqBl   = encodeKpf1({ op: 3, numRects: 1, dstVa: IDST_F, srcVa: ISRC_F, rectsVa: IRECTS, w: 64, h: 64, stride: 256, ca: 191, af: 1 });
+    const fPage2 = IDST_F + 8192n;
+
+    // CODE_FLAG on 8888, blend_565, and solid_24
+    ex.kwfex_mem1_dtlb_reset_stats();
+    h.writeBytes(IDST_F, fdInit); h.writeBytes(ISRC_F, fsBuf);
+    h.setMode(fPage2, 4096, { codeMarked: true });
+    h.resetStats();
+    const cfRc8888 = runWithRects(fqBl, frcs);
+    assert.equal(cfRc8888, -6, `${armName} dtlb CODE_FLAG 8888 rc`);
+    assertZeroHost(h.getStats(), `${armName} dtlb CODE_FLAG 8888`);
+    if (sha256(h.readBytes(IDST_F, 4096)) !== sha256(fdInit.subarray(0, 4096))) inlineDtlbResults.codeFlagDirectWriteViolations++;
+    assert.equal(sha256(h.readBytes(IDST_F, 4096)), sha256(fdInit.subarray(0, 4096)), `${armName} dtlb CODE_FLAG 8888 page0 untouched`);
+    h.setMode(fPage2, 4096, {});
+
+    h.writeBytes(IDST16, md16);
+    h.setMode(IDST16 + 4096n, 4096, { codeMarked: true });
+    {
+      const dv = new DataView(ex.memory.buffer);
+      writeDib80D(dv, P_DST, { bitsVa: IDST16, bpp: 16, w: MW, h: MH, stride: MST16, rm: 0xf800, gm: 0x07e0, bm: 0x001f, rs: 11, gs: 5, bs: 0, rl: 5, gl: 6, bl: 5 });
+      writeDib80D(dv, P_SRC, { bitsVa: ISRC, bpp: 32, w: MW, h: MH, stride: MST32 });
+      writeRect16D(dv, P_RC, 0, 0, MW, MH);
+      writePoint8D(dv, P_PT, 0, 0);
+    }
+    h.resetStats();
+    assert.equal(ex.kwfex_mem1_blend_565_runtime_alpha(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 191, 1), -6, `${armName} dtlb CODE_FLAG 565 rc`);
+    assertZeroHost(h.getStats(), `${armName} dtlb CODE_FLAG 565`);
+    if (sha256(h.readBytes(IDST16, 4096)) !== sha256(md16.subarray(0, 4096))) inlineDtlbResults.codeFlagDirectWriteViolations++;
+    assert.equal(sha256(h.readBytes(IDST16, 4096)), sha256(md16.subarray(0, 4096)), `${armName} dtlb CODE_FLAG 565 page0 untouched`);
+    h.setMode(IDST16 + 4096n, 4096, {});
+
+    h.writeBytes(IDST24, md24);
+    h.setMode(IDST24 + 8192n, 4096, { codeMarked: true });
+    {
+      const dv = new DataView(ex.memory.buffer);
+      writeDib80D(dv, P_DST, { bitsVa: IDST24, bpp: 24, w: MW, h: MH, stride: MST24 });
+      writeRect16D(dv, P_RC, 0, 0, MW, MH);
+    }
+    h.resetStats();
+    assert.equal(ex.kwfex_mem1_solid_24(BigInt(P_DST), BigInt(P_RC), 0, 0x00112233), -6, `${armName} dtlb CODE_FLAG 24 rc`);
+    assertZeroHost(h.getStats(), `${armName} dtlb CODE_FLAG 24`);
+    if (sha256(h.readBytes(IDST24, 4096)) !== sha256(md24.subarray(0, 4096))) inlineDtlbResults.codeFlagDirectWriteViolations++;
+    assert.equal(sha256(h.readBytes(IDST24, 4096)), sha256(md24.subarray(0, 4096)), `${armName} dtlb CODE_FLAG 24 page0 untouched`);
+    h.setMode(IDST24 + 8192n, 4096, {});
+    const cfStats = readDtlbStats(ex);
+    assert.equal(cfStats.code_flag_aborts, 3, `${armName} expected 3 CODE_FLAG aborts, got ${cfStats.code_flag_aborts}`);
+
+    // COW_RO (-5) & UNMAPPED (-1) fallback via host (zero mutation on page 0)
+    h.writeBytes(IDST_F, fdInit); h.writeBytes(ISRC_F, fsBuf);
+    h.setMode(fPage2, 4096, { cowRo: true });
+    assert.equal(runWithRects(fqBl, frcs), -5, `${armName} dtlb COW_RO fallback rc`);
+    assert.equal(sha256(h.readBytes(IDST_F, 4096)), sha256(fdInit.subarray(0, 4096)), `${armName} dtlb COW_RO page0 untouched`);
+    h.setMode(fPage2, 4096, {});
+
+    h.writeBytes(IDST_F, fdInit); h.writeBytes(ISRC_F, fsBuf);
+    h.unmapRange(fPage2, 4096);
+    assert.equal(runWithRects(fqBl, frcs), -1, `${armName} dtlb UNMAPPED fallback rc`);
+    assert.equal(sha256(h.readBytes(IDST_F, 4096)), sha256(fdInit.subarray(0, 4096)), `${armName} dtlb UNMAPPED page0 untouched`);
+    h.mapFragmented(fPage2, 4096);
+
+    // Unbind (0, 0, 0) fallback verification
+    ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    ex.kwfex_mem1_dtlb_reset_stats();
+    h.writeBytes(IDST_F, fdInit); h.writeBytes(ISRC_F, fsBuf);
+    h.resetStats();
+    assert.equal(runWithRects(fqBl, frcs), 0, `${armName} unbound fallback rc`);
+    assert.ok(h.getStats().readSlices > 0, `${armName} unbound fallback must hit host readSlices`);
+    assert.equal(sha256(h.readBytes(IDST_F, FLEN)), sha256(blendRef(fdInit, fsBuf, 64, 64, 256, 191, 1)), `${armName} unbound fallback parity`);
+    const unboundStats = readDtlbStats(ex);
+    assert.ok(unboundStats.unbound_calls > 0, `${armName} expected unbound_calls>0`);
+    checks += 6;
+
+    // Re-bind cleanly
+    ex.kwfex_mem1_bind_dtlb(tlb.tlbRBase, tlb.tlbWBase, tlb.guestMemBytes);
+    void runFn;
+
+    inlineDtlbResults.modules[armName] = {
+      scattered_4k_256x256: {
+        solid_ms: { js_hosted: jsSolS.median, inline_dtlb: dtlbSolS.median, speedup: ratioD(jsSolS.median, dtlbSolS.median), spreads: { js_hosted: jsSolS, inline_dtlb: dtlbSolS } },
+        copy_ms:  { js_hosted: jsCpS.median,  inline_dtlb: dtlbCpS.median,  speedup: ratioD(jsCpS.median, dtlbCpS.median),   spreads: { js_hosted: jsCpS,  inline_dtlb: dtlbCpS } },
+        blend_ms: { js_hosted: jsBlS.median,  inline_dtlb: dtlbBlS.median,  speedup: ratioD(jsBlS.median, dtlbBlS.median),   spreads: { js_hosted: jsBlS,  inline_dtlb: dtlbBlS } },
+      },
+      warm_dtlb_stats_8888: warmStats8888,
+      code_flag_aborts: cfStats.code_flag_aborts,
+      digests: {
+        solid_8888_sha256: expSolSha,
+        copy_8888_sha256: expCopySha,
+        blend_8888_sha256: expBlendSha,
+        blend_565_sha256: exp565Sha,
+        solid_24_sha256: expSol24Sha,
+        copy_24_sha256: expCp24Sha,
+      },
+    };
+  }
+  assert.equal(inlineDtlbResults.codeFlagDirectWriteViolations, 0, "FATAL: CODE_FLAG direct write violation!");
+  const d1 = inlineDtlbResults.modules.il1.scattered_4k_256x256;
+  const d2 = inlineDtlbResults.modules.il2?.scattered_4k_256x256;
+  console.log(
+    `MEM1_INLINE_DTLB=PASS warm_slices=0r/0w/0pfR/0pfW code_flag_violations=0 solid_256_il1=${d1.solid_ms.inline_dtlb}ms(${d1.solid_ms.speedup}x) copy_256_il1=${d1.copy_ms.inline_dtlb}ms(${d1.copy_ms.speedup}x) blend_256_il1=${d1.blend_ms.inline_dtlb}ms(${d1.blend_ms.speedup}x)` +
+    (d2 ? ` blend_256_il2=${d2.blend_ms.inline_dtlb}ms(${d2.blend_ms.speedup}x)` : "")
+  );
+}
+
 dispA.destroy();
 
 const report = {
@@ -913,6 +1311,7 @@ const report = {
     wine_primitives_c_sha256: prov.digests?.primitives_c ?? null,
   },
   benchmarks: benchResults,
+  inlineDtlb: inlineDtlbResults,
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(`LLVM_AUTO_MEM1_SIMD=PASS checks=${checks} imports=5 env_imports=0 wasi_imports=0 copy_b2p=0 copy_p2b=0 pixel_math_changes=0`);
