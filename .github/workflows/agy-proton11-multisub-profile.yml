@@ -294,14 +294,14 @@ jobs:
       PROTON_DATA_ARTIFACT_ID: '18294957493'
       PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
       PROTON_DATA_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
-      LLVM_RUN_ID: '53298842354'
-      LLVM_ARTIFACT_ID: '18465673370'
-      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-2ce7c73d6f45c70e8b04ca42c5dc23975fdae2d7
-      LLVM_DIGEST: sha256:4a61ea6c21b43fc1351467479227fbd2b7cb038cdc466302b698c5a3f0e33745
-      COARSE_RUN_ID: '53307749860'
-      COARSE_ARTIFACT_ID: '18469177996'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-83205384fd8bb4ddba9f8c736e5b122d051ec0c6
-      COARSE_DIGEST: sha256:e348c259b188d4442e07bad930d39d4628759d94a1d1ff51858513fb67e90793
+      LLVM_RUN_ID: '53309199198'
+      LLVM_ARTIFACT_ID: '18470082211'
+      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-52f72fd2803448a2a159d2ed029f9c16531e62d5
+      LLVM_DIGEST: sha256:606bf321cbf4375ce8f4c730fafb1320fb46d7fa66af175959cb0903b323bb01
+      COARSE_RUN_ID: '53308852084'
+      COARSE_ARTIFACT_ID: '18468799683'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-833e0a5f70480ba9872ecfcc2d52eb2a4f1a2f22
+      COARSE_DIGEST: sha256:c04ad511b791e69523c1230a89f2d7ef9e50e0bfc9050863c71e01587b12d463
       TP_PE_RUN_ID: '53278842769'
       TP_PE_ARTIFACT_ID: '18458290997'
       TP_PE_ARTIFACT_NAME: third-party-pe-d1aa3704daed2e4b20a28325d18c5df46f047ec5
@@ -565,7 +565,7 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 run 53298842354 / artifact 18465673370, Stage G.14 backward-stride memmove loops=72)
+          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 run 53309199198 / artifact 18470082211, Stage G.15 gradient_rect_8888 loops=78)
           NODE_OPTIONS="--import=$PWD/test/proton-profile/proton_llvm_mem1_preload.mjs" \
           KWFEX_LLVM_MEM1_WASM="$PWD/$LLVM_MEM1_WASM" \
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
@@ -590,7 +590,7 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 run 53307749860 / artifact 18469177996, Stage AG SCROLL_SELF 12.08x + stretch+premul + 1024u)
+          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 run 53308852084 / artifact 18468799683, Stage AH PAT_BLT 7.47x + SCROLL_SELF 13.92x + 1024u)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_transparent_autobatch_ddb \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -616,7 +616,7 @@ jobs:
             --autobatch-mode ddb \
             --trials 3
 
-          # Arm 5: proton_coarse_pipeline (pinned #122 18469177996 + #127 KTX2 18470246146 + #128 KDF2 18468789666 + all 5 live probes)
+          # Arm 5: proton_coarse_pipeline (pinned #122 18468799683 + #127 KTX2 18470246146 + #128 KDF2 18468789666 + all 5 live probes)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_coarse_pipeline \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -687,10 +687,10 @@ jobs:
       PROTON_DATA_ARTIFACT_ID: '18294957493'
       PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
       PROTON_DATA_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
-      COARSE_RUN_ID: '53307749860'
-      COARSE_ARTIFACT_ID: '18469177996'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-83205384fd8bb4ddba9f8c736e5b122d051ec0c6
-      COARSE_DIGEST: sha256:e348c259b188d4442e07bad930d39d4628759d94a1d1ff51858513fb67e90793
+      COARSE_RUN_ID: '53308852084'
+      COARSE_ARTIFACT_ID: '18468799683'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-833e0a5f70480ba9872ecfcc2d52eb2a4f1a2f22
+      COARSE_DIGEST: sha256:c04ad511b791e69523c1230a89f2d7ef9e50e0bfc9050863c71e01587b12d463
       TP_PE_RUN_ID: '53278842769'
       TP_PE_ARTIFACT_ID: '18458290997'
       TP_PE_ARTIFACT_NAME: third-party-pe-d1aa3704daed2e4b20a28325d18c5df46f047ec5
