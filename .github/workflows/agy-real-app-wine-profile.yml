@@ -115,8 +115,11 @@ jobs:
             -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
             -o out/real-app-pe/ktx1_live_probe \
             test/real-app-profile/pe/ktx1_live_probe.c
+          gcc -std=c11 -O2 -static -Wall -Wextra -Werror \
+            -o out/real-app-pe/kdf2_live_probe \
+            test/real-app-profile/pe/kdf2_live_probe.c
           ls -lh out/real-app-pe/
-          sha256sum out/real-app-pe/*.exe out/real-app-pe/*.so out/real-app-pe/kbt1_mem1_cow_probe out/real-app-pe/kad1_mem1_cow_probe out/real-app-pe/ktx1_live_probe > out/real-app-pe/SHA256SUMS
+          sha256sum out/real-app-pe/*.exe out/real-app-pe/*.so out/real-app-pe/kbt1_mem1_cow_probe out/real-app-pe/kad1_mem1_cow_probe out/real-app-pe/ktx1_live_probe out/real-app-pe/kdf2_live_probe > out/real-app-pe/SHA256SUMS
           cat out/real-app-pe/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
@@ -201,9 +204,16 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53273603740'
-          name: kwfex-ktx2-mem1-6e7bceb2a79f8bcfd891feee4600f0c8c729dce9
+          run-id: '53274428849'
+          name: kwfex-ktx2-mem1-6d35ea2e6fb464af2bd4d2574eefad0c3f7552ce
           path: inputs/ktx2-mem1
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53274383241'
+          name: kwfex-dibdrv-component-mem1-70979f55a76a1e6d4c228154e1c4adea4a984c9c
+          path: inputs/kdf2-mem1
 
       - name: Compute M1 vtable win32u.so cache key
         id: vt-build
@@ -369,8 +379,11 @@ jobs:
           KTX2_PROBE="$(find inputs/ktx2-mem1 -name 'ktx2_live_probe' | head -n 1)"
           echo "Using KTX2_WASM=$KTX2_WASM KTX2_PROBE=$KTX2_PROBE"
           test -n "$KTX2_WASM" -a -n "$KTX2_PROBE"
+          KDF2_WASM="$(find inputs/kdf2-mem1 -name 'wine-dibdrv-component-mem1.wasm' | head -n 1)"
+          echo "Using KDF2_WASM=$KDF2_WASM"
+          test -n "$KDF2_WASM"
 
-          # Arm 4: explicit coarse-pipeline upper bound + all 4 live Linux COW/RO probes (KBT1/KAD1/KTX1/KTX2).
+          # Arm 4: explicit coarse-pipeline upper bound + all 5 live Linux COW/RO probes (KBT1/KAD1/KTX1/KTX2/KDF2).
           node --experimental-strip-types test/real-app-profile/run_real_app_profile.mjs \
             --arm coarse_pipeline \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -385,9 +398,11 @@ jobs:
             --kad1-cow-probe "$PWD/inputs/pe/kad1_mem1_cow_probe" \
             --ktx1-live-probe "$PWD/inputs/pe/ktx1_live_probe" \
             --ktx2-live-probe "$PWD/$KTX2_PROBE" \
+            --kdf2-live-probe "$PWD/inputs/pe/kdf2_live_probe" \
             --probe-font "$PROBE_FONT" \
             --ktx1-wasm "$PWD/$KTX1_WASM" \
             --ktx2-wasm "$PWD/$KTX2_WASM" \
+            --kdf2-wasm "$PWD/$KDF2_WASM" \
             --kad1-wasm "$PWD/$KAD1_WASM" \
             --kbt1-wasm "$PWD/$KBT1_WASM" \
             --coarse-batch \

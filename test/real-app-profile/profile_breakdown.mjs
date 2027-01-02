@@ -588,6 +588,35 @@ if (ktx2Probe) {
   }
 }
 
+const kdf2Probe = coarseArm ? readJsonIfExists(join(outDir, `${coarseArm}-kdf2-probe.json`)) : null;
+if (kdf2Probe) {
+  const kdf2Stats = readJsonIfExists(join(outDir, `${coarseArm}-kdf2-probe-stats.coarse.json`));
+  const kdc = kdf2Stats?.coarse ?? null;
+  report.kdf2_live_probe = {
+    ...kdf2Probe,
+    ...(kdc ? {
+      inline_dtlb_bound: Number(kdc.inlineDtlbBoundCalls ?? 0) > 0,
+      inlineDtlbBoundCalls: Number(kdc.inlineDtlbBoundCalls ?? 0),
+      hostPageSliceCalls: Number(kdc.hostPageSliceCalls ?? 0),
+      hostPageSliceReadCalls: Number(kdc.hostPageSliceReadCalls ?? 0),
+      hostPageSliceWriteCalls: Number(kdc.hostPageSliceWriteCalls ?? 0),
+      hostPreflightCalls: Number(kdc.hostPreflightCalls ?? 0),
+      kdf2TrapHits: Number(kdc.kdf2TrapHits ?? 0),
+    } : {}),
+  };
+  console.log(
+    `\nKDF2_LIVE_PROBE ok=${kdf2Probe.ok} rc=${kdf2Probe.kdf2_rc} cmds=${kdf2Probe.cmds_completed} ` +
+    `kpf1=${kdf2Probe.in_module_kpf1_calls} mem0_ops=${kdf2Probe.mem0_pixel_ops} traps=${kdf2Probe.trap_hits} ` +
+    `dst_changed=${kdf2Probe.dst_changed} dst_fnv=${kdf2Probe.dst_fnv} cow_child_exit=${kdf2Probe.cow_child_exit} ` +
+    `parent_untouched=${kdf2Probe.parent_untouched} minflt_delta=${kdf2Probe.minflt_delta} ` +
+    `ro_mode=${kdf2Probe.ro_mode} ro_mutated_bytes=${kdf2Probe.ro_mutated_bytes}` +
+    (kdc ? ` inline_dtlb_bound=${Number(kdc.inlineDtlbBoundCalls ?? 0) > 0} host_slices=${kdc.hostPageSliceCalls}(r=${kdc.hostPageSliceReadCalls}/w=${kdc.hostPageSliceWriteCalls}/pf=${kdc.hostPreflightCalls})` : ""),
+  );
+  if (!kdf2Probe.ok || kdf2Probe.ro_mutated_bytes !== 0 || !kdf2Probe.parent_untouched || kdf2Probe.trap_hits !== 0 || Number(kdc?.kdf2TrapHits ?? 0) !== 0) {
+    parityFailures.push(`kdf2_live_probe failed: ${JSON.stringify(kdf2Probe)}`);
+  }
+}
+
 writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
 if (parityFailures.length > 0) {
   for (const msg of parityFailures) console.error(`PARITY_ERROR: ${msg}`);
