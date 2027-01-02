@@ -54,7 +54,13 @@ const fmtMs = (buckets, ts) => {
   if (ts && ts.count > 1) return `${ts.median_ms} [${ts.min_ms}..${ts.max_ms}]`;
   return `${buckets.steady_workload_ms}`;
 };
-const fmtDtlb = (d) => (d ? `${d.dtlbHitRatePct}%` : "—");
+const fmtDtlb = (d) => {
+  if (!d) return "—";
+  if (d.dtlbPreRefillHits !== undefined || d.dtlbPostRefillHits !== undefined) {
+    return `${d.dtlbHitRatePct}% (${d.dtlbPreRefillHits ?? 0}/${d.dtlbPostRefillHits ?? 0})`;
+  }
+  return `${d.dtlbHitRatePct}%`;
+};
 
 for (const [wKey, w] of Object.entries(report.workloads)) {
   const b = fmtMs(w.baseline.buckets, w.baseline.trial_summary);

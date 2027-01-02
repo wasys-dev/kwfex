@@ -221,10 +221,10 @@ const report = {
 
 const parityFailures = [];
 
-for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "asset_pack_app", "tp1_sdl2_sprite", "tp2_nuklear_gdi"]) {
+for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "asset_pack_app", "tp1_sdl2_sprite", "tp2_nuklear_gdi", "tp3_miniz_stb_gdi", "tp4_nanosvg_gdi"]) {
   const bEntry = baseRaw.workloads[wKey];
   if (!bEntry) {
-    if (wKey === "asset_pack_app" || wKey === "game2d_sustained" || wKey === "tp1_sdl2_sprite" || wKey === "tp2_nuklear_gdi") continue;
+    if (wKey === "asset_pack_app" || wKey === "game2d_sustained" || wKey.startsWith("tp")) continue;
     throw new Error(`missing workload ${wKey} in ${baselineArm}`);
   }
   const bStats = readJsonIfExists(join(outDir, `${baselineArm}-${wKey}-stats.json`));
@@ -315,6 +315,8 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
       guest_result: lEntry.guest_result,
       dtlb: lStats ? {
         dtlbFastSliceHits: Number(lStats.dtlbFastSliceHits ?? 0),
+        dtlbPreRefillHits: Number(lStats.dtlbPreRefillHits ?? 0),
+        dtlbPostRefillHits: Number(lStats.dtlbPostRefillHits ?? 0),
         dtlbSlowFallbacks: Number(lStats.dtlbSlowFallbacks ?? 0),
         dtlbHitRatePct: Number(lStats.dtlbHitRatePct ?? 0),
       } : null,
@@ -386,7 +388,7 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
   }
 
   report.workloads[wKey] = {
-    peProvenance: bEntry.peProvenance ?? ((wKey === "tp1_sdl2_sprite" || wKey === "tp2_nuklear_gdi") ? "third_party_upstream_pe" : "self_authored_synthetic_pe"),
+    peProvenance: bEntry.peProvenance ?? (wKey.startsWith("tp") ? "third_party_upstream_pe" : "self_authored_synthetic_pe"),
     baseline: {
       buckets: bBuckets,
       subsystems: bSubs,
@@ -425,11 +427,13 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
   }
   if (llvmSummary) {
     const lb = llvmSummary.buckets;
-    console.log(`llvm_mem1(${llvmArm}): steady_ms=${lb.steady_workload_ms}${fmtTrials(llvmSummary.trial_summary)} calls=${lb.thunk_calls} dtlb=${llvmSummary.dtlb?.dtlbHitRatePct ?? "n/a"}% spd=${llvmSummary.whole_app_speedup}x parity=${llvmSummary.parity_note}`);
+    const prePost = llvmSummary.dtlb ? ` pre=${llvmSummary.dtlb.dtlbPreRefillHits ?? 0} post=${llvmSummary.dtlb.dtlbPostRefillHits ?? 0}` : "";
+    console.log(`llvm_mem1(${llvmArm}): steady_ms=${lb.steady_workload_ms}${fmtTrials(llvmSummary.trial_summary)} calls=${lb.thunk_calls} bound=${lb.inline_dtlb_bound_calls} slices=${lb.host_page_slice_calls} dtlb=${llvmSummary.dtlb?.dtlbHitRatePct ?? "n/a"}%${prePost} spd=${llvmSummary.whole_app_speedup}x parity=${llvmSummary.parity_note}`);
   }
   if (abSummary) {
     const ab = abSummary.buckets;
-    console.log(`autobatch_ddb(${autobatchArm}): steady_ms=${ab.steady_workload_ms}${fmtTrials(abSummary.trial_summary)} coarse_calls=${abSummary.coarse_calls} copyB=${abSummary.dtlb?.directCopyBytes ?? "n/a"} dtlb=${abSummary.dtlb?.dtlbHitRatePct ?? "n/a"}% spd=${abSummary.whole_app_speedup}x parity=${abSummary.parity_note}`);
+    const gcStr = abSummary.guest_counters ? ` ab=${JSON.stringify(abSummary.guest_counters)}` : "";
+    console.log(`autobatch_ddb(${autobatchArm}): steady_ms=${ab.steady_workload_ms}${fmtTrials(abSummary.trial_summary)} coarse_calls=${abSummary.coarse_calls} copyB=${abSummary.dtlb?.directCopyBytes ?? "n/a"} dtlb=${abSummary.dtlb?.dtlbHitRatePct ?? "n/a"}% spd=${abSummary.whole_app_speedup}x parity=${abSummary.parity_note}${gcStr}`);
   }
   if (coarseSummary) {
     const kb = coarseSummary.buckets;

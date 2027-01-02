@@ -279,18 +279,18 @@ jobs:
       PROTON_DATA_ARTIFACT_ID: '18294957493'
       PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
       PROTON_DATA_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
-      LLVM_RUN_ID: '53272642327'
-      LLVM_ARTIFACT_ID: '18455765867'
-      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-a77b8f778d863daec64fc263356d167718689c15
-      LLVM_DIGEST: sha256:6d2d8f5541fe79f79d75dd6cc8954166cffb75c8735fc363900d7b6243cff852
-      COARSE_RUN_ID: '53271651394'
-      COARSE_ARTIFACT_ID: '18454284198'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-ab0a6a79a77c9a7ea74c1caa27858b5e6caea977
-      COARSE_DIGEST: sha256:56f45e8f4516b4c3740747c1c60fc61bcfeef9a5dc5583a9ae880e9cd02dbe71
-      TP_PE_RUN_ID: '53270607748'
-      TP_PE_ARTIFACT_ID: '18454448621'
-      TP_PE_ARTIFACT_NAME: third-party-pe-c9d30382648c5db056536934d3a95cce31153153
-      TP_PE_DIGEST: sha256:cc5e3cd4bfdf9f2f91dbf5d2e4c449659454d768f67e2ecc4b4dc97cfca9b8cd
+      LLVM_RUN_ID: '53276093568'
+      LLVM_ARTIFACT_ID: '18457326141'
+      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-c91bd62b6082d22f93ec8acd3981b833db69780b
+      LLVM_DIGEST: sha256:68f04f7b3ec0f865e9a44e811d56d10657b09590fdfe4daca74322bf35b8973c
+      COARSE_RUN_ID: '53275665217'
+      COARSE_ARTIFACT_ID: '18455439725'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-d32a722df8c42ed5a4985103dfed981f65c79350
+      COARSE_DIGEST: sha256:49e417023c2a2d1db319a2ea88ea87aedf9cd4c23b3f1b4f6cd1da3da36ece7a
+      TP_PE_RUN_ID: '53274284498'
+      TP_PE_ARTIFACT_ID: '18455673249'
+      TP_PE_ARTIFACT_NAME: third-party-pe-78d8ba094786a1e4cf29acd731cf615c44c32501
+      TP_PE_DIGEST: sha256:371970357c5653798f36fac5bb363383a3528af33ec395b29523b33559dd5dd3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -424,12 +424,14 @@ jobs:
           fi
           TP1_PE="$(find inputs/third-party-pe -name 'tp1_sdl2_sprite.exe' | head -n 1)"
           TP2_PE="$(find inputs/third-party-pe -name 'tp2_nuklear_gdi.exe' | head -n 1)"
+          TP3_PE="$(find inputs/third-party-pe -name 'tp3_miniz_stb_gdi.exe' | head -n 1)"
+          TP4_PE="$(find inputs/third-party-pe -name 'tp4_nanosvg_gdi.exe' | head -n 1)"
           KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_mem1_w64.wasm' | head -n 1)"
           KAD1_WASM="$(find inputs/coarse-pipelines -name 'kad1_asset_decode_mem1_w64.wasm' | head -n 1)"
           KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_mem1_w64.wasm' | head -n 1)"
-          test -n "$C2_KERNEL64" -a -n "$LLVM_MEM1_WASM" -a -n "$KTX1_WASM" -a -n "$KAD1_WASM" -a -n "$KBT1_WASM" -a -n "$TP1_PE" -a -n "$TP2_PE"
+          test -n "$C2_KERNEL64" -a -n "$LLVM_MEM1_WASM" -a -n "$KTX1_WASM" -a -n "$KAD1_WASM" -a -n "$KBT1_WASM" -a -n "$TP1_PE" -a -n "$TP2_PE" -a -n "$TP3_PE" -a -n "$TP4_PE"
           echo "Using LLVM_MEM1_WASM=$LLVM_MEM1_WASM"
-          echo "Using TP1_PE=$TP1_PE TP2_PE=$TP2_PE"
+          echo "Using TP1_PE=$TP1_PE TP2_PE=$TP2_PE TP3_PE=$TP3_PE TP4_PE=$TP4_PE"
           echo "Using KTX1_WASM=$KTX1_WASM"
           echo "Using KAD1_WASM=$KAD1_WASM"
           echo "Using KBT1_WASM=$KBT1_WASM"
@@ -451,6 +453,9 @@ jobs:
             --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
             --tp1-pe "$PWD/$TP1_PE" \
             --tp2-pe "$PWD/$TP2_PE" \
+            --tp3-pe "$PWD/$TP3_PE" \
+            --tp4-pe "$PWD/$TP4_PE" \
+            --probe-font "$PROBE_FONT" \
             --trials 3
 
           # Arm 2: proton_vtable_m1
@@ -471,11 +476,14 @@ jobs:
             --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
             --tp1-pe "$PWD/$TP1_PE" \
             --tp2-pe "$PWD/$TP2_PE" \
+            --tp3-pe "$PWD/$TP3_PE" \
+            --tp4-pe "$PWD/$TP4_PE" \
+            --probe-font "$PROBE_FONT" \
             --overlay-win32u "$PWD/inputs/proton11-win32u/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 inline-DTLB IL=2 artifact 18455765867)
+          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 Bulk2D + Stage J MRU IL=2 artifact 18457326141)
           NODE_OPTIONS="--import=$PWD/test/proton-profile/proton_llvm_mem1_preload.mjs" \
           KWFEX_LLVM_MEM1_WASM="$PWD/$LLVM_MEM1_WASM" \
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
@@ -491,11 +499,14 @@ jobs:
             --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
             --tp1-pe "$PWD/$TP1_PE" \
             --tp2-pe "$PWD/$TP2_PE" \
+            --tp3-pe "$PWD/$TP3_PE" \
+            --tp4-pe "$PWD/$TP4_PE" \
+            --probe-font "$PROBE_FONT" \
             --overlay-win32u "$PWD/inputs/proton11-win32u/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 4K-VPN artifact 18453745124, DDB-safe!)
+          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 18455439725, DDB-safe!)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_transparent_autobatch_ddb \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -509,6 +520,9 @@ jobs:
             --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
             --tp1-pe "$PWD/$TP1_PE" \
             --tp2-pe "$PWD/$TP2_PE" \
+            --tp3-pe "$PWD/$TP3_PE" \
+            --tp4-pe "$PWD/$TP4_PE" \
+            --probe-font "$PROBE_FONT" \
             --overlay-win32u "$PWD/inputs/proton11-win32u/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --kbt1-wasm "$PWD/$KBT1_WASM" \

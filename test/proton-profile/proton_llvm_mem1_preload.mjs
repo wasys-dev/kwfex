@@ -27,6 +27,7 @@ const DTLB_MASK_BIG = 16383n;
 const INVALID_TAG = 0xffffffffffffffffn;
 const CODE_FLAG = 1n << 63n;
 const MAX_DIRECT_SLICE_BYTES = 65536;
+const BATCH_REFILL_PAGES = 16;
 const REQ_OFF = 4096;
 const STATUS_OFF = 4304;
 const SENTINEL_STATUS = 0x7fffffff;
@@ -65,6 +66,8 @@ const stats = {
   totalDispatchMs: 0,
   wasmMs: 0,
   dtlbFastSliceHits: 0,
+  dtlbPreRefillHits: 0,
+  dtlbPostRefillHits: 0,
   dtlbSlowFallbacks: 0,
   inlineDtlbBoundCalls: 0,
   hostPageSliceCalls: 0,
@@ -167,19 +170,28 @@ function ensureInst(memory) {
           ctx.dv = cachedGuestDv;
           ctx.bufLen = cachedGuestBuf.byteLength;
           let res = resolveDirectSlice(ctx, va, nMax, false);
+          let wasCold = false;
           if (!res.hit) {
-            kernel.kwfex_gva_load_u8_v1(cpu, u64(va));
-            if ((kernel.kwfex_gva_last_status_v1() >>> 0) === 0) {
+            wasCold = true;
+            const addr = u64(va);
+            const pages = Math.min(BATCH_REFILL_PAGES, Math.ceil(nMax / PAGE_BYTES));
+            for (let i = 0; i < pages; i++) {
+              const pAddr = addr + BigInt(i * PAGE_BYTES);
+              if (i > 0 && lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbRBase, pAddr & ~PAGE_MASK_BIG, false).hit) continue;
+              kernel.kwfex_gva_load_u8_v1(cpu, pAddr);
+              if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) break;
               ensureGuestViews(memory.buffer);
               ctx.dv = cachedGuestDv;
               ctx.bufLen = cachedGuestBuf.byteLength;
-              res = resolveDirectSlice(ctx, va, nMax, false);
             }
+            res = resolveDirectSlice(ctx, va, nMax, false);
           }
           if (res.hit) {
             ensurePrivViews(instRef.exports.memory);
             cachedPrivDv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
             stats.dtlbFastSliceHits++;
+            if (wasCold) stats.dtlbPostRefillHits++;
+            else stats.dtlbPreRefillHits++;
             return res.len;
           }
         }
@@ -198,7 +210,9 @@ function ensureInst(memory) {
           ctx.bufLen = cachedGuestBuf.byteLength;
           let res = resolveDirectSlice(ctx, dstVa, nMax, true);
           if (res.faultCode === -6) { stats.codeFlagBlocked++; stats.dtlbSlowFallbacks++; return -6; }
+          let wasCold = false;
           if (!res.hit) {
+            wasCold = true;
             const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, Math.min(nMax, PAGE_BYTES)) >>> 0;
             if (cst !== 0) {
               if (cst === 2) stats.codeFlagBlocked++;
@@ -208,6 +222,18 @@ function ensureInst(memory) {
             ensureGuestViews(memory.buffer);
             ctx.dv = cachedGuestDv;
             ctx.bufLen = cachedGuestBuf.byteLength;
+            const pages = Math.min(BATCH_REFILL_PAGES, Math.ceil(nMax / PAGE_BYTES));
+            for (let i = 1; i < pages; i++) {
+              const pAddr = dstVa + BigInt(i * PAGE_BYTES);
+              const lres = lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbWBase, pAddr & ~PAGE_MASK_BIG, true);
+              if (lres.faultCode === -6) break;
+              if (lres.hit) continue;
+              const nst = kernel.kwfex_gva_check_write_v1(cpu, pAddr, Math.min(PAGE_BYTES, nMax - i * PAGE_BYTES)) >>> 0;
+              if (nst !== 0) break;
+              ensureGuestViews(memory.buffer);
+              ctx.dv = cachedGuestDv;
+              ctx.bufLen = cachedGuestBuf.byteLength;
+            }
             res = resolveDirectSlice(ctx, dstVa, nMax, true);
           }
           if (res.faultCode === -6) { stats.codeFlagBlocked++; stats.dtlbSlowFallbacks++; return -6; }
@@ -215,6 +241,8 @@ function ensureInst(memory) {
             ensurePrivViews(instRef.exports.memory);
             cachedPrivDv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
             stats.dtlbFastSliceHits++;
+            if (wasCold) stats.dtlbPostRefillHits++;
+            else stats.dtlbPreRefillHits++;
             return res.len;
           }
         }
@@ -389,6 +417,8 @@ function buildReport(label) {
     commits: stats.commits,
     preAcceptFallbacks: stats.preAcceptFallbacks,
     dtlbFastSliceHits: stats.dtlbFastSliceHits,
+    dtlbPreRefillHits: stats.dtlbPreRefillHits,
+    dtlbPostRefillHits: stats.dtlbPostRefillHits,
     dtlbSlowFallbacks: stats.dtlbSlowFallbacks,
     dtlbHitRatePct: totalSlices > 0 ? Number(((stats.dtlbFastSliceHits * 100.0) / totalSlices).toFixed(2)) : 0,
     inlineDtlbBoundCalls: stats.inlineDtlbBoundCalls,
@@ -418,6 +448,8 @@ globalThis.__kwfexFastmemHost = {
     stats.totalDispatchMs = 0;
     stats.wasmMs = 0;
     stats.dtlbFastSliceHits = 0;
+    stats.dtlbPreRefillHits = 0;
+    stats.dtlbPostRefillHits = 0;
     stats.dtlbSlowFallbacks = 0;
     stats.inlineDtlbBoundCalls = 0;
     stats.hostPageSliceCalls = 0;
