@@ -410,6 +410,38 @@ export function createAbi10BusAdapter({
     }, { tlbRBase: curRBase, tlbWBase: curWBase, asidId: curAsid, ...opts });
   };
 
+  const withAbi10StickyDispatch = (fn, opts = {}) => {
+    stats.lastPfRestart = 0n;
+    stats.lastFaultStatus = 0;
+    stats.lastFaultRc = 0;
+    syncBasesFromKernel();
+    if (opts.asidId !== undefined) curAsid = BigInt(opts.asidId);
+    const nextGenOff = opts.genOff !== undefined ? BigInt(opts.genOff) : BigInt(genOff);
+    const nextGenMode = opts.genMode !== undefined ? Number(opts.genMode) : Number(genMode);
+    bus.ensureBound(curAsid, curRBase, curWBase, BigInt(memory.buffer.byteLength), nextGenOff, nextGenMode);
+    let value;
+    try {
+      value = fn();
+    } catch (err) {
+      bus.onFaultOrExitUnbind();
+      throw err;
+    }
+    if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+      const st = kernel.kwfex_gva_last_status_v1() >>> 0;
+      stats.pfRestarts++;
+      stats.lastPfRestart = KWFEX_ABI10_PF_RESTART;
+      stats.lastFaultStatus = st;
+      stats.lastFaultRc = translateAbi10Status(st);
+      bus.onFaultOrExitUnbind();
+      return { ok: false, value, pfRestart: KWFEX_ABI10_PF_RESTART, status: st, rc: stats.lastFaultRc };
+    }
+    if (stats.lastFaultRc !== 0 || value === -5 || value === -6 || value === -1) {
+      bus.onFaultOrExitUnbind();
+      return { ok: false, value, pfRestart: stats.lastPfRestart, status: stats.lastFaultStatus, rc: stats.lastFaultRc || value };
+    }
+    return { ok: true, value, pfRestart: 0n, status: 0, rc: 0 };
+  };
+
   const invalidateRange = (va, len) => {
     syncBasesFromKernel();
     bus.refiller.setBases(curRBase, curWBase);
@@ -525,6 +557,7 @@ export function createAbi10BusAdapter({
     onFaultOrExitUnbind: bus.onFaultOrExitUnbind,
     withAllBound,
     withAbi10Dispatch,
+    withAbi10StickyDispatch,
     preflightSpan,
     validateRefillInvariants,
     getBusTelemetrySchema,
@@ -581,6 +614,7 @@ export function createAbi10CoarseAdapter({
     adapter,
     instances,
     dispatch: (fn, opts) => adapter.withAbi10Dispatch(fn, opts),
+    stickyDispatch: (fn, opts) => adapter.withAbi10StickyDispatch(fn, opts),
     preflightSpan: adapter.preflightSpan,
     validateRefillInvariants: adapter.validateRefillInvariants,
     getBusTelemetrySchema: adapter.getBusTelemetrySchema,
