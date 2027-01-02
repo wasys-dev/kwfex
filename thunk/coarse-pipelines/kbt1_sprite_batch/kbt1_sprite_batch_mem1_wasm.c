@@ -2629,15 +2629,43 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
     const struct kbt1_wine_aa16_range_v1 *aa16_rg =
         (const struct kbt1_wine_aa16_range_v1 *)g_aa16_cached_ranges;
     g_src_base_va = s_base_va;
+    /* Stage AC: inline dst+src MRU window stepping across scanlines (skips win_lookup on
+     * consecutive rows of AA16/ALPHA8/LCD glyphs & blits inside the same 4 KiB/256 KiB slice). */
+    const uint64_t d_stride64 = (uint64_t)req.dst_stride;
+    const uint64_t s_stride64 = (uint64_t)c->src_stride;
+    uint64_t d_rva = req.dst_dib_va + (uint64_t)(uint32_t)y_lo * d_stride64 + (uint64_t)(uint32_t)x_lo * 4u;
+    uint64_t s_rva = s_base_va + (uint64_t)(c->src_y + (uint32_t)(y_lo - c->dst_y)) * s_stride64 + (uint64_t)(c->src_x + sx_off) * s_bpp;
+    uint64_t dw_va0 = 0u, dw_va1 = 0u, dw_off = 0u;
+    uint64_t sw_va0 = 0u, sw_va1 = 0u, sw_off = 0u;
     for (int32_t dy = y_lo; dy < y_hi; ++dy) {
-      const uint32_t sy = c->src_y + (uint32_t)(dy - c->dst_y);
-      const uint64_t d_rva = req.dst_dib_va + (uint64_t)(uint32_t)dy * req.dst_stride + (uint64_t)(uint32_t)x_lo * 4u;
-      const uint64_t s_rva = s_base_va + (uint64_t)sy * c->src_stride + (uint64_t)(c->src_x + sx_off) * s_bpp;
       uint64_t d_off = 0u, s_off = 0u;
-      const int32_t drc = dst_row_slice(d_rva, row_bytes, dib_end, &d_off);
-      if (drc < 0 && drc != KBT1_MEM1_SPLIT_SLICE) return drc;
-      const int32_t src_rc = (drc == 0) ? src_row_slice(s_rva, s_row_bytes, atlas_end, &s_off) : KBT1_MEM1_SPLIT_SLICE;
-      if (src_rc < 0 && src_rc != KBT1_MEM1_SPLIT_SLICE) return src_rc;
+      int32_t drc = 0;
+      if (d_rva >= dw_va0 && d_rva < dw_va1 && (uint64_t)row_bytes <= (dw_va1 - d_rva)) {
+        d_off = dw_off + (d_rva - dw_va0);
+      } else {
+        drc = dst_row_slice(d_rva, row_bytes, dib_end, &d_off);
+        if (drc < 0 && drc != KBT1_MEM1_SPLIT_SLICE) return drc;
+        if (drc == 0 && g_dst_mru[0].epoch == g_batch_epoch) {
+          dw_va0 = g_dst_mru[0].va0;
+          dw_va1 = g_dst_mru[0].va1;
+          dw_off = g_dst_mru[0].off;
+        }
+      }
+      int32_t src_rc = KBT1_MEM1_SPLIT_SLICE;
+      if (drc == 0) {
+        if (s_rva >= sw_va0 && s_rva < sw_va1 && (uint64_t)s_row_bytes <= (sw_va1 - s_rva)) {
+          s_off = sw_off + (s_rva - sw_va0);
+          src_rc = 0;
+        } else {
+          src_rc = src_row_slice(s_rva, s_row_bytes, atlas_end, &s_off);
+          if (src_rc < 0 && src_rc != KBT1_MEM1_SPLIT_SLICE) return src_rc;
+          if (src_rc == 0 && g_src_mru[0].epoch == g_batch_epoch) {
+            sw_va0 = g_src_mru[0].va0;
+            sw_va1 = g_src_mru[0].va1;
+            sw_off = g_src_mru[0].off;
+          }
+        }
+      }
 
       if (drc == 0 && src_rc == 0) {
         if (c->op == KBT1_CMD_BLIT_OPAQUE) {
@@ -2669,6 +2697,8 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
         if ((rc = exec_row_split_fallback(c, d_rva, s_rva, cw, req.dst_fmt)) != 0) return rc;
       }
       px_drawn += cw;
+      d_rva += d_stride64;
+      s_rva += s_stride64;
     }
   }
 
