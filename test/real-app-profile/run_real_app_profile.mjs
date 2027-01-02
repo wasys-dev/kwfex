@@ -7,7 +7,7 @@
  * `--provider-so`) while verifying clean VM halt tuples.
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -27,6 +27,9 @@ const docPe = resolve(opt("--doc-pe"));
 const gamePe = resolve(opt("--game-pe"));
 const assetPe = opt("--asset-pe") ? resolve(opt("--asset-pe")) : null;
 const kbt1CowProbe = opt("--kbt1-cow-probe") ? resolve(opt("--kbt1-cow-probe")) : null;
+const ktx1LiveProbe = opt("--ktx1-live-probe") ? resolve(opt("--ktx1-live-probe")) : null;
+const probeFont = opt("--probe-font") ? resolve(opt("--probe-font")) : null;
+const trials = Math.max(1, Number(opt("--trials", "1")) | 0);
 const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u")) : null;
 const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
 const coarsePipelineWasm = opt("--coarse-pipeline-wasm") ? resolve(opt("--coarse-pipeline-wasm")) : null;
@@ -109,6 +112,8 @@ cpAsset(docPe, "desktop_doc_app.exe");
 cpAsset(gamePe, "game2d_loop_app.exe");
 if (assetPe) cpAsset(assetPe, "asset_pack_app.exe");
 if (kbt1CowProbe) cpAsset(kbt1CowProbe, "kbt1_mem1_cow_probe");
+if (ktx1LiveProbe) cpAsset(ktx1LiveProbe, "ktx1_live_probe");
+if (probeFont) cpAsset(probeFont, "probe_font.ttf");
 if (overlayWin32u) cpAsset(overlayWin32u, "win32u_overlay.so");
 if (providerSo) cpAsset(providerSo, "win32u_provider.so");
 
@@ -240,27 +245,69 @@ try {
     console.log(`REAL_APP_INIT_PASS arm=${arm} workload=${job.key} ms=${ir.ms}`);
 
     const runArgStr = job.extraArgs.length ? ` ${job.extraArgs.join(" ")}` : "";
-    const wr = await runCmd([
-      ...envHeader,
-      `wine /mnt/app/${job.exe}${runArgStr}`,
-    ].join("\n"), { user: "user", timeout: timeoutSecs });
-    writeFileSync(join(outDir, `${arm}-${job.key}-stdout.txt`), wr.out);
-    writeFileSync(join(outDir, `${arm}-${job.key}-stderr.txt`), wr.err);
-    const line = wr.out.split(/\r?\n/).find((l) => l.startsWith(job.resPrefix));
-    if (wr.code !== 0 || !line) {
-      throw new Error(`${job.exe} failed (${arm}): code=${wr.code}\n${wr.out}\n${wr.err}`);
+    const trialRecords = [];
+    for (let t = 0; t < trials; t++) {
+      const wr = await runCmd([
+        ...envHeader,
+        `wine /mnt/app/${job.exe}${runArgStr}`,
+      ].join("\n"), { user: "user", timeout: timeoutSecs });
+      writeFileSync(join(outDir, `${arm}-${job.key}-t${t}-stdout.txt`), wr.out);
+      writeFileSync(join(outDir, `${arm}-${job.key}-t${t}-stderr.txt`), wr.err);
+      const line = wr.out.split(/\r?\n/).find((l) => l.startsWith(job.resPrefix));
+      if (wr.code !== 0 || !line) {
+        throw new Error(`${job.exe} trial ${t} failed (${arm}): code=${wr.code}\n${wr.out}\n${wr.err}`);
+      }
+      const payload = JSON.parse(line.slice(job.resPrefix.length));
+      const tStatsPath = join(outDir, `${arm}-${job.key}-t${t}-stats.json`);
+      const tCoarsePath = join(outDir, `${arm}-${job.key}-t${t}-stats.coarse.json`);
+      globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_${job.key}_t${t}`, tStatsPath);
+      if (t > 0 && payload.final_fb_sha256 !== trialRecords[0].payload.final_fb_sha256) {
+        throw new Error(`${job.exe} non-deterministic final_fb_sha256 across trials (${arm}): t0=${trialRecords[0].payload.final_fb_sha256} t${t}=${payload.final_fb_sha256}`);
+      }
+      trialRecords.push({ t, wall_ms: wr.ms, payload, stderr_tail: wr.err.slice(-1000), statsPath: tStatsPath, coarsePath: tCoarsePath });
+      console.log(`REAL_APP_RUN_PASS arm=${arm} workload=${job.key} trial=${t + 1}/${trials} init_ms=${ir.ms} proc_wall_ms=${wr.ms} workload_qpc_ms=${payload.total_workload_ms}`);
     }
-    const payload = JSON.parse(line.slice(job.resPrefix.length));
+    const sorted = [...trialRecords].sort((a, b) => Number(a.payload.total_workload_ms) - Number(b.payload.total_workload_ms));
+    const med = sorted[Math.floor(sorted.length / 2)];
     const statsPath = join(outDir, `${arm}-${job.key}-stats.json`);
-    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_${job.key}_run`, statsPath);
+    const coarsePath = join(outDir, `${arm}-${job.key}-stats.coarse.json`);
+    if (existsSync(med.statsPath)) copyFileSync(med.statsPath, statsPath);
+    if (existsSync(med.coarsePath)) copyFileSync(med.coarsePath, coarsePath);
+    const msList = sorted.map((r) => Number(r.payload.total_workload_ms));
+    const fpsList = sorted.filter((r) => r.payload.fps !== undefined).map((r) => Number(r.payload.fps)).sort((a, b) => a - b);
+    const p50List = sorted.filter((r) => r.payload.p50_frame_ms !== undefined).map((r) => Number(r.payload.p50_frame_ms)).sort((a, b) => a - b);
+    const p95List = sorted.filter((r) => r.payload.p95_frame_ms !== undefined).map((r) => Number(r.payload.p95_frame_ms)).sort((a, b) => a - b);
+    const minMs = msList[0];
+    const maxMs = msList[msList.length - 1];
+    const medMs = msList[Math.floor(msList.length / 2)];
     rawTiming.workloads[job.key] = {
       startup_init_ms: ir.ms,
-      process_wall_ms: wr.ms,
-      guest_result: payload,
+      process_wall_ms: med.wall_ms,
+      guest_result: med.payload,
       has_thunk_stats: Boolean(globalThis.__kwfexFastmemHost),
-      guest_stderr_tail: wr.err.slice(-1000),
+      guest_stderr_tail: med.stderr_tail,
+      trial_summary: {
+        count: trialRecords.length,
+        median_ms: medMs,
+        min_ms: minMs,
+        max_ms: maxMs,
+        spread_pct: medMs > 0 ? Number((((maxMs - minMs) * 100.0) / medMs).toFixed(2)) : 0,
+        ...(fpsList.length ? {
+          median_fps: fpsList[Math.floor(fpsList.length / 2)],
+          min_fps: fpsList[0],
+          max_fps: fpsList[fpsList.length - 1],
+          median_p50_ms: p50List[Math.floor(p50List.length / 2)],
+          median_p95_ms: p95List[Math.floor(p95List.length / 2)],
+        } : {}),
+      },
+      trials: trialRecords.map((r) => ({
+        trial: r.t,
+        process_wall_ms: r.wall_ms,
+        total_workload_ms: Number(r.payload.total_workload_ms),
+        ...(r.payload.fps !== undefined ? { fps: Number(r.payload.fps), p50_frame_ms: Number(r.payload.p50_frame_ms), p95_frame_ms: Number(r.payload.p95_frame_ms) } : {}),
+        final_fb_sha256: r.payload.final_fb_sha256,
+      })),
     };
-    console.log(`REAL_APP_RUN_PASS arm=${arm} workload=${job.key} init_ms=${ir.ms} proc_wall_ms=${wr.ms} workload_qpc_ms=${payload.total_workload_ms}`);
   }
 
   if (kbt1CowProbe) {
@@ -278,6 +325,24 @@ try {
       throw new Error(`kbt1_mem1_cow_probe failed (${arm}): code=${cr.code} ${JSON.stringify(cpayload)}`);
     }
     console.log(`KBT1_MEM1_COW_PROBE_PASS arm=${arm} minflt_delta=${cpayload.minflt_delta} ro_mode=${cpayload.ro_mode}`);
+  }
+
+  if (ktx1LiveProbe) {
+    const karg = probeFont ? " /mnt/app/probe_font.ttf" : "";
+    const kr = await runCmd(`cp -f /mnt/app/ktx1_live_probe /tmp/ktx1_live_probe && chmod +x /tmp/ktx1_live_probe && /tmp/ktx1_live_probe${karg}`, { user: "user", timeout: 60 });
+    writeFileSync(join(outDir, `${arm}-ktx1-probe-stdout.txt`), kr.out);
+    writeFileSync(join(outDir, `${arm}-ktx1-probe-stderr.txt`), kr.err);
+    const kline = kr.out.split(/\r?\n/).find((l) => l.startsWith("KTX1_LIVE_PROBE_RESULT "));
+    if (!kline) {
+      throw new Error(`ktx1_live_probe missing result marker (${arm}): code=${kr.code}\n${kr.out}\n${kr.err}`);
+    }
+    const kpayload = JSON.parse(kline.slice("KTX1_LIVE_PROBE_RESULT ".length));
+    writeFileSync(join(outDir, `${arm}-ktx1-probe.json`), `${JSON.stringify(kpayload, null, 2)}\n`);
+    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_ktx1_probe`, join(outDir, `${arm}-ktx1-probe-stats.json`));
+    if (kr.code !== 0 || !kpayload.ok) {
+      throw new Error(`ktx1_live_probe failed (${arm}): code=${kr.code} ${JSON.stringify(kpayload)}`);
+    }
+    console.log(`KTX1_LIVE_PROBE_PASS arm=${arm} gray=${kpayload.gray_glyphs} lcd=${kpayload.lcd_glyphs} ktb1_runs=${kpayload.ktb1_runs} minflt_delta=${kpayload.minflt_delta} ro_mode=${kpayload.ro_mode}`);
   }
 
   await runCmd([...envHeader, "wineserver -k || true"].join("\n"), { user: "user", timeout: 30 }).catch(() => {});

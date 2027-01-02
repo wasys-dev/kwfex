@@ -100,8 +100,13 @@ jobs:
             -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
             -o out/real-app-pe/kbt1_mem1_cow_probe \
             test/real-app-profile/pe/kbt1_mem1_cow_probe.c
+          gcc -std=c11 -O2 -static -Wall -Wextra -Werror \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
+            -o out/real-app-pe/ktx1_live_probe \
+            test/real-app-profile/pe/ktx1_live_probe.c
           ls -lh out/real-app-pe/
-          sha256sum out/real-app-pe/*.exe out/real-app-pe/*.so out/real-app-pe/kbt1_mem1_cow_probe > out/real-app-pe/SHA256SUMS
+          sha256sum out/real-app-pe/*.exe out/real-app-pe/*.so out/real-app-pe/kbt1_mem1_cow_probe out/real-app-pe/ktx1_live_probe > out/real-app-pe/SHA256SUMS
           cat out/real-app-pe/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
@@ -240,6 +245,13 @@ jobs:
           wdir="$RUNNER_TEMP/real-app-vm-work"
           mkdir -p "$wdir" out/real-app-profile
 
+          PROBE_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          if [ ! -f "$PROBE_FONT" ]; then
+            sudo apt-get -o Acquire::Retries=3 update -qq
+            sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends fonts-dejavu-core
+          fi
+          test -f "$PROBE_FONT"
+
           node --experimental-strip-types test/real-app-profile/run_real_app_profile.mjs \
             --arm stock_x86 \
             --kernel "$PWD/inputs/stock/kernel64.wasm" \
@@ -249,7 +261,8 @@ jobs:
             --out "$PWD/out/real-app-profile" \
             --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
             --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
-            --asset-pe "$PWD/inputs/pe/asset_pack_app.exe"
+            --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --trials 3
 
           NODE_OPTIONS="--import=$PWD/test/real-app-profile/thunk/abi10_vtable_m1_preload.mjs" \
           KWFEX_WINE_VTABLE_ARM="manual_v128" \
@@ -266,7 +279,8 @@ jobs:
             --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
             --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
             --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
-            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so"
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --trials 3
 
           KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_w64.wasm' | head -n 1)"
           KAD1_WASM="$(find inputs/coarse-pipelines -name 'kad1_asset_decode_w64.wasm' | head -n 1)"
@@ -288,12 +302,15 @@ jobs:
             --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
             --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
             --kbt1-cow-probe "$PWD/inputs/pe/kbt1_mem1_cow_probe" \
+            --ktx1-live-probe "$PWD/inputs/pe/ktx1_live_probe" \
+            --probe-font "$PROBE_FONT" \
             --ktx1-wasm "$PWD/$KTX1_WASM" \
             --kad1-wasm "$PWD/$KAD1_WASM" \
             --kbt1-wasm "$PWD/$KBT1_WASM" \
             --coarse-batch \
             --coarse-decode \
-            --coarse-zlib
+            --coarse-zlib \
+            --trials 3
 
           node test/real-app-profile/profile_breakdown.mjs \
             --dir "$PWD/out/real-app-profile" \

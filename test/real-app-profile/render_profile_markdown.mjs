@@ -35,12 +35,21 @@ if (report.kbt1_mem1_cow_probe) {
   const cp = report.kbt1_mem1_cow_probe;
   lines.push(`- **Live Linux \`KBT1-MEM1\` COW/RO Probe:** \`ok=${cp.ok}\` | \`parent_untouched=${cp.parent_untouched}\` | \`minflt_delta=${cp.minflt_delta}\` | \`ro_mode=${cp.ro_mode}\` | \`ro_mutated_bytes=${cp.ro_mutated_bytes}\``);
 }
+if (report.ktx1_live_probe) {
+  const kp = report.ktx1_live_probe;
+  lines.push(`- **Live Linux \`KTX1/KTB1\` (FreeType 2.13.3) Probe:** \`ok=${kp.ok}\` | \`gray=${kp.gray_glyphs}\` (\`warm=${kp.gray_warm_hits}\`) | \`lcd=${kp.lcd_glyphs}\` | \`ktb1_runs=${kp.ktb1_runs}\` | \`parent_untouched=${kp.parent_untouched}\` | \`minflt_delta=${kp.minflt_delta}\` | \`ro_mode=${kp.ro_mode}\` | \`ro_mutated_bytes=${kp.ro_mutated_bytes}\``);
+}
 lines.push("");
 lines.push("### End-to-End Whole-App Summary");
 lines.push("");
 lines.push("| Workload | Stock (ms) | Vtable M1 (ms) | Coarse (ms) | M1 Spd | Coarse Spd | Host Tax (μs/call) | Parity (M1 / Coarse) | Notes |");
 lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- |");
 
+const fmtMs = (buckets, ts) => {
+  if (!buckets) return "—";
+  if (ts && ts.count > 1) return `${ts.median_ms} [${ts.min_ms}..${ts.max_ms}]`;
+  return `${buckets.steady_workload_ms}`;
+};
 for (const [wKey, w] of Object.entries(report.workloads)) {
   const b = w.baseline.buckets;
   const c = w.candidate?.buckets ?? null;
@@ -52,12 +61,16 @@ for (const [wKey, w] of Object.entries(report.workloads)) {
   const parityCoarse = w.coarse ? w.coarse.parity_note : "—";
   let notes = `top: ${w.top_bottleneck.subsystem} (${w.top_bottleneck.share_pct}%)`;
   if (w.game2d_metrics) {
-    notes = `FPS ${w.game2d_metrics.stock_fps}→${w.game2d_metrics.thunk_fps}` +
-      (w.coarse ? `→${w.coarse.guest_result.fps} (calls=${w.coarse.coarse_calls})` : ` (${w.game2d_metrics.game2d_fps_ratio}×)`);
+    const bts = w.baseline.trial_summary;
+    const kts = w.coarse?.trial_summary;
+    const fpsStr = (bts?.count > 1 && kts?.count > 1)
+      ? `FPS ${bts.median_fps} [${bts.min_fps}..${bts.max_fps}]→${kts.median_fps} [${kts.min_fps}..${kts.max_fps}]`
+      : `FPS ${w.game2d_metrics.stock_fps}→${w.game2d_metrics.thunk_fps}${w.coarse ? `→${w.coarse.guest_result.fps}` : ""}`;
+    notes = w.coarse ? `${fpsStr} (calls=${w.coarse.coarse_calls})` : `${fpsStr} (${w.game2d_metrics.game2d_fps_ratio}×)`;
   } else if (w.baseline.guest_result.fps) {
     notes = `FPS ${w.baseline.guest_result.fps}, p50 ${w.baseline.guest_result.p50_frame_ms}ms, p95 ${w.baseline.guest_result.p95_frame_ms}ms`;
   }
-  lines.push(`| \`${wKey}\` | ${b.steady_workload_ms} | ${c ? c.steady_workload_ms : "—"} | ${k ? k.steady_workload_ms : "—"} | ${spd} | ${kspd} | ${tax} | ${parityM1} / ${parityCoarse} | ${notes} |`);
+  lines.push(`| \`${wKey}\` | ${fmtMs(b, w.baseline.trial_summary)} | ${fmtMs(c, w.candidate?.trial_summary)} | ${fmtMs(k, w.coarse?.trial_summary)} | ${spd} | ${kspd} | ${tax} | ${parityM1} / ${parityCoarse} | ${notes} |`);
 }
 
 for (const [wKey, w] of Object.entries(report.workloads)) {

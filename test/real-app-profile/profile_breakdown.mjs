@@ -231,7 +231,12 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
       share_pct: s.share_pct,
       amdahl_max_speedup_if_infinite: s.amdahl_max_speedup_if_infinite,
     }));
-    candSummary = { buckets: cBuckets, subsystems: cSubs, guest_result: cEntry.guest_result };
+    candSummary = {
+      buckets: cBuckets,
+      subsystems: cSubs,
+      guest_result: cEntry.guest_result,
+      trial_summary: cEntry.trial_summary ?? null,
+    };
   }
 
   let coarseSummary = null;
@@ -289,6 +294,7 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
       parity_ok: coarseParity,
       parity_note: coarseParityNote,
       whole_app_speedup: coarseSpeedup,
+      trial_summary: kEntry.trial_summary ?? null,
     };
   }
 
@@ -297,6 +303,7 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
       buckets: bBuckets,
       subsystems: bSubs,
       guest_result: bEntry.guest_result,
+      trial_summary: bEntry.trial_summary ?? null,
     },
     candidate: candSummary,
     coarse: coarseSummary,
@@ -360,6 +367,20 @@ if (cowProbe) {
   );
   if (!cowProbe.ok || cowProbe.ro_mutated_bytes !== 0 || !cowProbe.parent_untouched) {
     parityFailures.push(`kbt1_mem1_cow_probe failed: ${JSON.stringify(cowProbe)}`);
+  }
+}
+
+const ktx1Probe = coarseArm ? readJsonIfExists(join(outDir, `${coarseArm}-ktx1-probe.json`)) : null;
+if (ktx1Probe) {
+  report.ktx1_live_probe = ktx1Probe;
+  console.log(
+    `\nKTX1_LIVE_PROBE ok=${ktx1Probe.ok} gray=${ktx1Probe.gray_glyphs}(warm=${ktx1Probe.gray_warm_hits}) ` +
+    `lcd=${ktx1Probe.lcd_glyphs} ktb1_runs=${ktx1Probe.ktb1_runs}(glyphs=${ktx1Probe.ktb1_glyphs}) ` +
+    `cow_child_exit=${ktx1Probe.cow_child_exit} parent_untouched=${ktx1Probe.parent_untouched} ` +
+    `minflt_delta=${ktx1Probe.minflt_delta} ro_mode=${ktx1Probe.ro_mode} ro_mutated_bytes=${ktx1Probe.ro_mutated_bytes}`,
+  );
+  if (!ktx1Probe.ok || ktx1Probe.ro_mutated_bytes !== 0 || !ktx1Probe.parent_untouched) {
+    parityFailures.push(`ktx1_live_probe failed: ${JSON.stringify(ktx1Probe)}`);
   }
 }
 
