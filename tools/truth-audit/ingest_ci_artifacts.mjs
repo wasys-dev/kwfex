@@ -273,10 +273,10 @@ if (p128) {
   const traps = r.win32uTrapImports ?? r.win32u_traps ?? "?";
   const trapsHit = r.trapHits ?? r.traps_hit ?? "?";
   const info = `scenarios=${r.scenariosPassed ?? sc.length}/${r.scenariosTotal ?? sc.length} traps=${traps} traps_hit=${trapsHit} engines=[${engStr}]`;
-  lines.push(`| \`#128\` | \`53317620254\` | \`${p128.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#128\` | \`53318467717\` | \`${p128.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR128_OK file=${p128.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#128` | `53317620254` | _(not found)_ | — |");
+  lines.push("| `#128` | `53318467717` | _(not found)_ | — |");
 }
 
 const md = `${lines.join("\n")}\n`;
