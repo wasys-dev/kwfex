@@ -21,9 +21,9 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createResidentThunkDispatcher } from "./resident_thunk_dispatcher.mjs";
 
-const [mem0Path, mem1Path, handPath, provPath, outJson] = process.argv.slice(2);
+const [mem0Path, mem1Path, handPath, provPath, outJson, mem1Il2Path] = process.argv.slice(2);
 if (!outJson) {
-  throw new Error("usage: bench_mem1_simd.mjs <mem0.wasm> <mem1.wasm> <hand.wasm> <prov.json> <report.json>");
+  throw new Error("usage: bench_mem1_simd.mjs <mem0.wasm> <mem1.wasm> <hand.wasm> <prov.json> <report.json> [mem1-il2.wasm]");
 }
 
 const sha256 = (u8) => createHash("sha256").update(u8).digest("hex");
@@ -256,11 +256,18 @@ for (const [label, bytes, expectedImps] of [
   assert.equal(imps.filter((i) => i.module === "env" || i.module.startsWith("wasi_")).length, 0, `${label}: forbidden env/wasi import`);
 }
 
-// Instantiate (a) #119 baseline, (b) NEW mem1 verbatim Wine LLVM Auto-SIMD, (c) hand SIMD128 ref
+// Instantiate (a) #119 baseline, (b) NEW mem1 verbatim Wine LLVM Auto-SIMD, (c) hand SIMD128 ref, optional (b2) IL=2
 const dispA = createResidentThunkDispatcher({ wasmBytes: mem0Bytes, contract: "KPF1" });
 const hostB = createMem1Host();
 let exB = null;
 exB = new WebAssembly.Instance(new WebAssembly.Module(mem1Bytes), hostB.makeImports(() => exB.memory)).exports;
+let hostB2 = null, exB2 = null;
+if (mem1Il2Path) {
+  const b2Bytes = readFileSync(mem1Il2Path);
+  assert.ok(WebAssembly.validate(b2Bytes), "mem1-il2 validate failed");
+  hostB2 = createMem1Host();
+  exB2 = new WebAssembly.Instance(new WebAssembly.Module(b2Bytes), hostB2.makeImports(() => exB2.memory)).exports;
+}
 const hostC = createMem1Host();
 let exC = null;
 exC = new WebAssembly.Instance(new WebAssembly.Module(handBytes), hostC.makeImports(() => exC.memory)).exports;
@@ -269,14 +276,24 @@ const DST_VA = 0x00007ffff0000000n;
 const SRC_VA = 0x0000555500400000n;
 const RECTS_VA = 0x0000555501800000n;
 
-const runB = (req, rcs) => {
-  hostB.writeBytes(RECTS_VA, rcs);
-  const m1 = new Uint8Array(exB.memory.buffer);
-  m1.set(req, 4096);
-  new DataView(exB.memory.buffer).setInt32(4304, 0x7fffffff, true);
-  const ret = exB.kwfex_mem1_dispatch_v1(4096n, 4304n) | 0;
-  return ret === 0 ? 0 : new DataView(exB.memory.buffer).getInt32(4304, true) | 0;
+const makeMem1Runner = (h, getEx) => {
+  let cachedBuf = null, cachedU8 = null, cachedDv = null;
+  const views = () => {
+    const buf = getEx().memory.buffer;
+    if (buf !== cachedBuf) { cachedBuf = buf; cachedU8 = new Uint8Array(buf); cachedDv = new DataView(buf); }
+    return { u8: cachedU8, dv: cachedDv };
+  };
+  return (req, rcs) => {
+    h.writeBytes(RECTS_VA, rcs);
+    const { u8, dv } = views();
+    u8.set(req, 4096);
+    dv.setInt32(4304, 0x7fffffff, true);
+    const ret = getEx().kwfex_mem1_dispatch_v1(4096n, 4304n) | 0;
+    return ret === 0 ? 0 : dv.getInt32(4304, true) | 0;
+  };
 };
+const runB = makeMem1Runner(hostB, () => exB);
+const runB2 = exB2 ? makeMem1Runner(hostB2, () => exB2) : null;
 
 let checks = 0;
 const benchResults = {};
@@ -322,10 +339,16 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
     checks++;
   }
 
-  // Record host page_slice counts for ONE 256x256 / 64x64 blend dispatch on (b)
+  // Record host page_slice counts for ONE blend dispatch on (b) — assert zero DST/SRC hash thrash!
+  // Expected: 1 (RECTS_VA page-clamped read) + ceil(LEN/65536) (SRC) + ceil(LEN/65536) (DST)
   hostB.resetStats();
   assert.equal(runB(qBl, rcs), 0);
   const bBlendSlices = hostB.getStats();
+  const maxExpectedReadSlices = Math.ceil(LEN / 65536) * 2 + 1;
+  assert.ok(
+    bBlendSlices.readSlices <= maxExpectedReadSlices,
+    `${label} mem1 cache thrash: readSlices=${bBlendSlices.readSlices} > expected <=${maxExpectedReadSlices}`
+  );
 
   // Warmed median timing
   const aSol = benchMedianMs(() => dispA.dispatch({ requestBytes: qSol, rectsBytes: rcs, rectsVa: RECTS_VA }));
@@ -340,10 +363,20 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
   const bBl = benchMedianMs(() => runB(qBl, rcs));
   const cBl = benchMedianMs(() => exC.hand_blend_8888(DST_VA, SRC_VA, W, H, ST, 191));
 
+  let b2Bl = null;
+  if (runB2 && hostB2) {
+    hostB2.mapContig(DST_VA, LEN); hostB2.mapContig(SRC_VA, LEN); hostB2.mapContig(RECTS_VA, 4096);
+    hostB2.writeBytes(DST_VA, dInit); hostB2.writeBytes(SRC_VA, sBuf);
+    assert.equal(runB2(qBl, rcs), 0, `${label} blend B2 rc`);
+    assert.equal(sha256(hostB2.readBytes(DST_VA, LEN)), expBlendSha, `${label} blend B2 parity`);
+    checks++;
+    b2Bl = benchMedianMs(() => runB2(qBl, rcs));
+  }
+
   benchResults[label] = {
     solid_ms: { mem0_llvm: aSol, mem1_llvm: bSol, hand_simd: cSol, mem1_vs_mem0: Number((aSol / bSol).toFixed(2)), llvm_vs_hand: Number((bSol / cSol).toFixed(2)) },
     copy_ms:  { mem0_llvm: aCp,  mem1_llvm: bCp,  hand_simd: cCp,  mem1_vs_mem0: Number((aCp / bCp).toFixed(2)),   llvm_vs_hand: Number((bCp / cCp).toFixed(2)) },
-    blend_ms: { mem0_llvm: aBl,  mem1_llvm: bBl,  hand_simd: cBl,  mem1_vs_mem0: Number((aBl / bBl).toFixed(2)),   llvm_vs_hand: Number((bBl / cBl).toFixed(2)) },
+    blend_ms: { mem0_llvm: aBl,  mem1_llvm: bBl,  ...(b2Bl !== null ? { mem1_llvm_il2: b2Bl, il2_vs_hand: Number((b2Bl / cBl).toFixed(2)) } : {}), hand_simd: cBl, mem1_vs_mem0: Number((aBl / bBl).toFixed(2)), llvm_vs_hand: Number((bBl / cBl).toFixed(2)) },
     mem1_blend_host_slices: bBlendSlices,
   };
 }

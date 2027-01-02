@@ -52,12 +52,16 @@ typedef struct {
 
 static win_slot_t g_rcache[CACHE_SLOTS];
 static win_slot_t g_wcache[CACHE_SLOTS];
-static win_slot_t g_rmru;
-static win_slot_t g_wmru;
+static win_slot_t g_rmru[2]; /* 2-slot MRU so alternating dst/src reads never evict each other! */
+static win_slot_t g_wmru[2];
 static uint32_t   g_mem1_epoch = 1u;
 
 static inline uint32_t win_hash(uint64_t va_base) {
-  return (uint32_t)((va_base >> WIN_SHIFT) * 2654435761u) & (CACHE_SLOTS - 1u);
+  uint64_t x = va_base >> WIN_SHIFT;
+  x ^= x >> 16;
+  x *= 0x7feb352dULL;
+  x ^= x >> 15;
+  return (uint32_t)x & (CACHE_SLOTS - 1u);
 }
 
 static inline void epoch_bump(void) {
@@ -68,8 +72,8 @@ static inline void epoch_bump(void) {
       g_rcache[i].epoch = 0u;
       g_wcache[i].epoch = 0u;
     }
-    g_rmru.epoch = 0u;
-    g_wmru.epoch = 0u;
+    g_rmru[0].epoch = g_rmru[1].epoch = 0u;
+    g_wmru[0].epoch = g_wmru[1].epoch = 0u;
     g_mem1_epoch = 1u;
   }
 }
@@ -87,33 +91,52 @@ static inline int32_t cached_lookup_span(
   uint64_t *out_off = (uint64_t *)(uintptr_t)out_off_ptr;
   const uint32_t ep = g_mem1_epoch;
 
-  /* 1. 1-slot MRU fast-hit (handles sequential contiguous rows in ~3 cycles!) */
-  if (mru->epoch == ep && va >= mru->va_base) {
-    uint64_t delta = va - mru->va_base;
-    if (delta < (uint64_t)mru->span_len) {
-      uint32_t avail = mru->span_len - (uint32_t)delta;
-      *out_off = mru->mem_base + delta;
+  /* 1. 2-slot MRU fast-hit (handles alternating dst/src streams with 0 thrash!) */
+  if (mru[0].epoch == ep && va >= mru[0].va_base) {
+    uint64_t delta = va - mru[0].va_base;
+    if (delta < (uint64_t)mru[0].span_len) {
+      uint32_t avail = mru[0].span_len - (uint32_t)delta;
+      *out_off = mru[0].mem_base + delta;
+      return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
+    }
+  }
+  if (mru[1].epoch == ep && va >= mru[1].va_base) {
+    uint64_t delta = va - mru[1].va_base;
+    if (delta < (uint64_t)mru[1].span_len) {
+      win_slot_t hit = mru[1];
+      mru[1] = mru[0];
+      mru[0] = hit;
+      uint32_t avail = hit.span_len - (uint32_t)delta;
+      *out_off = hit.mem_base + delta;
       return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
     }
   }
 
-  /* 2. 32-slot direct-mapped 64 KiB-aligned window cache */
+  /* 2. 32-slot direct-mapped 64 KiB-aligned window cache (mixed hash) */
   uint64_t va_base = va & ~WIN_MASK;
   uint32_t idx = win_hash(va_base);
   win_slot_t *sl = &table[idx];
   if (sl->epoch == ep && va >= sl->va_base) {
     uint64_t delta = va - sl->va_base;
     if (delta < (uint64_t)sl->span_len) {
-      uint32_t avail = sl->span_len - (uint32_t)delta;
-      *mru = *sl;
-      *out_off = sl->mem_base + delta;
+      win_slot_t hit = *sl;
+      mru[1] = mru[0];
+      mru[0] = hit;
+      uint32_t avail = hit.span_len - (uint32_t)delta;
+      *out_off = hit.mem_base + delta;
       return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
     }
   }
 
-  /* 3. Miss -> call host raw page_slice_{read,write}_span (never caches faults!) */
+  /* 3. Miss -> call host raw page_slice_{read,write}_span (never caches faults!)
+   * For small read-only lookups (e.g. 4-byte RECT fields), fetch up to the end of
+   * the current 4 KiB page so adjacent fields hit MRU without crossing a page boundary. */
   uint64_t raw_off = 0u;
   int32_t req = max_bytes > (int32_t)WIN_SIZE ? (int32_t)WIN_SIZE : max_bytes;
+  if (!is_write && req > 0 && req < 4096) {
+    int32_t page_left = (int32_t)(4096u - (uint32_t)(va & 4095u));
+    if (page_left > req) req = page_left;
+  }
   int32_t got = is_write
       ? __kwfex_auto_page_slice_write_span(va, req, (uint32_t)(uintptr_t)&raw_off)
       : __kwfex_auto_page_slice_read_span(va, req, (uint32_t)(uintptr_t)&raw_off);
@@ -125,20 +148,21 @@ static inline int32_t cached_lookup_span(
     entry.mem_base = raw_off;
     entry.span_len = (uint32_t)got;
     entry.epoch = ep;
-    *mru = entry;
+    mru[1] = mru[0];
+    mru[0] = entry;
     table[idx] = entry;
   }
-  return got;
+  return (int32_t)((uint32_t)max_bytes < (uint32_t)got ? (uint32_t)max_bytes : (uint32_t)got);
 }
 
 __attribute__((visibility("default"), noinline))
 int32_t kwfex_mem1_page_slice_read_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr) {
-  return cached_lookup_span(va, max_bytes, out_off_ptr, &g_rmru, g_rcache, 0);
+  return cached_lookup_span(va, max_bytes, out_off_ptr, g_rmru, g_rcache, 0);
 }
 
 __attribute__((visibility("default"), noinline))
 int32_t kwfex_mem1_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr) {
-  return cached_lookup_span(va, max_bytes, out_off_ptr, &g_wmru, g_wcache, 1);
+  return cached_lookup_span(va, max_bytes, out_off_ptr, g_wmru, g_wcache, 1);
 }
 
 /* Safe physical alias-aware rw_span built directly over cached read+write windows! */
