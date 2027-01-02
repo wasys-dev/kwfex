@@ -4135,6 +4135,9 @@ if (kbtMem1WasmPath) {
     ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -1,
       "KBT1_MEM1 wraparound invalidate cleared ALIAS_C -> -1");
     /* Case 5: partial mid-span munmap (page 17 of 64-page contiguous SCAT_DST) -> atomic -1, 0 mutation */
+    const scatDstP0Off = scatHost.pages.get(SCAT_DST);
+    writeDtlbEntry(tlbRBase, SCAT_DST, SCAT_DST >> 12n, scatDstP0Off);
+    writeDtlbEntry(tlbWBase, SCAT_DST, SCAT_DST >> 12n, scatDstP0Off);
     const midSpanPage = SCAT_DST + 17n * 4096n;
     const midSpanVpn = midSpanPage >> 12n;
     const midSpanOff = scatHost.pages.get(midSpanPage);
