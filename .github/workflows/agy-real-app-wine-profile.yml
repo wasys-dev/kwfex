@@ -39,7 +39,7 @@ jobs:
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update -qq
           sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y -q --no-install-recommends \
-            gcc-mingw-w64-x86-64-posix curl tar xz-utils make
+            gcc-mingw-w64-x86-64-posix curl tar xz-utils make zlib1g-dev
           node --check test/real-app-profile/run_real_app_profile.mjs
           node --check test/real-app-profile/profile_breakdown.mjs
           node --check test/real-app-profile/render_profile_markdown.mjs
@@ -92,7 +92,7 @@ jobs:
             test/real-app-profile/pe/asset_pack_app.c \
             "$RUNNER_TEMP/zlib-out/libz.a" -lmsimg32 -lgdi32 -luser32
           gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
-            -I test/real-app-profile/thunk \
+            -I test/real-app-profile/thunk -I test/real-app-profile/coarse/abi10 -I test/real-app-profile/coarse/kbt1_sprite_batch \
             -o out/real-app-pe/libkwfex_wine_vtable_c2_provider.so \
             test/real-app-profile/thunk/wine_c2_vtable_provider.c
           gcc -std=c11 -O2 -static -Wall -Wextra -Werror \
@@ -103,10 +103,15 @@ jobs:
           gcc -std=c11 -O2 -static -Wall -Wextra -Werror \
             -DKWFEX_COARSE_USE_C2_ENVELOPE \
             -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
+            -o out/real-app-pe/kad1_mem1_cow_probe \
+            test/real-app-profile/pe/kad1_mem1_cow_probe.c -lz
+          gcc -std=c11 -O2 -static -Wall -Wextra -Werror \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
             -o out/real-app-pe/ktx1_live_probe \
             test/real-app-profile/pe/ktx1_live_probe.c
           ls -lh out/real-app-pe/
-          sha256sum out/real-app-pe/*.exe out/real-app-pe/*.so out/real-app-pe/kbt1_mem1_cow_probe out/real-app-pe/ktx1_live_probe > out/real-app-pe/SHA256SUMS
+          sha256sum out/real-app-pe/*.exe out/real-app-pe/*.so out/real-app-pe/kbt1_mem1_cow_probe out/real-app-pe/kad1_mem1_cow_probe out/real-app-pe/ktx1_live_probe > out/real-app-pe/SHA256SUMS
           cat out/real-app-pe/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
@@ -116,10 +121,10 @@ jobs:
           retention-days: 14
 
   live-abi10-profile-compare:
-    name: Live ABI 10 Linux Wine 11.0 3-Arm Profile (stock vs vtable_m1 vs coarse)
+    name: Live ABI 10 Linux Wine 11.0 4-Arm Profile (stock vs vtable_m1 vs autobatch vs coarse)
     needs: [build-pe-workloads]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 55
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
       COARSE_RUN_ID: '53242132782'
@@ -192,7 +197,7 @@ jobs:
         id: vt-cache
         with:
           path: out/win32u-vtable-m1
-          key: agy-real-app-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-u2404
+          key: agy-real-app-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-ab1-u2404
 
       - name: Compile M1 vtable win32u.so overlay (with FreeType+Fontconfig parity) if cache miss
         if: steps.vt-cache.outputs.cache-hit != 'true'
@@ -225,8 +230,8 @@ jobs:
           cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
           sha256sum "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
 
-      - name: Boot ABI 10 Linux Wine 11.0 (stock_x86 vs thunked_vtable_m1) and compare both real apps
-        timeout-minutes: 28
+      - name: Boot ABI 10 Linux Wine 11.0 (stock vs vtable_m1 vs transparent_autobatch vs coarse) and compare all 4 apps
+        timeout-minutes: 42
         run: |
           set -euo pipefail
           UNKERNEL="$RUNNER_TEMP/unkernel-real-app"
@@ -299,6 +304,24 @@ jobs:
           echo "Using KBT1_WASM=$KBT1_WASM"
           test -n "$KTX1_WASM" -a -n "$KAD1_WASM" -a -n "$KBT1_WASM"
 
+          # Arm 3: 100% UNMODIFIED PE executables with transparent win32u.so KBT1_MEM1 auto-batching!
+          node --experimental-strip-types test/real-app-profile/run_real_app_profile.mjs \
+            --arm transparent_autobatch \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/real-app-profile" \
+            --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
+            --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
+            --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --kbt1-wasm "$PWD/$KBT1_WASM" \
+            --autobatch \
+            --trials 3
+
+          # Arm 4: explicit coarse-pipeline upper bound + all 3 live Linux COW/RO probes.
           node --experimental-strip-types test/real-app-profile/run_real_app_profile.mjs \
             --arm coarse_pipeline \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -310,6 +333,7 @@ jobs:
             --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
             --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
             --kbt1-cow-probe "$PWD/inputs/pe/kbt1_mem1_cow_probe" \
+            --kad1-cow-probe "$PWD/inputs/pe/kad1_mem1_cow_probe" \
             --ktx1-live-probe "$PWD/inputs/pe/ktx1_live_probe" \
             --probe-font "$PROBE_FONT" \
             --ktx1-wasm "$PWD/$KTX1_WASM" \
@@ -324,6 +348,7 @@ jobs:
             --dir "$PWD/out/real-app-profile" \
             --baseline stock_x86 \
             --candidate thunked_vtable_m1 \
+            --autobatch transparent_autobatch \
             --coarse coarse_pipeline \
             --out "$PWD/out/real-app-profile/real_app_profile_report.json" \
             | tee out/real-app-profile/summary-banner.txt

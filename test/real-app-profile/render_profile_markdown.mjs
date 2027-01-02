@@ -24,16 +24,21 @@ const report = JSON.parse(readFileSync(reportPath, "utf8"));
 const runtimeLabel = runtimeTag === "wine11" ? "Wine 11.0 x86-64" : "GE-Proton11-20 x86-64";
 const baseArm = report.baseline_arm;
 const candArm = report.candidate_arm;
+const autobatchArm = report.autobatch_arm ?? null;
 const coarseArm = report.coarse_arm ?? null;
 const lines = [];
 
 lines.push(`## Real-App Whole-System Profile — ${runtimeLabel} (\`${runtimeTag}\`)`);
 lines.push("");
-lines.push(`- **Schema:** \`${report.schema}\` | **Live Linux:** \`${report.liveLinuxIntegration}\` | **Baseline:** \`${baseArm}\` | **Vtable M1:** \`${candArm ?? "none"}\` | **Coarse:** \`${coarseArm ?? "none"}\``);
+lines.push(`- **Schema:** \`${report.schema}\` | **Live Linux:** \`${report.liveLinuxIntegration}\` | **Baseline:** \`${baseArm}\` | **Vtable M1:** \`${candArm ?? "none"}\` | **AutoBatch:** \`${autobatchArm ?? "none"}\` | **Coarse:** \`${coarseArm ?? "none"}\``);
 lines.push(`- **Coarse pipeline slot:** \`${report.coarse_pipeline_slot?.status ?? "unknown"}\``);
 if (report.kbt1_mem1_cow_probe) {
   const cp = report.kbt1_mem1_cow_probe;
   lines.push(`- **Live Linux \`KBT1-MEM1\` COW/RO Probe:** \`ok=${cp.ok}\` | \`parent_untouched=${cp.parent_untouched}\` | \`minflt_delta=${cp.minflt_delta}\` | \`ro_mode=${cp.ro_mode}\` | \`ro_mutated_bytes=${cp.ro_mutated_bytes}\``);
+}
+if (report.kad1_mem1_cow_probe) {
+  const dp = report.kad1_mem1_cow_probe;
+  lines.push(`- **Live Linux \`KAD1-MEM1\` (PNG+zlib) COW/RO Probe:** \`ok=${dp.ok}\` | \`parent_untouched=${dp.parent_untouched}\` | \`minflt_delta=${dp.minflt_delta}\` | \`kad1_ro=${dp.kad1_ro_mode}\` | \`kaz1_ro=${dp.kaz1_ro_mode}\` | \`ro_mutated_bytes=${dp.ro_mutated_bytes}\``);
 }
 if (report.ktx1_live_probe) {
   const kp = report.ktx1_live_probe;
@@ -42,8 +47,8 @@ if (report.ktx1_live_probe) {
 lines.push("");
 lines.push("### End-to-End Whole-App Summary");
 lines.push("");
-lines.push("| Workload | Stock (ms) | Vtable M1 (ms) | Coarse (ms) | M1 Spd | Coarse Spd | Host Tax (μs/call) | Parity (M1 / Coarse) | Notes |");
-lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- |");
+lines.push("| Workload | Stock (ms) | Vtable M1 (ms) | AutoBatch (ms) | Coarse (ms) | M1 Spd | AB Spd | Coarse Spd | Host Tax (μs/call) | Parity (M1 / AB / Coarse) | Notes |");
+lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- |");
 
 const fmtMs = (buckets, ts) => {
   if (!buckets) return "—";
@@ -53,24 +58,31 @@ const fmtMs = (buckets, ts) => {
 for (const [wKey, w] of Object.entries(report.workloads)) {
   const b = w.baseline.buckets;
   const c = w.candidate?.buckets ?? null;
+  const ab = w.autobatch?.buckets ?? null;
   const k = w.coarse?.buckets ?? null;
   const spd = w.amdahl_whole_app_speedup !== null ? `${w.amdahl_whole_app_speedup}×` : "n/a";
+  const abspd = w.autobatch?.whole_app_speedup !== null && w.autobatch?.whole_app_speedup !== undefined ? `${w.autobatch.whole_app_speedup}×` : "n/a";
   const kspd = w.coarse?.whole_app_speedup !== null && w.coarse?.whole_app_speedup !== undefined ? `${w.coarse.whole_app_speedup}×` : "n/a";
-  const tax = k ? `${k.us_per_call}` : (c ? `${c.us_per_call}` : "n/a");
+  const tax = ab ? `${ab.us_per_call}` : (k ? `${k.us_per_call}` : (c ? `${c.us_per_call}` : "n/a"));
   const parityM1 = w.parity_ok === null ? "—" : w.parity_ok ? "exact" : "MISMATCH";
+  const parityAB = w.autobatch ? w.autobatch.parity_note : "—";
   const parityCoarse = w.coarse ? w.coarse.parity_note : "—";
   let notes = `top: ${w.top_bottleneck.subsystem} (${w.top_bottleneck.share_pct}%)`;
   if (w.game2d_metrics) {
     const bts = w.baseline.trial_summary;
+    const abts = w.autobatch?.trial_summary;
     const kts = w.coarse?.trial_summary;
-    const fpsStr = (bts?.count > 1 && kts?.count > 1)
-      ? `FPS ${bts.median_fps} [${bts.min_fps}..${bts.max_fps}]→${kts.median_fps} [${kts.min_fps}..${kts.max_fps}]`
-      : `FPS ${w.game2d_metrics.stock_fps}→${w.game2d_metrics.thunk_fps}${w.coarse ? `→${w.coarse.guest_result.fps}` : ""}`;
-    notes = w.coarse ? `${fpsStr} (calls=${w.coarse.coarse_calls})` : `${fpsStr} (${w.game2d_metrics.game2d_fps_ratio}×)`;
+    if (bts?.count > 1 && abts?.count > 1) {
+      notes = `FPS ${bts.median_fps}→AB ${abts.median_fps} (${w.autobatch.coarse_calls}c)${kts?.count > 1 ? `→C ${kts.median_fps}` : ""}`;
+    } else if (bts?.count > 1 && kts?.count > 1) {
+      notes = `FPS ${bts.median_fps} [${bts.min_fps}..${bts.max_fps}]→${kts.median_fps} [${kts.min_fps}..${kts.max_fps}] (calls=${w.coarse.coarse_calls})`;
+    } else {
+      notes = `FPS ${w.game2d_metrics.stock_fps}→${w.game2d_metrics.thunk_fps}${w.autobatch ? `→AB ${w.autobatch.guest_result.fps}` : ""}${w.coarse ? `→C ${w.coarse.guest_result.fps}` : ""}`;
+    }
   } else if (w.baseline.guest_result.fps) {
     notes = `FPS ${w.baseline.guest_result.fps}, p50 ${w.baseline.guest_result.p50_frame_ms}ms, p95 ${w.baseline.guest_result.p95_frame_ms}ms`;
   }
-  lines.push(`| \`${wKey}\` | ${fmtMs(b, w.baseline.trial_summary)} | ${fmtMs(c, w.candidate?.trial_summary)} | ${fmtMs(k, w.coarse?.trial_summary)} | ${spd} | ${kspd} | ${tax} | ${parityM1} / ${parityCoarse} | ${notes} |`);
+  lines.push(`| \`${wKey}\` | ${fmtMs(b, w.baseline.trial_summary)} | ${fmtMs(c, w.candidate?.trial_summary)} | ${fmtMs(ab, w.autobatch?.trial_summary)} | ${fmtMs(k, w.coarse?.trial_summary)} | ${spd} | ${abspd} | ${kspd} | ${tax} | ${parityM1} / ${parityAB} / ${parityCoarse} | ${notes} |`);
 }
 
 if (report.workloads.game2d_loop_app && report.workloads.game2d_sustained) {
@@ -83,14 +95,16 @@ if (report.workloads.game2d_loop_app && report.workloads.game2d_sustained) {
   lines.push("");
   lines.push("### Amdahl's Law Setup Amortization (`60` vs `300` frames)");
   lines.push("");
-  lines.push("| Workload | Frames | Stock `setup_and_teardown` | Coarse `setup_and_teardown` | Coarse Spd | Stock FPS | Coarse FPS |");
-  lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+  lines.push("| Workload | Frames | Stock `setup_and_teardown` | AutoBatch `setup_and_teardown` | Coarse `setup_and_teardown` | AB Spd | Coarse Spd | Stock FPS | AB FPS | Coarse FPS |");
+  lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
   for (const [k, w] of [["game2d_loop_app", g60], ["game2d_sustained", g300]]) {
     const frames = w.baseline.guest_result.frames ?? "—";
+    const abspd = w.autobatch?.whole_app_speedup !== null && w.autobatch?.whole_app_speedup !== undefined ? `${w.autobatch.whole_app_speedup}×` : "n/a";
     const cspd = w.coarse?.whole_app_speedup !== null && w.coarse?.whole_app_speedup !== undefined ? `${w.coarse.whole_app_speedup}×` : "n/a";
     const bfps = w.baseline.guest_result.fps ?? "—";
+    const abfps = w.autobatch?.guest_result?.fps ?? "—";
     const cfps = w.coarse?.guest_result?.fps ?? "—";
-    lines.push(`| \`${k}\` | ${frames} | ${subShare(w, "baseline", "setup_and_teardown")} | ${subShare(w, "coarse", "setup_and_teardown")} | ${cspd} | ${bfps} | ${cfps} |`);
+    lines.push(`| \`${k}\` | ${frames} | ${subShare(w, "baseline", "setup_and_teardown")} | ${subShare(w, "autobatch", "setup_and_teardown")} | ${subShare(w, "coarse", "setup_and_teardown")} | ${abspd} | ${cspd} | ${bfps} | ${abfps} | ${cfps} |`);
   }
 }
 

@@ -12,17 +12,14 @@
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,13 +8041,242 @@
+@@ -8036,16 +8041,379 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
-+/* Milestone M1 opt-in 3-slot `funcs_8888` vtable hook (Wine 11.0 db11d0fe).
++/* Milestone M1 opt-in 3-slot `funcs_8888` vtable hook (Wine 11.0 db11d0fe)
++ * + Phase 2 transparent auto-batch mode (`KWFEX_WINE_AUTOBATCH=1`).
 + * Wire layout mirrors H3 #111 `kwfex_dibdrv_prim_contract_v1.h` ("KPF1" 192 B,
-+ * pure MIT, gnu99 aligned(16), zero raw pointers). Enabled only when
-+ * KWFEX_WINE_DIB_VTABLE_THUNK=1 and KWFEX_WINE_DIB_BLEND_PROVIDER is set.
-+ * M1-RESTART-0101-1203: separates pre-accept unsupported (st==1||st==2) from
-+ * post-accept faults (st<0, NEVER silently recomputed on stock x86!), and
-+ * instruments EVERY real stock x86 call through the 3 vtable slots. */
++ * pure MIT, gnu99 aligned(16), zero raw pointers). */
 +typedef struct kwfex_vt_surface_va_v1 {
 +    uint64_t bits_va;
 +    uint64_t color_table_va;
@@ -69,23 +66,45 @@
 +} __attribute__((aligned(16))) kwfex_vt_prim_req_v1;
 +
 +typedef int (*kwfex_vt_dispatch_fn)(const void *req_ptr, int32_t *status_out);
++typedef int (*kwfex_ab_flush_fn_t)(void);
 +static kwfex_vt_dispatch_fn kwfex_vt_fn = NULL;
++static kwfex_vt_dispatch_fn kwfex_ab_enq_fn = NULL;
++static kwfex_ab_flush_fn_t kwfex_ab_flush_fn = NULL;
 +static int kwfex_vt_state = 0; /* 0=uninit, 1=ready, -1=disabled */
++static int kwfex_ab_mode = 0;  /* 1 iff KWFEX_WINE_AUTOBATCH=1 and symbols found */
 +static uint64_t kwfex_vt_accepted_calls = 0;
 +static uint64_t kwfex_vt_stock_x86_calls = 0;
 +static uint64_t kwfex_vt_pre_accept_fb = 0;
 +static uint64_t kwfex_vt_post_accept_err = 0;
 +static __thread int kwfex_vt_busy = 0;
++static __thread int kwfex_ab_has_pending = 0;
++
++void kwfex_autobatch_flush_all(void);
++void kwfex_autobatch_flush_all(void)
++{
++    if (__builtin_expect(kwfex_ab_has_pending, 0) && !kwfex_vt_busy)
++    {
++        kwfex_ab_flush_fn_t fn = kwfex_ab_flush_fn;
++        kwfex_ab_has_pending = 0;
++        if (fn)
++        {
++            kwfex_vt_busy = 1;
++            fn();
++            kwfex_vt_busy = 0;
++        }
++    }
++}
 +
 +static void __attribute__((destructor)) kwfex_vt_dump_counters(void)
 +{
 +    if (__atomic_load_n(&kwfex_vt_state, __ATOMIC_ACQUIRE) == 1)
 +    {
-+        fprintf(stderr, "Z2_VTABLE_M1_GUEST_COUNTERS accepted=%llu stock_x86=%llu pre_accept_fb=%llu post_accept_err=%llu\n",
++        fprintf(stderr, "Z2_VTABLE_M1_GUEST_COUNTERS accepted=%llu stock_x86=%llu pre_accept_fb=%llu post_accept_err=%llu autobatch=%d\n",
 +                (unsigned long long)kwfex_vt_accepted_calls,
 +                (unsigned long long)kwfex_vt_stock_x86_calls,
 +                (unsigned long long)kwfex_vt_pre_accept_fb,
-+                (unsigned long long)kwfex_vt_post_accept_err);
++                (unsigned long long)kwfex_vt_post_accept_err,
++                kwfex_ab_mode);
 +        fflush(stderr);
 +    }
 +}
@@ -93,9 +112,11 @@
 +static kwfex_vt_dispatch_fn kwfex_vt_get_fn(void)
 +{
 +    int st = __atomic_load_n(&kwfex_vt_state, __ATOMIC_ACQUIRE);
-+    const char *en, *path;
++    const char *en, *path, *ab;
 +    void *h;
 +    kwfex_vt_dispatch_fn fn;
++    kwfex_vt_dispatch_fn enq_fn = NULL;
++    kwfex_ab_flush_fn_t flush_fn = NULL;
 +    if (st == 1) return kwfex_vt_fn;
 +    if (st == -1) return NULL;
 +    en = getenv("KWFEX_WINE_DIB_VTABLE_THUNK");
@@ -111,6 +132,18 @@
 +    {
 +        __atomic_store_n(&kwfex_vt_state, -1, __ATOMIC_RELEASE);
 +        return NULL;
++    }
++    ab = getenv("KWFEX_WINE_AUTOBATCH");
++    if (ab && ab[0] == '1' && ab[1] == '\0')
++    {
++        enq_fn = (kwfex_vt_dispatch_fn)dlsym(h, "kwfex_wine_autobatch_enqueue_v1");
++        flush_fn = (kwfex_ab_flush_fn_t)dlsym(h, "kwfex_wine_autobatch_flush_v1");
++        if (enq_fn && flush_fn)
++        {
++            kwfex_ab_enq_fn = enq_fn;
++            kwfex_ab_flush_fn = flush_fn;
++            __atomic_store_n(&kwfex_ab_mode, 1, __ATOMIC_RELEASE);
++        }
 +    }
 +    kwfex_vt_fn = fn;
 +    __atomic_store_n(&kwfex_vt_state, 1, __ATOMIC_RELEASE);
@@ -164,6 +197,24 @@
 +    return 1;
 +}
 +
++static int kwfex_ab_try_enqueue(const kwfex_vt_prim_req_v1 *req)
++{
++    int32_t st = 1;
++    int rc;
++    kwfex_vt_busy = 1;
++    rc = kwfex_ab_enq_fn(req, &st);
++    kwfex_vt_busy = 0;
++    if (rc == 0)
++    {
++        kwfex_ab_has_pending = 1;
++        __atomic_add_fetch(&kwfex_vt_accepted_calls, 1, __ATOMIC_RELAXED);
++        return 1;
++    }
++    kwfex_ab_has_pending = 0;
++    __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
++    return 0;
++}
++
 +static void kwfex_vtable_solid_rects_32(const dib_info *dib, int num, const RECT *rc, DWORD and, DWORD xor)
 +{
 +    kwfex_vt_dispatch_fn fn;
@@ -180,7 +231,15 @@
 +        req.and_mask = (uint32_t)and;
 +        req.xor_mask = (uint32_t)xor;
 +        kwfex_vt_fill_surface(&req.dst, dib);
-+        if (kwfex_vt_call_checked(fn, &req)) return;
++        if (__atomic_load_n(&kwfex_ab_mode, __ATOMIC_ACQUIRE) == 1)
++        {
++            if (kwfex_ab_try_enqueue(&req)) return;
++        }
++        else if (kwfex_vt_call_checked(fn, &req)) return;
++    }
++    else
++    {
++        kwfex_autobatch_flush_all();
 +    }
 +    __atomic_add_fetch(&kwfex_vt_stock_x86_calls, 1, __ATOMIC_RELAXED);
 +    solid_rects_32(dib, num, rc, and, xor);
@@ -208,7 +267,15 @@
 +        req.flags = (overlap || dst->bits.ptr == src->bits.ptr) ? 2u : 0u;
 +        kwfex_vt_fill_surface(&req.dst, dst);
 +        kwfex_vt_fill_surface(&req.src, src);
-+        if (kwfex_vt_call_checked(fn, &req)) return;
++        if (__atomic_load_n(&kwfex_ab_mode, __ATOMIC_ACQUIRE) == 1)
++        {
++            if (kwfex_ab_try_enqueue(&req)) return;
++        }
++        else if (kwfex_vt_call_checked(fn, &req)) return;
++    }
++    else
++    {
++        kwfex_autobatch_flush_all();
 +    }
 +    __atomic_add_fetch(&kwfex_vt_stock_x86_calls, 1, __ATOMIC_RELAXED);
 +    copy_rect_32(dst, rc, src, origin, rop2, overlap);
@@ -220,7 +287,7 @@
 +    kwfex_vt_dispatch_fn fn;
 +    if (!kwfex_vt_busy && dst && src && rc && offset &&
 +        dst->bits.ptr && src->bits.ptr && dst->bit_count == 32 && src->bit_count == 32 &&
-+        dst->stride == src->stride && blend.BlendOp == AC_SRC_OVER && blend.BlendFlags == 0 &&
++        blend.BlendOp == AC_SRC_OVER && blend.BlendFlags == 0 &&
 +        num > 0 && num <= 256 && (fn = kwfex_vt_get_fn()))
 +    {
 +        kwfex_vt_prim_req_v1 req;
@@ -239,22 +306,177 @@
 +        req.alpha_fmt = blend.AlphaFormat;
 +        kwfex_vt_fill_surface(&req.dst, dst);
 +        kwfex_vt_fill_surface(&req.src, src);
-+        if (kwfex_vt_call_checked(fn, &req)) return;
++        if (__atomic_load_n(&kwfex_ab_mode, __ATOMIC_ACQUIRE) == 1)
++        {
++            if (kwfex_ab_try_enqueue(&req)) return;
++        }
++        else if (dst->stride == src->stride && kwfex_vt_call_checked(fn, &req)) return;
++    }
++    else
++    {
++        kwfex_autobatch_flush_all();
 +    }
 +    __atomic_add_fetch(&kwfex_vt_stock_x86_calls, 1, __ATOMIC_RELAXED);
 +    blend_rects_8888(dst, num, rc, src, offset, blend);
 +}
 +
++/* Coherency flush barriers for all unbatched funcs_8888 pixel accessors. */
++static void kwfex_ab_solid_line_32(const dib_info *dib, const POINT *start, const struct line_params *params, DWORD and, DWORD xor)
++{
++    kwfex_autobatch_flush_all();
++    solid_line_32(dib, start, params, and, xor);
++}
++static void kwfex_ab_pattern_rects_32(const dib_info *dib, int num, const RECT *rc, const POINT *origin, const dib_info *brush, const rop_mask_bits *bits)
++{
++    kwfex_autobatch_flush_all();
++    pattern_rects_32(dib, num, rc, origin, brush, bits);
++}
++static BOOL kwfex_ab_gradient_rect_8888(const dib_info *dib, const RECT *rc, const TRIVERTEX *v, int mode)
++{
++    kwfex_autobatch_flush_all();
++    return gradient_rect_8888(dib, rc, v, mode);
++}
++static void kwfex_ab_mask_rect_32(const dib_info *dst, const RECT *rc, const dib_info *src, const POINT *origin, int rop2)
++{
++    kwfex_autobatch_flush_all();
++    mask_rect_32(dst, rc, src, origin, rop2);
++}
++static void kwfex_ab_draw_glyph_8888(const dib_info *dst, const RECT *rc, const dib_info *glyph, const POINT *origin, DWORD text_pixel, const struct intensity_range *ranges)
++{
++    kwfex_autobatch_flush_all();
++    draw_glyph_8888(dst, rc, glyph, origin, text_pixel, ranges);
++}
++static void kwfex_ab_draw_subpixel_glyph_8888(const dib_info *dst, const RECT *rc, const dib_info *glyph, const POINT *origin, DWORD text_pixel, const struct font_gamma_ramp *gamma_ramp)
++{
++    kwfex_autobatch_flush_all();
++    draw_subpixel_glyph_8888(dst, rc, glyph, origin, text_pixel, gamma_ramp);
++}
++static DWORD kwfex_ab_get_pixel_32(const dib_info *dib, int x, int y)
++{
++    kwfex_autobatch_flush_all();
++    return get_pixel_32(dib, x, y);
++}
++static void kwfex_ab_convert_to_8888(dib_info *dst, const dib_info *src, const RECT *src_rect, BOOL dither)
++{
++    kwfex_autobatch_flush_all();
++    convert_to_8888(dst, src, src_rect, dither);
++}
++static void kwfex_ab_stretch_row_32(const dib_info *dst_dib, const POINT *dst_start, const dib_info *src_dib, const POINT *src_start, const struct stretch_params *params, int mode, BOOL keep_dst)
++{
++    kwfex_autobatch_flush_all();
++    stretch_row_32(dst_dib, dst_start, src_dib, src_start, params, mode, keep_dst);
++}
++static void kwfex_ab_shrink_row_32(const dib_info *dst_dib, const POINT *dst_start, const dib_info *src_dib, const POINT *src_start, const struct stretch_params *params, int mode, BOOL keep_dst)
++{
++    kwfex_autobatch_flush_all();
++    shrink_row_32(dst_dib, dst_start, src_dib, src_start, params, mode, keep_dst);
++}
++static void kwfex_ab_halftone_888(const dib_info *dst_dib, const struct bitblt_coords *dst, const dib_info *src_dib, const struct bitblt_coords *src)
++{
++    kwfex_autobatch_flush_all();
++    halftone_888(dst_dib, dst, src_dib, src);
++}
++
  const primitive_funcs funcs_8888 =
  {
 -    solid_rects_32,
-+    kwfex_vtable_solid_rects_32,
-     solid_line_32,
-     pattern_rects_32,
+-    solid_line_32,
+-    pattern_rects_32,
 -    copy_rect_32,
 -    blend_rects_8888,
+-    gradient_rect_8888,
+-    mask_rect_32,
+-    draw_glyph_8888,
+-    draw_subpixel_glyph_8888,
+-    get_pixel_32,
++    kwfex_vtable_solid_rects_32,
++    kwfex_ab_solid_line_32,
++    kwfex_ab_pattern_rects_32,
 +    kwfex_vtable_copy_rect_32,
 +    kwfex_vtable_blend_rects_8888,
-     gradient_rect_8888,
-     mask_rect_32,
-     draw_glyph_8888,
++    kwfex_ab_gradient_rect_8888,
++    kwfex_ab_mask_rect_32,
++    kwfex_ab_draw_glyph_8888,
++    kwfex_ab_draw_subpixel_glyph_8888,
++    kwfex_ab_get_pixel_32,
+     colorref_to_pixel_888,
+     pixel_to_colorref_888,
+-    convert_to_8888,
++    kwfex_ab_convert_to_8888,
+     create_rop_masks_32,
+     create_dither_masks_null,
+-    stretch_row_32,
+-    shrink_row_32,
+-    halftone_888
++    kwfex_ab_stretch_row_32,
++    kwfex_ab_shrink_row_32,
++    kwfex_ab_halftone_888
+ };
+--- a/dlls/win32u/gdiobj.c
++++ b/dlls/win32u/gdiobj.c
+@@ -857,10 +857,12 @@
+ BOOL WINAPI NtGdiDeleteObjectApp( HGDIOBJ obj )
+ {
++    extern void kwfex_autobatch_flush_all(void);
+     GDI_HANDLE_ENTRY *entry;
+     const struct gdi_obj_funcs *funcs = NULL;
+     struct gdi_obj_header *header;
+ 
++    kwfex_autobatch_flush_all();
+     pthread_mutex_lock( &gdi_lock );
+     if (!(entry = handle_entry( obj )))
+     {
+@@ -1005,9 +1007,11 @@
+ /***********************************************************************
+  *           NtGdiFlush    (win32u.@)
+  */
+ BOOL WINAPI NtGdiFlush(void)
+ {
++    extern void kwfex_autobatch_flush_all(void);
++    kwfex_autobatch_flush_all();
+     return TRUE;  /* FIXME */
+ }
+ 
+--- a/dlls/win32u/dibdrv/bitblt.c
++++ b/dlls/win32u/dibdrv/bitblt.c
+@@ -888,11 +888,13 @@
+ DWORD dibdrv_GetImage( PHYSDEV dev, BITMAPINFO *info, struct gdi_image_bits *bits,
+                        struct bitblt_coords *src )
+ {
++    extern void kwfex_autobatch_flush_all(void);
+     dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
+ 
+     TRACE( "%p %p\n", dev, info );
+ 
++    kwfex_autobatch_flush_all();
+     return get_image_dib_info( &pdev->dib, info, bits, src );
+ }
+ 
+@@ -992,6 +994,7 @@
+                        const struct gdi_image_bits *bits, struct bitblt_coords *src,
+                        struct bitblt_coords *dst, DWORD rop )
+ {
++    extern void kwfex_autobatch_flush_all(void);
+     DC *dc = get_physdev_dc( dev );
+     struct clipped_rects clipped_rects;
+     DWORD ret = ERROR_SUCCESS;
+@@ -1000,6 +1003,7 @@
+     dibdrv_physdev *pdev = get_dibdrv_pdev( dev );
+     BOOL stretch = (src->width != dst->width) || (src->height != dst->height);
+ 
+     TRACE( "%p %p\n", dev, info );
++    kwfex_autobatch_flush_all();
+ 
+@@ -1054,10 +1058,12 @@
+ DWORD dibdrv_BlendImage( PHYSDEV dev, BITMAPINFO *info, const struct gdi_image_bits *bits,
+                          struct bitblt_coords *src, struct bitblt_coords *dst, BLENDFUNCTION blend )
+ {
++    extern void kwfex_autobatch_flush_all(void);
+     dibdrv_physdev *pdev = get_dibdrv_pdev( dev );
+     dib_info src_dib;
+     DWORD *masks = (DWORD *)info->bmiColors;
+ 
+     TRACE( "%p %p\n", dev, info );
++    kwfex_autobatch_flush_all();
+ 
+     if (info->bmiHeader.biPlanes != 1) goto update_format;
