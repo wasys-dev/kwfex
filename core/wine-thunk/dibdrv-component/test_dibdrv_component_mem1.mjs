@@ -172,7 +172,7 @@ function createSharedMem1Host(maxPages = 4096) {
       }
     }
   };
-  return { memory, mapFragmented, setMode, writeBytes, readBytes, makeRawImports, resetCounts, getCounts, writeDtlbTables };
+  return { memory, mapFragmented, setMode, writeBytes, readBytes, makeRawImports, resetCounts, getCounts, writeDtlbTables, getPageOff: (va) => pages.get(va)?.off };
 }
 
 const OP = {
@@ -984,6 +984,100 @@ try {
     assert.equal(sha256(host.readBytes(DST_VA, LEN)), baseSha, `nonconvex ${label} mutated dst bytes!`);
   }
   console.log(`KDF2_NONCONVEX_HRGN_PASS rects=4 ops=6 warm_slices=${ncCounts.readSlices}r/${ncCounts.writeSlices}w hole_untouched=1 code_flag=-6 cow_ro=-5 bytes_mutated=0 mode=v8_mock_tlb_only`);
+
+  // 14. Stage O1: 64 MiB-aliased 3-way victim cache (0r/0w warm) + 4-ASID fork() COW / CODE_FLAG / gen_v2!
+  const ALIAS_A = 0x7fffd0000000n;
+  const ALIAS_B = 0x7fffd4000000n;
+  const ALIAS_C = 0x7fffd8000000n;
+  host.mapFragmented(ALIAS_A, 4096);
+  host.mapFragmented(ALIAS_B, 4096);
+  host.mapFragmented(ALIAS_C, 4096);
+  const aInit = new Uint8Array(4096).fill(0xaa);
+  const bInit = new Uint8Array(4096).fill(0xbb);
+  const cInit = new Uint8Array(4096).fill(0xcc);
+  host.writeBytes(ALIAS_A, aInit);
+  host.writeBytes(ALIAS_B, bInit);
+  host.writeBytes(ALIAS_C, cInit);
+  const offA = host.getPageOff(ALIAS_A);
+  const offB = host.getPageOff(ALIAS_B);
+  const offC = host.getPageOff(ALIAS_C);
+  assert.ok(offA !== undefined && offB !== undefined && offC !== undefined, "alias pages mapped");
+  const dvTlb = new DataView(host.memory.buffer);
+  const setSlot0 = (va, hostOff, writeTagMode) => {
+    const vpn = va >> 12n;
+    const idx = vpn & 16383n;
+    assert.equal(idx, 0n, "64 MiB aliases must collide on slot 0");
+    dvTlb.setBigUint64(Number(TLB_R_BASE + idx * 16n), vpn, true);
+    dvTlb.setBigUint64(Number(TLB_R_BASE + idx * 16n + 8n), hostOff, true);
+    if (writeTagMode === "CODE_FLAG") {
+      dvTlb.setBigUint64(Number(TLB_W_BASE + idx * 16n), vpn | (1n << 63n), true);
+      dvTlb.setBigUint64(Number(TLB_W_BASE + idx * 16n + 8n), 0n, true);
+    } else if (writeTagMode === "INVALID") {
+      dvTlb.setBigUint64(Number(TLB_W_BASE + idx * 16n), 0xffffffffffffffffn, true);
+      dvTlb.setBigUint64(Number(TLB_W_BASE + idx * 16n + 8n), 0n, true);
+    } else {
+      dvTlb.setBigUint64(Number(TLB_W_BASE + idx * 16n), vpn, true);
+      dvTlb.setBigUint64(Number(TLB_W_BASE + idx * 16n + 8n), hostOff, true);
+    }
+  };
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, 1) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 1) | 0, 0);
+  const asidSw0 = ex.kwfex_mem1_dtlb_get_asid_switches() >>> 0;
+  // Same-ASID re-bind must be zero-churn.
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 1) | 0, 0);
+  assert.equal(ex.kwfex_mem1_dtlb_get_asid_switches() >>> 0, asidSw0, "same-ASID rebind churned");
+  ex.kwfex_mem1_dtlb_stats_reset();
+  host.resetCounts();
+  const outOffPtr = hdrPtr;
+  const readAlias = (va) => {
+    const got = ex.kwfex_mem1_page_slice_read_span(va, 4096, outOffPtr) | 0;
+    assert.equal(got, 4096, `alias read_span failed for 0x${va.toString(16)}: ${got}`);
+    return new DataView(ex.memory.buffer).getBigUint64(outOffPtr, true);
+  };
+  setSlot0(ALIAS_A, offA, "OK");
+  assert.equal(readAlias(ALIAS_A), offA);
+  setSlot0(ALIAS_B, offB, "OK");
+  assert.equal(readAlias(ALIAS_B), offB);
+  setSlot0(ALIAS_C, offC, "OK");
+  assert.equal(readAlias(ALIAS_C), offC);
+  // Now slot 0 ONLY holds ALIAS_C; ALIAS_A and ALIAS_B MUST hit victim/MRU with 0 JS calls!
+  assert.equal(readAlias(ALIAS_A), offA, "ALIAS_A victim hit offset mismatch");
+  assert.equal(readAlias(ALIAS_B), offB, "ALIAS_B victim hit offset mismatch");
+  const aliasCounts = host.getCounts();
+  const victimHits = ex.kwfex_mem1_dtlb_victim_hits() >>> 0;
+  assert.equal(aliasCounts.readSlices, 0, `expected 0 alias readSlices, got ${aliasCounts.readSlices}`);
+  assert.equal(aliasCounts.writeSlices, 0, `expected 0 alias writeSlices, got ${aliasCounts.writeSlices}`);
+  assert.ok(victimHits >= 2, `expected victimHits >= 2, got ${victimHits}`);
+  // ASID 2: CODE_FLAG write -> -6 with 0 JS writeSlices & 0 bytes mutated (victim cleared!).
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 2) | 0, 0);
+  assert.equal(ex.kwfex_mem1_dtlb_get_asid_switches() >>> 0, asidSw0 + 1);
+  host.setMode(ALIAS_A, 4096, { codeMarked: true });
+  setSlot0(ALIAS_A, offA, "CODE_FLAG");
+  host.resetCounts();
+  assert.equal(ex.kwfex_mem1_page_slice_write_span(ALIAS_A, 4096, outOffPtr) | 0, -6, "ASID2 CODE_FLAG must return -6");
+  assert.equal(host.getCounts().writeSlices, 0, "ASID2 CODE_FLAG hit JS writeSlice");
+  host.setMode(ALIAS_A, 4096, {});
+  assert.equal(sha256(host.readBytes(ALIAS_A, 4096)), sha256(aInit), "ASID2 CODE_FLAG mutated bytes");
+  // ASID 3: fork() COW_RO -> -5 with 0 bytes mutated!
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 3) | 0, 0);
+  host.setMode(ALIAS_A, 4096, { cowRo: true });
+  setSlot0(ALIAS_A, offA, "INVALID");
+  assert.equal(ex.kwfex_mem1_page_slice_write_span(ALIAS_A, 4096, outOffPtr) | 0, -5, "ASID3 COW_RO must return -5");
+  host.setMode(ALIAS_A, 4096, {});
+  assert.equal(sha256(host.readBytes(ALIAS_A, 4096)), sha256(aInit), "ASID3 COW_RO mutated bytes");
+  // ASID 4 + gen_v2 invalidation clears victim cache cleanly!
+  const GEN_V2_OFF = BigInt(28 * 1024 * 1024);
+  new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 10n, true);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 4) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, 4) | 0, 0);
+  const gv0 = ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0;
+  new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 11n, true);
+  setSlot0(ALIAS_C, offC, "OK");
+  assert.equal(readAlias(ALIAS_C), offC);
+  assert.equal(ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0, gv0 + 1, "gen_v2 bump did not invalidate");
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, 4) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0) | 0, 0);
+  console.log(`KDF2_DTLB_V2_ALIAS_VICTIM_PASS aliases=3 coalesce_max=64p warm_slices=${aliasCounts.readSlices}r/${aliasCounts.writeSlices}w victim_hits=${victimHits} asid_switches=${(ex.kwfex_mem1_dtlb_get_asid_switches() >>> 0) - asidSw0} code_flag=-6 cow_ro=-5 gen_v2=1 bytes_mutated=0 mode=v8_mock_tlb_only`);
 
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",

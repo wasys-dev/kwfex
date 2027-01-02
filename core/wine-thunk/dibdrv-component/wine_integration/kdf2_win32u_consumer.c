@@ -8,16 +8,45 @@
 
 #include <stdlib.h>
 #include <string.h>
+#ifdef __unix__
+#include <unistd.h>
+#endif
 
 static int g_kdf2_w32_init_done = 0;
 static int g_kdf2_w32_enabled = 0;
 static kwfex_kdf2_submit_fn g_submit_fn = NULL;
 static void *g_submit_ctx = NULL;
 static kwfex_kdf2_consumer_stats_v1 g_stats;
+static uint32_t g_pid_override = 0u;
 
 static _Thread_local kwfex_kdf2_batch_hdr_v1 g_tls_hdr;
 static _Thread_local kwfex_kdf2_cmd_v1 g_tls_cmds[KWFEX_KDF2_W32_BATCH_CAP];
 static _Thread_local uint32_t g_tls_count = 0u;
+static _Thread_local uint32_t g_tls_pid = 0u;
+
+static uint32_t current_pid(void) {
+  if (__builtin_expect(g_pid_override != 0u, 0)) return g_pid_override;
+#ifdef __unix__
+  return (uint32_t)getpid();
+#else
+  return 1u;
+#endif
+}
+
+static void check_fork_pid(void) {
+  uint32_t pid = current_pid();
+  if (__builtin_expect(g_tls_pid != 0u && g_tls_pid != pid, 0)) {
+    if (g_tls_count > 0u) {
+      g_stats.pid_discards += g_tls_count;
+      g_tls_count = 0u;
+    }
+  }
+  g_tls_pid = pid;
+}
+
+void kwfex_kdf2_w32_set_pid_override(uint32_t pid) {
+  g_pid_override = pid;
+}
 
 static void ensure_env_init(void) {
   if (__builtin_expect(g_kdf2_w32_init_done, 1)) return;
@@ -30,6 +59,7 @@ void kwfex_kdf2_w32_init(kwfex_kdf2_submit_fn submit_fn, void *user_ctx) {
   g_submit_fn = submit_fn;
   g_submit_ctx = user_ctx;
   g_tls_count = 0u;
+  g_tls_pid = current_pid();
   g_kdf2_w32_init_done = 0;
   ensure_env_init();
 }
@@ -95,6 +125,7 @@ static int32_t submit_single(
 }
 
 int32_t kwfex_kdf2_w32_flush(void) {
+  check_fork_pid();
   if (__builtin_expect(g_tls_count == 0u, 1)) return 0;
   ensure_env_init();
   uint32_t n = g_tls_count;
@@ -117,12 +148,26 @@ int32_t kwfex_kdf2_w32_flush(void) {
   return rc;
 }
 
+int32_t kwfex_kdf2_w32_on_gdi_flush(void) {
+  if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 0;
+  return kwfex_kdf2_w32_flush();
+}
+
+int32_t kwfex_kdf2_w32_on_surface_delete(uint64_t dst_va) {
+  if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 0;
+  check_fork_pid();
+  if (g_tls_count == 0u || g_tls_hdr.dst_va != dst_va) return 0;
+  g_stats.surface_delete_flushes++;
+  return kwfex_kdf2_w32_flush();
+}
+
 static int32_t queue_cmd(
     uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
     const kwfex_kdf2_cmd_v1 *cmd) {
   if (__builtin_expect(!g_kdf2_w32_enabled || !g_submit_fn, 1)) {
     return 1;
   }
+  check_fork_pid();
   if (!valid_dst(dst_va, dst_w, dst_h, dst_stride)) {
     g_stats.fallbacks++;
     return 1;

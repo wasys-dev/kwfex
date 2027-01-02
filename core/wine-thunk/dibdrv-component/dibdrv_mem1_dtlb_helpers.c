@@ -51,8 +51,11 @@ extern int32_t kwfex_wine_dib_prim_dispatch_v1(const void *req_ptr, int32_t *sta
 static uint64_t g_dtlb_r_base = 0u;
 static uint64_t g_dtlb_w_base = 0u;
 static uint64_t g_dtlb_mem_bytes = 0u;
+static uint32_t g_dtlb_asid = 0u;
+static uint32_t g_asid_switches = 0u;
 static uint32_t g_dtlb_hits = 0u;
 static uint32_t g_dtlb_misses = 0u;
+static uint32_t g_dtlb_victim_hits = 0u;
 static uint32_t g_dtlb_code_flag_blocked = 0u;
 static uint64_t g_gen_off = 0u;
 static uint64_t g_gen_last = 0u;
@@ -60,11 +63,14 @@ static uint32_t g_gen_mode = 0u;
 static uint32_t g_gen_invalidations = 0u;
 static uint64_t g_test_gen_word = 0u;
 
-/* 2-way set-associative 4 KiB VPN cache (128 sets x 2 ways) + 2-slot MRU */
-#define VPN_SHIFT   12u
-#define VPN_SIZE    4096u
-#define WIN_SIZE    65536u
-#define CACHE_SETS  128u
+/* 2-way set-associative 4 KiB VPN cache (128 sets x 2 ways) + 2-slot MRU +
+ * Stage O 4-slot fully-associative ASID/epoch-tagged victim cache + 64-page coalesce. */
+#define VPN_SHIFT                12u
+#define VPN_SIZE                 4096u
+#define DTLB_MAX_COALESCE_PAGES  64u
+#define WIN_SIZE                 (DTLB_MAX_COALESCE_PAGES * VPN_SIZE) /* 256 KiB */
+#define CACHE_SETS               128u
+#define VICTIM_SLOTS             4u
 
 typedef struct {
   uint64_t va_base;
@@ -78,13 +84,51 @@ typedef struct {
   uint32_t   victim;
 } win_set_t;
 
-static win_set_t  g_rcache[CACHE_SETS];
-static win_set_t  g_wcache[CACHE_SETS];
-static win_slot_t g_rmru[2];
-static win_slot_t g_wmru[2];
-static uint32_t   g_mem1_epoch = 1u;
-static uint64_t   g_dst_bound_start = 0u, g_dst_bound_end = 0u;
-static uint64_t   g_src_bound_start = 0u, g_src_bound_end = 0u;
+typedef struct {
+  uint64_t va_base;
+  uint64_t mem_base;
+  uint32_t span_len;
+  uint32_t epoch;
+  uint32_t asid;
+  uint32_t is_write;
+} victim_slot_t;
+
+static win_set_t     g_rcache[CACHE_SETS];
+static win_set_t     g_wcache[CACHE_SETS];
+static win_slot_t    g_rmru[2];
+static win_slot_t    g_wmru[2];
+static victim_slot_t g_victim[VICTIM_SLOTS];
+static uint32_t      g_victim_cursor = 0u;
+static uint32_t      g_mem1_epoch = 1u;
+static uint64_t      g_dst_bound_start = 0u, g_dst_bound_end = 0u;
+static uint64_t      g_src_bound_start = 0u, g_src_bound_end = 0u;
+
+static inline void victim_clear(void) {
+  for (uint32_t i = 0u; i < VICTIM_SLOTS; ++i) g_victim[i].epoch = 0u;
+  g_victim_cursor = 0u;
+}
+
+static inline void victim_insert(const win_slot_t *sl, uint32_t is_write) {
+  if (sl->epoch != g_mem1_epoch || sl->span_len == 0u) return;
+  for (uint32_t i = 0u; i < VICTIM_SLOTS; ++i) {
+    if (g_victim[i].epoch == g_mem1_epoch &&
+        g_victim[i].asid == g_dtlb_asid &&
+        g_victim[i].is_write == is_write &&
+        g_victim[i].va_base == sl->va_base) {
+      g_victim[i].mem_base = sl->mem_base;
+      g_victim[i].span_len = sl->span_len;
+      return;
+    }
+  }
+  uint32_t idx = g_victim_cursor & (VICTIM_SLOTS - 1u);
+  g_victim_cursor++;
+  g_victim[idx].va_base = sl->va_base;
+  g_victim[idx].mem_base = sl->mem_base;
+  g_victim[idx].span_len = sl->span_len;
+  g_victim[idx].epoch = g_mem1_epoch;
+  g_victim[idx].asid = g_dtlb_asid;
+  g_victim[idx].is_write = is_write;
+}
 
 static inline uint32_t vpn_set_idx(uint64_t va) {
   return (uint32_t)(va >> VPN_SHIFT) & (CACHE_SETS - 1u);
@@ -108,6 +152,7 @@ static inline void set_insert(win_set_t *table, const win_slot_t *entry, uint32_
 static inline void epoch_bump(void) {
   g_dst_bound_start = g_dst_bound_end = 0u;
   g_src_bound_start = g_src_bound_end = 0u;
+  victim_clear();
   g_mem1_epoch++;
   if (g_mem1_epoch == 0u) {
     for (uint32_t i = 0; i < CACHE_SETS; ++i) {
@@ -124,6 +169,41 @@ static inline int dtlb_table_valid(uint64_t base, uint64_t mem_bytes) {
   if (base == 0u || (base & 7u) != 0u) return 0;
   if (base > mem_bytes) return 0;
   return (mem_bytes - base) >= KWFEX_TLB_TABLE_BYTES;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_bind_dtlb_v2(
+    uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes, uint32_t asid_id) {
+  if (tlb_r_base == 0u && tlb_w_base == 0u) {
+    epoch_bump();
+    g_dtlb_r_base = 0u;
+    g_dtlb_w_base = 0u;
+    g_dtlb_mem_bytes = 0u;
+    if (asid_id != g_dtlb_asid) { g_asid_switches++; g_dtlb_asid = asid_id; }
+    return 0;
+  }
+  if (!dtlb_table_valid(tlb_r_base, guest_mem_bytes) ||
+      !dtlb_table_valid(tlb_w_base, guest_mem_bytes)) {
+    epoch_bump();
+    g_dtlb_r_base = 0u;
+    g_dtlb_w_base = 0u;
+    g_dtlb_mem_bytes = 0u;
+    return -1;
+  }
+  /* Zero-churn fast return on unchanged ASID + table mapping. */
+  if (g_dtlb_r_base == tlb_r_base && g_dtlb_w_base == tlb_w_base &&
+      g_dtlb_mem_bytes == guest_mem_bytes && g_dtlb_asid == asid_id) {
+    return 0;
+  }
+  if (g_dtlb_asid != asid_id) {
+    g_asid_switches++;
+    g_dtlb_asid = asid_id;
+  }
+  epoch_bump();
+  g_dtlb_r_base = tlb_r_base;
+  g_dtlb_w_base = tlb_w_base;
+  g_dtlb_mem_bytes = guest_mem_bytes;
+  return 0;
 }
 
 __attribute__((visibility("default")))
@@ -149,10 +229,12 @@ int32_t kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t 
 }
 
 __attribute__((visibility("default"))) void kwfex_mem1_dtlb_stats_reset(void) {
-  g_dtlb_hits = 0u; g_dtlb_misses = 0u; g_dtlb_code_flag_blocked = 0u;
+  g_dtlb_hits = 0u; g_dtlb_misses = 0u; g_dtlb_victim_hits = 0u; g_dtlb_code_flag_blocked = 0u;
 }
 __attribute__((visibility("default"))) uint32_t kwfex_mem1_dtlb_hits(void) { return g_dtlb_hits; }
 __attribute__((visibility("default"))) uint32_t kwfex_mem1_dtlb_misses(void) { return g_dtlb_misses; }
+__attribute__((visibility("default"))) uint32_t kwfex_mem1_dtlb_victim_hits(void) { return g_dtlb_victim_hits; }
+__attribute__((visibility("default"))) uint32_t kwfex_mem1_dtlb_get_asid_switches(void) { return g_asid_switches; }
 __attribute__((visibility("default"))) uint32_t kwfex_mem1_dtlb_code_flag_blocked(void) { return g_dtlb_code_flag_blocked; }
 
 __attribute__((visibility("default")))
@@ -194,6 +276,16 @@ int32_t kwfex_mem1_bind_gen(uint64_t gen_off, uint32_t mode) {
   g_gen_mode = mode;
   g_gen_last = read_gen_word();
   return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_bind_gen_v2(uint64_t gen_off, uint32_t mode, uint32_t asid_id) {
+  if (g_gen_off == gen_off && g_gen_mode == mode && g_dtlb_asid == asid_id) return 0;
+  if (g_dtlb_asid != asid_id) {
+    g_asid_switches++;
+    g_dtlb_asid = asid_id;
+  }
+  return kwfex_mem1_bind_gen(gen_off, mode);
 }
 
 __attribute__((visibility("default"))) uint32_t kwfex_mem1_dtlb_get_gen_invalidations(void) {
@@ -320,6 +412,7 @@ static inline int32_t dtlb_lookup_span(
   uint64_t tag = m1_load_u64(ent_off);
   if (is_write && tag == (vpn | KWFEX_TLB_CODE_FLAG)) {
     g_dtlb_code_flag_blocked++;
+    victim_clear();
     return -6;
   }
   if (tag != vpn || tag == KWFEX_TLB_INVALID_TAG) {
@@ -337,7 +430,8 @@ static inline int32_t dtlb_lookup_span(
   uint64_t target = (uint64_t)(uint32_t)req_bytes;
   uint64_t next_vpn = vpn;
   uint64_t expect_host = host_page;
-  while (avail < target) {
+  uint32_t pages = 1u;
+  while (avail < target && pages < DTLB_MAX_COALESCE_PAGES) {
     if (next_vpn == UINT64_MAX || expect_host > UINT64_MAX - KWFEX_TLB_PAGE_SIZE) break;
     next_vpn += 1u;
     expect_host += KWFEX_TLB_PAGE_SIZE;
@@ -348,6 +442,7 @@ static inline int32_t dtlb_lookup_span(
     if (nhost != expect_host) break;
     if (nhost > mem_bytes || (mem_bytes - nhost) < KWFEX_TLB_PAGE_SIZE) break;
     avail += KWFEX_TLB_PAGE_SIZE;
+    pages++;
   }
   *out_off = off0;
   g_dtlb_hits++;
@@ -383,6 +478,30 @@ static inline int32_t cached_lookup_span(
     }
   }
 
+  /* Stage O: 4-slot fully-associative ASID/epoch/rw-tagged victim cache
+   * eliminates 64 MiB modulo direct-mapped conflict thrash with zero JS calls. */
+  for (uint32_t vi = 0u; vi < VICTIM_SLOTS; ++vi) {
+    victim_slot_t *vs = &g_victim[vi];
+    if (vs->epoch == ep && vs->asid == g_dtlb_asid &&
+        vs->is_write == (uint32_t)is_write && va >= vs->va_base) {
+      uint64_t delta = va - vs->va_base;
+      if (delta < (uint64_t)vs->span_len) {
+        win_slot_t hit;
+        hit.va_base = vs->va_base;
+        hit.mem_base = vs->mem_base;
+        hit.span_len = vs->span_len;
+        hit.epoch = ep;
+        victim_insert(&mru[1], (uint32_t)is_write);
+        mru[1] = mru[0];
+        mru[0] = hit;
+        g_dtlb_victim_hits++;
+        uint32_t avail = hit.span_len - (uint32_t)delta;
+        *out_off = hit.mem_base + delta;
+        return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
+      }
+    }
+  }
+
   /* Stage G: Page-aligned MRU direct DTLB fast path (ported from #123 #8461):
    * try inline DTLB BEFORE 2-way software cache loop; skip set_insert on hit. */
   uint64_t raw_off = 0u;
@@ -414,6 +533,7 @@ static inline int32_t cached_lookup_span(
       entry.mem_base = raw_off - poff;
       entry.span_len = (uint32_t)got + (uint32_t)poff;
       entry.epoch = ep;
+      victim_insert(&mru[1], (uint32_t)is_write);
       mru[1] = mru[0];
       mru[0] = entry;
     }

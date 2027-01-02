@@ -110,5 +110,35 @@ int main(void) {
   assert(kwfex_kdf2_w32_flush() == -6 && kwfex_kdf2_w32_pending_count() == 0u);
   printf("KDF2_W32_CONSUMER_BATCH_OK coalesced=8 flushes=1 dst_switch_ok=1 overflow_cap=%u fault=-6\n",
          KWFEX_KDF2_W32_BATCH_CAP);
+
+  /* 4. fork() PID-change TLS discard + narrowed on_surface_delete + on_gdi_flush. */
+  memset(&m, 0, sizeof(m));
+  kwfex_kdf2_w32_reset_stats();
+  kwfex_kdf2_w32_set_pid_override(1001u);
+  assert(kwfex_kdf2_w32_queue_rectangle(0x40000u, 64, 64, 256, 0, 0, 12, 12, 0xffu, 0x11u) == 0);
+  assert(kwfex_kdf2_w32_queue_lineto(0x40000u, 64, 64, 256, 0, 0, 12, 12, 0xeeu) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 2u);
+  /* Unrelated surface delete must NOT flush 0x40000u batch. */
+  assert(kwfex_kdf2_w32_on_surface_delete(0x99000u) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 2u && m.count == 0u);
+  /* Matching surface delete MUST flush 0x40000u batch. */
+  assert(kwfex_kdf2_w32_on_surface_delete(0x40000u) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 0u && m.count == 1u && m.last_batch_count == 2u);
+  /* Queue 3 cmds in PID 1001, then simulate fork() into PID 1002 -> stale cmds discarded! */
+  assert(kwfex_kdf2_w32_queue_rectangle(0x50000u, 64, 64, 256, 1, 1, 9, 9, 0xffu, 0x22u) == 0);
+  assert(kwfex_kdf2_w32_queue_ellipse(0x50000u, 64, 64, 256, 1, 1, 9, 9, 0xffu, 0x22u) == 0);
+  assert(kwfex_kdf2_w32_queue_lineto(0x50000u, 64, 64, 256, 1, 1, 9, 9, 0xffu) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 3u);
+  kwfex_kdf2_w32_set_pid_override(1002u);
+  assert(kwfex_kdf2_w32_on_gdi_flush() == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 0u && m.count == 1u);
+  /* Real command in child PID 1002 flushes normally via on_gdi_flush. */
+  assert(kwfex_kdf2_w32_queue_rectangle(0x60000u, 64, 64, 256, 0, 0, 4, 4, 0xffu, 0x33u) == 0);
+  assert(kwfex_kdf2_w32_on_gdi_flush() == 0 && m.count == 2u && m.last_batch_count == 1u);
+  kwfex_kdf2_w32_set_pid_override(0u);
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.pid_discards == 3u && st.surface_delete_flushes == 1u);
+  printf("KDF2_W32_CONSUMER_FORK_DELETE_OK pid_discards=%llu del_flushes=%llu gdi_flush_ok=1\n",
+         (unsigned long long)st.pid_discards, (unsigned long long)st.surface_delete_flushes);
   return 0;
 }

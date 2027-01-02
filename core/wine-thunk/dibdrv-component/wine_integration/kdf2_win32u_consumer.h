@@ -32,6 +32,8 @@ typedef struct kwfex_kdf2_consumer_stats_v1 {
   uint64_t faults;
   uint64_t queued_cmds;
   uint64_t batches_flushed;
+  uint64_t pid_discards;
+  uint64_t surface_delete_flushes;
 } kwfex_kdf2_consumer_stats_v1;
 
 /* Initialize/configure consumer (env `KWFEX_KDF2_WIN32U=1` enables dispatch). */
@@ -40,6 +42,12 @@ void kwfex_kdf2_w32_set_enabled(int enabled);
 int  kwfex_kdf2_w32_is_enabled(void);
 void kwfex_kdf2_w32_reset_stats(void);
 void kwfex_kdf2_w32_get_stats(kwfex_kdf2_consumer_stats_v1 *out);
+/* Optional deterministic PID override for fork()-discard selftests (0 = real getpid()). */
+void kwfex_kdf2_w32_set_pid_override(uint32_t pid);
+
+/* Wine/GE-Proton lifecycle hooks (default-OFF zero-cost bypass). */
+int32_t kwfex_kdf2_w32_on_gdi_flush(void);
+int32_t kwfex_kdf2_w32_on_surface_delete(uint64_t dst_va);
 
 /* Immediate single-command dispatch (0 = handled, 1 = fallback, <0 = fault). */
 int32_t kwfex_kdf2_w32_try_lineto(
