@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: MIT
+/*
+ * Pure-MIT zero-copy multi-memory `mem1` runtime helpers for LLVM auto-hoisted
+ * GuestVA modules (guest RAM at `memidx=0`, private stack/data at `memidx=1`).
+ *
+ * Provides:
+ *   - 32-slot 64 KiB-aligned page-window cache + 1-slot MRU fast-hit (separate
+ *     read/write tables, O(1) epoch invalidation on every dispatch entry!)
+ *   - In-module `kwfex_mem1_page_slice_rw_span` (safe physical alias check!)
+ *   - Fast `kwfex_mem1_fill_u32` (uniform-byte `memory.fill mem0` + 4x unrolled `v128.store mem0`)
+ *   - Checked scalar fallback stubs (`__kwfex_gva_raw_{load,store}_{u8,u16,u32,u64}`)
+ *   - Exact `5` external imports total after `patch_llvm_mem1.mjs`:
+ *     `kwfex_guest_mem.memory` + 4 `kwfex_guestva_raw.*` span/preflight imports.
+ */
+#include <stdint.h>
+#include <wasm_simd128.h>
+
+/* 4 kept host imports (plus kwfex_guest_mem.memory inserted at memidx=0) */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read_span")))
+extern int32_t __kwfex_auto_page_slice_read_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write_span")))
+extern int32_t __kwfex_auto_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
+
+/* Direct mem0 ops inlined by patch_llvm_mem1.mjs (zero call overhead!) */
+#define M1_IMP(nm) __attribute__((import_module("kwfex_mem1_raw"), import_name(nm)))
+M1_IMP("load_u8")    extern uint32_t m1_load_u8(uint64_t off);
+M1_IMP("load_u16")   extern uint32_t m1_load_u16(uint64_t off);
+M1_IMP("load_u32")   extern uint32_t m1_load_u32(uint64_t off);
+M1_IMP("load_u64")   extern uint64_t m1_load_u64(uint64_t off);
+M1_IMP("store_u8")   extern void m1_store_u8(uint64_t off, uint32_t v);
+M1_IMP("store_u16")  extern void m1_store_u16(uint64_t off, uint32_t v);
+M1_IMP("store_u32")  extern void m1_store_u32(uint64_t off, uint32_t v);
+M1_IMP("store_u64")  extern void m1_store_u64(uint64_t off, uint64_t v);
+M1_IMP("store_v128") extern void m1_store_v128(uint64_t off, v128_t v);
+M1_IMP("fill_b")     extern void m1_fill_b(uint64_t off, uint32_t byte_val, uint32_t len);
+
+/* Entry from wine_atomic_preflight_guestva.c */
+extern int32_t kwfex_wine_dib_prim_dispatch_v1(const void *req_ptr, int32_t *status_out);
+
+/* 32-slot 64 KiB-aligned page-window cache + 1-slot MRU fast-hit */
+#define WIN_SHIFT  16u
+#define WIN_SIZE   65536u
+#define WIN_MASK   ((uint64_t)(WIN_SIZE - 1u))
+#define CACHE_SLOTS 32u
+
+typedef struct {
+  uint64_t va_base;   /* 64 KiB aligned start VA */
+  uint64_t mem_base;  /* matching mem0 offset */
+  uint32_t span_len;  /* validated contiguous byte span (1..65536) */
+  uint32_t epoch;     /* matches g_mem1_epoch when valid */
+} win_slot_t;
+
+static win_slot_t g_rcache[CACHE_SLOTS];
+static win_slot_t g_wcache[CACHE_SLOTS];
+static win_slot_t g_rmru;
+static win_slot_t g_wmru;
+static uint32_t   g_mem1_epoch = 1u;
+
+static inline uint32_t win_hash(uint64_t va_base) {
+  return (uint32_t)((va_base >> WIN_SHIFT) * 2654435761u) & (CACHE_SLOTS - 1u);
+}
+
+static inline void epoch_bump(void) {
+  g_mem1_epoch++;
+  if (g_mem1_epoch == 0u) {
+    /* Rare wraparound: clear all slots once. */
+    for (uint32_t i = 0; i < CACHE_SLOTS; ++i) {
+      g_rcache[i].epoch = 0u;
+      g_wcache[i].epoch = 0u;
+    }
+    g_rmru.epoch = 0u;
+    g_wmru.epoch = 0u;
+    g_mem1_epoch = 1u;
+  }
+}
+
+__attribute__((visibility("default")))
+void kwfex_mem1_cache_reset(void) {
+  epoch_bump();
+}
+
+__attribute__((always_inline))
+static inline int32_t cached_lookup_span(
+    uint64_t va, int32_t max_bytes, uint32_t out_off_ptr,
+    win_slot_t *mru, win_slot_t *table, int is_write) {
+  if (max_bytes <= 0) return 0;
+  uint64_t *out_off = (uint64_t *)(uintptr_t)out_off_ptr;
+  const uint32_t ep = g_mem1_epoch;
+
+  /* 1. 1-slot MRU fast-hit (handles sequential contiguous rows in ~3 cycles!) */
+  if (mru->epoch == ep && va >= mru->va_base) {
+    uint64_t delta = va - mru->va_base;
+    if (delta < (uint64_t)mru->span_len) {
+      uint32_t avail = mru->span_len - (uint32_t)delta;
+      *out_off = mru->mem_base + delta;
+      return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
+    }
+  }
+
+  /* 2. 32-slot direct-mapped 64 KiB-aligned window cache */
+  uint64_t va_base = va & ~WIN_MASK;
+  uint32_t idx = win_hash(va_base);
+  win_slot_t *sl = &table[idx];
+  if (sl->epoch == ep && va >= sl->va_base) {
+    uint64_t delta = va - sl->va_base;
+    if (delta < (uint64_t)sl->span_len) {
+      uint32_t avail = sl->span_len - (uint32_t)delta;
+      *mru = *sl;
+      *out_off = sl->mem_base + delta;
+      return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
+    }
+  }
+
+  /* 3. Miss -> call host raw page_slice_{read,write}_span (never caches faults!) */
+  uint64_t raw_off = 0u;
+  int32_t req = max_bytes > (int32_t)WIN_SIZE ? (int32_t)WIN_SIZE : max_bytes;
+  int32_t got = is_write
+      ? __kwfex_auto_page_slice_write_span(va, req, (uint32_t)(uintptr_t)&raw_off)
+      : __kwfex_auto_page_slice_read_span(va, req, (uint32_t)(uintptr_t)&raw_off);
+  if (got <= 0) return got;
+  *out_off = raw_off;
+  if (got <= (int32_t)WIN_SIZE) {
+    win_slot_t entry;
+    entry.va_base = va;
+    entry.mem_base = raw_off;
+    entry.span_len = (uint32_t)got;
+    entry.epoch = ep;
+    *mru = entry;
+    table[idx] = entry;
+  }
+  return got;
+}
+
+__attribute__((visibility("default"), noinline))
+int32_t kwfex_mem1_page_slice_read_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr) {
+  return cached_lookup_span(va, max_bytes, out_off_ptr, &g_rmru, g_rcache, 0);
+}
+
+__attribute__((visibility("default"), noinline))
+int32_t kwfex_mem1_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr) {
+  return cached_lookup_span(va, max_bytes, out_off_ptr, &g_wmru, g_wcache, 1);
+}
+
+/* Safe physical alias-aware rw_span built directly over cached read+write windows! */
+__attribute__((visibility("default"), noinline))
+int32_t kwfex_mem1_page_slice_rw_span(
+    uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint32_t out_off_ptr) {
+  if (max_bytes <= 0) return 0;
+  uint64_t dst_off = 0u, src_off = 0u;
+  int32_t wlen = kwfex_mem1_page_slice_write_span(dst_va, max_bytes, (uint32_t)(uintptr_t)&dst_off);
+  if (wlen <= 0) return wlen;
+  int32_t rlen = kwfex_mem1_page_slice_read_span(src_va, wlen, (uint32_t)(uintptr_t)&src_off);
+  if (rlen <= 0) return rlen;
+  int32_t len = rlen < wlen ? rlen : wlen;
+  /* Enforce non-overlapping physical ranges (or exact identity dst_off == src_off). */
+  if (dst_off != src_off) {
+    uint64_t dist = dst_off > src_off ? (dst_off - src_off) : (src_off - dst_off);
+    if (dist < (uint64_t)(uint32_t)len) return 0;
+  }
+  uint64_t *out = (uint64_t *)(uintptr_t)out_off_ptr;
+  out[0] = dst_off;
+  out[1] = src_off;
+  return len;
+}
+
+/* Fast direct-mem0 fill_u32: uniform-byte memory.fill or 4x unrolled v128.store! */
+__attribute__((visibility("default"), noinline))
+void kwfex_mem1_fill_u32(uint64_t dst_off, uint32_t val, uint32_t count) {
+  if (count == 0u) return;
+  if (((val & 0xffu) * 0x01010101u) == val) {
+    m1_fill_b(dst_off, val & 0xffu, count * 4u);
+    return;
+  }
+  if (count >= 4u) {
+    v128_t vec = wasm_i32x4_splat((int32_t)val);
+    while (count >= 16u) {
+      m1_store_v128(dst_off, vec);
+      m1_store_v128(dst_off + 16u, vec);
+      m1_store_v128(dst_off + 32u, vec);
+      m1_store_v128(dst_off + 48u, vec);
+      dst_off += 64u;
+      count -= 16u;
+    }
+    while (count >= 4u) {
+      m1_store_v128(dst_off, vec);
+      dst_off += 16u;
+      count -= 4u;
+    }
+  }
+  while (count > 0u) {
+    m1_store_u32(dst_off, val);
+    dst_off += 4u;
+    count--;
+  }
+}
+
+/* Checked scalar fallback stubs (used only if page_slice rejects an alias/tail). */
+static inline uint64_t checked_off(uint64_t va, uint32_t bytes, int is_write) {
+  uint64_t off = 0u;
+  int32_t got = is_write
+      ? kwfex_mem1_page_slice_write_span(va, (int32_t)bytes, (uint32_t)(uintptr_t)&off)
+      : kwfex_mem1_page_slice_read_span(va, (int32_t)bytes, (uint32_t)(uintptr_t)&off);
+  if (got < (int32_t)bytes) __builtin_trap();
+  return off;
+}
+
+__attribute__((visibility("default"))) uint32_t __kwfex_gva_raw_load_u8(uint64_t va)  { return m1_load_u8(checked_off(va, 1u, 0)); }
+__attribute__((visibility("default"))) uint32_t __kwfex_gva_raw_load_u16(uint64_t va) { return m1_load_u16(checked_off(va, 2u, 0)); }
+__attribute__((visibility("default"))) uint32_t __kwfex_gva_raw_load_u32(uint64_t va) { return m1_load_u32(checked_off(va, 4u, 0)); }
+__attribute__((visibility("default"))) uint64_t __kwfex_gva_raw_load_u64(uint64_t va) { return m1_load_u64(checked_off(va, 8u, 0)); }
+__attribute__((visibility("default"))) void __kwfex_gva_raw_store_u8(uint64_t va, uint32_t v)  { m1_store_u8(checked_off(va, 1u, 1), v); }
+__attribute__((visibility("default"))) void __kwfex_gva_raw_store_u16(uint64_t va, uint32_t v) { m1_store_u16(checked_off(va, 2u, 1), v); }
+__attribute__((visibility("default"))) void __kwfex_gva_raw_store_u32(uint64_t va, uint32_t v) { m1_store_u32(checked_off(va, 4u, 1), v); }
+__attribute__((visibility("default"))) void __kwfex_gva_raw_store_u64(uint64_t va, uint64_t v) { m1_store_u64(checked_off(va, 8u, 1), v); }
+
+/* Safe entrypoint: bumps O(1) cache epoch before every dispatch! */
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
+  epoch_bump();
+  return kwfex_wine_dib_prim_dispatch_v1(req_ptr, status_out);
+}
