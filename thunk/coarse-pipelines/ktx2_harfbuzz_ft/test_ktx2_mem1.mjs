@@ -3345,6 +3345,8 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   assert.equal(ex.kwfex_mem1_dtlb_get_asid_info() >> 32n, epBefore1024 + 1n, "1025p shootdown must bump dirty_epoch");
   assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_X, 4096, 1), 0, "1025p shootdown must clear victim");
 
+  const getEp27 = () => BigInt.asUintN(32, ex.kwfex_mem1_dtlb_get_asid_info() >> 32n);
+
   // (c) AS1: dirty_epoch 32-bit wraparound skipping 0u sentinel + clearing stale shadow(epoch=1)
   // First verify victim entry at 0xfffffffe is cleared across 0xffffffff -> 1 wraparound.
   ex.ktx2_test_set_dirty_epoch(0xfffffffe);
@@ -3353,16 +3355,16 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   setWriteSlot(VA_VC_Y, offOf(VA_VC_Y));
   assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Y, 4096, 1), 4096);
   ex.kwfex_mem1_cache_reset();
-  assert.equal(ex.kwfex_mem1_dtlb_get_asid_info() >> 32n, 0xffffffffn, "epoch must advance to 0xffffffff");
+  assert.equal(getEp27(), 0xffffffffn, "epoch must advance to 0xffffffff");
   ex.kwfex_mem1_cache_reset();
-  assert.equal(ex.kwfex_mem1_dtlb_get_asid_info() >> 32n, 1n, "epoch wrap must skip 0u sentinel -> 1u");
+  assert.equal(getEp27(), 1n, "epoch wrap must skip 0u sentinel -> 1u");
   assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_X, 4096, 1), 0, "wrapped epoch=1 must clear old victim");
   // Next prove shadow(epoch=1) itself is cleared when 0xffffffff wraps to 1 (no false promotion!).
   setWriteSlot(VA_VC_X, offOf(VA_VC_X));
   assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_X, 4096, 1), 4096); /* shadow = (VA_VC_X, epoch=1) */
   ex.ktx2_test_set_dirty_epoch(0xffffffff);
   ex.kwfex_mem1_cache_reset(); /* wraps 0xffffffff -> 1 and clears shadows */
-  assert.equal(ex.kwfex_mem1_dtlb_get_asid_info() >> 32n, 1n, "second epoch wrap must skip 0u sentinel -> 1u");
+  assert.equal(getEp27(), 1n, "second epoch wrap must skip 0u sentinel -> 1u");
   const vhWrap = ex.kwfex_mem1_dtlb_get_victim_hits();
   setWriteSlot(VA_VC_Y, offOf(VA_VC_Y));
   assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Y, 4096, 1), 4096);
@@ -3376,19 +3378,19 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   gdv.setBigUint64(Number(genOff27), 0xfffffffen, true);
   ex.kwfex_mem1_bind_gen_v2(genOff27, 1, 7n);
   let prevInv = ex.kwfex_mem1_dtlb_get_gen_invalidations();
-  let prevEp = ex.kwfex_mem1_dtlb_get_asid_info() >> 32n;
+  let prevEp = getEp27();
   for (const gval of [0xffffffffn, 0x100000000n, 0xffffffffffffffffn, 0n, 1n]) {
     gdv.setBigUint64(Number(genOff27), gval, true);
     buildGgoNative(fh27, 65);
     assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_R27), 0);
     const curInv = ex.kwfex_mem1_dtlb_get_gen_invalidations();
-    const curEp = ex.kwfex_mem1_dtlb_get_asid_info() >> 32n;
+    const curEp = getEp27();
     assert.equal(curInv, prevInv + 1n, `gen_word wrap step ${gval} must bump gen_invalidations`);
     assert.equal(curEp, prevEp + 1n, `gen_word wrap step ${gval} must bump dirty_epoch`);
     // Repeat unchanged must NOT bump
     assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_R27), 0);
     assert.equal(ex.kwfex_mem1_dtlb_get_gen_invalidations(), curInv, "unchanged gen_word must not re-invalidate");
-    assert.equal(ex.kwfex_mem1_dtlb_get_asid_info() >> 32n, curEp, "unchanged gen_word must not churn epoch");
+    assert.equal(getEp27(), curEp, "unchanged gen_word must not churn epoch");
     prevInv = curInv;
     prevEp = curEp;
   }
