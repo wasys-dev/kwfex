@@ -134,7 +134,9 @@ struct ktx1_cache_entry_t {
   uint32_t last_use;
 };
 
+static constexpr uint32_t KTX1_CACHE_HASH_SLOTS = 256u;
 static ktx1_cache_entry_t g_cache[KTX1_CACHE_SLOTS];
+static uint8_t g_cache_hash[KTX1_CACHE_HASH_SLOTS];
 static uint8_t g_cache_pool[KTX1_CACHE_POOL_BYTES] __attribute__((aligned(16)));
 static uint32_t g_cache_pool_top = 0u;
 static uint32_t g_cache_clock = 0u;
@@ -347,14 +349,34 @@ static void zero_bytes(void *p, size_t n) {
   for (size_t i = 0u; i < n; ++i) vp[i] = 0u;
 }
 static void copy_bytes(void *dst, const void *src, size_t n) {
-  volatile uint8_t *d = static_cast<volatile uint8_t *>(dst);
+  uint8_t *d = static_cast<uint8_t *>(dst);
   const uint8_t *s = static_cast<const uint8_t *>(src);
-  for (size_t i = 0u; i < n; ++i) d[i] = s[i];
+  size_t i = 0u;
+#ifdef __wasm_simd128__
+  for (; i + 16u <= n; i += 16u) {
+    wasm_v128_store(d + i, wasm_v128_load(s + i));
+  }
+#endif
+  for (; i + 4u <= n; i += 4u) {
+    typedef uint32_t __attribute__((__aligned__(1))) ktx1_u32_ua;
+    *reinterpret_cast<ktx1_u32_ua *>(d + i) = *reinterpret_cast<const ktx1_u32_ua *>(s + i);
+  }
+  for (; i < n; ++i) d[i] = s[i];
 }
 
 static void cache_reset_internal(void) {
   for (uint32_t i = 0u; i < KTX1_CACHE_SLOTS; ++i) g_cache[i].valid = 0u;
+  for (uint32_t i = 0u; i < KTX1_CACHE_HASH_SLOTS; ++i) g_cache_hash[i] = 0u;
   g_cache_pool_top = 0u;
+}
+
+static inline uint32_t cache_hash_idx(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t codepoint, uint32_t mode) {
+  uint32_t h = static_cast<uint32_t>(face_handle ^ (face_handle >> 32u)) * 2654435761u;
+  h ^= pixel_size * 40503u;
+  h ^= codepoint * 2246822519u;
+  h ^= mode * 3266489917u;
+  return (h ^ (h >> 16u)) & (KTX1_CACHE_HASH_SLOTS - 1u);
 }
 
 static void ensure_init(void) {
@@ -383,11 +405,27 @@ static int32_t cache_lookup_or_raster(
     uint32_t pixel_size, uint32_t codepoint, uint32_t mode,
     ktx1_resolved_glyph_t *out, uint32_t *run_hits, uint32_t *run_misses) {
   g_cache_clock++;
+  const uint32_t hidx = cache_hash_idx(face_handle, pixel_size, codepoint, mode);
+  const uint32_t hint = g_cache_hash[hidx];
+  if (hint != 0u && hint <= KTX1_CACHE_SLOTS) {
+    ktx1_cache_entry_t *e = &g_cache[hint - 1u];
+    if (e->valid && e->face_handle == face_handle &&
+        e->pixel_size == pixel_size && e->codepoint == codepoint && e->mode == mode) {
+      e->last_use = g_cache_clock;
+      out->width = e->width; out->rows = e->rows; out->pitch = e->pitch;
+      out->bitmap_left = e->bitmap_left; out->bitmap_top = e->bitmap_top;
+      out->pixel_mode = e->pixel_mode; out->byte_len = e->byte_len;
+      out->pixels = e->byte_len > 0u ? (g_cache_pool + e->pool_off) : nullptr;
+      (*run_hits)++; g_cache_hits_total++;
+      return KWFEX_CF_ST_OK;
+    }
+  }
   for (uint32_t i = 0u; i < KTX1_CACHE_SLOTS; ++i) {
     ktx1_cache_entry_t *e = &g_cache[i];
     if (e->valid && e->face_handle == face_handle &&
         e->pixel_size == pixel_size && e->codepoint == codepoint && e->mode == mode) {
       e->last_use = g_cache_clock;
+      g_cache_hash[hidx] = static_cast<uint8_t>(i + 1u);
       out->width = e->width; out->rows = e->rows; out->pitch = e->pitch;
       out->bitmap_left = e->bitmap_left; out->bitmap_top = e->bitmap_top;
       out->pixel_mode = e->pixel_mode; out->byte_len = e->byte_len;
@@ -452,6 +490,7 @@ static int32_t cache_lookup_or_raster(
   e->width = s->bitmap.width; e->rows = s->bitmap.rows; e->pitch = s->bitmap.pitch;
   e->bitmap_left = s->bitmap_left; e->bitmap_top = s->bitmap_top;
   e->byte_len = byte_len; e->pool_off = pool_off; e->last_use = g_cache_clock;
+  g_cache_hash[hidx] = static_cast<uint8_t>(slot_idx + 1u);
 
   out->width = e->width; out->rows = e->rows; out->pitch = e->pitch;
   out->bitmap_left = e->bitmap_left; out->bitmap_top = e->bitmap_top;
@@ -651,9 +690,9 @@ static int32_t blend_glyph_into_mem1(
         const uint32_t sc = static_cast<uint32_t>(dx - gx0);
         const uint64_t poff = doff + static_cast<uint64_t>(static_cast<uint32_t>(dx - x_lo)) * 4u;
         if (is_lcd) {
-          const uint32_t ar = (static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a + 127u) / 255u;
-          const uint32_t ag = (static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a + 127u) / 255u;
-          const uint32_t ab = (static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a + 127u) / 255u;
+          const uint32_t ar = full_fga ? srow[sc * 3u + 0u] : ((static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a + 127u) / 255u);
+          const uint32_t ag = full_fga ? srow[sc * 3u + 1u] : ((static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a + 127u) / 255u);
+          const uint32_t ab = full_fga ? srow[sc * 3u + 2u] : ((static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a + 127u) / 255u);
           const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
           if (amax == 0u) continue;
           m1_store_u32(poff, blend_px_lcd_u32(m1_load_u32(poff), dst_fmt, fg_r, fg_g, fg_b, ar, ag, ab, amax));
@@ -661,7 +700,7 @@ static int32_t blend_glyph_into_mem1(
         } else {
           const uint8_t cov = srow[sc];
           if (cov == 0u) continue;
-          const uint32_t eff_a = (static_cast<uint32_t>(cov) * fg_a + 127u) / 255u;
+          const uint32_t eff_a = full_fga ? cov : ((static_cast<uint32_t>(cov) * fg_a + 127u) / 255u);
           if (eff_a == 0u) continue;
           m1_store_u32(poff, blend_px_gray_u32(m1_load_u32(poff), dst_fmt, fg_r, fg_g, fg_b, eff_a));
           pixels_hit++;
@@ -676,9 +715,9 @@ static int32_t blend_glyph_into_mem1(
         const uint32_t sc = static_cast<uint32_t>(dx - gx0);
         const uint32_t di = static_cast<uint32_t>(dx - x_lo);
         if (is_lcd) {
-          const uint32_t ar = (static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a + 127u) / 255u;
-          const uint32_t ag = (static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a + 127u) / 255u;
-          const uint32_t ab = (static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a + 127u) / 255u;
+          const uint32_t ar = full_fga ? srow[sc * 3u + 0u] : ((static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a + 127u) / 255u);
+          const uint32_t ag = full_fga ? srow[sc * 3u + 1u] : ((static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a + 127u) / 255u);
+          const uint32_t ab = full_fga ? srow[sc * 3u + 2u] : ((static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a + 127u) / 255u);
           const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
           if (amax == 0u) continue;
           dw[di] = blend_px_lcd_u32(dw[di], dst_fmt, fg_r, fg_g, fg_b, ar, ag, ab, amax);
@@ -686,7 +725,7 @@ static int32_t blend_glyph_into_mem1(
         } else {
           const uint8_t cov = srow[sc];
           if (cov == 0u) continue;
-          const uint32_t eff_a = (static_cast<uint32_t>(cov) * fg_a + 127u) / 255u;
+          const uint32_t eff_a = full_fga ? cov : ((static_cast<uint32_t>(cov) * fg_a + 127u) / 255u);
           if (eff_a == 0u) continue;
           dw[di] = blend_px_gray_u32(dw[di], dst_fmt, fg_r, fg_g, fg_b, eff_a);
           pixels_hit++;

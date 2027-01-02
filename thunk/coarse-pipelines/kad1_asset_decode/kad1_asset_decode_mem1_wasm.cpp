@@ -50,6 +50,8 @@ extern "C" {
   uint32_t kwfex_z_priv_free_count(void);
   void *memcpy(void *dst, const void *src, size_t n);
 
+typedef uint32_t __attribute__((__aligned__(1))) kwfex_u32_ua;
+
 #ifdef KWFEX_PNG_SIMD_FILTER
   /* Pure-MIT Wasm SIMD128 PNG row unfilter hooks (RFC 2083 §6; zero libpng source). */
   int kwfex_png_unfilter_row_simd(
@@ -96,23 +98,17 @@ extern "C" {
 #ifdef __wasm_simd128__
       if (i == 4u && rowbytes >= 8u) {
         const v128_t v_ff = wasm_i16x8_splat(0xff);
-        v128_t a = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(static_cast<int32_t>(
-            static_cast<uint32_t>(row[0]) | (static_cast<uint32_t>(row[1]) << 8u) |
-            (static_cast<uint32_t>(row[2]) << 16u) | (static_cast<uint32_t>(row[3]) << 24u)), 0, 0, 0));
+        v128_t a = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(
+            static_cast<int32_t>(*reinterpret_cast<const kwfex_u32_ua *>(row)), 0, 0, 0));
         for (; i + 4u <= rowbytes; i += 4u) {
-          const uint32_t bp = static_cast<uint32_t>(prev[i]) | (static_cast<uint32_t>(prev[i + 1u]) << 8u) |
-                              (static_cast<uint32_t>(prev[i + 2u]) << 16u) | (static_cast<uint32_t>(prev[i + 3u]) << 24u);
-          const uint32_t xp = static_cast<uint32_t>(row[i]) | (static_cast<uint32_t>(row[i + 1u]) << 8u) |
-                              (static_cast<uint32_t>(row[i + 2u]) << 16u) | (static_cast<uint32_t>(row[i + 3u]) << 24u);
-          const v128_t b = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(static_cast<int32_t>(bp), 0, 0, 0));
-          const v128_t x = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(static_cast<int32_t>(xp), 0, 0, 0));
+          const v128_t b = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(
+              static_cast<int32_t>(*reinterpret_cast<const kwfex_u32_ua *>(prev + i)), 0, 0, 0));
+          const v128_t x = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(
+              static_cast<int32_t>(*reinterpret_cast<const kwfex_u32_ua *>(row + i)), 0, 0, 0));
           a = wasm_v128_and(wasm_i16x8_add(x, wasm_u16x8_shr(wasm_i16x8_add(a, b), 1)), v_ff);
           const v128_t packed = wasm_u8x16_narrow_i16x8(a, a);
-          const uint32_t out_px = static_cast<uint32_t>(wasm_i32x4_extract_lane(packed, 0));
-          row[i + 0u] = static_cast<uint8_t>(out_px);
-          row[i + 1u] = static_cast<uint8_t>(out_px >> 8u);
-          row[i + 2u] = static_cast<uint8_t>(out_px >> 16u);
-          row[i + 3u] = static_cast<uint8_t>(out_px >> 24u);
+          *reinterpret_cast<kwfex_u32_ua *>(row + i) =
+              static_cast<uint32_t>(wasm_i32x4_extract_lane(packed, 0));
         }
       }
 #endif
@@ -129,19 +125,15 @@ extern "C" {
 #ifdef __wasm_simd128__
       if (i == 4u && rowbytes >= 8u) {
         const v128_t v_ff = wasm_i16x8_splat(0xff);
-        v128_t a = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(static_cast<int32_t>(
-            static_cast<uint32_t>(row[0]) | (static_cast<uint32_t>(row[1]) << 8u) |
-            (static_cast<uint32_t>(row[2]) << 16u) | (static_cast<uint32_t>(row[3]) << 24u)), 0, 0, 0));
-        v128_t c = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(static_cast<int32_t>(
-            static_cast<uint32_t>(prev[0]) | (static_cast<uint32_t>(prev[1]) << 8u) |
-            (static_cast<uint32_t>(prev[2]) << 16u) | (static_cast<uint32_t>(prev[3]) << 24u)), 0, 0, 0));
+        v128_t a = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(
+            static_cast<int32_t>(*reinterpret_cast<const kwfex_u32_ua *>(row)), 0, 0, 0));
+        v128_t c = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(
+            static_cast<int32_t>(*reinterpret_cast<const kwfex_u32_ua *>(prev)), 0, 0, 0));
         for (; i + 4u <= rowbytes; i += 4u) {
-          const uint32_t bp = static_cast<uint32_t>(prev[i]) | (static_cast<uint32_t>(prev[i + 1u]) << 8u) |
-                              (static_cast<uint32_t>(prev[i + 2u]) << 16u) | (static_cast<uint32_t>(prev[i + 3u]) << 24u);
-          const uint32_t xp = static_cast<uint32_t>(row[i]) | (static_cast<uint32_t>(row[i + 1u]) << 8u) |
-                              (static_cast<uint32_t>(row[i + 2u]) << 16u) | (static_cast<uint32_t>(row[i + 3u]) << 24u);
-          const v128_t b = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(static_cast<int32_t>(bp), 0, 0, 0));
-          const v128_t x = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(static_cast<int32_t>(xp), 0, 0, 0));
+          const v128_t b = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(
+              static_cast<int32_t>(*reinterpret_cast<const kwfex_u32_ua *>(prev + i)), 0, 0, 0));
+          const v128_t x = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(
+              static_cast<int32_t>(*reinterpret_cast<const kwfex_u32_ua *>(row + i)), 0, 0, 0));
           const v128_t p = wasm_i16x8_sub(b, c);
           const v128_t pc = wasm_i16x8_sub(a, c);
           const v128_t pa = wasm_i16x8_abs(p);
@@ -153,11 +145,8 @@ extern "C" {
           a = wasm_v128_and(wasm_i16x8_add(x, pr), v_ff);
           c = b;
           const v128_t packed = wasm_u8x16_narrow_i16x8(a, a);
-          const uint32_t out_px = static_cast<uint32_t>(wasm_i32x4_extract_lane(packed, 0));
-          row[i + 0u] = static_cast<uint8_t>(out_px);
-          row[i + 1u] = static_cast<uint8_t>(out_px >> 8u);
-          row[i + 2u] = static_cast<uint8_t>(out_px >> 16u);
-          row[i + 3u] = static_cast<uint8_t>(out_px >> 24u);
+          *reinterpret_cast<kwfex_u32_ua *>(row + i) =
+              static_cast<uint32_t>(wasm_i32x4_extract_lane(packed, 0));
         }
       }
 #endif
@@ -246,7 +235,6 @@ extern "C" {
 
 #ifdef KWFEX_ZLIB_FAST_CRC32
   /* Pure-MIT Slicing-by-8 IEEE 802.3 CRC-32 (poly 0xedb88320; zero zlib source). */
-  typedef uint32_t __attribute__((__aligned__(1))) kwfex_u32_ua;
   static uint32_t g_crc32_t[8][256];
   static int g_crc32_ready = 0;
 
