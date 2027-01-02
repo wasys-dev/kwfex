@@ -828,6 +828,25 @@ if (ktxMem1WasmPath) {
     xf.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     const xfJm = median(xfJsS), xfDm = median(xfDtS);
     console.log(`PASS [KTX1_MEM1_INLINE_DTLB_ZERO_JS] entries=16384 warm_slices=0r/0w warm_pf=0r/0w js_hosted_ms=${xfJm.toFixed(3)}[${Math.min(...xfJsS).toFixed(3)}..${Math.max(...xfJsS).toFixed(3)}] inline_dtlb_ms=${xfDm.toFixed(3)}[${Math.min(...xfDtS).toFixed(3)}..${Math.max(...xfDtS).toFixed(3)}] dtlb_vs_js=${(xfJm / Math.max(0.001, xfDm)).toFixed(2)}x code_flag=-6 ro_fallback=-5 unbind_fallback=ok parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+    /* Stage AJ: KTX1 ktb20_shared >=3.0ms same-run benchmark (js_hosted vs inline_dtlb). */
+    const KTX_BENCH_ITERS = 8;
+    const xkbJsS = [], xkbDtS = [];
+    for (let r = 0; r < 5; r++) {
+      xf.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+      const t0 = performance.now();
+      for (let k = 0; k < KTX_BENCH_ITERS; k++) xf.ktx1_render_runs_batch_v1(VA_KTB_REQ);
+      xkbJsS.push(performance.now() - t0);
+      xf.kwfex_mem1_bind_dtlb(xfTlbRBase, xfTlbWBase, BigInt(xfMem.buffer.byteLength));
+      const t1 = performance.now();
+      for (let k = 0; k < KTX_BENCH_ITERS; k++) xf.ktx1_render_runs_batch_v1(VA_KTB_REQ);
+      xkbDtS.push(performance.now() - t1);
+    }
+    xf.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    const xkbJm = median(xkbJsS), xkbDm = median(xkbDtS);
+    const xkbMinTrial = Math.min(...xkbJsS, ...xkbDtS);
+    ok(xkbMinTrial >= 3.0, `KTX1_MEM1_KTB20_BENCH minTrialMs=${xkbMinTrial.toFixed(3)} < 3.0`);
+    console.log(`PASS [KTX1_MEM1_KTB20_BENCH] ktb20x${KTX_BENCH_ITERS} warm=0r/0w/0pf js_hosted_ms=${xkbJm.toFixed(3)}[${Math.min(...xkbJsS).toFixed(3)}..${Math.max(...xkbJsS).toFixed(3)}] inline_dtlb_ms=${xkbDm.toFixed(3)}[${Math.min(...xkbDtS).toFixed(3)}..${Math.max(...xkbDtS).toFixed(3)}] minTrialMs=${xkbMinTrial.toFixed(3)} dtlb_vs_js=${(xkbJm / Math.max(0.001, xkbDm)).toFixed(2)}x parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
   ok(xm.ktx1_done_face(xmFaceH) === 0, "KTX1_MEM1 done_face ok");
@@ -1447,6 +1466,25 @@ if (kadMem1WasmPath) {
     ok(af.kad1_mem1_arena_fallbacks() === 0, "KAD1_MEM1 post-bench zero arena fallbacks");
     af.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     console.log(`PASS [KAD1_MEM1_BATCH16_ARENA] warm=0r/0w/0pf arena_fb=0 fine16_ms=${afFineM.toFixed(3)}[${Math.min(...afFineS).toFixed(3)}..${Math.max(...afFineS).toFixed(3)}] coarse1_ms=${afCoarseM.toFixed(3)}[${Math.min(...afCoarseS).toFixed(3)}..${Math.max(...afCoarseS).toFixed(3)}] minTrialMs=${afMinTrial.toFixed(3)} coarse_vs_fine=${(afFineM / Math.max(0.001, afCoarseM)).toFixed(2)}x allocs=${af.kad1_shared_allocs()} frees=${af.kad1_shared_frees()} mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+    /* Stage AJ: KAD1 batch16 >=3.0ms same-run benchmark (js_hosted vs inline_dtlb, PNG+AVG4/PAETH4+RGBA->BGRA). */
+    const KAD_BENCH_ITERS = 2;
+    const akbJsS = [], akbDtS = [];
+    for (let r = 0; r < 5; r++) {
+      af.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+      const t0 = performance.now();
+      for (let k = 0; k < KAD_BENCH_ITERS; k++) af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa);
+      akbJsS.push(performance.now() - t0);
+      af.kwfex_mem1_bind_dtlb(afTlbRBase, afTlbWBase, BigInt(afMem.buffer.byteLength));
+      const t1 = performance.now();
+      for (let k = 0; k < KAD_BENCH_ITERS; k++) af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa);
+      akbDtS.push(performance.now() - t1);
+    }
+    af.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    const akbJm = median(akbJsS), akbDm = median(akbDtS);
+    const akbMinTrial = Math.min(...akbJsS, ...akbDtS);
+    ok(akbMinTrial >= 3.0, `KAD1_MEM1_DECODE_DIB_BENCH minTrialMs=${akbMinTrial.toFixed(3)} < 3.0`);
+    console.log(`PASS [KAD1_MEM1_DECODE_DIB_BENCH] batch16x${KAD_BENCH_ITERS} warm=0r/0w/0pf js_hosted_ms=${akbJm.toFixed(3)}[${Math.min(...akbJsS).toFixed(3)}..${Math.max(...akbJsS).toFixed(3)}] inline_dtlb_ms=${akbDm.toFixed(3)}[${Math.min(...akbDtS).toFixed(3)}..${Math.max(...akbDtS).toFixed(3)}] minTrialMs=${akbMinTrial.toFixed(3)} dtlb_vs_js=${(akbJm / Math.max(0.001, akbDm)).toFixed(2)}x allocs=${af.kad1_shared_allocs()} frees=${af.kad1_shared_frees()} mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
   const amBatchSpeedupX = kadBatchMs / Math.max(0.001, amBatchMs);

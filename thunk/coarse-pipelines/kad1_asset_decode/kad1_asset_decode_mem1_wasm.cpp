@@ -54,9 +54,13 @@ extern "C" {
   /* Pure-MIT Wasm SIMD128 PNG row unfilter hooks (RFC 2083 §6; zero libpng source). */
   int kwfex_png_unfilter_row_simd(
       uint8_t *row, const uint8_t *prev, size_t rowbytes, int pixel_depth, int filter) {
-    if (filter == 2 && prev != nullptr) { /* UP (any bpp): 16 bytes/op */
+    if (filter == 2 && prev != nullptr) { /* UP (any bpp): 2x-unrolled 32 bytes/op */
       size_t i = 0u;
 #ifdef __wasm_simd128__
+      for (; i + 32u <= rowbytes; i += 32u) {
+        wasm_v128_store(row + i, wasm_i8x16_add(wasm_v128_load(row + i), wasm_v128_load(prev + i)));
+        wasm_v128_store(row + i + 16u, wasm_i8x16_add(wasm_v128_load(row + i + 16u), wasm_v128_load(prev + i + 16u)));
+      }
       for (; i + 16u <= rowbytes; i += 16u) {
         wasm_v128_store(row + i, wasm_i8x16_add(wasm_v128_load(row + i), wasm_v128_load(prev + i)));
       }
@@ -84,20 +88,80 @@ extern "C" {
       for (; i < rowbytes; ++i) row[i] = static_cast<uint8_t>(row[i] + row[i - 4u]);
       return 1;
     }
-    if (filter == 3 && prev != nullptr) { /* AVG4 */
-      for (size_t i = 0u; i < 4u && i < rowbytes; ++i) {
+    if (filter == 3 && prev != nullptr) { /* AVG4: 4-channel SIMD128 i16x8 */
+      size_t i = 0u;
+      for (; i < 4u && i < rowbytes; ++i) {
         row[i] = static_cast<uint8_t>(row[i] + (prev[i] >> 1u));
       }
-      for (size_t i = 4u; i < rowbytes; ++i) {
+#ifdef __wasm_simd128__
+      if (i == 4u && rowbytes >= 8u) {
+        const v128_t v_ff = wasm_i16x8_splat(0xff);
+        v128_t a = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(static_cast<int32_t>(
+            static_cast<uint32_t>(row[0]) | (static_cast<uint32_t>(row[1]) << 8u) |
+            (static_cast<uint32_t>(row[2]) << 16u) | (static_cast<uint32_t>(row[3]) << 24u)), 0, 0, 0));
+        for (; i + 4u <= rowbytes; i += 4u) {
+          const uint32_t bp = static_cast<uint32_t>(prev[i]) | (static_cast<uint32_t>(prev[i + 1u]) << 8u) |
+                              (static_cast<uint32_t>(prev[i + 2u]) << 16u) | (static_cast<uint32_t>(prev[i + 3u]) << 24u);
+          const uint32_t xp = static_cast<uint32_t>(row[i]) | (static_cast<uint32_t>(row[i + 1u]) << 8u) |
+                              (static_cast<uint32_t>(row[i + 2u]) << 16u) | (static_cast<uint32_t>(row[i + 3u]) << 24u);
+          const v128_t b = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(static_cast<int32_t>(bp), 0, 0, 0));
+          const v128_t x = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(static_cast<int32_t>(xp), 0, 0, 0));
+          a = wasm_v128_and(wasm_i16x8_add(x, wasm_u16x8_shr(wasm_i16x8_add(a, b), 1)), v_ff);
+          const v128_t packed = wasm_u8x16_narrow_i16x8(a, a);
+          const uint32_t out_px = static_cast<uint32_t>(wasm_i32x4_extract_lane(packed, 0));
+          row[i + 0u] = static_cast<uint8_t>(out_px);
+          row[i + 1u] = static_cast<uint8_t>(out_px >> 8u);
+          row[i + 2u] = static_cast<uint8_t>(out_px >> 16u);
+          row[i + 3u] = static_cast<uint8_t>(out_px >> 24u);
+        }
+      }
+#endif
+      for (; i < rowbytes; ++i) {
         row[i] = static_cast<uint8_t>(row[i] + ((static_cast<uint32_t>(row[i - 4u]) + static_cast<uint32_t>(prev[i])) >> 1u));
       }
       return 1;
     }
-    if (filter == 4 && prev != nullptr) { /* PAETH4 */
-      for (size_t i = 0u; i < 4u && i < rowbytes; ++i) {
+    if (filter == 4 && prev != nullptr) { /* PAETH4: branchless 4-channel SIMD128 i16x8 */
+      size_t i = 0u;
+      for (; i < 4u && i < rowbytes; ++i) {
         row[i] = static_cast<uint8_t>(row[i] + prev[i]);
       }
-      for (size_t i = 4u; i < rowbytes; ++i) {
+#ifdef __wasm_simd128__
+      if (i == 4u && rowbytes >= 8u) {
+        const v128_t v_ff = wasm_i16x8_splat(0xff);
+        v128_t a = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(static_cast<int32_t>(
+            static_cast<uint32_t>(row[0]) | (static_cast<uint32_t>(row[1]) << 8u) |
+            (static_cast<uint32_t>(row[2]) << 16u) | (static_cast<uint32_t>(row[3]) << 24u)), 0, 0, 0));
+        v128_t c = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(static_cast<int32_t>(
+            static_cast<uint32_t>(prev[0]) | (static_cast<uint32_t>(prev[1]) << 8u) |
+            (static_cast<uint32_t>(prev[2]) << 16u) | (static_cast<uint32_t>(prev[3]) << 24u)), 0, 0, 0));
+        for (; i + 4u <= rowbytes; i += 4u) {
+          const uint32_t bp = static_cast<uint32_t>(prev[i]) | (static_cast<uint32_t>(prev[i + 1u]) << 8u) |
+                              (static_cast<uint32_t>(prev[i + 2u]) << 16u) | (static_cast<uint32_t>(prev[i + 3u]) << 24u);
+          const uint32_t xp = static_cast<uint32_t>(row[i]) | (static_cast<uint32_t>(row[i + 1u]) << 8u) |
+                              (static_cast<uint32_t>(row[i + 2u]) << 16u) | (static_cast<uint32_t>(row[i + 3u]) << 24u);
+          const v128_t b = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(static_cast<int32_t>(bp), 0, 0, 0));
+          const v128_t x = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make(static_cast<int32_t>(xp), 0, 0, 0));
+          const v128_t p = wasm_i16x8_sub(b, c);
+          const v128_t pc = wasm_i16x8_sub(a, c);
+          const v128_t pa = wasm_i16x8_abs(p);
+          const v128_t pb = wasm_i16x8_abs(pc);
+          const v128_t pab = wasm_i16x8_abs(wasm_i16x8_add(p, pc));
+          const v128_t pr_b = wasm_v128_bitselect(c, b, wasm_i16x8_lt(pab, pb));
+          const v128_t pr_a = wasm_v128_bitselect(c, a, wasm_i16x8_lt(pab, pa));
+          const v128_t pr = wasm_v128_bitselect(pr_b, pr_a, wasm_i16x8_lt(pb, pa));
+          a = wasm_v128_and(wasm_i16x8_add(x, pr), v_ff);
+          c = b;
+          const v128_t packed = wasm_u8x16_narrow_i16x8(a, a);
+          const uint32_t out_px = static_cast<uint32_t>(wasm_i32x4_extract_lane(packed, 0));
+          row[i + 0u] = static_cast<uint8_t>(out_px);
+          row[i + 1u] = static_cast<uint8_t>(out_px >> 8u);
+          row[i + 2u] = static_cast<uint8_t>(out_px >> 16u);
+          row[i + 3u] = static_cast<uint8_t>(out_px >> 24u);
+        }
+      }
+#endif
+      for (; i < rowbytes; ++i) {
         const int a = static_cast<int>(row[i - 4u]);
         const int b = static_cast<int>(prev[i]);
         const int c = static_cast<int>(prev[i - 4u]);
