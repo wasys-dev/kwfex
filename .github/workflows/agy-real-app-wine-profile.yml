@@ -575,6 +575,10 @@ jobs:
             --without-pcsclite \
             CFLAGS="-O2 -I/tmp/wine-k-src/dlls/win32u -I/tmp/wine-k-src/dlls/win32u/dibdrv -DKWFEX_KTX2_WIN32U_HOOK -DKWFEX_KDF2_WIN32U_HOOK -DKWFEX_COARSE_USE_C2_ENVELOPE" \
             >/tmp/wine-k-cfg.log 2>&1 || { tail -n 80 /tmp/wine-k-cfg.log; exit 1; }
+          grep -q "ktx2_win32u_consumer.o" /tmp/wine-k-build/Makefile || { echo "ERROR: ktx2_win32u_consumer.o missing from Unix Makefile"; exit 1; }
+          grep -q "kdf2_win32u_real_bridge.o" /tmp/wine-k-build/Makefile || { echo "ERROR: kdf2_win32u_real_bridge.o missing from Unix Makefile"; exit 1; }
+          grep -q "kdf2_win32u_consumer.o" /tmp/wine-k-build/Makefile || { echo "ERROR: kdf2_win32u_consumer.o missing from Unix Makefile"; exit 1; }
+          grep -q "kdf2_win32u_wine_glue.o" /tmp/wine-k-build/Makefile || { echo "ERROR: kdf2_win32u_wine_glue.o missing from Unix Makefile"; exit 1; }
           make -j"$(nproc)" dlls/win32u/x86_64-unix/win32u.so >/tmp/wine-k-make.log 2>&1 || \
             make -j"$(nproc)" dlls/win32u/win32u.so >/tmp/wine-k-make.log 2>&1 || \
             { tail -n 100 /tmp/wine-k-make.log; exit 1; }
