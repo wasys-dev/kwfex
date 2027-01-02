@@ -1264,6 +1264,7 @@ static int32_t shape_text_cached(
     hb_buffer_add_utf8(g_hb_buf, reinterpret_cast<const char *>(raw_bytes),
                        static_cast<int>(text_units_or_bytes), 0u, static_cast<int>(text_units_or_bytes));
   }
+  if (!hb_buffer_allocation_successful(g_hb_buf)) return -21;
   hb_buffer_guess_segment_properties(g_hb_buf);
   if (eff_dir == KTX2_DIR_LTR) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_LTR);
   else if (eff_dir == KTX2_DIR_RTL) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_RTL);
@@ -2357,6 +2358,7 @@ static int32_t shape_pair_adv(hb_font_t *hfont, uint32_t lcp, uint32_t rcp, uint
   const uint32_t cps[2] = { lcp, rcp };
   hb_buffer_reset(g_hb_buf);
   hb_buffer_add_codepoints(g_hb_buf, cps, 2, 0u, 2);
+  if (!hb_buffer_allocation_successful(g_hb_buf)) return 0;
   hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_LTR);
   hb_buffer_guess_segment_properties(g_hb_buf);
   const hb_feature_t feats[3] = {

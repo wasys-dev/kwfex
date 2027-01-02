@@ -3437,6 +3437,124 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   console.log(`KTX2_GGO_NATIVE_MEM1_OK glyphs=4 warm_slices=${natSlices}r/0w warm_pf=${natPf}r/0w parity=EXACT sentinel_mutated=0 mru_inv=1 mode=v8_mock_tlb_only`);
 }
 
+/* 28. Persistent g_hb_buf reuse isolation + op=16/op=21 warm_slices=0r/0w audit (>= 3.0 ms) */
+{
+  const VA_F28 = 0x12800000n;
+  const VA_R28 = VA_REQ;
+  const VA_T28 = 0x10807000n; /* already allocated RO 4096 B */
+  const VA_A28 = 0x1080e000n; /* already allocated RW 4096 B */
+  const VA_ABC28 = 0x11822000n;
+  const VA_KRN28 = 0x11823000n;
+  const readH28 = () => new DataView(host.readGuest(VA_R28, 8).buffer).getBigUint64(0, true);
+  const memLen28 = BigInt(host.guestMem.buffer.byteLength);
+  dtlbPopulateFromPageTable();
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen28, 8n);
+  assert.equal(ex.ktx2_load_font_mem(VA_F28, fontBytes.length, VA_R28), 0);
+  const fh28 = readH28();
+
+  const encodeU16 = (s) => {
+    const buf = new ArrayBuffer(s.length * 2);
+    const dv = new DataView(buf);
+    for (let i = 0; i < s.length; i++) dv.setUint16(i * 2, s.charCodeAt(i), true);
+    return new Uint8Array(buf);
+  };
+  const writeMeasure28 = (u16Bytes, units, flags) => {
+    host.writeGuest(VA_T28, u16Bytes);
+    const buf = new ArrayBuffer(80);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_MEASURE_UTF16_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, units, true);
+    dv.setUint32(12, 20, true);
+    dv.setBigUint64(16, fh28, true);
+    dv.setBigUint64(24, VA_T28, true);
+    dv.setBigUint64(32, VA_A28, true);
+    dv.setUint32(40, 256, true);
+    dv.setUint32(44, flags, true);
+    host.writeGuest(VA_R28, new Uint8Array(buf));
+  };
+  const writeAbc28 = (kernPairs) => {
+    const kb = new ArrayBuffer(kernPairs.length * 12);
+    const kdv = new DataView(kb);
+    for (let i = 0; i < kernPairs.length; i++) {
+      kdv.setUint32(i * 12, kernPairs[i][0].charCodeAt(0), true);
+      kdv.setUint32(i * 12 + 4, kernPairs[i][1].charCodeAt(0), true);
+      kdv.setInt32(i * 12 + 8, 0, true);
+    }
+    host.writeGuest(VA_KRN28, new Uint8Array(kb));
+    const buf = new ArrayBuffer(80);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_ABC_WIDTHS_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, 20, true);
+    dv.setUint32(12, 65, true);
+    dv.setUint32(16, 16, true);
+    dv.setUint32(20, kernPairs.length, true);
+    dv.setBigUint64(24, fh28, true);
+    dv.setBigUint64(32, VA_ABC28, true);
+    dv.setBigUint64(40, VA_KRN28, true);
+    dv.setUint32(48, 0, true);
+    host.writeGuest(VA_R28, new Uint8Array(buf));
+  };
+
+  // Capture clean baselines for LTR, RTL, and mixed/diacritics runs
+  const runs = [
+    ["Office fixture AVATAR", KTX2_FLAG_DIR_LTR],
+    ["AVATAR WaTo fi fl", KTX2_FLAG_DIR_RTL],
+    ["Cafe\u0301 \u041f\u0440\u0438\u0432\u0435\u0442 012345", 0],
+    ["Office fixture AVATAR", KTX2_FLAG_DIR_LTR],
+  ];
+  const baseHashes = [];
+  for (const [txt, fl] of runs) {
+    ex.ktx2_reset_cache();
+    const u16 = encodeU16(txt);
+    writeMeasure28(u16, txt.length, fl);
+    assert.equal(ex.ktx2_measure_utf16_v1(VA_R28), 0);
+    const out = host.readGuest(VA_R28 + 56n, 24);
+    const advLen = new DataView(out.buffer, out.byteOffset, out.byteLength).getUint32(16, true);
+    baseHashes.push(sha256(Buffer.concat([Buffer.from(out), Buffer.from(host.readGuest(VA_A28, advLen * 4))])));
+  }
+  assert.equal(baseHashes[0], baseHashes[3], "LTR baseline self-consistency");
+
+  // Force 200 alternating hb_shape() cache-miss calls on persistent g_hb_buf -> 0 leaks, 0 mem growth, EXACT parity!
+  const live0 = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
+  const mem0 = ex.memory.buffer.byteLength;
+  const kp28 = [["A", "V"], ["T", "o"], ["W", "a"], ["V", "A"]];
+  const trialMs = [];
+  let op16Slices = 0, op21Slices = 0;
+  for (let t = 0; t < 5; t++) {
+    const t0 = performance.now();
+    for (let i = 0; i < 40; i++) {
+      const idx = i & 3;
+      const [txt, fl] = runs[idx];
+      ex.ktx2_reset_cache();
+      writeMeasure28(encodeU16(txt), txt.length, fl);
+      host.resetStats();
+      assert.equal(ex.ktx2_measure_utf16_v1(VA_R28), 0);
+      op16Slices += host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+      const out = host.readGuest(VA_R28 + 56n, 24);
+      const advLen = new DataView(out.buffer, out.byteOffset, out.byteLength).getUint32(16, true);
+      const h = sha256(Buffer.concat([Buffer.from(out), Buffer.from(host.readGuest(VA_A28, advLen * 4))]));
+      assert.equal(h, baseHashes[idx], `hb_buf reuse state leak at t=${t} i=${i} idx=${idx}`);
+    }
+    writeAbc28(kp28);
+    host.resetStats();
+    assert.equal(ex.ktx2_get_char_abc_widths_v1(VA_R28), 0);
+    op21Slices += host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+    trialMs.push(performance.now() - t0);
+  }
+  const live1 = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
+  const memGrowth = ex.memory.buffer.byteLength - mem0;
+  const s28 = [...trialMs].sort((a, b) => a - b);
+  assert.equal(op16Slices, 0, `op=16 warm DTLB expected 0 slices/pf, got ${op16Slices}`);
+  assert.equal(op21Slices, 0, `op=21 warm DTLB expected 0 slices/pf, got ${op21Slices}`);
+  assert.equal(live1, live0, `hb_buf reuse leaked priv allocs: ${live1} vs ${live0}`);
+  assert.equal(memGrowth, 0, `hb_buf reuse grew linear memory by ${memGrowth} B`);
+  assert.equal(ex.ktx2_done_face(fh28), 0);
+  ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 8n);
+  console.log(`KTX2_HB_BUF_REUSE_AND_ZERO_SLICE_OK misses=200 parity=EXACT live_delta=${live1 - live0} mem_growth_b=${memGrowth} op16_warm_slices=${op16Slices} op21_warm_slices=${op21Slices} med_ms=${s28[2].toFixed(3)}[${s28[0].toFixed(3)}..${s28[4].toFixed(3)}] min_ms_ok=${s28[0] >= 3.0 ? 1 : 0} mode=v8_mock_tlb_only`);
+}
+
 const report = {
   pipeline: "KTX2_HARFBUZZ_FREETYPE_MEM1",
   environment: "v8_mock_tlb_only",
