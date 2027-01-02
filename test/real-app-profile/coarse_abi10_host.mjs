@@ -446,6 +446,12 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
           active.isMem1 = false;
           rc = dispatcher.dispatch({ op: coarseOp, reqVa, auxVa, auxLen });
         }
+        if (rc < 0 && typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+            (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+          // Real Linux COW / demand-page fault: unwind cleanly so C2 #118 triggers
+          // wp_page_copy and restarts the exact same CPUID RIP transparently.
+          return BigInt(3);
+        }
         dv.setInt32(28, rc | 0, true);
         const wst = writeGuestBytesFromStage(kernel, memory, cpu, envVa + 28n, Number(stage) + 28, 4);
         if (wst !== 0) return BigInt(-1);

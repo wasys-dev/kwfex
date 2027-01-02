@@ -31,6 +31,10 @@ lines.push(`## Real-App Whole-System Profile — ${runtimeLabel} (\`${runtimeTag
 lines.push("");
 lines.push(`- **Schema:** \`${report.schema}\` | **Live Linux:** \`${report.liveLinuxIntegration}\` | **Baseline:** \`${baseArm}\` | **Vtable M1:** \`${candArm ?? "none"}\` | **Coarse:** \`${coarseArm ?? "none"}\``);
 lines.push(`- **Coarse pipeline slot:** \`${report.coarse_pipeline_slot?.status ?? "unknown"}\``);
+if (report.kbt1_mem1_cow_probe) {
+  const cp = report.kbt1_mem1_cow_probe;
+  lines.push(`- **Live Linux \`KBT1-MEM1\` COW/RO Probe:** \`ok=${cp.ok}\` | \`parent_untouched=${cp.parent_untouched}\` | \`minflt_delta=${cp.minflt_delta}\` | \`ro_mode=${cp.ro_mode}\` | \`ro_mutated_bytes=${cp.ro_mutated_bytes}\``);
+}
 lines.push("");
 lines.push("### End-to-End Whole-App Summary");
 lines.push("");

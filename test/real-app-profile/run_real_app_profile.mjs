@@ -26,6 +26,7 @@ const outDir = resolve(opt("--out"));
 const docPe = resolve(opt("--doc-pe"));
 const gamePe = resolve(opt("--game-pe"));
 const assetPe = opt("--asset-pe") ? resolve(opt("--asset-pe")) : null;
+const kbt1CowProbe = opt("--kbt1-cow-probe") ? resolve(opt("--kbt1-cow-probe")) : null;
 const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u")) : null;
 const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
 const coarsePipelineWasm = opt("--coarse-pipeline-wasm") ? resolve(opt("--coarse-pipeline-wasm")) : null;
@@ -107,6 +108,7 @@ const cpAsset = (src, dst) => {
 cpAsset(docPe, "desktop_doc_app.exe");
 cpAsset(gamePe, "game2d_loop_app.exe");
 if (assetPe) cpAsset(assetPe, "asset_pack_app.exe");
+if (kbt1CowProbe) cpAsset(kbt1CowProbe, "kbt1_mem1_cow_probe");
 if (overlayWin32u) cpAsset(overlayWin32u, "win32u_overlay.so");
 if (providerSo) cpAsset(providerSo, "win32u_provider.so");
 
@@ -259,6 +261,23 @@ try {
       guest_stderr_tail: wr.err.slice(-1000),
     };
     console.log(`REAL_APP_RUN_PASS arm=${arm} workload=${job.key} init_ms=${ir.ms} proc_wall_ms=${wr.ms} workload_qpc_ms=${payload.total_workload_ms}`);
+  }
+
+  if (kbt1CowProbe) {
+    const cr = await runCmd("cp /mnt/app/kbt1_mem1_cow_probe /tmp/real-app/kbt1_mem1_cow_probe && chmod +x /tmp/real-app/kbt1_mem1_cow_probe && /tmp/real-app/kbt1_mem1_cow_probe", { user: "user", timeout: 60 });
+    writeFileSync(join(outDir, `${arm}-cow-probe-stdout.txt`), cr.out);
+    writeFileSync(join(outDir, `${arm}-cow-probe-stderr.txt`), cr.err);
+    const cline = cr.out.split(/\r?\n/).find((l) => l.startsWith("KBT1_MEM1_COW_PROBE_RESULT "));
+    if (!cline) {
+      throw new Error(`kbt1_mem1_cow_probe missing result marker (${arm}): code=${cr.code}\n${cr.out}\n${cr.err}`);
+    }
+    const cpayload = JSON.parse(cline.slice("KBT1_MEM1_COW_PROBE_RESULT ".length));
+    writeFileSync(join(outDir, `${arm}-cow-probe.json`), `${JSON.stringify(cpayload, null, 2)}\n`);
+    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_cow_probe`, join(outDir, `${arm}-cow-probe-stats.json`));
+    if (cr.code !== 0 || !cpayload.ok) {
+      throw new Error(`kbt1_mem1_cow_probe failed (${arm}): code=${cr.code} ${JSON.stringify(cpayload)}`);
+    }
+    console.log(`KBT1_MEM1_COW_PROBE_PASS arm=${arm} minflt_delta=${cpayload.minflt_delta} ro_mode=${cpayload.ro_mode}`);
   }
 
   await runCmd([...envHeader, "wineserver -k || true"].join("\n"), { user: "user", timeout: 30 }).catch(() => {});

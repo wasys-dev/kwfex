@@ -255,11 +255,14 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
       }
     } else if (wKey === "game2d_loop_app") {
       const csExact = bEntry.guest_result.checksum_state === kEntry.guest_result.checksum_state;
-      if (!csExact) {
-        parityFailures.push(`coarse checksum_state mismatch on game2d_loop_app`);
+      coarseParity = fbExact && csExact;
+      coarseParityNote = coarseParity ? "exact" : "MISMATCH";
+      if (!coarseParity) {
+        parityFailures.push(
+          `coarse parity mismatch on game2d_loop_app: fbExact=${fbExact} csExact=${csExact} ` +
+          `base=${bEntry.guest_result.final_fb_sha256} coarse=${kEntry.guest_result.final_fb_sha256}`,
+        );
       }
-      coarseParity = fbExact;
-      coarseParityNote = fbExact ? "exact" : (mode.includes("kbt1") ? "premul_alpha_kbt1_v1_diff" : "MISMATCH");
     } else {
       const payExact = bEntry.guest_result.payload_sha256 === kEntry.guest_result.payload_sha256;
       coarseParity = fbExact && payExact;
@@ -345,6 +348,19 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
     }
   }
   console.log(`  top_3_remaining: ${top3Remaining.map((x) => `${x.name}=${x.ms}ms(${x.share_pct}%)`).join(", ")}`);
+}
+
+const cowProbe = coarseArm ? readJsonIfExists(join(outDir, `${coarseArm}-cow-probe.json`)) : null;
+if (cowProbe) {
+  report.kbt1_mem1_cow_probe = cowProbe;
+  console.log(
+    `\nKBT1_MEM1_COW_PROBE ok=${cowProbe.ok} cow_child_exit=${cowProbe.cow_child_exit} ` +
+    `parent_untouched=${cowProbe.parent_untouched} minflt_delta=${cowProbe.minflt_delta} ` +
+    `ro_mode=${cowProbe.ro_mode} ro_mutated_bytes=${cowProbe.ro_mutated_bytes}`,
+  );
+  if (!cowProbe.ok || cowProbe.ro_mutated_bytes !== 0 || !cowProbe.parent_untouched) {
+    parityFailures.push(`kbt1_mem1_cow_probe failed: ${JSON.stringify(cowProbe)}`);
+  }
 }
 
 writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);

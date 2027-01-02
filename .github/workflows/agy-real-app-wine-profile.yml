@@ -95,8 +95,13 @@ jobs:
             -I test/real-app-profile/thunk \
             -o out/real-app-pe/libkwfex_wine_vtable_c2_provider.so \
             test/real-app-profile/thunk/wine_c2_vtable_provider.c
+          gcc -std=c11 -O2 -static -Wall -Wextra -Werror \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
+            -o out/real-app-pe/kbt1_mem1_cow_probe \
+            test/real-app-profile/pe/kbt1_mem1_cow_probe.c
           ls -lh out/real-app-pe/
-          sha256sum out/real-app-pe/*.exe out/real-app-pe/*.so > out/real-app-pe/SHA256SUMS
+          sha256sum out/real-app-pe/*.exe out/real-app-pe/*.so out/real-app-pe/kbt1_mem1_cow_probe > out/real-app-pe/SHA256SUMS
           cat out/real-app-pe/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
@@ -282,6 +287,7 @@ jobs:
             --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
             --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
             --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --kbt1-cow-probe "$PWD/inputs/pe/kbt1_mem1_cow_probe" \
             --ktx1-wasm "$PWD/$KTX1_WASM" \
             --kad1-wasm "$PWD/$KAD1_WASM" \
             --kbt1-wasm "$PWD/$KBT1_WASM" \
