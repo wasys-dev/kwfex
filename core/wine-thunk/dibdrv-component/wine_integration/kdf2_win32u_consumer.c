@@ -88,6 +88,7 @@ static void dirty_note_cmd(const kwfex_kdf2_cmd_v1 *cmd) {
     case KWFEX_KDF2_OP_SET_CLIP_RGN:
     case KWFEX_KDF2_OP_SELECT_BRUSH:
       return;
+    case KWFEX_KDF2_OP_PATBLT:
     case KWFEX_KDF2_OP_LINETO:
     case KWFEX_KDF2_OP_RECTANGLE:
     case KWFEX_KDF2_OP_ELLIPSE:
@@ -132,7 +133,7 @@ void kwfex_kdf2_w32_dump_stats(void) {
           "KDF2_W32_STATS pid=%lu calls=%llu submitted=%llu flushed=%llu bypassed=%llu "
           "fallbacks=%llu faults=%llu last_rc=%d pid_discards=%llu del_flushes=%llu "
           "clips=%llu bs_null=%llu dib_sync=%llu "
-          "bar_fl=%llu bar_sk_dst=%llu bar_sk_box=%llu clip_dedup=%llu max_batch=%llu "
+          "bar_fl=%llu bar_sk_dst=%llu bar_sk_box=%llu clip_dedup=%llu max_batch=%llu patblt=%llu "
           "lineto=%llu rect=%llu ellipse=%llu roundrect=%llu poly=%llu grad=%llu\n",
           (unsigned long)current_pid(),
           (unsigned long long)g_stats.calls,
@@ -152,6 +153,7 @@ void kwfex_kdf2_w32_dump_stats(void) {
           (unsigned long long)g_stats.barrier_skipped_box,
           (unsigned long long)g_stats.clip_dedup_hits,
           (unsigned long long)g_stats.max_batch_cmds,
+          (unsigned long long)g_stats.patblt_calls,
           (unsigned long long)g_stats.lineto_calls,
           (unsigned long long)g_stats.rectangle_calls,
           (unsigned long long)g_stats.ellipse_calls,
@@ -628,6 +630,22 @@ int32_t kwfex_kdf2_w32_queue_set_clip_rgn(
     g_tls_host_clip_dirty = 1;
   }
   return rc;
+}
+
+int32_t kwfex_kdf2_w32_queue_patblt(
+    uint64_t d, int32_t w, int32_t h, int32_t s,
+    int32_t l, int32_t t, int32_t r, int32_t b,
+    uint32_t rop, uint32_t brush_colorref) {
+  if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
+  g_stats.patblt_calls++;
+  kwfex_kdf2_cmd_v1 c;
+  memset(&c, 0, sizeof(c));
+  c.op = KWFEX_KDF2_OP_PATBLT;
+  c.l = l; c.t = t; c.r = r; c.b = b;
+  c.rop = rop;
+  c.brush_colorref = brush_colorref;
+  c.brush_style = KWFEX_KDF2_BS_SOLID;
+  return queue_cmd(d, w, h, s, &c);
 }
 
 int32_t kwfex_kdf2_w32_queue_lineto(uint64_t d, int32_t w, int32_t h, int32_t s, int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t pen) {

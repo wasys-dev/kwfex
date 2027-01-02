@@ -19,14 +19,16 @@
 #include "kdf2_win32u_consumer.h"
 #include "kdf2_win32u_wine_glue.h"
 
-static int extract_view(
-    PHYSDEV dev, kwfex_kdf2_dib_view_v1 *out, uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES]) {
+static int extract_view_common(
+    PHYSDEV dev, int require_pen, kwfex_kdf2_dib_view_v1 *out,
+    uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES]) {
   if (!dev || !out) return 0;
   dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
   DC *dc = get_physdev_dc(dev);
   if (!pdev || !dc || !dc->attr) return 0;
-  if (pdev->pen_uses_region || pdev->pen_style != PS_SOLID ||
-      pdev->pen_width > 1 || pdev->pen_brush.style != BS_SOLID) {
+  if (require_pen &&
+      (pdev->pen_uses_region || pdev->pen_style != PS_SOLID ||
+       pdev->pen_width > 1 || pdev->pen_brush.style != BS_SOLID)) {
     return 0;
   }
   if (dc->attr->map_mode != 0 && dc->attr->map_mode != MM_TEXT) return 0;
@@ -95,6 +97,11 @@ static int extract_view(
   out->clip_rgndata_va = clip_n ? (uint64_t)(uintptr_t)clip_buf : 0u;
   out->is_dibsection = is_dibsection;
   return 1;
+}
+
+static int extract_view(
+    PHYSDEV dev, kwfex_kdf2_dib_view_v1 *out, uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES]) {
+  return extract_view_common(dev, 1, out, clip_buf);
 }
 
 static int maybe_sync_flush(int32_t rc, int32_t is_dibsection) {
@@ -242,6 +249,31 @@ int kwfex_kdf2_w32_hook_barrier_blt(
         pad_hi((int32_t)dst->visrect.right), pad_hi((int32_t)dst->visrect.bottom));
   }
   return (int)kwfex_kdf2_w32_flush_if_blt_overlap(dst_va, src_va, 0, 0, 0, 0);
+}
+
+int kwfex_kdf2_w32_hook_patblt(PHYSDEV dev, const struct bitblt_coords *dst, DWORD rop) {
+  if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
+  if (rop == PATCOPY && dst) {
+    uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
+    kwfex_kdf2_dib_view_v1 v;
+    if (extract_view_common(dev, 0, &v, clip_buf) &&
+        v.is_dibsection == 0 && v.brush_style == BS_SOLID) {
+      int32_t l = (int32_t)dst->visrect.left;
+      int32_t t = (int32_t)dst->visrect.top;
+      int32_t r = (int32_t)dst->visrect.right;
+      int32_t b = (int32_t)dst->visrect.bottom;
+      if (l < 0) l = 0;
+      if (t < 0) t = 0;
+      if (r > v.dst_w) r = v.dst_w;
+      if (b > v.dst_h) b = v.dst_h;
+      if (l < r && t < b) {
+        return maybe_sync_flush(
+            kwfex_kdf2_glue_patblt(&v, l, t, r, b, (uint32_t)rop), v.is_dibsection);
+      }
+    }
+  }
+  (void)kwfex_kdf2_w32_hook_barrier_coords(dev, dst);
+  return 1;
 }
 
 int kwfex_kdf2_w32_hook_gdi_flush(void) {

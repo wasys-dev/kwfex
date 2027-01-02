@@ -69,6 +69,7 @@ extern int kwfex_kdf2_w32_hook_roundrect(PHYSDEV dev, INT l, INT t, INT r, INT b
 extern int kwfex_kdf2_w32_hook_polypolygon(PHYSDEV dev, const POINT *pt, const INT *counts, UINT polygons);
 extern int kwfex_kdf2_w32_hook_gradientfill(PHYSDEV dev, TRIVERTEX *v, ULONG nv, void *g, ULONG ng, ULONG mode);
 extern int kwfex_kdf2_w32_hook_exttextout(void);
+extern int kwfex_kdf2_w32_hook_patblt(PHYSDEV dev, const struct bitblt_coords *dst, DWORD rop);
 extern int kwfex_kdf2_w32_hook_barrier_dst(PHYSDEV dev);
 extern int kwfex_kdf2_w32_hook_barrier_coords(PHYSDEV dev, const struct bitblt_coords *dst);
 extern int kwfex_kdf2_w32_hook_barrier_blt(PHYSDEV dst_dev, PHYSDEV src_dev, const struct bitblt_coords *dst);
@@ -431,6 +432,55 @@ int main(void) {
          st.clip_dedup_hits == 3u && st.max_batch_cmds == 5u && st.fallbacks == 0u && st.faults == 0u);
   pdev.clip = 0;
   printf("KDF2_%s_DIRTY_BARRIER_BATCH_OK bar_fl=3 bar_sk_dst=1 bar_sk_box=2 clip_dedup=3 max_batch=5 total_cmds=9 env_calls=3\n",
+         KDF2_E2E_FLAVOR);
+
+  /* 10. Stage AK: solid PatBlt(PATCOPY) on DDB coalesces directly into open KDF2 batch
+   *     (reusing existing KDF2_OP_PATBLT, ZERO new opcodes!), even with PS_NULL / pen_width=2
+   *     and OOB visrect clamping; ineligible PatBlt (PATINVERT / BS_HATCHED / DIBSection)
+   *     flushes overlapping draws first and falls back cleanly (rc=1). */
+  kwfex_kdf2_w32_reset_stats();
+  uint32_t env_pre_ak = ctx.env_calls;
+  uint32_t cmds_pre_ak = ctx.total_cmds;
+  pdev.clip = (HRGN)(uintptr_t)0x2002u;
+  pdev.brush.style = BS_SOLID;
+  pdev.pen_style = PS_SOLID;
+  pdev.pen_width = 1;
+  dc.hBitmap = (HBITMAP)(uintptr_t)0x3001u; /* DDB */
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 28, 26, 4, 4) == 0);
+  /* Overlapping solid PatBlt with PS_NULL pen & pen_width=2 MUST still coalesce! */
+  pdev.pen_style = PS_NULL;
+  pdev.pen_width = 2;
+  struct bitblt_coords b_pat_in; memset(&b_pat_in, 0, sizeof(b_pat_in));
+  b_pat_in.visrect.left = 10; b_pat_in.visrect.top = 10; b_pat_in.visrect.right = 24; b_pat_in.visrect.bottom = 22;
+  assert(kwfex_kdf2_w32_hook_patblt(&pdev.dev, &b_pat_in, PATCOPY) == 0);
+  /* OOB visrect MUST clamp cleanly to [0,0,64,48] and stay batched! */
+  struct bitblt_coords b_pat_oob; memset(&b_pat_oob, 0, sizeof(b_pat_oob));
+  b_pat_oob.visrect.left = -10; b_pat_oob.visrect.top = -5; b_pat_oob.visrect.right = 70; b_pat_oob.visrect.bottom = 55;
+  assert(kwfex_kdf2_w32_hook_patblt(&pdev.dev, &b_pat_oob, PATCOPY) == 0);
+  pdev.pen_style = PS_SOLID;
+  pdev.pen_width = 1;
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 26, 24) == 0);
+  /* ALL 4 draws + 1 deduped SET_CLIP_RGN = 5 cmds in ONE single batch! */
+  assert(ctx.env_calls == env_pre_ak && kwfex_kdf2_w32_pending_count() == 5u);
+  assert(kwfex_kdf2_w32_hook_gdi_flush() == 0);
+  assert(ctx.env_calls == env_pre_ak + 1u && ctx.total_cmds == cmds_pre_ak + 5u);
+  /* Ineligible PATINVERT overlapping queued RoundRect MUST flush first and return 1! */
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 24, 22, 4, 4) == 0);
+  assert(kwfex_kdf2_w32_hook_patblt(&pdev.dev, &b_pat_in, PATINVERT) == 1);
+  assert(ctx.env_calls == env_pre_ak + 2u && kwfex_kdf2_w32_pending_count() == 0u);
+  /* BS_HATCHED -> fallback 1 */
+  pdev.brush.style = BS_HATCHED;
+  assert(kwfex_kdf2_w32_hook_patblt(&pdev.dev, &b_pat_in, PATCOPY) == 1);
+  pdev.brush.style = BS_SOLID;
+  /* DIBSection -> fallback 1 (never coalesced!) */
+  dc.hBitmap = (HBITMAP)(uintptr_t)0x3002u;
+  assert(kwfex_kdf2_w32_hook_patblt(&pdev.dev, &b_pat_in, PATCOPY) == 1);
+  dc.hBitmap = (HBITMAP)(uintptr_t)0x3001u;
+  pdev.clip = 0;
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.patblt_calls == 2u && st.clip_cmds == 2u && st.clip_dedup_hits == 3u &&
+         st.barrier_flushes == 1u && st.fallbacks == 0u && st.faults == 0u);
+  printf("KDF2_%s_PATBLT_COALESCE_OK patblt=2 oob_clamped=1 env_calls=2 patinvert_fb=1 hatch_fb=1 dib_fb=1 bar_fl=1 clip_dedup=3\n",
          KDF2_E2E_FLAVOR);
   return 0;
 }

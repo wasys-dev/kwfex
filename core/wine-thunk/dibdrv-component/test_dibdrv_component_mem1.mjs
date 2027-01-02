@@ -1342,6 +1342,46 @@ try {
   assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
   console.log(`KDF2_RESET_STATE_PRESERVES_DTLB_PASS calls=5 warm_slices=${rsWarm.readSlices}r/${rsWarm.writeSlices}w dtlb_hits=${rsHits} dtlb_misses=${rsMisses} oracle_exact=1 mode=v8_mock_tlb_only`);
 
+  // 17c. Stage AK: PatBlt(PATCOPY) coalesced into KDF2 batch with overlapping RoundRect/LineTo
+  //      under SET_CLIP_RGN + OOB rect clamping [-10,-5,70,70] -> bit-exact vs native oracle, 0r/0w warm!
+  const patCoalesceCmds = [
+    { op: OP.SET_CLIP_RGN, aux0: 3, auxVa: AUX_VA, auxBytes: rgnBytes.length },
+    { op: OP.ROUNDRECT, l: 6, t: 6, r: 34, b: 30, aux0: 8, aux1: 8, pen: 0x00ffffff, brush: 0x00224466, brushStyle: BS.SOLID },
+    { op: OP.PATBLT, l: 10, t: 10, r: 28, b: 24, rop: PATCOPY, brush: 0x003388cc, brushStyle: BS.SOLID },
+    { op: OP.PATBLT, l: -10, t: -5, r: 70, b: 70, rop: PATCOPY, brush: 0x00112233, brushStyle: BS.SOLID },
+    { op: OP.LINETO, l: 4, t: 12, r: 60, b: 52, pen: 0x0066ddff },
+  ];
+  const patCoalesceOracleSha = sha256(runTp2Oracle("pat_coalesce", patCoalesceCmds, rgnBytes, dstBase));
+  const patHdr = encodeHdr({ cmdCount: patCoalesceCmds.length, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA });
+  const patCmdBytes = patCoalesceCmds.map(encodeCmd);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_TP2) | 0, 0);
+  new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 103n, true);
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, ASID_TP2) | 0, 0);
+  host.writeBytes(DST_VA, dstBase);
+  host.writeBytes(AUX_VA, rgnBytes);
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(patHdr, hdrPtr);
+    patCmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128));
+  }
+  ex.kwfex_comp_reset_state();
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, "pat_coalesce cold failed");
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), patCoalesceOracleSha, "pat_coalesce cold SHA mismatch");
+  host.resetCounts();
+  ex.kwfex_mem1_dtlb_stats_reset();
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, "pat_coalesce warm failed");
+  const pcWarm = host.getCounts();
+  const pcHits = ex.kwfex_mem1_dtlb_hits() >>> 0;
+  const pcMisses = ex.kwfex_mem1_dtlb_misses() >>> 0;
+  assert.equal(pcWarm.readSlices, 0, `pat_coalesce expected 0 readSlices, got ${pcWarm.readSlices}`);
+  assert.equal(pcWarm.writeSlices, 0, `pat_coalesce expected 0 writeSlices, got ${pcWarm.writeSlices}`);
+  assert.equal(pcMisses, 0, `pat_coalesce expected 0 dtlbMisses, got ${pcMisses}`);
+  assert.ok(pcHits > 0, "pat_coalesce expected dtlbHits > 0");
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), patCoalesceOracleSha, "pat_coalesce warm SHA mismatch");
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, ASID_TP2) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
+  console.log(`KDF2_PATBLT_COALESCE_ORACLE_PASS oob_clamped=1 warm_slices=${pcWarm.readSlices}r/${pcWarm.writeSlices}w dtlb_hits=${pcHits} dtlb_misses=${pcMisses} oracle_exact=1 mode=v8_mock_tlb_only`);
+
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",
     mode: "v8_mock_tlb_only",

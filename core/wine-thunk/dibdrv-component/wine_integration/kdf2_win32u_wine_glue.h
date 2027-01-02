@@ -38,6 +38,7 @@ typedef struct kwfex_kdf2_dib_view_v1 {
 } kwfex_kdf2_dib_view_v1;
 
 /* Return 0 if queued/dispatched to KDF2, 1 to fall back to stock Wine dibdrv, <0 on fault. */
+int32_t kwfex_kdf2_glue_patblt(const kwfex_kdf2_dib_view_v1 *v, int32_t l, int32_t t, int32_t r, int32_t b, uint32_t rop);
 int32_t kwfex_kdf2_glue_lineto(const kwfex_kdf2_dib_view_v1 *v, int32_t x1, int32_t y1);
 int32_t kwfex_kdf2_glue_rectangle(const kwfex_kdf2_dib_view_v1 *v, int32_t l, int32_t t, int32_t r, int32_t b);
 int32_t kwfex_kdf2_glue_ellipse(const kwfex_kdf2_dib_view_v1 *v, int32_t l, int32_t t, int32_t r, int32_t b);

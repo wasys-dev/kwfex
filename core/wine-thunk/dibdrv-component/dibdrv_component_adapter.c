@@ -1743,6 +1743,11 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
   switch (cmd->op) {
     case KWFEX_KDF2_OP_PATBLT: {
       if (cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
+      int32_t pl = cmd->l < 0 ? 0 : cmd->l;
+      int32_t pt = cmd->t < 0 ? 0 : cmd->t;
+      int32_t pr = cmd->r > dw_s ? dw_s : cmd->r;
+      int32_t pb = cmd->b > dh_s ? dh_s : cmd->b;
+      if (pl >= pr || pt >= pb) return 0;
       const struct brush_pattern *pat_ptr = NULL;
       struct brush_pattern pat;
       if (cmd->brush_style == KWFEX_KDF2_BS_PATTERN) {
@@ -1769,7 +1774,7 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
         pat_ptr = &pat;
       }
       dibdrv_SelectBrush(&g_dst_pdev.dev, COMP_BRUSH_HANDLE, pat_ptr);
-      fill_coords(&dc, cmd->l, cmd->t, cmd->r - cmd->l, cmd->b - cmd->t);
+      fill_coords(&dc, pl, pt, pr - pl, pb - pt);
       ok = dibdrv_PatBlt(&g_dst_pdev.dev, &dc, cmd->rop ? cmd->rop : PATCOPY);
       break;
     }

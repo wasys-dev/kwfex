@@ -39,6 +39,17 @@ static int32_t sync_clip(const kwfex_kdf2_dib_view_v1 *v) {
       v->clip_rgndata_va, v->clip_rgndata_bytes, v->clip_rect_count);
 }
 
+int32_t kwfex_kdf2_glue_patblt(
+    const kwfex_kdf2_dib_view_v1 *v, int32_t l, int32_t t, int32_t r, int32_t b, uint32_t rop) {
+  if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
+  if (!view_is_fast_32bpp(v) || v->brush_style != KWFEX_WIN32_BS_SOLID || l >= r || t >= b)
+    return 1;
+  int32_t crc = sync_clip(v);
+  if (crc != 0) return crc;
+  return kwfex_kdf2_w32_queue_patblt(
+      v->dst_va, v->dst_w, v->dst_h, v->dst_stride, l, t, r, b, rop, v->brush_colorref);
+}
+
 int32_t kwfex_kdf2_glue_lineto(const kwfex_kdf2_dib_view_v1 *v, int32_t x1, int32_t y1) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
   if (!view_is_fast_32bpp(v)) { kwfex_kdf2_w32_note_bypass(); return 1; }

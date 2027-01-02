@@ -49,8 +49,8 @@
      struct clipped_rects clipped_rects;
      DWORD and = 0, xor = 0;
 +#ifdef KWFEX_KDF2_WIN32U_HOOK
-+    extern int kwfex_kdf2_w32_hook_barrier_coords( PHYSDEV, const struct bitblt_coords * );
-+    (void)kwfex_kdf2_w32_hook_barrier_coords( dev, dst );
++    extern int kwfex_kdf2_w32_hook_patblt( PHYSDEV, const struct bitblt_coords *, DWORD );
++    { int _krc = kwfex_kdf2_w32_hook_patblt( dev, dst, rop ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
 +#endif
      BOOL ret = TRUE;
 @@ -1247,12 +1263,16 @@
