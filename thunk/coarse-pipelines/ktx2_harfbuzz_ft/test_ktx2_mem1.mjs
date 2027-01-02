@@ -800,6 +800,7 @@ if (oracleU16Gray && oracleU16Lcd && Array.isArray(oracleMeta.utf16Units) && Arr
   const mem0InvSame = ex.kwfex_mem1_dtlb_get_gen_invalidations();
   assert.equal(mem0InvSame, 0n, `bind_gen mode=1 unchanged expected 0 invalidations, got ${mem0InvSame}`);
   gdv0.setBigUint64(Number(genOffMem0), 11n, true);
+  host.writeGuest(VA_DIB_SC, bgDib);
   assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
   const mem0InvBump = ex.kwfex_mem1_dtlb_get_gen_invalidations();
   assert.equal(mem0InvBump, 1n, `bind_gen mode=1 bump expected 1 invalidation, got ${mem0InvBump}`);
@@ -812,13 +813,14 @@ if (oracleU16Gray && oracleU16Lcd && Array.isArray(oracleMeta.utf16Units) && Arr
 
   // mode=2 (mem1 private memory word)
   const genWordAddr = ex.ktx2_test_gen_word_addr();
-  const gdv1 = new DataView(ex.memory.buffer);
-  gdv1.setBigUint64(Number(genWordAddr), 100n, true);
+  new DataView(ex.memory.buffer).setBigUint64(Number(genWordAddr), 100n, true);
   ex.kwfex_mem1_bind_gen(genWordAddr, 2);
+  host.writeGuest(VA_DIB_SC, bgDib);
   assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
   const mem1InvSame = ex.kwfex_mem1_dtlb_get_gen_invalidations();
   assert.equal(mem1InvSame, 0n, `bind_gen mode=2 unchanged expected 0 invalidations, got ${mem1InvSame}`);
-  gdv1.setBigUint64(Number(genWordAddr), 101n, true);
+  new DataView(ex.memory.buffer).setBigUint64(Number(genWordAddr), 101n, true);
+  host.writeGuest(VA_DIB_SC, bgDib);
   assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
   const mem1InvBump = ex.kwfex_mem1_dtlb_get_gen_invalidations();
   assert.equal(mem1InvBump, 1n, `bind_gen mode=2 bump expected 1 invalidation, got ${mem1InvBump}`);
@@ -827,7 +829,7 @@ if (oracleU16Gray && oracleU16Lcd && Array.isArray(oracleMeta.utf16Units) && Arr
   // mode=0 (disable polling)
   ex.kwfex_mem1_bind_gen(0n, 0);
   gdv0.setBigUint64(Number(genOffMem0), 999n, true);
-  gdv1.setBigUint64(Number(genWordAddr), 999n, true);
+  new DataView(ex.memory.buffer).setBigUint64(Number(genWordAddr), 999n, true);
   assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
   const offInv = ex.kwfex_mem1_dtlb_get_gen_invalidations();
   assert.equal(offInv, 1n, "bind_gen mode=0 must stop incrementing invalidations!");
