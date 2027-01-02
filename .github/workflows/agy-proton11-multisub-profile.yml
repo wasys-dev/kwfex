@@ -223,6 +223,23 @@ jobs:
           test -s "$PROTON_WINE_SRC/include/wine/vulkan.h"
           test -s "$PROTON_WINE_SRC/dlls/ntdll/ntsyscalls.h"
           test -s "$PROTON_WINE_SRC/dlls/win32u/win32syscalls.h"
+          # GE-Proton Makefile.in WINE_SOURCE_ARGS excludes these generated winevulkan/vulkan-1
+          # files from src tarball. We build ONLY win32u.so with --without-vulkan, so these
+          # are never compiled or linked — empty placeholders satisfy tools/makedep only.
+          for unused in \
+            dlls/vulkan-1/vulkan-1.spec \
+            dlls/winevulkan/loader_thunks.c \
+            dlls/winevulkan/loader_thunks.h \
+            dlls/winevulkan/vulkan_thunks.c \
+            dlls/winevulkan/vulkan_thunks.h \
+            dlls/winevulkan/winevulkan.json \
+            dlls/winevulkan/winevulkan.spec; do
+            if [ ! -e "$PROTON_WINE_SRC/$unused" ]; then
+              mkdir -p "$(dirname "$PROTON_WINE_SRC/$unused")"
+              : > "$PROTON_WINE_SRC/$unused"
+              echo "UNUSED_WINEVULKAN_PLACEHOLDER=$unused"
+            fi
+          done
           cd /tmp/proton-vt-build
           "$PROTON_WINE_SRC/configure" \
             --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
