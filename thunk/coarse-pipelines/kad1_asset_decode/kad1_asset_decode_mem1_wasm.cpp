@@ -50,6 +50,71 @@ extern "C" {
   uint32_t kwfex_z_priv_free_count(void);
   void *memcpy(void *dst, const void *src, size_t n);
 
+#ifdef KWFEX_PNG_SIMD_FILTER
+  /* Pure-MIT Wasm SIMD128 PNG row unfilter hooks (RFC 2083 §6; zero libpng source). */
+  int kwfex_png_unfilter_row_simd(
+      uint8_t *row, const uint8_t *prev, size_t rowbytes, int pixel_depth, int filter) {
+    if (filter == 2 && prev != nullptr) { /* UP (any bpp): 16 bytes/op */
+      size_t i = 0u;
+#ifdef __wasm_simd128__
+      for (; i + 16u <= rowbytes; i += 16u) {
+        wasm_v128_store(row + i, wasm_i8x16_add(wasm_v128_load(row + i), wasm_v128_load(prev + i)));
+      }
+#endif
+      for (; i < rowbytes; ++i) row[i] = static_cast<uint8_t>(row[i] + prev[i]);
+      return 1;
+    }
+    if (pixel_depth != 32) return 0;
+    if (filter == 1) { /* SUB4: 4-pixel parallel SIMD128 prefix add */
+      if (rowbytes <= 4u) return 1;
+      size_t i = 4u;
+#ifdef __wasm_simd128__
+      v128_t prev_px = wasm_i32x4_make(static_cast<int32_t>(
+          static_cast<uint32_t>(row[0]) | (static_cast<uint32_t>(row[1]) << 8u) |
+          (static_cast<uint32_t>(row[2]) << 16u) | (static_cast<uint32_t>(row[3]) << 24u)), 0, 0, 0);
+      const v128_t v0 = wasm_i8x16_splat(0);
+      for (; i + 16u <= rowbytes; i += 16u) {
+        v128_t v = wasm_i8x16_add(wasm_v128_load(row + i), prev_px);
+        v = wasm_i8x16_add(v, wasm_i8x16_shuffle(v0, v, 0, 0, 0, 0, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27));
+        v = wasm_i8x16_add(v, wasm_i8x16_shuffle(v0, v, 0, 0, 0, 0, 0, 0, 0, 0, 16, 17, 18, 19, 20, 21, 22, 23));
+        wasm_v128_store(row + i, v);
+        prev_px = wasm_i32x4_make(wasm_i32x4_extract_lane(v, 3), 0, 0, 0);
+      }
+#endif
+      for (; i < rowbytes; ++i) row[i] = static_cast<uint8_t>(row[i] + row[i - 4u]);
+      return 1;
+    }
+    if (filter == 3 && prev != nullptr) { /* AVG4 */
+      for (size_t i = 0u; i < 4u && i < rowbytes; ++i) {
+        row[i] = static_cast<uint8_t>(row[i] + (prev[i] >> 1u));
+      }
+      for (size_t i = 4u; i < rowbytes; ++i) {
+        row[i] = static_cast<uint8_t>(row[i] + ((static_cast<uint32_t>(row[i - 4u]) + static_cast<uint32_t>(prev[i])) >> 1u));
+      }
+      return 1;
+    }
+    if (filter == 4 && prev != nullptr) { /* PAETH4 */
+      for (size_t i = 0u; i < 4u && i < rowbytes; ++i) {
+        row[i] = static_cast<uint8_t>(row[i] + prev[i]);
+      }
+      for (size_t i = 4u; i < rowbytes; ++i) {
+        const int a = static_cast<int>(row[i - 4u]);
+        const int b = static_cast<int>(prev[i]);
+        const int c = static_cast<int>(prev[i - 4u]);
+        const int p = b - c;
+        const int pc = a - c;
+        const int pa = p < 0 ? -p : p;
+        const int pb = pc < 0 ? -pc : pc;
+        const int pab = (p + pc) < 0 ? -(p + pc) : (p + pc);
+        const int pr = (pb < pa) ? ((pab < pb) ? c : b) : ((pab < pa) ? c : a);
+        row[i] = static_cast<uint8_t>(row[i] + static_cast<uint8_t>(pr));
+      }
+      return 1;
+    }
+    return 0;
+  }
+#endif
+
   __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
   int32_t kwfex_cf_preflight_read_span(uint64_t va, uint64_t len);
 
