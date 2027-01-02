@@ -65,15 +65,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53289488822'
-          name: kwfex-coarse-pipelines-eca77dd6e8261453e2281adf0033645db1765cd4
+          run-id: '53290965962'
+          name: kwfex-coarse-pipelines-40a4ce7c36f095ea20728df4d18a65243c1e7bd0
           path: inputs/pr122
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53289922990'
-          name: kwfex-llvm-auto-mem1-simd-b2e0998dfaa564c9858b1e1d447c698357579ed2
+          run-id: '53290940457'
+          name: kwfex-llvm-auto-mem1-simd-b6a146e5bcfea86b3e25773ed806fa38c68a88fd
           path: inputs/pr123
 
       - uses: actions/download-artifact@v4
@@ -86,15 +86,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53289469615'
-          name: kwfex-ktx2-mem1-49d59be5c3fc11b974294e585d215c8c6822c637
+          run-id: '53290902337'
+          name: kwfex-ktx2-mem1-2ea6e95cccd78acda2e98b7245790a5f3dc76e4e
           path: inputs/pr127
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53289451746'
-          name: kwfex-dibdrv-component-mem1-f1c71e0bada33d0ba3a6a965cc0a18664633e5b7
+          run-id: '53291004867'
+          name: kwfex-dibdrv-component-mem1-4a12e5aacf4ae736a3fd8268517fdc06b84cf155
           path: inputs/pr128
 
       - name: Audit sanitized CI snapshots (#122, #123, #124, #126, #128) & render unified live+component dashboard
