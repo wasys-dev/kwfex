@@ -255,6 +255,25 @@ jobs:
             echo "KBT1_MEM1_WAT_SKIPPED=older_wabt_no_multi_memory_verified_by_node26_validate_and_binary_scan"
           fi
 
+          # Fetch pinned Wine 11.0 db11d0fe bitblt.c ONLY in CI to extract calc_1d_stretch_params oracle (never committed!)
+          mkdir -p out/wine_stretch_ref
+          curl -fsSL --retry 4 --retry-delay 2 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/db11d0fe6a169c457e23d007e20404643d067aa8/dlls/win32u/dibdrv/bitblt.c" \
+            -o out/wine_stretch_ref/bitblt.c
+          python3 - << 'PYEOF'
+          import re
+          src = open("out/wine_stretch_ref/bitblt.c", "r", encoding="utf-8").read()
+          m = re.search(r"static [^\n]*calc_1d_stretch_params\s*\([^)]*\)\s*\{.*?\n\}", src, re.S)
+          if m:
+              print("=== WINE 11.0 db11d0fe calc_1d_stretch_params ===")
+              print(m.group(0))
+          else:
+              print("NOTE: calc_1d_stretch_params regex miss; printing stretch_params refs")
+              for line in src.splitlines():
+                  if "calc_1d_stretch" in line or "err_add" in line or "err_start" in line:
+                      print(line)
+          PYEOF
+
           # Compile & run portable freestanding 256-entry autobatch queue unit test + dump KBT1 wire batch
           clang -std=c11 -O2 -Wall -Wextra -Werror \
             -I thunk/coarse-pipelines/common \

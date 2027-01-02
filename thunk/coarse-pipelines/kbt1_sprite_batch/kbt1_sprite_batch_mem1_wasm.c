@@ -1047,6 +1047,17 @@ static int32_t read_src_px_fmt_m1(
   return rc;
 }
 
+/* Pure-MIT closed-form midpoint Bresenham nearest-neighbor coordinate mapping
+ * (independently derived for top-down positive extents, matching Wine 11.0
+ * COLORONCOLOR stretch/shrink stepping without copying LGPL code). */
+static inline uint32_t wine_exact_stretch_coord(uint32_t rel, uint32_t src_ext, uint32_t dst_ext) {
+  if (src_ext <= 1u || dst_ext <= 1u) return 0u;
+  const uint64_t num = (2ull * (uint64_t)rel + 1ull) * (uint64_t)src_ext - 1ull;
+  const uint64_t den = 2ull * (uint64_t)dst_ext;
+  const uint32_t s = (uint32_t)(num / den);
+  return s < src_ext ? s : (src_ext - 1u);
+}
+
 static int32_t exec_stretch_rect_m1(
     const struct kbt1_cmd_v1 *c, uint64_t dst_va, uint64_t dib_end,
     uint32_t dst_stride, uint32_t dst_fmt,
@@ -1054,6 +1065,7 @@ static int32_t exec_stretch_rect_m1(
   const uint32_t src_w = KBT1_STRETCH_SRC_W(c);
   const uint32_t src_h = KBT1_STRETCH_SRC_H(c);
   const int bilinear = (c->flags & KBT1_STRETCH_BILINEAR) != 0u;
+  const int wine_exact = (!bilinear) && ((c->flags & KBT1_STRETCH_WINE_EXACT) != 0u);
   const uint64_t atlas_end = c->src_va + (uint64_t)c->src_stride * (uint64_t)c->src_atlas_h;
   const uint32_t bpp = fmt_bpp(c->src_fmt);
   const uint32_t src_row_bytes = src_w * bpp;
@@ -1077,7 +1089,9 @@ static int32_t exec_stretch_rect_m1(
     uint32_t *dw = (uint32_t *)g_dst_row;
 
     if (!bilinear) {
-      const uint32_t sy = c->src_y + (uint32_t)(((uint64_t)rel_y * src_h) / c->height);
+      const uint32_t sy = c->src_y + (wine_exact
+          ? wine_exact_stretch_coord(rel_y, src_h, c->height)
+          : (uint32_t)(((uint64_t)rel_y * src_h) / c->height));
       const uint64_t s_rva = c->src_va + (uint64_t)sy * c->src_stride + (uint64_t)c->src_x * bpp;
       uint64_t s_off = 0u;
       const int32_t src_rc = src_row_slice(s_rva, src_row_bytes, atlas_end, &s_off);
@@ -1088,7 +1102,9 @@ static int32_t exec_stretch_rect_m1(
       }
       for (uint32_t i = 0u; i < cw; ++i) {
         const uint32_t rel_x = (uint32_t)(x_lo - c->dst_x) + i;
-        const uint32_t sx = (uint32_t)(((uint64_t)rel_x * src_w) / c->width);
+        const uint32_t sx = wine_exact
+            ? wine_exact_stretch_coord(rel_x, src_w, c->width)
+            : (uint32_t)(((uint64_t)rel_x * src_w) / c->width);
         uint32_t opx = 0u;
         if (src_rc == 0) {
           if (c->src_fmt == KBT1_FMT_RGB565) opx = load_rgb565_px_m1(s_off, sx, dst_fmt);

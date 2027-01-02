@@ -48,6 +48,7 @@ enum {
 /* Flags & packed source-dimension helpers for KBT1_CMD_STRETCH_RECT (op=7): */
 #define KBT1_STRETCH_NEAREST      0u
 #define KBT1_STRETCH_BILINEAR     1u
+#define KBT1_STRETCH_WINE_EXACT   2u /* Midpoint Bresenham nearest matching Wine 11.0 COLORONCOLOR */
 #define KBT1_STRETCH_SRC_WH(w, h) (((uint32_t)(w) & 0xffffu) | (((uint32_t)(h) & 0xffffu) << 16u))
 #define KBT1_STRETCH_SRC_W(c)     ((c)->color_argb & 0xffffu)
 #define KBT1_STRETCH_SRC_H(c)     (((c)->color_argb >> 16u) & 0xffffu)
