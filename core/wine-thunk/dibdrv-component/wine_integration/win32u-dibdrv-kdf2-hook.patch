@@ -10,8 +10,8 @@
      RECT bounds;
  
 +#ifdef KWFEX_KDF2_WIN32U_HOOK
-+    extern int kwfex_kdf2_w32_hook_exttextout( void );
-+    (void)kwfex_kdf2_w32_hook_exttextout();
++    extern int kwfex_kdf2_w32_hook_barrier_dst( PHYSDEV );
++    (void)kwfex_kdf2_w32_hook_barrier_dst( dev );
 +#endif
      if (!pdev->font) return FALSE;
 @@ -995,4 +999,8 @@
@@ -49,8 +49,8 @@
      struct clipped_rects clipped_rects;
      DWORD and = 0, xor = 0;
 +#ifdef KWFEX_KDF2_WIN32U_HOOK
-+    extern int kwfex_kdf2_w32_hook_exttextout( void );
-+    (void)kwfex_kdf2_w32_hook_exttextout();
++    extern int kwfex_kdf2_w32_hook_barrier_coords( PHYSDEV, const struct bitblt_coords * );
++    (void)kwfex_kdf2_w32_hook_barrier_coords( dev, dst );
 +#endif
      BOOL ret = TRUE;
 @@ -1247,12 +1263,16 @@
@@ -115,8 +115,8 @@
      DWORD ret = ERROR_SUCCESS;
      dib_info src_dib;
 +#ifdef KWFEX_KDF2_WIN32U_HOOK
-+    extern int kwfex_kdf2_w32_hook_exttextout( void );
-+    (void)kwfex_kdf2_w32_hook_exttextout();
++    extern int kwfex_kdf2_w32_hook_barrier_coords( PHYSDEV, const struct bitblt_coords * );
++    (void)kwfex_kdf2_w32_hook_barrier_coords( dev, dst );
 +#endif
      HRGN tmp_rgn = 0;
 @@ -1054,8 +1058,12 @@
@@ -128,8 +128,8 @@
      DWORD *masks = (DWORD *)info->bmiColors;
  
 +#ifdef KWFEX_KDF2_WIN32U_HOOK
-+    extern int kwfex_kdf2_w32_hook_exttextout( void );
-+    (void)kwfex_kdf2_w32_hook_exttextout();
++    extern int kwfex_kdf2_w32_hook_barrier_coords( PHYSDEV, const struct bitblt_coords * );
++    (void)kwfex_kdf2_w32_hook_barrier_coords( dev, dst );
 +#endif
      TRACE( "%p %p\n", dev, info );
 @@ -1407,7 +1415,11 @@
@@ -139,8 +139,8 @@
      DC *dc_dst = get_physdev_dc( dst_dev );
  
 +#ifdef KWFEX_KDF2_WIN32U_HOOK
-+    extern int kwfex_kdf2_w32_hook_exttextout( void );
-+    (void)kwfex_kdf2_w32_hook_exttextout();
++    extern int kwfex_kdf2_w32_hook_barrier_blt( PHYSDEV, PHYSDEV, const struct bitblt_coords * );
++    (void)kwfex_kdf2_w32_hook_barrier_blt( dst_dev, src_dev, dst );
 +#endif
      if (dst->width == 1 && src->width > 1) src->width--;
      if (dst->height == 1 && src->height > 1) src->height--;
@@ -151,8 +151,8 @@
      DC *dc_dst = get_physdev_dc( dst_dev );
  
 +#ifdef KWFEX_KDF2_WIN32U_HOOK
-+    extern int kwfex_kdf2_w32_hook_exttextout( void );
-+    (void)kwfex_kdf2_w32_hook_exttextout();
++    extern int kwfex_kdf2_w32_hook_barrier_blt( PHYSDEV, PHYSDEV, const struct bitblt_coords * );
++    (void)kwfex_kdf2_w32_hook_barrier_blt( dst_dev, src_dev, dst );
 +#endif
      return dc_dst->nulldrv.funcs->pAlphaBlend( &dc_dst->nulldrv, dst, src_dev, src, blend );
  }

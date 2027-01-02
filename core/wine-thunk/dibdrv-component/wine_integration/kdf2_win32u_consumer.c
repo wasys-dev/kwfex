@@ -39,6 +39,12 @@ static _Thread_local uint32_t g_tls_active_clip_bytes = 0u;
 static _Thread_local uint64_t g_tls_active_clip_dst_va = 0u;
 static _Thread_local int g_tls_active_clip_valid = 0;
 static _Thread_local int g_tls_host_clip_dirty = 0;
+static _Thread_local int32_t g_tls_dirty_l = 0;
+static _Thread_local int32_t g_tls_dirty_t = 0;
+static _Thread_local int32_t g_tls_dirty_r = 0;
+static _Thread_local int32_t g_tls_dirty_b = 0;
+static _Thread_local int g_tls_dirty_has_box = 0;
+static _Thread_local int g_tls_dirty_full = 0;
 #if defined(KWFEX_COARSE_USE_C2_ENVELOPE) && defined(__x86_64__)
 static _Alignas(16) _Thread_local struct {
   kwfex_kdf2_batch_hdr_v1 hdr;
@@ -46,6 +52,53 @@ static _Alignas(16) _Thread_local struct {
 } g_tls_c2_pkg;
 static _Alignas(16) _Thread_local uint8_t g_tls_rect_scratch[4096];
 #endif
+
+static void dirty_reset(void) {
+  g_tls_dirty_l = 0;
+  g_tls_dirty_t = 0;
+  g_tls_dirty_r = 0;
+  g_tls_dirty_b = 0;
+  g_tls_dirty_has_box = 0;
+  g_tls_dirty_full = 0;
+}
+
+static void dirty_add_box(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+  if (g_tls_dirty_full) return;
+  int64_t l = (x0 < x1 ? (int64_t)x0 : (int64_t)x1) - 2;
+  int64_t r = (x0 > x1 ? (int64_t)x0 : (int64_t)x1) + 2;
+  int64_t t = (y0 < y1 ? (int64_t)y0 : (int64_t)y1) - 2;
+  int64_t b = (y0 > y1 ? (int64_t)y0 : (int64_t)y1) + 2;
+  int32_t cl = l < INT32_MIN ? INT32_MIN : (int32_t)l;
+  int32_t cr = r > INT32_MAX ? INT32_MAX : (int32_t)r;
+  int32_t ct = t < INT32_MIN ? INT32_MIN : (int32_t)t;
+  int32_t cb = b > INT32_MAX ? INT32_MAX : (int32_t)b;
+  if (!g_tls_dirty_has_box) {
+    g_tls_dirty_l = cl; g_tls_dirty_t = ct; g_tls_dirty_r = cr; g_tls_dirty_b = cb;
+    g_tls_dirty_has_box = 1;
+  } else {
+    if (cl < g_tls_dirty_l) g_tls_dirty_l = cl;
+    if (ct < g_tls_dirty_t) g_tls_dirty_t = ct;
+    if (cr > g_tls_dirty_r) g_tls_dirty_r = cr;
+    if (cb > g_tls_dirty_b) g_tls_dirty_b = cb;
+  }
+}
+
+static void dirty_note_cmd(const kwfex_kdf2_cmd_v1 *cmd) {
+  switch (cmd->op) {
+    case KWFEX_KDF2_OP_SET_CLIP_RGN:
+    case KWFEX_KDF2_OP_SELECT_BRUSH:
+      return;
+    case KWFEX_KDF2_OP_LINETO:
+    case KWFEX_KDF2_OP_RECTANGLE:
+    case KWFEX_KDF2_OP_ELLIPSE:
+    case KWFEX_KDF2_OP_ROUNDRECT:
+      dirty_add_box(cmd->l, cmd->t, cmd->r, cmd->b);
+      return;
+    default:
+      g_tls_dirty_full = 1;
+      return;
+  }
+}
 
 static uint32_t current_pid(void) {
   if (__builtin_expect(g_pid_override != 0u, 0)) return g_pid_override;
@@ -63,6 +116,7 @@ static void check_fork_pid(void) {
       g_stats.pid_discards += g_tls_count;
       g_tls_count = 0u;
     }
+    dirty_reset();
     g_tls_active_clip_valid = 0;
     g_tls_host_clip_dirty = 0;
   }
@@ -78,6 +132,7 @@ void kwfex_kdf2_w32_dump_stats(void) {
           "KDF2_W32_STATS pid=%lu calls=%llu submitted=%llu flushed=%llu bypassed=%llu "
           "fallbacks=%llu faults=%llu last_rc=%d pid_discards=%llu del_flushes=%llu "
           "clips=%llu bs_null=%llu dib_sync=%llu "
+          "bar_fl=%llu bar_sk_dst=%llu bar_sk_box=%llu clip_dedup=%llu max_batch=%llu "
           "lineto=%llu rect=%llu ellipse=%llu roundrect=%llu poly=%llu grad=%llu\n",
           (unsigned long)current_pid(),
           (unsigned long long)g_stats.calls,
@@ -92,6 +147,11 @@ void kwfex_kdf2_w32_dump_stats(void) {
           (unsigned long long)g_stats.clip_cmds,
           (unsigned long long)g_stats.bs_null_calls,
           (unsigned long long)g_stats.dib_sync_flushes,
+          (unsigned long long)g_stats.barrier_flushes,
+          (unsigned long long)g_stats.barrier_skipped_dst,
+          (unsigned long long)g_stats.barrier_skipped_box,
+          (unsigned long long)g_stats.clip_dedup_hits,
+          (unsigned long long)g_stats.max_batch_cmds,
           (unsigned long long)g_stats.lineto_calls,
           (unsigned long long)g_stats.rectangle_calls,
           (unsigned long long)g_stats.ellipse_calls,
@@ -187,6 +247,7 @@ void kwfex_kdf2_w32_init(kwfex_kdf2_submit_fn submit_fn, void *user_ctx) {
   g_submit_fn = submit_fn ? submit_fn : default_c2_envelope_submit;
   g_submit_ctx = user_ctx;
   g_tls_count = 0u;
+  dirty_reset();
   g_tls_active_clip_valid = 0;
   g_tls_host_clip_dirty = 0;
   g_tls_pid = current_pid();
@@ -199,6 +260,7 @@ void kwfex_kdf2_w32_set_enabled(int enabled) {
   g_kdf2_w32_enabled = enabled ? 1 : 0;
   if (!g_kdf2_w32_enabled) {
     g_tls_count = 0u;
+    dirty_reset();
     g_tls_active_clip_valid = 0;
     g_tls_host_clip_dirty = 0;
   }
@@ -289,6 +351,7 @@ int32_t kwfex_kdf2_w32_flush(void) {
   ensure_env_init();
   uint32_t n = g_tls_count;
   g_tls_count = 0u;
+  dirty_reset();
   g_tls_active_clip_valid = 0;
   if (__builtin_expect(!g_kdf2_w32_enabled || !g_submit_fn, 0)) {
     g_stats.bypassed += n;
@@ -297,6 +360,7 @@ int32_t kwfex_kdf2_w32_flush(void) {
   g_tls_hdr.cmd_count = n;
   g_stats.calls++;
   g_stats.batches_flushed++;
+  if ((uint64_t)n > g_stats.max_batch_cmds) g_stats.max_batch_cmds = (uint64_t)n;
   kdf2_w32_note_first_hit("batch");
   int32_t rc = g_submit_fn(KWFEX_KWXC_OP_KDF2_DISPATCH, &g_tls_hdr, g_tls_cmds, n, g_submit_ctx);
   g_stats.last_rc = rc;
@@ -308,6 +372,45 @@ int32_t kwfex_kdf2_w32_flush(void) {
     g_stats.faults++;
   }
   return rc;
+}
+
+int32_t kwfex_kdf2_w32_flush_if_dst(uint64_t dst_va) {
+  check_fork_pid();
+  if (__builtin_expect(g_tls_count == 0u, 1)) return 0;
+  if (dst_va != 0u && dst_va != g_tls_hdr.dst_va) {
+    g_stats.barrier_skipped_dst++;
+    return 0;
+  }
+  g_stats.barrier_flushes++;
+  return kwfex_kdf2_w32_flush();
+}
+
+int32_t kwfex_kdf2_w32_flush_if_dst_overlap(
+    uint64_t dst_va, int32_t l, int32_t t, int32_t r, int32_t b) {
+  check_fork_pid();
+  if (__builtin_expect(g_tls_count == 0u, 1)) return 0;
+  if (dst_va != 0u && dst_va != g_tls_hdr.dst_va) {
+    g_stats.barrier_skipped_dst++;
+    return 0;
+  }
+  if (l < r && t < b && g_tls_dirty_has_box && !g_tls_dirty_full &&
+      (r <= g_tls_dirty_l || l >= g_tls_dirty_r || b <= g_tls_dirty_t || t >= g_tls_dirty_b)) {
+    g_stats.barrier_skipped_box++;
+    return 0;
+  }
+  g_stats.barrier_flushes++;
+  return kwfex_kdf2_w32_flush();
+}
+
+int32_t kwfex_kdf2_w32_flush_if_blt_overlap(
+    uint64_t dst_va, uint64_t src_va, int32_t l, int32_t t, int32_t r, int32_t b) {
+  check_fork_pid();
+  if (__builtin_expect(g_tls_count == 0u, 1)) return 0;
+  if (src_va != 0u && src_va == g_tls_hdr.dst_va) {
+    g_stats.barrier_flushes++;
+    return kwfex_kdf2_w32_flush();
+  }
+  return kwfex_kdf2_w32_flush_if_dst_overlap(dst_va, l, t, r, b);
 }
 
 int32_t kwfex_kdf2_w32_on_gdi_flush(void) {
@@ -353,8 +456,10 @@ static int32_t queue_cmd(
     g_tls_hdr.dst_w = dst_w;
     g_tls_hdr.dst_h = dst_h;
     g_tls_hdr.dst_stride = dst_stride;
+    dirty_reset();
   }
   g_tls_cmds[g_tls_count++] = *cmd;
+  dirty_note_cmd(cmd);
   g_stats.queued_cmds++;
   return 0;
 }
@@ -459,6 +564,7 @@ int32_t kwfex_kdf2_w32_queue_set_clip_rgn(
   if (!valid_dst(d, w, h, s)) { g_stats.fallbacks++; return 1; }
   if (rect_count == 0u) {
     if (!g_tls_host_clip_dirty && (!g_tls_active_clip_valid || g_tls_active_clip_n == 0u)) {
+      g_stats.clip_dedup_hits++;
       return 0;
     }
     if (g_tls_count + 1u >= KWFEX_KDF2_W32_BATCH_CAP) {
@@ -491,6 +597,7 @@ int32_t kwfex_kdf2_w32_queue_set_clip_rgn(
       g_tls_active_clip_n == rect_count &&
       g_tls_active_clip_bytes == nbytes &&
       memcmp(g_tls_active_clip_rgndata, (const void *)(uintptr_t)rgndata_va, nbytes) == 0) {
+    g_stats.clip_dedup_hits++;
     return 0;
   }
   if (g_tls_count > 0u) {

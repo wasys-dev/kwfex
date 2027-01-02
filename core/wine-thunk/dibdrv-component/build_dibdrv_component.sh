@@ -266,7 +266,7 @@ echo "WINE11_KDF2_HOOK_PATCH_OK"
   gcc "${NAT_FLAGS[@]}" -DKWFEX_KDF2_WIN32U_HOOK -c "$WINE_DIR/dlls/win32u/dibdrv/bitblt.c" -o "$OUT/native/obj/bitblt_kdf2_hook.o"
   for sym in kwfex_kdf2_w32_hook_ellipse kwfex_kdf2_w32_hook_lineto kwfex_kdf2_w32_hook_polypolygon \
              kwfex_kdf2_w32_hook_rectangle kwfex_kdf2_w32_hook_roundrect kwfex_kdf2_w32_hook_gradientfill \
-             kwfex_kdf2_w32_hook_exttextout; do
+             kwfex_kdf2_w32_hook_barrier_dst kwfex_kdf2_w32_hook_barrier_coords kwfex_kdf2_w32_hook_barrier_blt; do
     nm -u "$OUT/native/obj/graphics_kdf2_hook.o" "$OUT/native/obj/bitblt_kdf2_hook.o" | grep -qw "$sym"
     nm -g --defined-only "$OUT/native/obj/kdf2_win32u_real_bridge.o" | grep -qw "$sym"
   done
@@ -292,7 +292,8 @@ if [ -n "$PROTON_WINE_DIR" ] && [ -d "$PROTON_WINE_DIR/dlls/win32u/dibdrv" ]; th
       gcc "${PROTON_FLAGS[@]}" -DKWFEX_KDF2_WIN32U_HOOK -c "$PROTON_WINE_DIR/dlls/win32u/dibdrv/graphics.c" -o "$OUT/native/obj/graphics_kdf2_hook_proton.o"
       gcc "${PROTON_FLAGS[@]}" -DKWFEX_KDF2_WIN32U_HOOK -c "$PROTON_WINE_DIR/dlls/win32u/dibdrv/bitblt.c" -o "$OUT/native/obj/bitblt_kdf2_hook_proton.o"
       for sym in kwfex_kdf2_w32_hook_ellipse kwfex_kdf2_w32_hook_lineto kwfex_kdf2_w32_hook_polypolygon \
-                 kwfex_kdf2_w32_hook_rectangle kwfex_kdf2_w32_hook_roundrect kwfex_kdf2_w32_hook_gradientfill; do
+                 kwfex_kdf2_w32_hook_rectangle kwfex_kdf2_w32_hook_roundrect kwfex_kdf2_w32_hook_gradientfill \
+                 kwfex_kdf2_w32_hook_barrier_dst kwfex_kdf2_w32_hook_barrier_coords kwfex_kdf2_w32_hook_barrier_blt; do
         nm -u "$OUT/native/obj/graphics_kdf2_hook_proton.o" "$OUT/native/obj/bitblt_kdf2_hook_proton.o" | grep -qw "$sym"
         nm -g --defined-only "$OUT/native/obj/kdf2_win32u_real_bridge_proton.o" | grep -qw "$sym"
       done

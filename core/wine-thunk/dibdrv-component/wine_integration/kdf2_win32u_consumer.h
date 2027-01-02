@@ -47,6 +47,11 @@ typedef struct kwfex_kdf2_consumer_stats_v1 {
   uint64_t clip_cmds;
   uint64_t bs_null_calls;
   uint64_t dib_sync_flushes;
+  uint64_t barrier_flushes;
+  uint64_t barrier_skipped_dst;
+  uint64_t barrier_skipped_box;
+  uint64_t clip_dedup_hits;
+  uint64_t max_batch_cmds;
 } kwfex_kdf2_consumer_stats_v1;
 
 /* Initialize/configure consumer (env `KWFEX_KDF2_WIN32U=1` enables dispatch;
@@ -101,6 +106,11 @@ int32_t kwfex_kdf2_w32_try_gradient_rect(
 
 /* TLS command-batching layer (auto-flushes on dst switch, overflow, or GdiFlush). */
 int32_t kwfex_kdf2_w32_flush(void);
+int32_t kwfex_kdf2_w32_flush_if_dst(uint64_t dst_va);
+int32_t kwfex_kdf2_w32_flush_if_dst_overlap(
+    uint64_t dst_va, int32_t l, int32_t t, int32_t r, int32_t b);
+int32_t kwfex_kdf2_w32_flush_if_blt_overlap(
+    uint64_t dst_va, uint64_t src_va, int32_t l, int32_t t, int32_t r, int32_t b);
 uint32_t kwfex_kdf2_w32_pending_count(void);
 
 int32_t kwfex_kdf2_w32_queue_lineto(

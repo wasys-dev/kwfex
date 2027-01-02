@@ -69,6 +69,9 @@ extern int kwfex_kdf2_w32_hook_roundrect(PHYSDEV dev, INT l, INT t, INT r, INT b
 extern int kwfex_kdf2_w32_hook_polypolygon(PHYSDEV dev, const POINT *pt, const INT *counts, UINT polygons);
 extern int kwfex_kdf2_w32_hook_gradientfill(PHYSDEV dev, TRIVERTEX *v, ULONG nv, void *g, ULONG ng, ULONG mode);
 extern int kwfex_kdf2_w32_hook_exttextout(void);
+extern int kwfex_kdf2_w32_hook_barrier_dst(PHYSDEV dev);
+extern int kwfex_kdf2_w32_hook_barrier_coords(PHYSDEV dev, const struct bitblt_coords *dst);
+extern int kwfex_kdf2_w32_hook_barrier_blt(PHYSDEV dst_dev, PHYSDEV src_dev, const struct bitblt_coords *dst);
 extern int kwfex_kdf2_w32_hook_gdi_flush(void);
 extern int kwfex_kdf2_w32_hook_surface_delete(PHYSDEV dev);
 
@@ -368,5 +371,66 @@ int main(void) {
   pdev.brush.style = BS_SOLID;
   printf("KDF2_%s_NUKLEAR_FULL_FRAME_OK cap=%u draws=50 clip_cmds=3 total_cmds=53 env_calls=1 fallbacks=0\n",
          KDF2_E2E_FLAVOR, (unsigned)KWFEX_KDF2_W32_BATCH_CAP);
+
+  /* 9. Stage AJ: tp2-shaped Nuklear dirty-bbox & dst_va barrier filtering:
+   *    non-overlapping PatBlt / different-surface ExtTextOut / disjoint StretchBlt
+   *    stay inside 1 batch (flushes << draws, clip_cmds << draws); overlapping PatBlt
+   *    and src==dst StretchBlt flush strictly to preserve exact draw order! */
+  kwfex_kdf2_w32_reset_stats();
+  uint32_t env_pre_aj = ctx.env_calls;
+  uint32_t cmds_pre_aj = ctx.total_cmds;
+  static uint8_t fb2[64 * 48 * 4];
+  static dibdrv_physdev pdev_other;
+  memset(&pdev_other, 0, sizeof(pdev_other));
+  pdev_other.dev.funcs = pdev.dev.funcs;
+  pdev_other.dib.bits.ptr = fb2;
+  pdev_other.dib.width = 64; pdev_other.dib.height = 48; pdev_other.dib.stride = 256; pdev_other.dib.bit_count = 32;
+
+  pdev.clip = (HRGN)(uintptr_t)0x2002u;
+  pdev.brush.style = BS_SOLID;
+  /* Widget 1 in [8..24, 8..22] */
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 24, 22, 4, 4) == 0);
+  assert(kwfex_kdf2_w32_hook_ellipse(&pdev.dev, 10, 10, 20, 20) == 0);
+  /* Disjoint PatBlt at [40..60, 28..44] MUST NOT flush! */
+  struct bitblt_coords b_disjoint; memset(&b_disjoint, 0, sizeof(b_disjoint));
+  b_disjoint.visrect.left = 40; b_disjoint.visrect.top = 28; b_disjoint.visrect.right = 60; b_disjoint.visrect.bottom = 44;
+  assert(kwfex_kdf2_w32_hook_barrier_coords(&pdev.dev, &b_disjoint) == 0);
+  /* ExtTextOut on DIFFERENT surface fb2 MUST NOT flush! */
+  assert(kwfex_kdf2_w32_hook_barrier_dst(&pdev_other.dev) == 0);
+  /* Disjoint StretchBlt reading from unrelated surface fb2 MUST NOT flush! */
+  assert(kwfex_kdf2_w32_hook_barrier_blt(&pdev.dev, &pdev_other.dev, &b_disjoint) == 0);
+  /* More shapes under SAME clip -> deduped (still 1 SET_CLIP_RGN total)! */
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 22, 20) == 0);
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 12, 12, 26, 24, 4, 4) == 0);
+  assert(ctx.env_calls == env_pre_aj && kwfex_kdf2_w32_pending_count() == 5u);
+
+  /* Overlapping PatBlt at [14..30, 14..30] MUST flush exact batch! */
+  struct bitblt_coords b_overlap; memset(&b_overlap, 0, sizeof(b_overlap));
+  b_overlap.visrect.left = 14; b_overlap.visrect.top = 14; b_overlap.visrect.right = 30; b_overlap.visrect.bottom = 30;
+  assert(kwfex_kdf2_w32_hook_barrier_coords(&pdev.dev, &b_overlap) == 0);
+  assert(ctx.env_calls == env_pre_aj + 1u && kwfex_kdf2_w32_pending_count() == 0u);
+
+  /* Queue another shape, then StretchBlt reading from SAME surface fb -> MUST flush conservatively! */
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 22, 20, 4, 4) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 2u);
+  assert(kwfex_kdf2_w32_hook_barrier_blt(&pdev_other.dev, &pdev.dev, &b_disjoint) == 0);
+  assert(ctx.env_calls == env_pre_aj + 2u && kwfex_kdf2_w32_pending_count() == 0u);
+
+  /* Non-dibdrv src_dev (funcs mismatch) -> MUST flush conservatively! */
+  static const struct gdi_dc_funcs foreign_funcs;
+  static struct gdi_physdev foreign_src;
+  memset(&foreign_src, 0, sizeof(foreign_src));
+  foreign_src.funcs = &foreign_funcs;
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 22, 20, 4, 4) == 0);
+  assert(kwfex_kdf2_w32_hook_barrier_blt(&pdev_other.dev, &foreign_src, &b_disjoint) == 0);
+  assert(ctx.env_calls == env_pre_aj + 3u && kwfex_kdf2_w32_pending_count() == 0u);
+  assert(ctx.total_cmds == cmds_pre_aj + 9u);
+
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.barrier_skipped_dst == 1u && st.barrier_skipped_box == 2u && st.barrier_flushes == 3u &&
+         st.clip_dedup_hits == 3u && st.max_batch_cmds == 5u && st.fallbacks == 0u && st.faults == 0u);
+  pdev.clip = 0;
+  printf("KDF2_%s_DIRTY_BARRIER_BATCH_OK bar_fl=3 bar_sk_dst=1 bar_sk_box=2 clip_dedup=3 max_batch=5 total_cmds=9 env_calls=3\n",
+         KDF2_E2E_FLAVOR);
   return 0;
 }
