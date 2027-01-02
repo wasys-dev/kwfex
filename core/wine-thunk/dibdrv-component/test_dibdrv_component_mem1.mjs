@@ -270,7 +270,7 @@ let trapHits = 0;
 let ex = null;
 const trapImports = {};
 for (const name of trapList) {
-  trapImports[name] = () => { trapHits++; throw new Error(`UNEXPECTED_WIN32U_TRAP:${name}`); };
+  trapImports[name] = (...args) => { trapHits++; throw new Error(`UNEXPECTED_WIN32U_TRAP:${name}(${args.map((a) => (typeof a === "bigint" ? "0x" + a.toString(16) : String(a))).join(",")})`); };
 }
 ex = new WebAssembly.Instance(compMod, {
   kwfex_guest_mem: { memory: host.memory },

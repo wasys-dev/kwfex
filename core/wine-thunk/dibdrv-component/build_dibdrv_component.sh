@@ -41,10 +41,10 @@ clang-22 --target=wasm64-unknown-unknown -std=c11 -O3 -msimd128 -ffreestanding -
   -Wall -Wextra -Werror -c "${SCRIPT_DIR}/dibdrv_mem1_dtlb_helpers.c" \
   -o "$OUT/kpf1/wine_mem1_runtime_helpers.o"
 
-# Inspect exact Wine 11.0 primitive_funcs table for Stage D coverage upgrades
+# Inspect exact Wine 11.0 primitive_funcs table & GDI_GetObjPtr call sites for Stage C/D
 echo "=== WINE 11.0 PRIMITIVE_FUNCS ==="
-grep -n -A 28 "typedef struct$" "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" | head -n 40 || true
-grep -nE "solid_rects|pattern_rects|tile_rects|rop_rects|stretch|flood|pixel" "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" | head -n 30 || true
+awk '/^typedef struct/{buf=$0; keep=1; next} keep{buf=buf"\n"$0; if($0~/^\} *primitive_funcs;/){print buf; exit} if($0~/^\}/){keep=0; buf=""}}' "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" || true
+grep -n "dibdrv_Ellipse\|dibdrv_RoundRect\|GDI_GetObjPtr\|get_dc_ptr\|get_physdev_dc\|NtGdiCombineRgn\|create_polypolygon_region" "$WINE_DIR/dlls/win32u/dibdrv/"*.c || true
 
 # 2. Reuse build_upstream_wine_dibdrv_core.sh to patch winnt.h + compile ALL 6/6 verbatim Wine 11.0 TUs!
 "${THUNK_DIR}/build_upstream_wine_dibdrv_core.sh" "$OUT/dibdrv_w64" "$WINE_DIR"
