@@ -37,8 +37,9 @@ export function createMultiModuleDtlbBus({
   let curRBase = BigInt(tlbRBase);
   let curWBase = BigInt(tlbWBase);
   let curAsid = BigInt(asidId);
-  const curGenOff = BigInt(genOff);
-  const curGenMode = Number(genMode);
+  let curGenOff = BigInt(genOff);
+  let curGenMode = Number(genMode);
+  let stickyState = null;
   const refiller = createDtlbBatchRefiller({
     memory,
     tlbRBase: curRBase,
@@ -57,6 +58,9 @@ export function createMultiModuleDtlbBus({
     broadcastRangeInvalidations: 0,
     genBumps: 0,
     asidSwitches: 0,
+    steadyBindCalls: 0,
+    steadyBindSkipped: 0,
+    faultOrExitUnbinds: 0,
     codeFlagRejects: 0,
     cowRoRejects: 0,
     unmappedRejects: 0,
@@ -107,6 +111,7 @@ export function createMultiModuleDtlbBus({
     const asidInfoBytes = opts.asidInfoBytes === 24 ? 24 : 32;
     const entry = { name, inst, caps, genArg2, asidInfoBytes };
     modules.set(name, entry);
+    stickyState = null;
     return caps;
   };
 
@@ -115,6 +120,7 @@ export function createMultiModuleDtlbBus({
     if (!entry) return false;
     unbindOne(entry);
     modules.delete(name);
+    stickyState = null;
     return true;
   };
 
@@ -122,12 +128,69 @@ export function createMultiModuleDtlbBus({
     if (opts.tlbRBase !== undefined) curRBase = BigInt(opts.tlbRBase);
     if (opts.tlbWBase !== undefined) curWBase = BigInt(opts.tlbWBase);
     if (opts.asidId !== undefined) curAsid = BigInt(opts.asidId);
+    if (opts.genOff !== undefined) curGenOff = BigInt(opts.genOff);
+    if (opts.genMode !== undefined) curGenMode = Number(opts.genMode);
+    stickyState = null;
     refiller.setBases(curRBase, curWBase);
     for (const entry of modules.values()) bindOne(entry, opts);
   };
 
   const unbindAll = () => {
+    stickyState = null;
     for (const entry of modules.values()) unbindOne(entry);
+  };
+
+  const onFaultOrExitUnbind = () => {
+    busStats.faultOrExitUnbinds++;
+    unbindAll();
+  };
+
+  const ensureBound = (asidOrOpts, rBase, wBase, guestBytes, gOff, gMode) => {
+    const o = asidOrOpts && typeof asidOrOpts === "object"
+      ? asidOrOpts
+      : { asidId: asidOrOpts, tlbRBase: rBase, tlbWBase: wBase, guestBytes, genOff: gOff, genMode: gMode };
+    const nextAsid = o.asidId !== undefined ? BigInt(o.asidId) : curAsid;
+    const nextRBase = o.tlbRBase !== undefined ? BigInt(o.tlbRBase) : curRBase;
+    const nextWBase = o.tlbWBase !== undefined ? BigInt(o.tlbWBase) : curWBase;
+    const nextBytes = o.guestBytes !== undefined ? BigInt(o.guestBytes) : BigInt(memory.buffer.byteLength);
+    const nextGenOff = o.genOff !== undefined ? BigInt(o.genOff) : curGenOff;
+    const nextGenMode = o.genMode !== undefined ? Number(o.genMode) : curGenMode;
+    if (nextRBase === 0n || nextWBase === 0n || nextBytes === 0n) {
+      onFaultOrExitUnbind();
+      return false;
+    }
+    if (
+      stickyState &&
+      stickyState.asidId === nextAsid &&
+      stickyState.rBase === nextRBase &&
+      stickyState.wBase === nextWBase &&
+      stickyState.guestBytes === nextBytes &&
+      stickyState.genOff === nextGenOff &&
+      stickyState.genMode === nextGenMode
+    ) {
+      busStats.steadyBindSkipped++;
+      return false;
+    }
+    if (stickyState && stickyState.asidId !== nextAsid) {
+      busStats.asidSwitches++;
+    }
+    busStats.steadyBindCalls++;
+    bindAll({
+      asidId: nextAsid,
+      tlbRBase: nextRBase,
+      tlbWBase: nextWBase,
+      genOff: nextGenOff,
+      genMode: nextGenMode,
+    });
+    stickyState = {
+      asidId: nextAsid,
+      rBase: nextRBase,
+      wBase: nextWBase,
+      guestBytes: nextBytes,
+      genOff: nextGenOff,
+      genMode: nextGenMode,
+    };
+    return true;
   };
 
   const withAllBound = (fn, opts = {}) => {
@@ -199,9 +262,21 @@ export function createMultiModuleDtlbBus({
       if (isWrite) busStats.writeSlices++; else busStats.readSlices++;
       const pbase = BigInt(va) & ~KWFEX_DTLB_PAGE_MASK;
       const info = resolvePage(pbase);
-      if (!info) { busStats.unmappedRejects++; return -1; }
-      if (isWrite && info.cowRo) { busStats.cowRoRejects++; return -5; }
-      if (isWrite && info.codeMarked) { busStats.codeFlagRejects++; return -6; }
+      if (!info) {
+        busStats.unmappedRejects++;
+        if (stickyState) onFaultOrExitUnbind();
+        return -1;
+      }
+      if (isWrite && info.cowRo) {
+        busStats.cowRoRejects++;
+        if (stickyState) onFaultOrExitUnbind();
+        return -5;
+      }
+      if (isWrite && info.codeMarked) {
+        busStats.codeFlagRejects++;
+        if (stickyState) onFaultOrExitUnbind();
+        return -6;
+      }
       if (isValidTlbEntry(pbase, isWrite)) {
         busStats.dtlbPreRefillHits++;
       } else {
@@ -220,9 +295,21 @@ export function createMultiModuleDtlbBus({
       const e = (base + BigInt(len) - 1n) & ~KWFEX_DTLB_PAGE_MASK;
       for (let p = s; p <= e; p += KWFEX_DTLB_PAGE_SIZE) {
         const info = resolvePage(p);
-        if (!info) { busStats.unmappedRejects++; return -1; }
-        if (isWrite && info.cowRo) { busStats.cowRoRejects++; return -5; }
-        if (isWrite && info.codeMarked) { busStats.codeFlagRejects++; return -6; }
+        if (!info) {
+          busStats.unmappedRejects++;
+          if (stickyState) onFaultOrExitUnbind();
+          return -1;
+        }
+        if (isWrite && info.cowRo) {
+          busStats.cowRoRejects++;
+          if (stickyState) onFaultOrExitUnbind();
+          return -5;
+        }
+        if (isWrite && info.codeMarked) {
+          busStats.codeFlagRejects++;
+          if (stickyState) onFaultOrExitUnbind();
+          return -6;
+        }
         if (!isValidTlbEntry(p, isWrite)) refiller.refillAt(p, isWrite, refillBatchPages);
       }
       return 0;
@@ -291,6 +378,9 @@ export function createMultiModuleDtlbBus({
     busStats.broadcastRangeInvalidations = 0;
     busStats.genBumps = 0;
     busStats.asidSwitches = 0;
+    busStats.steadyBindCalls = 0;
+    busStats.steadyBindSkipped = 0;
+    busStats.faultOrExitUnbinds = 0;
     busStats.codeFlagRejects = 0;
     busStats.cowRoRejects = 0;
     busStats.unmappedRejects = 0;
@@ -303,6 +393,8 @@ export function createMultiModuleDtlbBus({
     unregisterModule,
     bindAll,
     unbindAll,
+    ensureBound,
+    onFaultOrExitUnbind,
     withAllBound,
     switchAsid,
     bumpGen,
