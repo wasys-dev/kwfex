@@ -819,10 +819,44 @@ jobs:
             --autobatch-ddb \
             --trials 1
 
-          node test/third-party-pe/verify_consumer_smoke.mjs \
-            --base-dir "$PWD/out/tp-consumer-smoke-report" \
-            --smoke-dir "$PWD/out/tp-consumer-smoke-report" \
-            | tee -a "$GITHUB_STEP_SUMMARY"
+          # Isolation arms (same win32u.so + host, ONE consumer enabled each) to attribute any pixel mismatch.
+          for spec in "consumer_smoke_ktx2_only:--enable-ktx2-env" "consumer_smoke_kdf2_only:--enable-kdf2-env"; do
+            iso_arm="${spec%%:*}"
+            iso_flag="${spec##*:}"
+            node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+              --arm "$iso_arm" \
+              --kernel "$PWD/$C2_KERNEL64" \
+              --bundle "$RUNNER_TEMP/abi10-bundle" \
+              --upstream "$UNKERNEL" \
+              --work "$wdir" \
+              --out "$PWD/out/tp-consumer-smoke-report" \
+              --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+              --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+              --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
+              --tp3-font "$PROBE_FONT" \
+              --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
+              --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
+              --tp6-pe "$PWD/inputs/pe/tp6_stb_truetype_gdi.exe" \
+              --overlay-win32u "$PWD/out/tp-win32u-consumer-smoke/win32u.so" \
+              --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+              --kbt1-wasm "$PWD/$KBT1_WASM" \
+              --ktx2-wasm "$PWD/$KTX2_WASM" \
+              --kdf2-wasm "$PWD/$KDF2_WASM" \
+              --coarse-host-module /tmp/host124/test/real-app-profile/coarse_abi10_host.mjs \
+              "$iso_flag" \
+              --autobatch-ddb \
+              --trials 1
+          done
+
+          rc=0
+          for smoke_arm in consumer_smoke_ktx2_kdf2 consumer_smoke_ktx2_only consumer_smoke_kdf2_only; do
+            node test/third-party-pe/verify_consumer_smoke.mjs \
+              --base-dir "$PWD/out/tp-consumer-smoke-report" \
+              --smoke-dir "$PWD/out/tp-consumer-smoke-report" \
+              --smoke-arm "$smoke_arm" \
+              | tee -a "$GITHUB_STEP_SUMMARY" || rc=1
+          done
+          test "$rc" = 0
           echo "TP_CONSUMER_SMOKE_LIVE_ABI10_OK=1"
 
       - name: Print KTX2/KDF2 consumer markers per PE

@@ -45,7 +45,9 @@ const timeoutSecs = Number(opt("--timeout", "360"));
 const ktx2Wasm = opt("--ktx2-wasm") ? resolve(opt("--ktx2-wasm")) : null;
 const kdf2Wasm = opt("--kdf2-wasm") ? resolve(opt("--kdf2-wasm")) : null;
 const coarseHostModule = opt("--coarse-host-module") ? resolve(opt("--coarse-host-module")) : null;
-const enableKtx2Kdf2Env = args.includes("--enable-ktx2-kdf2-env");
+const enableKtx2Env = args.includes("--enable-ktx2-kdf2-env") || args.includes("--enable-ktx2-env");
+const enableKdf2Env = args.includes("--enable-ktx2-kdf2-env") || args.includes("--enable-kdf2-env");
+const enableKtx2Kdf2Env = enableKtx2Env || enableKdf2Env;
 
 if (autobatchDdb && !kbt1Wasm) {
   throw new Error("--autobatch-ddb requires --kbt1-wasm");
@@ -191,10 +193,8 @@ try {
   }
   if (enableKtx2Kdf2Env) {
     envHeader.push(
-      "export KWFEX_KTX2_WIN32U=1",
-      "export KWFEX_KDF2_WIN32U=1",
-      "export KWFEX_KTX2_LOG_STATS=1",
-      "export KWFEX_KDF2_LOG_STATS=1",
+      ...(enableKtx2Env ? ["export KWFEX_KTX2_WIN32U=1", "export KWFEX_KTX2_LOG_STATS=1"] : []),
+      ...(enableKdf2Env ? ["export KWFEX_KDF2_WIN32U=1", "export KWFEX_KDF2_LOG_STATS=1"] : []),
     );
   }
 
