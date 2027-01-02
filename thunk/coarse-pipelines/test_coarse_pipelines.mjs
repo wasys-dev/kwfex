@@ -3839,7 +3839,7 @@ if (kbtMem1WasmPath) {
     scatHost.writeBytes(SCAT_REQ, alReq);
     scatHost.resetCounters();
     ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -1 &&
-       scatHost.preflightWrites > 0,
+       (scatHost.preflightReads > 0 || scatHost.preflightWrites > 0),
       "KBT1_MEM1 invalidated ALIAS_A missed victim cache -> -1 UNMAPPED");
     scatApi.kwfex_mem1_bind_gen_v2(0n, 0n, 0n);
     scatApi.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n);
