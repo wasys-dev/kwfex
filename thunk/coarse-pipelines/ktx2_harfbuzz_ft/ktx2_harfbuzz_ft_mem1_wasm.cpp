@@ -116,11 +116,10 @@ static ktx2_face_slot_t g_faces[KTX2_MAX_FACES];
 static uint32_t         g_next_gen = 1u;
 static uint32_t         g_init_done = 0u;
 
-/* Stage E: Resident 4-way set-associative glyph-bitmap cache (512 slots, 1 MiB pool)
+/* Stage E: Resident 512-slot glyph-bitmap cache (1 MiB pool, 16-slot probe window)
  * keyed by exact (face_handle, pixel_size, glyph_id, mode). */
-static constexpr uint32_t KTX2_CACHE_SETS = 128u;
-static constexpr uint32_t KTX2_CACHE_WAYS = 4u;
-static constexpr uint32_t KTX2_CACHE_SLOTS = KTX2_CACHE_SETS * KTX2_CACHE_WAYS;
+static constexpr uint32_t KTX2_CACHE_SLOTS = 512u;
+static constexpr uint32_t KTX2_CACHE_PROBE = 16u;
 static constexpr uint32_t KTX2_CACHE_POOL_BYTES = 1024u * 1024u;
 struct ktx2_cache_entry_t {
   uint32_t valid;
@@ -384,11 +383,15 @@ static inline int32_t dst_span_slice(uint64_t va, uint32_t bytes, uint64_t dib_e
 
 static inline uint32_t ktx2_glyph_bucket(uint64_t fh, uint32_t px, uint32_t gid, uint32_t mode) {
   uint32_t h = static_cast<uint32_t>(fh ^ (fh >> 32u));
-  h ^= px * 2654435761u;
-  h ^= gid * 2246822519u;
-  h ^= mode * 3266489917u;
+  h ^= px * 0x9e3779b1u;
+  h ^= gid * 0x85ebca77u;
+  h ^= mode * 0xc2b2ae3du;
   h ^= h >> 16u;
-  return h & (KTX2_CACHE_SETS - 1u);
+  h *= 0x7feb352du;
+  h ^= h >> 15u;
+  h *= 0x846ca68bu;
+  h ^= h >> 16u;
+  return h & (KTX2_CACHE_SLOTS - 1u);
 }
 
 static inline uint32_t ktx2_shape_hash(
@@ -461,10 +464,18 @@ static int32_t cache_lookup_or_raster_gid(
     uint32_t pixel_size, uint32_t glyph_id, uint32_t mode,
     ktx2_resolved_glyph_t *out, uint32_t *run_hits, uint32_t *run_misses) {
   g_cache_clock++;
-  const uint32_t base_slot = ktx2_glyph_bucket(face_handle, pixel_size, glyph_id, mode) * KTX2_CACHE_WAYS;
-  for (uint32_t w = 0u; w < KTX2_CACHE_WAYS; ++w) {
-    ktx2_cache_entry_t *e = &g_cache[base_slot + w];
-    if (e->valid && e->face_handle == face_handle &&
+  const uint32_t base_slot = ktx2_glyph_bucket(face_handle, pixel_size, glyph_id, mode);
+  uint32_t empty_slot = KTX2_CACHE_SLOTS;
+  uint32_t oldest_slot = base_slot;
+  uint32_t oldest_use = 0xffffffffu;
+  for (uint32_t p = 0u; p < KTX2_CACHE_PROBE; ++p) {
+    const uint32_t idx = (base_slot + p) & (KTX2_CACHE_SLOTS - 1u);
+    ktx2_cache_entry_t *e = &g_cache[idx];
+    if (!e->valid) {
+      if (empty_slot == KTX2_CACHE_SLOTS) empty_slot = idx;
+      continue;
+    }
+    if (e->face_handle == face_handle &&
         e->pixel_size == pixel_size && e->glyph_id == glyph_id && e->mode == mode) {
       e->last_use = g_cache_clock;
       out->glyph_id = e->glyph_id;
@@ -476,6 +487,10 @@ static int32_t cache_lookup_or_raster_gid(
       out->pixels = e->byte_len > 0u ? (g_cache_pool + e->pool_off) : nullptr;
       (*run_hits)++; g_cache_hits_total++;
       return KWFEX_CF_ST_OK;
+    }
+    if (e->last_use < oldest_use) {
+      oldest_use = e->last_use;
+      oldest_slot = idx;
     }
   }
 
@@ -507,15 +522,7 @@ static int32_t cache_lookup_or_raster_gid(
     return KWFEX_CF_ST_OK;
   }
 
-  uint32_t slot_idx = base_slot;
-  uint32_t oldest = 0xffffffffu;
-  for (uint32_t w = 0u; w < KTX2_CACHE_WAYS; ++w) {
-    if (!g_cache[base_slot + w].valid) { slot_idx = base_slot + w; break; }
-    if (g_cache[base_slot + w].last_use < oldest) {
-      oldest = g_cache[base_slot + w].last_use;
-      slot_idx = base_slot + w;
-    }
-  }
+  const uint32_t slot_idx = (empty_slot != KTX2_CACHE_SLOTS) ? empty_slot : oldest_slot;
 
   const uint32_t aligned = (byte_len + 15u) & ~15u;
   if (aligned > KTX2_CACHE_POOL_BYTES - g_cache_pool_top) {
