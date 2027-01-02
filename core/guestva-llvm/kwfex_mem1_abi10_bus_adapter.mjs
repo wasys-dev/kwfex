@@ -183,12 +183,18 @@ export function createAbi10BusAdapter({
       return { ok: false, rc: recordFault(st0), installed: 0 };
     }
     let installed = 1;
+    let tailStopped = false;
     for (let i = 1; i < maxBatch; i++) {
       const nextVa = startPage + BigInt(i) * KWFEX_DTLB_PAGE_SIZE;
       const st = probe(nextVa);
-      if (st !== KWFEX_ABI10_STATUS_OK) break;
+      if (st !== KWFEX_ABI10_STATUS_OK) {
+        tailStopped = true;
+        break;
+      }
       installed++;
     }
+    // Clear sticky `last_status`/`required_page_fault` left by a speculative tail probe.
+    if (tailStopped) probe(startPage);
     stats.refillPages += installed;
     return { ok: true, rc: 0, installed };
   };
