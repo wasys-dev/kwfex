@@ -1,0 +1,12 @@
+/* SPDX-License-Identifier: MIT
+ * Minimal placement-new header for freestanding HarfBuzz 10.1.0 (wasm64, zero libstdc++). */
+#ifndef KWFEX_HB_SHIM_NEW
+#define KWFEX_HB_SHIM_NEW
+#include <stddef.h>
+
+inline void *operator new(size_t, void *p) noexcept { return p; }
+inline void *operator new[](size_t, void *p) noexcept { return p; }
+inline void  operator delete(void *, void *) noexcept {}
+inline void  operator delete[](void *, void *) noexcept {}
+
+#endif

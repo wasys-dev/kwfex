@@ -1,0 +1,507 @@
+# SPDX-License-Identifier: MIT
+# KTX2-MEM1: Whole-Library Zero-Copy mem1 FreeType 2.13.3 + HarfBuzz 10.1.0 (wasm64 LP64)
+# Downloads pinned upstream tarballs (SHA-256 verified) ONLY inside GitHub Actions CI.
+# ZERO GPL source committed or linked (FreeType: FTL, HarfBuzz: Old MIT).
+name: KTX2 FreeType 2.13.3 + HarfBuzz 10.1.0 mem1
+
+on:
+  pull_request:
+    paths:
+      - 'thunk/coarse-pipelines/ktx2_harfbuzz_ft/**'
+      - 'thunk/coarse-pipelines/common/**'
+      - '.github/workflows/agy-freetype-harfbuzz-mem1.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  ktx2-mem1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Sparse-checkout Wine 11.0 (db11d0fe) headers & win32u for real TU compile gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: wine-mirror/wine
+          ref: db11d0fe6a169c457e23d007e20404643d067aa8
+          path: vendor/wine
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            include
+            dlls/win32u
+
+      - name: Sparse-checkout GE-Proton11-20 (1d4d61c6) headers & win32u for real TU compile gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ValveSoftware/wine
+          ref: 1d4d61c60193012ae453001e4fe90708e13cbd49
+          path: vendor/proton-wine
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            include
+            dlls/win32u
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Install toolchain & DejaVuSans.ttf
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -q --no-install-recommends clang lld llvm wabt xz-utils fonts-dejavu-core libfreetype-dev
+
+      - name: Fetch pinned FreeType 2.13.3 + HarfBuzz 10.1.0 & build KTX2-MEM1 + native oracle
+        run: |
+          set -euo pipefail
+          mkdir -p out/ft-src out/ft_native_cfg/freetype/config out/hb-src out/ktx2_w64
+          FONT_TTF="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+          FONT_BOLD="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+          FONT_MONO="/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+          test -f "$FONT_TTF" && test -f "$FONT_BOLD" && test -f "$FONT_MONO"
+
+          # --- FreeType 2.13.3 (FTL) ---
+          FT_TAR="out/ft-src/freetype-2.13.3.tar.gz"
+          curl -fsSL --retry 3 "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.gz" -o "$FT_TAR" \
+            || curl -fsSL --retry 3 "https://downloads.sourceforge.net/freetype/freetype-2.13.3.tar.gz" -o "$FT_TAR"
+          echo "5c3a8e78f7b24c20b25b54ee575d6daa40007a5f4eea2845861c3409b3021747  $FT_TAR" | sha256sum -c -
+          tar -xzf "$FT_TAR" -C out/ft-src
+          FT_ROOT="out/ft-src/freetype-2.13.3"
+          FT_CFG="thunk/coarse-pipelines/common/ft_real_config"
+          cp "$FT_CFG/freetype/config/ftmodule.h" out/ft_native_cfg/freetype/config/ftmodule.h
+          cp "$FT_CFG/freetype/config/ftoption.h" out/ft_native_cfg/freetype/config/ftoption.h
+
+          # --- HarfBuzz 10.1.0 (Old MIT) ---
+          HB_TAR="out/hb-src/harfbuzz-10.1.0.tar.xz"
+          curl -fsSL --retry 3 "https://github.com/harfbuzz/harfbuzz/releases/download/10.1.0/harfbuzz-10.1.0.tar.xz" -o "$HB_TAR"
+          echo "6ce3520f2d089a33cef0fc48321334b8e0b72141f6a763719aaaecd2779ecb82  $HB_TAR" | sha256sum -c -
+          tar -xJf "$HB_TAR" -C out/hb-src
+          HB_ROOT="out/hb-src/harfbuzz-10.1.0"
+          HB_SHIM="thunk/coarse-pipelines/ktx2_harfbuzz_ft/hb_freestanding_shim"
+
+          HB_COMMON_DEFS=(
+            -DHB_TINY
+            -DHB_NO_PRAGMA_GCC_DIAGNOSTIC_ERROR
+          )
+
+          # --- 1. Native x86-64 HarfBuzz 10.1.0 + FreeType 2.13.3 reference oracle ---
+          clang++ -std=c++17 -O2 -fno-exceptions -fno-rtti "${HB_COMMON_DEFS[@]}" \
+            -I "$HB_ROOT/src" -c "$HB_ROOT/src/harfbuzz.cc" -o out/ktx2_w64/hb_native.o
+          clang -std=c11 -O2 -DFT2_BUILD_LIBRARY \
+            -I out/ft_native_cfg -I "$FT_ROOT/include" -I "$HB_ROOT/src" \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            -c thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_native_oracle.c -o out/ktx2_w64/oracle.o
+          for src in src/base/ftsystem.c src/base/ftinit.c src/base/ftbase.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c src/raster/raster.c; do
+            clang -std=c99 -O2 -DFT2_BUILD_LIBRARY -I out/ft_native_cfg -I "$FT_ROOT/include" \
+              -c "$FT_ROOT/$src" -o "out/ktx2_w64/native_$(basename "$src" .c).o"
+          done
+          clang++ -O2 -fno-exceptions -fno-rtti \
+            out/ktx2_w64/oracle.o out/ktx2_w64/hb_native.o out/ktx2_w64/native_*.o \
+            -o out/ktx2_native_oracle
+          ./out/ktx2_native_oracle "$FONT_TTF" \
+            out/ktx2_oracle_gray.bgra out/ktx2_oracle_lcd.bgra \
+            out/ktx2_oracle_shaped.bin out/ktx2_oracle_descs.bin \
+            out/ktx2_oracle_layout.bin out/ktx2_oracle_meta.json \
+            out/ktx2_oracle_cyr.bgra out/ktx2_oracle_dia.bgra out/ktx2_oracle_ms.bgra \
+            out/ktx2_oracle_u16_gray.bgra out/ktx2_oracle_u16_lcd.bgra \
+            out/ktx2_oracle_u16_batch.bgra out/ktx2_oracle_u16_advances.bin \
+            out/ktx2_oracle_u16_gids.bgra out/ktx2_oracle_multiface.bgra \
+            "$FONT_BOLD" "$FONT_MONO" out/ktx2_oracle_rtl_feat.bgra \
+            out/ktx2_oracle_mapped_gids.bin \
+            out/ktx2_oracle_ggo_gray8.bin out/ktx2_oracle_ggo_aa16.bin \
+            out/ktx2_oracle_ggo_batch_aa16.bin out/ktx2_oracle_ggo_batch_items.bin \
+            out/ktx2_oracle_abc_widths.bin out/ktx2_oracle_kern_pairs.bin
+          cat out/ktx2_oracle_meta.json
+
+          # --- 2. Freestanding wasm64 LP64 FreeType 2.13.3 + HarfBuzz 10.1.0 + mem1 ---
+          FT_W64_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DFT2_BUILD_LIBRARY -I "$FT_CFG" -I "$FT_ROOT/include")
+          clang "${FT_W64_FLAGS[@]}" -DKWFEX_FT_GROW_PAGES_MAX=1024u -Wall -Wextra -Werror -c "$FT_CFG/ft_freestanding_libc.c" -o out/ktx2_w64/ft_libc.o
+          for src in src/base/ftinit.c src/base/ftbase.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c src/raster/raster.c; do
+            clang "${FT_W64_FLAGS[@]}" -Wno-unused-function -Wno-unused-parameter -c "$FT_ROOT/$src" -o "out/ktx2_w64/ft_$(basename "$src" .c).o"
+          done
+
+          clang --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 -mno-atomics \
+            -I "$HB_SHIM" -c "$HB_SHIM/hb_freestanding_libc.c" -o out/ktx2_w64/hb_libc.o
+
+          clang++ --target=wasm64-unknown-unknown -std=c++17 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics \
+            -DHB_CUSTOM_MALLOC "${HB_COMMON_DEFS[@]}" \
+            -Wno-unused-parameter -Wno-unused-function \
+            -I "$HB_SHIM" -I "$HB_ROOT/src" \
+            -c "$HB_ROOT/src/harfbuzz.cc" -o out/ktx2_w64/hb_w64.o
+
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -msimd128 -mno-atomics \
+            -Wall -Wextra -Werror \
+            -I "$FT_CFG" -I "$HB_SHIM" -isystem "$FT_ROOT/include" -isystem "$HB_ROOT/src" \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            -c thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_harfbuzz_ft_mem1_wasm.cpp \
+            -o out/ktx2_w64/ktx2_mem1.o
+
+          wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=131072 \
+            --export=ktx2_ptr_size --export=ktx2_long_size --export=ktx2_max_faces \
+            --export=ktx2_cache_hits --export=ktx2_cache_misses \
+            --export=ktx2_shape_cache_hits --export=ktx2_shape_cache_misses \
+            --export=ktx2_shape_cache_coll_rejects --export=ktx2_shape_cache_evictions \
+            --export=ktx2_test_set_shape_hash_collide \
+            --export=ktx2_priv_allocs --export=ktx2_priv_frees \
+            --export=ktx2_blob_dedup_hits --export=ktx2_blob_dedup_misses \
+            --export=ktx2_reset_cache --export=ktx2_export_layout_report \
+            --export=ktx2_init --export=ktx2_load_font_mem --export=ktx2_load_face_slot --export=ktx2_done_face \
+            --export=ktx2_shape_and_blit_paragraph \
+            --export=ktx2_shape_and_blit_utf16_v1 \
+            --export=ktx2_shape_and_blit_utf16_batch_v1 \
+            --export=ktx2_measure_utf16_v1 \
+            --export=ktx2_measure_utf16_batch_v1 \
+            --export=ktx2_get_text_metrics_v1 \
+            --export=ktx2_get_glyph_outline_metrics_v1 \
+            --export=ktx2_get_glyph_outline_batch_v1 \
+            --export=ktx2_get_char_abc_widths_v1 \
+            --export=kwfex_mem1_bind_dtlb \
+            --export=kwfex_mem1_bind_gen \
+            --export=kwfex_mem1_dtlb_get_gen_invalidations \
+            --export=kwfex_mem1_bind_dtlb_v2 \
+            --export=kwfex_mem1_bind_gen_v2 \
+            --export=kwfex_mem1_cache_reset \
+            --export=kwfex_mem1_dtlb_get_asid_info \
+            --export=kwfex_mem1_dtlb_get_victim_hits \
+            --export=kwfex_mem1_dtlb_get_range_stats \
+            --export=kwfex_mem1_dtlb_invalidate_range \
+            --export=kwfex_mem1_dtlb_query_span \
+            --export=kwfex_mem1_dtlb_is_bound \
+            --export=ktx2_test_gen_word_addr \
+            --export=ktx2_test_set_dirty_epoch \
+            --export=ktx2_dtlb_hits --export=ktx2_dtlb_misses \
+            --export=ktx2_dtlb_code_aborts --export=ktx2_dtlb_reset_stats \
+            out/ktx2_w64/ft_*.o \
+            out/ktx2_w64/hb_libc.o out/ktx2_w64/hb_w64.o \
+            out/ktx2_w64/ktx2_mem1.o \
+            -o out/ktx2_harfbuzz_ft_mem1_raw.wasm
+
+          clang -std=c11 -O2 -Wall -Wextra -Werror \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.c \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer_selftest.c \
+            -o out/ktx2_win32u_consumer_selftest
+          ./out/ktx2_win32u_consumer_selftest 2>out/ktx2_bypass_stats.err
+          if grep -qE 'KTX2_W32_(STATS|FIRST_HIT)' out/ktx2_bypass_stats.err; then
+            echo "FAIL: unexpected KTX2_W32_STATS/FIRST_HIT when KWFEX_KTX2_LOG_STATS unset"; exit 1
+          fi
+
+          clang -std=c11 -O2 -Wall -Wextra -Werror -DKWFEX_KTX2_W32_CALL_OVERRIDE \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.c \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer_selftest.c \
+            -o out/ktx2_win32u_consumer_live_shim_test
+          ./out/ktx2_win32u_consumer_live_shim_test 2>out/ktx2_live_stats.err
+          cat out/ktx2_live_stats.err
+          grep -qE '^KTX2_W32_FIRST_HIT pid=[0-9]+ op=[0-9]+$' out/ktx2_live_stats.err || {
+            echo "FAIL: missing KTX2_W32_FIRST_HIT unbuffered marker"; exit 1
+          }
+          grep -qE '^KTX2_W32_STATS pid=[0-9]+ calls=[1-9][0-9]* face_loads=[1-9][0-9]* .*fallbacks=0$' out/ktx2_live_stats.err || {
+            echo "FAIL: missing valid KTX2_W32_STATS atexit/destructor dump"; exit 1
+          }
+          test "$(grep -c '^KTX2_W32_STATS ' out/ktx2_live_stats.err)" -eq 1 || {
+            echo "FAIL: expected exactly 1 KTX2_W32_STATS line (atexit+destructor dedup)"; exit 1
+          }
+          echo "KTX2_W32_LOG_STATS_ATEXIT_OK"
+
+          # CI-only zero-fuzz patch checks + real header typecheck against pinned Wine 11.0 db11d0fe & GE-Proton11-20 1d4d61c6 (never committed!)
+          for spec in \
+            "wine:wine-mirror/wine:db11d0fe6a169c457e23d007e20404643d067aa8:win32u-freetype-ktx2-hook.patch:KTX2_WINE_FREETYPE_PATCH_STRICT_OK:db11d0fe:KTX2_WINE11_REAL_HEADER_TYPECHECK_OK:KTX2_WINE11_REAL_HOOK_ROUNDTRIP_OK" \
+            "ge:ValveSoftware/wine:1d4d61c60193012ae453001e4fe90708e13cbd49:ge-proton-freetype-ktx2-hook.patch:KTX2_GE_PROTON_FREETYPE_PATCH_STRICT_OK:1d4d61c6:KTX2_PROTON11_REAL_HEADER_TYPECHECK_OK:KTX2_PROTON11_REAL_HOOK_ROUNDTRIP_OK"; do
+            IFS=':' read -r tag repo sha patch_file patch_marker short_sha tc_marker rt_marker <<< "$spec"
+            dir="out/${tag}_ft_check"
+            mkdir -p "$dir/dlls/win32u"
+            curl -fsSL --retry 3 \
+              "https://raw.githubusercontent.com/${repo}/${sha}/dlls/win32u/freetype.c" \
+              -o "$dir/dlls/win32u/freetype.c"
+            curl -fsSL --retry 3 \
+              "https://raw.githubusercontent.com/${repo}/${sha}/dlls/win32u/ntgdi_private.h" \
+              -o "$dir/dlls/win32u/ntgdi_private.h"
+            git -C "$dir" init -q
+            git -C "$dir" apply --verbose --check \
+              "$GITHUB_WORKSPACE/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/${patch_file}"
+            echo "${patch_marker} commit=${short_sha}"
+            git -C "$dir" apply \
+              "$GITHUB_WORKSPACE/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/${patch_file}"
+            python3 - "$dir/dlls/win32u/freetype.c" "$dir/dlls/win32u/ntgdi_private.h" "$dir/ktx2_real_tc.c" <<'PY'
+          import re, sys
+          ft_path, hdr_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          ft = open(ft_path, "r", encoding="utf-8", errors="ignore").read()
+          hdr = open(hdr_path, "r", encoding="utf-8", errors="ignore").read()
+
+          def grab_struct(src, name):
+              m = re.search(rf'\bstruct\s+{name}\b\s*\{{', src)
+              if not m:
+                  raise SystemExit(f"missing struct {name}")
+              i = m.end() - 1
+              d = 0
+              for j in range(i, len(src)):
+                  if src[j] == '{': d += 1
+                  elif src[j] == '}':
+                      d -= 1
+                      if d == 0:
+                          end = src.find(';', j)
+                          return src[m.start():end+1]
+              raise SystemExit(f"unclosed struct {name}")
+
+          def grab_hook_blocks(src):
+              blocks = re.findall(r'#ifdef KWFEX_KTX2_WIN32U_HOOK\n(.*?)#endif', src, flags=re.S)
+              if len(blocks) < 5:
+                  raise SystemExit(f"expected >=5 KWFEX_KTX2_WIN32U_HOOK blocks, got {len(blocks)}")
+              return blocks
+
+          s_map = grab_struct(ft, "font_mapping")
+          s_priv = grab_struct(ft, "font_private_data")
+          s_gfont = grab_struct(hdr, "gdi_font")
+          # Keep exact upstream declarations for every field referenced by our hooks + otm/scalable
+          want_fields = ("private", "face_index", "data_ptr", "data_size", "ppem", "fake_italic", "fake_bold", "scalable", "base_font", "otm")
+          gfont_lines = []
+          for line in s_gfont.splitlines():
+              for wf in want_fields:
+                  if re.search(rf'\b{wf}\b\s*[:;]', line):
+                      gfont_lines.append(line)
+                      break
+          if len(gfont_lines) < len(want_fields):
+              raise SystemExit(f"missing gdi_font fields: found {gfont_lines}")
+          blocks = grab_hook_blocks(ft)
+          # blocks[0]=include, blocks[1]=kwfex_ktx2_font_handle, blocks[2]=ggo hook, blocks[3]=otm hook
+          out = f"""
+          #include <stddef.h>
+          #include <stdint.h>
+          #include <sys/types.h>
+          #include "ktx2_win32u_consumer.h"
+          typedef int BOOL;
+          typedef int INT;
+          typedef unsigned int UINT;
+          typedef unsigned int DWORD;
+          typedef unsigned short WCHAR;
+          typedef unsigned short WORD;
+          typedef short SHORT;
+          typedef long LONG;
+          typedef unsigned long ULONG;
+          typedef unsigned short USHORT;
+          typedef unsigned char BYTE;
+          typedef long long LONGLONG;
+          typedef unsigned long long ULONGLONG;
+          typedef size_t SIZE_T;
+          typedef void *HANDLE;
+          typedef int NTSTATUS;
+          typedef struct {{ DWORD dwLowDateTime, dwHighDateTime; }} FILETIME;
+          typedef void *FT_Face;
+          typedef void *FT_Library;
+          typedef void *FT_Stream;
+          typedef struct {{ LONG x, y; }} POINT;
+          typedef struct {{ UINT gmBlackBoxX, gmBlackBoxY; POINT gmptGlyphOrigin; short gmCellIncX, gmCellIncY; }} GLYPHMETRICS;
+          typedef struct {{ int abcA; UINT abcB; int abcC; }} ABC;
+          typedef struct {{ LONG tmAscent, tmDescent; }} TEXTMETRICW;
+          typedef struct {{ UINT otmSize; TEXTMETRICW otmTextMetrics; }} OUTLINETEXTMETRICW;
+          typedef struct {{ int dummy; }} MAT2;
+          struct list {{ struct list *next, *prev; }};
+          struct gdi_font_face;
+          struct child_font;
+          struct font_transform;
+          #define GGO_METRICS 0u
+          #define GGO_BITMAP 1u
+          #define GGO_GRAY2_BITMAP 4u
+          #define GGO_GRAY4_BITMAP 5u
+          #define GGO_GRAY8_BITMAP 6u
+          #define GGO_GLYPH_INDEX 0x80u
+          #define WINE_GGO_GRAY16_BITMAP 10u
+          #define TRACE(...) do {{}} while (0)
+          struct gdi_font {{
+          {chr(10).join(gfont_lines)}
+          }};
+          {s_map}
+          {s_priv}
+          {blocks[1]}
+          void kwfex_tc_unmap(struct font_mapping *mapping) {{
+            {blocks[2]}
+          }}
+          UINT kwfex_tc_ggo(struct gdi_font *font, UINT glyph, UINT format,
+                            GLYPHMETRICS *lpgm, ABC *abc, void *buf, UINT buflen,
+                            const MAT2 *lpmat, BOOL tategaki, BOOL matrices) {{
+            {blocks[3]}
+            return 0;
+          }}
+          BOOL kwfex_tc_otm(struct gdi_font *font) {{
+            {blocks[4]}
+            return 1;
+          }}
+          """
+          open(out_path, "w", encoding="utf-8").write(out)
+          PY
+            clang -std=c11 -O2 -Wall -Wextra -Werror -fsyntax-only -DKWFEX_KTX2_WIN32U_HOOK \
+              -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+              -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
+              "$dir/ktx2_real_tc.c"
+            echo "${tc_marker} commit=${short_sha}"
+            clang -std=c11 -O2 -Wall -Wextra -Werror \
+              -DKWFEX_KTX2_WIN32U_HOOK \
+              -DKWFEX_COARSE_USE_C2_ENVELOPE \
+              -DKWFEX_KTX2_W32_C2_MOCK_DISPATCH \
+              -DKWFEX_REAL_HOOKS_INC="\"$GITHUB_WORKSPACE/$dir/ktx2_real_tc.c\"" \
+              -DKWFEX_HOOK_TAG="\"${rt_marker}\"" \
+              -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+              -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
+              thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.c \
+              thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_real_bridge_test.c \
+              -o "$dir/ktx2_real_hook_roundtrip"
+            "./$dir/ktx2_real_hook_roundtrip"
+          done
+
+          # Stage Q: Compile the REAL FULL patched dlls/win32u/freetype.c TU (Wine 11.0 db11d0fe + GE-Proton11-20 1d4d61c6)
+          # with -DKWFEX_KTX2_WIN32U_HOOK -DKWFEX_COARSE_USE_C2_ENVELOPE and verify nm symbol parity!
+          mkdir -p out/wine_tu_inc
+          cat > out/wine_tu_inc/config.h <<'EOF'
+          #define SONAME_LIBFREETYPE "libfreetype.so.6"
+          #define HAVE_FT2BUILD_H 1
+          #define HAVE_UNISTD_H 1
+          #define HAVE_DLFCN_H 1
+          #define HAVE_SYS_MMAN_H 1
+          #define HAVE_SYS_STAT_H 1
+          #define HAVE_SYS_TYPES_H 1
+          #define HAVE_STDINT_H 1
+          #define HAVE_STRING_H 1
+          #define HAVE_DIRENT_H 1
+          #define HAVE_FCNTL_H 1
+          EOF
+          clang -std=c11 -O2 -Wall -Wextra -Werror -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
+            -c thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.c \
+            -o out/ktx2_win32u_consumer_c2.o
+          # Verify flat dlls/win32u/ drop-in (no ../ includes for Wine tools/makedep)
+          rm -rf out/ktx2_flat_win32u && mkdir -p out/ktx2_flat_win32u
+          cp thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_contract_v1.h \
+             thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.h \
+             thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.c \
+             out/ktx2_flat_win32u/
+          if grep -rnE '#include[[:space:]]*"\.\./' out/ktx2_flat_win32u/; then
+            echo "FAIL: relative ../ include breaks Wine tools/makedep"; exit 1
+          fi
+          grep -q '^#pragma makedep unix$' out/ktx2_flat_win32u/ktx2_win32u_consumer.c || {
+            echo "FAIL: missing #pragma makedep unix for Wine win32u.so"; exit 1
+          }
+          clang -std=c11 -O2 -Wall -Wextra -Werror -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I out/ktx2_flat_win32u \
+            -c out/ktx2_flat_win32u/ktx2_win32u_consumer.c \
+            -o out/ktx2_flat_win32u/ktx2_win32u_consumer.o
+          echo "KTX2_W32_FLAT_DROPIN_OK"
+          for tu_spec in \
+            "vendor/wine:win32u-freetype-ktx2-hook.patch:KTX2_WINE11_PATCHED_TU_COMPILE_OK:db11d0fe" \
+            "vendor/proton-wine:ge-proton-freetype-ktx2-hook.patch:KTX2_PROTON11_PATCHED_TU_COMPILE_OK:1d4d61c6"; do
+            IFS=':' read -r wdir patch_file marker short_sha <<< "$tu_spec"
+            obj="out/freetype_ktx2_${short_sha}.o"
+            (
+              git -C "$wdir" apply --check "$GITHUB_WORKSPACE/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/${patch_file}"
+              git -C "$wdir" apply "$GITHUB_WORKSPACE/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/${patch_file}"
+              trap 'git -C "$wdir" apply -R "$GITHUB_WORKSPACE/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/${patch_file}"' EXIT
+              clang -std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 \
+                -DKWFEX_KTX2_WIN32U_HOOK -DKWFEX_COARSE_USE_C2_ENVELOPE \
+                -Wall -Wno-unused-parameter -Wno-macro-redefined \
+                -Werror=implicit-function-declaration -Werror=incompatible-pointer-types \
+                -Werror=int-conversion -Werror=return-type -Werror=discarded-qualifiers \
+                -I out/wine_tu_inc -I "$wdir/dlls/win32u" -I "$wdir/include" -I "$wdir/include/wine" \
+                -I /usr/include/freetype2 \
+                -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+                -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
+                -c "$wdir/dlls/win32u/freetype.c" -o "$obj"
+              for sym in kwfex_ktx2_w32_enabled kwfex_ktx2_w32_acquire_face \
+                         kwfex_ktx2_w32_evict_font_mem kwfex_ktx2_w32_glyph_outline \
+                         kwfex_ktx2_w32_text_metrics; do
+                nm -u "$obj" | grep -qw "$sym"
+                nm -g --defined-only out/ktx2_win32u_consumer_c2.o | grep -qw "$sym"
+              done
+            )
+            echo "${marker} tu=freetype.c hooks=5 commit=${short_sha}"
+          done
+
+          node --check thunk/coarse-pipelines/common/patch_mem1.mjs
+          node thunk/coarse-pipelines/common/patch_mem1.mjs \
+            --in out/ktx2_harfbuzz_ft_mem1_raw.wasm \
+            --out out/ktx2_harfbuzz_ft_mem1_w64.wasm
+          ls -lh out/ktx2_harfbuzz_ft_mem1_w64.wasm
+
+          if wasm2wat --enable-memory64 --enable-multi-memory out/ktx2_harfbuzz_ft_mem1_w64.wasm > out/ktx2_mem1.wat 2>/dev/null; then
+            for tok in 'kwfex_guest_mem' 'v128\.load' 'v128\.store' 'memory\.copy' 'i16x8\.mul'; do
+              grep -qE "$tok" out/ktx2_mem1.wat || { echo "FAIL: missing $tok in ktx2_mem1.wat"; exit 1; }
+            done
+            echo "KTX2_MEM1_WAT_GATE_OK=kwfex_guest_mem,v128.load,v128.store,memory.copy,i16x8.mul"
+          fi
+
+      - name: Run KTX2-MEM1 parity, LP64 layout, scattered 4K PFN & fault-safety tests
+        run: |
+          set -euo pipefail
+          FONT_TTF="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+          FONT_BOLD="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+          FONT_MONO="/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+          node --check thunk/coarse-pipelines/ktx2_harfbuzz_ft/test_ktx2_mem1.mjs
+          node --check thunk/coarse-pipelines/ktx2_harfbuzz_ft/abi10_ktx2_adapter.mjs
+          # Compile-check Stage B x86-64 live ABI 10 guest probe (C2 #118 envelope + raw KWXC syntax)
+          clang -std=c11 -O2 -Wall -Wextra -Werror -fsyntax-only \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_live_probe.c
+          clang -std=c11 -O2 -Wall -Wextra -Werror -fsyntax-only -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.c
+          clang -std=c11 -O2 -Wall -Wextra -Werror -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_live_probe.c \
+            -o out/ktx2_live_probe
+          echo "KTX2_C2_ENVELOPE_PROBE_OK"
+          ls -lh out/ktx2_live_probe
+          node thunk/coarse-pipelines/ktx2_harfbuzz_ft/test_ktx2_mem1.mjs \
+            --wasm out/ktx2_harfbuzz_ft_mem1_w64.wasm \
+            --font "$FONT_TTF" \
+            --oracle-gray out/ktx2_oracle_gray.bgra \
+            --oracle-lcd out/ktx2_oracle_lcd.bgra \
+            --oracle-shaped out/ktx2_oracle_shaped.bin \
+            --oracle-descs out/ktx2_oracle_descs.bin \
+            --oracle-layout out/ktx2_oracle_layout.bin \
+            --oracle-meta out/ktx2_oracle_meta.json \
+            --oracle-cyr out/ktx2_oracle_cyr.bgra \
+            --oracle-dia out/ktx2_oracle_dia.bgra \
+            --oracle-ms out/ktx2_oracle_ms.bgra \
+            --oracle-u16-gray out/ktx2_oracle_u16_gray.bgra \
+            --oracle-u16-lcd out/ktx2_oracle_u16_lcd.bgra \
+            --oracle-u16-batch out/ktx2_oracle_u16_batch.bgra \
+            --oracle-u16-advances out/ktx2_oracle_u16_advances.bin \
+            --oracle-u16-gids out/ktx2_oracle_u16_gids.bgra \
+            --font-bold "$FONT_BOLD" \
+            --font-mono "$FONT_MONO" \
+            --oracle-multiface out/ktx2_oracle_multiface.bgra \
+            --oracle-rtl-feat out/ktx2_oracle_rtl_feat.bgra \
+            --oracle-mapped-gids out/ktx2_oracle_mapped_gids.bin \
+            --oracle-ggo-gray8 out/ktx2_oracle_ggo_gray8.bin \
+            --oracle-ggo-aa16 out/ktx2_oracle_ggo_aa16.bin \
+            --oracle-ggo-batch-aa16 out/ktx2_oracle_ggo_batch_aa16.bin \
+            --oracle-ggo-batch-items out/ktx2_oracle_ggo_batch_items.bin \
+            --oracle-abc-widths out/ktx2_oracle_abc_widths.bin \
+            --oracle-kern-pairs out/ktx2_oracle_kern_pairs.bin \
+            --report out/ktx2_mem1_report.json | tee out/ktx2_mem1_summary.txt
+
+      - name: Upload KTX2-MEM1 wasm64, live probe & JSON report
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-ktx2-mem1-${{ github.sha }}
+          path: |
+            out/ktx2_harfbuzz_ft_mem1_w64.wasm
+            out/ktx2_live_probe
+            out/ktx2_mem1_report.json
+            out/ktx2_mem1_summary.txt
+            out/ktx2_oracle_meta.json
+          if-no-files-found: error

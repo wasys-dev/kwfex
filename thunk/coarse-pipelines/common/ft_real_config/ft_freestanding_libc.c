@@ -6,7 +6,9 @@
 #include <stdint.h>
 
 #define KWFEX_FT_HEAP_BYTES (2u * 1024u * 1024u)
+#ifndef KWFEX_FT_GROW_PAGES_MAX
 #define KWFEX_FT_GROW_PAGES_MAX 160u /* up to 10 MiB on demand beyond the 2 MiB static heap */
+#endif
 #define KWFEX_WASM_PAGE_BYTES 65536u
 
 typedef struct kwfex_ft_blk {

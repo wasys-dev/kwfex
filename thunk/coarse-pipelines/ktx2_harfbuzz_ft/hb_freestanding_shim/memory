@@ -1,0 +1,56 @@
+/* SPDX-License-Identifier: MIT
+ * Minimal freestanding <memory> for upstream HarfBuzz 10.1.0 (wasm64, zero libstdc++). */
+#ifndef KWFEX_HB_SHIM_MEMORY
+#define KWFEX_HB_SHIM_MEMORY
+
+#include "cstddef"
+#include "type_traits"
+#include "utility"
+#include "new"
+
+namespace std {
+
+template <class T>
+constexpr T* addressof(T& arg) noexcept {
+  return __builtin_addressof(arg);
+}
+template <class T>
+const T* addressof(const T&&) = delete;
+
+template <class T>
+struct default_delete {
+  constexpr default_delete() noexcept = default;
+  void operator()(T* p) const noexcept { (void)p; }
+};
+
+template <class T, class Deleter = default_delete<T>>
+class unique_ptr {
+  T* ptr_ = nullptr;
+  Deleter del_{};
+public:
+  constexpr unique_ptr() noexcept = default;
+  constexpr unique_ptr(nullptr_t) noexcept : ptr_(nullptr) {}
+  explicit unique_ptr(T* p) noexcept : ptr_(p) {}
+  unique_ptr(unique_ptr&& u) noexcept : ptr_(u.release()), del_(move(u.del_)) {}
+  unique_ptr(const unique_ptr&) = delete;
+  unique_ptr& operator=(const unique_ptr&) = delete;
+  unique_ptr& operator=(unique_ptr&& u) noexcept {
+    if (this != &u) reset(u.release());
+    return *this;
+  }
+  ~unique_ptr() { reset(); }
+  T* get() const noexcept { return ptr_; }
+  T* release() noexcept { T* p = ptr_; ptr_ = nullptr; return p; }
+  void reset(T* p = nullptr) noexcept {
+    T* old = ptr_;
+    ptr_ = p;
+    if (old) del_(old);
+  }
+  explicit operator bool() const noexcept { return ptr_ != nullptr; }
+  T& operator*() const noexcept { return *ptr_; }
+  T* operator->() const noexcept { return ptr_; }
+};
+
+} /* namespace std */
+
+#endif
