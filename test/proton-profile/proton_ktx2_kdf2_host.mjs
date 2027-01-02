@@ -22,7 +22,7 @@ const DTLB_MASK_BIG = 16383n;
 const INVALID_TAG = 0xffffffffffffffffn;
 const CODE_FLAG = 1n << 63n;
 const MAX_STAGE_BYTES = 4096;
-const MAX_DIRECT_SLICE_BYTES = 65536;
+const MAX_DIRECT_SLICE_BYTES = 131072;
 const BATCH_REFILL_PAGES = 32;
 
 const KTX2_OPS = new Set([9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20]);
