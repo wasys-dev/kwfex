@@ -21,9 +21,9 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createResidentThunkDispatcher } from "./resident_thunk_dispatcher.mjs";
 
-const [mem0Path, mem1Path, handPath, provPath, outJson, mem1Il2Path, stretchOraclePath, glyphOraclePath] = process.argv.slice(2);
+const [mem0Path, mem1Path, handPath, provPath, outJson, mem1Il2Path, stretchOraclePath, glyphOraclePath, patStretchOraclePath] = process.argv.slice(2);
 if (!outJson) {
-  throw new Error("usage: bench_mem1_simd.mjs <mem0.wasm> <mem1.wasm> <hand.wasm> <prov.json> <report.json> [mem1-il2.wasm] [stretch-oracle.json] [glyph-oracle.json]");
+  throw new Error("usage: bench_mem1_simd.mjs <mem0.wasm> <mem1.wasm> <hand.wasm> <prov.json> <report.json> [mem1-il2.wasm] [stretch-oracle.json] [glyph-oracle.json] [pat-stretch-oracle.json]");
 }
 
 const sha256 = (u8) => createHash("sha256").update(u8).digest("hex");
@@ -46,7 +46,7 @@ const encodeRects = (list) => {
   });
   return b;
 };
-const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, sctVa = 0n, rectsVa = 0n, w, h, stride, sw = w, sh = h, sstride = stride, sbpp = 32, ox = 0, oy = 0, rop2 = 0, xorM = 0, ca = 191, af = 1, flags = 0 }) => {
+const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, sctVa = 0n, rectsVa = 0n, w, h, stride, sw = w, sh = h, sstride = stride, sbpp = 32, ox = 0, oy = 0, rop2 = 0, andM = 0, xorM = 0, ca = 191, af = 1, flags = 0 }) => {
   const b = new Uint8Array(192);
   const dv = new DataView(b.buffer);
   dv.setUint32(0, 0x4b504631, true);
@@ -57,6 +57,7 @@ const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, sctVa = 0n, rectsVa = 0n,
   dv.setInt32(24, oy, true);
   dv.setInt32(28, rop2, true);
   dv.setBigUint64(32, rectsVa, true);
+  dv.setUint32(40, andM >>> 0, true);
   dv.setUint32(44, xorM >>> 0, true);
   dv.setUint8(50, ca & 0xff);
   dv.setUint8(51, af & 0xff);
@@ -2281,12 +2282,201 @@ if (glyphOraclePath) {
     const vrd = spBat.max < spSep.min ? "BATCH_FASTER" : spSep.max < spBat.min ? "SINGLE_FASTER" : "INCONCLUSIVE";
     mixedBatch[armName] = { single: spSep, batch: spBat, speedup: spu, verdict: vrd, items: N_MIX };
   }
-  glyphStageC = { oracle: oracle.oracle, checks: cChecks, mixedBatch };
+  // Measure per-op breakdown inside mixed_128 on IL2 (0r/0w/0pfR/0pfW, verbatim Wine 11.0 pixel_math_changes=0)
+  const opBreakdownMs = {};
+  {
+    const h = hostB2 || hostB;
+    const ex = exB2 || exB;
+    const dv = new DataView(ex.memory.buffer);
+    const FB_W = 512, FB_H = 256, FB_ST = FB_W * 4;
+    const timeOne = (lbl, fn) => {
+      h.resetStats();
+      assert.equal(fn(), 0, `breakdown ${lbl} rc`);
+      assertZeroC(h.getStats(), `breakdown ${lbl}`);
+      opBreakdownMs[lbl] = benchStats(fn, 3, 7, 2.5);
+    };
+    const r0b = encodeRects([[24, 16, 24 + 32, 16 + 18]]);
+    const rGb = encodeRects([[24, 16, 24 + GW, 16 + GH]]);
+    const qSolid = encodeKpf1({ op: 1, numRects: 1, dstVa: B_DST_S, rectsVa: B_RECTS_VA, w: FB_W, h: FB_H, stride: FB_ST, xorM: 0x00224466 });
+    const qCopy  = encodeKpf1({ op: 2, numRects: 1, dstVa: B_DST_S, srcVa: B_SRC_C, rectsVa: B_RECTS_VA, w: FB_W, h: FB_H, stride: FB_ST, sw: 128, sh: 128, sstride: 512, ox: -24, oy: -16, rop2: 13 });
+    const qBlend = encodeKpf1({ op: 3, numRects: 1, dstVa: B_DST_S, srcVa: B_SRC_C, rectsVa: B_RECTS_VA, w: FB_W, h: FB_H, stride: FB_ST, sw: 128, sh: 128, sstride: 512, ox: -24, oy: -16, ca: 191, af: 1 });
+    const qAa16  = encodeKpf1({ op: 4, numRects: 1, dstVa: B_DST_S, srcVa: G_AA16_VA, sctVa: G_META_VA, rectsVa: B_RECTS_VA, w: FB_W, h: FB_H, stride: FB_ST, sw: GW, sh: GH, sstride: GW, sbpp: 8, ox: -24, oy: -16, xorM: 0x00e09040 });
+    const qLcdN  = encodeKpf1({ op: 5, numRects: 1, dstVa: B_DST_S, srcVa: G_LCD_VA, sctVa: 0n, rectsVa: B_RECTS_VA, w: FB_W, h: FB_H, stride: FB_ST, sw: GW, sh: GH, sstride: GW * 4, sbpp: 32, ox: -24, oy: -16, xorM: 0x00d07030 });
+    const qLcdG  = encodeKpf1({ op: 5, numRects: 1, dstVa: B_DST_S, srcVa: G_LCD_VA, sctVa: G_META_VA + 256n, rectsVa: B_RECTS_VA, w: FB_W, h: FB_H, stride: FB_ST, sw: GW, sh: GH, sstride: GW * 4, sbpp: 32, ox: -24, oy: -16, xorM: 0x00d07030 });
+    for (const [nm, q, rcB] of [
+      ["solid_32x18", qSolid, r0b],
+      ["copy_32x18", qCopy, r0b],
+      ["blend_32x18", qBlend, r0b],
+      ["glyph_aa16_19x18", qAa16, rGb],
+      ["glyph_lcd_null_19x18", qLcdN, rGb],
+      ["glyph_lcd_gamma1800_19x18", qLcdG, rGb],
+    ]) {
+      h.writeBytes(B_RECTS_VA, rcB);
+      h.writeBytes(B_BATCH_VA, q);
+      timeOne(nm, () => ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, 1) | 0);
+    }
+    void dv;
+  }
+  glyphStageC = { oracle: oracle.oracle, checks: cChecks, mixedBatch, opBreakdownMs };
   const mb2 = mixedBatch.il2 || mixedBatch.il1;
   console.log(
     `MEM1_GLYPH_STAGE_C=PASS oracle_cases=4 arms=il1,il2 warm_slices=0r/0w/0pfR/0pfW code_flag=-6 cow_ro=-5 unmapped=-1 ` +
-    `mixed128=${mb2.single.median}->${mb2.batch.median}ms(${mb2.speedup}x,${mb2.verdict},t>=${mb2.batch.min_trial_ms}ms)`
+    `mixed128=${mb2.single.median}->${mb2.batch.median}ms(${mb2.speedup}x,${mb2.verdict},t>=${mb2.batch.min_trial_ms}ms) ` +
+    `op_ms(s=${opBreakdownMs.solid_32x18.median},c=${opBreakdownMs.copy_32x18.median},b=${opBreakdownMs.blend_32x18.median},aa16=${opBreakdownMs.glyph_aa16_19x18.median},lcdN=${opBreakdownMs.glyph_lcd_null_19x18.median},lcdG=${opBreakdownMs.glyph_lcd_gamma1800_19x18.median})`
   );
+}
+
+// Stage D: Verbatim Wine 11.0 pattern_rects_32 (op=6) & vertical-loop stretch_rect_32 (op=7)
+// + atomic CODE_FLAG -6 / COW_RO -5 / UNMAPPED -1 rollback across ALL ops 1..7!
+let stageDPatStretch = null;
+if (patStretchOraclePath) {
+  const oracle = JSON.parse(readFileSync(patStretchOraclePath, "utf8"));
+  const byCase = Object.fromEntries(oracle.cases.map((c) => [c.case, c.sha256]));
+  const B_BATCH_VA = 0x00007fff6e000000n;
+  const B_RECTS_VA = 0x00007fff6e400000n;
+  const B_DST_C    = 0x00007fff6e800000n;
+  const B_SRC_C    = 0x000055556ec00000n;
+  const B_DST_S    = 0x00007fff6f000000n;
+  const G_AA16_VA  = 0x000055556f800000n;
+  const G_LCD_VA   = 0x000055556f900000n;
+  const G_META_VA  = 0x000055556fa00000n;
+  const P_BRUSH_VA = 0x000055556fb00000n; // idx 15104: +0 xor (256 B), +1024 and (256 B)
+  const P_SR_SRC   = 0x000055556fc00000n; // idx 15360: 16 KiB fragmented
+  const P_DST = 8192, P_SRC = 8272, P_RC = 8352, P_PT = 8368, P_MB = 10240;
+
+  const patInit = makePattern(37 * 4 * 29, 0x41424344);
+  const bXor = makePattern(256, 0x51525354);
+  const bAnd = makePattern(256, 0x61626364);
+  const writeDibD = (dv, off, bitsVa, bpp, w, h, stride) => {
+    for (let i = 0; i < 80; i += 4) dv.setUint32(off + i, 0, true);
+    dv.setBigUint64(off + 0, bitsVa, true);
+    dv.setInt32(off + 16, bpp, true);
+    dv.setInt32(off + 20, w, true);
+    dv.setInt32(off + 24, h, true);
+    dv.setInt32(off + 28, stride, true);
+    dv.setUint32(off + 72, 3, true);
+  };
+  const assertZeroD = (s, lbl) => {
+    assert.equal(s.readSlices, 0, `${lbl}: readSlices=${s.readSlices}`);
+    assert.equal(s.writeSlices, 0, `${lbl}: writeSlices=${s.writeSlices}`);
+    assert.equal(s.preflightReads, 0, `${lbl}: preflightReads=${s.preflightReads}`);
+    assert.equal(s.preflightWrites, 0, `${lbl}: preflightWrites=${s.preflightWrites}`);
+  };
+
+  const dChecks = {};
+  const arms = [["il1", hostB, exB]];
+  if (hostB2 && exB2) arms.push(["il2", hostB2, exB2]);
+
+  for (const [armName, h, ex] of arms) {
+    assert.equal(typeof ex.kwfex_mem1_pattern_rects_32_v1, "function", `${armName}: missing pattern_rects_32_v1`);
+    assert.equal(typeof ex.kwfex_mem1_stretch_rect_32_v1, "function", `${armName}: missing stretch_rect_32_v1`);
+    h.mapContig(P_BRUSH_VA, 4096);
+    h.mapFragmented(P_SR_SRC, 16384);
+    h.writeBytes(P_BRUSH_VA, bXor);
+    h.writeBytes(P_BRUSH_VA + 1024n, bAnd);
+    const dv = new DataView(ex.memory.buffer);
+
+    // D1a: pattern_rects_32 (PATCOPY & AND/XOR) direct + batch op=6
+    const pRc = encodeRects([[3, 5, 3 + 31, 5 + 21]]);
+    h.writeBytes(B_RECTS_VA, pRc);
+    for (const [nm, andVa] of [["pat_copy", 0n], ["pat_andxor", P_BRUSH_VA + 1024n]]) {
+      h.writeBytes(B_DST_S, patInit);
+      writeDibD(dv, P_DST, B_DST_S, 32, 37, 29, 37 * 4);
+      writeDibD(dv, P_SRC, P_BRUSH_VA, 32, 8, 8, 32);
+      dv.setInt32(P_RC, 3, true); dv.setInt32(P_RC + 4, 5, true); dv.setInt32(P_RC + 8, 34, true); dv.setInt32(P_RC + 12, 26, true);
+      dv.setInt32(P_PT, 2, true); dv.setInt32(P_PT + 4, 3, true);
+      dv.setBigUint64(P_MB + 0, andVa, true);
+      dv.setBigUint64(P_MB + 8, P_BRUSH_VA, true);
+      h.resetStats();
+      assert.equal(ex.kwfex_mem1_pattern_rects_32_v1(BigInt(P_DST), 1, BigInt(P_RC), BigInt(P_PT), BigInt(P_SRC), BigInt(P_MB)) | 0, 0, `${armName} D1 direct ${nm} rc`);
+      assertZeroD(h.getStats(), `${armName} D1 direct ${nm}`);
+      assert.equal(sha256(h.readBytes(B_DST_S, patInit.length)), byCase[nm], `${armName} D1 direct ${nm} sha256`);
+
+      h.writeBytes(B_DST_S, patInit);
+      const qPat = encodeKpf1({ op: 6, numRects: 1, dstVa: B_DST_S, srcVa: P_BRUSH_VA, sctVa: andVa, rectsVa: B_RECTS_VA, w: 37, h: 29, stride: 37 * 4, sw: 8, sh: 8, sstride: 32, ox: 2, oy: 3 });
+      h.writeBytes(B_BATCH_VA, qPat);
+      h.resetStats();
+      assert.equal(ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, 1) | 0, 0, `${armName} D1 batch ${nm} rc`);
+      assertZeroD(h.getStats(), `${armName} D1 batch ${nm}`);
+      assert.equal(sha256(h.readBytes(B_DST_S, patInit.length)), byCase[nm], `${armName} D1 batch ${nm} sha256`);
+      dChecks[`${armName}_${nm}`] = "EXACT";
+      checks += 2;
+    }
+
+    // D1b: vertical-loop stretch/shrink rect direct + batch op=7
+    for (const [nm, sw, sh, dw, dh, mode] of [
+      ["sr_16x16_48x32_3", 16, 16, 48, 32, 3],
+      ["sr_16x16_48x32_1", 16, 16, 48, 32, 1],
+      ["sr_48x32_19x13_3", 48, 32, 19, 13, 3],
+      ["sr_48x32_19x13_2", 48, 32, 19, 13, 2],
+    ]) {
+      const dInit = makePattern(dw * 4 * dh, 0x71727374);
+      const sInit = makePattern(sw * 4 * sh, 0x81828384);
+      h.writeBytes(B_DST_S, dInit);
+      h.writeBytes(P_SR_SRC, sInit);
+      writeDibD(dv, P_DST, B_DST_S, 32, dw, dh, dw * 4);
+      writeDibD(dv, P_SRC, P_SR_SRC, 32, sw, sh, sw * 4);
+      h.resetStats();
+      assert.equal(ex.kwfex_mem1_stretch_rect_32_v1(BigInt(P_DST), dw, dh, BigInt(P_SRC), sw, sh, mode, 0) | 0, 0, `${armName} D1 direct ${nm} rc`);
+      assertZeroD(h.getStats(), `${armName} D1 direct ${nm}`);
+      assert.equal(sha256(h.readBytes(B_DST_S, dInit.length)), byCase[nm], `${armName} D1 direct ${nm} sha256`);
+
+      h.writeBytes(B_DST_S, dInit);
+      h.writeBytes(B_RECTS_VA, encodeRects([[0, 0, dw, dh]]));
+      const qSr = encodeKpf1({ op: 7, numRects: 1, dstVa: B_DST_S, srcVa: P_SR_SRC, rectsVa: B_RECTS_VA, w: dw, h: dh, stride: dw * 4, sw, sh, sstride: sw * 4, ox: 0, oy: 0, andM: (sw | (sh << 16)) >>> 0, xorM: mode, flags: 0 });
+      h.writeBytes(B_BATCH_VA, qSr);
+      h.resetStats();
+      assert.equal(ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, 1) | 0, 0, `${armName} D1 batch ${nm} rc`);
+      assertZeroD(h.getStats(), `${armName} D1 batch ${nm}`);
+      assert.equal(sha256(h.readBytes(B_DST_S, dInit.length)), byCase[nm], `${armName} D1 batch ${nm} sha256`);
+      dChecks[`${armName}_${nm}`] = "EXACT";
+      checks += 2;
+    }
+
+    // D2: Atomic rollback across ALL ops 1..7 (last item op=7 stretch hits fault on row 192!)
+    const FB_W = 512, FB_H = 256, FB_ST = FB_W * 4, FB_LEN = FB_ST * FB_H;
+    const fbInitD = makePattern(FB_LEN, 0xd2004321);
+    const rListD = [[8, 8, 40, 26], [12, 30, 31, 48], [60, 8, 92, 26], [16, 60, 35, 78], [16, 96, 48, 114], [100, 96, 132, 120], [16, 192, 64, 224]];
+    h.writeBytes(B_RECTS_VA, encodeRects(rListD));
+    const descD2 = new Uint8Array(7 * 192);
+    const qD2 = [
+      encodeKpf1({ op: 1, numRects: 1, dstVa: B_DST_C, rectsVa: B_RECTS_VA + 0n, w: FB_W, h: FB_H, stride: FB_ST, xorM: 0x00112233 }),
+      encodeKpf1({ op: 4, numRects: 1, dstVa: B_DST_C, srcVa: G_AA16_VA, sctVa: G_META_VA, rectsVa: B_RECTS_VA + 16n, w: FB_W, h: FB_H, stride: FB_ST, sw: 19, sh: 18, sstride: 19, sbpp: 8, ox: -12, oy: -30, xorM: 0x00e09040 }),
+      encodeKpf1({ op: 2, numRects: 1, dstVa: B_DST_C, srcVa: B_SRC_C, rectsVa: B_RECTS_VA + 32n, w: FB_W, h: FB_H, stride: FB_ST, sw: 128, sh: 128, sstride: 512, ox: -60, oy: -8, rop2: 13 }),
+      encodeKpf1({ op: 5, numRects: 1, dstVa: B_DST_C, srcVa: G_LCD_VA, sctVa: 0n, rectsVa: B_RECTS_VA + 48n, w: FB_W, h: FB_H, stride: FB_ST, sw: 19, sh: 18, sstride: 76, sbpp: 32, ox: -16, oy: -60, xorM: 0x00d07030 }),
+      encodeKpf1({ op: 3, numRects: 1, dstVa: B_DST_C, srcVa: B_SRC_C, rectsVa: B_RECTS_VA + 64n, w: FB_W, h: FB_H, stride: FB_ST, sw: 128, sh: 128, sstride: 512, ox: -16, oy: -96, ca: 191, af: 1 }),
+      encodeKpf1({ op: 6, numRects: 1, dstVa: B_DST_C, srcVa: P_BRUSH_VA, sctVa: P_BRUSH_VA + 1024n, rectsVa: B_RECTS_VA + 80n, w: FB_W, h: FB_H, stride: FB_ST, sw: 8, sh: 8, sstride: 32, ox: 1, oy: 2 }),
+      encodeKpf1({ op: 7, numRects: 1, dstVa: B_DST_C, srcVa: P_SR_SRC, rectsVa: B_RECTS_VA + 96n, w: FB_W, h: FB_H, stride: FB_ST, sw: 16, sh: 16, sstride: 64, ox: 0, oy: 0, andM: (16 | (16 << 16)) >>> 0, xorM: 1 }),
+    ];
+    for (let i = 0; i < 7; i++) descD2.set(qD2[i], i * 192);
+    h.writeBytes(B_BATCH_VA, descD2);
+    const fbD2Hash = sha256(fbInitD);
+    const faultPgD = B_DST_C + BigInt(192 * FB_ST);
+    for (const [fnm, expRc, mode] of [
+      ["code_flag", -6, { codeMarked: true }],
+      ["cow_ro", -5, { cowRo: true }],
+      ["unmapped", -1, { unmap: true }],
+    ]) {
+      h.writeBytes(B_DST_C, fbInitD);
+      if (mode.unmap) h.unmapRange(faultPgD, 4096);
+      else h.setMode(faultPgD, 4096, mode);
+      h.resetStats();
+      const rc = ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, 7) | 0;
+      assert.equal(rc, expRc, `${armName} D2 ops 1..7 ${fnm} rc=${rc}`);
+      if (fnm === "code_flag") assertZeroD(h.getStats(), `${armName} D2 code_flag`);
+      if (mode.unmap) {
+        const preLen = 192 * FB_ST;
+        assert.equal(sha256(h.readBytes(B_DST_C, preLen)), sha256(fbInitD.subarray(0, preLen)), `${armName} D2 unmapped prefix`);
+        h.mapContig(faultPgD, 4096);
+      } else {
+        assert.equal(sha256(h.readBytes(B_DST_C, FB_LEN)), fbD2Hash, `${armName} D2 ${fnm} 0 bytes mutated`);
+        h.setMode(faultPgD, 4096, {});
+      }
+      checks++;
+    }
+  }
+  stageDPatStretch = { oracle: oracle.oracle, checks: dChecks };
+  console.log(`MEM1_STAGE_D_PAT_STRETCH=PASS oracle_cases=6 ops=1..7 arms=il1,il2 warm_slices=0r/0w/0pfR/0pfW code_flag=-6 cow_ro=-5 unmapped=-1`);
 }
 
 dispA.destroy();
@@ -2317,6 +2507,7 @@ const report = {
   subrectBulk2dBench: subrectBench,
   dispatchBatch: dispatchBatchResults,
   ...(glyphStageC ? { glyphStageC } : {}),
+  ...(stageDPatStretch ? { stageDPatStretch } : {}),
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(`LLVM_AUTO_MEM1_SIMD=PASS checks=${checks} imports=5 env_imports=0 wasi_imports=0 copy_b2p=0 copy_p2b=0 pixel_math_changes=0`);

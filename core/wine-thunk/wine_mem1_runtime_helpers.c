@@ -55,6 +55,15 @@ extern void kwfex_wine_draw_glyph_8888(
 extern void kwfex_wine_draw_subpixel_glyph_8888(
     const void *dib, const void *rect, const void *glyph, const void *origin,
     uint32_t text_pixel, const void *gamma_ramp);
+extern void kwfex_wine_pattern_rects_32(
+    const void *dib, int32_t num, const void *rc, const void *origin,
+    const void *brush, const void *bits);
+extern void kwfex_wine_stretch_row_32(
+    const void *dst, const void *dst_start, const void *src, const void *src_start,
+    const void *params, int32_t mode, int32_t keep_dst);
+extern void kwfex_wine_shrink_row_32(
+    const void *dst, const void *dst_start, const void *src, const void *src_start,
+    const void *params, int32_t mode, int32_t keep_dst);
 extern int32_t kwfex_c1_atomic_solid_16(const void *dst, const void *rect, uint32_t and_m, uint32_t xor_m);
 extern int32_t kwfex_c1_atomic_solid_24(const void *dst, const void *rect, uint32_t and_m, uint32_t xor_m);
 extern int32_t kwfex_c1_atomic_copy_rect_16(
@@ -1117,6 +1126,17 @@ typedef struct {
 } batch_point_t;
 
 typedef struct {
+  uint64_t and_va;
+  uint64_t xor_va;
+} batch_rop_mask_bits_t;
+
+typedef struct {
+  int32_t  err_start, err_add_1, err_add_2;
+  uint32_t length;
+  int32_t  dst_inc, src_inc;
+} batch_stretch_params_t;
+
+typedef struct {
   uint64_t bits_va;
   uint64_t color_table_va;
   int32_t  bit_count;
@@ -1413,7 +1433,7 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
 
     if (magic != 0x4b504631u || ver != 1u) return -1;
     if (fmt != 0u || nrect != 1u || rva == 0u ||
-        (op != 1u && op != 2u && op != 3u && op != 4u && op != 5u) ||
+        (op != 1u && op != 2u && op != 3u && op != 4u && op != 5u && op != 6u && op != 7u) ||
         (flags & ~3u) != 0u || dbpp != 32u || (dfmt >> 16) != 0u || drev != 0u) {
       return 1;
     }
@@ -1534,50 +1554,107 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
     uint32_t exp_sbpp = (op == 4u) ? 8u : 32u;
     if (sbpp != exp_sbpp || (op != 4u && (sfmt >> 16) != 0u) || srev != 0u) return 1;
     if (op == 4u && sct_va == 0u) return -1;
-    int64_t sx = (int64_t)rl + ox, sy = (int64_t)rt + oy;
-    if (sw <= 0 || sh <= 0 || sst <= 0 || sx < 0 || sy < 0 || sx + rw > sw || sy + rh > sh) return 1;
     uint64_t s_st = (uint64_t)(uint32_t)sst;
-    uint64_t s_px_bytes = (op == 4u) ? 1u : 4u;
-    uint64_t s_row_bytes = (uint64_t)(uint32_t)rw * s_px_bytes;
-    if (s_row_bytes > s_st) return -1;
-    uint64_t sy_off = (uint64_t)sy * s_st;
-    uint64_t sx_off = (uint64_t)sx * s_px_bytes;
-    uint64_t s_last = (uint64_t)(uint32_t)(rh - 1) * s_st;
-    if (s_last > UINT64_MAX - s_row_bytes) return -1;
-    uint64_t slen = s_last + s_row_bytes;
-    if (sbits > UINT64_MAX - sy_off || sbits + sy_off > UINT64_MAX - sx_off) return -1;
-    uint64_t sva = sbits + sy_off + sx_off;
-    if (sva > UINT64_MAX - (slen - 1u)) return -1;
+    uint64_t s_row_bytes = 0u, slen = 0u, sva = 0u;
+    uint32_t s_height = (uint32_t)rh;
+    int needs_dst_read = 0;
 
-    it->src_stride = sst;
-    it->src_va = sva;
-    it->src_ct_va = (op == 4u || op == 5u) ? sct_va : 0u;
-    it->slen = slen;
-    it->ox = (op == 4u || op == 5u) ? (int32_t)sx : ox;
-    it->oy = (op == 4u || op == 5u) ? (int32_t)sy : oy;
-    if (op == 2u && d_st != s_st) {
-      int disjoint = (dva + dlen <= sva) || (sva + slen <= dva);
-      if (!disjoint) it->cross_stride_overlap = 1u;
-    }
+    if (op == 6u) {
+      /* pattern_rects_32: src = brush (bits.xor = sbits, bits.and = sct_va, sw x sh x sst) */
+      if (sw <= 0 || sh <= 0 || sst <= 0) return -1;
+      s_row_bytes = (uint64_t)(uint32_t)sw * 4u;
+      if (s_row_bytes > s_st) return -1;
+      uint64_t s_last = (uint64_t)(uint32_t)(sh - 1) * s_st;
+      if (s_last > UINT64_MAX - s_row_bytes) return -1;
+      slen = s_last + s_row_bytes;
+      sva = sbits;
+      s_height = (uint32_t)sh;
+      if (sva == 0u || sva > UINT64_MAX - (slen - 1u)) return -1;
+      if (sct_va != 0u && sct_va > UINT64_MAX - (slen - 1u)) return -1;
+      it->src_stride = sst;
+      it->src_va = sva;
+      it->src_ct_va = sct_va;
+      it->slen = slen;
+      it->ox = ox;
+      it->oy = oy;
+      /* Reuse xor_m to carry brush_w | (brush_h << 16) for Phase 2! */
+      if (sw > 0xffff || sh > 0xffff) return -1;
+      it->xor_m = ((uint32_t)sw) | ((uint32_t)sh << 16u);
+      needs_dst_read = (sct_va != 0u);
+    } else if (op == 7u) {
+      /* stretch_rect_32: and_mask = src_w | (src_h << 16), xor_mask = mode (1..3), flags&1 = keep_dst */
+      int32_t srw = (int32_t)(and_m & 0xffffu);
+      int32_t srh = (int32_t)((and_m >> 16u) & 0xffffu);
+      int32_t mode = (int32_t)xor_m;
+      int32_t keep_dst = (int32_t)(flags & 1u);
+      if (srw <= 0 || srh <= 0 || (mode < 1 || mode > 3)) return -1;
+      if (sw <= 0 || sh <= 0 || sst <= 0 || ox < 0 || oy < 0 || ox + srw > sw || oy + srh > sh) return 1;
+      s_row_bytes = (uint64_t)(uint32_t)srw * 4u;
+      if (s_row_bytes > s_st) return -1;
+      uint64_t sy_off = (uint64_t)(uint32_t)oy * s_st;
+      uint64_t sx_off = (uint64_t)(uint32_t)ox * 4u;
+      uint64_t s_last = (uint64_t)(uint32_t)(srh - 1) * s_st;
+      if (s_last > UINT64_MAX - s_row_bytes) return -1;
+      slen = s_last + s_row_bytes;
+      if (sbits > UINT64_MAX - sy_off || sbits + sy_off > UINT64_MAX - sx_off) return -1;
+      sva = sbits + sy_off + sx_off;
+      s_height = (uint32_t)srh;
+      if (sva > UINT64_MAX - (slen - 1u)) return -1;
+      it->src_stride = sst;
+      it->src_va = sva;
+      it->src_ct_va = 0u;
+      it->slen = slen;
+      it->rl = srw;
+      it->rt = srh;
+      it->ox = keep_dst;
+      it->oy = 0;
+      it->xor_m = (uint32_t)mode;
+      needs_dst_read = (mode != 3 && (rw < srw || rh < srh || keep_dst));
+    } else {
+      int64_t sx = (int64_t)rl + ox, sy = (int64_t)rt + oy;
+      if (sw <= 0 || sh <= 0 || sst <= 0 || sx < 0 || sy < 0 || sx + rw > sw || sy + rh > sh) return 1;
+      uint64_t s_px_bytes = (op == 4u) ? 1u : 4u;
+      s_row_bytes = (uint64_t)(uint32_t)rw * s_px_bytes;
+      if (s_row_bytes > s_st) return -1;
+      uint64_t sy_off = (uint64_t)sy * s_st;
+      uint64_t sx_off = (uint64_t)sx * s_px_bytes;
+      uint64_t s_last = (uint64_t)(uint32_t)(rh - 1) * s_st;
+      if (s_last > UINT64_MAX - s_row_bytes) return -1;
+      slen = s_last + s_row_bytes;
+      if (sbits > UINT64_MAX - sy_off || sbits + sy_off > UINT64_MAX - sx_off) return -1;
+      sva = sbits + sy_off + sx_off;
+      if (sva > UINT64_MAX - (slen - 1u)) return -1;
 
-    if (op == 3u || it->cross_stride_overlap) {
-      if (batch_contig) {
-        int32_t crc = batch_copy_req_mem0(req_va, req_off, 1, g_batch_reqs[i]);
-        if (crc != 0) return crc;
+      it->src_stride = sst;
+      it->src_va = sva;
+      it->src_ct_va = (op == 4u || op == 5u) ? sct_va : 0u;
+      it->slen = slen;
+      it->ox = (op == 4u || op == 5u) ? (int32_t)sx : ox;
+      it->oy = (op == 4u || op == 5u) ? (int32_t)sy : oy;
+      if (op == 2u && d_st != s_st) {
+        int disjoint = (dva + dlen <= sva) || (sva + slen <= dva);
+        if (!disjoint) it->cross_stride_overlap = 1u;
       }
-    } else if (op == 4u) {
-      /* Snapshot 102 B struct intensity_range[17] into g_batch_reqs[i] (0 extra BSS!). */
-      int32_t rrc = batch_read_bytes_mem0(sct_va, g_batch_reqs[i], KWFEX_WINE_AA16_RANGES_BYTES);
-      if (rrc != 0) return rrc;
-    } else if (op == 5u && sct_va != 0u) {
-      /* Snapshot 516 B struct font_gamma_ramp into g_batch_gamma[i]. */
-      int32_t grc = batch_read_bytes_mem0(sct_va, g_batch_gamma[i], KWFEX_WINE_GAMMA_RAMP_BYTES);
-      if (grc != 0) return grc;
+
+      if (op == 3u || it->cross_stride_overlap) {
+        if (batch_contig) {
+          int32_t crc = batch_copy_req_mem0(req_va, req_off, 1, g_batch_reqs[i]);
+          if (crc != 0) return crc;
+        }
+      } else if (op == 4u) {
+        /* Snapshot 102 B struct intensity_range[17] into g_batch_reqs[i] (0 extra BSS!). */
+        int32_t rrc = batch_read_bytes_mem0(sct_va, g_batch_reqs[i], KWFEX_WINE_AA16_RANGES_BYTES);
+        if (rrc != 0) return rrc;
+      } else if (op == 5u && sct_va != 0u) {
+        /* Snapshot 516 B struct font_gamma_ramp into g_batch_gamma[i]. */
+        int32_t grc = batch_read_bytes_mem0(sct_va, g_batch_gamma[i], KWFEX_WINE_GAMMA_RAMP_BYTES);
+        if (grc != 0) return grc;
+      }
+      needs_dst_read = (op == 3u || op == 4u || op == 5u);
     }
 
-    /* 1-lookup tiny-widget fast path for dst (and dst-read when blend/glyph) + src,
+    /* 1-lookup tiny-widget fast path for dst (and dst-read when blend/glyph/pat/stretch) + src,
      * seeding failed partial spans straight into direct-DTLB preflight (0 MRU thrash!). */
-    int needs_dst_read = (op == 3u || op == 4u || op == 5u);
     uint64_t dw_cs = 0u, dw_ce = 0u, dr_cs = 0u, dr_ce = 0u, sr_cs = 0u, sr_ce = 0u;
     if (dlen <= (uint64_t)WIN_SIZE) {
       uint64_t doff = 0u;
@@ -1628,8 +1705,12 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
       }
     }
     if (!it->src_contig) {
-      int32_t src_rc = batch_preflight_rect_seeded(sva, sst, s_row_bytes, (uint32_t)rh, 0, sr_cs, sr_ce);
+      int32_t src_rc = batch_preflight_rect_seeded(sva, sst, s_row_bytes, s_height, 0, sr_cs, sr_ce);
       if (src_rc != 0) return src_rc;
+    }
+    if (op == 6u && sct_va != 0u) {
+      int32_t arc = batch_preflight_rect_seeded(sct_va, sst, s_row_bytes, s_height, 0, 0u, 0u);
+      if (arc != 0) return arc;
     }
   }
 
@@ -1723,6 +1804,65 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
         batch_point_t org = { 0, 0 };
         const void *gr = it->src_ct_va != 0u ? (const void *)g_batch_gamma[i] : (const void *)0;
         kwfex_wine_draw_subpixel_glyph_8888(&dst_dib, &r, &glyph_dib, &org, it->xor_m, gr);
+      } else if (it->op == 6u) {
+        /* Verbatim Wine 11.0 primitives.c pattern_rects_32 (PATCOPY & AND/XOR brush). */
+        uint32_t bw = it->xor_m & 0xffffu;
+        uint32_t bh = (it->xor_m >> 16u) & 0xffffu;
+        uint64_t base_va = it->dst_va - (uint64_t)(uint32_t)it->rt * d_st - (uint64_t)(uint32_t)it->rl * 4u;
+        batch_dib_info_t dst_dib = {0};
+        batch_dib_info_t brush_dib = {0};
+        dst_dib.bits_va   = base_va;
+        dst_dib.bit_count = 32;
+        dst_dib.width     = it->rl + (int32_t)it->rw;
+        dst_dib.height    = it->rt + (int32_t)it->rh;
+        dst_dib.stride    = it->dst_stride;
+        dst_dib.access_perms = 3u;
+        brush_dib.bits_va   = it->src_va;
+        brush_dib.bit_count = 32;
+        brush_dib.width     = (int32_t)bw;
+        brush_dib.height    = (int32_t)bh;
+        brush_dib.stride    = it->src_stride;
+        brush_dib.access_perms = 1u;
+        batch_rect_t r = { it->rl, it->rt, it->rl + (int32_t)it->rw, it->rt + (int32_t)it->rh };
+        batch_point_t org = { it->ox, it->oy };
+        batch_rop_mask_bits_t mb = { it->src_ct_va, it->src_va };
+        kwfex_wine_pattern_rects_32(&dst_dib, 1, &r, &org, &brush_dib, &mb);
+      } else if (it->op == 7u) {
+        /* Verbatim Wine 11.0 primitives.c stretch_row_32 / shrink_row_32 vertical-loop rect stretch. */
+        int32_t dw = (int32_t)it->rw, dh = (int32_t)it->rh;
+        int32_t sw = it->rl, sh = it->rt;
+        int32_t mode = (int32_t)it->xor_m;
+        int32_t keep_dst = it->ox;
+        int is_x_shr = dw < sw;
+        batch_dib_info_t dst_dib = {0};
+        batch_dib_info_t src_dib = {0};
+        dst_dib.bits_va = it->dst_va; dst_dib.bit_count = 32; dst_dib.width = dw; dst_dib.height = dh; dst_dib.stride = it->dst_stride; dst_dib.access_perms = 3u;
+        src_dib.bits_va = it->src_va; src_dib.bit_count = 32; src_dib.width = sw; src_dib.height = sh; src_dib.stride = it->src_stride; src_dib.access_perms = 1u;
+        batch_stretch_params_t p;
+        if (!is_x_shr) {
+          p.err_start = 3 * sw - 2 * dw; p.err_add_1 = 2 * sw - 2 * dw; p.err_add_2 = 2 * sw;
+          p.length = (uint32_t)dw; p.dst_inc = 1; p.src_inc = 1;
+        } else {
+          p.err_start = 3 * dw - 2 * sw; p.err_add_1 = 2 * dw - 2 * sw; p.err_add_2 = 2 * dw;
+          p.length = (uint32_t)sw; p.dst_inc = 1; p.src_inc = 1;
+        }
+        if (dh >= sh) {
+          int32_t ey = 3 * sh - 2 * dh, a1 = 2 * sh - 2 * dh, a2 = 2 * sh, sy = 0;
+          for (int32_t dy = 0; dy < dh; ++dy) {
+            batch_point_t dp = { 0, dy }, sp = { 0, sy };
+            if (!is_x_shr) kwfex_wine_stretch_row_32(&dst_dib, &dp, &src_dib, &sp, &p, mode, keep_dst);
+            else           kwfex_wine_shrink_row_32(&dst_dib, &dp, &src_dib, &sp, &p, mode, keep_dst);
+            if (ey >= 0) { sy++; ey += a1; } else { ey += a2; }
+          }
+        } else {
+          int32_t ey = 3 * dh - 2 * sh, a1 = 2 * dh - 2 * sh, a2 = 2 * dh, dy = 0, rk = keep_dst;
+          for (int32_t sy = 0; sy < sh; ++sy) {
+            batch_point_t dp = { 0, dy }, sp = { 0, sy };
+            if (!is_x_shr) kwfex_wine_stretch_row_32(&dst_dib, &dp, &src_dib, &sp, &p, mode, rk);
+            else           kwfex_wine_shrink_row_32(&dst_dib, &dp, &src_dib, &sp, &p, mode, rk);
+            if (ey >= 0) { dy++; ey += a1; rk = keep_dst; } else { ey += a2; rk = 1; }
+          }
+        }
       } else if (it->op == 3u && no_host_miss) {
         /* 100% verbatim Wine 11.0 primitives.c blend_8888_runtime_alpha (zero duplicate preflight!) */
         batch_dib_info_t dst_dib, src_dib;
@@ -1875,5 +2015,98 @@ int32_t kwfex_mem1_glyph_lcd_v1(
   if (prc != 0) return prc;
   if (rc->right - rc->left <= 0 || rc->bottom - rc->top <= 0) return 0;
   kwfex_wine_draw_subpixel_glyph_8888(dib, rect, glyph, origin, text_pixel, gamma_ramp);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_pattern_rects_32_v1(
+    const void *dib, int32_t num, const void *rc_ptr, const void *origin,
+    const void *brush, const void *bits_ptr) {
+  if (num == 0) return 0;
+  if (!dib || num < 0 || !rc_ptr || !origin || !brush || !bits_ptr) return -1;
+  maybe_sync_gen();
+  epoch_bump();
+  const batch_dib_info_t *d = (const batch_dib_info_t *)dib;
+  const batch_rect_t *rcs = (const batch_rect_t *)rc_ptr;
+  const batch_dib_info_t *b = (const batch_dib_info_t *)brush;
+  const batch_rop_mask_bits_t *mb = (const batch_rop_mask_bits_t *)bits_ptr;
+  if (d->bit_count != 32 || d->stride <= 0 || b->bit_count != 32 || b->width <= 0 || b->height <= 0 || b->stride <= 0) return -1;
+  if (!mb->xor_va) return -1;
+  uint64_t b_rb = (uint64_t)(uint32_t)b->width * 4u;
+  uint64_t b_st = (uint64_t)(uint32_t)b->stride;
+  if (b_rb > b_st) return -1;
+  int32_t br_rc = batch_preflight_rect_seeded(mb->xor_va, b->stride, b_rb, (uint32_t)b->height, 0, 0u, 0u);
+  if (br_rc != 0) return br_rc;
+  if (mb->and_va) {
+    int32_t ba_rc = batch_preflight_rect_seeded(mb->and_va, b->stride, b_rb, (uint32_t)b->height, 0, 0u, 0u);
+    if (ba_rc != 0) return ba_rc;
+  }
+  uint64_t d_st = (uint64_t)(uint32_t)d->stride;
+  for (int32_t i = 0; i < num; ++i) {
+    int32_t rw = rcs[i].right - rcs[i].left, rh = rcs[i].bottom - rcs[i].top;
+    if (rw < 0 || rh < 0 || rcs[i].left < 0 || rcs[i].top < 0 || rcs[i].right > d->width || rcs[i].bottom > d->height) return -1;
+    if (rw == 0 || rh == 0) continue;
+    uint64_t d_rb = (uint64_t)(uint32_t)rw * 4u;
+    uint64_t dva = d->bits_va + (uint64_t)(uint32_t)rcs[i].top * d_st + (uint64_t)(uint32_t)rcs[i].left * 4u;
+    int32_t wrc = batch_preflight_rect_seeded(dva, d->stride, d_rb, (uint32_t)rh, 1, 0u, 0u);
+    if (wrc != 0) return wrc;
+    if (mb->and_va) {
+      int32_t rrc = batch_preflight_rect_seeded(dva, d->stride, d_rb, (uint32_t)rh, 0, 0u, 0u);
+      if (rrc != 0) return rrc;
+    }
+  }
+  kwfex_wine_pattern_rects_32(dib, num, rc_ptr, origin, brush, bits_ptr);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_stretch_rect_32_v1(
+    const void *dst_ptr, int32_t dw, int32_t dh,
+    const void *src_ptr, int32_t sw, int32_t sh,
+    int32_t mode, int32_t keep_dst) {
+  if (!dst_ptr || !src_ptr || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 || mode < 1 || mode > 3) return -1;
+  maybe_sync_gen();
+  epoch_bump();
+  const batch_dib_info_t *d = (const batch_dib_info_t *)dst_ptr;
+  const batch_dib_info_t *s = (const batch_dib_info_t *)src_ptr;
+  if (d->bit_count != 32 || s->bit_count != 32 || d->stride <= 0 || s->stride <= 0) return -1;
+  if (dw > d->width || dh > d->height || sw > s->width || sh > s->height) return -1;
+  uint64_t d_rb = (uint64_t)(uint32_t)dw * 4u, s_rb = (uint64_t)(uint32_t)sw * 4u;
+  if (d_rb > (uint64_t)(uint32_t)d->stride || s_rb > (uint64_t)(uint32_t)s->stride) return -1;
+  int32_t wrc = batch_preflight_rect_seeded(d->bits_va, d->stride, d_rb, (uint32_t)dh, 1, 0u, 0u);
+  if (wrc != 0) return wrc;
+  int needs_read = (mode != 3 && (dw < sw || dh < sh || keep_dst));
+  if (needs_read) {
+    int32_t rrc = batch_preflight_rect_seeded(d->bits_va, d->stride, d_rb, (uint32_t)dh, 0, 0u, 0u);
+    if (rrc != 0) return rrc;
+  }
+  int32_t src_rc = batch_preflight_rect_seeded(s->bits_va, s->stride, s_rb, (uint32_t)sh, 0, 0u, 0u);
+  if (src_rc != 0) return src_rc;
+  int is_x_shr = dw < sw;
+  batch_stretch_params_t p;
+  if (!is_x_shr) {
+    p.err_start = 3 * sw - 2 * dw; p.err_add_1 = 2 * sw - 2 * dw; p.err_add_2 = 2 * sw;
+    p.length = (uint32_t)dw; p.dst_inc = 1; p.src_inc = 1;
+  } else {
+    p.err_start = 3 * dw - 2 * sw; p.err_add_1 = 2 * dw - 2 * sw; p.err_add_2 = 2 * dw;
+    p.length = (uint32_t)sw; p.dst_inc = 1; p.src_inc = 1;
+  }
+  if (dh >= sh) {
+    int32_t ey = 3 * sh - 2 * dh, a1 = 2 * sh - 2 * dh, a2 = 2 * sh, sy = 0;
+    for (int32_t dy = 0; dy < dh; ++dy) {
+      batch_point_t dp = { 0, dy }, sp = { 0, sy };
+      if (!is_x_shr) kwfex_wine_stretch_row_32(dst_ptr, &dp, src_ptr, &sp, &p, mode, keep_dst);
+      else           kwfex_wine_shrink_row_32(dst_ptr, &dp, src_ptr, &sp, &p, mode, keep_dst);
+      if (ey >= 0) { sy++; ey += a1; } else { ey += a2; }
+    }
+  } else {
+    int32_t ey = 3 * dh - 2 * sh, a1 = 2 * dh - 2 * sh, a2 = 2 * dh, dy = 0, rk = keep_dst;
+    for (int32_t sy = 0; sy < sh; ++sy) {
+      batch_point_t dp = { 0, dy }, sp = { 0, sy };
+      if (!is_x_shr) kwfex_wine_stretch_row_32(dst_ptr, &dp, src_ptr, &sp, &p, mode, rk);
+      else           kwfex_wine_shrink_row_32(dst_ptr, &dp, src_ptr, &sp, &p, mode, rk);
+      if (ey >= 0) { dy++; ey += a1; rk = keep_dst; } else { ey += a2; rk = 1; }
+    }
+  }
   return 0;
 }

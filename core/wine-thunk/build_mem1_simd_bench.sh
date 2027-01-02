@@ -37,6 +37,8 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_dispatch_batch_v1 \
   --export=kwfex_mem1_glyph_aa16_v1 \
   --export=kwfex_mem1_glyph_lcd_v1 \
+  --export=kwfex_mem1_pattern_rects_32_v1 \
+  --export=kwfex_mem1_stretch_rect_32_v1 \
   --export=kwfex_mem1_cache_reset \
   --export=kwfex_mem1_bind_dtlb \
   --export=kwfex_mem1_bind_gen \
@@ -88,6 +90,8 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_dispatch_batch_v1 \
   --export=kwfex_mem1_glyph_aa16_v1 \
   --export=kwfex_mem1_glyph_lcd_v1 \
+  --export=kwfex_mem1_pattern_rects_32_v1 \
+  --export=kwfex_mem1_stretch_rect_32_v1 \
   --export=kwfex_mem1_cache_reset \
   --export=kwfex_mem1_bind_dtlb \
   --export=kwfex_mem1_bind_gen \
@@ -366,6 +370,121 @@ open(out, "w").write(json.dumps({"oracle": "native-x86_64-wine-11.0-db11d0fe-gly
 print(f"GLYPH_ORACLE_OK cases={len(cases)}")
 PY
 
+# Build native x86-64 Wine 11.0 db11d0fe oracle for pattern_rects_32 & vertical stretch/shrink rect (ZERO LGPL in repo!)
+python3 - "$OUT/wine_kpf1/primitives.c" "$OUT/mem1/pat_stretch_oracle.c" <<'PY'
+import pathlib, re, sys
+src_lines = pathlib.Path(sys.argv[1]).read_text().splitlines(keepends=True)
+def grab(name):
+    pat = re.compile(r"^static\s+(?:inline\s+)?[^;\n]*\b" + re.escape(name) + r"\s*\(")
+    idx = [i for i, l in enumerate(src_lines) if pat.match(l)]
+    assert len(idx) == 1, f"expected 1 {name}, got {len(idx)}"
+    s = idx[0]; d = 0; o = False
+    for e in range(s, len(src_lines)):
+        for ch in src_lines[e]:
+            if ch == "{": d += 1; o = True
+            elif ch == "}": d -= 1
+        if o and d == 0:
+            return "".join(src_lines[s:e+1])
+    raise RuntimeError(name)
+hdr = r'''#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint8_t BYTE; typedef uint16_t WORD; typedef uint32_t DWORD; typedef int32_t BOOL; typedef int32_t INT;
+typedef struct { int32_t left, top, right, bottom; } RECT;
+typedef struct { int32_t x, y; } POINT;
+typedef struct { BYTE *bits; int32_t width, height, stride; } dib_info;
+typedef struct { void *and; void *xor; } rop_mask_bits;
+struct stretch_params { int err_start, err_add_1, err_add_2; unsigned int length; int dst_inc, src_inc; };
+struct rop_codes { DWORD a1, a2, x1, x2; };
+#define STRETCH_ANDSCANS 1
+#define STRETCH_ORSCANS 2
+#define STRETCH_DELETESCANS 3
+#define TRUE 1
+#define FALSE 0
+#define min(a, b) ((a) < (b) ? (a) : (b))
+static inline DWORD *get_pixel_ptr_32(const dib_info *d, int x, int y) {
+  return (DWORD *)(d->bits + (int64_t)y * d->stride + (int64_t)x * 4);
+}
+'''
+main = r'''
+static void make_pat(uint8_t *out, uint32_t len, uint32_t seed) {
+  uint32_t x = 0x9e3779b9u ^ seed;
+  for (uint32_t i = 0; i < len; i += 4) {
+    x = x * 1664525u + 1013904223u;
+    out[i] = x & 0xffu; out[i+1] = (x>>8) & 0xffu; out[i+2] = (x>>16) & 0xffu; out[i+3] = (x>>24) & 0xffu;
+  }
+}
+static void run_stretch_rect(const dib_info *dd, int dw, int dh, const dib_info *sd, int sw, int sh, int mode, int keep_dst) {
+  int is_x_shr = dw < sw;
+  struct stretch_params p;
+  if (!is_x_shr) { p.err_start = 3*sw - 2*dw; p.err_add_1 = 2*sw - 2*dw; p.err_add_2 = 2*sw; p.length = (unsigned)dw; p.dst_inc = 1; p.src_inc = 1; }
+  else { p.err_start = 3*dw - 2*sw; p.err_add_1 = 2*dw - 2*sw; p.err_add_2 = 2*dw; p.length = (unsigned)sw; p.dst_inc = 1; p.src_inc = 1; }
+  if (dh >= sh) {
+    int ey = 3*sh - 2*dh, a1 = 2*sh - 2*dh, a2 = 2*sh, sy = 0;
+    for (int dy = 0; dy < dh; ++dy) {
+      POINT dp = {0, dy}, sp = {0, sy};
+      if (!is_x_shr) stretch_row_32(dd, &dp, sd, &sp, &p, mode, keep_dst);
+      else shrink_row_32(dd, &dp, sd, &sp, &p, mode, keep_dst);
+      if (ey >= 0) { sy++; ey += a1; } else { ey += a2; }
+    }
+  } else {
+    int ey = 3*dh - 2*sh, a1 = 2*dh - 2*sh, a2 = 2*dh, dy = 0, rk = keep_dst;
+    for (int sy = 0; sy < sh; ++sy) {
+      POINT dp = {0, dy}, sp = {0, sy};
+      if (!is_x_shr) stretch_row_32(dd, &dp, sd, &sp, &p, mode, rk);
+      else shrink_row_32(dd, &dp, sd, &sp, &p, mode, rk);
+      if (ey >= 0) { dy++; ey += a1; rk = keep_dst; } else { ey += a2; rk = 1; }
+    }
+  }
+}
+int main(int argc, char **argv) {
+  if (argc != 2) return 2;
+  uint8_t dbuf[65536], sbuf[65536], bxor[256], band[256];
+  if (strncmp(argv[1], "pat_", 4) == 0) {
+    int dw = 37, dh = 29, dlen = dw * 4 * dh;
+    make_pat(dbuf, (uint32_t)dlen, 0x41424344u);
+    make_pat(bxor, 256u, 0x51525354u);
+    make_pat(band, 256u, 0x61626364u);
+    dib_info dd = { dbuf, dw, dh, dw * 4 };
+    dib_info bd = { bxor, 8, 8, 32 };
+    RECT rc = { 3, 5, 3 + 31, 5 + 21 };
+    POINT org = { 2, 3 };
+    rop_mask_bits mb = { strcmp(argv[1], "pat_andxor") == 0 ? band : NULL, bxor };
+    pattern_rects_32(&dd, 1, &rc, &org, &bd, &mb);
+    fwrite(dbuf, 1, (size_t)dlen, stdout);
+    return 0;
+  }
+  int sw = 0, sh = 0, dw = 0, dh = 0, mode = 3;
+  if (sscanf(argv[1], "sr_%dx%d_%dx%d_%d", &sw, &sh, &dw, &dh, &mode) == 5) {
+    uint32_t dlen = (uint32_t)(dw * 4 * dh), slen = (uint32_t)(sw * 4 * sh);
+    make_pat(dbuf, dlen, 0x71727374u);
+    make_pat(sbuf, slen, 0x81828384u);
+    dib_info dd = { dbuf, dw, dh, dw * 4 };
+    dib_info sd = { sbuf, sw, sh, sw * 4 };
+    run_stretch_rect(&dd, dw, dh, &sd, sw, sh, mode, 0);
+    fwrite(dbuf, 1, dlen, stdout);
+    return 0;
+  }
+  return 3;
+}
+'''
+body = hdr + "\n".join(grab(n) for n in ("do_rop_32", "do_rop_codes_32", "rop_codes_from_stretch_mode", "stretch_row_32", "shrink_row_32", "calc_offset", "calc_brush_offset", "pattern_rects_32")) + main
+pathlib.Path(sys.argv[2]).write_text(body)
+PY
+gcc -O2 "$OUT/mem1/pat_stretch_oracle.c" -o "$OUT/mem1/pat_stretch_oracle"
+python3 - "$OUT/mem1/pat_stretch_oracle" "$OUT/pat-stretch-oracle.json" <<'PY'
+import hashlib, json, subprocess, sys
+exe, out = sys.argv[1], sys.argv[2]
+names = ["pat_copy", "pat_andxor", "sr_16x16_48x32_3", "sr_16x16_48x32_1", "sr_48x32_19x13_3", "sr_48x32_19x13_2"]
+cases = []
+for nm in names:
+    raw = subprocess.check_output([exe, nm])
+    cases.append({"case": nm, "sha256": hashlib.sha256(raw).hexdigest()})
+open(out, "w").write(json.dumps({"oracle": "native-x86_64-wine-11.0-db11d0fe-pat-stretch", "cases": cases}, indent=2) + "\n")
+print(f"PAT_STRETCH_ORACLE_OK cases={len(cases)}")
+PY
+
 node "${SCRIPT_DIR}/bench_mem1_simd.mjs" \
   "$OUT/wine_kpf1/wine-kpf1-core-up64.wasm" \
   "$OUT/mem1/wine-kpf1-mem1-simd.wasm" \
@@ -374,7 +493,8 @@ node "${SCRIPT_DIR}/bench_mem1_simd.mjs" \
   "$OUT/mem1-simd-bench.json" \
   "$OUT/mem1/wine-kpf1-mem1-simd-il2.wasm" \
   "$OUT/stretch-oracle.json" \
-  "$OUT/glyph-oracle.json"
+  "$OUT/glyph-oracle.json" \
+  "$OUT/pat-stretch-oracle.json"
 
 # 6. Full 6/6 verbatim Wine 11.0 dibdrv TUs shifted to zero-copy mem1 + composed with wine-kpf1-mem1-simd.wasm
 if [[ -n "${WINE_FULL_DIR:-}" ]]; then

@@ -59,6 +59,9 @@ FUNCTIONS = (
     "blend_color_gamma",
     "blend_subpixel",
     "draw_subpixel_glyph_8888",
+    "calc_offset",
+    "calc_brush_offset",
+    "pattern_rects_32",
 )
 
 BOUNDARY = r'''/* C1 boundary overlay: H3's private 80-byte descriptor, with typed AS1 fields. */
@@ -111,6 +114,11 @@ struct font_gamma_ramp {
   BYTE encode[256];
   BYTE decode[256];
 };
+typedef struct {
+  guest_u8_ptr and;
+  guest_u8_ptr xor;
+} rop_mask_bits;
+#define min(a, b) ((a) < (b) ? (a) : (b))
 #define assert(_expr) ((void)0)
 typedef struct kwfex_wine_dib_guest_info_v1 {
   guest_u8_ptr bits_va;           /* offset 0: 64-bit GuestVA field */
@@ -229,6 +237,7 @@ static inline guest_u8_ptr kwfex_guest_memmove(guest_u8_ptr dst_bytes,
   return result;
 }
 #define memmove(d, s, n) kwfex_guest_memmove((guest_u8_ptr)(d), (guest_const_u8_ptr)(s), (n))
+#define memcpy(d, s, n) kwfex_guest_memmove((guest_u8_ptr)(d), (guest_const_u8_ptr)(s), (n))
 '''
 
 def find_block(lines, name, is_object=False):
@@ -341,6 +350,18 @@ def qualify_guest_pixel_cursors(name, snippet):
              "    guest_u32_ptr dst_ptr = get_pixel_ptr_32( dib, rect->left, rect->top );"),
             ("    const DWORD *glyph_ptr = get_pixel_ptr_32( glyph, origin->x, origin->y );",
              "    guest_const_u32_ptr glyph_ptr = get_pixel_ptr_32( glyph, origin->x, origin->y );"),
+        ],
+        "pattern_rects_32": [
+            ("    DWORD *ptr, *start, *start_and, *and_ptr, *start_xor, *xor_ptr;",
+             "    guest_u32_ptr ptr, start, start_and, and_ptr, start_xor, xor_ptr;"),
+            ("        start_xor = (DWORD*)bits->xor + offset.y * brush->stride / 4;",
+             "        start_xor = (guest_u32_ptr)bits->xor + offset.y * brush->stride / 4;"),
+            ("            start_and = (DWORD*)bits->and + offset.y * brush->stride / 4;",
+             "            start_and = (guest_u32_ptr)bits->and + offset.y * brush->stride / 4;"),
+            ("                    start_and = bits->and;\n                    start_xor = bits->xor;",
+             "                    start_and = (guest_u32_ptr)bits->and;\n                    start_xor = (guest_u32_ptr)bits->xor;"),
+            ("                if(offset.y == brush->height)\n                {\n                    start_xor = bits->xor;",
+             "                if(offset.y == brush->height)\n                {\n                    start_xor = (guest_u32_ptr)bits->xor;"),
         ],
     }
     for old, new in helper_replacements.get(name, []):
@@ -630,6 +651,12 @@ void kwfex_wine_draw_subpixel_glyph_8888(const dib_info *dib, const RECT *rect,
                                          uint32_t text_pixel,
                                          const struct font_gamma_ramp *gamma_ramp) {
   draw_subpixel_glyph_8888(dib, rect, glyph, origin, text_pixel, gamma_ramp);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_pattern_rects_32(const dib_info *dib, int32_t num, const RECT *rc,
+                                 const POINT *origin, const dib_info *brush,
+                                 const rop_mask_bits *bits) {
+  pattern_rects_32(dib, num, rc, origin, brush, bits);
 }
 ''')
 

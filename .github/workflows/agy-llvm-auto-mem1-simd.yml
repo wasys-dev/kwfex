@@ -176,6 +176,16 @@ jobs:
                   lines.push(`| \`${arm}\` | \`mixed_128\` | ${mb.single.median} [${mb.single.min}..${mb.single.max}] (t≥${mb.single.min_trial_ms}ms) | ${mb.batch.median} [${mb.batch.min}..${mb.batch.max}] (t≥${mb.batch.min_trial_ms}ms) | **${mb.speedup}×** | \`${mb.verdict}\` |`);
                 }
               }
+              if (gc.opBreakdownMs) {
+                lines.push("", "#### `mixed_128` Per-Op Breakdown (`IL2`, `0r/0w/0pfR/0pfW`, verbatim Wine 11.0 `pixel_math_changes=0`)", "", "| Op | Median (ms) |", "|---|---:|");
+                for (const [ok, ov] of Object.entries(gc.opBreakdownMs)) {
+                  lines.push(`| \`${ok}\` | ${ov.median} [${ov.min}..${ov.max}] |`);
+                }
+              }
+            }
+            if (r.stageDPatStretch) {
+              const sd = r.stageDPatStretch;
+              lines.push("", `- **Stage D Native Wine 11.0 \`pattern_rects_32\` + Rect \`stretch\`/\`shrink\` Oracle (\`${sd.oracle}\`)**: ${Object.entries(sd.checks).map(([k, v]) => `\`${k}\`=${v}`).join(", ")} (\`0r/0w/0pfR/0pfW\`, \`CODE_FLAG -6\`/\`COW_RO -5\`/\`UNMAPPED -1\` across \`ops 1..7\`!)`);
             }
             const md = lines.join("\n") + "\n";
             process.stdout.write(md);
