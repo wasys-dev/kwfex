@@ -37,6 +37,8 @@ const kbtAtlasPath = opt("--kbt-atlas");
 const kbtCmdsPath = opt("--kbt-cmds");
 const kbtOracleFramePath = opt("--kbt-oracle-frame");
 const abqBatchPath = opt("--abq-batch");
+const wineAa16OraclePath = opt("--wine-aa16-oracle");
+const wineLcdOraclePath = opt("--wine-lcd-oracle");
 const reportOut = opt("--report");
 const summaryMdOut = opt("--summary-md");
 
@@ -3356,6 +3358,88 @@ if (kbtMem1WasmPath) {
     const glMinTrial = Math.min(...glScS, ...glSmS);
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     console.log(`PASS [KBT1_MEM1_GLYPH_ALPHA8_LCD] cmds=4(solid+a8+solid+lcd)x${GL_ITERS} warm=0r/0w/0pf code_flag=-6 cow_ro=-5 sha=${glSmSha.slice(0, 12)} scalar_ms=${glScM.toFixed(3)}[${Math.min(...glScS).toFixed(3)}..${Math.max(...glScS).toFixed(3)}] simd_ms=${glSmM.toFixed(3)}[${Math.min(...glSmS).toFixed(3)}..${Math.max(...glSmS).toFixed(3)}] minTrialMs=${glMinTrial.toFixed(3)} simd_vs_scalar=${(glScM / Math.max(0.001, glSmM)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+    /* Bit-exact Wine 11.0 db11d0fe native x86-64 oracle parity:
+     *   - KBT1_CMD_GLYPH_ALPHA8 (op=11) + KBT1_GLYPH_WINE_AA16 (0x2u): ranges[17] 128B hdr + 0..16 mask
+     *   - KBT1_CMD_GLYPH_SUBPIXEL_LCD (op=12) + KBT1_GLYPH_ZERO_DST_ALPHA (0x4u): blend_subpixel 0x00RRGGBB */
+    if (wineAa16OraclePath && wineLcdOraclePath) {
+      const aa16Raw = readFileSync(wineAa16OraclePath);
+      const lcdRaw = readFileSync(wineLcdOraclePath);
+      ok(aa16Raw.length === 128 + GL_W * GL_H * 4, `wine aa16 oracle size=${aa16Raw.length}`);
+      ok(lcdRaw.length === GL_W * GL_H * 4, `wine lcd oracle size=${lcdRaw.length}`);
+      const aa16Hdr = aa16Raw.subarray(0, 128);
+      const aa16OraclePx = aa16Raw.subarray(128);
+      const aa16Src = Buffer.alloc(128 + GL_W * GL_H);
+      aa16Hdr.copy(aa16Src, 0);
+      for (let y = 0; y < GL_H; y++) {
+        for (let x = 0; x < GL_W; x++) aa16Src[128 + y * GL_W + x] = (x + y * 3) % 18;
+      }
+      const lcdMask = Buffer.alloc(GL_W * GL_H * 4);
+      const wDstInit = Buffer.from(kbtOracleFrame);
+      const wDstInitDv = new DataView(wDstInit.buffer);
+      const wRefBuf = Buffer.from(kbtOracleFrame);
+      for (let y = 0; y < GL_H; y++) {
+        for (let x = 0; x < GL_W; x++) {
+          const d0 = (0xff203040 ^ ((x * 3 + y * 5) & 0x3f)) >>> 0;
+          wDstInitDv.setUint32(((14 + y) * KB_W + (16 + x)) * 4, d0, true);
+          const off0 = ((14 + y) * KB_W + (16 + x)) * 4;
+          aa16OraclePx.copy(wRefBuf, off0, (y * GL_W + x) * 4, (y * GL_W + x + 1) * 4);
+
+          const d1 = (0xff102535 ^ ((x * 7 + y * 2) & 0x3f)) >>> 0;
+          wDstInitDv.setUint32(((14 + y) * KB_W + (108 + x)) * 4, d1, true);
+          const off1 = ((14 + y) * KB_W + (108 + x)) * 4;
+          lcdRaw.copy(wRefBuf, off1, (y * GL_W + x) * 4, (y * GL_W + x + 1) * 4);
+
+          const li = (y * GL_W + x) * 4;
+          const zero = ((x + y * 3) % 7 === 0);
+          lcdMask[li + 0] = zero ? 0 : ((x * 7 + y * 3) & 0xff);
+          lcdMask[li + 1] = zero ? 0 : ((x * 13 + y * 5) & 0xff);
+          lcdMask[li + 2] = zero ? 0 : ((x * 19 + y * 11) & 0xff);
+          lcdMask[li + 3] = 0;
+        }
+      }
+      scatHost.writeBytes(GL_A8_VA, aa16Src);
+      scatHost.writeBytes(GL_LCD_VA, lcdMask);
+      const wgCmds = Buffer.alloc(2 * 64);
+      /* cmd 0: GLYPH_ALPHA8 (11) | WINE_AA16 (2) */
+      wgCmds.writeUInt32LE(11, 0); wgCmds.writeUInt32LE(2, 4);
+      wgCmds.writeInt32LE(16, 8); wgCmds.writeInt32LE(14, 12);
+      wgCmds.writeUInt32LE(GL_W, 16); wgCmds.writeUInt32LE(GL_H, 20);
+      wgCmds.writeUInt32LE(0xd8ffeeaa, 24); wgCmds.writeUInt32LE(0, 28);
+      wgCmds.writeBigUInt64LE(GL_A8_VA, 32); wgCmds.writeUInt32LE(GL_W, 40);
+      wgCmds.writeUInt32LE(GL_W, 56); wgCmds.writeUInt32LE(GL_H, 60);
+      /* cmd 1: GLYPH_SUBPIXEL_LCD (12) | ZERO_DST_ALPHA (4), fg_a=0xff (Wine blend_subpixel has no fg_a) */
+      wgCmds.writeUInt32LE(12, 64 + 0); wgCmds.writeUInt32LE(4, 64 + 4);
+      wgCmds.writeInt32LE(108, 64 + 8); wgCmds.writeInt32LE(14, 64 + 12);
+      wgCmds.writeUInt32LE(GL_W, 64 + 16); wgCmds.writeUInt32LE(GL_H, 64 + 20);
+      wgCmds.writeUInt32LE(0xffffffff, 64 + 24); wgCmds.writeUInt32LE(0, 64 + 28);
+      wgCmds.writeBigUInt64LE(GL_LCD_VA, 64 + 32); wgCmds.writeUInt32LE(GL_W * 4, 64 + 40);
+      wgCmds.writeUInt32LE(GL_W, 64 + 56); wgCmds.writeUInt32LE(GL_H, 64 + 60);
+      const wgReq = Buffer.from(buildKbtReq(2, SCAT_CMDS));
+      wgReq.writeBigUInt64LE(SCAT_DST, 24);
+      scatHost.writeBytes(SCAT_CMDS, wgCmds);
+      scatHost.writeBytes(SCAT_REQ, wgReq);
+      scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+      const wgRefSha = sha256(wRefBuf);
+      scatHost.writeBytes(SCAT_DST, wDstInit);
+      scatHost.resetCounters();
+      ok(scatApi.kbt1_exec_batch_mem1_scalar(SCAT_REQ) === 0 &&
+         scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+         scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+        "KBT1_MEM1 wine glyph oracle scalar 0/0/0/0 ok");
+      const wgScSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+      scatHost.writeBytes(SCAT_DST, wDstInit);
+      scatHost.resetCounters();
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+         scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+         scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+        "KBT1_MEM1 wine glyph oracle simd 0/0/0/0 ok");
+      const wgSmSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+      ok(wgScSha === wgRefSha && wgSmSha === wgRefSha,
+        `KBT1_MEM1 wine glyph oracle SHA mismatch sc=${wgScSha.slice(0, 12)} sm=${wgSmSha.slice(0, 12)} wine=${wgRefSha.slice(0, 12)}`);
+      scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+      console.log(`PASS [KBT1_MEM1_WINE_GLYPH_ORACLE_PARITY] wine=db11d0fe aa16=exact lcd_zero_a=exact warm=0r/0w/0pf sha=${wgSmSha.slice(0, 12)} mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+    }
   }
 
   /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:

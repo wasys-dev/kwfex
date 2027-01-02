@@ -273,22 +273,90 @@ jobs:
           import re
           psrc = open("out/wine_stretch_ref/primitives.c", "r", encoding="utf-8").read()
           hsrc = open("out/wine_stretch_ref/dibdrv.h", "r", encoding="utf-8").read()
-          for fn in ("aa_color", "blend_color"):
-              pm = re.search(r"static inline [^\n]*" + fn + r"\s*\([^)]*\)\s*\{.*?\n\}", psrc, re.S)
-              if pm:
-                  print(f"=== WINE 11.0 db11d0fe {fn} ===")
-                  print(pm.group(0))
-          for name, body in (("primitives.c", psrc), ("dibdrv.h", hsrc)):
-              for pat in (r"struct intensity_range\s*\{.*?\};", r"struct font_gamma_ramp\s*\{.*?\};"):
-                  sm = re.search(pat, body, re.S)
-                  if sm:
-                      print(f"=== WINE 11.0 db11d0fe {name} ===")
-                      print(sm.group(0))
-          for i, line in enumerate(psrc.splitlines(), 1):
-              if "aa_color(" in line or "blend_color(" in line:
-                  if "static inline" in line:
-                      print(f"DEF {i}: {line}")
+          m_aa = re.search(r"static inline BYTE aa_color\s*\([^)]*\)\s*\{.*?\n\}", psrc, re.S)
+          m_bl = re.search(r"static inline BYTE blend_color\s*\([^)]*\)\s*\{.*?\n\}", psrc, re.S)
+          if not m_aa or not m_bl:
+              raise SystemExit("FATAL: failed to locate aa_color / blend_color in Wine 11.0 primitives.c")
+          print("=== WINE 11.0 db11d0fe aa_color ===")
+          print(m_aa.group(0))
+          oracle_c = f"""
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          typedef uint8_t BYTE;
+          typedef uint32_t DWORD;
+          struct intensity_range {{ BYTE r_min, r_max, g_min, g_max, b_min, b_max; }};
+          {m_aa.group(0)}
+          {m_bl.group(0)}
+          static inline DWORD aa_rgb(BYTE r_d, BYTE g_d, BYTE b_d, DWORD text, const struct intensity_range *range) {{
+              return (DWORD)aa_color(b_d, (BYTE)text, range->b_min, range->b_max)
+                   | ((DWORD)aa_color(g_d, (BYTE)(text >> 8), range->g_min, range->g_max) << 8)
+                   | ((DWORD)aa_color(r_d, (BYTE)(text >> 16), range->r_min, range->r_max) << 16);
+          }}
+          int main(int argc, char **argv) {{
+              if (argc != 3) return 2;
+              const char *mode = argv[1];
+              FILE *f = fopen(argv[2], "wb");
+              if (!f) return 3;
+              /* Fixed deterministic test vectors matching test_coarse_pipelines.mjs */
+              const DWORD dst0 = 0xff203040u;
+              const DWORD text_px = 0xd8ffeeaau;
+              if (strcmp(mode, "aa16") == 0) {{
+                  struct intensity_range ranges[17];
+                  memset(ranges, 0, sizeof(ranges));
+                  const BYTE tr = (BYTE)(text_px >> 16), tg = (BYTE)(text_px >> 8), tb = (BYTE)text_px;
+                  for (int i = 0; i < 17; i++) {{
+                      ranges[i].r_min = (BYTE)((tr * (16 - i)) / 16);
+                      ranges[i].r_max = (BYTE)(tr + ((255 - tr) * (16 - i)) / 16);
+                      ranges[i].g_min = (BYTE)((tg * (16 - i)) / 16);
+                      ranges[i].g_max = (BYTE)(tg + ((255 - tg) * (16 - i)) / 16);
+                      ranges[i].b_min = (BYTE)((tb * (16 - i)) / 16);
+                      ranges[i].b_max = (BYTE)(tb + ((255 - tb) * (16 - i)) / 16);
+                  }}
+                  fwrite(ranges, 1, sizeof(ranges), f);
+                  BYTE pad[128 - sizeof(ranges)]; memset(pad, 0, sizeof(pad));
+                  fwrite(pad, 1, sizeof(pad), f);
+                  for (int y = 0; y < 24; y++) {{
+                      for (int x = 0; x < 48; x++) {{
+                          BYTE cov = (BYTE)((x + y * 3) % 18); /* exercises 0,1,2..15,16,17 */
+                          DWORD dst = dst0 ^ (DWORD)((x * 3 + y * 5) & 0x3f);
+                          DWORD out = dst;
+                          if (cov <= 1) out = dst;
+                          else if (cov >= 16) out = text_px;
+                          else out = aa_rgb((BYTE)(dst >> 16), (BYTE)(dst >> 8), (BYTE)dst, text_px, &ranges[cov]);
+                          fwrite(&out, 4, 1, f);
+                      }}
+                  }}
+              }} else if (strcmp(mode, "lcd") == 0) {{
+                  const DWORD lcd_text = 0xf0ffffffu;
+                  for (int y = 0; y < 24; y++) {{
+                      for (int x = 0; x < 48; x++) {{
+                          DWORD dst = 0xff102535u ^ (DWORD)((x * 7 + y * 2) & 0x3f);
+                          DWORD a_b = ((x + y * 3) % 7 == 0) ? 0 : (DWORD)((x * 7 + y * 3) & 0xff);
+                          DWORD a_g = ((x + y * 3) % 7 == 0) ? 0 : (DWORD)((x * 13 + y * 5) & 0xff);
+                          DWORD a_r = ((x + y * 3) % 7 == 0) ? 0 : (DWORD)((x * 19 + y * 11) & 0xff);
+                          DWORD mask = a_b | (a_g << 8) | (a_r << 16);
+                          DWORD out = dst;
+                          if (mask != 0) {{
+                              out = (DWORD)blend_color((BYTE)dst, (BYTE)lcd_text, a_b)
+                                  | ((DWORD)blend_color((BYTE)(dst >> 8), (BYTE)(lcd_text >> 8), a_g) << 8)
+                                  | ((DWORD)blend_color((BYTE)(dst >> 16), (BYTE)(lcd_text >> 16), a_r) << 16);
+                          }}
+                          fwrite(&out, 4, 1, f);
+                      }}
+                  }}
+              }}
+              fclose(f);
+              return 0;
+          }}
+          """
+          open("out/wine_stretch_ref/wine_glyph_oracle.c", "w", encoding="utf-8").write(oracle_c)
           PYEOF
+          clang -std=c11 -O2 -Wall -Wextra -Werror out/wine_stretch_ref/wine_glyph_oracle.c -o out/wine_stretch_ref/wine_glyph_oracle
+          ./out/wine_stretch_ref/wine_glyph_oracle aa16 out/wine_aa16_oracle.bin
+          ./out/wine_stretch_ref/wine_glyph_oracle lcd out/wine_lcd_oracle.bin
+          echo "WINE_GLYPH_ORACLE_OK aa16=$(wc -c < out/wine_aa16_oracle.bin)B lcd=$(wc -c < out/wine_lcd_oracle.bin)B"
 
           # Compile & run portable freestanding 256-entry autobatch queue unit test + dump KBT1 wire batch
           clang -std=c11 -O2 -Wall -Wextra -Werror \
@@ -324,6 +392,8 @@ jobs:
             --kbt-atlas out/kbt1_atlas.rgba \
             --kbt-cmds out/kbt1_cmds.bin \
             --kbt-oracle-frame out/kbt1_oracle_frame.bgra \
+            --wine-aa16-oracle out/wine_aa16_oracle.bin \
+            --wine-lcd-oracle out/wine_lcd_oracle.bin \
             --abq-batch out/abq_batch.bin \
             --report out/coarse_pipelines_report.json \
             --summary-md out/coarse_pipelines_summary.md | tee out/coarse-pipelines-summary.txt

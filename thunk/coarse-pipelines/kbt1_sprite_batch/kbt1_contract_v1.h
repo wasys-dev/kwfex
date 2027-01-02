@@ -40,6 +40,15 @@ enum {
 
 /* Optional bit flags for KBT1_CMD_GLYPH_ALPHA8 (op=11) / KBT1_CMD_GLYPH_SUBPIXEL_LCD (op=12): */
 #define KBT1_GLYPH_PRESERVE_DST_ALPHA 0x1u /* Keep destination byte 3 unchanged */
+#define KBT1_GLYPH_WINE_AA16          0x2u /* op=11: Wine 11.0 0..16 intensity map; src_va = ranges[17](128B hdr) + mask */
+#define KBT1_GLYPH_ZERO_DST_ALPHA     0x4u /* Clear destination byte 3 (matches Wine 11.0 blend_subpixel / aa_rgb) */
+#define KBT1_WINE_AA16_HDR_BYTES      128u /* 17 * 6 = 102 B intensity_range table zero-padded to 128 B */
+
+struct __attribute__((packed)) kbt1_wine_aa16_range_v1 {
+  uint8_t r_min, r_max;
+  uint8_t g_min, g_max;
+  uint8_t b_min, b_max;
+};
 
 /* Sub-ops & optional byte-3 alpha flags for KBT1_CMD_ROP_BLT (op=10): */
 #define KBT1_ROP_DSTINVERT   1u    /* No src: dst = ~dst */
