@@ -1144,8 +1144,8 @@ if (oracleU16Gray && oracleU16Lcd && oracleU16Batch && Array.isArray(oracleMeta.
   assert.equal(shaA2, shaA1, "ADVERSARIAL COLLISION: stale hit on A!");
   assert.equal(shaB2, shaB1, "ADVERSARIAL COLLISION: stale hit on B!");
 
-  const collRejects = ex.ktx2_shape_cache_coll_rejects();
-  assert.ok(collRejects >= 3, `expected >= 3 collision rejects under forced 0xdeadbeef hash, got ${collRejects}`);
+  const collRejectsMid = ex.ktx2_shape_cache_coll_rejects();
+  assert.ok(collRejectsMid >= 2, `expected >= 2 collision rejects (B vs A, then B lookup past A) under forced 0xdeadbeef hash, got ${collRejectsMid}`);
 
   // Feature-flag separation: NO_LIGATURES vs ligatures on identical string A
   const shaANoLig = renderU16Sha(VA_ADV_A, strA.length, KTX2_FLAG_GRAY | KTX2_FLAG_NO_LIGATURES);
@@ -1157,6 +1157,8 @@ if (oracleU16Gray && oracleU16Lcd && oracleU16Batch && Array.isArray(oracleMeta.
   const colU16Lcd = renderU16Sha(VA_TEXT_U16_E, u16LenE, KTX2_FLAG_LCD_RGB, oracleMeta.utf16Clip);
   assert.equal(colU16Gray, sha256(oracleU16Gray), "forced-collision UTF-16LE GRAY SHA-256 mismatch!");
   assert.equal(colU16Lcd, sha256(oracleU16Lcd), "forced-collision UTF-16LE LCD SHA-256 mismatch!");
+  const collRejects = ex.ktx2_shape_cache_coll_rejects();
+  assert.ok(collRejects >= 6, `expected >= 6 total collision rejects across forced-collision suite, got ${collRejects}`);
 
   ex.ktx2_test_set_shape_hash_collide(0);
 
