@@ -379,7 +379,8 @@ int main(int argc, char **argv) {
                 c->dst_y = 0;
                 c->width = FB_W;
                 c->height = 32u;
-                c->color_argb = 0xff000000u | (18u << 16) | (24u << 8) | 34u;
+                /* Win32 FillRect/PatBlt on 32bpp BI_RGB DIB writes alpha byte 0x00. */
+                c->color_argb = (18u << 16) | (24u << 8) | 34u;
                 ++patblt_calls;
             }
             {
@@ -390,7 +391,7 @@ int main(int argc, char **argv) {
                 c->dst_y = 8;
                 c->width = (uint32_t)hp_w;
                 c->height = 16u;
-                c->color_argb = 0xff000000u | (60u << 16) | (200u << 8) | 110u;
+                c->color_argb = (60u << 16) | (200u << 8) | 110u;
                 ++patblt_calls;
             }
             if (kbt1_submit_batch(kbt_cmds, nc, back_bits, 0u, f) != 0) return 9;

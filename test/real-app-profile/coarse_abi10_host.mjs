@@ -214,6 +214,11 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
                 return res.len;
               }
             }
+            if (active.isMem1) {
+              // mem1 reads directly from kwfex_guest_mem.memory — never return external_stage_v1.
+              sliceStats.misses++;
+              return -1;
+            }
             // Safe slow bounce fallback (4 KiB max inside external_stage_v1).
             const n = Math.min(nMax, MAX_STAGE_BYTES);
             const stage = BigInt(kernel.kwfex_gva_external_stage_v1());
@@ -235,7 +240,19 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
             const dstVa = u64(va);
             const ctx = active.fastCtx;
             if (ctx) {
-              const res = resolveDirectSlice(ctx, dstVa, nMax, true);
+              let res = resolveDirectSlice(ctx, dstVa, nMax, true);
+              if (res.faultCode === -6) {
+                sliceStats.misses++;
+                return -6;
+              }
+              if (!res.hit && active.isMem1) {
+                const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, Math.min(nMax, PAGE_BYTES)) >>> 0;
+                if (cst !== 0) {
+                  sliceStats.misses++;
+                  return cst === 2 ? -6 : cst === 5 ? -5 : -1;
+                }
+                res = resolveDirectSlice(ctx, dstVa, nMax, true);
+              }
               if (res.faultCode === -6) {
                 sliceStats.misses++;
                 return -6;
@@ -253,6 +270,11 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
                 sliceStats.dtlbFastSliceHits++;
                 return res.len;
               }
+            }
+            if (active.isMem1) {
+              // mem1 never calls copy_p2b — fail closed rather than writing external_stage_v1.
+              sliceStats.misses++;
+              return -1;
             }
             // Safe slow fallback (4 KiB max inside external_stage_v1).
             const n = Math.min(nMax, MAX_STAGE_BYTES);
@@ -388,7 +410,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
 
   function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     if (u64(a0) === KWFEX_ABI10_CPUID_COARSE_LEAF) {
-      active = { kernel, memory, cpu, fastCtx: null };
+      active = { kernel, memory, cpu, fastCtx: null, isMem1: false };
       pendingWrite = null;
       try {
         active.fastCtx = getFastCtx();
@@ -403,13 +425,21 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
         const auxLen = dv.getUint32(24, true);
         let rc;
         if (coarseOp === 5 && kbt1Mem1Mod) {
+          active.isMem1 = true;
+          const snap0 = hostHooks.getSliceStats();
           const t0 = performance.now();
           const inst = ensureKbt1Mem1(memory);
           const tw0 = performance.now();
           rc = inst.exports.kbt1_exec_batch(BigInt(reqVa));
           const tw1 = performance.now();
-          dispatcher._recordOp("KBT1_EXEC_BATCH_MEM1", rc, tw1 - t0, tw1 - tw0, null);
+          const snap1 = hostHooks.getSliceStats();
+          dispatcher._recordOp("KBT1_EXEC_BATCH_MEM1", rc, tw1 - t0, tw1 - tw0, {
+            hits: snap1.hits - snap0.hits,
+            misses: snap1.misses - snap0.misses,
+            codeViolations: (snap1.codeViolations || 0) - (snap0.codeViolations || 0),
+          });
         } else {
+          active.isMem1 = false;
           rc = dispatcher.dispatch({ op: coarseOp, reqVa, auxVa, auxLen });
         }
         dv.setInt32(28, rc | 0, true);

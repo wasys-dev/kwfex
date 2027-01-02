@@ -265,7 +265,11 @@ jobs:
 
           KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_w64.wasm' | head -n 1)"
           KAD1_WASM="$(find inputs/coarse-pipelines -name 'kad1_asset_decode_w64.wasm' | head -n 1)"
-          KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_w64.wasm' | head -n 1)"
+          KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_mem1_w64.wasm' | head -n 1)"
+          if [ -z "$KBT1_WASM" ]; then
+            KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_w64.wasm' | head -n 1)"
+          fi
+          echo "Using KBT1_WASM=$KBT1_WASM"
           test -n "$KTX1_WASM" -a -n "$KAD1_WASM" -a -n "$KBT1_WASM"
 
           node --experimental-strip-types test/real-app-profile/run_real_app_profile.mjs \
