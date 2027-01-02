@@ -706,6 +706,75 @@ static BOOL shim_nulldrv_AlphaBlend(
   return (err == ERROR_SUCCESS);
 }
 
+static int32_t g_fault;
+static int comp_clip_rect(const RECT *in, RECT *out, uint32_t cap);
+
+static BOOL comp_stretch_via_funcs_8888(
+    dibdrv_physdev *dst_pdev, dibdrv_physdev *src_pdev,
+    const struct bitblt_coords *dst, const struct bitblt_coords *src, DWORD rop) {
+  if (!dst_pdev || !src_pdev || !dst || !src) return FALSE;
+  int dw = dst->width, dh = dst->height, sw = src->width, sh = src->height;
+  if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return FALSE;
+  if (rop != SRCCOPY) return FALSE;
+
+  const dib_info *dst_dib = &dst_pdev->dib;
+  const dib_info *src_dib = &src_pdev->dib;
+  int x0 = dst->visrect.left, y0 = dst->visrect.top;
+  int x1 = dst->visrect.right, y1 = dst->visrect.bottom;
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > dst_dib->width) x1 = dst_dib->width;
+  if (y1 > dst_dib->height) y1 = dst_dib->height;
+  if (x0 >= x1 || y0 >= y1) return TRUE;
+
+  RECT clipped[KWFEX_KDF2_MAX_CLIP_RECTS];
+  RECT vis = { x0, y0, x1, y1 };
+  int cn = comp_clip_rect(&vis, clipped, KWFEX_KDF2_MAX_CLIP_RECTS);
+  if (cn <= 0) return TRUE;
+
+  /* Exact Wine 11.0 db11d0fe `calc_1d_stretch_params` (COLORONCOLOR, positive inc). */
+  int hstretch = (dw >= sw);
+  struct stretch_params hp;
+  hp.dst_inc = 1;
+  hp.src_inc = 1;
+  if (hstretch) {
+    hp.err_start = 3 * sw - 2 * dw;
+    hp.err_add_1 = 2 * (sw - dw);
+    hp.err_add_2 = 2 * sw;
+  } else {
+    hp.err_start = 2 * dw - sw;
+    hp.err_add_1 = 2 * (dw - sw);
+    hp.err_add_2 = 2 * dw;
+  }
+
+  for (int ci = 0; ci < cn; ++ci) {
+    for (int dy = clipped[ci].top; dy < clipped[ci].bottom; ++dy) {
+      int rel_y = dy - dst->y;
+      int sy = src->y + (int)(((int64_t)(2 * rel_y + 1) * sh) / (2 * dh));
+      if (sy < 0 || sy >= src_dib->height) continue;
+      int cx0 = clipped[ci].left, cx1 = clipped[ci].right;
+      /* Map left clip edge via closed-form Wine COLORONCOLOR coordinate. */
+      int rel_x0 = cx0 - dst->x;
+      int sx0 = src->x + (int)(((int64_t)(2 * rel_x0 + 1) * sw) / (2 * dw));
+      if (sx0 < 0 || sx0 >= src_dib->width) continue;
+      hp.length = (unsigned int)(cx1 - cx0);
+      if (hstretch) {
+        int rem_src = sw - (sx0 - src->x);
+        int rem_dst = dw - rel_x0;
+        hp.err_start = 3 * rem_src - 2 * rem_dst;
+        hp.err_add_1 = 2 * (rem_src - rem_dst);
+        hp.err_add_2 = 2 * rem_src;
+      }
+      POINT dpt = { cx0, dy };
+      POINT spt = { sx0, sy };
+      if (hstretch) dst_dib->funcs->stretch_row(dst_dib, &dpt, src_dib, &spt, &hp, COLORONCOLOR, FALSE);
+      else          dst_dib->funcs->shrink_row(dst_dib, &dpt, src_dib, &spt, &hp, COLORONCOLOR, FALSE);
+      if (g_fault != 0) return FALSE;
+    }
+  }
+  return TRUE;
+}
+
 static BOOL shim_nulldrv_StretchBlt(
     PHYSDEV dst_dev, struct bitblt_coords *dst,
     PHYSDEV src_dev, struct bitblt_coords *src, DWORD rop) {
@@ -715,13 +784,15 @@ static BOOL shim_nulldrv_StretchBlt(
   struct gdi_image_bits bits;
   memset(&bits, 0, sizeof(bits));
   DWORD err = dibdrv_GetImage(src_dev, info, &bits, src);
-  if (err != ERROR_SUCCESS) { if (g_fault == 0) g_fault = -(3000 + (int32_t)err); return FALSE; }
+  if (err != ERROR_SUCCESS) return FALSE;
   err = dibdrv_PutImage(dst_dev->next, 0, info, &bits, src, dst, rop);
   if (err == ERROR_BAD_FORMAT && info->bmiHeader.biBitCount == 32 &&
       info->bmiHeader.biCompression == BI_BITFIELDS) {
     err = dibdrv_PutImage(dst_dev->next, 0, info, &bits, src, dst, rop);
   }
-  if (err != ERROR_SUCCESS && g_fault == 0) g_fault = -(4000 + (int32_t)err);
+  if (err == ERROR_TRANSFORM_NOT_SUPPORTED) {
+    return comp_stretch_via_funcs_8888((dibdrv_physdev *)dst_dev->next, (dibdrv_physdev *)src_dev, dst, src, rop);
+  }
   return (err == ERROR_SUCCESS);
 }
 
