@@ -45,8 +45,6 @@ KWFEX_GUESTVA_REPORT="$OUT_DIR/wine-simd-provenance.json" \
   -passes=kwfex-guestva-lower -S "$OUT_DIR/wine-simd-backing.ll" \
   -o "$OUT_DIR/wine-simd-markers.ll" 2>"$OUT_DIR/wine-simd-lower.log"
 grep -E 'KWFEX_GUESTVA_(AUTO_HOIST|BACKING_LOWERED|LOWERED|EXTENDED)|KWFEX_NARROW_.*SUMMARY' "$OUT_DIR/wine-simd.log" "$OUT_DIR/wine-simd-lower.log" | sed 's/^/WINE_LLVM /' || true
-awk '/wrap\.slice\.fast\.hdr:/{f=1} f{print "WRAP_FAST " $0; if(++n>65) exit}' "$OUT_DIR/wine-simd-backing.ll" || true
-awk '/for\.body22\.i\.cond|wrap\.slice\.req:/{f=1} f{print "WRAP_REQ " $0; if(++n>35) exit}' "$OUT_DIR/wine-simd-backing.ll" || true
 
 clang-22 --target=wasm64-unknown-unknown -O2 -msimd128 \
   -fno-vectorize -fno-slp-vectorize \

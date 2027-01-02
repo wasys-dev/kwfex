@@ -5046,7 +5046,7 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
       ? CB.CreateICmpNE(CntState, ConstantInt::get(CntState->getType(), 0))
       : (Shape.SignedBound ? CB.CreateICmpSLT(CntState, TripBnd)
                            : CB.CreateICmpULT(CntState, TripBnd));
-  Value *SeedOk = HasRem;
+  Value *SeedOk = ConstantInt::getTrue(C);
   SmallVector<Value *, 2> EndAuxStartVAs, EndAuxReqBs, EndAuxElems, EndAuxInitIdxs;
   auto MarkSliceVA = [&](Value *V) {
     if (auto *I = dyn_cast<Instruction>(V))
@@ -5108,10 +5108,10 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
       EndAuxInitIdxs.push_back(CB.CreateTrunc(CB.CreateLShr(InitD, ConstantInt::get(I64, AShift)), I32, "wrap.end.initidx"));
     }
   }
-  CB.CreateCondBr(SeedOk, Ready, Header);
+  CB.CreateCondBr(HasRem, Ready, Exit);
 
   IRBuilder<> RB(Ready);
-  RB.CreateCondBr(HasRem, SliceReq, Exit);
+  RB.CreateCondBr(SeedOk, SliceReq, Header);
 
   IRBuilder<> SB(SliceReq);
   auto *CntTy = cast<IntegerType>(CntState->getType());
@@ -5337,7 +5337,7 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
     Value *LatchV = Phi->getIncomingValue(Phi->getBasicBlockIndex(Header));
     while (Phi->getNumIncomingValues()) Phi->removeIncomingValue(0u, false);
     Phi->addIncoming(LatchV, Header);
-    Phi->addIncoming(StatePhis.lookup(Phi), Check);
+    Phi->addIncoming(StatePhis.lookup(Phi), Ready);
     Phi->addIncoming(StatePhis.lookup(Phi), SliceReq);
     Phi->addIncoming(StatePhis.lookup(Phi), FastInit);
   }

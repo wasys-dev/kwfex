@@ -2396,7 +2396,7 @@ if (patStretchOraclePath) {
       h.resetStats();
       assert.equal(ex.kwfex_mem1_pattern_rects_32_v1(BigInt(P_DST), 1, BigInt(P_RC), BigInt(P_PT), BigInt(P_SRC), BigInt(P_MB)) | 0, 0, `${armName} D1 direct ${nm} rc`);
       assertZeroD(h.getStats(), `${armName} D1 direct ${nm}`);
-      assert.equal(sha256(h.readBytes(B_DST_S, patInit.length)), byCase[nm], `${armName} D1 direct ${nm} sha256 (first=${Array.from(new Uint32Array(h.readBytes(B_DST_S, patInit.length).buffer, 5*37*4+3*4, 10)).map(x=>x.toString(16)).join(",")})`);
+      assert.equal(sha256(h.readBytes(B_DST_S, patInit.length)), byCase[nm], `${armName} D1 direct ${nm} sha256`);
 
       h.writeBytes(B_DST_S, patInit);
       const qPat = encodeKpf1({ op: 6, numRects: 1, dstVa: B_DST_S, srcVa: P_BRUSH_VA, sctVa: andVa, rectsVa: B_RECTS_VA, w: 37, h: 29, stride: 37 * 4, sw: 8, sh: 8, sstride: 32, ox: 2, oy: 3 });
