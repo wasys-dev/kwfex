@@ -21,9 +21,9 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createResidentThunkDispatcher } from "./resident_thunk_dispatcher.mjs";
 
-const [mem0Path, mem1Path, handPath, provPath, outJson, mem1Il2Path, stretchOraclePath] = process.argv.slice(2);
+const [mem0Path, mem1Path, handPath, provPath, outJson, mem1Il2Path, stretchOraclePath, glyphOraclePath] = process.argv.slice(2);
 if (!outJson) {
-  throw new Error("usage: bench_mem1_simd.mjs <mem0.wasm> <mem1.wasm> <hand.wasm> <prov.json> <report.json> [mem1-il2.wasm] [stretch-oracle.json]");
+  throw new Error("usage: bench_mem1_simd.mjs <mem0.wasm> <mem1.wasm> <hand.wasm> <prov.json> <report.json> [mem1-il2.wasm] [stretch-oracle.json] [glyph-oracle.json]");
 }
 
 const sha256 = (u8) => createHash("sha256").update(u8).digest("hex");
@@ -46,7 +46,7 @@ const encodeRects = (list) => {
   });
   return b;
 };
-const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, rectsVa = 0n, w, h, stride, sw = w, sh = h, sstride = stride, ox = 0, oy = 0, rop2 = 0, xorM = 0, ca = 191, af = 1, flags = 0 }) => {
+const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, sctVa = 0n, rectsVa = 0n, w, h, stride, sw = w, sh = h, sstride = stride, sbpp = 32, ox = 0, oy = 0, rop2 = 0, xorM = 0, ca = 191, af = 1, flags = 0 }) => {
   const b = new Uint8Array(192);
   const dv = new DataView(b.buffer);
   dv.setUint32(0, 0x4b504631, true);
@@ -66,8 +66,9 @@ const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, rectsVa = 0n, w, h, strid
   dv.setUint32(92, 32, true);
   if (srcVa !== 0n) {
     dv.setBigUint64(128, srcVa, true);
+    dv.setBigUint64(136, sctVa, true);
     dv.setInt32(144, sw, true); dv.setInt32(148, sh, true); dv.setInt32(152, sstride, true);
-    dv.setUint32(156, 32, true);
+    dv.setUint32(156, sbpp, true);
   }
   return b;
 };
@@ -2013,6 +2014,281 @@ const dispatchBatchResults = {};
   );
 }
 
+// Stage C: Verbatim Wine 11.0 db11d0fe draw_glyph_8888 (0..16 ranges[17]) &
+// draw_subpixel_glyph_8888 (NULL & non-NULL gamma_ramp) + zero-barrier ops 1..5 mixed batch!
+let glyphStageC = null;
+if (glyphOraclePath) {
+  const oracle = JSON.parse(readFileSync(glyphOraclePath, "utf8"));
+  const byCase = Object.fromEntries(oracle.cases.map((c) => [c.case, c.sha256]));
+  const GW = 19, GH = 18, G_DLEN = GW * 4 * GH;
+  // Exact same deterministic inputs as build_mem1_simd_bench.sh glyph_oracle.c
+  const gDstInit = makePattern(G_DLEN, 0x31415926);
+  const g8 = new Uint8Array(GW * GH);
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) g8[y * GW + x] = (x * 3 + y * 5) % 17;
+  const g32 = new Uint8Array(GW * GH * 4);
+  const g32Dv = new DataView(g32.buffer);
+  for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
+    const i = y * GW + x;
+    let v = (i % 7) === 0 ? 0 : (((i * 37) & 0xff) << 16) | (((i * 53) & 0xff) << 8) | ((i * 71) & 0xff);
+    if (i === 5) v = 0x00ff8000;
+    g32Dv.setUint32(i * 4, v >>> 0, true);
+  }
+  const ranges17 = new Uint8Array(102);
+  for (let i = 0; i < 17; i++) {
+    const lo = Math.min(255, i * 11), hi = Math.min(255, i * 15);
+    ranges17[i * 6 + 0] = lo; ranges17[i * 6 + 1] = 255 - Math.floor(lo / 2);
+    ranges17[i * 6 + 2] = Math.floor(lo / 2); ranges17[i * 6 + 3] = hi;
+    ranges17[i * 6 + 4] = lo; ranges17[i * 6 + 5] = hi;
+  }
+  const makeGamma = (gammaVal) => {
+    const b = new Uint8Array(516);
+    new DataView(b.buffer).setUint32(0, gammaVal >>> 0, true);
+    for (let i = 0; i < 256; i++) {
+      const j = 255 - i;
+      b[4 + i] = 255 - Math.floor((j * j + 127) / 255);      // encode
+      b[260 + i] = Math.floor((i * i + 127) / 255);          // decode
+    }
+    return b;
+  };
+  const gamma1800 = makeGamma(1800);
+  const gamma1000 = makeGamma(1000);
+
+  // Reuse Stage B's mapped VAs + 3 fresh non-aliasing VPN slots (14336, 14592, 14848)
+  const B_BATCH_VA = 0x00007fff6e000000n;
+  const B_RECTS_VA = 0x00007fff6e400000n;
+  const B_DST_C    = 0x00007fff6e800000n;
+  const B_SRC_C    = 0x000055556ec00000n;
+  const B_DST_S    = 0x00007fff6f000000n;
+  const G_AA16_VA  = 0x000055556f800000n; // idx 14336
+  const G_LCD_VA   = 0x000055556f900000n; // idx 14592
+  const G_META_VA  = 0x000055556fa00000n; // idx 14848: +0 ranges, +256 gamma1800, +1024 gamma1000
+  const P_DST = 8192, P_SRC = 8272, P_RC = 8352, P_PT = 8368;
+  const P_RANGES = 8896, P_GAMMA = 9024, P_GAMMA1K = 9600;
+  const writeDibG = (dv, off, bitsVa, bpp, w, h, stride) => {
+    for (let i = 0; i < 80; i += 4) dv.setUint32(off + i, 0, true);
+    dv.setBigUint64(off + 0, bitsVa, true);
+    dv.setInt32(off + 16, bpp, true);
+    dv.setInt32(off + 20, w, true);
+    dv.setInt32(off + 24, h, true);
+    dv.setInt32(off + 28, stride, true);
+    dv.setUint32(off + 72, 3, true);
+  };
+  const assertZeroC = (s, lbl) => {
+    assert.equal(s.readSlices, 0, `${lbl}: readSlices=${s.readSlices}`);
+    assert.equal(s.writeSlices, 0, `${lbl}: writeSlices=${s.writeSlices}`);
+    assert.equal(s.preflightReads, 0, `${lbl}: preflightReads=${s.preflightReads}`);
+    assert.equal(s.preflightWrites, 0, `${lbl}: preflightWrites=${s.preflightWrites}`);
+  };
+
+  const cChecks = {};
+  const mixedBatch = {};
+  const arms = [["il1", hostB, exB]];
+  if (hostB2 && exB2) arms.push(["il2", hostB2, exB2]);
+
+  for (const [armName, h, ex] of arms) {
+    assert.equal(typeof ex.kwfex_mem1_glyph_aa16_v1, "function", `${armName}: missing kwfex_mem1_glyph_aa16_v1`);
+    assert.equal(typeof ex.kwfex_mem1_glyph_lcd_v1, "function", `${armName}: missing kwfex_mem1_glyph_lcd_v1`);
+    h.mapFragmented(G_AA16_VA, 16384);
+    h.mapFragmented(G_LCD_VA, 16384);
+    h.mapContig(G_META_VA, 4096);
+    h.writeBytes(G_AA16_VA, g8);
+    h.writeBytes(G_LCD_VA, g32);
+    h.writeBytes(G_META_VA, ranges17);
+    h.writeBytes(G_META_VA + 256n, gamma1800);
+    h.writeBytes(G_META_VA + 1024n, gamma1000);
+
+    const memU8 = new Uint8Array(ex.memory.buffer);
+    const dv = new DataView(ex.memory.buffer);
+    memU8.set(ranges17, P_RANGES);
+    memU8.set(gamma1800, P_GAMMA);
+    memU8.set(gamma1000, P_GAMMA1K);
+
+    // C1: Exact SHA-256 parity vs native x86-64 Wine 11.0 db11d0fe oracle (direct + batch op=4/5!)
+    for (const [cname, fn] of [
+      ["aa16", () => {
+        writeDibG(dv, P_DST, B_DST_S, 32, GW, GH, GW * 4);
+        writeDibG(dv, P_SRC, G_AA16_VA, 8, GW, GH, GW);
+        dv.setInt32(P_RC, 0, true); dv.setInt32(P_RC + 4, 0, true); dv.setInt32(P_RC + 8, GW, true); dv.setInt32(P_RC + 12, GH, true);
+        dv.setInt32(P_PT, 0, true); dv.setInt32(P_PT + 4, 0, true);
+        return ex.kwfex_mem1_glyph_aa16_v1(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 0x00e09040, BigInt(P_RANGES)) | 0;
+      }],
+      ["lcd_null", () => {
+        writeDibG(dv, P_DST, B_DST_S, 32, GW, GH, GW * 4);
+        writeDibG(dv, P_SRC, G_LCD_VA, 32, GW, GH, GW * 4);
+        dv.setInt32(P_RC, 0, true); dv.setInt32(P_RC + 4, 0, true); dv.setInt32(P_RC + 8, GW, true); dv.setInt32(P_RC + 12, GH, true);
+        dv.setInt32(P_PT, 0, true); dv.setInt32(P_PT + 4, 0, true);
+        return ex.kwfex_mem1_glyph_lcd_v1(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 0x00d07030, 0n) | 0;
+      }],
+      ["lcd_gamma1800", () => {
+        writeDibG(dv, P_DST, B_DST_S, 32, GW, GH, GW * 4);
+        writeDibG(dv, P_SRC, G_LCD_VA, 32, GW, GH, GW * 4);
+        dv.setInt32(P_RC, 0, true); dv.setInt32(P_RC + 4, 0, true); dv.setInt32(P_RC + 8, GW, true); dv.setInt32(P_RC + 12, GH, true);
+        dv.setInt32(P_PT, 0, true); dv.setInt32(P_PT + 4, 0, true);
+        return ex.kwfex_mem1_glyph_lcd_v1(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 0x00d07030, BigInt(P_GAMMA)) | 0;
+      }],
+      ["lcd_gamma1000", () => {
+        writeDibG(dv, P_DST, B_DST_S, 32, GW, GH, GW * 4);
+        writeDibG(dv, P_SRC, G_LCD_VA, 32, GW, GH, GW * 4);
+        dv.setInt32(P_RC, 0, true); dv.setInt32(P_RC + 4, 0, true); dv.setInt32(P_RC + 8, GW, true); dv.setInt32(P_RC + 12, GH, true);
+        dv.setInt32(P_PT, 0, true); dv.setInt32(P_PT + 4, 0, true);
+        return ex.kwfex_mem1_glyph_lcd_v1(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 0x00d07030, BigInt(P_GAMMA1K)) | 0;
+      }],
+    ]) {
+      h.writeBytes(B_DST_S, gDstInit);
+      h.resetStats();
+      assert.equal(fn(), 0, `${armName} C1 direct ${cname} rc`);
+      assertZeroC(h.getStats(), `${armName} C1 direct ${cname}`);
+      assert.equal(sha256(h.readBytes(B_DST_S, G_DLEN)), byCase[cname], `${armName} C1 direct ${cname} oracle sha256`);
+      checks++;
+    }
+    // Verify batch op=4 & op=5 match native Wine 11.0 oracle identically
+    const r0 = encodeRects([[0, 0, GW, GH]]);
+    h.writeBytes(B_RECTS_VA, r0);
+    for (const [cname, q] of [
+      ["aa16", encodeKpf1({ op: 4, numRects: 1, dstVa: B_DST_S, srcVa: G_AA16_VA, sctVa: G_META_VA, rectsVa: B_RECTS_VA, w: GW, h: GH, stride: GW * 4, sw: GW, sh: GH, sstride: GW, sbpp: 8, xorM: 0x00e09040 })],
+      ["lcd_null", encodeKpf1({ op: 5, numRects: 1, dstVa: B_DST_S, srcVa: G_LCD_VA, sctVa: 0n, rectsVa: B_RECTS_VA, w: GW, h: GH, stride: GW * 4, sw: GW, sh: GH, sstride: GW * 4, sbpp: 32, xorM: 0x00d07030 })],
+      ["lcd_gamma1800", encodeKpf1({ op: 5, numRects: 1, dstVa: B_DST_S, srcVa: G_LCD_VA, sctVa: G_META_VA + 256n, rectsVa: B_RECTS_VA, w: GW, h: GH, stride: GW * 4, sw: GW, sh: GH, sstride: GW * 4, sbpp: 32, xorM: 0x00d07030 })],
+      ["lcd_gamma1000", encodeKpf1({ op: 5, numRects: 1, dstVa: B_DST_S, srcVa: G_LCD_VA, sctVa: G_META_VA + 1024n, rectsVa: B_RECTS_VA, w: GW, h: GH, stride: GW * 4, sw: GW, sh: GH, sstride: GW * 4, sbpp: 32, xorM: 0x00d07030 })],
+    ]) {
+      h.writeBytes(B_DST_S, gDstInit);
+      h.writeBytes(B_BATCH_VA, q);
+      h.resetStats();
+      assert.equal(ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, 1) | 0, 0, `${armName} C1 batch ${cname} rc`);
+      assertZeroC(h.getStats(), `${armName} C1 batch ${cname}`);
+      assert.equal(sha256(h.readBytes(B_DST_S, G_DLEN)), byCase[cname], `${armName} C1 batch ${cname} oracle sha256`);
+      cChecks[`${armName}_${cname}`] = "EXACT";
+      checks++;
+    }
+    assert.equal(byCase.lcd_null, byCase.lcd_gamma1000, "Wine gamma=1000 must match NULL");
+
+    // C2: Zero-barrier mixed ops 1..5 rollback (CODE_FLAG -6, COW_RO -5, UNMAPPED -1 on last glyph item!)
+    const FB_W = 512, FB_H = 256, FB_ST = FB_W * 4, FB_LEN = FB_ST * FB_H;
+    const fbInitC = makePattern(FB_LEN, 0xc2001234);
+    const rListC = [[8, 8, 72, 28], [12, 32, 12 + GW, 32 + GH], [80, 8, 128, 32], [16, 60, 16 + GW, 60 + GH], [16, 96, 64, 120], [16, 192, 16 + GW, 192 + GH]];
+    h.writeBytes(B_RECTS_VA, encodeRects(rListC));
+    const descC2 = new Uint8Array(6 * 192);
+    const qC2 = [
+      encodeKpf1({ op: 1, numRects: 1, dstVa: B_DST_C, rectsVa: B_RECTS_VA + 0n, w: FB_W, h: FB_H, stride: FB_ST, xorM: 0x00112233 }),
+      encodeKpf1({ op: 4, numRects: 1, dstVa: B_DST_C, srcVa: G_AA16_VA, sctVa: G_META_VA, rectsVa: B_RECTS_VA + 16n, w: FB_W, h: FB_H, stride: FB_ST, sw: GW, sh: GH, sstride: GW, sbpp: 8, ox: -12, oy: -32, xorM: 0x00e09040 }),
+      encodeKpf1({ op: 2, numRects: 1, dstVa: B_DST_C, srcVa: B_SRC_C, rectsVa: B_RECTS_VA + 32n, w: FB_W, h: FB_H, stride: FB_ST, sw: 128, sh: 128, sstride: 512, ox: -80, oy: -8, rop2: 13 }),
+      encodeKpf1({ op: 5, numRects: 1, dstVa: B_DST_C, srcVa: G_LCD_VA, sctVa: 0n, rectsVa: B_RECTS_VA + 48n, w: FB_W, h: FB_H, stride: FB_ST, sw: GW, sh: GH, sstride: GW * 4, sbpp: 32, ox: -16, oy: -60, xorM: 0x00d07030 }),
+      encodeKpf1({ op: 3, numRects: 1, dstVa: B_DST_C, srcVa: B_SRC_C, rectsVa: B_RECTS_VA + 64n, w: FB_W, h: FB_H, stride: FB_ST, sw: 128, sh: 128, sstride: 512, ox: -16, oy: -96, ca: 191, af: 1 }),
+      encodeKpf1({ op: 5, numRects: 1, dstVa: B_DST_C, srcVa: G_LCD_VA, sctVa: G_META_VA + 256n, rectsVa: B_RECTS_VA + 80n, w: FB_W, h: FB_H, stride: FB_ST, sw: GW, sh: GH, sstride: GW * 4, sbpp: 32, ox: -16, oy: -192, xorM: 0x00d07030 }),
+    ];
+    for (let i = 0; i < 6; i++) descC2.set(qC2[i], i * 192);
+    h.writeBytes(B_BATCH_VA, descC2);
+    const fbC2Hash = sha256(fbInitC);
+    const faultPgC = B_DST_C + BigInt(192 * FB_ST);
+    for (const [fnm, expRc, mode] of [
+      ["code_flag", -6, { codeMarked: true }],
+      ["cow_ro", -5, { cowRo: true }],
+      ["unmapped", -1, { unmap: true }],
+    ]) {
+      h.writeBytes(B_DST_C, fbInitC);
+      if (mode.unmap) h.unmapRange(faultPgC, 4096);
+      else h.setMode(faultPgC, 4096, mode);
+      h.resetStats();
+      const rc = ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, 6) | 0;
+      assert.equal(rc, expRc, `${armName} C2 mixed ops 1..5 last glyph ${fnm} rc=${rc}`);
+      if (fnm === "code_flag") assertZeroC(h.getStats(), `${armName} C2 code_flag`);
+      if (mode.unmap) {
+        const preLen = 192 * FB_ST;
+        assert.equal(sha256(h.readBytes(B_DST_C, preLen)), sha256(fbInitC.subarray(0, preLen)), `${armName} C2 unmapped prefix`);
+        h.mapContig(faultPgC, 4096);
+      } else {
+        assert.equal(sha256(h.readBytes(B_DST_C, FB_LEN)), fbC2Hash, `${armName} C2 ${fnm} 0 bytes mutated`);
+        h.setMode(faultPgC, 4096, {});
+      }
+      checks++;
+    }
+
+    // C3: 128-item zero-barrier mixed UI+glyph batch (solid, glyph_aa16, copy, glyph_lcd, blend)
+    //     Use B_DST_S (scattered-4K, untouched contiguity!) for honest real-world comparison.
+    const N_MIX = 128;
+    const mixRects = new Uint8Array(N_MIX * 16);
+    const mrdv = new DataView(mixRects.buffer);
+    const mixDesc = new Uint8Array(N_MIX * 192);
+    const mixList = [];
+    for (let i = 0; i < N_MIX; i++) {
+      const rva = B_RECTS_VA + BigInt(i * 16);
+      const rl = (i * 31) % 360, rt = (i * 19) % 180;
+      const k = i % 5;
+      let rw, rh, q;
+      if (k === 0) {
+        rw = 32; rh = 18;
+        q = encodeKpf1({ op: 1, numRects: 1, dstVa: B_DST_S, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, xorM: 0x00224466 });
+      } else if (k === 1) {
+        rw = GW; rh = GH;
+        q = encodeKpf1({ op: 4, numRects: 1, dstVa: B_DST_S, srcVa: G_AA16_VA, sctVa: G_META_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, sw: GW, sh: GH, sstride: GW, sbpp: 8, ox: -rl, oy: -rt, xorM: 0x00e09040 });
+      } else if (k === 2) {
+        rw = 32; rh = 18;
+        q = encodeKpf1({ op: 2, numRects: 1, dstVa: B_DST_S, srcVa: B_SRC_C, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, sw: 128, sh: 128, sstride: 512, ox: -rl, oy: -rt, rop2: 13 });
+      } else if (k === 3) {
+        rw = GW; rh = GH;
+        q = encodeKpf1({ op: 5, numRects: 1, dstVa: B_DST_S, srcVa: G_LCD_VA, sctVa: (i & 1) ? 0n : G_META_VA + 256n, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, sw: GW, sh: GH, sstride: GW * 4, sbpp: 32, ox: -rl, oy: -rt, xorM: 0x00d07030 });
+      } else {
+        rw = 32; rh = 18;
+        q = encodeKpf1({ op: 3, numRects: 1, dstVa: B_DST_S, srcVa: B_SRC_C, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, sw: 128, sh: 128, sstride: 512, ox: -rl, oy: -rt, ca: 191, af: 1 });
+      }
+      mrdv.setInt32(i * 16 + 0, rl, true); mrdv.setInt32(i * 16 + 4, rt, true);
+      mrdv.setInt32(i * 16 + 8, rl + rw, true); mrdv.setInt32(i * 16 + 12, rt + rh, true);
+      mixDesc.set(q, i * 192);
+      mixList.push({ k, rl, rt, rw, rh, q, sct: (i & 1) ? 0n : BigInt(P_GAMMA) });
+    }
+    h.writeBytes(B_RECTS_VA, mixRects);
+    h.writeBytes(B_BATCH_VA, mixDesc);
+    const runSepMix = () => {
+      for (let i = 0; i < N_MIX; i++) {
+        const it = mixList[i];
+        if (it.k === 0 || it.k === 2 || it.k === 4) {
+          memU8.set(it.q, 4096);
+          dv.setInt32(4304, 0x7fffffff, true);
+          const ret = ex.kwfex_mem1_dispatch_v1(4096n, 4304n) | 0;
+          if (ret !== 0) return dv.getInt32(4304, true) | 0;
+        } else if (it.k === 1) {
+          writeDibG(dv, P_DST, B_DST_S, 32, FB_W, FB_H, FB_ST);
+          writeDibG(dv, P_SRC, G_AA16_VA, 8, GW, GH, GW);
+          dv.setInt32(P_RC, it.rl, true); dv.setInt32(P_RC + 4, it.rt, true); dv.setInt32(P_RC + 8, it.rl + it.rw, true); dv.setInt32(P_RC + 12, it.rt + it.rh, true);
+          dv.setInt32(P_PT, 0, true); dv.setInt32(P_PT + 4, 0, true);
+          const rc = ex.kwfex_mem1_glyph_aa16_v1(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 0x00e09040, BigInt(P_RANGES)) | 0;
+          if (rc !== 0) return rc;
+        } else {
+          writeDibG(dv, P_DST, B_DST_S, 32, FB_W, FB_H, FB_ST);
+          writeDibG(dv, P_SRC, G_LCD_VA, 32, GW, GH, GW * 4);
+          dv.setInt32(P_RC, it.rl, true); dv.setInt32(P_RC + 4, it.rt, true); dv.setInt32(P_RC + 8, it.rl + it.rw, true); dv.setInt32(P_RC + 12, it.rt + it.rh, true);
+          dv.setInt32(P_PT, 0, true); dv.setInt32(P_PT + 4, 0, true);
+          const rc = ex.kwfex_mem1_glyph_lcd_v1(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 0x00d07030, it.sct) | 0;
+          if (rc !== 0) return rc;
+        }
+      }
+      return 0;
+    };
+    h.writeBytes(B_DST_S, fbInitC);
+    h.resetStats();
+    assert.equal(runSepMix(), 0, `${armName} C3 separate rc`);
+    assertZeroC(h.getStats(), `${armName} C3 separate`);
+    const sepMixHash = sha256(h.readBytes(B_DST_S, FB_LEN));
+    h.writeBytes(B_DST_S, fbInitC);
+    h.resetStats();
+    assert.equal(ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, N_MIX) | 0, 0, `${armName} C3 batch rc`);
+    assertZeroC(h.getStats(), `${armName} C3 batch`);
+    assert.equal(sha256(h.readBytes(B_DST_S, FB_LEN)), sepMixHash, `${armName} C3 mixed ops 1..5 parity`);
+    checks++;
+
+    const spSep = benchStats(runSepMix, 3, 7, 3.0);
+    const spBat = benchStats(() => ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, N_MIX), 3, 7, 3.0);
+    const spu = Number((spSep.median / spBat.median).toFixed(3));
+    const vrd = spBat.max < spSep.min ? "BATCH_FASTER" : spSep.max < spBat.min ? "SINGLE_FASTER" : "INCONCLUSIVE";
+    mixedBatch[armName] = { single: spSep, batch: spBat, speedup: spu, verdict: vrd, items: N_MIX };
+  }
+  glyphStageC = { oracle: oracle.oracle, checks: cChecks, mixedBatch };
+  const mb2 = mixedBatch.il2 || mixedBatch.il1;
+  console.log(
+    `MEM1_GLYPH_STAGE_C=PASS oracle_cases=4 arms=il1,il2 warm_slices=0r/0w/0pfR/0pfW code_flag=-6 cow_ro=-5 unmapped=-1 ` +
+    `mixed128=${mb2.single.median}->${mb2.batch.median}ms(${mb2.speedup}x,${mb2.verdict},t>=${mb2.batch.min_trial_ms}ms)`
+  );
+}
+
 dispA.destroy();
 
 const report = {
@@ -2040,6 +2316,7 @@ const report = {
   multiBppInlineDtlbBench: multiBppBench,
   subrectBulk2dBench: subrectBench,
   dispatchBatch: dispatchBatchResults,
+  ...(glyphStageC ? { glyphStageC } : {}),
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(`LLVM_AUTO_MEM1_SIMD=PASS checks=${checks} imports=5 env_imports=0 wasi_imports=0 copy_b2p=0 copy_p2b=0 pixel_math_changes=0`);

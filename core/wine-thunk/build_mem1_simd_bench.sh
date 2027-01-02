@@ -35,6 +35,8 @@ clang-22 --target=wasm64-unknown-unknown -O3 -msimd128 -fno-vectorize -fno-slp-v
 wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
   --export=kwfex_mem1_dispatch_v1 \
   --export=kwfex_mem1_dispatch_batch_v1 \
+  --export=kwfex_mem1_glyph_aa16_v1 \
+  --export=kwfex_mem1_glyph_lcd_v1 \
   --export=kwfex_mem1_cache_reset \
   --export=kwfex_mem1_bind_dtlb \
   --export=kwfex_mem1_bind_gen \
@@ -84,6 +86,8 @@ clang-22 --target=wasm64-unknown-unknown -O3 -msimd128 -fno-vectorize -fno-slp-v
 wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
   --export=kwfex_mem1_dispatch_v1 \
   --export=kwfex_mem1_dispatch_batch_v1 \
+  --export=kwfex_mem1_glyph_aa16_v1 \
+  --export=kwfex_mem1_glyph_lcd_v1 \
   --export=kwfex_mem1_cache_reset \
   --export=kwfex_mem1_bind_dtlb \
   --export=kwfex_mem1_bind_gen \
@@ -249,6 +253,119 @@ print(f"STRETCH_ORACLE_OK cases={len(res)}")
 PY
 
 # 5. Apples-to-apples parity, safety & timing benchmark (mem0 vs mem1-IL1 vs mem1-IL2 vs hand-SIMD128)
+# Build native x86-64 Wine 11.0 db11d0fe oracle for draw_glyph_8888 / draw_subpixel_glyph_8888 (ZERO LGPL in repo!)
+python3 - "$OUT/wine_kpf1/primitives.c" "$OUT/mem1/glyph_oracle.c" <<'PY'
+import pathlib, re, sys
+src_lines = pathlib.Path(sys.argv[1]).read_text().splitlines(keepends=True)
+def grab(name):
+    pat = re.compile(r"^static\s+(?:inline\s+)?[^;\n]*\b" + re.escape(name) + r"\s*\(")
+    idx = [i for i, l in enumerate(src_lines) if pat.match(l)]
+    assert len(idx) == 1, f"expected 1 {name}, got {len(idx)}"
+    s = idx[0]; d = 0; o = False
+    for e in range(s, len(src_lines)):
+        for ch in src_lines[e]:
+            if ch == "{": d += 1; o = True
+            elif ch == "}": d -= 1
+        if o and d == 0:
+            return "".join(src_lines[s:e+1])
+    raise RuntimeError(name)
+hdr = r'''#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint8_t BYTE; typedef uint16_t WORD; typedef uint32_t DWORD; typedef int32_t INT;
+typedef struct { int32_t left, top, right, bottom; } RECT;
+typedef struct { int32_t x, y; } POINT;
+typedef struct { BYTE *bits; int32_t width, height, stride; } dib_info;
+struct intensity_range { BYTE r_min, r_max; BYTE g_min, g_max; BYTE b_min, b_max; };
+struct font_gamma_ramp { uint32_t gamma; BYTE encode[256]; BYTE decode[256]; };
+static inline DWORD *get_pixel_ptr_32(const dib_info *d, int x, int y) {
+  return (DWORD *)(d->bits + (int64_t)y * d->stride + (int64_t)x * 4);
+}
+static inline BYTE *get_pixel_ptr_8(const dib_info *d, int x, int y) {
+  return d->bits + (int64_t)y * d->stride + (int64_t)x;
+}
+'''
+main = r'''
+static void make_pat(uint8_t *out, uint32_t len, uint32_t seed) {
+  uint32_t x = 0x9e3779b9u ^ seed;
+  for (uint32_t i = 0; i < len; i += 4) {
+    x = x * 1664525u + 1013904223u;
+    out[i] = x & 0xffu; out[i+1] = (x>>8) & 0xffu; out[i+2] = (x>>16) & 0xffu; out[i+3] = (x>>24) & 0xffu;
+  }
+}
+static void make_ranges(struct intensity_range ranges[17]) {
+  for (int i = 0; i < 17; ++i) {
+    uint32_t lo = (uint32_t)(i * 11);
+    uint32_t hi = (uint32_t)(i * 15);
+    if (lo > 255) lo = 255; if (hi > 255) hi = 255;
+    ranges[i].r_min = (BYTE)lo; ranges[i].r_max = (BYTE)(255 - lo / 2);
+    ranges[i].g_min = (BYTE)(lo / 2); ranges[i].g_max = (BYTE)hi;
+    ranges[i].b_min = (BYTE)lo; ranges[i].b_max = (BYTE)hi;
+  }
+}
+static void make_gamma(struct font_gamma_ramp *g, uint32_t gamma_val) {
+  g->gamma = gamma_val;
+  for (int i = 0; i < 256; ++i) {
+    int j = 255 - i;
+    g->decode[i] = (BYTE)((i * i + 127) / 255);
+    g->encode[i] = (BYTE)(255 - ((j * j + 127) / 255));
+  }
+}
+int main(int argc, char **argv) {
+  if (argc != 2) return 2;
+  int w = 19, h = 18;
+  uint32_t dlen = (uint32_t)(w * 4 * h);
+  uint8_t dbuf[4096], g8[1024], g32[4096];
+  make_pat(dbuf, dlen, 0x31415926u);
+  for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) g8[y * w + x] = (BYTE)((x * 3 + y * 5) % 17);
+  for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+    int i = y * w + x;
+    uint32_t v = ((i % 7) == 0) ? 0u : ((((i * 37) & 0xffu) << 16) | (((i * 53) & 0xffu) << 8) | ((i * 71) & 0xffu));
+    if (i == 5) v = 0x00ff8000u;
+    memcpy(g32 + i * 4, &v, 4);
+  }
+  RECT rc = { 0, 0, w, h };
+  POINT pt = { 0, 0 };
+  dib_info dd = { dbuf, w, h, w * 4 };
+  if (strcmp(argv[1], "aa16") == 0) {
+    struct intensity_range ranges[17]; make_ranges(ranges);
+    dib_info gd = { g8, w, h, w };
+    draw_glyph_8888(&dd, &rc, &gd, &pt, 0x00e09040u, ranges);
+  } else if (strcmp(argv[1], "lcd_null") == 0) {
+    dib_info gd = { g32, w, h, w * 4 };
+    draw_subpixel_glyph_8888(&dd, &rc, &gd, &pt, 0x00d07030u, NULL);
+  } else if (strcmp(argv[1], "lcd_gamma1800") == 0) {
+    struct font_gamma_ramp gr; make_gamma(&gr, 1800u);
+    dib_info gd = { g32, w, h, w * 4 };
+    draw_subpixel_glyph_8888(&dd, &rc, &gd, &pt, 0x00d07030u, &gr);
+  } else if (strcmp(argv[1], "lcd_gamma1000") == 0) {
+    struct font_gamma_ramp gr; make_gamma(&gr, 1000u);
+    dib_info gd = { g32, w, h, w * 4 };
+    draw_subpixel_glyph_8888(&dd, &rc, &gd, &pt, 0x00d07030u, &gr);
+  } else {
+    return 3;
+  }
+  fwrite(dbuf, 1, dlen, stdout);
+  return 0;
+}
+'''
+body = hdr + "\n".join(grab(n) for n in ("blend_color", "aa_color", "aa_rgb", "draw_glyph_8888", "blend_color_gamma", "blend_subpixel", "draw_subpixel_glyph_8888")) + main
+pathlib.Path(sys.argv[2]).write_text(body)
+PY
+gcc -O2 "$OUT/mem1/glyph_oracle.c" -o "$OUT/mem1/glyph_oracle"
+python3 - "$OUT/mem1/glyph_oracle" "$OUT/glyph-oracle.json" <<'PY'
+import hashlib, json, subprocess, sys
+exe, out = sys.argv[1], sys.argv[2]
+names = ["aa16", "lcd_null", "lcd_gamma1800", "lcd_gamma1000"]
+cases = []
+for nm in names:
+    raw = subprocess.check_output([exe, nm])
+    cases.append({"case": nm, "w": 19, "h": 18, "sha256": hashlib.sha256(raw).hexdigest()})
+open(out, "w").write(json.dumps({"oracle": "native-x86_64-wine-11.0-db11d0fe-glyphs", "cases": cases}, indent=2) + "\n")
+print(f"GLYPH_ORACLE_OK cases={len(cases)}")
+PY
+
 node "${SCRIPT_DIR}/bench_mem1_simd.mjs" \
   "$OUT/wine_kpf1/wine-kpf1-core-up64.wasm" \
   "$OUT/mem1/wine-kpf1-mem1-simd.wasm" \
@@ -256,7 +373,8 @@ node "${SCRIPT_DIR}/bench_mem1_simd.mjs" \
   "$OUT/wine_kpf1/wine-kpf1-core-provenance.json" \
   "$OUT/mem1-simd-bench.json" \
   "$OUT/mem1/wine-kpf1-mem1-simd-il2.wasm" \
-  "$OUT/stretch-oracle.json"
+  "$OUT/stretch-oracle.json" \
+  "$OUT/glyph-oracle.json"
 
 # 6. Full 6/6 verbatim Wine 11.0 dibdrv TUs shifted to zero-copy mem1 + composed with wine-kpf1-mem1-simd.wasm
 if [[ -n "${WINE_FULL_DIR:-}" ]]; then

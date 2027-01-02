@@ -165,6 +165,18 @@ jobs:
                 }
               }
             }
+            if (r.glyphStageC) {
+              const gc = r.glyphStageC;
+              lines.push("", `- **Stage C Native Wine 11.0 Verbatim Glyph Oracle (\`${gc.oracle}\`)**: ${Object.entries(gc.checks).map(([k, v]) => `\`${k}\`=${v}`).join(", ")} (\`0r/0w/0pfR/0pfW\`, \`CODE_FLAG -6\`/\`COW_RO -5\`/\`UNMAPPED -1\` rollback!)`);
+              if (gc.mixedBatch && gc.mixedBatch.il2) {
+                lines.push("", "### Stage C: Zero-Barrier Mixed UI+Glyph Batch (`ops 1..5`: solid, `glyph_aa16`, copy, `glyph_lcd`, `blend`)", "", "| Arm | Layout | Separate (ms) | `1 × dispatch_batch_v1` (ms) | Speedup | Verdict |", "|---|---|---:|---:|---:|---|");
+                for (const arm of ["il1", "il2"]) {
+                  const mb = gc.mixedBatch[arm];
+                  if (!mb) continue;
+                  lines.push(`| \`${arm}\` | \`mixed_128\` | ${mb.single.median} [${mb.single.min}..${mb.single.max}] (t≥${mb.single.min_trial_ms}ms) | ${mb.batch.median} [${mb.batch.min}..${mb.batch.max}] (t≥${mb.batch.min_trial_ms}ms) | **${mb.speedup}×** | \`${mb.verdict}\` |`);
+                }
+              }
+            }
             const md = lines.join("\n") + "\n";
             process.stdout.write(md);
             if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);

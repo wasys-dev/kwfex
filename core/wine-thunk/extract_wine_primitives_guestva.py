@@ -53,6 +53,12 @@ FUNCTIONS = (
     "rop_codes_from_stretch_mode",
     "stretch_row_32",
     "shrink_row_32",
+    "aa_color",
+    "aa_rgb",
+    "draw_glyph_8888",
+    "blend_color_gamma",
+    "blend_subpixel",
+    "draw_subpixel_glyph_8888",
 )
 
 BOUNDARY = r'''/* C1 boundary overlay: H3's private 80-byte descriptor, with typed AS1 fields. */
@@ -94,6 +100,16 @@ struct stretch_params {
   int err_start, err_add_1, err_add_2;
   unsigned int length;
   int dst_inc, src_inc;
+};
+struct intensity_range {
+  BYTE r_min, r_max;
+  BYTE g_min, g_max;
+  BYTE b_min, b_max;
+};
+struct font_gamma_ramp {
+  uint32_t gamma;
+  BYTE encode[256];
+  BYTE decode[256];
 };
 #define assert(_expr) ((void)0)
 typedef struct kwfex_wine_dib_guest_info_v1 {
@@ -141,6 +157,10 @@ static inline guest_u8_ptr get_pixel_ptr_24(const dib_info *dib, int x, int y) {
 static inline guest_u16_ptr get_pixel_ptr_16(const dib_info *dib, int x, int y) {
   const int64_t byte_delta = (int64_t)y * (int64_t)dib->stride + (int64_t)x * 2;
   return (guest_u16_ptr)(dib->bits_va + byte_delta);
+}
+static inline guest_u8_ptr get_pixel_ptr_8(const dib_info *dib, int x, int y) {
+  const int64_t byte_delta = (int64_t)y * (int64_t)dib->stride + (int64_t)x;
+  return (guest_u8_ptr)(dib->bits_va + byte_delta);
 }
 
 /* Public Win32 GDI ROP2 truth table (R2_BLACK=1 .. R2_WHITE=16): A=(P&a1)^a2, X=(P&x1)^x2 */
@@ -309,6 +329,18 @@ def qualify_guest_pixel_cursors(name, snippet):
              "    guest_u32_ptr dst_ptr = get_pixel_ptr_32( dst_dib, dst_start->x, dst_start->y );"),
             ("    DWORD *src_ptr = get_pixel_ptr_32( src_dib, src_start->x, src_start->y );",
              "    guest_u32_ptr src_ptr = get_pixel_ptr_32( src_dib, src_start->x, src_start->y );"),
+        ],
+        "draw_glyph_8888": [
+            ("    DWORD *dst_ptr = get_pixel_ptr_32( dib, rect->left, rect->top );",
+             "    guest_u32_ptr dst_ptr = get_pixel_ptr_32( dib, rect->left, rect->top );"),
+            ("    const BYTE *glyph_ptr = get_pixel_ptr_8( glyph, origin->x, origin->y );",
+             "    guest_const_u8_ptr glyph_ptr = get_pixel_ptr_8( glyph, origin->x, origin->y );"),
+        ],
+        "draw_subpixel_glyph_8888": [
+            ("    DWORD *dst_ptr = get_pixel_ptr_32( dib, rect->left, rect->top );",
+             "    guest_u32_ptr dst_ptr = get_pixel_ptr_32( dib, rect->left, rect->top );"),
+            ("    const DWORD *glyph_ptr = get_pixel_ptr_32( glyph, origin->x, origin->y );",
+             "    guest_const_u32_ptr glyph_ptr = get_pixel_ptr_32( glyph, origin->x, origin->y );"),
         ],
     }
     for old, new in helper_replacements.get(name, []):
@@ -584,6 +616,20 @@ void kwfex_wine_shrink_row_32(const dib_info *dst, const POINT *dst_start,
                               const struct stretch_params *params, int32_t mode,
                               int32_t keep_dst) {
   shrink_row_32(dst, dst_start, src, src_start, params, mode, keep_dst);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_draw_glyph_8888(const dib_info *dib, const RECT *rect,
+                                const dib_info *glyph, const POINT *origin,
+                                uint32_t text_pixel,
+                                const struct intensity_range *ranges) {
+  draw_glyph_8888(dib, rect, glyph, origin, text_pixel, ranges);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_draw_subpixel_glyph_8888(const dib_info *dib, const RECT *rect,
+                                         const dib_info *glyph, const POINT *origin,
+                                         uint32_t text_pixel,
+                                         const struct font_gamma_ramp *gamma_ramp) {
+  draw_subpixel_glyph_8888(dib, rect, glyph, origin, text_pixel, gamma_ramp);
 }
 ''')
 
