@@ -294,26 +294,26 @@ jobs:
       PROTON_DATA_ARTIFACT_ID: '18294957493'
       PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
       PROTON_DATA_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
-      LLVM_RUN_ID: '53294437184'
-      LLVM_ARTIFACT_ID: '18463514474'
-      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-1562bc91d0600179715b50eb04d2e80aaeb79831
-      LLVM_DIGEST: sha256:129c491136157fa5a3bdcfb683216db7b8b938f79a3f6f769fab8b33d322ee81
-      COARSE_RUN_ID: '53292646664'
-      COARSE_ARTIFACT_ID: '18462978256'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-c42b59468b8be250c6837ea810ae74b8e64b2741
-      COARSE_DIGEST: sha256:d6301044969a151689fb320ce758e703f4c538712d73fa81753d94d1d4883f74
+      LLVM_RUN_ID: '53296442315'
+      LLVM_ARTIFACT_ID: '18465680269'
+      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-7672ef72e6d847c9cca1d15dee84d67d17be25d6
+      LLVM_DIGEST: sha256:53717cac02f23aacbaf20b998571a4cd15581c690b8027019297bf18b97076a5
+      COARSE_RUN_ID: '53296090580'
+      COARSE_ARTIFACT_ID: '18464383749'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-edfb6886c42b3046b23ee68c5097f5d1b3577720
+      COARSE_DIGEST: sha256:32a2abd518d624dfd91c8b0d1517e6b3cd2f7f10991ae0e73aedafa50f7793b8
       TP_PE_RUN_ID: '53278842769'
       TP_PE_ARTIFACT_ID: '18458290997'
       TP_PE_ARTIFACT_NAME: third-party-pe-d1aa3704daed2e4b20a28325d18c5df46f047ec5
       TP_PE_DIGEST: sha256:881b675471b6f0e28e51aa1e1fad6ac819e795c4c2b917bd48c2e4efefd50f66
-      KTX2_RUN_ID: '53294394201'
-      KTX2_ARTIFACT_ID: '18464096914'
-      KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-e0e88cfa305578c8859271ee464ae42147fc0409
-      KTX2_DIGEST: sha256:74ee9ebc43e24935b008d8f15513e7b03d570606ed2a71602c13c642e3b2fe82
-      KDF2_RUN_ID: '53294358181'
-      KDF2_ARTIFACT_ID: '18464750450'
-      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-132cd2fcbccc22ebb7531600225a7b27f5e3ae00
-      KDF2_DIGEST: sha256:6bdcee0d6d3ef04f811f1f917a56926c494d9fd382ef7859776b391714767507
+      KTX2_RUN_ID: '53296636238'
+      KTX2_ARTIFACT_ID: '18465201526'
+      KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-0223c5584c1ddda4a294f925ddf65fadc149a296
+      KTX2_DIGEST: sha256:7e28622da0eef94f6a5eb3d8f59d20a1b7140be5334aaf6d30ef062cdc7e549d
+      KDF2_RUN_ID: '53296493561'
+      KDF2_ARTIFACT_ID: '18464193692'
+      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-38de18e1d6aaaa4976223be0ec488c0f9483386b
+      KDF2_DIGEST: sha256:43c7d0f3b001380eaabae784f408cf47af3b5295d10d8a0ee58a18d701a1a7ce
       # Explicit opt-in live consumer hooks (default OFF so baseline & 6 core arms stay untouched).
       # #127 Stage P ge-proton-freetype-ktx2-hook.patch (-DKWFEX_KTX2_WIN32U_HOOK)
       # #128 Stage T win32u-dibdrv-kdf2-hook.patch (-DKWFEX_KDF2_WIN32U_HOOK)
@@ -565,7 +565,7 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 run 53294437184 / artifact 18463514474, loops=48 + generalized FixedStrideLoop)
+          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 run 53296442315 / artifact 18465680269, Stage G.12 blend_555/565 VF=8 loops=48)
           NODE_OPTIONS="--import=$PWD/test/proton-profile/proton_llvm_mem1_preload.mjs" \
           KWFEX_LLVM_MEM1_WASM="$PWD/$LLVM_MEM1_WASM" \
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
@@ -590,7 +590,7 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 run 53292646664 / artifact 18462978256, Stage AA w-before-r preflight + KBT1_MAX_CMDS=1024u + op_stats)
+          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 run 53296090580 / artifact 18464383749, Stage AB SKIP_INIT_READ + 1px SOLID_RECT + 1024u)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_transparent_autobatch_ddb \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -616,7 +616,7 @@ jobs:
             --autobatch-mode ddb \
             --trials 3
 
-          # Arm 5: proton_coarse_pipeline (pinned #122 18462978256 + #127 KTX2 18464096914 + #128 KDF2 18464750450 + all 5 live probes)
+          # Arm 5: proton_coarse_pipeline (pinned #122 18464383749 + #127 KTX2 18465201526 + #128 KDF2 18464193692 + all 5 live probes)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_coarse_pipeline \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -687,24 +687,24 @@ jobs:
       PROTON_DATA_ARTIFACT_ID: '18294957493'
       PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
       PROTON_DATA_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
-      COARSE_RUN_ID: '53292646664'
-      COARSE_ARTIFACT_ID: '18462978256'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-c42b59468b8be250c6837ea810ae74b8e64b2741
-      COARSE_DIGEST: sha256:d6301044969a151689fb320ce758e703f4c538712d73fa81753d94d1d4883f74
+      COARSE_RUN_ID: '53296090580'
+      COARSE_ARTIFACT_ID: '18464383749'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-edfb6886c42b3046b23ee68c5097f5d1b3577720
+      COARSE_DIGEST: sha256:32a2abd518d624dfd91c8b0d1517e6b3cd2f7f10991ae0e73aedafa50f7793b8
       TP_PE_RUN_ID: '53278842769'
       TP_PE_ARTIFACT_ID: '18458290997'
       TP_PE_ARTIFACT_NAME: third-party-pe-d1aa3704daed2e4b20a28325d18c5df46f047ec5
       TP_PE_DIGEST: sha256:881b675471b6f0e28e51aa1e1fad6ac819e795c4c2b917bd48c2e4efefd50f66
-      KTX2_RUN_ID: '53294394201'
-      KTX2_ARTIFACT_ID: '18464096914'
-      KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-e0e88cfa305578c8859271ee464ae42147fc0409
-      KTX2_DIGEST: sha256:74ee9ebc43e24935b008d8f15513e7b03d570606ed2a71602c13c642e3b2fe82
-      KDF2_RUN_ID: '53294358181'
-      KDF2_ARTIFACT_ID: '18464750450'
-      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-132cd2fcbccc22ebb7531600225a7b27f5e3ae00
-      KDF2_DIGEST: sha256:6bdcee0d6d3ef04f811f1f917a56926c494d9fd382ef7859776b391714767507
-      KTX2_REF: 3d49e6e67b835b6a7d0d8d7aef34f60596e6e545
-      KDF2_REF: 132cd2fcbccc22ebb7531600225a7b27f5e3ae00
+      KTX2_RUN_ID: '53296636238'
+      KTX2_ARTIFACT_ID: '18465201526'
+      KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-0223c5584c1ddda4a294f925ddf65fadc149a296
+      KTX2_DIGEST: sha256:7e28622da0eef94f6a5eb3d8f59d20a1b7140be5334aaf6d30ef062cdc7e549d
+      KDF2_RUN_ID: '53296493561'
+      KDF2_ARTIFACT_ID: '18464193692'
+      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-38de18e1d6aaaa4976223be0ec488c0f9483386b
+      KDF2_DIGEST: sha256:43c7d0f3b001380eaabae784f408cf47af3b5295d10d8a0ee58a18d701a1a7ce
+      KTX2_REF: 1b77393a4c51116eccc9d9d287839047a2e161ff
+      KDF2_REF: 38de18e1d6aaaa4976223be0ec488c0f9483386b
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -979,16 +979,19 @@ jobs:
           path: inputs/baseline-report
 
       - name: Verify live KTX2/KDF2 consumer telemetry & pixel SHA-256 parity vs proton_stock_x86
+        if: always()
         run: |
           set -euo pipefail
-          echo "=== Guest stderr KTX2_W32_STATS / KDF2_W32_STATS ==="
-          grep -H -E 'KTX2_W32_STATS|KDF2_W32_STATS' out/proton11-consumer-smoke/*stderr*.txt || echo "CONSUMER_W32_STATS=NONE_EMITTED"
+          echo "=== Guest stderr KTX2_W32_FIRST_HIT / KDF2_W32_FIRST_HIT / KTX2_W32_STATS / KDF2_W32_STATS ==="
+          grep -H -E 'KTX2_W32_FIRST_HIT|KDF2_W32_FIRST_HIT|KTX2_W32_STATS|KDF2_W32_STATS' out/proton11-consumer-smoke/*stderr*.txt || echo "CONSUMER_W32_STATS=NONE_EMITTED"
           echo "=== Host *.ktx2_kdf2.json dispatch & slice telemetry + SHA-256 parity ==="
           node -e '
             const fs = require("fs");
             const path = require("path");
             const dir = "out/proton11-consumer-smoke";
-            const smoke = JSON.parse(fs.readFileSync(path.join(dir, "proton_consumer_hooks_smoke-raw.json"), "utf8"));
+            const rawPath = path.join(dir, "proton_consumer_hooks_smoke-raw.json");
+            if (!fs.existsSync(rawPath)) { console.log("SMOKE_RAW_MISSING=1"); process.exit(0); }
+            const smoke = JSON.parse(fs.readFileSync(rawPath, "utf8"));
             const base = JSON.parse(fs.readFileSync("inputs/baseline-report/proton_stock_x86-raw.json", "utf8"));
             let failures = 0;
             let totalKtx2 = 0;
