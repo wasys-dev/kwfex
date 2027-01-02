@@ -1573,6 +1573,160 @@ try {
   assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
   console.log(`KDF2_MULTIRECT_CLIP4_PASS rects=4 ops=5 gutters_untouched=1 warm_slices=${c4Warm.readSlices}r/${c4Warm.writeSlices}w dtlb_hits=${c4Hits} dtlb_misses=${c4Misses} aux_unmapped_rc=${auxUnmapRc} dst_cow_ro=-5 dst_code_flag=-6 bad_rgn_rc=${badRgnRc} bytes_mutated=0 oracle_exact=1 mode=v8_mock_tlb_only`);
 
+  // 17g. Stage AT (#9039): 5-way & 6-way 64 MiB-aliased victim-cache isolation,
+  //      selective invalidate_range, and CODE_FLAG (-6) epoch_bump parity.
+  {
+    const A = Array.from({ length: 6 }, (_, i) => 0x7fffe0000000n + BigInt(i) * 0x04000000n);
+    const aBufs = A.map((_, i) => {
+      const b = new Uint8Array(4096);
+      for (let j = 0; j < 4096; j++) b[j] = (j * 13 + i * 53 + 7) & 0xff;
+      return b;
+    });
+    const aShas = aBufs.map((b) => sha256(b));
+    const aOffs = A.map((va, i) => {
+      host.mapFragmented(va, 4096);
+      host.writeBytes(va, aBufs[i]);
+      const o = host.getPageOff(va);
+      assert.ok(o !== undefined, `17g alias ${i} mapped`);
+      return o;
+    });
+    const ASID_AT = 17n;
+    assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, ASID_AT) | 0, 0);
+    assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_AT) | 0, 0);
+    ex.kwfex_mem1_cache_reset();
+    // 5-way: populate A[0..4] (all collide on slot 0)
+    for (let i = 0; i < 5; i++) {
+      setSlot0(A[i], aOffs[i], "OK");
+      assert.equal(readAlias(A[i]), aOffs[i], `17g 5-way cold ${i}`);
+    }
+    host.resetCounts();
+    ex.kwfex_mem1_dtlb_stats_reset();
+    for (let i = 0; i < 5; i++) {
+      assert.equal(readAlias(A[i]), aOffs[i], `17g 5-way warm ${i}`);
+    }
+    const w5 = host.getCounts();
+    const vHits5 = ex.kwfex_mem1_dtlb_victim_hits() >>> 0;
+    assert.equal(w5.readSlices, 0, `17g 5-way readSlices=${w5.readSlices}`);
+    assert.equal(w5.writeSlices, 0, `17g 5-way writeSlices=${w5.writeSlices}`);
+    assert.equal(ex.kwfex_mem1_dtlb_misses() >>> 0, 0, "17g 5-way expected 0 misses");
+    assert.ok(vHits5 > 0, "17g 5-way expected victim hits > 0");
+    // Selective invalidate_range(A[1]) keeps A[0], A[2], A[3], A[4] warm!
+    host.resetCounts();
+    ex.kwfex_mem1_dtlb_invalidate_range(A[1], 4096n);
+    for (const i of [0, 2, 3, 4]) {
+      assert.equal(readAlias(A[i]), aOffs[i], `17g post-inv A[${i}] mismatch`);
+    }
+    const wi = host.getCounts();
+    assert.equal(wi.readSlices, 0, `17g post-inv readSlices=${wi.readSlices}`);
+    assert.equal(wi.writeSlices, 0, `17g post-inv writeSlices=${wi.writeSlices}`);
+    // CODE_FLAG (-6) on A[2] bumps epoch and mutates 0 bytes across all 6 aliases!
+    host.setMode(A[2], 4096, { codeMarked: true });
+    setSlot0(A[2], aOffs[2], "CODE_FLAG");
+    ex.kwfex_mem1_dtlb_invalidate_range(A[2], 4096n);
+    const epAt0 = ex.kwfex_mem1_dtlb_get_epoch() >>> 0;
+    assert.equal(ex.kwfex_mem1_page_slice_write_span(A[2], 4096, outOffPtr) | 0, -6, "17g A[2] CODE_FLAG must return -6");
+    assert.notEqual(ex.kwfex_mem1_dtlb_get_epoch() >>> 0, epAt0, "17g CODE_FLAG must bump epoch");
+    host.setMode(A[2], 4096, {});
+    // 6-way: clean FIFO/LRU rotation with zero corruption or offset mismatch!
+    ex.kwfex_mem1_cache_reset();
+    for (let i = 0; i < 6; i++) {
+      setSlot0(A[i], aOffs[i], "OK");
+      assert.equal(readAlias(A[i]), aOffs[i], `17g 6-way cold ${i}`);
+    }
+    assert.equal(readAlias(A[5]), aOffs[5], "17g 6-way A[5] direct hit");
+    for (let i = 0; i < 6; i++) {
+      assert.equal(sha256(host.readBytes(A[i], 4096)), aShas[i], `17g alias ${i} mutated!`);
+    }
+    assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
+    console.log(`KDF2_DTLB_5WAY_6WAY_ALIAS_OK ways=5,6 warm_slices=0r/0w victim_hits=${vHits5} inv_isolated=1 code_flag_bump=1 mutated_bytes=0 mode=v8_mock_tlb_only`);
+  }
+
+  // 17h. Stage AT (#9039): split-page atomic fault safety across cmd_va, aux_va,
+  //      rect_scratch_va, and dst_va (P2 = UNMAPPED -1 / COW_RO -5 / CODE_FLAG -6;
+  //      mutated_p1_bytes=0!).
+  {
+    const mkBytes = (len, seed) => {
+      const b = new Uint8Array(len);
+      for (let i = 0; i < len; i++) b[i] = (i * 29 + seed) & 0xff;
+      return b;
+    };
+    // Helper: create 4 KiB P1 + unmapped P2 (for -1) and 8 KiB P1+P2 (for -5/-6)
+    const runSplitFaults = (tag, baseVa, isWriteDispatch, dispatchKind) => {
+      const uVa = baseVa;                 // P1 mapped, P2 unmapped -> -1
+      const mVa = baseVa + 0x00100000n;   // P1+P2 mapped -> -5 / -6
+      const uP1 = mkBytes(4096, 17);
+      const mP1 = mkBytes(4096, 31);
+      const mP2 = mkBytes(4096, 47);
+      host.mapFragmented(uVa, 4096);
+      host.writeBytes(uVa, uP1);
+      host.mapFragmented(mVa, 8192);
+      host.writeBytes(mVa, mP1);
+      host.writeBytes(mVa + 4096n, mP2);
+      const uP1Sha = sha256(uP1), mP1Sha = sha256(mP1);
+      const runCase = (va, mode, expectRc) => {
+        host.setMode(mVa + 4096n, 4096, mode);
+        host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+        assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_TP2) | 0, 0);
+        ex.kwfex_mem1_cache_reset();
+        let rc = 0;
+        if (dispatchKind === "cmd") {
+          const sp = va + 4096n - 16n;
+          const fn = expectRc === -1
+            ? ex.kwfex_mem1_page_slice_read_span
+            : ex.kwfex_mem1_page_slice_write_span;
+          const first = fn(sp, 64, outOffPtr) | 0;
+          assert.equal(first, 16, `17h cmd_va P1 span expected 16, got ${first}`);
+          rc = fn(sp + 16n, 48, outOffPtr) | 0;
+        } else if (dispatchKind === "aux") {
+          const sp = va + 4096n - 16n;
+          const rgn = leftClipRgn;
+          host.writeBytes(sp, rgn.subarray(0, 16));
+          if (va === mVa) host.writeBytes(va + 4096n, rgn.subarray(16));
+          const hdr = encodeHdr({ cmdCount: 1, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA });
+          const cmd = encodeCmd({ op: OP.SET_CLIP_RGN, aux0: 1, auxVa: sp, auxBytes: rgn.length });
+          const m1 = new Uint8Array(ex.memory.buffer);
+          m1.set(hdr, hdrPtr);
+          m1.set(cmd, cmdsPtr);
+          rc = ex.kwfex_comp_kdf2_dispatch() | 0;
+        } else if (dispatchKind === "scratch") {
+          const sp = va + 4096n - 8n;
+          const hdr = encodeHdr({ cmdCount: 1, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: sp });
+          const cmd = encodeCmd({ op: OP.PATBLT, l: 0, t: 0, r: 64, b: 32, rop: PATCOPY, brush: 0x00112233 });
+          const m1 = new Uint8Array(ex.memory.buffer);
+          m1.set(hdr, hdrPtr);
+          m1.set(cmd, cmdsPtr);
+          rc = ex.kwfex_comp_kdf2_dispatch() | 0;
+        } else {
+          // dst_va straddling 4 KiB boundary: row 0..15 in P1, row 16..31 in P2 (64*4 = 256 B/row)
+          const sp = va;
+          const hdr = encodeHdr({ cmdCount: 1, dstVa: sp, srcVa: SRC_VA, rectScratchVa: RECTS_VA });
+          const cmd = encodeCmd({ op: OP.PATBLT, l: 0, t: 0, r: 64, b: 32, rop: PATCOPY, brush: 0x00445566 });
+          const m1 = new Uint8Array(ex.memory.buffer);
+          m1.set(hdr, hdrPtr);
+          m1.set(cmd, cmdsPtr);
+          rc = ex.kwfex_comp_kdf2_dispatch() | 0;
+        }
+        assert.equal(rc, expectRc, `17h ${tag} expected ${expectRc}, got ${rc}`);
+        host.setMode(mVa + 4096n, 4096, {});
+        assert.equal(sha256(host.readBytes(uVa, 4096)), uP1Sha, `17h ${tag} uP1 mutated`);
+        assert.equal(sha256(host.readBytes(mVa, 4096)), mP1Sha, `17h ${tag} mP1 mutated`);
+      };
+      runCase(uVa, {}, -1);
+      if (isWriteDispatch) {
+        runCase(mVa, { cowRo: true }, -5);
+        runCase(mVa, { codeMarked: true }, -6);
+      }
+    };
+    const dstSnapPre = sha256(host.readBytes(DST_VA, LEN));
+    runSplitFaults("cmd_va", 0x555502000000n, true, "cmd");
+    runSplitFaults("aux_va", 0x555502200000n, false, "aux");
+    runSplitFaults("rect_scratch_va", 0x555502400000n, true, "scratch");
+    runSplitFaults("dst_va", 0x555502600000n, true, "dst");
+    assert.equal(sha256(host.readBytes(DST_VA, LEN)), dstSnapPre, "17h DST_VA mutated");
+    assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
+    console.log(`KDF2_SPLITPAGE_FAULT_OK regions=cmd,aux,scratch,dst faults=-1,-5,-6 cases=10 mutated_p1_bytes=0 mode=v8_mock_tlb_only`);
+  }
+
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",
     mode: "v8_mock_tlb_only",

@@ -88,27 +88,40 @@ static inline int32_t comp_guest_write_u32(uint64_t va, uint32_t v) {
 }
 static int32_t comp_guest_write_bytes(uint64_t va, const void *src, uint32_t len) {
   const uint8_t *p = (const uint8_t *)src;
+  if (len == 0u) return 0;
+  /* Atomic multi-page preflight: never mutate page 1 if page 2+ faults (-1/-5/-6).
+   * Single-page hits take the fast path directly with zero extra DTLB lookup. */
+  uint32_t pi = 0u;
+  while (pi < len) {
+    uint64_t poff = 0u;
+    int32_t pgot = kwfex_mem1_page_slice_write_span(
+        va + pi, (int32_t)(len - pi), (uint32_t)(uintptr_t)&poff);
+    if (pgot <= 0) return pgot < 0 ? pgot : KWFEX_DIB_ST_UNMAPPED;
+    uint32_t pn = (uint32_t)pgot < (len - pi) ? (uint32_t)pgot : (len - pi);
+    if ((pn & 3u) != 0u) return KWFEX_DIB_ST_EINVAL;
+    if (pi == 0u && pn == len) {
+      for (uint32_t j = 0u; j + 4u <= len; j += 4u) {
+        uint32_t w;
+        __builtin_memcpy(&w, p + j, 4u);
+        c_m1_store_u32(poff + j, w);
+      }
+      return 0;
+    }
+    pi += pn;
+  }
   uint32_t i = 0u;
   while (i < len) {
     uint32_t rem = len - i;
-    uint32_t chunk = rem >= 4u ? 4u : rem;
     uint64_t off = 0u;
     int32_t got = kwfex_mem1_page_slice_write_span(va + i, (int32_t)rem, (uint32_t)(uintptr_t)&off);
     if (got <= 0) return got < 0 ? got : KWFEX_DIB_ST_UNMAPPED;
     uint32_t n = (uint32_t)got < rem ? (uint32_t)got : rem;
-    uint32_t j = 0u;
-    while (j + 4u <= n) {
+    for (uint32_t j = 0u; j + 4u <= n; j += 4u) {
       uint32_t w;
       __builtin_memcpy(&w, p + i + j, 4u);
       c_m1_store_u32(off + j, w);
-      j += 4u;
     }
-    if (j < n) {
-      /* Tail < 4 bytes: read-modify-write via aligned 4B word is unsafe at page edge;
-       * require 4B-aligned lengths for KDF2 scratch/RECT transfers. */
-      (void)chunk;
-      return KWFEX_DIB_ST_EINVAL;
-    }
+    if ((n & 3u) != 0u) return KWFEX_DIB_ST_EINVAL;
     i += n;
   }
   return 0;
