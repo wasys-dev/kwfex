@@ -89,35 +89,43 @@ opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
   -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine<no-verify-fixpoint>,gvn,sccp,adce,dse,loop-mssa(licm))' \
   -S "$OUT/wine_kpf1/wine-primitives.ll" -o "$OUT/mem1/wine-simd-il2-backing.ll" \
   2>"$OUT/mem1/wine-simd-il2.log"
-grep -E 'remark:.*(blend_rects_8888|copy_rect_8888|solid_rects_8888|convert_to_8888)' "$OUT/mem1/wine-simd-il2.log" | head -n 120 | sed 's/^/G26_REMARK /' || true
 grep -E 'KWFEX_GUESTVA_AUTO_HOIST_SKIP.*(blend_rects_8888|copy_rect_8888|solid_rects_8888|convert_to_8888)' "$OUT/mem1/wine-simd-il2.log" | sed 's/^/G26_SKIP /' || true
 python3 - "$OUT/mem1/wine-simd-il2-backing.ll" <<'PY'
-import collections, re, sys
+import re, sys
 txt = open(sys.argv[1]).read()
-for fn in ("blend_rects_8888", "copy_rect_8888", "solid_rects_8888", "kwfex_wine_convert_to_8888"):
-    m = re.search(rf"^define\b[^\n]*@{re.escape(fn)}\([^\n]*\)\s*[^\n]*\{{(.*?)^\}}", txt, re.S | re.M)
-    if not m:
-        print(f"G26_IR fn={fn} MISSING")
-        continue
+m = re.search(r"^define\b[^\n]*@blend_rects_8888\([^\n]*\)\s*[^\n]*\{(.*?)^\}", txt, re.S | re.M)
+if m:
     body = m.group(1)
-    vblks = re.findall(r"(^vector\.body[^:]*:.*?)(?=^\S|\Z)", body, re.S | re.M)
-    print(f"G26_IR fn={fn} vec_blocks={len(vblks)} bytes={len(body)}")
-    for idx, vb in enumerate(vblks[:8]):
-        hdr = vb.splitlines()[0].strip()
-        cnt = collections.Counter()
-        for line in vb.splitlines()[1:]:
-            s = line.strip()
-            if not s or s.startswith(";"): continue
-            op = re.match(r"(?:%[\w.\"]+\s*=\s*)?([a-z]+)", s)
-            if op: cnt[op.group(1)] += 1
-        top = ",".join(f"{k}:{v}" for k, v in cnt.most_common(12))
-        v8i16 = len(re.findall(r"<8 x i16>", vb))
-        v16i16 = len(re.findall(r"<16 x i16>", vb))
-        v8i32 = len(re.findall(r"<8 x i32>", vb))
-        v4i32 = len(re.findall(r"<4 x i32>", vb))
-        v8i8 = len(re.findall(r"<8 x i8>", vb))
-        v16i8 = len(re.findall(r"<16 x i8>", vb))
-        print(f"G26_VB fn={fn} [{idx}] {hdr} lines={len(vb.splitlines())} v8i16={v8i16} v16i16={v16i16} v8i32={v8i32} v4i32={v4i32} v8i8={v8i8} v16i8={v16i8} ops={top}")
+    for idx, vb in enumerate(re.findall(r"(^vector\.body[^:]*:.*?)(?=^\S|\Z)", body, re.S | re.M)):
+        lines = vb.splitlines()
+        print(f"G26_BLEND_VB[{idx}] {lines[0].strip()} ({len(lines)} lines)")
+        if idx in (0, 1, 2):
+            for l in lines[:80]:
+                print(f"G26_B{idx} {l}")
+    # Count icmp/zext/trunc/select/phi patterns across blend_rects_8888 vector bodies
+    for pat in ("kwfex.div255", "kwfex.u16chain", "icmp", "zext", "trunc", "select", "alias.scope", "noalias"):
+        print(f"G26_BLEND_CNT {pat}={len(re.findall(pat, body))}")
+m2 = re.search(r"^define\b[^\n]*@kwfex_wine_convert_to_8888\([^\n]*\)\s*[^\n]*\{(.*?)^\}", txt, re.S | re.M)
+if m2:
+    b2 = m2.group(1)
+    for nm in ("fs.slice.fast.body", "for.body229.i", "vector.body2876", "vector.body2801", "vector.body2748"):
+        mm = re.search(rf"(^{re.escape(nm)}[^:]*:.*?)(?=^\S|\Z)", b2, re.S | re.M)
+        if mm:
+            ls = mm.group(1).splitlines()
+            print(f"G26_CONV {nm} ({len(ls)} lines)")
+            for l in ls[:55]:
+                print(f"G26_C_{nm} {l}")
+PY
+# Check per-function Wasm SIMD opcode breakdown in wine-kpf1-mem1-simd-il2.wasm vs hand
+python3 - "$OUT/mem1/wine-simd-il2-backing.ll" "$OUT/mem1/wine-simd-il2.log" <<'PY'
+import re, sys
+log = open(sys.argv[2]).read()
+print("G26_LOG_REMARKS", len(re.findall(r"remark:", log)))
+for l in log.splitlines():
+    if "blend_rects_8888" in l or "range_rejected" in l or "vector_width=" in l:
+        if "blend_rects_8888" in l or "convert_to_8888" in l:
+            if "KWFEX_NARROW_U16_CHAIN_REWRITE" not in l:
+                print("G26_LOG", l)
 PY
 KWFEX_GUESTVA_PROBE_PROFILE=up-fault-unwind \
   opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
