@@ -1865,7 +1865,7 @@ extern "C" int32_t ktx2_get_text_metrics_v1(uint64_t req_va) {
   if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
 
   if (req.magic != KTX2_TEXT_METRICS_MAGIC || req.version != KTX2_VERSION) return -KWFEX_CF_ST_BAD_ARG;
-  if (req.pixel_size == 0u || req.pixel_size > 128u) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.pixel_size == 0u || req.pixel_size > 4096u) return -KWFEX_CF_ST_BAD_ARG;
   if (req.text_units > KTX2_MAX_UTF16_UNITS) return -KWFEX_CF_ST_BAD_ARG;
   if (req.face_id >= KTX2_MAX_FACES) return -KWFEX_CF_ST_BAD_ARG;
 

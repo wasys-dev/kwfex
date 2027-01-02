@@ -123,7 +123,7 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +    {
 +        uint64_t kh = kwfex_ktx2_font_handle( font );
 +        ktx2_text_metrics_req_t ktm;
-+        if (kh && kwfex_ktx2_w32_text_metrics( kh, (uint32_t)font->ppem, NULL, 0, NULL, 0, &ktm ) == 0)
++        if (kh && (uint32_t)font->ppem > 0u && (uint32_t)font->ppem <= 4096u && kwfex_ktx2_w32_text_metrics( kh, (uint32_t)font->ppem, NULL, 0, NULL, 0, &ktm ) == 0)
 +            TRACE("ktx2 op=18 asc=%d desc=%d h=%d\n", ktm.out_ascent_px, ktm.out_descent_px, ktm.out_height_px);
 +    }
 +#endif

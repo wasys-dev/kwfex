@@ -3591,6 +3591,32 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   assert.equal(ex.ktx2_get_char_abc_widths_v1(VA_R28), 0);
   const b21 = benchAb(A21_ITERS, () => ex.ktx2_get_char_abc_widths_v1(VA_R28));
 
+  // Verify op=18 accepts scalable em-square ppem=2048 (Wine get_outline_text_metrics root-cause fix)
+  // while rejecting 0 and >4096 with -8 (-KWFEX_CF_ST_BAD_ARG).
+  const writeMetricsPx = (px) => {
+    const buf = new ArrayBuffer(96);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_TEXT_METRICS_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, px, true);
+    dv.setUint32(12, 0, true);
+    dv.setBigUint64(16, fh28, true);
+    host.writeGuest(VA_R28, new Uint8Array(buf));
+  };
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen28, 8n);
+  writeMetricsPx(2048);
+  host.resetStats();
+  assert.equal(ex.ktx2_get_text_metrics_v1(VA_R28), 0, "op=18 ppem=2048 must succeed");
+  const emOut = new DataView(host.readGuest(VA_R28 + 48n, 48).buffer);
+  assert.ok(emOut.getInt32(0, true) > 0 && emOut.getInt32(8, true) > 0, "op=18 ppem=2048 metrics must be >0");
+  assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0,
+               "op=18 ppem=2048 warm DTLB must incur 0 slices/pf");
+  writeMetricsPx(0);
+  assert.equal(ex.ktx2_get_text_metrics_v1(VA_R28), -8, "op=18 ppem=0 must return -8");
+  writeMetricsPx(4097);
+  assert.equal(ex.ktx2_get_text_metrics_v1(VA_R28), -8, "op=18 ppem=4097 must return -8");
+  console.log(`KTX2_OP18_EM_PPEM_OK ppem=2048 asc_px=${emOut.getInt32(0, true)} h_px=${emOut.getInt32(8, true)} reject_0=-8 reject_4097=-8 warm_slices=0r/0w mode=v8_mock_tlb_only`);
+
   assert.equal(ex.ktx2_done_face(fh28), 0);
   const livePostDone = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
   assert.equal(livePostDone, livePre28, `hb_buf/shape_plan not freed on DONE_FACE: ${livePostDone} vs ${livePre28}`);
