@@ -188,6 +188,7 @@ struct kwfex_ab_queue_state {
     uint32_t dst_h;
     uint32_t dst_stride;
     uint64_t dst_bytes;
+    uint8_t  has_dst_read;
     struct kbt1_cmd_v1 cmds[KWFEX_AUTOBATCH_CAP];
 };
 
@@ -280,7 +281,7 @@ static int ab_flush_internal(int is_barrier) {
     breq.dst_width = g_ab.dst_w;
     breq.dst_height = g_ab.dst_h;
     breq.dst_stride = g_ab.dst_stride;
-    breq.flags = 0u;
+    breq.flags = (g_ab.has_dst_read == 0u) ? KBT1_FLAG_SKIP_INIT_READ : 0u;
     breq.clip_x0 = 0;
     breq.clip_y0 = 0;
     breq.clip_x1 = (int32_t)g_ab.dst_w;
@@ -289,6 +290,7 @@ static int ab_flush_internal(int is_barrier) {
     g_ab.count = 0u;
     g_ab.dst_dib_va = 0ULL;
     g_ab.dst_bytes = 0ULL;
+    g_ab.has_dst_read = 0u;
 
     if (is_barrier) {
         __atomic_add_fetch(&g_ab_barrier_flushes, 1u, __ATOMIC_RELAXED);
@@ -591,6 +593,9 @@ int kwfex_wine_autobatch_enqueue_v1(const void *req_ptr, int32_t *status_out) {
         g_ab.dst_stride = (uint32_t)dst->stride;
         g_ab.dst_bytes = dst_bytes;
     }
+    if (is_self_scroll || req->op == KWFEX_DIB_OP_BLEND_RECTS) {
+        g_ab.has_dst_read = 1u;
+    }
     memcpy(&g_ab.cmds[g_ab.count], staged, (size_t)staged_n * sizeof(struct kbt1_cmd_v1));
     g_ab.count += staged_n;
     g_ab_queued_cmds_tls += (uint64_t)staged_n;
@@ -667,6 +672,7 @@ int kwfex_wine_autobatch_transparent_blt_v1(
     struct kbt1_cmd_v1 *c = &g_ab.cmds[g_ab.count++];
     memset(c, 0, sizeof(*c));
     c->op = KBT1_CMD_TRANSPARENT_BLT;
+    g_ab.has_dst_read = 1u;
     c->dst_x = dst_x;
     c->dst_y = dst_y;
     c->width = (uint32_t)w;
@@ -753,6 +759,7 @@ int kwfex_wine_autobatch_stretch_blt_v1(
     struct kbt1_cmd_v1 *c = &g_ab.cmds[g_ab.count++];
     memset(c, 0, sizeof(*c));
     c->op = KBT1_CMD_STRETCH_RECT;
+    g_ab.has_dst_read = 1u;
     c->flags = KBT1_STRETCH_WINE_EXACT;
     c->dst_x = dst_x;
     c->dst_y = dst_y;
@@ -853,6 +860,7 @@ int kwfex_wine_autobatch_glyph_lcd_v1(
     }
     struct kbt1_cmd_v1 *c = &g_ab.cmds[g_ab.count++];
     c->op = KBT1_CMD_GLYPH_SUBPIXEL_LCD;
+    g_ab.has_dst_read = 1u;
     c->flags = KBT1_GLYPH_ZERO_DST_ALPHA; /* Wine 11.0 draw_subpixel_glyph_8888 clears byte 3 (0x00RRGGBB) */
     c->dst_x = dst_x;
     c->dst_y = dst_y;
@@ -977,6 +985,7 @@ int kwfex_wine_autobatch_glyph_aa16_v1(
     }
     struct kbt1_cmd_v1 *c = &g_ab.cmds[g_ab.count++];
     c->op = KBT1_CMD_GLYPH_ALPHA8;
+    g_ab.has_dst_read = 1u;
     c->flags = reuse_ranges ? (KBT1_GLYPH_WINE_AA16 | KBT1_GLYPH_REUSE_LAST_RANGES) : KBT1_GLYPH_WINE_AA16;
     c->dst_x = dst_x;
     c->dst_y = dst_y;
