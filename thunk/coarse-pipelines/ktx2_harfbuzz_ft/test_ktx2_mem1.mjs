@@ -3662,6 +3662,144 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   console.log(`KTX2_OP16_OP21_DTLB_BENCH_OK op16_iters=${M16_ITERS} op16_host_ms=${b16.hs[2].toFixed(3)}[${b16.hs[0].toFixed(3)}..${b16.hs[4].toFixed(3)}] op16_dtlb_ms=${b16.ds[2].toFixed(3)}[${b16.ds[0].toFixed(3)}..${b16.ds[4].toFixed(3)}] op16_spd=${b16.spd}x op16_verdict=${b16.verdict} op21_iters=${A21_ITERS} op21_host_ms=${b21.hs[2].toFixed(3)}[${b21.hs[0].toFixed(3)}..${b21.hs[4].toFixed(3)}] op21_dtlb_ms=${b21.ds[2].toFixed(3)}[${b21.ds[0].toFixed(3)}..${b21.ds[4].toFixed(3)}] op21_spd=${b21.spd}x op21_verdict=${b21.verdict} min_ms_ok=${b16.ge3 && b21.ge3 ? 1 : 0} mode=v8_mock_tlb_only`);
 }
 
+/* 29. Multi-face 16-font LRU pressure (GGO BITMAP/GRAY2/GRAY4/GRAY8) + sticky gen_mode=0 fault matrix */
+{
+  const VA_F29 = 0x12800000n; /* non-aliasing mod-64 MiB RO font copy */
+  const VA_R29 = VA_REQ;
+  const VA_B29 = VA_REQ_Y;
+  const VA_T29 = 0x10807000n; /* RO text page */
+  const VA_UNMAP29 = 0x55000000n;
+  const KTX2_GGO_WINE_EXACT = 0x0100;
+  const readH29 = () => new DataView(host.readGuest(VA_R29, 8).buffer).getBigUint64(0, true);
+  const memLen29 = BigInt(host.guestMem.buffer.byteLength);
+
+  const writeGgo29 = (fh, fmt, dstVa, cap = 4096) => {
+    const buf = new ArrayBuffer(112);
+    const dv = new DataView(buf);
+    dv.setUint32(0, 0x39314f47, true);
+    dv.setUint32(4, 1, true);
+    dv.setUint32(8, 24, true);
+    dv.setUint32(12, 65, true); /* 'A' */
+    dv.setBigUint64(16, fh, true);
+    dv.setBigUint64(24, dstVa, true);
+    dv.setUint32(32, cap, true);
+    dv.setUint32(36, fmt | KTX2_GGO_WINE_EXACT, true);
+    host.writeGuest(VA_R29, new Uint8Array(buf));
+  };
+  const writeMetrics29 = (fh, dstVa) => {
+    const buf = new ArrayBuffer(96);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_TEXT_METRICS_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, 20, true);
+    dv.setUint32(12, 4, true);
+    dv.setBigUint64(16, fh, true);
+    dv.setBigUint64(24, VA_T29, true);
+    dv.setBigUint64(32, dstVa, true);
+    dv.setUint32(40, 4, true);
+    host.writeGuest(VA_R29, new Uint8Array(buf));
+  };
+  const writeAbc29 = (fh, dstVa) => {
+    const buf = new ArrayBuffer(80);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_ABC_WIDTHS_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, 20, true);
+    dv.setUint32(12, 65, true);
+    dv.setUint32(16, 4, true);
+    dv.setUint32(20, 0, true);
+    dv.setBigUint64(24, fh, true);
+    dv.setBigUint64(32, dstVa, true);
+    dv.setBigUint64(40, 0n, true);
+    dv.setUint32(48, 0, true);
+    host.writeGuest(VA_R29, new Uint8Array(buf));
+  };
+
+  // (a) 16-face LRU pressure x 4 cycles (64 loads, 256 interleaved BITMAP/GRAY2/GRAY4/GRAY8 renders)
+  dtlbPopulateFromPageTable();
+  ex.kwfex_mem1_bind_gen_v2(0n, 0, 9n);
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen29, 9n);
+  const fmts29 = [1, 4, 5, 6]; /* BITMAP, GRAY2, GRAY4, GRAY8 */
+  const refSha = new Map();
+  let mfSlices = 0, mfPf = 0;
+  const livePre29 = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
+  let memWarm29 = 0;
+  for (let cyc = 0; cyc < 4; cyc++) {
+    const faces = [];
+    host.resetStats();
+    for (let f = 0; f < 16; f++) {
+      assert.equal(ex.ktx2_load_font_mem(VA_F29, fontBytes.length, VA_R29), 0);
+      faces.push(readH29());
+    }
+    for (let round = 0; round < 4; round++) {
+      for (let f = 0; f < 16; f++) {
+        const fmt = fmts29[(f + round) & 3];
+        writeGgo29(faces[f], fmt, VA_B29);
+        assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_R29), 0);
+        const bytes = new DataView(host.readGuest(VA_R29 + 104n, 4).buffer).getUint32(0, true);
+        const h = sha256(host.readGuest(VA_B29, bytes));
+        if (!refSha.has(fmt)) refSha.set(fmt, h);
+        else assert.equal(h, refSha.get(fmt), `16face GGO fmt=${fmt} cyc=${cyc} f=${f} parity mismatch`);
+      }
+    }
+    mfSlices += host.stats.sliceRead + host.stats.sliceWrite;
+    mfPf += host.stats.preflightRead + host.stats.preflightWrite;
+    for (const fh of faces) assert.equal(ex.ktx2_done_face(fh), 0);
+    if (cyc === 0) memWarm29 = ex.memory.buffer.byteLength;
+  }
+  const livePost29 = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
+  const mfGrowth = ex.memory.buffer.byteLength - memWarm29;
+  assert.equal(mfSlices, 0, `16face interleaved GGO expected 0 slices, got ${mfSlices}`);
+  assert.equal(mfPf, 0, `16face interleaved GGO expected 0 preflights, got ${mfPf}`);
+  assert.equal(livePost29, livePre29, `16face GGO leaked allocs: ${livePost29} vs ${livePre29}`);
+  assert.equal(mfGrowth, 0, `16face GGO grew memory by ${mfGrowth} B`);
+  console.log(`KTX2_MULTIFACE_16_GGO_ALL_FMTS_OK faces=16 cycles=4 renders=256 fmts=BITMAP,GRAY2,GRAY4,GRAY8 warm_slices=${mfSlices}r/0w warm_pf=${mfPf}r/0w steady_growth_b=${mfGrowth} leak_delta=${livePost29 - livePre29} parity=EXACT mode=v8_mock_tlb_only`);
+
+  // (b) Sticky gen_mode=0 fail-closed fault matrix (-1/-5/-6) across op=18, op=19, op=21
+  assert.equal(ex.ktx2_load_font_mem(VA_F29, fontBytes.length, VA_R29), 0);
+  const fhF = readH29();
+  const sentinel29 = new Uint8Array(4096).fill(0x55);
+  host.writeGuest(VA_T29, new Uint8Array([65, 0, 66, 0, 67, 0, 68, 0]));
+  const faultOps = [
+    ["op18", (dst) => { writeMetrics29(fhF, dst); return ex.ktx2_get_text_metrics_v1(VA_R29); }],
+    ["op19", (dst) => { writeGgo29(fhF, 6, dst); return ex.ktx2_get_glyph_outline_metrics_v1(VA_R29); }],
+    ["op21", (dst) => { writeAbc29(fhF, dst); return ex.ktx2_get_char_abc_widths_v1(VA_R29); }],
+  ];
+  const faultCases = [
+    ["unmap", -1, () => VA_UNMAP29, () => {}],
+    ["cow_ro", -5, () => { host.setPageFlags(VA_B29, 4096, 1); dtlbPopulateFromPageTable(); return VA_B29; }, () => { host.setPageFlags(VA_B29, 4096, 0); dtlbPopulateFromPageTable(); }],
+    ["code_flag", -6, () => { host.setPageFlags(VA_B29, 4096, 2); dtlbPopulateFromPageTable(); return VA_B29; }, () => { host.setPageFlags(VA_B29, 4096, 0); dtlbPopulateFromPageTable(); }],
+  ];
+  let checks29 = 0;
+  for (const [opName, runOp] of faultOps) {
+    for (const [fName, expRc, setup, teardown] of faultCases) {
+      host.writeGuest(VA_B29, sentinel29);
+      dtlbPopulateFromPageTable();
+      ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen29, 9n);
+      assert.equal(ex.kwfex_mem1_dtlb_is_bound(), 1);
+      const dst = setup();
+      const rc = runOp(dst);
+      assert.equal(rc, expRc, `${opName} ${fName}: expected ${expRc}, got ${rc}`);
+      const after = host.readGuest(VA_B29, 4096);
+      for (let i = 0; i < 4096; i++) assert.equal(after[i], 0x55, `${opName} ${fName} mutated byte ${i}`);
+      // Fail-closed unbind -> clean restore -> rebind -> warm 0r/0w success
+      ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 9n);
+      assert.equal(ex.kwfex_mem1_dtlb_is_bound(), 0);
+      teardown();
+      ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen29, 9n);
+      assert.equal(ex.kwfex_mem1_dtlb_is_bound(), 1);
+      host.resetStats();
+      assert.equal(runOp(VA_B29), 0, `${opName} recovery after ${fName} failed`);
+      assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0,
+                   `${opName} recovery after ${fName} expected 0 warm slices/pf`);
+      checks29++;
+    }
+  }
+  assert.equal(ex.ktx2_done_face(fhF), 0);
+  ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 9n);
+  console.log(`KTX2_STICKY_GEN0_FAULT_MATRIX_OK ops=op18,op19,op21 faults=-1,-5,-6 cases=${checks29} mutated_bytes=0 unbind_rebind_warm=0r/0w mode=v8_mock_tlb_only`);
+}
+
 const report = {
   pipeline: "KTX2_HARFBUZZ_FREETYPE_MEM1",
   environment: "v8_mock_tlb_only",
