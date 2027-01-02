@@ -58,6 +58,36 @@ for (const key of Object.keys(base.workloads)) {
   const ok = bs === ss;
   if (!ok) {
     mismatches++;
+    const readPix = (dir, arm) => {
+      const p = join(dir, `${arm}-${key}-t0-stderr.txt`);
+      if (!existsSync(p)) return null;
+      const line = readFileSync(p, "utf8").split(/\r?\n/).find((l) => l.startsWith("TP_FB_PIXELS "));
+      if (!line) return null;
+      const m = line.match(/^TP_FB_PIXELS w=(\d+) h=(\d+) ([0-9a-f]+)$/);
+      return m ? { w: Number(m[1]), h: Number(m[2]), hex: m[3] } : null;
+    };
+    const bp = readPix(baseDir, baseArm);
+    const sp = readPix(smokeDir, smokeArm);
+    if (bp && sp && bp.hex.length === sp.hex.length) {
+      const dp = [];
+      let minX = Infinity, maxX = -1, minY = Infinity, maxY = -1;
+      for (let i = 0; i < bp.hex.length / 8; i++) {
+        const a = bp.hex.slice(i * 8, i * 8 + 8);
+        const c = sp.hex.slice(i * 8, i * 8 + 8);
+        if (a !== c) {
+          const x = i % bp.w, y = Math.floor(i / bp.w);
+          dp.push({ x, y, a, c });
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+      diffNotes.push(
+        `- \`${key}\` pixel diff: diff_pixels=${dp.length}/${bp.hex.length / 8}` +
+          (dp.length ? ` diff_bbox=[x ${minX}..${maxX}, y ${minY}..${maxY}]; first 12 (x,y,stock,smoke): ${dp.slice(0, 12).map((d) => `(${d.x},${d.y},0x${d.a.slice(2)},0x${d.c.slice(2)})`).join(" ")}` : ""),
+      );
+    }
     const bt = b.fb_tiles16;
     const st = s.fb_tiles16;
     if (typeof bt === "string" && typeof st === "string" && bt.length === st.length && bt.length % 8 === 0) {

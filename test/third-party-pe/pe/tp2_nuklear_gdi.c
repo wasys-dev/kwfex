@@ -210,6 +210,13 @@ int main(int argc, char **argv) {
         }
         fprintf(stderr, "\n");
         fflush(stderr);
+        if (getenv("TP_FB_TILES")[0] == '2') {
+            /* Opt-in (TP_FB_TILES=2): full 24-bit RGB dump (8 hex chars/pixel, row-major) for exact diffing in CI. */
+            fprintf(stderr, "TP_FB_PIXELS w=%d h=%d ", FB_W, FB_H);
+            for (size_t i = 0; i < (size_t)FB_W * FB_H; ++i) fprintf(stderr, "%08x", (unsigned)readback[i]);
+            fprintf(stderr, "\n");
+            fflush(stderr);
+        }
     }
 
     qsort(frame_ms, (size_t)num_frames, sizeof(double), cmp_double);

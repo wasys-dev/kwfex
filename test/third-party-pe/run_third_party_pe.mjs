@@ -192,7 +192,7 @@ try {
   if (kbt1Wasm) {
     envHeader.push(`export KWFEX_COARSE_PIPELINE_KIND=${[ktx2Wasm && "ktx2", kdf2Wasm && "kdf2", "kbt1"].filter(Boolean).join("+")}`);
   }
-  if (fbTiles) envHeader.push("export TP_FB_TILES=1");
+  if (fbTiles) envHeader.push("export TP_FB_TILES=2");
   if (enableKtx2Kdf2Env) {
     envHeader.push(
       ...(enableKtx2Env ? ["export KWFEX_KTX2_WIN32U=1", "export KWFEX_KTX2_LOG_STATS=1"] : []),
