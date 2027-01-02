@@ -711,7 +711,66 @@ static int32_t blend_glyph_into_mem1(
       int32_t rc = g_read_all(rva, g_row_buf, span_bytes);
       if (rc != 0) return rc;
       uint32_t *dw = reinterpret_cast<uint32_t *>(g_row_buf);
-      for (int32_t dx = x_lo; dx < x_hi; ++dx) {
+      uint32_t row_hit = 0u;
+      int32_t dx = x_lo;
+#ifdef __wasm_simd128__
+      if (is_lcd) {
+        for (; dx + 4 <= x_hi; dx += 4) {
+          const uint8_t *sp = srow + static_cast<uint32_t>(dx - gx0) * 3u;
+          const uint32_t ar0 = full_fga ? sp[0]  : ((static_cast<uint32_t>(sp[0])  * fg_a + 127u) / 255u);
+          const uint32_t ag0 = full_fga ? sp[1]  : ((static_cast<uint32_t>(sp[1])  * fg_a + 127u) / 255u);
+          const uint32_t ab0 = full_fga ? sp[2]  : ((static_cast<uint32_t>(sp[2])  * fg_a + 127u) / 255u);
+          const uint32_t ar1 = full_fga ? sp[3]  : ((static_cast<uint32_t>(sp[3])  * fg_a + 127u) / 255u);
+          const uint32_t ag1 = full_fga ? sp[4]  : ((static_cast<uint32_t>(sp[4])  * fg_a + 127u) / 255u);
+          const uint32_t ab1 = full_fga ? sp[5]  : ((static_cast<uint32_t>(sp[5])  * fg_a + 127u) / 255u);
+          const uint32_t ar2 = full_fga ? sp[6]  : ((static_cast<uint32_t>(sp[6])  * fg_a + 127u) / 255u);
+          const uint32_t ag2 = full_fga ? sp[7]  : ((static_cast<uint32_t>(sp[7])  * fg_a + 127u) / 255u);
+          const uint32_t ab2 = full_fga ? sp[8]  : ((static_cast<uint32_t>(sp[8])  * fg_a + 127u) / 255u);
+          const uint32_t ar3 = full_fga ? sp[9]  : ((static_cast<uint32_t>(sp[9])  * fg_a + 127u) / 255u);
+          const uint32_t ag3 = full_fga ? sp[10] : ((static_cast<uint32_t>(sp[10]) * fg_a + 127u) / 255u);
+          const uint32_t ab3 = full_fga ? sp[11] : ((static_cast<uint32_t>(sp[11]) * fg_a + 127u) / 255u);
+          const uint32_t am0 = ar0 > ag0 ? (ar0 > ab0 ? ar0 : ab0) : (ag0 > ab0 ? ag0 : ab0);
+          const uint32_t am1 = ar1 > ag1 ? (ar1 > ab1 ? ar1 : ab1) : (ag1 > ab1 ? ag1 : ab1);
+          const uint32_t am2 = ar2 > ag2 ? (ar2 > ab2 ? ar2 : ab2) : (ag2 > ab2 ? ag2 : ab2);
+          const uint32_t am3 = ar3 > ag3 ? (ar3 > ab3 ? ar3 : ab3) : (ag3 > ab3 ? ag3 : ab3);
+          if ((am0 | am1 | am2 | am3) == 0u) continue;
+          row_hit += (am0 != 0u) + (am1 != 0u) + (am2 != 0u) + (am3 != 0u);
+          const uint32_t di = static_cast<uint32_t>(dx - x_lo);
+          const v128_t dv = wasm_v128_load(g_row_buf + di * 4u);
+          const v128_t ch_lo = (dst_fmt == KTX1_FMT_BGRA)
+              ? wasm_i16x8_make(ab0, ag0, ar0, 0, ab1, ag1, ar1, 0)
+              : wasm_i16x8_make(ar0, ag0, ab0, 0, ar1, ag1, ab1, 0);
+          const v128_t ch_hi = (dst_fmt == KTX1_FMT_BGRA)
+              ? wasm_i16x8_make(ab2, ag2, ar2, 0, ab3, ag3, ar3, 0)
+              : wasm_i16x8_make(ar2, ag2, ab2, 0, ar3, ag3, ab3, 0);
+          const v128_t da_lo = wasm_i16x8_make(0, 0, 0, am0, 0, 0, 0, am1);
+          const v128_t da_hi = wasm_i16x8_make(0, 0, 0, am2, 0, 0, 0, am3);
+          const v128_t lo = ktx1_blend_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), fg16, ch_lo, da_lo, v255, a_mask);
+          const v128_t hi = ktx1_blend_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), fg16, ch_hi, da_hi, v255, a_mask);
+          wasm_v128_store(g_row_buf + di * 4u, wasm_u8x16_narrow_i16x8(lo, hi));
+        }
+      } else {
+        for (; dx + 4 <= x_hi; dx += 4) {
+          const uint8_t *sp = srow + static_cast<uint32_t>(dx - gx0);
+          if ((static_cast<uint32_t>(sp[0]) | sp[1] | sp[2] | sp[3]) == 0u) continue;
+          const uint32_t ea0 = full_fga ? sp[0] : ((static_cast<uint32_t>(sp[0]) * fg_a + 127u) / 255u);
+          const uint32_t ea1 = full_fga ? sp[1] : ((static_cast<uint32_t>(sp[1]) * fg_a + 127u) / 255u);
+          const uint32_t ea2 = full_fga ? sp[2] : ((static_cast<uint32_t>(sp[2]) * fg_a + 127u) / 255u);
+          const uint32_t ea3 = full_fga ? sp[3] : ((static_cast<uint32_t>(sp[3]) * fg_a + 127u) / 255u);
+          if ((ea0 | ea1 | ea2 | ea3) == 0u) continue;
+          row_hit += (ea0 != 0u) + (ea1 != 0u) + (ea2 != 0u) + (ea3 != 0u);
+          const uint32_t di = static_cast<uint32_t>(dx - x_lo);
+          const v128_t dv = wasm_v128_load(g_row_buf + di * 4u);
+          const v128_t ev = wasm_i32x4_splat(static_cast<int32_t>(ea0 | (ea1 << 8u) | (ea2 << 16u) | (ea3 << 24u)));
+          const v128_t a_lo = wasm_i8x16_swizzle(ev, sw_lo);
+          const v128_t a_hi = wasm_i8x16_swizzle(ev, sw_hi);
+          const v128_t lo = ktx1_blend_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), fg16, a_lo, a_lo, v255, a_mask);
+          const v128_t hi = ktx1_blend_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), fg16, a_hi, a_hi, v255, a_mask);
+          wasm_v128_store(g_row_buf + di * 4u, wasm_u8x16_narrow_i16x8(lo, hi));
+        }
+      }
+#endif
+      for (; dx < x_hi; ++dx) {
         const uint32_t sc = static_cast<uint32_t>(dx - gx0);
         const uint32_t di = static_cast<uint32_t>(dx - x_lo);
         if (is_lcd) {
@@ -721,18 +780,21 @@ static int32_t blend_glyph_into_mem1(
           const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
           if (amax == 0u) continue;
           dw[di] = blend_px_lcd_u32(dw[di], dst_fmt, fg_r, fg_g, fg_b, ar, ag, ab, amax);
-          pixels_hit++;
+          row_hit++;
         } else {
           const uint8_t cov = srow[sc];
           if (cov == 0u) continue;
           const uint32_t eff_a = full_fga ? cov : ((static_cast<uint32_t>(cov) * fg_a + 127u) / 255u);
           if (eff_a == 0u) continue;
           dw[di] = blend_px_gray_u32(dw[di], dst_fmt, fg_r, fg_g, fg_b, eff_a);
-          pixels_hit++;
+          row_hit++;
         }
       }
-      rc = g_write_all(rva, g_row_buf, span_bytes);
-      if (rc != 0) return rc;
+      pixels_hit += row_hit;
+      if (row_hit != 0u) {
+        rc = g_write_all(rva, g_row_buf, span_bytes);
+        if (rc != 0) return rc;
+      }
     }
   }
   *out_pixels_hit += pixels_hit;
