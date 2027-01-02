@@ -510,6 +510,108 @@ export function auditReport(report, options = {}) {
     }
   }
 
+  // PR #128 schema validator: unified 6/6 Wine 11.0 dibdrv mem1 component.
+  if (report.schema === "kwfex.truth_audit.dibdrv_component_mem1.v1") {
+    const dc = report.dibdrv_component;
+    if (!dc || typeof dc !== "object") {
+      addIssue(errors, "DIBDRV_COMP_MISSING", "missing dibdrv_component section", "dibdrv_component");
+    } else {
+      if (dc.scenarios_passed !== 18 || dc.scenarios_total !== 18) {
+        addIssue(errors, "DIBDRV_COMP_SCENARIOS_INCOMPLETE",
+          `expected scenarios 18/18, got ${dc.scenarios_passed}/${dc.scenarios_total}`, "dibdrv_component");
+      }
+      if (dc.faults_passed !== 6 || dc.faults_total !== 6) {
+        addIssue(errors, "DIBDRV_COMP_FAULTS_INCOMPLETE",
+          `expected faults 6/6, got ${dc.faults_passed}/${dc.faults_total}`, "dibdrv_component");
+      }
+      if (dc.traps_hit !== 0) {
+        addIssue(errors, "DIBDRV_COMP_TRAPS_HIT_NONZERO",
+          `traps_hit MUST be 0, got ${JSON.stringify(dc.traps_hit)}`, "dibdrv_component.traps_hit");
+      }
+      if (dc.env_imports !== 0 || dc.wasi_imports !== 0) {
+        addIssue(errors, "DIBDRV_COMP_IMPORTS_NONZERO",
+          `env/wasi MUST be 0/0, got ${dc.env_imports}/${dc.wasi_imports}`, "dibdrv_component");
+      }
+      if (dc.copy_b2p !== 0 || dc.copy_p2b !== 0) {
+        addIssue(errors, "DIBDRV_COMP_STAGING_NONZERO",
+          `copy_b2p/copy_p2b MUST be 0/0, got ${dc.copy_b2p}/${dc.copy_p2b}`, "dibdrv_component");
+      }
+      if (dc.oracle_parity_sha256_exact !== true) {
+        addIssue(errors, "DIBDRV_COMP_ORACLE_PARITY_MISSING",
+          "oracle_parity_sha256_exact MUST be true", "dibdrv_component.oracle_parity_sha256_exact");
+      }
+      // Enforce honest separation of verbatim Wine dibdrv vs pure-MIT helper scenarios.
+      if (!Array.isArray(dc.verbatim_wine_scenarios) || !Array.isArray(dc.pure_mit_helper_scenarios)) {
+        addIssue(errors, "DIBDRV_COMP_MISSING_SCENARIO_PROVENANCE",
+          "must explicitly separate verbatim_wine_scenarios[] and pure_mit_helper_scenarios[]", "dibdrv_component");
+      } else {
+        const union = dc.verbatim_wine_scenarios.length + dc.pure_mit_helper_scenarios.length;
+        if (union !== dc.scenarios_total) {
+          addIssue(errors, "DIBDRV_COMP_SCENARIO_PROVENANCE_COUNT_MISMATCH",
+            `verbatim (${dc.verbatim_wine_scenarios.length}) + pure_mit (${dc.pure_mit_helper_scenarios.length}) != ${dc.scenarios_total}`,
+            "dibdrv_component");
+        }
+        const overlap = dc.verbatim_wine_scenarios.filter((s) => dc.pure_mit_helper_scenarios.includes(s));
+        if (overlap.length > 0) {
+          addIssue(errors, "DIBDRV_COMP_SCENARIO_PROVENANCE_OVERLAP",
+            `scenarios listed in both verbatim and pure_mit: ${overlap.join(",")}`, "dibdrv_component");
+        }
+      }
+    }
+  }
+
+  // PR #129 schema validator: third-party upstream open-source Windows PEs live on Wine 11.0.
+  if (report.schema === "kwfex.truth_audit.third_party_pe_live.v1") {
+    if (report.pe_provenance !== "third_party_upstream_pe") {
+      addIssue(errors, "TP_PE_WRONG_PROVENANCE",
+        `third_party_pe_live MUST set pe_provenance="third_party_upstream_pe", got ${JSON.stringify(report.pe_provenance)}`,
+        "pe_provenance");
+    }
+    if (report.transparent_autobatch?.mode !== "ddb") {
+      addIssue(errors, "TP_PE_REQUIRES_DDB_SAFE_MODE",
+        `third_party_pe_live MUST use transparent_autobatch.mode="ddb", got ${JSON.stringify(report.transparent_autobatch?.mode)}`,
+        "transparent_autobatch.mode");
+    }
+    if (report.sha_format === "log_prefix12") {
+      addIssue(errors, "TP_PE_REQUIRES_FULL_SHA256",
+        "third_party_pe_live MUST emit full 64-hex final_fb_sha256", "sha_format");
+    }
+    if (!Array.isArray(report.upstream_pins) || report.upstream_pins.length === 0) {
+      addIssue(errors, "TP_PE_MISSING_UPSTREAM_PINS",
+        "third_party_pe_live MUST list pinned upstream repos/versions with SHA-256 or full commit SHA",
+        "upstream_pins");
+    } else {
+      report.upstream_pins.forEach((pin, i) => {
+        const hasSha256 = typeof pin?.sha256 === "string" && FULL_SHA256_RE.test(pin.sha256);
+        const hasCommit = typeof pin?.commit === "string" && /^[0-9a-f]{40}$/i.test(pin.commit);
+        if (!pin?.name || (!hasSha256 && !hasCommit)) {
+          addIssue(errors, "TP_PE_INVALID_UPSTREAM_PIN",
+            `upstream_pins[${i}] must specify name and 64-hex sha256 or 40-hex commit`,
+            `upstream_pins[${i}]`);
+        }
+      });
+    }
+  }
+
+  // PR #130 schema validator: GE-Proton11-20 isolated multi-subsystem live Linux profile.
+  if (report.schema === "kwfex.truth_audit.proton11_multisub.v1") {
+    if (report.wineRuntime !== "GE-Proton11-20") {
+      addIssue(errors, "PROTON_WRONG_RUNTIME_TAG",
+        `proton11_multisub MUST set wineRuntime="GE-Proton11-20", got ${JSON.stringify(report.wineRuntime)}`,
+        "wineRuntime");
+    }
+    if (report.liveLinuxIntegration !== true || report.env_kind !== "live_linux_vm") {
+      addIssue(errors, "PROTON_NOT_LIVE_LINUX",
+        "proton11_multisub MUST be env_kind=\"live_linux_vm\" with liveLinuxIntegration=true",
+        "liveLinuxIntegration");
+    }
+    if (/^Wine 11\.0/i.test(String(report.runtime ?? ""))) {
+      addIssue(errors, "PROTON_CONFLATED_WITH_WINE11",
+        "GE-Proton11-20 report MUST NOT conflate runtime tag with Wine 11.0",
+        "runtime");
+    }
+  }
+
   return {
     ok: errors.length === 0,
     id: report.id ?? report.schema ?? "unknown",

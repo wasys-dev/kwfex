@@ -1,0 +1,35 @@
+{
+  "_license": "MIT",
+  "_note": "Sanitized real CI snapshot of PR #126 run 53271209236 (74f3fd7c7330593c147dac13f39d068d79a7027a). Source: gh run view 53271209236 --log.",
+  "id": "pr126-53271209236",
+  "schema": "kwfex.truth_audit.inline_dtlb_mem1.v1",
+  "source_run": "53271209236",
+  "source_sha": "74f3fd7c7330593c147dac13f39d068d79a7027a",
+  "env_kind": "v8_mock_tlb_only",
+  "liveLinuxIntegration": false,
+  "pe_provenance": "not_applicable_non_pe",
+  "safety": {
+    "codeFlagDirectWriteViolations": 0,
+    "ro_mutated_bytes": 0,
+    "cow_child_exit": 0,
+    "parent_untouched": true
+  },
+  "inline_dtlb": {
+    "checks": 16,
+    "imports": 5,
+    "env_imports": 0,
+    "wasi_imports": 0,
+    "copy_b2p": 0,
+    "copy_p2b": 0,
+    "bytes_js_baseline": 37967,
+    "bytes_inline_dtlb": 38438,
+    "scat256_blend_js_ms": 18.107,
+    "scat256_blend_dtlb_ms": 12.501,
+    "scat256_blend_js_reads": 25800,
+    "scat256_blend_js_writes": 12800,
+    "scat256_blend_dtlb_reads": 0,
+    "scat256_blend_dtlb_writes": 0,
+    "scat256_blend_dtlb_pf_reads": 0,
+    "scat256_blend_dtlb_pf_writes": 0
+  }
+}

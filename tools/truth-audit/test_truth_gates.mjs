@@ -272,4 +272,72 @@ check("honest_dashboard_partitions_runtimes_and_fails_closed", () => {
   assert.equal(failDash.rejected[0].id, "pr123-53267138632");
 });
 
+// 16. PR #128 real sanitized snapshot + rejection of missing/overlapping scenario provenance.
+check("pr128_dibdrv_component_schema_passes_and_rejects_mislabeled_provenance", () => {
+  const f128 = loadFixture("pr128_53271026990_sanitized.json");
+  assert.equal(auditReport(f128).ok, true, JSON.stringify(auditReport(f128).errors));
+
+  const bad = clone(f128);
+  bad.dibdrv_component.pure_mit_helper_scenarios.push("patblt_solid_patcopy");
+  bad.dibdrv_component.traps_hit = 1;
+  const r = auditReport(bad);
+  assert.equal(r.ok, false);
+  assert.ok(hasCode(r, "DIBDRV_COMP_SCENARIO_PROVENANCE_COUNT_MISMATCH"));
+  assert.ok(hasCode(r, "DIBDRV_COMP_SCENARIO_PROVENANCE_OVERLAP"));
+  assert.ok(hasCode(r, "DIBDRV_COMP_TRAPS_HIT_NONZERO"));
+});
+
+// 17. PR #126 real sanitized inline DTLB snapshot passes cleanly.
+check("pr126_inline_dtlb_snapshot_passes", () => {
+  const f126 = loadFixture("pr126_53271209236_sanitized.json");
+  const r = auditReport(f126);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+});
+
+// 18. PR #129 third-party PE schema rejects synthetic provenance, dibsection mode, prefix12, and unpinned repos.
+check("pr129_third_party_pe_schema_enforces_pins_ddb_and_full_sha", () => {
+  const good = clone(loadFixture("pr124_53266587398_sanitized.json"));
+  good.schema = "kwfex.truth_audit.third_party_pe_live.v1";
+  good.pe_provenance = "third_party_upstream_pe";
+  good.sha_format = "full_sha256";
+  good.workloads.forEach((w, idx) => { w.final_fb_sha256 = String(idx + 1).repeat(64).slice(0, 64); w.pe_provenance = "third_party_upstream_pe"; });
+  good.transparent_autobatch.mode = "ddb";
+  good.transparent_autobatch.explicit_opt_in = false;
+  good.transparent_autobatch.dibsection_deferred = true;
+  good.upstream_pins = [
+    { name: "SDL2-2.30.11", sha256: "8b8d4aef2038533da814965220f88f77d60dfa0f32685f80ead65e501337da7f" },
+    { name: "Nuklear-4.12.8", commit: "242f35efa067a46c595645eeda7b1771ea1f83b1" },
+  ];
+  assert.equal(auditReport(good).ok, true, JSON.stringify(auditReport(good).errors));
+
+  const bad = clone(good);
+  bad.pe_provenance = "self_authored_synthetic_pe";
+  bad.transparent_autobatch.mode = "dibsection";
+  bad.sha_format = "log_prefix12";
+  bad.upstream_pins = [{ name: "SDL2-2.30.11" }];
+  const r = auditReport(bad);
+  assert.equal(r.ok, false);
+  assert.ok(hasCode(r, "TP_PE_WRONG_PROVENANCE"));
+  assert.ok(hasCode(r, "TP_PE_REQUIRES_DDB_SAFE_MODE"));
+  assert.ok(hasCode(r, "TP_PE_REQUIRES_FULL_SHA256"));
+  assert.ok(hasCode(r, "TP_PE_INVALID_UPSTREAM_PIN"));
+});
+
+// 19. PR #130 GE-Proton11-20 schema rejects Wine 11.0 conflation.
+check("pr130_proton11_schema_enforces_runtime_isolation", () => {
+  const good = clone(loadFixture("pr124_53266587398_sanitized.json"));
+  good.schema = "kwfex.truth_audit.proton11_multisub.v1";
+  good.wineRuntime = "GE-Proton11-20";
+  good.runtime = "GE-Proton11-20";
+  assert.equal(auditReport(good).ok, true, JSON.stringify(auditReport(good).errors));
+
+  const bad = clone(good);
+  bad.wineRuntime = "Wine 11.0";
+  bad.runtime = "Wine 11.0 wow64";
+  const r = auditReport(bad);
+  assert.equal(r.ok, false);
+  assert.ok(hasCode(r, "PROTON_WRONG_RUNTIME_TAG"));
+  assert.ok(hasCode(r, "PROTON_CONFLATED_WITH_WINE11"));
+});
+
 console.log(`TRUTH_GATE_SELF_TESTS=PASS total=${passed}`);
