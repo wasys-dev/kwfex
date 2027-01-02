@@ -1364,6 +1364,30 @@ static DWORD comp_get_pixel(const dib_info *dib, int x, int y) {
 #endif
 }
 
+/* Static BSS row-bounce buffer (avoids 8 KiB stack frames; shared only inside
+ * single-threaded non-reentrant row loops). */
+static uint32_t g_row_bounce_buf[2048];
+
+static int32_t comp_preflight_write_rect(const dib_info *dib, int l, int t, int r, int b) {
+  uint64_t dst_base = (uint64_t)(uintptr_t)dib->bits.ptr;
+  uint32_t row_bytes = (uint32_t)(r - l) * 4u;
+  /* kwfex_mem1_page_slice_write_span enters cached_lookup_span, which probes
+   * the inline DTLB FIRST (0 JS host calls when DTLB-bound and mapped). */
+  for (int y = t; y < b; ++y) {
+    uint64_t row_va = dst_base + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dib->stride +
+                      (uint64_t)(uint32_t)l * 4u;
+    uint32_t pos = 0u;
+    while (pos < row_bytes) {
+      uint64_t tmp_off = 0u;
+      int32_t got = kwfex_mem1_page_slice_write_span(row_va + pos, (int32_t)(row_bytes - pos), (uint32_t)(uintptr_t)&tmp_off);
+      if (got < 0) return got;
+      if (got == 0) return KWFEX_DIB_ST_UNMAPPED;
+      pos += (uint32_t)got;
+    }
+  }
+  return 0;
+}
+
 static BOOL comp_gradient_rect(const dib_info *dib, const RECT *rc, const TRIVERTEX *v, int mode) {
   if (g_fault != 0 || !dib || !rc || !v) return FALSE;
 #if !KWFEX_COMP_WASM64
@@ -1391,22 +1415,10 @@ static BOOL comp_gradient_rect(const dib_info *dib, const RECT *rc, const TRIVER
     return FALSE;
   uint64_t dst_base = (uint64_t)(uintptr_t)dib->bits.ptr;
   uint32_t row_bytes = (uint32_t)w * 4u;
-  /* Atomic full-row preflight across every page touched before mutating byte 0. */
-  for (int y = rc->top; y < rc->bottom; ++y) {
-    uint64_t row_va = dst_base + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dib->stride +
-                      (uint64_t)(uint32_t)rc->left * 4u;
-    uint32_t pos = 0u;
-    while (pos < row_bytes) {
-      uint64_t tmp_off = 0u;
-      int32_t got = kwfex_mem1_page_slice_write_span(row_va + pos, (int32_t)(row_bytes - pos), (uint32_t)(uintptr_t)&tmp_off);
-      if (got < 0) { g_fault = got; return FALSE; }
-      if (got == 0) { g_fault = KWFEX_DIB_ST_UNMAPPED; return FALSE; }
-      pos += (uint32_t)got;
-    }
-  }
-  uint32_t row_buf[2048];
+  int32_t prc = comp_preflight_write_rect(dib, rc->left, rc->top, rc->right, rc->bottom);
+  if (prc != 0) { g_fault = prc; return FALSE; }
   dib_info tmp = *dib;
-  tmp.bits.ptr = row_buf;
+  tmp.bits.ptr = g_row_bounce_buf;
   tmp.stride = (int)row_bytes;
   tmp.width = w;
   tmp.height = 1;
@@ -1419,7 +1431,7 @@ static BOOL comp_gradient_rect(const dib_info *dib, const RECT *rc, const TRIVER
     if (!funcs_8888.gradient_rect(&tmp, &row_rc, tv, mode)) return FALSE;
     uint64_t row_va = dst_base + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dib->stride +
                       (uint64_t)(uint32_t)rc->left * 4u;
-    int32_t wr = comp_guest_write_bytes(row_va, row_buf, row_bytes);
+    int32_t wr = comp_guest_write_bytes(row_va, g_row_bounce_buf, row_bytes);
     if (wr != 0) { g_fault = wr; return FALSE; }
   }
   g_mem0_pixel_ops++;
@@ -1427,19 +1439,73 @@ static BOOL comp_gradient_rect(const dib_info *dib, const RECT *rc, const TRIVER
 #endif
 }
 
+static void comp_draw_glyph_common(
+    const dib_info *dst, const RECT *rc, const dib_info *glyph,
+    const POINT *origin, DWORD text_pixel, const struct intensity_range *ranges,
+    const struct font_gamma_ramp *gamma_ramp, int is_subpixel) {
+  if (g_fault != 0 || !dst || !rc || !glyph || !origin) return;
+#if !KWFEX_COMP_WASM64
+  if (is_subpixel) funcs_8888.draw_subpixel_glyph(dst, rc, glyph, origin, text_pixel, gamma_ramp);
+  else             funcs_8888.draw_glyph(dst, rc, glyph, origin, text_pixel, ranges);
+  g_mem0_pixel_ops++;
+#else
+  int l = rc->left, t = rc->top, r = rc->right, b = rc->bottom;
+  if (l < 0) l = 0; if (t < 0) t = 0;
+  if (r > dst->width) r = dst->width; if (b > dst->height) b = dst->height;
+  if (l >= r || t >= b) return;
+  int w = r - l;
+  if (w > 2048) { g_fault = KWFEX_DIB_ST_EINVAL; return; }
+  int32_t prc = comp_preflight_write_rect(dst, l, t, r, b);
+  if (prc != 0) { g_fault = prc; return; }
+  uint64_t dst_base = (uint64_t)(uintptr_t)dst->bits.ptr;
+  uint32_t row_bytes = (uint32_t)w * 4u;
+  dib_info tmp = *dst;
+  tmp.bits.ptr = g_row_bounce_buf;
+  tmp.stride = (int)row_bytes;
+  tmp.width = w;
+  tmp.height = 1;
+  tmp.rect.left = 0; tmp.rect.top = 0; tmp.rect.right = w; tmp.rect.bottom = 1;
+  for (int y = t; y < b; ++y) {
+    uint64_t row_va = dst_base + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dst->stride +
+                      (uint64_t)(uint32_t)l * 4u;
+    int32_t rd = comp_guest_read_bytes(row_va, g_row_bounce_buf, row_bytes);
+    if (rd != 0) { g_fault = rd; return; }
+    RECT row_rc = { 0, 0, w, 1 };
+    POINT row_org = { origin->x + (l - rc->left), origin->y + (y - rc->top) };
+    if (is_subpixel) funcs_8888.draw_subpixel_glyph(&tmp, &row_rc, glyph, &row_org, text_pixel, gamma_ramp);
+    else             funcs_8888.draw_glyph(&tmp, &row_rc, glyph, &row_org, text_pixel, ranges);
+    int32_t wr = comp_guest_write_bytes(row_va, g_row_bounce_buf, row_bytes);
+    if (wr != 0) { g_fault = wr; return; }
+  }
+  g_mem0_pixel_ops++;
+#endif
+}
+
+static void comp_draw_glyph(const dib_info *dst, const RECT *rc, const dib_info *glyph,
+                            const POINT *origin, DWORD text_pixel, const struct intensity_range *ranges) {
+  comp_draw_glyph_common(dst, rc, glyph, origin, text_pixel, ranges, NULL, 0);
+}
+
+static void comp_draw_subpixel_glyph(const dib_info *dst, const RECT *rc, const dib_info *glyph,
+                                     const POINT *origin, DWORD text_pixel, const struct font_gamma_ramp *gamma_ramp) {
+  comp_draw_glyph_common(dst, rc, glyph, origin, text_pixel, NULL, gamma_ramp, 1);
+}
+
 static void init_comp_funcs_8888(void) {
   static int initialized;
   if (initialized) return;
   g_comp_funcs_8888 = funcs_8888;
-  g_comp_funcs_8888.solid_rects   = comp_solid_rects;
-  g_comp_funcs_8888.solid_line    = comp_solid_line;
-  g_comp_funcs_8888.copy_rect     = comp_copy_rect;
-  g_comp_funcs_8888.blend_rects   = comp_blend_rects;
-  g_comp_funcs_8888.pattern_rects = comp_pattern_rects;
-  g_comp_funcs_8888.stretch_row   = comp_stretch_row;
-  g_comp_funcs_8888.shrink_row    = comp_shrink_row;
-  g_comp_funcs_8888.get_pixel     = comp_get_pixel;
-  g_comp_funcs_8888.gradient_rect = comp_gradient_rect;
+  g_comp_funcs_8888.solid_rects       = comp_solid_rects;
+  g_comp_funcs_8888.solid_line        = comp_solid_line;
+  g_comp_funcs_8888.copy_rect         = comp_copy_rect;
+  g_comp_funcs_8888.blend_rects       = comp_blend_rects;
+  g_comp_funcs_8888.pattern_rects     = comp_pattern_rects;
+  g_comp_funcs_8888.stretch_row       = comp_stretch_row;
+  g_comp_funcs_8888.shrink_row        = comp_shrink_row;
+  g_comp_funcs_8888.get_pixel         = comp_get_pixel;
+  g_comp_funcs_8888.gradient_rect     = comp_gradient_rect;
+  g_comp_funcs_8888.draw_glyph        = comp_draw_glyph;
+  g_comp_funcs_8888.draw_subpixel_glyph = comp_draw_subpixel_glyph;
   initialized = 1;
 }
 
@@ -1862,6 +1928,59 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
           return KWFEX_DIB_ST_EINVAL;
       }
       ok = dibdrv_GradientFill(&g_dst_pdev.dev, verts, nvert, rects, ngrad, cmd->rop);
+      break;
+    }
+    case KWFEX_KDF2_OP_GLYPH_ALPHA8: {
+      uint32_t gw = cmd->aux0, gh = cmd->aux1;
+      if (gw == 0u || gh == 0u || gw > 64u || gh > 64u || gw * gh > 1024u || cmd->aux_va == 0u)
+        return KWFEX_DIB_ST_EINVAL;
+      uint32_t mbytes = gw * gh;
+      if (cmd->aux_bytes < mbytes) return KWFEX_DIB_ST_EINVAL;
+      static BYTE gmask[1024];
+      int32_t rc = comp_guest_read_bytes(cmd->aux_va, gmask, mbytes);
+      if (rc != 0) return rc;
+      dib_info glyph;
+      memset(&glyph, 0, sizeof(glyph));
+      glyph.width = (int)gw; glyph.height = (int)gh; glyph.stride = (int)gw;
+      glyph.bit_count = 8; glyph.bits.ptr = gmask;
+      glyph.rect.right = (int)gw; glyph.rect.bottom = (int)gh;
+      struct intensity_range ranges[17];
+      for (int i = 0; i <= 16; ++i) {
+        BYTE lo = (BYTE)((i * 255) / 16);
+        BYTE hi = (BYTE)(lo < 240 ? lo + 15 : 255);
+        ranges[i].r_min = ranges[i].g_min = ranges[i].b_min = lo;
+        ranges[i].r_max = ranges[i].g_max = ranges[i].b_max = hi;
+      }
+      RECT grc = { cmd->l, cmd->t, cmd->l + (int)gw, cmd->t + (int)gh };
+      POINT org = { 0, 0 };
+      DWORD text_px = ((cmd->pen_colorref & 0xffu) << 16) |
+                      (cmd->pen_colorref & 0xff00u) |
+                      ((cmd->pen_colorref >> 16) & 0xffu);
+      g_dst_pdev.dib.funcs->draw_glyph(&g_dst_pdev.dib, &grc, &glyph, &org, text_px, ranges);
+      ok = (g_fault == 0);
+      break;
+    }
+    case KWFEX_KDF2_OP_GLYPH_LCD: {
+      uint32_t gw = cmd->aux0, gh = cmd->aux1;
+      if (gw == 0u || gh == 0u || gw > 64u || gh > 64u || gw * gh > 1024u || cmd->aux_va == 0u)
+        return KWFEX_DIB_ST_EINVAL;
+      uint32_t mbytes = gw * gh * 4u;
+      if (cmd->aux_bytes < mbytes) return KWFEX_DIB_ST_EINVAL;
+      static DWORD lmask[1024];
+      int32_t rc = comp_guest_read_bytes(cmd->aux_va, lmask, mbytes);
+      if (rc != 0) return rc;
+      dib_info glyph;
+      memset(&glyph, 0, sizeof(glyph));
+      glyph.width = (int)gw; glyph.height = (int)gh; glyph.stride = (int)(gw * 4u);
+      glyph.bit_count = 32; glyph.bits.ptr = lmask;
+      glyph.rect.right = (int)gw; glyph.rect.bottom = (int)gh;
+      RECT grc = { cmd->l, cmd->t, cmd->l + (int)gw, cmd->t + (int)gh };
+      POINT org = { 0, 0 };
+      DWORD text_px = ((cmd->pen_colorref & 0xffu) << 16) |
+                      (cmd->pen_colorref & 0xff00u) |
+                      ((cmd->pen_colorref >> 16) & 0xffu);
+      g_dst_pdev.dib.funcs->draw_subpixel_glyph(&g_dst_pdev.dib, &grc, &glyph, &org, text_px, NULL);
+      ok = (g_fault == 0);
       break;
     }
     case KWFEX_KDF2_OP_EXTFLOODFILL: {

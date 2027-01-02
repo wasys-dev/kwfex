@@ -179,7 +179,8 @@ const OP = {
   PATBLT: 1, ALPHABLEND: 2, STRETCHBLT: 3, BITBLT: 4, RECTANGLE: 5,
   LINETO: 6, POLYLINE: 7, ELLIPSE: 8, ROUNDRECT: 9, EXTFLOODFILL: 10,
   SET_CLIP_RGN: 11, SELECT_BRUSH: 12, POLYGON: 13, ARC: 14, CHORD: 15,
-  POLYPOLYLINE: 16, PIE: 17, GRADIENT_FILL: 18,
+  POLYPOLYLINE: 16, PIE: 17, GRADIENT_FILL: 18, GLYPH_ALPHA8: 19,
+  GLYPH_LCD: 20,
 };
 const FLAG_SELF_COPY = 1;
 const BS = { SOLID: 0, NULL: 1, HATCHED: 2, PATTERN: 3 };
@@ -361,6 +362,25 @@ const gradHVBytes = new Uint8Array(gradH.bytes.length + gradV.bytes.length);
 gradHVBytes.set(gradH.bytes, 0);
 gradHVBytes.set(gradV.bytes, gradH.bytes.length);
 
+const makeGlyphAlpha16 = (w, h) => {
+  const b = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    b[y * w + x] = (x + y * 2) % 17; // exercises <=1, 2..15, and >=16 branches
+  }
+  return b;
+};
+const makeGlyphLcd = (w, h) => {
+  const b = new Uint8Array(w * h * 4);
+  const dv = new DataView(b.buffer);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const r = (x * 23) & 0xff, g = (y * 23) & 0xff, bl = ((x + y) * 12) & 0xff;
+    dv.setUint32((y * w + x) * 4, (x === 0 && y === 0) ? 0 : (x === w - 1 ? 0x00ffffff : ((r << 16) | (g << 8) | bl)), true);
+  }
+  return b;
+};
+const glyphAlphaBytes = makeGlyphAlpha16(16, 16);
+const glyphLcdBytes = makeGlyphLcd(16, 16);
+
 const rgnBytes = makeRgndata([[4, 4, 24, 24], [36, 8, 56, 32], [12, 40, 52, 58]]);
 const leftClipRgn = makeRgndata([[19, 12, 50, 50]]);
 const starPolyBytes = makePolyline([[32, 6], [48, 56], [8, 24], [56, 24], [16, 56]]);
@@ -435,6 +455,14 @@ const scenarios = [
   { name: "gradient_fill_h_and_v", engine: "verbatim_wine_dibdrv", aux: gradHVBytes, cmds: [
       { op: OP.GRADIENT_FILL, aux0: gradH.nvert, aux1: gradH.ngrad, rop: 0, auxVa: AUX_VA, auxBytes: gradH.bytes.length },
       { op: OP.GRADIENT_FILL, aux0: gradV.nvert, aux1: gradV.ngrad, rop: 1, auxVa: AUX_VA + BigInt(gradH.bytes.length), auxBytes: gradV.bytes.length },
+    ] },
+  { name: "glyph_alpha8_wine_aa17", engine: "verbatim_wine_dibdrv", aux: glyphAlphaBytes, cmds: [
+      { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00182233 },
+      { op: OP.GLYPH_ALPHA8, l: 16, t: 16, aux0: 16, aux1: 16, auxVa: AUX_VA, auxBytes: glyphAlphaBytes.length, pen: 0x00ffeeaa },
+    ] },
+  { name: "glyph_subpixel_lcd_wine", engine: "verbatim_wine_dibdrv", aux: glyphLcdBytes, cmds: [
+      { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00221830 },
+      { op: OP.GLYPH_LCD, l: 20, t: 20, aux0: 16, aux1: 16, auxVa: AUX_VA, auxBytes: glyphLcdBytes.length, pen: 0x00ffdd66 },
     ] },
 ];
 

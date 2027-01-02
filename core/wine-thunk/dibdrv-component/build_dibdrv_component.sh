@@ -191,14 +191,7 @@ echo "=== ARC/CHORD/POLYPOLYLINE DECLS ==="
 grep -nE "dibdrv_(Arc|Chord|PolyPolyline|Pie|GradientFill)\b" "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" || true
 echo "=== GRADIENT_FILL IMPL CHECK ==="
 grep -n -A 25 "dibdrv_GradientFill" "$WINE_DIR/dlls/win32u/dibdrv/graphics.c" | head -n 30 || true
-echo "=== GLYPH STRUCTS DUMP ==="
-grep -n -A 18 "struct intensity_range" "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" || true
-grep -n -A 12 "struct font_gamma_ramp" "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" || true
-grep -n -A 16 "static inline.*aa_rgb(" "$WINE_DIR/dlls/win32u/dibdrv/primitives.c" || true
-grep -n -A 20 "static inline.*blend_subpixel(" "$WINE_DIR/dlls/win32u/dibdrv/primitives.c" || true
-grep -n -A 12 "intensity_range" "$WINE_DIR/dlls/win32u/dibdrv/primitives.c" | head -n 30 || true
-
-# 9. Verify 24-scenario bit-exact SHA-256 parity + fault-safety + import audit + DTLB zero-JS!
+# 9. Verify 26-scenario bit-exact SHA-256 parity + fault-safety + import audit + DTLB zero-JS!
 node "${SCRIPT_DIR}/test_dibdrv_component_mem1.mjs" \
   "$OUT/wine-dibdrv-component-mem1.wasm" \
   "$OUT/dibdrv_native_oracle" \

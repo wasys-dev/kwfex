@@ -38,6 +38,8 @@ export const KDF2_OP = Object.freeze({
   POLYPOLYLINE: 16,
   PIE: 17,
   GRADIENT_FILL: 18,
+  GLYPH_ALPHA8: 19,
+  GLYPH_LCD: 20,
 });
 
 export const KDF2_FLAG = Object.freeze({
