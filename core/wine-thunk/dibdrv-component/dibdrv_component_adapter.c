@@ -1725,7 +1725,8 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
       g_dst_attr.poly_fill_mode = (cmd->aux1 == ALTERNATE) ? ALTERNATE : WINDING;
       dibdrv_SelectPen(&g_dst_pdev.dev, COMP_PEN_HANDLE, NULL);
       dibdrv_SelectBrush(&g_dst_pdev.dev, COMP_BRUSH_HANDLE, NULL);
-      ok = dibdrv_Polygon(&g_dst_pdev.dev, pts, (INT)cmd->aux0);
+      INT count = (INT)cmd->aux0;
+      ok = dibdrv_PolyPolygon(&g_dst_pdev.dev, pts, &count, 1u);
       break;
     }
     case KWFEX_KDF2_OP_EXTFLOODFILL: {
