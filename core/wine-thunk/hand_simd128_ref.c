@@ -75,7 +75,16 @@ int32_t hand_copy_8888(uint64_t dst_va, uint64_t src_va, int32_t w, int32_t h, i
   int32_t gd = host_write_span(dst_va, (int32_t)total, (uint32_t)(uintptr_t)&d_off);
   int32_t gs = host_read_span(src_va, (int32_t)total, (uint32_t)(uintptr_t)&s_off);
   if (gd < (int32_t)total || gs < (int32_t)total) return -1;
-  m1_copy_g2g(d_off, s_off, (uint32_t)total);
+  if (stride == w * 4) {
+    m1_copy_g2g(d_off, s_off, (uint32_t)total);
+  } else {
+    uint32_t row_bytes = (uint32_t)w * 4u;
+    for (int32_t y = 0; y < h; ++y) {
+      m1_copy_g2g(d_off + (uint64_t)y * (uint32_t)stride,
+                  s_off + (uint64_t)y * (uint32_t)stride,
+                  row_bytes);
+    }
+  }
   return 0;
 }
 
