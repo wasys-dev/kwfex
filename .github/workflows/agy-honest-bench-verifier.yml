@@ -87,8 +87,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53297782866'
-          name: kwfex-llvm-auto-mem1-simd-85f60326d36901fa660e217fa4d624e1680acbf1
+          run-id: '53298842354'
+          name: kwfex-llvm-auto-mem1-simd-2ce7c73d6f45c70e8b04ca42c5dc23975fdae2d7
           path: inputs/pr123
 
       - uses: actions/download-artifact@v4
@@ -108,8 +108,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53297471242'
-          name: kwfex-dibdrv-component-mem1-b7da29a60dce4c5b78af29533dbdebe541936e09
+          run-id: '53299290074'
+          name: kwfex-dibdrv-component-mem1-9c8af335b43d247d8f4314a39208e520f68f7111
           path: inputs/pr128
 
       - name: Audit sanitized CI snapshots (#122, #123, #124, #126, #128) & render unified live+component dashboard

@@ -276,6 +276,7 @@ for (const entry of ktx2Main) {
 
 let kdf2LiveSubmitted = 0;
 let kdf2UnaccountedEntries = 0;
+const kdf2LastRcs = [];
 for (const entry of kdf2StatsLines) {
   const kv = parseKv(entry.line);
   const sub = kv.submitted ?? 0;
@@ -285,6 +286,7 @@ for (const entry of kdf2StatsLines) {
   kdf2LiveSubmitted += sub;
   const accounted = sub + byp + fb;
   if (ops > accounted) kdf2UnaccountedEntries += (ops - accounted);
+  if (kv.last_rc !== undefined && kv.last_rc !== 0) kdf2LastRcs.push(`${entry.rel}:${kv.last_rc}`);
 }
 
 outLines.push("### Brutally Honest Combined-Hook Verdict");
@@ -296,7 +298,7 @@ outLines.push(`- **KTX2 in stats JSON**: \`present=${jsonKtx2Present}\` \`nonZer
 outLines.push(`- **KDF2 in stats JSON**: \`present=${jsonKdf2Present}\` \`nonZero=${jsonKdf2NonZero}\``);
 outLines.push(`- **ktx2_all_pes_hit**: \`${ktx2AllPesHit}\` (checked=${ktx2Main.length}${ktx2FallbackPes.length > 0 ? `, fallback_only=[${ktx2FallbackPes.join(", ")}]` : ""})`);
 outLines.push(`- **ktx2_leaked_face_slots**: \`${ktx2LeakSeen ? ktx2LeakedSlots : "n/a"}\` (sum of \`LOAD_FONT.commits - DONE_FACE.calls\`)`);
-outLines.push(`- **kdf2_live_submitted**: \`${kdf2LiveSubmitted}\` (\`kdf2_live_submitted_gt_0=${kdf2LiveSubmitted > 0}\`, \`kdf2_unaccounted_entries=${kdf2UnaccountedEntries}\`)`);
+outLines.push(`- **kdf2_live_submitted**: \`${kdf2LiveSubmitted}\` (\`kdf2_live_submitted_gt_0=${kdf2LiveSubmitted > 0}\`, \`kdf2_unaccounted_entries=${kdf2UnaccountedEntries}\`${kdf2LastRcs.length > 0 ? `, \`nonzero_last_rc=[${kdf2LastRcs.join(", ")}]\`` : ""})`);
 outLines.push(`- **KTX2_HOOK_FIRED**: \`${(ktx2Std.nonZero || jsonKtx2NonZero) ? "YES" : "NO (0 or absent — DO NOT CLAIM FIRING)"}\``);
 outLines.push(`- **KDF2_HOOK_FIRED**: \`${(kdf2Std.nonZero || jsonKdf2NonZero || kdf2LiveSubmitted > 0) ? "YES" : "NO (0 or absent — DO NOT CLAIM FIRING)"}\``);
 outLines.push("");
