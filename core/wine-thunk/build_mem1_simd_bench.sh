@@ -44,6 +44,8 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_solid_24 \
   --export=kwfex_mem1_copy_rect_16 \
   --export=kwfex_mem1_copy_rect_24 \
+  --export=kwfex_mem1_blend_555_runtime_alpha \
+  --export=kwfex_mem1_blend_565_runtime_alpha \
   --export=kwfex_wine_dib_prim_dispatch_v1 \
   --export=kwfex_c1_m1_dispatch_guard_v1 \
   "$OUT/mem1/wine-primitives-simd-o3.o" \
@@ -80,6 +82,8 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_solid_24 \
   --export=kwfex_mem1_copy_rect_16 \
   --export=kwfex_mem1_copy_rect_24 \
+  --export=kwfex_mem1_blend_555_runtime_alpha \
+  --export=kwfex_mem1_blend_565_runtime_alpha \
   --export=kwfex_wine_dib_prim_dispatch_v1 \
   --export=kwfex_c1_m1_dispatch_guard_v1 \
   "$OUT/mem1/wine-primitives-simd-il2.o" \

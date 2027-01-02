@@ -112,6 +112,12 @@ extern void kwfex_wine_copy_rect_16(const dib_info *, const RECT *,
 extern void kwfex_wine_copy_rect_24(const dib_info *, const RECT *,
                                     const dib_info *, const POINT *,
                                     int32_t, int32_t);
+extern void kwfex_wine_blend_555_runtime_alpha(const dib_info *, const RECT *,
+                                               const dib_info *, const POINT *,
+                                               uint32_t, uint32_t);
+extern void kwfex_wine_blend_565_runtime_alpha(const dib_info *, const RECT *,
+                                               const dib_info *, const POINT *,
+                                               uint32_t, uint32_t);
 
 enum { C1_M1_MAX_RECTS = 256, C1_M1_R2_COPYPEN = 13,
        C1_M1_OVERLAP_BELOW = 1, C1_M1_OVERLAP_RIGHT = 2,
@@ -1305,5 +1311,35 @@ int32_t kwfex_c1_atomic_copy_rect_24(const dib_info *dst, const RECT *rect,
   status = preflight_rect_plane(src_va, src->stride, row_bytes, height, C1_SPAN_READ);
   if (status != 0) return status;
   kwfex_wine_copy_rect_24(dst, rect, src, origin, rop2, overlap);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_blend_555_runtime_alpha(
+    const dib_info *dst, const RECT *rect, const dib_info *src,
+    const POINT *offset, uint32_t source_alpha, uint32_t alpha_format) {
+  int32_t row_bytes, height;
+  uint64_t dst_va, src_va;
+  int32_t status = blend_preflight_16(dst, rect, src, offset, &row_bytes,
+                                      &height, &dst_va, &src_va);
+  if (status < 0) return status;
+  if (status == 0) return 0;
+  kwfex_wine_blend_555_runtime_alpha(dst, rect, src, offset,
+                                     source_alpha, alpha_format);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_blend_565_runtime_alpha(
+    const dib_info *dst, const RECT *rect, const dib_info *src,
+    const POINT *offset, uint32_t source_alpha, uint32_t alpha_format) {
+  int32_t row_bytes, height;
+  uint64_t dst_va, src_va;
+  int32_t status = blend_preflight_16(dst, rect, src, offset, &row_bytes,
+                                      &height, &dst_va, &src_va);
+  if (status < 0) return status;
+  if (status == 0) return 0;
+  kwfex_wine_blend_565_runtime_alpha(dst, rect, src, offset,
+                                     source_alpha, alpha_format);
   return 0;
 }

@@ -259,17 +259,40 @@ function createMem1Host(maxPages = 4096) {
   return { memory, mapContig, mapFragmented, unmapRange, setMode, getOffset, writeBytes, readBytes, resetStats, getStats: () => ({ ...stats }), makeImports };
 }
 
-const benchMedianMs = (fn, warm = 5, reps = 11, iters = 15) => {
+// Truth-gate compliant multi-trial timer: auto-calibrates `iters` so EVERY single
+// trial lasts >= targetTrialMs (2.0 ms, well above sub-us timer floor!) and records
+// median, min, max, reps, and iters.
+const benchStats = (fn, warm = 5, reps = 7, targetTrialMs = 2.0) => {
   for (let i = 0; i < warm; i++) fn();
-  const s = [];
+  let iters = 16;
+  while (iters < 65536) {
+    const t0 = performance.now();
+    for (let i = 0; i < iters; i++) fn();
+    const dt = performance.now() - t0;
+    if (dt >= targetTrialMs) break;
+    iters = dt < 0.05 ? iters * 16 : Math.min(65536, Math.ceil(iters * (targetTrialMs / Math.max(dt, 0.01)) * 1.4));
+  }
+  const perOp = [];
+  let minTrialMs = Infinity;
   for (let r = 0; r < reps; r++) {
     const t0 = performance.now();
     for (let i = 0; i < iters; i++) fn();
-    s.push((performance.now() - t0) / iters);
+    const dt = performance.now() - t0;
+    if (dt < minTrialMs) minTrialMs = dt;
+    perOp.push(dt / iters);
   }
-  s.sort((a, b) => a - b);
-  return Number(s[Math.floor(s.length / 2)].toFixed(4));
+  perOp.sort((a, b) => a - b);
+  const f = (x) => Number(x.toFixed(4));
+  return {
+    median: f(perOp[Math.floor(perOp.length / 2)]),
+    min: f(perOp[0]),
+    max: f(perOp[perOp.length - 1]),
+    reps,
+    iters,
+    min_trial_ms: Number(minTrialMs.toFixed(3)),
+  };
 };
+const benchMedianMs = (fn) => benchStats(fn).median;
 
 const mem0Bytes = readFileSync(mem0Path);
 const mem1Bytes = readFileSync(mem1Path);
@@ -432,37 +455,45 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
   checks += 5;
 
   // Warmed median timing (fair O(1) contiguous mock host + pure kernel floor with 0 host calls!)
-  const aSol = benchMedianMs(() => dispA.dispatch({ requestBytes: qSol, rectsBytes: rcs, rectsVa: RECTS_VA }));
-  const bSol = benchMedianMs(() => runB(qSol, rcs));
-  const cSol = benchMedianMs(() => exC.hand_solid_8888(DST_VA, W, H, ST, solColor));
-  const cSolPure = benchMedianMs(() => exC.hand_solid_8888_direct(cDstOff, W, H, ST, solColor));
+  // Auto-calibrated so every single trial runs >= 2.0 ms across 7 trials (eliminates sub-us jitter!)
+  const aSolS = benchStats(() => dispA.dispatch({ requestBytes: qSol, rectsBytes: rcs, rectsVa: RECTS_VA }));
+  const bSolS = benchStats(() => runB(qSol, rcs));
+  const cSolS = benchStats(() => exC.hand_solid_8888(DST_VA, W, H, ST, solColor));
+  const cSolPureS = benchStats(() => exC.hand_solid_8888_direct(cDstOff, W, H, ST, solColor));
 
-  const aCp = benchMedianMs(() => dispA.dispatch({ requestBytes: qCp, rectsBytes: rcs, rectsVa: RECTS_VA }));
-  const bCp = benchMedianMs(() => runB(qCp, rcs));
-  const cCp = benchMedianMs(() => exC.hand_copy_8888(DST_VA, SRC_VA, W, H, ST));
-  const cCpPure = benchMedianMs(() => exC.hand_copy_8888_direct(cDstOff, cSrcOff, W, H, ST));
+  const aCpS = benchStats(() => dispA.dispatch({ requestBytes: qCp, rectsBytes: rcs, rectsVa: RECTS_VA }));
+  const bCpS = benchStats(() => runB(qCp, rcs));
+  const cCpS = benchStats(() => exC.hand_copy_8888(DST_VA, SRC_VA, W, H, ST));
+  const cCpPureS = benchStats(() => exC.hand_copy_8888_direct(cDstOff, cSrcOff, W, H, ST));
 
-  const aBl = benchMedianMs(() => dispA.dispatch({ requestBytes: qBl, rectsBytes: rcs, rectsVa: RECTS_VA }));
-  const bBl = benchMedianMs(() => runB(qBl, rcs));
-  const cBl = benchMedianMs(() => exC.hand_blend_8888(DST_VA, SRC_VA, W, H, ST, 191));
-  const cBlIl2 = benchMedianMs(() => exC.hand_blend_8888_il2(DST_VA, SRC_VA, W, H, ST, 191));
-  const cBlPure = benchMedianMs(() => exC.hand_blend_8888_il1_direct(cDstOff, cSrcOff, W, H, ST, 191));
-  const cBlIl2Pure = benchMedianMs(() => exC.hand_blend_8888_il2_direct(cDstOff, cSrcOff, W, H, ST, 191));
+  const aBlS = benchStats(() => dispA.dispatch({ requestBytes: qBl, rectsBytes: rcs, rectsVa: RECTS_VA }));
+  const bBlS = benchStats(() => runB(qBl, rcs));
+  const cBlS = benchStats(() => exC.hand_blend_8888(DST_VA, SRC_VA, W, H, ST, 191));
+  const cBlIl2S = benchStats(() => exC.hand_blend_8888_il2(DST_VA, SRC_VA, W, H, ST, 191));
+  const cBlPureS = benchStats(() => exC.hand_blend_8888_il1_direct(cDstOff, cSrcOff, W, H, ST, 191));
+  const cBlIl2PureS = benchStats(() => exC.hand_blend_8888_il2_direct(cDstOff, cSrcOff, W, H, ST, 191));
 
-  let b2Bl = null;
+  let b2BlS = null;
   if (runB2 && hostB2) {
     hostB2.mapContig(DST_VA, LEN); hostB2.mapContig(SRC_VA, LEN); hostB2.mapContig(RECTS_VA, 4096);
     hostB2.writeBytes(DST_VA, dInit); hostB2.writeBytes(SRC_VA, sBuf);
     assert.equal(runB2(qBl, rcs), 0, `${label} blend B2 rc`);
     assert.equal(sha256(hostB2.readBytes(DST_VA, LEN)), expBlendSha, `${label} blend B2 parity`);
     checks++;
-    b2Bl = benchMedianMs(() => runB2(qBl, rcs));
+    b2BlS = benchStats(() => runB2(qBl, rcs));
   }
+
+  const aSol = aSolS.median, bSol = bSolS.median, cSol = cSolS.median, cSolPure = cSolPureS.median;
+  const aCp = aCpS.median, bCp = bCpS.median, cCp = cCpS.median, cCpPure = cCpPureS.median;
+  const aBl = aBlS.median, bBl = bBlS.median, cBl = cBlS.median, cBlIl2 = cBlIl2S.median;
+  const cBlPure = cBlPureS.median, cBlIl2Pure = cBlIl2PureS.median;
+  const b2Bl = b2BlS ? b2BlS.median : null;
+  void benchMedianMs;
 
   const ratio = (num, den) => Number((num / Math.max(den, 0.0001)).toFixed(2));
   benchResults[label] = {
-    solid_ms: { mem0_llvm: aSol, mem1_llvm: bSol, hand_simd: cSol, hand_pure: cSolPure, mem1_vs_mem0: ratio(aSol, bSol), llvm_vs_hand: ratio(bSol, cSol), llvm_vs_pure: ratio(bSol, cSolPure) },
-    copy_ms:  { mem0_llvm: aCp,  mem1_llvm: bCp,  hand_simd: cCp,  hand_pure: cCpPure,  mem1_vs_mem0: ratio(aCp, bCp),   llvm_vs_hand: ratio(bCp, cCp),   llvm_vs_pure: ratio(bCp, cCpPure) },
+    solid_ms: { mem0_llvm: aSol, mem1_llvm: bSol, hand_simd: cSol, hand_pure: cSolPure, mem1_vs_mem0: ratio(aSol, bSol), llvm_vs_hand: ratio(bSol, cSol), llvm_vs_pure: ratio(bSol, cSolPure), spreads: { mem0_llvm: aSolS, mem1_llvm: bSolS, hand_simd: cSolS, hand_pure: cSolPureS } },
+    copy_ms:  { mem0_llvm: aCp,  mem1_llvm: bCp,  hand_simd: cCp,  hand_pure: cCpPure,  mem1_vs_mem0: ratio(aCp, bCp),   llvm_vs_hand: ratio(bCp, cCp),   llvm_vs_pure: ratio(bCp, cCpPure), spreads: { mem0_llvm: aCpS, mem1_llvm: bCpS, hand_simd: cCpS, hand_pure: cCpPureS } },
     blend_ms: {
       mem0_llvm: aBl,
       mem1_llvm: bBl,
@@ -474,6 +505,10 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
       mem1_vs_mem0: ratio(aBl, bBl),
       llvm_vs_hand: ratio(bBl, cBl),
       llvm_vs_pure: ratio(bBl, cBlPure),
+      spreads: {
+        mem0_llvm: aBlS, mem1_llvm: bBlS, ...(b2BlS ? { mem1_llvm_il2: b2BlS } : {}),
+        hand_simd: cBlS, hand_simd_il2: cBlIl2S, hand_pure: cBlPureS, hand_pure_il2: cBlIl2PureS,
+      },
     },
     mem1_solid_host_slices: bSolidSlices,
     mem1_copy_host_slices: bCopySlices,
@@ -782,25 +817,84 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
     checks++;
   }
 
-  // 5. COW_RO (-5) & CODE_FLAG (-6) zero-mutation checks on 16-bit & 24-bit writes!
+  // 5. blend_rects_555 & blend_rects_565 (AC_SRC_ALPHA=0 & 1, ca=191/220/255) on scattered 4 KiB PFNs!
+  // Matches verbatim Wine 11.0 primitives.c:4784-4830 (blend_rgb + 555/565 repack).
+  const blend16Ref = (dIn16, sIn32, w, h, st16, st32, ca, af, is565) => {
+    const out = new Uint8Array(dIn16);
+    const ov = new DataView(out.buffer), sv = new DataView(sIn32.buffer);
+    const d255 = (x) => Math.floor((x + 127) / 255);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const doff = y * st16 + x * 2;
+      const soff = y * st32 + x * 4;
+      const dp = ov.getUint16(doff, true);
+      const sp = sv.getUint32(soff, true);
+      let dr, dg, db;
+      if (is565) {
+        const r5 = (dp >>> 11) & 0x1f, g6 = (dp >>> 5) & 0x3f, b5 = dp & 0x1f;
+        dr = (r5 << 3) | (r5 >>> 2); dg = (g6 << 2) | (g6 >>> 4); db = (b5 << 3) | (b5 >>> 2);
+      } else {
+        dr = ((dp >>> 7) & 0xf8) | ((dp >>> 12) & 0x07);
+        dg = ((dp >>> 2) & 0xf8) | ((dp >>> 7) & 0x07);
+        db = ((dp << 3) & 0xf8) | ((dp >>> 2) & 0x07);
+      }
+      const sb = sp & 0xff, sg = (sp >>> 8) & 0xff, sr = (sp >>> 16) & 0xff, sa = (sp >>> 24) & 0xff;
+      let rb, rg, rr;
+      if (af & 1) {
+        const scb = d255(sb * ca), scg = d255(sg * ca), scr = d255(sr * ca), sca = d255(sa * ca);
+        const ia = 255 - sca;
+        rb = scb + d255(db * ia); rg = scg + d255(dg * ia); rr = scr + d255(dr * ia);
+      } else {
+        const ia = 255 - ca;
+        rb = d255(sb * ca + db * ia); rg = d255(sg * ca + dg * ia); rr = d255(sr * ca + dr * ia);
+      }
+      const val = ((rb | (rg << 8) | (rr << 16)) >>> 0);
+      const px = is565
+        ? ((((val >>> 16) & 0xf8) << 8) | (((val >>> 8) & 0xfc) << 3) | ((val & 0xf8) >>> 3))
+        : (((val >>> 9) & 0x7c00) | ((val >>> 6) & 0x03e0) | ((val >>> 3) & 0x001f));
+      ov.setUint16(doff, px & 0xffff, true);
+    }
+    return out;
+  };
+  for (const [nm, is565, rm, gm, bm, rs, gs, bs, rl, gl, bl] of [
+    ["rgb555", false, 0x7c00, 0x03e0, 0x001f, 10, 5, 0, 5, 5, 5],
+    ["rgb565", true,  0xf800, 0x07e0, 0x001f, 11, 5, 0, 5, 6, 5],
+  ]) {
+    for (const [af, ca] of [[0, 191], [0, 220], [1, 255], [1, 191]]) {
+      hostB.writeBytes(MD16, d16); hostB.writeBytes(MSRC, s32);
+      const dv = new DataView(exB.memory.buffer);
+      writeDib80(dv, P_DST, { bitsVa: MD16, bpp: 16, w: W, h: H, stride: ST16, rm, gm, bm, rs, gs, bs, rl, gl, bl });
+      writeDib80(dv, P_SRC, { bitsVa: MSRC, bpp: 32, w: W, h: H, stride: ST32 });
+      writeRect16(dv, P_RC, 0, 0, W, H);
+      writePoint8(dv, P_PT, 0, 0);
+      const fn = is565 ? exB.kwfex_mem1_blend_565_runtime_alpha : exB.kwfex_mem1_blend_555_runtime_alpha;
+      assert.equal(fn(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), ca, af), 0, `blend_${nm} af=${af} ca=${ca} rc`);
+      assert.equal(sha256(hostB.readBytes(MD16, LEN16)), sha256(blend16Ref(d16, s32, W, H, ST16, ST32, ca, af, is565)), `blend_${nm} af=${af} ca=${ca} parity`);
+      checks++;
+    }
+  }
+
+  // 6. COW_RO (-5) & CODE_FLAG (-6) zero-mutation checks on 16-bit solid & 565 blend!
   for (const [nm, expRc, mode] of [["cow_ro", -5, { cowRo: true }], ["code_flag", -6, { codeMarked: true }]]) {
     hostB.writeBytes(MD16, d16);
     hostB.setMode(MD16 + 4096n, 4096, mode);
     const dv = new DataView(exB.memory.buffer);
     writeDib80(dv, P_DST, { bitsVa: MD16, bpp: 16, w: W, h: H, stride: ST16, rm: 0xf800, gm: 0x07e0, bm: 0x001f, rs: 11, gs: 5, bs: 0, rl: 5, gl: 6, bl: 5 });
+    writeDib80(dv, P_SRC, { bitsVa: MSRC, bpp: 32, w: W, h: H, stride: ST32 });
     writeRect16(dv, P_RC, 0, 0, W, H);
+    writePoint8(dv, P_PT, 0, 0);
     assert.equal(exB.kwfex_mem1_solid_16(BigInt(P_DST), BigInt(P_RC), 0, 0x1234), expRc, `solid_16 ${nm} rc`);
-    assert.equal(sha256(hostB.readBytes(MD16, 4096)), sha256(d16.subarray(0, 4096)), `solid_16 ${nm} page0 untouched`);
+    assert.equal(exB.kwfex_mem1_blend_565_runtime_alpha(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 191, 1), expRc, `blend_565 ${nm} rc`);
+    assert.equal(sha256(hostB.readBytes(MD16, 4096)), sha256(d16.subarray(0, 4096)), `16bpp ${nm} page0 untouched`);
     hostB.setMode(MD16 + 4096n, 4096, {});
     checks++;
   }
-  console.log("MEM1_MULTI_BPP=PASS blend32_modes=6 solid16=565,555 copy16=565 solid24=bgr24 copy24=bgr24 faults=cow_ro,code_flag");
+  console.log("MEM1_MULTI_BPP=PASS blend32_modes=6 blend555_modes=4 blend565_modes=4 solid16=565,555 copy16=565 solid24=bgr24 copy24=bgr24 faults=cow_ro,code_flag");
 }
 
 dispA.destroy();
 
 const report = {
-  schema: "kwfex.llvm-auto-mem1-simd-bench.v1",
+  schema: "kwfex.llvm-auto-mem1-simd-bench.v2",
   evidenceLabel: "v8_mock_tlb_only",
   liveLinuxIntegration: false,
   pixelMathChanges: 0,
@@ -811,9 +905,24 @@ const report = {
   copyP2B: 0,
   checks,
   wineSha: prov.upstream_wine_sha,
+  digests: {
+    mem0_wasm_sha256: sha256(mem0Bytes),
+    mem1_il1_wasm_sha256: sha256(mem1Bytes),
+    ...(mem1Il2Path ? { mem1_il2_wasm_sha256: sha256(readFileSync(mem1Il2Path)) } : {}),
+    hand_wasm_sha256: sha256(handBytes),
+    wine_primitives_c_sha256: prov.digests?.primitives_c ?? null,
+  },
   benchmarks: benchResults,
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(`LLVM_AUTO_MEM1_SIMD=PASS checks=${checks} imports=5 env_imports=0 wasi_imports=0 copy_b2p=0 copy_p2b=0 pixel_math_changes=0`);
-console.log(`BENCH_64x64 ${JSON.stringify(benchResults["64x64"])}`);
-console.log(`BENCH_256x256 ${JSON.stringify(benchResults["256x256"])}`);
+const slim = (b) => Object.fromEntries(Object.entries(b).map(([k, v]) => {
+  if (v && typeof v === "object" && "spreads" in v) {
+    const { spreads, ...rest } = v;
+    const spSummary = Object.fromEntries(Object.entries(spreads).map(([sk, sv]) => [sk, `${sv.min}..${sv.max}(n=${sv.reps},it=${sv.iters},t>=${sv.min_trial_ms}ms)`]));
+    return [k, { ...rest, spreads: spSummary }];
+  }
+  return [k, v];
+}));
+console.log(`BENCH_64x64 ${JSON.stringify(slim(benchResults["64x64"]))}`);
+console.log(`BENCH_256x256 ${JSON.stringify(slim(benchResults["256x256"]))}`);

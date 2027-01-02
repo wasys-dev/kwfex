@@ -363,7 +363,8 @@ bool provenUnsignedDiv255(Value *V, Instruction *At, const DataLayout &DL,
 }
 
 Value *buildExactDiv255(Value *X, IRBuilder<> &B, bool UseByteSplit,
-                        const DataLayout &DL, Instruction *At) {
+                        const DataLayout &DL, Instruction *At,
+                        uint64_t &FoldedAdd) {
   Type *I32 = Type::getInt32Ty(B.getContext());
   if (UseByteSplit) {
     // X = 256*H + L = 255*H + (H+L). For X <= 130177,
@@ -410,6 +411,7 @@ Value *buildExactDiv255(Value *X, IRBuilder<> &B, bool UseByteSplit,
         T = B.CreateAdd(Base, ConstantInt::get(I32, C->getZExtValue() + 1),
                         "kwfex.div255.t");
         cast<BinaryOperator>(T)->setHasNoUnsignedWrap();
+        ++FoldedAdd;
       }
     }
   }
@@ -430,11 +432,12 @@ class GuestVaNarrowDiv255Pass
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
     uint64_t RewrittenUDiv = 0, RewrittenMagic32 = 0, RewrittenMagic64 = 0;
-    uint64_t RejectedRange = 0;
+    uint64_t RejectedRange = 0, FoldedAdd = 0;
     const DataLayout &DL = M.getDataLayout();
     for (Function &F : M) {
       if (F.isDeclaration()) continue;
       SmallVector<Instruction *, 32> Candidates;
+      SmallVector<Instruction *, 16> DeadAdds;
       for (Instruction &I : instructions(F)) Candidates.push_back(&I);
       for (Instruction *I : Candidates) {
         if (!I->getParent()) continue;
@@ -465,9 +468,12 @@ public:
 
         IRBuilder<> B(I);
         const bool UseByteSplit = Maximum.ugt(APInt(32, 65535));
-        Value *Quotient = buildExactDiv255(Numerator, B, UseByteSplit, DL, I);
+        Instruction *MaybeDeadAdd = dyn_cast<BinaryOperator>(Numerator);
+        Value *Quotient = buildExactDiv255(Numerator, B, UseByteSplit, DL, I, FoldedAdd);
         I->replaceAllUsesWith(Quotient);
         I->eraseFromParent();
+        if (MaybeDeadAdd && MaybeDeadAdd->use_empty())
+          DeadAdds.push_back(MaybeDeadAdd);
         if (Pattern == "udiv") ++RewrittenUDiv;
         else if (Pattern == "magic_i32") ++RewrittenMagic32;
         else if (Pattern == "magic_i64") ++RewrittenMagic64;
@@ -477,10 +483,15 @@ public:
         if (UseByteSplit) errs() << " algorithm=byte_split";
         errs() << "\n";
       }
+      for (Instruction *Dead : DeadAdds) {
+        if (Dead->getParent() && Dead->use_empty())
+          Dead->eraseFromParent();
+      }
     }
     errs() << "KWFEX_NARROW_DIV255_SUMMARY udiv=" << RewrittenUDiv
            << " magic_i32=" << RewrittenMagic32
            << " magic_i64=" << RewrittenMagic64
+           << " folded_add=" << FoldedAdd
            << " rejected_range=" << RejectedRange << "\n";
     return RewrittenUDiv || RewrittenMagic32 || RewrittenMagic64
                ? PreservedAnalyses::none()

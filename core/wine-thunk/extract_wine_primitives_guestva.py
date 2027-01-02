@@ -524,6 +524,26 @@ void kwfex_wine_copy_rect_24(const dib_info *dst, const RECT *rect,
                              int32_t rop2, int32_t overlap) {
   copy_rect_24(dst, rect, src, origin, rop2, overlap);
 }
+__attribute__((visibility("default")))
+void kwfex_wine_blend_555_runtime_alpha(const dib_info *dst, const RECT *rect,
+                                        const dib_info *src, const POINT *offset,
+                                        uint32_t source_alpha,
+                                        uint32_t alpha_format) {
+  const BLENDFUNCTION blend = {
+    0, 0, (BYTE)source_alpha, (BYTE)alpha_format
+  };
+  blend_rects_555(dst, 1, rect, src, offset, blend);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_blend_565_runtime_alpha(const dib_info *dst, const RECT *rect,
+                                        const dib_info *src, const POINT *offset,
+                                        uint32_t source_alpha,
+                                        uint32_t alpha_format) {
+  const BLENDFUNCTION blend = {
+    0, 0, (BYTE)source_alpha, (BYTE)alpha_format
+  };
+  blend_rects_16(dst, 1, rect, src, offset, blend);
+}
 ''')
 
     output_text = "".join(output)
