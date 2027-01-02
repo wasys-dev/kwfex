@@ -26,6 +26,7 @@ const MAX_DIRECT_SLICE_BYTES = 131072;
 const BATCH_REFILL_PAGES = 32;
 
 const KTX2_OPS = new Set([9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21]);
+const KBT1_OP = 5;
 const KDF2_OP = 15;
 
 const u64 = (v) => BigInt.asUintN(64, typeof v === "bigint" ? v : BigInt(v));
@@ -104,8 +105,25 @@ export function createProtonCoarseHost({
   kdf2Path = null,
   fallbackHost = null,
 }) {
-  const baseHost = (ktx1Path || kad1Path || kbt1Path)
-    ? createCoarseAbi10Host({ ktx1Path, kad1Path, kbt1Path, fallbackHost })
+  let kbt1Mod = null;
+  let baseKbt1Path = kbt1Path;
+  if (kbt1Path) {
+    const mod = new WebAssembly.Module(readFileSync(kbt1Path));
+    const imps = WebAssembly.Module.imports(mod);
+    const usesGuestMem = imps.some((imp) => imp.module === "kwfex_guest_mem" && imp.name === "memory");
+    if (usesGuestMem) {
+      for (const imp of imps) {
+        if (imp.module !== "kwfex_guest_mem" && imp.module !== "kwfex_guestva_raw") {
+          throw new Error(`KBT1-MEM1: forbidden import ${imp.module}.${imp.name}`);
+        }
+      }
+      kbt1Mod = mod;
+      baseKbt1Path = null;
+    }
+  }
+
+  const baseHost = (ktx1Path || kad1Path || baseKbt1Path)
+    ? createCoarseAbi10Host({ ktx1Path, kad1Path, kbt1Path: baseKbt1Path, fallbackHost })
     : fallbackHost;
 
   let ktx2Mod = null;
@@ -141,6 +159,11 @@ export function createProtonCoarseHost({
 
   let layoutVerifiedKernel = null;
   let layoutOk = false;
+  let kbt1Inst = null;
+  let kbt1Mem = null;
+  let kbt1OpStatsScratchPtr = 0n;
+  let kbt1PrevAa16Hits = 0;
+  let kbt1PrevAa16Misses = 0;
   let ktx2Inst = null;
   let ktx2Mem = null;
   let kdf2Inst = null;
@@ -149,6 +172,9 @@ export function createProtonCoarseHost({
 
   const extraStats = {
     calls: 0,
+    kbt1Calls: 0,
+    kbt1WasmMs: 0,
+    kbt1HostBoundaryMs: 0,
     hostPageSliceCalls: 0,
     dtlbFastSliceHits: 0,
     dtlbSlowFallbacks: 0,
@@ -294,6 +320,49 @@ export function createProtonCoarseHost({
     };
   }
 
+  function ensureKbt1(memory) {
+    if (kbt1Inst && kbt1Mem === memory) return kbt1Inst;
+    let instRef = null;
+    instRef = new WebAssembly.Instance(kbt1Mod, makeRawImports(memory, () => instRef.exports.memory));
+    const ex = instRef.exports;
+    kbt1OpStatsScratchPtr = 0n;
+    if (typeof ex.kbt1_mem1_get_op_stats === "function" && ex.memory) {
+      const isMem64 = typeof ex.kbt1_mem1_ptr_size === "function" ? (ex.kbt1_mem1_ptr_size() === 8) : true;
+      const oldBytes = ex.memory.buffer.byteLength;
+      ex.memory.grow(isMem64 ? 1n : 1);
+      kbt1OpStatsScratchPtr = BigInt(oldBytes);
+    }
+    kbt1PrevAa16Hits = typeof ex.kbt1_mem1_aa16_cache_hits === "function" ? (ex.kbt1_mem1_aa16_cache_hits() >>> 0) : 0;
+    kbt1PrevAa16Misses = typeof ex.kbt1_mem1_aa16_cache_misses === "function" ? (ex.kbt1_mem1_aa16_cache_misses() >>> 0) : 0;
+    kbt1Inst = instRef;
+    kbt1Mem = memory;
+    return instRef;
+  }
+
+  function readAndResetKbt1OpStats() {
+    if (!kbt1Inst) return null;
+    const ex = kbt1Inst.exports;
+    if (typeof ex.kbt1_mem1_get_op_stats !== "function" || kbt1OpStatsScratchPtr === 0n) return null;
+    ex.kbt1_mem1_get_op_stats(kbt1OpStatsScratchPtr);
+    const dv = new DataView(ex.memory.buffer, Number(kbt1OpStatsScratchPtr), 48);
+    const curHits = typeof ex.kbt1_mem1_aa16_cache_hits === "function" ? (ex.kbt1_mem1_aa16_cache_hits() >>> 0) : 0;
+    const curMisses = typeof ex.kbt1_mem1_aa16_cache_misses === "function" ? (ex.kbt1_mem1_aa16_cache_misses() >>> 0) : 0;
+    const stats = {
+      solid: Number(dv.getBigUint64(0, true)),
+      copy: Number(dv.getBigUint64(8, true)),
+      glyph_aa16: Number(dv.getBigUint64(16, true)),
+      reuse_hits: Number(dv.getBigUint64(24, true)),
+      other: Number(dv.getBigUint64(32, true)),
+      batches: Number(dv.getBigUint64(40, true)),
+      aa16_cache_hits: (curHits - kbt1PrevAa16Hits) >>> 0,
+      aa16_cache_misses: (curMisses - kbt1PrevAa16Misses) >>> 0,
+    };
+    kbt1PrevAa16Hits = curHits;
+    kbt1PrevAa16Misses = curMisses;
+    if (typeof ex.kbt1_mem1_reset_op_stats === "function") ex.kbt1_mem1_reset_op_stats();
+    return stats;
+  }
+
   function ensureKtx2(memory) {
     if (ktx2Inst && ktx2Mem === memory) return ktx2Inst;
     let instRef = null;
@@ -357,7 +426,7 @@ export function createProtonCoarseHost({
   }
 
   function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
-    if (u64(a0) === KWFEX_ABI10_CPUID_COARSE_LEAF && (ktx2Mod || kdf2Mod)) {
+    if (u64(a0) === KWFEX_ABI10_CPUID_COARSE_LEAF && (kbt1Mod || ktx2Mod || kdf2Mod)) {
       const envVa = u64(a1);
       const stage = BigInt(kernel.kwfex_gva_external_stage_v1());
       const st = kernel.kwfex_gva_copy_from_v1(cpu, envVa, 32, stage) >>> 0;
@@ -367,6 +436,45 @@ export function createProtonCoarseHost({
         const reqVa = dv.getBigUint64(8, true);
         const auxVa = dv.getBigUint64(16, true);
         const auxLen = dv.getUint32(24, true);
+
+        if (coarseOp === KBT1_OP && kbt1Mod) {
+          const t0 = performance.now();
+          const ctx = getFastCtx(kernel, memory, cpu);
+          const inst = ensureKbt1(memory);
+          const ex = inst.exports;
+          const execBatch = ex.kbt1_exec_batch_mem1 ?? ex.kbt1_exec_batch;
+          if (typeof execBatch !== "function") {
+            throw new Error(`KBT1-MEM1 missing exec_batch export; got [${Object.keys(ex).join(",")}]`);
+          }
+          active = { kernel, cpu, ctx };
+          let rc = -38;
+          const tw0 = performance.now();
+          try {
+            rc = runBound(inst, ctx, () => execBatch(reqVa)) | 0;
+          } finally {
+            active = null;
+          }
+          const tw1 = performance.now();
+          extraStats.calls++;
+          extraStats.kbt1Calls++;
+          extraStats.kbt1WasmMs += tw1 - tw0;
+          extraStats.kbt1HostBoundaryMs += Math.max(0, (tw1 - t0) - (tw1 - tw0));
+          extraStats.byOp.kbt1_op5 = (extraStats.byOp.kbt1_op5 ?? 0) + 1;
+          if (rc < 0 && typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+              (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+            return BigInt(3);
+          }
+          new DataView(memory.buffer, Number(stage), 32).setInt32(28, rc | 0, true);
+          const wst = writeGuestBytesFromStage(kernel, memory, cpu, envVa + 28n, Number(stage) + 28, 4);
+          if (wst !== 0) {
+            if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+                (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+              return BigInt(3);
+            }
+            return BigInt(-1);
+          }
+          return BigInt(rc | 0);
+        }
 
         if (KTX2_OPS.has(coarseOp) && ktx2Mod) {
           const ctx = getFastCtx(kernel, memory, cpu);
@@ -486,12 +594,18 @@ export function createProtonCoarseHost({
     dispatch,
     snapshotAndReset: (label, path) => {
       if (baseHost?.snapshotAndReset) baseHost.snapshotAndReset(label, path);
-      if (path && (ktx2Mod || kdf2Mod)) {
+      if (path && (kbt1Mod || ktx2Mod || kdf2Mod)) {
+        const kbt1OpStats = readAndResetKbt1OpStats();
         const extraPath = path.replace(/\.json$/, ".ktx2_kdf2.json");
         mkdirSync(dirname(extraPath), { recursive: true });
-        writeFileSync(extraPath, `${JSON.stringify({ label, wineRuntime: "GE-Proton11-20", dtlbRefillBatchPages: BATCH_REFILL_PAGES, ...extraStats }, null, 2)}\n`);
+        writeFileSync(extraPath, `${JSON.stringify({ label, wineRuntime: "GE-Proton11-20", dtlbRefillBatchPages: BATCH_REFILL_PAGES, ...(kbt1OpStats ? { kbt1OpStats } : {}), ...extraStats }, null, 2)}\n`);
+      } else {
+        readAndResetKbt1OpStats();
       }
       extraStats.calls = 0;
+      extraStats.kbt1Calls = 0;
+      extraStats.kbt1WasmMs = 0;
+      extraStats.kbt1HostBoundaryMs = 0;
       extraStats.hostPageSliceCalls = 0;
       extraStats.dtlbFastSliceHits = 0;
       extraStats.dtlbSlowFallbacks = 0;

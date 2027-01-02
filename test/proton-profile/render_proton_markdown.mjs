@@ -25,7 +25,7 @@ lines.push("");
 lines.push(`> **Runtime & workload note:** Strictly isolated **GE-Proton11-20** (\`proton-x86_64\`, \`ValveSoftware/wine@1d4d61c6\`) run on **live ABI 10 Linux**. Do **not** conflate with Wine 11.0 (\`wow64\`). Per-workload provenance is explicitly tagged in the \`Class\` column (\`self_authored_synthetic_pe\` for the 4 synthetic apps vs \`third_party_upstream_pe\` for \`tp1..tp4\`).`);
 lines.push("");
 lines.push(`- **Schema:** \`${report.schema}\` | **wineRuntime:** \`${report.wineRuntime}\` | **peProvenance:** \`${report.peProvenance ?? "mixed_per_workload"}\` | **Live Linux:** \`${report.liveLinuxIntegration}\` | **AutoBatch mode:** \`${report.autobatch_mode ?? "none"}\``);
-lines.push(`- **Safety & DTLB:** \`codeFlagDirectWriteViolations=${report.codeFlagDirectWriteViolations ?? 0}\` | \`codeFlagBlocked=${report.codeFlagBlocked ?? 0}\` | \`inlineDtlbBoundCalls=${report.inlineDtlbBoundCalls ?? 0}\` | \`hostPageSliceCalls=${report.hostPageSliceCalls ?? 0}\``);
+lines.push(`- **Safety & DTLB:** \`codeFlagDirectWriteViolations=${report.codeFlagDirectWriteViolations ?? 0}\` | \`codeFlagBlocked=${report.codeFlagBlocked ?? 0}\` | \`inlineDtlbBoundCalls=${report.inlineDtlbBoundCalls ?? 0}\` | \`dtlbV2BoundCalls=${report.dtlbV2BoundCalls ?? 0}\` | \`hostPageSliceCalls=${report.hostPageSliceCalls ?? 0}\``);
 lines.push(`- **Arms:** \`${report.baseline_arm}\`${report.control_arm ? ` | \`${report.control_arm}\`` : ""} | \`${report.candidate_arm ?? "none"}\` | \`${report.llvm_arm ?? "none"}\` | \`${report.autobatch_arm ?? "none"}\` | \`${report.coarse_arm ?? "none"}\``);
 if (report.ddb_dibsection_probe) {
   const dp = report.ddb_dibsection_probe;
@@ -68,6 +68,8 @@ const fmtDtlb = (d) => {
   if (d.dtlbPreRefillHits !== undefined || d.dtlbPostRefillHits !== undefined) {
     return `${d.dtlbHitRatePct}% (${d.dtlbPreRefillHits ?? 0}/${d.dtlbPostRefillHits ?? 0}${rz})`;
   }
+  const totalSlices = (d.dtlbFastSliceHits ?? 0) + (d.dtlbSlowFallbacks ?? 0);
+  if (d.dtlbInWasm || totalSlices === 0) return `in-wasm${rz}`;
   return `${d.dtlbHitRatePct}%${rz}`;
 };
 
@@ -102,6 +104,21 @@ if (abCounterEntries.length > 0) {
     const gapStr = gvc ? `${gvc.total_gap_ms} (wasm ${gvc.wasm_gap_ms} + gdi ${gvc.wine_gdi_and_other_gap_ms})` : "—";
     const opStr = `${gc.tb_queued ?? 0}/${gc.sb_queued ?? 0}/${gc.gl_queued ?? 0}/${gc.gl_fallback ?? 0}`;
     lines.push(`| \`${wKey}\` | ${gc.queued ?? 0} | ${gc.batches ?? 0} | ${gc.flushed ?? 0} | ${gc.dst_sw ?? 0} | ${gc.hazard ?? 0} | ${gc.overflow ?? 0} | ${gc.barrier ?? 0} | ${gc.scroll ?? 0} | ${opStr} | ${gc.ineligible ?? 0} | ${gc.dibsection_skipped ?? 0} | ${gapStr} | ${gc.errors ?? 0} |`);
+  }
+}
+
+const kbt1OpEntries = Object.entries(report.workloads).filter(([, w]) => w.autobatch?.kbt1_op_stats || w.coarse?.kbt1_op_stats);
+if (kbt1OpEntries.length > 0) {
+  lines.push("");
+  lines.push("### KBT1-MEM1 Op Breakdown (`kbt1_mem1_get_op_stats`)");
+  lines.push("");
+  lines.push("| Workload | Arm | `solid` | `copy` | `glyph_aa16` | `reuse_hits` | `other` | `batches` | `aa16_cache` (hit/miss) |");
+  lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |");
+  for (const [wKey, w] of kbt1OpEntries) {
+    for (const [armLabel, ops] of [["autobatch", w.autobatch?.kbt1_op_stats], ["coarse", w.coarse?.kbt1_op_stats]]) {
+      if (!ops) continue;
+      lines.push(`| \`${wKey}\` | \`${armLabel}\` | ${ops.solid ?? 0} | ${ops.copy ?? 0} | ${ops.glyph_aa16 ?? 0} | ${ops.reuse_hits ?? 0} | ${ops.other ?? 0} | ${ops.batches ?? 0} | ${ops.aa16_cache_hits ?? 0}/${ops.aa16_cache_misses ?? 0} |`);
+    }
   }
 }
 

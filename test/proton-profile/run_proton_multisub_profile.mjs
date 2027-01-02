@@ -65,6 +65,7 @@ const coarseBatch = args.includes("--coarse-batch");
 const coarseDecode = args.includes("--coarse-decode");
 const coarseText = args.includes("--coarse-text");
 const coarseZlib = args.includes("--coarse-zlib");
+const consumerHooksOn = args.includes("--consumer-hooks-on");
 const fontPath = opt("--font-path", null);
 const ktx1Wasm = opt("--ktx1-wasm") ? resolve(opt("--ktx1-wasm")) : null;
 const ktx2Wasm = opt("--ktx2-wasm") ? resolve(opt("--ktx2-wasm")) : null;
@@ -92,7 +93,7 @@ if (!existsSync(protonDataImg)) {
 
 const hasCoarseHost = Boolean(ktx1Wasm || kad1Wasm || kbt1Wasm || ktx2Wasm || kdf2Wasm);
 if (hasCoarseHost) {
-  if (ktx2Wasm || kdf2Wasm) {
+  if (kbt1Wasm || ktx2Wasm || kdf2Wasm) {
     const { createProtonCoarseHost } = await import("./proton_ktx2_kdf2_host.mjs");
     globalThis.__kwfexFastmemHost = createProtonCoarseHost({
       ktx1Path: ktx1Wasm,
@@ -303,6 +304,12 @@ try {
   if (hasCoarseHost) {
     envHeader.push(`export KWFEX_COARSE_PIPELINE_KIND=${activeKind}`);
   }
+  if (consumerHooksOn) {
+    envHeader.push(
+      "export KWFEX_KTX2_WIN32U=1",
+      "export KWFEX_KDF2_WIN32U=1",
+    );
+  }
 
   const textExtraArgs = coarseText ? (fontPath ? ["--coarse-text", "--font-path", fontPath] : ["--coarse-text"]) : [];
   const docExtraArgs = [...textExtraArgs, ...(coarseZlib ? ["--coarse-zlib"] : [])];
@@ -380,6 +387,7 @@ try {
       const payload = JSON.parse(line.slice(job.resPrefix.length));
       const tStatsPath = join(outDir, `${arm}-${job.key}-t${t}-stats.json`);
       const tCoarsePath = join(outDir, `${arm}-${job.key}-t${t}-stats.coarse.json`);
+      const tExtraPath = join(outDir, `${arm}-${job.key}-t${t}-stats.ktx2_kdf2.json`);
       globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_${job.key}_t${t}`, tStatsPath);
       if (t > 0 && payload.final_fb_sha256 !== trialRecords[0].payload.final_fb_sha256) {
         throw new Error(`${job.exe} non-deterministic final_fb_sha256 across trials (${arm}): t0=${trialRecords[0].payload.final_fb_sha256} t${t}=${payload.final_fb_sha256}`);
@@ -397,15 +405,17 @@ try {
           }
         }
       }
-      trialRecords.push({ t, wall_ms: wr.ms, payload, stderr_tail: wr.err.slice(-1000), autobatchCounters, statsPath: tStatsPath, coarsePath: tCoarsePath });
+      trialRecords.push({ t, wall_ms: wr.ms, payload, stderr_tail: wr.err.slice(-1000), autobatchCounters, statsPath: tStatsPath, coarsePath: tCoarsePath, extraPath: tExtraPath });
       console.log(`PROTON11_RUN_PASS arm=${arm} workload=${job.key} trial=${t + 1}/${trials} init_ms=${ir.ms} proc_wall_ms=${wr.ms} workload_qpc_ms=${payload.total_workload_ms}`);
     }
     const sorted = [...trialRecords].sort((a, b) => Number(a.payload.total_workload_ms) - Number(b.payload.total_workload_ms));
     const med = sorted[Math.floor(sorted.length / 2)];
     const statsPath = join(outDir, `${arm}-${job.key}-stats.json`);
     const coarsePath = join(outDir, `${arm}-${job.key}-stats.coarse.json`);
+    const extraPath = join(outDir, `${arm}-${job.key}-stats.ktx2_kdf2.json`);
     if (existsSync(med.statsPath)) copyFileSync(med.statsPath, statsPath);
     if (existsSync(med.coarsePath)) copyFileSync(med.coarsePath, coarsePath);
+    if (existsSync(med.extraPath)) copyFileSync(med.extraPath, extraPath);
     const msList = sorted.map((r) => Number(r.payload.total_workload_ms));
     const fpsList = sorted.filter((r) => r.payload.fps !== undefined).map((r) => Number(r.payload.fps)).sort((a, b) => a - b);
     const p50List = sorted.filter((r) => r.payload.p50_frame_ms !== undefined).map((r) => Number(r.payload.p50_frame_ms)).sort((a, b) => a - b);
