@@ -199,6 +199,7 @@ let jsonKtx2Present = false;
 let jsonKdf2Present = false;
 let ktx2LeakedSlots = 0;
 let ktx2LeakSeen = false;
+const sliceTelemetry = [];
 
 outLines.push("### JSON Stats & Hash Forensics");
 outLines.push("```text");
@@ -220,6 +221,26 @@ for (const f of jsonFiles) {
       ktx2LeakSeen = true;
       ktx2LeakedSlots += (c - d);
     }
+  }
+  // Track host_slices / dtlbPreRefillHits / dtlbPostRefillHits per workload stats file
+  let hostSlices = null;
+  let preRefill = null;
+  let postRefill = null;
+  let kdf2Ops = 0;
+  for (const [k, v] of leaves) {
+    if (typeof v !== "number") continue;
+    if (/(^|\.)(hostPageSliceCalls|host_slices)$/i.test(k)) hostSlices = (hostSlices ?? 0) + v;
+    else if (/dtlbPreRefillHits$/i.test(k)) preRefill = (preRefill ?? 0) + v;
+    else if (/dtlbPostRefillHits$/i.test(k)) postRefill = (postRefill ?? 0) + v;
+    else if (/kdf2.*(calls|commits)$/i.test(k) && !/error|fail|miss|skip|fallback/i.test(k)) kdf2Ops += v;
+  }
+  if (hostSlices === null) {
+    const r = leaves.find(([k, v]) => typeof v === "number" && /(^|\.)hostReadSlices$/i.test(k))?.[1];
+    const w = leaves.find(([k, v]) => typeof v === "number" && /(^|\.)hostWriteSlices$/i.test(k))?.[1];
+    if (r !== undefined || w !== undefined) hostSlices = (r ?? 0) + (w ?? 0);
+  }
+  if (hostSlices !== null || preRefill !== null || postRefill !== null) {
+    sliceTelemetry.push({ rel, hostSlices: hostSlices ?? 0, preRefill, postRefill, kdf2Ops });
   }
   outLines.push(`${rel}: (${leaves.length} matching fields)`);
   for (const [k, v] of leaves.slice(0, 120)) {
@@ -327,6 +348,16 @@ outLines.push(`- **KDF2 in stats JSON**: \`present=${jsonKdf2Present}\` \`nonZer
 outLines.push(`- **ktx2_all_pes_hit**: \`${ktx2AllPesHit}\` (checked=${ktx2Main.length}${ktx2FallbackPes.length > 0 ? `, fallback_only=[${ktx2FallbackPes.join(", ")}]` : ""})`);
 outLines.push(`- **ktx2_leaked_face_slots**: \`${ktx2LeakSeen ? ktx2LeakedSlots : "n/a"}\` (sum of \`LOAD_FONT.commits - DONE_FACE.calls\`)`);
 outLines.push(`- **kdf2_live_submitted**: \`${kdf2LiveSubmitted}\` (\`kdf2_live_submitted_gt_0=${kdf2LiveSubmitted > 0}\`, \`kdf2_unaccounted_entries=${kdf2UnaccountedEntries}\`${kdf2LastRcs.length > 0 ? `, \`nonzero_last_rc=[${kdf2LastRcs.join(", ")}]\`` : ""})`);
+const sliceAlerts = sliceTelemetry.filter((s) => s.hostSlices > 100 || (s.preRefill ?? 0) > 0);
+if (sliceTelemetry.length > 0) {
+  const summary = sliceTelemetry.map((s) => `${s.rel}(slices=${s.hostSlices},pre=${s.preRefill ?? "n/a"},post=${s.postRefill ?? "n/a"},kdf2=${s.kdf2Ops})`).join("; ");
+  outLines.push(`- **host_slices / DTLB refill telemetry**: ${summary}`);
+  if (sliceAlerts.length > 0) {
+    outLines.push(`- **HOST_SLICE_ALERT**: \`${sliceAlerts.length}\` file(s) with \`hostSlices > 100\` or \`dtlbPreRefillHits > 0\` -> ${sliceAlerts.map((s) => `${s.rel}(slices=${s.hostSlices},pre=${s.preRefill ?? "n/a"})`).join(", ")}`);
+  }
+} else {
+  outLines.push("- **host_slices / DTLB refill telemetry**: `n/a` (not emitted in JSON stats)");
+}
 outLines.push(`- **KTX2_HOOK_FIRED**: \`${(ktx2Std.nonZero || jsonKtx2NonZero) ? "YES" : "NO (0 or absent — DO NOT CLAIM FIRING)"}\``);
 outLines.push(`- **KDF2_HOOK_FIRED**: \`${(kdf2Std.nonZero || jsonKdf2NonZero || kdf2LiveSubmitted > 0) ? "YES" : "NO (0 or absent — DO NOT CLAIM FIRING)"}\``);
 outLines.push("");

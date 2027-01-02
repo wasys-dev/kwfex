@@ -230,10 +230,10 @@ if (p123) {
   const r = JSON.parse(readFileSync(p123, "utf8"));
   const sp = r.stretchParity?.checks ? Object.entries(r.stretchParity.checks).map(([k, v]) => `${k}=${v}`).join(",") : "—";
   const info = `liveLinux=${r.liveLinuxIntegration ?? false} stretch=[${sp}] pixelMathChanges=${r.pixelMathChanges ?? 0}`;
-  lines.push(`| \`#123\` | \`53312446243\` | \`${p123.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#123\` | \`53313025436\` | \`${p123.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR123_OK file=${p123.split("/").pop()} ${info}`);
 } else if (dir123) {
-  lines.push("| `#123` | `53312446243` | _(not found)_ | — |");
+  lines.push("| `#123` | `53313025436` | _(not found)_ | — |");
 }
 
 const p126 = findMatching(dir126, /report.*\.json$/i)[0] ?? findMatching(dir126, /\.json$/i)[0];
@@ -273,10 +273,10 @@ if (p128) {
   const traps = r.win32uTrapImports ?? r.win32u_traps ?? "?";
   const trapsHit = r.trapHits ?? r.traps_hit ?? "?";
   const info = `scenarios=${r.scenariosPassed ?? sc.length}/${r.scenariosTotal ?? sc.length} traps=${traps} traps_hit=${trapsHit} engines=[${engStr}]`;
-  lines.push(`| \`#128\` | \`53311511459\` | \`${p128.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#128\` | \`53312767824\` | \`${p128.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR128_OK file=${p128.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#128` | `53311511459` | _(not found)_ | — |");
+  lines.push("| `#128` | `53312767824` | _(not found)_ | — |");
 }
 
 const md = `${lines.join("\n")}\n`;
