@@ -1,0 +1,91 @@
+name: AGY In-Wasm Direct C2 DTLB on mem0 (mem1)
+
+on:
+  pull_request:
+    paths:
+      - "core/fastmem-runtime/inline-dtlb-mem1/**"
+      - "core/fastmem-runtime/patch_llvm_mem1.mjs"
+      - "core/contracts/kwfex_fastmem_tlb_contract_v1.h"
+      - ".github/workflows/agy-wasm-inline-dtlb-mem1.yml"
+  push:
+    branches:
+      - "agy/wasm-inline-dtlb-mem1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inline-dtlb-mem1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - name: Install clang-22 / lld-22 / llvm-22-dev / wabt / gcc / python3
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc python3 >/dev/null
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /etc/apt/sources.list.d/llvm.gpg
+          echo "deb [signed-by=/etc/apt/sources.list.d/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22-dev >/dev/null
+          clang-22 --version | head -n 1
+          opt-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+          node -v
+
+      - name: Build & verify In-Wasm Direct C2 DTLB on mem0
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/inline_dtlb_mem1_out"
+          node --check core/fastmem-runtime/inline-dtlb-mem1/test_inline_dtlb_mem1.mjs
+          chmod +x core/guestva-llvm/build_pass.sh \
+                   core/wine-thunk/build_upstream_wine_kpf1_core.sh \
+                   core/fastmem-runtime/inline-dtlb-mem1/build_inline_dtlb_mem1.sh
+          core/fastmem-runtime/inline-dtlb-mem1/build_inline_dtlb_mem1.sh "$OUT"
+
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const lines = [
+              "## AGY In-Wasm Direct C2 DTLB on `mem0` (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)",
+              "",
+              `- **Checks**: ${r.checks} · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
+              `- **CODE_FLAG (-6)**: \`status=${r.codeFlagTest.status}\`, \`directRc=${r.codeFlagTest.directRc}\`, \`jsWriteSlicesOnDirect=${r.codeFlagTest.jsWriteSlicesOnDirect}\`, \`codeFlagAborts=${r.codeFlagTest.codeFlagAborts}\``,
+              "",
+              "| 256×256 Layout | Op | JS `page_slice` (ms) | JS slices (r/w) | Direct DTLB (ms) | DTLB slices (r/w) | Speedup |",
+              "|---|---|---:|---:|---:|---:|---:|",
+            ];
+            for (const [layout, ops] of Object.entries(r.benchmarks256x256)) {
+              for (const [op, b] of Object.entries(ops)) {
+                lines.push(`| \`${layout}\` | \`${op}\` | ${b.jsBaseMs} | ${b.jsBaseSlices.read}/${b.jsBaseSlices.write} | ${b.inlineDtlbMs} | ${b.inlineDtlbSlices.read}/${b.inlineDtlbSlices.write} | **${b.speedup}×** |`);
+              }
+            }
+            const md = lines.join("\n") + "\n";
+            process.stdout.write(md);
+            if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+          ' "$OUT/inline-dtlb-mem1-report.json"
+
+      - name: Upload inline DTLB mem1 modules & report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-inline-dtlb-mem1-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/inline_dtlb_mem1_out/inline-dtlb-mem1-report.json
+            ${{ runner.temp }}/inline_dtlb_mem1_out/simd-audit-inline-dtlb.json
+            ${{ runner.temp }}/inline_dtlb_mem1_out/js_base/wine-kpf1-mem1-js-baseline.wasm
+            ${{ runner.temp }}/inline_dtlb_mem1_out/inline_dtlb/wine-kpf1-mem1-inline-dtlb.wasm
+            ${{ runner.temp }}/inline_dtlb_mem1_out/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: warn

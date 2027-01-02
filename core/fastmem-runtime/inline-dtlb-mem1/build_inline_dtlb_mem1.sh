@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Builds apples-to-apples verbatim Wine 11.0 LLVM Auto-`mem1`-SIMD modules:
+#   (a) wine-kpf1-mem1-js-baseline.wasm  — #123 JS page_slice host-call baseline
+#   (b) wine-kpf1-mem1-inline-dtlb.wasm  — NEW In-Wasm Direct C2 DTLB on mem0 (0 JS host calls warm!)
+# ZERO cross-PR artifact downloads. ZERO GPL/LGPL copied into repo.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+OUT="${1:-${RUNNER_TEMP:-/tmp}/kwfex_inline_dtlb_mem1_out}"
+mkdir -p "$OUT/wine_kpf1" "$OUT/js_base" "$OUT/inline_dtlb"
+
+# 1. Build LLVM GuestVA frontend pass
+"${REPO_ROOT}/core/guestva-llvm/build_pass.sh" "$OUT/libKwfexGuestVaFrontend.so"
+
+# 2. Fetch pinned Wine 11.0 primitives.c + compile verbatim LLVM Auto-SIMD IR
+"${REPO_ROOT}/core/wine-thunk/build_upstream_wine_kpf1_core.sh" "$OUT/wine_kpf1" "$OUT/libKwfexGuestVaFrontend.so"
+
+# Compile shared verbatim Wine 11.0 primitives.c object (identical IR, zero pixel math changes)
+clang-22 --target=wasm64-unknown-unknown -O3 -msimd128 -fno-vectorize -fno-slp-vectorize \
+  -c "$OUT/wine_kpf1/wine-simd-markers.ll" -o "$OUT/wine-primitives-simd-o3.o"
+
+# 3. (a) Build #123 JS page_slice baseline
+clang-22 --target=wasm64-unknown-unknown -std=c11 -O3 -msimd128 -ffreestanding -fno-builtin \
+  -Wall -Wextra -Werror -c "${REPO_ROOT}/core/wine-thunk/wine_mem1_runtime_helpers.c" \
+  -o "$OUT/js_base/wine_mem1_runtime_helpers.o"
+
+wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+  --export=kwfex_mem1_dispatch_v1 \
+  --export=kwfex_mem1_cache_reset \
+  --export=kwfex_mem1_page_slice_read_span \
+  --export=kwfex_mem1_page_slice_write_span \
+  --export=kwfex_mem1_page_slice_rw_span \
+  --export=kwfex_mem1_fill_u32 \
+  --export=kwfex_wine_dib_prim_dispatch_v1 \
+  --export=kwfex_c1_m1_dispatch_guard_v1 \
+  "$OUT/wine-primitives-simd-o3.o" \
+  "$OUT/wine_kpf1/wine-preflight.o" \
+  "$OUT/js_base/wine_mem1_runtime_helpers.o" \
+  -o "$OUT/js_base/wine-kpf1-mem1-js-pre.wasm"
+
+node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
+  --in "$OUT/js_base/wine-kpf1-mem1-js-pre.wasm" \
+  --out "$OUT/js_base/wine-kpf1-mem1-js-baseline.wasm" \
+  --require-mem0-copy 1
+
+# 4. (b) Build NEW In-Wasm Direct C2 DTLB module (EXACT 5 imports preserved!)
+clang-22 --target=wasm64-unknown-unknown -std=c11 -O3 -msimd128 -ffreestanding -fno-builtin \
+  -Wall -Wextra -Werror -I"${SCRIPT_DIR}" \
+  -c "${SCRIPT_DIR}/wine_mem1_inline_dtlb_helpers.c" \
+  -o "$OUT/inline_dtlb/wine_mem1_inline_dtlb_helpers.o"
+
+wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+  --export=kwfex_mem1_dispatch_v1 \
+  --export=kwfex_mem1_bind_dtlb \
+  --export=kwfex_mem1_dtlb_reset_stats \
+  --export=kwfex_mem1_dtlb_get_stats \
+  --export=kwfex_mem1_cache_reset \
+  --export=kwfex_mem1_page_slice_read_span \
+  --export=kwfex_mem1_page_slice_write_span \
+  --export=kwfex_mem1_page_slice_rw_span \
+  --export=kwfex_mem1_fill_u32 \
+  --export=kwfex_wine_dib_prim_dispatch_v1 \
+  --export=kwfex_c1_m1_dispatch_guard_v1 \
+  "$OUT/wine-primitives-simd-o3.o" \
+  "$OUT/wine_kpf1/wine-preflight.o" \
+  "$OUT/inline_dtlb/wine_mem1_inline_dtlb_helpers.o" \
+  -o "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb-pre.wasm"
+
+node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
+  --in "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb-pre.wasm" \
+  --out "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb.wasm" \
+  --require-mem0-copy 1
+
+# 5. Audit SIMD hot-loop codegen (enforce inner_vec_calls=0, i16x8>=150!)
+node "${REPO_ROOT}/core/guestva-llvm/audit_simd_loop_codegen.mjs" \
+  --assert-inner-vec-calls-zero \
+  --min-i16x8 "wine-kpf1-mem1-js-baseline.wasm=150" \
+  --min-i16x8 "wine-kpf1-mem1-inline-dtlb.wasm=150" \
+  "$OUT/js_base/wine-kpf1-mem1-js-baseline.wasm" \
+  "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb.wasm" \
+  --out "$OUT/simd-audit-inline-dtlb.json"
+
+# 6. Adversarial V8 parity, safety & timing benchmark (`v8_mock_tlb_only`)
+node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
+  "$OUT/js_base/wine-kpf1-mem1-js-baseline.wasm" \
+  "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb.wasm" \
+  "$OUT/wine_kpf1/wine-kpf1-core-provenance.json" \
+  "$OUT/inline-dtlb-mem1-report.json"
+
+(cd "$OUT" && find . -maxdepth 2 -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)

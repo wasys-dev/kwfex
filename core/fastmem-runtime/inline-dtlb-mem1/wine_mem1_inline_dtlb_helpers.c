@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: MIT
+/*
+ * Pure-MIT zero-copy multi-memory `mem1` runtime helpers WITH In-Wasm Direct
+ * C2 ABI 10 DTLB lookup on `mem0` (`kwfex_mem1_inline_dtlb.h`).
+ *
+ * Preserves the EXACT `5` external imports after `patch_llvm_mem1.mjs`:
+ *   - `kwfex_guest_mem.memory` (`memidx=0`)
+ *   - 4 `kwfex_guestva_raw.*` span/preflight fallback imports
+ *
+ * ZERO new host imports needed! `m1_load_u64` inlines directly to
+ * `i64.load mem0 align=0 off=0`, reading C2's live 16,384-entry DTLB straight
+ * out of `mem0` with ZERO JS calls on warm contiguous AND scattered 4 KiB PFNs.
+ *
+ * Call `kwfex_mem1_bind_dtlb(tlb_r_base, tlb_w_base, guest_mem_bytes)` ONCE
+ * per dispatch when `kwfex_inline_binding_allowed_v1(cpu) == 1`; pass
+ * `(0, 0, 0)` when disallowed to fall back 100% safely to host imports.
+ */
+#include <stdint.h>
+#include <wasm_simd128.h>
+#include "kwfex_mem1_inline_dtlb.h"
+
+/* 4 kept host imports (plus kwfex_guest_mem.memory inserted at memidx=0) */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read_span")))
+extern int32_t __kwfex_auto_page_slice_read_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write_span")))
+extern int32_t __kwfex_auto_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
+
+/* Direct mem0 ops inlined by patch_llvm_mem1.mjs (zero call overhead!) */
+#define M1_IMP(nm) __attribute__((import_module("kwfex_mem1_raw"), import_name(nm)))
+M1_IMP("load_u8")    extern uint32_t m1_load_u8(uint64_t off);
+M1_IMP("load_u16")   extern uint32_t m1_load_u16(uint64_t off);
+M1_IMP("load_u32")   extern uint32_t m1_load_u32(uint64_t off);
+M1_IMP("load_u64")   extern uint64_t m1_load_u64(uint64_t off);
+M1_IMP("store_u8")   extern void m1_store_u8(uint64_t off, uint32_t v);
+M1_IMP("store_u16")  extern void m1_store_u16(uint64_t off, uint32_t v);
+M1_IMP("store_u32")  extern void m1_store_u32(uint64_t off, uint32_t v);
+M1_IMP("store_u64")  extern void m1_store_u64(uint64_t off, uint64_t v);
+M1_IMP("store_v128") extern void m1_store_v128(uint64_t off, v128_t v);
+M1_IMP("fill_b")     extern void m1_fill_b(uint64_t off, uint32_t byte_val, uint32_t len);
+
+/* Entry from wine_atomic_preflight_guestva.c (verbatim Wine 11.0 primitives.c) */
+extern int32_t kwfex_wine_dib_prim_dispatch_v1(const void *req_ptr, int32_t *status_out);
+
+#define VPN_SHIFT   12u
+#define VPN_SIZE    4096u
+#define WIN_SIZE    65536u
+#define CACHE_SETS  128u
+
+typedef struct {
+  uint64_t va_base;
+  uint64_t mem_base;
+  uint32_t span_len;
+  uint32_t epoch;
+} win_slot_t;
+
+typedef struct {
+  win_slot_t way[2];
+  uint32_t   victim;
+} win_set_t;
+
+static win_set_t  g_rcache[CACHE_SETS];
+static win_set_t  g_wcache[CACHE_SETS];
+static win_slot_t g_rmru[2];
+static win_slot_t g_wmru[2];
+static uint32_t   g_mem1_epoch = 1u;
+
+static uint64_t g_dst_bound_start = 0u, g_dst_bound_end = 0u;
+static uint64_t g_src_bound_start = 0u, g_src_bound_end = 0u;
+
+/* Live direct-DTLB binding state (lives in mem1, completely isolated from mem0). */
+static kwfex_mem1_dtlb_state_v1 g_dtlb = { 0u, 0u, 0u, { 0u, 0u, 0u, 0u, 0u } };
+
+static inline uint32_t vpn_set_idx(uint64_t va) {
+  return (uint32_t)(va >> VPN_SHIFT) & (CACHE_SETS - 1u);
+}
+
+static inline void set_insert(win_set_t *table, const win_slot_t *entry, uint32_t ep) {
+  win_set_t *s = &table[vpn_set_idx(entry->va_base)];
+  if (s->way[0].epoch != ep || s->way[0].va_base == entry->va_base) {
+    s->way[0] = *entry;
+    s->victim = 1u;
+  } else if (s->way[1].epoch != ep || s->way[1].va_base == entry->va_base) {
+    s->way[1] = *entry;
+    s->victim = 0u;
+  } else {
+    uint32_t v = s->victim & 1u;
+    s->way[v] = *entry;
+    s->victim = v ^ 1u;
+  }
+}
+
+static inline void populate_span(
+    win_slot_t *mru, win_set_t *table,
+    uint64_t va, uint64_t raw_off, uint32_t got, uint32_t ep) {
+  win_slot_t entry;
+  entry.va_base = va;
+  entry.mem_base = raw_off;
+  entry.span_len = got;
+  entry.epoch = ep;
+  mru[1] = mru[0];
+  mru[0] = entry;
+  set_insert(table, &entry, ep);
+  uint32_t first_step = VPN_SIZE - (uint32_t)(va & (VPN_SIZE - 1u));
+  uint32_t pos = first_step;
+  while (pos < got) {
+    win_slot_t pslot;
+    pslot.va_base = va + pos;
+    pslot.mem_base = raw_off + pos;
+    pslot.span_len = got - pos;
+    pslot.epoch = ep;
+    set_insert(table, &pslot, ep);
+    pos += VPN_SIZE;
+  }
+}
+
+static inline void epoch_bump(void) {
+  g_dst_bound_start = g_dst_bound_end = 0u;
+  g_src_bound_start = g_src_bound_end = 0u;
+  g_mem1_epoch++;
+  if (g_mem1_epoch == 0u) {
+    for (uint32_t i = 0; i < CACHE_SETS; ++i) {
+      g_rcache[i].way[0].epoch = g_rcache[i].way[1].epoch = 0u;
+      g_wcache[i].way[0].epoch = g_wcache[i].way[1].epoch = 0u;
+    }
+    g_rmru[0].epoch = g_rmru[1].epoch = 0u;
+    g_wmru[0].epoch = g_wmru[1].epoch = 0u;
+    g_mem1_epoch = 1u;
+  }
+}
+
+/* Always bump epoch on rebind so zero stale VPN entries survive across bindings. */
+__attribute__((visibility("default")))
+void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes) {
+  kwfex_mem1_dtlb_bind(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes);
+  epoch_bump();
+}
+
+__attribute__((visibility("default")))
+void kwfex_mem1_dtlb_reset_stats(void) {
+  kwfex_mem1_dtlb_reset_stats(&g_dtlb);
+}
+
+__attribute__((visibility("default")))
+void kwfex_mem1_dtlb_get_stats(uint32_t out_ptr) {
+  if (!out_ptr) return;
+  uint64_t *dst = (uint64_t *)(uintptr_t)out_ptr;
+  dst[0] = g_dtlb.stats.hits;
+  dst[1] = g_dtlb.stats.coalesced_pages;
+  dst[2] = g_dtlb.stats.misses;
+  dst[3] = g_dtlb.stats.code_flag_aborts;
+  dst[4] = g_dtlb.stats.unbound_calls;
+}
+
+__attribute__((visibility("default")))
+void kwfex_mem1_cache_reset(void) {
+  epoch_bump();
+}
+
+/* Thin non-inline wrapper required so kwfex_mem1_dtlb_lookup_span can take its
+ * address cleanly? NO: use a static inline helper invoking m1_load_u64 directly
+ * so patch_llvm_mem1.mjs NEVER sees a non-call ref to an inlined import! */
+static uint64_t mem0_rd64_trampoline(uint64_t off) {
+  return m1_load_u64(off);
+}
+
+__attribute__((always_inline))
+static inline int32_t cached_lookup_span(
+    uint64_t va, int32_t max_bytes, uint32_t out_off_ptr,
+    win_slot_t *mru, win_set_t *table, int is_write) {
+  if (max_bytes <= 0) return 0;
+  uint64_t *out_off = (uint64_t *)(uintptr_t)out_off_ptr;
+  const uint32_t ep = g_mem1_epoch;
+
+  /* 1. 2-slot MRU fast-hit */
+  if (mru[0].epoch == ep && va >= mru[0].va_base) {
+    uint64_t delta = va - mru[0].va_base;
+    if (delta < (uint64_t)mru[0].span_len) {
+      uint32_t avail = mru[0].span_len - (uint32_t)delta;
+      *out_off = mru[0].mem_base + delta;
+      return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
+    }
+  }
+  if (mru[1].epoch == ep && va >= mru[1].va_base) {
+    uint64_t delta = va - mru[1].va_base;
+    if (delta < (uint64_t)mru[1].span_len) {
+      win_slot_t hit = mru[1];
+      mru[1] = mru[0];
+      mru[0] = hit;
+      uint32_t avail = hit.span_len - (uint32_t)delta;
+      *out_off = hit.mem_base + delta;
+      return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
+    }
+  }
+
+  /* 2. 2-way 4 KiB VPN set lookup */
+  win_set_t *set = &table[vpn_set_idx(va)];
+  for (uint32_t w = 0u; w < 2u; ++w) {
+    win_slot_t *sl = &set->way[w];
+    if (sl->epoch == ep && va >= sl->va_base) {
+      uint64_t delta = va - sl->va_base;
+      if (delta < (uint64_t)sl->span_len) {
+        win_slot_t hit = *sl;
+        set->victim = w ^ 1u;
+        mru[1] = mru[0];
+        mru[0] = hit;
+        uint32_t avail = hit.span_len - (uint32_t)delta;
+        *out_off = hit.mem_base + delta;
+        return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
+      }
+    }
+  }
+
+  /* Compute zero-speculation bounded request width */
+  int32_t req = max_bytes > (int32_t)WIN_SIZE ? (int32_t)WIN_SIZE : max_bytes;
+  uint64_t b_start = is_write ? g_dst_bound_start : g_src_bound_start;
+  uint64_t b_end   = is_write ? g_dst_bound_end   : g_src_bound_end;
+  if (b_end > b_start && va >= b_start && va < b_end) {
+    uint64_t bound_left = b_end - va;
+    int32_t cap = bound_left > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)bound_left;
+    if (cap > req) req = cap;
+  } else if (!is_write && g_dst_bound_end > g_dst_bound_start &&
+             va >= g_dst_bound_start && va < g_dst_bound_end) {
+    uint64_t bound_left = g_dst_bound_end - va;
+    int32_t cap = bound_left > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)bound_left;
+    if (cap > req) req = cap;
+  } else if (req > 0 && req < (int32_t)VPN_SIZE) {
+    int32_t page_left = (int32_t)(VPN_SIZE - (uint32_t)(va & (VPN_SIZE - 1u)));
+    if (page_left > req) req = page_left;
+  }
+
+  /* 3. In-Wasm Direct C2 DTLB lookup on mem0 (ZERO JS calls on warm hits!).
+   *    - Returns KWFEX_FM_ST_CODE_FLAG (-6) immediately on write to CODE_FLAG page.
+   *    - Returns >0 on validated hit (coalesced contiguous PFNs up to req).
+   *    - Returns 0 on miss / unbound / bounds -> clean fallback to host import. */
+  uint64_t raw_off = 0u;
+  int32_t dgot = kwfex_mem1_dtlb_lookup_span(&g_dtlb, mem0_rd64_trampoline, va, req, is_write, &raw_off);
+  if (dgot == KWFEX_FM_ST_CODE_FLAG) {
+    return KWFEX_FM_ST_CODE_FLAG; /* -6: fail closed, ZERO write, ZERO JS bypass! */
+  }
+  if (dgot > 0) {
+    *out_off = raw_off;
+    if (dgot <= (int32_t)WIN_SIZE) {
+      populate_span(mru, table, va, raw_off, (uint32_t)dgot, ep);
+    }
+    return (int32_t)((uint32_t)max_bytes < (uint32_t)dgot ? (uint32_t)max_bytes : (uint32_t)dgot);
+  }
+
+  /* 4. Cold miss / RO / COW / unmapped / unbound -> host raw import */
+  int32_t got = is_write
+      ? __kwfex_auto_page_slice_write_span(va, req, (uint32_t)(uintptr_t)&raw_off)
+      : __kwfex_auto_page_slice_read_span(va, req, (uint32_t)(uintptr_t)&raw_off);
+  if (got <= 0) return got;
+  *out_off = raw_off;
+  if (got <= (int32_t)WIN_SIZE) {
+    populate_span(mru, table, va, raw_off, (uint32_t)got, ep);
+  }
+  return (int32_t)((uint32_t)max_bytes < (uint32_t)got ? (uint32_t)max_bytes : (uint32_t)got);
+}
+
+__attribute__((visibility("default"), noinline))
+int32_t kwfex_mem1_page_slice_read_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr) {
+  return cached_lookup_span(va, max_bytes, out_off_ptr, g_rmru, g_rcache, 0);
+}
+
+__attribute__((visibility("default"), noinline))
+int32_t kwfex_mem1_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr) {
+  return cached_lookup_span(va, max_bytes, out_off_ptr, g_wmru, g_wcache, 1);
+}
+
+__attribute__((visibility("default"), noinline))
+int32_t kwfex_mem1_page_slice_rw_span(
+    uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint32_t out_off_ptr) {
+  if (max_bytes <= 0) return 0;
+  uint64_t dst_off = 0u, src_off = 0u;
+  int32_t wlen = cached_lookup_span(dst_va, max_bytes, (uint32_t)(uintptr_t)&dst_off, g_wmru, g_wcache, 1);
+  if (wlen <= 0) return wlen;
+  int32_t rlen = cached_lookup_span(src_va, wlen, (uint32_t)(uintptr_t)&src_off, g_rmru, g_rcache, 0);
+  if (rlen <= 0) return rlen;
+  int32_t len = rlen < wlen ? rlen : wlen;
+  if (dst_off != src_off) {
+    uint64_t dist = dst_off > src_off ? (dst_off - src_off) : (src_off - dst_off);
+    if (dist < (uint64_t)(uint32_t)len) return 0;
+  }
+  uint64_t *out = (uint64_t *)(uintptr_t)out_off_ptr;
+  out[0] = dst_off;
+  out[1] = src_off;
+  return len;
+}
+
+__attribute__((visibility("default")))
+void kwfex_mem1_fill_u32(uint64_t dst_off, uint32_t val, uint32_t count) {
+  if (count == 0u) return;
+  if (((val & 0xffu) * 0x01010101u) == val) {
+    m1_fill_b(dst_off, val & 0xffu, count * 4u);
+    return;
+  }
+  if (count >= 4u) {
+    v128_t vec = wasm_i32x4_splat((int32_t)val);
+    while (count >= 16u) {
+      m1_store_v128(dst_off, vec);
+      m1_store_v128(dst_off + 16u, vec);
+      m1_store_v128(dst_off + 32u, vec);
+      m1_store_v128(dst_off + 48u, vec);
+      dst_off += 64u;
+      count -= 16u;
+    }
+    while (count >= 4u) {
+      m1_store_v128(dst_off, vec);
+      dst_off += 16u;
+      count -= 4u;
+    }
+  }
+  while (count > 0u) {
+    m1_store_u32(dst_off, val);
+    dst_off += 4u;
+    count--;
+  }
+}
+
+static inline uint64_t checked_off(uint64_t va, uint32_t bytes, int is_write) {
+  uint64_t off = 0u;
+  int32_t got = is_write
+      ? kwfex_mem1_page_slice_write_span(va, (int32_t)bytes, (uint32_t)(uintptr_t)&off)
+      : kwfex_mem1_page_slice_read_span(va, (int32_t)bytes, (uint32_t)(uintptr_t)&off);
+  if (got < (int32_t)bytes) __builtin_trap();
+  return off;
+}
+
+__attribute__((visibility("default"))) uint32_t __kwfex_gva_raw_load_u8(uint64_t va)  { return m1_load_u8(checked_off(va, 1u, 0)); }
+__attribute__((visibility("default"))) uint32_t __kwfex_gva_raw_load_u16(uint64_t va) { return m1_load_u16(checked_off(va, 2u, 0)); }
+__attribute__((visibility("default"))) uint32_t __kwfex_gva_raw_load_u32(uint64_t va) { return m1_load_u32(checked_off(va, 4u, 0)); }
+__attribute__((visibility("default"))) uint64_t __kwfex_gva_raw_load_u64(uint64_t va) { return m1_load_u64(checked_off(va, 8u, 0)); }
+__attribute__((visibility("default"))) void __kwfex_gva_raw_store_u8(uint64_t va, uint32_t v)  { m1_store_u8(checked_off(va, 1u, 1), v); }
+__attribute__((visibility("default"))) void __kwfex_gva_raw_store_u16(uint64_t va, uint32_t v) { m1_store_u16(checked_off(va, 2u, 1), v); }
+__attribute__((visibility("default"))) void __kwfex_gva_raw_store_u32(uint64_t va, uint32_t v) { m1_store_u32(checked_off(va, 4u, 1), v); }
+__attribute__((visibility("default"))) void __kwfex_gva_raw_store_u64(uint64_t va, uint64_t v) { m1_store_u64(checked_off(va, 8u, 1), v); }
+
+static inline uint32_t rd_u32_p(const uint8_t *p, uint32_t off) {
+  uint32_t v; __builtin_memcpy(&v, p + off, 4); return v;
+}
+static inline int32_t rd_i32_p(const uint8_t *p, uint32_t off) {
+  int32_t v; __builtin_memcpy(&v, p + off, 4); return v;
+}
+static inline uint64_t rd_u64_p(const uint8_t *p, uint32_t off) {
+  uint64_t v; __builtin_memcpy(&v, p + off, 8); return v;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
+  epoch_bump();
+  if (req_ptr && status_out) {
+    const uint8_t *p = (const uint8_t *)req_ptr;
+    uint32_t magic = rd_u32_p(p, 0);
+    uint32_t ver   = rd_u32_p(p, 4);
+    uint32_t op    = rd_u32_p(p, 8);
+    uint32_t fmt   = rd_u32_p(p, 12);
+    uint32_t nrect = rd_u32_p(p, 16);
+    uint32_t flags = rd_u32_p(p, 52);
+    uint64_t rva   = rd_u64_p(p, 32);
+    if (magic == 0x4b504631u && ver == 1u && fmt == 0u && nrect == 1u && rva != 0u &&
+        (op == 1u || op == 2u || op == 3u) && (flags & ~3u) == 0u) {
+      int32_t dw = rd_i32_p(p, 64 + 16), dh = rd_i32_p(p, 64 + 20), dst = rd_i32_p(p, 64 + 24);
+      uint32_t dbpp = rd_u32_p(p, 64 + 28), dfmt = rd_u32_p(p, 64 + 56);
+      uint64_t dbits = rd_u64_p(p, 64 + 0);
+      if (dbpp == 32u && (dfmt >> 16) == 0u && rd_u32_p(p, 64 + 60) == 0u && dw > 0 && dh > 0 && dst > 0) {
+        uint64_t roff = 0u;
+        if (cached_lookup_span(rva, 16, (uint32_t)(uintptr_t)&roff, g_rmru, g_rcache, 0) >= 16) {
+          int32_t rl = (int32_t)m1_load_u32(roff + 0u);
+          int32_t rt = (int32_t)m1_load_u32(roff + 4u);
+          int32_t rr = (int32_t)m1_load_u32(roff + 8u);
+          int32_t rb = (int32_t)m1_load_u32(roff + 12u);
+          int32_t rw = rr - rl, rh = rb - rt;
+          if (rl >= 0 && rt >= 0 && rw > 0 && rh > 0 && rr <= dw && rb <= dh) {
+            uint64_t dstart = dbits + (uint64_t)rt * (uint64_t)(uint32_t)dst + (uint64_t)rl * 4u;
+            uint64_t dlen   = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)dst + (uint64_t)rw * 4u;
+            if (dst == rw * 4 && dstart <= UINT64_MAX - dlen) {
+              g_dst_bound_start = dstart;
+              g_dst_bound_end   = dstart + dlen;
+            }
+            if ((op == 2u || op == 3u) && rd_u32_p(p, 128 + 28) == 32u &&
+                (rd_u32_p(p, 128 + 56) >> 16) == 0u && rd_u32_p(p, 128 + 60) == 0u) {
+              int32_t sw = rd_i32_p(p, 128 + 16), sh = rd_i32_p(p, 128 + 20), sst = rd_i32_p(p, 128 + 24);
+              int32_t ox = rd_i32_p(p, 20), oy = rd_i32_p(p, 24);
+              uint64_t sbits = rd_u64_p(p, 128 + 0);
+              int64_t sx = (int64_t)rl + ox, sy = (int64_t)rt + oy;
+              if (sw > 0 && sh > 0 && sst > 0 && sx >= 0 && sy >= 0 && sx + rw <= sw && sy + rh <= sh) {
+                uint64_t sstart = sbits + (uint64_t)sy * (uint64_t)(uint32_t)sst + (uint64_t)sx * 4u;
+                uint64_t slen   = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)sst + (uint64_t)rw * 4u;
+                if (sst == rw * 4 && sstart <= UINT64_MAX - slen) {
+                  g_src_bound_start = sstart;
+                  g_src_bound_end   = sstart + slen;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return kwfex_wine_dib_prim_dispatch_v1(req_ptr, status_out);
+}
