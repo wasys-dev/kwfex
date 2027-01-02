@@ -192,9 +192,8 @@ jobs:
           m = re.search(r"(png_read_filter_row\s*\([^)]*\)\s*\{)", src)
           if not m:
               raise SystemExit("FATAL: failed to locate png_read_filter_row in pngrutil.c")
-          decl = "extern int kwfex_png_unfilter_row_simd(unsigned char *, const unsigned char *, size_t, int, int);\n"
-          hook = m.group(1) + "\n   if (filter >= 1 && filter <= 4 && kwfex_png_unfilter_row_simd(row, prev_row, row_info->rowbytes, row_info->pixel_depth, filter)) return;\n"
-          src = src[:m.start()] + decl + hook + src[m.end():]
+          hook = m.group(1) + "\n   { extern int kwfex_png_unfilter_row_simd(unsigned char *, const unsigned char *, size_t, int, int); if (filter >= 1 && filter <= 4 && kwfex_png_unfilter_row_simd(row, prev_row, row_info->rowbytes, row_info->pixel_depth, filter)) return; }\n"
+          src = src[:m.start()] + hook + src[m.end():]
           open(p, "w", encoding="utf-8").write(src)
           print("PNG_SIMD_FILTER_HOOK_OK")
           PYEOF
