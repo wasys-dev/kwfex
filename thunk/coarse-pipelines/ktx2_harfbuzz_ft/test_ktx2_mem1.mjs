@@ -3800,6 +3800,127 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   console.log(`KTX2_STICKY_GEN0_FAULT_MATRIX_OK ops=op18,op19,op21 faults=-1,-5,-6 cases=${checks29} mutated_bytes=0 unbind_rebind_warm=0r/0w mode=v8_mock_tlb_only`);
 }
 
+/* 30. Cross-ASID sticky isolation (ASID=1 <-> ASID=2) + fused op=19 direct mem0 write split-page parity */
+{
+  const VA_F30 = 0x12800000n;
+  const VA_R30 = VA_REQ;
+  const VA_B30 = VA_REQ_Y;
+  const VA_T30 = 0x10807000n;
+  const KTX2_GGO_WINE_EXACT = 0x0100;
+  const readH30 = () => new DataView(host.readGuest(VA_R30, 8).buffer).getBigUint64(0, true);
+  const memLen30 = BigInt(host.guestMem.buffer.byteLength);
+  const off1 = host.pageTable.get(VA_B30 >> 12n).off;
+  const off2 = host.pageTable.get(VA_VC_X >> 12n).off;
+  const setWMap = (va, off) => {
+    const dv = new DataView(host.guestMem.buffer);
+    const vpn = va >> 12n;
+    const slot = Number(vpn & DTLB_MASK);
+    dv.setBigUint64(Number(TLB_W_BASE) + slot * 16, vpn, true);
+    dv.setBigUint64(Number(TLB_W_BASE) + slot * 16 + 8, BigInt.asUintN(64, off - (vpn << 12n)), true);
+  };
+  const writeGgo30 = (fh, fmt, dstVa, cap = 4096) => {
+    const buf = new ArrayBuffer(112);
+    const dv = new DataView(buf);
+    dv.setUint32(0, 0x39314f47, true);
+    dv.setUint32(4, 1, true);
+    dv.setUint32(8, 24, true);
+    dv.setUint32(12, 65, true);
+    dv.setBigUint64(16, fh, true);
+    dv.setBigUint64(24, dstVa, true);
+    dv.setUint32(32, cap, true);
+    dv.setUint32(36, fmt | KTX2_GGO_WINE_EXACT, true);
+    host.writeGuest(VA_R30, new Uint8Array(buf));
+  };
+  const writeMetrics30 = (fh, dstVa) => {
+    const buf = new ArrayBuffer(96);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_TEXT_METRICS_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, 20, true);
+    dv.setUint32(12, 4, true);
+    dv.setBigUint64(16, fh, true);
+    dv.setBigUint64(24, VA_T30, true);
+    dv.setBigUint64(32, dstVa, true);
+    dv.setUint32(40, 4, true);
+    host.writeGuest(VA_R30, new Uint8Array(buf));
+  };
+  const writeAbc30 = (fh, dstVa) => {
+    const buf = new ArrayBuffer(80);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_ABC_WIDTHS_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, 20, true);
+    dv.setUint32(12, 65, true);
+    dv.setUint32(16, 4, true);
+    dv.setUint32(20, 0, true);
+    dv.setBigUint64(24, fh, true);
+    dv.setBigUint64(32, dstVa, true);
+    dv.setBigUint64(40, 0n, true);
+    dv.setUint32(48, 0, true);
+    host.writeGuest(VA_R30, new Uint8Array(buf));
+  };
+
+  dtlbPopulateFromPageTable();
+  ex.kwfex_mem1_bind_gen_v2(0n, 0, 1n);
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen30, 1n);
+  assert.equal(ex.ktx2_load_font_mem(VA_F30, fontBytes.length, VA_R30), 0);
+  const fh30 = readH30();
+  const gmem = host.bytes();
+  host.writeGuest(VA_T30, new Uint8Array([65, 0, 66, 0, 67, 0, 68, 0]));
+
+  // (a) Fused direct mem0 write vs split-page fallback exact SHA-256 parity across all GRAY/MONO formats
+  const VA_SPLIT30 = 0x39000ff0n; /* 16 bytes before page break -> forces split-page fallback */
+  for (const fmt of [1, 4, 5, 6, 10]) {
+    ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen30, 1n);
+    writeGgo30(fh30, fmt, VA_B30);
+    host.resetStats();
+    assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_R30), 0);
+    assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0,
+                 `fused op=19 fmt=${fmt} expected 0 warm slices/pf`);
+    const bytes = new DataView(host.readGuest(VA_R30 + 104n, 4).buffer).getUint32(0, true);
+    const hDirect = sha256(host.readGuest(VA_B30, bytes));
+    // Split-page fallback (host slice mode on unaligned scattered page boundary)
+    ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 1n);
+    writeGgo30(fh30, fmt, VA_SPLIT30);
+    assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_R30), 0);
+    const hSplit = sha256(host.readGuest(VA_SPLIT30, bytes));
+    assert.equal(hDirect, hSplit, `fused direct mem0 op=19 fmt=${fmt} diverged from split-page fallback!`);
+  }
+
+  // (b) Cross-ASID sticky isolation (ASID=1 -> off1, ASID=2 -> off2) across op=18, op=19, op=21
+  let asidSlices = 0;
+  const checkAsidOps = (label, runFn, checkLen) => {
+    gmem.fill(0x11, Number(off1), Number(off1) + 4096);
+    gmem.fill(0x22, Number(off2), Number(off2) + 4096);
+    // Write to ASID=1 (off1) -> off2 must stay untouched 0x22
+    setWMap(VA_B30, off1);
+    ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen30, 1n);
+    host.resetStats();
+    assert.equal(runFn(), 0, `${label} ASID=1 failed`);
+    asidSlices += host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+    const snap1 = Buffer.from(gmem.subarray(Number(off1), Number(off1) + checkLen));
+    for (let i = 0; i < 4096; i++) assert.equal(gmem[Number(off2) + i], 0x22, `${label} ASID=1 leaked write into ASID=2 byte ${i}`);
+    // Switch to ASID=2 (off2) -> off1 must stay exact snap1
+    setWMap(VA_B30, off2);
+    ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen30, 2n);
+    host.resetStats();
+    assert.equal(runFn(), 0, `${label} ASID=2 failed`);
+    asidSlices += host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+    const snap2 = Buffer.from(gmem.subarray(Number(off2), Number(off2) + checkLen));
+    assert.equal(sha256(snap2), sha256(snap1), `${label} ASID=1 vs ASID=2 output mismatch`);
+    assert.equal(sha256(gmem.subarray(Number(off1), Number(off1) + checkLen)), sha256(snap1), `${label} ASID=2 mutated ASID=1`);
+  };
+  checkAsidOps("op18", () => { writeMetrics30(fh30, VA_B30); return ex.ktx2_get_text_metrics_v1(VA_R30); }, 8);
+  checkAsidOps("op19", () => { writeGgo30(fh30, 6, VA_B30); return ex.ktx2_get_glyph_outline_metrics_v1(VA_R30); }, 360);
+  checkAsidOps("op21", () => { writeAbc30(fh30, VA_B30); return ex.ktx2_get_char_abc_widths_v1(VA_R30); }, 64);
+  assert.equal(asidSlices, 0, `cross-ASID sticky ops expected 0 warm slices/pf, got ${asidSlices}`);
+
+  dtlbPopulateFromPageTable();
+  assert.equal(ex.ktx2_done_face(fh30), 0);
+  ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 2n);
+  console.log(`KTX2_CROSS_ASID_STICKY_OK asids=1,2 ops=op18,op19,op21 fused_op19_fmts=5 split_parity=EXACT stale=0 mutated_bytes=0 warm_slices=${asidSlices}r/0w mode=v8_mock_tlb_only`);
+}
+
 const report = {
   pipeline: "KTX2_HARFBUZZ_FREETYPE_MEM1",
   environment: "v8_mock_tlb_only",

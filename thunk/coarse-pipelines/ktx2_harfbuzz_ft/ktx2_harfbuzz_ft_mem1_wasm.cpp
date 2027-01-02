@@ -2074,7 +2074,12 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
       bytes = static_cast<uint32_t>(total64);
       if (req.out_bitmap_va != 0u && req.out_bitmap_cap > 0u && bytes > 0u) {
         if (req.out_bitmap_cap < bytes) return -KWFEX_CF_ST_OVERFLOW;
-        if ((rc = dtlb_pf_write(req.out_bitmap_va, bytes)) != 0) return rc;
+        uint64_t direct_off = 0u;
+        const int32_t sl = (bytes <= KTX2_MAX_SLICE_BYTES)
+            ? dtlb_sl_write(req.out_bitmap_va, static_cast<int32_t>(bytes), &direct_off) : 0;
+        if (sl < 0) return sl;
+        const int direct_ok = (sl == static_cast<int32_t>(bytes));
+        if (!direct_ok && (rc = dtlb_pf_write(req.out_bitmap_va, bytes)) != 0) return rc;
         zero_bytes(g_ggo_buf, bytes);
         /* FT_Outline_Translate mutates slot->outline in place -> invalidate cached load! */
         fs->last_glyph_valid = 0u;
@@ -2095,24 +2100,50 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
         if (fmt == KTX2_GGO_GRAY2_BITMAP) gmul = 5u;
         else if (fmt == KTX2_GGO_GRAY4_BITMAP) gmul = 17u;
         else if (fmt == KTX2_GGO_GRAY8_BITMAP) gmul = 65u;
-        if (gmul != 0u) {
-          /* Full gp*hpx buffer was zeroed above and (0*gmul)>>8 == 0, so we can
-           * vectorize linearly with exact i16x8 (max 255*65 = 16575 < 32767). */
-          uint32_t i = 0u;
+        if (direct_ok) {
+          /* Single-span DTLB hit: fuse SIMD128 i16x8 scale directly into guest mem0
+           * (skips redundant dtlb_pf_write + intermediate g_ggo_buf store + copy_p2g). */
+          if (gmul != 0u) {
+            uint32_t i = 0u;
 #ifdef __wasm_simd128__
-          const v128_t vm = wasm_i16x8_splat(static_cast<int16_t>(gmul));
-          for (; i + 16u <= bytes; i += 16u) {
-            const v128_t v = wasm_v128_load(g_ggo_buf + i);
-            const v128_t lo = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(v), vm), 8);
-            const v128_t hi = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(v), vm), 8);
-            wasm_v128_store(g_ggo_buf + i, wasm_u8x16_narrow_i16x8(lo, hi));
-          }
+            const v128_t vm = wasm_i16x8_splat(static_cast<int16_t>(gmul));
+            for (; i + 16u <= bytes; i += 16u) {
+              const v128_t v = wasm_v128_load(g_ggo_buf + i);
+              const v128_t lo = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(v), vm), 8);
+              const v128_t hi = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(v), vm), 8);
+              m1_store_v128(direct_off + static_cast<uint64_t>(i), wasm_u8x16_narrow_i16x8(lo, hi));
+            }
 #endif
-          for (; i < bytes; ++i) {
-            g_ggo_buf[i] = static_cast<uint8_t>((static_cast<uint32_t>(g_ggo_buf[i]) * gmul) >> 8u);
+            const uint32_t tail = i;
+            for (; i < bytes; ++i) {
+              g_ggo_buf[i] = static_cast<uint8_t>((static_cast<uint32_t>(g_ggo_buf[i]) * gmul) >> 8u);
+            }
+            if (tail < bytes) {
+              m1_copy_p2g(direct_off + static_cast<uint64_t>(tail),
+                          g_ggo_buf + tail,
+                          static_cast<uint64_t>(bytes - tail));
+            }
+          } else {
+            m1_copy_p2g(direct_off, g_ggo_buf, static_cast<uint64_t>(bytes));
           }
+        } else {
+          if (gmul != 0u) {
+            uint32_t i = 0u;
+#ifdef __wasm_simd128__
+            const v128_t vm = wasm_i16x8_splat(static_cast<int16_t>(gmul));
+            for (; i + 16u <= bytes; i += 16u) {
+              const v128_t v = wasm_v128_load(g_ggo_buf + i);
+              const v128_t lo = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(v), vm), 8);
+              const v128_t hi = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(v), vm), 8);
+              wasm_v128_store(g_ggo_buf + i, wasm_u8x16_narrow_i16x8(lo, hi));
+            }
+#endif
+            for (; i < bytes; ++i) {
+              g_ggo_buf[i] = static_cast<uint8_t>((static_cast<uint32_t>(g_ggo_buf[i]) * gmul) >> 8u);
+            }
+          }
+          if ((rc = g_write_all(req.out_bitmap_va, g_ggo_buf, bytes)) != 0) return rc;
         }
-        if ((rc = g_write_all(req.out_bitmap_va, g_ggo_buf, bytes)) != 0) return rc;
       }
     } else {
       /* For GGO_METRICS, stash exact Wine abcB = max(1, (metrics.width + 63) >> 6) in out_pitch. */
