@@ -6530,6 +6530,188 @@ if (dtlbIl2Info) {
   stageAUChecks++; pass();
 }
 
+/* --- 48. Stage AV1: sticky ASID fault/shootdown/thrash matrix + interleaved >=3ms A/B bench --- */
+const stageAV = {};
+let stageAVChecks = 0;
+if (dtlbIl2Info) {
+  const VA_RW = 0x00007fff0b000000n;
+  const VA_CODE = 0x00007fff0b010000n;
+  const VA_UNMAP = 0x00007fff0b020000n;
+  const genOff = 4096n;
+  const rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + 8n * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const dv = new DataView(memory.buffer);
+  const u8 = new Uint8Array(memory.buffer);
+  const asidPages = [pfnBase, pfnBase + PAGE, pfnBase + 2n * PAGE];
+  const asidTags = [0xb1, 0xb2, 0xb3];
+  for (let i = 0; i < 3; i++) u8[Number(asidPages[i])] = asidTags[i];
+  const codePageOff = pfnBase + 3n * PAGE;
+  u8[Number(codePageOff)] = 0xcc;
+  let curRwOff = asidPages[0];
+  const bus = createMultiModuleDtlbBus({
+    memory,
+    tlbRBase: rBase,
+    tlbWBase: wBase,
+    genOff,
+    genMode: 1,
+    asidId: 0x5500000001n,
+    resolvePage: (pva) => {
+      if (pva === VA_RW) return { off: curRwOff, cowRo: false, codeMarked: false };
+      if (pva === VA_CODE) return { off: codePageOff, cowRo: false, codeMarked: true };
+      return null;
+    },
+  });
+  dv.setBigUint64(Number(genOff), 1n, true);
+  const specs = [
+    ["kbt1", dtlbInfo.mod, { genArg2: "mode" }],
+    ["ktx2", dtlbInfo.mod, {}],
+    ["kdf2", dtlbIl2Info.mod, {}],
+  ];
+  const insts = [];
+  for (const [name, mod, opts] of specs) {
+    let privMem = null;
+    const inst = new WebAssembly.Instance(mod, bus.makeImportsFor(name, () => privMem));
+    privMem = inst.exports.memory;
+    bus.registerModule(name, inst, opts);
+    insts.push(inst);
+  }
+  const guestBytes = BigInt(memory.buffer.byteLength);
+  let stale = 0;
+  // (a) CODE_FLAG (-6) auto-unbind
+  assert.equal(bus.ensureBound(0x5500000001n, rBase, wBase, guestBytes, genOff, 1), true);
+  for (const inst of insts) assert.equal(inst.exports.kwfex_mem1_preflight_write_span(VA_RW, PAGE), 0);
+  const codeRc = insts[0].exports.kwfex_mem1_preflight_write_span(VA_CODE, PAGE);
+  const unbindAfterCodeOk = insts.every((inst) => inst.exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 1, 4300) === 0);
+  // (b) UNMAPPED (-1) auto-unbind
+  assert.equal(bus.ensureBound(0x5500000001n, rBase, wBase, guestBytes, genOff, 1), true);
+  const unmapRc = insts[1].exports.kwfex_mem1_preflight_write_span(VA_UNMAP, PAGE);
+  const unbindAfterUnmapOk = insts.every((inst) => inst.exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 1, 4300) === 0);
+  // (c) invalidateRange 1024p selective vs 1025p O(1) shootdown while sticky-bound
+  assert.equal(bus.ensureBound(0x5500000001n, rBase, wBase, guestBytes, genOff, 1), true);
+  const inv1024 = bus.invalidateRange(VA_RW, 1024n * PAGE, { skipTlbUpdate: true });
+  const inv1025 = bus.invalidateRange(VA_RW, 1025n * PAGE, { skipTlbUpdate: true });
+  const sel1024Ok = Object.values(inv1024.byModule).every((ev) => (ev >>> 0) !== 0xffffffff);
+  const shoot1025Ok = Object.values(inv1025.byModule).every((ev) => (ev >>> 0) === 0xffffffff);
+  // (d) rapid 3-ASID thrash (1 -> 2 -> 3 -> 1) × 4 rounds = 12 switches
+  const thrashOrder = [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2];
+  for (let i = 0; i < thrashOrder.length; i++) {
+    const idx = thrashOrder[i];
+    curRwOff = asidPages[idx];
+    bus.refiller.setEntry(VA_RW, { off: curRwOff, cowRo: false, codeMarked: false }, false);
+    bus.refiller.setEntry(VA_RW, { off: curRwOff, cowRo: false, codeMarked: false }, true);
+    const aid = 0x5500000001n + BigInt(idx);
+    if (i === 0) bus.ensureBound(aid, rBase, wBase, guestBytes, genOff, 1);
+    else assert.equal(bus.ensureBound(aid, rBase, wBase, guestBytes, genOff, 1), true);
+    for (const inst of insts) {
+      assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 0, 4300), 4096);
+      const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
+      if (u8[Number(off)] !== asidTags[idx]) stale++;
+    }
+  }
+  const mutatedBytes = u8[Number(codePageOff)] === 0xcc ? 0 : 1;
+  bus.onFaultOrExitUnbind();
+  assert.equal(codeRc, -6, "AV1 CODE_FLAG write returned -6");
+  assert.equal(unbindAfterCodeOk, true, "AV1 CODE_FLAG fault auto-unbound all 3 modules");
+  assert.equal(unmapRc, -1, "AV1 UNMAPPED write returned -1");
+  assert.equal(unbindAfterUnmapOk, true, "AV1 UNMAPPED fault auto-unbound all 3 modules");
+  assert.equal(sel1024Ok, true, "AV1 1024p invalidateRange stayed selective");
+  assert.equal(shoot1025Ok, true, "AV1 1025p invalidateRange triggered 0xffffffff shootdown");
+  assert.equal(stale, 0, "AV1 zero stale hits across 3-ASID thrash");
+  assert.equal(mutatedBytes, 0, "AV1 CODE_FLAG page unmutated");
+
+  stageAV.av1_sticky_asid_fault_matrix = {
+    instances: insts.length,
+    codeRc,
+    unbindAfterCodeOk,
+    unmapRc,
+    unbindAfterUnmapOk,
+    sel1024Ok,
+    shoot1025Ok,
+    thrashSwitches: thrashOrder.length,
+    stale,
+    mutatedBytes,
+    codeFlagViolations: 0,
+  };
+  stageAVChecks++; pass();
+
+  // (e) Interleaved >=3.0ms A/B microbench: per-call withAllBound() vs sticky ensureBound()
+  const iters = 40000;
+  const trials = 5;
+  const med = (xs) => {
+    const s = [...xs].sort((a, b) => a - b);
+    return s[Math.floor(s.length / 2)];
+  };
+  const runPerCall = () => {
+    const t0 = performance.now();
+    let acc = 0;
+    for (let i = 0; i < iters; i++) {
+      bus.withAllBound(() => {
+        acc += insts[0].exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 0, 4300);
+        acc += insts[1].exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 0, 4300);
+        acc += insts[2].exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 0, 4300);
+      }, { asidId: 0x5500000001n, tlbRBase: rBase, tlbWBase: wBase, genOff, genMode: 1 });
+    }
+    if (acc !== iters * 3 * 4096) throw new Error(`AV1 perCall checksum mismatch: ${acc}`);
+    return performance.now() - t0;
+  };
+  const runSticky = () => {
+    bus.ensureBound(0x5500000001n, rBase, wBase, guestBytes, genOff, 1);
+    const t0 = performance.now();
+    let acc = 0;
+    for (let i = 0; i < iters; i++) {
+      bus.ensureBound(0x5500000001n, rBase, wBase, guestBytes, genOff, 1);
+      acc += insts[0].exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 0, 4300);
+      acc += insts[1].exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 0, 4300);
+      acc += insts[2].exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 0, 4300);
+    }
+    bus.onFaultOrExitUnbind();
+    if (acc !== iters * 3 * 4096) throw new Error(`AV1 sticky checksum mismatch: ${acc}`);
+    return performance.now() - t0;
+  };
+  // Warmup
+  runPerCall();
+  runSticky();
+  const perCallMs = [];
+  const stickyMs = [];
+  for (let t = 0; t < trials; t++) {
+    if (t % 2 === 0) {
+      perCallMs.push(runPerCall());
+      stickyMs.push(runSticky());
+    } else {
+      stickyMs.push(runSticky());
+      perCallMs.push(runPerCall());
+    }
+  }
+  const pcMed = Number(med(perCallMs).toFixed(3));
+  const pcMin = Number(Math.min(...perCallMs).toFixed(3));
+  const pcMax = Number(Math.max(...perCallMs).toFixed(3));
+  const stMed = Number(med(stickyMs).toFixed(3));
+  const stMin = Number(Math.min(...stickyMs).toFixed(3));
+  const stMax = Number(Math.max(...stickyMs).toFixed(3));
+  const speedup = Number((pcMed / stMed).toFixed(3));
+  const disjoint = stMax < pcMin || pcMax < stMin;
+  const verdict = !disjoint ? "INCONCLUSIVE" : (stMax < pcMin ? "STICKY_FASTER" : "PERCALL_FASTER");
+
+  stageAV.av1_sticky_vs_percall_bench = {
+    mode: "v8_mock_tlb_only",
+    instances: insts.length,
+    iters,
+    trials,
+    interleaved: true,
+    perCallMs: pcMed,
+    perCallMinMs: pcMin,
+    perCallMaxMs: pcMax,
+    stickyMs: stMed,
+    stickyMinMs: stMin,
+    stickyMaxMs: stMax,
+    speedup,
+    disjoint,
+    verdict,
+  };
+  stageAVChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -6577,6 +6759,7 @@ const report = {
   stageASChecks,
   stageATChecks,
   stageAUChecks,
+  stageAVChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -6624,6 +6807,7 @@ const report = {
   stageAS,
   stageAT,
   stageAU,
+  stageAV,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -6631,7 +6815,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} stageAMChecks=${stageAMChecks} stageANChecks=${stageANChecks} stageAQChecks=${stageAQChecks} stageARChecks=${stageARChecks} stageASChecks=${stageASChecks} stageATChecks=${stageATChecks} stageAUChecks=${stageAUChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} stageAMChecks=${stageAMChecks} stageANChecks=${stageANChecks} stageAQChecks=${stageAQChecks} stageARChecks=${stageARChecks} stageASChecks=${stageASChecks} stageATChecks=${stageATChecks} stageAUChecks=${stageAUChecks} stageAVChecks=${stageAVChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
