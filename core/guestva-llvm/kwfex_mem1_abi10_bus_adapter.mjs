@@ -13,8 +13,9 @@
  *     (also accepts `kwfex_inline_tlb_read_base_v1` / `kwfex_inline_tlb_write_base_v1`)
  *
  * Guarantees:
- *   - 32-page contiguous batch refill on cold DTLB misses (halts immediately
- *     before the first non-zero ABI 10 fault status).
+ *   - Bounded 32-page contiguous batch refill on cold DTLB misses: NEVER probes
+ *     past `[va, va + n)` and halts immediately before the first non-zero ABI 10
+ *     fault status (clearing sticky faults on interior stops).
  *   - Exact forensic split: `dtlbPreRefillHits` vs `dtlbPostRefillHits`.
  *   - Strict ABI 10 fault status translation:
  *       `status=0 -> 0`
@@ -169,8 +170,10 @@ export function createAbi10BusAdapter({
     return rc;
   };
 
-  const refillViaKernel = (startPage, isWrite) => {
+  const refillViaKernel = (startPage, isWrite, limitPages = maxBatch) => {
     stats.refillCalls++;
+    const rawLimit = Number(limitPages);
+    const cap = Number.isFinite(rawLimit) ? Math.max(1, Math.min(maxBatch, Math.floor(rawLimit))) : maxBatch;
     const probe = (va) => {
       if (isWrite) {
         return kernel.kwfex_gva_check_write_v1(cpu, va, 1) >>> 0;
@@ -184,7 +187,7 @@ export function createAbi10BusAdapter({
     }
     let installed = 1;
     let tailStopped = false;
-    for (let i = 1; i < maxBatch; i++) {
+    for (let i = 1; i < cap; i++) {
       const nextVa = startPage + BigInt(i) * KWFEX_DTLB_PAGE_SIZE;
       const st = probe(nextVa);
       if (st !== KWFEX_ABI10_STATUS_OK) {
@@ -193,7 +196,7 @@ export function createAbi10BusAdapter({
       }
       installed++;
     }
-    // Clear sticky `last_status`/`required_page_fault` left by a speculative tail probe.
+    // Defense-in-depth: clear sticky `last_status`/`required_page_fault` left by an interior fault stop.
     if (tailStopped) probe(startPage);
     stats.refillPages += installed;
     return { ok: true, rc: 0, installed };
@@ -214,7 +217,13 @@ export function createAbi10BusAdapter({
     if (ent.valid) {
       stats.dtlbPreRefillHits++;
     } else {
-      const rf = refillViaKernel(pbase, isWrite);
+      const lenBig = typeof maxBytes === "bigint"
+        ? (maxBytes > 0n ? maxBytes : 1n)
+        : BigInt(Math.max(1, Math.floor(Number(maxBytes) || 1)));
+      const reqEndPage = (addr + lenBig - 1n) & ~KWFEX_DTLB_PAGE_MASK;
+      const reqPagesBig = ((reqEndPage - pbase) >> 12n) + 1n;
+      const reqPages = reqPagesBig > BigInt(maxBatch) ? maxBatch : Number(reqPagesBig);
+      const rf = refillViaKernel(pbase, isWrite, reqPages);
       if (!rf.ok) return rf.rc;
       ent = lookupTlbEntry(pbase, isWrite);
       if (isWrite && ent.codeFlag) {
@@ -235,10 +244,11 @@ export function createAbi10BusAdapter({
 
   const preflight = (va, len, isWrite) => {
     if (isWrite) stats.preflightWrites++; else stats.preflightReads++;
-    if (Number(len) <= 0) return 0;
+    const lenBig = typeof len === "bigint" ? len : BigInt(Math.floor(Number(len)));
+    if (lenBig <= 0n) return 0;
     const base = BigInt(va);
     const s = base & ~KWFEX_DTLB_PAGE_MASK;
-    const e = (base + BigInt(len) - 1n) & ~KWFEX_DTLB_PAGE_MASK;
+    const e = (base + lenBig - 1n) & ~KWFEX_DTLB_PAGE_MASK;
     for (let p = s; p <= e; p += KWFEX_DTLB_PAGE_SIZE) {
       const ent = lookupTlbEntry(p, isWrite);
       if (isWrite && ent.codeFlag) {
@@ -251,7 +261,9 @@ export function createAbi10BusAdapter({
         stats.dtlbPreRefillHits++;
         continue;
       }
-      const rf = refillViaKernel(p, isWrite);
+      const remPagesBig = ((e - p) >> 12n) + 1n;
+      const remPages = remPagesBig > BigInt(maxBatch) ? maxBatch : Number(remPagesBig);
+      const rf = refillViaKernel(p, isWrite, remPages);
       if (!rf.ok) return rf.rc;
       const after = lookupTlbEntry(p, isWrite);
       if (isWrite && after.codeFlag) {

@@ -4005,7 +4005,7 @@ if (dtlbIl2Info) {
   adapter.bus.refiller.clearTable();
   adapter.resetStats();
   const coldRes = adapter.withAbi10Dispatch(() => {
-    assert.equal(i1.exports.kwfex_mem1_preflight_write_span(Y_CONTIG, 4096n), 0);
+    assert.equal(i1.exports.kwfex_mem1_preflight_write_span(Y_CONTIG, 32n * PAGE), 0);
     // Page 1..31 were installed in the same 32-page batch -> zero extra JS calls on i2!
     const stAfterRefill = adapter.getStats();
     assert.equal(stAfterRefill.dtlbPreRefillHits, 0, "Y1 cold pre=0");
@@ -4221,7 +4221,7 @@ if (dtlbIl2Info) {
   // 1) Parent cold 32p refill on A_CONTIG
   let refillPages = 0;
   const parentRes = adapter.withAbi10Dispatch(() => {
-    assert.equal(i1.exports.kwfex_mem1_preflight_write_span(A_CONTIG, 4096n), 0);
+    assert.equal(i1.exports.kwfex_mem1_preflight_write_span(A_CONTIG, 32n * PAGE), 0);
     const st = adapter.getStats();
     assert.equal(st.dtlbPreRefillHits, 0);
     assert.ok(st.dtlbPostRefillHits >= 1);
@@ -4890,8 +4890,8 @@ if (dtlbIl2Info) {
       coarse.adapter.resetStats();
       lastStatus = 0; reqPf = 0;
       const res = coarse.dispatch(() => isWrite
-        ? coarse.instances.kpf1.exports.kwfex_mem1_preflight_write_span(BASE, 4096n)
-        : coarse.instances.kpf1.exports.kwfex_mem1_preflight_read_span(BASE, 4096n));
+        ? coarse.instances.kpf1.exports.kwfex_mem1_preflight_write_span(BASE, BigInt(len) * PAGE)
+        : coarse.instances.kpf1.exports.kwfex_mem1_preflight_read_span(BASE, BigInt(len) * PAGE));
       assert.equal(res.value, 0, `AE1 len=${len} wr=${isWrite} rc`);
       if (!res.ok || res.pfRestart !== 0n) falsePfRestarts++;
       assert.equal(coarse.getStats().refillPages, len, `AE1 len=${len} wr=${isWrite} refillPages`);
@@ -4970,16 +4970,14 @@ if (dtlbIl2Info) {
 
   let stale = 0, warmJsCalls = 0;
   const coldRes = coarse.dispatch(() => {
-    // Write-before-read cold sweep over all 300 pages of 640x480 framebuffer
-    for (let i = 0; i < FB_PAGES; i++) {
-      const pva = FB_BASE + BigInt(i) * PAGE;
-      assert.equal(coarse.instances.kbt1.exports.kwfex_mem1_preflight_write_span(pva, 4096n), 0);
-      assert.equal(coarse.instances.kbt1.exports.kwfex_mem1_preflight_read_span(pva, 4096n), 0);
-    }
+    // Write-before-read cold sweep over all 300 pages of 640x480 framebuffer (bounded exact span)
+    assert.equal(coarse.instances.kbt1.exports.kwfex_mem1_preflight_write_span(FB_BASE, BigInt(FB_PAGES) * PAGE), 0);
+    assert.equal(coarse.instances.kbt1.exports.kwfex_mem1_preflight_read_span(FB_BASE, BigInt(FB_PAGES) * PAGE), 0);
     const stCold = coarse.getStats();
     assert.ok(stCold.refillCalls <= Math.ceil(FB_PAGES / 32), `AF1 refillCalls=${stCold.refillCalls}`);
     assert.equal(stCold.refillPages, FB_PAGES, "AF1 exact 300 pages installed");
     assert.equal(readFaults, 0, "AF1 zero wasted read faults on write-before-read");
+    assert.equal(writeFaults, 0, "AF1 zero OOB write faults on bounded 300p refill");
 
     // Warm sweep over all 300 pages on BOTH kbt1 and kpf1 -> 0 JS calls!
     coarse.adapter.resetStats();
@@ -5089,13 +5087,10 @@ if (dtlbIl2Info) {
 
   // ASID A cold interleaved mixed R/W sweep across all 4 modules
   const rA = coarse.dispatch(() => {
-    for (let i = 0; i < FB_PAGES; i++) {
-      const pva = FB_BASE + BigInt(i) * PAGE;
-      assert.equal(kbt1.exports.kwfex_mem1_preflight_write_span(pva, 4096n), 0);
-      assert.equal(kpf1.exports.kwfex_mem1_preflight_read_span(pva, 4096n), 0);
-      assert.equal(ktx2.exports.kwfex_mem1_preflight_write_span(pva, 4096n), 0);
-      assert.equal(kdf2.exports.kwfex_mem1_preflight_read_span(pva, 4096n), 0);
-    }
+    assert.equal(kbt1.exports.kwfex_mem1_preflight_write_span(FB_BASE, BigInt(FB_PAGES) * PAGE), 0);
+    assert.equal(kpf1.exports.kwfex_mem1_preflight_read_span(FB_BASE, BigInt(FB_PAGES) * PAGE), 0);
+    assert.equal(ktx2.exports.kwfex_mem1_preflight_write_span(FB_BASE, BigInt(FB_PAGES) * PAGE), 0);
+    assert.equal(kdf2.exports.kwfex_mem1_preflight_read_span(FB_BASE, BigInt(FB_PAGES) * PAGE), 0);
     for (const i of [0, 149, 299]) {
       const pva = FB_BASE + BigInt(i) * PAGE;
       for (const inst of allInsts) {
@@ -5114,13 +5109,10 @@ if (dtlbIl2Info) {
   coarse.switchAsid(ASID_B);
   coarse.adapter.resetStats();
   const rB = coarse.dispatch(() => {
-    for (let i = 0; i < FB_PAGES; i++) {
-      const pva = FB_BASE + BigInt(i) * PAGE;
-      assert.equal(kbt1.exports.kwfex_mem1_preflight_write_span(pva, 4096n), 0);
-      assert.equal(kpf1.exports.kwfex_mem1_preflight_read_span(pva, 4096n), 0);
-      assert.equal(ktx2.exports.kwfex_mem1_preflight_write_span(pva, 4096n), 0);
-      assert.equal(kdf2.exports.kwfex_mem1_preflight_read_span(pva, 4096n), 0);
-    }
+    assert.equal(kbt1.exports.kwfex_mem1_preflight_write_span(FB_BASE, BigInt(FB_PAGES) * PAGE), 0);
+    assert.equal(kpf1.exports.kwfex_mem1_preflight_read_span(FB_BASE, BigInt(FB_PAGES) * PAGE), 0);
+    assert.equal(ktx2.exports.kwfex_mem1_preflight_write_span(FB_BASE, BigInt(FB_PAGES) * PAGE), 0);
+    assert.equal(kdf2.exports.kwfex_mem1_preflight_read_span(FB_BASE, BigInt(FB_PAGES) * PAGE), 0);
     const rfB = coarse.getStats().refillCalls;
     coarse.adapter.bumpGen();
     coarse.adapter.resetStats();
@@ -5249,10 +5241,7 @@ if (dtlbIl2Info) {
     coarse.switchAsid((BigInt(p + 1) << 32n) | 1n);
     coarse.adapter.resetStats();
     const res = coarse.dispatch(() => {
-      for (let i = 0; i < PROC_PAGES; i++) {
-        const pva = BASE + BigInt(i) * PAGE;
-        for (const inst of allInsts) assert.equal(inst.exports.kwfex_mem1_preflight_write_span(pva, 4096n), 0);
-      }
+      for (const inst of allInsts) assert.equal(inst.exports.kwfex_mem1_preflight_write_span(BASE, BigInt(PROC_PAGES) * PAGE), 0);
       for (const i of [0, 31, 63]) {
         const pva = BASE + BigInt(i) * PAGE;
         for (const inst of allInsts) {
@@ -5276,9 +5265,7 @@ if (dtlbIl2Info) {
   woReadCalls = 0;
   let woRefillCalls = 0, woWarmJs = 0;
   const woRes = coarse.dispatch(() => {
-    for (let i = 0; i < WO_PAGES; i++) {
-      assert.equal(coarse.instances.kbt1.exports.kwfex_mem1_preflight_write_span(WO_BASE + BigInt(i) * PAGE, 4096n), 0);
-    }
+    assert.equal(coarse.instances.kbt1.exports.kwfex_mem1_preflight_write_span(WO_BASE, BigInt(WO_PAGES) * PAGE), 0);
     const st = coarse.getStats();
     woRefillCalls = st.refillCalls;
     assert.equal(st.refillPages, WO_PAGES);
@@ -5306,6 +5293,144 @@ if (dtlbIl2Info) {
     falsePfRestarts, guardPfRestart: Number(gRes.pfRestart), unbindAllOk,
   };
   stageAHChecks++; pass();
+}
+
+/* --- 37. Stage AI: Bounded refill — zero OOB speculative probes past [va, va + n) --- */
+const stageAI = {};
+let stageAIChecks = 0;
+if (dtlbIl2Info) {
+  const BASE = 0x00007fff60000000n;
+  const MAX_SPAN_PAGES = 32; // covers n=126976 (31p) + guard page
+  const rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + BigInt(MAX_SPAN_PAGES + 4) * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const dv = new DataView(memory.buffer);
+  const u8 = new Uint8Array(memory.buffer);
+  for (let i = 0; i < MAX_SPAN_PAGES + 2; i++) {
+    u8[Number(pfnBase + BigInt(i) * PAGE)] = (i * 13 + 5) & 0xff;
+  }
+  const writeSlot = (base, pva, tag, addVal) => {
+    const off = Number(base) + Number((pva >> 12n) & DTLB_MASK) * 16;
+    dv.setBigUint64(off, tag, true);
+    dv.setBigUint64(off + 8, addVal, true);
+  };
+  let guardPage = BASE + PAGE;
+  let holePage = null;
+  let lastStatus = 0, reqPf = 0, oobGuardProbes = 0;
+  const isMapped = (p) => p >= BASE && p < guardPage && (holePage === null || p !== holePage);
+  const k = {
+    kwfex_c2_dtlb_r_base_v1: () => rBase,
+    kwfex_c2_dtlb_w_base_v1: () => wBase,
+    kwfex_gva_last_status_v1: () => lastStatus,
+    kwfex_gva_required_page_fault_v1: () => reqPf,
+    kwfex_gva_load_u8_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p >= guardPage) oobGuardProbes++;
+      if (isMapped(p)) {
+        const idx = (p - BASE) / PAGE;
+        writeSlot(rBase, p, p >> 12n, (pfnBase + idx * PAGE - p) & 0xffffffffffffffffn);
+        lastStatus = 0; reqPf = 0; return u8[Number(pfnBase + idx * PAGE)];
+      }
+      writeSlot(rBase, p, INVALID_TAG, 0n);
+      lastStatus = 1; reqPf = 1; return 0;
+    },
+    kwfex_gva_check_write_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p >= guardPage) oobGuardProbes++;
+      if (isMapped(p)) {
+        const idx = (p - BASE) / PAGE;
+        const a = (pfnBase + idx * PAGE - p) & 0xffffffffffffffffn;
+        writeSlot(rBase, p, p >> 12n, a); writeSlot(wBase, p, p >> 12n, a);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      writeSlot(wBase, p, INVALID_TAG, 0n);
+      lastStatus = 1; reqPf = 1; return 1;
+    },
+  };
+  const coarse = createAbi10CoarseAdapter({
+    memory, kernel: k, cpu: 0, asidId: 0xa00000001n,
+    modules: { kpf1: dtlbIl2Info.mod },
+  });
+  const probeMem = new WebAssembly.Memory({ initial: 1n, maximum: 1n, address: "i64" });
+  const rawImps = coarse.adapter.makeImportsFor("probe", () => probeMem).kwfex_guestva_raw;
+  const snapGuardBefore = sha256(u8.subarray(Number(pfnBase), Number(pfnBase + BigInt(MAX_SPAN_PAGES + 2) * PAGE)));
+
+  const cases = [
+    { va: BASE, n: 1 },
+    { va: BASE, n: 4096 },
+    { va: BASE, n: 4097 },
+    { va: BASE, n: 12288 },
+    { va: BASE, n: 126976 },
+    { va: BASE + 4095n, n: 2 },
+    { va: BASE + 17n, n: 4096 },
+  ];
+  let totalRuns = 0, stickyFaults = 0, falsePfRestarts = 0;
+  for (const c of cases) {
+    guardPage = ((c.va + BigInt(c.n) + PAGE - 1n) / PAGE) * PAGE;
+    holePage = null;
+    const expectedPages = Number((guardPage - (c.va & ~PAGE_MASK)) >> 12n);
+    const expectedSlice = Math.min(c.n, Number(PAGE - (c.va & PAGE_MASK)));
+    for (const isWrite of [false, true]) {
+      // (1) preflight_{read,write}_span through Wasm kpf1
+      coarse.adapter.bus.refiller.clearTable();
+      coarse.adapter.resetStats();
+      lastStatus = 0; reqPf = 0;
+      const pfRes = coarse.dispatch(() => isWrite
+        ? coarse.instances.kpf1.exports.kwfex_mem1_preflight_write_span(c.va, BigInt(c.n))
+        : coarse.instances.kpf1.exports.kwfex_mem1_preflight_read_span(c.va, BigInt(c.n)));
+      assert.equal(pfRes.value, 0, `AI1 preflight n=${c.n} wr=${isWrite}`);
+      if (!pfRes.ok || pfRes.pfRestart !== 0n) falsePfRestarts++;
+      if (lastStatus !== 0 || reqPf !== 0) stickyFaults++;
+      assert.equal(coarse.getStats().refillPages, expectedPages, `AI1 preflight exact pages n=${c.n} wr=${isWrite}`);
+      totalRuns++;
+
+      // (2) page_slice_{read,write}_span direct import
+      coarse.adapter.bus.refiller.clearTable();
+      coarse.adapter.resetStats();
+      lastStatus = 0; reqPf = 0;
+      const psRes = coarse.dispatch(() => isWrite
+        ? rawImps.page_slice_write_span(c.va, c.n, 0n)
+        : rawImps.page_slice_read_span(c.va, c.n, 0n));
+      assert.equal(psRes.value, expectedSlice, `AI1 page_slice n=${c.n} wr=${isWrite}`);
+      if (!psRes.ok || psRes.pfRestart !== 0n) falsePfRestarts++;
+      if (lastStatus !== 0 || reqPf !== 0) stickyFaults++;
+      assert.equal(coarse.getStats().refillPages, expectedPages, `AI1 page_slice exact pages n=${c.n} wr=${isWrite}`);
+      totalRuns++;
+    }
+  }
+
+  // (3) Defense-in-depth: true interior fault inside [va, va + n) still triggers pfRestart=3n with 0 OOB probes!
+  guardPage = BASE + 12288n;
+  holePage = BASE + PAGE;
+  let interiorFaults = 0;
+  for (const isWrite of [false, true]) {
+    coarse.adapter.bus.refiller.clearTable();
+    coarse.adapter.resetStats();
+    lastStatus = 0; reqPf = 0;
+    const failRes = coarse.dispatch(() => isWrite
+      ? coarse.instances.kpf1.exports.kwfex_mem1_preflight_write_span(BASE, 12288n)
+      : coarse.instances.kpf1.exports.kwfex_mem1_preflight_read_span(BASE, 12288n));
+    assert.equal(failRes.ok, false, `AI1 interior fault wr=${isWrite}`);
+    assert.equal(failRes.value, -1);
+    assert.equal(failRes.pfRestart, KWFEX_ABI10_PF_RESTART);
+    interiorFaults++;
+  }
+
+  const snapGuardAfter = sha256(u8.subarray(Number(pfnBase), Number(pfnBase + BigInt(MAX_SPAN_PAGES + 2) * PAGE)));
+  const mutatedBytes = snapGuardBefore === snapGuardAfter ? 0 : 1;
+  const unbindAllOk = coarse.instances.kpf1.exports.kwfex_mem1_dtlb_query_span(BASE, 4096, 1, 4300) === 0;
+  assert.equal(oobGuardProbes, 0, "AI1 zero OOB speculative probes past [va, va+n)");
+  assert.equal(stickyFaults, 0, "AI1 zero sticky fault leakage");
+  assert.equal(falsePfRestarts, 0, "AI1 zero false pfRestart=3n");
+  assert.equal(interiorFaults, 2, "AI1 interior faults still trigger pfRestart=3n");
+  assert.equal(mutatedBytes, 0, "AI1 zero mutated bytes");
+  assert.equal(unbindAllOk, true, "AI1 unbindAll on exit");
+
+  stageAI.ai1_no_oob_speculative_probe = {
+    cases: cases.length, runs: totalRuns, oobGuardProbes, stickyFaults,
+    falsePfRestarts, interiorFaults, mutatedBytes, unbindAllOk,
+  };
+  stageAIChecks++; pass();
 }
 
 const report = {
@@ -5344,6 +5469,7 @@ const report = {
   stageAFChecks,
   stageAGChecks,
   stageAHChecks,
+  stageAIChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -5380,6 +5506,7 @@ const report = {
   stageAF,
   stageAG,
   stageAH,
+  stageAI,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -5387,7 +5514,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
