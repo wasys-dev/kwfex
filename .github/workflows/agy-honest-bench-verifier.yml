@@ -40,7 +40,7 @@ jobs:
           node --check tools/truth-audit/test_truth_gates.mjs
           node tools/truth-audit/test_truth_gates.mjs
 
-      - name: Download verified artifacts from #124, #129, #122, #123, #126, #127, #128 (CI-only)
+      - name: Download verified artifacts from #124, #129, #130, #122, #123, #126, #127, #128 (CI-only)
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
@@ -51,43 +51,50 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53270607748'
-          name: third-party-pe-report-c9d30382648c5db056536934d3a95cce31153153
+          run-id: '53274284498'
+          name: third-party-pe-report-78d8ba094786a1e4cf29acd731cf615c44c32501
           path: inputs/pr129
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53274873909'
-          name: kwfex-coarse-pipelines-caabff78dfb8b821edf6bd6bf3169c93d0cbbbcf
+          run-id: '53273891482'
+          name: proton11-multisub-profile-report-7e057d0112104bdbc7ff6cee4b4129e3237d204d
+          path: inputs/pr130
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53275665217'
+          name: kwfex-coarse-pipelines-d32a722df8c42ed5a4985103dfed981f65c79350
           path: inputs/pr122
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53274906975'
-          name: kwfex-llvm-auto-mem1-simd-367253a6affc46e605e66ce81bdc58b4821f4f3e
+          run-id: '53276093568'
+          name: kwfex-llvm-auto-mem1-simd-c91bd62b6082d22f93ec8acd3981b833db69780b
           path: inputs/pr123
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53274013697'
-          name: kwfex-inline-dtlb-mem1-a0bb1bc7c94d68ada45563e5c74d593f5663bcb5
+          run-id: '53276002924'
+          name: kwfex-inline-dtlb-mem1-ff9f8bc329aee6f1aaa90a9a050299c7fd82b52b
           path: inputs/pr126
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53274428849'
-          name: kwfex-ktx2-mem1-6d35ea2e6fb464af2bd4d2574eefad0c3f7552ce
+          run-id: '53276013916'
+          name: kwfex-ktx2-mem1-d13e361ebccbe8a555d0f0a514a81c28ca0e7d04
           path: inputs/pr127
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53274383241'
-          name: kwfex-dibdrv-component-mem1-70979f55a76a1e6d4c228154e1c4adea4a984c9c
+          run-id: '53275584861'
+          name: kwfex-dibdrv-component-mem1-81a7ad81076cc4cb06347d7ec3373121786de124
           path: inputs/pr128
 
       - name: Audit sanitized CI snapshots (#122, #123, #124, #126, #128) & render unified live+component dashboard
@@ -111,6 +118,7 @@ jobs:
           node tools/truth-audit/ingest_ci_artifacts.mjs \
             --pr124 inputs/pr124 \
             --pr129 inputs/pr129 \
+            --pr130 inputs/pr130 \
             --pr122 inputs/pr122 \
             --pr123 inputs/pr123 \
             --pr126 inputs/pr126 \
