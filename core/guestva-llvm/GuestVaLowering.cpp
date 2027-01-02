@@ -6486,7 +6486,11 @@ static bool matchSubByteReadLoop(Loop &L, const DataLayout &DL,
   BasicBlock *Exit = L.getExitBlock();
   if (!Header || !Preheader || !Exit || L.getLoopLatch() != Header ||
       Exit->getSinglePredecessor() != Header || !Exit->phis().empty()) {
-    Reason = "sb_bad_cfg";
+    Reason = "sb_bad_cfg(ph=" + std::to_string(Preheader ? 1 : 0) +
+             ",ex=" + std::to_string(Exit ? 1 : 0) +
+             ",la=" + std::to_string(L.getLoopLatch() == Header ? 1 : 0) +
+             ",sp=" + std::to_string((Exit && Exit->getSinglePredecessor() == Header) ? 1 : 0) +
+             ",ep=" + std::to_string((Exit && Exit->phis().empty()) ? 1 : 0) + ")";
     return false;
   }
   auto *Br = dyn_cast<BranchInst>(Header->getTerminator());
