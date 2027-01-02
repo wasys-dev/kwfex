@@ -154,6 +154,16 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
   let pendingWrite = null;
   let layoutVerifiedKernel = null;
   let layoutOk = false;
+  let cachedGuestBuf = null;
+  let cachedGuestDv = null;
+  let cachedGuestU8 = null;
+  const ensureGuestViews = (buf) => {
+    if (buf !== cachedGuestBuf) {
+      cachedGuestBuf = buf;
+      cachedGuestDv = new DataView(buf);
+      cachedGuestU8 = new Uint8Array(buf);
+    }
+  };
   const sliceStats = {
     hits: 0,
     misses: 0,
@@ -172,12 +182,13 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
     if (!layoutOk) return null;
     if ((kernel.kwfex_inline_binding_allowed_v1(cpu) >>> 0) !== 1) return null;
     const buf = memory.buffer;
+    ensureGuestViews(buf);
     const bufLen = buf.byteLength;
     const rBase = Number(u64(kernel.kwfex_inline_tlb_read_base_v1(cpu)));
     const wBase = Number(u64(kernel.kwfex_inline_tlb_write_base_v1(cpu)));
     if (!Number.isSafeInteger(rBase) || rBase < 0 || !Number.isSafeInteger(wBase) || wBase < 0) return null;
     return {
-      dv: new DataView(buf),
+      dv: cachedGuestDv,
       bufLen,
       tlbRBase: rBase,
       tlbWBase: wBase,
@@ -186,6 +197,17 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
 
   const hostHooks = {
     createImports(getPrivMem) {
+      let cachedPrivBuf = null;
+      let cachedPrivDv = null;
+      let cachedPrivU8 = null;
+      const ensurePrivViews = () => {
+        const buf = getPrivMem().buffer;
+        if (buf !== cachedPrivBuf) {
+          cachedPrivBuf = buf;
+          cachedPrivDv = new DataView(buf);
+          cachedPrivU8 = new Uint8Array(buf);
+        }
+      };
       const readU8 = (va) => {
         const { kernel, cpu } = active;
         return kernel.kwfex_gva_load_u8_v1(cpu, u64(va)) >>> 0;
@@ -207,8 +229,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
                 }
               }
               if (res.hit) {
-                const priv = new DataView(getPrivMem().buffer);
-                priv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
+                ensurePrivViews();
+                cachedPrivDv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
                 sliceStats.hits++;
                 sliceStats.dtlbFastSliceHits++;
                 return res.len;
@@ -227,8 +249,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
               sliceStats.misses++;
               return -1;
             }
-            const priv = new DataView(getPrivMem().buffer);
-            priv.setBigUint64(Number(outOffPtr), stage, true);
+            ensurePrivViews();
+            cachedPrivDv.setBigUint64(Number(outOffPtr), stage, true);
             sliceStats.hits++;
             sliceStats.dtlbSlowFallbacks++;
             return n;
@@ -264,8 +286,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
                   backOff: BigInt(res.hostOff),
                   isDirect: true,
                 };
-                const priv = new DataView(getPrivMem().buffer);
-                priv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
+                ensurePrivViews();
+                cachedPrivDv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
                 sliceStats.hits++;
                 sliceStats.dtlbFastSliceHits++;
                 return res.len;
@@ -285,8 +307,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
             }
             const stage = BigInt(kernel.kwfex_gva_external_stage_v1());
             pendingWrite = { va: dstVa, len: n, backOff: stage, isDirect: false };
-            const priv = new DataView(getPrivMem().buffer);
-            priv.setBigUint64(Number(outOffPtr), stage, true);
+            ensurePrivViews();
+            cachedPrivDv.setBigUint64(Number(outOffPtr), stage, true);
             sliceStats.hits++;
             sliceStats.dtlbSlowFallbacks++;
             return n;

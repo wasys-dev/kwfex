@@ -24,13 +24,16 @@ const report = JSON.parse(readFileSync(reportPath, "utf8"));
 const runtimeLabel = runtimeTag === "wine11" ? "Wine 11.0 x86-64" : "GE-Proton11-20 x86-64";
 const baseArm = report.baseline_arm;
 const candArm = report.candidate_arm;
+const llvmArm = report.llvm_arm ?? null;
 const autobatchArm = report.autobatch_arm ?? null;
 const coarseArm = report.coarse_arm ?? null;
 const lines = [];
 
 lines.push(`## Real-App Whole-System Profile — ${runtimeLabel} (\`${runtimeTag}\`)`);
 lines.push("");
-lines.push(`- **Schema:** \`${report.schema}\` | **Live Linux:** \`${report.liveLinuxIntegration}\` | **Baseline:** \`${baseArm}\` | **Vtable M1:** \`${candArm ?? "none"}\` | **AutoBatch:** \`${autobatchArm ?? "none"}\` | **Coarse:** \`${coarseArm ?? "none"}\``);
+lines.push(`> **Workload note:** \`desktop_doc_app.exe\`, \`game2d_loop_app.exe\`, \`game2d_sustained\` (300f), and \`asset_pack_app.exe\` are **self-authored synthetic multi-subsystem Win32 PEs running on live ABI 10 Linux + Wine 11.0** (not third-party commercial games).`);
+lines.push("");
+lines.push(`- **Schema:** \`${report.schema}\` | **Live Linux:** \`${report.liveLinuxIntegration}\` | **Baseline:** \`${baseArm}\` | **Vtable M1:** \`${candArm ?? "none"}\` | **LLVM Auto-mem1:** \`${llvmArm ?? "none"}\` | **AutoBatch:** \`${autobatchArm ?? "none"}\` | **Coarse:** \`${coarseArm ?? "none"}\``);
 lines.push(`- **Coarse pipeline slot:** \`${report.coarse_pipeline_slot?.status ?? "unknown"}\``);
 if (report.kbt1_mem1_cow_probe) {
   const cp = report.kbt1_mem1_cow_probe;
@@ -105,6 +108,33 @@ if (report.workloads.game2d_loop_app && report.workloads.game2d_sustained) {
     const abfps = w.autobatch?.guest_result?.fps ?? "—";
     const cfps = w.coarse?.guest_result?.fps ?? "—";
     lines.push(`| \`${k}\` | ${frames} | ${subShare(w, "baseline", "setup_and_teardown")} | ${subShare(w, "autobatch", "setup_and_teardown")} | ${subShare(w, "coarse", "setup_and_teardown")} | ${abspd} | ${cspd} | ${bfps} | ${abfps} | ${cfps} |`);
+  }
+}
+
+const llvmEntries = Object.entries(report.workloads).filter(([, w]) => w.llvm_mem1);
+if (llvmEntries.length > 0) {
+  lines.push("");
+  lines.push("### Live ABI 10 Linux Verification — PR #123 Verbatim Wine 11.0 LLVM Auto-`mem1`-SIMD (`wine-kpf1-mem1-simd-il2.wasm`)");
+  lines.push("");
+  lines.push("| Workload | Stock (ms) | Hand SIMD `vtable_m1` (ms) | LLVM Auto-`mem1` (ms) | LLVM Spd | Calls | DTLB Hit % | Pixel Copy (B) | Parity |");
+  lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |");
+  for (const [wKey, w] of llvmEntries) {
+    const lv = w.llvm_mem1;
+    const dtlbPct = lv.dtlb ? `${lv.dtlb.dtlbHitRatePct}%` : "—";
+    lines.push(`| \`${wKey}\` | ${fmtMs(w.baseline.buckets, w.baseline.trial_summary)} | ${fmtMs(w.candidate?.buckets, w.candidate?.trial_summary)} | ${fmtMs(lv.buckets, lv.trial_summary)} | ${lv.whole_app_speedup ?? "n/a"}× | ${lv.buckets.thunk_calls} | ${dtlbPct} | ${lv.buckets.pixel_staging_bytes} | ${lv.parity_note} |`);
+  }
+}
+
+const abCounterEntries = Object.entries(report.workloads).filter(([, w]) => w.autobatch?.guest_counters);
+if (abCounterEntries.length > 0) {
+  lines.push("");
+  lines.push("### Transparent AutoBatch Guest Flush Breakdown (`Z2_AUTOBATCH_GUEST_COUNTERS`)");
+  lines.push("");
+  lines.push("| Workload | Queued | Batches | Flushed | `dst_sw` | `hazard` | `overflow` | `barrier` | `scroll` | `ineligible` | `dibsection_skipped` | Errors |");
+  lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+  for (const [wKey, w] of abCounterEntries) {
+    const gc = w.autobatch.guest_counters;
+    lines.push(`| \`${wKey}\` | ${gc.queued ?? 0} | ${gc.batches ?? 0} | ${gc.flushed ?? 0} | ${gc.dst_sw ?? 0} | ${gc.hazard ?? 0} | ${gc.overflow ?? 0} | ${gc.barrier ?? 0} | ${gc.scroll ?? 0} | ${gc.ineligible ?? 0} | ${gc.dibsection_skipped ?? 0} | ${gc.errors ?? 0} |`);
   }
 }
 

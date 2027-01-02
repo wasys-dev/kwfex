@@ -202,6 +202,7 @@ static uint64_t g_ab_overflow_flushes = 0;
 static uint64_t g_ab_barrier_flushes = 0;
 static uint64_t g_ab_self_scrolls = 0;
 static uint64_t g_ab_ineligible_fb = 0;
+static uint64_t g_ab_dibsection_skipped = 0;
 static uint64_t g_ab_exec_errors = 0;
 static int g_ab_used = 0;
 
@@ -210,7 +211,7 @@ static void __attribute__((destructor)) kwfex_ab_dump_counters(void) {
         fprintf(stderr,
                 "Z2_AUTOBATCH_GUEST_COUNTERS queued=%llu batches=%llu flushed=%llu "
                 "dst_sw=%llu hazard=%llu overflow=%llu barrier=%llu scroll=%llu "
-                "ineligible=%llu errors=%llu\n",
+                "ineligible=%llu dibsection_skipped=%llu errors=%llu\n",
                 (unsigned long long)g_ab_queued_cmds,
                 (unsigned long long)g_ab_flushed_batches,
                 (unsigned long long)g_ab_flushed_cmds,
@@ -220,6 +221,7 @@ static void __attribute__((destructor)) kwfex_ab_dump_counters(void) {
                 (unsigned long long)g_ab_barrier_flushes,
                 (unsigned long long)g_ab_self_scrolls,
                 (unsigned long long)g_ab_ineligible_fb,
+                (unsigned long long)g_ab_dibsection_skipped,
                 (unsigned long long)g_ab_exec_errors);
         fflush(stderr);
     }
@@ -309,6 +311,11 @@ int kwfex_wine_autobatch_enqueue_v1(const void *req_ptr, int32_t *status_out) {
     }
 
     const kwfex_dibdrv_surface_va_v1 *dst = &req->dst;
+    if ((dst->reserved & 1u) != 0u) {
+        kwfex_wine_autobatch_flush_v1();
+        __atomic_add_fetch(&g_ab_dibsection_skipped, 1u, __ATOMIC_RELAXED);
+        return 1;
+    }
     if (dst->bits_va == 0ULL || dst->bit_count != 32u || dst->compression != 0u ||
         dst->width <= 0 || dst->width > (int32_t)KBT1_MAX_DIB_W ||
         dst->height <= 0 || dst->height > (int32_t)KBT1_MAX_DIB_H ||

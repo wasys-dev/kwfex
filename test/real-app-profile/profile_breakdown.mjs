@@ -17,6 +17,7 @@ const opt = (n, d = null) => {
 const outDir = resolve(opt("--dir", "out/real-app-profile"));
 const baselineArm = opt("--baseline", "stock_x86");
 const candidateArm = opt("--candidate", null);
+const llvmArm = opt("--llvm-arm", null);
 const autobatchArm = opt("--autobatch", null);
 const coarseArm = opt("--coarse", null);
 const reportPath = resolve(opt("--out", join(outDir, "real_app_profile_report.json")));
@@ -131,17 +132,20 @@ if (!baseRaw) throw new Error(`missing baseline raw JSON: ${baselineArm}-raw.jso
 const baseExit = readJsonIfExists(join(outDir, `${baselineArm}-exit.json`));
 const candRaw = candidateArm ? readJsonIfExists(join(outDir, `${candidateArm}-raw.json`)) : null;
 const candExit = candidateArm ? readJsonIfExists(join(outDir, `${candidateArm}-exit.json`)) : null;
+const llvmRaw = llvmArm ? readJsonIfExists(join(outDir, `${llvmArm}-raw.json`)) : null;
+const llvmExit = llvmArm ? readJsonIfExists(join(outDir, `${llvmArm}-exit.json`)) : null;
 const abRaw = autobatchArm ? readJsonIfExists(join(outDir, `${autobatchArm}-raw.json`)) : null;
 const abExit = autobatchArm ? readJsonIfExists(join(outDir, `${autobatchArm}-exit.json`)) : null;
 const coarseRaw = coarseArm ? readJsonIfExists(join(outDir, `${coarseArm}-raw.json`)) : null;
 const coarseExit = coarseArm ? readJsonIfExists(join(outDir, `${coarseArm}-exit.json`)) : null;
 
 const report = {
-  schema: "kwfex.real_app_profile.report.v4",
+  schema: "kwfex.real_app_profile.report.v5",
   liveLinuxIntegration: true,
   runtime: "Wine 11.0 x86-64 (ABI 10 Linux)",
   baseline_arm: baselineArm,
   candidate_arm: candidateArm,
+  llvm_arm: llvmArm,
   autobatch_arm: autobatchArm,
   coarse_arm: coarseArm,
   coarse_pipeline_slot: coarseRaw?.coarse_pipeline ?? abRaw?.coarse_pipeline ?? candRaw?.coarse_pipeline ?? baseRaw.coarse_pipeline ?? {
@@ -151,6 +155,7 @@ const report = {
   vm_halts: {
     [baselineArm]: baseExit,
     ...(candidateArm ? { [candidateArm]: candExit } : {}),
+    ...(llvmArm ? { [llvmArm]: llvmExit } : {}),
     ...(autobatchArm ? { [autobatchArm]: abExit } : {}),
     ...(coarseArm ? { [coarseArm]: coarseExit } : {}),
   },
@@ -244,6 +249,42 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
     };
   }
 
+  let llvmSummary = null;
+  if (llvmRaw?.workloads?.[wKey]) {
+    const lEntry = llvmRaw.workloads[wKey];
+    const lStats = readJsonIfExists(join(outDir, `${llvmArm}-${wKey}-stats.json`));
+    const lBuckets = buildBuckets(lEntry, lStats);
+    const lViol = Number(lStats?.codeFlagDirectWriteViolations ?? 0);
+    if (lViol !== 0) {
+      throw new Error(`FATAL: llvm_mem1 codeFlagDirectWriteViolations=${lViol} on ${wKey}`);
+    }
+    const fbExact = bEntry.guest_result.final_fb_sha256 === lEntry.guest_result.final_fb_sha256;
+    let extraExact = true;
+    if (wKey === "desktop_doc_app") extraExact = bEntry.guest_result.payload_sha256 === lEntry.guest_result.payload_sha256;
+    else if (wKey === "asset_pack_app") extraExact = bEntry.guest_result.asset_sha256 === lEntry.guest_result.asset_sha256;
+    else extraExact = bEntry.guest_result.checksum_state === lEntry.guest_result.checksum_state;
+    const lParity = fbExact && extraExact;
+    if (!lParity) {
+      parityFailures.push(
+        `llvm_mem1 parity mismatch on ${wKey}: fbExact=${fbExact} extraExact=${extraExact} ` +
+        `base=${bEntry.guest_result.final_fb_sha256} llvm=${lEntry.guest_result.final_fb_sha256}`,
+      );
+    }
+    llvmSummary = {
+      buckets: lBuckets,
+      guest_result: lEntry.guest_result,
+      dtlb: lStats ? {
+        dtlbFastSliceHits: Number(lStats.dtlbFastSliceHits ?? 0),
+        dtlbSlowFallbacks: Number(lStats.dtlbSlowFallbacks ?? 0),
+        dtlbHitRatePct: Number(lStats.dtlbHitRatePct ?? 0),
+      } : null,
+      parity_ok: lParity,
+      parity_note: lParity ? "exact" : "MISMATCH",
+      whole_app_speedup: lBuckets.steady_workload_ms > 0 ? round4(bBuckets.steady_workload_ms / lBuckets.steady_workload_ms) : null,
+      trial_summary: lEntry.trial_summary ?? null,
+    };
+  }
+
   let abSummary = null;
   if (abRaw?.workloads?.[wKey]) {
     const aEntry = abRaw.workloads[wKey];
@@ -284,6 +325,7 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
       parity_ok: abParity,
       parity_note: abParity ? "exact" : "MISMATCH",
       whole_app_speedup: abSpeedup,
+      guest_counters: aEntry.autobatch_counters ?? null,
       trial_summary: aEntry.trial_summary ?? null,
     };
   }
@@ -355,6 +397,7 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
       trial_summary: bEntry.trial_summary ?? null,
     },
     candidate: candSummary,
+    llvm_mem1: llvmSummary,
     autobatch: abSummary,
     coarse: coarseSummary,
     subsystem_comparison: subsystemComparison,
@@ -382,16 +425,28 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
       `pixel_staging_bytes=${cb.pixel_staging_bytes} parity_ok=${parityOk} whole_app_speedup=${wholeAppSpeedup}x`,
     );
   }
+  if (llvmSummary) {
+    const lb = llvmSummary.buckets;
+    const ld = llvmSummary.dtlb ? ` dtlb_fast=${llvmSummary.dtlb.dtlbFastSliceHits}/${llvmSummary.dtlb.dtlbFastSliceHits + llvmSummary.dtlb.dtlbSlowFallbacks}(${llvmSummary.dtlb.dtlbHitRatePct}%)` : "";
+    console.log(
+      `llvm_mem1: steady_workload_ms=${lb.steady_workload_ms}${fmtTrials(llvmSummary.trial_summary)} ` +
+      `calls=${lb.thunk_calls} wasm_ms=${lb.thunk_wasm_compute_ms}${ld} copyB=0 ` +
+      `parity=${llvmSummary.parity_note} whole_app_speedup=${llvmSummary.whole_app_speedup}x` +
+      (isGame2d ? ` fps=${llvmSummary.guest_result.fps} p50=${llvmSummary.guest_result.p50_frame_ms}ms p95=${llvmSummary.guest_result.p95_frame_ms}ms` : ""),
+    );
+  }
   if (abSummary) {
     const ab = abSummary.buckets;
     const cs = abSummary.dtlb ?? null;
     const dtlbStr = cs ? ` dtlb_fast=${cs.dtlbFastSliceHits}/${cs.dtlbFastSliceHits + cs.dtlbSlowFallbacks}(${cs.dtlbHitRatePct}%) copyB=${cs.directCopyBytes}` : "";
+    const gcStr = abSummary.guest_counters ? ` guest_ab=${JSON.stringify(abSummary.guest_counters)}` : "";
     console.log(
       `autobatch: steady_workload_ms=${ab.steady_workload_ms}${fmtTrials(abSummary.trial_summary)} ` +
       `coarse_calls=${abSummary.coarse_calls} boundary_ms=${ab.thunk_host_boundary_ms} (${ab.us_per_call} us/call) ` +
       `wasm_ms=${ab.thunk_wasm_compute_ms}${dtlbStr} ` +
       `parity=${abSummary.parity_note} whole_app_speedup=${abSummary.whole_app_speedup}x` +
-      (isGame2d ? ` fps=${abSummary.guest_result.fps} p50=${abSummary.guest_result.p50_frame_ms}ms p95=${abSummary.guest_result.p95_frame_ms}ms` : ""),
+      (isGame2d ? ` fps=${abSummary.guest_result.fps} p50=${abSummary.guest_result.p50_frame_ms}ms p95=${abSummary.guest_result.p95_frame_ms}ms` : "") +
+      gcStr,
     );
   }
   if (coarseSummary) {

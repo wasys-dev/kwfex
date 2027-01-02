@@ -13,7 +13,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,24 +8041,400 @@
+@@ -8036,24 +8041,453 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -109,6 +109,40 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    }
 +}
 +
++typedef struct kwfex_ab_dib_entry {
++    uint64_t va;
++    uint8_t  is_dib;
++    uint8_t  valid;
++} kwfex_ab_dib_entry;
++static kwfex_ab_dib_entry kwfex_ab_dib_tab[256];
++
++void kwfex_ab_mark_dib_kind(const void *bits_ptr, int is_dibsection);
++void kwfex_ab_mark_dib_kind(const void *bits_ptr, int is_dibsection)
++{
++    uint64_t va = (uint64_t)(uintptr_t)bits_ptr;
++    uint32_t slot;
++    if (!va) return;
++    slot = (uint32_t)((va >> 4) ^ (va >> 16) ^ (va >> 28)) & 255u;
++    __atomic_store_n(&kwfex_ab_dib_tab[slot].valid, 0, __ATOMIC_RELEASE);
++    __atomic_store_n(&kwfex_ab_dib_tab[slot].va, va, __ATOMIC_RELAXED);
++    __atomic_store_n(&kwfex_ab_dib_tab[slot].is_dib, is_dibsection ? 1u : 0u, __ATOMIC_RELAXED);
++    __atomic_store_n(&kwfex_ab_dib_tab[slot].valid, 1, __ATOMIC_RELEASE);
++}
++
++static int kwfex_ab_is_dibsection(const void *bits_ptr)
++{
++    uint64_t va = (uint64_t)(uintptr_t)bits_ptr;
++    uint32_t slot;
++    if (!va) return 1;
++    slot = (uint32_t)((va >> 4) ^ (va >> 16) ^ (va >> 28)) & 255u;
++    if (__atomic_load_n(&kwfex_ab_dib_tab[slot].valid, __ATOMIC_ACQUIRE) &&
++        __atomic_load_n(&kwfex_ab_dib_tab[slot].va, __ATOMIC_RELAXED) == va)
++    {
++        return (int)__atomic_load_n(&kwfex_ab_dib_tab[slot].is_dib, __ATOMIC_RELAXED);
++    }
++    return 1; /* conservative: unknown surface treated as DIBSection */
++}
++
 +static void __attribute__((destructor)) kwfex_vt_dump_counters(void)
 +{
 +    if (__atomic_load_n(&kwfex_vt_state, __ATOMIC_ACQUIRE) == 1)
@@ -148,15 +182,21 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +        return NULL;
 +    }
 +    ab = getenv("KWFEX_WINE_AUTOBATCH");
-+    if (ab && ab[0] == '1' && ab[1] == '\0')
++    if (ab && ab[0])
 +    {
-+        enq_fn = (kwfex_vt_dispatch_fn)dlsym(h, "kwfex_wine_autobatch_enqueue_v1");
-+        flush_fn = (kwfex_ab_flush_fn_t)dlsym(h, "kwfex_wine_autobatch_flush_v1");
-+        if (enq_fn && flush_fn)
++        int mode = 0;
++        if (strcmp(ab, "dibsection") == 0) mode = 2;
++        else if (strcmp(ab, "ddb") == 0 || strcmp(ab, "1") == 0) mode = 1;
++        if (mode != 0)
 +        {
-+            kwfex_ab_enq_fn = enq_fn;
-+            kwfex_ab_flush_fn = flush_fn;
-+            __atomic_store_n(&kwfex_ab_mode, 1, __ATOMIC_RELEASE);
++            enq_fn = (kwfex_vt_dispatch_fn)dlsym(h, "kwfex_wine_autobatch_enqueue_v1");
++            flush_fn = (kwfex_ab_flush_fn_t)dlsym(h, "kwfex_wine_autobatch_flush_v1");
++            if (enq_fn && flush_fn)
++            {
++                kwfex_ab_enq_fn = enq_fn;
++                kwfex_ab_flush_fn = flush_fn;
++                __atomic_store_n(&kwfex_ab_mode, mode, __ATOMIC_RELEASE);
++            }
 +        }
 +    }
 +    kwfex_vt_fn = fn;
@@ -211,10 +251,14 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    return 1;
 +}
 +
-+static int kwfex_ab_try_enqueue(const kwfex_vt_prim_req_v1 *req)
++static int kwfex_ab_try_enqueue(kwfex_vt_prim_req_v1 *req, int ab_mode)
 +{
 +    int32_t st = 1;
 +    int rc;
++    if (ab_mode == 1)
++    {
++        req->dst.reserved = kwfex_ab_is_dibsection((const void *)(uintptr_t)req->dst.bits_va) ? 1u : 0u;
++    }
 +    kwfex_vt_busy = 1;
 +    rc = kwfex_ab_enq_fn(req, &st);
 +    kwfex_vt_busy = 0;
@@ -247,11 +291,14 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +        req.and_mask = (uint32_t)and;
 +        req.xor_mask = (uint32_t)xor;
 +        kwfex_vt_fill_surface(&req.dst, dib);
-+        if (__atomic_load_n(&kwfex_ab_mode, __ATOMIC_ACQUIRE) == 1)
 +        {
-+            if (kwfex_ab_try_enqueue(&req)) return;
++            int abm = __atomic_load_n(&kwfex_ab_mode, __ATOMIC_ACQUIRE);
++            if (abm >= 1)
++            {
++                if (kwfex_ab_try_enqueue(&req, abm)) return;
++            }
++            else if (kwfex_vt_call_checked(fn, &req)) return;
 +        }
-+        else if (kwfex_vt_call_checked(fn, &req)) return;
 +    }
 +    else
 +    {
@@ -283,11 +330,14 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +        req.flags = (overlap || dst->bits.ptr == src->bits.ptr) ? 2u : 0u;
 +        kwfex_vt_fill_surface(&req.dst, dst);
 +        kwfex_vt_fill_surface(&req.src, src);
-+        if (__atomic_load_n(&kwfex_ab_mode, __ATOMIC_ACQUIRE) == 1)
 +        {
-+            if (kwfex_ab_try_enqueue(&req)) return;
++            int abm = __atomic_load_n(&kwfex_ab_mode, __ATOMIC_ACQUIRE);
++            if (abm >= 1)
++            {
++                if (kwfex_ab_try_enqueue(&req, abm)) return;
++            }
++            else if (kwfex_vt_call_checked(fn, &req)) return;
 +        }
-+        else if (kwfex_vt_call_checked(fn, &req)) return;
 +    }
 +    else
 +    {
@@ -322,11 +372,14 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +        req.alpha_fmt = blend.AlphaFormat;
 +        kwfex_vt_fill_surface(&req.dst, dst);
 +        kwfex_vt_fill_surface(&req.src, src);
-+        if (__atomic_load_n(&kwfex_ab_mode, __ATOMIC_ACQUIRE) == 1)
 +        {
-+            if (kwfex_ab_try_enqueue(&req)) return;
++            int abm = __atomic_load_n(&kwfex_ab_mode, __ATOMIC_ACQUIRE);
++            if (abm >= 1)
++            {
++                if (kwfex_ab_try_enqueue(&req, abm)) return;
++            }
++            else if (dst->stride == src->stride && kwfex_vt_call_checked(fn, &req)) return;
 +        }
-+        else if (dst->stride == src->stride && kwfex_vt_call_checked(fn, &req)) return;
 +    }
 +    else
 +    {
@@ -490,3 +543,20 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
      return get_image_dib_info( &pdev->dib, info, bits, src );
  }
  
+diff --git a/dlls/win32u/dibdrv/dc.c b/dlls/win32u/dibdrv/dc.c
+--- a/dlls/win32u/dibdrv/dc.c
++++ b/dlls/win32u/dibdrv/dc.c
+@@ -169,9 +169,12 @@
+ BOOL init_dib_info_from_bitmapobj(dib_info *dib, BITMAPOBJ *bmp)
+ {
++    extern void kwfex_ab_mark_dib_kind(const void *bits_ptr, int is_dibsection);
++    int is_dib = is_bitmapobj_dib( bmp ) ? 1 : 0;
++    kwfex_ab_mark_dib_kind( bmp->dib.dsBm.bmBits, is_dib );
+-    if (!is_bitmapobj_dib( bmp ))
++    if (!is_dib)
+     {
+         BITMAPINFO info;
+ 
+         get_ddb_bitmapinfo( bmp, &info );
+         init_dib_info_from_bitmapinfo( dib, &info, bmp->dib.dsBm.bmBits );
+     }

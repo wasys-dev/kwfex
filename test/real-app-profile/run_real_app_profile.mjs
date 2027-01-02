@@ -33,7 +33,12 @@ const probeFont = opt("--probe-font") ? resolve(opt("--probe-font")) : null;
 const trials = Math.max(1, Number(opt("--trials", "1")) | 0);
 const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u")) : null;
 const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
-const autobatch = args.includes("--autobatch");
+const autobatchModeOpt = opt("--autobatch-mode", null);
+const autobatch = args.includes("--autobatch") || autobatchModeOpt !== null;
+const autobatchMode = autobatch ? (autobatchModeOpt ?? "ddb") : null;
+if (autobatchMode !== null && autobatchMode !== "ddb" && autobatchMode !== "dibsection") {
+  throw new Error(`invalid --autobatch-mode: ${autobatchMode} (expected ddb | dibsection)`);
+}
 const coarsePipelineWasm = opt("--coarse-pipeline-wasm") ? resolve(opt("--coarse-pipeline-wasm")) : null;
 const coarsePipelineKind = opt("--coarse-pipeline-kind", null); // "ktx1" | "kad1" | "kbt1" | combos (PR #121 slot)
 const coarseBatch = args.includes("--coarse-batch");
@@ -163,6 +168,7 @@ const rawTiming = {
   arm,
   liveLinuxIntegration: true,
   autobatch,
+  autobatch_mode: autobatchMode,
   coarse_pipeline: hasCoarseHost
     ? {
         status: "attached",
@@ -210,7 +216,7 @@ try {
       "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/real-app/provider.so",
     );
     if (autobatch) {
-      envHeader.push("export KWFEX_WINE_AUTOBATCH=1");
+      envHeader.push(`export KWFEX_WINE_AUTOBATCH=${autobatchMode}`);
     }
   }
   if (hasCoarseHost) {
@@ -272,7 +278,20 @@ try {
       if (t > 0 && payload.final_fb_sha256 !== trialRecords[0].payload.final_fb_sha256) {
         throw new Error(`${job.exe} non-deterministic final_fb_sha256 across trials (${arm}): t0=${trialRecords[0].payload.final_fb_sha256} t${t}=${payload.final_fb_sha256}`);
       }
-      trialRecords.push({ t, wall_ms: wr.ms, payload, stderr_tail: wr.err.slice(-1000), statsPath: tStatsPath, coarsePath: tCoarsePath });
+      const abMatch = wr.err.match(/Z2_AUTOBATCH_GUEST_COUNTERS ([^\r\n]+)/);
+      let autobatchCounters = null;
+      if (abMatch) {
+        autobatchCounters = {};
+        for (const tok of abMatch[1].trim().split(/\s+/)) {
+          const eq = tok.indexOf("=");
+          if (eq > 0) {
+            const k = tok.slice(0, eq);
+            const v = Number(tok.slice(eq + 1));
+            autobatchCounters[k] = Number.isFinite(v) ? v : tok.slice(eq + 1);
+          }
+        }
+      }
+      trialRecords.push({ t, wall_ms: wr.ms, payload, stderr_tail: wr.err.slice(-1000), autobatchCounters, statsPath: tStatsPath, coarsePath: tCoarsePath });
       console.log(`REAL_APP_RUN_PASS arm=${arm} workload=${job.key} trial=${t + 1}/${trials} init_ms=${ir.ms} proc_wall_ms=${wr.ms} workload_qpc_ms=${payload.total_workload_ms}`);
     }
     const sorted = [...trialRecords].sort((a, b) => Number(a.payload.total_workload_ms) - Number(b.payload.total_workload_ms));
@@ -294,6 +313,7 @@ try {
       guest_result: med.payload,
       has_thunk_stats: Boolean(globalThis.__kwfexFastmemHost),
       guest_stderr_tail: med.stderr_tail,
+      ...(med.autobatchCounters ? { autobatch_counters: med.autobatchCounters } : {}),
       trial_summary: {
         count: trialRecords.length,
         median_ms: medMs,

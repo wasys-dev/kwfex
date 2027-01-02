@@ -48,6 +48,7 @@ jobs:
           node --check test/real-app-profile/thunk/abi10_inline_d_bridge.mjs
           node --check test/real-app-profile/thunk/abi10_multiop_dispatcher.mjs
           node --check test/real-app-profile/thunk/abi10_vtable_m1_preload.mjs
+          node --check test/real-app-profile/thunk/abi10_llvm_mem1_preload.mjs
 
       - name: Build static zlib 1.3.1 for Windows x86-64 (MinGW)
         run: |
@@ -124,7 +125,7 @@ jobs:
     name: Live ABI 10 Linux Wine 11.0 4-Arm Profile (stock vs vtable_m1 vs autobatch vs coarse)
     needs: [build-pe-workloads]
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 58
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
       COARSE_RUN_ID: '53263204637'
@@ -186,6 +187,13 @@ jobs:
           name: ${{ env.COARSE_ARTIFACT_NAME }}
           path: inputs/coarse-pipelines
 
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53265030354'
+          name: kwfex-llvm-auto-mem1-simd-257485ff3ad223a90aeae780da53f9a25052e82f
+          path: inputs/llvm-mem1
+
       - name: Compute M1 vtable win32u.so cache key
         id: vt-build
         run: |
@@ -197,7 +205,7 @@ jobs:
         id: vt-cache
         with:
           path: out/win32u-vtable-m1
-          key: agy-real-app-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-ab2-u2404
+          key: agy-real-app-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-ab3-u2404
 
       - name: Compile M1 vtable win32u.so overlay (with FreeType+Fontconfig parity) if cache miss
         if: steps.vt-cache.outputs.cache-hit != 'true'
@@ -230,8 +238,8 @@ jobs:
           cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
           sha256sum "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
 
-      - name: Boot ABI 10 Linux Wine 11.0 (stock vs vtable_m1 vs transparent_autobatch vs coarse) and compare all 4 apps
-        timeout-minutes: 42
+      - name: Boot ABI 10 Linux Wine 11.0 (stock vs vtable_m1 vs llvm_mem1 vs transparent_autobatch vs coarse) and compare all 4 apps
+        timeout-minutes: 48
         run: |
           set -euo pipefail
           UNKERNEL="$RUNNER_TEMP/unkernel-real-app"
@@ -287,6 +295,29 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
+          # Arm 2b: LIVE ABI 10 Linux verification of PR #123 verbatim Wine 11.0 LLVM Auto-mem1-SIMD!
+          LLVM_MEM1_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-simd-il2.wasm' | head -n 1)"
+          if [ -z "$LLVM_MEM1_WASM" ]; then
+            LLVM_MEM1_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-simd.wasm' | head -n 1)"
+          fi
+          echo "Using LLVM_MEM1_WASM=$LLVM_MEM1_WASM"
+          test -n "$LLVM_MEM1_WASM"
+          NODE_OPTIONS="--import=$PWD/test/real-app-profile/thunk/abi10_llvm_mem1_preload.mjs" \
+          KWFEX_LLVM_MEM1_WASM="$PWD/$LLVM_MEM1_WASM" \
+          node --experimental-strip-types test/real-app-profile/run_real_app_profile.mjs \
+            --arm vtable_m1_llvm_auto_mem1_simd \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/real-app-profile" \
+            --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
+            --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
+            --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --trials 3
+
           KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_mem1_w64.wasm' | head -n 1)"
           if [ -z "$KTX1_WASM" ]; then
             KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_w64.wasm' | head -n 1)"
@@ -304,7 +335,8 @@ jobs:
           echo "Using KBT1_WASM=$KBT1_WASM"
           test -n "$KTX1_WASM" -a -n "$KAD1_WASM" -a -n "$KBT1_WASM"
 
-          # Arm 3: 100% UNMODIFIED PE executables with transparent win32u.so KBT1_MEM1 auto-batching!
+          # Arm 3: 100% UNMODIFIED PE executables with transparent win32u.so KBT1_MEM1 auto-batching
+          # (explicit opt-in dibsection mode for spec-compliant GdiFlush() PEs; default is ddb-safe!).
           node --experimental-strip-types test/real-app-profile/run_real_app_profile.mjs \
             --arm transparent_autobatch \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -318,7 +350,7 @@ jobs:
             --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --kbt1-wasm "$PWD/$KBT1_WASM" \
-            --autobatch \
+            --autobatch-mode dibsection \
             --trials 3
 
           # Arm 4: explicit coarse-pipeline upper bound + all 3 live Linux COW/RO probes.
@@ -348,6 +380,7 @@ jobs:
             --dir "$PWD/out/real-app-profile" \
             --baseline stock_x86 \
             --candidate thunked_vtable_m1 \
+            --llvm-arm vtable_m1_llvm_auto_mem1_simd \
             --autobatch transparent_autobatch \
             --coarse coarse_pipeline \
             --out "$PWD/out/real-app-profile/real_app_profile_report.json" \
