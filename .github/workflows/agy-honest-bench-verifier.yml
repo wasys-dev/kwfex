@@ -80,8 +80,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53317388207'
-          name: kwfex-coarse-pipelines-3553972953bdf1b8c083cdaadf993e9684c0d4d6
+          run-id: '53318758115'
+          name: kwfex-coarse-pipelines-220d50196ceaabec57c655e3fa85d1fae5cfbde4
           path: inputs/pr122
 
       - uses: actions/download-artifact@v4
@@ -94,8 +94,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53318140325'
-          name: kwfex-inline-dtlb-mem1-c84b4ae88b2dabfc54c2e048d4b950b01e7fc00f
+          run-id: '53318758517'
+          name: kwfex-inline-dtlb-mem1-681efd432064ade7dd046af1affac2013db53c13
           path: inputs/pr126
 
       - uses: actions/download-artifact@v4
