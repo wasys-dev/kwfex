@@ -200,6 +200,9 @@ jobs:
           fi
           git -C "$PROTON_WINE_SRC" apply "$PATCH_FILE"
           echo "GIT_APPLY_STRICT_OK"
+          chmod +x "$PROTON_WINE_SRC/configure"
+          chmod +x "$PROTON_WINE_SRC/tools/config.guess" "$PROTON_WINE_SRC/tools/config.sub" "$PROTON_WINE_SRC/tools/install-sh" 2>/dev/null || true
+          find "$PROTON_WINE_SRC/tools" -maxdepth 2 -type f \( -name '*.sh' -o -name 'config.*' -o -name 'makedep*' -o -name 'make_*' -o -name 'install-sh' \) -exec chmod +x {} + 2>/dev/null || true
           cd /tmp/proton-vt-build
           "$PROTON_WINE_SRC/configure" \
             --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
