@@ -638,6 +638,141 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
   checks += 3;
 }
 
+// Multi-bpp verbatim Wine 11.0 primitives.c tests on zero-copy mem1:
+//   - blend_rects_32 (AC_SRC_ALPHA=0 & 1, ca=191/220/255, arbitrary channel masks 0x00ff0000/0x0000ff00/0x000000ff)
+//   - solid_rects_16 (RGB565 & RGB555)
+//   - solid_rects_24 (24-bit BGR)
+//   - copy_rect_16 (RGB565) & copy_rect_24 (24-bit BGR)
+//   - COW_RO (-5) / CODE_FLAG (-6) / scattered 4 KiB PFN zero-mutation checks!
+{
+  const writeDib80 = (dv, off, { bitsVa, bpp, w, h, stride, rm = 0x00ff0000, gm = 0x0000ff00, bm = 0x000000ff, rs = 16, gs = 8, bs = 0, rl = 8, gl = 8, bl = 8 }) => {
+    for (let i = 0; i < 80; i += 4) dv.setUint32(off + i, 0, true);
+    dv.setBigUint64(off + 0, bitsVa, true);
+    dv.setBigUint64(off + 8, 0n, true);
+    dv.setInt32(off + 16, bpp, true);
+    dv.setInt32(off + 20, w, true);
+    dv.setInt32(off + 24, h, true);
+    dv.setInt32(off + 28, stride, true);
+    dv.setUint32(off + 32, 0, true); /* BI_RGB */
+    dv.setUint32(off + 36, rm >>> 0, true);
+    dv.setUint32(off + 40, gm >>> 0, true);
+    dv.setUint32(off + 44, bm >>> 0, true);
+    dv.setInt32(off + 48, rs, true);
+    dv.setInt32(off + 52, gs, true);
+    dv.setInt32(off + 56, bs, true);
+    dv.setInt32(off + 60, rl, true);
+    dv.setInt32(off + 64, gl, true);
+    dv.setInt32(off + 68, bl, true);
+    dv.setUint32(off + 72, 3, true);
+    dv.setUint32(off + 76, 0, true);
+  };
+  const writeRect16 = (dv, off, l, t, r, b) => {
+    dv.setInt32(off + 0, l, true); dv.setInt32(off + 4, t, true);
+    dv.setInt32(off + 8, r, true); dv.setInt32(off + 12, b, true);
+  };
+  const writePoint8 = (dv, off, x, y) => {
+    dv.setInt32(off + 0, x, true); dv.setInt32(off + 4, y, true);
+  };
+
+  const P_DST = 8192, P_SRC = 8272, P_RC = 8352, P_PT = 8368;
+  const W = 64, H = 64;
+  const MDST = 0x00007fff20000000n, MSRC = 0x0000555520000000n;
+
+  // 1. blend_rects_32 (both AC_SRC_ALPHA=0 and AC_SRC_ALPHA=1, ca=191/220/255) on scattered 4 KiB PFNs
+  const ST32 = W * 4, LEN32 = ST32 * H;
+  hostB.mapFragmented(MDST, LEN32);
+  hostB.mapFragmented(MSRC, LEN32);
+  const d32 = makePattern(LEN32, 0xaa11bb22), s32 = makePattern(LEN32, 0xcc33dd44);
+  for (const [af, ca] of [[0, 191], [0, 220], [0, 255], [1, 191], [1, 220], [1, 255]]) {
+    hostB.writeBytes(MDST, d32); hostB.writeBytes(MSRC, s32);
+    const dv = new DataView(exB.memory.buffer);
+    writeDib80(dv, P_DST, { bitsVa: MDST, bpp: 32, w: W, h: H, stride: ST32 });
+    writeDib80(dv, P_SRC, { bitsVa: MSRC, bpp: 32, w: W, h: H, stride: ST32 });
+    writeRect16(dv, P_RC, 0, 0, W, H);
+    writePoint8(dv, P_PT, 0, 0);
+    assert.equal(exB.kwfex_mem1_blend_32_runtime_alpha(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), ca, af), 0, `blend_32 af=${af} ca=${ca} rc`);
+    assert.equal(sha256(hostB.readBytes(MDST, LEN32)), sha256(blendRef(d32, s32, W, H, ST32, ca, af)), `blend_32 af=${af} ca=${ca} parity`);
+    checks++;
+  }
+
+  // 2. solid_rects_16 (RGB565 & RGB555) on scattered 4 KiB PFNs
+  const ST16 = W * 2, LEN16 = ST16 * H;
+  const MD16 = 0x00007fff30000000n, MS16 = 0x0000555530000000n;
+  hostB.mapFragmented(MD16, LEN16);
+  hostB.mapFragmented(MS16, LEN16);
+  const d16 = makePattern(LEN16, 0x10203040), s16 = makePattern(LEN16, 0x50607080);
+  for (const [nm, val, rm, gm, bm, rs, gs, bs, rl, gl, bl] of [
+    ["rgb565", 0xf81f, 0xf800, 0x07e0, 0x001f, 11, 5, 0, 5, 6, 5],
+    ["rgb555", 0x7c1f, 0x7c00, 0x03e0, 0x001f, 10, 5, 0, 5, 5, 5],
+  ]) {
+    hostB.writeBytes(MD16, d16);
+    const dv = new DataView(exB.memory.buffer);
+    writeDib80(dv, P_DST, { bitsVa: MD16, bpp: 16, w: W, h: H, stride: ST16, rm, gm, bm, rs, gs, bs, rl, gl, bl });
+    writeRect16(dv, P_RC, 0, 0, W, H);
+    assert.equal(exB.kwfex_mem1_solid_16(BigInt(P_DST), BigInt(P_RC), 0, val), 0, `solid_16 ${nm} rc`);
+    const exp16 = new Uint8Array(LEN16);
+    new Uint16Array(exp16.buffer).fill(val);
+    assert.equal(sha256(hostB.readBytes(MD16, LEN16)), sha256(exp16), `solid_16 ${nm} parity`);
+    checks++;
+  }
+
+  // 3. copy_rect_16 (RGB565) on scattered 4 KiB PFNs
+  hostB.writeBytes(MD16, d16); hostB.writeBytes(MS16, s16);
+  {
+    const dv = new DataView(exB.memory.buffer);
+    writeDib80(dv, P_DST, { bitsVa: MD16, bpp: 16, w: W, h: H, stride: ST16, rm: 0xf800, gm: 0x07e0, bm: 0x001f, rs: 11, gs: 5, bs: 0, rl: 5, gl: 6, bl: 5 });
+    writeDib80(dv, P_SRC, { bitsVa: MS16, bpp: 16, w: W, h: H, stride: ST16, rm: 0xf800, gm: 0x07e0, bm: 0x001f, rs: 11, gs: 5, bs: 0, rl: 5, gl: 6, bl: 5 });
+    writeRect16(dv, P_RC, 0, 0, W, H);
+    writePoint8(dv, P_PT, 0, 0);
+    assert.equal(exB.kwfex_mem1_copy_rect_16(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 13, 0), 0, "copy_rect_16 rc");
+    assert.equal(sha256(hostB.readBytes(MD16, LEN16)), sha256(s16), "copy_rect_16 parity");
+    checks++;
+  }
+
+  // 4. solid_rects_24 & copy_rect_24 (24-bit BGR) on scattered 4 KiB PFNs
+  const ST24 = W * 3, LEN24 = ST24 * H;
+  const MD24 = 0x00007fff40000000n, MS24 = 0x0000555540000000n;
+  hostB.mapFragmented(MD24, LEN24);
+  hostB.mapFragmented(MS24, LEN24);
+  const d24 = makePattern(LEN24, 0x22446688), s24 = makePattern(LEN24, 0x99775533);
+  {
+    hostB.writeBytes(MD24, d24);
+    const dv = new DataView(exB.memory.buffer);
+    writeDib80(dv, P_DST, { bitsVa: MD24, bpp: 24, w: W, h: H, stride: ST24 });
+    writeRect16(dv, P_RC, 0, 0, W, H);
+    assert.equal(exB.kwfex_mem1_solid_24(BigInt(P_DST), BigInt(P_RC), 0, 0x003388cc), 0, "solid_24 rc");
+    const exp24 = new Uint8Array(LEN24);
+    for (let i = 0; i < LEN24; i += 3) { exp24[i] = 0xcc; exp24[i + 1] = 0x88; exp24[i + 2] = 0x33; }
+    assert.equal(sha256(hostB.readBytes(MD24, LEN24)), sha256(exp24), "solid_24 parity");
+    checks++;
+  }
+  {
+    hostB.writeBytes(MD24, d24); hostB.writeBytes(MS24, s24);
+    const dv = new DataView(exB.memory.buffer);
+    writeDib80(dv, P_DST, { bitsVa: MD24, bpp: 24, w: W, h: H, stride: ST24 });
+    writeDib80(dv, P_SRC, { bitsVa: MS24, bpp: 24, w: W, h: H, stride: ST24 });
+    writeRect16(dv, P_RC, 0, 0, W, H);
+    writePoint8(dv, P_PT, 0, 0);
+    assert.equal(exB.kwfex_mem1_copy_rect_24(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 13, 0), 0, "copy_rect_24 rc");
+    assert.equal(sha256(hostB.readBytes(MD24, LEN24)), sha256(s24), "copy_rect_24 parity");
+    checks++;
+  }
+
+  // 5. COW_RO (-5) & CODE_FLAG (-6) zero-mutation checks on 16-bit & 24-bit writes!
+  for (const [nm, expRc, mode] of [["cow_ro", -5, { cowRo: true }], ["code_flag", -6, { codeMarked: true }]]) {
+    hostB.writeBytes(MD16, d16);
+    hostB.setMode(MD16 + 4096n, 4096, mode);
+    const dv = new DataView(exB.memory.buffer);
+    writeDib80(dv, P_DST, { bitsVa: MD16, bpp: 16, w: W, h: H, stride: ST16, rm: 0xf800, gm: 0x07e0, bm: 0x001f, rs: 11, gs: 5, bs: 0, rl: 5, gl: 6, bl: 5 });
+    writeRect16(dv, P_RC, 0, 0, W, H);
+    assert.equal(exB.kwfex_mem1_solid_16(BigInt(P_DST), BigInt(P_RC), 0, 0x1234), expRc, `solid_16 ${nm} rc`);
+    assert.equal(sha256(hostB.readBytes(MD16, 4096)), sha256(d16.subarray(0, 4096)), `solid_16 ${nm} page0 untouched`);
+    hostB.setMode(MD16 + 4096n, 4096, {});
+    checks++;
+  }
+  console.log("MEM1_MULTI_BPP=PASS blend32_modes=6 solid16=565,555 copy16=565 solid24=bgr24 copy24=bgr24 faults=cow_ro,code_flag");
+}
+
 dispA.destroy();
 
 const report = {

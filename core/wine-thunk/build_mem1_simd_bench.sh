@@ -23,9 +23,14 @@ clang-22 --target=wasm64-unknown-unknown -std=c11 -O3 -msimd128 -ffreestanding -
   -Wall -Wextra -Werror -c "${SCRIPT_DIR}/wine_mem1_runtime_helpers.c" \
   -o "$OUT/mem1/wine_mem1_runtime_helpers.o"
 
-# Also build (b) with clang-22 -O3 backend ISel/regalloc (identical LLVM IR, zero pixel math changes)
+# Also build (b) with clang-22 -O3 backend ISel/regalloc + up-fault-unwind single-read copy guard
+# (identical LLVM pixel math, zero pixel math changes; synchronous UP binding unwinds on fault!)
+KWFEX_GUESTVA_PROBE_PROFILE=up-fault-unwind \
+  opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
+  -passes=kwfex-guestva-lower -S "$OUT/wine_kpf1/wine-simd-backing.ll" \
+  -o "$OUT/mem1/wine-simd-up-markers.ll" 2>"$OUT/mem1/wine-simd-up-lower.log"
 clang-22 --target=wasm64-unknown-unknown -O3 -msimd128 -fno-vectorize -fno-slp-vectorize \
-  -c "$OUT/wine_kpf1/wine-simd-markers.ll" -o "$OUT/mem1/wine-primitives-simd-o3.o"
+  -c "$OUT/mem1/wine-simd-up-markers.ll" -o "$OUT/mem1/wine-primitives-simd-o3.o"
 
 wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
   --export=kwfex_mem1_dispatch_v1 \
@@ -34,6 +39,11 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_page_slice_write_span \
   --export=kwfex_mem1_page_slice_rw_span \
   --export=kwfex_mem1_fill_u32 \
+  --export=kwfex_mem1_blend_32_runtime_alpha \
+  --export=kwfex_mem1_solid_16 \
+  --export=kwfex_mem1_solid_24 \
+  --export=kwfex_mem1_copy_rect_16 \
+  --export=kwfex_mem1_copy_rect_24 \
   --export=kwfex_wine_dib_prim_dispatch_v1 \
   --export=kwfex_c1_m1_dispatch_guard_v1 \
   "$OUT/mem1/wine-primitives-simd-o3.o" \
@@ -52,7 +62,8 @@ opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
   -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine<no-verify-fixpoint>,gvn,sccp,adce,dse,loop-mssa(licm))' \
   -S "$OUT/wine_kpf1/wine-primitives.ll" -o "$OUT/mem1/wine-simd-il2-backing.ll" \
   2>"$OUT/mem1/wine-simd-il2.log"
-opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
+KWFEX_GUESTVA_PROBE_PROFILE=up-fault-unwind \
+  opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
   -passes=kwfex-guestva-lower -S "$OUT/mem1/wine-simd-il2-backing.ll" \
   -o "$OUT/mem1/wine-simd-il2-markers.ll" 2>"$OUT/mem1/wine-simd-il2-lower.log"
 clang-22 --target=wasm64-unknown-unknown -O3 -msimd128 -fno-vectorize -fno-slp-vectorize \
@@ -64,6 +75,11 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_page_slice_write_span \
   --export=kwfex_mem1_page_slice_rw_span \
   --export=kwfex_mem1_fill_u32 \
+  --export=kwfex_mem1_blend_32_runtime_alpha \
+  --export=kwfex_mem1_solid_16 \
+  --export=kwfex_mem1_solid_24 \
+  --export=kwfex_mem1_copy_rect_16 \
+  --export=kwfex_mem1_copy_rect_24 \
   --export=kwfex_wine_dib_prim_dispatch_v1 \
   --export=kwfex_c1_m1_dispatch_guard_v1 \
   "$OUT/mem1/wine-primitives-simd-il2.o" \

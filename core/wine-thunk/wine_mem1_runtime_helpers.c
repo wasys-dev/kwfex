@@ -36,6 +36,15 @@ M1_IMP("fill_b")     extern void m1_fill_b(uint64_t off, uint32_t byte_val, uint
 
 /* Entry from wine_atomic_preflight_guestva.c */
 extern int32_t kwfex_wine_dib_prim_dispatch_v1(const void *req_ptr, int32_t *status_out);
+extern int32_t kwfex_c1_atomic_blend_32_runtime_alpha(
+    const void *dst, const void *rect, const void *src, const void *offset,
+    uint32_t source_alpha, uint32_t alpha_format);
+extern int32_t kwfex_c1_atomic_solid_16(const void *dst, const void *rect, uint32_t and_m, uint32_t xor_m);
+extern int32_t kwfex_c1_atomic_solid_24(const void *dst, const void *rect, uint32_t and_m, uint32_t xor_m);
+extern int32_t kwfex_c1_atomic_copy_rect_16(
+    const void *dst, const void *rect, const void *src, const void *origin, int32_t rop2, int32_t overlap);
+extern int32_t kwfex_c1_atomic_copy_rect_24(
+    const void *dst, const void *rect, const void *src, const void *origin, int32_t rop2, int32_t overlap);
 
 /* 2-way set-associative 4 KiB VPN cache (128 sets x 2 ways = 256 read + 256 write slots)
  * + 2-slot MRU fast-hit.
@@ -367,4 +376,35 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
     }
   }
   return kwfex_wine_dib_prim_dispatch_v1(req_ptr, status_out);
+}
+
+/* Multi-bpp mem1 entrypoints: always bump O(1) cache epoch before delegating to verbatim Wine 11.0. */
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_blend_32_runtime_alpha(
+    const void *dst, const void *rect, const void *src, const void *offset,
+    uint32_t source_alpha, uint32_t alpha_format) {
+  epoch_bump();
+  return kwfex_c1_atomic_blend_32_runtime_alpha(dst, rect, src, offset, source_alpha, alpha_format);
+}
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_solid_16(const void *dst, const void *rect, uint32_t and_m, uint32_t xor_m) {
+  epoch_bump();
+  return kwfex_c1_atomic_solid_16(dst, rect, and_m, xor_m);
+}
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_solid_24(const void *dst, const void *rect, uint32_t and_m, uint32_t xor_m) {
+  epoch_bump();
+  return kwfex_c1_atomic_solid_24(dst, rect, and_m, xor_m);
+}
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_copy_rect_16(
+    const void *dst, const void *rect, const void *src, const void *origin, int32_t rop2, int32_t overlap) {
+  epoch_bump();
+  return kwfex_c1_atomic_copy_rect_16(dst, rect, src, origin, rop2, overlap);
+}
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_copy_rect_24(
+    const void *dst, const void *rect, const void *src, const void *origin, int32_t rop2, int32_t overlap) {
+  epoch_bump();
+  return kwfex_c1_atomic_copy_rect_24(dst, rect, src, origin, rop2, overlap);
 }

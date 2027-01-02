@@ -101,6 +101,17 @@ extern int32_t kwfex_up_try_copy_runs(uint64_t dst, uint64_t src, int32_t stride
 extern void kwfex_wine_m1_blend_rects_8888(const dib_info *, int32_t,
                                            const RECT *, const dib_info *,
                                            const POINT *, uint32_t, uint32_t);
+extern void kwfex_wine_blend_32_runtime_alpha(const dib_info *, const RECT *,
+                                              const dib_info *, const POINT *,
+                                              uint32_t, uint32_t);
+extern void kwfex_wine_solid_16(const dib_info *, const RECT *, uint32_t, uint32_t);
+extern void kwfex_wine_solid_24(const dib_info *, const RECT *, uint32_t, uint32_t);
+extern void kwfex_wine_copy_rect_16(const dib_info *, const RECT *,
+                                    const dib_info *, const POINT *,
+                                    int32_t, int32_t);
+extern void kwfex_wine_copy_rect_24(const dib_info *, const RECT *,
+                                    const dib_info *, const POINT *,
+                                    int32_t, int32_t);
 
 enum { C1_M1_MAX_RECTS = 256, C1_M1_R2_COPYPEN = 13,
        C1_M1_OVERLAP_BELOW = 1, C1_M1_OVERLAP_RIGHT = 2,
@@ -1195,4 +1206,104 @@ int32_t kwfex_wine_dib_prim_local_v1(
   rects[0] = (RECT){ l0, t0, r0, b0 };
   if (request->num_rects == 2u) rects[1] = (RECT){ l1, t1, r1, b1 };
   return c1_m1_dispatch_rects(request, status_out, rects);
+}
+
+/* Multi-bpp atomic preflight wrappers around verbatim Wine 11.0 primitives.c. */
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_blend_32_runtime_alpha(
+    const dib_info *dst, const RECT *rect, const dib_info *src,
+    const POINT *offset, uint32_t source_alpha, uint32_t alpha_format) {
+  int32_t row_bytes, height;
+  uint64_t dst_va, src_va;
+  int32_t status = blend_preflight(dst, rect, src, offset, &row_bytes,
+                                   &height, &dst_va, &src_va);
+  if (status < 0) return status;
+  if (status == 0) return 0;
+  kwfex_wine_blend_32_runtime_alpha(dst, rect, src, offset,
+                                    source_alpha, alpha_format);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_solid_16(const dib_info *dst, const RECT *rect,
+                                 uint32_t and_mask, uint32_t xor_mask) {
+  int32_t width, height;
+  int32_t shape = rect_dimensions(rect, &width, &height);
+  if (shape <= 0) return shape;
+  if (!dst || dst->bit_count != 16) return -1;
+  uint64_t dst_va;
+  if (pixel_rect_start_bytes(dst, rect->left, rect->top, 2, &dst_va) != 0) return -1;
+  int32_t row_bytes = width * 2;
+  int32_t status = preflight_rect_plane(dst_va, dst->stride, row_bytes, height, C1_SPAN_WRITE);
+  if (status != 0) return status;
+  if (and_mask != 0u) {
+    status = preflight_rect_plane(dst_va, dst->stride, row_bytes, height, C1_SPAN_READ);
+    if (status != 0) return status;
+  }
+  kwfex_wine_solid_16(dst, rect, and_mask, xor_mask);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_solid_24(const dib_info *dst, const RECT *rect,
+                                 uint32_t and_mask, uint32_t xor_mask) {
+  int32_t width, height;
+  int32_t shape = rect_dimensions(rect, &width, &height);
+  if (shape <= 0) return shape;
+  if (!dst || dst->bit_count != 24) return -1;
+  uint64_t dst_va;
+  if (pixel_rect_start_bytes(dst, rect->left, rect->top, 3, &dst_va) != 0) return -1;
+  int32_t row_bytes = width * 3;
+  int32_t status = preflight_rect_plane(dst_va, dst->stride, row_bytes, height, C1_SPAN_WRITE);
+  if (status != 0) return status;
+  if (and_mask != 0u) {
+    status = preflight_rect_plane(dst_va, dst->stride, row_bytes, height, C1_SPAN_READ);
+    if (status != 0) return status;
+  }
+  kwfex_wine_solid_24(dst, rect, and_mask, xor_mask);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_copy_rect_16(const dib_info *dst, const RECT *rect,
+                                     const dib_info *src, const POINT *origin,
+                                     int32_t rop2, int32_t overlap) {
+  int32_t width, height;
+  int32_t shape = rect_dimensions(rect, &width, &height);
+  if (shape <= 0) return shape;
+  if (!dst || !src || !origin || dst->bit_count != 16 || src->bit_count != 16) return -1;
+  if (rop2 != C1_M1_R2_COPYPEN) return C1_M1_FALLBACK_UNSUPPORTED;
+  uint64_t dst_va, src_va;
+  if (pixel_rect_start_bytes(dst, rect->left, rect->top, 2, &dst_va) != 0 ||
+      pixel_rect_start_bytes(src, origin->x, origin->y, 2, &src_va) != 0)
+    return -1;
+  int32_t row_bytes = width * 2;
+  int32_t status = preflight_rect_plane(dst_va, dst->stride, row_bytes, height, C1_SPAN_WRITE);
+  if (status != 0) return status;
+  status = preflight_rect_plane(src_va, src->stride, row_bytes, height, C1_SPAN_READ);
+  if (status != 0) return status;
+  kwfex_wine_copy_rect_16(dst, rect, src, origin, rop2, overlap);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_copy_rect_24(const dib_info *dst, const RECT *rect,
+                                     const dib_info *src, const POINT *origin,
+                                     int32_t rop2, int32_t overlap) {
+  int32_t width, height;
+  int32_t shape = rect_dimensions(rect, &width, &height);
+  if (shape <= 0) return shape;
+  if (!dst || !src || !origin || dst->bit_count != 24 || src->bit_count != 24) return -1;
+  if (rop2 != C1_M1_R2_COPYPEN) return C1_M1_FALLBACK_UNSUPPORTED;
+  uint64_t dst_va, src_va;
+  if (pixel_rect_start_bytes(dst, rect->left, rect->top, 3, &dst_va) != 0 ||
+      pixel_rect_start_bytes(src, origin->x, origin->y, 3, &src_va) != 0)
+    return -1;
+  int32_t row_bytes = width * 3;
+  int32_t status = preflight_rect_plane(dst_va, dst->stride, row_bytes, height, C1_SPAN_WRITE);
+  if (status != 0) return status;
+  status = preflight_rect_plane(src_va, src->stride, row_bytes, height, C1_SPAN_READ);
+  if (status != 0) return status;
+  kwfex_wine_copy_rect_24(dst, rect, src, origin, rop2, overlap);
+  return 0;
 }

@@ -27,8 +27,19 @@ FUNCTIONS = (
     "blend_argb_alpha",
     "blend_rgb",
     "do_rop_32",
+    "do_rop_16",
+    "do_rop_8",
+    "do_rop_codes_16",
+    "do_rop_codes_8",
+    "do_rop_codes_line_16",
+    "do_rop_codes_line_rev_16",
+    "do_rop_codes_line_8",
+    "do_rop_codes_line_rev_8",
     "memset_32",
+    "memset_16",
     "solid_rects_32",
+    "solid_rects_24",
+    "solid_rects_16",
     "blend_rects_8888",
     "blend_rects_32",
     "blend_rects_555",
@@ -36,6 +47,8 @@ FUNCTIONS = (
     "copy_rect_bits_32",
     "copy_rect_bits_rev_32",
     "copy_rect_32",
+    "copy_rect_24",
+    "copy_rect_16",
 )
 
 BOUNDARY = r'''/* C1 boundary overlay: H3's private 80-byte descriptor, with typed AS1 fields. */
@@ -45,9 +58,11 @@ typedef uint8_t BYTE;
 typedef uint16_t WORD;
 typedef uint32_t DWORD;
 typedef int32_t BOOL;
+typedef int32_t INT;
 typedef uint8_t __attribute__((address_space(1))) *guest_u8_ptr;
 typedef const uint8_t __attribute__((address_space(1))) *guest_const_u8_ptr;
 typedef uint16_t __attribute__((address_space(1))) *guest_u16_ptr;
+typedef const uint16_t __attribute__((address_space(1))) *guest_const_u16_ptr;
 typedef uint32_t __attribute__((address_space(1))) *guest_u32_ptr;
 typedef const uint32_t __attribute__((address_space(1))) *guest_const_u32_ptr;
 typedef struct { BYTE rgbBlue, rgbGreen, rgbRed, rgbReserved; } RGBQUAD;
@@ -101,9 +116,36 @@ static inline guest_u32_ptr get_pixel_ptr_32(const dib_info *dib, int x, int y) 
   const int64_t byte_delta = (int64_t)y * (int64_t)dib->stride + (int64_t)x * 4;
   return (guest_u32_ptr)(dib->bits_va + byte_delta);
 }
+static inline guest_u32_ptr get_pixel_ptr_24_dword(const dib_info *dib, int x, int y) {
+  const int64_t row_delta = (int64_t)y * (int64_t)dib->stride;
+  return (guest_u32_ptr)(dib->bits_va + row_delta) + (x * 3) / 4;
+}
+static inline guest_u8_ptr get_pixel_ptr_24(const dib_info *dib, int x, int y) {
+  const int64_t byte_delta = (int64_t)y * (int64_t)dib->stride + (int64_t)x * 3;
+  return (guest_u8_ptr)(dib->bits_va + byte_delta);
+}
 static inline guest_u16_ptr get_pixel_ptr_16(const dib_info *dib, int x, int y) {
   const int64_t byte_delta = (int64_t)y * (int64_t)dib->stride + (int64_t)x * 2;
   return (guest_u16_ptr)(dib->bits_va + byte_delta);
+}
+
+/* Public Win32 GDI ROP2 truth table (R2_BLACK=1 .. R2_WHITE=16): A=(P&a1)^a2, X=(P&x1)^x2 */
+struct rop_codes { DWORD a1, a2, x1, x2; };
+static inline void get_rop_codes(INT rop, struct rop_codes *codes) {
+  static const DWORD a_tab[16][2] = {
+    {0u, 0u}, {~0u, ~0u}, {~0u, ~0u}, {0u, 0u},
+    {~0u, 0u}, {0u, ~0u}, {0u, ~0u}, {~0u, 0u},
+    {~0u, 0u}, {0u, ~0u}, {0u, ~0u}, {~0u, 0u},
+    {0u, 0u}, {~0u, ~0u}, {~0u, ~0u}, {0u, 0u},
+  };
+  static const DWORD x_tab[16][2] = {
+    {0u, 0u}, {~0u, ~0u}, {0u, 0u}, {~0u, ~0u},
+    {~0u, 0u}, {0u, ~0u}, {~0u, 0u}, {0u, ~0u},
+    {0u, 0u}, {~0u, ~0u}, {0u, 0u}, {~0u, ~0u},
+    {~0u, 0u}, {0u, ~0u}, {~0u, 0u}, {0u, ~0u},
+  };
+  codes->a1 = a_tab[rop - 1][0]; codes->a2 = a_tab[rop - 1][1];
+  codes->x1 = x_tab[rop - 1][0]; codes->x2 = x_tab[rop - 1][1];
 }
 
 typedef uint64_t __attribute__((address_space(1), aligned(1), may_alias)) guest_unaligned_u64;
@@ -123,14 +165,13 @@ static inline void copy_guest_16_backward(guest_u8_ptr dst, guest_const_u8_ptr s
   *(guest_unaligned_u64 *)dst = *(guest_const_unaligned_u64 *)src;
 }
 
-/* Boundary implementation for the pinned copy_rect_32 memmove branch. */
-static inline guest_u32_ptr memmove(guest_u32_ptr dst,
-                                    guest_const_u32_ptr src, size_t bytes) {
-  guest_u32_ptr result = dst;
-  guest_u8_ptr dst_bytes = (guest_u8_ptr)dst;
-  guest_const_u8_ptr src_bytes = (guest_const_u8_ptr)src;
-  if (dst == (guest_u32_ptr)src) return result;
-  int forward = dst < (guest_u32_ptr)src;
+/* Boundary implementation for pinned copy_rect_{32,24,16} memmove branches. */
+static inline guest_u8_ptr kwfex_guest_memmove(guest_u8_ptr dst_bytes,
+                                               guest_const_u8_ptr src_bytes,
+                                               size_t bytes) {
+  guest_u8_ptr result = dst_bytes;
+  if (dst_bytes == src_bytes) return result;
+  int forward = dst_bytes < src_bytes;
   /* Preflight checks permissions, not physical alias ordering. Use wide
    * accesses only when the compiler's span guard proves the order safe. */
   int wide = 0;
@@ -153,6 +194,7 @@ static inline guest_u32_ptr memmove(guest_u32_ptr dst,
   }
   return result;
 }
+#define memmove(d, s, n) kwfex_guest_memmove((guest_u8_ptr)(d), (guest_const_u8_ptr)(s), (n))
 '''
 
 def find_block(lines, name, is_object=False):
@@ -201,8 +243,28 @@ def qualify_guest_pixel_cursors(name, snippet):
     edits = []
     helper_replacements = {
         "do_rop_32": [("do_rop_32(DWORD *ptr", "do_rop_32(guest_u32_ptr ptr")],
+        "do_rop_16": [("do_rop_16(WORD *ptr", "do_rop_16(guest_u16_ptr ptr")],
+        "do_rop_8": [("do_rop_8(BYTE *ptr", "do_rop_8(guest_u8_ptr ptr")],
+        "do_rop_codes_16": [("do_rop_codes_16(WORD *dst", "do_rop_codes_16(guest_u16_ptr dst")],
+        "do_rop_codes_8": [("do_rop_codes_8(BYTE *dst", "do_rop_codes_8(guest_u8_ptr dst")],
+        "do_rop_codes_line_16": [("do_rop_codes_line_16(WORD *dst, const WORD *src",
+                                  "do_rop_codes_line_16(guest_u16_ptr dst, guest_const_u16_ptr src")],
+        "do_rop_codes_line_rev_16": [("do_rop_codes_line_rev_16(WORD *dst, const WORD *src",
+                                      "do_rop_codes_line_rev_16(guest_u16_ptr dst, guest_const_u16_ptr src")],
+        "do_rop_codes_line_8": [("do_rop_codes_line_8(BYTE *dst, const BYTE *src",
+                                 "do_rop_codes_line_8(guest_u8_ptr dst, guest_const_u8_ptr src")],
+        "do_rop_codes_line_rev_8": [("do_rop_codes_line_rev_8(BYTE *dst, const BYTE *src",
+                                     "do_rop_codes_line_rev_8(guest_u8_ptr dst, guest_const_u8_ptr src")],
         "memset_32": [("memset_32( DWORD *start", "memset_32( guest_u32_ptr start")],
+        "memset_16": [("memset_16( WORD *start", "memset_16( guest_u16_ptr start")],
         "solid_rects_32": [("    DWORD *ptr, *start;", "    guest_u32_ptr ptr, start;")],
+        "solid_rects_24": [
+            ("    DWORD *ptr, *start;", "    guest_u32_ptr ptr, start;"),
+            ("    BYTE *byte_ptr, *byte_start;", "    guest_u8_ptr byte_ptr, byte_start;"),
+            ("dib->rect.left + rc->left", "0 + rc->left"),
+            ("dib->rect.left + rc->right", "0 + rc->right"),
+        ],
+        "solid_rects_16": [("    WORD *ptr, *start;", "    guest_u16_ptr ptr, start;")],
         "copy_rect_bits_32": [
             ("copy_rect_bits_32( DWORD *dst_start, const DWORD *src_start",
              "copy_rect_bits_32( guest_u32_ptr dst_start, guest_const_u32_ptr src_start"),
@@ -217,6 +279,10 @@ def qualify_guest_pixel_cursors(name, snippet):
         ],
         "copy_rect_32": [("    DWORD *dst_start, *src_start;",
                           "    guest_u32_ptr dst_start, src_start;")],
+        "copy_rect_24": [("    BYTE *dst_start, *src_start;",
+                          "    guest_u8_ptr dst_start, src_start;")],
+        "copy_rect_16": [("    WORD *dst_start, *src_start;",
+                          "    guest_u16_ptr dst_start, src_start;")],
     }
     for old, new in helper_replacements.get(name, []):
         if snippet.count(old) != 1:
@@ -423,6 +489,40 @@ void kwfex_wine_m1_blend_rects_8888(const dib_info *dst, int32_t num_rects,
     0, 0, (BYTE)source_alpha, (BYTE)alpha_format
   };
   blend_rects_8888(dst, num_rects, rects, src, offset, blend);
+}
+
+/* Multi-bpp verbatim Wine 11.0 slot adapters (blend_32 runtime alpha, solid/copy 16 & 24 bpp). */
+__attribute__((noinline, visibility("default")))
+void kwfex_wine_blend_32_runtime_alpha(const dib_info *dst, const RECT *rect,
+                                       const dib_info *src, const POINT *offset,
+                                       uint32_t source_alpha,
+                                       uint32_t alpha_format) {
+  const BLENDFUNCTION blend = {
+    0, 0, (BYTE)source_alpha, (BYTE)alpha_format
+  };
+  blend_rects_32(dst, 1, rect, src, offset, blend);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_solid_16(const dib_info *dst, const RECT *rect,
+                         uint32_t and_mask, uint32_t xor_mask) {
+  solid_rects_16(dst, 1, rect, and_mask, xor_mask);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_solid_24(const dib_info *dst, const RECT *rect,
+                         uint32_t and_mask, uint32_t xor_mask) {
+  solid_rects_24(dst, 1, rect, and_mask, xor_mask);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_copy_rect_16(const dib_info *dst, const RECT *rect,
+                             const dib_info *src, const POINT *origin,
+                             int32_t rop2, int32_t overlap) {
+  copy_rect_16(dst, rect, src, origin, rop2, overlap);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_copy_rect_24(const dib_info *dst, const RECT *rect,
+                             const dib_info *src, const POINT *origin,
+                             int32_t rop2, int32_t overlap) {
+  copy_rect_24(dst, rect, src, origin, rop2, overlap);
 }
 ''')
 
