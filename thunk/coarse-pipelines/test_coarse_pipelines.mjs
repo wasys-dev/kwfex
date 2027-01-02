@@ -3101,7 +3101,7 @@ if (kbtMem1WasmPath) {
       spr64Cmds.writeUInt32LE(SCAT_SPR_W, o + 16); spr64Cmds.writeUInt32LE(SCAT_SPR_H, o + 20);
       spr64Cmds.writeBigUInt64LE(SCAT_SPR + BigInt((i % N_SCAT_SPR) * SCAT_SPR_BYTES), o + 32);
       spr64Cmds.writeUInt32LE(SCAT_SPR_STRIDE, o + 40);
-      spr64Cmds.writeUInt32LE(sfmt, o + 44);
+      spr64Cmds.writeUInt32LE(sfmt, o + 28); /* src_fmt @28 */
       spr64Cmds.writeUInt32LE(SCAT_SPR_W, o + 56); spr64Cmds.writeUInt32LE(SCAT_SPR_H, o + 60);
       if ((i & 1) === 0) {
         spr64Cmds.writeUInt32LE(8, o + 0); /* KBT1_CMD_TRANSPARENT_BLT */
