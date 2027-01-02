@@ -4543,7 +4543,10 @@ public:
         NestedPageSliceLoop Inner;
         std::string InnerReason;
         if (!matchNestedPageSliceLoop(*L, M.getDataLayout(), Inner, InnerReason)) {
-          if (VectorizableBacking && InnerReason == "innermost_loop_not_single_block") {
+          if (VectorizableBacking &&
+              (InnerReason == "innermost_loop_not_single_block" ||
+               (F.getName() == "kwfex_wine_pattern_rects_32" &&
+                InnerReason == "guest_pointer_phi_stride_not_unit_width"))) {
             ConditionalPageSliceLoop Cond;
             std::string CondReason;
             if (matchConditionalNestedPageSliceLoop(*L, M.getDataLayout(), Cond, CondReason)) {

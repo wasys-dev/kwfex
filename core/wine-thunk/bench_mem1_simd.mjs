@@ -2381,7 +2381,7 @@ if (patStretchOraclePath) {
     h.writeBytes(P_BRUSH_VA + 1024n, bAnd);
     const dv = new DataView(ex.memory.buffer);
 
-    // D1a: pattern_rects_32 (PATCOPY & AND/XOR) direct + batch op=6
+    // D1a: pattern_rects_32 (PATCOPY & AND/XOR) direct + batch op=6 + timing baseline for Stage G.2
     const pRc = encodeRects([[3, 5, 3 + 31, 5 + 21]]);
     h.writeBytes(B_RECTS_VA, pRc);
     for (const [nm, andVa] of [["pat_copy", 0n], ["pat_andxor", P_BRUSH_VA + 1024n]]) {
@@ -2406,6 +2406,8 @@ if (patStretchOraclePath) {
       assert.equal(sha256(h.readBytes(B_DST_S, patInit.length)), byCase[nm], `${armName} D1 batch ${nm} sha256`);
       dChecks[`${armName}_${nm}`] = "EXACT";
       checks += 2;
+      const pSt = benchStats(() => ex.kwfex_mem1_pattern_rects_32_v1(BigInt(P_DST), 1, BigInt(P_RC), BigInt(P_PT), BigInt(P_SRC), BigInt(P_MB)) | 0, 5, 7, 3.0);
+      dChecks[`${armName}_${nm}_ms`] = pSt;
     }
 
     // D1b: vertical-loop stretch/shrink rect direct + batch op=7
@@ -2479,9 +2481,87 @@ if (patStretchOraclePath) {
       }
       checks++;
     }
+    // Stage G: DTLB v2 parity (64p/256KiB coalesce + 4-slot victim cache on 64MiB alias +
+    //          targeted invalidate_range keeping unrelated surfaces warm + ASID zero-churn/switch).
+    {
+      assert.equal(typeof ex.kwfex_mem1_bind_dtlb_v2, "function", `${armName}: missing bind_dtlb_v2`);
+      assert.equal(typeof ex.kwfex_mem1_bind_gen_v2, "function", `${armName}: missing bind_gen_v2`);
+      assert.equal(typeof ex.kwfex_mem1_dtlb_invalidate_range, "function", `${armName}: missing invalidate_range`);
+      const tlb2 = h.getDtlbInfo();
+      const gMemBytes = BigInt(tlb2.guestMemBytes);
+      const genOffG = 10304;
+      const genViewG = new DataView(ex.memory.buffer);
+      genViewG.setBigUint64(genOffG, 1n, true);
+      ex.kwfex_mem1_bind_dtlb_v2(BigInt(tlb2.tlbRBase), BigInt(tlb2.tlbWBase), gMemBytes, 1n);
+      ex.kwfex_mem1_bind_gen_v2(BigInt(genOffG), 2, 1n);
+
+      // G1: 64-page (256 KiB) contiguous coalesce on B_DST_C (already mapped 512 KiB contiguous!)
+      ex.kwfex_mem1_dtlb_reset_stats();
+      h.resetStats();
+      assert.equal(ex.kwfex_mem1_bulk_rect_fill32_v1(B_DST_C, 1024, 256, 256, 0x11223344) | 0, 0, `${armName} G1 64p fill rc`);
+      assertZeroD(h.getStats(), `${armName} G1 64p fill`);
+      const g1StatsPtr = Number(ex.kwfex_mem1_dtlb_stats_ptr());
+      const g1Coalesced = Number(new DataView(ex.memory.buffer).getBigUint64(g1StatsPtr + 8, true));
+      assert.ok(g1Coalesced >= 63, `${armName} G1 expected coalesced_pages>=63, got ${g1Coalesced}`);
+      checks++;
+
+      // G2: 64 MiB-aliased victim cache (index 0 collision!) + targeted invalidate_range(ALIAS_A)
+      const ALIAS_A = 0x00007fffd0000000n;
+      const ALIAS_B = 0x00007fffd4000000n; // exact 64 MiB alias -> same (vpn & 16383)
+      const UNREL_C = 0x00007fffd1000000n;
+      h.mapContig(ALIAS_A, 4096);
+      h.mapContig(ALIAS_B, 4096);
+      h.mapContig(UNREL_C, 4096);
+      // Warm ALIAS_A, ALIAS_B, UNREL_C (populates victim cache slots for A & B)
+      assert.equal(ex.kwfex_mem1_bulk_rect_fill32_v1(ALIAS_A, 64, 16, 16, 0xaaaa1111) | 0, 0, `${armName} G2 warm A`);
+      assert.equal(ex.kwfex_mem1_bulk_rect_fill32_v1(ALIAS_B, 64, 16, 16, 0xbbbb2222) | 0, 0, `${armName} G2 warm B`);
+      assert.equal(ex.kwfex_mem1_bulk_rect_fill32_v1(UNREL_C, 64, 16, 16, 0xcccc3333) | 0, 0, `${armName} G2 warm C`);
+      // Force evict A from direct DTLB via B, then alternate A/B with 0r/0w/0pf!
+      ex.kwfex_mem1_dtlb_reset_stats();
+      h.resetStats();
+      assert.equal(ex.kwfex_mem1_bulk_rect_fill32_v1(ALIAS_A, 64, 16, 16, 0x55aa55aa) | 0, 0, `${armName} G2 A1`);
+      assert.equal(ex.kwfex_mem1_bulk_rect_fill32_v1(ALIAS_B, 64, 16, 16, 0x33bb33bb) | 0, 0, `${armName} G2 B1`);
+      assert.equal(ex.kwfex_mem1_bulk_rect_fill32_v1(ALIAS_A, 64, 16, 16, 0x77aa77aa) | 0, 0, `${armName} G2 A2`);
+      assertZeroD(h.getStats(), `${armName} G2 64MiB alias 0r/0w/0pf`);
+      const vh = ex.kwfex_mem1_dtlb_get_victim_hits();
+      assert.ok(vh >= 2n, `${armName} G2 expected victim_hits>=2, got ${vh}`);
+      checks++;
+
+      // Targeted invalidate_range(ALIAS_A, 4096) with CODE_FLAG -6 -> B & C stay warm at 0r/0w/0pf!
+      const snapA = sha256(h.readBytes(ALIAS_A, 4096));
+      h.setMode(ALIAS_A, 4096, { codeMarked: true });
+      const evCnt = ex.kwfex_mem1_dtlb_invalidate_range(ALIAS_A, 4096n) | 0;
+      assert.ok(evCnt >= 1, `${armName} G2 invalidate_range evicted=${evCnt}`);
+      h.resetStats();
+      assert.equal(ex.kwfex_mem1_bulk_rect_fill32_v1(ALIAS_A, 64, 16, 16, 0xdeadbeef) | 0, -6, `${armName} G2 A code_flag -6`);
+      assert.equal(sha256(h.readBytes(ALIAS_A, 4096)), snapA, `${armName} G2 A 0 bytes mutated`);
+      assert.equal(ex.kwfex_mem1_bulk_rect_fill32_v1(ALIAS_B, 64, 16, 16, 0x22bb22bb) | 0, 0, `${armName} G2 B stays warm`);
+      assert.equal(ex.kwfex_mem1_bulk_rect_fill32_v1(UNREL_C, 64, 16, 16, 0x44cc44cc) | 0, 0, `${armName} G2 C stays warm`);
+      assertZeroD(h.getStats(), `${armName} G2 after invalidate_range(A)`);
+      assert.ok(ex.kwfex_mem1_dtlb_get_range_invalidations() >= 1n, `${armName} G2 range_invalidations>=1`);
+      h.setMode(ALIAS_A, 4096, {});
+      ex.kwfex_mem1_dtlb_invalidate_range(ALIAS_A, 4096n);
+      checks++;
+
+      // ASID zero-churn rebind vs ASID transition
+      const sw0 = ex.kwfex_mem1_dtlb_get_asid_switches();
+      ex.kwfex_mem1_bind_dtlb_v2(BigInt(tlb2.tlbRBase), BigInt(tlb2.tlbWBase), gMemBytes, 1n);
+      assert.equal(ex.kwfex_mem1_dtlb_get_asid_switches(), sw0, `${armName} G2 same-ASID zero churn`);
+      ex.kwfex_mem1_bind_dtlb_v2(BigInt(tlb2.tlbRBase), BigInt(tlb2.tlbWBase), gMemBytes, 2n);
+      assert.equal(ex.kwfex_mem1_dtlb_get_asid_switches(), sw0 + 1n, `${armName} G2 ASID switch +1`);
+      assert.equal(ex.kwfex_mem1_dtlb_get_asid(), 2n, `${armName} G2 get_asid==2`);
+      // Restore v1 binding for clean teardown
+      ex.kwfex_mem1_bind_gen_v2(0n, 0, 0n);
+      ex.kwfex_mem1_bind_dtlb(BigInt(tlb2.tlbRBase), BigInt(tlb2.tlbWBase), gMemBytes);
+      dChecks[`${armName}_dtlb_v2`] = `64p=${g1Coalesced},vh=${vh},inv=${evCnt}`;
+      checks++;
+    }
   }
   stageDPatStretch = { oracle: oracle.oracle, checks: dChecks };
-  console.log(`MEM1_STAGE_D_PAT_STRETCH=PASS oracle_cases=6 ops=1..7 arms=il1,il2 warm_slices=0r/0w/0pfR/0pfW code_flag=-6 cow_ro=-5 unmapped=-1`);
+  const pC = dChecks.il2_pat_copy_ms || dChecks.il1_pat_copy_ms;
+  const pAX = dChecks.il2_pat_andxor_ms || dChecks.il1_pat_andxor_ms;
+  console.log(`MEM1_STAGE_D_PAT_STRETCH=PASS oracle_cases=6 ops=1..7 arms=il1,il2 warm_slices=0r/0w/0pfR/0pfW code_flag=-6 cow_ro=-5 unmapped=-1 pat_copy=${pC.median}[${pC.min}..${pC.max}]ms pat_andxor=${pAX.median}[${pAX.min}..${pAX.max}]ms`);
+  console.log(`MEM1_DTLB_V2=PASS coalesce=64p alias=64MiB victim_hits>0 inv_range=ok asid_churn=0 il1=(${dChecks.il1_dtlb_v2})${dChecks.il2_dtlb_v2 ? ` il2=(${dChecks.il2_dtlb_v2})` : ""}`);
 }
 
 dispA.destroy();

@@ -91,8 +91,10 @@ extern int32_t kwfex_c1_atomic_shrink_row_32(
  *   - Single contiguous host span >= 4 KiB populates ALL covered 4 KiB VPN slots. */
 #define VPN_SHIFT   12u
 #define VPN_SIZE    4096u
-#define WIN_SIZE    65536u
+#define KWFEX_DTLB_MAX_COALESCE_PAGES 64u
+#define WIN_SIZE    (KWFEX_DTLB_MAX_COALESCE_PAGES * VPN_SIZE) /* 262144u (256 KiB) */
 #define CACHE_SETS  128u
+#define DTLB_VICTIM_SLOTS 4u
 
 typedef struct {
   uint64_t va_base;   /* start VA of covered span */
@@ -116,12 +118,24 @@ static uint32_t   g_mem1_epoch = 1u;
  * Bases MUST be supplied by the host via kwfex_mem1_bind_dtlb (never hardcoded).
  * Calling kwfex_mem1_bind_dtlb(0, 0, 0) disables direct DTLB cleanly. */
 typedef struct {
-  uint64_t hits;             /* +0:  direct mem0 DTLB page-0 hits */
-  uint64_t coalesced_pages;  /* +8:  extra contiguous PFNs merged in-Wasm */
-  uint64_t misses;           /* +16: tag != vpn / bounds / overflow -> host fallback */
-  uint64_t code_flag_aborts; /* +24: write hit vpn | CODE_FLAG -> immediate -6 */
-  uint64_t unbound_calls;    /* +32: lookups while tlb_base == 0 -> host fallback */
+  uint64_t hits;                /* +0:  direct mem0 DTLB page-0 hits */
+  uint64_t coalesced_pages;     /* +8:  extra contiguous PFNs merged in-Wasm */
+  uint64_t misses;              /* +16: tag != vpn / bounds / overflow -> host fallback */
+  uint64_t code_flag_aborts;    /* +24: write hit vpn | CODE_FLAG -> immediate -6 */
+  uint64_t unbound_calls;       /* +32: lookups while tlb_base == 0 -> host fallback */
+  uint64_t victim_hits;         /* +40: 4-slot victim cache hits (64 MiB alias) */
+  uint64_t asid_switches;       /* +48: bind_dtlb_v2/bind_gen_v2 ASID transitions */
+  uint64_t range_invalidations; /* +56: targeted invalidate_range() calls */
 } mem1_dtlb_stats_t;
+
+typedef struct {
+  uint64_t vpn;
+  uint64_t host_page;
+  uint64_t asid;
+  uint32_t epoch;
+  uint8_t  is_write;
+  uint8_t  valid;
+} dtlb_victim_t;
 
 static uint64_t          g_dtlb_r_base = 0u;
 static uint64_t          g_dtlb_w_base = 0u;
@@ -130,7 +144,71 @@ static uint64_t          g_gen_off = 0u;
 static uint32_t          g_gen_mode = 0u; /* 0=off, 1=mem0, 2=mem1 */
 static uint64_t          g_last_gen = 0u;
 static uint64_t          g_gen_invalidations = 0u;
+static uint64_t          g_asid_id = 0u;
+static uint32_t          g_dtlb_v2_bound = 0u;
+static uint32_t          g_victim_epoch = 1u;
+static dtlb_victim_t     g_dtlb_victim[DTLB_VICTIM_SLOTS];
+static uint32_t          g_dtlb_victim_next = 0u;
 static mem1_dtlb_stats_t g_dtlb_stats;
+
+static inline int dtlb_victim_active(void) {
+  return (g_dtlb_v2_bound != 0u || g_gen_mode != 0u) && g_dtlb_mem_bytes >= (uint64_t)KWFEX_TLB_PAGE_SIZE;
+}
+
+static inline void dtlb_victim_clear(void) {
+  g_victim_epoch++;
+  if (g_victim_epoch == 0u) {
+    for (uint32_t i = 0u; i < DTLB_VICTIM_SLOTS; ++i) g_dtlb_victim[i].valid = 0u;
+    g_victim_epoch = 1u;
+  }
+}
+
+static inline void dtlb_victim_evict_vpn(uint64_t vpn, int is_write) {
+  for (uint32_t i = 0u; i < DTLB_VICTIM_SLOTS; ++i) {
+    if (g_dtlb_victim[i].valid && g_dtlb_victim[i].epoch == g_victim_epoch &&
+        g_dtlb_victim[i].vpn == vpn && g_dtlb_victim[i].is_write == (uint8_t)is_write) {
+      g_dtlb_victim[i].valid = 0u;
+    }
+  }
+}
+
+static inline void dtlb_victim_insert(uint64_t vpn, uint64_t host_page, int is_write) {
+  if (!dtlb_victim_active()) return;
+  uint8_t w = (uint8_t)(is_write ? 1u : 0u);
+  for (uint32_t i = 0u; i < DTLB_VICTIM_SLOTS; ++i) {
+    if (g_dtlb_victim[i].valid && g_dtlb_victim[i].epoch == g_victim_epoch &&
+        g_dtlb_victim[i].asid == g_asid_id && g_dtlb_victim[i].vpn == vpn &&
+        g_dtlb_victim[i].is_write == w) {
+      g_dtlb_victim[i].host_page = host_page;
+      return;
+    }
+  }
+  uint32_t slot = g_dtlb_victim_next & (DTLB_VICTIM_SLOTS - 1u);
+  g_dtlb_victim_next = (slot + 1u) & (DTLB_VICTIM_SLOTS - 1u);
+  g_dtlb_victim[slot].vpn = vpn;
+  g_dtlb_victim[slot].host_page = host_page;
+  g_dtlb_victim[slot].asid = g_asid_id;
+  g_dtlb_victim[slot].epoch = g_victim_epoch;
+  g_dtlb_victim[slot].is_write = w;
+  g_dtlb_victim[slot].valid = 1u;
+}
+
+static inline int dtlb_victim_find(uint64_t vpn, int is_write, uint64_t *host_page_out) {
+  if (!dtlb_victim_active()) return 0;
+  uint8_t w = (uint8_t)(is_write ? 1u : 0u);
+  for (uint32_t i = 0u; i < DTLB_VICTIM_SLOTS; ++i) {
+    const dtlb_victim_t *v = &g_dtlb_victim[i];
+    if (v->valid && v->epoch == g_victim_epoch && v->asid == g_asid_id &&
+        v->vpn == vpn && v->is_write == w) {
+      if (v->host_page <= g_dtlb_mem_bytes &&
+          (g_dtlb_mem_bytes - v->host_page) >= (uint64_t)KWFEX_TLB_PAGE_SIZE) {
+        *host_page_out = v->host_page;
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
 
 static inline uint64_t dtlb_validate_base(uint64_t base, uint64_t guest_mem_bytes) {
   if (base == 0u) return 0u;
@@ -142,7 +220,8 @@ static inline uint64_t dtlb_validate_base(uint64_t base, uint64_t guest_mem_byte
 }
 
 /* Direct mem0 DTLB lookup using m1_load_u64 directly (inlined to i64.load mem0,
- * zero call_indirect trampoline!).
+ * zero call_indirect trampoline!). Supports up to 64-page (256 KiB) contiguous
+ * coalescing + 4-slot R/W+ASID+epoch victim cache for 64 MiB-aliased VAs.
  *   > 0 : validated contiguous byte span [va, va + ret) at mem0[*out_off]
  *   -6  : KWFEX_FM_ST_CODE_FLAG (write hit vpn | CODE_FLAG — ZERO write, ZERO JS bypass!)
  *    0  : unbound / miss / bounds / overflow -> fall back to host page_slice_*_span. */
@@ -165,24 +244,29 @@ static inline int32_t dtlb_lookup_span_direct(
   uint64_t vpn       = page_base >> KWFEX_TLB_PAGE_SHIFT;
   uint64_t entry_off = tlb_base + ((vpn & (uint64_t)KWFEX_TLB_INDEX_MASK) << 4u);
   uint64_t tag       = m1_load_u64(entry_off);
+  uint64_t host_page = 0u;
 
   if (is_write && tag == (vpn | KWFEX_TLB_CODE_FLAG)) {
+    dtlb_victim_evict_vpn(vpn, 1);
     g_dtlb_stats.code_flag_aborts++;
     return KWFEX_FM_ST_CODE_FLAG; /* -6: ZERO write, ZERO JS bypass! */
   }
-  if (tag != vpn) {
+  if (tag == vpn) {
+    uint64_t add = m1_load_u64(entry_off + 8u);
+    host_page = page_base + add; /* mod 2^64 inverse of (host_page - page_base) */
+    if (host_page > mem_bytes || (mem_bytes - host_page) < (uint64_t)KWFEX_TLB_PAGE_SIZE) {
+      g_dtlb_stats.misses++;
+      return 0;
+    }
+    dtlb_victim_insert(vpn, host_page, is_write);
+    g_dtlb_stats.hits++;
+  } else if (dtlb_victim_find(vpn, is_write, &host_page)) {
+    g_dtlb_stats.victim_hits++;
+  } else {
     g_dtlb_stats.misses++;
     return 0;
   }
 
-  uint64_t add       = m1_load_u64(entry_off + 8u);
-  uint64_t host_page = page_base + add; /* mod 2^64 inverse of (host_page - page_base) */
-  if (host_page > mem_bytes || (mem_bytes - host_page) < (uint64_t)KWFEX_TLB_PAGE_SIZE) {
-    g_dtlb_stats.misses++;
-    return 0;
-  }
-
-  g_dtlb_stats.hits++;
   *out_off = host_page + page_off;
 
   uint32_t max_len = (uint32_t)req_bytes;
@@ -191,10 +275,11 @@ static inline int32_t dtlb_lookup_span_direct(
     return (int32_t)max_len;
   }
 
-  /* Coalesce consecutive contiguous PFNs strictly inside [va, va + max_len). */
+  /* Coalesce consecutive contiguous PFNs strictly inside [va, va + max_len) up to 64 pages. */
   uint64_t cur_page_base = page_base;
   uint64_t exp_host_page = host_page;
-  while (got < max_len) {
+  uint32_t merged = 1u;
+  while (got < max_len && merged < KWFEX_DTLB_MAX_COALESCE_PAGES) {
     if (cur_page_base > UINT64_MAX - (uint64_t)KWFEX_TLB_PAGE_SIZE) break;
     if (exp_host_page > UINT64_MAX - (uint64_t)KWFEX_TLB_PAGE_SIZE) break;
     uint64_t next_page_base = cur_page_base + (uint64_t)KWFEX_TLB_PAGE_SIZE;
@@ -205,16 +290,20 @@ static inline int32_t dtlb_lookup_span_direct(
     uint64_t next_vpn   = next_page_base >> KWFEX_TLB_PAGE_SHIFT;
     uint64_t next_entry = tlb_base + ((next_vpn & (uint64_t)KWFEX_TLB_INDEX_MASK) << 4u);
     uint64_t next_tag   = m1_load_u64(next_entry);
-    /* Strict equality excludes INVALID_TAG, wrong VPN, AND next_vpn | CODE_FLAG! */
-    if (next_tag != next_vpn) break;
-    uint64_t next_add  = m1_load_u64(next_entry + 8u);
-    uint64_t next_host = next_page_base + next_add;
+    uint64_t next_host  = 0u;
+    if (next_tag == next_vpn) {
+      uint64_t next_add = m1_load_u64(next_entry + 8u);
+      next_host = next_page_base + next_add;
+    } else if (!dtlb_victim_find(next_vpn, is_write, &next_host)) {
+      break;
+    }
     if (next_host != next_exp_host) break;
 
     g_dtlb_stats.coalesced_pages++;
     got += (uint32_t)KWFEX_TLB_PAGE_SIZE;
     cur_page_base = next_page_base;
     exp_host_page = next_exp_host;
+    merged++;
   }
 
   return (int32_t)(got < max_len ? got : max_len);
@@ -263,6 +352,7 @@ static inline void epoch_bump(void) {
 
 __attribute__((visibility("default")))
 void kwfex_mem1_cache_reset(void) {
+  dtlb_victim_clear();
   epoch_bump();
 }
 
@@ -273,7 +363,34 @@ void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t gue
   g_dtlb_r_base = rb;
   g_dtlb_w_base = wb;
   g_dtlb_mem_bytes = (rb != 0u || wb != 0u) ? guest_mem_bytes : 0u;
+  g_dtlb_v2_bound = 0u;
+  dtlb_victim_clear();
   /* Always invalidate cached VPN entries on bind/rebind/unbind. */
+  epoch_bump();
+}
+
+/* Append-only DTLB v2 binding (matches #126 Stage U / #122 Stage Q ABI):
+ * zero churn if (rb, wb, guest_mem_bytes, asid_id) are unchanged; switching
+ * ASID bumps victim epoch + increments asid_switches cleanly. */
+__attribute__((visibility("default")))
+void kwfex_mem1_bind_dtlb_v2(
+    uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes, uint64_t asid_id) {
+  uint64_t rb = dtlb_validate_base(tlb_r_base, guest_mem_bytes);
+  uint64_t wb = dtlb_validate_base(tlb_w_base, guest_mem_bytes);
+  uint64_t mb = (rb != 0u || wb != 0u) ? guest_mem_bytes : 0u;
+  if (g_dtlb_v2_bound != 0u && g_dtlb_r_base == rb && g_dtlb_w_base == wb &&
+      g_dtlb_mem_bytes == mb && g_asid_id == asid_id) {
+    return; /* zero churn on unchanged binding + ASID */
+  }
+  if (g_dtlb_v2_bound != 0u && g_asid_id != asid_id) {
+    g_dtlb_stats.asid_switches++;
+  }
+  g_dtlb_r_base = rb;
+  g_dtlb_w_base = wb;
+  g_dtlb_mem_bytes = mb;
+  g_asid_id = asid_id;
+  g_dtlb_v2_bound = (rb != 0u || wb != 0u) ? 1u : 0u;
+  dtlb_victim_clear();
   epoch_bump();
 }
 
@@ -292,6 +409,7 @@ static inline void maybe_sync_gen(void) {
   if (cur != g_last_gen) {
     g_last_gen = cur;
     g_gen_invalidations++;
+    dtlb_victim_clear();
     epoch_bump();
   }
 }
@@ -302,6 +420,7 @@ void kwfex_mem1_bind_gen(uint64_t gen_off, uint32_t mode) {
     g_gen_mode = 0u;
     g_gen_off = 0u;
     g_last_gen = 0u;
+    dtlb_victim_clear();
     epoch_bump();
     return;
   }
@@ -323,7 +442,88 @@ void kwfex_mem1_bind_gen(uint64_t gen_off, uint32_t mode) {
     g_gen_off = 0u;
     g_last_gen = 0u;
   }
+  dtlb_victim_clear();
   epoch_bump();
+}
+
+__attribute__((visibility("default")))
+void kwfex_mem1_bind_gen_v2(uint64_t gen_off, uint32_t mode, uint64_t asid_id) {
+  if (g_gen_mode == mode && g_gen_off == gen_off && g_asid_id == asid_id) {
+    return; /* zero churn on unchanged gen binding + ASID */
+  }
+  if (g_asid_id != asid_id) {
+    g_dtlb_stats.asid_switches++;
+    g_asid_id = asid_id;
+  }
+  kwfex_mem1_bind_gen(gen_off, mode);
+}
+
+static inline void cache_invalidate_range_table(win_slot_t *mru, win_set_t *table,
+                                                uint64_t start_va, uint64_t end_va) {
+  uint32_t ep = g_mem1_epoch;
+  for (uint32_t i = 0u; i < 2u; ++i) {
+    if (mru[i].epoch == ep && mru[i].va_base < end_va &&
+        (mru[i].va_base + (uint64_t)mru[i].span_len) > start_va) {
+      mru[i].epoch = 0u;
+    }
+  }
+  for (uint32_t s = 0u; s < CACHE_SETS; ++s) {
+    for (uint32_t w = 0u; w < 2u; ++w) {
+      win_slot_t *sl = &table[s].way[w];
+      if (sl->epoch == ep && sl->va_base < end_va &&
+          (sl->va_base + (uint64_t)sl->span_len) > start_va) {
+        sl->epoch = 0u;
+      }
+    }
+  }
+}
+
+/* Targeted range invalidation (matches #126 Stage U): drops ONLY pages
+ * overlapping [va, va + len) from the victim cache + VPN caches, leaving
+ * unrelated hot/64 MiB-aliased surfaces warm at 0r/0w/0pf. */
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_dtlb_invalidate_range(uint64_t va, uint64_t len) {
+  g_dtlb_stats.range_invalidations++;
+  if (len == 0u) return 0;
+  uint64_t start_page = va & ~KWFEX_TLB_PAGE_MASK;
+  uint64_t end_va = (va > UINT64_MAX - len) ? UINT64_MAX : (va + len);
+  uint64_t last_byte = (end_va > 0u) ? (end_va - 1u) : 0u;
+  uint64_t end_page = last_byte & ~KWFEX_TLB_PAGE_MASK;
+  uint64_t start_vpn = start_page >> KWFEX_TLB_PAGE_SHIFT;
+  uint64_t end_vpn   = end_page >> KWFEX_TLB_PAGE_SHIFT;
+  int32_t evicted = 0;
+  for (uint32_t i = 0u; i < DTLB_VICTIM_SLOTS; ++i) {
+    dtlb_victim_t *v = &g_dtlb_victim[i];
+    if (v->valid && v->epoch == g_victim_epoch && v->vpn >= start_vpn && v->vpn <= end_vpn) {
+      v->valid = 0u;
+      evicted++;
+    }
+  }
+  uint64_t inv_end = (end_page > UINT64_MAX - (uint64_t)KWFEX_TLB_PAGE_SIZE)
+      ? UINT64_MAX : (end_page + (uint64_t)KWFEX_TLB_PAGE_SIZE);
+  cache_invalidate_range_table(g_rmru, g_rcache, start_page, inv_end);
+  cache_invalidate_range_table(g_wmru, g_wcache, start_page, inv_end);
+  return evicted;
+}
+
+__attribute__((visibility("default")))
+uint64_t kwfex_mem1_dtlb_get_victim_hits(void) {
+  return g_dtlb_stats.victim_hits;
+}
+
+__attribute__((visibility("default")))
+uint64_t kwfex_mem1_dtlb_get_asid_switches(void) {
+  return g_dtlb_stats.asid_switches;
+}
+
+__attribute__((visibility("default")))
+uint64_t kwfex_mem1_dtlb_get_range_invalidations(void) {
+  return g_dtlb_stats.range_invalidations;
+}
+
+__attribute__((visibility("default")))
+uint64_t kwfex_mem1_dtlb_get_asid(void) {
+  return g_asid_id;
 }
 
 __attribute__((visibility("default")))
@@ -338,6 +538,9 @@ void kwfex_mem1_dtlb_reset_stats(void) {
   g_dtlb_stats.misses = 0u;
   g_dtlb_stats.code_flag_aborts = 0u;
   g_dtlb_stats.unbound_calls = 0u;
+  g_dtlb_stats.victim_hits = 0u;
+  g_dtlb_stats.asid_switches = 0u;
+  g_dtlb_stats.range_invalidations = 0u;
 }
 
 __attribute__((visibility("default")))
@@ -443,6 +646,12 @@ static inline int32_t cached_lookup_span(
       : __kwfex_auto_page_slice_read_span(va, req, (uint32_t)(uintptr_t)&raw_off);
   if (got <= 0) return got;
   *out_off = raw_off;
+  {
+    uint64_t vpoff = va & KWFEX_TLB_PAGE_MASK;
+    if (raw_off >= vpoff) {
+      dtlb_victim_insert(va >> KWFEX_TLB_PAGE_SHIFT, raw_off - vpoff, is_write);
+    }
+  }
   if (got <= (int32_t)WIN_SIZE) {
     win_slot_t entry;
     entry.va_base = va;
