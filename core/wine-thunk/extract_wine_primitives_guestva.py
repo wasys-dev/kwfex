@@ -277,7 +277,11 @@ static inline guest_u8_ptr kwfex_guest_memmove(guest_u8_ptr dst_bytes,
 
 def find_block(lines, name, is_object=False):
     if is_object:
-        pattern = re.compile(r"^static const DWORD\s+" + re.escape(name) + r"\s*\[")
+        pattern = re.compile(
+            r"^static const (?:DWORD|BYTE|WORD|UINT|INT|int|unsigned char|unsigned int|char)\s+"
+            + re.escape(name)
+            + r"\s*\["
+        )
     else:
         pattern = re.compile(r"^static\s+(?:inline\s+)?[^;\n]*\b" + re.escape(name) + r"\s*\(")
     matches = [i for i, line in enumerate(lines) if pattern.match(line)]
@@ -483,16 +487,28 @@ def main():
         "\n" + find_define(lines, "ROPS_WITHOUT_COPY") + "\n",
         "\nstatic const DWORD field_masks[33] =\n",
     ]
+    header_path = os.path.join(os.path.dirname(source_path), "dibdrv.h")
+    header_lines = open(header_path, "rb").read().decode("utf-8").splitlines(keepends=True) if os.path.exists(header_path) else []
     object_start, object_end = find_block(lines, "field_masks", is_object=True)
     # Replace the short declaration marker with the exact upstream object block.
     output.pop()
     output.extend(lines[object_start:object_end + 1])
-    pm1_start, pm1_end = find_block(lines, "pixel_masks_1", is_object=True)
+    try:
+        pm1_lines = lines
+        pm1_start, pm1_end = find_block(pm1_lines, "pixel_masks_1", is_object=True)
+    except RuntimeError:
+        if not header_lines:
+            hits = [i + 1 for i, l in enumerate(lines) if "pixel_masks_1" in l]
+            raise RuntimeError(f"pixel_masks_1 not found in primitives.c (hits={hits[:10]}) and no dibdrv.h")
+        pm1_lines = header_lines
+        try:
+            pm1_start, pm1_end = find_block(pm1_lines, "pixel_masks_1", is_object=True)
+        except RuntimeError as exc:
+            c_hits = [f"c:{i + 1}" for i, l in enumerate(lines) if "pixel_masks_1" in l]
+            h_hits = [f"h:{i + 1}" for i, l in enumerate(header_lines) if "pixel_masks_1" in l]
+            raise RuntimeError(f"{exc} (hits={(c_hits + h_hits)[:10]})") from exc
     output.append("\n")
-    output.extend(lines[pm1_start:pm1_end + 1])
-
-    header_path = os.path.join(os.path.dirname(source_path), "dibdrv.h")
-    header_lines = open(header_path, "rb").read().decode("utf-8").splitlines(keepends=True) if os.path.exists(header_path) else []
+    output.extend(pm1_lines[pm1_start:pm1_end + 1])
     upstream = []
     for name in FUNCTIONS:
         if name == "triangle_coords":
