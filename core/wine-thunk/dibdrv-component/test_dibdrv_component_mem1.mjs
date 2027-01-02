@@ -1,0 +1,445 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/*
+ * Unified whole-component Wine 11.0 `dib_driver` (6/6 TUs) zero-copy `mem1`
+ * verification against a native x86-64 verbatim Wine 11.0 `dibdrv` oracle
+ * built in the same CI job from pinned Wine 11.0 (db11d0fe).
+ *
+ * Honest label: `v8_mock_tlb_only`, `liveLinuxIntegration: false`.
+ */
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const [compWasmPath, oraclePath, provPath, outJson] = process.argv.slice(2);
+if (!outJson) {
+  throw new Error("usage: test_dibdrv_component_mem1.mjs <component.wasm> <native_oracle> <provenance.json> <report.json>");
+}
+
+const sha256 = (u8) => createHash("sha256").update(u8).digest("hex");
+const hasSeq = (bytes, seq) => {
+  outer: for (let i = 0; i <= bytes.length - seq.length; i++) {
+    for (let j = 0; j < seq.length; j++) if (bytes[i + j] !== seq[j]) continue outer;
+    return true;
+  }
+  return false;
+};
+const makePattern = (len, seed) => {
+  const out = new Uint8Array(len);
+  let x = (0x9e3779b9 ^ seed) >>> 0;
+  for (let i = 0; i < len; i += 4) {
+    x = (Math.imul(x, 1664525) + 1013904223) >>> 0;
+    out[i] = x & 0xff; out[i + 1] = (x >>> 8) & 0xff;
+    out[i + 2] = (x >>> 16) & 0xff; out[i + 3] = (x >>> 24) & 0xff;
+  }
+  return out;
+};
+
+const PAGE = 4096n;
+function createSharedMem1Host(maxPages = 4096) {
+  const memory = new WebAssembly.Memory({ initial: 512n, maximum: BigInt(maxPages), address: "i64" });
+  const pages = new Map();
+  let nextOff = 4096n;
+  const mapFragmented = (va, len) => {
+    const start = va & ~4095n;
+    const end = (va + BigInt(len) - 1n) & ~4095n;
+    const list = [];
+    for (let p = start; p <= end; p += PAGE) list.push(p);
+    for (let i = list.length - 1; i >= 0; i--) {
+      pages.set(list[i], { off: nextOff, cowRo: false, codeMarked: false });
+      nextOff += PAGE * 2n;
+    }
+  };
+  const setMode = (va, len, { cowRo = false, codeMarked = false } = {}) => {
+    const start = va & ~4095n;
+    const end = (va + BigInt(len) - 1n) & ~4095n;
+    for (let p = start; p <= end; p += PAGE) {
+      const e = pages.get(p);
+      assert.ok(e, `page not mapped: 0x${p.toString(16)}`);
+      e.cowRo = !!cowRo; e.codeMarked = !!codeMarked;
+    }
+  };
+  const writeBytes = (va, bytes) => {
+    const u8 = new Uint8Array(memory.buffer);
+    let i = 0;
+    while (i < bytes.length) {
+      const cur = va + BigInt(i);
+      const p = pages.get(cur & ~4095n);
+      assert.ok(p, `WRITE_UNMAPPED:0x${cur.toString(16)}`);
+      const po = Number(cur & 4095n);
+      const n = Math.min(bytes.length - i, 4096 - po);
+      u8.set(bytes.subarray(i, i + n), Number(p.off) + po);
+      i += n;
+    }
+  };
+  const readBytes = (va, len) => {
+    const u8 = new Uint8Array(memory.buffer);
+    const out = new Uint8Array(len);
+    let i = 0;
+    while (i < len) {
+      const cur = va + BigInt(i);
+      const p = pages.get(cur & ~4095n);
+      assert.ok(p, `READ_UNMAPPED:0x${cur.toString(16)}`);
+      const po = Number(cur & 4095n);
+      const n = Math.min(len - i, 4096 - po);
+      out.set(u8.subarray(Number(p.off) + po, Number(p.off) + po + n), i);
+      i += n;
+    }
+    return out;
+  };
+  const checkSpan = (va, maxBytes, isWrite) => {
+    if (maxBytes <= 0n) return { status: 0, len: 0, off: 0n };
+    const p0 = pages.get(va & ~4095n);
+    if (!p0) return { status: -1, len: 0, off: 0n };
+    if (isWrite && p0.cowRo) return { status: -5, len: 0, off: 0n };
+    if (isWrite && p0.codeMarked) return { status: -6, len: 0, off: 0n };
+    const po = va & 4095n;
+    const baseOff = p0.off + po;
+    let avail = PAGE - po;
+    let expectNextOff = p0.off + PAGE;
+    let curPage = (va & ~4095n) + PAGE;
+    while (avail < maxBytes) {
+      const pn = pages.get(curPage);
+      if (!pn) break;
+      if (isWrite && (pn.cowRo || pn.codeMarked)) break;
+      if (pn.off !== expectNextOff) break;
+      avail += PAGE;
+      expectNextOff += PAGE;
+      curPage += PAGE;
+    }
+    return { status: 0, len: Number(avail < maxBytes ? avail : maxBytes), off: baseOff };
+  };
+  const preflight = (va, len, isWrite) => {
+    if (len <= 0n) return 0;
+    const end = va + len - 1n;
+    for (let p = va & ~4095n; p <= (end & ~4095n); p += PAGE) {
+      const e = pages.get(p);
+      if (!e) return -1;
+      if (isWrite && e.cowRo) return -5;
+      if (isWrite && e.codeMarked) return -6;
+    }
+    return 0;
+  };
+  const makeRawImports = (privMemGetter) => ({
+    page_slice_read_span: (va, maxBytes, outOffPtr) => {
+      const r = checkSpan(va, BigInt(maxBytes >>> 0), false);
+      if (r.status !== 0) return r.status;
+      new DataView(privMemGetter().buffer).setBigUint64(outOffPtr >>> 0, r.off, true);
+      return r.len;
+    },
+    page_slice_write_span: (va, maxBytes, outOffPtr) => {
+      const r = checkSpan(va, BigInt(maxBytes >>> 0), true);
+      if (r.status !== 0) return r.status;
+      new DataView(privMemGetter().buffer).setBigUint64(outOffPtr >>> 0, r.off, true);
+      return r.len;
+    },
+    preflight_read_span: (va, len) => preflight(va, len, false),
+    preflight_write_span: (va, len) => preflight(va, len, true),
+  });
+  return { memory, mapFragmented, setMode, writeBytes, readBytes, makeRawImports };
+}
+
+const OP = {
+  PATBLT: 1, ALPHABLEND: 2, STRETCHBLT: 3, BITBLT: 4, RECTANGLE: 5,
+  LINETO: 6, POLYLINE: 7, ELLIPSE: 8, ROUNDRECT: 9, EXTFLOODFILL: 10,
+  SET_CLIP_RGN: 11, SELECT_BRUSH: 12,
+};
+const FLAG_SELF_COPY = 1;
+const BS = { SOLID: 0, NULL: 1, HATCHED: 2, PATTERN: 3 };
+const PATCOPY = 0x00f00021, PATINVERT = 0x005a0049, DSTINVERT = 0x00550009, SRCCOPY = 0x00cc0020;
+
+const encodeHdr = ({ cmdCount, dstVa, srcVa, w = 64, h = 64, stride = 256, rectScratchVa }) => {
+  const b = new Uint8Array(64);
+  const dv = new DataView(b.buffer);
+  dv.setUint32(0, 0x4b444632, true);
+  dv.setUint32(4, 1, true);
+  dv.setUint32(8, cmdCount, true);
+  dv.setBigUint64(16, dstVa, true);
+  dv.setBigUint64(24, srcVa, true);
+  dv.setInt32(32, w, true);
+  dv.setInt32(36, h, true);
+  dv.setInt32(40, stride, true);
+  dv.setInt32(44, w, true);
+  dv.setInt32(48, h, true);
+  dv.setInt32(52, stride, true);
+  dv.setBigUint64(56, rectScratchVa, true);
+  return b;
+};
+
+const encodeCmd = (c) => {
+  const b = new Uint8Array(128);
+  const dv = new DataView(b.buffer);
+  dv.setUint32(0, c.op, true);
+  dv.setUint32(4, c.flags ?? 0, true);
+  dv.setBigUint64(8, c.dstVa ?? 0n, true);
+  dv.setBigUint64(16, c.srcVa ?? 0n, true);
+  dv.setInt32(24, c.l ?? 0, true);
+  dv.setInt32(28, c.t ?? 0, true);
+  dv.setInt32(32, c.r ?? 0, true);
+  dv.setInt32(36, c.b ?? 0, true);
+  dv.setInt32(40, c.sx ?? 0, true);
+  dv.setInt32(44, c.sy ?? 0, true);
+  dv.setInt32(48, c.sw ?? 0, true);
+  dv.setInt32(52, c.sh ?? 0, true);
+  dv.setUint32(56, (c.rop ?? 0) >>> 0, true);
+  dv.setUint32(60, (c.pen ?? 0) >>> 0, true);
+  dv.setUint32(64, (c.brush ?? 0) >>> 0, true);
+  dv.setUint32(68, c.brushStyle ?? 0, true);
+  dv.setUint32(72, c.brushHatch ?? 0, true);
+  dv.setUint32(76, c.aux0 ?? 0, true);
+  dv.setUint32(80, c.aux1 ?? 0, true);
+  dv.setUint8(84, (c.ca ?? 0) & 0xff);
+  dv.setUint8(85, (c.af ?? 0) & 0xff);
+  dv.setUint16(86, c.penWidth ?? 0, true);
+  dv.setBigUint64(88, c.auxVa ?? 0n, true);
+  dv.setUint32(96, c.auxBytes ?? 0, true);
+  return b;
+};
+
+// 1. Strict binary & import audit
+const compBytes = readFileSync(compWasmPath);
+const prov = JSON.parse(readFileSync(provPath, "utf8"));
+assert.equal(prov.compiled_tus, 6);
+assert.equal(prov.blocked_tus, 0);
+assert.ok(WebAssembly.validate(compBytes), "component failed WebAssembly.validate");
+assert.equal(hasSeq(compBytes, [0xfc, 0x0a, 0x01, 0x00]), false, "forbidden copy_b2p");
+assert.equal(hasSeq(compBytes, [0xfc, 0x0a, 0x00, 0x01]), false, "forbidden copy_p2b");
+assert.equal(hasSeq(compBytes, [0xfc, 0x0a, 0x00, 0x00]), true, "missing native memory.copy 0 0");
+assert.equal(hasSeq(compBytes, [0xfd, 0x95, 0x01]), true, "missing SIMD128 i16x8.mul");
+
+const compMod = new WebAssembly.Module(compBytes);
+const compImps = WebAssembly.Module.imports(compMod);
+const envImps = compImps.filter((i) => i.module === "env");
+const wasiImps = compImps.filter((i) => i.module.startsWith("wasi_"));
+const lmmImps = compImps.filter((i) => i.module === "kwfex_lmm");
+const trapList = compImps.filter((i) => i.module === "kwfex_win32u_trap").map((i) => i.name).sort();
+assert.equal(envImps.length, 0, "env imports forbidden");
+assert.equal(wasiImps.length, 0, "wasi imports forbidden");
+assert.equal(lmmImps.length, 0, "kwfex_lmm cross-module bridge MUST be 0 (unified component!)");
+console.log(`COMP_AUDIT bytes=${compBytes.length} total_imps=${compImps.length} win32u_traps=${trapList.length} [${trapList.join(",")}] env=0 wasi=0 kwfex_lmm=0 copy_b2p=0 copy_p2b=0`);
+
+const host = createSharedMem1Host();
+const W = 64, H = 64, ST = 256, LEN = ST * H;
+const DST_VA = 0x00007ffff0000000n;
+const SRC_VA = 0x0000555500400000n;
+const RECTS_VA = 0x0000555501800000n;
+const AUX_VA = 0x0000555501900000n;
+const UNMAPPED_VA = 0x00007fffd0000000n;
+host.mapFragmented(DST_VA, LEN);
+host.mapFragmented(SRC_VA, LEN);
+host.mapFragmented(RECTS_VA, 8192);
+host.mapFragmented(AUX_VA, 4096);
+
+let trapHits = 0;
+let ex = null;
+const trapImports = {};
+for (const name of trapList) {
+  trapImports[name] = () => { trapHits++; throw new Error(`UNEXPECTED_WIN32U_TRAP:${name}`); };
+}
+ex = new WebAssembly.Instance(compMod, {
+  kwfex_guest_mem: { memory: host.memory },
+  kwfex_guestva_raw: host.makeRawImports(() => ex.memory),
+  kwfex_win32u_trap: trapImports,
+}).exports;
+
+const hdrPtr = Number(ex.kwfex_comp_kdf2_hdr_ptr());
+const cmdsPtr = Number(ex.kwfex_comp_kdf2_cmds_ptr());
+const resPtr = Number(ex.kwfex_comp_kdf2_result_ptr());
+
+const tmp = mkdtempSync(join(tmpdir(), "dibdrv-comp-"));
+const srcBase = makePattern(LEN, 0x13579bdf);
+const dstBase = makePattern(LEN, 0x2468ace0);
+
+const makeRgndata = (rects) => {
+  const b = new Uint8Array(32 + rects.length * 16);
+  const dv = new DataView(b.buffer);
+  dv.setUint32(0, 32, true);
+  dv.setUint32(4, 1, true); // RDH_RECTANGLES
+  dv.setUint32(8, rects.length, true);
+  dv.setUint32(12, rects.length * 16, true);
+  rects.forEach((r, i) => {
+    const o = 32 + i * 16;
+    dv.setInt32(o + 0, r[0], true); dv.setInt32(o + 4, r[1], true);
+    dv.setInt32(o + 8, r[2], true); dv.setInt32(o + 12, r[3], true);
+  });
+  return b;
+};
+
+const makePolyline = (pts) => {
+  const b = new Uint8Array(pts.length * 8);
+  const dv = new DataView(b.buffer);
+  pts.forEach((p, i) => { dv.setInt32(i * 8, p[0], true); dv.setInt32(i * 8 + 4, p[1], true); });
+  return b;
+};
+
+const makeChecker8x8 = () => {
+  const b = new Uint8Array(64 * 4);
+  const dv = new DataView(b.buffer);
+  for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
+    dv.setUint32((y * 8 + x) * 4, ((x ^ y) & 1) ? 0x00ffaa22 : 0x00224488, true);
+  }
+  return b;
+};
+
+const rgnBytes = makeRgndata([[4, 4, 24, 24], [36, 8, 56, 32], [12, 40, 52, 58]]);
+const polyBytes = makePolyline([[6, 6], [58, 10], [48, 56], [10, 44], [6, 6]]);
+const patBytes = makeChecker8x8();
+
+const scenarios = [
+  { name: "patblt_solid_patcopy", cmds: [{ op: OP.PATBLT, l: 8, t: 8, r: 56, b: 48, rop: PATCOPY, brush: 0x003366cc }] },
+  { name: "patblt_patinvert_rop", cmds: [{ op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, rop: PATINVERT, brush: 0x0055aa33 }] },
+  { name: "bitblt_srccopy_disjoint", cmds: [{ op: OP.BITBLT, l: 8, t: 8, r: 48, b: 48, sx: 4, sy: 4, rop: SRCCOPY }] },
+  { name: "bitblt_srccopy_self_overlap", cmds: [{ op: OP.BITBLT, flags: FLAG_SELF_COPY, l: 12, t: 12, r: 44, b: 44, sx: 8, sy: 8, rop: SRCCOPY }] },
+  { name: "alphablend_const_alpha", cmds: [{ op: OP.ALPHABLEND, l: 8, t: 8, r: 56, b: 56, sx: 4, sy: 4, ca: 160, af: 0 }] },
+  { name: "alphablend_ac_src_alpha", cmds: [{ op: OP.ALPHABLEND, l: 4, t: 4, r: 60, b: 60, sx: 4, sy: 4, ca: 220, af: 1 }] },
+  { name: "stretchblt_scale_up_16_to_48", cmds: [{ op: OP.STRETCHBLT, l: 8, t: 8, r: 56, b: 56, sx: 4, sy: 4, sw: 16, sh: 16, rop: SRCCOPY }] },
+  { name: "stretchblt_scale_down_48_to_24", cmds: [{ op: OP.STRETCHBLT, l: 16, t: 16, r: 40, b: 40, sx: 8, sy: 8, sw: 48, sh: 48, rop: SRCCOPY }] },
+  { name: "lineto_diagonal_and_hv", cmds: [
+      { op: OP.LINETO, l: 2, t: 2, r: 61, b: 61, pen: 0x0000ff88 },
+      { op: OP.LINETO, l: 2, t: 32, r: 61, b: 32, pen: 0x00ff3300 },
+      { op: OP.LINETO, l: 32, t: 2, r: 32, b: 61, pen: 0x0000ccff },
+    ] },
+  { name: "polyline_closed_polygon", aux: polyBytes, cmds: [{ op: OP.POLYLINE, aux0: 5, auxVa: AUX_VA, auxBytes: polyBytes.length, pen: 0x00ffee00 }] },
+  { name: "rectangle_pen_and_brush", cmds: [{ op: OP.RECTANGLE, l: 6, t: 6, r: 58, b: 54, pen: 0x00eeaa22, brush: 0x00224499 }] },
+  { name: "ellipse_pen_and_brush", cmds: [{ op: OP.ELLIPSE, l: 8, t: 10, r: 56, b: 54, pen: 0x00ffffff, brush: 0x00992244 }] },
+  { name: "roundrect_pen_and_brush", cmds: [{ op: OP.ROUNDRECT, l: 6, t: 8, r: 58, b: 56, aux0: 16, aux1: 16, pen: 0x0000ffcc, brush: 0x00334477 }] },
+  { name: "extfloodfill_surface", cmds: [
+      { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00102030 },
+      { op: OP.RECTANGLE, l: 10, t: 10, r: 50, b: 50, pen: 0x00ffffff, brush: 0x00102030 },
+      { op: OP.EXTFLOODFILL, l: 24, t: 24, brush: 0x00102030, pen: 0x00ff4422, rop: 1 },
+    ] },
+  { name: "multirect_rgndata_clip", aux: rgnBytes, cmds: [
+      { op: OP.SET_CLIP_RGN, aux0: 3, auxVa: AUX_VA, auxBytes: rgnBytes.length },
+      { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x0022bb66 },
+      { op: OP.ELLIPSE, l: 4, t: 4, r: 60, b: 60, pen: 0x00ffffff, brush: 0x00dd4411 },
+      { op: OP.SET_CLIP_RGN, aux0: 0 },
+    ] },
+  { name: "hatch_brush_bs_hatched", cmds: [{ op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, brushStyle: BS.HATCHED, brushHatch: 5, brush: 0x00ee8822 }] },
+  { name: "pattern_brush_bs_pattern", aux: patBytes, cmds: [
+      { op: OP.SELECT_BRUSH, brushStyle: BS.PATTERN, aux0: 8, aux1: 8, auxVa: AUX_VA, auxBytes: patBytes.length },
+      { op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, brushStyle: BS.PATTERN },
+    ] },
+  { name: "kdf2_resident_batch", cmds: [
+      { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00201008 },
+      { op: OP.RECTANGLE, l: 4, t: 4, r: 60, b: 60, pen: 0x00eecc44, brush: 0x00334455 },
+      { op: OP.LINETO, l: 4, t: 4, r: 59, b: 59, pen: 0x0000ff88 },
+      { op: OP.STRETCHBLT, l: 34, t: 10, r: 58, b: 34, sx: 0, sy: 0, sw: 16, sh: 16, rop: SRCCOPY },
+      { op: OP.ALPHABLEND, l: 12, t: 20, r: 44, b: 52, sx: 8, sy: 8, ca: 180, af: 1 },
+      { op: OP.BITBLT, flags: FLAG_SELF_COPY, l: 4, t: 40, r: 28, b: 58, sx: 16, sy: 16, rop: SRCCOPY },
+    ] },
+];
+
+const results = [];
+let totalInModKpf1 = 0;
+let totalMem0Ops = 0;
+
+try {
+  for (const sc of scenarios) {
+    host.setMode(DST_VA, LEN, { cowRo: false, codeMarked: false });
+    host.writeBytes(DST_VA, dstBase);
+    host.writeBytes(SRC_VA, srcBase);
+    if (sc.aux) host.writeBytes(AUX_VA, sc.aux);
+    ex.kwfex_comp_reset_state();
+
+    const hdr = encodeHdr({ cmdCount: sc.cmds.length, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA });
+    const cmdBytes = sc.cmds.map(encodeCmd);
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(hdr, hdrPtr);
+    cmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128));
+
+    const rc = ex.kwfex_comp_kdf2_dispatch() | 0;
+    assert.equal(rc, 0, `${sc.name}: wasm rc=${rc}`);
+    const dv = new DataView(ex.memory.buffer, resPtr, 32);
+    const inMod = dv.getUint32(8, true);
+    const mem0Ops = dv.getUint32(12, true);
+    totalInModKpf1 += inMod;
+    totalMem0Ops += mem0Ops;
+
+    const wasmOut = host.readBytes(DST_VA, LEN);
+    const wasmSha = sha256(wasmOut);
+
+    // Run native x86-64 oracle on exact same request + inputs!
+    const reqBufLen = 64 + sc.cmds.length * 128 + 4 + (sc.aux ? sc.aux.length : 0);
+    const reqBuf = new Uint8Array(reqBufLen);
+    reqBuf.set(hdr, 0);
+    cmdBytes.forEach((cb, i) => reqBuf.set(cb, 64 + i * 128));
+    const auxLenOff = 64 + sc.cmds.length * 128;
+    new DataView(reqBuf.buffer).setUint32(auxLenOff, sc.aux ? sc.aux.length : 0, true);
+    if (sc.aux) reqBuf.set(sc.aux, auxLenOff + 4);
+
+    const pReq = join(tmp, `${sc.name}.req`);
+    const pDst = join(tmp, `${sc.name}.dst`);
+    const pSrc = join(tmp, `${sc.name}.src`);
+    const pOut = join(tmp, `${sc.name}.out`);
+    writeFileSync(pReq, reqBuf);
+    writeFileSync(pDst, dstBase);
+    writeFileSync(pSrc, srcBase);
+    execFileSync(oraclePath, [pReq, pDst, pSrc, pOut]);
+    const oracleSha = sha256(readFileSync(pOut));
+
+    assert.equal(wasmSha, oracleSha, `${sc.name}: SHA-256 mismatch wasm=${wasmSha} oracle=${oracleSha}`);
+    results.push({ name: sc.name, status: "PASS", sha256: wasmSha, inModuleKpf1Calls: inMod, mem0PixelOps: mem0Ops });
+    console.log(`SCENARIO_PASS ${sc.name} sha=${wasmSha.slice(0, 12)} kpf1_inmod=${inMod} mem0_ops=${mem0Ops}`);
+  }
+
+  // Fault/soundness tests: ZERO bytes mutated on -5 (COW_RO), -6 (CODE_FLAG), -1 (UNMAPPED)!
+  const baseSha = sha256(dstBase);
+  const faultTests = [
+    { name: "fault_cow_ro_patblt", mode: { cowRo: true }, expect: -5, cmd: { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00ff0000 } },
+    { name: "fault_cow_ro_ellipse", mode: { cowRo: true }, expect: -5, cmd: { op: OP.ELLIPSE, l: 8, t: 8, r: 56, b: 56, pen: 0xffffff, brush: 0x00ff00 } },
+    { name: "fault_cow_ro_stretchblt", mode: { cowRo: true }, expect: -5, cmd: { op: OP.STRETCHBLT, l: 8, t: 8, r: 56, b: 56, sx: 0, sy: 0, sw: 16, sh: 16, rop: SRCCOPY } },
+    { name: "fault_code_flag_rectangle", mode: { codeMarked: true }, expect: -6, cmd: { op: OP.RECTANGLE, l: 4, t: 4, r: 60, b: 60, pen: 0xffffff, brush: 0x112233 } },
+    { name: "fault_code_flag_roundrect", mode: { codeMarked: true }, expect: -6, cmd: { op: OP.ROUNDRECT, l: 4, t: 4, r: 60, b: 60, aux0: 12, aux1: 12, pen: 0xffffff, brush: 0x112233 } },
+    { name: "fault_unmapped_patblt", unmapped: true, expect: -1, cmd: { op: OP.PATBLT, l: 0, t: 0, r: 16, b: 16, rop: PATCOPY, brush: 0x00ff0000 } },
+  ];
+  for (const ft of faultTests) {
+    host.setMode(DST_VA, LEN, ft.mode ?? {});
+    if (!ft.unmapped) host.writeBytes(DST_VA, dstBase);
+    ex.kwfex_comp_reset_state();
+    const hdr = encodeHdr({ cmdCount: 1, dstVa: ft.unmapped ? UNMAPPED_VA : DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA });
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(hdr, hdrPtr);
+    m1.set(encodeCmd(ft.cmd), cmdsPtr);
+    const rc = ex.kwfex_comp_kdf2_dispatch() | 0;
+    assert.equal(rc, ft.expect, `${ft.name}: expected ${ft.expect}, got ${rc}`);
+    if (!ft.unmapped) {
+      host.setMode(DST_VA, LEN, {});
+      assert.equal(sha256(host.readBytes(DST_VA, LEN)), baseSha, `${ft.name}: dst bytes mutated on fault!`);
+    }
+    console.log(`FAULT_PASS ${ft.name} rc=${rc} bytes_mutated=0`);
+  }
+  assert.equal(trapHits, 0, `unexpected win32u traps hit: ${trapHits}`);
+  assert.ok(totalInModKpf1 > 0, "expected in-module KPF1 calls > 0");
+
+  const report = {
+    schema: "kwfex.dibdrv-component-mem1-report.v1",
+    mode: "v8_mock_tlb_only",
+    liveLinuxIntegration: false,
+    upstreamWineSha: prov.upstream_wine_sha,
+    compiledTus: prov.compiled_tus,
+    componentBytes: compBytes.length,
+    totalImports: compImps.length,
+    envImports: 0,
+    wasiImports: 0,
+    crossModuleKpf1Imports: 0,
+    win32uTrapImports: trapList.length,
+    win32uTrapSymbols: trapList,
+    trapHits,
+    copyB2P: 0,
+    copyP2B: 0,
+    totalInModuleKpf1Calls: totalInModKpf1,
+    totalMem0PixelOps: totalMem0Ops,
+    scenariosPassed: results.length,
+    scenariosTotal: scenarios.length,
+    faultTestsPassed: faultTests.length,
+    faultTestsTotal: faultTests.length,
+    scenarios: results,
+  };
+  writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
+  console.log(`DIBDRV_COMPONENT_MEM1_ALL_PASS scenarios=${results.length}/${scenarios.length} faults=${faultTests.length}/${faultTests.length} in_module_kpf1=${totalInModKpf1} traps_hit=0`);
+} finally {
+  rmSync(tmp, { recursive: true, force: true });
+}

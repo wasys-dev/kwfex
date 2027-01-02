@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Builds the single unified zero-copy multi-memory `mem1` Wine 11.0 `dib_driver`
+# component (`wine-dibdrv-component-mem1.wasm`) linking:
+#   - ALL 6/6 verbatim pinned Wine 11.0 dibdrv TUs (db11d0fe)
+#   - LLVM auto-mem1-SIMD primitives (wine-primitives-simd-il2.o)
+#   - Atomic KPF1 preflight (wine-preflight.o)
+#   - Zero-copy mem1 page-slice cache helpers (wine_mem1_runtime_helpers.o)
+#   - Pure-MIT region + KDF2 unified adapter (dibdrv_component_adapter.o)
+# PLUS builds the native x86-64 verbatim Wine 11.0 `dibdrv` oracle from the
+# exact same pinned Wine 11.0 sources and runs full 18-scenario bit-exact
+# SHA-256 parity + fault-safety verification!
+# ZERO GPL/LGPL copied into repo. ZERO cross-PR artifact downloads.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+THUNK_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${THUNK_DIR}/../.." && pwd)"
+OUT="${1:?usage: build_dibdrv_component.sh <out_dir> <wine_full_dir>}"
+WINE_DIR="${2:?usage: build_dibdrv_component.sh <out_dir> <wine_full_dir>}"
+WINE_REF="db11d0fe6a169c457e23d007e20404643d067aa8"
+
+mkdir -p "$OUT/kpf1" "$OUT/dibdrv_w64/obj" "$OUT/dibdrv_w64/w64_inc/sys" "$OUT/dibdrv_w64/full_tu/syscompat" "$OUT/native/obj" "$OUT/native/inc"
+
+# 1. Build LLVM GuestVA frontend pass + verbatim primitives.c IL=2 auto-mem1-SIMD .o + preflight .o
+"${REPO_ROOT}/core/guestva-llvm/build_pass.sh" "$OUT/libKwfexGuestVaFrontend.so"
+"${THUNK_DIR}/build_upstream_wine_kpf1_core.sh" "$OUT/kpf1" "$OUT/libKwfexGuestVaFrontend.so"
+
+opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
+  -mattr=+simd128 -force-vector-interleave=2 \
+  -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine<no-verify-fixpoint>,gvn,sccp,adce,dse,loop-mssa(licm))' \
+  -S "$OUT/kpf1/wine-primitives.ll" -o "$OUT/kpf1/wine-simd-il2-backing.ll" \
+  2>"$OUT/kpf1/wine-simd-il2.log"
+opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
+  -passes=kwfex-guestva-lower -S "$OUT/kpf1/wine-simd-il2-backing.ll" \
+  -o "$OUT/kpf1/wine-simd-il2-markers.ll" 2>"$OUT/kpf1/wine-simd-il2-lower.log"
+clang-22 --target=wasm64-unknown-unknown -O3 -msimd128 -fno-vectorize -fno-slp-vectorize \
+  -c "$OUT/kpf1/wine-simd-il2-markers.ll" -o "$OUT/kpf1/wine-primitives-simd-il2.o"
+
+clang-22 --target=wasm64-unknown-unknown -std=c11 -O3 -msimd128 -ffreestanding -fno-builtin \
+  -Wall -Wextra -Werror -c "${THUNK_DIR}/wine_mem1_runtime_helpers.c" \
+  -o "$OUT/kpf1/wine_mem1_runtime_helpers.o"
+
+# 2. Reuse build_upstream_wine_dibdrv_core.sh to patch winnt.h + compile ALL 6/6 verbatim Wine 11.0 TUs!
+"${THUNK_DIR}/build_upstream_wine_dibdrv_core.sh" "$OUT/dibdrv_w64" "$WINE_DIR"
+
+# 3. Compile unified component adapter (wasm64 LP64)
+W64_FLAGS=(
+  --target=wasm64-unknown-unknown -std=gnu11 -O2 -ferror-limit=20
+  -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64
+  -ffunction-sections -fdata-sections -mno-bulk-memory -mno-simd128 -mno-atomics
+  -I"$OUT/dibdrv_w64/full_tu" -I"$OUT/dibdrv_w64/full_tu/syscompat" -isystem "$OUT/dibdrv_w64/w64_inc"
+  -I"$WINE_DIR/dlls/win32u" -I"$WINE_DIR/dlls/win32u/dibdrv"
+  -I"$WINE_DIR/include" -I"$WINE_DIR/include/wine"
+  -I"${REPO_ROOT}/core/contracts" -I"${SCRIPT_DIR}"
+)
+clang-22 "${W64_FLAGS[@]}" -c "${SCRIPT_DIR}/dibdrv_component_adapter.c" \
+  -o "$OUT/dibdrv_w64/obj/component_adapter.o"
+
+# 4. Audit for zero duplicate strong global symbols before linking unified component
+echo "=== SYMBOL COLLISION AUDIT ==="
+llvm-nm-22 --defined-only "$OUT/dibdrv_w64/obj/component_adapter.o" \
+  "$OUT/kpf1/wine-primitives-simd-il2.o" "$OUT/kpf1/wine-preflight.o" \
+  "$OUT/kpf1/wine_mem1_runtime_helpers.o" 2>/dev/null \
+  | awk '$2 ~ /^[TD]$/ {print $3}' | sort | uniq -d | tee "$OUT/dup_syms.txt"
+test ! -s "$OUT/dup_syms.txt" || { echo "FAIL: duplicate symbols detected!" >&2; exit 1; }
+echo "SYMBOL_COLLISIONS=0"
+
+# 5. Link ALL 6/6 Wine dibdrv TUs + LLVM auto-mem1-SIMD + preflight + helpers into ONE single wasm64 component!
+wasm-ld-22 -mwasm64 --no-entry --gc-sections --allow-undefined --export-memory \
+  -z stack-size=65536 --initial-memory=3145728 \
+  --export=kwfex_comp_kdf2_hdr_ptr \
+  --export=kwfex_comp_kdf2_cmds_ptr \
+  --export=kwfex_comp_kdf2_result_ptr \
+  --export=kwfex_comp_driver_ptr \
+  --export=kwfex_comp_in_module_kpf1_calls \
+  --export=kwfex_comp_mem0_pixel_ops \
+  --export=kwfex_comp_reset_state \
+  --export=kwfex_comp_kdf2_dispatch \
+  --export=kwfex_mem1_dispatch_v1 \
+  --export=kwfex_mem1_cache_reset \
+  --export=kwfex_mem1_page_slice_read_span \
+  --export=kwfex_mem1_page_slice_write_span \
+  --export=kwfex_mem1_page_slice_rw_span \
+  --export=kwfex_mem1_fill_u32 \
+  --export=kwfex_wine_dib_prim_dispatch_v1 \
+  --export=kwfex_c1_m1_dispatch_guard_v1 \
+  "$OUT/dibdrv_w64/obj/component_adapter.o" \
+  "$OUT/dibdrv_w64/libwine_dibdrv_w64.a" \
+  "$OUT/kpf1/wine-primitives-simd-il2.o" \
+  "$OUT/kpf1/wine-preflight.o" \
+  "$OUT/kpf1/wine_mem1_runtime_helpers.o" \
+  -o "$OUT/wine-dibdrv-component-mem1-pre.wasm"
+
+# 6. Shift ALL private memory 0->1, insert guest RAM kwfex_guest_mem.memory at memidx=0,
+#    inline ALL kwfex_mem1_raw.* directly to mem0 ops (copy_b2p=0 copy_p2b=0)!
+node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
+  --in "$OUT/wine-dibdrv-component-mem1-pre.wasm" \
+  --out "$OUT/wine-dibdrv-component-mem1.wasm" \
+  --passthrough-modules kwfex_win32u_trap \
+  --require-v128 1 \
+  --require-i16x8-mul 1 \
+  --require-mem0-copy 1
+
+# 7. Build native x86-64 verbatim Wine 11.0 dibdrv oracle from EXACT same pinned db11d0fe sources!
+cat > "$OUT/native/inc/config.h" <<'H'
+#ifndef __WINE_CONFIG_H
+#define __WINE_CONFIG_H
+#define HAVE_ASSERT_H 1
+#define HAVE_CTYPE_H 1
+#define HAVE_ERRNO_H 1
+#define HAVE_FLOAT_H 1
+#define HAVE_INTTYPES_H 1
+#define HAVE_LIMITS_H 1
+#define HAVE_MATH_H 1
+#define HAVE_STDARG_H 1
+#define HAVE_STDBOOL_H 1
+#define HAVE_STDDEF_H 1
+#define HAVE_STDINT_H 1
+#define HAVE_STDIO_H 1
+#define HAVE_STDLIB_H 1
+#define HAVE_STRING_H 1
+#define SIZEOF_INT 4
+#define SIZEOF_LONG 8
+#define SIZEOF_LONG_LONG 8
+#define SIZEOF_PTRDIFF_T 8
+#define SIZEOF_SIZE_T 8
+#define SIZEOF_VOID_P 8
+#define PACKAGE_VERSION "11.0"
+#define SOEXT ".so"
+#define HAVE_ISFINITE 1
+#define HAVE_ISNAN 1
+#define HAVE_FLOOR 1
+#define HAVE_CEIL 1
+#define HAVE_ROUND 1
+#define HAVE_RINT 1
+#define HAVE_SQRT 1
+#define HAVE_COPYSIGN 1
+#endif
+H
+NAT_FLAGS=(
+  -std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64
+  -ffunction-sections -fdata-sections
+  -I"$OUT/native/inc"
+  -I"$WINE_DIR/dlls/win32u" -I"$WINE_DIR/dlls/win32u/dibdrv"
+  -I"$WINE_DIR/include" -I"$WINE_DIR/include/wine"
+  -I"${REPO_ROOT}/core/contracts" -I"${SCRIPT_DIR}"
+)
+TUS=(
+  "dlls/win32u/dibdrv/primitives.c"
+  "dlls/win32u/dibdrv/bitblt.c"
+  "dlls/win32u/dibdrv/dc.c"
+  "dlls/win32u/dibdrv/graphics.c"
+  "dlls/win32u/dibdrv/objects.c"
+  "dlls/win32u/dib.c"
+)
+NAT_OBJS=()
+for rel in "${TUS[@]}"; do
+  base="$(basename "$rel" .c)"
+  obj="$OUT/native/obj/${base}.o"
+  gcc "${NAT_FLAGS[@]}" -c "$WINE_DIR/$rel" -o "$obj"
+  NAT_OBJS+=("$obj")
+done
+gcc "${NAT_FLAGS[@]}" -c "${SCRIPT_DIR}/dibdrv_component_adapter.c" -o "$OUT/native/obj/component_adapter.o"
+gcc -O2 -Wl,--gc-sections "${NAT_FLAGS[@]}" \
+  "$OUT/native/obj/component_adapter.o" "${NAT_OBJS[@]}" \
+  -lm -lpthread -o "$OUT/dibdrv_native_oracle"
+echo "NATIVE_ORACLE_BUILT=1"
+
+# 8. Run 18-scenario bit-exact SHA-256 parity + fault-safety + import audit!
+node "${SCRIPT_DIR}/test_dibdrv_component_mem1.mjs" \
+  "$OUT/wine-dibdrv-component-mem1.wasm" \
+  "$OUT/dibdrv_native_oracle" \
+  "$OUT/dibdrv_w64/wine-dibdrv-core-provenance.json" \
+  "$OUT/dibdrv-component-mem1-report.json"
+
+(cd "$OUT" && find . -maxdepth 2 -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)

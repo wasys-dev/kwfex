@@ -1,0 +1,97 @@
+name: AGY Full-Component Wine 11.0 dibdrv mem1 (6/6 TUs unified)
+
+on:
+  pull_request:
+    paths:
+      - "core/wine-thunk/dibdrv-component/**"
+      - ".github/workflows/agy-dibdrv-driver-mem1.yml"
+  push:
+    branches:
+      - "agy/dibdrv-driver-mem1-live"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dibdrv-component-mem1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - name: Sparse-checkout pinned Wine 11.0 (db11d0fe) for 6/6 dibdrv TUs & native oracle
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: wine-mirror/wine
+          ref: db11d0fe6a169c457e23d007e20404643d067aa8
+          path: vendor/wine
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            include
+            dlls/win32u
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - name: Install clang-22 / lld-22 / llvm-22-dev / wabt / gcc / python3
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc python3 >/dev/null
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /etc/apt/sources.list.d/llvm.gpg
+          echo "deb [signed-by=/etc/apt/sources.list.d/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22-dev >/dev/null
+          clang-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+          node -v
+
+      - name: Build unified 6/6 dibdrv mem1 component & verify 18 scenarios vs native x86-64 oracle
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/dibdrv_comp_out"
+          node --check core/wine-thunk/dibdrv-component/test_dibdrv_component_mem1.mjs
+          chmod +x core/guestva-llvm/build_pass.sh \
+                   core/wine-thunk/build_upstream_wine_kpf1_core.sh \
+                   core/wine-thunk/build_upstream_wine_dibdrv_core.sh \
+                   core/wine-thunk/dibdrv-component/build_dibdrv_component.sh
+          core/wine-thunk/dibdrv-component/build_dibdrv_component.sh "$OUT" "$PWD/vendor/wine"
+
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const lines = [
+              "## AGY Unified 6/6 Wine 11.0 `dibdrv` `mem1` Component (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)",
+              "",
+              `- **Bytes**: ${r.componentBytes} · **TUs**: ${r.compiledTus}/6 · **Scenarios**: ${r.scenariosPassed}/${r.scenariosTotal} SHA-256 bit-exact vs native x86-64 oracle · **Fault tests**: ${r.faultTestsPassed}/${r.faultTestsTotal}`,
+              `- **Imports**: ${r.totalImports} (\`env\`=${r.envImports}, \`wasi\`=${r.wasiImports}, \`kwfex_lmm\`=${r.crossModuleKpf1Imports}, \`win32u_trap\`=${r.win32uTrapImports}) · **copy_b2p/p2b**: ${r.copyB2P}/${r.copyP2B}`,
+              `- **In-module KPF1 calls**: ${r.totalInModuleKpf1Calls} · **Zero-copy mem0 ops**: ${r.totalMem0PixelOps} · **Traps hit**: ${r.trapHits}`,
+              `- **Remaining Win32u traps**: \`${r.win32uTrapSymbols.join("`, `")}\``,
+              "",
+              "| Scenario | Status | In-mod KPF1 | mem0 ops | SHA-256 (12) |",
+              "|---|---|---:|---:|---|",
+              ...r.scenarios.map((s) => `| \`${s.name}\` | ${s.status} | ${s.inModuleKpf1Calls} | ${s.mem0PixelOps} | \`${s.sha256.slice(0, 12)}\` |`),
+            ];
+            const md = lines.join("\n") + "\n";
+            process.stdout.write(md);
+            if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+          ' "$OUT/dibdrv-component-mem1-report.json"
+
+      - name: Upload unified dibdrv mem1 component & parity report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-dibdrv-component-mem1-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/dibdrv_comp_out/dibdrv-component-mem1-report.json
+            ${{ runner.temp }}/dibdrv_comp_out/wine-dibdrv-component-mem1.wasm
+            ${{ runner.temp }}/dibdrv_comp_out/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: warn

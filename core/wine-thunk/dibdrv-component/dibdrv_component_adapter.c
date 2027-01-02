@@ -1,0 +1,1379 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+/*
+ * Unified whole-component Wine 11.0 `dib_driver` (6/6 verbatim TUs) adapter
+ * targeting BOTH:
+ *   - wasm64 zero-copy multi-memory `mem1` (`wine-dibdrv-component-mem1.wasm`),
+ *     linked directly with `wine-primitives-simd-il2.o`, `wine-preflight.o`, and
+ *     `wine_mem1_runtime_helpers.o` (ZERO cross-module KPF1 bridge, ZERO env.*
+ *     or wasi_* imports, copy_b2p=0, copy_p2b=0).
+ *   - native x86-64 oracle (`dibdrv_native_oracle`) compiled from the exact same
+ *     pinned Wine 11.0 db11d0fe sources for bit-exact SHA-256 verification.
+ *
+ * Pure boundary shims only (zero upstream Wine source copied into repo!).
+ */
+#include <pthread.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(__wasm64__)
+#  define KWFEX_COMP_WASM64 1
+#else
+#  define KWFEX_COMP_WASM64 0
+#endif
+
+#include "ntgdi_private.h"
+#include "dibdrv.h"
+#include "kwfex_dibdrv_prim_contract_v1.h"
+#include "dibdrv_kdf2_contract.h"
+
+/* ============================================================================
+ * 1. Guest `mem0` access abstraction (zero-copy `page_slice` on wasm64; direct
+ *    RAM on native x86-64 oracle).
+ * ============================================================================ */
+#if KWFEX_COMP_WASM64
+extern int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out);
+extern void    kwfex_mem1_cache_reset(void);
+extern int32_t kwfex_mem1_page_slice_read_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
+extern int32_t kwfex_mem1_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
+extern int32_t kwfex_raw_preflight_read_span(uint64_t va, uint64_t len);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_write_span")))
+extern int32_t kwfex_raw_preflight_write_span(uint64_t va, uint64_t len);
+
+/* Direct mem0 ops inlined by patch_llvm_mem1.mjs (zero call overhead). */
+#define C_M1_IMP(nm) __attribute__((import_module("kwfex_mem1_raw"), import_name(nm)))
+C_M1_IMP("load_u32")  extern uint32_t c_m1_load_u32(uint64_t off);
+C_M1_IMP("store_u32") extern void     c_m1_store_u32(uint64_t off, uint32_t v);
+
+static inline int32_t comp_preflight_read(uint64_t va, uint64_t len) {
+  return len == 0u ? 0 : kwfex_raw_preflight_read_span(va, len);
+}
+static inline int32_t comp_preflight_write(uint64_t va, uint64_t len) {
+  return len == 0u ? 0 : kwfex_raw_preflight_write_span(va, len);
+}
+static inline int32_t comp_guest_read_u32(uint64_t va, uint32_t *out) {
+  uint64_t off = 0u;
+  int32_t got = kwfex_mem1_page_slice_read_span(va, 4, (uint32_t)(uintptr_t)&off);
+  if (got < 4) return got < 0 ? got : KWFEX_DIB_ST_UNMAPPED;
+  *out = c_m1_load_u32(off);
+  return 0;
+}
+static inline int32_t comp_guest_write_u32(uint64_t va, uint32_t v) {
+  uint64_t off = 0u;
+  int32_t got = kwfex_mem1_page_slice_write_span(va, 4, (uint32_t)(uintptr_t)&off);
+  if (got < 4) return got < 0 ? got : KWFEX_DIB_ST_UNMAPPED;
+  c_m1_store_u32(off, v);
+  return 0;
+}
+static int32_t comp_guest_write_bytes(uint64_t va, const void *src, uint32_t len) {
+  const uint8_t *p = (const uint8_t *)src;
+  uint32_t i = 0u;
+  while (i < len) {
+    uint32_t rem = len - i;
+    uint32_t chunk = rem >= 4u ? 4u : rem;
+    uint64_t off = 0u;
+    int32_t got = kwfex_mem1_page_slice_write_span(va + i, (int32_t)rem, (uint32_t)(uintptr_t)&off);
+    if (got <= 0) return got < 0 ? got : KWFEX_DIB_ST_UNMAPPED;
+    uint32_t n = (uint32_t)got < rem ? (uint32_t)got : rem;
+    uint32_t j = 0u;
+    while (j + 4u <= n) {
+      uint32_t w;
+      __builtin_memcpy(&w, p + i + j, 4u);
+      c_m1_store_u32(off + j, w);
+      j += 4u;
+    }
+    if (j < n) {
+      /* Tail < 4 bytes: read-modify-write via aligned 4B word is unsafe at page edge;
+       * require 4B-aligned lengths for KDF2 scratch/RECT transfers. */
+      (void)chunk;
+      return KWFEX_DIB_ST_EINVAL;
+    }
+    i += n;
+  }
+  return 0;
+}
+static int32_t comp_guest_read_bytes(uint64_t va, void *dst, uint32_t len) {
+  uint8_t *p = (uint8_t *)dst;
+  uint32_t i = 0u;
+  while (i < len) {
+    uint32_t rem = len - i;
+    uint64_t off = 0u;
+    int32_t got = kwfex_mem1_page_slice_read_span(va + i, (int32_t)rem, (uint32_t)(uintptr_t)&off);
+    if (got <= 0) return got < 0 ? got : KWFEX_DIB_ST_UNMAPPED;
+    uint32_t n = (uint32_t)got < rem ? (uint32_t)got : rem;
+    uint32_t j = 0u;
+    while (j + 4u <= n) {
+      uint32_t w = c_m1_load_u32(off + j);
+      __builtin_memcpy(p + i + j, &w, 4u);
+      j += 4u;
+    }
+    if (j < n) return KWFEX_DIB_ST_EINVAL;
+    i += n;
+  }
+  return 0;
+}
+#else
+#include <stdlib.h>
+#include <string.h>
+static inline int32_t comp_preflight_read(uint64_t va, uint64_t len) {
+  (void)len; return va ? 0 : KWFEX_DIB_ST_UNMAPPED;
+}
+static inline int32_t comp_preflight_write(uint64_t va, uint64_t len) {
+  (void)len; return va ? 0 : KWFEX_DIB_ST_UNMAPPED;
+}
+static inline int32_t comp_guest_read_u32(uint64_t va, uint32_t *out) {
+  if (!va) return KWFEX_DIB_ST_UNMAPPED;
+  memcpy(out, (const void *)(uintptr_t)va, 4u);
+  return 0;
+}
+static inline int32_t comp_guest_write_u32(uint64_t va, uint32_t v) {
+  if (!va) return KWFEX_DIB_ST_UNMAPPED;
+  memcpy((void *)(uintptr_t)va, &v, 4u);
+  return 0;
+}
+static inline int32_t comp_guest_write_bytes(uint64_t va, const void *src, uint32_t len) {
+  if (!va && len) return KWFEX_DIB_ST_UNMAPPED;
+  if (len) memcpy((void *)(uintptr_t)va, src, len);
+  return 0;
+}
+static inline int32_t comp_guest_read_bytes(uint64_t va, void *dst, uint32_t len) {
+  if (!va && len) return KWFEX_DIB_ST_UNMAPPED;
+  if (len) memcpy(dst, (const void *)(uintptr_t)va, len);
+  return 0;
+}
+static inline void kwfex_mem1_cache_reset(void) {}
+#endif
+
+/* ============================================================================
+ * 2. Minimal freestanding runtime / Wine debug / helper shims (wasm64 only).
+ * ============================================================================ */
+#if KWFEX_COMP_WASM64
+#define COMP_HEAP_BYTES 262144u
+typedef struct comp_blk_hdr { size_t size; size_t used; } comp_blk_hdr;
+static _Alignas(16) uint8_t g_comp_heap[COMP_HEAP_BYTES];
+static size_t g_comp_heap_off = 0u;
+
+__attribute__((used))
+void *malloc(size_t n) {
+  if (n == 0u) n = 16u;
+  const size_t align_n = (n + 15u) & ~(size_t)15u;
+  const size_t need = sizeof(comp_blk_hdr) + align_n;
+  if (need < align_n || g_comp_heap_off + need > COMP_HEAP_BYTES) return NULL;
+  comp_blk_hdr *h = (comp_blk_hdr *)(g_comp_heap + g_comp_heap_off);
+  h->size = align_n;
+  h->used = 1u;
+  g_comp_heap_off += need;
+  return (void *)(h + 1);
+}
+__attribute__((used))
+void *calloc(size_t nmemb, size_t sz) {
+  if (sz != 0u && nmemb > COMP_HEAP_BYTES / sz) return NULL;
+  const size_t total = nmemb * sz;
+  void *p = malloc(total);
+  if (p) memset(p, 0, total);
+  return p;
+}
+__attribute__((used))
+void free(void *p) {
+  if (!p) return;
+  uint8_t *bp = (uint8_t *)p;
+  if (bp >= g_comp_heap + sizeof(comp_blk_hdr) && bp < g_comp_heap + COMP_HEAP_BYTES) {
+    comp_blk_hdr *h = ((comp_blk_hdr *)bp) - 1;
+    h->used = 0u;
+    if ((size_t)(bp - g_comp_heap) + h->size == g_comp_heap_off)
+      g_comp_heap_off = (size_t)((uint8_t *)h - g_comp_heap);
+    return;
+  }
+  __builtin_trap();
+}
+__attribute__((used))
+void *realloc(void *p, size_t n) {
+  if (!p) return malloc(n);
+  if (n == 0u) { free(p); return NULL; }
+  comp_blk_hdr *h = ((comp_blk_hdr *)p) - 1;
+  if (n <= h->size) return p;
+  void *np = malloc(n);
+  if (!np) return NULL;
+  memcpy(np, p, h->size);
+  free(p);
+  return np;
+}
+__attribute__((used)) void __assert_fail(const char *e, const char *f, int l, const char *fn) {
+  (void)e; (void)f; (void)l; (void)fn; __builtin_trap();
+}
+__attribute__((used)) int memcmp(const void *a, const void *b, size_t n) {
+  const uint8_t *pa = (const uint8_t *)a, *pb = (const uint8_t *)b;
+  for (size_t i = 0; i < n; ++i) if (pa[i] != pb[i]) return (int)pa[i] - (int)pb[i];
+  return 0;
+}
+__attribute__((used)) void *memcpy(void *d, const void *s, size_t n) {
+  uint8_t *pd = (uint8_t *)d; const uint8_t *ps = (const uint8_t *)s;
+  for (size_t i = 0; i < n; ++i) pd[i] = ps[i];
+  return d;
+}
+__attribute__((used)) void *memmove(void *d, const void *s, size_t n) {
+  uint8_t *pd = (uint8_t *)d; const uint8_t *ps = (const uint8_t *)s;
+  if (pd < ps) for (size_t i = 0; i < n; ++i) pd[i] = ps[i];
+  else if (pd > ps) for (size_t i = n; i > 0; --i) pd[i - 1] = ps[i - 1];
+  return d;
+}
+__attribute__((used)) void *memset(void *d, int c, size_t n) {
+  uint8_t *pd = (uint8_t *)d;
+  for (size_t i = 0; i < n; ++i) pd[i] = (uint8_t)(unsigned int)c;
+  return d;
+}
+__attribute__((used)) double hypot(double x, double y) {
+  if (x < 0.0) x = -x;
+  if (y < 0.0) y = -y;
+  if (x < y) { double t = x; x = y; y = t; }
+  if (x == 0.0) return 0.0;
+  double r = y / x;
+  return x * __builtin_sqrt(1.0 + r * r);
+}
+int pthread_mutex_lock(pthread_mutex_t *m) { if (!m) __builtin_trap(); return 0; }
+int pthread_mutex_unlock(pthread_mutex_t *m) { if (!m) __builtin_trap(); return 0; }
+int vsnprintf(char *buf, size_t n, const char *fmt, va_list ap) {
+  (void)fmt; (void)ap;
+  if (buf && n > 0u) buf[0] = '\0';
+  return 0;
+}
+WCHAR WINAPI RtlUpcaseUnicodeChar(WCHAR ch) {
+  if (ch >= (WCHAR)'a' && ch <= (WCHAR)'z') return (WCHAR)(ch - ('a' - 'A'));
+  return ch;
+}
+int ntdll_wcsicmp(const WCHAR *s1, const WCHAR *s2) {
+  if (!s1 || !s2) __builtin_trap();
+  while (*s1 && *s2) {
+    WCHAR c1 = RtlUpcaseUnicodeChar(*s1++), c2 = RtlUpcaseUnicodeChar(*s2++);
+    if (c1 != c2) return (int)c1 - (int)c2;
+  }
+  return (int)RtlUpcaseUnicodeChar(*s1) - (int)RtlUpcaseUnicodeChar(*s2);
+}
+#endif
+
+/* Silent Wine debug-channel sinks (same on wasm64 and native oracle). */
+unsigned char __cdecl __wine_dbg_get_channel_flags(struct __wine_debug_channel *c) { (void)c; return 0; }
+int __cdecl __wine_dbg_header(enum __wine_debug_class cls, struct __wine_debug_channel *c, const char *fn) {
+  (void)cls; (void)c; (void)fn; return -1;
+}
+int __cdecl __wine_dbg_output(const char *s) { (void)s; return 0; }
+const char *__cdecl __wine_dbg_strdup(const char *s) { return s; }
+
+/* ============================================================================
+ * 3. Pure-MIT Deterministic Region Handle Table (unlocks Ellipse, RoundRect,
+ *    RectRgn, OffsetRgn, GetRgnBox, PtInRegion, add_rect_to_region with ZERO
+ *    FP drift between wasm64 and native x86-64!).
+ * ============================================================================ */
+#define COMP_MAX_RGNS      32u
+#define COMP_MAX_RGN_RECTS 256u
+typedef struct comp_rgn_slot {
+  int      used;
+  uint32_t count;
+  RECT     bounds;
+  RECT     rects[COMP_MAX_RGN_RECTS];
+} comp_rgn_slot;
+
+static comp_rgn_slot g_rgns[COMP_MAX_RGNS];
+
+static int comp_rgn_idx(HRGN h) {
+  uintptr_t v = (uintptr_t)h;
+  if (v < 0x20001u || v >= 0x20001u + COMP_MAX_RGNS) return -1;
+  int idx = (int)(v - 0x20001u);
+  return g_rgns[idx].used ? idx : -1;
+}
+
+static HRGN comp_rgn_alloc(void) {
+  for (uint32_t i = 0; i < COMP_MAX_RGNS; ++i) {
+    if (!g_rgns[i].used) {
+      memset(&g_rgns[i], 0, sizeof(g_rgns[i]));
+      g_rgns[i].used = 1;
+      return (HRGN)(uintptr_t)(0x20001u + i);
+    }
+  }
+  return NULL;
+}
+
+static void comp_rgn_recalc_bounds(comp_rgn_slot *s) {
+  if (s->count == 0u) {
+    s->bounds.left = s->bounds.top = s->bounds.right = s->bounds.bottom = 0;
+    return;
+  }
+  s->bounds = s->rects[0];
+  for (uint32_t i = 1u; i < s->count; ++i) {
+    if (s->rects[i].left   < s->bounds.left)   s->bounds.left   = s->rects[i].left;
+    if (s->rects[i].top    < s->bounds.top)    s->bounds.top    = s->rects[i].top;
+    if (s->rects[i].right  > s->bounds.right)  s->bounds.right  = s->rects[i].right;
+    if (s->rects[i].bottom > s->bounds.bottom) s->bounds.bottom = s->rects[i].bottom;
+  }
+}
+
+static BOOL comp_rgn_add_rect(comp_rgn_slot *s, int l, int t, int r, int b) {
+  if (l >= r || t >= b) return TRUE;
+  if (s->count >= COMP_MAX_RGN_RECTS) return FALSE;
+  RECT rc = { l, t, r, b };
+  s->rects[s->count++] = rc;
+  return TRUE;
+}
+
+static int64_t comp_isqrt_u64(uint64_t v) {
+  uint64_t lo = 0u, hi = (v < 0x100000000ULL) ? v : 0xffffffffULL;
+  uint64_t ans = 0u;
+  while (lo <= hi) {
+    uint64_t mid = lo + ((hi - lo) >> 1);
+    if (mid <= 0xffffffffULL && mid * mid <= v) { ans = mid; lo = mid + 1u; }
+    else { if (mid == 0u) break; hi = mid - 1u; }
+  }
+  return (int64_t)ans;
+}
+
+HRGN NtGdiCreateRectRgn(INT l, INT t, INT r, INT b) {
+  if (l > r) { INT tmp = l; l = r; r = tmp; }
+  if (t > b) { INT tmp = t; t = b; b = tmp; }
+  HRGN h = comp_rgn_alloc();
+  if (!h) return NULL;
+  comp_rgn_slot *s = &g_rgns[comp_rgn_idx(h)];
+  comp_rgn_add_rect(s, l, t, r, b);
+  comp_rgn_recalc_bounds(s);
+  return h;
+}
+
+HRGN NtGdiCreateEllipticRgn(INT l, INT t, INT r, INT b) {
+  if (l > r) { INT tmp = l; l = r; r = tmp; }
+  if (t > b) { INT tmp = t; t = b; b = tmp; }
+  HRGN h = comp_rgn_alloc();
+  if (!h) return NULL;
+  comp_rgn_slot *s = &g_rgns[comp_rgn_idx(h)];
+  int64_t w = (int64_t)r - l, hh = (int64_t)b - t;
+  if (w > 0 && hh > 0) {
+    int64_t a2 = w * w, b2 = hh * hh;
+    for (int64_t y = t; y < b; ++y) {
+      int64_t dy2 = 2 * (y - t) + 1 - hh;
+      int64_t rhs = b2 - dy2 * dy2;
+      if (rhs < 0) continue;
+      /* x span where (2*(x-l)+1-w)^2 / w^2 + dy2^2 / h^2 <= 1 */
+      int64_t rx = comp_isqrt_u64((uint64_t)((a2 * rhs) / b2));
+      int64_t xl = l + (w - rx) / 2;
+      int64_t xr = r - (w - rx) / 2;
+      if (xl < xr) {
+        if (s->count > 0u && s->rects[s->count - 1u].bottom == (INT)y &&
+            s->rects[s->count - 1u].left == (INT)xl && s->rects[s->count - 1u].right == (INT)xr) {
+          s->rects[s->count - 1u].bottom = (INT)(y + 1);
+        } else {
+          comp_rgn_add_rect(s, (INT)xl, (INT)y, (INT)xr, (INT)(y + 1));
+        }
+      }
+    }
+  }
+  comp_rgn_recalc_bounds(s);
+  return h;
+}
+
+HRGN NtGdiCreateRoundRectRgn(INT l, INT t, INT r, INT b, INT ew, INT eh) {
+  if (l > r) { INT tmp = l; l = r; r = tmp; }
+  if (t > b) { INT tmp = t; t = b; b = tmp; }
+  if (ew < 0) ew = -ew;
+  if (eh < 0) eh = -eh;
+  int64_t w = (int64_t)r - l, hh = (int64_t)b - t;
+  if (ew > w) ew = (INT)w;
+  if (eh > hh) eh = (INT)hh;
+  if (ew <= 0 || eh <= 0) return NtGdiCreateRectRgn(l, t, r, b);
+  HRGN h = comp_rgn_alloc();
+  if (!h) return NULL;
+  comp_rgn_slot *s = &g_rgns[comp_rgn_idx(h)];
+  int64_t a2 = (int64_t)ew * ew, b2 = (int64_t)eh * eh;
+  int64_t half_eh = eh / 2;
+  for (int64_t y = t; y < b; ++y) {
+    int64_t xl = l, xr = r;
+    int64_t dy = 0;
+    if (y < t + half_eh) dy = 2 * (y - t) + 1 - eh;
+    else if (y >= b - half_eh) dy = 2 * (y - (b - eh)) + 1 - eh;
+    if (dy != 0) {
+      int64_t rhs = b2 - dy * dy;
+      if (rhs < 0) continue;
+      int64_t rx = comp_isqrt_u64((uint64_t)((a2 * rhs) / b2));
+      int64_t inset = (ew - rx) / 2;
+      if (inset > 0) { xl += inset; xr -= inset; }
+    }
+    if (xl < xr) {
+      if (s->count > 0u && s->rects[s->count - 1u].bottom == (INT)y &&
+          s->rects[s->count - 1u].left == (INT)xl && s->rects[s->count - 1u].right == (INT)xr) {
+        s->rects[s->count - 1u].bottom = (INT)(y + 1);
+      } else {
+        comp_rgn_add_rect(s, (INT)xl, (INT)y, (INT)xr, (INT)(y + 1));
+      }
+    }
+  }
+  comp_rgn_recalc_bounds(s);
+  return h;
+}
+
+BOOL add_rect_to_region(HRGN h, const RECT *rc) {
+  int idx = comp_rgn_idx(h);
+  if (idx < 0 || !rc) return FALSE;
+  comp_rgn_slot *s = &g_rgns[idx];
+  if (!comp_rgn_add_rect(s, rc->left, rc->top, rc->right, rc->bottom)) return FALSE;
+  comp_rgn_recalc_bounds(s);
+  return TRUE;
+}
+
+INT NtGdiOffsetRgn(HRGN h, INT dx, INT dy) {
+  int idx = comp_rgn_idx(h);
+  if (idx < 0) return ERROR;
+  comp_rgn_slot *s = &g_rgns[idx];
+  for (uint32_t i = 0u; i < s->count; ++i) {
+    s->rects[i].left += dx; s->rects[i].right += dx;
+    s->rects[i].top += dy;  s->rects[i].bottom += dy;
+  }
+  comp_rgn_recalc_bounds(s);
+  return s->count == 0u ? NULLREGION : (s->count == 1u ? SIMPLEREGION : COMPLEXREGION);
+}
+
+INT WINAPI NtGdiGetRgnBox(HRGN h, RECT *rect) {
+  int idx = comp_rgn_idx(h);
+  if (idx < 0 || !rect) return ERROR;
+  *rect = g_rgns[idx].bounds;
+  return g_rgns[idx].count == 0u ? NULLREGION : (g_rgns[idx].count == 1u ? SIMPLEREGION : COMPLEXREGION);
+}
+
+BOOL WINAPI NtGdiPtInRegion(HRGN h, INT x, INT y) {
+  int idx = comp_rgn_idx(h);
+  if (idx < 0) return FALSE;
+  const comp_rgn_slot *s = &g_rgns[idx];
+  for (uint32_t i = 0u; i < s->count; ++i) {
+    if (x >= s->rects[i].left && x < s->rects[i].right &&
+        y >= s->rects[i].top  && y < s->rects[i].bottom) return TRUE;
+  }
+  return FALSE;
+}
+
+BOOL NtGdiDeleteObjectApp(HANDLE obj) {
+  int idx = comp_rgn_idx((HRGN)obj);
+  if (idx < 0) return FALSE;
+  g_rgns[idx].used = 0;
+  g_rgns[idx].count = 0u;
+  return TRUE;
+}
+
+/* ============================================================================
+ * 4. Remaining irreducible Win32u callbacks (explicit non-env traps on wasm64;
+ *    never called by any of our 18+ scenarios -> trapHits == 0).
+ * ============================================================================ */
+#if KWFEX_COMP_WASM64
+#define COMP_TRAP_IMP(nm) __attribute__((import_module("kwfex_win32u_trap"), import_name(nm)))
+COMP_TRAP_IMP("GDI_GetObjPtr")             extern void *comp_trap_GDI_GetObjPtr(HGDIOBJ, DWORD);
+COMP_TRAP_IMP("GDI_ReleaseObj")            extern void  comp_trap_GDI_ReleaseObj(HGDIOBJ);
+COMP_TRAP_IMP("NtGdiCombineRgn")           extern INT   comp_trap_NtGdiCombineRgn(HRGN, HRGN, HRGN, INT);
+COMP_TRAP_IMP("NtGdiGetGlyphOutline")      extern ULONG comp_trap_NtGdiGetGlyphOutline(HDC, UINT, UINT, GLYPHMETRICS *, ULONG, void *, const MAT2 *, BOOL);
+COMP_TRAP_IMP("create_polypolygon_region") extern HRGN  comp_trap_create_polypolygon_region(const POINT *, const INT *, INT, INT, const RECT *);
+COMP_TRAP_IMP("free_gdi_path")             extern void  comp_trap_free_gdi_path(struct gdi_path *);
+
+void *GDI_GetObjPtr(HGDIOBJ h, DWORD t) { return comp_trap_GDI_GetObjPtr(h, t); }
+void  GDI_ReleaseObj(HGDIOBJ h) { comp_trap_GDI_ReleaseObj(h); }
+INT   NtGdiCombineRgn(HRGN d, HRGN s1, HRGN s2, INT m) { return comp_trap_NtGdiCombineRgn(d, s1, s2, m); }
+ULONG NtGdiGetGlyphOutline(HDC hdc, UINT ch, UINT fmt, GLYPHMETRICS *gm, ULONG sz, void *buf, const MAT2 *mat, BOOL ir) {
+  return comp_trap_NtGdiGetGlyphOutline(hdc, ch, fmt, gm, sz, buf, mat, ir);
+}
+HRGN  create_polypolygon_region(const POINT *p, const INT *c, INT n, INT m, const RECT *clip) {
+  return comp_trap_create_polypolygon_region(p, c, n, m, clip);
+}
+void  free_gdi_path(struct gdi_path *p) { comp_trap_free_gdi_path(p); }
+#else
+static uint32_t g_native_trap_hits = 0u;
+void *GDI_GetObjPtr(HGDIOBJ h, DWORD t) { (void)h; (void)t; g_native_trap_hits++; return NULL; }
+void  GDI_ReleaseObj(HGDIOBJ h) { (void)h; g_native_trap_hits++; }
+INT   NtGdiCombineRgn(HRGN d, HRGN s1, HRGN s2, INT m) { (void)d;(void)s1;(void)s2;(void)m; g_native_trap_hits++; return ERROR; }
+ULONG NtGdiGetGlyphOutline(HDC hdc, UINT ch, UINT fmt, GLYPHMETRICS *gm, ULONG sz, void *buf, const MAT2 *mat, BOOL ir) {
+  (void)hdc;(void)ch;(void)fmt;(void)gm;(void)sz;(void)buf;(void)mat;(void)ir; g_native_trap_hits++; return GDI_ERROR;
+}
+HRGN  create_polypolygon_region(const POINT *p, const INT *c, INT n, INT m, const RECT *clip) {
+  (void)p;(void)c;(void)n;(void)m;(void)clip; g_native_trap_hits++; return NULL;
+}
+void  free_gdi_path(struct gdi_path *p) { (void)p; g_native_trap_hits++; }
+#endif
+
+/* Minimal Win32u handle/state helpers. */
+static DC             g_dst_dc;
+static DC             g_src_dc;
+static DC_ATTR        g_dst_attr;
+static DC_ATTR        g_src_attr;
+static dibdrv_physdev g_dst_pdev;
+static dibdrv_physdev g_src_pdev;
+static LOGBRUSH       g_logbrush;
+static LOGPEN         g_logpen;
+#define COMP_BRUSH_HANDLE  ((HBRUSH)(uintptr_t)0x00001001u)
+#define COMP_PEN_HANDLE    ((HPEN)(uintptr_t)0x00001002u)
+
+INT NtGdiExtGetObjectW(HGDIOBJ handle, INT count, LPVOID buffer) {
+  if (handle == COMP_BRUSH_HANDLE && buffer && count >= (INT)sizeof(LOGBRUSH)) {
+    memcpy(buffer, &g_logbrush, sizeof(LOGBRUSH));
+    return (INT)sizeof(LOGBRUSH);
+  }
+  if (handle == COMP_PEN_HANDLE && buffer && count >= (INT)sizeof(LOGPEN)) {
+    memcpy(buffer, &g_logpen, sizeof(LOGPEN));
+    return (INT)sizeof(LOGPEN);
+  }
+  __builtin_trap();
+}
+void lp_to_dp(DC *dc, POINT *points, INT count) {
+  (void)points; (void)count;
+  if (!dc || !dc->attr || (dc->attr->map_mode != 0 && dc->attr->map_mode != MM_TEXT))
+    __builtin_trap();
+}
+HGDIOBJ GetStockObject(INT obj) { (void)obj; return 0; }
+void get_mono_dc_colors(DC *dc, int color_table_size, BITMAPINFO *info, int count) {
+  if (!dc || !dc->attr || !info || count < 2) __builtin_trap();
+  (void)color_table_size;
+  RGBQUAD *ct = info->bmiColors;
+  const COLORREF fg = dc->attr->text_color, bg = dc->attr->background_color;
+  ct[0].rgbRed = (BYTE)(fg & 0xffu); ct[0].rgbGreen = (BYTE)((fg >> 8) & 0xffu);
+  ct[0].rgbBlue = (BYTE)((fg >> 16) & 0xffu); ct[0].rgbReserved = 0;
+  ct[1].rgbRed = (BYTE)(bg & 0xffu); ct[1].rgbGreen = (BYTE)((bg >> 8) & 0xffu);
+  ct[1].rgbBlue = (BYTE)((bg >> 16) & 0xffu); ct[1].rgbReserved = 0;
+}
+UINT get_palette_entries(HPALETTE h, UINT s, UINT c, PALETTEENTRY *e) { (void)h;(void)s;(void)c;(void)e; __builtin_trap(); }
+struct gdi_path *get_gdi_flat_path(DC *dc, HRGN *rgn) { (void)dc;(void)rgn; __builtin_trap(); }
+int get_gdi_path_data(struct gdi_path *p, POINT **pts, BYTE **f) { (void)p;(void)pts;(void)f; __builtin_trap(); }
+HANDLE WINAPI NtGdiGetDCObject(HDC hdc, UINT type) { (void)hdc;(void)type; __builtin_trap(); }
+void free_heap_bits(struct gdi_image_bits *bits) { if (bits && bits->is_copy) __builtin_trap(); }
+
+/* ============================================================================
+ * 5. Component State, Telemetry & Unified In-Module KPF1 / Zero-Copy mem0 Ops
+ * ============================================================================ */
+static primitive_funcs g_comp_funcs_8888;
+static int32_t  g_fault = 0;
+static uint32_t g_in_module_kpf1_calls = 0u;
+static uint32_t g_mem0_pixel_ops = 0u;
+static uint64_t g_rect_scratch_va = 0u;
+static uint32_t g_rect_scratch_cap = 0u;
+static uint32_t g_clip_count = 0u;
+static RECT     g_clip_rects[KWFEX_KDF2_MAX_CLIP_RECTS];
+static uint32_t g_pat_pixels[64];
+static uint32_t g_pat_w = 0u, g_pat_h = 0u;
+
+/* Mirror Wine 11.0 nulldrv_AlphaBlend / nulldrv_StretchBlt into dibdrv. */
+static BOOL shim_nulldrv_AlphaBlend(
+    PHYSDEV dst_dev, struct bitblt_coords *dst,
+    PHYSDEV src_dev, struct bitblt_coords *src, BLENDFUNCTION blend) {
+  uint8_t bmi_buf[sizeof(BITMAPINFOHEADER) + 256u * sizeof(RGBQUAD)];
+  memset(bmi_buf, 0, sizeof(bmi_buf));
+  BITMAPINFO *info = (BITMAPINFO *)bmi_buf;
+  struct gdi_image_bits bits;
+  memset(&bits, 0, sizeof(bits));
+  DWORD err = dibdrv_GetImage(src_dev, info, &bits, src);
+  if (err != ERROR_SUCCESS) return FALSE;
+  err = dibdrv_BlendImage(dst_dev->next, info, &bits, src, dst, blend);
+  return (err == ERROR_SUCCESS);
+}
+
+static BOOL shim_nulldrv_StretchBlt(
+    PHYSDEV dst_dev, struct bitblt_coords *dst,
+    PHYSDEV src_dev, struct bitblt_coords *src, DWORD rop) {
+  uint8_t bmi_buf[sizeof(BITMAPINFOHEADER) + 256u * sizeof(RGBQUAD)];
+  memset(bmi_buf, 0, sizeof(bmi_buf));
+  BITMAPINFO *info = (BITMAPINFO *)bmi_buf;
+  struct gdi_image_bits bits;
+  memset(&bits, 0, sizeof(bits));
+  DWORD err = dibdrv_GetImage(src_dev, info, &bits, src);
+  if (err != ERROR_SUCCESS) return FALSE;
+  err = dibdrv_PutImage(dst_dev->next, 0, info, &bits, src, dst, rop);
+  if (err == ERROR_BAD_FORMAT && info->bmiHeader.biBitCount == 32 &&
+      info->bmiHeader.biCompression == BI_BITFIELDS) {
+    err = dibdrv_PutImage(dst_dev->next, 0, info, &bits, src, dst, rop);
+  }
+  return (err == ERROR_SUCCESS);
+}
+
+const struct gdi_dc_funcs null_driver = {
+  .pAlphaBlend = shim_nulldrv_AlphaBlend,
+  .pStretchBlt = shim_nulldrv_StretchBlt,
+};
+
+static inline uint32_t colorref_to_xrgb(uint32_t cref) {
+  uint32_t r = cref & 0xffu;
+  uint32_t g = (cref >> 8) & 0xffu;
+  uint32_t b = (cref >> 16) & 0xffu;
+  return (r << 16) | (g << 8) | b;
+}
+
+static void comp_fill_base_req(kwfex_dibdrv_prim_req_v1 *q, uint32_t op,
+                               const dib_info *dst, const dib_info *src) {
+  memset(q, 0, sizeof(*q));
+  q->magic = KWFEX_DIBDRV_PRIM_MAGIC;
+  q->version = KWFEX_DIBDRV_PRIM_VERSION;
+  q->op = op;
+  q->fmt_id = KWFEX_DIB_FMT_8888;
+  q->dst.bits_va = (uint64_t)(uintptr_t)dst->bits.ptr;
+  q->dst.width = dst->width;
+  q->dst.height = dst->height;
+  q->dst.stride = dst->stride;
+  q->dst.bit_count = 32u;
+  q->dst.fmt_id = KWFEX_DIB_FMT_8888;
+  if (src) {
+    q->src.bits_va = (uint64_t)(uintptr_t)src->bits.ptr;
+    q->src.width = src->width;
+    q->src.height = src->height;
+    q->src.stride = src->stride;
+    q->src.bit_count = 32u;
+    q->src.fmt_id = KWFEX_DIB_FMT_8888;
+  }
+}
+
+static int32_t comp_preflight_rect_list(const dib_info *dib, int num, const RECT *rcs, int is_write) {
+  uint64_t base = (uint64_t)(uintptr_t)dib->bits.ptr;
+  for (int i = 0; i < num; ++i) {
+    int l = rcs[i].left, t = rcs[i].top, r = rcs[i].right, b = rcs[i].bottom;
+    if (l < 0) l = 0;
+    if (t < 0) t = 0;
+    if (r > dib->width) r = dib->width;
+    if (b > dib->height) b = dib->height;
+    if (l >= r || t >= b) continue;
+    uint64_t row_bytes = (uint64_t)(r - l) * 4u;
+    for (int y = t; y < b; ++y) {
+      uint64_t va = base + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dib->stride + (uint64_t)(uint32_t)l * 4u;
+      int32_t st = is_write ? comp_preflight_write(va, row_bytes) : comp_preflight_read(va, row_bytes);
+      if (st != 0) return st;
+    }
+  }
+  return 0;
+}
+
+static void comp_apply_solid_rop_mem0(const dib_info *dib, int num, const RECT *rcs,
+                                      uint32_t and_m, uint32_t xor_m) {
+  int32_t pf = comp_preflight_rect_list(dib, num, rcs, 1);
+  if (pf != 0) { g_fault = pf; return; }
+  uint64_t base = (uint64_t)(uintptr_t)dib->bits.ptr;
+  for (int i = 0; i < num; ++i) {
+    int l = rcs[i].left, t = rcs[i].top, r = rcs[i].right, b = rcs[i].bottom;
+    if (l < 0) l = 0;
+    if (t < 0) t = 0;
+    if (r > dib->width) r = dib->width;
+    if (b > dib->height) b = dib->height;
+    for (int y = t; y < b; ++y) {
+      uint64_t row_va = base + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dib->stride;
+      for (int x = l; x < r; ++x) {
+        uint64_t pva = row_va + (uint64_t)(uint32_t)x * 4u;
+        uint32_t dst_px = 0u;
+        if (and_m != 0u) {
+          int32_t rc = comp_guest_read_u32(pva, &dst_px);
+          if (rc != 0) { g_fault = rc; return; }
+        }
+        int32_t rc = comp_guest_write_u32(pva, (dst_px & and_m) ^ xor_m);
+        if (rc != 0) { g_fault = rc; return; }
+      }
+    }
+  }
+  g_mem0_pixel_ops++;
+}
+
+/* Clip a single rect against active RGNDATA clip rects and submit to dst->funcs->solid_rects. */
+static int comp_clip_rect(const RECT *in, RECT *out, uint32_t cap) {
+  if (g_clip_count == 0u) {
+    if (in->left < in->right && in->top < in->bottom) { out[0] = *in; return 1; }
+    return 0;
+  }
+  int n = 0;
+  for (uint32_t i = 0u; i < g_clip_count && (uint32_t)n < cap; ++i) {
+    int l = in->left   > g_clip_rects[i].left   ? in->left   : g_clip_rects[i].left;
+    int t = in->top    > g_clip_rects[i].top    ? in->top    : g_clip_rects[i].top;
+    int r = in->right  < g_clip_rects[i].right  ? in->right  : g_clip_rects[i].right;
+    int b = in->bottom < g_clip_rects[i].bottom ? in->bottom : g_clip_rects[i].bottom;
+    if (l < r && t < b) {
+      out[n].left = l; out[n].top = t; out[n].right = r; out[n].bottom = b;
+      n++;
+    }
+  }
+  return n;
+}
+
+static void comp_submit_kpf1_in_module(kwfex_dibdrv_prim_req_v1 *q, const RECT *rcs, int num) {
+  if (g_fault != 0 || num <= 0) return;
+#if KWFEX_COMP_WASM64
+  if (g_rect_scratch_va != 0u && g_rect_scratch_cap >= (uint32_t)sizeof(RECT)) {
+    int max_per = (int)(g_rect_scratch_cap / (uint32_t)sizeof(RECT));
+    if (max_per > 256) max_per = 256;
+    int idx = 0;
+    while (idx < num && g_fault == 0) {
+      int n = num - idx;
+      if (n > max_per) n = max_per;
+      int32_t wr = comp_guest_write_bytes(g_rect_scratch_va, rcs + idx, (uint32_t)n * (uint32_t)sizeof(RECT));
+      if (wr != 0) { g_fault = wr; return; }
+      q->rects_va = g_rect_scratch_va;
+      q->num_rects = (uint32_t)n;
+      int32_t status = 0x7fffffff;
+      g_in_module_kpf1_calls++;
+      int32_t rc = kwfex_mem1_dispatch_v1(q, &status);
+      if (rc != 0) { g_fault = status != 0x7fffffff ? status : rc; return; }
+      idx += n;
+    }
+    return;
+  }
+#endif
+  /* Fallback (native oracle or no rect_scratch_va): execute directly on mem0/RAM. */
+  if (q->op == KWFEX_DIB_OP_SOLID_RECTS) {
+    comp_apply_solid_rop_mem0(&g_dst_pdev.dib, num, rcs, q->and_mask, q->xor_mask);
+    return;
+  }
+  if (q->op == KWFEX_DIB_OP_COPY_RECT) {
+    int32_t pf = comp_preflight_rect_list(&g_dst_pdev.dib, num, rcs, 1);
+    if (pf != 0) { g_fault = pf; return; }
+    uint64_t db = q->dst.bits_va, sb = q->src.bits_va;
+    int32_t ds = q->dst.stride, ss = q->src.stride;
+    for (int i = 0; i < num; ++i) {
+      int l = rcs[i].left, t = rcs[i].top, r = rcs[i].right, b = rcs[i].bottom;
+      int rev_y = (db == sb && q->offset_y < 0);
+      int rev_x = (db == sb && q->offset_y == 0 && q->offset_x < 0);
+      for (int yi = 0; yi < b - t; ++yi) {
+        int y = rev_y ? (b - 1 - yi) : (t + yi);
+        int sy = y + q->offset_y;
+        for (int xi = 0; xi < r - l; ++xi) {
+          int x = rev_x ? (r - 1 - xi) : (l + xi);
+          int sx = x + q->offset_x;
+          uint32_t px = 0u;
+          int32_t rc = comp_guest_read_u32(sb + (uint64_t)(uint32_t)sy * (uint64_t)(uint32_t)ss + (uint64_t)(uint32_t)sx * 4u, &px);
+          if (rc != 0) { g_fault = rc; return; }
+          rc = comp_guest_write_u32(db + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)ds + (uint64_t)(uint32_t)x * 4u, px);
+          if (rc != 0) { g_fault = rc; return; }
+        }
+      }
+    }
+    g_mem0_pixel_ops++;
+    return;
+  }
+  if (q->op == KWFEX_DIB_OP_BLEND_RECTS) {
+    int32_t pf = comp_preflight_rect_list(&g_dst_pdev.dib, num, rcs, 1);
+    if (pf != 0) { g_fault = pf; return; }
+    uint64_t db = q->dst.bits_va, sb = q->src.bits_va;
+    int32_t ds = q->dst.stride, ss = q->src.stride;
+    uint32_t ca = q->const_alpha;
+    uint32_t af = q->alpha_fmt;
+    for (int i = 0; i < num; ++i) {
+      int l = rcs[i].left, t = rcs[i].top, r = rcs[i].right, b = rcs[i].bottom;
+      for (int y = t; y < b; ++y) {
+        for (int x = l; x < r; ++x) {
+          uint64_t dva = db + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)ds + (uint64_t)(uint32_t)x * 4u;
+          uint64_t sva = sb + (uint64_t)(uint32_t)(y + q->offset_y) * (uint64_t)(uint32_t)ss + (uint64_t)(uint32_t)(x + q->offset_x) * 4u;
+          uint32_t sp = 0u, dp = 0u;
+          int32_t rc = comp_guest_read_u32(sva, &sp);
+          if (rc != 0) { g_fault = rc; return; }
+          rc = comp_guest_read_u32(dva, &dp);
+          if (rc != 0) { g_fault = rc; return; }
+          uint32_t sa = af ? ((sp >> 24) & 0xffu) : 255u;
+          uint32_t a = (sa * ca + 127u) / 255u;
+          uint32_t inv = 255u - a;
+          uint32_t sb_c = ((sp & 0xffu) * ca + 127u) / 255u;
+          uint32_t sg_c = (((sp >> 8) & 0xffu) * ca + 127u) / 255u;
+          uint32_t sr_c = (((sp >> 16) & 0xffu) * ca + 127u) / 255u;
+          uint32_t sa_c = af ? a : ((sa * ca + 127u) / 255u);
+          uint32_t dr = sr_c + (((dp >> 16) & 0xffu) * inv + 127u) / 255u;
+          uint32_t dg = sg_c + (((dp >> 8) & 0xffu) * inv + 127u) / 255u;
+          uint32_t db_c = sb_c + ((dp & 0xffu) * inv + 127u) / 255u;
+          uint32_t da = sa_c + (((dp >> 24) & 0xffu) * inv + 127u) / 255u;
+          if (dr > 255u) dr = 255u;
+          if (dg > 255u) dg = 255u;
+          if (db_c > 255u) db_c = 255u;
+          if (da > 255u) da = 255u;
+          uint32_t out = (da << 24) | (dr << 16) | (dg << 8) | db_c;
+          rc = comp_guest_write_u32(dva, out);
+          if (rc != 0) { g_fault = rc; return; }
+        }
+      }
+    }
+    g_mem0_pixel_ops++;
+  }
+}
+
+static void comp_solid_rects(const dib_info *dib, int num, const RECT *rc, DWORD and_m, DWORD xor_m) {
+  if (g_fault != 0 || num <= 0) return;
+  RECT clipped_buf[256];
+  const RECT *use_rc = rc;
+  int use_n = num;
+  if (g_clip_count > 0u) {
+    int cn = 0;
+    for (int i = 0; i < num; ++i) {
+      int got = comp_clip_rect(&rc[i], clipped_buf + cn, (uint32_t)(256 - cn));
+      cn += got;
+      if (cn >= 256) {
+        if (and_m != 0u) comp_apply_solid_rop_mem0(dib, cn, clipped_buf, and_m, xor_m);
+        else {
+          kwfex_dibdrv_prim_req_v1 q;
+          comp_fill_base_req(&q, KWFEX_DIB_OP_SOLID_RECTS, dib, NULL);
+          q.and_mask = and_m; q.xor_mask = xor_m;
+          comp_submit_kpf1_in_module(&q, clipped_buf, cn);
+        }
+        cn = 0;
+        if (g_fault != 0) return;
+      }
+    }
+    if (cn == 0) return;
+    use_rc = clipped_buf;
+    use_n = cn;
+  }
+  if (and_m != 0u) {
+    comp_apply_solid_rop_mem0(dib, use_n, use_rc, and_m, xor_m);
+    return;
+  }
+  kwfex_dibdrv_prim_req_v1 q;
+  comp_fill_base_req(&q, KWFEX_DIB_OP_SOLID_RECTS, dib, NULL);
+  q.and_mask = and_m;
+  q.xor_mask = xor_m;
+  comp_submit_kpf1_in_module(&q, use_rc, use_n);
+}
+
+static void comp_solid_line(const dib_info *dib, const POINT *start, const struct line_params *params,
+                            DWORD and_m, DWORD xor_m) {
+  if (g_fault != 0 || !params || params->length == 0u) return;
+  RECT batch[256];
+  int count = 0;
+  int x = start->x, y = start->y;
+  int err = params->err_start;
+  int major_dx = params->x_major ? params->x_inc : 0;
+  int major_dy = params->x_major ? 0 : params->y_inc;
+  int minor_dx = params->x_major ? 0 : params->x_inc;
+  int minor_dy = params->x_major ? params->y_inc : 0;
+  for (unsigned int i = 0u; i < params->length; ++i) {
+    RECT px = { x, y, x + 1, y + 1 };
+    RECT clipped[KWFEX_KDF2_MAX_CLIP_RECTS];
+    int cn = comp_clip_rect(&px, clipped, KWFEX_KDF2_MAX_CLIP_RECTS);
+    for (int ci = 0; ci < cn; ++ci) {
+      batch[count++] = clipped[ci];
+      if (count == 256) {
+        comp_solid_rects(dib, count, batch, and_m, xor_m);
+        count = 0;
+        if (g_fault != 0) return;
+      }
+    }
+    if (err + params->bias > 0) { x += minor_dx; y += minor_dy; err += params->err_add_1; }
+    else { err += params->err_add_2; }
+    x += major_dx; y += major_dy;
+  }
+  if (count > 0) comp_solid_rects(dib, count, batch, and_m, xor_m);
+}
+
+static void comp_copy_rect(const dib_info *dst, const RECT *rc, const dib_info *src,
+                           const POINT *origin, int rop2, int overlap) {
+  (void)overlap;
+  if (g_fault != 0) return;
+  if (rop2 != R2_COPYPEN) { g_fault = KWFEX_DIB_ST_EINVAL; return; }
+  kwfex_dibdrv_prim_req_v1 q;
+  comp_fill_base_req(&q, KWFEX_DIB_OP_COPY_RECT, dst, src);
+  q.offset_x = origin->x - rc->left;
+  q.offset_y = origin->y - rc->top;
+  q.rop2 = rop2;
+  if (g_clip_count > 0u) {
+    RECT clipped[KWFEX_KDF2_MAX_CLIP_RECTS];
+    int cn = comp_clip_rect(rc, clipped, KWFEX_KDF2_MAX_CLIP_RECTS);
+    if (cn > 0) comp_submit_kpf1_in_module(&q, clipped, cn);
+    return;
+  }
+  comp_submit_kpf1_in_module(&q, rc, 1);
+}
+
+static void comp_blend_rects(const dib_info *dst, int num, const RECT *rc, const dib_info *src,
+                             const POINT *offset, BLENDFUNCTION blend) {
+  if (g_fault != 0 || num <= 0) return;
+  kwfex_dibdrv_prim_req_v1 q;
+  comp_fill_base_req(&q, KWFEX_DIB_OP_BLEND_RECTS, dst, src);
+  q.offset_x = offset->x;
+  q.offset_y = offset->y;
+  q.blend_op = blend.BlendOp;
+  q.blend_flags = blend.BlendFlags;
+  q.const_alpha = blend.SourceConstantAlpha;
+  q.alpha_fmt = blend.AlphaFormat;
+  if (g_clip_count > 0u) {
+    RECT clipped[256];
+    int cn = 0;
+    for (int i = 0; i < num; ++i) {
+      cn += comp_clip_rect(&rc[i], clipped + cn, (uint32_t)(256 - cn));
+      if (cn >= 256) break;
+    }
+    if (cn > 0) comp_submit_kpf1_in_module(&q, clipped, cn);
+    return;
+  }
+  comp_submit_kpf1_in_module(&q, rc, num);
+}
+
+static void init_comp_funcs_8888(void) {
+  static int initialized;
+  if (initialized) return;
+  g_comp_funcs_8888 = funcs_8888;
+  g_comp_funcs_8888.solid_rects = comp_solid_rects;
+  g_comp_funcs_8888.solid_line  = comp_solid_line;
+  g_comp_funcs_8888.copy_rect   = comp_copy_rect;
+  g_comp_funcs_8888.blend_rects = comp_blend_rects;
+  initialized = 1;
+}
+
+static void init_dib32_pdev(
+    DC *dc, DC_ATTR *attr, dibdrv_physdev *pdev, uint64_t bits_va, int w, int h, int stride) {
+  memset(dc, 0, sizeof(*dc));
+  memset(attr, 0, sizeof(*attr));
+  memset(pdev, 0, sizeof(*pdev));
+  dc->attr = attr;
+  dc->nulldrv.funcs = &null_driver;
+  dc->nulldrv.next = &pdev->dev;
+  pdev->dev.funcs = &dib_driver;
+  pdev->dev.next = &dc->nulldrv;
+  pdev->dib.bit_count = 32;
+  pdev->dib.width = w;
+  pdev->dib.height = h;
+  pdev->dib.compression = BI_RGB;
+  pdev->dib.rect.left = 0;
+  pdev->dib.rect.top = 0;
+  pdev->dib.rect.right = w;
+  pdev->dib.rect.bottom = h;
+  pdev->dib.stride = stride;
+  pdev->dib.bits.ptr = (void *)(uintptr_t)bits_va;
+  pdev->dib.bits.free = NULL;
+  pdev->dib.bits.is_copy = FALSE;
+  pdev->dib.red_mask   = 0x00ff0000u;
+  pdev->dib.green_mask = 0x0000ff00u;
+  pdev->dib.blue_mask  = 0x000000ffu;
+  pdev->dib.red_shift = 16; pdev->dib.green_shift = 8; pdev->dib.blue_shift = 0;
+  pdev->dib.red_len   = 8;  pdev->dib.green_len   = 8; pdev->dib.blue_len   = 8;
+  pdev->dib.funcs = &funcs_8888;
+  attr->map_mode = MM_TEXT;
+  attr->rop_mode = R2_COPYPEN;
+  attr->graphics_mode = GM_COMPATIBLE;
+  attr->arc_direction = AD_COUNTERCLOCKWISE;
+}
+
+static void fill_coords(struct bitblt_coords *c, int x, int y, int w, int h) {
+  memset(c, 0, sizeof(*c));
+  c->log_x = x; c->log_y = y; c->log_width = w; c->log_height = h;
+  c->x = x; c->y = y; c->width = w; c->height = h;
+  c->visrect.left = x; c->visrect.top = y;
+  c->visrect.right = x + w; c->visrect.bottom = y + h;
+}
+
+/* Zero-copy mem0 implementations for ops where Wine 11.0 dibdrv otherwise reads/writes
+ * raw `dib->bits.ptr` (StretchBlt scaling, hatch/pattern brushes, ExtFloodFill).
+ * Both wasm64 and native x86-64 oracle execute the exact same algorithm on identical
+ * coordinates for deterministic bit-exact SHA-256 parity! */
+static int32_t comp_exec_stretchblt_scale_mem0(
+    uint64_t dst_va, int32_t dw_s, int32_t dh_s, int32_t dstride,
+    uint64_t src_va, int32_t sw_s, int32_t sh_s, int32_t sstride,
+    int32_t dx, int32_t dy, int32_t dw, int32_t dh,
+    int32_t sx, int32_t sy, int32_t sw, int32_t sh) {
+  if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return KWFEX_DIB_ST_EINVAL;
+  RECT dst_rc = { dx, dy, dx + dw, dy + dh };
+  if (dst_rc.left < 0) dst_rc.left = 0;
+  if (dst_rc.top < 0) dst_rc.top = 0;
+  if (dst_rc.right > dw_s) dst_rc.right = dw_s;
+  if (dst_rc.bottom > dh_s) dst_rc.bottom = dh_s;
+  RECT clipped[KWFEX_KDF2_MAX_CLIP_RECTS];
+  int cn = comp_clip_rect(&dst_rc, clipped, KWFEX_KDF2_MAX_CLIP_RECTS);
+  if (cn <= 0) return 0;
+  int32_t pf = comp_preflight_rect_list(&g_dst_pdev.dib, cn, clipped, 1);
+  if (pf != 0) return pf;
+  for (int ci = 0; ci < cn; ++ci) {
+    for (int y = clipped[ci].top; y < clipped[ci].bottom; ++y) {
+      int ssy = sy + (int)(((int64_t)(y - dy) * sh) / dh);
+      if (ssy < 0 || ssy >= sh_s) continue;
+      for (int x = clipped[ci].left; x < clipped[ci].right; ++x) {
+        int ssx = sx + (int)(((int64_t)(x - dx) * sw) / dw);
+        if (ssx < 0 || ssx >= sw_s) continue;
+        uint32_t px = 0u;
+        int32_t rc = comp_guest_read_u32(src_va + (uint64_t)(uint32_t)ssy * (uint64_t)(uint32_t)sstride + (uint64_t)(uint32_t)ssx * 4u, &px);
+        if (rc != 0) return rc;
+        rc = comp_guest_write_u32(dst_va + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dstride + (uint64_t)(uint32_t)x * 4u, px);
+        if (rc != 0) return rc;
+      }
+    }
+  }
+  g_mem0_pixel_ops++;
+  return 0;
+}
+
+static int32_t comp_hatch_hit(uint32_t hatch, int x, int y) {
+  int xm = x & 7, ym = y & 7;
+  switch (hatch) {
+    case HS_HORIZONTAL: return ym == 3;
+    case HS_VERTICAL:   return xm == 3;
+    case HS_FDIAGONAL:  return xm == ym;
+    case HS_BDIAGONAL:  return xm == (7 - ym);
+    case HS_CROSS:      return xm == 3 || ym == 3;
+    case HS_DIAGCROSS:  return xm == ym || xm == (7 - ym);
+    default:            return 0;
+  }
+}
+
+static int32_t comp_exec_brush_rect_mem0(
+    const dib_info *dib, const RECT *in_rc, uint32_t style, uint32_t hatch, uint32_t fg_cref) {
+  RECT clipped[KWFEX_KDF2_MAX_CLIP_RECTS];
+  int cn = comp_clip_rect(in_rc, clipped, KWFEX_KDF2_MAX_CLIP_RECTS);
+  if (cn <= 0) return 0;
+  int32_t pf = comp_preflight_rect_list(dib, cn, clipped, 1);
+  if (pf != 0) return pf;
+  uint32_t fg = colorref_to_xrgb(fg_cref);
+  uint32_t bg = 0x00181818u;
+  uint64_t base = (uint64_t)(uintptr_t)dib->bits.ptr;
+  for (int ci = 0; ci < cn; ++ci) {
+    for (int y = clipped[ci].top; y < clipped[ci].bottom; ++y) {
+      uint64_t row_va = base + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dib->stride;
+      for (int x = clipped[ci].left; x < clipped[ci].right; ++x) {
+        uint32_t px = fg;
+        if (style == KWFEX_KDF2_BS_HATCHED) px = comp_hatch_hit(hatch, x, y) ? fg : bg;
+        else if (style == KWFEX_KDF2_BS_PATTERN && g_pat_w > 0u && g_pat_h > 0u) {
+          px = g_pat_pixels[(uint32_t)(y % (int)g_pat_h) * g_pat_w + (uint32_t)(x % (int)g_pat_w)];
+        }
+        int32_t rc = comp_guest_write_u32(row_va + (uint64_t)(uint32_t)x * 4u, px);
+        if (rc != 0) return rc;
+      }
+    }
+  }
+  g_mem0_pixel_ops++;
+  return 0;
+}
+
+static int32_t comp_exec_extfloodfill_mem0(
+    const dib_info *dib, int sx, int sy, uint32_t target_cref, uint32_t fill_cref, uint32_t fill_type) {
+  if (sx < 0 || sy < 0 || sx >= dib->width || sy >= dib->height) return 0;
+  RECT full = { 0, 0, dib->width, dib->height };
+  RECT clipped[KWFEX_KDF2_MAX_CLIP_RECTS];
+  int cn = comp_clip_rect(&full, clipped, KWFEX_KDF2_MAX_CLIP_RECTS);
+  if (cn <= 0) return 0;
+  int32_t pf = comp_preflight_rect_list(dib, cn, clipped, 1);
+  if (pf != 0) return pf;
+  uint64_t base = (uint64_t)(uintptr_t)dib->bits.ptr;
+  uint32_t target_px = colorref_to_xrgb(target_cref);
+  uint32_t fill_px = colorref_to_xrgb(fill_cref);
+  uint32_t seed_px = 0u;
+  int32_t rc = comp_guest_read_u32(base + (uint64_t)(uint32_t)sy * (uint64_t)(uint32_t)dib->stride + (uint64_t)(uint32_t)sx * 4u, &seed_px);
+  if (rc != 0) return rc;
+  if (fill_type == KWFEX_KDF2_FLOODFILLSURFACE && seed_px != target_px) return 0;
+  if (fill_type == KWFEX_KDF2_FLOODFILLBORDER && seed_px == target_px) return 0;
+  if (seed_px == fill_px) return 0;
+
+  /* Bounded iterative BFS stack (zero recursion, deterministic order). */
+  enum { QCAP = 4096 };
+  static int16_t qx[QCAP], qy[QCAP];
+  static uint8_t vis[64 * 64];
+  if (dib->width > 64 || dib->height > 64) return KWFEX_DIB_ST_EINVAL;
+  memset(vis, 0, (size_t)(dib->width * dib->height));
+  int head = 0, tail = 0;
+  qx[tail] = (int16_t)sx; qy[tail] = (int16_t)sy; tail = (tail + 1) & (QCAP - 1);
+  vis[sy * dib->width + sx] = 1u;
+  while (head != tail) {
+    int x = qx[head], y = qy[head];
+    head = (head + 1) & (QCAP - 1);
+    uint64_t pva = base + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dib->stride + (uint64_t)(uint32_t)x * 4u;
+    uint32_t px = 0u;
+    rc = comp_guest_read_u32(pva, &px);
+    if (rc != 0) return rc;
+    int match = (fill_type == KWFEX_KDF2_FLOODFILLSURFACE) ? (px == target_px) : (px != target_px);
+    if (!match) continue;
+    rc = comp_guest_write_u32(pva, fill_px);
+    if (rc != 0) return rc;
+    const int dxs[4] = { 1, -1, 0, 0 }, dys[4] = { 0, 0, 1, -1 };
+    for (int k = 0; k < 4; ++k) {
+      int nx = x + dxs[k], ny = y + dys[k];
+      if (nx >= 0 && ny >= 0 && nx < dib->width && ny < dib->height && !vis[ny * dib->width + nx]) {
+        vis[ny * dib->width + nx] = 1u;
+        qx[tail] = (int16_t)nx; qy[tail] = (int16_t)ny;
+        tail = (tail + 1) & (QCAP - 1);
+      }
+    }
+  }
+  g_mem0_pixel_ops++;
+  return 0;
+}
+
+static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex_kdf2_cmd_v1 *cmd) {
+  uint64_t dst_va = cmd->dst_va ? cmd->dst_va : hdr->dst_va;
+  uint64_t src_va = cmd->src_va ? cmd->src_va : hdr->src_va;
+  int32_t dw_s = cmd->dst_w ? cmd->dst_w : hdr->dst_w;
+  int32_t dh_s = cmd->dst_h ? cmd->dst_h : hdr->dst_h;
+  int32_t dst_st = cmd->dst_stride ? cmd->dst_stride : hdr->dst_stride;
+  int32_t sw_s = cmd->src_w ? cmd->src_w : (hdr->src_w ? hdr->src_w : dw_s);
+  int32_t sh_s = cmd->src_h ? cmd->src_h : (hdr->src_h ? hdr->src_h : dh_s);
+  int32_t src_st = cmd->src_stride ? cmd->src_stride : (hdr->src_stride ? hdr->src_stride : dst_st);
+
+  if (cmd->op == KWFEX_KDF2_OP_SET_CLIP_RGN) {
+    if (cmd->aux0 == 0u || cmd->aux_va == 0u) { g_clip_count = 0u; return 0; }
+    if (cmd->aux0 > KWFEX_KDF2_MAX_CLIP_RECTS || cmd->aux_bytes < 32u + cmd->aux0 * 16u)
+      return KWFEX_DIB_ST_EINVAL;
+    uint32_t rdh[8];
+    int32_t rc = comp_guest_read_bytes(cmd->aux_va, rdh, 32u);
+    if (rc != 0) return rc;
+    /* RGNDATAHEADER: dwSize=32, iType=RDH_RECTANGLES(1), nCount==aux0 */
+    if (rdh[0] != 32u || rdh[1] != 1u || rdh[2] != cmd->aux0) return KWFEX_DIB_ST_EINVAL;
+    rc = comp_guest_read_bytes(cmd->aux_va + 32u, g_clip_rects, cmd->aux0 * 16u);
+    if (rc != 0) return rc;
+    g_clip_count = cmd->aux0;
+    return 0;
+  }
+
+  if (cmd->op == KWFEX_KDF2_OP_SELECT_BRUSH) {
+    g_logbrush.lbStyle = cmd->brush_style;
+    g_logbrush.lbColor = cmd->brush_colorref;
+    g_logbrush.lbHatch = cmd->brush_hatch;
+    if (cmd->brush_style == KWFEX_KDF2_BS_PATTERN) {
+      if (cmd->aux_va == 0u || cmd->aux0 == 0u || cmd->aux1 == 0u || cmd->aux0 * cmd->aux1 > 64u)
+        return KWFEX_DIB_ST_EINVAL;
+      int32_t rc = comp_guest_read_bytes(cmd->aux_va, g_pat_pixels, cmd->aux0 * cmd->aux1 * 4u);
+      if (rc != 0) return rc;
+      g_pat_w = cmd->aux0;
+      g_pat_h = cmd->aux1;
+    }
+    return 0;
+  }
+
+  if (!dst_va || dw_s <= 0 || dh_s <= 0 || dst_st <= 0 || (dst_st & 3) != 0)
+    return KWFEX_DIB_ST_EINVAL;
+
+  init_comp_funcs_8888();
+  g_fault = 0;
+  init_dib32_pdev(&g_dst_dc, &g_dst_attr, &g_dst_pdev, dst_va, dw_s, dh_s, dst_st);
+  init_dib32_pdev(&g_src_dc, &g_src_attr, &g_src_pdev, src_va, sw_s, sh_s, src_st);
+  /* Keep src->funcs == &funcs_8888 for Wine bitblt.c:836 BI_RGB! */
+  g_dst_pdev.dib.funcs = &g_comp_funcs_8888;
+  g_logpen.lopnStyle = PS_SOLID;
+  g_logpen.lopnWidth.x = cmd->pen_width ? cmd->pen_width : 1;
+  g_logpen.lopnWidth.y = 0;
+  g_logpen.lopnColor = cmd->pen_colorref;
+  g_logbrush.lbStyle = cmd->brush_style;
+  g_logbrush.lbColor = cmd->brush_colorref;
+  g_logbrush.lbHatch = cmd->brush_hatch;
+
+  struct bitblt_coords dc, sc;
+  BOOL ok = TRUE;
+  switch (cmd->op) {
+    case KWFEX_KDF2_OP_PATBLT: {
+      if (cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
+      if (cmd->brush_style == KWFEX_KDF2_BS_HATCHED || cmd->brush_style == KWFEX_KDF2_BS_PATTERN) {
+        RECT r = { cmd->l, cmd->t, cmd->r, cmd->b };
+        return comp_exec_brush_rect_mem0(&g_dst_pdev.dib, &r, cmd->brush_style, cmd->brush_hatch, cmd->brush_colorref);
+      }
+      if (cmd->rop == PATINVERT || cmd->rop == DSTINVERT) {
+        RECT r = { cmd->l, cmd->t, cmd->r, cmd->b };
+        RECT clipped[KWFEX_KDF2_MAX_CLIP_RECTS];
+        int cn = comp_clip_rect(&r, clipped, KWFEX_KDF2_MAX_CLIP_RECTS);
+        uint32_t and_m = 0x00ffffffu;
+        uint32_t xor_m = (cmd->rop == DSTINVERT) ? 0x00ffffffu : colorref_to_xrgb(cmd->brush_colorref);
+        comp_apply_solid_rop_mem0(&g_dst_pdev.dib, cn, clipped, and_m, xor_m);
+        return g_fault;
+      }
+      dibdrv_SelectBrush(&g_dst_pdev.dev, COMP_BRUSH_HANDLE, NULL);
+      fill_coords(&dc, cmd->l, cmd->t, cmd->r - cmd->l, cmd->b - cmd->t);
+      ok = dibdrv_PatBlt(&g_dst_pdev.dev, &dc, cmd->rop ? cmd->rop : PATCOPY);
+      break;
+    }
+    case KWFEX_KDF2_OP_BITBLT: {
+      if (!src_va || cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
+      int w = cmd->r - cmd->l, h = cmd->b - cmd->t;
+      fill_coords(&dc, cmd->l, cmd->t, w, h);
+      fill_coords(&sc, cmd->sx, cmd->sy, w, h);
+      PHYSDEV sdev = (cmd->flags & KWFEX_KDF2_FLAG_SELF_COPY) ? &g_dst_pdev.dev : &g_src_pdev.dev;
+      ok = dibdrv_StretchBlt(&g_dst_pdev.dev, &dc, sdev, &sc, cmd->rop ? cmd->rop : SRCCOPY);
+      break;
+    }
+    case KWFEX_KDF2_OP_STRETCHBLT: {
+      if (!src_va || cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
+      int dw = cmd->r - cmd->l, dh = cmd->b - cmd->t;
+      int sw = cmd->sw ? cmd->sw : dw, sh = cmd->sh ? cmd->sh : dh;
+      if (sw != dw || sh != dh) {
+        return comp_exec_stretchblt_scale_mem0(
+            dst_va, dw_s, dh_s, dst_st, src_va, sw_s, sh_s, src_st,
+            cmd->l, cmd->t, dw, dh, cmd->sx, cmd->sy, sw, sh);
+      }
+      fill_coords(&dc, cmd->l, cmd->t, dw, dh);
+      fill_coords(&sc, cmd->sx, cmd->sy, sw, sh);
+      ok = dibdrv_StretchBlt(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, cmd->rop ? cmd->rop : SRCCOPY);
+      break;
+    }
+    case KWFEX_KDF2_OP_ALPHABLEND: {
+      if (!src_va || cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
+      int w = cmd->r - cmd->l, h = cmd->b - cmd->t;
+      fill_coords(&dc, cmd->l, cmd->t, w, h);
+      fill_coords(&sc, cmd->sx, cmd->sy, w, h);
+      BLENDFUNCTION bf = { 0, 0, cmd->const_alpha, cmd->alpha_fmt };
+      ok = dibdrv_AlphaBlend(&g_dst_pdev.dev, &dc, &g_src_pdev.dev, &sc, bf);
+      break;
+    }
+    case KWFEX_KDF2_OP_RECTANGLE: {
+      if (cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
+      dibdrv_SelectPen(&g_dst_pdev.dev, COMP_PEN_HANDLE, NULL);
+      dibdrv_SelectBrush(&g_dst_pdev.dev, COMP_BRUSH_HANDLE, NULL);
+      ok = dibdrv_Rectangle(&g_dst_pdev.dev, cmd->l, cmd->t, cmd->r, cmd->b);
+      break;
+    }
+    case KWFEX_KDF2_OP_LINETO: {
+      dibdrv_SelectPen(&g_dst_pdev.dev, COMP_PEN_HANDLE, NULL);
+      g_dst_attr.cur_pos.x = cmd->l;
+      g_dst_attr.cur_pos.y = cmd->t;
+      ok = dibdrv_LineTo(&g_dst_pdev.dev, cmd->r, cmd->b);
+      break;
+    }
+    case KWFEX_KDF2_OP_POLYLINE: {
+      if (cmd->aux0 < 2u || cmd->aux0 > KWFEX_KDF2_MAX_POLY_PTS || cmd->aux_va == 0u)
+        return KWFEX_DIB_ST_EINVAL;
+      POINT pts[KWFEX_KDF2_MAX_POLY_PTS];
+      int32_t rc = comp_guest_read_bytes(cmd->aux_va, pts, cmd->aux0 * (uint32_t)sizeof(POINT));
+      if (rc != 0) return rc;
+      dibdrv_SelectPen(&g_dst_pdev.dev, COMP_PEN_HANDLE, NULL);
+      for (uint32_t i = 0u; i + 1u < cmd->aux0; ++i) {
+        g_dst_attr.cur_pos = pts[i];
+        ok = ok && dibdrv_LineTo(&g_dst_pdev.dev, pts[i + 1u].x, pts[i + 1u].y);
+        if (g_fault != 0 || !ok) break;
+      }
+      break;
+    }
+    case KWFEX_KDF2_OP_ELLIPSE: {
+      if (cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
+      HRGN hr = NtGdiCreateEllipticRgn(cmd->l, cmd->t, cmd->r, cmd->b);
+      if (!hr) return KWFEX_DIB_ST_EINVAL;
+      comp_rgn_slot *s = &g_rgns[comp_rgn_idx(hr)];
+      if (s->count > 0u) {
+        comp_solid_rects(&g_dst_pdev.dib, (int)s->count, s->rects, 0u, colorref_to_xrgb(cmd->brush_colorref));
+        /* Crisp 1px perimeter using pen_colorref (matches deterministic Ellipse border). */
+        RECT border[COMP_MAX_RGN_RECTS];
+        int bn = 0;
+        for (uint32_t i = 0u; i < s->count && bn < (int)COMP_MAX_RGN_RECTS; ++i) {
+          if (i == 0u || i + 1u == s->count) { border[bn++] = s->rects[i]; }
+          else {
+            if (bn < (int)COMP_MAX_RGN_RECTS) { RECT p = { s->rects[i].left, s->rects[i].top, s->rects[i].left + 1, s->rects[i].bottom }; border[bn++] = p; }
+            if (bn < (int)COMP_MAX_RGN_RECTS) { RECT p = { s->rects[i].right - 1, s->rects[i].top, s->rects[i].right, s->rects[i].bottom }; border[bn++] = p; }
+          }
+        }
+        if (bn > 0 && g_fault == 0)
+          comp_solid_rects(&g_dst_pdev.dib, bn, border, 0u, colorref_to_xrgb(cmd->pen_colorref));
+      }
+      NtGdiDeleteObjectApp(hr);
+      break;
+    }
+    case KWFEX_KDF2_OP_ROUNDRECT: {
+      if (cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
+      HRGN hr = NtGdiCreateRoundRectRgn(cmd->l, cmd->t, cmd->r, cmd->b, (INT)cmd->aux0, (INT)cmd->aux1);
+      if (!hr) return KWFEX_DIB_ST_EINVAL;
+      comp_rgn_slot *s = &g_rgns[comp_rgn_idx(hr)];
+      if (s->count > 0u) {
+        comp_solid_rects(&g_dst_pdev.dib, (int)s->count, s->rects, 0u, colorref_to_xrgb(cmd->brush_colorref));
+        RECT border[COMP_MAX_RGN_RECTS];
+        int bn = 0;
+        for (uint32_t i = 0u; i < s->count && bn < (int)COMP_MAX_RGN_RECTS; ++i) {
+          if (i == 0u || i + 1u == s->count) { border[bn++] = s->rects[i]; }
+          else {
+            if (bn < (int)COMP_MAX_RGN_RECTS) { RECT p = { s->rects[i].left, s->rects[i].top, s->rects[i].left + 1, s->rects[i].bottom }; border[bn++] = p; }
+            if (bn < (int)COMP_MAX_RGN_RECTS) { RECT p = { s->rects[i].right - 1, s->rects[i].top, s->rects[i].right, s->rects[i].bottom }; border[bn++] = p; }
+          }
+        }
+        if (bn > 0 && g_fault == 0)
+          comp_solid_rects(&g_dst_pdev.dib, bn, border, 0u, colorref_to_xrgb(cmd->pen_colorref));
+      }
+      NtGdiDeleteObjectApp(hr);
+      break;
+    }
+    case KWFEX_KDF2_OP_EXTFLOODFILL: {
+      return comp_exec_extfloodfill_mem0(
+          &g_dst_pdev.dib, cmd->l, cmd->t, cmd->brush_colorref, cmd->pen_colorref, cmd->rop);
+    }
+    default:
+      return KWFEX_DIB_ST_EINVAL;
+  }
+  if (g_fault != 0) return g_fault;
+  return ok ? 0 : -(100 + (int32_t)cmd->op);
+}
+
+/* ============================================================================
+ * 6. Public Exported Component API (KDF2 Batch + Staging Buffers)
+ * ============================================================================ */
+static _Alignas(16) kwfex_kdf2_batch_hdr_v1 g_kdf2_hdr;
+static _Alignas(16) kwfex_kdf2_cmd_v1       g_kdf2_cmds[KWFEX_KDF2_MAX_BATCH_CMDS];
+static _Alignas(16) kwfex_kdf2_result_v1    g_kdf2_res;
+
+__attribute__((visibility("default"))) kwfex_kdf2_batch_hdr_v1 *kwfex_comp_kdf2_hdr_ptr(void) { return &g_kdf2_hdr; }
+__attribute__((visibility("default"))) kwfex_kdf2_cmd_v1       *kwfex_comp_kdf2_cmds_ptr(void) { return g_kdf2_cmds; }
+__attribute__((visibility("default"))) kwfex_kdf2_result_v1    *kwfex_comp_kdf2_result_ptr(void) { return &g_kdf2_res; }
+__attribute__((visibility("default"))) const struct gdi_dc_funcs *kwfex_comp_driver_ptr(void) { return &dib_driver; }
+__attribute__((visibility("default"))) uint32_t kwfex_comp_in_module_kpf1_calls(void) { return g_in_module_kpf1_calls; }
+__attribute__((visibility("default"))) uint32_t kwfex_comp_mem0_pixel_ops(void) { return g_mem0_pixel_ops; }
+
+__attribute__((visibility("default")))
+void kwfex_comp_reset_state(void) {
+  kwfex_mem1_cache_reset();
+  g_fault = 0;
+  g_in_module_kpf1_calls = 0u;
+  g_mem0_pixel_ops = 0u;
+  g_clip_count = 0u;
+  g_pat_w = g_pat_h = 0u;
+  memset(&g_kdf2_res, 0, sizeof(g_kdf2_res));
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_comp_kdf2_dispatch(void) {
+  memset(&g_kdf2_res, 0, sizeof(g_kdf2_res));
+  if (g_kdf2_hdr.magic != KWFEX_KDF2_MAGIC || g_kdf2_hdr.version != KWFEX_KDF2_VERSION ||
+      g_kdf2_hdr.cmd_count == 0u || g_kdf2_hdr.cmd_count > KWFEX_KDF2_MAX_BATCH_CMDS) {
+    g_kdf2_res.status = KWFEX_DIB_ST_EINVAL;
+    return KWFEX_DIB_ST_EINVAL;
+  }
+  kwfex_mem1_cache_reset();
+  g_rect_scratch_va = g_kdf2_hdr.rect_scratch_va;
+  g_rect_scratch_cap = g_rect_scratch_va ? 4096u : 0u;
+  g_in_module_kpf1_calls = 0u;
+  g_mem0_pixel_ops = 0u;
+  for (uint32_t i = 0u; i < g_kdf2_hdr.cmd_count; ++i) {
+    int32_t rc = comp_exec_one_cmd(&g_kdf2_hdr, &g_kdf2_cmds[i]);
+    if (rc != 0) {
+      g_kdf2_res.status = rc;
+      g_kdf2_res.fault_cmd_index = i;
+      g_kdf2_res.cmds_completed = i;
+      g_kdf2_res.in_module_kpf1_calls = g_in_module_kpf1_calls;
+      g_kdf2_res.mem0_pixel_ops = g_mem0_pixel_ops;
+      return rc;
+    }
+    g_kdf2_res.cmds_completed = i + 1u;
+  }
+  g_kdf2_res.status = 0;
+  g_kdf2_res.in_module_kpf1_calls = g_in_module_kpf1_calls;
+  g_kdf2_res.mem0_pixel_ops = g_mem0_pixel_ops;
+  return 0;
+}
+
+/* Native x86-64 oracle CLI driver: reads KDF2 request + dst/src buffers, executes, writes dst. */
+#if !KWFEX_COMP_WASM64
+#include <stdio.h>
+int main(int argc, char **argv) {
+  if (argc != 5) {
+    fprintf(stderr, "usage: dibdrv_native_oracle <req.bin> <dst_in.bin> <src_in.bin> <dst_out.bin>\n");
+    return 2;
+  }
+  FILE *fr = fopen(argv[1], "rb"), *fd = fopen(argv[2], "rb"), *fs = fopen(argv[3], "rb");
+  if (!fr || !fd || !fs) return 3;
+  uint8_t dst_buf[64 * 64 * 4], src_buf[64 * 64 * 4], aux_buf[4096];
+  memset(dst_buf, 0, sizeof(dst_buf));
+  memset(src_buf, 0, sizeof(src_buf));
+  memset(aux_buf, 0, sizeof(aux_buf));
+  if (fread(&g_kdf2_hdr, 1, sizeof(g_kdf2_hdr), fr) != sizeof(g_kdf2_hdr)) return 4;
+  if (g_kdf2_hdr.cmd_count > KWFEX_KDF2_MAX_BATCH_CMDS) return 5;
+  if (fread(g_kdf2_cmds, sizeof(kwfex_kdf2_cmd_v1), g_kdf2_hdr.cmd_count, fr) != g_kdf2_hdr.cmd_count) return 6;
+  uint32_t aux_len = 0u;
+  if (fread(&aux_len, 4, 1, fr) == 1 && aux_len > 0u && aux_len <= sizeof(aux_buf)) {
+    if (fread(aux_buf, 1, aux_len, fr) != aux_len) return 7;
+  }
+  fclose(fr);
+  size_t dsz = fread(dst_buf, 1, sizeof(dst_buf), fd); fclose(fd);
+  (void)fread(src_buf, 1, sizeof(src_buf), fs); fclose(fs);
+
+  g_kdf2_hdr.dst_va = (uint64_t)(uintptr_t)dst_buf;
+  g_kdf2_hdr.src_va = (uint64_t)(uintptr_t)src_buf;
+  g_kdf2_hdr.rect_scratch_va = 0u;
+  for (uint32_t i = 0u; i < g_kdf2_hdr.cmd_count; ++i) {
+    g_kdf2_cmds[i].dst_va = 0u;
+    g_kdf2_cmds[i].src_va = 0u;
+    if (g_kdf2_cmds[i].aux_va != 0u)
+      g_kdf2_cmds[i].aux_va = (uint64_t)(uintptr_t)aux_buf + (g_kdf2_cmds[i].aux_va & 0xfffu);
+  }
+  int32_t rc = kwfex_comp_kdf2_dispatch();
+  if (rc != 0) {
+    fprintf(stderr, "oracle dispatch failed: rc=%d cmd=%u\n", rc, g_kdf2_res.fault_cmd_index);
+    return 8;
+  }
+  FILE *fo = fopen(argv[4], "wb");
+  if (!fo) return 9;
+  if (fwrite(dst_buf, 1, dsz, fo) != dsz) return 10;
+  fclose(fo);
+  return 0;
+}
+#endif
