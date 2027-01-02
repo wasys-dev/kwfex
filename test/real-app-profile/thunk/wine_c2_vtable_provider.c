@@ -192,6 +192,7 @@ struct kwfex_ab_queue_state {
 };
 
 static __thread struct kwfex_ab_queue_state g_ab = { 0 };
+static __thread struct kbt1_cmd_v1 g_ab_staged[KWFEX_AUTOBATCH_CAP];
 
 static uint64_t g_ab_queued_cmds = 0;
 static uint64_t g_ab_flushed_batches = 0;
@@ -332,7 +333,7 @@ int kwfex_wine_autobatch_enqueue_v1(const void *req_ptr, int32_t *status_out) {
     }
 
     const struct kwfex_ab_rect_i32 *rects = (const struct kwfex_ab_rect_i32 *)(uintptr_t)req->rects_va;
-    struct kbt1_cmd_v1 staged[KWFEX_AUTOBATCH_CAP];
+    struct kbt1_cmd_v1 *staged = g_ab_staged;
     uint32_t staged_n = 0u;
     int is_self_scroll = 0;
     uint64_t src_va = 0ULL;

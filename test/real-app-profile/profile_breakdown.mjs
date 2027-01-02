@@ -413,7 +413,7 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
   console.log(`\n=== ${wKey} (${baselineArm}${candidateArm ? ` vs ${candidateArm}` : ""}${coarseArm ? ` vs ${coarseArm}` : ""}) ===`);
   console.log(
     `baseline: startup_init_ms=${bBuckets.startup_init_ms} steady_workload_ms=${bBuckets.steady_workload_ms}${fmtTrials(bEntry.trial_summary)} ` +
-    `sha=${bEntry.guest_result.final_fb_sha256.slice(0, 12)}` +
+    `sha=${bEntry.guest_result.final_fb_sha256}` +
     (isGame2d ? ` p50=${bEntry.guest_result.p50_frame_ms}ms p95=${bEntry.guest_result.p95_frame_ms}ms fps=${bEntry.guest_result.fps}` : ""),
   );
   if (candSummary) {

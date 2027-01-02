@@ -93,6 +93,7 @@ const stats = {
   dtlbSlowFallbacks: 0,
   inlineDtlbBoundCalls: 0,
   hostPageSliceCalls: 0,
+  codeFlagBlocked: 0,
   codeFlagDirectWriteViolations: 0,
   pixelStagingBytes: 0,
   metadataCopyBytes: 0,
@@ -155,14 +156,20 @@ function ensureInst(memory) {
     kwfex_guestva_raw: {
       page_slice_read_span: (va, maxBytes, outOffPtr) => {
         stats.hostPageSliceCalls++;
-        const { kernel, cpu, ctx } = active;
+        const { kernel, memory, cpu, ctx } = active;
         const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
         if (nMax === 0) return 0;
         if (ctx) {
+          ensureGuestViews(memory.buffer);
+          ctx.dv = cachedGuestDv;
+          ctx.bufLen = cachedGuestBuf.byteLength;
           let res = resolveDirectSlice(ctx, va, nMax, false);
           if (!res.hit) {
             kernel.kwfex_gva_load_u8_v1(cpu, u64(va));
             if ((kernel.kwfex_gva_last_status_v1() >>> 0) === 0) {
+              ensureGuestViews(memory.buffer);
+              ctx.dv = cachedGuestDv;
+              ctx.bufLen = cachedGuestBuf.byteLength;
               res = resolveDirectSlice(ctx, va, nMax, false);
             }
           }
@@ -178,22 +185,29 @@ function ensureInst(memory) {
       },
       page_slice_write_span: (va, maxBytes, outOffPtr) => {
         stats.hostPageSliceCalls++;
-        const { kernel, cpu, ctx } = active;
+        const { kernel, memory, cpu, ctx } = active;
         const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
         if (nMax === 0) return 0;
         const dstVa = u64(va);
         if (ctx) {
+          ensureGuestViews(memory.buffer);
+          ctx.dv = cachedGuestDv;
+          ctx.bufLen = cachedGuestBuf.byteLength;
           let res = resolveDirectSlice(ctx, dstVa, nMax, true);
-          if (res.faultCode === -6) { stats.dtlbSlowFallbacks++; return -6; }
+          if (res.faultCode === -6) { stats.codeFlagBlocked++; stats.dtlbSlowFallbacks++; return -6; }
           if (!res.hit) {
             const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, Math.min(nMax, PAGE_BYTES)) >>> 0;
             if (cst !== 0) {
+              if (cst === 2) stats.codeFlagBlocked++;
               stats.dtlbSlowFallbacks++;
               return cst === 2 ? -6 : cst === 5 ? -5 : -1;
             }
+            ensureGuestViews(memory.buffer);
+            ctx.dv = cachedGuestDv;
+            ctx.bufLen = cachedGuestBuf.byteLength;
             res = resolveDirectSlice(ctx, dstVa, nMax, true);
           }
-          if (res.faultCode === -6) { stats.dtlbSlowFallbacks++; return -6; }
+          if (res.faultCode === -6) { stats.codeFlagBlocked++; stats.dtlbSlowFallbacks++; return -6; }
           if (res.hit) {
             ensurePrivViews(instRef.exports.memory);
             cachedPrivDv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
@@ -205,15 +219,17 @@ function ensureInst(memory) {
         return -1;
       },
       preflight_read_span: (va, len) => {
-        const { kernel, cpu, ctx } = active;
+        const { kernel, memory, cpu, ctx } = active;
         const n = Number(len);
         if (n <= 0) return 0;
         const base = u64(va);
+        if (ctx) { ensureGuestViews(memory.buffer); ctx.dv = cachedGuestDv; ctx.bufLen = cachedGuestBuf.byteLength; }
         for (let off = 0; off < n; off += PAGE_BYTES) {
           const pAddr = (base + BigInt(off)) & ~PAGE_MASK_BIG;
           if (ctx && lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbRBase, pAddr, false).hit) continue;
           kernel.kwfex_gva_load_u8_v1(cpu, base + BigInt(off));
           if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return -1;
+          if (ctx) { ensureGuestViews(memory.buffer); ctx.dv = cachedGuestDv; ctx.bufLen = cachedGuestBuf.byteLength; }
         }
         if ((n - 1) % PAGE_BYTES !== 0) {
           const lastAddr = base + BigInt(n - 1);
@@ -225,31 +241,39 @@ function ensureInst(memory) {
         return 0;
       },
       preflight_write_span: (va, len) => {
-        const { kernel, cpu, ctx } = active;
+        const { kernel, memory, cpu, ctx } = active;
         const n = Number(len);
         if (n <= 0) return 0;
         const base = u64(va);
+        if (ctx) { ensureGuestViews(memory.buffer); ctx.dv = cachedGuestDv; ctx.bufLen = cachedGuestBuf.byteLength; }
         for (let off = 0; off < n; off += PAGE_BYTES) {
           const pAddr = (base + BigInt(off)) & ~PAGE_MASK_BIG;
           if (ctx) {
             const res = lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbWBase, pAddr, true);
-            if (res.faultCode === -6) return -6;
+            if (res.faultCode === -6) { stats.codeFlagBlocked++; return -6; }
             if (res.hit) continue;
           }
           const st = kernel.kwfex_gva_check_write_v1(cpu, base + BigInt(off), Math.min(PAGE_BYTES, n - off)) >>> 0;
-          if (st !== 0) return st === 2 ? -6 : st === 5 ? -5 : -1;
+          if (st !== 0) {
+            if (st === 2) stats.codeFlagBlocked++;
+            return st === 2 ? -6 : st === 5 ? -5 : -1;
+          }
+          if (ctx) { ensureGuestViews(memory.buffer); ctx.dv = cachedGuestDv; ctx.bufLen = cachedGuestBuf.byteLength; }
         }
         if ((n - 1) % PAGE_BYTES !== 0) {
           const lastAddr = base + BigInt(n - 1);
           let lastOk = false;
           if (ctx) {
             const res = lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbWBase, lastAddr & ~PAGE_MASK_BIG, true);
-            if (res.faultCode === -6) return -6;
+            if (res.faultCode === -6) { stats.codeFlagBlocked++; return -6; }
             lastOk = res.hit;
           }
           if (!lastOk) {
             const st = kernel.kwfex_gva_check_write_v1(cpu, lastAddr, 1) >>> 0;
-            if (st !== 0) return st === 2 ? -6 : st === 5 ? -5 : -1;
+            if (st !== 0) {
+              if (st === 2) stats.codeFlagBlocked++;
+              return st === 2 ? -6 : st === 5 ? -5 : -1;
+            }
           }
         }
         return 0;
@@ -299,13 +323,14 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
 
   const ctx = getFastCtx(kernel, memory, cpu);
   const inst = ensureInst(memory);
+  ensureGuestViews(memory.buffer);
   ensurePrivViews(inst.exports.memory);
   const stageOff = Number(stage);
   // Copy 192-byte KPF1 request struct into mem1 private scratch (zero pixel copy!).
   cachedPrivU8.set(cachedGuestU8.subarray(stageOff, stageOff + 192), REQ_OFF);
   cachedPrivDv.setInt32(STATUS_OFF, 0x7fffffff, true);
 
-  active = { kernel, cpu, ctx };
+  active = { kernel, memory, cpu, ctx };
   const bindDtlb = typeof inst.exports.kwfex_mem1_bind_dtlb === "function"
     ? inst.exports.kwfex_mem1_bind_dtlb
     : null;
@@ -327,7 +352,11 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   }
   const tw1 = performance.now();
   stats.wasmMs += tw1 - tw0;
-  const finalStatus = ret === 0 ? 0 : (cachedPrivDv.getInt32(STATUS_OFF, true) | 0);
+  let finalStatus = ret === 0 ? 0 : (cachedPrivDv.getInt32(STATUS_OFF, true) | 0);
+  if (finalStatus === 0x7fffffff) {
+    // Module returned non-zero without writing status_out -> map safely to pre-accept fallback.
+    finalStatus = 1;
+  }
   stats.totalDispatchMs += tw1 - t0;
 
   if (finalStatus < 0 && (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
@@ -359,6 +388,7 @@ function buildReport(label) {
     dtlbHitRatePct: totalSlices > 0 ? Number(((stats.dtlbFastSliceHits * 100.0) / totalSlices).toFixed(2)) : 0,
     inlineDtlbBoundCalls: stats.inlineDtlbBoundCalls,
     hostPageSliceCalls: stats.hostPageSliceCalls,
+    codeFlagBlocked: stats.codeFlagBlocked,
     codeFlagDirectWriteViolations: stats.codeFlagDirectWriteViolations,
     copyAccounting: {
       pixelStagingBytes: 0,
@@ -386,6 +416,7 @@ globalThis.__kwfexFastmemHost = {
     stats.dtlbSlowFallbacks = 0;
     stats.inlineDtlbBoundCalls = 0;
     stats.hostPageSliceCalls = 0;
+    stats.codeFlagBlocked = 0;
     stats.codeFlagDirectWriteViolations = 0;
     stats.metadataCopyBytes = 0;
   },
