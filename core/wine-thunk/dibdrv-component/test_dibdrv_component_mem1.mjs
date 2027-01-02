@@ -803,7 +803,7 @@ try {
   const ui20Counts = host.getCounts();
   assert.equal(ui20Counts.readSlices, 0, `ui20 expected 0 readSlices, got ${ui20Counts.readSlices}`);
   assert.equal(ui20Counts.writeSlices, 0, `ui20 expected 0 writeSlices, got ${ui20Counts.writeSlices}`);
-  const ui20Iters = 80;
+  const ui20Iters = 240;
   // Warm up both paths once before interleaved timing
   for (let i = 0; i < 10; i++) ex.kwfex_comp_kdf2_dispatch();
   assert.equal(ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n) | 0, 0);
