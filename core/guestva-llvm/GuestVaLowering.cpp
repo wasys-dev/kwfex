@@ -5398,7 +5398,22 @@ static bool resolveFixedStridePtr(Value *Ptr, const DataLayout &DL,
 
 static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
                                  FixedStrideLoop &Out, std::string &Reason) {
-  Out = FixedStrideLoop{};
+  Out.L = nullptr;
+  Out.Header = nullptr;
+  Out.Preheader = nullptr;
+  Out.Exit = nullptr;
+  Out.Phis.clear();
+  Out.Counter = nullptr;
+  Out.CounterBack = nullptr;
+  Out.Bound = nullptr;
+  Out.CountsDown = false;
+  Out.SignedBound = false;
+  Out.DstPhi = nullptr;
+  Out.SrcPhi = nullptr;
+  Out.StrideBytes = 0;
+  Out.ReadsDst = false;
+  Out.Accesses.clear();
+  Out.AccessIndex.clear();
   if (!L.isInnermost() || L.getBlocks().size() != 1) {
     Reason = "fs_not_single_block";
     return false;
