@@ -116,6 +116,8 @@ static int maybe_sync_flush(int32_t rc, int32_t is_dibsection) {
   return (int)rc;
 }
 
+int kwfex_kdf2_w32_hook_barrier_dst(PHYSDEV dev);
+
 int kwfex_kdf2_w32_hook_lineto(PHYSDEV dev, INT x, INT y) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
   if (!kwfex_kdf2_w32_op_allowed(KWFEX_KDF2_OPMASK_LINETO, BS_SOLID)) {
