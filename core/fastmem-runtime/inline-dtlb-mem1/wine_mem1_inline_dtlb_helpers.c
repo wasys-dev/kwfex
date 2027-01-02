@@ -618,6 +618,7 @@ int32_t kwfex_mem1_bulk_fill_v1(uint64_t dst_va, uint32_t byte_val, uint64_t len
   if (len == 0u) return 0;
   if (dst_va > UINT64_MAX - (len - 1u)) return -1;
   maybe_sync_gen();
+  epoch_bump();
   int32_t prc = kwfex_mem1_preflight_write_span(dst_va, len);
   if (prc != 0) return prc;
   return bulk_fill_span_unchecked(dst_va, byte_val & 0xffu, len);
@@ -629,6 +630,7 @@ int32_t kwfex_mem1_bulk_copy_v1(uint64_t dst_va, uint64_t src_va, uint64_t len) 
   if (dst_va > UINT64_MAX - (len - 1u)) return -1;
   if (src_va > UINT64_MAX - (len - 1u)) return -1;
   maybe_sync_gen();
+  epoch_bump();
   int32_t wrc = kwfex_mem1_preflight_write_span(dst_va, len);
   if (wrc != 0) return wrc;
   int32_t rrc = kwfex_mem1_preflight_read_span(src_va, len);
@@ -660,6 +662,7 @@ int32_t kwfex_mem1_bulk_rect_fill32_v1(
   if (dst_va > UINT64_MAX - (total_span - 1u)) return -1;
 
   maybe_sync_gen();
+  epoch_bump();
   int packed = (row_bytes == d_st);
   if (packed) {
     int32_t prc = kwfex_mem1_preflight_write_span(dst_va, total_span);
@@ -726,6 +729,7 @@ int32_t kwfex_mem1_bulk_rect_copy_v1(
   if (dst_va == src_va && d_st == s_st) return 0;
 
   maybe_sync_gen();
+  epoch_bump();
   int packed = (row_bytes == d_st && row_bytes == s_st);
   if (packed) {
     int32_t wrc = kwfex_mem1_preflight_write_span(dst_va, d_total);
@@ -740,8 +744,9 @@ int32_t kwfex_mem1_bulk_rect_copy_v1(
     int32_t rrc = kwfex_mem1_preflight_read_span(src_va + (uint64_t)y * s_st, row_bytes);
     if (rrc != 0) return rrc;
   }
-  /* Vertical order: bottom-to-top when dst starts below/after src. */
-  if (dst_va >= src_va) {
+  /* Vertical order: bottom-to-top when dst starts below/after src OR (for
+   * differing strides) when dst's final row crosses past src's final row. */
+  if (dst_va >= src_va || (d_st != s_st && (dst_va + d_last) > (src_va + s_last))) {
     for (uint32_t i = height; i > 0u; --i) {
       uint32_t y = i - 1u;
       int32_t rc = bulk_copy_span_unchecked(
@@ -767,6 +772,7 @@ __attribute__((visibility("default")))
 int32_t kwfex_mem1_guest_atomic_fetch_add_u32_v1(uint64_t va, uint32_t addend, uint64_t out_old_ptr) {
   if (va > UINT64_MAX - 3u) return -1;
   maybe_sync_gen();
+  epoch_bump();
   int32_t prc = kwfex_mem1_preflight_write_span(va, 4u);
   if (prc != 0) return prc;
   uint64_t off = 0u;
@@ -787,6 +793,7 @@ int32_t kwfex_mem1_guest_atomic_cmpxchg_u32_v1(
     uint64_t va, uint32_t expected, uint32_t desired, uint64_t out_old_ptr) {
   if (va > UINT64_MAX - 3u) return -1;
   maybe_sync_gen();
+  epoch_bump();
   int32_t prc = kwfex_mem1_preflight_write_span(va, 4u);
   if (prc != 0) return prc;
   uint64_t off = 0u;
