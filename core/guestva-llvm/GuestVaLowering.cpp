@@ -1659,6 +1659,7 @@ struct NestedPageSliceLoop {
   SmallVector<std::pair<PHINode *, PHINode *>, 4> MergeLiveOutBackPhis;
   bool ReadsDst = false;
   bool BulkCopy = false;
+  bool HasPrivateLutLoad = false;
   SmallVector<LoadInst *, 2> Loads;
   SmallVector<LoadInst *, 2> DstLoads;
   StoreInst *Store = nullptr;
@@ -2089,10 +2090,19 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
         }
         Out.Loads.push_back(Load);
       } else if (pointerAS(Load->getPointerOperand()) != 0 ||
-                 Load->getType()->isPointerTy() ||
-                 !L.isLoopInvariant(Load->getPointerOperand())) {
+                 Load->getType()->isPointerTy()) {
         Reason = "unsupported_private_load_in_inner_loop";
         return false;
+      } else if (!L.isLoopInvariant(Load->getPointerOperand())) {
+        const Value *Obj = getUnderlyingObject(Load->getPointerOperand());
+        bool IsSafeLut = isa<AllocaInst>(Obj) ||
+                         (isa<GlobalVariable>(Obj) &&
+                          cast<GlobalVariable>(Obj)->isConstant());
+        if (!IsSafeLut) {
+          Reason = "unsupported_private_load_in_inner_loop";
+          return false;
+        }
+        Out.HasPrivateLutLoad = true;
       }
       continue;
     }
@@ -3318,10 +3328,11 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   } else {
     FastBodyBuilder.CreateBr(FastHeader);
   }
-  const unsigned FastVectorWidth = UseBackingBulkOperation
+  const bool DisableVec = UseBackingBulkOperation || Shape.HasPrivateLutLoad;
+  const unsigned FastVectorWidth = DisableVec
       ? 0 : fastVectorWidth(Shape, VectorizableBacking,
                             PackedByteU32Candidate);
-  setLoopVectorization(FastBody->getTerminator(), !UseBackingBulkOperation,
+  setLoopVectorization(FastBody->getTerminator(), !DisableVec,
                        UseBackingBulkOperation, FastVectorWidth);
 
   // For the bottom-tested reduction loop FastBody is the sole predecessor of
