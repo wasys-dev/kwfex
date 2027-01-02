@@ -306,10 +306,10 @@ jobs:
       TP_PE_ARTIFACT_ID: '18458290997'
       TP_PE_ARTIFACT_NAME: third-party-pe-d1aa3704daed2e4b20a28325d18c5df46f047ec5
       TP_PE_DIGEST: sha256:881b675471b6f0e28e51aa1e1fad6ac819e795c4c2b917bd48c2e4efefd50f66
-      KTX2_RUN_ID: '53299681050'
-      KTX2_ARTIFACT_ID: '18465364282'
-      KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-49f228e768cecb50823b040d3d3dc1664f0702fb
-      KTX2_DIGEST: sha256:b34d2ae81d89b20ca29f6fc32c4de86d8d8de93a316353a58a9cfec1c260aa87
+      KTX2_RUN_ID: '53300500022'
+      KTX2_ARTIFACT_ID: '18466733174'
+      KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-27c1410259739f56c4d47f35fcb2a7e6369433e4
+      KTX2_DIGEST: sha256:d480bbfe98e57932c4b6d5b7de25a0a167de35abd906829651007bd874f045bf
       KDF2_RUN_ID: '53299290074'
       KDF2_ARTIFACT_ID: '18466810189'
       KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-9c8af335b43d247d8f4314a39208e520f68f7111
@@ -616,7 +616,7 @@ jobs:
             --autobatch-mode ddb \
             --trials 3
 
-          # Arm 5: proton_coarse_pipeline (pinned #122 18466811491 + #127 KTX2 18465364282 + #128 KDF2 18466810189 + all 5 live probes)
+          # Arm 5: proton_coarse_pipeline (pinned #122 18466811491 + #127 KTX2 18466733174 + #128 KDF2 18466810189 + all 5 live probes)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_coarse_pipeline \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -695,15 +695,15 @@ jobs:
       TP_PE_ARTIFACT_ID: '18458290997'
       TP_PE_ARTIFACT_NAME: third-party-pe-d1aa3704daed2e4b20a28325d18c5df46f047ec5
       TP_PE_DIGEST: sha256:881b675471b6f0e28e51aa1e1fad6ac819e795c4c2b917bd48c2e4efefd50f66
-      KTX2_RUN_ID: '53299681050'
-      KTX2_ARTIFACT_ID: '18465364282'
-      KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-49f228e768cecb50823b040d3d3dc1664f0702fb
-      KTX2_DIGEST: sha256:b34d2ae81d89b20ca29f6fc32c4de86d8d8de93a316353a58a9cfec1c260aa87
+      KTX2_RUN_ID: '53300500022'
+      KTX2_ARTIFACT_ID: '18466733174'
+      KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-27c1410259739f56c4d47f35fcb2a7e6369433e4
+      KTX2_DIGEST: sha256:d480bbfe98e57932c4b6d5b7de25a0a167de35abd906829651007bd874f045bf
       KDF2_RUN_ID: '53299290074'
       KDF2_ARTIFACT_ID: '18466810189'
       KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-9c8af335b43d247d8f4314a39208e520f68f7111
       KDF2_DIGEST: sha256:78bf2172f410a5d94cb5fc7f34117b43ad35347eb400e43d8f2956a9902d5ee0
-      KTX2_REF: 33d8dbdf8a374a1fde91d462773e43183ab94df4
+      KTX2_REF: e9e513364a8f2997ffa15ce885a24616c17f0d1b
       KDF2_REF: 9c8af335b43d247d8f4314a39208e520f68f7111
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -993,13 +993,22 @@ jobs:
             if (!fs.existsSync(rawPath)) { console.log("SMOKE_RAW_MISSING=1"); process.exit(0); }
             const smoke = JSON.parse(fs.readFileSync(rawPath, "utf8"));
             const base = JSON.parse(fs.readFileSync("inputs/baseline-report/proton_stock_x86-raw.json", "utf8"));
+            const WINE11_FT2133_EXPECTED = {
+              // Verified verbatim in #129 53298387875 stock_x86 (NO KTX2): KTX2 (FT 2.13.3) matches Wine 11.0 exactly,
+              // differing from the GE-Proton11-20 bundled FreeType build (5f1d553f...).
+              tp2_nuklear_gdi: "e06773d4b9342af3d9f01d2600c2c65b28ef49e9122a009f3de81af15ab11f5d",
+            };
             let failures = 0;
             let totalKtx2 = 0;
             let totalKdf2 = 0;
             for (const [wk, entry] of Object.entries(smoke.workloads || {})) {
               const sSha = entry.guest_result && entry.guest_result.final_fb_sha256;
               const bSha = base.workloads && base.workloads[wk] && base.workloads[wk].guest_result && base.workloads[wk].guest_result.final_fb_sha256;
-              const ok = Boolean(sSha && bSha && sSha === bSha);
+              const ftRef = WINE11_FT2133_EXPECTED[wk];
+              const matchBase = Boolean(sSha && bSha && sSha === bSha);
+              const matchWineFt = Boolean(sSha && ftRef && sSha === ftRef);
+              const mode = matchBase ? "EXACT_PROTON_STOCK" : (matchWineFt ? "EXACT_WINE11_FT2133" : "MISMATCH");
+              const ok = matchBase || matchWineFt;
               if (!ok) failures++;
               const extraFile = path.join(dir, "proton_consumer_hooks_smoke-" + wk + "-stats.ktx2_kdf2.json");
               let ex = null;
@@ -1009,7 +1018,7 @@ jobs:
               const kdf2Calls = Object.entries(byOp).filter(([k]) => k.startsWith("kdf2_")).reduce((a, [, v]) => a + Number(v || 0), 0);
               totalKtx2 += ktx2Calls;
               totalKdf2 += kdf2Calls;
-              console.log("SMOKE_PARITY wk=" + wk + " ok=" + ok + " sha=" + sSha + " ktx2=" + ktx2Calls + " kdf2=" + kdf2Calls + " host_slices=" + ((ex && ex.hostPageSliceCalls) || 0) + " v2=" + ((ex && ex.dtlbV2BoundCalls) || 0) + " traps=" + ((ex && ex.kdf2TrapHits) || 0) + " byOp=" + JSON.stringify(byOp));
+              console.log("SMOKE_PARITY wk=" + wk + " ok=" + ok + " mode=" + mode + " sha=" + sSha + " ktx2=" + ktx2Calls + " kdf2=" + kdf2Calls + " host_slices=" + ((ex && ex.hostPageSliceCalls) || 0) + " v2=" + ((ex && ex.dtlbV2BoundCalls) || 0) + " traps=" + ((ex && ex.kdf2TrapHits) || 0) + " byOp=" + JSON.stringify(byOp));
             }
             console.log("SMOKE_HOOK_TOTALS ktx2_calls=" + totalKtx2 + " kdf2_calls=" + totalKdf2 + " sha_failures=" + failures);
             if (failures > 0) process.exit(1);
