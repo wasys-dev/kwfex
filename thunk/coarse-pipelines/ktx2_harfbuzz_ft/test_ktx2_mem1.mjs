@@ -4421,18 +4421,23 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   const VA_R34 = VA_REQ;
   const readH34 = () => new DataView(host.readGuest(VA_R34, 8).buffer).getBigUint64(0, true);
   const memLen34 = BigInt(host.guestMem.buffer.byteLength);
+  host.writeGuest(VA_F34, fontBytes);
   dtlbPopulateFromPageTable();
   ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen34, 15n);
 
-  const hits0 = ex.ktx2_blob_dedup_hits();
-  const miss0 = ex.ktx2_blob_dedup_misses();
-  // fontBytes is already resident from initial load, so BOTH loads MUST hit zero-copy dedup (+2 hits, +0 miss)
+  // First load guarantees fontBytes is resident regardless of earlier sections' done_face refcount drops.
   assert.equal(ex.ktx2_load_font_mem(VA_F34, fontBytes.length, VA_R34), 0);
   const h34a = readH34();
+  assert.ok(h34a !== 0n, "h34a handle must be non-zero");
+
+  const hits0 = ex.ktx2_blob_dedup_hits();
+  const miss0 = ex.ktx2_blob_dedup_misses();
+  // Second identical load MUST hit zero-copy dedup (+1 hit, +0 miss).
   assert.equal(ex.ktx2_load_font_mem(VA_F34, fontBytes.length, VA_R34), 0);
   const h34b = readH34();
-  assert.equal(ex.ktx2_blob_dedup_hits() - hits0, 2, "identical loads must hit zero-copy dedup");
-  assert.equal(ex.ktx2_blob_dedup_misses() - miss0, 0, "identical loads must not miss dedup");
+  assert.ok(h34b !== 0n, "h34b handle must be non-zero");
+  assert.equal(ex.ktx2_blob_dedup_hits() - hits0, 1, "identical load must hit zero-copy dedup");
+  assert.equal(ex.ktx2_blob_dedup_misses() - miss0, 0, "identical load must not miss dedup");
 
   // Flip 1 single byte in the exact middle of guest font -> MUST miss dedup (exact byte-for-byte check!)
   const midOff = Math.floor(fontBytes.length / 2);
