@@ -5,9 +5,19 @@
  * WVTBL888. Matches the exact 6-import ABI of coarse_fastmem_v1.h
  * (kwfex_guestva_raw.{preflight_read_span,preflight_write_span,
  * page_slice_read_span,page_slice_write_span} +
- * kwfex_backing_raw.{copy_b2p,copy_p2b}), strictly enforces
- * codeFlagDirectWriteViolations === 0, and emits telemetry compatible with
- * profile_breakdown.mjs.
+ * kwfex_backing_raw.{copy_b2p,copy_p2b}).
+ *
+ * Fast path (TRUE ZERO-COPY DTLB FASTMEM on C2 #118):
+ *   Reads C2 #118's live 16-byte kwemu DTLB (16384 entries, tag@0, add@8,
+ *   unmasked CODE_FLAG=1<<63) directly against `memory.buffer`, coalescing
+ *   contiguous PFNs up to 64 KiB so `copy_b2p` / `copy_p2b` execute ONE direct
+ *   TypedArray.set() directly against guest RAM with ZERO `external_stage_v1`
+ *   bounce copies and ZERO per-byte store loops.
+ *
+ * Cold/RO/COW/CODE_PAGE fallback:
+ *   Fails closed with -6 on CODE_FLAG writes (strictly enforcing
+ *   codeFlagDirectWriteViolations === 0), and falls back cleanly to
+ *   kwfex_gva_{load_u8,check_write,copy_from,copy_to}_v1 on DTLB misses.
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -15,12 +25,107 @@ import { Abi10CoarseDispatcher } from "./coarse/abi10/abi10_coarse_dispatcher.mj
 
 export const KWFEX_ABI10_CPUID_COARSE_LEAF = 0x4b575843n; // "KWXC"
 const PAGE_BYTES = 4096;
-const MAX_SLICE_BYTES = 4096;
+const PAGE_BYTES_BIG = 4096n;
+const PAGE_MASK_BIG = 4095n;
+const DTLB_MASK_BIG = 16383n;
+const INVALID_TAG = 0xffffffffffffffffn;
+const CODE_FLAG = 1n << 63n;
+const MAX_STAGE_BYTES = 4096;
+const MAX_DIRECT_SLICE_BYTES = 65536;
+
+function u64(v) {
+  return BigInt.asUintN(64, typeof v === "bigint" ? v : BigInt(v));
+}
+
+function validateC2DtlbLayout(kernel) {
+  if (
+    typeof kernel.kwfex_inline_layout_value_v1 !== "function" ||
+    typeof kernel.kwfex_inline_binding_allowed_v1 !== "function" ||
+    typeof kernel.kwfex_inline_tlb_read_base_v1 !== "function" ||
+    typeof kernel.kwfex_inline_tlb_write_base_v1 !== "function"
+  ) {
+    return false;
+  }
+  const tlbEntryBytes = u64(kernel.kwfex_inline_layout_value_v1(7));
+  const tagOffset = u64(kernel.kwfex_inline_layout_value_v1(8));
+  const addOffset = u64(kernel.kwfex_inline_layout_value_v1(9));
+  const dtlbEntries = u64(kernel.kwfex_inline_layout_value_v1(10));
+  const invalidTag = u64(kernel.kwfex_inline_layout_value_v1(11));
+  const codeFlag = u64(kernel.kwfex_inline_layout_value_v1(12));
+  const pageShift = u64(kernel.kwfex_inline_layout_value_v1(13));
+  const abi = u64(kernel.kwfex_inline_layout_value_v1(14));
+  return (
+    abi === 10n &&
+    tlbEntryBytes === 16n &&
+    tagOffset === 0n &&
+    addOffset === 8n &&
+    dtlbEntries === 16384n &&
+    invalidTag === INVALID_TAG &&
+    codeFlag === CODE_FLAG &&
+    pageShift === 12n
+  );
+}
+
+/**
+ * Resolves one 4 KiB guest page via C2 #118's live 16B DTLB.
+ * Returns:
+ *   { hit: true, hostPageOff: number }
+ *   { hit: false, faultCode: -6 }  (CODE_FLAG set on write — NEVER bypassed!)
+ *   { hit: false, faultCode: 0 }   (miss / invalid / out-of-bounds -> slow path)
+ */
+function lookupDtlbPage(dv, bufLen, tlbBase, pageBase, isWrite) {
+  const vpn = pageBase >> 12n;
+  const slot = Number(vpn & DTLB_MASK_BIG);
+  const entryOff = tlbBase + slot * 16;
+  if (entryOff < 0 || entryOff + 16 > bufLen) return { hit: false, faultCode: 0 };
+  const tag = dv.getBigUint64(entryOff, true);
+  if (isWrite && tag === (vpn | CODE_FLAG)) {
+    return { hit: false, faultCode: -6 };
+  }
+  if (tag !== vpn) {
+    return { hit: false, faultCode: 0 };
+  }
+  const add = dv.getBigUint64(entryOff + 8, true);
+  const hostPageOff = Number(BigInt.asUintN(64, pageBase + add));
+  if (!Number.isSafeInteger(hostPageOff) || hostPageOff < 0 || hostPageOff + PAGE_BYTES > bufLen) {
+    return { hit: false, faultCode: 0 };
+  }
+  return { hit: true, hostPageOff };
+}
+
+/**
+ * Coalesces contiguous DTLB-backed physical pages up to MAX_DIRECT_SLICE_BYTES.
+ */
+function resolveDirectSlice(ctx, va, maxBytes, isWrite) {
+  const tlbBase = isWrite ? ctx.tlbWBase : ctx.tlbRBase;
+  if (tlbBase < 0) return { hit: false, faultCode: 0 };
+  const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
+  if (nMax === 0) return { hit: true, hostOff: 0, len: 0 };
+  const addr = u64(va);
+  const pageBase0 = addr & ~PAGE_MASK_BIG;
+  const pageOff0 = Number(addr & PAGE_MASK_BIG);
+  const first = lookupDtlbPage(ctx.dv, ctx.bufLen, tlbBase, pageBase0, isWrite);
+  if (!first.hit) return first;
+
+  const hostOff0 = first.hostPageOff + pageOff0;
+  let total = Math.min(PAGE_BYTES - pageOff0, nMax);
+  let nextPageBase = pageBase0 + PAGE_BYTES_BIG;
+  let expectedHostPageOff = first.hostPageOff + PAGE_BYTES;
+
+  while (total < nMax) {
+    const next = lookupDtlbPage(ctx.dv, ctx.bufLen, tlbBase, nextPageBase, isWrite);
+    if (!next.hit || next.hostPageOff !== expectedHostPageOff) break;
+    total = Math.min(total + PAGE_BYTES, nMax);
+    nextPageBase += PAGE_BYTES_BIG;
+    expectedHostPageOff += PAGE_BYTES;
+  }
+  return { hit: true, hostOff: hostOff0, len: total };
+}
 
 function writeGuestBytesFromStage(kernel, memory, cpu, dstVa, stageOff, len) {
   const n = len >>> 0;
   if (n === 0) return 0;
-  const va0 = BigInt.asUintN(64, BigInt(dstVa));
+  const va0 = u64(dstVa);
   const stageU64 = BigInt(stageOff);
   if (typeof kernel.kwfex_gva_copy_to_v1 === "function") {
     return kernel.kwfex_gva_copy_to_v1(cpu, va0, n, stageU64) >>> 0;
@@ -46,22 +151,72 @@ function writeGuestBytesFromStage(kernel, memory, cpu, dstVa, stageOff, len) {
 export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Path = null, fallbackHost = null }) {
   let active = null;
   let pendingWrite = null;
-  const sliceStats = { hits: 0, misses: 0, codeViolations: 0 };
+  let layoutVerifiedKernel = null;
+  let layoutOk = false;
+  const sliceStats = {
+    hits: 0,
+    misses: 0,
+    codeViolations: 0,
+    dtlbFastSliceHits: 0,
+    dtlbSlowFallbacks: 0,
+    directCopyBytes: 0,
+  };
+
+  function getFastCtx() {
+    const { kernel, memory, cpu } = active;
+    if (kernel !== layoutVerifiedKernel) {
+      layoutVerifiedKernel = kernel;
+      layoutOk = validateC2DtlbLayout(kernel);
+    }
+    if (!layoutOk) return null;
+    if ((kernel.kwfex_inline_binding_allowed_v1(cpu) >>> 0) !== 1) return null;
+    const buf = memory.buffer;
+    const bufLen = buf.byteLength;
+    const rBase = Number(u64(kernel.kwfex_inline_tlb_read_base_v1(cpu)));
+    const wBase = Number(u64(kernel.kwfex_inline_tlb_write_base_v1(cpu)));
+    if (!Number.isSafeInteger(rBase) || rBase < 0 || !Number.isSafeInteger(wBase) || wBase < 0) return null;
+    return {
+      dv: new DataView(buf),
+      bufLen,
+      tlbRBase: rBase,
+      tlbWBase: wBase,
+    };
+  }
 
   const hostHooks = {
     createImports(getPrivMem) {
       const readU8 = (va) => {
         const { kernel, cpu } = active;
-        return kernel.kwfex_gva_load_u8_v1(cpu, BigInt.asUintN(64, BigInt(va))) >>> 0;
+        return kernel.kwfex_gva_load_u8_v1(cpu, u64(va)) >>> 0;
       };
       return {
         kwfex_guestva_raw: {
           page_slice_read_span: (va, maxBytes, outOffPtr) => {
             const { kernel, cpu } = active;
-            const n = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_SLICE_BYTES));
-            if (n === 0) return 0;
+            const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
+            if (nMax === 0) return 0;
+            const ctx = active.fastCtx;
+            if (ctx) {
+              let res = resolveDirectSlice(ctx, va, nMax, false);
+              if (!res.hit) {
+                // Cold miss: probe 1 byte to populate DTLB, then retry direct lookup once.
+                readU8(va);
+                if ((kernel.kwfex_gva_last_status_v1() >>> 0) === 0) {
+                  res = resolveDirectSlice(ctx, va, nMax, false);
+                }
+              }
+              if (res.hit) {
+                const priv = new DataView(getPrivMem().buffer);
+                priv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
+                sliceStats.hits++;
+                sliceStats.dtlbFastSliceHits++;
+                return res.len;
+              }
+            }
+            // Safe slow bounce fallback (4 KiB max inside external_stage_v1).
+            const n = Math.min(nMax, MAX_STAGE_BYTES);
             const stage = BigInt(kernel.kwfex_gva_external_stage_v1());
-            const st = kernel.kwfex_gva_copy_from_v1(cpu, BigInt.asUintN(64, BigInt(va)), n, stage) >>> 0;
+            const st = kernel.kwfex_gva_copy_from_v1(cpu, u64(va), n, stage) >>> 0;
             if (st !== 0) {
               sliceStats.misses++;
               return -1;
@@ -69,37 +224,70 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
             const priv = new DataView(getPrivMem().buffer);
             priv.setBigUint64(Number(outOffPtr), stage, true);
             sliceStats.hits++;
+            sliceStats.dtlbSlowFallbacks++;
             return n;
           },
           page_slice_write_span: (va, maxBytes, outOffPtr) => {
             const { kernel, cpu } = active;
-            const n = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_SLICE_BYTES));
-            if (n === 0) return 0;
-            const dstVa = BigInt.asUintN(64, BigInt(va));
+            const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
+            if (nMax === 0) return 0;
+            const dstVa = u64(va);
+            const ctx = active.fastCtx;
+            if (ctx) {
+              const res = resolveDirectSlice(ctx, dstVa, nMax, true);
+              if (res.faultCode === -6) {
+                sliceStats.misses++;
+                return -6;
+              }
+              if (res.hit) {
+                pendingWrite = {
+                  va: dstVa,
+                  len: res.len,
+                  backOff: BigInt(res.hostOff),
+                  isDirect: true,
+                };
+                const priv = new DataView(getPrivMem().buffer);
+                priv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
+                sliceStats.hits++;
+                sliceStats.dtlbFastSliceHits++;
+                return res.len;
+              }
+            }
+            // Safe slow fallback (4 KiB max inside external_stage_v1).
+            const n = Math.min(nMax, MAX_STAGE_BYTES);
             const st = kernel.kwfex_gva_check_write_v1(cpu, dstVa, n) >>> 0;
             if (st !== 0) {
               sliceStats.misses++;
               return st === 2 ? -6 : st === 5 ? -5 : -1;
             }
             const stage = BigInt(kernel.kwfex_gva_external_stage_v1());
-            pendingWrite = { va: dstVa, len: n, stage };
+            pendingWrite = { va: dstVa, len: n, backOff: stage, isDirect: false };
             const priv = new DataView(getPrivMem().buffer);
             priv.setBigUint64(Number(outOffPtr), stage, true);
             sliceStats.hits++;
+            sliceStats.dtlbSlowFallbacks++;
             return n;
           },
           preflight_read_span: (va, len) => {
             const { kernel } = active;
             const n = Number(len);
             if (n <= 0) return 0;
-            const base = BigInt.asUintN(64, BigInt(va));
+            const base = u64(va);
+            const ctx = active.fastCtx;
             for (let off = 0; off < n; off += PAGE_BYTES) {
+              const pAddr = (base + BigInt(off)) & ~PAGE_MASK_BIG;
+              if (ctx && lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbRBase, pAddr, false).hit) {
+                continue;
+              }
               readU8(base + BigInt(off));
               if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return -1;
             }
             if ((n - 1) % PAGE_BYTES !== 0) {
-              readU8(base + BigInt(n - 1));
-              if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return -1;
+              const lastAddr = base + BigInt(n - 1);
+              if (!(ctx && lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbRBase, lastAddr & ~PAGE_MASK_BIG, false).hit)) {
+                readU8(lastAddr);
+                if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return -1;
+              }
             }
             return 0;
           },
@@ -107,8 +295,15 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
             const { kernel, cpu } = active;
             const n = Number(len);
             if (n <= 0) return 0;
-            const base = BigInt.asUintN(64, BigInt(va));
+            const base = u64(va);
+            const ctx = active.fastCtx;
             for (let off = 0; off < n; off += PAGE_BYTES) {
+              const pAddr = (base + BigInt(off)) & ~PAGE_MASK_BIG;
+              if (ctx) {
+                const res = lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbWBase, pAddr, true);
+                if (res.faultCode === -6) return -6;
+                if (res.hit) continue;
+              }
               const chunk = Math.min(PAGE_BYTES, n - off);
               const st = kernel.kwfex_gva_check_write_v1(cpu, base + BigInt(off), chunk) >>> 0;
               if (st !== 0) return st === 2 ? -6 : st === 5 ? -5 : -1;
@@ -123,11 +318,12 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
             const { memory } = active;
             new Uint8Array(getPrivMem().buffer, Number(dstPriv), n)
               .set(new Uint8Array(memory.buffer, Number(srcBackOff), n));
+            sliceStats.directCopyBytes += n;
           },
           copy_p2b: (dstBackOff, srcPriv, len) => {
             const n = len | 0;
             if (n <= 0) return;
-            if (!pendingWrite || BigInt(dstBackOff) !== pendingWrite.stage || n > pendingWrite.len) {
+            if (!pendingWrite || BigInt(dstBackOff) !== pendingWrite.backOff || n > pendingWrite.len) {
               sliceStats.codeViolations++;
               throw new Error("FATAL: copy_p2b without matching authorized page_slice_write_span");
             }
@@ -136,6 +332,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
             pendingWrite = null;
             new Uint8Array(memory.buffer, Number(dstBackOff), n)
               .set(new Uint8Array(getPrivMem().buffer, Number(srcPriv), n));
+            sliceStats.directCopyBytes += n;
+            if (pw.isDirect) return; // Zero-copy: already written directly into guest RAM!
             const st = writeGuestBytesFromStage(kernel, memory, cpu, pw.va, Number(dstBackOff), n);
             if (st !== 0) {
               sliceStats.misses++;
@@ -156,11 +354,12 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
   });
 
   function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
-    if (BigInt.asUintN(64, BigInt(a0)) === KWFEX_ABI10_CPUID_COARSE_LEAF) {
-      active = { kernel, memory, cpu };
+    if (u64(a0) === KWFEX_ABI10_CPUID_COARSE_LEAF) {
+      active = { kernel, memory, cpu, fastCtx: null };
       pendingWrite = null;
       try {
-        const envVa = BigInt.asUintN(64, BigInt(a1));
+        active.fastCtx = getFastCtx();
+        const envVa = u64(a1);
         const stage = BigInt(kernel.kwfex_gva_external_stage_v1());
         const st = kernel.kwfex_gva_copy_from_v1(cpu, envVa, 32, stage) >>> 0;
         if (st !== 0) return BigInt(-1);
@@ -190,8 +389,13 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
 
   function getCoarseTelemetry() {
     const t = dispatcher.getTelemetry();
+    const totalSlices = sliceStats.dtlbFastSliceHits + sliceStats.dtlbSlowFallbacks;
     return {
       ...t,
+      dtlbFastSliceHits: sliceStats.dtlbFastSliceHits,
+      dtlbSlowFallbacks: sliceStats.dtlbSlowFallbacks,
+      dtlbHitRatePct: totalSlices > 0 ? Number(((sliceStats.dtlbFastSliceHits * 100.0) / totalSlices).toFixed(2)) : 0,
+      directCopyBytes: sliceStats.directCopyBytes,
       us_per_call: t.calls > 0 ? Number(((t.hostBoundaryMs * 1000.0) / t.calls).toFixed(4)) : 0,
     };
   }
@@ -212,7 +416,12 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
         wasmOnlyMs: 0, hostBoundaryMs: 0, pageSliceHits: 0, pageSliceMisses: 0,
         lruHits: 0, lruMisses: 0, codeFlagDirectWriteViolations: 0, byOp: {},
       };
-      sliceStats.hits = 0; sliceStats.misses = 0; sliceStats.codeViolations = 0;
+      sliceStats.hits = 0;
+      sliceStats.misses = 0;
+      sliceStats.codeViolations = 0;
+      sliceStats.dtlbFastSliceHits = 0;
+      sliceStats.dtlbSlowFallbacks = 0;
+      sliceStats.directCopyBytes = 0;
     },
   };
 }

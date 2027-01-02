@@ -277,6 +277,12 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
       subsystems: kSubs,
       guest_result: kEntry.guest_result,
       coarse_calls: Number(kEntry.guest_result.coarse_calls ?? 0),
+      dtlb: kCoarseStats?.coarse ? {
+        dtlbFastSliceHits: Number(kCoarseStats.coarse.dtlbFastSliceHits ?? 0),
+        dtlbSlowFallbacks: Number(kCoarseStats.coarse.dtlbSlowFallbacks ?? 0),
+        dtlbHitRatePct: Number(kCoarseStats.coarse.dtlbHitRatePct ?? 0),
+        directCopyBytes: Number(kCoarseStats.coarse.directCopyBytes ?? 0),
+      } : null,
       parity_ok: coarseParity,
       parity_note: coarseParityNote,
       whole_app_speedup: coarseSpeedup,
@@ -316,10 +322,12 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "asset_pack_app"]) {
   }
   if (coarseSummary) {
     const kb = coarseSummary.buckets;
+    const cs = coarseSummary.dtlb ?? null;
+    const dtlbStr = cs ? ` dtlb_fast=${cs.dtlbFastSliceHits}/${cs.dtlbFastSliceHits + cs.dtlbSlowFallbacks}(${cs.dtlbHitRatePct}%) copyB=${cs.directCopyBytes}` : "";
     console.log(
       `coarse(${coarseSummary.mode}): steady_workload_ms=${kb.steady_workload_ms} ` +
       `coarse_calls=${coarseSummary.coarse_calls} boundary_ms=${kb.thunk_host_boundary_ms} (${kb.us_per_call} us/call) ` +
-      `wasm_ms=${kb.thunk_wasm_compute_ms} lru=${kb.lru_hits}/${kb.lru_hits + kb.lru_misses} ` +
+      `wasm_ms=${kb.thunk_wasm_compute_ms} lru=${kb.lru_hits}/${kb.lru_hits + kb.lru_misses}${dtlbStr} ` +
       `parity=${coarseSummary.parity_note} whole_app_speedup=${coarseSummary.whole_app_speedup}x` +
       (wKey === "game2d_loop_app" ? ` fps=${coarseSummary.guest_result.fps} p50=${coarseSummary.guest_result.p50_frame_ms}ms p95=${coarseSummary.guest_result.p95_frame_ms}ms` : ""),
     );
