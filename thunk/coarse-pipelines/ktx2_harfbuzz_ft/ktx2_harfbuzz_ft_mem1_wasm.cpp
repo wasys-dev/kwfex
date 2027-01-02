@@ -116,9 +116,12 @@ static ktx2_face_slot_t g_faces[KTX2_MAX_FACES];
 static uint32_t         g_next_gen = 1u;
 static uint32_t         g_init_done = 0u;
 
-/* Resident private glyph-bitmap LRU cache keyed by (face_handle, pixel_size, glyph_id, mode) */
-static constexpr uint32_t KTX2_CACHE_SLOTS = 128u;
-static constexpr uint32_t KTX2_CACHE_POOL_BYTES = 512u * 1024u;
+/* Stage E: Resident 4-way set-associative glyph-bitmap cache (512 slots, 1 MiB pool)
+ * keyed by exact (face_handle, pixel_size, glyph_id, mode). */
+static constexpr uint32_t KTX2_CACHE_SETS = 128u;
+static constexpr uint32_t KTX2_CACHE_WAYS = 4u;
+static constexpr uint32_t KTX2_CACHE_SLOTS = KTX2_CACHE_SETS * KTX2_CACHE_WAYS;
+static constexpr uint32_t KTX2_CACHE_POOL_BYTES = 1024u * 1024u;
 struct ktx2_cache_entry_t {
   uint32_t valid;
   uint64_t face_handle;
@@ -143,6 +146,52 @@ static uint32_t g_cache_pool_top = 0u;
 static uint32_t g_cache_clock = 0u;
 static uint32_t g_cache_hits_total = 0u;
 static uint32_t g_cache_misses_total = 0u;
+
+/* Stage E: Bounded collision-verified persistent HarfBuzz shaping cache (256 slots:
+ * 128 sets x 2 ways). Hash is ONLY a lookup index; every hit compares ALL metadata
+ * fields AND the full input text byte-for-byte (ZERO stale hits even under 100% collision!). */
+static constexpr uint32_t KTX2_SHAPE_SETS = 128u;
+static constexpr uint32_t KTX2_SHAPE_WAYS = 2u;
+static constexpr uint32_t KTX2_SHAPE_SLOTS = KTX2_SHAPE_SETS * KTX2_SHAPE_WAYS;
+static constexpr uint32_t KTX2_SHAPE_TEXT_POOL_BYTES = 32u * 1024u;
+static constexpr uint32_t KTX2_SHAPE_GLYPH_POOL_LEN = 12288u;
+static constexpr uint32_t KTX2_SHAPE_MAX_ITEM_BYTES = 512u;
+
+struct ktx2_shape_glyph_rec_t {
+  uint32_t glyph_id;
+  uint32_t cluster;
+  int32_t  x_advance;
+  int32_t  y_advance;
+  int32_t  x_offset;
+  int32_t  y_offset;
+};
+
+struct ktx2_shape_entry_t {
+  uint32_t valid;
+  uint32_t hash;
+  uint64_t face_handle;
+  uint32_t pixel_size;
+  uint32_t feature_flags; /* only NO_LIGATURES | NO_KERNING (GRAY vs LCD shares shaping!) */
+  uint32_t direction;
+  uint32_t is_utf16;
+  uint32_t text_bytes;
+  uint32_t text_off;
+  uint32_t glyph_count;
+  uint32_t glyph_off;
+  uint32_t last_use;
+};
+
+static ktx2_shape_entry_t     g_shape_cache[KTX2_SHAPE_SLOTS];
+static uint8_t                g_shape_text_pool[KTX2_SHAPE_TEXT_POOL_BYTES];
+static ktx2_shape_glyph_rec_t g_shape_glyph_pool[KTX2_SHAPE_GLYPH_POOL_LEN];
+static uint32_t g_shape_text_top = 0u;
+static uint32_t g_shape_glyph_top = 0u;
+static uint32_t g_shape_clock = 0u;
+static uint32_t g_shape_hits_total = 0u;
+static uint32_t g_shape_misses_total = 0u;
+static uint32_t g_shape_coll_rejects_total = 0u;
+static uint32_t g_shape_force_collide = 0u; /* adversarial test hook: forces hash=0xdeadbeef */
+static uint32_t g_shape_evictions_total = 0u;
 
 /* Scratch buffers in private mem1 */
 static uint8_t             g_text_buf[KTX2_MAX_TEXT_BYTES];
@@ -333,9 +382,57 @@ static inline int32_t dst_span_slice(uint64_t va, uint32_t bytes, uint64_t dib_e
   return KTX2_MEM1_SPLIT_SLICE;
 }
 
+static inline uint32_t ktx2_glyph_bucket(uint64_t fh, uint32_t px, uint32_t gid, uint32_t mode) {
+  uint32_t h = static_cast<uint32_t>(fh ^ (fh >> 32u));
+  h ^= px * 2654435761u;
+  h ^= gid * 2246822519u;
+  h ^= mode * 3266489917u;
+  h ^= h >> 16u;
+  return h & (KTX2_CACHE_SETS - 1u);
+}
+
+static inline uint32_t ktx2_shape_hash(
+    uint64_t fh, uint32_t px, uint32_t feat, uint32_t dir, uint32_t is_u16,
+    const uint8_t *bytes, uint32_t len) {
+  if (g_shape_force_collide) return 0xdeadbeefu;
+  uint32_t h = 2166136261u;
+  h = (h ^ static_cast<uint32_t>(fh)) * 16777619u;
+  h = (h ^ static_cast<uint32_t>(fh >> 32u)) * 16777619u;
+  h = (h ^ px) * 16777619u;
+  h = (h ^ feat) * 16777619u;
+  h = (h ^ dir) * 16777619u;
+  h = (h ^ is_u16) * 16777619u;
+  h = (h ^ len) * 16777619u;
+  for (uint32_t i = 0u; i < len; ++i) h = (h ^ bytes[i]) * 16777619u;
+  return h;
+}
+
+static inline int bytes_equal(const uint8_t *a, const uint8_t *b, uint32_t n) {
+  for (uint32_t i = 0u; i < n; ++i) {
+    if (a[i] != b[i]) return 0;
+  }
+  return 1;
+}
+
+static void shape_cache_reset_internal(void) {
+  for (uint32_t i = 0u; i < KTX2_SHAPE_SLOTS; ++i) g_shape_cache[i].valid = 0u;
+  g_shape_text_top = 0u;
+  g_shape_glyph_top = 0u;
+}
+
+static void cache_invalidate_face(uint64_t face_handle) {
+  for (uint32_t i = 0u; i < KTX2_CACHE_SLOTS; ++i) {
+    if (g_cache[i].valid && g_cache[i].face_handle == face_handle) g_cache[i].valid = 0u;
+  }
+  for (uint32_t i = 0u; i < KTX2_SHAPE_SLOTS; ++i) {
+    if (g_shape_cache[i].valid && g_shape_cache[i].face_handle == face_handle) g_shape_cache[i].valid = 0u;
+  }
+}
+
 static void cache_reset_internal(void) {
   for (uint32_t i = 0u; i < KTX2_CACHE_SLOTS; ++i) g_cache[i].valid = 0u;
   g_cache_pool_top = 0u;
+  shape_cache_reset_internal();
 }
 
 static void ensure_init(void) {
@@ -364,8 +461,9 @@ static int32_t cache_lookup_or_raster_gid(
     uint32_t pixel_size, uint32_t glyph_id, uint32_t mode,
     ktx2_resolved_glyph_t *out, uint32_t *run_hits, uint32_t *run_misses) {
   g_cache_clock++;
-  for (uint32_t i = 0u; i < KTX2_CACHE_SLOTS; ++i) {
-    ktx2_cache_entry_t *e = &g_cache[i];
+  const uint32_t base_slot = ktx2_glyph_bucket(face_handle, pixel_size, glyph_id, mode) * KTX2_CACHE_WAYS;
+  for (uint32_t w = 0u; w < KTX2_CACHE_WAYS; ++w) {
+    ktx2_cache_entry_t *e = &g_cache[base_slot + w];
     if (e->valid && e->face_handle == face_handle &&
         e->pixel_size == pixel_size && e->glyph_id == glyph_id && e->mode == mode) {
       e->last_use = g_cache_clock;
@@ -409,10 +507,14 @@ static int32_t cache_lookup_or_raster_gid(
     return KWFEX_CF_ST_OK;
   }
 
-  uint32_t slot_idx = 0u, oldest = 0xffffffffu;
-  for (uint32_t i = 0u; i < KTX2_CACHE_SLOTS; ++i) {
-    if (!g_cache[i].valid) { slot_idx = i; break; }
-    if (g_cache[i].last_use < oldest) { oldest = g_cache[i].last_use; slot_idx = i; }
+  uint32_t slot_idx = base_slot;
+  uint32_t oldest = 0xffffffffu;
+  for (uint32_t w = 0u; w < KTX2_CACHE_WAYS; ++w) {
+    if (!g_cache[base_slot + w].valid) { slot_idx = base_slot + w; break; }
+    if (g_cache[base_slot + w].last_use < oldest) {
+      oldest = g_cache[base_slot + w].last_use;
+      slot_idx = base_slot + w;
+    }
   }
 
   const uint32_t aligned = (byte_len + 15u) & ~15u;
@@ -637,7 +739,64 @@ static int32_t blend_glyph_into_mem1(
         uint64_t coff = 0u;
         const int32_t crc = dst_span_slice(cva, take_px * 4u, dib_end, &coff);
         if (crc != 0) return crc;
-        for (uint32_t k = 0u; k < take_px; ++k) {
+        uint32_t k = 0u;
+#ifdef __wasm_simd128__
+        if (is_lcd) {
+          for (; k + 4u <= take_px; k += 4u) {
+            const uint8_t *sp = srow + static_cast<uint32_t>((x_lo + static_cast<int32_t>(pos_px + k)) - gx0) * 3u;
+            const uint32_t ar0 = ktx2_div255_round(static_cast<uint32_t>(sp[0])  * fg_a);
+            const uint32_t ag0 = ktx2_div255_round(static_cast<uint32_t>(sp[1])  * fg_a);
+            const uint32_t ab0 = ktx2_div255_round(static_cast<uint32_t>(sp[2])  * fg_a);
+            const uint32_t ar1 = ktx2_div255_round(static_cast<uint32_t>(sp[3])  * fg_a);
+            const uint32_t ag1 = ktx2_div255_round(static_cast<uint32_t>(sp[4])  * fg_a);
+            const uint32_t ab1 = ktx2_div255_round(static_cast<uint32_t>(sp[5])  * fg_a);
+            const uint32_t ar2 = ktx2_div255_round(static_cast<uint32_t>(sp[6])  * fg_a);
+            const uint32_t ag2 = ktx2_div255_round(static_cast<uint32_t>(sp[7])  * fg_a);
+            const uint32_t ab2 = ktx2_div255_round(static_cast<uint32_t>(sp[8])  * fg_a);
+            const uint32_t ar3 = ktx2_div255_round(static_cast<uint32_t>(sp[9])  * fg_a);
+            const uint32_t ag3 = ktx2_div255_round(static_cast<uint32_t>(sp[10]) * fg_a);
+            const uint32_t ab3 = ktx2_div255_round(static_cast<uint32_t>(sp[11]) * fg_a);
+            const uint32_t am0 = ar0 > ag0 ? (ar0 > ab0 ? ar0 : ab0) : (ag0 > ab0 ? ag0 : ab0);
+            const uint32_t am1 = ar1 > ag1 ? (ar1 > ab1 ? ar1 : ab1) : (ag1 > ab1 ? ag1 : ab1);
+            const uint32_t am2 = ar2 > ag2 ? (ar2 > ab2 ? ar2 : ab2) : (ag2 > ab2 ? ag2 : ab2);
+            const uint32_t am3 = ar3 > ag3 ? (ar3 > ab3 ? ar3 : ab3) : (ag3 > ab3 ? ag3 : ab3);
+            if ((am0 | am1 | am2 | am3) == 0u) continue;
+            pixels_hit += (am0 != 0u) + (am1 != 0u) + (am2 != 0u) + (am3 != 0u);
+            const uint64_t poff = coff + static_cast<uint64_t>(k) * 4u;
+            const v128_t dv = m1_load_v128(poff);
+            const v128_t ch_lo = (dst_fmt == KTX2_FMT_BGRA)
+                ? wasm_i16x8_make(ab0, ag0, ar0, 0, ab1, ag1, ar1, 0)
+                : wasm_i16x8_make(ar0, ag0, ab0, 0, ar1, ag1, ab1, 0);
+            const v128_t ch_hi = (dst_fmt == KTX2_FMT_BGRA)
+                ? wasm_i16x8_make(ab2, ag2, ar2, 0, ab3, ag3, ar3, 0)
+                : wasm_i16x8_make(ar2, ag2, ab2, 0, ar3, ag3, ab3, 0);
+            const v128_t da_lo = wasm_i16x8_make(0, 0, 0, am0, 0, 0, 0, am1);
+            const v128_t da_hi = wasm_i16x8_make(0, 0, 0, am2, 0, 0, 0, am3);
+            const v128_t lo = ktx2_blend_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), fg16, ch_lo, da_lo, v255, a_mask);
+            const v128_t hi = ktx2_blend_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), fg16, ch_hi, da_hi, v255, a_mask);
+            m1_store_v128(poff, wasm_u8x16_narrow_i16x8(lo, hi));
+          }
+        } else {
+          for (; k + 4u <= take_px; k += 4u) {
+            const uint8_t *sp = srow + static_cast<uint32_t>((x_lo + static_cast<int32_t>(pos_px + k)) - gx0);
+            if ((static_cast<uint32_t>(sp[0]) | sp[1] | sp[2] | sp[3]) == 0u) continue;
+            const uint32_t ea0 = ktx2_div255_round(static_cast<uint32_t>(sp[0]) * fg_a);
+            const uint32_t ea1 = ktx2_div255_round(static_cast<uint32_t>(sp[1]) * fg_a);
+            const uint32_t ea2 = ktx2_div255_round(static_cast<uint32_t>(sp[2]) * fg_a);
+            const uint32_t ea3 = ktx2_div255_round(static_cast<uint32_t>(sp[3]) * fg_a);
+            if ((ea0 | ea1 | ea2 | ea3) == 0u) continue;
+            pixels_hit += (ea0 != 0u) + (ea1 != 0u) + (ea2 != 0u) + (ea3 != 0u);
+            const uint64_t poff = coff + static_cast<uint64_t>(k) * 4u;
+            const v128_t dv = m1_load_v128(poff);
+            const v128_t a_lo = wasm_i16x8_make(ea0, ea0, ea0, ea0, ea1, ea1, ea1, ea1);
+            const v128_t a_hi = wasm_i16x8_make(ea2, ea2, ea2, ea2, ea3, ea3, ea3, ea3);
+            const v128_t lo = ktx2_blend_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), fg16, a_lo, a_lo, v255, a_mask);
+            const v128_t hi = ktx2_blend_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), fg16, a_hi, a_hi, v255, a_mask);
+            m1_store_v128(poff, wasm_u8x16_narrow_i16x8(lo, hi));
+          }
+        }
+#endif
+        for (; k < take_px; ++k) {
           const uint32_t sc = static_cast<uint32_t>((x_lo + static_cast<int32_t>(pos_px + k)) - gx0);
           const uint64_t poff = coff + static_cast<uint64_t>(k) * 4u;
           if (is_lcd) {
@@ -669,6 +828,11 @@ extern "C" uint32_t ktx2_ptr_size(void) { return static_cast<uint32_t>(sizeof(vo
 extern "C" uint32_t ktx2_long_size(void) { return static_cast<uint32_t>(sizeof(long)); }
 extern "C" uint32_t ktx2_cache_hits(void) { return g_cache_hits_total; }
 extern "C" uint32_t ktx2_cache_misses(void) { return g_cache_misses_total; }
+extern "C" uint32_t ktx2_shape_cache_hits(void) { return g_shape_hits_total; }
+extern "C" uint32_t ktx2_shape_cache_misses(void) { return g_shape_misses_total; }
+extern "C" uint32_t ktx2_shape_cache_coll_rejects(void) { return g_shape_coll_rejects_total; }
+extern "C" uint32_t ktx2_shape_cache_evictions(void) { return g_shape_evictions_total; }
+extern "C" void ktx2_test_set_shape_hash_collide(uint32_t on) { g_shape_force_collide = on ? 1u : 0u; }
 extern "C" uint32_t ktx2_priv_allocs(void) { return kwfex_ft_priv_alloc_count(); }
 extern "C" uint32_t ktx2_priv_frees(void) { return kwfex_ft_priv_free_count(); }
 extern "C" void ktx2_reset_cache(void) {
@@ -676,6 +840,10 @@ extern "C" void ktx2_reset_cache(void) {
   cache_reset_internal();
   g_cache_hits_total = 0u;
   g_cache_misses_total = 0u;
+  g_shape_hits_total = 0u;
+  g_shape_misses_total = 0u;
+  g_shape_coll_rejects_total = 0u;
+  g_shape_evictions_total = 0u;
 }
 
 extern "C" void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes) {
@@ -790,12 +958,153 @@ extern "C" int32_t ktx2_done_face(uint64_t face_handle) {
   ensure_init();
   ktx2_face_slot_t *fs = resolve_face(face_handle);
   if (!fs) return -KWFEX_CF_ST_PROT;
+  cache_invalidate_face(face_handle);
   hb_font_destroy(fs->hb_font);
   hb_face_destroy(fs->hb_face);
   hb_blob_destroy(fs->hb_blob);
   FT_Done_Face(fs->ft_face);
   kwfex_ft_priv_free(fs->font_buf);
   zero_bytes(fs, sizeof(*fs));
+  return KWFEX_CF_ST_OK;
+}
+
+/* Stage E: Shared collision-verified shaping cache lookup/insert.
+ * Copies exact (glyph_id, cluster, x_advance, y_advance, x_offset, y_offset) into out_recs. */
+static ktx2_shape_glyph_rec_t g_shape_tmp[KTX2_MAX_GLYPHS];
+
+static int32_t shape_text_cached(
+    uint64_t face_handle, ktx2_face_slot_t *fs,
+    uint32_t pixel_size, uint32_t req_flags, uint32_t direction,
+    int is_utf16, uint32_t text_units_or_bytes, uint32_t text_bytes,
+    const uint8_t *raw_bytes,
+    const ktx2_shape_glyph_rec_t **out_recs, uint32_t *out_count) {
+  const uint32_t feat = req_flags & (KTX2_FLAG_NO_LIGATURES | KTX2_FLAG_NO_KERNING);
+  const uint32_t u16_tag = is_utf16 ? 1u : 0u;
+  const int cacheable = (text_bytes <= KTX2_SHAPE_MAX_ITEM_BYTES);
+
+  uint32_t h = 0u, base_slot = 0u;
+  if (cacheable) {
+    g_shape_clock++;
+    h = ktx2_shape_hash(face_handle, pixel_size, feat, direction, u16_tag, raw_bytes, text_bytes);
+    base_slot = (h & (KTX2_SHAPE_SETS - 1u)) * KTX2_SHAPE_WAYS;
+    for (uint32_t w = 0u; w < KTX2_SHAPE_WAYS; ++w) {
+      ktx2_shape_entry_t *e = &g_shape_cache[base_slot + w];
+      if (!e->valid) continue;
+      if (e->hash == h) {
+        if (e->face_handle == face_handle &&
+            e->pixel_size == pixel_size &&
+            e->feature_flags == feat &&
+            e->direction == direction &&
+            e->is_utf16 == u16_tag &&
+            e->text_bytes == text_bytes &&
+            bytes_equal(g_shape_text_pool + e->text_off, raw_bytes, text_bytes)) {
+          e->last_use = g_shape_clock;
+          g_shape_hits_total++;
+          *out_recs = g_shape_glyph_pool + e->glyph_off;
+          *out_count = e->glyph_count;
+          return KWFEX_CF_ST_OK;
+        }
+        /* Hash matched but key/text differed -> collision safely rejected! */
+        g_shape_coll_rejects_total++;
+      }
+    }
+  }
+
+  g_shape_misses_total++;
+  if (fs->hb_pixel_size != pixel_size) {
+    hb_font_set_scale(fs->hb_font,
+                      static_cast<int>(pixel_size * 64u),
+                      static_cast<int>(pixel_size * 64u));
+    hb_font_set_ppem(fs->hb_font, pixel_size, pixel_size);
+    fs->hb_pixel_size = pixel_size;
+  }
+
+  hb_buffer_reset(g_hb_buf);
+  if (is_utf16) {
+    hb_buffer_add_utf16(g_hb_buf, reinterpret_cast<const uint16_t *>(raw_bytes),
+                        static_cast<int>(text_units_or_bytes), 0u, static_cast<int>(text_units_or_bytes));
+  } else {
+    hb_buffer_add_utf8(g_hb_buf, reinterpret_cast<const char *>(raw_bytes),
+                       static_cast<int>(text_units_or_bytes), 0u, static_cast<int>(text_units_or_bytes));
+  }
+  if (direction == KTX2_DIR_LTR) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_LTR);
+  else if (direction == KTX2_DIR_RTL) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_RTL);
+  hb_buffer_guess_segment_properties(g_hb_buf);
+
+  hb_feature_t features[3];
+  unsigned int num_features = 0u;
+  if (feat & KTX2_FLAG_NO_LIGATURES) {
+    features[num_features++] = { HB_TAG('l','i','g','a'), 0u, 0u, static_cast<unsigned int>(-1) };
+    features[num_features++] = { HB_TAG('c','l','i','g'), 0u, 0u, static_cast<unsigned int>(-1) };
+  }
+  if (feat & KTX2_FLAG_NO_KERNING) {
+    features[num_features++] = { HB_TAG('k','e','r','n'), 0u, 0u, static_cast<unsigned int>(-1) };
+  }
+  hb_shape(fs->hb_font, g_hb_buf, num_features ? features : nullptr, num_features);
+
+  unsigned int gcount = 0u;
+  const hb_glyph_info_t *ginfo = hb_buffer_get_glyph_infos(g_hb_buf, &gcount);
+  const hb_glyph_position_t *gpos = hb_buffer_get_glyph_positions(g_hb_buf, &gcount);
+  if (gcount > KTX2_MAX_GLYPHS) return -KWFEX_CF_ST_OVERFLOW;
+
+  if (cacheable && gcount <= KTX2_SHAPE_GLYPH_POOL_LEN) {
+    if (text_bytes > (KTX2_SHAPE_TEXT_POOL_BYTES - g_shape_text_top) ||
+        gcount > (KTX2_SHAPE_GLYPH_POOL_LEN - g_shape_glyph_top)) {
+      shape_cache_reset_internal();
+      g_shape_evictions_total++;
+    }
+    const uint32_t text_off = g_shape_text_top;
+    const uint32_t glyph_off = g_shape_glyph_top;
+    copy_bytes(g_shape_text_pool + text_off, raw_bytes, text_bytes);
+    g_shape_text_top += text_bytes;
+    for (uint32_t i = 0u; i < gcount; ++i) {
+      g_shape_glyph_pool[glyph_off + i].glyph_id  = ginfo[i].codepoint;
+      g_shape_glyph_pool[glyph_off + i].cluster   = ginfo[i].cluster;
+      g_shape_glyph_pool[glyph_off + i].x_advance = gpos[i].x_advance;
+      g_shape_glyph_pool[glyph_off + i].y_advance = gpos[i].y_advance;
+      g_shape_glyph_pool[glyph_off + i].x_offset  = gpos[i].x_offset;
+      g_shape_glyph_pool[glyph_off + i].y_offset  = gpos[i].y_offset;
+    }
+    g_shape_glyph_top += gcount;
+
+    uint32_t slot_idx = base_slot;
+    if (g_shape_cache[base_slot].valid) {
+      if (!g_shape_cache[base_slot + 1u].valid ||
+          g_shape_cache[base_slot + 1u].last_use < g_shape_cache[base_slot].last_use) {
+        slot_idx = base_slot + 1u;
+      } else {
+        g_shape_evictions_total++;
+      }
+    }
+    ktx2_shape_entry_t *e = &g_shape_cache[slot_idx];
+    e->valid = 1u;
+    e->hash = h;
+    e->face_handle = face_handle;
+    e->pixel_size = pixel_size;
+    e->feature_flags = feat;
+    e->direction = direction;
+    e->is_utf16 = u16_tag;
+    e->text_bytes = text_bytes;
+    e->text_off = text_off;
+    e->glyph_count = gcount;
+    e->glyph_off = glyph_off;
+    e->last_use = g_shape_clock;
+
+    *out_recs = g_shape_glyph_pool + glyph_off;
+    *out_count = gcount;
+    return KWFEX_CF_ST_OK;
+  }
+
+  for (uint32_t i = 0u; i < gcount; ++i) {
+    g_shape_tmp[i].glyph_id  = ginfo[i].codepoint;
+    g_shape_tmp[i].cluster   = ginfo[i].cluster;
+    g_shape_tmp[i].x_advance = gpos[i].x_advance;
+    g_shape_tmp[i].y_advance = gpos[i].y_advance;
+    g_shape_tmp[i].x_offset  = gpos[i].x_offset;
+    g_shape_tmp[i].y_offset  = gpos[i].y_offset;
+  }
+  *out_recs = g_shape_tmp;
+  *out_count = gcount;
   return KWFEX_CF_ST_OK;
 }
 
@@ -861,45 +1170,17 @@ static int32_t execute_shape_and_blit_internal(uint64_t req_va, int is_utf16) {
     if ((rc = g_read_all(req.text_va, g_text_buf, text_bytes)) != 0) return rc;
   }
 
-  /* Configure HarfBuzz font scale (deterministic 26.6 fixed-point). */
-  if (fs->hb_pixel_size != req.pixel_size) {
-    hb_font_set_scale(fs->hb_font,
-                      static_cast<int>(req.pixel_size * 64u),
-                      static_cast<int>(req.pixel_size * 64u));
-    hb_font_set_ppem(fs->hb_font, req.pixel_size, req.pixel_size);
-    fs->hb_pixel_size = req.pixel_size;
+  /* Run real upstream HarfBuzz 10.1.0 hb_shape() via collision-verified shaping cache. */
+  const ktx2_shape_glyph_rec_t *recs = nullptr;
+  uint32_t glyph_count = 0u;
+  const uint8_t *raw_text = is_utf16 ? reinterpret_cast<const uint8_t *>(g_utf16_buf) : g_text_buf;
+  if ((rc = shape_text_cached(
+           req.face_handle, fs, req.pixel_size, req.flags, req.direction,
+           is_utf16, req.text_len, text_bytes, raw_text, &recs, &glyph_count)) != 0) {
+    return rc;
   }
 
-  /* Run real upstream HarfBuzz 10.1.0 hb_shape() (OpenType GPOS/GSUB kerning + ligatures). */
-  hb_buffer_reset(g_hb_buf);
-  if (is_utf16) {
-    hb_buffer_add_utf16(g_hb_buf, g_utf16_buf,
-                        static_cast<int>(req.text_len), 0u, static_cast<int>(req.text_len));
-  } else {
-    hb_buffer_add_utf8(g_hb_buf, reinterpret_cast<const char *>(g_text_buf),
-                       static_cast<int>(req.text_len), 0u, static_cast<int>(req.text_len));
-  }
-  if (req.direction == KTX2_DIR_LTR) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_LTR);
-  else if (req.direction == KTX2_DIR_RTL) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_RTL);
-  hb_buffer_guess_segment_properties(g_hb_buf);
-
-  hb_feature_t features[3];
-  unsigned int num_features = 0u;
-  if (req.flags & KTX2_FLAG_NO_LIGATURES) {
-    features[num_features++] = { HB_TAG('l','i','g','a'), 0u, 0u, static_cast<unsigned int>(-1) };
-    features[num_features++] = { HB_TAG('c','l','i','g'), 0u, 0u, static_cast<unsigned int>(-1) };
-  }
-  if (req.flags & KTX2_FLAG_NO_KERNING) {
-    features[num_features++] = { HB_TAG('k','e','r','n'), 0u, 0u, static_cast<unsigned int>(-1) };
-  }
-  hb_shape(fs->hb_font, g_hb_buf, num_features ? features : nullptr, num_features);
-
-  unsigned int glyph_count = 0u;
-  const hb_glyph_info_t *ginfo = hb_buffer_get_glyph_infos(g_hb_buf, &glyph_count);
-  const hb_glyph_position_t *gpos = hb_buffer_get_glyph_positions(g_hb_buf, &glyph_count);
-  if (glyph_count > KTX2_MAX_GLYPHS) return -KWFEX_CF_ST_OVERFLOW;
-
-  /* Resolve & rasterize glyphs via real upstream FreeType 2.13.3 + LRU cache. */
+  /* Resolve & rasterize glyphs via real upstream FreeType 2.13.3 + 512-slot glyph cache. */
   const uint32_t mode = (req.flags & KTX2_FLAG_LCD_RGB) ? KTX2_FLAG_LCD_RGB : KTX2_FLAG_GRAY;
   const int32_t line_height_px = static_cast<int32_t>(req.pixel_size + (req.pixel_size / 4u) + 2u);
   const int32_t max_w_26_6 = static_cast<int32_t>(req.max_line_width) * 64;
@@ -909,12 +1190,12 @@ static int32_t execute_shape_and_blit_internal(uint64_t req_va, int is_utf16) {
   uint32_t run_hits = 0u, run_misses = 0u, glyphs_drawn = 0u, pixels_hit = 0u;
 
   for (uint32_t i = 0u; i < glyph_count; ++i) {
-    const uint32_t gid = ginfo[i].codepoint;
-    const uint32_t cl  = ginfo[i].cluster;
-    const int32_t x_adv = gpos[i].x_advance;
-    const int32_t y_adv = gpos[i].y_advance;
-    const int32_t x_off = gpos[i].x_offset;
-    const int32_t y_off = gpos[i].y_offset;
+    const uint32_t gid = recs[i].glyph_id;
+    const uint32_t cl  = recs[i].cluster;
+    const int32_t x_adv = recs[i].x_advance;
+    const int32_t y_adv = recs[i].y_advance;
+    const int32_t x_off = recs[i].x_offset;
+    const int32_t y_off = recs[i].y_offset;
 
     if (max_w_26_6 > 0 && cursor_x_26_6 > 0 && (cursor_x_26_6 + x_adv) > max_w_26_6) {
       cursor_x_26_6 = 0;
@@ -1075,36 +1356,15 @@ extern "C" int32_t ktx2_shape_and_blit_utf16_batch_v1(uint64_t req_va) {
     const uint32_t tbytes = run.text_units * 2u;
     if ((rc = g_read_all(run.text_va, g_utf16_buf, tbytes)) != 0) return rc;
 
-    if (fs->hb_pixel_size != run.pixel_size) {
-      hb_font_set_scale(fs->hb_font,
-                        static_cast<int>(run.pixel_size * 64u),
-                        static_cast<int>(run.pixel_size * 64u));
-      hb_font_set_ppem(fs->hb_font, run.pixel_size, run.pixel_size);
-      fs->hb_pixel_size = run.pixel_size;
+    const ktx2_shape_glyph_rec_t *recs = nullptr;
+    uint32_t glyph_count = 0u;
+    if ((rc = shape_text_cached(
+             req.face_handle, fs, run.pixel_size, run.flags, req.direction,
+             1, run.text_units, tbytes,
+             reinterpret_cast<const uint8_t *>(g_utf16_buf),
+             &recs, &glyph_count)) != 0) {
+      return rc;
     }
-
-    hb_buffer_reset(g_hb_buf);
-    hb_buffer_add_utf16(g_hb_buf, g_utf16_buf,
-                        static_cast<int>(run.text_units), 0u, static_cast<int>(run.text_units));
-    if (req.direction == KTX2_DIR_LTR) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_LTR);
-    else if (req.direction == KTX2_DIR_RTL) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_RTL);
-    hb_buffer_guess_segment_properties(g_hb_buf);
-
-    hb_feature_t features[3];
-    unsigned int num_features = 0u;
-    if (run.flags & KTX2_FLAG_NO_LIGATURES) {
-      features[num_features++] = { HB_TAG('l','i','g','a'), 0u, 0u, static_cast<unsigned int>(-1) };
-      features[num_features++] = { HB_TAG('c','l','i','g'), 0u, 0u, static_cast<unsigned int>(-1) };
-    }
-    if (run.flags & KTX2_FLAG_NO_KERNING) {
-      features[num_features++] = { HB_TAG('k','e','r','n'), 0u, 0u, static_cast<unsigned int>(-1) };
-    }
-    hb_shape(fs->hb_font, g_hb_buf, num_features ? features : nullptr, num_features);
-
-    unsigned int glyph_count = 0u;
-    const hb_glyph_info_t *ginfo = hb_buffer_get_glyph_infos(g_hb_buf, &glyph_count);
-    const hb_glyph_position_t *gpos = hb_buffer_get_glyph_positions(g_hb_buf, &glyph_count);
-    if (glyph_count > KTX2_MAX_GLYPHS) return -KWFEX_CF_ST_OVERFLOW;
 
     const uint32_t mode = (run.flags & KTX2_FLAG_LCD_RGB) ? KTX2_FLAG_LCD_RGB : KTX2_FLAG_GRAY;
     const int32_t line_height_px = static_cast<int32_t>(run.pixel_size + (run.pixel_size / 4u) + 2u);
@@ -1118,10 +1378,10 @@ extern "C" int32_t ktx2_shape_and_blit_utf16_batch_v1(uint64_t req_va) {
     total_glyphs += glyph_count;
 
     for (uint32_t i = 0u; i < glyph_count; ++i) {
-      const uint32_t gid = ginfo[i].codepoint;
-      const int32_t x_adv = gpos[i].x_advance;
-      const int32_t x_off = gpos[i].x_offset;
-      const int32_t y_off = gpos[i].y_offset;
+      const uint32_t gid = recs[i].glyph_id;
+      const int32_t x_adv = recs[i].x_advance;
+      const int32_t x_off = recs[i].x_offset;
+      const int32_t y_off = recs[i].y_offset;
       if (max_w_26_6 > 0 && cursor_x_26_6 > 0 && (cursor_x_26_6 + x_adv) > max_w_26_6) {
         cursor_x_26_6 = 0;
         line_idx++;

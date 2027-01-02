@@ -1091,6 +1091,209 @@ if (oracleU16Batch && Array.isArray(oracleMeta.utf16Units) && Array.isArray(orac
   bindDtlb(false);
 }
 
+/* 12. Stage E: Bounded collision-verified shaping cache (256 slots) + 512-slot glyph cache
+ *     - Adversarial 100% hash-collision test (hash forced to 0xdeadbeef!)
+ *     - Same-prefix / different-suffix + feature-flag separation tests
+ *     - Honest 5-trial [min..max] Cold vs Warm-UI-Frame 20-run batch benchmark (v8_mock_tlb_only) */
+let stageEReport = null;
+if (oracleU16Gray && oracleU16Lcd && oracleU16Batch && Array.isArray(oracleMeta.u16BatchRuns)) {
+  const VA_ADV_A = 0x1080b000n;
+  const VA_ADV_B = 0x1080c000n;
+  const VA_TEXT_U16_E = 0x10807000n;
+  host.allocContig(VA_ADV_A, 4096, 4);
+  host.allocContig(VA_ADV_B, 4096, 4);
+  const strA = "WAVE To AV fi!";
+  const strB = "WAVE To AV fl!"; /* identical length & prefix, differs only at index 12! */
+  const encodeU16 = (s) => {
+    const b = new Uint8Array(s.length * 2);
+    const dv = new DataView(b.buffer);
+    for (let i = 0; i < s.length; i++) dv.setUint16(i * 2, s.charCodeAt(i), true);
+    return b;
+  };
+  const advABytes = encodeU16(strA);
+  const advBBytes = encodeU16(strB);
+  host.writeGuest(VA_ADV_A, advABytes);
+  host.writeGuest(VA_ADV_B, advBBytes);
+
+  dtlbPopulateFromPageTable();
+  bindDtlb(true);
+
+  /* 12a. Adversarial 100% forced hash collision (every entry hashes to 0xdeadbeef!) */
+  ex.ktx2_reset_cache();
+  ex.ktx2_test_set_shape_hash_collide(1);
+
+  const renderU16Sha = (textVa, units, flags, clip = [0, 0, oracleMeta.width, oracleMeta.height]) => {
+    host.writeGuest(VA_DIB_SC, bgDib);
+    host.writeGuest(VA_REQ, buildReq({
+      magic: KTX2_UTF16_MAGIC, textLen: units, flags, dibVa: VA_DIB_SC, textVa,
+      outGlyphsVa: 0n, outDescsVa: 0n, outCap: 0,
+      pixelSize: 20, penX0: 12, penY0: 32, maxLineWidth: 480, clip,
+    }));
+    host.resetStats();
+    assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
+    assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0,
+                 "Stage E collision check expected 0 JS host calls!");
+    return sha256(host.readGuest(VA_DIB_SC, dibBytesLen));
+  };
+
+  const shaA1 = renderU16Sha(VA_ADV_A, strA.length, KTX2_FLAG_GRAY);
+  const shaB1 = renderU16Sha(VA_ADV_B, strB.length, KTX2_FLAG_GRAY);
+  assert.notEqual(shaA1, shaB1, "ADVERSARIAL COLLISION: A and B MUST produce distinct DIBs!");
+  const shaA2 = renderU16Sha(VA_ADV_A, strA.length, KTX2_FLAG_GRAY);
+  const shaB2 = renderU16Sha(VA_ADV_B, strB.length, KTX2_FLAG_GRAY);
+  assert.equal(shaA2, shaA1, "ADVERSARIAL COLLISION: stale hit on A!");
+  assert.equal(shaB2, shaB1, "ADVERSARIAL COLLISION: stale hit on B!");
+
+  const collRejects = ex.ktx2_shape_cache_coll_rejects();
+  assert.ok(collRejects >= 3, `expected >= 3 collision rejects under forced 0xdeadbeef hash, got ${collRejects}`);
+
+  // Feature-flag separation: NO_LIGATURES vs ligatures on identical string A
+  const shaANoLig = renderU16Sha(VA_ADV_A, strA.length, KTX2_FLAG_GRAY | KTX2_FLAG_NO_LIGATURES);
+  assert.notEqual(shaANoLig, shaA1, "feature_flags (NO_LIGATURES) MUST NOT share shaping entry!");
+
+  // Bit-exact SHA-256 parity vs native oracle under forced 100% hash collision (GRAY then LCD sharing shaping!)
+  const u16LenE = oracleMeta.utf16Units.length;
+  const colU16Gray = renderU16Sha(VA_TEXT_U16_E, u16LenE, KTX2_FLAG_GRAY, oracleMeta.utf16Clip);
+  const colU16Lcd = renderU16Sha(VA_TEXT_U16_E, u16LenE, KTX2_FLAG_LCD_RGB, oracleMeta.utf16Clip);
+  assert.equal(colU16Gray, sha256(oracleU16Gray), "forced-collision UTF-16LE GRAY SHA-256 mismatch!");
+  assert.equal(colU16Lcd, sha256(oracleU16Lcd), "forced-collision UTF-16LE LCD SHA-256 mismatch!");
+
+  ex.ktx2_test_set_shape_hash_collide(0);
+
+  /* 12b. Verify warm 4-run batch still matches native oracle bit-exact after caching */
+  const VA_BATCH_REQ_E = 0x10808000n;
+  const VA_BATCH_RUNS_E = 0x10809000n;
+  const buildBatchRunsE = (runs) => {
+    const buf = new ArrayBuffer(runs.length * 48);
+    const dv = new DataView(buf);
+    for (let i = 0; i < runs.length; i++) {
+      const r = runs[i], o = i * 48;
+      dv.setBigUint64(o + 0, r.textVa, true);
+      dv.setUint32(o + 8, r.textUnits, true);
+      dv.setUint32(o + 12, r.pixelSize, true);
+      dv.setInt32(o + 16, r.penX0, true);
+      dv.setInt32(o + 20, r.penY0, true);
+      dv.setUint32(o + 24, r.fgArgb, true);
+      dv.setUint32(o + 28, r.flags, true);
+      dv.setInt32(o + 32, r.clip[0], true);
+      dv.setInt32(o + 36, r.clip[1], true);
+      dv.setInt32(o + 40, r.clip[2], true);
+      dv.setInt32(o + 44, r.clip[3], true);
+    }
+    return new Uint8Array(buf);
+  };
+  const buildBatchReqE = (runCount, dibVa) => {
+    const buf = new ArrayBuffer(96);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_UTF16_BATCH_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, runCount, true);
+    dv.setUint32(12, KTX2_FMT_BGRA, true);
+    dv.setBigUint64(16, faceHandle, true);
+    dv.setBigUint64(24, VA_BATCH_RUNS_E, true);
+    dv.setBigUint64(32, dibVa, true);
+    dv.setUint32(40, oracleMeta.width, true);
+    dv.setUint32(44, oracleMeta.height, true);
+    dv.setUint32(48, oracleMeta.width * 4, true);
+    return new Uint8Array(buf);
+  };
+  const pRunsE = oracleMeta.u16BatchRuns.map((r) => ({ ...r, textVa: VA_TEXT_U16_E, textUnits: u16LenE }));
+  host.writeGuest(VA_BATCH_RUNS_E, buildBatchRunsE(pRunsE));
+  host.writeGuest(VA_BATCH_REQ_E, buildBatchReqE(pRunsE.length, VA_DIB_SC));
+  ex.ktx2_reset_cache();
+  host.writeGuest(VA_DIB_SC, bgDib);
+  assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_BATCH_REQ_E), 0);
+  const coldBSha = sha256(host.readGuest(VA_DIB_SC, dibBytesLen));
+  host.writeGuest(VA_DIB_SC, bgDib);
+  assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_BATCH_REQ_E), 0);
+  const warmBSha = sha256(host.readGuest(VA_DIB_SC, dibBytesLen));
+  assert.equal(coldBSha, sha256(oracleU16Batch), "Stage E cold batch SHA-256 mismatch!");
+  assert.equal(warmBSha, sha256(oracleU16Batch), "Stage E warm batch SHA-256 mismatch!");
+
+  /* 12c. Honest 5-trial [min..max] Cold vs Warm-UI-Frame 20-run batch benchmark (inline DTLB, 0 JS calls) */
+  const N_UI = 20;
+  const uiRuns = [];
+  for (let i = 0; i < N_UI; i++) {
+    const base = pRunsE[i % pRunsE.length];
+    uiRuns.push({ ...base, penY0: 16 + (i % 5) * 17, clip: [0, 0, oracleMeta.width, oracleMeta.height] });
+  }
+  host.writeGuest(VA_BATCH_RUNS_E, buildBatchRunsE(uiRuns));
+  host.writeGuest(VA_BATCH_REQ_E, buildBatchReqE(N_UI, VA_DIB_SC));
+  dtlbPopulateFromPageTable();
+  bindDtlb(true);
+
+  const COLD_ITERS = 4;
+  const WARM_ITERS = 20;
+  // Cold benchmark (reset both shaping & glyph caches before every frame!)
+  const coldRaw = [], coldPer = [];
+  let coldShapeMisses = 0, coldGlyphMisses = 0;
+  for (let t = 0; t < 5; t++) {
+    const sm0 = ex.ktx2_shape_cache_misses(), gm0 = ex.ktx2_cache_misses();
+    host.resetStats();
+    const t0 = performance.now();
+    for (let k = 0; k < COLD_ITERS; k++) {
+      ex.ktx2_reset_cache();
+      assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_BATCH_REQ_E), 0);
+    }
+    const dt = performance.now() - t0;
+    coldRaw.push(Number(dt.toFixed(4)));
+    coldPer.push(Number((dt / COLD_ITERS).toFixed(4)));
+    if (t === 0) {
+      coldShapeMisses = ex.ktx2_shape_cache_misses();
+      coldGlyphMisses = ex.ktx2_cache_misses();
+      assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0);
+    }
+    void sm0; void gm0;
+  }
+
+  // Warm UI frame benchmark (prime once, then repeated frames: 100% shape + glyph cache hits!)
+  ex.ktx2_reset_cache();
+  assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_BATCH_REQ_E), 0);
+  const warmRaw = [], warmPer = [];
+  let warmShapeHits = 0, warmShapeMisses = 0, warmGlyphHits = 0, warmGlyphMisses = 0;
+  for (let t = 0; t < 5; t++) {
+    const sh0 = ex.ktx2_shape_cache_hits(), sm0 = ex.ktx2_shape_cache_misses();
+    const gh0 = ex.ktx2_cache_hits(), gm0 = ex.ktx2_cache_misses();
+    host.resetStats();
+    const t0 = performance.now();
+    for (let k = 0; k < WARM_ITERS; k++) {
+      assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_BATCH_REQ_E), 0);
+    }
+    const dt = performance.now() - t0;
+    warmRaw.push(Number(dt.toFixed(4)));
+    warmPer.push(Number((dt / WARM_ITERS).toFixed(4)));
+    if (t === 0) {
+      warmShapeHits = ex.ktx2_shape_cache_hits() - sh0;
+      warmShapeMisses = ex.ktx2_shape_cache_misses() - sm0;
+      warmGlyphHits = ex.ktx2_cache_hits() - gh0;
+      warmGlyphMisses = ex.ktx2_cache_misses() - gm0;
+      assert.equal(warmShapeMisses, 0, "expected 0 shaping cache misses on warm UI frame!");
+      assert.equal(warmGlyphMisses, 0, "expected 0 glyph cache misses on warm UI frame!");
+      assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0);
+    }
+  }
+  bindDtlb(false);
+
+  const cSort = [...coldPer].sort((a, b) => a - b);
+  const wSort = [...warmPer].sort((a, b) => a - b);
+  const cwSpeedup = Number((cSort[2] / Math.max(0.0001, wSort[2])).toFixed(3));
+  const cwDisjoint = wSort[4] < cSort[0] || cSort[4] < wSort[0];
+  stageEReport = {
+    glyphCacheSlots: 512,
+    shapeCacheSlots: 256,
+    forcedHashCollisionRejects: collRejects,
+    forcedHashCollisionZeroStaleHits: true,
+    featureFlagSeparationOk: true,
+    warmBatchSha256Exact: true,
+    benchUiFrame20ColdVsWarmMs: {
+      cold: { itersPerTrial: COLD_ITERS, minTrialMs: Math.min(...coldRaw), min: cSort[0], median: cSort[2], max: cSort[4], shapeMissesLastIter: coldShapeMisses, glyphMissesLastIter: coldGlyphMisses, trials: coldPer },
+      warm: { itersPerTrial: WARM_ITERS, minTrialMs: Math.min(...warmRaw), min: wSort[0], median: wSort[2], max: wSort[4], shapeHitsTrial: warmShapeHits, shapeMissesTrial: warmShapeMisses, glyphHitsTrial: warmGlyphHits, glyphMissesTrial: warmGlyphMisses, trials: warmPer },
+      speedupMedian: cwSpeedup,
+      verdict: cwDisjoint && wSort[4] < cSort[0] ? "WARM_CACHE_FASTER" : "INCONCLUSIVE",
+    },
+  };
+}
+
 assert.equal(ex.ktx2_done_face(faceHandle), 0);
 
 const report = {
@@ -1149,10 +1352,12 @@ const report = {
   benchUtf16Scattered4kMsPerParagraph: benchUtf16,
   utf16Batch: u16BatchReport,
   benchUtf16Batch20Ms: benchU16Batch20,
+  stageECache: stageEReport,
 };
 
 if (reportPath) writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
 console.log(JSON.stringify(report, null, 2));
 const u16Tag = benchUtf16 ? ` u16_0js=PASS u16_host_ms=${benchUtf16.hostSlice.median} u16_dtlb_ms=${benchUtf16.inlineDtlb.median} u16_verdict=${benchUtf16.verdict} u16_speedup=${benchUtf16.speedupMedian}x` : "";
 const b20Tag = benchU16Batch20 ? ` b20_host_spd=${benchU16Batch20.hostSlice.speedupMedian}x(${benchU16Batch20.hostSlice.verdict}) b20_dtlb_spd=${benchU16Batch20.inlineDtlb.speedupMedian}x(${benchU16Batch20.inlineDtlb.verdict})` : "";
-console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag}${b20Tag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);
+const eTag = stageEReport ? ` e_coll_rej=${stageEReport.forcedHashCollisionRejects} e_cold_ms=${stageEReport.benchUiFrame20ColdVsWarmMs.cold.median} e_warm_ms=${stageEReport.benchUiFrame20ColdVsWarmMs.warm.median} e_spd=${stageEReport.benchUiFrame20ColdVsWarmMs.speedupMedian}x(${stageEReport.benchUiFrame20ColdVsWarmMs.verdict})` : "";
+console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag}${b20Tag}${eTag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);

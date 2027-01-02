@@ -118,6 +118,9 @@ jobs:
           wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=131072 \
             --export=ktx2_ptr_size --export=ktx2_long_size \
             --export=ktx2_cache_hits --export=ktx2_cache_misses \
+            --export=ktx2_shape_cache_hits --export=ktx2_shape_cache_misses \
+            --export=ktx2_shape_cache_coll_rejects --export=ktx2_shape_cache_evictions \
+            --export=ktx2_test_set_shape_hash_collide \
             --export=ktx2_priv_allocs --export=ktx2_priv_frees \
             --export=ktx2_reset_cache --export=ktx2_export_layout_report \
             --export=ktx2_init --export=ktx2_load_font_mem --export=ktx2_done_face \
