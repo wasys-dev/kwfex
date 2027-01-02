@@ -68,7 +68,7 @@ lines.push("> Strictly partitioned by runtime & workload class. Overlapping `[mi
 lines.push("");
 
 // --- 1. PR #124 LIVE Wine 11.0 Synthetic ---
-lines.push("## 1. LIVE ABI 10 LINUX — `Wine 11.0` Self-Authored Synthetic PEs (`#124` `53305056214`)");
+lines.push("## 1. LIVE ABI 10 LINUX — `Wine 11.0` Self-Authored Synthetic PEs (`#124` `53307970866`)");
 lines.push("");
 const p124 = findFile(dir124, "real_app_profile_report.json");
 if (p124) {
@@ -230,10 +230,10 @@ if (p123) {
   const r = JSON.parse(readFileSync(p123, "utf8"));
   const sp = r.stretchParity?.checks ? Object.entries(r.stretchParity.checks).map(([k, v]) => `${k}=${v}`).join(",") : "—";
   const info = `liveLinux=${r.liveLinuxIntegration ?? false} stretch=[${sp}] pixelMathChanges=${r.pixelMathChanges ?? 0}`;
-  lines.push(`| \`#123\` | \`53308367950\` | \`${p123.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#123\` | \`53309199198\` | \`${p123.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR123_OK file=${p123.split("/").pop()} ${info}`);
 } else if (dir123) {
-  lines.push("| `#123` | `53308367950` | _(not found)_ | — |");
+  lines.push("| `#123` | `53309199198` | _(not found)_ | — |");
 }
 
 const p126 = findMatching(dir126, /report.*\.json$/i)[0] ?? findMatching(dir126, /\.json$/i)[0];

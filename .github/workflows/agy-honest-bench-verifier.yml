@@ -45,15 +45,15 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53305056214'
-          name: real-app-profile-report-6d3a434894498f63f6e859bc0187d377298aae14
+          run-id: '53307970866'
+          name: real-app-profile-report-b0d8cf709ff22fe4ff51601bbc7e28949ddb84ed
           path: inputs/pr124
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53300508612'
-          name: consumer-smoke-report-0f81067be4816d48c703d69255306239784e8965
+          run-id: '53307968066'
+          name: consumer-smoke-report-17fe213528a2e92e73981cd2ed63f732a3399698
           path: inputs/pr124_smoke
 
       - uses: actions/download-artifact@v4
@@ -87,8 +87,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53308367950'
-          name: kwfex-llvm-auto-mem1-simd-67c258a64ca8343511dc78df1862f8fd5cf0750e
+          run-id: '53309199198'
+          name: kwfex-llvm-auto-mem1-simd-52f72fd2803448a2a159d2ed029f9c16531e62d5
           path: inputs/pr123
 
       - uses: actions/download-artifact@v4
@@ -152,5 +152,5 @@ jobs:
           node tools/truth-audit/audit_consumer_smoke.mjs \
             --smoke-dir inputs/pr124_smoke \
             --baseline-dir inputs/pr124 \
-            --label "#124 53300508612 artifact 18466018872 (Wine 11.0 KTX2+KDF2 smoke v3)" \
+            --label "#124 53307968066 artifact 18469987665 (Wine 11.0 KTX2+KDF2 smoke v5)" \
             | tee -a "$GITHUB_STEP_SUMMARY"
