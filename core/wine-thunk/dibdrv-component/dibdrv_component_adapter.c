@@ -1181,7 +1181,7 @@ static void comp_scale_row_common(
     int32_t rc = comp_guest_read_u32(srow_va + (uint64_t)(uint32_t)x * 4u, &src_buf[x]);
     if (rc != 0) { g_fault = rc; return; }
   }
-  if (keep_dst) {
+  if (keep_dst || is_shrink) {
     for (int x = 0; x < dw; ++x) {
       int32_t rc = comp_guest_read_u32(drow_va + (uint64_t)(uint32_t)x * 4u, &dst_buf[x]);
       if (rc != 0) { g_fault = rc; return; }
