@@ -532,6 +532,7 @@ if [[ -n "${WINE_FULL_DIR:-}" ]]; then
     "$OUT/mem1/wine-kpf1-mem1-simd.wasm" \
     "$OUT/wine_dibdrv/wine-dibdrv-core-provenance.json" \
     "$OUT/dibdrv-mem1-e2e.json"
+  grep -nE "^(static|#define).*\b(edge_coord|triangle_weights|triangle_det|triangle_coords|gradient_rgb_8888|gradient_triangle_8888|gradient_rect_8888)\b" "$WINE_FULL_DIR/dlls/win32u/dibdrv/primitives.c" || true
 fi
 
 (cd "$OUT" && find . -maxdepth 2 -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
