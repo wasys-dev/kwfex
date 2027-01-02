@@ -3145,6 +3145,88 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   console.log(`KTX2_GGO_ALL_FMTS_SIMD_OK iters=${G8_ITERS} warm_slices=0r/0w mono_ms=${g1S[2].toFixed(3)}[${g1S[0].toFixed(3)}..${g1S[4].toFixed(3)}] g4_ms=${g4S[2].toFixed(3)}[${g4S[0].toFixed(3)}..${g4S[4].toFixed(3)}] g8_ms=${g8S[2].toFixed(3)}[${g8S[0].toFixed(3)}..${g8S[4].toFixed(3)}] min_ms_ok=${Math.min(g1S[0], g4S[0], g8S[0]) >= 3.0 ? 1 : 0} mode=v8_mock_tlb_only`);
 }
 
+/* 25b. GGO_METRICS / GGO_NATIVE zero-raster audit + op=9 LOAD_FONT 64p-coalesced (256 KiB) mem1 audit */
+{
+  const KTX2_GGO_WINE_EXACT = 0x0100;
+  const VA_AU_REQ = VA_REQ;
+  const VA_AU_BMP = VA_REQ_Y;
+  const readH = () => new DataView(host.readGuest(VA_AU_REQ, 8).buffer).getBigUint64(0, true);
+  dtlbPopulateFromPageTable();
+
+  // 1. Measure op=9 LOAD_FONT cold (host-slice) vs warm (64p-coalesced dtlb_v2), minTrialMs >= 3.0 ms
+  const LF_ITERS = 30;
+  const lfHostMs = [];
+  const lfDtlbMs = [];
+  let hostLoadSlices = 0;
+  let dtlbLoadSlices = 0;
+  let dtlbLoadPf = 0;
+  const live0 = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
+
+  for (let t = 0; t < 5; t++) {
+    ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 4n);
+    host.resetStats();
+    let t0 = performance.now();
+    for (let i = 0; i < LF_ITERS; i++) {
+      assert.equal(ex.ktx2_load_font_mem(VA_FONT, fontBytes.length, VA_AU_REQ), 0);
+      assert.equal(ex.ktx2_done_face(readH()), 0);
+    }
+    lfHostMs.push(performance.now() - t0);
+    if (t === 0) hostLoadSlices = host.stats.sliceRead + host.stats.sliceWrite;
+
+    ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 4n);
+    host.resetStats();
+    t0 = performance.now();
+    for (let i = 0; i < LF_ITERS; i++) {
+      assert.equal(ex.ktx2_load_font_mem(VA_FONT, fontBytes.length, VA_AU_REQ), 0);
+      assert.equal(ex.ktx2_done_face(readH()), 0);
+    }
+    lfDtlbMs.push(performance.now() - t0);
+    if (t === 0) {
+      dtlbLoadSlices = host.stats.sliceRead + host.stats.sliceWrite;
+      dtlbLoadPf = host.stats.preflightRead + host.stats.preflightWrite;
+    }
+  }
+  assert.equal(dtlbLoadSlices, 0, `expected 0 warm host slices on 64p-coalesced op=9 LOAD_FONT, got ${dtlbLoadSlices}`);
+  assert.equal(dtlbLoadPf, 0, `expected 0 warm preflights on 64p-coalesced op=9 LOAD_FONT, got ${dtlbLoadPf}`);
+  assert.equal(ex.ktx2_priv_allocs() - ex.ktx2_priv_frees(), live0, "op=9 LOAD_FONT bench leaked memory");
+  const lfhS = [...lfHostMs].sort((a, b) => a - b);
+  const lfdS = [...lfDtlbMs].sort((a, b) => a - b);
+  const lfDisjoint = lfdS[4] < lfhS[0] || lfhS[4] < lfdS[0];
+  const lfGe3 = lfhS[0] >= 3.0 && lfdS[0] >= 3.0;
+  const lfVerdict = lfDisjoint && lfGe3 && lfdS[4] < lfhS[0] ? "DTLB_64P_FASTER" : "INCONCLUSIVE";
+  console.log(`KTX2_LOAD_FONT_64P_BENCH_OK font_b=${fontBytes.length} iters=${LF_ITERS} host_slices=${hostLoadSlices} dtlb_slices=${dtlbLoadSlices} dtlb_pf=${dtlbLoadPf} host_ms=${lfhS[2].toFixed(3)}[${lfhS[0].toFixed(3)}..${lfhS[4].toFixed(3)}] dtlb_ms=${lfdS[2].toFixed(3)}[${lfdS[0].toFixed(3)}..${lfdS[4].toFixed(3)}] speedup=${(lfhS[2] / Math.max(0.0001, lfdS[2])).toFixed(2)}x verdict=${lfVerdict} mode=v8_mock_tlb_only`);
+
+  // 2. Verify GGO_METRICS (wine_exact & default) and GGO_NATIVE never write VA_AU_BMP and incur 0 slices
+  assert.equal(ex.ktx2_load_font_mem(VA_FONT, fontBytes.length, VA_AU_REQ), 0);
+  const auFh = readH();
+  const sentinel = new Uint8Array(4096).fill(0xaa);
+  host.writeGuest(VA_AU_BMP, sentinel);
+  host.resetStats();
+  for (const [fmt, fl] of [[0, KTX2_GGO_WINE_EXACT], [0, 0], [2, 0]]) {
+    const reqBuf = new ArrayBuffer(112);
+    const dv = new DataView(reqBuf);
+    dv.setUint32(0, 0x39314f47, true);
+    dv.setUint32(4, 1, true);
+    dv.setUint32(8, 24, true);
+    dv.setUint32(12, 65, true);
+    dv.setBigUint64(16, auFh, true);
+    dv.setBigUint64(24, VA_AU_BMP, true);
+    dv.setUint32(32, 4096, true);
+    dv.setUint32(36, fmt | fl, true);
+    host.writeGuest(VA_AU_REQ, new Uint8Array(reqBuf));
+    assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_AU_REQ), 0);
+  }
+  const bmpAfter = host.readGuest(VA_AU_BMP, 4096);
+  for (let i = 0; i < 4096; i++) assert.equal(bmpAfter[i], 0xaa, `GGO_METRICS/NATIVE mutated dst byte ${i}`);
+  const nrSlices = host.stats.sliceRead + host.stats.sliceWrite;
+  const nrPf = host.stats.preflightRead + host.stats.preflightWrite;
+  assert.equal(nrSlices, 0);
+  assert.equal(nrPf, 0);
+  assert.equal(ex.ktx2_done_face(auFh), 0);
+  ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 4n);
+  console.log(`KTX2_GGO_METRICS_NO_RASTER_OK sentinel_mutated=0 warm_slices=${nrSlices}r/0w warm_pf=${nrPf}r/0w fmts=METRICS_EXACT,METRICS,NATIVE mode=v8_mock_tlb_only`);
+}
+
 /* 26. 50-process heap stability regression (FNV-1a font blob dedup + LRU):
  *     - 50 sequential processes × 3 loads of same font = 150 loads (0 `-3` overflows!)
  *     - Even processes (25) release cleanly via DONE_FACE; odd processes (25) simulate `_exit` leak (75 > 64 -> LRU!)

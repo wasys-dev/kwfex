@@ -40,7 +40,7 @@
 #include "ktx2_inline_dtlb.h"
 
 #define KTX2_MEM1_SPLIT_SLICE  (-99)
-#define KTX2_MAX_SLICE_BYTES   65536u
+#define KTX2_MAX_SLICE_BYTES   KTX2_DTLB_MAX_SLICE /* 256 KiB (64p coalesced DTLB span) */
 #define KTX2_DST_WIN_SLOTS     1024u /* 4 MiB zero-conflict 4 KiB VPN cache */
 
 extern "C" {
