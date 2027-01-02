@@ -13,7 +13,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,24 +8041,810 @@
+@@ -8036,24 +8041,826 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -124,6 +124,14 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    kwfex_ab_pending_dst = dst_va;
 +    if (src_va != 0) kwfex_ab_pending_src_bloom |= kwfex_ab_src_bloom_mask(src_va);
 +}
++
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++extern void kwfex_kdf2_w32_set_pre_flush_fn(void (*fn)(void));
++extern int32_t kwfex_kdf2_w32_on_gdi_flush(void);
++#define KWFEX_KDF2_FLUSH_BEFORE_ENQ() ((void)kwfex_kdf2_w32_on_gdi_flush())
++#else
++#define KWFEX_KDF2_FLUSH_BEFORE_ENQ() ((void)0)
++#endif
 +
 +void kwfex_autobatch_flush_all(void);
 +void kwfex_autobatch_flush_all(void)
@@ -278,6 +286,9 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +                kwfex_ab_gl_aa16_fn = (kwfex_ab_gl_aa16_fn_t)dlsym(h, "kwfex_wine_autobatch_glyph_aa16_v1");
 +                kwfex_ab_gl_lcd_fn = (kwfex_ab_gl_lcd_fn_t)dlsym(h, "kwfex_wine_autobatch_glyph_lcd_v1");
 +                __atomic_store_n(&kwfex_ab_mode, mode, __ATOMIC_RELEASE);
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++                kwfex_kdf2_w32_set_pre_flush_fn(kwfex_autobatch_flush_all);
++#endif
 +            }
 +        }
 +    }
@@ -349,6 +360,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    abm = __atomic_load_n(&kwfex_ab_mode, __ATOMIC_ACQUIRE);
 +    if (abm < 1 || !kwfex_ab_tblt_fn) return 1;
 +    dst_is_dib = (abm == 1) ? kwfex_ab_is_dibsection(dst_bits) : 0;
++    KWFEX_KDF2_FLUSH_BEFORE_ENQ();
 +    kwfex_vt_busy = 1;
 +    rc = kwfex_ab_tblt_fn(dst_bits, dst_w, dst_h, dst_stride, dst_is_dib,
 +                          src_bits, src_w, src_h, src_stride,
@@ -385,6 +397,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    abm = __atomic_load_n(&kwfex_ab_mode, __ATOMIC_ACQUIRE);
 +    if (abm < 1 || !kwfex_ab_sblt_fn) return 1;
 +    dst_is_dib = (abm == 1) ? kwfex_ab_is_dibsection(dst_bits) : 0;
++    KWFEX_KDF2_FLUSH_BEFORE_ENQ();
 +    kwfex_vt_busy = 1;
 +    rc = kwfex_ab_sblt_fn(dst_bits, dst_w, dst_h, dst_stride, dst_is_dib,
 +                          src_bits, src_w, src_h, src_stride,
@@ -412,6 +425,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    {
 +        req->dst.reserved = kwfex_ab_is_dibsection((const void *)(uintptr_t)req->dst.bits_va) ? 1u : 0u;
 +    }
++    KWFEX_KDF2_FLUSH_BEFORE_ENQ();
 +    kwfex_vt_busy = 1;
 +    rc = kwfex_ab_enq_fn(req, &st);
 +    kwfex_vt_busy = 0;
@@ -721,6 +735,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +        {
 +            int dst_is_dib = (abm == 1) ? kwfex_ab_is_dibsection(dst->bits.ptr) : 0;
 +            int rc_q;
++    KWFEX_KDF2_FLUSH_BEFORE_ENQ();
 +            kwfex_vt_busy = 1;
 +            rc_q = kwfex_ab_gl_aa16_fn(
 +                dst->bits.ptr, dst->width, dst->height, dst->stride, dst_is_dib,
@@ -755,6 +770,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +        {
 +            int dst_is_dib = (abm == 1) ? kwfex_ab_is_dibsection(dst->bits.ptr) : 0;
 +            int rc_q;
++    KWFEX_KDF2_FLUSH_BEFORE_ENQ();
 +            kwfex_vt_busy = 1;
 +            rc_q = kwfex_ab_gl_lcd_fn(
 +                dst->bits.ptr, dst->width, dst->height, dst->stride, dst_is_dib,

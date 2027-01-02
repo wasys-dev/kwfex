@@ -593,8 +593,8 @@ jobs:
     timeout-minutes: 55
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      KTX2_REF: 8bb78c09260b478fa8975a8aa41b13b0d6cd7aff
-      KDF2_REF: 22bcbb6f9fbe375cc7d0e097295634db6c953677
+      KTX2_REF: 95bd0bee0e50635a4964de456bc61f6edd0da5a8
+      KDF2_REF: 588453af098b24a7817050d3908e175c016b4ac5
       HOST124_REF: 17fe213528a2e92e73981cd2ed63f732a3399698
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -642,22 +642,22 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53307749860'
-          name: kwfex-coarse-pipelines-83205384fd8bb4ddba9f8c736e5b122d051ec0c6
+          run-id: '53319112347'
+          name: kwfex-coarse-pipelines-fa693dc16284dc5ef6ae45ed39d7d5fbde0aa539
           path: inputs/coarse-pipelines
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53307404758'
-          name: kwfex-ktx2-mem1-42fd2be925e5a7159487d782eb387f6dd4305fb5
+          run-id: '53319326706'
+          name: kwfex-ktx2-mem1-74192c085136c35e3a6688eb394af70dfcf7ad20
           path: inputs/ktx2-mem1
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53317163345'
-          name: kwfex-dibdrv-component-mem1-22bcbb6f9fbe375cc7d0e097295634db6c953677
+          run-id: '53319193834'
+          name: kwfex-dibdrv-component-mem1-588453af098b24a7817050d3908e175c016b4ac5
           path: inputs/kdf2-mem1
 
       - name: Install Wine build deps & fetch #127/#128 consumer overlays + Wine 11.0
@@ -875,6 +875,50 @@ jobs:
               --autobatch-ddb \
               --fb-tiles \
               --trials 1
+          done
+          # KDF2 without KBT1 autobatch: (a) overlay only, no provider => pure KDF2 on stock paths; (b) provider (vtable) but no autobatch.
+          node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+            --arm consumer_smoke_kdf2_pure \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/tp-consumer-smoke-report" \
+            --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+            --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+            --overlay-win32u "$PWD/out/tp-win32u-consumer-smoke/win32u.so" \
+            --ktx2-wasm "$PWD/$KTX2_WASM" \
+            --kdf2-wasm "$PWD/$KDF2_WASM" \
+            --coarse-host-module /tmp/host124/test/real-app-profile/coarse_abi10_host.mjs \
+            --enable-kdf2-env \
+            --only tp2 \
+            --fb-tiles \
+            --trials 1
+          node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+            --arm consumer_smoke_kdf2_noab \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/tp-consumer-smoke-report" \
+            --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+            --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+            --overlay-win32u "$PWD/out/tp-win32u-consumer-smoke/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --ktx2-wasm "$PWD/$KTX2_WASM" \
+            --kdf2-wasm "$PWD/$KDF2_WASM" \
+            --coarse-host-module /tmp/host124/test/real-app-profile/coarse_abi10_host.mjs \
+            --enable-kdf2-env \
+            --only tp2 \
+            --fb-tiles \
+            --trials 1
+          for noab_arm in consumer_smoke_kdf2_pure consumer_smoke_kdf2_noab; do
+            node test/third-party-pe/verify_consumer_smoke.mjs \
+              --base-dir "$PWD/out/tp-consumer-smoke-report" \
+              --smoke-dir "$PWD/out/tp-consumer-smoke-report" \
+              --smoke-arm "$noab_arm" \
+              --only-present \
+              | tee -a "$GITHUB_STEP_SUMMARY" || true
           done
           for mask in 0x01 0x02 0x04 0x08; do
             node test/third-party-pe/verify_consumer_smoke.mjs \
