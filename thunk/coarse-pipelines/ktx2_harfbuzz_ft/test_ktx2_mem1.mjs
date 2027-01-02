@@ -1844,11 +1844,14 @@ if (oracleRtlFeat && Array.isArray(oracleMeta.rtlFeatUnits) && Array.isArray(ora
   assert.equal(renderSingleFlag(KTX2_FLAG_GRAY | KTX2_FLAG_DIR_LTR), shaLtr1, "stale cache hit on LTR after RTL!");
   assert.equal(renderSingleFlag(KTX2_FLAG_GRAY | KTX2_FLAG_DIR_RTL), shaRtl1, "stale cache hit on RTL after LTR!");
 
-  // Verify tnum & no_calt flags create distinct shaping cache entries (0 stale hits!)
-  const smF0 = ex.ktx2_shape_cache_misses();
+  // Verify tnum (already cached by 16a -> hit!), no_calt (new -> miss!), and tnum|no_calt (new -> miss!)
+  const smF0 = ex.ktx2_shape_cache_misses(), shF0 = ex.ktx2_shape_cache_hits();
   renderSingleFlag(KTX2_FLAG_GRAY | KTX2_FLAG_DIR_LTR | KTX2_FLAG_TNUM);
+  assert.equal(ex.ktx2_shape_cache_hits() - shF0, 1, "LTR+tnum must hit entry cached in 16a (sharing with LCD)!");
+  assert.equal(ex.ktx2_shape_cache_misses() - smF0, 0, "LTR+tnum must not miss!");
   renderSingleFlag(KTX2_FLAG_GRAY | KTX2_FLAG_DIR_LTR | KTX2_FLAG_NO_CALT);
-  assert.equal(ex.ktx2_shape_cache_misses() - smF0, 2, "tnum and no_calt MUST use distinct shaping cache keys!");
+  renderSingleFlag(KTX2_FLAG_GRAY | KTX2_FLAG_DIR_LTR | KTX2_FLAG_TNUM | KTX2_FLAG_NO_CALT);
+  assert.equal(ex.ktx2_shape_cache_misses() - smF0, 2, "no_calt and tnum|no_calt MUST use distinct shaping cache keys!");
   // Confirm warm LTR untouched
   assert.equal(renderSingleFlag(KTX2_FLAG_GRAY | KTX2_FLAG_DIR_LTR), shaLtr1);
 
