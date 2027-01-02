@@ -169,6 +169,17 @@ export function createProtonCoarseHost({
   let kdf2Inst = null;
   let kdf2Mem = null;
   let active = null;
+  let cachedGuestBuf = null;
+  let cachedGuestDv = null;
+  const instBindCache = new WeakMap();
+
+  function getGuestDv(buf) {
+    if (buf !== cachedGuestBuf) {
+      cachedGuestBuf = buf;
+      cachedGuestDv = new DataView(buf);
+    }
+    return cachedGuestDv;
+  }
 
   const extraStats = {
     calls: 0,
@@ -198,10 +209,20 @@ export function createProtonCoarseHost({
     const wBase = Number(u64(kernel.kwfex_inline_tlb_write_base_v1(cpu)));
     if (!Number.isSafeInteger(rBase) || rBase < 0 || !Number.isSafeInteger(wBase) || wBase < 0) return null;
     if (rBase + 262144 > buf.byteLength || wBase + 262144 > buf.byteLength) return null;
-    return { dv: new DataView(buf), bufLen: buf.byteLength, tlbRBase: rBase, tlbWBase: wBase };
+    return { dv: getGuestDv(buf), bufLen: buf.byteLength, tlbRBase: rBase, tlbWBase: wBase };
   }
 
   function makeRawImports(memory, getPrivMem) {
+    let cachedPrivBuf = null;
+    let cachedPrivDv = null;
+    const getPrivDv = () => {
+      const buf = getPrivMem().buffer;
+      if (buf !== cachedPrivBuf) {
+        cachedPrivBuf = buf;
+        cachedPrivDv = new DataView(buf);
+      }
+      return cachedPrivDv;
+    };
     return {
       kwfex_guest_mem: { memory },
       kwfex_guestva_raw: {
@@ -211,8 +232,8 @@ export function createProtonCoarseHost({
           const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
           if (nMax === 0) return 0;
           if (ctx) {
-            ctx.dv = new DataView(memory.buffer);
-            ctx.bufLen = memory.buffer.byteLength;
+            ctx.dv = getGuestDv(memory.buffer);
+            ctx.bufLen = cachedGuestBuf.byteLength;
             let res = resolveDirectSlice(ctx, va, nMax, false);
             if (!res.hit) {
               const addr = u64(va);
@@ -226,18 +247,18 @@ export function createProtonCoarseHost({
                   if (i > 0) tailStopped = true;
                   break;
                 }
-                ctx.dv = new DataView(memory.buffer);
-                ctx.bufLen = memory.buffer.byteLength;
+                ctx.dv = getGuestDv(memory.buffer);
+                ctx.bufLen = cachedGuestBuf.byteLength;
               }
               if (tailStopped) {
                 kernel.kwfex_gva_load_u8_v1(cpu, addr);
-                ctx.dv = new DataView(memory.buffer);
-                ctx.bufLen = memory.buffer.byteLength;
+                ctx.dv = getGuestDv(memory.buffer);
+                ctx.bufLen = cachedGuestBuf.byteLength;
               }
               res = resolveDirectSlice(ctx, va, nMax, false);
             }
             if (res.hit) {
-              new DataView(getPrivMem().buffer).setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
+              getPrivDv().setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
               extraStats.dtlbFastSliceHits++;
               return res.len;
             }
@@ -252,8 +273,8 @@ export function createProtonCoarseHost({
           if (nMax === 0) return 0;
           const dstVa = u64(va);
           if (ctx) {
-            ctx.dv = new DataView(memory.buffer);
-            ctx.bufLen = memory.buffer.byteLength;
+            ctx.dv = getGuestDv(memory.buffer);
+            ctx.bufLen = cachedGuestBuf.byteLength;
             let res = resolveDirectSlice(ctx, dstVa, nMax, true);
             if (res.faultCode === -6) { extraStats.codeFlagBlocked++; extraStats.dtlbSlowFallbacks++; return -6; }
             if (!res.hit) {
@@ -263,8 +284,8 @@ export function createProtonCoarseHost({
                 extraStats.dtlbSlowFallbacks++;
                 return cst === 2 ? -6 : cst === 5 ? -5 : -1;
               }
-              ctx.dv = new DataView(memory.buffer);
-              ctx.bufLen = memory.buffer.byteLength;
+              ctx.dv = getGuestDv(memory.buffer);
+              ctx.bufLen = cachedGuestBuf.byteLength;
               const pages = Math.min(BATCH_REFILL_PAGES, Math.ceil(nMax / PAGE_BYTES));
               let tailStopped = false;
               for (let i = 1; i < pages; i++) {
@@ -274,19 +295,19 @@ export function createProtonCoarseHost({
                 if (lres.hit) continue;
                 const nst = kernel.kwfex_gva_check_write_v1(cpu, pAddr, Math.min(PAGE_BYTES, nMax - i * PAGE_BYTES)) >>> 0;
                 if (nst !== 0) { tailStopped = true; break; }
-                ctx.dv = new DataView(memory.buffer);
-                ctx.bufLen = memory.buffer.byteLength;
+                ctx.dv = getGuestDv(memory.buffer);
+                ctx.bufLen = cachedGuestBuf.byteLength;
               }
               if (tailStopped) {
                 kernel.kwfex_gva_check_write_v1(cpu, dstVa, Math.min(nMax, PAGE_BYTES));
-                ctx.dv = new DataView(memory.buffer);
-                ctx.bufLen = memory.buffer.byteLength;
+                ctx.dv = getGuestDv(memory.buffer);
+                ctx.bufLen = cachedGuestBuf.byteLength;
               }
               res = resolveDirectSlice(ctx, dstVa, nMax, true);
             }
             if (res.faultCode === -6) { extraStats.codeFlagBlocked++; extraStats.dtlbSlowFallbacks++; return -6; }
             if (res.hit) {
-              new DataView(getPrivMem().buffer).setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
+              getPrivDv().setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
               extraStats.dtlbFastSliceHits++;
               return res.len;
             }
@@ -299,13 +320,13 @@ export function createProtonCoarseHost({
           const n = Number(len);
           if (n <= 0) return 0;
           const base = u64(va);
-          if (ctx) { ctx.dv = new DataView(memory.buffer); ctx.bufLen = memory.buffer.byteLength; }
+          if (ctx) { ctx.dv = getGuestDv(memory.buffer); ctx.bufLen = cachedGuestBuf.byteLength; }
           for (let off = 0; off < n; off += PAGE_BYTES) {
             const pAddr = (base + BigInt(off)) & ~PAGE_MASK_BIG;
             if (ctx && lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbRBase, pAddr, false).hit) continue;
             kernel.kwfex_gva_load_u8_v1(cpu, base + BigInt(off));
             if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return -1;
-            if (ctx) { ctx.dv = new DataView(memory.buffer); ctx.bufLen = memory.buffer.byteLength; }
+            if (ctx) { ctx.dv = getGuestDv(memory.buffer); ctx.bufLen = cachedGuestBuf.byteLength; }
           }
           return 0;
         },
@@ -314,7 +335,7 @@ export function createProtonCoarseHost({
           const n = Number(len);
           if (n <= 0) return 0;
           const base = u64(va);
-          if (ctx) { ctx.dv = new DataView(memory.buffer); ctx.bufLen = memory.buffer.byteLength; }
+          if (ctx) { ctx.dv = getGuestDv(memory.buffer); ctx.bufLen = cachedGuestBuf.byteLength; }
           for (let off = 0; off < n; off += PAGE_BYTES) {
             const pAddr = (base + BigInt(off)) & ~PAGE_MASK_BIG;
             if (ctx) {
@@ -327,7 +348,7 @@ export function createProtonCoarseHost({
               if (st === 2) extraStats.codeFlagBlocked++;
               return st === 2 ? -6 : st === 5 ? -5 : -1;
             }
-            if (ctx) { ctx.dv = new DataView(memory.buffer); ctx.bufLen = memory.buffer.byteLength; }
+            if (ctx) { ctx.dv = getGuestDv(memory.buffer); ctx.bufLen = cachedGuestBuf.byteLength; }
           }
           return 0;
         },
@@ -409,12 +430,16 @@ export function createProtonCoarseHost({
   }
 
   function runBound(inst, ctx, fn) {
-    const bindDtlbV2 = typeof inst.exports.kwfex_mem1_bind_dtlb_v2 === "function"
-      ? inst.exports.kwfex_mem1_bind_dtlb_v2
-      : null;
-    const bindDtlb = typeof inst.exports.kwfex_mem1_bind_dtlb === "function"
-      ? inst.exports.kwfex_mem1_bind_dtlb
-      : null;
+    let binds = instBindCache.get(inst);
+    if (!binds) {
+      binds = {
+        v2: typeof inst.exports.kwfex_mem1_bind_dtlb_v2 === "function" ? inst.exports.kwfex_mem1_bind_dtlb_v2 : null,
+        v1: typeof inst.exports.kwfex_mem1_bind_dtlb === "function" ? inst.exports.kwfex_mem1_bind_dtlb : null,
+      };
+      instBindCache.set(inst, binds);
+    }
+    const bindDtlbV2 = binds.v2;
+    const bindDtlb = binds.v1;
     if (bindDtlbV2) {
       if (ctx) {
         const asid = ctx.tlbRBase !== 0 ? BigInt(ctx.tlbRBase) : 1n;
@@ -446,11 +471,12 @@ export function createProtonCoarseHost({
       const stage = BigInt(kernel.kwfex_gva_external_stage_v1());
       const st = kernel.kwfex_gva_copy_from_v1(cpu, envVa, 32, stage) >>> 0;
       if (st === 0) {
-        const dv = new DataView(memory.buffer, Number(stage), 32);
-        const coarseOp = dv.getUint32(0, true);
-        const reqVa = dv.getBigUint64(8, true);
-        const auxVa = dv.getBigUint64(16, true);
-        const auxLen = dv.getUint32(24, true);
+        const dv = getGuestDv(memory.buffer);
+        const stageBase = Number(stage);
+        const coarseOp = dv.getUint32(stageBase, true);
+        const reqVa = dv.getBigUint64(stageBase + 8, true);
+        const auxVa = dv.getBigUint64(stageBase + 16, true);
+        const auxLen = dv.getUint32(stageBase + 24, true);
 
         if (coarseOp === KBT1_OP && kbt1Mod) {
           const t0 = performance.now();

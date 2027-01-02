@@ -50,7 +50,12 @@ let layoutVerifiedKernel = null;
 let layoutOk = false;
 let boundInst = null;
 let boundMemory = null;
+let boundBindDtlbV2 = null;
+let boundBindDtlb = null;
+let boundDispatchV1 = null;
 let active = null;
+const REQ_OFF_BIG = BigInt(REQ_OFF);
+const STATUS_OFF_BIG = BigInt(STATUS_OFF);
 let cachedGuestBuf = null;
 let cachedGuestDv = null;
 let cachedGuestU8 = null;
@@ -332,6 +337,13 @@ function ensureInst(memory) {
   instRef = new WebAssembly.Instance(llvmMod, imports);
   boundInst = instRef;
   boundMemory = memory;
+  boundBindDtlbV2 = typeof instRef.exports.kwfex_mem1_bind_dtlb_v2 === "function"
+    ? instRef.exports.kwfex_mem1_bind_dtlb_v2
+    : null;
+  boundBindDtlb = typeof instRef.exports.kwfex_mem1_bind_dtlb === "function"
+    ? instRef.exports.kwfex_mem1_bind_dtlb
+    : null;
+  boundDispatchV1 = instRef.exports.kwfex_mem1_dispatch_v1;
   cachedPrivBuf = null;
   return instRef;
 }
@@ -380,12 +392,8 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   cachedPrivDv.setInt32(STATUS_OFF, SENTINEL_STATUS, true);
 
   active = { kernel, memory, cpu, ctx };
-  const bindDtlbV2 = typeof inst.exports.kwfex_mem1_bind_dtlb_v2 === "function"
-    ? inst.exports.kwfex_mem1_bind_dtlb_v2
-    : null;
-  const bindDtlb = typeof inst.exports.kwfex_mem1_bind_dtlb === "function"
-    ? inst.exports.kwfex_mem1_bind_dtlb
-    : null;
+  const bindDtlbV2 = boundBindDtlbV2;
+  const bindDtlb = boundBindDtlb;
   if (bindDtlbV2) {
     if (ctx) {
       const asid = ctx.tlbRBase !== 0 ? BigInt(ctx.tlbRBase) : 1n;
@@ -406,7 +414,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   const tw0 = performance.now();
   let ret;
   try {
-    ret = inst.exports.kwfex_mem1_dispatch_v1(BigInt(REQ_OFF), BigInt(STATUS_OFF)) | 0;
+    ret = boundDispatchV1(REQ_OFF_BIG, STATUS_OFF_BIG) | 0;
   } finally {
     if (bindDtlbV2) bindDtlbV2(0n, 0n, 0n, 0n);
     else if (bindDtlb) bindDtlb(0n, 0n, 0n);
