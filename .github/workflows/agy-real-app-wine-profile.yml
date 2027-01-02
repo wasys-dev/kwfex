@@ -147,8 +147,8 @@ jobs:
     timeout-minutes: 58
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53288051689'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-c6dae7eecf3aea35a414f3096ac4a8f8108fab73
+      COARSE_RUN_ID: '53288579458'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-b72c1458097ba36eb94530e5daad7160919a8472
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -209,22 +209,22 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53288054265'
-          name: kwfex-llvm-auto-mem1-simd-a806c057c3a6bb70ecb5e71875b48e58ec3e6900
+          run-id: '53289106209'
+          name: kwfex-llvm-auto-mem1-simd-98cd3e923cd7a082c69437ac446db8f0eb13b7bb
           path: inputs/llvm-mem1
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53288110182'
-          name: kwfex-ktx2-mem1-c5c17554df6b85ff654772b1a395e1c874dfde54
+          run-id: '53288505250'
+          name: kwfex-ktx2-mem1-56bd56a8ebb5f13dd2f0fd1ac992c0657b92aefc
           path: inputs/ktx2-mem1
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53287952270'
-          name: kwfex-dibdrv-component-mem1-41b09e70c6df94947937a06bc7e62c797139dcc4
+          run-id: '53288523527'
+          name: kwfex-dibdrv-component-mem1-163b3e19fc1814948c64c8fc4502d0298d50fc16
           path: inputs/kdf2-mem1
 
       - name: Compute M1 vtable win32u.so cache key
@@ -452,17 +452,70 @@ jobs:
 
   opt-in-ktx2-kdf2-consumer-smoke:
     name: Opt-In Combined #124 + #127 (KTX2) + #128 (KDF2) win32u.so Consumer Smoke
+    needs: [build-pe-workloads]
     if: github.event_name == 'workflow_dispatch' && inputs.enable_consumer_smoke == true
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      KTX2_REF: 800361c58e8934525e9f4512e87c8bc1cc788f30
-      KDF2_REF: c94af40555a3398418d68b3abe995eeb26ee6c63
+      KTX2_REF: 56bd56a8ebb5f13dd2f0fd1ac992c0657b92aefc
+      KDF2_REF: 163b3e19fc1814948c64c8fc4502d0298d50fc16
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: real-app-profile-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52933427651'
+          name: kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163
+          path: inputs/c2-kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53288579458'
+          name: kwfex-coarse-pipelines-b72c1458097ba36eb94530e5daad7160919a8472
+          path: inputs/coarse-pipelines
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53288505250'
+          name: kwfex-ktx2-mem1-56bd56a8ebb5f13dd2f0fd1ac992c0657b92aefc
+          path: inputs/ktx2-mem1
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53288523527'
+          name: kwfex-dibdrv-component-mem1-163b3e19fc1814948c64c8fc4502d0298d50fc16
+          path: inputs/kdf2-mem1
 
       - name: Install Wine build deps & fetch #127/#128 consumer overlays + Wine 11.0
         run: |
@@ -527,7 +580,70 @@ jobs:
             { tail -n 100 /tmp/wine-k-make.log; exit 1; }
           BUILT_SO="$(find /tmp/wine-k-build/dlls/win32u -name win32u.so | head -n 1)"
           test -n "$BUILT_SO"
+          grep -qE "HAVE_FREETYPE|SONAME_LIBFREETYPE" /tmp/wine-k-build/include/config.h || { echo "ERROR: FreeType missing in combined win32u build"; tail -n 40 /tmp/wine-k-cfg.log; exit 1; }
           strip --strip-unneeded "$BUILT_SO"
           cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-consumer-smoke/win32u.so"
           ls -lh "$GITHUB_WORKSPACE/out/win32u-consumer-smoke/win32u.so"
           echo "COMBINED_KTX2_KDF2_WIN32U_SMOKE_BUILD_OK=1"
+
+      - name: Boot ABI 10 Linux Wine 11.0 consumer smoke (KWFEX_KTX2_WIN32U=1 KWFEX_KDF2_WIN32U=1)
+        run: |
+          set -euo pipefail
+          UNKERNEL="$RUNNER_TEMP/unkernel-consumer-smoke"
+          cp -a vendor/unkernel "$UNKERNEL"
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const src = fs.readFileSync(p, "utf8");
+            const anchor = "\t\tconst imports: Record<string, Record<string, unknown>> = {\n\t\t\tenv: { memory: this.memory },\n\t\t\tunkernel,\n\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n";
+            if (src.split(anchor).length !== 2) throw new Error("anchor mismatch");
+            const repl = anchor + "\t\timports.kwfex_fex = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexFastmemHost; if (!h) throw new Error(\"kwfex_fex.dispatch missing\"); return h.dispatch(this.exports, this.memory, ...args); } };\n";
+            fs.writeFileSync(p, src.replace(anchor, repl));
+          ' "$UNKERNEL/js/core/kernel.ts"
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_mem1_w64.wasm' | head -n 1)"
+          KAD1_WASM="$(find inputs/coarse-pipelines -name 'kad1_asset_decode_mem1_w64.wasm' | head -n 1)"
+          KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_mem1_w64.wasm' | head -n 1)"
+          KTX2_WASM="$(find inputs/ktx2-mem1 -name 'ktx2_harfbuzz_ft_mem1_w64.wasm' | head -n 1)"
+          KTX2_PROBE="$(find inputs/ktx2-mem1 -name 'ktx2_live_probe' | head -n 1)"
+          KDF2_WASM="$(find inputs/kdf2-mem1 -name 'wine-dibdrv-component-mem1.wasm' | head -n 1)"
+          PROBE_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          if [ ! -f "$PROBE_FONT" ]; then
+            sudo apt-get -o Acquire::Retries=3 update -qq
+            sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends fonts-dejavu-core
+          fi
+          test -f "$PROBE_FONT"
+          test -n "$C2_KERNEL64" -a -n "$KTX1_WASM" -a -n "$KAD1_WASM" -a -n "$KBT1_WASM" -a -n "$KTX2_WASM" -a -n "$KTX2_PROBE" -a -n "$KDF2_WASM"
+          mkdir -p out/consumer-smoke-report
+          node --experimental-strip-types test/real-app-profile/run_real_app_profile.mjs \
+            --arm consumer_smoke_ktx2_kdf2 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$RUNNER_TEMP/consumer-smoke-work" \
+            --out "$PWD/out/consumer-smoke-report" \
+            --overlay-win32u "$PWD/out/win32u-consumer-smoke/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --enable-ktx2-kdf2-env \
+            --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
+            --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
+            --glyph-probe "$PWD/inputs/pe/glyph_rect_probe.exe" \
+            --ktx2-live-probe "$PWD/$KTX2_PROBE" \
+            --kdf2-live-probe "$PWD/inputs/pe/kdf2_live_probe" \
+            --probe-font "$PROBE_FONT" \
+            --ktx1-wasm "$PWD/$KTX1_WASM" \
+            --ktx2-wasm "$PWD/$KTX2_WASM" \
+            --kdf2-wasm "$PWD/$KDF2_WASM" \
+            --kad1-wasm "$PWD/$KAD1_WASM" \
+            --kbt1-wasm "$PWD/$KBT1_WASM" \
+            --trials 1
+          grep -H . out/consumer-smoke-report/*.coarse.json || true
+          echo "CONSUMER_SMOKE_LIVE_ABI10_OK=1"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: consumer-smoke-report-${{ github.sha }}
+          path: out/consumer-smoke-report
+          retention-days: 14
+          if-no-files-found: warn

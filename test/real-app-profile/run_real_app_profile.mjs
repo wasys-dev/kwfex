@@ -39,6 +39,7 @@ const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u"))
 const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
 const autobatchModeOpt = opt("--autobatch-mode", null);
 const autobatch = args.includes("--autobatch") || autobatchModeOpt !== null;
+const enableKtx2Kdf2Env = args.includes("--enable-ktx2-kdf2-env");
 const autobatchMode = autobatch ? (autobatchModeOpt ?? "ddb") : null;
 if (autobatchMode !== null && autobatchMode !== "ddb" && autobatchMode !== "dibsection") {
   throw new Error(`invalid --autobatch-mode: ${autobatchMode} (expected ddb | dibsection)`);
@@ -232,6 +233,9 @@ try {
     if (autobatch) {
       envHeader.push(`export KWFEX_WINE_AUTOBATCH=${autobatchMode}`);
     }
+  }
+  if (enableKtx2Kdf2Env) {
+    envHeader.push("export KWFEX_KTX2_WIN32U=1", "export KWFEX_KDF2_WIN32U=1");
   }
   if (hasCoarseHost) {
     const activeKind = coarsePipelineKind ?? [ktx1Wasm && "ktx1", kad1Wasm && "kad1", kbt1Wasm && "kbt1"].filter(Boolean).join("+");
@@ -474,6 +478,7 @@ try {
       "export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d",
       ...(overlayWin32u ? ["export KWFEX_WINE_DIB_VTABLE_THUNK=1", "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/real-app/provider.so"] : []),
       ...(autobatch ? ["export KWFEX_WINE_AUTOBATCH=ddb"] : []),
+      ...(enableKtx2Kdf2Env ? ["export KWFEX_KTX2_WIN32U=1", "export KWFEX_KDF2_WIN32U=1"] : []),
       "wine /mnt/app/glyph_rect_probe.exe",
     ].join("\n"), { user: "user", timeout: 90 });
     writeFileSync(join(outDir, `${arm}-glyph-probe-stdout.txt`), gr.out);
