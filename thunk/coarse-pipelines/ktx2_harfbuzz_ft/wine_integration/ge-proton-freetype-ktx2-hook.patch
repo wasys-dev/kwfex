@@ -1,17 +1,46 @@
 diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 --- a/dlls/win32u/freetype.c
 +++ b/dlls/win32u/freetype.c
-@@ -70,5 +70,9 @@
+@@ -70,5 +70,8 @@
  #include "ntgdi_private.h"
  #include "wine/debug.h"
  #include "wine/list.h"
 +#ifdef KWFEX_KTX2_WIN32U_HOOK
 +#include "ktx2_win32u_consumer.h"
-+static inline uint64_t kwfex_ktx2_font_handle( struct gdi_font *font ) { (void)font; return 0; }
 +#endif
  
  #ifdef SONAME_LIBFREETYPE
-@@ -3147,5 +3151,37 @@
+@@ -226,5 +229,29 @@
+ };
+ 
+ static struct list mappings_list = LIST_INIT( mappings_list );
++#ifdef KWFEX_KTX2_WIN32U_HOOK
++static inline uint64_t kwfex_ktx2_font_handle( struct gdi_font *font )
++{
++    struct font_private_data *priv;
++    const void *ptr = NULL;
++    size_t sz = 0;
++    uint64_t h = 0;
++    if (!font || !font->private || font->face_index != 0) return 0;
++    priv = (struct font_private_data *)font->private;
++    if (priv->mapping && priv->mapping->data && priv->mapping->size)
++    {
++        ptr = priv->mapping->data;
++        sz = priv->mapping->size;
++    }
++    else if (font->data_ptr && font->data_size)
++    {
++        ptr = font->data_ptr;
++        sz = font->data_size;
++    }
++    if (!ptr || sz == 0 || sz > KTX2_MAX_FONT_SIZE) return 0;
++    if (kwfex_ktx2_w32_acquire_face( ptr, (uint32_t)sz, &h ) != 0) return 0;
++    return h;
++}
++#endif
+ 
+ static UINT default_aa_flags;
+@@ -3147,5 +3174,37 @@
            font->matrix.eM21, font->matrix.eM22);
  
      matrices = get_transform_matrices( font, tategaki, lpmat, transform_matrices );
@@ -49,7 +78,7 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +#endif
  
      if (aa_flags && !is_curve_format( format )) effective_format = aa_flags | (format & GGO_GLYPH_INDEX);
-@@ -3361,6 +3397,15 @@
+@@ -3361,6 +3420,15 @@
      TRACE("font=%p\n", font);
  
      if (!font->scalable) return FALSE;
@@ -65,7 +94,7 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +#endif
  
      /* note: we store actual pointers in the names instead of offsets,
-@@ -3615,8 +3660,27 @@
+@@ -3615,8 +3683,27 @@
  static BOOL freetype_get_char_width_info( struct gdi_font *font, struct char_width_info *info )
  {
      FT_Face ft_face = get_ft_face( font );
