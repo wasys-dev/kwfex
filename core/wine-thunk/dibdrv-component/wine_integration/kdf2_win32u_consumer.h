@@ -37,6 +37,9 @@ extern "C" {
 /* Optional host transport hook: returns 0 on success, <0 on fault, >0 on fallback. */
 typedef int32_t (*kwfex_kdf2_submit_fn)(
     uint32_t kwxc_op, const void *batch_hdr, const void *cmds, uint32_t cmd_count, void *user_ctx);
+/* Optional reverse draw-order barrier invoked strictly before every KDF2 op=15 submit
+ * (e.g., to flush a pending KBT1/autobatch deferred queue before KDF2 writes guest RAM). */
+typedef void (*kwfex_kdf2_pre_flush_fn)(void);
 
 typedef struct kwfex_kdf2_consumer_stats_v1 {
   uint64_t calls;
@@ -70,6 +73,7 @@ typedef struct kwfex_kdf2_consumer_stats_v1 {
  * `KWFEX_KDF2_SYNC_FLUSH=1` forces per-draw flush; default 0 = intra-frame batching;
  * `KWFEX_KDF2_LOG_STATS=1` dumps `KDF2_W32_STATS` to stderr via atexit()). */
 void kwfex_kdf2_w32_init(kwfex_kdf2_submit_fn submit_fn, void *user_ctx);
+void kwfex_kdf2_w32_set_pre_flush_fn(kwfex_kdf2_pre_flush_fn fn);
 void kwfex_kdf2_w32_set_enabled(int enabled);
 int  kwfex_kdf2_w32_is_enabled(void);
 int  kwfex_kdf2_w32_is_ready(void);

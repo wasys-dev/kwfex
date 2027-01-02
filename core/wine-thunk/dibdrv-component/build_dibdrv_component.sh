@@ -206,6 +206,7 @@ cat "$OUT/native/kdf2_w32_stats.err"
 grep -q '^KDF2_W32_FIRST_HIT ' "$OUT/native/kdf2_w32_stats.err"
 test "$(grep -c '^KDF2_W32_STATS ' "$OUT/native/kdf2_w32_stats.err")" -eq 1
 grep -q '^KDF2_W32_STATS .*lineto=1 rect=1 ellipse=1 roundrect=1 poly=1 grad=1$' "$OUT/native/kdf2_w32_stats.err"
+nm -g --defined-only "$OUT/native/kdf2_win32u_consumer_selftest" | grep -qw kwfex_kdf2_w32_set_pre_flush_fn
 echo "KDF2_W32_LOG_STATS_ATEXIT_OK"
 
 echo "=== KDF2 REAL WINE 11.0 HEADER TYPECHECK + ROUNDTRIP ==="

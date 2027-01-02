@@ -25,6 +25,7 @@ static int g_kdf2_w32_log_stats_reg = 0;
 static int g_kdf2_w32_stats_dumped = 0;
 static int g_kdf2_w32_first_hit_logged = 0;
 static kwfex_kdf2_submit_fn g_submit_fn = NULL;
+static kwfex_kdf2_pre_flush_fn g_pre_flush_fn = NULL;
 static void *g_submit_ctx = NULL;
 static kwfex_kdf2_consumer_stats_v1 g_stats;
 static uint32_t g_pid_override = 0u;
@@ -268,6 +269,10 @@ void kwfex_kdf2_w32_init(kwfex_kdf2_submit_fn submit_fn, void *user_ctx) {
   ensure_env_init();
 }
 
+void kwfex_kdf2_w32_set_pre_flush_fn(kwfex_kdf2_pre_flush_fn fn) {
+  g_pre_flush_fn = fn;
+}
+
 void kwfex_kdf2_w32_set_enabled(int enabled) {
   g_kdf2_w32_init_done = 1;
   g_kdf2_w32_enabled = enabled ? 1 : 0;
@@ -366,6 +371,7 @@ static int32_t submit_single(
   hdr.dst_stride = dst_stride;
   g_stats.calls++;
   kdf2_w32_note_first_hit("single");
+  if (__builtin_expect(g_pre_flush_fn != NULL, 0)) g_pre_flush_fn();
   int32_t rc = g_submit_fn(KWFEX_KWXC_OP_KDF2_DISPATCH, &hdr, cmd, 1u, g_submit_ctx);
   g_stats.last_rc = rc;
   if (rc == 0) {
@@ -395,6 +401,7 @@ int32_t kwfex_kdf2_w32_flush(void) {
   g_stats.batches_flushed++;
   if ((uint64_t)n > g_stats.max_batch_cmds) g_stats.max_batch_cmds = (uint64_t)n;
   kdf2_w32_note_first_hit("batch");
+  if (__builtin_expect(g_pre_flush_fn != NULL, 0)) g_pre_flush_fn();
   int32_t rc = g_submit_fn(KWFEX_KWXC_OP_KDF2_DISPATCH, &g_tls_hdr, g_tls_cmds, n, g_submit_ctx);
   g_stats.last_rc = rc;
   if (rc == 0) {

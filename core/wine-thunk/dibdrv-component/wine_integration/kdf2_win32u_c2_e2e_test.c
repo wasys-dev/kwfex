@@ -87,8 +87,17 @@ typedef struct mock_c2_ctx {
   uint32_t grad_ok;
 } mock_c2_ctx;
 
+static uint32_t g_pf_order[8];
+static uint32_t g_pf_order_n = 0u;
+static void mock_pre_flush(void) {
+  if (g_pf_order_n < 8u) g_pf_order[g_pf_order_n++] = 1u;
+  /* Re-entrant flush inside pre_flush_fn must be a safe no-op! */
+  (void)kwfex_kdf2_w32_flush();
+}
+
 static int32_t mock_c2_env_submit(
     uint32_t kwxc_op, const void *batch_hdr, const void *cmds, uint32_t cmd_count, void *user_ctx) {
+  if (g_pf_order_n < 8u) g_pf_order[g_pf_order_n++] = 2u;
   mock_c2_ctx *ctx = (mock_c2_ctx *)user_ctx;
   kwfex_kdf2_c2_coarse_env_v1 cenv;
   kwfex_kdf2_c2_coarse_args40 args;
@@ -513,6 +522,23 @@ int main(void) {
   kwfex_kdf2_w32_get_stats(&st);
   assert(st.bypassed == 3u && st.barrier_flushes == 2u && st.fallbacks == 0u && st.faults == 0u);
   printf("KDF2_%s_OP_MASK_BISECT_OK lineto_mask=1 bs_null_mask=1 patblt_mask=1 ellipse_mask=1 bar_fl=2 bypassed=3\n",
+         KDF2_E2E_FLAVOR);
+
+  /* 12. Stage AP (#8974): reverse KBT1->KDF2 pre_flush barrier fires strictly BEFORE
+   *     every KDF2 submit_fn (both batched flush AND direct submit_single), with safe
+   *     re-entrancy and zero overhead when NULL. */
+  g_pf_order_n = 0u;
+  kwfex_kdf2_w32_set_pre_flush_fn(mock_pre_flush);
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 22, 20, 4, 4) == 0);
+  assert(g_pf_order_n == 0u); /* Queued, not flushed yet. */
+  assert(kwfex_kdf2_w32_hook_gdi_flush() == 0);
+  /* PolyPolygon calls flush() (0 pending) then try_polygon_ex() -> submit_single()! */
+  assert(kwfex_kdf2_w32_hook_polypolygon(&pdev.dev, pts, &cnt, 1u) == 0);
+  assert(g_pf_order_n == 4u &&
+         g_pf_order[0] == 1u && g_pf_order[1] == 2u &&
+         g_pf_order[2] == 1u && g_pf_order[3] == 2u);
+  kwfex_kdf2_w32_set_pre_flush_fn(NULL);
+  printf("KDF2_%s_PRE_FLUSH_BARRIER_OK batched=1 single=1 reentrant_safe=1 order=1,2,1,2\n",
          KDF2_E2E_FLAVOR);
   return 0;
 }
