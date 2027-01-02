@@ -91,6 +91,8 @@ const stats = {
   wasmMs: 0,
   dtlbFastSliceHits: 0,
   dtlbSlowFallbacks: 0,
+  inlineDtlbBoundCalls: 0,
+  hostPageSliceCalls: 0,
   codeFlagDirectWriteViolations: 0,
   pixelStagingBytes: 0,
   metadataCopyBytes: 0,
@@ -152,6 +154,7 @@ function ensureInst(memory) {
     kwfex_guest_mem: { memory },
     kwfex_guestva_raw: {
       page_slice_read_span: (va, maxBytes, outOffPtr) => {
+        stats.hostPageSliceCalls++;
         const { kernel, cpu, ctx } = active;
         const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
         if (nMax === 0) return 0;
@@ -174,6 +177,7 @@ function ensureInst(memory) {
         return -1;
       },
       page_slice_write_span: (va, maxBytes, outOffPtr) => {
+        stats.hostPageSliceCalls++;
         const { kernel, cpu, ctx } = active;
         const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
         if (nMax === 0) return 0;
@@ -302,11 +306,23 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   cachedPrivDv.setInt32(STATUS_OFF, 0x7fffffff, true);
 
   active = { kernel, cpu, ctx };
+  const bindDtlb = typeof inst.exports.kwfex_mem1_bind_dtlb === "function"
+    ? inst.exports.kwfex_mem1_bind_dtlb
+    : null;
+  if (bindDtlb) {
+    if (ctx) {
+      bindDtlb(BigInt(ctx.tlbRBase), BigInt(ctx.tlbWBase), BigInt(ctx.bufLen));
+      stats.inlineDtlbBoundCalls++;
+    } else {
+      bindDtlb(0n, 0n, 0n);
+    }
+  }
   const tw0 = performance.now();
   let ret;
   try {
     ret = inst.exports.kwfex_mem1_dispatch_v1(BigInt(REQ_OFF), BigInt(STATUS_OFF)) | 0;
   } finally {
+    if (bindDtlb) bindDtlb(0n, 0n, 0n);
     active = null;
   }
   const tw1 = performance.now();
@@ -341,6 +357,8 @@ function buildReport(label) {
     dtlbFastSliceHits: stats.dtlbFastSliceHits,
     dtlbSlowFallbacks: stats.dtlbSlowFallbacks,
     dtlbHitRatePct: totalSlices > 0 ? Number(((stats.dtlbFastSliceHits * 100.0) / totalSlices).toFixed(2)) : 0,
+    inlineDtlbBoundCalls: stats.inlineDtlbBoundCalls,
+    hostPageSliceCalls: stats.hostPageSliceCalls,
     codeFlagDirectWriteViolations: stats.codeFlagDirectWriteViolations,
     copyAccounting: {
       pixelStagingBytes: 0,
@@ -366,6 +384,8 @@ globalThis.__kwfexFastmemHost = {
     stats.wasmMs = 0;
     stats.dtlbFastSliceHits = 0;
     stats.dtlbSlowFallbacks = 0;
+    stats.inlineDtlbBoundCalls = 0;
+    stats.hostPageSliceCalls = 0;
     stats.codeFlagDirectWriteViolations = 0;
     stats.metadataCopyBytes = 0;
   },

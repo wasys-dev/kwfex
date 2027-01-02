@@ -171,6 +171,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
     dtlbFastSliceHits: 0,
     dtlbSlowFallbacks: 0,
     directCopyBytes: 0,
+    inlineDtlbBoundCalls: 0,
+    hostPageSliceCalls: 0,
   };
 
   function getFastCtx() {
@@ -215,6 +217,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
       return {
         kwfex_guestva_raw: {
           page_slice_read_span: (va, maxBytes, outOffPtr) => {
+            sliceStats.hostPageSliceCalls++;
             const { kernel, cpu } = active;
             const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
             if (nMax === 0) return 0;
@@ -256,6 +259,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
             return n;
           },
           page_slice_write_span: (va, maxBytes, outOffPtr) => {
+            sliceStats.hostPageSliceCalls++;
             const { kernel, cpu } = active;
             const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
             if (nMax === 0) return 0;
@@ -498,6 +502,24 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
         const auxVa = dv.getBigUint64(16, true);
         const auxLen = dv.getUint32(24, true);
         let rc;
+        const runWithOptionalInlineDtlb = (inst, fn) => {
+          const bindDtlb = typeof inst.exports.kwfex_mem1_bind_dtlb === "function"
+            ? inst.exports.kwfex_mem1_bind_dtlb
+            : null;
+          if (bindDtlb) {
+            if (active.fastCtx) {
+              bindDtlb(BigInt(active.fastCtx.tlbRBase), BigInt(active.fastCtx.tlbWBase), BigInt(active.fastCtx.bufLen));
+              sliceStats.inlineDtlbBoundCalls++;
+            } else {
+              bindDtlb(0n, 0n, 0n);
+            }
+          }
+          try {
+            return fn();
+          } finally {
+            if (bindDtlb) bindDtlb(0n, 0n, 0n);
+          }
+        };
         if (coarseOp === 5 && kbt1Mem1Mod) {
           active.isMem1 = true;
           const snap0 = hostHooks.getSliceStats();
@@ -508,7 +530,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
           if (typeof execBatch !== "function") {
             throw new Error(`KBT1 mem1 missing exec_batch export; got [${Object.keys(inst.exports).join(",")}]`);
           }
-          rc = execBatch(BigInt(reqVa));
+          rc = runWithOptionalInlineDtlb(inst, () => execBatch(BigInt(reqVa)));
           const tw1 = performance.now();
           const snap1 = hostHooks.getSliceStats();
           dispatcher._recordOp("KBT1_EXEC_BATCH_MEM1", rc, tw1 - t0, tw1 - tw0, {
@@ -526,19 +548,21 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
           const h0 = ex.ktx1_cache_hits();
           const m0 = ex.ktx1_cache_misses();
           const tw0 = performance.now();
-          if (coarseOp === 1) {
-            opName = "KTX1_LOAD_FONT_MEM1";
-            rc = ex.ktx1_load_font_mem(BigInt(reqVa), auxLen >>> 0, BigInt(auxVa));
-          } else if (coarseOp === 2) {
-            opName = "KTX1_RENDER_RUN_MEM1";
-            rc = ex.ktx1_render_text_run(BigInt(reqVa));
-          } else if (coarseOp === 3) {
-            opName = "KTX1_DONE_FACE_MEM1";
-            rc = ex.ktx1_done_face(BigInt(auxVa));
-          } else {
-            opName = "KTX1_RENDER_BATCH_MEM1";
-            rc = ex.ktx1_render_runs_batch_v1(BigInt(reqVa));
-          }
+          rc = runWithOptionalInlineDtlb(inst, () => {
+            if (coarseOp === 1) {
+              opName = "KTX1_LOAD_FONT_MEM1";
+              return ex.ktx1_load_font_mem(BigInt(reqVa), auxLen >>> 0, BigInt(auxVa));
+            } else if (coarseOp === 2) {
+              opName = "KTX1_RENDER_RUN_MEM1";
+              return ex.ktx1_render_text_run(BigInt(reqVa));
+            } else if (coarseOp === 3) {
+              opName = "KTX1_DONE_FACE_MEM1";
+              return ex.ktx1_done_face(BigInt(auxVa));
+            } else {
+              opName = "KTX1_RENDER_BATCH_MEM1";
+              return ex.ktx1_render_runs_batch_v1(BigInt(reqVa));
+            }
+          });
           const tw1 = performance.now();
           if (coarseOp === 2 || coarseOp === 8) {
             dispatcher.stats.lruHits += (ex.ktx1_cache_hits() - h0) >>> 0;
@@ -558,16 +582,18 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
           const ex = inst.exports;
           let opName = "KAD1_MEM1";
           const tw0 = performance.now();
-          if (coarseOp === 4) {
-            opName = "KAD1_DECODE_DIB_MEM1";
-            rc = ex.kad1_decode_asset_to_dib(BigInt(reqVa));
-          } else if (coarseOp === 6) {
-            opName = "KAD1_DECODE_BATCH_MEM1";
-            rc = ex.kad1_decode_batch_v1(BigInt(reqVa), BigInt(auxVa));
-          } else {
-            opName = "KAD1_ZLIB_UNCOMPRESS_MEM1";
-            rc = ex.kad1_zlib_uncompress_v1(BigInt(reqVa));
-          }
+          rc = runWithOptionalInlineDtlb(inst, () => {
+            if (coarseOp === 4) {
+              opName = "KAD1_DECODE_DIB_MEM1";
+              return ex.kad1_decode_asset_to_dib(BigInt(reqVa));
+            } else if (coarseOp === 6) {
+              opName = "KAD1_DECODE_BATCH_MEM1";
+              return ex.kad1_decode_batch_v1(BigInt(reqVa), BigInt(auxVa));
+            } else {
+              opName = "KAD1_ZLIB_UNCOMPRESS_MEM1";
+              return ex.kad1_zlib_uncompress_v1(BigInt(reqVa));
+            }
+          });
           const tw1 = performance.now();
           const snap1 = hostHooks.getSliceStats();
           dispatcher._recordOp(opName, rc, tw1 - t0, tw1 - tw0, {
@@ -618,6 +644,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
       dtlbSlowFallbacks: sliceStats.dtlbSlowFallbacks,
       dtlbHitRatePct: totalSlices > 0 ? Number(((sliceStats.dtlbFastSliceHits * 100.0) / totalSlices).toFixed(2)) : 0,
       directCopyBytes: sliceStats.directCopyBytes,
+      inlineDtlbBoundCalls: sliceStats.inlineDtlbBoundCalls,
+      hostPageSliceCalls: sliceStats.hostPageSliceCalls,
       us_per_call: t.calls > 0 ? Number(((t.hostBoundaryMs * 1000.0) / t.calls).toFixed(4)) : 0,
     };
   }
@@ -644,6 +672,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
       sliceStats.dtlbFastSliceHits = 0;
       sliceStats.dtlbSlowFallbacks = 0;
       sliceStats.directCopyBytes = 0;
+      sliceStats.inlineDtlbBoundCalls = 0;
+      sliceStats.hostPageSliceCalls = 0;
     },
   };
 }
