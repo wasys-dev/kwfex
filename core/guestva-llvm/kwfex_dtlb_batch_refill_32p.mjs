@@ -44,10 +44,15 @@ export function createDtlbBatchRefiller({
   if (typeof resolvePage !== "function") {
     throw new Error("createDtlbBatchRefiller: resolvePage function required");
   }
-  const rBase = BigInt(tlbRBase);
-  const wBase = BigInt(tlbWBase);
+  let rBase = BigInt(tlbRBase);
+  let wBase = BigInt(tlbWBase);
   const maxBatch = Math.max(1, Math.min(KWFEX_DTLB_MAX_COALESCE_PAGES, Number(refillBatchPages) | 0));
   const stats = { refillCalls: 0, pagesInstalled: 0, readRefills: 0, writeRefills: 0 };
+
+  const setBases = (nextRBase, nextWBase) => {
+    rBase = BigInt(nextRBase);
+    wBase = BigInt(nextWBase);
+  };
 
   const writeSlot = (dv, base, pageVa, info, isWrite) => {
     const slot = Number((pageVa >> 12n) & KWFEX_DTLB_INDEX_MASK);
@@ -137,6 +142,7 @@ export function createDtlbBatchRefiller({
 
   return {
     refillAt,
+    setBases,
     setEntry,
     readEntry,
     clearTable,

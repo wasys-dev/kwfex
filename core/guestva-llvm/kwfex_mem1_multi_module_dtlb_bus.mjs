@@ -119,6 +119,7 @@ export function createMultiModuleDtlbBus({
     if (opts.tlbRBase !== undefined) curRBase = BigInt(opts.tlbRBase);
     if (opts.tlbWBase !== undefined) curWBase = BigInt(opts.tlbWBase);
     if (opts.asidId !== undefined) curAsid = BigInt(opts.asidId);
+    refiller.setBases(curRBase, curWBase);
     for (const entry of modules.values()) bindOne(entry, opts);
   };
 
