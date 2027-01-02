@@ -135,11 +135,6 @@ typedef struct {
 } rop_mask_bits;
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define max(a, b) ((a) > (b) ? (a) : (b))
-static inline void *kwfex_priv_memcpy(void *d, const void *s, size_t n) {
-  BYTE *dp = (BYTE *)d; const BYTE *sp = (const BYTE *)s;
-  for (size_t i = 0; i < n; i++) dp[i] = sp[i];
-  return d;
-}
 #define assert(_expr) ((void)0)
 typedef struct kwfex_wine_dib_guest_info_v1 {
   guest_u8_ptr bits_va;           /* offset 0: 64-bit GuestVA field */
@@ -390,10 +385,6 @@ def qualify_guest_pixel_cursors(name, snippet):
         if count:
             snippet = updated
             edits.append(f"qualify {count} GuestVA DWORD* cursor(s) in {name}")
-        updated, count_mc = re.subn(r'\bmemcpy\s*\(', 'kwfex_priv_memcpy(', snippet)
-        if count_mc:
-            snippet = updated
-            edits.append(f"route {count_mc} private struct memcpy(s) in {name}")
     for old, new in helper_replacements.get(name, []):
         if snippet.count(old) != 1:
             raise RuntimeError(f"{name}: expected exactly one GuestVA cursor declaration: {old}")
