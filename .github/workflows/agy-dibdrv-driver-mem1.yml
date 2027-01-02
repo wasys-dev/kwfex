@@ -73,11 +73,12 @@ jobs:
               `- **Bytes**: ${r.componentBytes} · **TUs**: ${r.compiledTus}/6 · **Scenarios**: ${r.scenariosPassed}/${r.scenariosTotal} SHA-256 bit-exact vs native x86-64 oracle · **Fault tests**: ${r.faultTestsPassed}/${r.faultTestsTotal}`,
               `- **Imports**: ${r.totalImports} (\`env\`=${r.envImports}, \`wasi\`=${r.wasiImports}, \`kwfex_lmm\`=${r.crossModuleKpf1Imports}, \`win32u_trap\`=${r.win32uTrapImports}) · **copy_b2p/p2b**: ${r.copyB2P}/${r.copyP2B}`,
               `- **In-module KPF1 calls**: ${r.totalInModuleKpf1Calls} · **Zero-copy mem0 ops**: ${r.totalMem0PixelOps} · **Traps hit**: ${r.trapHits}`,
+              r.inlineDtlbZeroJs ? `- **Inline DTLB Zero-JS**: slices=${r.inlineDtlbZeroJs.warmReadSlices}r/${r.inlineDtlbZeroJs.warmWriteSlices}w · hits=${r.inlineDtlbZeroJs.dtlbHits} · misses=${r.inlineDtlbZeroJs.dtlbMisses} · CODE_FLAG=${r.inlineDtlbZeroJs.codeFlagRc} (blocked=${r.inlineDtlbZeroJs.codeFlagBlocked}) · INVALID_COW_RO=${r.inlineDtlbZeroJs.invalidTagCowRoRc} · unbind=${r.inlineDtlbZeroJs.unbindFallbackOk}` : "",
               `- **Remaining Win32u traps**: \`${r.win32uTrapSymbols.join("`, `")}\``,
               "",
-              "| Scenario | Status | In-mod KPF1 | mem0 ops | SHA-256 (12) |",
-              "|---|---|---:|---:|---|",
-              ...r.scenarios.map((s) => `| \`${s.name}\` | ${s.status} | ${s.inModuleKpf1Calls} | ${s.mem0PixelOps} | \`${s.sha256.slice(0, 12)}\` |`),
+              "| Scenario | Engine | Status | In-mod KPF1 | mem0 ops | SHA-256 (12) |",
+              "|---|---|---|---:|---:|---|",
+              ...r.scenarios.map((s) => `| \`${s.name}\` | \`${s.engine ?? "unknown"}\` | ${s.status} | ${s.inModuleKpf1Calls} | ${s.mem0PixelOps} | \`${s.sha256.slice(0, 12)}\` |`),
             ];
             const md = lines.join("\n") + "\n";
             process.stdout.write(md);

@@ -1196,47 +1196,16 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
     }
     case KWFEX_KDF2_OP_ELLIPSE: {
       if (cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
-      HRGN hr = NtGdiCreateEllipticRgn(cmd->l, cmd->t, cmd->r, cmd->b);
-      if (!hr) return KWFEX_DIB_ST_EINVAL;
-      comp_rgn_slot *s = &g_rgns[comp_rgn_idx(hr)];
-      if (s->count > 0u) {
-        comp_solid_rects(&g_dst_pdev.dib, (int)s->count, s->rects, 0u, colorref_to_xrgb(cmd->brush_colorref));
-        /* Crisp 1px perimeter using pen_colorref (matches deterministic Ellipse border). */
-        RECT border[COMP_MAX_RGN_RECTS];
-        int bn = 0;
-        for (uint32_t i = 0u; i < s->count && bn < (int)COMP_MAX_RGN_RECTS; ++i) {
-          if (i == 0u || i + 1u == s->count) { border[bn++] = s->rects[i]; }
-          else {
-            if (bn < (int)COMP_MAX_RGN_RECTS) { RECT p = { s->rects[i].left, s->rects[i].top, s->rects[i].left + 1, s->rects[i].bottom }; border[bn++] = p; }
-            if (bn < (int)COMP_MAX_RGN_RECTS) { RECT p = { s->rects[i].right - 1, s->rects[i].top, s->rects[i].right, s->rects[i].bottom }; border[bn++] = p; }
-          }
-        }
-        if (bn > 0 && g_fault == 0)
-          comp_solid_rects(&g_dst_pdev.dib, bn, border, 0u, colorref_to_xrgb(cmd->pen_colorref));
-      }
-      NtGdiDeleteObjectApp(hr);
+      dibdrv_SelectPen(&g_dst_pdev.dev, COMP_PEN_HANDLE, NULL);
+      dibdrv_SelectBrush(&g_dst_pdev.dev, COMP_BRUSH_HANDLE, NULL);
+      ok = dibdrv_Ellipse(&g_dst_pdev.dev, cmd->l, cmd->t, cmd->r, cmd->b);
       break;
     }
     case KWFEX_KDF2_OP_ROUNDRECT: {
       if (cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
-      HRGN hr = NtGdiCreateRoundRectRgn(cmd->l, cmd->t, cmd->r, cmd->b, (INT)cmd->aux0, (INT)cmd->aux1);
-      if (!hr) return KWFEX_DIB_ST_EINVAL;
-      comp_rgn_slot *s = &g_rgns[comp_rgn_idx(hr)];
-      if (s->count > 0u) {
-        comp_solid_rects(&g_dst_pdev.dib, (int)s->count, s->rects, 0u, colorref_to_xrgb(cmd->brush_colorref));
-        RECT border[COMP_MAX_RGN_RECTS];
-        int bn = 0;
-        for (uint32_t i = 0u; i < s->count && bn < (int)COMP_MAX_RGN_RECTS; ++i) {
-          if (i == 0u || i + 1u == s->count) { border[bn++] = s->rects[i]; }
-          else {
-            if (bn < (int)COMP_MAX_RGN_RECTS) { RECT p = { s->rects[i].left, s->rects[i].top, s->rects[i].left + 1, s->rects[i].bottom }; border[bn++] = p; }
-            if (bn < (int)COMP_MAX_RGN_RECTS) { RECT p = { s->rects[i].right - 1, s->rects[i].top, s->rects[i].right, s->rects[i].bottom }; border[bn++] = p; }
-          }
-        }
-        if (bn > 0 && g_fault == 0)
-          comp_solid_rects(&g_dst_pdev.dib, bn, border, 0u, colorref_to_xrgb(cmd->pen_colorref));
-      }
-      NtGdiDeleteObjectApp(hr);
+      dibdrv_SelectPen(&g_dst_pdev.dev, COMP_PEN_HANDLE, NULL);
+      dibdrv_SelectBrush(&g_dst_pdev.dev, COMP_BRUSH_HANDLE, NULL);
+      ok = dibdrv_RoundRect(&g_dst_pdev.dev, cmd->l, cmd->t, cmd->r, cmd->b, (INT)cmd->aux0, (INT)cmd->aux1);
       break;
     }
     case KWFEX_KDF2_OP_EXTFLOODFILL: {

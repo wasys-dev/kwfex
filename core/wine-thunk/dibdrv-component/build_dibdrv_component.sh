@@ -38,8 +38,13 @@ clang-22 --target=wasm64-unknown-unknown -O3 -msimd128 -fno-vectorize -fno-slp-v
   -c "$OUT/kpf1/wine-simd-il2-markers.ll" -o "$OUT/kpf1/wine-primitives-simd-il2.o"
 
 clang-22 --target=wasm64-unknown-unknown -std=c11 -O3 -msimd128 -ffreestanding -fno-builtin \
-  -Wall -Wextra -Werror -c "${THUNK_DIR}/wine_mem1_runtime_helpers.c" \
+  -Wall -Wextra -Werror -c "${SCRIPT_DIR}/dibdrv_mem1_dtlb_helpers.c" \
   -o "$OUT/kpf1/wine_mem1_runtime_helpers.o"
+
+# Inspect exact Wine 11.0 primitive_funcs table for Stage D coverage upgrades
+echo "=== WINE 11.0 PRIMITIVE_FUNCS ==="
+grep -n -A 28 "typedef struct$" "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" | head -n 40 || true
+grep -nE "solid_rects|pattern_rects|tile_rects|rop_rects|stretch|flood|pixel" "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" | head -n 30 || true
 
 # 2. Reuse build_upstream_wine_dibdrv_core.sh to patch winnt.h + compile ALL 6/6 verbatim Wine 11.0 TUs!
 "${THUNK_DIR}/build_upstream_wine_dibdrv_core.sh" "$OUT/dibdrv_w64" "$WINE_DIR"
@@ -79,6 +84,11 @@ wasm-ld-22 -mwasm64 --no-entry --gc-sections --allow-undefined --export-memory \
   --export=kwfex_comp_kdf2_dispatch \
   --export=kwfex_mem1_dispatch_v1 \
   --export=kwfex_mem1_cache_reset \
+  --export=kwfex_mem1_bind_dtlb \
+  --export=kwfex_mem1_dtlb_stats_reset \
+  --export=kwfex_mem1_dtlb_hits \
+  --export=kwfex_mem1_dtlb_misses \
+  --export=kwfex_mem1_dtlb_code_flag_blocked \
   --export=kwfex_mem1_page_slice_read_span \
   --export=kwfex_mem1_page_slice_write_span \
   --export=kwfex_mem1_page_slice_rw_span \

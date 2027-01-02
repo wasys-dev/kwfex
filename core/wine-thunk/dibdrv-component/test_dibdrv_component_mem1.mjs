@@ -123,23 +123,56 @@ function createSharedMem1Host(maxPages = 4096) {
     }
     return 0;
   };
+  let readSlices = 0, writeSlices = 0, preflightReads = 0, preflightWrites = 0;
+  const resetCounts = () => { readSlices = writeSlices = preflightReads = preflightWrites = 0; };
+  const getCounts = () => ({ readSlices, writeSlices, preflightReads, preflightWrites });
   const makeRawImports = (privMemGetter) => ({
     page_slice_read_span: (va, maxBytes, outOffPtr) => {
+      readSlices++;
       const r = checkSpan(va, BigInt(maxBytes >>> 0), false);
       if (r.status !== 0) return r.status;
       new DataView(privMemGetter().buffer).setBigUint64(outOffPtr >>> 0, r.off, true);
       return r.len;
     },
     page_slice_write_span: (va, maxBytes, outOffPtr) => {
+      writeSlices++;
       const r = checkSpan(va, BigInt(maxBytes >>> 0), true);
       if (r.status !== 0) return r.status;
       new DataView(privMemGetter().buffer).setBigUint64(outOffPtr >>> 0, r.off, true);
       return r.len;
     },
-    preflight_read_span: (va, len) => preflight(va, len, false),
-    preflight_write_span: (va, len) => preflight(va, len, true),
+    preflight_read_span: (va, len) => { preflightReads++; return preflight(va, len, false); },
+    preflight_write_span: (va, len) => { preflightWrites++; return preflight(va, len, true); },
   });
-  return { memory, mapFragmented, setMode, writeBytes, readBytes, makeRawImports };
+  const writeDtlbTables = (tlbRBase, tlbWBase, overrides = {}) => {
+    const dv = new DataView(memory.buffer);
+    const INVALID = 0xffffffffffffffffn;
+    const CODE_FLAG = 1n << 63n;
+    for (let i = 0n; i < 16384n; i++) {
+      dv.setBigUint64(Number(tlbRBase + i * 16n), INVALID, true);
+      dv.setBigUint64(Number(tlbRBase + i * 16n + 8n), 0n, true);
+      dv.setBigUint64(Number(tlbWBase + i * 16n), INVALID, true);
+      dv.setBigUint64(Number(tlbWBase + i * 16n + 8n), 0n, true);
+    }
+    for (const [pageVa, ent] of pages.entries()) {
+      const vpn = pageVa >> 12n;
+      const idx = vpn & 16383n;
+      dv.setBigUint64(Number(tlbRBase + idx * 16n), vpn, true);
+      dv.setBigUint64(Number(tlbRBase + idx * 16n + 8n), ent.off, true);
+      const ov = overrides.writeTag ? overrides.writeTag(pageVa, vpn, ent) : undefined;
+      if (ov === "INVALID") {
+        dv.setBigUint64(Number(tlbWBase + idx * 16n), INVALID, true);
+        dv.setBigUint64(Number(tlbWBase + idx * 16n + 8n), 0n, true);
+      } else if (ent.codeMarked || ov === "CODE_FLAG") {
+        dv.setBigUint64(Number(tlbWBase + idx * 16n), vpn | CODE_FLAG, true);
+        dv.setBigUint64(Number(tlbWBase + idx * 16n + 8n), 0n, true);
+      } else if (!ent.cowRo) {
+        dv.setBigUint64(Number(tlbWBase + idx * 16n), vpn, true);
+        dv.setBigUint64(Number(tlbWBase + idx * 16n + 8n), ent.off, true);
+      }
+    }
+  };
+  return { memory, mapFragmented, setMode, writeBytes, readBytes, makeRawImports, resetCounts, getCounts, writeDtlbTables };
 }
 
 const OP = {
@@ -289,40 +322,40 @@ const polyBytes = makePolyline([[6, 6], [58, 10], [48, 56], [10, 44], [6, 6]]);
 const patBytes = makeChecker8x8();
 
 const scenarios = [
-  { name: "patblt_solid_patcopy", cmds: [{ op: OP.PATBLT, l: 8, t: 8, r: 56, b: 48, rop: PATCOPY, brush: 0x003366cc }] },
-  { name: "patblt_patinvert_rop", cmds: [{ op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, rop: PATINVERT, brush: 0x0055aa33 }] },
-  { name: "bitblt_srccopy_disjoint", cmds: [{ op: OP.BITBLT, l: 8, t: 8, r: 48, b: 48, sx: 4, sy: 4, rop: SRCCOPY }] },
-  { name: "bitblt_srccopy_self_overlap", cmds: [{ op: OP.BITBLT, flags: FLAG_SELF_COPY, l: 12, t: 12, r: 44, b: 44, sx: 8, sy: 8, rop: SRCCOPY }] },
-  { name: "alphablend_const_alpha", cmds: [{ op: OP.ALPHABLEND, l: 8, t: 8, r: 56, b: 56, sx: 4, sy: 4, ca: 160, af: 0 }] },
-  { name: "alphablend_ac_src_alpha", cmds: [{ op: OP.ALPHABLEND, l: 4, t: 4, r: 60, b: 60, sx: 4, sy: 4, ca: 220, af: 1 }] },
-  { name: "stretchblt_scale_up_16_to_48", cmds: [{ op: OP.STRETCHBLT, l: 8, t: 8, r: 56, b: 56, sx: 4, sy: 4, sw: 16, sh: 16, rop: SRCCOPY }] },
-  { name: "stretchblt_scale_down_48_to_24", cmds: [{ op: OP.STRETCHBLT, l: 16, t: 16, r: 40, b: 40, sx: 8, sy: 8, sw: 48, sh: 48, rop: SRCCOPY }] },
-  { name: "lineto_diagonal_and_hv", cmds: [
+  { name: "patblt_solid_patcopy", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.PATBLT, l: 8, t: 8, r: 56, b: 48, rop: PATCOPY, brush: 0x003366cc }] },
+  { name: "patblt_patinvert_rop", engine: "pure_mit_mem0_helper", cmds: [{ op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, rop: PATINVERT, brush: 0x0055aa33 }] },
+  { name: "bitblt_srccopy_disjoint", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.BITBLT, l: 8, t: 8, r: 48, b: 48, sx: 4, sy: 4, rop: SRCCOPY }] },
+  { name: "bitblt_srccopy_self_overlap", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.BITBLT, flags: FLAG_SELF_COPY, l: 12, t: 12, r: 44, b: 44, sx: 8, sy: 8, rop: SRCCOPY }] },
+  { name: "alphablend_const_alpha", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.ALPHABLEND, l: 8, t: 8, r: 56, b: 56, sx: 4, sy: 4, ca: 160, af: 0 }] },
+  { name: "alphablend_ac_src_alpha", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.ALPHABLEND, l: 4, t: 4, r: 60, b: 60, sx: 4, sy: 4, ca: 220, af: 1 }] },
+  { name: "stretchblt_scale_up_16_to_48", engine: "pure_mit_mem0_helper", cmds: [{ op: OP.STRETCHBLT, l: 8, t: 8, r: 56, b: 56, sx: 4, sy: 4, sw: 16, sh: 16, rop: SRCCOPY }] },
+  { name: "stretchblt_scale_down_48_to_24", engine: "pure_mit_mem0_helper", cmds: [{ op: OP.STRETCHBLT, l: 16, t: 16, r: 40, b: 40, sx: 8, sy: 8, sw: 48, sh: 48, rop: SRCCOPY }] },
+  { name: "lineto_diagonal_and_hv", engine: "verbatim_wine_dibdrv", cmds: [
       { op: OP.LINETO, l: 2, t: 2, r: 61, b: 61, pen: 0x0000ff88 },
       { op: OP.LINETO, l: 2, t: 32, r: 61, b: 32, pen: 0x00ff3300 },
       { op: OP.LINETO, l: 32, t: 2, r: 32, b: 61, pen: 0x0000ccff },
     ] },
-  { name: "polyline_closed_polygon", aux: polyBytes, cmds: [{ op: OP.POLYLINE, aux0: 5, auxVa: AUX_VA, auxBytes: polyBytes.length, pen: 0x00ffee00 }] },
-  { name: "rectangle_pen_and_brush", cmds: [{ op: OP.RECTANGLE, l: 6, t: 6, r: 58, b: 54, pen: 0x00eeaa22, brush: 0x00224499 }] },
-  { name: "ellipse_pen_and_brush", cmds: [{ op: OP.ELLIPSE, l: 8, t: 10, r: 56, b: 54, pen: 0x00ffffff, brush: 0x00992244 }] },
-  { name: "roundrect_pen_and_brush", cmds: [{ op: OP.ROUNDRECT, l: 6, t: 8, r: 58, b: 56, aux0: 16, aux1: 16, pen: 0x0000ffcc, brush: 0x00334477 }] },
-  { name: "extfloodfill_surface", cmds: [
+  { name: "polyline_closed_polygon", engine: "verbatim_wine_dibdrv", aux: polyBytes, cmds: [{ op: OP.POLYLINE, aux0: 5, auxVa: AUX_VA, auxBytes: polyBytes.length, pen: 0x00ffee00 }] },
+  { name: "rectangle_pen_and_brush", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.RECTANGLE, l: 6, t: 6, r: 58, b: 54, pen: 0x00eeaa22, brush: 0x00224499 }] },
+  { name: "ellipse_pen_and_brush", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.ELLIPSE, l: 8, t: 10, r: 56, b: 54, pen: 0x00ffffff, brush: 0x00992244 }] },
+  { name: "roundrect_pen_and_brush", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.ROUNDRECT, l: 6, t: 8, r: 58, b: 56, aux0: 16, aux1: 16, pen: 0x0000ffcc, brush: 0x00334477 }] },
+  { name: "extfloodfill_surface", engine: "hybrid_wine_plus_mit_bfs", cmds: [
       { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00102030 },
       { op: OP.RECTANGLE, l: 10, t: 10, r: 50, b: 50, pen: 0x00ffffff, brush: 0x00102030 },
       { op: OP.EXTFLOODFILL, l: 24, t: 24, brush: 0x00102030, pen: 0x00ff4422, rop: 1 },
     ] },
-  { name: "multirect_rgndata_clip", aux: rgnBytes, cmds: [
+  { name: "multirect_rgndata_clip", engine: "verbatim_wine_dibdrv", aux: rgnBytes, cmds: [
       { op: OP.SET_CLIP_RGN, aux0: 3, auxVa: AUX_VA, auxBytes: rgnBytes.length },
       { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x0022bb66 },
       { op: OP.ELLIPSE, l: 4, t: 4, r: 60, b: 60, pen: 0x00ffffff, brush: 0x00dd4411 },
       { op: OP.SET_CLIP_RGN, aux0: 0 },
     ] },
-  { name: "hatch_brush_bs_hatched", cmds: [{ op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, brushStyle: BS.HATCHED, brushHatch: 5, brush: 0x00ee8822 }] },
-  { name: "pattern_brush_bs_pattern", aux: patBytes, cmds: [
+  { name: "hatch_brush_bs_hatched", engine: "pure_mit_mem0_helper", cmds: [{ op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, brushStyle: BS.HATCHED, brushHatch: 5, brush: 0x00ee8822 }] },
+  { name: "pattern_brush_bs_pattern", engine: "pure_mit_mem0_helper", aux: patBytes, cmds: [
       { op: OP.SELECT_BRUSH, brushStyle: BS.PATTERN, aux0: 8, aux1: 8, auxVa: AUX_VA, auxBytes: patBytes.length },
       { op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, brushStyle: BS.PATTERN },
     ] },
-  { name: "kdf2_resident_batch", cmds: [
+  { name: "kdf2_resident_batch", engine: "hybrid_wine_plus_stretch", cmds: [
       { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00201008 },
       { op: OP.RECTANGLE, l: 4, t: 4, r: 60, b: 60, pen: 0x00eecc44, brush: 0x00334455 },
       { op: OP.LINETO, l: 4, t: 4, r: 59, b: 59, pen: 0x0000ff88 },
@@ -381,8 +414,8 @@ try {
     const oracleSha = sha256(readFileSync(pOut));
 
     assert.equal(wasmSha, oracleSha, `${sc.name}: SHA-256 mismatch wasm=${wasmSha} oracle=${oracleSha}`);
-    results.push({ name: sc.name, status: "PASS", sha256: wasmSha, inModuleKpf1Calls: inMod, mem0PixelOps: mem0Ops });
-    console.log(`SCENARIO_PASS ${sc.name} sha=${wasmSha.slice(0, 12)} kpf1_inmod=${inMod} mem0_ops=${mem0Ops}`);
+    results.push({ name: sc.name, engine: sc.engine, status: "PASS", sha256: wasmSha, inModuleKpf1Calls: inMod, mem0PixelOps: mem0Ops });
+    console.log(`SCENARIO_PASS ${sc.name} engine=${sc.engine} sha=${wasmSha.slice(0, 12)} kpf1_inmod=${inMod} mem0_ops=${mem0Ops}`);
   }
 
   // Fault/soundness tests: ZERO bytes mutated on -5 (COW_RO), -6 (CODE_FLAG), -1 (UNMAPPED)!
@@ -414,6 +447,98 @@ try {
   assert.equal(trapHits, 0, `unexpected win32u traps hit: ${trapHits}`);
   assert.ok(totalInModKpf1 > 0, "expected in-module KPF1 calls > 0");
 
+  // Stage C: KDF2_INLINE_DTLB_ZERO_JS (C2 ABI 10 16B direct-mapped inline DTLB!)
+  const TLB_R_BASE = BigInt(24 * 1024 * 1024);
+  const TLB_W_BASE = BigInt(24 * 1024 * 1024 + 262144);
+  const memBytes = BigInt(host.memory.buffer.byteLength);
+  const dtlbBatchCmds = [
+    { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00201008 },
+    { op: OP.RECTANGLE, l: 4, t: 4, r: 60, b: 60, pen: 0x00eecc44, brush: 0x00334455 },
+    { op: OP.LINETO, l: 4, t: 4, r: 59, b: 59, pen: 0x0000ff88 },
+    { op: OP.ALPHABLEND, l: 12, t: 20, r: 44, b: 52, sx: 8, sy: 8, ca: 180, af: 1 },
+    { op: OP.BITBLT, flags: FLAG_SELF_COPY, l: 4, t: 40, r: 28, b: 58, sx: 16, sy: 16, rop: SRCCOPY },
+  ];
+  // 1. Capture native x86-64 oracle baseline for dtlbBatchCmds
+  const dHdr = encodeHdr({ cmdCount: dtlbBatchCmds.length, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA });
+  const dCmdBytes = dtlbBatchCmds.map(encodeCmd);
+  const dReqBuf = new Uint8Array(64 + dtlbBatchCmds.length * 128 + 4);
+  dReqBuf.set(dHdr, 0);
+  dCmdBytes.forEach((cb, i) => dReqBuf.set(cb, 64 + i * 128));
+  const dpReq = join(tmp, "dtlb.req"), dpDst = join(tmp, "dtlb.dst"), dpSrc = join(tmp, "dtlb.src"), dpOut = join(tmp, "dtlb.out");
+  writeFileSync(dpReq, dReqBuf); writeFileSync(dpDst, dstBase); writeFileSync(dpSrc, srcBase);
+  execFileSync(oraclePath, [dpReq, dpDst, dpSrc, dpOut]);
+  const dOracleSha = sha256(readFileSync(dpOut));
+
+  // 2. Bind C2 inline DTLB and prove 0 JS page_slice_read/write calls!
+  host.setMode(DST_VA, LEN, { cowRo: false, codeMarked: false });
+  host.writeBytes(DST_VA, dstBase);
+  host.writeBytes(SRC_VA, srcBase);
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+  assert.equal(ex.kwfex_mem1_bind_dtlb(TLB_R_BASE, TLB_W_BASE, memBytes) | 0, 0, "bind_dtlb failed");
+  ex.kwfex_mem1_dtlb_stats_reset();
+  host.resetCounts();
+  ex.kwfex_comp_reset_state();
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(dHdr, hdrPtr);
+    dCmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128));
+  }
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, "KDF2_INLINE_DTLB_ZERO_JS dispatch failed");
+  const dtlbCounts = host.getCounts();
+  const dtlbHits = ex.kwfex_mem1_dtlb_hits() >>> 0;
+  const dtlbMisses = ex.kwfex_mem1_dtlb_misses() >>> 0;
+  assert.equal(dtlbCounts.readSlices, 0, `expected 0 JS readSlices, got ${dtlbCounts.readSlices}`);
+  assert.equal(dtlbCounts.writeSlices, 0, `expected 0 JS writeSlices, got ${dtlbCounts.writeSlices}`);
+  assert.ok(dtlbHits > 0, "expected dtlbHits > 0");
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), dOracleSha, "KDF2_INLINE_DTLB_ZERO_JS SHA mismatch");
+
+  // 3. CODE_FLAG -> -6 with 0 JS page_slice calls & 0 bytes mutated!
+  host.writeBytes(DST_VA, dstBase);
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE, { writeTag: (p) => (p === DST_VA ? "CODE_FLAG" : undefined) });
+  ex.kwfex_mem1_dtlb_stats_reset();
+  host.resetCounts();
+  ex.kwfex_comp_reset_state();
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(encodeHdr({ cmdCount: 1, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA }), hdrPtr);
+    m1.set(encodeCmd({ op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00ff0000 }), cmdsPtr);
+  }
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, -6, "inline DTLB CODE_FLAG must return -6");
+  const cfCounts = host.getCounts();
+  const cfBlocked = ex.kwfex_mem1_dtlb_code_flag_blocked() >>> 0;
+  assert.ok(cfBlocked >= 1, "expected code_flag_blocked >= 1");
+  assert.equal(cfCounts.writeSlices, 0, "CODE_FLAG must reject before JS writeSlice");
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), baseSha, "CODE_FLAG mutated dst!");
+
+  // 4. INVALID_TAG on COW_RO page -> falls back cleanly to host -> -5, 0 bytes mutated!
+  host.setMode(DST_VA, LEN, { cowRo: true });
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE, { writeTag: () => "INVALID" });
+  ex.kwfex_comp_reset_state();
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(encodeHdr({ cmdCount: 1, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA }), hdrPtr);
+    m1.set(encodeCmd({ op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00ff0000 }), cmdsPtr);
+  }
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, -5, "INVALID_TAG COW_RO fallback must return -5");
+  host.setMode(DST_VA, LEN, {});
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), baseSha, "INVALID_TAG COW_RO mutated dst!");
+
+  // 5. Unbind (0,0,0) clears stale entries and falls back cleanly to host page_slice!
+  assert.equal(ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n) | 0, 0, "unbind failed");
+  host.writeBytes(DST_VA, dstBase);
+  host.resetCounts();
+  ex.kwfex_comp_reset_state();
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(dHdr, hdrPtr);
+    dCmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128));
+  }
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, "post-unbind dispatch failed");
+  const ubCounts = host.getCounts();
+  assert.ok(ubCounts.readSlices > 0 && ubCounts.writeSlices > 0, "post-unbind must use host page_slice");
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), dOracleSha, "post-unbind SHA mismatch");
+  console.log(`KDF2_INLINE_DTLB_ZERO_JS_PASS warm_slices=${dtlbCounts.readSlices}r/${dtlbCounts.writeSlices}w warm_pf=${dtlbCounts.preflightReads}r/${dtlbCounts.preflightWrites}w dtlb_hits=${dtlbHits} dtlb_misses=${dtlbMisses} code_flag=-6 blocked=${cfBlocked} invalid_cow_ro=-5 unbind_ok=1`);
+
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",
     mode: "v8_mock_tlb_only",
@@ -432,6 +557,18 @@ try {
     copyP2B: 0,
     totalInModuleKpf1Calls: totalInModKpf1,
     totalMem0PixelOps: totalMem0Ops,
+    inlineDtlbZeroJs: {
+      warmReadSlices: dtlbCounts.readSlices,
+      warmWriteSlices: dtlbCounts.writeSlices,
+      warmPreflightReads: dtlbCounts.preflightReads,
+      warmPreflightWrites: dtlbCounts.preflightWrites,
+      dtlbHits,
+      dtlbMisses,
+      codeFlagRc: -6,
+      codeFlagBlocked: cfBlocked,
+      invalidTagCowRoRc: -5,
+      unbindFallbackOk: true,
+    },
     scenariosPassed: results.length,
     scenariosTotal: scenarios.length,
     faultTestsPassed: faultTests.length,
