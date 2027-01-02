@@ -75,7 +75,7 @@ const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, rectsVa = 0n, w, h, strid
 const div255 = (x) => { const t = (x + 127) | 0; return ((t + 1) + (t >>> 8)) >>> 8; };
 const blendRef = (dInit, sBuf, w, h, stride, ca, af) => {
   const out = new Uint8Array(dInit);
-  const ov = new DataView(out.buffer), sv = new DataView(sBuf.buffer);
+  const ov = new DataView(out.buffer), sv = new DataView(sBuf.buffer, sBuf.byteOffset, sBuf.byteLength);
   const ica = 255 - ca;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
@@ -883,7 +883,7 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
   // Matches verbatim Wine 11.0 primitives.c:4784-4830 (blend_rgb + 555/565 repack).
   const blend16Ref = (dIn16, sIn32, w, h, st16, st32, ca, af, is565) => {
     const out = new Uint8Array(dIn16);
-    const ov = new DataView(out.buffer), sv = new DataView(sIn32.buffer);
+    const ov = new DataView(out.buffer), sv = new DataView(sIn32.buffer, sIn32.byteOffset, sIn32.byteLength);
     const d255 = (x) => Math.floor((x + 127) / 255);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
       const doff = y * st16 + x * 2;
@@ -1002,7 +1002,7 @@ const inlineDtlbResults = {
   };
   const blend565RefD = (dIn16, sIn32, w, h, st16, st32, ca, af) => {
     const out = new Uint8Array(dIn16);
-    const ov = new DataView(out.buffer), sv = new DataView(sIn32.buffer);
+    const ov = new DataView(out.buffer), sv = new DataView(sIn32.buffer, sIn32.byteOffset, sIn32.byteLength);
     const d255 = (x) => Math.floor((x + 127) / 255);
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
       const doff = y * st16 + x * 2, soff = y * st32 + x * 4;
@@ -1261,6 +1261,41 @@ const inlineDtlbResults = {
     // Re-bind cleanly
     ex.kwfex_mem1_bind_dtlb(tlb.tlbRBase, tlb.tlbWBase, tlb.guestMemBytes);
     void runFn;
+
+    // 5. Unaligned cross-4K mid-pixel scattered-PFN regression check (Stage E3 from #126: +137/+3900!)
+    //    Proves split_load_le/split_store_le avoids RuntimeError: unreachable with 0/0/0/0 JS calls.
+    {
+      const UW = 64, UH = 16, UST = UW * 4, ULEN = UST * UH; // 4096 B across page boundary!
+      const UBASE_D = 0x00007fff64000000n, UBASE_S = 0x0000555564400000n;
+      const UMAP_LEN = 12288;
+      h.mapFragmented(UBASE_D, UMAP_LEN);
+      h.mapFragmented(UBASE_S, UMAP_LEN);
+      const UDST = UBASE_D + 137n, USRC = UBASE_S + 3900n;
+      const uBackD = makePattern(UMAP_LEN, 0x5a5a1234);
+      const uBackS = makePattern(UMAP_LEN, 0xa5a55678);
+      const udInit = uBackD.subarray(137, 137 + ULEN);
+      const usBuf  = uBackS.subarray(3900, 3900 + ULEN);
+      const uRcs   = encodeRects([[0, 0, UW, UH]]);
+      const uSolC  = 0x0044bb22;
+      const uExpSol = new Uint8Array(ULEN);
+      new Uint32Array(uExpSol.buffer).fill(uSolC);
+      for (const [nm, op, extra, expSha] of [
+        ["solid", 1, { xorM: uSolC }, sha256(uExpSol)],
+        ["copy",  2, { srcVa: USRC, rop2: 13 }, sha256(usBuf)],
+        ["blend", 3, { srcVa: USRC, ca: 191, af: 1 }, sha256(blendRef(udInit, usBuf, UW, UH, UST, 191, 1))],
+      ]) {
+        h.writeBytes(UBASE_D, uBackD);
+        h.writeBytes(UBASE_S, uBackS);
+        h.resetStats();
+        const rc = runWithRects(encodeKpf1({ op, numRects: 1, dstVa: UDST, rectsVa: IRECTS, w: UW, h: UH, stride: UST, ...extra }), uRcs);
+        assert.equal(rc, 0, `${armName} unaligned cross-4K ${nm} rc`);
+        assertZeroHost(h.getStats(), `${armName} unaligned cross-4K ${nm}`);
+        assert.equal(sha256(h.readBytes(UDST, ULEN)), expSha, `${armName} unaligned cross-4K ${nm} parity`);
+        assert.equal(sha256(h.readBytes(UBASE_D, 137)), sha256(uBackD.subarray(0, 137)), `${armName} unaligned ${nm} leading untouched`);
+        assert.equal(sha256(h.readBytes(UDST + BigInt(ULEN), 128)), sha256(uBackD.subarray(137 + ULEN, 137 + ULEN + 128)), `${armName} unaligned ${nm} trailing untouched`);
+        checks++;
+      }
+    }
 
     inlineDtlbResults.modules[armName] = {
       scattered_4k_256x256: {
