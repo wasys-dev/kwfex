@@ -5737,10 +5737,11 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
       Reason = "fs_bad_inst";
       return false;
     }
+    if (&I == Out.CounterBack) continue;
     for (User *U : I.users()) {
       auto *UI = dyn_cast<Instruction>(U);
       if (UI && UI->getParent() != Header) {
-        Reason = "fs_value_escapes";
+        Reason = std::string("fs_value_escapes(") + I.getOpcodeName() + ")";
         return false;
       }
     }
