@@ -2001,17 +2001,101 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
       break;
     }
     case KWFEX_KDF2_OP_NON32_BATCH: {
+      extern const primitive_funcs funcs_8;
+      extern const primitive_funcs funcs_1;
       uint32_t bpp = cmd->aux0;
-      if (bpp != 16u && bpp != 24u) return KWFEX_DIB_ST_EINVAL;
+      if (bpp != 1u && bpp != 8u && bpp != 15u && bpp != 16u && bpp != 24u)
+        return KWFEX_DIB_ST_EINVAL;
       const int W = 64, H = 64;
-      const int bpp_bytes = (bpp == 16u) ? 2 : 3;
-      const int stride = W * bpp_bytes; /* 128 B (16bpp) or 192 B (24bpp), both 4B-aligned */
-      const uint32_t surf_bytes = (uint32_t)(stride * H);
+      const uint32_t dst32_bytes = (uint32_t)(W * H * 4);
       uint64_t dst_va = cmd->dst_va ? cmd->dst_va : hdr->dst_va;
       uint64_t src_va = cmd->src_va ? cmd->src_va : hdr->src_va;
       if (dst_va == 0u || src_va == 0u) return KWFEX_DIB_ST_EINVAL;
       static BYTE s_n32_dst[192 * 64];
       static BYTE s_n32_src[192 * 64];
+      static BYTE s_n32_conv32[64 * 64 * 4];
+      static DWORD s_pal[256];
+
+      if (bpp == 1u || bpp == 8u) {
+        const int stride = (bpp == 1u) ? (W / 8) : W; /* 8 B (1bpp) or 64 B (8bpp), both 4B-aligned */
+        const uint32_t raw_bytes = (uint32_t)(stride * H);
+#if KWFEX_COMP_WASM64
+        /* Atomic full-surface write preflight (inline DTLB first, 0 JS calls when warm). */
+        uint32_t pos = 0u;
+        while (pos < dst32_bytes) {
+          uint64_t tmp_off = 0u;
+          int32_t got = kwfex_mem1_page_slice_write_span(dst_va + pos, (int32_t)(dst32_bytes - pos), (uint32_t)(uintptr_t)&tmp_off);
+          if (got < 0) return got;
+          if (got == 0) return KWFEX_DIB_ST_UNMAPPED;
+          pos += (uint32_t)got;
+        }
+        int32_t rdc = comp_guest_read_bytes(src_va, s_n32_src, raw_bytes);
+        if (rdc != 0) return rdc;
+#else
+        memcpy(s_n32_src, (const void *)(uintptr_t)src_va, raw_bytes);
+#endif
+        memset(s_n32_dst, 0, raw_bytes);
+        if (bpp == 1u) {
+          s_pal[0] = 0x00102030u;
+          s_pal[1] = 0x00ffe088u;
+        } else {
+          for (uint32_t i = 0u; i < 256u; ++i) {
+            uint32_t r = (i * 5u) & 0xffu, g = (i * 3u) & 0xffu, b = (255u - i) & 0xffu;
+            s_pal[i] = (r << 16) | (g << 8) | b;
+          }
+        }
+        const primitive_funcs *pf = (bpp == 1u) ? &funcs_1 : &funcs_8;
+        dib_info d_dib, s_dib, d32;
+        memset(&d_dib, 0, sizeof(d_dib));
+        memset(&s_dib, 0, sizeof(s_dib));
+        memset(&d32, 0, sizeof(d32));
+        d_dib.width = s_dib.width = d32.width = W;
+        d_dib.height = s_dib.height = d32.height = H;
+        d_dib.stride = s_dib.stride = stride;
+        d_dib.bit_count = s_dib.bit_count = bpp;
+        d_dib.compression = s_dib.compression = BI_RGB;
+        d_dib.rect.right = s_dib.rect.right = d32.rect.right = W;
+        d_dib.rect.bottom = s_dib.rect.bottom = d32.rect.bottom = H;
+        d_dib.color_table = s_dib.color_table = s_pal;
+        d_dib.color_table_size = s_dib.color_table_size = (bpp == 1u) ? 2u : 256u;
+        d_dib.bits.ptr = s_n32_dst; d_dib.funcs = pf;
+        s_dib.bits.ptr = s_n32_src; s_dib.funcs = pf;
+        /* 1. solid_rects (background + accent) */
+        RECT rbg = { 0, 0, W, H }, racc = { 6, 6, 40, 34 };
+        DWORD bg_px = (bpp == 1u) ? 0u : 24u;
+        DWORD acc_px = (bpp == 1u) ? 1u : 197u;
+        pf->solid_rects(&d_dib, 1, &rbg, 0u, bg_px);
+        pf->solid_rects(&d_dib, 1, &racc, 0u, acc_px);
+        /* 2. copy_rect (disjoint src -> dst) */
+        RECT rcp = { 24, 18, 58, 56 };
+        POINT cp_org = { 4, 4 };
+        pf->copy_rect(&d_dib, &rcp, &s_dib, &cp_org, R2_COPYPEN, 0);
+        /* 3. convert_to indexed/mono -> 32bpp BGRA via verbatim funcs_8888.convert_to */
+        d32.stride = W * 4;
+        d32.bit_count = 32;
+        d32.compression = BI_RGB;
+        d32.red_mask = 0x00ff0000u; d32.green_mask = 0x0000ff00u; d32.blue_mask = 0x000000ffu;
+        d32.red_shift = 16; d32.green_shift = 8; d32.blue_shift = 0;
+        d32.red_len = 8; d32.green_len = 8; d32.blue_len = 8;
+        d32.bits.ptr = s_n32_conv32;
+        d32.funcs = &funcs_8888;
+        RECT full_rc = { 0, 0, W, H };
+        funcs_8888.convert_to(&d32, &d_dib, &full_rc, FALSE);
+#if KWFEX_COMP_WASM64
+        int32_t wrc = comp_guest_write_bytes(dst_va, s_n32_conv32, dst32_bytes);
+        if (wrc != 0) return wrc;
+#else
+        memcpy((void *)(uintptr_t)dst_va, s_n32_conv32, dst32_bytes);
+#endif
+        g_mem0_pixel_ops += 3u;
+        ok = TRUE;
+        break;
+      }
+
+      const int is_16like = (bpp == 15u || bpp == 16u);
+      const int bpp_bytes = is_16like ? 2 : 3;
+      const int stride = W * bpp_bytes; /* 128 B (15/16bpp) or 192 B (24bpp), both 4B-aligned */
+      const uint32_t surf_bytes = (uint32_t)(stride * H);
 #if KWFEX_COMP_WASM64
       /* Atomic full-surface write preflight (inline DTLB first, 0 JS calls when warm). */
       uint32_t pos = 0u;
@@ -2030,18 +2114,28 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
       memcpy(s_n32_src, (const void *)(uintptr_t)src_va, surf_bytes);
       memcpy(s_n32_dst, (const void *)(uintptr_t)dst_va, surf_bytes);
 #endif
-      const primitive_funcs *pf = (bpp == 16u) ? &funcs_16 : &funcs_24;
+      const primitive_funcs *pf = (bpp == 15u) ? &funcs_555 : ((bpp == 16u) ? &funcs_16 : &funcs_24);
       dib_info d_dib, s_dib;
       memset(&d_dib, 0, sizeof(d_dib));
       memset(&s_dib, 0, sizeof(s_dib));
       d_dib.width = s_dib.width = W;
       d_dib.height = s_dib.height = H;
       d_dib.stride = s_dib.stride = stride;
-      d_dib.bit_count = s_dib.bit_count = bpp;
+      d_dib.bit_count = s_dib.bit_count = is_16like ? 16u : 24u;
       d_dib.compression = s_dib.compression = (bpp == 16u) ? BI_BITFIELDS : BI_RGB;
       d_dib.rect.right = s_dib.rect.right = W;
       d_dib.rect.bottom = s_dib.rect.bottom = H;
-      if (bpp == 16u) {
+      if (bpp == 15u) {
+        d_dib.red_mask   = s_dib.red_mask   = 0x7c00u;
+        d_dib.green_mask = s_dib.green_mask = 0x03e0u;
+        d_dib.blue_mask  = s_dib.blue_mask  = 0x001fu;
+        d_dib.red_shift = s_dib.red_shift = 10;
+        d_dib.green_shift = s_dib.green_shift = 5;
+        d_dib.blue_shift = s_dib.blue_shift = 0;
+        d_dib.red_len = s_dib.red_len = 5;
+        d_dib.green_len = s_dib.green_len = 5;
+        d_dib.blue_len = s_dib.blue_len = 5;
+      } else if (bpp == 16u) {
         d_dib.red_mask   = s_dib.red_mask   = 0xf800u;
         d_dib.green_mask = s_dib.green_mask = 0x07e0u;
         d_dib.blue_mask  = s_dib.blue_mask  = 0x001fu;
@@ -2066,8 +2160,8 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
       s_dib.bits.ptr = s_n32_src; s_dib.funcs = pf;
       /* 1. solid_rects (background + accent) */
       RECT rbg = { 0, 0, W, H }, racc = { 4, 4, 36, 28 };
-      DWORD bg_px = (bpp == 16u) ? 0x18e7u : 0x00182444u;
-      DWORD acc_px = (bpp == 16u) ? 0xfa20u : 0x00ee8822u;
+      DWORD bg_px = (bpp == 15u) ? 0x0c87u : ((bpp == 16u) ? 0x18e7u : 0x00182444u);
+      DWORD acc_px = (bpp == 15u) ? 0x7504u : ((bpp == 16u) ? 0xfa20u : 0x00ee8822u);
       pf->solid_rects(&d_dib, 1, &rbg, 0u, bg_px);
       pf->solid_rects(&d_dib, 1, &racc, 0u, acc_px);
       /* 2. copy_rect (disjoint src -> dst) */

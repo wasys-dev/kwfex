@@ -474,6 +474,15 @@ const scenarios = [
   { name: "non32_rgb888_batch", engine: "verbatim_wine_dibdrv", cmds: [
       { op: OP.NON32_BATCH, aux0: 24 },
     ] },
+  { name: "non32_rgb555_batch", engine: "verbatim_wine_dibdrv", cmds: [
+      { op: OP.NON32_BATCH, aux0: 15 },
+    ] },
+  { name: "indexed_8bpp_paletted_to_32bpp", engine: "verbatim_wine_dibdrv", cmds: [
+      { op: OP.NON32_BATCH, aux0: 8 },
+    ] },
+  { name: "mono_1bpp_mask_to_32bpp", engine: "verbatim_wine_dibdrv", cmds: [
+      { op: OP.NON32_BATCH, aux0: 1 },
+    ] },
 ];
 
 const results = [];
@@ -868,6 +877,54 @@ try {
   const ui20MinTrial = Math.min(ui20HostStats.min, ui20DtlbStats.min);
   const ui20Verdict = ui20DtlbStats.max < ui20HostStats.min ? "INLINE_DTLB_FASTER" : (ui20HostStats.max < ui20DtlbStats.min ? "HOST_FASTER" : "INCONCLUSIVE");
   console.log(`KDF2_UI20_BENCH_PASS cmds=20 iters=${ui20Iters} interleaved=1 warm_slices=${ui20Counts.readSlices}r/${ui20Counts.writeSlices}w min_trial_ms=${ui20MinTrial.toFixed(3)} host_ms=${ui20HostStats.med.toFixed(3)}[${ui20HostStats.min.toFixed(3)}..${ui20HostStats.max.toFixed(3)}] dtlb_ms=${ui20DtlbStats.med.toFixed(3)}[${ui20DtlbStats.min.toFixed(3)}..${ui20DtlbStats.max.toFixed(3)}] speedup=${ui20Speedup}x verdict=${ui20Verdict} mode=v8_mock_tlb_only`);
+
+  // 12. Stage K: Mixed-surface + glyph KDF2 batch (NON32 RGB565 + solid + copy + AA17 + gamma1800 LCD)
+  const mixAux = new Uint8Array(glyphAlphaBytes.length + glyphLcdBytes.length);
+  mixAux.set(glyphAlphaBytes, 0);
+  mixAux.set(glyphLcdBytes, glyphAlphaBytes.length);
+  const mixCmds = [
+    { op: OP.NON32_BATCH, aux0: 16 },
+    { op: OP.PATBLT, l: 0, t: 32, r: 64, b: 64, rop: PATCOPY, brush: 0x00182233 },
+    { op: OP.BITBLT, l: 4, t: 34, r: 24, b: 54, sx: 2, sy: 2, rop: SRCCOPY },
+    { op: OP.GLYPH_ALPHA8, l: 26, t: 38, aux0: 16, aux1: 16, auxVa: AUX_VA, auxBytes: glyphAlphaBytes.length, pen: 0x00ffeeaa },
+    { op: OP.GLYPH_LCD, l: 44, t: 38, rop: 1, aux0: 16, aux1: 16, auxVa: AUX_VA + BigInt(glyphAlphaBytes.length), auxBytes: glyphLcdBytes.length, pen: 0x00ffdd66 },
+  ];
+  const mixHdr = encodeHdr({ cmdCount: mixCmds.length, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA });
+  const mixCmdBytes = mixCmds.map(encodeCmd);
+  host.setMode(DST_VA, LEN, { cowRo: false, codeMarked: false });
+  host.writeBytes(DST_VA, dstBase);
+  host.writeBytes(SRC_VA, srcBase);
+  host.writeBytes(AUX_VA, mixAux);
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+  { const m1 = new Uint8Array(ex.memory.buffer); m1.set(mixHdr, hdrPtr); mixCmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128)); }
+  assert.equal(ex.kwfex_mem1_bind_dtlb(TLB_R_BASE, TLB_W_BASE, memBytes) | 0, 0);
+  ex.kwfex_comp_reset_state();
+  host.resetCounts();
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, "mixed surface+glyph batch failed");
+  const mixCounts = host.getCounts();
+  assert.equal(mixCounts.readSlices, 0, `mix expected 0 readSlices, got ${mixCounts.readSlices}`);
+  assert.equal(mixCounts.writeSlices, 0, `mix expected 0 writeSlices, got ${mixCounts.writeSlices}`);
+  const mixWasmSha = sha256(host.readBytes(DST_VA, LEN));
+  const mixReq = new Uint8Array(64 + mixCmds.length * 128 + 4 + mixAux.length);
+  mixReq.set(mixHdr, 0);
+  mixCmdBytes.forEach((cb, i) => mixReq.set(cb, 64 + i * 128));
+  new DataView(mixReq.buffer).setUint32(64 + mixCmds.length * 128, mixAux.length, true);
+  mixReq.set(mixAux, 64 + mixCmds.length * 128 + 4);
+  const pMReq = join(tmp, "mix.req"), pMDst = join(tmp, "mix.dst"), pMSrc = join(tmp, "mix.src"), pMOut = join(tmp, "mix.out");
+  writeFileSync(pMReq, mixReq); writeFileSync(pMDst, dstBase); writeFileSync(pMSrc, srcBase);
+  execFileSync(oraclePath, [pMReq, pMDst, pMSrc, pMOut]);
+  assert.equal(mixWasmSha, sha256(readFileSync(pMOut)), "mixed surface+glyph SHA mismatch vs native oracle");
+  // Atomic CODE_FLAG (-6) and COW_RO (-5) on mixed batch -> 0 bytes mutated
+  for (const [label, mode, expRc] of [["code_flag", { codeMarked: true }, -6], ["cow_ro", { cowRo: true }, -5]]) {
+    host.setMode(DST_VA, LEN, mode);
+    host.writeBytes(DST_VA, dstBase);
+    host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+    ex.kwfex_comp_reset_state();
+    assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, expRc, `mix ${label} expected ${expRc}`);
+    host.setMode(DST_VA, LEN, {});
+    assert.equal(sha256(host.readBytes(DST_VA, LEN)), baseSha, `mix ${label} mutated dst bytes!`);
+  }
+  console.log(`KDF2_MIXED_SURF_GLYPH_PASS cmds=5 warm_slices=${mixCounts.readSlices}r/${mixCounts.writeSlices}w sha=${mixWasmSha.slice(0, 12)} code_flag=-6 cow_ro=-5 bytes_mutated=0 mode=v8_mock_tlb_only`);
 
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",
