@@ -877,6 +877,24 @@ extern "C" void kwfex_mem1_bind_gen(uint64_t gen_off, uint32_t mode) {
 extern "C" uint64_t kwfex_mem1_dtlb_get_gen_invalidations(void) {
   return g_dtlb.gen_invalidations;
 }
+extern "C" void kwfex_mem1_bind_dtlb_v2(
+    uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes, uint32_t asid_id) {
+  if (ktx2_dtlb_bind_v2(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes, asid_id)) {
+    reset_dst_win(0u);
+  }
+}
+extern "C" void kwfex_mem1_bind_gen_v2(uint64_t gen_off, uint32_t mode, uint32_t asid_id) {
+  if (ktx2_dtlb_bind_gen_v2(&g_dtlb, gen_off, mode, asid_id, m1_load_u32)) {
+    reset_dst_win(0u);
+  }
+}
+extern "C" uint64_t kwfex_mem1_dtlb_get_asid_info(void) {
+  return (static_cast<uint64_t>(g_dtlb.dirty_epoch) << 32u) | static_cast<uint64_t>(g_dtlb.asid_switches);
+}
+extern "C" int32_t kwfex_mem1_dtlb_query_span(uint64_t va, uint32_t max_bytes, uint32_t is_write) {
+  uint64_t dummy_off = 0u;
+  return ktx2_dtlb_resolve_slice(&g_dtlb, va, static_cast<int32_t>(max_bytes), is_write ? 1 : 0, &dummy_off, m1_load_u32);
+}
 extern "C" uint64_t ktx2_test_gen_word_addr(void) {
   return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&g_test_gen_word));
 }

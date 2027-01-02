@@ -2643,6 +2643,39 @@ if (oracleAbcWidths && oracleKernPairs && oracleMeta.abcWidths24) {
   };
 }
 
+/* 21. Stage N: 64-page incremental DTLB coalesce + v2 multi-ASID/dirty-epoch check */
+const VA_COAL = 0x12000000n;
+const COAL_BYTES = 64 * 4096; /* 262,144 B */
+host.allocContig(VA_COAL, COAL_BYTES, 0);
+dtlbPopulateFromPageTable();
+ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 1);
+const asid0 = ex.kwfex_mem1_dtlb_get_asid_info();
+const sw0 = Number(asid0 & 0xffffffffn), ep0 = Number(asid0 >> 32n);
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_COAL, COAL_BYTES, 1), COAL_BYTES,
+             "expected 64-page contiguous coalesce (262,144 B)");
+// CODE_FLAG at page 17 MUST stop write coalescing cleanly at 17*4096 B!
+host.setPageFlags(VA_COAL + BigInt(17 * 4096), PAGE_SIZE, 2);
+dtlbPopulateFromPageTable();
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_COAL, COAL_BYTES, 1), 17 * 4096,
+             "expected coalesce to stop cleanly before CODE_FLAG@17");
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_COAL + BigInt(17 * 4096), PAGE_SIZE, 1), ST_CODE_PAGE,
+             "expected direct CODE_FLAG (-6) at page 17");
+host.setPageFlags(VA_COAL + BigInt(17 * 4096), PAGE_SIZE, 0);
+dtlbPopulateFromPageTable();
+// Steady-state same-ASID bind_gen_v2 must NOT churn dirty_epoch or asid_switches!
+const genOffN = TLB_R_BASE - 4096n;
+ex.kwfex_mem1_bind_gen_v2(genOffN, 1, 1);
+const asidSame = ex.kwfex_mem1_dtlb_get_asid_info();
+assert.equal(Number(asidSame & 0xffffffffn), sw0, "same-ASID must not increment asid_switches");
+assert.equal(Number(asidSame >> 32n), ep0, "same-ASID must not churn dirty_epoch");
+// Switch ASID 1 -> 2 MUST bump both asid_switches and dirty_epoch!
+ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 2);
+const asidSw = ex.kwfex_mem1_dtlb_get_asid_info();
+assert.equal(Number(asidSw & 0xffffffffn), sw0 + 1, "ASID switch must increment asid_switches");
+assert.equal(Number(asidSw >> 32n), ep0 + 1, "ASID switch must bump dirty_epoch");
+ex.kwfex_mem1_bind_gen_v2(0n, 0, 0);
+bindDtlb(false);
+
 assert.equal(ex.ktx2_done_face(faceHandle), 0);
 
 const report = {

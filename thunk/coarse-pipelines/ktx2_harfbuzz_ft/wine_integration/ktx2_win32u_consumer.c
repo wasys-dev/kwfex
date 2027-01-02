@@ -9,6 +9,9 @@
 
 #include <stdlib.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
 
 struct __attribute__((packed)) kwfex_ktx2_w32_env_v1 {
   uint32_t op;
@@ -28,9 +31,33 @@ typedef struct ktx2_w32_face_cache_t {
   const void *font_mem;
   uint32_t    font_size;
   uint64_t    handle;
+  uint64_t    last_use;
 } ktx2_w32_face_cache_t;
 
 static __thread ktx2_w32_face_cache_t g_tls_faces[KTX2_W32_MAX_FACES];
+static __thread uint64_t g_tls_faces_clock = 0u;
+static __thread long g_tls_faces_pid = 0;
+
+static inline long ktx2_w32_cur_pid(void) {
+#if defined(__unix__) || defined(__APPLE__)
+  return (long)getpid();
+#else
+  return 1;
+#endif
+}
+
+/* On fork(), child inherits parent's TLS face handles which belong to the parent
+ * address space/context — drop them locally WITHOUT issuing DONE_FACE (op=11). */
+static inline void ktx2_w32_check_fork(void) {
+  const long pid = ktx2_w32_cur_pid();
+  if (__builtin_expect(g_tls_faces_pid == pid, 1)) return;
+  if (g_tls_faces_pid != 0) {
+    memset(g_tls_faces, 0, sizeof(g_tls_faces));
+    g_tls_faces_clock = 0u;
+    g_tls_cnt.fork_invalidations++;
+  }
+  g_tls_faces_pid = pid;
+}
 
 #ifdef KWFEX_KTX2_W32_CALL_OVERRIDE
 extern int32_t kwfex_ktx2_w32_mock_call(uint32_t op, uint64_t req_va, uint64_t aux_va, uint32_t aux_len);
@@ -88,15 +115,32 @@ void kwfex_ktx2_w32_reset_counters(void) {
   memset(&g_tls_cnt, 0, sizeof(g_tls_cnt));
 }
 
+uint64_t kwfex_ktx2_w32_get_cached_face(const void *font_mem, uint32_t font_size) {
+  if (!kwfex_ktx2_w32_enabled() || !font_mem || font_size == 0u) return 0u;
+  ktx2_w32_check_fork();
+  for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
+    if (g_tls_faces[i].handle != 0u &&
+        g_tls_faces[i].font_mem == font_mem &&
+        g_tls_faces[i].font_size == font_size) {
+      g_tls_faces[i].last_use = ++g_tls_faces_clock;
+      g_tls_cnt.face_hits++;
+      return g_tls_faces[i].handle;
+    }
+  }
+  return 0u;
+}
+
 int32_t kwfex_ktx2_w32_acquire_face(
     const void *font_mem, uint32_t font_size, uint64_t *out_handle) {
   if (!kwfex_ktx2_w32_enabled() || !font_mem || font_size == 0u || !out_handle) {
     return -KWFEX_CF_ST_BAD_ARG;
   }
+  ktx2_w32_check_fork();
   for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
     if (g_tls_faces[i].handle != 0u &&
         g_tls_faces[i].font_mem == font_mem &&
         g_tls_faces[i].font_size == font_size) {
+      g_tls_faces[i].last_use = ++g_tls_faces_clock;
       g_tls_cnt.face_hits++;
       *out_handle = g_tls_faces[i].handle;
       return KWFEX_CF_ST_OK;
@@ -111,26 +155,37 @@ int32_t kwfex_ktx2_w32_acquire_face(
     g_tls_cnt.fallbacks++;
     return rc != 0 ? rc : -KWFEX_CF_ST_PROT;
   }
+  uint32_t slot = KTX2_W32_MAX_FACES;
   for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
-    if (g_tls_faces[i].handle == 0u) {
-      g_tls_faces[i].font_mem = font_mem;
-      g_tls_faces[i].font_size = font_size;
-      g_tls_faces[i].handle = h;
-      break;
-    }
+    if (g_tls_faces[i].handle == 0u) { slot = i; break; }
   }
+  if (slot == KTX2_W32_MAX_FACES) {
+    /* All 8 slots occupied -> evict LRU slot calling DONE_FACE (op=11). */
+    slot = 0u;
+    for (uint32_t i = 1u; i < KTX2_W32_MAX_FACES; ++i) {
+      if (g_tls_faces[i].last_use < g_tls_faces[slot].last_use) slot = i;
+    }
+    ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[slot].handle, 0u);
+    g_tls_cnt.face_evictions++;
+  }
+  g_tls_faces[slot].font_mem = font_mem;
+  g_tls_faces[slot].font_size = font_size;
+  g_tls_faces[slot].handle = h;
+  g_tls_faces[slot].last_use = ++g_tls_faces_clock;
   *out_handle = h;
   return KWFEX_CF_ST_OK;
 }
 
 void kwfex_ktx2_w32_release_all_faces(void) {
   if (!kwfex_ktx2_w32_enabled()) return;
+  ktx2_w32_check_fork();
   for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
     if (g_tls_faces[i].handle != 0u) {
       ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[i].handle, 0u);
       g_tls_faces[i].font_mem = NULL;
       g_tls_faces[i].font_size = 0u;
       g_tls_faces[i].handle = 0u;
+      g_tls_faces[i].last_use = 0u;
     }
   }
 }

@@ -10,17 +10,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #ifdef KWFEX_KTX2_W32_CALL_OVERRIDE
 static uint32_t g_mock_calls = 0u;
+static uint64_t g_mock_next_h = 1u;
+static uint32_t g_mock_done_calls = 0u;
+static uint64_t g_mock_last_done_h = 0u;
 int32_t kwfex_ktx2_w32_mock_call(uint32_t op, uint64_t req_va, uint64_t aux_va, uint32_t aux_len) {
   (void)aux_len;
   g_mock_calls++;
   if (op == KTX2_W32_OP_LOAD_FONT) {
-    *(uint64_t *)(uintptr_t)aux_va = 0x100000001ull;
+    *(uint64_t *)(uintptr_t)aux_va = 0x100000000ull + (g_mock_next_h++);
     return 0;
   }
-  if (op == KTX2_W32_OP_DONE_FACE) return 0;
+  if (op == KTX2_W32_OP_DONE_FACE) {
+    g_mock_done_calls++;
+    g_mock_last_done_h = aux_va;
+    return 0;
+  }
   if (op == KTX2_W32_OP_MEASURE_UTF16) {
     ktx2_measure_utf16_req_t *r = (ktx2_measure_utf16_req_t *)(uintptr_t)req_va;
     if (r->magic != KTX2_MEASURE_UTF16_MAGIC) return -1;
@@ -90,6 +99,40 @@ int main(void) {
   if (cnt.face_loads != 1u || cnt.face_hits != 1u || cnt.ggo_batch_glyphs != 1u || cnt.fallbacks != 0u || cnt.calls != 6u) return 18;
   printf("KTX2_W32_CONSUMER_LIVE_SHIM_OK calls=%llu face_hits=%llu fallbacks=%llu mock_cpuid=%u\n",
          (unsigned long long)cnt.calls, (unsigned long long)cnt.face_hits, (unsigned long long)cnt.fallbacks, g_mock_calls);
+
+  /* LRU 8-slot eviction + real fork() PID-change TLS face-cache invalidation */
+  kwfex_ktx2_w32_reset_counters();
+  g_mock_done_calls = 0u;
+  g_mock_last_done_h = 0u;
+  uint8_t fonts[9][16];
+  uint64_t fhs[9];
+  for (uint32_t i = 0u; i < 8u; ++i) {
+    fonts[i][0] = (uint8_t)i;
+    if (kwfex_ktx2_w32_acquire_face(fonts[i], 16u, &fhs[i]) != 0) return 20;
+  }
+  /* Touch font 0 so font 1 becomes the LRU victim. */
+  if (kwfex_ktx2_w32_get_cached_face(fonts[0], 16u) != fhs[0]) return 21;
+  fonts[8][0] = 8u;
+  if (kwfex_ktx2_w32_acquire_face(fonts[8], 16u, &fhs[8]) != 0) return 22;
+  if (g_mock_done_calls != 1u || g_mock_last_done_h != fhs[1]) return 23;
+  if (kwfex_ktx2_w32_get_cached_face(fonts[1], 16u) != 0u) return 24;
+
+  /* fork(): child MUST drop inherited parent handles WITHOUT calling DONE_FACE! */
+  g_mock_done_calls = 0u;
+  pid_t pid = fork();
+  if (pid < 0) return 25;
+  if (pid == 0) {
+    if (kwfex_ktx2_w32_get_cached_face(fonts[0], 16u) != 0u) _exit(30);
+    kwfex_ktx2_w32_counters_t cc;
+    kwfex_ktx2_w32_get_counters(&cc);
+    if (cc.fork_invalidations != 1u || g_mock_done_calls != 0u) _exit(31);
+    _exit(0);
+  }
+  int wstatus = 0;
+  waitpid(pid, &wstatus, 0);
+  if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) return 26;
+  kwfex_ktx2_w32_release_all_faces();
+  printf("KTX2_W32_CONSUMER_FORK_EVICT_OK evicted_slot=1 done_calls_in_child=0 fork_inv=1\n");
   return 0;
 #else
   (void)fh2;

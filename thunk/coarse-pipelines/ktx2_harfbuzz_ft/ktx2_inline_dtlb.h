@@ -25,7 +25,8 @@
 #define KTX2_DTLB_MASK        16383ull
 #define KTX2_DTLB_TABLE_BYTES (KTX2_DTLB_ENTRIES * 16ull)
 #define KTX2_DTLB_CODE_FLAG   (1ull << 63u)
-#define KTX2_DTLB_MAX_SLICE   65536u
+#define KTX2_DTLB_MAX_COALESCE_PAGES 64u
+#define KTX2_DTLB_MAX_SLICE   (KTX2_DTLB_MAX_COALESCE_PAGES * 4096u) /* 256 KiB */
 #define KTX2_DTLB_ST_CODE     (-6)
 
 struct ktx2_inline_dtlb_state {
@@ -39,6 +40,10 @@ struct ktx2_inline_dtlb_state {
   uint32_t hits;
   uint32_t misses;
   uint32_t code_aborts;
+  /* Append-only v2 multi-ASID & dirty-epoch fields (backwards-compatible): */
+  uint32_t asid_id;
+  uint32_t asid_switches;
+  uint32_t dirty_epoch;
 };
 
 static inline uint64_t ktx2_dtlb_load_u64_le(uint64_t off, uint32_t (*rd32)(uint64_t)) {
@@ -97,9 +102,54 @@ static inline int ktx2_dtlb_poll_gen(
   if (cur != st->last_gen) {
     st->last_gen = cur;
     st->gen_invalidations++;
+    st->dirty_epoch++;
     return 1;
   }
   return 0;
+}
+
+static inline int ktx2_dtlb_bind_v2(
+    struct ktx2_inline_dtlb_state *st,
+    uint64_t tlb_r_base,
+    uint64_t tlb_w_base,
+    uint64_t guest_mem_bytes,
+    uint32_t asid_id) {
+  const int r_ok = ktx2_dtlb_valid_table(tlb_r_base, guest_mem_bytes);
+  const int w_ok = ktx2_dtlb_valid_table(tlb_w_base, guest_mem_bytes);
+  const int asid_changed = (asid_id != st->asid_id);
+  const int table_changed = (st->tlb_r_base != (r_ok ? tlb_r_base : 0u)) ||
+                            (st->tlb_w_base != (w_ok ? tlb_w_base : 0u));
+  st->tlb_r_base = r_ok ? tlb_r_base : 0u;
+  st->tlb_w_base = w_ok ? tlb_w_base : 0u;
+  st->guest_mem_bytes = (r_ok || w_ok) ? guest_mem_bytes : 0u;
+  if (asid_changed) {
+    st->asid_id = asid_id;
+    st->asid_switches++;
+  }
+  if (asid_changed || table_changed) {
+    st->dirty_epoch++;
+    return 1;
+  }
+  return 0;
+}
+
+static inline int ktx2_dtlb_bind_gen_v2(
+    struct ktx2_inline_dtlb_state *st,
+    uint64_t gen_off,
+    uint32_t mode,
+    uint32_t asid_id,
+    uint32_t (*rd32)(uint64_t)) {
+  const int asid_changed = (asid_id != st->asid_id);
+  if (asid_changed) {
+    st->asid_id = asid_id;
+    st->asid_switches++;
+    st->dirty_epoch++;
+  }
+  if (!asid_changed && st->gen_mode == mode && st->gen_off == gen_off) {
+    return ktx2_dtlb_poll_gen(st, rd32);
+  }
+  ktx2_dtlb_bind_gen(st, gen_off, mode, rd32);
+  return asid_changed ? 1 : 0;
 }
 
 static inline void ktx2_dtlb_bind(
@@ -154,7 +204,8 @@ static inline int32_t ktx2_dtlb_lookup_page(
   return 1;
 }
 
-/* Resolves & coalesces contiguous DTLB-backed physical pages up to min(max_bytes, 64 KiB).
+/* Resolves & coalesces up to 64 contiguous DTLB-backed physical pages (256 KiB)
+ * using incremental VPN + slot wrap (zero per-page shift/mask/table re-hash).
  * Returns >0 byte count, -6 CODE_FLAG write, or 0 miss (host fallback). */
 static inline int32_t ktx2_dtlb_resolve_slice(
     struct ktx2_inline_dtlb_state *st,
@@ -166,6 +217,9 @@ static inline int32_t ktx2_dtlb_resolve_slice(
   if (max_bytes <= 0) return 0;
   const uint32_t n_max = (uint32_t)max_bytes > KTX2_DTLB_MAX_SLICE
       ? KTX2_DTLB_MAX_SLICE : (uint32_t)max_bytes;
+  const uint64_t tlb_base = is_write ? st->tlb_w_base : st->tlb_r_base;
+  if (tlb_base == 0u || st->guest_mem_bytes < 4096ull) return 0;
+
   const uint64_t page_base0 = va & ~4095ull;
   const uint32_t page_off0 = (uint32_t)(va & 4095ull);
   uint64_t host_page0 = 0u;
@@ -176,15 +230,24 @@ static inline int32_t ktx2_dtlb_resolve_slice(
   uint32_t total = 4096u - page_off0;
   if (total >= n_max) return (int32_t)n_max;
 
-  uint64_t next_va = page_base0 + 4096ull;
+  uint64_t next_vpn = (page_base0 >> 12u) + 1ull;
+  uint64_t slot = next_vpn & KTX2_DTLB_MASK;
   uint64_t expected_host = host_page0 + 4096ull;
-  while (total < n_max && next_va != 0u) {
-    uint64_t next_host = 0u;
-    const int32_t rc = ktx2_dtlb_lookup_page(st, next_va, is_write, &next_host, rd32);
-    if (rc != 1 || next_host != expected_host) break;
+  for (uint32_t p = 1u; p < KTX2_DTLB_MAX_COALESCE_PAGES && total < n_max; ++p) {
+    const uint64_t entry_off = tlb_base + (slot << 4u);
+    if (entry_off < tlb_base || entry_off > st->guest_mem_bytes ||
+        (st->guest_mem_bytes - entry_off) < 16ull) break;
+    const uint64_t tag = ktx2_dtlb_load_u64_le(entry_off, rd32);
+    if (tag != next_vpn) break;
+    const uint64_t add = ktx2_dtlb_load_u64_le(entry_off + 8ull, rd32);
+    const uint64_t next_host = (next_vpn << 12u) + add;
+    if (next_host != expected_host || next_host > st->guest_mem_bytes ||
+        (st->guest_mem_bytes - next_host) < 4096ull) break;
+    st->hits++;
     const uint32_t rem = n_max - total;
     total += (rem < 4096u) ? rem : 4096u;
-    next_va += 4096ull;
+    next_vpn++;
+    slot = (slot + 1ull) & KTX2_DTLB_MASK;
     expected_host += 4096ull;
   }
   return (int32_t)total;
