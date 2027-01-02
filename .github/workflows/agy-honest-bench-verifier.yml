@@ -52,15 +52,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53307968066'
-          name: consumer-smoke-report-17fe213528a2e92e73981cd2ed63f732a3399698
+          run-id: '53310345714'
+          name: consumer-smoke-report-c017e022b4d49bf5556cfd89b0bb9e581b1c964b
           path: inputs/pr124_smoke
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53305014705'
-          name: third-party-pe-report-73882abb55dda5831cf186c2be333eb90b54be48
+          run-id: '53309392860'
+          name: third-party-pe-report-76a09754e2337fb770001d686e91dbb84c79be8a
           path: inputs/pr129
 
       - uses: actions/download-artifact@v4
@@ -80,36 +80,36 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53308852084'
-          name: kwfex-coarse-pipelines-833e0a5f70480ba9872ecfcc2d52eb2a4f1a2f22
+          run-id: '53310985310'
+          name: kwfex-coarse-pipelines-4fc4c866de953ef23174ed5823b251efe1689643
           path: inputs/pr122
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53309199198'
-          name: kwfex-llvm-auto-mem1-simd-52f72fd2803448a2a159d2ed029f9c16531e62d5
+          run-id: '53310950873'
+          name: kwfex-llvm-auto-mem1-simd-27c6d2f3db38fad29a17a4aa3839df2ba85bf78d
           path: inputs/pr123
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53308839167'
-          name: kwfex-inline-dtlb-mem1-2a5e5381953725557f452be211c98bdb7ecfb2d0
+          run-id: '53310690018'
+          name: kwfex-inline-dtlb-mem1-3c2016c9036c48bc6345fe3dedc8e9fd60bc5296
           path: inputs/pr126
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53308833048'
-          name: kwfex-ktx2-mem1-5479be52aef3682f5198aa2e63529ac6c7a5b32e
+          run-id: '53311172209'
+          name: kwfex-ktx2-mem1-f82d0d8ef8d897aa9e11a8e5eae5185454a99ead
           path: inputs/pr127
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53308912996'
-          name: kwfex-dibdrv-component-mem1-10e40263eb1d99f2e18d8d746fcf7e9057e46256
+          run-id: '53311511459'
+          name: kwfex-dibdrv-component-mem1-3759a3b03a90f154527d9b64a9a55db165dd33d9
           path: inputs/pr128
 
       - name: Audit sanitized CI snapshots (#122, #123, #124, #126, #128) & render unified live+component dashboard
@@ -152,5 +152,5 @@ jobs:
           node tools/truth-audit/audit_consumer_smoke.mjs \
             --smoke-dir inputs/pr124_smoke \
             --baseline-dir inputs/pr124 \
-            --label "#124 53307968066 artifact 18469987665 (Wine 11.0 KTX2+KDF2 smoke v5)" \
+            --label "#124 53310345714 artifact 18470263761 (Wine 11.0 KTX2+KDF2 smoke v6)" \
             | tee -a "$GITHUB_STEP_SUMMARY"
