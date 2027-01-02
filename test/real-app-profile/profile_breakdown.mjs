@@ -319,6 +319,20 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
     const abSpeedup = aBuckets.steady_workload_ms > 0
       ? round4(bBuckets.steady_workload_ms / aBuckets.steady_workload_ms)
       : null;
+    const gc = aEntry.autobatch_counters ?? null;
+    const flushReasons = gc ? {
+      dst_sw: Number(gc.dst_sw ?? 0),
+      hazard: Number(gc.hazard ?? 0),
+      overflow: Number(gc.overflow ?? 0),
+      barrier: Number(gc.barrier ?? 0),
+      scroll: Number(gc.scroll ?? 0),
+      ineligible: Number(gc.ineligible ?? 0),
+      dibsection_skipped: Number(gc.dibsection_skipped ?? 0),
+      tb_queued: Number(gc.tb_queued ?? 0),
+      sb_queued: Number(gc.sb_queued ?? 0),
+      gl_queued: Number(gc.gl_queued ?? 0),
+      gl_fallback: Number(gc.gl_fallback ?? 0),
+    } : null;
     abSummary = {
       buckets: aBuckets,
       subsystems: aSubs,
@@ -339,7 +353,8 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
       parity_ok: abParity,
       parity_note: abParity ? "exact" : "MISMATCH",
       whole_app_speedup: abSpeedup,
-      guest_counters: aEntry.autobatch_counters ?? null,
+      guest_counters: gc,
+      ab_flush_reasons: flushReasons,
       trial_summary: aEntry.trial_summary ?? null,
     };
   }
@@ -406,6 +421,16 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
       parity_note: coarseParityNote,
       whole_app_speedup: coarseSpeedup,
       trial_summary: kEntry.trial_summary ?? null,
+    };
+  }
+
+  if (abSummary && coarseSummary) {
+    const gapMs = round4(abSummary.buckets.steady_workload_ms - coarseSummary.buckets.steady_workload_ms);
+    const wasmGapMs = round4(abSummary.buckets.thunk_wasm_compute_ms - coarseSummary.buckets.thunk_wasm_compute_ms);
+    abSummary.gap_vs_coarse = {
+      total_gap_ms: gapMs,
+      wasm_gap_ms: wasmGapMs,
+      wine_gdi_and_other_gap_ms: round4(gapMs - wasmGapMs),
     };
   }
 

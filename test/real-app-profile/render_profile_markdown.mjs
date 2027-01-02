@@ -49,7 +49,19 @@ if (report.ktx1_live_probe) {
 }
 if (report.ddb_dibsection_probe) {
   const dp = report.ddb_dibsection_probe;
-  lines.push(`- **Live Wine 11.0 \`ddb\` vs \`dibsection\` Gating Probe:** \`ok=${dp.ok}\` | \`ddb\` (\`skipped=${dp.ddb?.counters?.dibsection_skipped ?? "?"}\`, \`queued=${dp.ddb?.counters?.queued ?? "?"}\`) | \`dibsection\` (\`skipped=${dp.dibsection?.counters?.dibsection_skipped ?? "?"}\`, \`queued=${dp.dibsection?.counters?.queued ?? "?"}\`)`);
+  lines.push(`- **Live Wine 11.0 \`ddb\` vs \`dibsection\` Gating Probe:** \`ok=${dp.ok}\` | \`ddb\` (\`skipped=${dp.ddb?.counters?.dibsection_skipped ?? "?"}\`, \`queued=${dp.ddb?.counters?.queued ?? "?"}\`, \`tb=${dp.ddb?.counters?.tb_queued ?? "?"}\`, \`sb=${dp.ddb?.counters?.sb_queued ?? "?"}\`) | \`dibsection\` (\`skipped=${dp.dibsection?.counters?.dibsection_skipped ?? "?"}\`, \`queued=${dp.dibsection?.counters?.queued ?? "?"}\`, \`tb=${dp.dibsection?.counters?.tb_queued ?? "?"}\`, \`sb=${dp.dibsection?.counters?.sb_queued ?? "?"}\`)`);
+}
+if (report.glyph_rect_probe) {
+  const gp = report.glyph_rect_probe;
+  lines.push(`- **Live Wine 11.0 \`glyph_rect_probe\` (AA16/LCD Arena Parity):** \`ok=${gp.ok}\` | \`fnv_exact=${gp.fnv_exact}\` | \`gl_queued=${gp.autobatch?.counters?.gl_queued ?? "?"}\` | \`gl_fallback=${gp.autobatch?.counters?.gl_fallback ?? "?"}\` | \`barrier=${gp.autobatch?.counters?.barrier ?? "?"}\``);
+}
+if (report.ktx2_live_probe) {
+  const k2 = report.ktx2_live_probe;
+  lines.push(`- **Live Linux \`KTX2-MEM1\` (FreeType 2.13.3 + HarfBuzz 10.1.0) Probe:** \`ok=${k2.ok}\` | \`glyphs=${k2.glyph_count}\` | \`ptr_leaks=${k2.ptr_leaks}\` | \`parent_untouched=${k2.parent_untouched}\` | \`ro_mode=${k2.ro_mode}\` | \`ro_mutated_bytes=${k2.ro_mutated_bytes}\``);
+}
+if (report.kdf2_live_probe) {
+  const kd = report.kdf2_live_probe;
+  lines.push(`- **Live Linux \`KDF2-MEM1\` (Unified 6/6 \`dibdrv\`) Probe:** \`ok=${kd.ok}\` | \`cmds=${kd.cmds_completed}\` | \`kpf1=${kd.in_module_kpf1_calls}\` | \`traps=${kd.trap_hits}\` | \`parent_untouched=${kd.parent_untouched}\` | \`ro_mode=${kd.ro_mode}\` | \`ro_mutated_bytes=${kd.ro_mutated_bytes}\``);
 }
 lines.push("");
 lines.push("### End-to-End Whole-App Summary");
@@ -120,12 +132,13 @@ if (llvmEntries.length > 0) {
   lines.push("");
   lines.push("### Live ABI 10 Linux Verification — PR #123 Verbatim Wine 11.0 LLVM Auto-`mem1`-SIMD (`wine-kpf1-mem1-simd-il2.wasm`)");
   lines.push("");
-  lines.push("| Workload | Stock (ms) | Hand SIMD `vtable_m1` (ms) | LLVM Auto-`mem1` (ms) | LLVM Spd | Calls | DTLB Hit % | Pixel Copy (B) | Parity |");
-  lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |");
+  lines.push("| Workload | Stock (ms) | Hand SIMD `vtable_m1` (ms) | LLVM Auto-`mem1` (ms) | LLVM Spd | Calls | Host Slices (`pre`/`post`) | DTLB Hit % | Pixel Copy (B) | Parity |");
+  lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |");
   for (const [wKey, w] of llvmEntries) {
     const lv = w.llvm_mem1;
     const dtlbPct = lv.dtlb ? `${lv.dtlb.dtlbHitRatePct}%` : "—";
-    lines.push(`| \`${wKey}\` | ${fmtMs(w.baseline.buckets, w.baseline.trial_summary)} | ${fmtMs(w.candidate?.buckets, w.candidate?.trial_summary)} | ${fmtMs(lv.buckets, lv.trial_summary)} | ${lv.whole_app_speedup ?? "n/a"}× | ${lv.buckets.thunk_calls} | ${dtlbPct} | ${lv.buckets.pixel_staging_bytes} | ${lv.parity_note} |`);
+    const slices = lv.dtlb ? `${lv.dtlb.hostPageSliceCalls ?? "?"} (${lv.dtlb.dtlbPreRefillHits ?? "?"}/${lv.dtlb.dtlbPostRefillHits ?? "?"})` : "—";
+    lines.push(`| \`${wKey}\` | ${fmtMs(w.baseline.buckets, w.baseline.trial_summary)} | ${fmtMs(w.candidate?.buckets, w.candidate?.trial_summary)} | ${fmtMs(lv.buckets, lv.trial_summary)} | ${lv.whole_app_speedup ?? "n/a"}× | ${lv.buckets.thunk_calls} | ${slices} | ${dtlbPct} | ${lv.buckets.pixel_staging_bytes} | ${lv.parity_note} |`);
   }
 }
 
@@ -134,11 +147,14 @@ if (abCounterEntries.length > 0) {
   lines.push("");
   lines.push("### Transparent AutoBatch Guest Flush Breakdown (`Z2_AUTOBATCH_GUEST_COUNTERS`)");
   lines.push("");
-  lines.push("| Workload | Queued | Batches | Flushed | `dst_sw` | `hazard` | `overflow` | `barrier` | `scroll` | `ineligible` | `dibsection_skipped` | Errors |");
-  lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+  lines.push("| Workload | Queued | Batches | Flushed | `dst_sw` | `hazard` | `overflow` | `barrier` | `scroll` | `inelig` | `dib_skip` | `tb`/`sb`/`gl_q`/`gl_fb` | Gap vs Coarse (ms) | Errors |");
+  lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |");
   for (const [wKey, w] of abCounterEntries) {
     const gc = w.autobatch.guest_counters;
-    lines.push(`| \`${wKey}\` | ${gc.queued ?? 0} | ${gc.batches ?? 0} | ${gc.flushed ?? 0} | ${gc.dst_sw ?? 0} | ${gc.hazard ?? 0} | ${gc.overflow ?? 0} | ${gc.barrier ?? 0} | ${gc.scroll ?? 0} | ${gc.ineligible ?? 0} | ${gc.dibsection_skipped ?? 0} | ${gc.errors ?? 0} |`);
+    const gvc = w.autobatch.gap_vs_coarse;
+    const gapStr = gvc ? `${gvc.total_gap_ms} (wasm ${gvc.wasm_gap_ms} + gdi ${gvc.wine_gdi_and_other_gap_ms})` : "—";
+    const opStr = `${gc.tb_queued ?? 0}/${gc.sb_queued ?? 0}/${gc.gl_queued ?? 0}/${gc.gl_fallback ?? 0}`;
+    lines.push(`| \`${wKey}\` | ${gc.queued ?? 0} | ${gc.batches ?? 0} | ${gc.flushed ?? 0} | ${gc.dst_sw ?? 0} | ${gc.hazard ?? 0} | ${gc.overflow ?? 0} | ${gc.barrier ?? 0} | ${gc.scroll ?? 0} | ${gc.ineligible ?? 0} | ${gc.dibsection_skipped ?? 0} | ${opStr} | ${gapStr} | ${gc.errors ?? 0} |`);
   }
 }
 
