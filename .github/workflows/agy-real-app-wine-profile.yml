@@ -147,8 +147,8 @@ jobs:
     timeout-minutes: 58
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53290965962'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-40a4ce7c36f095ea20728df4d18a65243c1e7bd0
+      COARSE_RUN_ID: '53292646664'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-c42b59468b8be250c6837ea810ae74b8e64b2741
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -223,8 +223,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53291004867'
-          name: kwfex-dibdrv-component-mem1-4a12e5aacf4ae736a3fd8268517fdc06b84cf155
+          run-id: '53292634272'
+          name: kwfex-dibdrv-component-mem1-056459d0655d321452b1134e07a6408bd3c2c19a
           path: inputs/kdf2-mem1
 
       - name: Compute M1 vtable win32u.so cache key
@@ -459,7 +459,7 @@ jobs:
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
       KTX2_REF: be9b291f9dcce443186b578656e1b1aced0d2795
-      KDF2_REF: 4a12e5aacf4ae736a3fd8268517fdc06b84cf155
+      KDF2_REF: 056459d0655d321452b1134e07a6408bd3c2c19a
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -499,8 +499,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53290965962'
-          name: kwfex-coarse-pipelines-40a4ce7c36f095ea20728df4d18a65243c1e7bd0
+          run-id: '53292646664'
+          name: kwfex-coarse-pipelines-c42b59468b8be250c6837ea810ae74b8e64b2741
           path: inputs/coarse-pipelines
 
       - uses: actions/download-artifact@v4
@@ -513,8 +513,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53291004867'
-          name: kwfex-dibdrv-component-mem1-4a12e5aacf4ae736a3fd8268517fdc06b84cf155
+          run-id: '53292634272'
+          name: kwfex-dibdrv-component-mem1-056459d0655d321452b1134e07a6408bd3c2c19a
           path: inputs/kdf2-mem1
 
       - name: Install Wine build deps & fetch #127/#128 consumer overlays + Wine 11.0
