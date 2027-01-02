@@ -191,16 +191,10 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" -I"${SCRIPT_DIR}/wine_i
   -o "$OUT/native/kdf2_win32u_consumer_selftest"
 "$OUT/native/kdf2_win32u_consumer_selftest"
 
-# Check whether dibdrv_ExtFloodFill is_interior accesses dib->bits.ptr directly (honest Stage M check)
-echo "=== EXTFLOODFILL IS_INTERIOR CHECK ==="
-grep -n -A 18 "static BOOL is_interior(" "$WINE_DIR/dlls/win32u/dibdrv/graphics.c" || true
-
-# Dump exact Wine 11.0 dibdrv entry contexts for win32u-dibdrv-kdf2-hook.patch (zero GPL committed)
-echo "=== WINE11 DIBDRV HOOK CONTEXTS ==="
-for fn in dibdrv_LineTo dibdrv_Rectangle dibdrv_Ellipse dibdrv_RoundRect dibdrv_PolyPolygon dibdrv_GradientFill; do
-  echo "--- $fn ---"
-  grep -rn -A 12 "^[A-Za-z_0-9 *]*\b${fn}(" "$WINE_DIR/dlls/win32u/dibdrv/" --include='*.c' || true
-done
+# Verify zero-fuzz patch apply against pinned Wine 11.0 (db11d0fe)
+echo "=== WINE11 KDF2 HOOK PATCH CHECK ==="
+git -C "$WINE_DIR" apply --check "${SCRIPT_DIR}/wine_integration/win32u-dibdrv-kdf2-hook.patch"
+echo "WINE11_KDF2_HOOK_PATCH_OK"
 # 9. Verify 33-scenario bit-exact SHA-256 parity + fault-safety + import audit + DTLB zero-JS!
 node "${SCRIPT_DIR}/test_dibdrv_component_mem1.mjs" \
   "$OUT/wine-dibdrv-component-mem1.wasm" \

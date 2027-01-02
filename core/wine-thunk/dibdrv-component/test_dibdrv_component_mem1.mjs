@@ -419,7 +419,7 @@ const scenarios = [
   { name: "rectangle_pen_and_brush", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.RECTANGLE, l: 6, t: 6, r: 58, b: 54, pen: 0x00eeaa22, brush: 0x00224499 }] },
   { name: "ellipse_pen_and_brush", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.ELLIPSE, l: 8, t: 10, r: 56, b: 54, pen: 0x00ffffff, brush: 0x00992244 }] },
   { name: "roundrect_pen_and_brush", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.ROUNDRECT, l: 6, t: 8, r: 58, b: 56, aux0: 16, aux1: 16, pen: 0x0000ffcc, brush: 0x00334477 }] },
-  { name: "extfloodfill_surface", engine: "hybrid_wine_plus_mit_bfs", cmds: [
+  { name: "extfloodfill_surface", engine: "verbatim_wine_dibdrv", cmds: [
       { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00102030 },
       { op: OP.RECTANGLE, l: 10, t: 10, r: 50, b: 50, pen: 0x00ffffff, brush: 0x00102030 },
       { op: OP.EXTFLOODFILL, l: 24, t: 24, brush: 0x00102030, pen: 0x00ff4422, rop: 1 },

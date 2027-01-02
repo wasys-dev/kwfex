@@ -1649,59 +1649,6 @@ static int32_t comp_exec_brush_rect_mem0(
   return 0;
 }
 
-static int32_t comp_exec_extfloodfill_mem0(
-    const dib_info *dib, int sx, int sy, uint32_t target_cref, uint32_t fill_cref, uint32_t fill_type) {
-  if (sx < 0 || sy < 0 || sx >= dib->width || sy >= dib->height) return 0;
-  RECT full = { 0, 0, dib->width, dib->height };
-  RECT clipped[KWFEX_KDF2_MAX_CLIP_RECTS];
-  int cn = comp_clip_rect(&full, clipped, KWFEX_KDF2_MAX_CLIP_RECTS);
-  if (cn <= 0) return 0;
-  int32_t pf = comp_preflight_rect_list(dib, cn, clipped, 1);
-  if (pf != 0) return pf;
-  uint64_t base = (uint64_t)(uintptr_t)dib->bits.ptr;
-  uint32_t target_px = colorref_to_xrgb(target_cref);
-  uint32_t fill_px = colorref_to_xrgb(fill_cref);
-  uint32_t seed_px = 0u;
-  int32_t rc = comp_guest_read_u32(base + (uint64_t)(uint32_t)sy * (uint64_t)(uint32_t)dib->stride + (uint64_t)(uint32_t)sx * 4u, &seed_px);
-  if (rc != 0) return rc;
-  if (fill_type == KWFEX_KDF2_FLOODFILLSURFACE && seed_px != target_px) return 0;
-  if (fill_type == KWFEX_KDF2_FLOODFILLBORDER && seed_px == target_px) return 0;
-  if (seed_px == fill_px) return 0;
-
-  /* Bounded iterative BFS stack (zero recursion, deterministic order). */
-  enum { QCAP = 4096 };
-  static int16_t qx[QCAP], qy[QCAP];
-  static uint8_t vis[64 * 64];
-  if (dib->width > 64 || dib->height > 64) return KWFEX_DIB_ST_EINVAL;
-  memset(vis, 0, (size_t)(dib->width * dib->height));
-  int head = 0, tail = 0;
-  qx[tail] = (int16_t)sx; qy[tail] = (int16_t)sy; tail = (tail + 1) & (QCAP - 1);
-  vis[sy * dib->width + sx] = 1u;
-  while (head != tail) {
-    int x = qx[head], y = qy[head];
-    head = (head + 1) & (QCAP - 1);
-    uint64_t pva = base + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dib->stride + (uint64_t)(uint32_t)x * 4u;
-    uint32_t px = 0u;
-    rc = comp_guest_read_u32(pva, &px);
-    if (rc != 0) return rc;
-    int match = (fill_type == KWFEX_KDF2_FLOODFILLSURFACE) ? (px == target_px) : (px != target_px);
-    if (!match) continue;
-    rc = comp_guest_write_u32(pva, fill_px);
-    if (rc != 0) return rc;
-    const int dxs[4] = { 1, -1, 0, 0 }, dys[4] = { 0, 0, 1, -1 };
-    for (int k = 0; k < 4; ++k) {
-      int nx = x + dxs[k], ny = y + dys[k];
-      if (nx >= 0 && ny >= 0 && nx < dib->width && ny < dib->height && !vis[ny * dib->width + nx]) {
-        vis[ny * dib->width + nx] = 1u;
-        qx[tail] = (int16_t)nx; qy[tail] = (int16_t)ny;
-        tail = (tail + 1) & (QCAP - 1);
-      }
-    }
-  }
-  g_mem0_pixel_ops++;
-  return 0;
-}
-
 static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex_kdf2_cmd_v1 *cmd) {
   uint64_t dst_va = cmd->dst_va ? cmd->dst_va : hdr->dst_va;
   uint64_t src_va = cmd->src_va ? cmd->src_va : hdr->src_va;
@@ -2214,8 +2161,12 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
       break;
     }
     case KWFEX_KDF2_OP_EXTFLOODFILL: {
-      return comp_exec_extfloodfill_mem0(
-          &g_dst_pdev.dib, cmd->l, cmd->t, cmd->brush_colorref, cmd->pen_colorref, cmd->rop);
+      g_logbrush.lbStyle = BS_SOLID;
+      g_logbrush.lbColor = cmd->pen_colorref; /* fill color */
+      g_logbrush.lbHatch = 0;
+      dibdrv_SelectBrush(&g_dst_pdev.dev, COMP_BRUSH_HANDLE, NULL);
+      ok = dibdrv_ExtFloodFill(&g_dst_pdev.dev, cmd->l, cmd->t, cmd->brush_colorref, cmd->rop);
+      break;
     }
     default:
       return KWFEX_DIB_ST_EINVAL;
