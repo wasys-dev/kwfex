@@ -180,17 +180,17 @@ int main(int argc, char **argv) {
   assert(kwfex_abq_enqueue(&q, KWFEX_SURF_CLASS_DDB, DDB_A, W, H, STRIDE, KBT1_FMT_BGRA, 0, 0, 256, 256, &bad_rop) == KWFEX_ABQ_SYNC_REQUIRED);
   assert(q.stats.sync_required_unsupported == 2u);
 
-  /* 6. Capacity-full (256 cmds): 0 auto-flushes until 257th cmd; exact FIFO sequence verified. */
+  /* 6. Capacity-full (KWFEX_ABQ_CAP cmds): 0 auto-flushes until cap+1; exact FIFO sequence verified. */
   memset(&ctx, 0, sizeof(ctx));
   kwfex_abq_init(&q, 0, mock_flush, &ctx);
   for (uint32_t i = 0u; i < KWFEX_ABQ_CAP; ++i) {
     struct kbt1_cmd_v1 ci = make_solid((int32_t)i);
     assert(kwfex_abq_enqueue(&q, KWFEX_SURF_CLASS_DDB, DDB_A, W, H, STRIDE, KBT1_FMT_BGRA, 0, 0, 256, 256, &ci) == KWFEX_ABQ_OK);
   }
-  assert(q.count == 256u && ctx.calls == 0u);
-  struct kbt1_cmd_v1 c256 = make_solid(256);
-  assert(kwfex_abq_enqueue(&q, KWFEX_SURF_CLASS_DDB, DDB_A, W, H, STRIDE, KBT1_FMT_BGRA, 0, 0, 256, 256, &c256) == KWFEX_ABQ_OK);
-  assert(ctx.calls == 1u && ctx.last_count == 256u && ctx.fifo_ok && ctx.first_dst_x == 0 && ctx.last_dst_x == 255);
+  assert(q.count == KWFEX_ABQ_CAP && ctx.calls == 0u);
+  struct kbt1_cmd_v1 c_extra = make_solid((int32_t)KWFEX_ABQ_CAP);
+  assert(kwfex_abq_enqueue(&q, KWFEX_SURF_CLASS_DDB, DDB_A, W, H, STRIDE, KBT1_FMT_BGRA, 0, 0, 256, 256, &c_extra) == KWFEX_ABQ_OK);
+  assert(ctx.calls == 1u && ctx.last_count == KWFEX_ABQ_CAP && ctx.fifo_ok && ctx.first_dst_x == 0 && ctx.last_dst_x == (int32_t)(KWFEX_ABQ_CAP - 1u));
   assert(q.count == 1u && q.stats.full_flushes == 1u);
 
   /* 7. WAR hazard on surface switch (A reads B, then write to B -> flushes A first). */

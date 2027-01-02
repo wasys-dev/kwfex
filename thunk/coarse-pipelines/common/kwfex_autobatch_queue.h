@@ -44,7 +44,7 @@
 #include "../kbt1_sprite_batch/kbt1_contract_v1.h"
 
 #ifndef KWFEX_ABQ_CAP
-#define KWFEX_ABQ_CAP KBT1_MAX_CMDS /* 256u */
+#define KWFEX_ABQ_CAP KBT1_MAX_CMDS /* 1024u */
 #endif
 
 /* Coherency classes */
