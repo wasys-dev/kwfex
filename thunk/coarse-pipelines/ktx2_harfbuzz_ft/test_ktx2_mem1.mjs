@@ -3062,9 +3062,38 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   const ggoVerdict = ggoDisjoint && ggoGe3 && hS[4] < cS[0] ? "LAST_GLYPH_FASTER" : "INCONCLUSIVE";
   const ggoSpd = (cS[2] / Math.max(0.0001, hS[2])).toFixed(2);
 
+  // Measure full WINE_EXACT GGO_GRAY8_BITMAP render (SIMD128 zero_bytes + (cov*65)>>8), minTrialMs >= 3.0 ms.
+  const writeG8Req = () => {
+    const reqBuf = new ArrayBuffer(112);
+    const dv = new DataView(reqBuf);
+    dv.setUint32(0, 0x39314f47, true);
+    dv.setUint32(4, 1, true);
+    dv.setUint32(8, 24, true);
+    dv.setUint32(12, 65, true);
+    dv.setBigUint64(16, weFh, true);
+    dv.setBigUint64(24, VA_WE_BMP, true);
+    dv.setUint32(32, 4096, true);
+    dv.setUint32(36, 6 | KTX2_GGO_WINE_EXACT, true);
+    return new Uint8Array(reqBuf);
+  };
+  host.writeGuest(VA_WE_REQ, writeG8Req());
+  const G8_ITERS = 600;
+  const g8Trials = [];
+  for (let t = 0; t < 5; t++) {
+    const t0 = performance.now();
+    for (let i = 0; i < G8_ITERS; i++) {
+      assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_WE_REQ), 0);
+    }
+    g8Trials.push(performance.now() - t0);
+  }
+  const g8S = [...g8Trials].sort((a, b) => a - b);
+  const b8Last = host.readGuest(VA_WE_BMP, g8.bytes);
+  assert.equal(sha256(b8Last), sha256(b8), "GGO_GRAY8 SIMD128 render mismatch");
+
   assert.equal(ex.ktx2_done_face(weFh), 0);
   console.log(`KTX2_GGO_WINE_EXACT_OK max_gray16=${max16} max_gray8=${max8} abc_b=${m.pitch} bytes=${g16.bytes} formula=EXACT`);
   console.log(`KTX2_GGO_LAST_GLYPH_BENCH_OK iters=${GGO_ITERS} cold_ms=${cS[2].toFixed(3)}[${cS[0].toFixed(3)}..${cS[4].toFixed(3)}] hot_ms=${hS[2].toFixed(3)}[${hS[0].toFixed(3)}..${hS[4].toFixed(3)}] speedup=${ggoSpd}x verdict=${ggoVerdict} mode=v8_mock_tlb_only`);
+  console.log(`KTX2_GGO_GRAY8_SIMD_OK iters=${G8_ITERS} med_ms=${g8S[2].toFixed(3)}[${g8S[0].toFixed(3)}..${g8S[4].toFixed(3)}] per_glyph_us=${((g8S[2] * 1000) / G8_ITERS).toFixed(2)} bytes=${g8.bytes} min_ms_ok=${g8S[0] >= 3.0 ? 1 : 0} mode=v8_mock_tlb_only`);
 }
 
 /* 26. 50-process heap stability regression (FNV-1a font blob dedup + LRU):

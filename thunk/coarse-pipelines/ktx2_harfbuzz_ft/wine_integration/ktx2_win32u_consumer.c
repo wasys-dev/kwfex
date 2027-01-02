@@ -337,11 +337,13 @@ static void ktx2_w32_release_proc_handles(void) {
 
 static void ktx2_w32_exit_dump_stats(void) {
   const long pid = ktx2_w32_cur_pid();
-  if (__atomic_load_n(&g_ktx2_w32_log_stats_pid, __ATOMIC_RELAXED) != pid) return;
-  if (__atomic_exchange_n(&g_ktx2_w32_dumped_pid, pid, __ATOMIC_RELAXED) == pid) return;
-  if (ktx2_w32_log_stats_enabled()) {
+  if (__atomic_load_n(&g_ktx2_w32_log_stats_pid, __ATOMIC_RELAXED) == pid &&
+      __atomic_exchange_n(&g_ktx2_w32_dumped_pid, pid, __ATOMIC_RELAXED) != pid &&
+      ktx2_w32_log_stats_enabled()) {
     kwfex_ktx2_w32_dump_stats();
   }
+  /* Always release handles owned by THIS pid on exit (incl. forked children
+   * whose inherited g_ktx2_w32_log_stats_pid holds the parent's PID!). */
   ktx2_w32_release_proc_handles();
 }
 

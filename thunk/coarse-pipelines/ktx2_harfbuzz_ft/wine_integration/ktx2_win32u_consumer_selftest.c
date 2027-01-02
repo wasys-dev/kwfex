@@ -19,6 +19,7 @@ static uint32_t g_mock_calls = 0u;
 static uint64_t g_mock_next_h = 1u;
 static uint32_t g_mock_done_calls = 0u;
 static uint64_t g_mock_last_done_h = 0u;
+static int g_mock_done_pipe_fd = -1;
 int32_t kwfex_ktx2_w32_mock_call(uint32_t op, uint64_t req_va, uint64_t aux_va, uint32_t aux_len) {
   (void)aux_len;
   g_mock_calls++;
@@ -29,6 +30,10 @@ int32_t kwfex_ktx2_w32_mock_call(uint32_t op, uint64_t req_va, uint64_t aux_va, 
   if (op == KTX2_W32_OP_DONE_FACE) {
     g_mock_done_calls++;
     g_mock_last_done_h = aux_va;
+    if (g_mock_done_pipe_fd >= 0) {
+      ssize_t w = write(g_mock_done_pipe_fd, &aux_va, sizeof(aux_va));
+      (void)w;
+    }
     return 0;
   }
   if (op == KTX2_W32_OP_MEASURE_UTF16) {
@@ -276,6 +281,43 @@ int main(void) {
   printf("KTX2_W32_FP_BENCH_OK iters=%u byte_ms=%.3f[%.3f..%.3f] word_ms=%.3f[%.3f..%.3f] speedup=%.2fx verdict=%s mode=host_c11_only boundary_probes=5\n",
          ITERS, byte_ms[2], byte_ms[0], byte_ms[4], word_ms[2], word_ms[0], word_ms[4],
          byte_ms[2] / (word_ms[2] > 0.0001 ? word_ms[2] : 0.0001), verdict);
+
+  /* Forked-child clean exit MUST release handles acquired by the child PID
+   * (even though g_ktx2_w32_log_stats_pid holds the parent PID) with 0 parent DONE_FACE. */
+  int pipefd[2], donefd[2];
+  if (pipe(pipefd) != 0 || pipe(donefd) != 0) return 119;
+  g_mock_done_calls = 0u;
+  g_mock_last_done_h = 0u;
+  uint8_t child_font[32];
+  memset(child_font, 0x6b, sizeof(child_font));
+  pid_t cpid = fork();
+  if (cpid < 0) return 120;
+  if (cpid == 0) {
+    close(pipefd[0]);
+    close(donefd[0]);
+    g_mock_done_pipe_fd = donefd[1];
+    uint64_t ch = 0u;
+    if (kwfex_ktx2_w32_acquire_face(child_font, sizeof(child_font), &ch) != 0 || ch == 0u) _exit(60);
+    if (write(pipefd[1], &ch, sizeof(ch)) != (ssize_t)sizeof(ch)) _exit(61);
+    close(pipefd[1]);
+    exit(0); /* MUST fire OP_DONE_FACE(ch) via ktx2_w32_exit_dump_stats()! */
+  }
+  close(pipefd[1]);
+  close(donefd[1]);
+  uint64_t got_ch = 0u, got_done_h = 0u;
+  ssize_t nr = read(pipefd[0], &got_ch, sizeof(got_ch));
+  ssize_t nd = read(donefd[0], &got_done_h, sizeof(got_done_h));
+  close(pipefd[0]);
+  close(donefd[0]);
+  int cws = 0;
+  waitpid(cpid, &cws, 0);
+  if (nr != (ssize_t)sizeof(got_ch) || nd != (ssize_t)sizeof(got_done_h) ||
+      got_ch == 0u || got_done_h != got_ch || !WIFEXITED(cws) || WEXITSTATUS(cws) != 0 ||
+      g_mock_done_calls != 0u) {
+    return 121;
+  }
+  printf("KTX2_W32_FORK_EXIT_CLEANUP_OK child_h=0x%llx done_h=0x%llx leaked=0 parent_done_calls=%u\n",
+         (unsigned long long)got_ch, (unsigned long long)got_done_h, g_mock_done_calls);
   return 0;
 #else
   (void)fh2;

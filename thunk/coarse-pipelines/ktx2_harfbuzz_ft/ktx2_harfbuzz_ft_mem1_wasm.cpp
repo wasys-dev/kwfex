@@ -245,8 +245,14 @@ static inline int ranges_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t
 }
 
 static void zero_bytes(void *p, size_t n) {
-  volatile uint8_t *vp = static_cast<volatile uint8_t *>(p);
-  for (size_t i = 0u; i < n; ++i) vp[i] = 0u;
+  uint8_t *d = static_cast<uint8_t *>(p);
+  size_t i = 0u;
+#ifdef __wasm_simd128__
+  const v128_t z = wasm_i8x16_splat(0);
+  for (; i + 16u <= n; i += 16u) wasm_v128_store(d + i, z);
+#endif
+  volatile uint8_t *vp = d;
+  for (; i < n; ++i) vp[i] = 0u;
 }
 static void copy_bytes(void *dst, const void *src, size_t n) {
   volatile uint8_t *d = static_cast<volatile uint8_t *>(dst);
@@ -2055,11 +2061,20 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
         if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
         /* Wine get_max_level(): WINE_GGO_GRAY16_BITMAP == 255 (raw 0..255), GGO_GRAY8_BITMAP == 64 (cov*65/256) */
         if (fmt == KTX2_GGO_GRAY8_BITMAP) {
-          for (uint32_t y = 0u; y < hpx; ++y) {
-            uint8_t *drow = g_ggo_buf + y * gp;
-            for (uint32_t x = 0u; x < wpx; ++x) {
-              drow[x] = static_cast<uint8_t>((static_cast<int>(drow[x]) * 65) / 256);
-            }
+          /* Full gp*hpx buffer was zeroed above and (0*65)>>8 == 0, so we can
+           * vectorize linearly with exact i16x8 (max 255*65 = 16575 < 32767). */
+          uint32_t i = 0u;
+#ifdef __wasm_simd128__
+          const v128_t v65 = wasm_i16x8_splat(65);
+          for (; i + 16u <= bytes; i += 16u) {
+            const v128_t v = wasm_v128_load(g_ggo_buf + i);
+            const v128_t lo = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(v), v65), 8);
+            const v128_t hi = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(v), v65), 8);
+            wasm_v128_store(g_ggo_buf + i, wasm_u8x16_narrow_i16x8(lo, hi));
+          }
+#endif
+          for (; i < bytes; ++i) {
+            g_ggo_buf[i] = static_cast<uint8_t>((static_cast<uint32_t>(g_ggo_buf[i]) * 65u) >> 8u);
           }
         }
         if ((rc = g_write_all(req.out_bitmap_va, g_ggo_buf, bytes)) != 0) return rc;
