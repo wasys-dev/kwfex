@@ -121,23 +121,27 @@ int main(int argc, char **argv) {
     uint32_t *fb = (uint32_t *)calloc(FB_BYTES / 4u, 4u);
     if (!fb) return 4;
 
-    /* 1. Grayscale run (cold + warm LRU hit) */
+    /* 1. Grayscale run (cold + warm LRU hit); KTX1 counts only inked (non-space) glyphs */
     struct ktx1_glyph_item_v1 items[64];
     uint32_t n = build_items(items, "ABI10 KTX1 OK!", 4, 20, 9);
+    uint32_t inked = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (items[i].codepoint != (uint32_t)' ') ++inked;
+    }
     struct ktx1_text_run_req_v1 req_g;
     init_run(&req_g, face, items, n, fb, FB_W, FB_H, KTX1_FLAG_GRAY, 0xffeef4ffu);
     rc = kwfex_coarse_submit(KWFEX_COARSE_OP_KTX1_RENDER_RUN, (uint64_t)(uintptr_t)&req_g, 0u, 0u);
-    if (rc != 0 || req_g.out_glyphs_drawn != n || req_g.out_pixels_hit == 0u) {
-        fprintf(stderr, "ktx1_live_probe: GRAY cold failed rc=%d drawn=%u px=%u\n",
-                (int)rc, (unsigned)req_g.out_glyphs_drawn, (unsigned)req_g.out_pixels_hit);
+    if (rc != 0 || req_g.out_glyphs_drawn != inked || req_g.out_pixels_hit == 0u) {
+        fprintf(stderr, "ktx1_live_probe: GRAY cold failed rc=%d drawn=%u/%u px=%u\n",
+                (int)rc, (unsigned)req_g.out_glyphs_drawn, (unsigned)inked, (unsigned)req_g.out_pixels_hit);
         return 5;
     }
     struct ktx1_text_run_req_v1 req_gw;
     init_run(&req_gw, face, items, n, fb, FB_W, FB_H, KTX1_FLAG_GRAY, 0xffeef4ffu);
     rc = kwfex_coarse_submit(KWFEX_COARSE_OP_KTX1_RENDER_RUN, (uint64_t)(uintptr_t)&req_gw, 0u, 0u);
-    if (rc != 0 || req_gw.out_cache_hits != n) {
-        fprintf(stderr, "ktx1_live_probe: GRAY warm failed rc=%d hits=%u/%u\n",
-                (int)rc, (unsigned)req_gw.out_cache_hits, (unsigned)n);
+    if (rc != 0 || req_gw.out_cache_hits < inked || req_gw.out_cache_misses != 0u) {
+        fprintf(stderr, "ktx1_live_probe: GRAY warm failed rc=%d hits=%u/%u misses=%u\n",
+                (int)rc, (unsigned)req_gw.out_cache_hits, (unsigned)inked, (unsigned)req_gw.out_cache_misses);
         return 6;
     }
 
@@ -145,9 +149,9 @@ int main(int argc, char **argv) {
     struct ktx1_text_run_req_v1 req_lcd;
     init_run(&req_lcd, face, items, n, fb, FB_W, FB_H, KTX1_FLAG_LCD_RGB, 0xffffd880u);
     rc = kwfex_coarse_submit(KWFEX_COARSE_OP_KTX1_RENDER_RUN, (uint64_t)(uintptr_t)&req_lcd, 0u, 0u);
-    if (rc != 0 || req_lcd.out_glyphs_drawn != n || req_lcd.out_pixels_hit == 0u) {
-        fprintf(stderr, "ktx1_live_probe: LCD failed rc=%d drawn=%u px=%u\n",
-                (int)rc, (unsigned)req_lcd.out_glyphs_drawn, (unsigned)req_lcd.out_pixels_hit);
+    if (rc != 0 || req_lcd.out_glyphs_drawn != inked || req_lcd.out_pixels_hit == 0u) {
+        fprintf(stderr, "ktx1_live_probe: LCD failed rc=%d drawn=%u/%u px=%u\n",
+                (int)rc, (unsigned)req_lcd.out_glyphs_drawn, (unsigned)inked, (unsigned)req_lcd.out_pixels_hit);
         return 7;
     }
 

@@ -122,8 +122,8 @@ jobs:
     timeout-minutes: 45
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53232547005'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-eac2cf11df48a8590421b4260b417157a171600a
+      COARSE_RUN_ID: '53239948499'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-da8604b94f9fd18d7d9ceec2a399bcc78d327626
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -282,7 +282,11 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_w64.wasm' | head -n 1)"
+          KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_mem1_w64.wasm' | head -n 1)"
+          if [ -z "$KTX1_WASM" ]; then
+            KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_w64.wasm' | head -n 1)"
+          fi
+          echo "Using KTX1_WASM=$KTX1_WASM"
           KAD1_WASM="$(find inputs/coarse-pipelines -name 'kad1_asset_decode_w64.wasm' | head -n 1)"
           KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_mem1_w64.wasm' | head -n 1)"
           if [ -z "$KBT1_WASM" ]; then
