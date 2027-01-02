@@ -239,6 +239,24 @@ function createDtlbMem1Host(maxPages = 4096) {
     dv.setBigUint64(off, vpn, true);
     dv.setBigUint64(off + 8, badAdd & U64_MASK, true);
   };
+  const evictDtlbEntry = (va, wr) => {
+    const pageBase = BigInt(va) & ~PAGE_MASK;
+    const slot = Number((pageBase >> 12n) & DTLB_MASK);
+    const dv = new DataView(memory.buffer);
+    const off = Number(wr ? tlbWBase : tlbRBase) + slot * 16;
+    dv.setBigUint64(off, INVALID_TAG, true);
+    dv.setBigUint64(off + 8, 0n, true);
+  };
+  const remapEvictedPageToFreshPfn = (va, newData) => {
+    const pageBase = BigInt(va) & ~PAGE_MASK;
+    ensureCap(nextOff + PAGE * 2n);
+    const off = nextOff;
+    nextOff += PAGE * 2n;
+    pages.set(pageBase, { off, cowRo: false, codeMarked: false });
+    new Uint8Array(memory.buffer).set(newData, Number(off));
+    evictDtlbEntry(pageBase, false);
+    evictDtlbEntry(pageBase, true);
+  };
 
   const pageSlice = (privMem, va, maxBytes, outOffPtr, isWrite) => {
     if (isWrite) stats.writeSlices++; else stats.readSlices++;
@@ -290,7 +308,8 @@ function createDtlbMem1Host(maxPages = 4096) {
 
   return {
     memory, tlbRBase, tlbWBase,
-    mapContig, mapFragmented, remapPageToFreshPfn, setMode, resetTlb,
+    mapContig, mapFragmented, remapPageToFreshPfn, remapEvictedPageToFreshPfn,
+    evictDtlbEntry, setMode, resetTlb,
     writeBytes, readBytes, corruptDtlbAdd, makeImports, stats, resetStats,
   };
 }
@@ -657,10 +676,214 @@ const runBenchSuite = (jInfo, dInfo, suiteTag) => {
 
 const bench = runBenchSuite(jsInfo, dtlbInfo, "il1");
 
-/* --- 7. Optional IL=2 Parity + Multi-Rect Scattered-4K 0/0/0/0 + CODE_FLAG (-6) + 5-Trial Benchmark --- */
+/* --- 7. Stage E Adversarial Real-Linux Edge-Case Suite (IL=1 & IL=2) --- */
+const stageESummary = {};
+let stageEChecks = 0;
+const runStageESuite = (jInfo, dInfo, tag) => {
+  const res = {};
+  // E1. Mid-span CODE_FLAG during 16-page contiguous coalescing (pages 0..3 RW, page 4 CODE_FLAG)
+  {
+    const hDt = createDtlbMem1Host();
+    const total = 16 * 4096;
+    hDt.mapContig(DST_VA, total);
+    hDt.setMode(DST_VA + 16384n, 4096, { codeMarked: true });
+    hDt.mapContig(RECT_VA, 4096);
+    const dInit = makePattern(total, 0xe101);
+    hDt.writeBytes(DST_VA, dInit);
+    hDt.writeBytes(RECT_VA, encodeRects([[0, 0, 128, 128]]));
+    const iDt = instantiateWith(dInfo, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+    hDt.resetStats();
+    iDt.exports.kwfex_mem1_dtlb_reset_stats();
+    const spanLen = iDt.exports.kwfex_mem1_page_slice_write_span(DST_VA, total, 8704);
+    assert.equal(spanLen, 16384, `${tag} E1 coalesce must stop at page 4 (16384 B), got ${spanLen}`);
+    assert.equal(hDt.stats.writeSlices, 0, `${tag} E1 coalesce stop must use 0 JS writeSlices`);
+    const p4Rc = iDt.exports.kwfex_mem1_page_slice_write_span(DST_VA + 16384n, 4096, 8704);
+    const pfRc = iDt.exports.kwfex_mem1_preflight_write_span(DST_VA, BigInt(total));
+    assert.equal(p4Rc, -6, `${tag} E1 page 4 write_span must return -6`);
+    assert.equal(pfRc, -6, `${tag} E1 preflight_write_span must return -6`);
+    assert.equal(hDt.stats.writeSlices + hDt.stats.preflightWrites, 0, `${tag} E1 direct CODE_FLAG must use 0 JS calls`);
+    // Full dispatch must abort -6 with ZERO bytes mutated on page 4 (and entire buffer!)
+    const r = runReq(iDt, encodeKpf1({ op: 1, numRects: 1, dstVa: DST_VA, rectsVa: RECT_VA, w: 128, h: 128, stride: 512, xorM: 0xffcafe01 }));
+    if (sha256(hDt.readBytes(DST_VA + 16384n, 4096)) !== sha256(dInit.subarray(16384, 20480))) codeFlagDirectWriteViolations++;
+    if (sha256(hDt.readBytes(DST_VA, total)) !== sha256(dInit)) codeFlagDirectWriteViolations++;
+    assert.equal(codeFlagDirectWriteViolations, 0, `${tag} E1 CODE_FLAG mutated guest memory!`);
+    assert.equal(r.status, -6, `${tag} E1 expected status=-6, got ${r.status}`);
+    assert.equal(hDt.stats.writeSlices + hDt.stats.preflightWrites, 0, `${tag} E1 dispatch CODE_FLAG must use 0 JS calls`);
+    const ds = readDtlbStats(iDt);
+    assert.ok(ds.codeFlagAborts >= 3, `${tag} E1 expected codeFlagAborts >= 3, got ${ds.codeFlagAborts}`);
+    res.e1_midspanCodeFlag = { coalesceStopBytes: spanLen, page4Rc: p4Rc, preflightRc: pfRc, dispatchStatus: r.status, jsWriteAndPf: hDt.stats.writeSlices + hDt.stats.preflightWrites, codeFlagAborts: ds.codeFlagAborts };
+    stageEChecks++; pass();
+  }
+
+  // E2. Mixed 50% DTLB Hit / 50% Cold Miss (INVALID_TAG) interleaved across 16 scattered 4 KiB pages
+  {
+    const w = 64, h = 256, stride = w * 4, total = h * stride; // exact 16 pages
+    const dInit = makePattern(total, 0xe201), sInit = makePattern(total, 0xe202);
+    const rectBuf = encodeRects([[0, 0, w, h]]);
+    const hJs = createDtlbMem1Host(), hDt = createDtlbMem1Host();
+    for (const host of [hJs, hDt]) {
+      host.mapFragmented(DST_VA, total);
+      host.mapFragmented(SRC_VA, total);
+      host.mapContig(RECT_VA, 4096);
+      host.writeBytes(DST_VA, dInit);
+      host.writeBytes(SRC_VA, sInit);
+      host.writeBytes(RECT_VA, rectBuf);
+    }
+    // Evict even dst pages from W table (8 cold dst) and odd src pages from R table (8 cold src)
+    const coldPagesPerBuf = 8;
+    for (let pg = 0; pg < 16; pg++) {
+      if ((pg & 1) === 0) hDt.evictDtlbEntry(DST_VA + BigInt(pg * 4096), true);
+      else hDt.evictDtlbEntry(SRC_VA + BigInt(pg * 4096), false);
+    }
+    const iJs = instantiateWith(jInfo, hJs), iDt = instantiateWith(dInfo, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+    hDt.resetStats();
+    iDt.exports.kwfex_mem1_dtlb_reset_stats();
+    const req = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: RECT_VA, w, h, stride, rop2: 13 });
+    assert.equal(runReq(iJs, req).status, 0);
+    assert.equal(runReq(iDt, req).status, 0);
+    assert.equal(sha256(hDt.readBytes(DST_VA, total)), sha256(hJs.readBytes(DST_VA, total)), `${tag} E2 mixed hit/miss parity`);
+    assert.equal(sha256(hDt.readBytes(DST_VA, total)), sha256(sInit), `${tag} E2 mixed hit/miss vs src`);
+    const ds = readDtlbStats(iDt);
+    assert.equal(hDt.stats.writeSlices, coldPagesPerBuf, `${tag} E2 expected exact ${coldPagesPerBuf} cold writeSlices, got ${hDt.stats.writeSlices}`);
+    assert.equal(hDt.stats.readSlices, coldPagesPerBuf, `${tag} E2 expected exact ${coldPagesPerBuf} cold readSlices, got ${hDt.stats.readSlices}`);
+    assert.equal(hDt.stats.preflightReads + hDt.stats.preflightWrites, 0, `${tag} E2 expected 0 preflight JS calls`);
+    assert.ok(ds.hits >= 16, `${tag} E2 expected >=16 DTLB hits, got ${ds.hits}`);
+    assert.ok(ds.misses >= 16, `${tag} E2 expected >=16 DTLB misses, got ${ds.misses}`);
+    res.e2_mixed50Hit50Miss = { coldWriteSlices: hDt.stats.writeSlices, coldReadSlices: hDt.stats.readSlices, dtlbHits: ds.hits, dtlbMisses: ds.misses };
+    stageEChecks++; pass();
+  }
+
+  // E3. Unaligned sub-page rect (dst_va = page_base + 137, src_va = page_base + 3900 crossing 4 KiB mid-row!)
+  {
+    const dPage = 0x7ffff0200000n, sPage = 0x555500a00000n;
+    const dOff = 137n, sOff = 3900n;
+    const dstVa = dPage + dOff, srcVa = sPage + sOff;
+    const w = 160, h = 40, stride = w * 4; // 640 B/row -> crosses 4 KiB boundary on row 0 (src) and row 6 (dst)!
+    const total = h * stride;
+    const mapDstBytes = Number(dOff) + total;
+    const mapSrcBytes = Number(sOff) + total;
+    const dBufSize = Math.ceil(mapDstBytes / 4096) * 4096;
+    const sBufSize = Math.ceil(mapSrcBytes / 4096) * 4096;
+    const dFullInit = makePattern(dBufSize, 0xe301);
+    const sFullInit = makePattern(sBufSize, 0xe302);
+    const rectBuf = encodeRects([[0, 0, w, h]]);
+    const hJs = createDtlbMem1Host(), hDt = createDtlbMem1Host();
+    for (const host of [hJs, hDt]) {
+      host.mapFragmented(dPage, dBufSize);
+      host.mapFragmented(sPage, sBufSize);
+      host.mapContig(RECT_VA, 4096);
+      host.writeBytes(dPage, dFullInit);
+      host.writeBytes(sPage, sFullInit);
+      host.writeBytes(RECT_VA, rectBuf);
+    }
+    const iJs = instantiateWith(jInfo, hJs), iDt = instantiateWith(dInfo, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+    for (const op of ["solid", "copy", "blend"]) {
+      const opId = op === "solid" ? 1 : op === "copy" ? 2 : 3;
+      for (const host of [hJs, hDt]) { host.writeBytes(dPage, dFullInit); host.resetStats(); }
+      iDt.exports.kwfex_mem1_dtlb_reset_stats();
+      const req = encodeKpf1({ op: opId, numRects: 1, dstVa, srcVa: opId === 1 ? 0n : srcVa, rectsVa: RECT_VA, w, h, stride, rop2: opId === 2 ? 13 : 0, xorM: 0xff778899, ca: 180, af: 1 });
+      assert.equal(runReq(iJs, req).status, 0, `${tag} E3 js ${op}`);
+      assert.equal(runReq(iDt, req).status, 0, `${tag} E3 dt ${op}`);
+      // Verify FULL backing pages including leading 137 B and trailing guard bytes match bit-for-bit!
+      assert.equal(sha256(hDt.readBytes(dPage, dBufSize)), sha256(hJs.readBytes(dPage, dBufSize)), `${tag} E3 full-page parity ${op}`);
+      assert.equal(sha256(hDt.readBytes(dPage, Number(dOff))), sha256(dFullInit.subarray(0, Number(dOff))), `${tag} E3 leading 137B untouched ${op}`);
+      const tailStart = Number(dOff) + total;
+      assert.equal(sha256(hDt.readBytes(dPage + BigInt(tailStart), dBufSize - tailStart)), sha256(dFullInit.subarray(tailStart)), `${tag} E3 trailing bytes untouched ${op}`);
+      if (op === "blend") {
+        assert.equal(sha256(hDt.readBytes(dstVa, total)), sha256(blendRef(dFullInit.subarray(Number(dOff), Number(dOff) + total), sFullInit.subarray(Number(sOff), Number(sOff) + total), w, h, stride, 180, 1)), `${tag} E3 blend jsref`);
+      }
+      const totJs = hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites;
+      assert.equal(totJs, 0, `${tag} E3 ${op} expected 0 total JS calls, got ${JSON.stringify(hDt.stats)}`);
+    }
+    res.e3_unalignedSubPage = { dstOff: Number(dOff), srcOff: Number(sOff), totalJsCalls: 0, leadingAndTrailingUntouched: true };
+    stageEChecks++; pass();
+  }
+
+  // E4. DTLB slot collision / aliasing (VA1 and VA2 separated by exact 16384 * 4096 = 64 MiB)
+  {
+    const VA1 = 0x555501000000n;
+    const VA2 = VA1 + BigInt(DTLB_ENTRIES) * PAGE; // exact 64 MiB -> identical (vpn & 16383)!
+    assert.equal((VA1 >> 12n) & DTLB_MASK, (VA2 >> 12n) & DTLB_MASK);
+    const p1 = makePattern(4096, 0xe401), p2 = makePattern(4096, 0xe402);
+    const hDt = createDtlbMem1Host();
+    hDt.mapContig(DST_VA, 4096);
+    hDt.mapContig(VA1, 4096);
+    hDt.writeBytes(VA1, p1);
+    hDt.mapContig(VA2, 4096); // overwrites VA1's DTLB slot with tag=vpn2!
+    hDt.writeBytes(VA2, p2);
+    hDt.mapContig(RECT_VA, 4096);
+    hDt.writeBytes(RECT_VA, encodeRects([[0, 0, 64, 16]]));
+    const iDt = instantiateWith(dInfo, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+    // Read VA1 while DTLB slot contains vpn2 -> tag != vpn1 MUST miss and fall back to host (copying p1, NOT p2!)
+    hDt.resetStats();
+    iDt.exports.kwfex_mem1_dtlb_reset_stats();
+    const req1 = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: VA1, rectsVa: RECT_VA, w: 64, h: 16, stride: 256, rop2: 13 });
+    assert.equal(runReq(iDt, req1).status, 0);
+    assert.equal(sha256(hDt.readBytes(DST_VA, 4096)), sha256(p1), `${tag} E4 slot alias must NOT serve VA2 data for VA1!`);
+    const ds1 = readDtlbStats(iDt);
+    const va1Reads = hDt.stats.readSlices;
+    assert.ok(ds1.misses >= 1 && va1Reads >= 1, `${tag} E4 VA1 collision must miss & fall back to host`);
+    // Read VA2 while DTLB slot contains vpn2 -> MUST hit DTLB with 0 JS calls and copy p2!
+    hDt.resetStats();
+    iDt.exports.kwfex_mem1_dtlb_reset_stats();
+    const req2 = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: VA2, rectsVa: RECT_VA, w: 64, h: 16, stride: 256, rop2: 13 });
+    assert.equal(runReq(iDt, req2).status, 0);
+    assert.equal(sha256(hDt.readBytes(DST_VA, 4096)), sha256(p2), `${tag} E4 VA2 must copy p2`);
+    assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0, `${tag} E4 VA2 must use 0 JS calls`);
+    res.e4_dtlbSlotAliasing64MiB = { va1Misses: ds1.misses, va1HostReads: va1Reads, va2TotalJsCalls: 0, exactParity: true };
+    stageEChecks++; pass();
+  }
+
+  // E5. Mid-flight DTLB invalidation (SMC / munmap simulation): clear tag + remap PFN -> MUST see new PFN (epoch_bump!)
+  {
+    const pA = makePattern(4096, 0xe501), pB = makePattern(4096, 0xe502), pC = makePattern(4096, 0xe503);
+    const hDt = createDtlbMem1Host();
+    hDt.mapContig(DST_VA, 4096);
+    hDt.mapContig(SRC_VA, 4096);
+    hDt.mapContig(RECT_VA, 4096);
+    hDt.writeBytes(SRC_VA, pA);
+    hDt.writeBytes(RECT_VA, encodeRects([[0, 0, 64, 16]]));
+    const iDt = instantiateWith(dInfo, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+    const req = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: RECT_VA, w: 64, h: 16, stride: 256, rop2: 13 });
+    // Call 1: warm DTLB + g_rcache with pA (0 JS calls)
+    hDt.resetStats();
+    assert.equal(runReq(iDt, req).status, 0);
+    assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices, 0);
+    assert.equal(sha256(hDt.readBytes(DST_VA, 4096)), sha256(pA));
+    // Call 2: evict DTLB tag & remap SRC_VA to fresh PFN holding pB -> epoch_bump() forces miss & host reload of pB!
+    hDt.remapEvictedPageToFreshPfn(SRC_VA, pB);
+    hDt.resetStats();
+    iDt.exports.kwfex_mem1_dtlb_reset_stats();
+    assert.equal(runReq(iDt, req).status, 0);
+    const ds2 = readDtlbStats(iDt);
+    assert.equal(sha256(hDt.readBytes(DST_VA, 4096)), sha256(pB), `${tag} E5 stale PFN pA served after DTLB invalidation!`);
+    assert.ok(ds2.misses >= 1 && hDt.stats.readSlices >= 1, `${tag} E5 call 2 must miss DTLB and reload from host`);
+    // Call 3: restore DTLB tag pointing to fresh PFN holding pC -> 0 JS calls and MUST see pC!
+    hDt.remapPageToFreshPfn(SRC_VA, pC);
+    hDt.resetStats();
+    assert.equal(runReq(iDt, req).status, 0);
+    assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0, `${tag} E5 call 3 must use 0 JS calls`);
+    assert.equal(sha256(hDt.readBytes(DST_VA, 4096)), sha256(pC), `${tag} E5 call 3 must see pC`);
+    res.e5_midFlightInvalidation = { call2Misses: ds2.misses, call3TotalJsCalls: 0, exactParity: true };
+    stageEChecks++; pass();
+  }
+
+  return res;
+};
+
+stageESummary.il1 = runStageESuite(jsInfo, dtlbInfo, "il1");
+
+/* --- 8. Optional IL=2 Parity + Multi-Rect Scattered-4K 0/0/0/0 + CODE_FLAG (-6) + Stage E + 5-Trial Benchmark --- */
 let benchIl2 = null;
 let il2Checks = 0;
 if (jsIl2Info && dtlbIl2Info) {
+  stageESummary.il2 = runStageESuite(jsIl2Info, dtlbIl2Info, "il2");
+  il2Checks += 5;
   // Multi-rect scattered 4K + COW_RO guard page + exact 0/0/0/0 JS calls
   {
     const dim = 128, stride = dim * 4, total = dim * stride;
@@ -719,6 +942,7 @@ const report = {
   pixelMathChanges: 0,
   checks,
   il2Checks,
+  stageEChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -727,13 +951,14 @@ const report = {
     inlineDtlbIl2: { bytes: dtlbIl2Info.bytes, imports: dtlbIl2Info.imps.length },
   } : {}),
   codeFlagTest,
+  stageESummary,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
