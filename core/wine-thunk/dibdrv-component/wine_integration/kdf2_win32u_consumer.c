@@ -31,6 +31,13 @@ static _Thread_local kwfex_kdf2_batch_hdr_v1 g_tls_hdr;
 static _Thread_local kwfex_kdf2_cmd_v1 g_tls_cmds[KWFEX_KDF2_W32_BATCH_CAP];
 static _Thread_local uint32_t g_tls_count = 0u;
 static _Thread_local uint32_t g_tls_pid = 0u;
+#if defined(KWFEX_COARSE_USE_C2_ENVELOPE) && defined(__x86_64__)
+static _Alignas(16) _Thread_local struct {
+  kwfex_kdf2_batch_hdr_v1 hdr;
+  kwfex_kdf2_cmd_v1       cmds[KWFEX_KDF2_W32_BATCH_CAP];
+} g_tls_c2_pkg;
+static _Alignas(16) _Thread_local uint8_t g_tls_rect_scratch[4096];
+#endif
 
 static uint32_t current_pid(void) {
   if (__builtin_expect(g_pid_override != 0u, 0)) return g_pid_override;
@@ -59,7 +66,7 @@ void kwfex_kdf2_w32_set_pid_override(uint32_t pid) {
 void kwfex_kdf2_w32_dump_stats(void) {
   fprintf(stderr,
           "KDF2_W32_STATS pid=%lu calls=%llu submitted=%llu flushed=%llu bypassed=%llu "
-          "fallbacks=%llu faults=%llu pid_discards=%llu del_flushes=%llu "
+          "fallbacks=%llu faults=%llu last_rc=%d pid_discards=%llu del_flushes=%llu "
           "lineto=%llu rect=%llu ellipse=%llu roundrect=%llu poly=%llu grad=%llu\n",
           (unsigned long)current_pid(),
           (unsigned long long)g_stats.calls,
@@ -68,6 +75,7 @@ void kwfex_kdf2_w32_dump_stats(void) {
           (unsigned long long)g_stats.bypassed,
           (unsigned long long)g_stats.fallbacks,
           (unsigned long long)g_stats.faults,
+          (int)g_stats.last_rc,
           (unsigned long long)g_stats.pid_discards,
           (unsigned long long)g_stats.surface_delete_flushes,
           (unsigned long long)g_stats.lineto_calls,
@@ -136,19 +144,21 @@ static int32_t default_c2_envelope_submit(
   if (cmd_count == 0u || cmd_count > KWFEX_KDF2_W32_BATCH_CAP) return 1;
   /* Exact live KWXC op=15 wire contract matching coarse_abi10_host.mjs:
    *   req_va  = contiguous [hdr(64 B), cmds[cmd_count](128 B each)]
+   *   hdr.rect_scratch_va = valid disjoint 4096 B guest scratch (required by
+   *                         comp_submit_kpf1_in_module; 0 returns EINVAL=2!)
    *   aux_va  = 32-byte kwfex_kdf2_result_v1 OUT buffer (NOT cmds!)
    *   aux_len = cmd_count (1..32, NOT byte length!) */
-  static _Thread_local struct {
-    kwfex_kdf2_batch_hdr_v1 hdr;
-    kwfex_kdf2_cmd_v1       cmds[KWFEX_KDF2_W32_BATCH_CAP];
-  } tls_pkg;
   kwfex_kdf2_result_v1 res;
   memset(&res, 0, sizeof(res));
-  memcpy(&tls_pkg.hdr, batch_hdr, sizeof(tls_pkg.hdr));
-  memcpy(tls_pkg.cmds, cmds, (size_t)cmd_count * sizeof(tls_pkg.cmds[0]));
+  memcpy(&g_tls_c2_pkg.hdr, batch_hdr, sizeof(g_tls_c2_pkg.hdr));
+  if (g_tls_c2_pkg.hdr.rect_scratch_va == 0u) {
+    g_tls_rect_scratch[0] = 0u;
+    g_tls_c2_pkg.hdr.rect_scratch_va = (uint64_t)(uintptr_t)g_tls_rect_scratch;
+  }
+  memcpy(g_tls_c2_pkg.cmds, cmds, (size_t)cmd_count * sizeof(g_tls_c2_pkg.cmds[0]));
   return kwfex_kdf2_c2_cpuid_submit(
       kwxc_op,
-      (uint64_t)(uintptr_t)&tls_pkg,
+      (uint64_t)(uintptr_t)&g_tls_c2_pkg,
       (uint64_t)(uintptr_t)&res,
       cmd_count);
 #else
@@ -231,6 +241,7 @@ static int32_t submit_single(
   g_stats.calls++;
   kdf2_w32_note_first_hit("single");
   int32_t rc = g_submit_fn(KWFEX_KWXC_OP_KDF2_DISPATCH, &hdr, cmd, 1u, g_submit_ctx);
+  g_stats.last_rc = rc;
   if (rc == 0) {
     g_stats.submitted++;
   } else if (rc > 0) {
@@ -256,6 +267,7 @@ int32_t kwfex_kdf2_w32_flush(void) {
   g_stats.batches_flushed++;
   kdf2_w32_note_first_hit("batch");
   int32_t rc = g_submit_fn(KWFEX_KWXC_OP_KDF2_DISPATCH, &g_tls_hdr, g_tls_cmds, n, g_submit_ctx);
+  g_stats.last_rc = rc;
   if (rc == 0) {
     g_stats.submitted += n;
   } else if (rc > 0) {

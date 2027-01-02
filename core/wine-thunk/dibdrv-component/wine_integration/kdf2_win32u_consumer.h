@@ -40,6 +40,7 @@ typedef struct kwfex_kdf2_consumer_stats_v1 {
   uint64_t roundrect_calls;
   uint64_t polygon_calls;
   uint64_t gradient_calls;
+  int32_t  last_rc;
 } kwfex_kdf2_consumer_stats_v1;
 
 /* Initialize/configure consumer (env `KWFEX_KDF2_WIN32U=1` enables dispatch;
