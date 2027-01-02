@@ -5361,6 +5361,7 @@ struct FixedStrideLoop {
   PHINode *Counter = nullptr;
   Value *CounterBack = nullptr;
   Value *Bound = nullptr;
+  uint64_t CounterStep = 1;
   bool CountsDown = false;
   bool SignedBound = false;
   PHINode *DstPhi = nullptr;
@@ -5406,6 +5407,7 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
   Out.Counter = nullptr;
   Out.CounterBack = nullptr;
   Out.Bound = nullptr;
+  Out.CounterStep = 1;
   Out.CountsDown = false;
   Out.SignedBound = false;
   Out.DstPhi = nullptr;
@@ -5488,24 +5490,36 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
   if (Upd->getOpcode() == Instruction::Add &&
       (Upd->getOperand(0) == CntPhi || Upd->getOperand(1) == CntPhi)) {
     auto *StepC = dyn_cast<ConstantInt>(Upd->getOperand(Upd->getOperand(0) == CntPhi ? 1 : 0));
-    if (StepC && StepC->isOne() && HasUpdCmp) {
+    uint64_t StepVal = (StepC && StepC->getValue().getActiveBits() <= 8) ? StepC->getZExtValue() : 0;
+    bool PosStepOk = (StepVal == 1 || StepVal == 2 || StepVal == 4 || StepVal == 8);
+    if (PosStepOk && HasUpdCmp) {
       Value *Bnd = Cmp->getOperand(Cmp->getOperand(0) == Upd ? 1 : 0);
       SmallPtrSet<Instruction *, 8> Vis;
       bool SignedLess = (Cmp->getPredicate() == ICmpInst::ICMP_SLT && !ExitOnTrue &&
                          Cmp->getOperand(0) == Upd);
       bool UnsignedLess = (Cmp->getPredicate() == ICmpInst::ICMP_ULT && !ExitOnTrue &&
                            Cmp->getOperand(0) == Upd);
-      bool EqExit = loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ);
-      bool NeExit = loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE);
-      if (Bnd && Bnd->getType() == CntPhi->getType() &&
-          isCondHoistableTripExpr(Bnd, L, Vis) &&
-          (SignedLess || UnsignedLess || EqExit || NeExit)) {
+      bool EqExit = (StepVal == 1) && loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_EQ);
+      bool NeExit = (StepVal == 1) && loopLatchExitsOn(Cmp, ExitOnTrue, ICmpInst::ICMP_NE);
+      bool TMatch = Bnd && Bnd->getType() == CntPhi->getType();
+      bool HoistOk = TMatch && isCondHoistableTripExpr(Bnd, L, Vis);
+      if (HoistOk && (SignedLess || UnsignedLess || EqExit || NeExit)) {
         Out.Counter = CntPhi;
         Out.CounterBack = Upd;
         Out.Bound = Bnd;
+        Out.CounterStep = StepVal;
         Out.CountsDown = false;
         Out.SignedBound = SignedLess;
         MatchedCnt = true;
+      } else {
+        Reason = "fs_counter_unrecognized(pred=" +
+                 std::to_string(static_cast<unsigned>(Cmp->getPredicate())) +
+                 ",eot=" + std::to_string(ExitOnTrue ? 1 : 0) +
+                 ",updcmp=1,op0upd=" + std::to_string(Cmp->getOperand(0) == Upd ? 1 : 0) +
+                 ",step=" + std::to_string(StepVal) +
+                 ",tmatch=" + std::to_string(TMatch ? 1 : 0) +
+                 ",hoist=" + std::to_string(HoistOk ? 1 : 0) + ")";
+        return false;
       }
     } else if (StepC && StepC->isMinusOne() && HasUpdCmp) {
       Value *Other = Cmp->getOperand(Cmp->getOperand(0) == Upd ? 1 : 0);
@@ -5749,8 +5763,14 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
   auto *CntTy = cast<IntegerType>(CntState->getType());
   const uint64_t Stride = Shape.StrideBytes;
   const uint64_t MaxChunk = 65536u / Stride;
+  Value *RemIters = (Shape.CountsDown || Shape.CounterStep == 1)
+      ? Rem
+      : SB.CreateAdd(
+            SB.CreateUDiv(SB.CreateSub(Rem, ConstantInt::get(CntTy, 1)),
+                          ConstantInt::get(CntTy, Shape.CounterStep)),
+            ConstantInt::get(CntTy, 1), "fs.rem.iters");
   Value *Cap = ConstantInt::get(CntTy, MaxChunk);
-  Value *Capped = SB.CreateSelect(SB.CreateICmpUGT(Rem, Cap), Cap, Rem);
+  Value *Capped = SB.CreateSelect(SB.CreateICmpUGT(RemIters, Cap), Cap, RemIters);
   Value *Cap32 = CntTy->getBitWidth() == 32 ? Capped : SB.CreateTrunc(Capped, I32);
   Value *ReqBytes = SB.CreateMul(Cap32, ConstantInt::get(I32, Stride));
   Value *DstVA = SB.CreatePtrToInt(StatePhis.lookup(Shape.DstPhi), I64, "fs.dst.va");
@@ -5824,9 +5844,12 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
   DenseMap<Value *, Value *> ValMap;
   Value *FIdxCnt = CntTy->getBitWidth() == 32 ? static_cast<Value *>(FIdx)
                                               : FB.CreateZExt(FIdx, CntTy);
+  Value *FIdxStep = Shape.CounterStep == 1
+      ? FIdxCnt
+      : FB.CreateMul(FIdxCnt, ConstantInt::get(CntTy, Shape.CounterStep));
   ValMap[Shape.Counter] = Shape.CountsDown
-      ? FB.CreateSub(CntState, FIdxCnt)
-      : FB.CreateAdd(CntState, FIdxCnt);
+      ? FB.CreateSub(CntState, FIdxStep)
+      : FB.CreateAdd(CntState, FIdxStep);
 
   SmallVector<Instruction *, 32> ToRemap;
   for (Instruction &I : *Header) {
@@ -5877,6 +5900,8 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
     if (Phi == Shape.Counter) {
       Value *Step = CntTy->getBitWidth() == 32 ? static_cast<Value *>(ChunkElems)
                                                : FD.CreateZExt(ChunkElems, CntTy);
+      if (Shape.CounterStep != 1)
+        Step = FD.CreateMul(Step, ConstantInt::get(CntTy, Shape.CounterStep));
       Value *Cur = StatePhis.lookup(Phi);
       StatePhis.lookup(Phi)->addIncoming(
           Shape.CountsDown ? FD.CreateSub(Cur, Step) : FD.CreateAdd(Cur, Step), FastDone);
@@ -6014,6 +6039,7 @@ public:
         errs() << "KWFEX_GUESTVA_AUTO_HOIST_FIXED_STRIDE fn=" << F.getName()
                << " loop=" << FS.Header->getName()
                << " stride_bytes=" << FS.StrideBytes
+               << " cnt_step=" << FS.CounterStep
                << " has_src=" << (FS.SrcPhi ? 1 : 0)
                << " reads_dst=" << (FS.ReadsDst ? 1 : 0)
                << " accesses=" << FS.Accesses.size()
