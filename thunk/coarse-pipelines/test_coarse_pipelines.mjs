@@ -830,7 +830,7 @@ if (ktxMem1WasmPath) {
     console.log(`PASS [KTX1_MEM1_INLINE_DTLB_ZERO_JS] entries=16384 warm_slices=0r/0w warm_pf=0r/0w js_hosted_ms=${xfJm.toFixed(3)}[${Math.min(...xfJsS).toFixed(3)}..${Math.max(...xfJsS).toFixed(3)}] inline_dtlb_ms=${xfDm.toFixed(3)}[${Math.min(...xfDtS).toFixed(3)}..${Math.max(...xfDtS).toFixed(3)}] dtlb_vs_js=${(xfJm / Math.max(0.001, xfDm)).toFixed(2)}x code_flag=-6 ro_fallback=-5 unbind_fallback=ok parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
 
     /* Stage AJ: KTX1 ktb20_shared >=3.0ms same-run benchmark (js_hosted vs inline_dtlb). */
-    const KTX_BENCH_ITERS = 8;
+    const KTX_BENCH_ITERS = 16;
     const xkbJsS = [], xkbDtS = [];
     for (let r = 0; r < 5; r++) {
       xf.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
@@ -3474,7 +3474,7 @@ if (kbtMem1WasmPath) {
     const spr64SimdSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
     ok(spr64SimdSha === spr64ScalarSha,
       `KBT1_MEM1 sprite64 simd2x SHA-256 mismatch: ${spr64SimdSha} != ${spr64ScalarSha}`);
-    const SPR64_ITERS = 36;
+    const SPR64_ITERS = 72;
     const spr64ScS = [], spr64SmS = [];
     for (let r = 0; r < 5; r++) {
       const t0 = performance.now();
