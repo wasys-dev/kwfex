@@ -68,7 +68,7 @@ lines.push("> Strictly partitioned by runtime & workload class. Overlapping `[mi
 lines.push("");
 
 // --- 1. PR #124 LIVE Wine 11.0 Synthetic ---
-lines.push("## 1. LIVE ABI 10 LINUX — `Wine 11.0` Self-Authored Synthetic PEs (`#124` `53310349412`)");
+lines.push("## 1. LIVE ABI 10 LINUX — `Wine 11.0` Self-Authored Synthetic PEs (`#124` `53313167529`)");
 lines.push("");
 const p124 = findFile(dir124, "real_app_profile_report.json");
 if (p124) {
@@ -219,10 +219,10 @@ const p122 = dir122 ? (findFile(dir122, "coarse_pipelines_report.json") ?? findM
 if (p122) {
   const r = JSON.parse(readFileSync(p122, "utf8"));
   const info = `schema=${r.schema ?? "coarse"} liveLinux=${r.liveLinuxIntegration ?? false}`;
-  lines.push(`| \`#122\` | \`53314098639\` | \`${p122.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#122\` | \`53314910755\` | \`${p122.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR122_OK file=${p122.split("/").pop()} ${info}`);
 } else if (dir122) {
-  lines.push("| `#122` | `53314098639` | _(artifact checked; no top-level JSON report)_ | `see CI log CORE_V2_HDR + SCROLL_SELF 12.12x + PAT_BLT 7.26x` |");
+  lines.push("| `#122` | `53314910755` | _(artifact checked; no top-level JSON report)_ | `see CI log KTX1 KTB20 1.12x + SCROLL_SELF 10.82x + PAT_BLT 7.33x` |");
 }
 
 const p123 = dir123 ? (findFile(dir123, "mem1-simd-bench.json") ?? findMatching(dir123, /report.*\.json$/i)[0] ?? findMatching(dir123, /\.json$/i)[0]) : null;
@@ -257,10 +257,10 @@ if (p127) {
   const bg = r.bindGen ? `m1=${r.bindGen.mode1Mem0Bumped}/m2=${r.bindGen.mode2Mem1Bumped}` : "—";
   const u16 = r.utf16ZeroJs ? "ok" : "—";
   const info = `env=${r.environment ?? r.env_kind ?? "v8_mock_tlb_only"} imports=${impCount} lp64=${lp64} utf16_0js=${u16} bindGen=${bg}`;
-  lines.push(`| \`#127\` | \`53313914100\` | \`${p127.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#127\` | \`53314917804\` | \`${p127.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR127_OK file=${p127.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#127` | `53313914100` | _(not found)_ | — |");
+  lines.push("| `#127` | `53314917804` | _(not found)_ | — |");
 }
 
 const p128 = findFile(dir128, "dibdrv-component-mem1-report.json") ?? findMatching(dir128, /\.json$/i)[0];
