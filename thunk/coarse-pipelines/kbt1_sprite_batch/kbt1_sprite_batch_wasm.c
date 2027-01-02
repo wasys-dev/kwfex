@@ -110,7 +110,10 @@ static void blend_row_scalar(
 
 static void blend_premul_row_scalar(
     uint8_t *dst, const uint8_t *src, uint32_t count,
-    uint32_t dst_fmt, uint32_t src_fmt, uint32_t const_a) {
+    uint32_t dst_fmt, uint32_t src_fmt, uint32_t flags) {
+  const uint32_t const_a = flags & 0xffu;
+  const int const_only = (flags & KBT1_PREMUL_FLAG_CONST_ONLY) != 0u;
+  const uint32_t bias = (flags & KBT1_PREMUL_FLAG_TRUNC255) ? 0u : 127u;
   const uint32_t dr_i = (dst_fmt == KBT1_FMT_BGRA) ? 2u : 0u;
   const uint32_t db_i = (dst_fmt == KBT1_FMT_BGRA) ? 0u : 2u;
   const uint32_t sr_i = (src_fmt == KBT1_FMT_BGRA) ? 2u : 0u;
@@ -118,21 +121,24 @@ static void blend_premul_row_scalar(
   for (uint32_t i = 0u; i < count; ++i) {
     const uint8_t *sp = src + i * 4u;
     uint8_t *dp = dst + i * 4u;
-    const uint32_t sa = sp[3u];
-    if (sa == 0u || const_a == 0u) continue;
-    const uint32_t sa_eff = (const_a == 255u) ? sa : ((sa * const_a + 127u) / 255u);
+    if (const_a == 0u) continue;
+    const uint32_t sa = const_only ? 255u : sp[3u];
+    if (!const_only && sa == 0u) continue;
+    const uint32_t sa_eff = (const_a == 255u) ? sa : ((sa * const_a + bias) / 255u);
     if (sa_eff == 255u && const_a == 255u) {
-      dp[dr_i] = sp[sr_i]; dp[1u] = sp[1u]; dp[db_i] = sp[sb_i]; dp[3u] = 255u;
+      dp[dr_i] = sp[sr_i]; dp[1u] = sp[1u]; dp[db_i] = sp[sb_i]; dp[3u] = const_only ? 255u : sp[3u];
       continue;
     }
     const uint32_t inv_a = 255u - sa_eff;
-    const uint32_t sr = (const_a == 255u) ? sp[sr_i] : ((sp[sr_i] * const_a + 127u) / 255u);
-    const uint32_t sg = (const_a == 255u) ? sp[1u]   : ((sp[1u]   * const_a + 127u) / 255u);
-    const uint32_t sb = (const_a == 255u) ? sp[sb_i] : ((sp[sb_i] * const_a + 127u) / 255u);
-    const uint32_t or_ = sr + ((uint32_t)dp[dr_i] * inv_a + 127u) / 255u;
-    const uint32_t og_ = sg + ((uint32_t)dp[1u]   * inv_a + 127u) / 255u;
-    const uint32_t ob_ = sb + ((uint32_t)dp[db_i] * inv_a + 127u) / 255u;
-    const uint32_t oa_ = sa_eff + ((uint32_t)dp[3u] * inv_a + 127u) / 255u;
+    const uint32_t sr = (const_a == 255u) ? sp[sr_i] : ((sp[sr_i] * const_a + bias) / 255u);
+    const uint32_t sg = (const_a == 255u) ? sp[1u]   : ((sp[1u]   * const_a + bias) / 255u);
+    const uint32_t sb = (const_a == 255u) ? sp[sb_i] : ((sp[sb_i] * const_a + bias) / 255u);
+    const uint32_t or_ = sr + ((uint32_t)dp[dr_i] * inv_a + bias) / 255u;
+    const uint32_t og_ = sg + ((uint32_t)dp[1u]   * inv_a + bias) / 255u;
+    const uint32_t ob_ = sb + ((uint32_t)dp[db_i] * inv_a + bias) / 255u;
+    const uint32_t oa_ = const_only
+        ? (sa_eff + ((uint32_t)dp[3u] * inv_a + bias) / 255u)
+        : (sa_eff + ((uint32_t)dp[3u] * inv_a + bias) / 255u);
     dp[dr_i] = (uint8_t)(or_ > 255u ? 255u : or_);
     dp[1u]   = (uint8_t)(og_ > 255u ? 255u : og_);
     dp[db_i] = (uint8_t)(ob_ > 255u ? 255u : ob_);
@@ -146,6 +152,13 @@ static void blend_premul_row_scalar(
 static inline v128_t div255_round_u16x8(v128_t x) {
   const v128_t t = wasm_i16x8_add(x, wasm_i16x8_splat(128));
   return wasm_u16x8_shr(wasm_i16x8_add(t, wasm_u16x8_shr(t, 8)), 8);
+}
+
+/* Proven exact truncating x / 255 for all x in [0, 65025] in 3 SIMD ops:
+ * (x + 1 + (x >> 8)) >> 8 (<= 65280, fits in u16!). */
+static inline v128_t div255_trunc_u16x8(v128_t x) {
+  const v128_t t = wasm_i16x8_add(wasm_i16x8_add(x, wasm_i16x8_splat(1)), wasm_u16x8_shr(x, 8));
+  return wasm_u16x8_shr(t, 8);
 }
 
 static inline v128_t blend_pair_u16x8(
@@ -204,12 +217,14 @@ static inline void blend_premul_samefmt_ca(uint8_t *dst, const uint8_t *src, uin
 
 static void blend_premul_row(
     uint8_t *dst, const uint8_t *src, uint32_t count,
-    uint32_t dst_fmt, uint32_t src_fmt, uint32_t const_a, int use_simd) {
-  const uint32_t ca = const_a & 0xffu;
+    uint32_t dst_fmt, uint32_t src_fmt, uint32_t flags, int use_simd) {
+  const uint32_t ca = flags & 0xffu;
   if (ca == 0u) return;
+  const int const_only = (flags & KBT1_PREMUL_FLAG_CONST_ONLY) != 0u;
+  const int trunc255 = (flags & KBT1_PREMUL_FLAG_TRUNC255) != 0u;
   uint32_t i = 0u;
 #ifdef __wasm_simd128__
-  if (use_simd) {
+  if (use_simd && !const_only && !trunc255) {
     const v128_t v255 = wasm_i16x8_splat(255);
     const v128_t v_ca = wasm_i16x8_splat((int16_t)ca);
     const v128_t a_byte_mask = wasm_i32x4_splat((int32_t)0xff000000u);
@@ -235,12 +250,39 @@ static void blend_premul_row(
         wasm_v128_store(dst + i * 4u, wasm_u8x16_narrow_i16x8(lo, hi));
       }
     }
+  } else if (use_simd && const_only && dst_fmt == src_fmt) {
+    /* Fast SIMD128 path for Win32 AlphaFormat=0 (const_alpha uniformly across all pixels!) */
+    const v128_t v_ca = wasm_i16x8_splat((int16_t)ca);
+    const v128_t v_inv = wasm_i16x8_splat((int16_t)(255u - ca));
+    const v128_t a_mask = wasm_i16x8_make(0, 0, 0, -1, 0, 0, 0, -1);
+    const v128_t v_a_const = wasm_i16x8_splat((int16_t)ca);
+    for (; i + 4u <= count; i += 4u) {
+      const v128_t sv = wasm_v128_load(src + i * 4u);
+      if (ca == 255u) {
+        wasm_v128_store(dst + i * 4u, wasm_v128_or(sv, wasm_i32x4_splat((int32_t)0xff000000u)));
+        continue;
+      }
+      const v128_t dv = wasm_v128_load(dst + i * 4u);
+      const v128_t s_lo = wasm_v128_bitselect(v_a_const, wasm_u16x8_extend_low_u8x16(sv), a_mask);
+      const v128_t s_hi = wasm_v128_bitselect(v_a_const, wasm_u16x8_extend_high_u8x16(sv), a_mask);
+      const v128_t sc_lo = trunc255 ? div255_trunc_u16x8(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(sv), v_ca))
+                                    : div255_round_u16x8(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(sv), v_ca));
+      const v128_t sc_hi = trunc255 ? div255_trunc_u16x8(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(sv), v_ca))
+                                    : div255_round_u16x8(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(sv), v_ca));
+      const v128_t d_lo = trunc255 ? div255_trunc_u16x8(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(dv), v_inv))
+                                   : div255_round_u16x8(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(dv), v_inv));
+      const v128_t d_hi = trunc255 ? div255_trunc_u16x8(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(dv), v_inv))
+                                   : div255_round_u16x8(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(dv), v_inv));
+      const v128_t lo = wasm_i16x8_add(wasm_v128_bitselect(s_lo, sc_lo, a_mask), d_lo);
+      const v128_t hi = wasm_i16x8_add(wasm_v128_bitselect(s_hi, sc_hi, a_mask), d_hi);
+      wasm_v128_store(dst + i * 4u, wasm_u8x16_narrow_i16x8(lo, hi));
+    }
   }
 #else
   (void)use_simd;
 #endif
   if (i < count) {
-    blend_premul_row_scalar(dst + i * 4u, src + i * 4u, count - i, dst_fmt, src_fmt, ca);
+    blend_premul_row_scalar(dst + i * 4u, src + i * 4u, count - i, dst_fmt, src_fmt, flags);
   }
 }
 
@@ -424,7 +466,7 @@ static int32_t exec_cmd_into_buf(
     } else if (c->op == KBT1_CMD_BLIT_ALPHA_OVER) {
       blend_row(dptr, sptr, cw, dst_fmt, c->src_fmt, 255u, 0, use_simd);
     } else if (c->op == KBT1_CMD_BLIT_PREMUL_ALPHA) {
-      blend_premul_row(dptr, sptr, cw, dst_fmt, c->src_fmt, c->flags & 0xffu, use_simd);
+      blend_premul_row(dptr, sptr, cw, dst_fmt, c->src_fmt, c->flags, use_simd);
     } else {
       blend_row(dptr, sptr, cw, dst_fmt, c->src_fmt, c->flags & 0xffu, 1, use_simd);
     }
@@ -468,21 +510,46 @@ static int32_t exec_batch_impl(uint64_t req_va, int use_simd) {
   g_atlas_va = 0u;
   g_atlas_bytes = 0u;
 
-  if ((rc = kwfex_cf_read_all(req.dst_dib_va, g_dst_buf, (uint32_t)dib_bytes)) != 0) return rc;
   const int32_t cx0 = req.clip_x0 < 0 ? 0 : req.clip_x0;
   const int32_t cy0 = req.clip_y0 < 0 ? 0 : req.clip_y0;
   const int32_t cx1 = req.clip_x1 > (int32_t)req.dst_width ? (int32_t)req.dst_width : req.clip_x1;
   const int32_t cy1 = req.clip_y1 > (int32_t)req.dst_height ? (int32_t)req.dst_height : req.clip_y1;
 
+  /* Skip full-FB initial read when explicitly requested OR cmd[0] overwrites entire clipped FB! */
+  const struct kbt1_cmd_v1 *c0 = &g_cmds[0];
+  const int c0_full_overwrite =
+      (c0->op == KBT1_CMD_SOLID_RECT) &&
+      (c0->dst_x <= cx0 && c0->dst_y <= cy0 &&
+       c0->dst_x + (int32_t)c0->width >= cx1 &&
+       c0->dst_y + (int32_t)c0->height >= cy1);
+  const int skip_init_read = ((req.flags & KBT1_FLAG_SKIP_INIT_READ) != 0u) || c0_full_overwrite;
+  if (!skip_init_read) {
+    if ((rc = kwfex_cf_read_all(req.dst_dib_va, g_dst_buf, (uint32_t)dib_bytes)) != 0) return rc;
+  }
+
+  /* Track tight dirty row span [dirty_y0, dirty_y1) for minimal writeback! */
+  int32_t dirty_y0 = cy1;
+  int32_t dirty_y1 = cy0;
   uint32_t px_drawn = 0u;
   for (uint32_t i = 0u; i < req.cmd_count; ++i) {
-    if ((rc = exec_cmd_into_buf(&g_cmds[i], g_dst_buf, req.dst_width, req.dst_height,
+    const struct kbt1_cmd_v1 *ci = &g_cmds[i];
+    int32_t y_lo = ci->dst_y < cy0 ? cy0 : ci->dst_y;
+    int32_t y_hi = (ci->dst_y + (int32_t)ci->height) > cy1 ? cy1 : (ci->dst_y + (int32_t)ci->height);
+    if (y_lo < y_hi) {
+      if (y_lo < dirty_y0) dirty_y0 = y_lo;
+      if (y_hi > dirty_y1) dirty_y1 = y_hi;
+    }
+    if ((rc = exec_cmd_into_buf(ci, g_dst_buf, req.dst_width, req.dst_height,
                                 req.dst_stride, req.dst_fmt,
                                 cx0, cy0, cx1, cy1, &px_drawn, use_simd)) != 0) {
       return rc;
     }
   }
-  if ((rc = kwfex_cf_write_all(req.dst_dib_va, g_dst_buf, (uint32_t)dib_bytes)) != 0) return rc;
+  if (dirty_y0 < dirty_y1) {
+    const uint64_t wb_off = (uint64_t)dirty_y0 * req.dst_stride;
+    const uint32_t wb_bytes = (uint32_t)(dirty_y1 - dirty_y0) * req.dst_stride;
+    if ((rc = kwfex_cf_write_all(req.dst_dib_va + wb_off, g_dst_buf + wb_off, wb_bytes)) != 0) return rc;
+  }
 
   const uint32_t out_stats[2] = { req.cmd_count, px_drawn };
   return kwfex_cf_write_all(req_va + offsetof(struct kbt1_batch_req_v1, out_cmds_done), out_stats, 8u);
@@ -538,7 +605,7 @@ int32_t kbt1_exec_single_cmd_fine(
         if (c.op == KBT1_CMD_BLIT_ALPHA_OVER) {
           blend_row(g_dst_row, sptr, cw, dst_fmt, c.src_fmt, 255u, 0, 1);
         } else if (c.op == KBT1_CMD_BLIT_PREMUL_ALPHA) {
-          blend_premul_row(g_dst_row, sptr, cw, dst_fmt, c.src_fmt, c.flags & 0xffu, 1);
+          blend_premul_row(g_dst_row, sptr, cw, dst_fmt, c.src_fmt, c.flags, 1);
         } else {
           blend_row(g_dst_row, sptr, cw, dst_fmt, c.src_fmt, c.flags & 0xffu, 1, 1);
         }

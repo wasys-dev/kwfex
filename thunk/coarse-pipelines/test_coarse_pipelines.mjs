@@ -1031,9 +1031,63 @@ ok(sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES)) === pm64SimdSha, "KBT1 BGRA64
 const pm64SimdMs = median(pm64SimdSamples);
 const pm64ScalarMs = median(pm64ScalarSamples);
 const pm64SimdX = pm64ScalarMs / Math.max(0.001, pm64SimdMs);
+/* Verify KBT1_PREMUL_FLAG_CONST_ONLY (AlphaFormat=0) & TRUNC255 exact parity + dirty-row wb */
+for (const [label, flags, constOnly, trunc255] of [
+  ["const_only_round", 0x100 | 180, true, false],
+  ["const_only_trunc", 0x300 | 180, true, true],
+  ["premul_trunc",     0x200 | 180, false, true],
+]) {
+  const cmd = Buffer.alloc(64);
+  cmd.writeUInt32LE(6, 0);
+  cmd.writeUInt32LE(flags, 4);
+  cmd.writeInt32LE(0, 8); cmd.writeInt32LE(0, 12);
+  cmd.writeUInt32LE(128, 16); cmd.writeUInt32LE(128, 20);
+  cmd.writeUInt32LE(0, 28);
+  cmd.writeBigUInt64LE(KB_ATLAS, 32);
+  cmd.writeUInt32LE(128 * 4, 40);
+  cmd.writeUInt32LE(128, 56); cmd.writeUInt32LE(128, 60);
+  kbtHost.writeBytes(KB_CMDS, cmd);
+  kbtHost.writeBytes(KB_DIB, kbtOracleFrame);
+  kbtHost.writeBytes(KB_REQ, buildKbtReq(1, KB_CMDS));
+  ok(kbt.kbt1_exec_batch(KB_REQ) === 0, `KBT1 ${label} simd ok`);
+  const simdSha = sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES));
+  kbtHost.writeBytes(KB_DIB, kbtOracleFrame);
+  ok(kbt.kbt1_exec_batch_scalar(KB_REQ) === 0, `KBT1 ${label} scalar ok`);
+  const scalSha = sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES));
+  const bias = trunc255 ? 0 : 127;
+  const ref = new Uint8Array(kbtOracleFrame);
+  const ca = flags & 0xff;
+  for (let y = 0; y < 128; y++) {
+    for (let x = 0; x < 128; x++) {
+      const si = (y * 128 + x) * 4, di = (y * KB_W + x) * 4;
+      const sa = constOnly ? 255 : pmAtlas[si + 3];
+      if (!constOnly && sa === 0) continue;
+      const saEff = Math.floor((sa * ca + bias) / 255);
+      const invA = 255 - saEff;
+      for (let c = 0; c < 3; c++) {
+        const sc = Math.floor((pmAtlas[si + c] * ca + bias) / 255);
+        ref[di + c] = Math.min(255, sc + Math.floor((kbtOracleFrame[di + c] * invA + bias) / 255));
+      }
+      ref[di + 3] = Math.min(255, saEff + Math.floor((kbtOracleFrame[di + 3] * invA + bias) / 255));
+    }
+  }
+  const refSha = sha256(ref);
+  ok(simdSha === refSha && scalSha === refSha, `KBT1 ${label} simd==scalar==ref exact`);
+}
+/* Dirty-row writeback: 1-row SOLID_RECT writes strictly 1 slice (not 9!) */
+const drCmd = Buffer.alloc(64);
+drCmd.writeUInt32LE(1, 0); drCmd.writeInt32LE(0, 8); drCmd.writeInt32LE(40, 12);
+drCmd.writeUInt32LE(KB_W, 16); drCmd.writeUInt32LE(1, 20); drCmd.writeUInt32LE(0xff00ff00, 24);
+kbtHost.writeBytes(KB_CMDS, drCmd);
+kbtHost.writeBytes(KB_REQ, buildKbtReq(1, KB_CMDS));
+kbtHost.resetCounters();
+ok(kbt.kbt1_exec_batch(KB_REQ) === 0, "KBT1 dirty-row SOLID_RECT ok");
+ok(kbtHost.writeSlices <= 2, `KBT1 dirty-row wb slices=${kbtHost.writeSlices} (<=2 vs 9 full FB)`);
+const dirtyWbSlices = kbtHost.writeSlices;
+
 /* Restore straight RGBA atlas for ABI 10 dispatcher test below */
 kbtHost.writeBytes(KB_ATLAS, kbtAtlas);
-console.log(`PASS [KBT1_PREMUL_ALPHA_WIN32] ca=255,180 src_fmt=BGRA simd_vs_scalar_vs_ref=exact bgra64_scalar_ms=${pm64ScalarMs.toFixed(3)} bgra64_simd_ms=${pm64SimdMs.toFixed(3)} bgra64_simd_vs_scalar=${pm64SimdX.toFixed(2)}x liveLinuxIntegration=false`);
+console.log(`PASS [KBT1_PREMUL_ALPHA_WIN32] ca=255,180 flags=const_only,trunc255 src_fmt=BGRA simd_vs_scalar_vs_ref=exact bgra64_scalar_ms=${pm64ScalarMs.toFixed(3)} bgra64_simd_ms=${pm64SimdMs.toFixed(3)} bgra64_simd_vs_scalar=${pm64SimdX.toFixed(2)}x dirty_wb_slices=${dirtyWbSlices} liveLinuxIntegration=false`);
 
 /* ============================================================================
  * 4. ABI 10 Resident Coarse Dispatcher Smoke Test (KTX1 + KAD1 + KBT1)

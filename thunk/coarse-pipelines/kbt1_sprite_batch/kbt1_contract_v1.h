@@ -30,6 +30,13 @@ enum {
   KBT1_CMD_BLIT_PREMUL_ALPHA = 6u, /* Exact Win32 GdiAlphaBlend AC_SRC_OVER|AC_SRC_ALPHA; flags&0xff = const_alpha */
 };
 
+/* Optional bit flags for kbt1_cmd_v1.flags when op == KBT1_CMD_BLIT_PREMUL_ALPHA: */
+#define KBT1_PREMUL_FLAG_CONST_ONLY 0x100u /* AlphaFormat=0: ignore src.a, apply const_alpha uniformly */
+#define KBT1_PREMUL_FLAG_TRUNC255   0x200u /* Truncating x/255 rounding (vs default (x+127)/255) */
+
+/* Optional bit flags for kbt1_batch_req_v1.flags (@44): */
+#define KBT1_FLAG_SKIP_INIT_READ    0x1u   /* Skip initial guest FB read (full-overwrite batch) */
+
 struct __attribute__((packed)) kbt1_cmd_v1 {
   uint32_t op;          /* @0  KBT1_CMD_* */
   uint32_t flags;       /* @4  const_alpha (0..255) for BLIT_CONST_ALPHA; else 0 */
@@ -58,7 +65,7 @@ struct __attribute__((packed)) kbt1_batch_req_v1 {
   uint32_t dst_width;        /* @32 */
   uint32_t dst_height;       /* @36 */
   uint32_t dst_stride;       /* @40 */
-  uint32_t reserved0;        /* @44 */
+  uint32_t flags;            /* @44 KBT1_FLAG_* (e.g. KBT1_FLAG_SKIP_INIT_READ) */
   int32_t  clip_x0;          /* @48 */
   int32_t  clip_y0;          /* @52 */
   int32_t  clip_x1;          /* @56 */
