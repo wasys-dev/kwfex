@@ -24,6 +24,7 @@ const DTLB_MASK_BIG = 16383n;
 const INVALID_TAG = 0xffffffffffffffffn;
 const CODE_FLAG = 1n << 63n;
 const MAX_DIRECT_SLICE_BYTES = 65536;
+const MAX_BATCH_REFILL_BYTES = 16 * PAGE_BYTES;
 const REQ_OFF = 4096;
 const STATUS_OFF = 4304;
 
@@ -173,8 +174,20 @@ function ensureInst(memory) {
           let refilled = false;
           if (!res.hit) {
             refilled = true;
-            kernel.kwfex_gva_load_u8_v1(cpu, u64(va));
+            const srcVa = u64(va);
+            const refillEnd = srcVa + BigInt(Math.min(nMax, MAX_BATCH_REFILL_BYTES));
+            kernel.kwfex_gva_load_u8_v1(cpu, srcVa);
             if ((kernel.kwfex_gva_last_status_v1() >>> 0) === 0) {
+              for (let nextVa = (srcVa & ~PAGE_MASK_BIG) + PAGE_BYTES_BIG; nextVa < refillEnd; nextVa += PAGE_BYTES_BIG) {
+                kernel.kwfex_gva_load_u8_v1(cpu, nextVa);
+                if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) {
+                  if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+                    stats.dtlbSlowFallbacks++;
+                    return -1;
+                  }
+                  break;
+                }
+              }
               ensureGuestViews(memory.buffer);
               ctx.dv = cachedGuestDv;
               ctx.bufLen = cachedGuestBuf.byteLength;
@@ -209,11 +222,26 @@ function ensureInst(memory) {
           if (res.faultCode === -6) { stats.codeFlagBlocked++; stats.dtlbSlowFallbacks++; return -6; }
           if (!res.hit) {
             refilled = true;
-            const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, Math.min(nMax, PAGE_BYTES)) >>> 0;
+            const firstChunk = Math.min(nMax, PAGE_BYTES);
+            const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, firstChunk) >>> 0;
             if (cst !== 0) {
               if (cst === 2) stats.codeFlagBlocked++;
               stats.dtlbSlowFallbacks++;
               return cst === 2 ? -6 : cst === 5 ? -5 : -1;
+            }
+            const refillCap = Math.min(nMax, MAX_BATCH_REFILL_BYTES);
+            const endVa = dstVa + BigInt(refillCap);
+            for (let nextVa = (dstVa & ~PAGE_MASK_BIG) + PAGE_BYTES_BIG; nextVa < endVa; nextVa += PAGE_BYTES_BIG) {
+              const rem = Number(endVa - nextVa);
+              const nst = kernel.kwfex_gva_check_write_v1(cpu, nextVa, Math.min(rem, PAGE_BYTES)) >>> 0;
+              if (nst !== 0) {
+                if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+                  if (nst === 2) stats.codeFlagBlocked++;
+                  stats.dtlbSlowFallbacks++;
+                  return nst === 2 ? -6 : nst === 5 ? -5 : -1;
+                }
+                break;
+              }
             }
             ensureGuestViews(memory.buffer);
             ctx.dv = cachedGuestDv;
