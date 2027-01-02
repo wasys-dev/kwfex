@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#if 0
+#pragma makedep unix
+#endif
 /*
  * Pure-MIT live Wine 11.0 / GE-Proton11-20 `win32u/dibdrv` -> ABI 10 `KWXC op=15` (`KDF2`)
  * consumer shim implementation (direct + TLS batching, zero Wine LGPL code).

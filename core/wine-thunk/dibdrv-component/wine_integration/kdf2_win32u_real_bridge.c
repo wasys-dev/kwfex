@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#if 0
+#pragma makedep unix
+#endif
 /*
  * Pure-MIT live Wine 11.0 / GE-Proton11-20 `win32u/dibdrv` -> KDF2 real-header
  * bridge. ZERO Wine LGPL source copied into git; Wine headers are included

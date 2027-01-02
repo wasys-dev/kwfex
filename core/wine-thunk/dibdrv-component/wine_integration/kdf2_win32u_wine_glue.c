@@ -1,4 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#if 0
+#pragma makedep unix
+#endif
 /*
  * Pure-MIT zero-stub call-site glue: every hooked primitive validates real
  * `kwfex_kdf2_dib_view_v1` fields (`dst_va`, dims, stride, 32bpp, solid brush,
