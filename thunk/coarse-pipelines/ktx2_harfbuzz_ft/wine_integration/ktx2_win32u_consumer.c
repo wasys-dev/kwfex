@@ -5,6 +5,10 @@
  * Compiles cleanly standalone or linked into Wine's `dlls/win32u` with
  * `-std=c11 -Wall -Wextra -Werror`. Zero external dependencies beyond libc.
  */
+#if 0
+#pragma makedep unix
+#endif
+
 #include "ktx2_win32u_consumer.h"
 
 #include <stdio.h>

@@ -379,6 +379,9 @@ jobs:
           if grep -rnE '#include[[:space:]]*"\.\./' out/ktx2_flat_win32u/; then
             echo "FAIL: relative ../ include breaks Wine tools/makedep"; exit 1
           fi
+          grep -q '^#pragma makedep unix$' out/ktx2_flat_win32u/ktx2_win32u_consumer.c || {
+            echo "FAIL: missing #pragma makedep unix for Wine win32u.so"; exit 1
+          }
           clang -std=c11 -O2 -Wall -Wextra -Werror -DKWFEX_COARSE_USE_C2_ENVELOPE \
             -I out/ktx2_flat_win32u \
             -c out/ktx2_flat_win32u/ktx2_win32u_consumer.c \

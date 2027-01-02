@@ -19,7 +19,7 @@ directly to PR `#127`'s collision-free `KWXC` (`0x4b575843`) ABI 10 ops (`9..14,
 | `freetype_set_outline_text_metrics` | `kwfex_ktx2_w32_text_metrics` | `18` | Non-intrusive `op=18` metrics query when enabled |
 
 ## Live Opt-In Build Contract (`#124` / `#129` / `#130` `win32u.so`)
-1. Copy `ktx2_win32u_consumer.{h,c}` + `../ktx2_contract_v1.h` **flat** into `dlls/win32u/` (all three files in the same directory so Wine's `tools/makedep` resolves `#include "ktx2_contract_v1.h"` without `../`) and add `ktx2_win32u_consumer.c` to `dlls/win32u/Makefile.in`.
+1. Copy `ktx2_win32u_consumer.{h,c}` + `../ktx2_contract_v1.h` **flat** into `dlls/win32u/` (all three files in the same directory so Wine's `tools/makedep` resolves `#include "ktx2_contract_v1.h"` without `../`, and `ktx2_win32u_consumer.c` carries `#if 0 / #pragma makedep unix / #endif` so it links into Unix `win32u.so` rather than PE `win32u.dll`) and add `ktx2_win32u_consumer.c` to `dlls/win32u/Makefile.in`.
 2. Apply `win32u-freetype-ktx2-hook.patch` (Wine 11.0 `db11d0fe`) or `ge-proton-freetype-ktx2-hook.patch` (GE-Proton11-20 `1d4d61c6`).
 3. Compile `win32u.so` with `-DKWFEX_KTX2_WIN32U_HOOK -DKWFEX_COARSE_USE_C2_ENVELOPE` (exact 6-register C2 `#118` envelope matching `c2_coarse_call.h`).
 4. Load `ktx2_harfbuzz_ft_mem1_w64.wasm` via `../abi10_ktx2_adapter.mjs` (exact `5` imports, ops `9..14, 16..21`; unified `uint64_t asid_id` `kwfex_mem1_bind_dtlb_v2`, `kwfex_mem1_bind_gen_v2(gen_off, mode, asid_id)`, `kwfex_mem1_dtlb_invalidate_range`, `kwfex_mem1_cache_reset`).
