@@ -180,13 +180,17 @@ function ensureInst(memory) {
           if (!res.hit) {
             wasCold = true;
             const addr = u64(va);
-            const pages = Math.min(BATCH_REFILL_PAGES, Math.ceil(nMax / PAGE_BYTES));
+            const firstPage = addr & ~PAGE_MASK_BIG;
+            const endPage = (addr + BigInt(nMax - 1)) & ~PAGE_MASK_BIG;
+            const pages = Math.min(BATCH_REFILL_PAGES, Number((endPage - firstPage) >> 12n) + 1);
             let tailStopped = false;
             for (let i = 0; i < pages; i++) {
-              const pAddr = addr + BigInt(i * PAGE_BYTES);
-              if (i > 0 && lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbRBase, pAddr & ~PAGE_MASK_BIG, false).hit) continue;
+              const pAddr = i === 0 ? addr : firstPage + BigInt(i * PAGE_BYTES);
+              if (i > 0 && lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbRBase, pAddr, false).hit) continue;
               kernel.kwfex_gva_load_u8_v1(cpu, pAddr);
-              if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) {
+              const rpf = typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+                (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1;
+              if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0 || rpf) {
                 if (i > 0) tailStopped = true;
                 break;
               }
@@ -229,7 +233,8 @@ function ensureInst(memory) {
           let wasCold = false;
           if (!res.hit) {
             wasCold = true;
-            const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, Math.min(nMax, PAGE_BYTES)) >>> 0;
+            const firstLen = Math.min(nMax, PAGE_BYTES - Number(dstVa & PAGE_MASK_BIG));
+            const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, firstLen) >>> 0;
             if (cst !== 0) {
               if (cst === 2) stats.codeFlagBlocked++;
               stats.dtlbSlowFallbacks++;
@@ -238,21 +243,26 @@ function ensureInst(memory) {
             ensureGuestViews(memory.buffer);
             ctx.dv = cachedGuestDv;
             ctx.bufLen = cachedGuestBuf.byteLength;
-            const pages = Math.min(BATCH_REFILL_PAGES, Math.ceil(nMax / PAGE_BYTES));
+            const firstPage = dstVa & ~PAGE_MASK_BIG;
+            const endPage = (dstVa + BigInt(nMax - 1)) & ~PAGE_MASK_BIG;
+            const pages = Math.min(BATCH_REFILL_PAGES, Number((endPage - firstPage) >> 12n) + 1);
             let tailStopped = false;
             for (let i = 1; i < pages; i++) {
-              const pAddr = dstVa + BigInt(i * PAGE_BYTES);
-              const lres = lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbWBase, pAddr & ~PAGE_MASK_BIG, true);
+              const pAddr = firstPage + BigInt(i * PAGE_BYTES);
+              const lres = lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbWBase, pAddr, true);
               if (lres.faultCode === -6) break;
               if (lres.hit) continue;
-              const nst = kernel.kwfex_gva_check_write_v1(cpu, pAddr, Math.min(PAGE_BYTES, nMax - i * PAGE_BYTES)) >>> 0;
-              if (nst !== 0) { tailStopped = true; break; }
+              const qLen = Math.min(PAGE_BYTES, nMax - Number(pAddr - dstVa));
+              const nst = kernel.kwfex_gva_check_write_v1(cpu, pAddr, qLen) >>> 0;
+              const rpf = typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+                (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1;
+              if (nst !== 0 || rpf) { tailStopped = true; break; }
               ensureGuestViews(memory.buffer);
               ctx.dv = cachedGuestDv;
               ctx.bufLen = cachedGuestBuf.byteLength;
             }
             if (tailStopped) {
-              kernel.kwfex_gva_check_write_v1(cpu, dstVa, Math.min(nMax, PAGE_BYTES));
+              kernel.kwfex_gva_check_write_v1(cpu, dstVa, 1);
               ensureGuestViews(memory.buffer);
               ctx.dv = cachedGuestDv;
               ctx.bufLen = cachedGuestBuf.byteLength;

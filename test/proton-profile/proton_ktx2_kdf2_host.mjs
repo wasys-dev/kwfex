@@ -188,6 +188,8 @@ export function createProtonCoarseHost({
     kbt1HostBoundaryMs: 0,
     hostPageSliceCalls: 0,
     dtlbFastSliceHits: 0,
+    dtlbPreRefillHits: 0,
+    dtlbPostRefillHits: 0,
     dtlbSlowFallbacks: 0,
     inlineDtlbBoundCalls: 0,
     dtlbV2BoundCalls: 0,
@@ -235,15 +237,21 @@ export function createProtonCoarseHost({
             ctx.dv = getGuestDv(memory.buffer);
             ctx.bufLen = cachedGuestBuf.byteLength;
             let res = resolveDirectSlice(ctx, va, nMax, false);
+            let wasCold = false;
             if (!res.hit) {
+              wasCold = true;
               const addr = u64(va);
-              const pages = Math.min(BATCH_REFILL_PAGES, Math.ceil(nMax / PAGE_BYTES));
+              const firstPage = addr & ~PAGE_MASK_BIG;
+              const endPage = (addr + BigInt(nMax - 1)) & ~PAGE_MASK_BIG;
+              const pages = Math.min(BATCH_REFILL_PAGES, Number((endPage - firstPage) >> 12n) + 1);
               let tailStopped = false;
               for (let i = 0; i < pages; i++) {
-                const pAddr = addr + BigInt(i * PAGE_BYTES);
-                if (i > 0 && lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbRBase, pAddr & ~PAGE_MASK_BIG, false).hit) continue;
+                const pAddr = i === 0 ? addr : firstPage + BigInt(i * PAGE_BYTES);
+                if (i > 0 && lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbRBase, pAddr, false).hit) continue;
                 kernel.kwfex_gva_load_u8_v1(cpu, pAddr);
-                if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) {
+                const rpf = typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+                  (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1;
+                if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0 || rpf) {
                   if (i > 0) tailStopped = true;
                   break;
                 }
@@ -260,6 +268,8 @@ export function createProtonCoarseHost({
             if (res.hit) {
               getPrivDv().setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
               extraStats.dtlbFastSliceHits++;
+              if (wasCold) extraStats.dtlbPostRefillHits++;
+              else extraStats.dtlbPreRefillHits++;
               return res.len;
             }
           }
@@ -277,8 +287,11 @@ export function createProtonCoarseHost({
             ctx.bufLen = cachedGuestBuf.byteLength;
             let res = resolveDirectSlice(ctx, dstVa, nMax, true);
             if (res.faultCode === -6) { extraStats.codeFlagBlocked++; extraStats.dtlbSlowFallbacks++; return -6; }
+            let wasCold = false;
             if (!res.hit) {
-              const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, Math.min(nMax, PAGE_BYTES)) >>> 0;
+              wasCold = true;
+              const firstLen = Math.min(nMax, PAGE_BYTES - Number(dstVa & PAGE_MASK_BIG));
+              const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, firstLen) >>> 0;
               if (cst !== 0) {
                 if (cst === 2) extraStats.codeFlagBlocked++;
                 extraStats.dtlbSlowFallbacks++;
@@ -286,20 +299,25 @@ export function createProtonCoarseHost({
               }
               ctx.dv = getGuestDv(memory.buffer);
               ctx.bufLen = cachedGuestBuf.byteLength;
-              const pages = Math.min(BATCH_REFILL_PAGES, Math.ceil(nMax / PAGE_BYTES));
+              const firstPage = dstVa & ~PAGE_MASK_BIG;
+              const endPage = (dstVa + BigInt(nMax - 1)) & ~PAGE_MASK_BIG;
+              const pages = Math.min(BATCH_REFILL_PAGES, Number((endPage - firstPage) >> 12n) + 1);
               let tailStopped = false;
               for (let i = 1; i < pages; i++) {
-                const pAddr = dstVa + BigInt(i * PAGE_BYTES);
-                const lres = lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbWBase, pAddr & ~PAGE_MASK_BIG, true);
+                const pAddr = firstPage + BigInt(i * PAGE_BYTES);
+                const lres = lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbWBase, pAddr, true);
                 if (lres.faultCode === -6) break;
                 if (lres.hit) continue;
-                const nst = kernel.kwfex_gva_check_write_v1(cpu, pAddr, Math.min(PAGE_BYTES, nMax - i * PAGE_BYTES)) >>> 0;
-                if (nst !== 0) { tailStopped = true; break; }
+                const qLen = Math.min(PAGE_BYTES, nMax - Number(pAddr - dstVa));
+                const nst = kernel.kwfex_gva_check_write_v1(cpu, pAddr, qLen) >>> 0;
+                const rpf = typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+                  (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1;
+                if (nst !== 0 || rpf) { tailStopped = true; break; }
                 ctx.dv = getGuestDv(memory.buffer);
                 ctx.bufLen = cachedGuestBuf.byteLength;
               }
               if (tailStopped) {
-                kernel.kwfex_gva_check_write_v1(cpu, dstVa, Math.min(nMax, PAGE_BYTES));
+                kernel.kwfex_gva_check_write_v1(cpu, dstVa, 1);
                 ctx.dv = getGuestDv(memory.buffer);
                 ctx.bufLen = cachedGuestBuf.byteLength;
               }
@@ -309,6 +327,8 @@ export function createProtonCoarseHost({
             if (res.hit) {
               getPrivDv().setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
               extraStats.dtlbFastSliceHits++;
+              if (wasCold) extraStats.dtlbPostRefillHits++;
+              else extraStats.dtlbPreRefillHits++;
               return res.len;
             }
           }
