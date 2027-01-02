@@ -532,6 +532,77 @@ if [[ -n "${WINE_FULL_DIR:-}" ]]; then
     "$OUT/mem1/wine-kpf1-mem1-simd.wasm" \
     "$OUT/wine_dibdrv/wine-dibdrv-core-provenance.json" \
     "$OUT/dibdrv-mem1-e2e.json"
+
+  # 6b. Stage G.15 structural loop audit of verbatim Wine 11.0 bitblt.c, dib.c, graphics.c & unextracted primitives.c (ZERO LGPL source emitted!)
+  W64_AUDIT_FLAGS=(
+    --target=wasm64-unknown-unknown -std=gnu11 -O1 -fno-discard-value-names
+    -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64
+    -I"$OUT/wine_dibdrv/full_tu" -I"$OUT/wine_dibdrv/full_tu/syscompat"
+    -isystem "$OUT/wine_dibdrv/w64_inc"
+    -I"$WINE_FULL_DIR/dlls/win32u" -I"$WINE_FULL_DIR/dlls/win32u/dibdrv"
+    -I"$WINE_FULL_DIR/include" -I"$WINE_FULL_DIR/include/wine"
+  )
+  mkdir -p "$OUT/tu_audit"
+  for rel in "dlls/win32u/dibdrv/bitblt.c" "dlls/win32u/dib.c" "dlls/win32u/dibdrv/graphics.c" "dlls/win32u/dibdrv/primitives.c"; do
+    base="$(basename "$rel" .c)"
+    if clang-22 "${W64_AUDIT_FLAGS[@]}" -S -emit-llvm "$WINE_FULL_DIR/$rel" -o "$OUT/tu_audit/${base}.ll" 2>"$OUT/tu_audit/${base}.err"; then
+      python3 - "$base" "$OUT/tu_audit/${base}.ll" "${SCRIPT_DIR}/extract_wine_primitives_guestva.py" <<'PY'
+import pathlib, re, sys
+tu, ll_path, ext_path = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+ext_text = ext_path.read_text()
+ext_fns = set(re.findall(r'"([a-zA-Z_][a-zA-Z0-9_]*)"', ext_text.split("FUNCTIONS = (")[1].split(")")[0])) if tu == "primitives" else set()
+cur_fn, blocks, loads, stores, calls, phis = None, set(), 0, 0, 0, 0
+rows = []
+cur_bb = ""
+back_edges = 0
+seen_bbs = set()
+def flush():
+    if cur_fn and back_edges > 0:
+        rows.append((back_edges, stores, loads, calls, cur_fn))
+for line in ll_path.read_text().splitlines():
+    m = re.match(r'^define\s+.*@([A-Za-z0-9_.$]+)\(', line)
+    if m:
+        flush()
+        cur_fn, blocks, loads, stores, calls, phis, back_edges, seen_bbs, cur_bb = m.group(1), set(), 0, 0, 0, 0, 0, set(), "entry"
+        seen_bbs.add("entry")
+        continue
+    if line.startswith("}"):
+        flush()
+        cur_fn = None
+        continue
+    if not cur_fn:
+        continue
+    mb = re.match(r'^([A-Za-z0-9_.$]+):', line)
+    if mb:
+        cur_bb = mb.group(1)
+        seen_bbs.add(cur_bb)
+        continue
+    if " = load " in line or line.strip().startswith("load "):
+        loads += 1
+    if line.strip().startswith("store "):
+        stores += 1
+    if " call " in line and "@llvm.dbg." not in line and "@llvm.lifetime." not in line:
+        calls += 1
+    if line.strip().startswith("br "):
+        for lbl in re.findall(r'label %([A-Za-z0-9_.$]+)', line):
+            if lbl in seen_bbs:
+                back_edges += 1
+flush()
+rows.sort(key=lambda x: (-x[0], -(x[1] + x[2]), x[4]))
+total_fns = len(rows)
+if tu == "primitives":
+    rows = [r for r in rows if r[4] not in ext_fns and not r[4].startswith("kwfex_")]
+    print(f"TU_AUDIT tu={tu}.c loop_fns={total_fns} unextracted_loop_fns={len(rows)}")
+else:
+    print(f"TU_AUDIT tu={tu}.c loop_fns={total_fns}")
+for be, st, ld, cl, fn in rows[:25]:
+    print(f"TU_AUDIT_FN tu={tu}.c fn={fn} back_edges={be} stores={st} loads={ld} calls={cl}")
+PY
+    else
+      echo "TU_AUDIT_ERR tu=${base}.c"
+      head -n 5 "$OUT/tu_audit/${base}.err" || true
+    fi
+  done
 fi
 
 (cd "$OUT" && find . -maxdepth 2 -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
