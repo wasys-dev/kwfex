@@ -139,8 +139,8 @@ jobs:
     timeout-minutes: 58
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53276477624'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-e5fa0ed58d4d1c10a2663dc29c60c779e504a072
+      COARSE_RUN_ID: '53279021683'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-e34469c413577b80babf7a9663e526d8b12e1e36
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
