@@ -180,9 +180,12 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" \
   "${SCRIPT_DIR}/dibdrv_kdf2_live_probe.c" -o "$OUT/native/dibdrv_kdf2_live_probe"
 "$OUT/native/dibdrv_kdf2_live_probe" --dump-req "$OUT/native/live_probe.req"
 
-# Inspect stretch_row call path in bitblt.c for Stage D2
-echo "=== BITBLT STRETCH PATH ==="
-grep -n "stretch_row\|shrink_row\|dibdrv_StretchBlt\|dibdrv_PutImage\|ERROR_BAD_FORMAT\|ERROR_INVALID_PARAMETER\|stretch_blt_mode\|stretch_dib\|return FALSE" "$WINE_DIR/dlls/win32u/dibdrv/bitblt.c" | head -n 55 || true
+# Inspect exact ERROR_TRANSFORM_NOT_SUPPORTED line in bitblt.c + BS_PATTERN in objects.c
+echo "=== BITBLT TRANSFORM CHECK ==="
+grep -rn -C 5 "ERROR_TRANSFORM_NOT_SUPPORTED" "$WINE_DIR/dlls/win32u/dibdrv/" "$WINE_DIR/dlls/win32u/dib.c" || true
+grep -n -C 5 "stretch_row" "$WINE_DIR/dlls/win32u/dibdrv/bitblt.c" || true
+echo "=== OBJECTS BS_PATTERN ==="
+grep -n -C 4 "case BS_PATTERN\|select_pattern_brush\|create_brush_dib" "$WINE_DIR/dlls/win32u/dibdrv/objects.c" | head -n 30 || true
 
 # 9. Verify 18-scenario bit-exact SHA-256 parity + fault-safety + import audit + DTLB zero-JS!
 node "${SCRIPT_DIR}/test_dibdrv_component_mem1.mjs" \
