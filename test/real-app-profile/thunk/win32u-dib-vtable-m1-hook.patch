@@ -603,7 +603,7 @@ diff --git a/dlls/win32u/dibdrv/dc.c b/dlls/win32u/dibdrv/dc.c
 diff --git a/dlls/win32u/bitblt.c b/dlls/win32u/bitblt.c
 --- a/dlls/win32u/bitblt.c
 +++ b/dlls/win32u/bitblt.c
-@@ -862,6 +862,52 @@
+@@ -862,6 +862,56 @@
      if(widthDest < 0 || heightDest < 0 || widthSrc < 0 || heightSrc < 0) {
          TRACE("Cannot mirror\n");
          return FALSE;
@@ -629,6 +629,10 @@ diff --git a/dlls/win32u/bitblt.c b/dlls/win32u/bitblt.c
 +                    !dc_s->hClipRgn && !dc_s->hMetaRgn && !dc_s->region &&
 +                    dc_dst->attr->map_mode == MM_TEXT && dc_s->attr->map_mode == MM_TEXT &&
 +                    dc_dst->attr->layout == 0 && dc_s->attr->layout == 0 &&
++                    dc_dst->attr->wnd_org.x == 0 && dc_dst->attr->wnd_org.y == 0 &&
++                    dc_dst->attr->vport_org.x == 0 && dc_dst->attr->vport_org.y == 0 &&
++                    dc_s->attr->wnd_org.x == 0 && dc_s->attr->wnd_org.y == 0 &&
++                    dc_s->attr->vport_org.x == 0 && dc_s->attr->vport_org.y == 0 &&
 +                    NtGdiExtGetObjectW( NtGdiGetDCObject( hdcDest, NTGDI_OBJ_SURF ), sizeof(dd), &dd ) == sizeof(DIBSECTION) &&
 +                    NtGdiExtGetObjectW( NtGdiGetDCObject( hdcSrc, NTGDI_OBJ_SURF ), sizeof(sd), &sd ) == sizeof(DIBSECTION) &&
 +                    dd.dsBm.bmBits && sd.dsBm.bmBits &&

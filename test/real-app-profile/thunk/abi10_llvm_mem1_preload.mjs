@@ -352,6 +352,7 @@ function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
   }
   const tw1 = performance.now();
   stats.wasmMs += tw1 - tw0;
+  ensurePrivViews(inst.exports.memory);
   let finalStatus = ret === 0 ? 0 : (cachedPrivDv.getInt32(STATUS_OFF, true) | 0);
   if (finalStatus === 0x7fffffff) {
     // Module returned non-zero without writing status_out -> map safely to pre-accept fallback.

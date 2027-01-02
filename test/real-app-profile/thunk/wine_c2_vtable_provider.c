@@ -531,8 +531,12 @@ int kwfex_wine_autobatch_transparent_blt_v1(
         dst_stride <= 0 || (uint32_t)dst_stride < (uint32_t)dst_w * 4u ||
         src_w <= 0 || src_h <= 0 || src_stride <= 0 ||
         (uint32_t)src_stride < (uint32_t)src_w * 4u ||
-        dst_x < 0 || dst_y < 0 || dst_x + w > dst_w || dst_y + h > dst_h ||
-        src_x < 0 || src_y < 0 || src_x + w > src_w || src_y + h > src_h) {
+        dst_x < 0 || dst_y < 0 ||
+        (uint32_t)dst_x > (uint32_t)dst_w || (uint32_t)w > (uint32_t)dst_w - (uint32_t)dst_x ||
+        (uint32_t)dst_y > (uint32_t)dst_h || (uint32_t)h > (uint32_t)dst_h - (uint32_t)dst_y ||
+        src_x < 0 || src_y < 0 ||
+        (uint32_t)src_x > (uint32_t)src_w || (uint32_t)w > (uint32_t)src_w - (uint32_t)src_x ||
+        (uint32_t)src_y > (uint32_t)src_h || (uint32_t)h > (uint32_t)src_h - (uint32_t)src_y) {
         kwfex_wine_autobatch_flush_v1();
         __atomic_add_fetch(&g_ab_ineligible_fb, 1u, __ATOMIC_RELAXED);
         return 1;
