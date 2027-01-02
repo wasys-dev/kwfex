@@ -7,6 +7,8 @@ directly to PR `#127`'s collision-free `KWXC` (`0x4b575843`) ABI 10 ops (`9..14,
 - `ktx2_win32u_consumer.h`: public MIT C API + TLS counter struct (`kwfex_ktx2_w32_counters_t`).
 - `ktx2_win32u_consumer.c`: standalone C11 implementation (zero deps beyond libc + `ktx2_contract_v1.h`), with an 8-slot TLS resident face cache and zero-cost bypass when `KWFEX_KTX2_WIN32U != "1"`.
 - `win32u-freetype-ktx2-hook.patch`: minimal zero-fuzz patch against Wine 11.0 `db11d0fe6a169c457e23d007e20404643d067aa8` `dlls/win32u/freetype.c` (guarded by `#ifdef KWFEX_KTX2_WIN32U_HOOK`, verified in CI with `git apply --check`).
+- `ge-proton-freetype-ktx2-hook.patch`: matching zero-fuzz patch against GE-Proton11-20 `ValveSoftware/wine@1d4d61c60193012ae453001e4fe90708e13cbd49` `dlls/win32u/freetype.c` (verified in CI with `git apply --check`).
+- Note: Wine implements `GetCharABCWidthsW` in `font.c` on top of `freetype_get_glyph_outline(..., GGO_METRICS, ..., abc, ...)`, so `op=19` already covers it; `op=21` additionally hooks `freetype_get_char_width_info` (min LSB/RSB across `0x20..0x7e`).
 
 ## Wine 11.0 `dlls/win32u/freetype.c` Hook Points
 | Wine function | KTX2 helper | `KWXC` op | Notes |

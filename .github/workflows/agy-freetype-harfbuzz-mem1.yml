@@ -160,17 +160,35 @@ jobs:
             -o out/ktx2_win32u_consumer_selftest
           ./out/ktx2_win32u_consumer_selftest
 
-          # CI-only zero-fuzz patch check against pinned Wine 11.0 db11d0fe (never committed!)
-          mkdir -p out/wine_ft_check/dlls/win32u
+          clang -std=c11 -O2 -Wall -Wextra -Werror -DKWFEX_KTX2_W32_CALL_OVERRIDE \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.c \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer_selftest.c \
+            -o out/ktx2_win32u_consumer_live_shim_test
+          ./out/ktx2_win32u_consumer_live_shim_test
+
+          # CI-only zero-fuzz patch checks against pinned Wine 11.0 db11d0fe & GE-Proton11-20 1d4d61c6 (never committed!)
+          mkdir -p out/wine_ft_check/dlls/win32u out/ge_ft_check/dlls/win32u
           curl -fsSL --retry 3 \
             "https://raw.githubusercontent.com/wine-mirror/wine/db11d0fe6a169c457e23d007e20404643d067aa8/dlls/win32u/freetype.c" \
             -o out/wine_ft_check/dlls/win32u/freetype.c
           git -C out/wine_ft_check init -q
           git -C out/wine_ft_check apply --verbose --check \
             "$GITHUB_WORKSPACE/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/win32u-freetype-ktx2-hook.patch" || {
-              echo "=== WINE FREETYPE CONTEXT ==="; sed -n '3112,3124p' out/wine_ft_check/dlls/win32u/freetype.c | cat -A; exit 1;
+              echo "=== WINE FREETYPE CONTEXT ==="; sed -n '3575,3590p' out/wine_ft_check/dlls/win32u/freetype.c | cat -A; exit 1;
             }
           echo "KTX2_WINE_FREETYPE_PATCH_STRICT_OK commit=db11d0fe"
+
+          curl -fsSL --retry 3 \
+            "https://raw.githubusercontent.com/ValveSoftware/wine/1d4d61c60193012ae453001e4fe90708e13cbd49/dlls/win32u/freetype.c" \
+            -o out/ge_ft_check/dlls/win32u/freetype.c
+          git -C out/ge_ft_check init -q
+          git -C out/ge_ft_check apply --verbose --check \
+            "$GITHUB_WORKSPACE/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ge-proton-freetype-ktx2-hook.patch" || {
+              echo "=== GE-PROTON FREETYPE CONTEXT ==="; sed -n '3612,3628p' out/ge_ft_check/dlls/win32u/freetype.c | cat -A; exit 1;
+            }
+          echo "KTX2_GE_PROTON_FREETYPE_PATCH_STRICT_OK commit=1d4d61c6"
 
           node --check thunk/coarse-pipelines/common/patch_mem1.mjs
           node thunk/coarse-pipelines/common/patch_mem1.mjs \

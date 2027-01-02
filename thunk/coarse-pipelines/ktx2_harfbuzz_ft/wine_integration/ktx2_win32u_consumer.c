@@ -32,8 +32,15 @@ typedef struct ktx2_w32_face_cache_t {
 
 static __thread ktx2_w32_face_cache_t g_tls_faces[KTX2_W32_MAX_FACES];
 
+#ifdef KWFEX_KTX2_W32_CALL_OVERRIDE
+extern int32_t kwfex_ktx2_w32_mock_call(uint32_t op, uint64_t req_va, uint64_t aux_va, uint32_t aux_len);
+#endif
+
 static inline int32_t ktx2_w32_cpuid_call(
     uint32_t op, uint64_t req_va, uint64_t aux_va, uint32_t aux_len) {
+#ifdef KWFEX_KTX2_W32_CALL_OVERRIDE
+  return kwfex_ktx2_w32_mock_call(op, req_va, aux_va, aux_len);
+#else
   struct kwfex_ktx2_w32_env_v1 env;
   env.op = op;
   env.flags = 0u;
@@ -56,6 +63,7 @@ static inline int32_t ktx2_w32_cpuid_call(
 #else
   (void)env;
   return -KWFEX_CF_ST_BAD_ARG;
+#endif
 #endif
 }
 
