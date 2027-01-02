@@ -4110,7 +4110,7 @@ if (dtlbIl2Info) {
   const Y_HOT    = 0x00007fffd4000000n; // slot 0
   const Z_HOT    = 0x00007fffd8000000n; // slot 0 (64 MiB alias of Y_HOT)
   const M_UNMAP  = 0x00007fffb0000000n;
-  const C_EXEC   = 0x00007fffc0001000n; // slot 1 (keeps CODE_FLAG resident while Y_HOT/Z_HOT alias slot 0)
+  const C_EXEC   = 0x00007fffc0064000n; // slot 100 (outside 32p probe tail of slot-0 Y_HOT/Z_HOT)
 
   const rBases = [8192n, 8192n + 2n * DTLB_BYTES];
   const wBases = [8192n + DTLB_BYTES, 8192n + 3n * DTLB_BYTES];
