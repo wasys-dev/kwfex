@@ -45,8 +45,8 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53293247972'
-          name: real-app-profile-report-8a179d43f94af96b0f486e3b414dd326099f44de
+          run-id: '53295471642'
+          name: real-app-profile-report-22396bdc524e4762e871c8c21898f0c19636517c
           path: inputs/pr124
 
       - uses: actions/download-artifact@v4
@@ -94,8 +94,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53296102818'
-          name: kwfex-inline-dtlb-mem1-488b327cafc131eb47f70037527461e4a855d8b2
+          run-id: '53297510154'
+          name: kwfex-inline-dtlb-mem1-735e39105d3af13c0dbd9032990a177269cf6354
           path: inputs/pr126
 
       - uses: actions/download-artifact@v4
@@ -108,8 +108,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53296493561'
-          name: kwfex-dibdrv-component-mem1-38de18e1d6aaaa4976223be0ec488c0f9483386b
+          run-id: '53297471242'
+          name: kwfex-dibdrv-component-mem1-b7da29a60dce4c5b78af29533dbdebe541936e09
           path: inputs/pr128
 
       - name: Audit sanitized CI snapshots (#122, #123, #124, #126, #128) & render unified live+component dashboard
