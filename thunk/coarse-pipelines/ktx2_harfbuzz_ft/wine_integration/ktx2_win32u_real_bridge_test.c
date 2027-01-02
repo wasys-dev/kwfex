@@ -173,10 +173,13 @@ int main(void) {
     WINE_GGO_GRAY16_BITMAP,
     WINE_GGO_GRAY16_BITMAP | GGO_GLYPH_INDEX
   };
+  /* Wine font.c always translates char->glyph index and strips GGO_GLYPH_INDEX
+   * before calling freetype_get_glyph_outline, so the hook must always pass
+   * KTX2_GGO_GLYPH_INDEX to avoid double-translating gid as Unicode. */
   const uint32_t exp_kfmts[4] = {
-    KTX2_GGO_METRICS,
-    KTX2_GGO_GRAY8_BITMAP,
-    KTX2_GGO_WINE_AA16,
+    KTX2_GGO_METRICS | KTX2_GGO_GLYPH_INDEX,
+    KTX2_GGO_GRAY8_BITMAP | KTX2_GGO_GLYPH_INDEX,
+    KTX2_GGO_WINE_AA16 | KTX2_GGO_GLYPH_INDEX,
     KTX2_GGO_WINE_AA16 | KTX2_GGO_GLYPH_INDEX
   };
   const UINT exp_bytes[4] = { 0u, 208u, 208u, 208u };

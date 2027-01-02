@@ -191,8 +191,8 @@ jobs:
             thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer_selftest.c \
             -o out/ktx2_win32u_consumer_selftest
           ./out/ktx2_win32u_consumer_selftest 2>out/ktx2_bypass_stats.err
-          if grep -q 'KTX2_W32_STATS' out/ktx2_bypass_stats.err; then
-            echo "FAIL: unexpected KTX2_W32_STATS when KWFEX_KTX2_LOG_STATS unset"; exit 1
+          if grep -qE 'KTX2_W32_(STATS|FIRST_HIT)' out/ktx2_bypass_stats.err; then
+            echo "FAIL: unexpected KTX2_W32_STATS/FIRST_HIT when KWFEX_KTX2_LOG_STATS unset"; exit 1
           fi
 
           clang -std=c11 -O2 -Wall -Wextra -Werror -DKWFEX_KTX2_W32_CALL_OVERRIDE \
@@ -203,8 +203,14 @@ jobs:
             -o out/ktx2_win32u_consumer_live_shim_test
           ./out/ktx2_win32u_consumer_live_shim_test 2>out/ktx2_live_stats.err
           cat out/ktx2_live_stats.err
+          grep -qE '^KTX2_W32_FIRST_HIT pid=[0-9]+ op=[0-9]+$' out/ktx2_live_stats.err || {
+            echo "FAIL: missing KTX2_W32_FIRST_HIT unbuffered marker"; exit 1
+          }
           grep -qE '^KTX2_W32_STATS pid=[0-9]+ calls=[1-9][0-9]* face_loads=[1-9][0-9]* .*fallbacks=0$' out/ktx2_live_stats.err || {
-            echo "FAIL: missing valid KTX2_W32_STATS atexit dump"; exit 1
+            echo "FAIL: missing valid KTX2_W32_STATS atexit/destructor dump"; exit 1
+          }
+          test "$(grep -c '^KTX2_W32_STATS ' out/ktx2_live_stats.err)" -eq 1 || {
+            echo "FAIL: expected exactly 1 KTX2_W32_STATS line (atexit+destructor dedup)"; exit 1
           }
           echo "KTX2_W32_LOG_STATS_ATEXIT_OK"
 

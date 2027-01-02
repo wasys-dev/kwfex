@@ -69,7 +69,7 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +        if (kh && kfmt != 0xffffffffu)
 +        {
 +            ktx2_glyph_outline_req_t kreq;
-+            if (format & GGO_GLYPH_INDEX) kfmt |= KTX2_GGO_GLYPH_INDEX;
++            kfmt |= KTX2_GGO_GLYPH_INDEX; /* font.c always converts to glyph index & strips flag */
 +            if (kwfex_ktx2_w32_glyph_outline( kh, (uint32_t)font->ppem, glyph, kfmt,
 +                                              buf, buflen, &kreq ) == 0)
 +            {

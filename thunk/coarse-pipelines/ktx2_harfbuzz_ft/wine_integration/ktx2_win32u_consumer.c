@@ -30,7 +30,26 @@ struct __attribute__((packed)) kwfex_ktx2_w32_env_v1 {
 _Static_assert(sizeof(struct kwfex_ktx2_w32_env_v1) == 32u, "env == 32");
 
 static int g_ktx2_w32_env_state = -1; /* -1=uninit, 0=off, 1=on */
+static int g_ktx2_w32_log_stats_state = -1; /* -1=uninit, 0=off, 1=on */
+static long g_ktx2_w32_proc_pid = 0;
+static kwfex_ktx2_w32_counters_t g_proc_cnt;
 static __thread kwfex_ktx2_w32_counters_t g_tls_cnt;
+
+static inline long ktx2_w32_cur_pid(void);
+static inline void ktx2_w32_maybe_log_first_hit(uint32_t op);
+static inline void ktx2_w32_sync_proc_pid(void) {
+  const long pid = ktx2_w32_cur_pid();
+  if (__builtin_expect(__atomic_load_n(&g_ktx2_w32_proc_pid, __ATOMIC_RELAXED) == pid, 1)) return;
+  __atomic_store_n(&g_ktx2_w32_proc_pid, pid, __ATOMIC_RELAXED);
+  memset(&g_proc_cnt, 0, sizeof(g_proc_cnt));
+}
+
+#define KTX2_CNT_ADD(field, delta) do { \
+  ktx2_w32_sync_proc_pid(); \
+  g_tls_cnt.field += (uint64_t)(delta); \
+  __atomic_fetch_add(&g_proc_cnt.field, (uint64_t)(delta), __ATOMIC_RELAXED); \
+} while (0)
+#define KTX2_CNT_INC(field) KTX2_CNT_ADD(field, 1u)
 
 typedef struct ktx2_w32_face_cache_t {
   const void *font_mem;
@@ -82,7 +101,7 @@ static inline void ktx2_w32_check_fork(void) {
   if (g_tls_faces_pid != 0) {
     memset(g_tls_faces, 0, sizeof(g_tls_faces));
     g_tls_faces_clock = 0u;
-    g_tls_cnt.fork_invalidations++;
+    KTX2_CNT_INC(fork_invalidations);
   }
   g_tls_faces_pid = pid;
 }
@@ -98,6 +117,7 @@ extern uint64_t kwfex_ktx2_w32_mock_c2_dispatch(
 
 static inline int32_t ktx2_w32_cpuid_call(
     uint32_t op, uint64_t req_va, uint64_t aux_va, uint32_t aux_len) {
+  ktx2_w32_maybe_log_first_hit(op);
 #ifdef KWFEX_KTX2_W32_CALL_OVERRIDE
   return kwfex_ktx2_w32_mock_call(op, req_va, aux_va, aux_len);
 #else
@@ -195,39 +215,92 @@ static inline int32_t ktx2_w32_cpuid_call(
 
 static int g_ktx2_w32_log_stats_reg = 0;
 static long g_ktx2_w32_log_stats_pid = 0;
+static long g_ktx2_w32_dumped_pid = 0;
+static long g_ktx2_w32_first_hit_pid = 0;
 
-void kwfex_ktx2_w32_dump_stats(void) {
-  fprintf(stderr,
-          "KTX2_W32_STATS pid=%ld calls=%llu face_loads=%llu face_hits=%llu "
-          "face_evictions=%llu fork_inv=%llu measure=%llu metrics=%llu "
-          "ggo=%llu ggo_batch=%llu ggo_glyphs=%llu abc=%llu fallbacks=%llu\n",
-          ktx2_w32_cur_pid(),
-          (unsigned long long)g_tls_cnt.calls,
-          (unsigned long long)g_tls_cnt.face_loads,
-          (unsigned long long)g_tls_cnt.face_hits,
-          (unsigned long long)g_tls_cnt.face_evictions,
-          (unsigned long long)g_tls_cnt.fork_invalidations,
-          (unsigned long long)g_tls_cnt.measure_calls,
-          (unsigned long long)g_tls_cnt.metrics_calls,
-          (unsigned long long)g_tls_cnt.ggo_calls,
-          (unsigned long long)g_tls_cnt.ggo_batch_calls,
-          (unsigned long long)g_tls_cnt.ggo_batch_glyphs,
-          (unsigned long long)g_tls_cnt.abc_calls,
-          (unsigned long long)g_tls_cnt.fallbacks);
+static inline void ktx2_w32_write_stderr(const char *buf, size_t len) {
+#if defined(__unix__) || defined(__APPLE__)
+  size_t off = 0u;
+  while (off < len) {
+    ssize_t w = write(STDERR_FILENO, buf + off, len - off);
+    if (w <= 0) break;
+    off += (size_t)w;
+  }
+#else
+  fwrite(buf, 1u, len, stderr);
   fflush(stderr);
+#endif
 }
 
-static void ktx2_w32_atexit_dump_stats(void) {
-  if (g_ktx2_w32_log_stats_pid != ktx2_w32_cur_pid()) return;
+static inline int ktx2_w32_log_stats_enabled(void) {
+  int st = __atomic_load_n(&g_ktx2_w32_log_stats_state, __ATOMIC_RELAXED);
+  if (__builtin_expect(st >= 0, 1)) return st;
+  const char *ls = getenv("KWFEX_KTX2_LOG_STATS");
+  st = (ls && ls[0] == '1') ? 1 : 0;
+  __atomic_store_n(&g_ktx2_w32_log_stats_state, st, __ATOMIC_RELAXED);
+  return st;
+}
+
+static inline void ktx2_w32_maybe_log_first_hit(uint32_t op) {
+  if (__builtin_expect(!ktx2_w32_log_stats_enabled(), 1)) return;
+  const long pid = ktx2_w32_cur_pid();
+  if (__builtin_expect(__atomic_load_n(&g_ktx2_w32_first_hit_pid, __ATOMIC_RELAXED) == pid, 1)) return;
+  long prev = __atomic_exchange_n(&g_ktx2_w32_first_hit_pid, pid, __ATOMIC_RELAXED);
+  if (prev == pid) return;
+  char buf[96];
+  int n = snprintf(buf, sizeof(buf), "KTX2_W32_FIRST_HIT pid=%ld op=%u\n", pid, (unsigned)op);
+  if (n > 0) {
+    size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1u;
+    ktx2_w32_write_stderr(buf, len);
+  }
+}
+
+void kwfex_ktx2_w32_dump_stats(void) {
+  ktx2_w32_sync_proc_pid();
+  char buf[320];
+  int n = snprintf(
+      buf, sizeof(buf),
+      "KTX2_W32_STATS pid=%ld calls=%llu face_loads=%llu face_hits=%llu "
+      "face_evictions=%llu fork_inv=%llu measure=%llu metrics=%llu "
+      "ggo=%llu ggo_batch=%llu ggo_glyphs=%llu abc=%llu fallbacks=%llu\n",
+      ktx2_w32_cur_pid(),
+      (unsigned long long)__atomic_load_n(&g_proc_cnt.calls, __ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&g_proc_cnt.face_loads, __ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&g_proc_cnt.face_hits, __ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&g_proc_cnt.face_evictions, __ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&g_proc_cnt.fork_invalidations, __ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&g_proc_cnt.measure_calls, __ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&g_proc_cnt.metrics_calls, __ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&g_proc_cnt.ggo_calls, __ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&g_proc_cnt.ggo_batch_calls, __ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&g_proc_cnt.ggo_batch_glyphs, __ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&g_proc_cnt.abc_calls, __ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&g_proc_cnt.fallbacks, __ATOMIC_RELAXED));
+  if (n > 0) {
+    size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1u;
+    ktx2_w32_write_stderr(buf, len);
+  }
+}
+
+static void ktx2_w32_exit_dump_stats(void) {
+  const long pid = ktx2_w32_cur_pid();
+  if (__atomic_load_n(&g_ktx2_w32_log_stats_pid, __ATOMIC_RELAXED) != pid) return;
+  if (__atomic_exchange_n(&g_ktx2_w32_dumped_pid, pid, __ATOMIC_RELAXED) == pid) return;
   kwfex_ktx2_w32_dump_stats();
 }
 
+#if defined(__GNUC__)
+__attribute__((destructor))
+static void ktx2_w32_dtor_dump_stats(void) {
+  ktx2_w32_exit_dump_stats();
+}
+#endif
+
 static inline void ktx2_w32_maybe_register_log_stats(void) {
-  const char *ls = getenv("KWFEX_KTX2_LOG_STATS");
-  if (ls && ls[0] == '1' && !g_ktx2_w32_log_stats_reg) {
-    g_ktx2_w32_log_stats_pid = ktx2_w32_cur_pid();
+  if (ktx2_w32_log_stats_enabled() && !g_ktx2_w32_log_stats_reg) {
+    __atomic_store_n(&g_ktx2_w32_log_stats_pid, ktx2_w32_cur_pid(), __ATOMIC_RELAXED);
     g_ktx2_w32_log_stats_reg = 1;
-    atexit(ktx2_w32_atexit_dump_stats);
+    atexit(ktx2_w32_exit_dump_stats);
   }
 }
 
@@ -247,6 +320,7 @@ int kwfex_ktx2_w32_enabled(void) {
 
 void kwfex_ktx2_w32_reset_env_cache(void) {
   g_ktx2_w32_env_state = -1;
+  __atomic_store_n(&g_ktx2_w32_log_stats_state, -1, __ATOMIC_RELAXED);
 }
 
 void kwfex_ktx2_w32_get_counters(kwfex_ktx2_w32_counters_t *out) {
@@ -255,6 +329,7 @@ void kwfex_ktx2_w32_get_counters(kwfex_ktx2_w32_counters_t *out) {
 
 void kwfex_ktx2_w32_reset_counters(void) {
   memset(&g_tls_cnt, 0, sizeof(g_tls_cnt));
+  memset(&g_proc_cnt, 0, sizeof(g_proc_cnt));
 }
 
 uint64_t kwfex_ktx2_w32_get_cached_face(const void *font_mem, uint32_t font_size) {
@@ -267,7 +342,7 @@ uint64_t kwfex_ktx2_w32_get_cached_face(const void *font_mem, uint32_t font_size
         g_tls_faces[i].font_size == font_size &&
         g_tls_faces[i].fingerprint == fp) {
       g_tls_faces[i].last_use = ++g_tls_faces_clock;
-      g_tls_cnt.face_hits++;
+      KTX2_CNT_INC(face_hits);
       return g_tls_faces[i].handle;
     }
   }
@@ -280,7 +355,7 @@ void kwfex_ktx2_w32_evict_font_mem(const void *font_mem) {
   for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
     if (g_tls_faces[i].handle != 0u && g_tls_faces[i].font_mem == font_mem) {
       ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[i].handle, 0u);
-      g_tls_cnt.face_evictions++;
+      KTX2_CNT_INC(face_evictions);
       memset(&g_tls_faces[i], 0, sizeof(g_tls_faces[i]));
     }
   }
@@ -298,23 +373,23 @@ int32_t kwfex_ktx2_w32_acquire_face(
       if (g_tls_faces[i].font_size == font_size &&
           g_tls_faces[i].fingerprint == fp) {
         g_tls_faces[i].last_use = ++g_tls_faces_clock;
-        g_tls_cnt.face_hits++;
+        KTX2_CNT_INC(face_hits);
         *out_handle = g_tls_faces[i].handle;
         return KWFEX_CF_ST_OK;
       }
       /* Same VA reused with different font size/content -> evict stale handle first! */
       ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[i].handle, 0u);
-      g_tls_cnt.face_evictions++;
+      KTX2_CNT_INC(face_evictions);
       memset(&g_tls_faces[i], 0, sizeof(g_tls_faces[i]));
     }
   }
   uint64_t h = 0u;
-  g_tls_cnt.calls++;
-  g_tls_cnt.face_loads++;
+  KTX2_CNT_INC(calls);
+  KTX2_CNT_INC(face_loads);
   const int32_t rc = ktx2_w32_cpuid_call(
       KTX2_W32_OP_LOAD_FONT, (uint64_t)(uintptr_t)font_mem, (uint64_t)(uintptr_t)&h, font_size);
   if (rc != 0 || h == 0u) {
-    g_tls_cnt.fallbacks++;
+    KTX2_CNT_INC(fallbacks);
     return rc != 0 ? rc : -KWFEX_CF_ST_PROT;
   }
   uint32_t slot = KTX2_W32_MAX_FACES;
@@ -328,7 +403,7 @@ int32_t kwfex_ktx2_w32_acquire_face(
       if (g_tls_faces[i].last_use < g_tls_faces[slot].last_use) slot = i;
     }
     ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[slot].handle, 0u);
-    g_tls_cnt.face_evictions++;
+    KTX2_CNT_INC(face_evictions);
   }
   g_tls_faces[slot].font_mem = font_mem;
   g_tls_faces[slot].font_size = font_size;
@@ -373,11 +448,11 @@ int32_t kwfex_ktx2_w32_measure_utf16(
   req.flags = flags;
   req.direction = direction;
 
-  g_tls_cnt.calls++;
-  g_tls_cnt.measure_calls++;
+  KTX2_CNT_INC(calls);
+  KTX2_CNT_INC(measure_calls);
   const int32_t rc = ktx2_w32_cpuid_call(
       KTX2_W32_OP_MEASURE_UTF16, (uint64_t)(uintptr_t)&req, 0u, 0u);
-  if (rc != 0) { g_tls_cnt.fallbacks++; return rc; }
+  if (rc != 0) { KTX2_CNT_INC(fallbacks); return rc; }
   if (out_adv_26_6)   *out_adv_26_6   = req.out_advance_26_6;
   if (out_width_px)   *out_width_px   = req.out_width_px;
   if (out_ascent_px)  *out_ascent_px  = req.out_ascent_px;
@@ -404,11 +479,11 @@ int32_t kwfex_ktx2_w32_text_metrics(
   req.out_glyph_ids_va = (uint64_t)(uintptr_t)out_gids;
   req.out_glyph_ids_cap = out_gids ? out_gids_cap : 0u;
 
-  g_tls_cnt.calls++;
-  g_tls_cnt.metrics_calls++;
+  KTX2_CNT_INC(calls);
+  KTX2_CNT_INC(metrics_calls);
   const int32_t rc = ktx2_w32_cpuid_call(
       KTX2_W32_OP_GET_TEXT_METRICS, (uint64_t)(uintptr_t)&req, 0u, 0u);
-  if (rc != 0) { g_tls_cnt.fallbacks++; return rc; }
+  if (rc != 0) { KTX2_CNT_INC(fallbacks); return rc; }
   if (out_req) *out_req = req;
   return KWFEX_CF_ST_OK;
 }
@@ -429,11 +504,11 @@ int32_t kwfex_ktx2_w32_glyph_outline(
   req.out_bitmap_cap = out_bitmap ? out_bitmap_cap : 0u;
   req.format = format;
 
-  g_tls_cnt.calls++;
-  g_tls_cnt.ggo_calls++;
+  KTX2_CNT_INC(calls);
+  KTX2_CNT_INC(ggo_calls);
   const int32_t rc = ktx2_w32_cpuid_call(
       KTX2_W32_OP_GET_GLYPH_OUTLINE, (uint64_t)(uintptr_t)&req, 0u, 0u);
-  if (rc != 0) { g_tls_cnt.fallbacks++; return rc; }
+  if (rc != 0) { KTX2_CNT_INC(fallbacks); return rc; }
   if (out_req) *out_req = req;
   return KWFEX_CF_ST_OK;
 }
@@ -458,12 +533,12 @@ int32_t kwfex_ktx2_w32_glyph_outline_batch(
   req.out_bitmap_cap = out_bitmap ? out_bitmap_cap : 0u;
   req.format_and_face = format;
 
-  g_tls_cnt.calls++;
-  g_tls_cnt.ggo_batch_calls++;
+  KTX2_CNT_INC(calls);
+  KTX2_CNT_INC(ggo_batch_calls);
   const int32_t rc = ktx2_w32_cpuid_call(
       KTX2_W32_OP_GET_GLYPH_OUTLINE_BATCH, (uint64_t)(uintptr_t)&req, 0u, 0u);
-  if (rc != 0) { g_tls_cnt.fallbacks++; return rc; }
-  g_tls_cnt.ggo_batch_glyphs += req.out_items_done;
+  if (rc != 0) { KTX2_CNT_INC(fallbacks); return rc; }
+  KTX2_CNT_ADD(ggo_batch_glyphs, req.out_items_done);
   if (out_bitmap_bytes) *out_bitmap_bytes = req.out_bitmap_bytes;
   return KWFEX_CF_ST_OK;
 }
@@ -488,10 +563,10 @@ int32_t kwfex_ktx2_w32_abc_widths(
   req.out_abc_va = (uint64_t)(uintptr_t)out_abc;
   req.kern_pairs_va = (uint64_t)(uintptr_t)kern_pairs;
 
-  g_tls_cnt.calls++;
-  g_tls_cnt.abc_calls++;
+  KTX2_CNT_INC(calls);
+  KTX2_CNT_INC(abc_calls);
   const int32_t rc = ktx2_w32_cpuid_call(
       KTX2_W32_OP_GET_CHAR_ABC_WIDTHS, (uint64_t)(uintptr_t)&req, 0u, 0u);
-  if (rc != 0) { g_tls_cnt.fallbacks++; return rc; }
+  if (rc != 0) { KTX2_CNT_INC(fallbacks); return rc; }
   return KWFEX_CF_ST_OK;
 }
