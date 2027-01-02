@@ -1990,11 +1990,15 @@ const dispatchBatchResults = {};
         const rc = ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, N_WIDGETS) | 0;
         assert.equal(rc, expRc, `${armName} B2 ${layout} ${fnm} rc=${rc} exp=${expRc}`);
         if (fnm === "code_flag") assertZeroB(h.getStats(), `${armName} B2 ${layout} code_flag`);
-        assert.equal(sha256(h.readBytes(dVa, FB_LEN)), backHash, `${armName} B2 ${layout} ${fnm} 0 bytes mutated`);
         if (mode.unmap) {
+          const preLen = 192 * FB_ST;
+          assert.equal(sha256(h.readBytes(dVa, preLen)), sha256(backInit.subarray(0, preLen)), `${armName} B2 ${layout} unmapped prefix 0 bytes mutated`);
+          const postOff = preLen + 4096;
+          assert.equal(sha256(h.readBytes(faultPage + 4096n, FB_LEN - postOff)), sha256(backInit.subarray(postOff)), `${armName} B2 ${layout} unmapped suffix 0 bytes mutated`);
           if (layout === "contig") h.mapContig(faultPage, 4096);
           else h.mapFragmented(faultPage, 4096);
         } else {
+          assert.equal(sha256(h.readBytes(dVa, FB_LEN)), backHash, `${armName} B2 ${layout} ${fnm} 0 bytes mutated`);
           h.setMode(faultPage, 4096, {});
         }
         checks++;
