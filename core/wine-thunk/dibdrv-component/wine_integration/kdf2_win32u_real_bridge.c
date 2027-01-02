@@ -26,6 +26,14 @@ static int extract_view(PHYSDEV dev, kwfex_kdf2_dib_view_v1 *out) {
     return 0;
   }
   if (dc->attr->map_mode != 0 && dc->attr->map_mode != MM_TEXT) return 0;
+  if (dc->attr->graphics_mode == GM_ADVANCED) return 0;
+  if (dc->attr->rop_mode != 0 && dc->attr->rop_mode != R2_COPYPEN) return 0;
+  if (pdev->brush.style != BS_SOLID || pdev->clip != 0) return 0;
+  if (pdev->dib.bit_count != 32 || !pdev->dib.bits.ptr ||
+      pdev->dib.width <= 0 || pdev->dib.height <= 0 ||
+      pdev->dib.stride <= 0 || (pdev->dib.stride & 3) != 0) {
+    return 0;
+  }
   memset(out, 0, sizeof(*out));
   out->dst_va = (uint64_t)(uintptr_t)pdev->dib.bits.ptr;
   out->dst_w = pdev->dib.width;

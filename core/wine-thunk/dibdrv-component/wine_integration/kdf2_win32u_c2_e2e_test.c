@@ -193,5 +193,46 @@ int main(void) {
 
   printf("KDF2_%s_C2_E2E_ROUNDTRIP_OK hooks=6 fallbacks=0 code_flag=-6 cow_ro=-5 env_miss=-8 fork_discard=1 bytes_mutated=0\n",
          KDF2_E2E_FLAVOR);
+
+  /* 5. Live opt-in safety: mixed autobatch+KDF2 GetImage flush + graceful bypass
+   *    across ALL 6 hooks (including PolyPolygon & GradientFill!) on unsupported
+   *    ROP / brush / non-32bpp / clip / GM_ADVANCED / dashed pen. */
+  ctx.next_rdx = 1ULL; ctx.next_status = 0;
+  kwfex_kdf2_w32_reset_stats();
+  uint32_t cmds_pre_getimg = ctx.total_cmds;
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 2, 2, 18, 18) == 0);
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 20, 20) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 2u);
+  /* Simulate dibdrv_GetImage pre-readback barrier calling hook_gdi_flush(). */
+  assert(kwfex_kdf2_w32_hook_gdi_flush() == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 0u && ctx.total_cmds == cmds_pre_getimg + 2u);
+
+  uint32_t env_calls_before = ctx.env_calls;
+  for (int mode = 0; mode < 6; ++mode) {
+    DC_ATTR saved_attr = attr;
+    dibdrv_physdev saved_pdev = pdev;
+    if (mode == 0) attr.rop_mode = R2_XORPEN;
+    else if (mode == 1) pdev.brush.style = BS_HATCHED;
+    else if (mode == 2) pdev.dib.bit_count = 16;
+    else if (mode == 3) pdev.clip = (HRGN)(uintptr_t)0x1u;
+    else if (mode == 4) attr.graphics_mode = GM_ADVANCED;
+    else if (mode == 5) pdev.pen_style = PS_DASH;
+
+    assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 10, 10) == 1);
+    assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 1, 1, 12, 12) == 1);
+    assert(kwfex_kdf2_w32_hook_ellipse(&pdev.dev, 1, 1, 12, 12) == 1);
+    assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 1, 1, 12, 12, 4, 4) == 1);
+    assert(kwfex_kdf2_w32_hook_polypolygon(&pdev.dev, pts, &cnt, 1u) == 1);
+    assert(kwfex_kdf2_w32_hook_gradientfill(&pdev.dev, vt, 2u, &gr, 1u, GRADIENT_FILL_RECT_V) == 1);
+    assert(kwfex_kdf2_w32_pending_count() == 0u);
+
+    attr = saved_attr;
+    pdev = saved_pdev;
+  }
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(ctx.env_calls == env_calls_before && st.fallbacks == 0u && st.faults == 0u);
+  assert(memcmp(fb, fb_snap, sizeof(fb)) == 0);
+  printf("KDF2_%s_OPTIN_SAFETY_OK getimage_flush=1 bypass_cases=6 hooks=6 env_calls_delta=0 bytes_mutated=0\n",
+         KDF2_E2E_FLAVOR);
   return 0;
 }

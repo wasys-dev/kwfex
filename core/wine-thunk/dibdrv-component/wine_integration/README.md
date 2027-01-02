@@ -57,11 +57,11 @@ Pure-MIT consumer shim connecting Wine 11.0 (`db11d0fe6a169c457e23d007e20404643d
   int32_t kwfex_mem1_bind_dtlb_v2(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes, uint64_t asid_id);
   int32_t kwfex_mem1_bind_gen_v2(uint64_t gen_off, uint32_t mode, uint64_t asid_id);
   ```
-- Register `#128` on `#126`'s `kwfex_mem1_multi_module_dtlb_bus.mjs` with the **default `{ genArg2: "genMode" }`** (`mode` in `{0, 1, 2}`):
+- Register `#128` on `#126`'s `kwfex_mem1_multi_module_dtlb_bus.mjs` with the **default `{ genArg2: "mode" }`** (`mode` in `{0, 1, 2}`):
   - Matches `#126` (`KWXC`/`KPF1`) and `#127` (`KTX2`), which also take `(uint64_t gen_off, uint32_t mode, uint64_t asid_id)`.
   - Distinct from `#122` (`KTX1`/`KAD1`/`KBT1`), which takes `(uint64_t gen_off, uint64_t guest_mem_bytes, uint64_t asid_id)` (`{ genArg2: "memBytes" }`).
   - Passing an invalid `mode` (e.g. `99`) fails closed with `-1` (`gen_arg2_mode_check=1`).
-- Also exports `kwfex_mem1_dtlb_invalidate_range(va, len)`, `kwfex_mem1_cache_reset()`, `kwfex_mem1_dtlb_get_asid_switches()`, and `kwfex_mem1_dtlb_get_gen_invalidations()`.
+- Also exports `kwfex_mem1_dtlb_invalidate_range(va, len)`, `kwfex_mem1_cache_reset()`, `kwfex_mem1_dtlb_get_asid_switches()`, and `kwfex_mem1_dtlb_get_gen_invalidations()` (does **not** export `kwfex_mem1_dtlb_get_asid_info`).
 
 ## Cross-PR Wine Patch Coexistence Matrix (Zero Hunk Overlap)
 
