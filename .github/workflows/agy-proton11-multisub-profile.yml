@@ -306,14 +306,14 @@ jobs:
       TP_PE_ARTIFACT_ID: '18458290997'
       TP_PE_ARTIFACT_NAME: third-party-pe-d1aa3704daed2e4b20a28325d18c5df46f047ec5
       TP_PE_DIGEST: sha256:881b675471b6f0e28e51aa1e1fad6ac819e795c4c2b917bd48c2e4efefd50f66
-      KTX2_RUN_ID: '53307404758'
-      KTX2_ARTIFACT_ID: '18469851615'
-      KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-42fd2be925e5a7159487d782eb387f6dd4305fb5
-      KTX2_DIGEST: sha256:5f5fba469255a8a3c5b597bb5db1da555c6fc938204ac079ce6807c6e874447e
-      KDF2_RUN_ID: '53306969631'
-      KDF2_ARTIFACT_ID: '18468548603'
-      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-6a31995fdf1f5a92d1d6e4908be29cb364e483cb
-      KDF2_DIGEST: sha256:1e3faab9b4c9b29623da16f925659d3e8f5ead6f6c8c4405f4c0028ddcc7addf
+      KTX2_RUN_ID: '53308833048'
+      KTX2_ARTIFACT_ID: '18470246146'
+      KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-5479be52aef3682f5198aa2e63529ac6c7a5b32e
+      KTX2_DIGEST: sha256:c6c24b63ba9acc5d9aad29398ed1de54b7c46ff95d917b233fbf22c5373ca269
+      KDF2_RUN_ID: '53308912996'
+      KDF2_ARTIFACT_ID: '18468789666'
+      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-10e40263eb1d99f2e18d8d746fcf7e9057e46256
+      KDF2_DIGEST: sha256:6826e47c6205a8bf1b130c9c0e461eab50e8e1e35c50c9dae0e1952a2f45bb78
       # Explicit opt-in live consumer hooks (default OFF so baseline & 6 core arms stay untouched).
       # #127 Stage P ge-proton-freetype-ktx2-hook.patch (-DKWFEX_KTX2_WIN32U_HOOK)
       # #128 Stage T win32u-dibdrv-kdf2-hook.patch (-DKWFEX_KDF2_WIN32U_HOOK)
@@ -616,7 +616,7 @@ jobs:
             --autobatch-mode ddb \
             --trials 3
 
-          # Arm 5: proton_coarse_pipeline (pinned #122 18469177996 + #127 KTX2 18469851615 + #128 KDF2 18468548603 + all 5 live probes)
+          # Arm 5: proton_coarse_pipeline (pinned #122 18469177996 + #127 KTX2 18470246146 + #128 KDF2 18468789666 + all 5 live probes)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_coarse_pipeline \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -695,16 +695,16 @@ jobs:
       TP_PE_ARTIFACT_ID: '18458290997'
       TP_PE_ARTIFACT_NAME: third-party-pe-d1aa3704daed2e4b20a28325d18c5df46f047ec5
       TP_PE_DIGEST: sha256:881b675471b6f0e28e51aa1e1fad6ac819e795c4c2b917bd48c2e4efefd50f66
-      KTX2_RUN_ID: '53307404758'
-      KTX2_ARTIFACT_ID: '18469851615'
-      KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-42fd2be925e5a7159487d782eb387f6dd4305fb5
-      KTX2_DIGEST: sha256:5f5fba469255a8a3c5b597bb5db1da555c6fc938204ac079ce6807c6e874447e
-      KDF2_RUN_ID: '53306969631'
-      KDF2_ARTIFACT_ID: '18468548603'
-      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-6a31995fdf1f5a92d1d6e4908be29cb364e483cb
-      KDF2_DIGEST: sha256:1e3faab9b4c9b29623da16f925659d3e8f5ead6f6c8c4405f4c0028ddcc7addf
-      KTX2_REF: 8bb78c09260b478fa8975a8aa41b13b0d6cd7aff
-      KDF2_REF: 6a31995fdf1f5a92d1d6e4908be29cb364e483cb
+      KTX2_RUN_ID: '53308833048'
+      KTX2_ARTIFACT_ID: '18470246146'
+      KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-5479be52aef3682f5198aa2e63529ac6c7a5b32e
+      KTX2_DIGEST: sha256:c6c24b63ba9acc5d9aad29398ed1de54b7c46ff95d917b233fbf22c5373ca269
+      KDF2_RUN_ID: '53308912996'
+      KDF2_ARTIFACT_ID: '18468789666'
+      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-10e40263eb1d99f2e18d8d746fcf7e9057e46256
+      KDF2_DIGEST: sha256:6826e47c6205a8bf1b130c9c0e461eab50e8e1e35c50c9dae0e1952a2f45bb78
+      KTX2_REF: 832de3cfec5b070c23436e1d6616069704f5a089
+      KDF2_REF: 10e40263eb1d99f2e18d8d746fcf7e9057e46256
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -921,7 +921,7 @@ jobs:
           grep -qE "HAVE_FREETYPE|SONAME_LIBFREETYPE" /tmp/proton-k-build/include/config.h || { echo "ERROR: FreeType missing"; exit 1; }
           grep -qE "SONAME_LIBEGL" /tmp/proton-k-build/include/config.h || { echo "ERROR: EGL missing"; exit 1; }
           readelf -h "$BUILT_SO" | grep -q 'Advanced Micro Devices X86-64'
-          nm -g "$BUILT_SO" | grep -q kwfex_kdf2_w32_hook_exttextout || { echo "ERROR: kwfex_kdf2_w32_hook_exttextout missing"; exit 1; }
+          nm "$BUILT_SO" | grep -q kwfex_kdf2_w32_hook_exttextout || { echo "ERROR: kwfex_kdf2_w32_hook_exttextout missing"; exit 1; }
           strip --strip-unneeded "$BUILT_SO"
           cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/proton11-win32u-consumer-smoke/win32u.so"
           ls -lh "$GITHUB_WORKSPACE/out/proton11-win32u-consumer-smoke/win32u.so"
