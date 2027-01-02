@@ -192,11 +192,17 @@ struct kwfex_ab_queue_state {
 };
 
 #define KWFEX_AB_GLYPH_ARENA_BYTES 262144u
+#ifndef KBT1_GLYPH_REUSE_LAST_RANGES
+#define KBT1_GLYPH_REUSE_LAST_RANGES 0x8u
+#endif
 
 static __thread struct kwfex_ab_queue_state g_ab = { 0 };
 static __thread struct kbt1_cmd_v1 g_ab_staged[KWFEX_AUTOBATCH_CAP];
 static __thread uint8_t g_ab_glyph_arena[KWFEX_AB_GLYPH_ARENA_BYTES];
 static __thread uint32_t g_ab_glyph_arena_off = 0u;
+static __thread uint8_t g_ab_last_aa16_ranges[17u * 6u];
+static __thread uint32_t g_ab_last_aa16_color = 0u;
+static __thread int g_ab_last_aa16_valid = 0;
 
 static uint64_t g_ab_queued_cmds = 0;
 static uint64_t g_ab_flushed_batches = 0;
@@ -270,6 +276,7 @@ static int ab_flush_internal(int is_barrier) {
     }
     int32_t rc = ab_submit_kbt1(&breq);
     g_ab_glyph_arena_off = 0u;
+    g_ab_last_aa16_valid = 0;
     if (rc != 0) {
         __atomic_add_fetch(&g_ab_exec_errors, 1u, __ATOMIC_RELAXED);
         fprintf(stderr, "Z2_AUTOBATCH_EXEC_FAULT rc=%d n=%u dst_va=0x%llx w=%u h=%u stride=%u\n",
@@ -847,7 +854,6 @@ int kwfex_wine_autobatch_glyph_aa16_v1(
                         ((uint32_t)glyph_stride <= row_bytes + 16u);
     const uint32_t copy_stride = aa_flat ? (uint32_t)glyph_stride : row_bytes;
     const uint32_t mask_bytes = copy_stride * (uint32_t)h;
-    const uint32_t total_bytes = (uint32_t)KBT1_WINE_AA16_HDR_BYTES + mask_bytes;
     const uint64_t dst_va = (uint64_t)(uintptr_t)dst_bits;
     const uint64_t dst_bytes = (uint64_t)(uint32_t)dst_stride * (uint64_t)(uint32_t)dst_h;
     if (dst_bytes > (uint64_t)KBT1_MAX_DIB_BYTES) {
@@ -857,6 +863,9 @@ int kwfex_wine_autobatch_glyph_aa16_v1(
         return 1;
     }
 
+    const uint32_t color_rgb = text_pixel & 0x00ffffffu;
+    const uint32_t range_bytes = (uint32_t)(17u * sizeof(struct kbt1_wine_aa16_range_v1));
+    int reuse_ranges = 0;
     if (g_ab.count > 0u) {
         if (dst_va != g_ab.dst_dib_va ||
             (uint32_t)dst_w != g_ab.dst_w ||
@@ -864,26 +873,39 @@ int kwfex_wine_autobatch_glyph_aa16_v1(
             (uint32_t)dst_stride != g_ab.dst_stride) {
             __atomic_add_fetch(&g_ab_dst_switch_flushes, 1u, __ATOMIC_RELAXED);
             ab_flush_internal(0);
-        } else if (g_ab.count + 1u > KWFEX_AUTOBATCH_CAP ||
-                   g_ab_glyph_arena_off > KWFEX_AB_GLYPH_ARENA_BYTES - total_bytes) {
-            __atomic_add_fetch(&g_ab_overflow_flushes, 1u, __ATOMIC_RELAXED);
-            ab_flush_internal(0);
+        } else {
+            reuse_ranges = g_ab_last_aa16_valid &&
+                           (color_rgb == g_ab_last_aa16_color) &&
+                           (memcmp(ranges_17, g_ab_last_aa16_ranges, range_bytes) == 0);
+            const uint32_t need_bytes = (reuse_ranges ? 0u : (uint32_t)KBT1_WINE_AA16_HDR_BYTES) + mask_bytes;
+            if (g_ab.count + 1u > KWFEX_AUTOBATCH_CAP ||
+                g_ab_glyph_arena_off > KWFEX_AB_GLYPH_ARENA_BYTES - need_bytes) {
+                __atomic_add_fetch(&g_ab_overflow_flushes, 1u, __ATOMIC_RELAXED);
+                ab_flush_internal(0);
+                reuse_ranges = 0;
+            }
         }
     }
 
+    const uint32_t hdr_bytes = reuse_ranges ? 0u : (uint32_t)KBT1_WINE_AA16_HDR_BYTES;
     uint8_t *arena_dst = g_ab_glyph_arena + g_ab_glyph_arena_off;
-    memcpy(arena_dst, ranges_17, 17u * sizeof(struct kbt1_wine_aa16_range_v1));
-    {
-        /* Zero remaining 26-byte header pad inline (avoids extra libc memset call). */
-        uint8_t *pad = arena_dst + 17u * sizeof(struct kbt1_wine_aa16_range_v1);
-        uint64_t z64 = 0u;
-        uint16_t z16 = 0u;
-        memcpy(pad + 0u, &z64, 8u);
-        memcpy(pad + 8u, &z64, 8u);
-        memcpy(pad + 16u, &z64, 8u);
-        memcpy(pad + 24u, &z16, 2u);
+    uint8_t *mask_dst = arena_dst + hdr_bytes;
+    if (!reuse_ranges) {
+        memcpy(arena_dst, ranges_17, range_bytes);
+        {
+            /* Zero remaining 26-byte header pad inline (avoids extra libc memset call). */
+            uint8_t *pad = arena_dst + range_bytes;
+            uint64_t z64 = 0u;
+            uint16_t z16 = 0u;
+            memcpy(pad + 0u, &z64, 8u);
+            memcpy(pad + 8u, &z64, 8u);
+            memcpy(pad + 16u, &z64, 8u);
+            memcpy(pad + 24u, &z16, 2u);
+        }
+        memcpy(g_ab_last_aa16_ranges, ranges_17, range_bytes);
+        g_ab_last_aa16_color = color_rgb;
+        g_ab_last_aa16_valid = 1;
     }
-    uint8_t *mask_dst = arena_dst + KBT1_WINE_AA16_HDR_BYTES;
     const uint8_t *src_base = (const uint8_t *)glyph_bits + (size_t)oy * (size_t)glyph_stride + (size_t)ox;
     if (aa_flat) {
         memcpy(mask_dst, src_base, mask_bytes);
@@ -892,7 +914,7 @@ int kwfex_wine_autobatch_glyph_aa16_v1(
             memcpy(mask_dst + (size_t)row * row_bytes, src_base + (size_t)row * (size_t)glyph_stride, row_bytes);
         }
     }
-    g_ab_glyph_arena_off += total_bytes;
+    g_ab_glyph_arena_off += hdr_bytes + mask_bytes;
 
     if (g_ab.count == 0u) {
         g_ab.dst_dib_va = dst_va;
@@ -904,12 +926,12 @@ int kwfex_wine_autobatch_glyph_aa16_v1(
     struct kbt1_cmd_v1 *c = &g_ab.cmds[g_ab.count++];
     memset(c, 0, sizeof(*c));
     c->op = KBT1_CMD_GLYPH_ALPHA8;
-    c->flags = KBT1_GLYPH_WINE_AA16;
+    c->flags = KBT1_GLYPH_WINE_AA16 | (reuse_ranges ? KBT1_GLYPH_REUSE_LAST_RANGES : 0u);
     c->dst_x = dst_x;
     c->dst_y = dst_y;
     c->width = (uint32_t)w;
     c->height = (uint32_t)h;
-    c->color_argb = text_pixel & 0x00ffffffu;
+    c->color_argb = color_rgb;
     c->src_fmt = KBT1_FMT_BGRA;
     c->src_va = (uint64_t)(uintptr_t)arena_dst;
     c->src_stride = copy_stride;
