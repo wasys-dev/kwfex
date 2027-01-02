@@ -29,7 +29,22 @@ Pass the live `kernel` instance and shared guest `memory` (`WebAssembly.Memory`,
 | `kwfex_gva_last_status_v1()` | — | Status of last `kwfex_gva_*` operation |
 | `kwfex_gva_required_page_fault_v1()` | — | `1` when caller must return `3n` to restart |
 
-## Drop-In `kwfex_mem1_runner.mjs` Wiring
+## Minimal Drop-In (`createAbi10CoarseAdapter`, <10 Lines)
+
+```js
+import { KWFEX_ABI10_PF_RESTART, createAbi10CoarseAdapter } from "./core/guestva-llvm/kwfex_mem1_abi10_bus_adapter.mjs";
+
+const coarse = createAbi10CoarseAdapter({
+  memory: guestMemory, kernel, cpu, asidId: currentAsid,
+  modules: { kbt1: kbt1Mod, kpf1: kpf1Mod, ktx2: ktx2Mod, kdf2: kdf2Mod },
+});
+const res = coarse.dispatch(() => runBatch(coarse.instances));
+if (!res.ok && res.pfRestart === KWFEX_ABI10_PF_RESTART) return KWFEX_ABI10_PF_RESTART;
+```
+
+Presets (`KWFEX_MODULE_ABI_PRESETS`) automatically apply `{ genArg2: "memBytes", asidInfoBytes: 24 }` to `ktx1`/`kad1`/`kbt1` and default `mode` / auto-detected telemetry (`split_getters`, `packed_u64`, `out_ptr_struct`) to `kwxc`/`kpf1`/`ktx2`/`kdf2`.
+
+## Full Manual `kwfex_mem1_runner.mjs` Wiring
 
 ```js
 const adapter = createAbi10BusAdapter({
@@ -78,10 +93,10 @@ adapter.invalidateRange(va, len); // read-only on kernel C2 DTLB; evicts [va, va
 
 | `asidInfoAbi` | Exports | Modules | Fields reported (`null` / `"n/a"` when absent) |
 |---|---|---|---|
-| `out_ptr_struct` | `kwfex_mem1_dtlb_get_asid_info(out_ptr) -> void` (32 B) | `#126` (`KWXC`), `#123` (`KPF1`) | `asidSwitches`, `genInvalidations`, `dirtyEpoch` |
+| `out_ptr_struct` | `kwfex_mem1_dtlb_get_asid_info(out_ptr) -> void` (32 B) | `#126` (`KWXC`) | `asidSwitches`, `genInvalidations`, `dirtyEpoch` |
 | `out_ptr_24b` | `kwfex_mem1_dtlb_get_asid_info(out_ptr) -> void` (24 B, `{ asidInfoBytes: 24 }`) | `#122` (`KTX1`/`KAD1`/`KBT1`) | `asidSwitches`, `genInvalidations`, `dirtyEpoch: null` |
 | `packed_u64` | `kwfex_mem1_dtlb_get_asid_info() -> u64` (`(epoch << 32) \| switches`) | `#127` (`KTX2`) | `asidSwitches`, `dirtyEpoch`, `genInvalidations: null` |
-| `split_getters` | `kwfex_mem1_dtlb_get_asid_switches()` + `kwfex_mem1_dtlb_get_gen_invalidations()` | `#128` (`KDF2`) | `asidSwitches`, `genInvalidations`, `dirtyEpoch: null` |
+| `split_getters` | `kwfex_mem1_dtlb_get_asid_switches()` + `kwfex_mem1_dtlb_get_gen_invalidations()` | `#123` (`KPF1`), `#128` (`KDF2`) | `asidSwitches`, `genInvalidations`, `dirtyEpoch: null` |
 
 - For modules whose `kwfex_mem1_bind_gen_v2` takes `(gen_off, guest_mem_bytes, asid_id)` (e.g. `#122` `KTX1`/`KAD1`/`KBT1`), register with `{ genArg2: "memBytes", asidInfoBytes: 24 }` so arg 2 receives `BigInt(memory.buffer.byteLength)` instead of `mode`.
 

@@ -376,3 +376,54 @@ export function createAbi10BusAdapter({
     resetStats,
   };
 }
+
+export const KWFEX_MODULE_ABI_PRESETS = Object.freeze({
+  kwxc: Object.freeze({}),
+  kpf1: Object.freeze({}),
+  ktx2: Object.freeze({}),
+  kdf2: Object.freeze({}),
+  ktx1: Object.freeze({ genArg2: "memBytes", asidInfoBytes: 24 }),
+  kad1: Object.freeze({ genArg2: "memBytes", asidInfoBytes: 24 }),
+  kbt1: Object.freeze({ genArg2: "memBytes", asidInfoBytes: 24 }),
+});
+
+/**
+ * Zero-boilerplate drop-in wrapper for `#124`/`#129`/`#130` `kwfex_mem1_runner.mjs`:
+ * instantiates & registers all supplied WebAssembly modules on one shared ABI 10
+ * DTLB v2 bus with automatic per-module ABI presets (`KWFEX_MODULE_ABI_PRESETS`).
+ */
+export function createAbi10CoarseAdapter({
+  memory,
+  kernel,
+  cpu = 0,
+  modules = {},
+  genOff = 0n,
+  genMode = 0,
+  asidId = 1n,
+  refillBatchPages = KWFEX_DTLB_BATCH_REFILL_PAGES,
+}) {
+  const adapter = createAbi10BusAdapter({ memory, kernel, cpu, genOff, genMode, asidId, refillBatchPages });
+  const instances = {};
+  for (const [name, spec] of Object.entries(modules)) {
+    const isWrapped = spec && typeof spec === "object" && !(spec instanceof WebAssembly.Module) && spec.mod;
+    const mod = isWrapped ? spec.mod : spec;
+    const preset = KWFEX_MODULE_ABI_PRESETS[name.toLowerCase()] || {};
+    const opts = isWrapped ? { ...preset, ...spec } : preset;
+    let privMem = null;
+    const inst = new WebAssembly.Instance(mod, adapter.makeImportsFor(name, () => privMem));
+    privMem = inst.exports.memory;
+    instances[name] = inst;
+    adapter.registerModule(name, inst, opts);
+  }
+  return {
+    adapter,
+    instances,
+    dispatch: (fn, opts) => adapter.withAbi10Dispatch(fn, opts),
+    switchAsid: adapter.switchAsid,
+    invalidateRange: adapter.invalidateRange,
+    unbindAll: adapter.unbindAll,
+    getStats: adapter.getStats,
+    getModuleReport: adapter.getModuleReport,
+    getFormattedModuleReport: adapter.getFormattedModuleReport,
+  };
+}
