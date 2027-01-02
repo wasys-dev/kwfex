@@ -147,8 +147,8 @@ jobs:
     timeout-minutes: 58
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53305954213'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-f44f7a05328b3e089fd35b8f759a930ee0eb58f4
+      COARSE_RUN_ID: '53307749860'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-83205384fd8bb4ddba9f8c736e5b122d051ec0c6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -499,8 +499,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53305954213'
-          name: kwfex-coarse-pipelines-f44f7a05328b3e089fd35b8f759a930ee0eb58f4
+          run-id: '53307749860'
+          name: kwfex-coarse-pipelines-83205384fd8bb4ddba9f8c736e5b122d051ec0c6
           path: inputs/coarse-pipelines
 
       - uses: actions/download-artifact@v4
