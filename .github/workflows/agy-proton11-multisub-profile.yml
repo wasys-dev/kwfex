@@ -294,14 +294,14 @@ jobs:
       PROTON_DATA_ARTIFACT_ID: '18294957493'
       PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
       PROTON_DATA_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
-      LLVM_RUN_ID: '53317299338'
-      LLVM_ARTIFACT_ID: '18473746533'
-      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-28fbcdac1ea70a285d534b9496a0d5d7ff863892
-      LLVM_DIGEST: sha256:b4a7cb5f698a901db596f0bf6557b27064e9483488e90f67d4ca9bdd4fe9a0a1
-      COARSE_RUN_ID: '53317008798'
-      COARSE_ARTIFACT_ID: '18473606386'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-cc0f0aacbe478eca7548fb5da95160d5d146c5aa
-      COARSE_DIGEST: sha256:bad2bff226fb04f9350b67be16a31c86a02ef8ab4c2c9969ef297e6f93de8d10
+      LLVM_RUN_ID: '53319037478'
+      LLVM_ARTIFACT_ID: '18474251784'
+      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-3a78cdea5c3b50fd1d67468830253796d9d80b8a
+      LLVM_DIGEST: sha256:9506f5076f78eed3ea55893133fff24476bf1d3214a562a747582a1c6486f999
+      COARSE_RUN_ID: '53319112347'
+      COARSE_ARTIFACT_ID: '18473444219'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-fa693dc16284dc5ef6ae45ed39d7d5fbde0aa539
+      COARSE_DIGEST: sha256:76124a422185d20d171bc9ba993f00029dbe63fcb2a4042dc03b3cd8e35c53ec
       TP_PE_RUN_ID: '53278842769'
       TP_PE_ARTIFACT_ID: '18458290997'
       TP_PE_ARTIFACT_NAME: third-party-pe-d1aa3704daed2e4b20a28325d18c5df46f047ec5
@@ -310,10 +310,10 @@ jobs:
       KTX2_ARTIFACT_ID: '18473937170'
       KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-2042eae79f822ba7ce8d7ffd1ab3c12f86debace
       KTX2_DIGEST: sha256:d6b8940b8288a845e6d5b4a1790a2c094d853e7b32ffa28290308d9f4dd577b3
-      KDF2_RUN_ID: '53318467717'
-      KDF2_ARTIFACT_ID: '18472259845'
-      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-3cbd57edc07b00dcf9fd839e80019b67da363097
-      KDF2_DIGEST: sha256:d2a0bf3e68d7445435cd35568faf1b48b83417a1a4ef44fd33a4e7b5cdccc87e
+      KDF2_RUN_ID: '53319193834'
+      KDF2_ARTIFACT_ID: '18474043689'
+      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-588453af098b24a7817050d3908e175c016b4ac5
+      KDF2_DIGEST: sha256:49e1f9b96fadbfd6653ffaaff797cf4f611a6bda50a3fe04cdb128677119a224
       # Explicit opt-in live consumer hooks (default OFF so baseline & 6 core arms stay untouched).
       # #127 Stage P ge-proton-freetype-ktx2-hook.patch (-DKWFEX_KTX2_WIN32U_HOOK)
       # #128 Stage T win32u-dibdrv-kdf2-hook.patch (-DKWFEX_KDF2_WIN32U_HOOK)
@@ -565,7 +565,7 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 run 53317299338 / artifact 18473746533, Stage G.23 convert_to_8888 loops=106 c8=5.0x)
+          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 run 53319037478 / artifact 18474251784, Stage G.24.3 loops=107 c1=7.79x)
           NODE_OPTIONS="--import=$PWD/test/proton-profile/proton_llvm_mem1_preload.mjs" \
           KWFEX_LLVM_MEM1_WASM="$PWD/$LLVM_MEM1_WASM" \
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
@@ -590,7 +590,7 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 run 53317008798 / artifact 18473606386, Stage AR AA16 solid stem + AS1 wrap)
+          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 run 53319112347 / artifact 18473444219, Stage AU RGB24 w=1 fix + KAD1 SIMD)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_transparent_autobatch_ddb \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -616,7 +616,7 @@ jobs:
             --autobatch-mode ddb \
             --trials 3
 
-          # Arm 5: proton_coarse_pipeline (pinned #122 18473606386 + #127 KTX2 18473937170 + #128 KDF2 18472259845 + all 5 live probes)
+          # Arm 5: proton_coarse_pipeline (pinned #122 18473444219 + #127 KTX2 18473937170 + #128 KDF2 18474043689 + all 5 live probes)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_coarse_pipeline \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -687,10 +687,10 @@ jobs:
       PROTON_DATA_ARTIFACT_ID: '18294957493'
       PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
       PROTON_DATA_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
-      COARSE_RUN_ID: '53317008798'
-      COARSE_ARTIFACT_ID: '18473606386'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-cc0f0aacbe478eca7548fb5da95160d5d146c5aa
-      COARSE_DIGEST: sha256:bad2bff226fb04f9350b67be16a31c86a02ef8ab4c2c9969ef297e6f93de8d10
+      COARSE_RUN_ID: '53319112347'
+      COARSE_ARTIFACT_ID: '18473444219'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-fa693dc16284dc5ef6ae45ed39d7d5fbde0aa539
+      COARSE_DIGEST: sha256:76124a422185d20d171bc9ba993f00029dbe63fcb2a4042dc03b3cd8e35c53ec
       TP_PE_RUN_ID: '53278842769'
       TP_PE_ARTIFACT_ID: '18458290997'
       TP_PE_ARTIFACT_NAME: third-party-pe-d1aa3704daed2e4b20a28325d18c5df46f047ec5
@@ -699,12 +699,12 @@ jobs:
       KTX2_ARTIFACT_ID: '18473937170'
       KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-2042eae79f822ba7ce8d7ffd1ab3c12f86debace
       KTX2_DIGEST: sha256:d6b8940b8288a845e6d5b4a1790a2c094d853e7b32ffa28290308d9f4dd577b3
-      KDF2_RUN_ID: '53318467717'
-      KDF2_ARTIFACT_ID: '18472259845'
-      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-3cbd57edc07b00dcf9fd839e80019b67da363097
-      KDF2_DIGEST: sha256:d2a0bf3e68d7445435cd35568faf1b48b83417a1a4ef44fd33a4e7b5cdccc87e
+      KDF2_RUN_ID: '53319193834'
+      KDF2_ARTIFACT_ID: '18474043689'
+      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-588453af098b24a7817050d3908e175c016b4ac5
+      KDF2_DIGEST: sha256:49e1f9b96fadbfd6653ffaaff797cf4f611a6bda50a3fe04cdb128677119a224
       KTX2_REF: 57fcea5348dd75ca3fa96c734a06de6c678f489d
-      KDF2_REF: 3cbd57edc07b00dcf9fd839e80019b67da363097
+      KDF2_REF: 588453af098b24a7817050d3908e175c016b4ac5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

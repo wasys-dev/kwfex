@@ -13,7 +13,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,24 +8041,771 @@
+@@ -8036,24 +8041,777 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -216,6 +216,9 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    }
 +}
 +
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++extern void kwfex_kdf2_w32_set_pre_flush_fn(void (*fn)(void));
++#endif
 +static kwfex_vt_dispatch_fn kwfex_vt_get_fn(void)
 +{
 +    int st = __atomic_load_n(&kwfex_vt_state, __ATOMIC_ACQUIRE);
@@ -259,6 +262,9 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +                kwfex_ab_gl_aa16_fn = (kwfex_ab_gl_aa16_fn_t)dlsym(h, "kwfex_wine_autobatch_glyph_aa16_v1");
 +                kwfex_ab_gl_lcd_fn = (kwfex_ab_gl_lcd_fn_t)dlsym(h, "kwfex_wine_autobatch_glyph_lcd_v1");
 +                __atomic_store_n(&kwfex_ab_mode, mode, __ATOMIC_RELEASE);
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++                kwfex_kdf2_w32_set_pre_flush_fn(kwfex_autobatch_flush_all);
++#endif
 +            }
 +        }
 +    }
