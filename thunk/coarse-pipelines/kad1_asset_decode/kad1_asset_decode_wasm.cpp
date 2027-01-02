@@ -100,10 +100,12 @@ static int32_t decode_png_mem(uint32_t src_len, uint32_t *out_w, uint32_t *out_h
       const uint8_t *src = g_img_buf + static_cast<uint32_t>(y) * rgb_stride;
       uint8_t *dst = g_img_buf + static_cast<uint32_t>(y) * w * 4u;
       for (int32_t x = static_cast<int32_t>(w) - 1; x >= 0; --x) {
-        dst[x * 4 + 0] = src[x * 3 + 0];
-        dst[x * 4 + 1] = src[x * 3 + 1];
-        dst[x * 4 + 2] = src[x * 3 + 2];
-        dst[x * 4 + 3] = 255u;
+        typedef uint32_t __attribute__((__aligned__(1))) u32_ua;
+        const uint32_t px = static_cast<uint32_t>(src[x * 3 + 0])
+                          | (static_cast<uint32_t>(src[x * 3 + 1]) << 8u)
+                          | (static_cast<uint32_t>(src[x * 3 + 2]) << 16u)
+                          | 0xff000000u;
+        *reinterpret_cast<u32_ua *>(dst + x * 4) = px;
       }
     }
   } else {

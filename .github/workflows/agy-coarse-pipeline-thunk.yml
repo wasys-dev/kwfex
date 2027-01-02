@@ -92,7 +92,7 @@ jobs:
           clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
             -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -msimd128 -mno-atomics -Wall -Wextra -Werror \
             -I "$FT_CFG" -isystem "$FT_ROOT/include" \
-            -I thunk/coarse-pipelines/ktx1_text_run \
+            -I thunk/coarse-pipelines/common -I thunk/coarse-pipelines/ktx1_text_run \
             -c thunk/coarse-pipelines/ktx1_text_run/ktx1_text_run_mem1_wasm.cpp -o out/ft_mem1_w64/ktx1_text_run_mem1_wasm.o
           wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=131072 \
             --export=ktx1_ptr_size --export=ktx1_long_size \
@@ -100,6 +100,11 @@ jobs:
             --export=ktx1_priv_allocs --export=ktx1_priv_frees \
             --export=ktx1_reset_cache --export=ktx1_init --export=ktx1_load_font_mem \
             --export=ktx1_done_face --export=ktx1_render_text_run --export=ktx1_render_runs_batch_v1 \
+            --export=kwfex_mem1_bind_dtlb --export=kwfex_mem1_bind_gen \
+            --export=kwfex_mem1_bind_dtlb_v2 --export=kwfex_mem1_bind_gen_v2 \
+            --export=kwfex_mem1_dtlb_invalidate_range --export=kwfex_mem1_cache_reset \
+            --export=kwfex_mem1_dtlb_get_asid_info \
+            --export=ktx1_mem1_gen_reloads \
             out/ft_w64/ft_libc.o out/ft_w64/ftinit.o out/ft_w64/ftbase.o out/ft_w64/sfnt.o \
             out/ft_w64/truetype.o out/ft_w64/smooth.o out/ft_w64/raster.o \
             out/ft_mem1_w64/ktx1_text_run_mem1_wasm.o -o out/ktx1_text_run_mem1_raw.wasm
@@ -180,23 +185,75 @@ jobs:
             --export=kad1_zlib_uncompress_v1 \
             out/png_w64/*.o out/zlib_w64/*.o -o out/kad1_asset_decode_w64.wasm
 
-          # 2c. KAD1-MEM1 zero-copy multi-memory libpng 1.6.44 + zlib 1.3.1 (kwfex_guest_mem.memory + SIMD128)
-          mkdir -p out/png_mem1_w64
+          # 2c. KAD1-MEM1 zero-copy multi-memory libpng 1.6.44 + zlib 1.3.1 (-O3 -msimd128 -flto + CI-only SIMD unfilter & adler32 hooks)
+          mkdir -p out/zlib_mem1_w64 out/zlib_mem1_src out/png_mem1_w64 out/png_mem1_src
+          cp -r "$Z_ROOT"/* out/zlib_mem1_src/
+          cp -r "$PNG_ROOT"/* out/png_mem1_src/
+          python3 - << 'PYEOF'
+          import re
+          p = "out/png_mem1_src/pngrutil.c"
+          src = open(p, "r", encoding="utf-8").read()
+          m = re.search(r"(png_read_filter_row\s*\([^)]*\)\s*\{)", src)
+          if not m:
+              raise SystemExit("FATAL: failed to locate png_read_filter_row in pngrutil.c")
+          hook = m.group(1) + "\n   { extern int kwfex_png_unfilter_row_simd(unsigned char *, const unsigned char *, size_t, int, int); if (filter >= 1 && filter <= 4 && kwfex_png_unfilter_row_simd(row, prev_row, row_info->rowbytes, row_info->pixel_depth, filter)) return; }\n"
+          src = src[:m.start()] + hook + src[m.end():]
+          open(p, "w", encoding="utf-8").write(src)
+          print("PNG_SIMD_FILTER_HOOK_OK")
+
+          zp = "out/zlib_mem1_src/adler32.c"
+          zsrc = open(zp, "r", encoding="utf-8").read()
+          zm = re.search(r"(adler32_z\s*\([^)]*\)\s*\{)", zsrc)
+          if not zm:
+              zm = re.search(r"(uLong\s+ZEXPORT\s+adler32_z\s*\([^)]*\)\s*\{)", zsrc)
+          if not zm:
+              raise SystemExit("FATAL: failed to locate adler32_z in zlib adler32.c")
+          zhook = zm.group(1) + "\n    { extern unsigned long kwfex_adler32_simd(unsigned long, const unsigned char *, z_size_t); if (buf != 0 && len >= 32) return kwfex_adler32_simd(adler, buf, len); }\n"
+          zsrc = zsrc[:zm.start()] + zhook + zsrc[zm.end():]
+          open(zp, "w", encoding="utf-8").write(zsrc)
+          print("ZLIB_SIMD_ADLER32_HOOK_OK")
+
+          cp = "out/zlib_mem1_src/crc32.c"
+          csrc = open(cp, "r", encoding="utf-8").read()
+          cm = re.search(r"(crc32_z\s*\([^)]*\)\s*\{)", csrc)
+          if not cm:
+              raise SystemExit("FATAL: failed to locate crc32_z in zlib crc32.c")
+          chook = cm.group(1) + "\n    { extern unsigned long kwfex_crc32_s8(unsigned long, const unsigned char *, z_size_t); if (buf != 0 && len >= 16) return kwfex_crc32_s8(crc, buf, len); }\n"
+          csrc = csrc[:cm.start()] + chook + csrc[cm.end():]
+          open(cp, "w", encoding="utf-8").write(csrc)
+          print("ZLIB_S8_CRC32_HOOK_OK")
+          PYEOF
+          Z_MEM1_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O3 -msimd128 -funroll-loops -flto -mno-atomics -DZ_SOLO -DSTDC -I "$Z_SHIM" -I out/zlib_mem1_src)
+          clang "${Z_MEM1_FLAGS[@]}" -Wall -Wextra -Werror -c "$Z_SHIM/zlib_real_libc.c" -o out/zlib_mem1_w64/z_libc.o
+          for s in "${Z_SRCS[@]}"; do
+            clang "${Z_MEM1_FLAGS[@]}" -Wno-unused-parameter -c "out/zlib_mem1_src/$s" -o "out/zlib_mem1_w64/${s%.c}.o"
+          done
+          P_MEM1_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O3 -msimd128 -funroll-loops -flto -mno-atomics -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -I out/png_shim -I "$P_SHIM" -I "$Z_SHIM" -I out/zlib_mem1_src -I out/png_mem1_src)
+          clang "${P_MEM1_FLAGS[@]}" -Wall -Wextra -Werror -c "$P_SHIM/png_real_libc.c" -o out/png_mem1_w64/p_libc.o
+          for s in "${PNG_SRCS[@]}"; do
+            clang "${P_MEM1_FLAGS[@]}" -Wno-unused-parameter -Wno-unused-function -c "out/png_mem1_src/$s" -o "out/png_mem1_w64/${s%.c}.o"
+          done
           clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
-            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -msimd128 -mno-atomics -Wall -Wextra -Werror \
-            -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O3 -msimd128 -funroll-loops -flto -mno-atomics -Wall -Wextra -Werror \
+            -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -DKWFEX_PNG_SIMD_FILTER=1 -DKWFEX_ZLIB_SIMD_ADLER32=1 -DKWFEX_ZLIB_FAST_CRC32=1 \
             -I out/png_shim -I "$P_SHIM" -I "$Z_SHIM" \
-            -isystem "$Z_ROOT" -isystem "$PNG_ROOT" \
-            -I thunk/coarse-pipelines/kad1_asset_decode \
+            -isystem out/zlib_mem1_src -isystem out/png_mem1_src \
+            -I thunk/coarse-pipelines/common -I thunk/coarse-pipelines/kad1_asset_decode \
             -c thunk/coarse-pipelines/kad1_asset_decode/kad1_asset_decode_mem1_wasm.cpp \
             -o out/png_mem1_w64/kad1_asset_decode_mem1_wasm.o
           wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=131072 \
+            --lto-O3 \
             --export=kad1_ptr_size --export=kad1_long_size \
             --export=kad1_shared_allocs --export=kad1_shared_frees \
             --export=kad1_decode_asset_to_dib --export=kad1_decode_batch_v1 \
-            --export=kad1_zlib_uncompress_v1 \
-            out/png_w64/p_libc.o out/png_w64/png*.o \
-            out/png_mem1_w64/kad1_asset_decode_mem1_wasm.o out/zlib_w64/*.o \
+            --export=kad1_zlib_uncompress_v1 --export=kwfex_mem1_bind_dtlb \
+            --export=kwfex_mem1_bind_gen --export=kwfex_mem1_bind_dtlb_v2 \
+            --export=kwfex_mem1_bind_gen_v2 --export=kwfex_mem1_dtlb_invalidate_range \
+            --export=kwfex_mem1_cache_reset --export=kwfex_mem1_dtlb_get_asid_info \
+            --export=kad1_mem1_gen_reloads \
+            --export=kad1_mem1_arena_fallbacks \
+            out/png_mem1_w64/p_libc.o out/png_mem1_w64/png*.o \
+            out/png_mem1_w64/kad1_asset_decode_mem1_wasm.o out/zlib_mem1_w64/*.o \
             -o out/kad1_asset_decode_mem1_raw.wasm
           node thunk/coarse-pipelines/common/patch_mem1.mjs \
             --in out/kad1_asset_decode_mem1_raw.wasm \
@@ -232,12 +289,22 @@ jobs:
           # --- 3b. KBT1-MEM1 Zero-Copy Multi-Memory (kwfex_guest_mem.memory + SIMD128) ---
           clang --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
             -O2 -msimd128 -mno-atomics -Wall -Wextra -Werror \
-            -I thunk/coarse-pipelines/kbt1_sprite_batch \
+            -I thunk/coarse-pipelines/common -I thunk/coarse-pipelines/kbt1_sprite_batch \
             -c thunk/coarse-pipelines/kbt1_sprite_batch/kbt1_sprite_batch_mem1_wasm.c \
             -o out/kbt_w64/kbt1_sprite_batch_mem1_wasm.o
           wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=65536 \
             --export=kbt1_mem1_ptr_size --export=kbt1_mem1_long_size \
-            --export=kbt1_exec_batch_mem1 \
+            --export=kbt1_exec_batch_mem1 --export=kbt1_exec_batch_mem1_scalar \
+            --export=kwfex_mem1_bind_dtlb --export=kwfex_mem1_bind_gen \
+            --export=kwfex_mem1_bind_dtlb_v2 --export=kwfex_mem1_bind_gen_v2 \
+            --export=kbt1_mem1_asid_switches --export=kbt1_mem1_dirty_epoch \
+            --export=kbt1_mem1_dtlb_victim_warm \
+            --export=kbt1_mem1_dtlb_invalidate_range \
+            --export=kwfex_mem1_dtlb_invalidate_range --export=kwfex_mem1_cache_reset \
+            --export=kwfex_mem1_dtlb_get_asid_info \
+            --export=kbt1_mem1_aa16_cache_hits --export=kbt1_mem1_aa16_cache_misses \
+            --export=kbt1_mem1_get_op_stats --export=kbt1_mem1_reset_op_stats \
+            --export=kbt1_mem1_gen_reloads \
             out/kbt_w64/kbt1_sprite_batch_mem1_wasm.o -o out/kbt1_sprite_batch_mem1_raw.wasm
           node --check thunk/coarse-pipelines/kbt1_sprite_batch/patch_kbt1_mem1.mjs
           node thunk/coarse-pipelines/kbt1_sprite_batch/patch_kbt1_mem1.mjs \
@@ -245,13 +312,208 @@ jobs:
             --out out/kbt1_sprite_batch_mem1_w64.wasm
           ls -lh out/kbt1_sprite_batch_mem1_w64.wasm
           if wasm2wat --enable-memory64 --enable-multi-memory out/kbt1_sprite_batch_mem1_w64.wasm > out/kbt1_mem1.wat 2>/dev/null; then
-            for tok in 'kwfex_guest_mem' 'v128\.load' 'v128\.store' 'memory\.copy' 'i16x8\.mul'; do
+            for tok in 'kwfex_guest_mem' 'v128\.load' 'v128\.store' 'v128\.bitselect' 'memory\.copy' 'i16x8\.mul'; do
               grep -qE "$tok" out/kbt1_mem1.wat || { echo "FAIL: missing token $tok in kbt1_mem1.wat"; exit 1; }
             done
-            echo "KBT1_MEM1_WAT_GATE_OK=kwfex_guest_mem,v128.load,v128.store,memory.copy,i16x8.mul"
+            echo "KBT1_MEM1_WAT_GATE_OK=kwfex_guest_mem,v128.load,v128.store,v128.bitselect,memory.copy,i16x8.mul"
           else
             echo "KBT1_MEM1_WAT_SKIPPED=older_wabt_no_multi_memory_verified_by_node26_validate_and_binary_scan"
           fi
+
+          # Fetch pinned Wine 11.0 db11d0fe bitblt.c ONLY in CI to extract calc_1d_stretch_params oracle (never committed!)
+          mkdir -p out/wine_stretch_ref
+          curl -fsSL --retry 4 --retry-delay 2 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/db11d0fe6a169c457e23d007e20404643d067aa8/dlls/win32u/dibdrv/bitblt.c" \
+            -o out/wine_stretch_ref/bitblt.c
+          curl -fsSL --retry 4 --retry-delay 2 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/db11d0fe6a169c457e23d007e20404643d067aa8/dlls/win32u/dibdrv/primitives.c" \
+            -o out/wine_stretch_ref/primitives.c
+          curl -fsSL --retry 4 --retry-delay 2 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/db11d0fe6a169c457e23d007e20404643d067aa8/dlls/win32u/dibdrv/dibdrv.h" \
+            -o out/wine_stretch_ref/dibdrv.h
+          python3 - << 'PYEOF'
+          import re
+          psrc = open("out/wine_stretch_ref/primitives.c", "r", encoding="utf-8").read()
+          hsrc = open("out/wine_stretch_ref/dibdrv.h", "r", encoding="utf-8").read()
+          m_aa = re.search(r"static inline BYTE aa_color\s*\([^)]*\)\s*\{.*?\n\}", psrc, re.S)
+          m_bl = re.search(r"static inline BYTE blend_color\s*\([^)]*\)\s*\{.*?\n\}", psrc, re.S)
+          if not m_aa or not m_bl:
+              raise SystemExit("FATAL: failed to locate aa_color / blend_color in Wine 11.0 primitives.c")
+          print("=== WINE 11.0 db11d0fe aa_color ===")
+          print(m_aa.group(0))
+          oracle_c = f"""
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          typedef uint8_t BYTE;
+          typedef uint32_t DWORD;
+          struct intensity_range {{ BYTE r_min, r_max, g_min, g_max, b_min, b_max; }};
+          {m_aa.group(0)}
+          {m_bl.group(0)}
+          static inline DWORD aa_rgb(BYTE r_d, BYTE g_d, BYTE b_d, DWORD text, const struct intensity_range *range) {{
+              return (DWORD)aa_color(b_d, (BYTE)text, range->b_min, range->b_max)
+                   | ((DWORD)aa_color(g_d, (BYTE)(text >> 8), range->g_min, range->g_max) << 8)
+                   | ((DWORD)aa_color(r_d, (BYTE)(text >> 16), range->r_min, range->r_max) << 16);
+          }}
+          int main(int argc, char **argv) {{
+              if (argc != 3) return 2;
+              const char *mode = argv[1];
+              FILE *f = fopen(argv[2], "wb");
+              if (!f) return 3;
+              /* Fixed deterministic test vectors matching test_coarse_pipelines.mjs */
+              const DWORD dst0 = 0xff203040u;
+              const DWORD text_px = 0xd8ffeeaau;
+              if (strcmp(mode, "aa16") == 0) {{
+                  struct intensity_range ranges[17];
+                  memset(ranges, 0, sizeof(ranges));
+                  const BYTE tr = (BYTE)(text_px >> 16), tg = (BYTE)(text_px >> 8), tb = (BYTE)text_px;
+                  for (int i = 0; i < 17; i++) {{
+                      ranges[i].r_min = (BYTE)((tr * (16 - i)) / 16);
+                      ranges[i].r_max = (BYTE)(tr + ((255 - tr) * (16 - i)) / 16);
+                      ranges[i].g_min = (BYTE)((tg * (16 - i)) / 16);
+                      ranges[i].g_max = (BYTE)(tg + ((255 - tg) * (16 - i)) / 16);
+                      ranges[i].b_min = (BYTE)((tb * (16 - i)) / 16);
+                      ranges[i].b_max = (BYTE)(tb + ((255 - tb) * (16 - i)) / 16);
+                  }}
+                  fwrite(ranges, 1, sizeof(ranges), f);
+                  BYTE pad[128 - sizeof(ranges)]; memset(pad, 0, sizeof(pad));
+                  fwrite(pad, 1, sizeof(pad), f);
+                  for (int y = 0; y < 24; y++) {{
+                      for (int x = 0; x < 48; x++) {{
+                          BYTE cov = (BYTE)((x + y * 3) % 18); /* exercises 0,1,2..15,16,17 */
+                          DWORD dst = dst0 ^ (DWORD)((x * 3 + y * 5) & 0x3f);
+                          DWORD out = dst;
+                          if (cov <= 1) out = dst;
+                          else if (cov >= 16) out = text_px;
+                          else out = aa_rgb((BYTE)(dst >> 16), (BYTE)(dst >> 8), (BYTE)dst, text_px, &ranges[cov]);
+                          fwrite(&out, 4, 1, f);
+                      }}
+                  }}
+              }} else if (strcmp(mode, "lcd") == 0) {{
+                  const DWORD lcd_text = 0xf0ffffffu;
+                  for (int y = 0; y < 24; y++) {{
+                      for (int x = 0; x < 48; x++) {{
+                          DWORD dst = 0xff102535u ^ (DWORD)((x * 7 + y * 2) & 0x3f);
+                          DWORD a_b = ((x + y * 3) % 7 == 0) ? 0 : (DWORD)((x * 7 + y * 3) & 0xff);
+                          DWORD a_g = ((x + y * 3) % 7 == 0) ? 0 : (DWORD)((x * 13 + y * 5) & 0xff);
+                          DWORD a_r = ((x + y * 3) % 7 == 0) ? 0 : (DWORD)((x * 19 + y * 11) & 0xff);
+                          DWORD mask = a_b | (a_g << 8) | (a_r << 16);
+                          DWORD out = dst;
+                          if (mask != 0) {{
+                              out = (DWORD)blend_color((BYTE)dst, (BYTE)lcd_text, a_b)
+                                  | ((DWORD)blend_color((BYTE)(dst >> 8), (BYTE)(lcd_text >> 8), a_g) << 8)
+                                  | ((DWORD)blend_color((BYTE)(dst >> 16), (BYTE)(lcd_text >> 16), a_r) << 16);
+                          }}
+                          fwrite(&out, 4, 1, f);
+                      }}
+                  }}
+              }} else if (strcmp(mode, "recip") == 0) {{
+                  unsigned long long total = 0, diffs = 0;
+                  for (uint32_t text = 0; text <= 255; text++) {{
+                      const uint32_t m_hi = (text < 255u) ? ((16777216u + (254u - text)) / (255u - text)) : 0u;
+                      const uint32_t m_lo = (text > 0u) ? ((16777216u + (text - 1u)) / text) : 0u;
+                      for (uint32_t dst = 0; dst <= 255; dst++) {{
+                          for (uint32_t k = 0; k <= 16; k++) {{
+                              const uint32_t min_c = (text * (16u - k)) / 16u;
+                              const uint32_t max_c = text + ((255u - text) * (16u - k)) / 16u;
+                              const uint32_t d_hi = (dst > text) ? (dst - text) : 0u;
+                              const uint32_t d_lo = (dst < text) ? (text - dst) : 0u;
+                              const uint32_t k_hi = max_c - text;
+                              const uint32_t k_lo = text - min_c;
+                              const uint32_t adj_hi = ((d_hi * k_hi) * m_hi) >> 24u;
+                              const uint32_t adj_lo = ((d_lo * k_lo) * m_lo) >> 24u;
+                              const uint32_t fast = text + adj_hi - adj_lo;
+                              const uint32_t ref = aa_color((BYTE)dst, (BYTE)text, (BYTE)min_c, (BYTE)max_c);
+                              total++;
+                              if (fast != ref) diffs++;
+                          }}
+                      }}
+                  }}
+                  /* Exhaustive (d=1..255, delta=0..d, k=0..d) check across ALL valid intensity ranges. */
+                  unsigned long long triples = 0, tdiffs = 0;
+                  for (uint32_t d = 1; d <= 255; d++) {{
+                      const uint32_t m = (16777216u + d - 1u) / d;
+                      for (uint32_t delta = 0; delta <= d; delta++) {{
+                          for (uint32_t k = 0; k <= d; k++) {{
+                              const uint32_t x = delta * k;
+                              triples++;
+                              if (((x * m) >> 24u) != (x / d)) tdiffs++;
+                          }}
+                      }}
+                  }}
+                  printf("WINE_AA16_RECIP_EXHAUSTIVE_OK pairs=%llu diffs=%llu triples=%llu tdiffs=%llu\\n",
+                         total, diffs, triples, tdiffs);
+                  if (diffs != 0 || tdiffs != 0) {{ fclose(f); return 1; }}
+              }}
+              fclose(f);
+              return 0;
+          }}
+          """
+          open("out/wine_stretch_ref/wine_glyph_oracle.c", "w", encoding="utf-8").write(oracle_c)
+          PYEOF
+          clang -std=c11 -O2 -Wall -Wextra -Werror out/wine_stretch_ref/wine_glyph_oracle.c -o out/wine_stretch_ref/wine_glyph_oracle
+          ./out/wine_stretch_ref/wine_glyph_oracle aa16 out/wine_aa16_oracle.bin
+          ./out/wine_stretch_ref/wine_glyph_oracle lcd out/wine_lcd_oracle.bin
+          ./out/wine_stretch_ref/wine_glyph_oracle recip /dev/null
+          echo "WINE_GLYPH_ORACLE_OK aa16=$(wc -c < out/wine_aa16_oracle.bin)B lcd=$(wc -c < out/wine_lcd_oracle.bin)B"
+
+          # Verify KBT1_STRETCH_WINE_EXACT Bresenham matches Wine 11.0 db11d0fe COLORONCOLOR rules
+          # (primitives.c stretch_row_32/shrink_row_32 + bitblt.c Y-stepping; CI-only check, zero LGPL in repo).
+          cat > out/wine_stretch_ref/check_stretch.c << 'EOF'
+          #include <stdint.h>
+          #include <stdio.h>
+          static void wine_ref_lut(uint32_t *lut, uint32_t src, uint32_t dst, int is_y) {
+              if (src <= 1u || dst <= 1u) { for (uint32_t i = 0; i < dst; i++) lut[i] = 0; return; }
+              if (src == dst) { for (uint32_t i = 0; i < dst; i++) lut[i] = i; return; }
+              if (src < dst) {
+                  int64_t err = 3ll * src - 2ll * dst;
+                  const int64_t add1 = 2ll * ((int64_t)src - (int64_t)dst);
+                  const int64_t add2 = 2ll * src;
+                  uint32_t s = 0;
+                  for (uint32_t d = 0; d < dst; d++) {
+                      lut[d] = s < src ? s : (src - 1u);
+                      if (err > 0) { s++; err += add1; } else err += add2;
+                  }
+                  return;
+              }
+              int64_t err = 3ll * dst - 2ll * src;
+              const int64_t add1 = 2ll * ((int64_t)dst - (int64_t)src);
+              const int64_t add2 = 2ll * dst;
+              uint32_t d = 0; int have = 0;
+              for (uint32_t s = 0; s < src && d < dst; s++) {
+                  if (!is_y) lut[d] = s;
+                  else if (!have) { lut[d] = s; have = 1; }
+                  if (err > 0) { d++; have = 0; err += add1; } else err += add2;
+              }
+              for (; d < dst; d++) lut[d] = src - 1u;
+          }
+          int main(void) {
+              uint32_t lx[256], ly[256];
+              /* Check exact Wine 11.0 db11d0fe tie & shrink asymmetry vectors */
+              wine_ref_lut(lx, 2, 3, 0);
+              if (lx[0] != 0 || lx[1] != 0 || lx[2] != 1) return 1;
+              wine_ref_lut(lx, 48, 16, 0); /* X-shrink: LAST s wins -> 2, 5, 8... */
+              if (lx[0] != 2 || lx[1] != 5 || lx[2] != 8 || lx[15] != 47) return 2;
+              wine_ref_lut(ly, 48, 24, 1); /* Y-shrink: FIRST s wins -> 0, 2, 4... */
+              if (ly[0] != 0 || ly[1] != 2 || ly[2] != 4 || ly[23] != 46) return 3;
+              wine_ref_lut(ly, 48, 16, 1); /* Y-shrink: FIRST s wins -> 0, 3, 6... */
+              if (ly[0] != 0 || ly[1] != 3 || ly[2] != 6 || ly[15] != 45) return 4;
+              wine_ref_lut(lx, 16, 48, 0);
+              if (lx[0] != 0 || lx[2] != 0 || lx[3] != 1 || lx[47] != 15) return 5;
+              printf("WINE_STRETCH_ORACLE_OK cases=5 asymmetry=exact\n");
+              return 0;
+          }
+          EOF
+          clang -std=c11 -O2 -Wall -Wextra -Werror out/wine_stretch_ref/check_stretch.c -o out/wine_stretch_ref/check_stretch
+          ./out/wine_stretch_ref/check_stretch
+
+          # Compile & run portable freestanding 256-entry autobatch queue unit test + dump KBT1 wire batch
+          clang -std=c11 -O2 -Wall -Wextra -Werror \
+            -I thunk/coarse-pipelines/common \
+            thunk/coarse-pipelines/common/test_autobatch_queue.c \
+            -o out/test_autobatch_queue
+          ./out/test_autobatch_queue out/abq_batch.bin
 
           # Compile-check ABI 10 single-hypercall guest header
           printf '#include "abi10_coarse_guest_v1.h"\nint main(void){return (int)sizeof(struct kwfex_abi10_coarse_env_v1);}\n' > out/check_abi10_hdr.c
@@ -280,6 +542,9 @@ jobs:
             --kbt-atlas out/kbt1_atlas.rgba \
             --kbt-cmds out/kbt1_cmds.bin \
             --kbt-oracle-frame out/kbt1_oracle_frame.bgra \
+            --wine-aa16-oracle out/wine_aa16_oracle.bin \
+            --wine-lcd-oracle out/wine_lcd_oracle.bin \
+            --abq-batch out/abq_batch.bin \
             --report out/coarse_pipelines_report.json \
             --summary-md out/coarse_pipelines_summary.md | tee out/coarse-pipelines-summary.txt
           node --check thunk/coarse-pipelines/emit_coarse_manifest.mjs

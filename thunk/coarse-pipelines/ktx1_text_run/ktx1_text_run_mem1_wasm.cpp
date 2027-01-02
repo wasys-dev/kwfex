@@ -30,6 +30,7 @@
 #include FT_MODULE_H
 
 #include "ktx1_contract_v1.h"
+#include "kwfex_mem1_inline_dtlb.h"
 
 #define KWFEX_CF_ST_OK         0
 #define KWFEX_CF_ST_UNMAPPED   1
@@ -42,7 +43,7 @@
 
 #define KTX1_MEM1_SPLIT_SLICE  (-99)
 #define KTX1_MAX_SLICE_BYTES   65536u
-#define KTX1_DST_WIN_SLOTS     32u
+#define KTX1_DST_WIN_SLOTS     1024u /* 4 MiB zero-conflict VPN map for scattered 4 KiB PFNs */
 
 extern "C" {
   void *kwfex_ft_priv_alloc(size_t size);
@@ -104,6 +105,7 @@ struct ktx1_face_slot_t {
   uint32_t gen;
   FT_Face  face;
   uint32_t font_size;
+  uint32_t last_pixel_size;
   uint8_t *font_buf;
 };
 
@@ -133,7 +135,9 @@ struct ktx1_cache_entry_t {
   uint32_t last_use;
 };
 
+static constexpr uint32_t KTX1_CACHE_HASH_SLOTS = 256u;
 static ktx1_cache_entry_t g_cache[KTX1_CACHE_SLOTS];
+static uint8_t g_cache_hash[KTX1_CACHE_HASH_SLOTS];
 static uint8_t g_cache_pool[KTX1_CACHE_POOL_BYTES] __attribute__((aligned(16)));
 static uint32_t g_cache_pool_top = 0u;
 static uint32_t g_cache_clock = 0u;
@@ -157,17 +161,65 @@ static ktx1_resolved_glyph_t g_resolved[KTX1_MAX_ITEMS];
 static uint8_t g_fallback_bmp[64u * 1024u];
 static ktx1_text_run_req_v1 g_batch_runs[KTX1_MAX_BATCH];
 
-/* Per-run 32-slot 64 KiB-aligned dst write-window cache (cleared on every run entry). */
+/* Per-run direct-mapped 1024-slot 4 KiB VPN dst write-window cache + 2-slot MRU
+ * (O(1) epoch-invalidated on every run entry; 0 intra-DIB conflicts up to 4 MiB
+ * even on scattered demand-paged Linux 4 KiB PFNs). */
 struct slice_win_t {
   uint64_t va0;
   uint64_t va1;
   uint64_t off;
+  uint32_t epoch;
 };
-static slice_win_t g_dst_last;
+static uint32_t g_dst_epoch = 0u;
+static slice_win_t g_dst_mru[2];
 static slice_win_t g_dst_win[KTX1_DST_WIN_SLOTS];
-static uint32_t g_dst_win_cnt = 0u;
-static uint32_t g_dst_win_next = 0u;
 static uint64_t g_dst_base_va = 0u;
+static kwfex_inline_dtlb_state g_dtlb = {};
+
+extern "C" void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes) {
+  kwfex_dtlb_bind(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes);
+}
+
+extern "C" void kwfex_mem1_bind_dtlb_v2(
+    uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes, uint64_t asid_id) {
+  kwfex_dtlb_bind_v2(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes, asid_id);
+}
+
+extern "C" void kwfex_mem1_bind_gen(uint64_t gen_off, uint64_t guest_mem_bytes) {
+  kwfex_dtlb_bind_gen(&g_dtlb, gen_off, guest_mem_bytes);
+}
+
+extern "C" void kwfex_mem1_bind_gen_v2(uint64_t gen_off, uint64_t guest_mem_bytes, uint64_t asid_id) {
+  kwfex_dtlb_bind_gen_v2(&g_dtlb, gen_off, guest_mem_bytes, asid_id);
+}
+
+extern "C" uint32_t kwfex_mem1_dtlb_invalidate_range(uint64_t va, uint64_t len) {
+  return kwfex_dtlb_invalidate_range(&g_dtlb, va, len);
+}
+
+extern "C" void kwfex_mem1_cache_reset(void) {
+  kwfex_dtlb_cache_reset(&g_dtlb);
+}
+
+extern "C" void kwfex_mem1_dtlb_get_asid_info(uint64_t out_ptr) {
+  kwfex_dtlb_write_asid_info(&g_dtlb, out_ptr);
+}
+
+extern "C" uint32_t ktx1_mem1_gen_reloads(void) { return g_dtlb.gen_reloads; }
+
+static inline int32_t dtlb_preflight_r(uint64_t va, uint64_t len) {
+  const int32_t rc = kwfex_dtlb_preflight_span(&g_dtlb, va, len, 0);
+  if (rc == 1) return KWFEX_CF_ST_OK;
+  if (rc < 0) return rc;
+  return kwfex_cf_preflight_read_span(va, len);
+}
+
+static inline int32_t dtlb_preflight_w(uint64_t va, uint64_t len) {
+  const int32_t rc = kwfex_dtlb_preflight_span(&g_dtlb, va, len, 1);
+  if (rc == 1) return KWFEX_CF_ST_OK;
+  if (rc < 0) return rc;
+  return kwfex_cf_preflight_write_span(va, len);
+}
 
 static inline int ranges_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen) {
   if (alen == 0u || blen == 0u) return 0;
@@ -184,7 +236,9 @@ static int32_t g_read_all(uint64_t va, void *dst, uint32_t len) {
   while (pos < len) {
     const uint32_t rem = len - pos;
     const int32_t req = static_cast<int32_t>(rem > KTX1_MAX_SLICE_BYTES ? KTX1_MAX_SLICE_BYTES : rem);
-    const int32_t n = kwfex_cf_page_slice_read_span(va + static_cast<uint64_t>(pos), req, &off);
+    const uint64_t cur = va + static_cast<uint64_t>(pos);
+    int32_t n = kwfex_dtlb_resolve_slice(&g_dtlb, cur, req, 0, &off);
+    if (n == 0) n = kwfex_cf_page_slice_read_span(cur, req, &off);
     if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
     m1_copy_g2p(out + pos, off, static_cast<uint64_t>(static_cast<uint32_t>(n)));
     pos += static_cast<uint32_t>(n);
@@ -199,7 +253,9 @@ static int32_t g_write_all(uint64_t va, const void *src, uint32_t len) {
   while (pos < len) {
     const uint32_t rem = len - pos;
     const int32_t req = static_cast<int32_t>(rem > KTX1_MAX_SLICE_BYTES ? KTX1_MAX_SLICE_BYTES : rem);
-    const int32_t n = kwfex_cf_page_slice_write_span(va + static_cast<uint64_t>(pos), req, &off);
+    const uint64_t cur = va + static_cast<uint64_t>(pos);
+    int32_t n = kwfex_dtlb_resolve_slice(&g_dtlb, cur, req, 1, &off);
+    if (n == 0) n = kwfex_cf_page_slice_write_span(cur, req, &off);
     if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
     m1_copy_p2g(off, in + pos, static_cast<uint64_t>(static_cast<uint32_t>(n)));
     pos += static_cast<uint32_t>(n);
@@ -208,63 +264,81 @@ static int32_t g_write_all(uint64_t va, const void *src, uint32_t len) {
 }
 
 static inline void reset_dst_win(uint64_t dib_va) {
-  g_dst_last.va0 = 1u; g_dst_last.va1 = 0u; g_dst_last.off = 0u;
-  g_dst_win_cnt = 0u;
-  g_dst_win_next = 0u;
+  g_dst_epoch++;
+  if (g_dst_epoch == 0u) {
+    g_dst_epoch = 1u;
+    for (uint32_t i = 0u; i < KTX1_DST_WIN_SLOTS; ++i) g_dst_win[i].epoch = 0u;
+  }
+  g_dst_mru[0].epoch = 0u;
+  g_dst_mru[1].epoch = 0u;
   g_dst_base_va = dib_va;
 }
 
 static inline int win_hit(const slice_win_t *w, uint64_t va, uint32_t bytes, uint64_t *out_off) {
-  if (va >= w->va0 && va < w->va1 && static_cast<uint64_t>(bytes) <= (w->va1 - va)) {
+  if (w->epoch == g_dst_epoch && va >= w->va0 && va < w->va1 && static_cast<uint64_t>(bytes) <= (w->va1 - va)) {
     *out_off = w->off + (va - w->va0);
     return 1;
   }
   return 0;
 }
 
+static inline void dst_mru_promote(const slice_win_t *w) {
+  if (g_dst_mru[0].epoch != g_dst_epoch || g_dst_mru[0].va0 != w->va0) {
+    g_dst_mru[1] = g_dst_mru[0];
+    g_dst_mru[0] = *w;
+  }
+}
+
+static inline void dst_win_insert_span(uint64_t va0, uint64_t va1, uint64_t off) {
+  const slice_win_t w = { va0, va1, off, g_dst_epoch };
+  const uint64_t p_first = va0 & ~4095ull;
+  const uint64_t p_last = (va1 - 1ull) & ~4095ull;
+  for (uint64_t p = p_first; ; p += 4096ull) {
+    g_dst_win[static_cast<uint32_t>(p >> 12u) & (KTX1_DST_WIN_SLOTS - 1u)] = w;
+    if (p == p_last) break;
+  }
+  dst_mru_promote(&w);
+}
+
 static inline int32_t dst_span_slice(uint64_t va, uint32_t bytes, uint64_t dib_end, uint64_t *out_off) {
-  if (win_hit(&g_dst_last, va, bytes, out_off)) return KWFEX_CF_ST_OK;
-  for (uint32_t s = 0u; s < g_dst_win_cnt; ++s) {
-    if (win_hit(&g_dst_win[s], va, bytes, out_off)) {
-      g_dst_last = g_dst_win[s];
-      return KWFEX_CF_ST_OK;
-    }
+  if (win_hit(&g_dst_mru[0], va, bytes, out_off)) return KWFEX_CF_ST_OK;
+  if (win_hit(&g_dst_mru[1], va, bytes, out_off)) {
+    const slice_win_t tmp = g_dst_mru[1];
+    g_dst_mru[1] = g_dst_mru[0];
+    g_dst_mru[0] = tmp;
+    return KWFEX_CF_ST_OK;
   }
-  /* Align query down to 64 KiB DIB bucket so all glyphs share <=16 spans per 1 MiB FB. */
-  const uint64_t q_va = g_dst_base_va + ((va - g_dst_base_va) & ~0xffffull);
-  const uint64_t q_rem = dib_end - q_va;
-  const int32_t q_req = static_cast<int32_t>(q_rem > KTX1_MAX_SLICE_BYTES ? KTX1_MAX_SLICE_BYTES : q_rem);
-  uint64_t q_off = 0u;
-  const int32_t qn = kwfex_cf_page_slice_write_span(q_va, q_req, &q_off);
-  if (qn < 0) return qn;
-  if (qn > 0) {
-    const uint64_t q_end = q_va + static_cast<uint64_t>(static_cast<uint32_t>(qn));
-    if (va >= q_va && va < q_end && static_cast<uint64_t>(bytes) <= (q_end - va)) {
-      const uint32_t slot = g_dst_win_next & (KTX1_DST_WIN_SLOTS - 1u);
-      g_dst_win_next = slot + 1u;
-      if (g_dst_win_cnt < KTX1_DST_WIN_SLOTS) g_dst_win_cnt++;
-      g_dst_win[slot].va0 = q_va;
-      g_dst_win[slot].va1 = q_end;
-      g_dst_win[slot].off = q_off;
-      g_dst_last = g_dst_win[slot];
-      *out_off = q_off + (va - q_va);
-      return KWFEX_CF_ST_OK;
-    }
+  const uint32_t slot = static_cast<uint32_t>(va >> 12u) & (KTX1_DST_WIN_SLOTS - 1u);
+  if (win_hit(&g_dst_win[slot], va, bytes, out_off)) {
+    dst_mru_promote(&g_dst_win[slot]);
+    return KWFEX_CF_ST_OK;
   }
-  /* Fragmented 4 KiB PFN fallback: query exact span VA. */
-  const uint64_t rem = dib_end - va;
+  /* Align miss down ONLY to current 4 KiB page (clamped >= g_dst_base_va):
+   * 1 host call per scattered 4 KiB PFN, or 1 call per contiguous 64 KiB run! */
+  uint64_t page_va = va & ~4095ull;
+  if (page_va < g_dst_base_va) page_va = g_dst_base_va;
+  const uint64_t rem = dib_end - page_va;
   const int32_t req = static_cast<int32_t>(rem > KTX1_MAX_SLICE_BYTES ? KTX1_MAX_SLICE_BYTES : rem);
   uint64_t off = 0u;
-  const int32_t n = kwfex_cf_page_slice_write_span(va, req, &off);
+  int32_t n = kwfex_dtlb_resolve_slice(&g_dtlb, page_va, req, 1, &off);
+  if (n == 0) n = kwfex_cf_page_slice_write_span(page_va, req, &off);
   if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
-  if (static_cast<uint32_t>(n) >= bytes) {
-    const uint32_t slot = g_dst_win_next & (KTX1_DST_WIN_SLOTS - 1u);
-    g_dst_win_next = slot + 1u;
-    if (g_dst_win_cnt < KTX1_DST_WIN_SLOTS) g_dst_win_cnt++;
-    g_dst_win[slot].va0 = va;
-    g_dst_win[slot].va1 = va + static_cast<uint64_t>(static_cast<uint32_t>(n));
-    g_dst_win[slot].off = off;
-    g_dst_last = g_dst_win[slot];
+  const uint64_t q_end = page_va + static_cast<uint64_t>(static_cast<uint32_t>(n));
+  if (va >= page_va && va < q_end) {
+    dst_win_insert_span(page_va, q_end, off);
+    if (static_cast<uint64_t>(bytes) <= (q_end - va)) {
+      *out_off = off + (va - page_va);
+      return KWFEX_CF_ST_OK;
+    }
+    return KTX1_MEM1_SPLIT_SLICE;
+  }
+  if (page_va == va) return KTX1_MEM1_SPLIT_SLICE;
+  const uint64_t rrem = dib_end - va;
+  const int32_t rreq = static_cast<int32_t>(rrem > KTX1_MAX_SLICE_BYTES ? KTX1_MAX_SLICE_BYTES : rrem);
+  const int32_t rn = kwfex_cf_page_slice_write_span(va, rreq, &off);
+  if (rn <= 0) return rn < 0 ? rn : -KWFEX_CF_ST_UNMAPPED;
+  if (static_cast<uint32_t>(rn) >= bytes) {
+    dst_win_insert_span(va, va + static_cast<uint64_t>(static_cast<uint32_t>(rn)), off);
     *out_off = off;
     return KWFEX_CF_ST_OK;
   }
@@ -272,18 +346,47 @@ static inline int32_t dst_span_slice(uint64_t va, uint32_t bytes, uint64_t dib_e
 }
 
 static void zero_bytes(void *p, size_t n) {
-  volatile uint8_t *vp = static_cast<volatile uint8_t *>(p);
-  for (size_t i = 0u; i < n; ++i) vp[i] = 0u;
+  uint8_t *d = static_cast<uint8_t *>(p);
+  size_t i = 0u;
+#ifdef __wasm_simd128__
+  const v128_t z = wasm_i8x16_splat(0);
+  for (; i + 16u <= n; i += 16u) wasm_v128_store(d + i, z);
+#endif
+  for (; i + 8u <= n; i += 8u) {
+    typedef uint64_t __attribute__((__aligned__(1))) ktx1_u64_ua;
+    *reinterpret_cast<ktx1_u64_ua *>(d + i) = 0u;
+  }
+  for (; i < n; ++i) d[i] = 0u;
 }
 static void copy_bytes(void *dst, const void *src, size_t n) {
-  volatile uint8_t *d = static_cast<volatile uint8_t *>(dst);
+  uint8_t *d = static_cast<uint8_t *>(dst);
   const uint8_t *s = static_cast<const uint8_t *>(src);
-  for (size_t i = 0u; i < n; ++i) d[i] = s[i];
+  size_t i = 0u;
+#ifdef __wasm_simd128__
+  for (; i + 16u <= n; i += 16u) {
+    wasm_v128_store(d + i, wasm_v128_load(s + i));
+  }
+#endif
+  for (; i + 4u <= n; i += 4u) {
+    typedef uint32_t __attribute__((__aligned__(1))) ktx1_u32_ua;
+    *reinterpret_cast<ktx1_u32_ua *>(d + i) = *reinterpret_cast<const ktx1_u32_ua *>(s + i);
+  }
+  for (; i < n; ++i) d[i] = s[i];
 }
 
 static void cache_reset_internal(void) {
   for (uint32_t i = 0u; i < KTX1_CACHE_SLOTS; ++i) g_cache[i].valid = 0u;
+  for (uint32_t i = 0u; i < KTX1_CACHE_HASH_SLOTS; ++i) g_cache_hash[i] = 0u;
   g_cache_pool_top = 0u;
+}
+
+static inline uint32_t cache_hash_idx(
+    uint64_t face_handle, uint32_t pixel_size, uint32_t codepoint, uint32_t mode) {
+  uint32_t h = static_cast<uint32_t>(face_handle ^ (face_handle >> 32u)) * 2654435761u;
+  h ^= pixel_size * 40503u;
+  h ^= codepoint * 2246822519u;
+  h ^= mode * 3266489917u;
+  return (h ^ (h >> 16u)) & (KTX1_CACHE_HASH_SLOTS - 1u);
 }
 
 static void ensure_init(void) {
@@ -312,8 +415,10 @@ static int32_t cache_lookup_or_raster(
     uint32_t pixel_size, uint32_t codepoint, uint32_t mode,
     ktx1_resolved_glyph_t *out, uint32_t *run_hits, uint32_t *run_misses) {
   g_cache_clock++;
-  for (uint32_t i = 0u; i < KTX1_CACHE_SLOTS; ++i) {
-    ktx1_cache_entry_t *e = &g_cache[i];
+  const uint32_t hidx = cache_hash_idx(face_handle, pixel_size, codepoint, mode);
+  const uint32_t hint = g_cache_hash[hidx];
+  if (hint != 0u && hint <= KTX1_CACHE_SLOTS) {
+    ktx1_cache_entry_t *e = &g_cache[hint - 1u];
     if (e->valid && e->face_handle == face_handle &&
         e->pixel_size == pixel_size && e->codepoint == codepoint && e->mode == mode) {
       e->last_use = g_cache_clock;
@@ -325,11 +430,29 @@ static int32_t cache_lookup_or_raster(
       return KWFEX_CF_ST_OK;
     }
   }
+  for (uint32_t i = 0u; i < KTX1_CACHE_SLOTS; ++i) {
+    ktx1_cache_entry_t *e = &g_cache[i];
+    if (e->valid && e->face_handle == face_handle &&
+        e->pixel_size == pixel_size && e->codepoint == codepoint && e->mode == mode) {
+      e->last_use = g_cache_clock;
+      g_cache_hash[hidx] = static_cast<uint8_t>(i + 1u);
+      out->width = e->width; out->rows = e->rows; out->pitch = e->pitch;
+      out->bitmap_left = e->bitmap_left; out->bitmap_top = e->bitmap_top;
+      out->pixel_mode = e->pixel_mode; out->byte_len = e->byte_len;
+      out->pixels = e->byte_len > 0u ? (g_cache_pool + e->pool_off) : nullptr;
+      (*run_hits)++; g_cache_hits_total++;
+      return KWFEX_CF_ST_OK;
+    }
+  }
 
   (*run_misses)++; g_cache_misses_total++;
   const int is_lcd = (mode == KTX1_FLAG_LCD_RGB);
-  FT_Error ferr = FT_Set_Pixel_Sizes(fs->face, 0u, pixel_size);
-  if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+  FT_Error ferr = 0;
+  if (fs->last_pixel_size != pixel_size) {
+    ferr = FT_Set_Pixel_Sizes(fs->face, 0u, pixel_size);
+    if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+    fs->last_pixel_size = pixel_size;
+  }
   ferr = FT_Load_Char(fs->face, static_cast<FT_ULong>(codepoint),
                       is_lcd ? (FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_LCD) : FT_LOAD_NO_BITMAP);
   if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
@@ -376,11 +499,19 @@ static int32_t cache_lookup_or_raster(
     g_cache_pool_top += aligned;
   }
   ktx1_cache_entry_t *e = &g_cache[slot_idx];
+  if (e->valid) {
+    const uint32_t old_hidx = cache_hash_idx(
+        e->face_handle, e->pixel_size, e->codepoint, e->mode);
+    if (g_cache_hash[old_hidx] == static_cast<uint8_t>(slot_idx + 1u)) {
+      g_cache_hash[old_hidx] = 0u;
+    }
+  }
   e->valid = 1u; e->face_handle = face_handle; e->pixel_size = pixel_size;
   e->codepoint = codepoint; e->mode = mode; e->pixel_mode = s->bitmap.pixel_mode;
   e->width = s->bitmap.width; e->rows = s->bitmap.rows; e->pitch = s->bitmap.pitch;
   e->bitmap_left = s->bitmap_left; e->bitmap_top = s->bitmap_top;
   e->byte_len = byte_len; e->pool_off = pool_off; e->last_use = g_cache_clock;
+  g_cache_hash[hidx] = static_cast<uint8_t>(slot_idx + 1u);
 
   out->width = e->width; out->rows = e->rows; out->pitch = e->pitch;
   out->bitmap_left = e->bitmap_left; out->bitmap_top = e->bitmap_top;
@@ -406,6 +537,11 @@ static inline v128_t ktx1_blend_pair_u16x8(
 }
 #endif
 
+static inline uint32_t ktx1_div255_round_u32(uint32_t x) {
+  const uint32_t t = x + 128u;
+  return (t + (t >> 8u)) >> 8u;
+}
+
 static inline uint32_t blend_px_lcd_u32(
     uint32_t dpx, uint32_t dst_fmt, uint32_t fg_r, uint32_t fg_g, uint32_t fg_b,
     uint32_t ar, uint32_t ag, uint32_t ab, uint32_t amax) {
@@ -413,10 +549,10 @@ static inline uint32_t blend_px_lcd_u32(
   const uint32_t dg = (dpx >> 8u) & 0xffu;
   const uint32_t db = (dst_fmt == KTX1_FMT_BGRA) ? (dpx & 0xffu) : ((dpx >> 16u) & 0xffu);
   const uint32_t da = (dpx >> 24u) & 0xffu;
-  const uint32_t or_ = (fg_r * ar + dr * (255u - ar) + 127u) / 255u;
-  const uint32_t og_ = (fg_g * ag + dg * (255u - ag) + 127u) / 255u;
-  const uint32_t ob_ = (fg_b * ab + db * (255u - ab) + 127u) / 255u;
-  const uint32_t oa_ = amax + (da * (255u - amax) + 127u) / 255u;
+  const uint32_t or_ = ktx1_div255_round_u32(fg_r * ar + dr * (255u - ar));
+  const uint32_t og_ = ktx1_div255_round_u32(fg_g * ag + dg * (255u - ag));
+  const uint32_t ob_ = ktx1_div255_round_u32(fg_b * ab + db * (255u - ab));
+  const uint32_t oa_ = amax + ktx1_div255_round_u32(da * (255u - amax));
   if (dst_fmt == KTX1_FMT_BGRA) return ob_ | (og_ << 8u) | (or_ << 16u) | (oa_ << 24u);
   return or_ | (og_ << 8u) | (ob_ << 16u) | (oa_ << 24u);
 }
@@ -428,20 +564,27 @@ static inline uint32_t blend_px_gray_u32(
   const uint32_t dg = (dpx >> 8u) & 0xffu;
   const uint32_t db = (dst_fmt == KTX1_FMT_BGRA) ? (dpx & 0xffu) : ((dpx >> 16u) & 0xffu);
   const uint32_t da = (dpx >> 24u) & 0xffu;
-  const uint32_t or_ = (fg_r * eff_a + dr * inv_a + 127u) / 255u;
-  const uint32_t og_ = (fg_g * eff_a + dg * inv_a + 127u) / 255u;
-  const uint32_t ob_ = (fg_b * eff_a + db * inv_a + 127u) / 255u;
-  const uint32_t oa_ = eff_a + (da * inv_a + 127u) / 255u;
+  const uint32_t or_ = ktx1_div255_round_u32(fg_r * eff_a + dr * inv_a);
+  const uint32_t og_ = ktx1_div255_round_u32(fg_g * eff_a + dg * inv_a);
+  const uint32_t ob_ = ktx1_div255_round_u32(fg_b * eff_a + db * inv_a);
+  const uint32_t oa_ = eff_a + ktx1_div255_round_u32(da * inv_a);
   if (dst_fmt == KTX1_FMT_BGRA) return ob_ | (og_ << 8u) | (or_ << 16u) | (oa_ << 24u);
   return or_ | (og_ << 8u) | (ob_ << 16u) | (oa_ << 24u);
 }
+
+struct ktx1_dst_pin_t {
+  uint64_t dib_va;
+  uint64_t va0;
+  uint64_t va1;
+  uint64_t off;
+};
 
 /* Composite one cached glyph DIRECTLY into guest RAM mem0 (`kwfex_guest_mem.memory`)! */
 static int32_t blend_glyph_into_mem1(
     uint64_t dib_va, uint64_t dib_end, uint32_t dst_stride, uint32_t dst_fmt,
     int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1,
     uint32_t fg_argb, int32_t pen_x, int32_t pen_y, const ktx1_resolved_glyph_t *g,
-    uint32_t *out_pixels_hit) {
+    uint32_t *out_pixels_hit, ktx1_dst_pin_t *pin) {
   if (g->width == 0u || g->rows == 0u || !g->pixels) return KWFEX_CF_ST_OK;
   const uint32_t fg_a = (fg_argb >> 24u) & 0xffu;
   const uint32_t fg_r = (fg_argb >> 16u) & 0xffu;
@@ -472,7 +615,20 @@ static int32_t blend_glyph_into_mem1(
   const uint32_t span_w = static_cast<uint32_t>(x_hi - x_lo);
   const uint32_t span_bytes = span_w * 4u;
   uint32_t pixels_hit = 0u;
+  if (pin->dib_va != dib_va) {
+    pin->dib_va = dib_va;
+    pin->va0 = 0u;
+    pin->va1 = 0u;
+    pin->off = 0u;
+  }
+  uint64_t dw_va0 = pin->va0, dw_va1 = pin->va1, dw_off = pin->off;
+  const int full_fga = (fg_a == 255u);
+#ifdef __wasm_simd128__
+  const v128_t sw_lo = wasm_i8x16_make(0, -1, 0, -1, 0, -1, 0, -1, 1, -1, 1, -1, 1, -1, 1, -1);
+  const v128_t sw_hi = wasm_i8x16_make(2, -1, 2, -1, 2, -1, 2, -1, 3, -1, 3, -1, 3, -1, 3, -1);
+#endif
 
+  /* Stage AK: pinned dst MRU window persists across all glyphs & runs sharing a DIB. */
   for (int32_t dy = y_lo; dy < y_hi; ++dy) {
     const uint32_t src_r = static_cast<uint32_t>(dy - gy0);
     const uint8_t *srow = g->pitch >= 0
@@ -481,8 +637,21 @@ static int32_t blend_glyph_into_mem1(
     const uint64_t rva = dib_va + static_cast<uint64_t>(static_cast<uint32_t>(dy)) * dst_stride
                        + static_cast<uint64_t>(static_cast<uint32_t>(x_lo)) * 4u;
     uint64_t doff = 0u;
-    const int32_t drc = dst_span_slice(rva, span_bytes, dib_end, &doff);
-    if (drc < 0 && drc != KTX1_MEM1_SPLIT_SLICE) return drc;
+    int32_t drc = 0;
+    if (rva >= dw_va0 && rva < dw_va1 && static_cast<uint64_t>(span_bytes) <= (dw_va1 - rva)) {
+      doff = dw_off + (rva - dw_va0);
+    } else {
+      drc = dst_span_slice(rva, span_bytes, dib_end, &doff);
+      if (drc < 0 && drc != KTX1_MEM1_SPLIT_SLICE) return drc;
+      if (drc == 0 && g_dst_mru[0].epoch == g_dst_epoch) {
+        dw_va0 = g_dst_mru[0].va0;
+        dw_va1 = g_dst_mru[0].va1;
+        dw_off = g_dst_mru[0].off;
+        pin->va0 = dw_va0;
+        pin->va1 = dw_va1;
+        pin->off = dw_off;
+      }
+    }
 
     if (drc == 0) {
       int32_t dx = x_lo;
@@ -490,18 +659,18 @@ static int32_t blend_glyph_into_mem1(
       if (is_lcd) {
         for (; dx + 4 <= x_hi; dx += 4) {
           const uint8_t *sp = srow + static_cast<uint32_t>(dx - gx0) * 3u;
-          const uint32_t ar0 = (static_cast<uint32_t>(sp[0])  * fg_a + 127u) / 255u;
-          const uint32_t ag0 = (static_cast<uint32_t>(sp[1])  * fg_a + 127u) / 255u;
-          const uint32_t ab0 = (static_cast<uint32_t>(sp[2])  * fg_a + 127u) / 255u;
-          const uint32_t ar1 = (static_cast<uint32_t>(sp[3])  * fg_a + 127u) / 255u;
-          const uint32_t ag1 = (static_cast<uint32_t>(sp[4])  * fg_a + 127u) / 255u;
-          const uint32_t ab1 = (static_cast<uint32_t>(sp[5])  * fg_a + 127u) / 255u;
-          const uint32_t ar2 = (static_cast<uint32_t>(sp[6])  * fg_a + 127u) / 255u;
-          const uint32_t ag2 = (static_cast<uint32_t>(sp[7])  * fg_a + 127u) / 255u;
-          const uint32_t ab2 = (static_cast<uint32_t>(sp[8])  * fg_a + 127u) / 255u;
-          const uint32_t ar3 = (static_cast<uint32_t>(sp[9])  * fg_a + 127u) / 255u;
-          const uint32_t ag3 = (static_cast<uint32_t>(sp[10]) * fg_a + 127u) / 255u;
-          const uint32_t ab3 = (static_cast<uint32_t>(sp[11]) * fg_a + 127u) / 255u;
+          const uint32_t ar0 = full_fga ? sp[0]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[0])  * fg_a);
+          const uint32_t ag0 = full_fga ? sp[1]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[1])  * fg_a);
+          const uint32_t ab0 = full_fga ? sp[2]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[2])  * fg_a);
+          const uint32_t ar1 = full_fga ? sp[3]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[3])  * fg_a);
+          const uint32_t ag1 = full_fga ? sp[4]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[4])  * fg_a);
+          const uint32_t ab1 = full_fga ? sp[5]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[5])  * fg_a);
+          const uint32_t ar2 = full_fga ? sp[6]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[6])  * fg_a);
+          const uint32_t ag2 = full_fga ? sp[7]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[7])  * fg_a);
+          const uint32_t ab2 = full_fga ? sp[8]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[8])  * fg_a);
+          const uint32_t ar3 = full_fga ? sp[9]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[9])  * fg_a);
+          const uint32_t ag3 = full_fga ? sp[10] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[10]) * fg_a);
+          const uint32_t ab3 = full_fga ? sp[11] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[11]) * fg_a);
           const uint32_t am0 = ar0 > ag0 ? (ar0 > ab0 ? ar0 : ab0) : (ag0 > ab0 ? ag0 : ab0);
           const uint32_t am1 = ar1 > ag1 ? (ar1 > ab1 ? ar1 : ab1) : (ag1 > ab1 ? ag1 : ab1);
           const uint32_t am2 = ar2 > ag2 ? (ar2 > ab2 ? ar2 : ab2) : (ag2 > ab2 ? ag2 : ab2);
@@ -526,16 +695,17 @@ static int32_t blend_glyph_into_mem1(
         for (; dx + 4 <= x_hi; dx += 4) {
           const uint8_t *sp = srow + static_cast<uint32_t>(dx - gx0);
           if ((static_cast<uint32_t>(sp[0]) | sp[1] | sp[2] | sp[3]) == 0u) continue;
-          const uint32_t ea0 = (static_cast<uint32_t>(sp[0]) * fg_a + 127u) / 255u;
-          const uint32_t ea1 = (static_cast<uint32_t>(sp[1]) * fg_a + 127u) / 255u;
-          const uint32_t ea2 = (static_cast<uint32_t>(sp[2]) * fg_a + 127u) / 255u;
-          const uint32_t ea3 = (static_cast<uint32_t>(sp[3]) * fg_a + 127u) / 255u;
+          const uint32_t ea0 = full_fga ? sp[0] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[0]) * fg_a);
+          const uint32_t ea1 = full_fga ? sp[1] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[1]) * fg_a);
+          const uint32_t ea2 = full_fga ? sp[2] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[2]) * fg_a);
+          const uint32_t ea3 = full_fga ? sp[3] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[3]) * fg_a);
           if ((ea0 | ea1 | ea2 | ea3) == 0u) continue;
           pixels_hit += (ea0 != 0u) + (ea1 != 0u) + (ea2 != 0u) + (ea3 != 0u);
           const uint64_t poff = doff + static_cast<uint64_t>(static_cast<uint32_t>(dx - x_lo)) * 4u;
           const v128_t dv = m1_load_v128(poff);
-          const v128_t a_lo = wasm_i16x8_make(ea0, ea0, ea0, ea0, ea1, ea1, ea1, ea1);
-          const v128_t a_hi = wasm_i16x8_make(ea2, ea2, ea2, ea2, ea3, ea3, ea3, ea3);
+          const v128_t ev = wasm_i32x4_splat(static_cast<int32_t>(ea0 | (ea1 << 8u) | (ea2 << 16u) | (ea3 << 24u)));
+          const v128_t a_lo = wasm_i8x16_swizzle(ev, sw_lo);
+          const v128_t a_hi = wasm_i8x16_swizzle(ev, sw_hi);
           const v128_t lo = ktx1_blend_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), fg16, a_lo, a_lo, v255, a_mask);
           const v128_t hi = ktx1_blend_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), fg16, a_hi, a_hi, v255, a_mask);
           m1_store_v128(poff, wasm_u8x16_narrow_i16x8(lo, hi));
@@ -546,9 +716,9 @@ static int32_t blend_glyph_into_mem1(
         const uint32_t sc = static_cast<uint32_t>(dx - gx0);
         const uint64_t poff = doff + static_cast<uint64_t>(static_cast<uint32_t>(dx - x_lo)) * 4u;
         if (is_lcd) {
-          const uint32_t ar = (static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a + 127u) / 255u;
-          const uint32_t ag = (static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a + 127u) / 255u;
-          const uint32_t ab = (static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a + 127u) / 255u;
+          const uint32_t ar = full_fga ? srow[sc * 3u + 0u] : ktx1_div255_round_u32(static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a);
+          const uint32_t ag = full_fga ? srow[sc * 3u + 1u] : ktx1_div255_round_u32(static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a);
+          const uint32_t ab = full_fga ? srow[sc * 3u + 2u] : ktx1_div255_round_u32(static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a);
           const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
           if (amax == 0u) continue;
           m1_store_u32(poff, blend_px_lcd_u32(m1_load_u32(poff), dst_fmt, fg_r, fg_g, fg_b, ar, ag, ab, amax));
@@ -556,7 +726,7 @@ static int32_t blend_glyph_into_mem1(
         } else {
           const uint8_t cov = srow[sc];
           if (cov == 0u) continue;
-          const uint32_t eff_a = (static_cast<uint32_t>(cov) * fg_a + 127u) / 255u;
+          const uint32_t eff_a = full_fga ? cov : ktx1_div255_round_u32(static_cast<uint32_t>(cov) * fg_a);
           if (eff_a == 0u) continue;
           m1_store_u32(poff, blend_px_gray_u32(m1_load_u32(poff), dst_fmt, fg_r, fg_g, fg_b, eff_a));
           pixels_hit++;
@@ -567,28 +737,90 @@ static int32_t blend_glyph_into_mem1(
       int32_t rc = g_read_all(rva, g_row_buf, span_bytes);
       if (rc != 0) return rc;
       uint32_t *dw = reinterpret_cast<uint32_t *>(g_row_buf);
-      for (int32_t dx = x_lo; dx < x_hi; ++dx) {
+      uint32_t row_hit = 0u;
+      int32_t dx = x_lo;
+#ifdef __wasm_simd128__
+      if (is_lcd) {
+        for (; dx + 4 <= x_hi; dx += 4) {
+          const uint8_t *sp = srow + static_cast<uint32_t>(dx - gx0) * 3u;
+          const uint32_t ar0 = full_fga ? sp[0]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[0])  * fg_a);
+          const uint32_t ag0 = full_fga ? sp[1]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[1])  * fg_a);
+          const uint32_t ab0 = full_fga ? sp[2]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[2])  * fg_a);
+          const uint32_t ar1 = full_fga ? sp[3]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[3])  * fg_a);
+          const uint32_t ag1 = full_fga ? sp[4]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[4])  * fg_a);
+          const uint32_t ab1 = full_fga ? sp[5]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[5])  * fg_a);
+          const uint32_t ar2 = full_fga ? sp[6]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[6])  * fg_a);
+          const uint32_t ag2 = full_fga ? sp[7]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[7])  * fg_a);
+          const uint32_t ab2 = full_fga ? sp[8]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[8])  * fg_a);
+          const uint32_t ar3 = full_fga ? sp[9]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[9])  * fg_a);
+          const uint32_t ag3 = full_fga ? sp[10] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[10]) * fg_a);
+          const uint32_t ab3 = full_fga ? sp[11] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[11]) * fg_a);
+          const uint32_t am0 = ar0 > ag0 ? (ar0 > ab0 ? ar0 : ab0) : (ag0 > ab0 ? ag0 : ab0);
+          const uint32_t am1 = ar1 > ag1 ? (ar1 > ab1 ? ar1 : ab1) : (ag1 > ab1 ? ag1 : ab1);
+          const uint32_t am2 = ar2 > ag2 ? (ar2 > ab2 ? ar2 : ab2) : (ag2 > ab2 ? ag2 : ab2);
+          const uint32_t am3 = ar3 > ag3 ? (ar3 > ab3 ? ar3 : ab3) : (ag3 > ab3 ? ag3 : ab3);
+          if ((am0 | am1 | am2 | am3) == 0u) continue;
+          row_hit += (am0 != 0u) + (am1 != 0u) + (am2 != 0u) + (am3 != 0u);
+          const uint32_t di = static_cast<uint32_t>(dx - x_lo);
+          const v128_t dv = wasm_v128_load(g_row_buf + di * 4u);
+          const v128_t ch_lo = (dst_fmt == KTX1_FMT_BGRA)
+              ? wasm_i16x8_make(ab0, ag0, ar0, 0, ab1, ag1, ar1, 0)
+              : wasm_i16x8_make(ar0, ag0, ab0, 0, ar1, ag1, ab1, 0);
+          const v128_t ch_hi = (dst_fmt == KTX1_FMT_BGRA)
+              ? wasm_i16x8_make(ab2, ag2, ar2, 0, ab3, ag3, ar3, 0)
+              : wasm_i16x8_make(ar2, ag2, ab2, 0, ar3, ag3, ab3, 0);
+          const v128_t da_lo = wasm_i16x8_make(0, 0, 0, am0, 0, 0, 0, am1);
+          const v128_t da_hi = wasm_i16x8_make(0, 0, 0, am2, 0, 0, 0, am3);
+          const v128_t lo = ktx1_blend_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), fg16, ch_lo, da_lo, v255, a_mask);
+          const v128_t hi = ktx1_blend_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), fg16, ch_hi, da_hi, v255, a_mask);
+          wasm_v128_store(g_row_buf + di * 4u, wasm_u8x16_narrow_i16x8(lo, hi));
+        }
+      } else {
+        for (; dx + 4 <= x_hi; dx += 4) {
+          const uint8_t *sp = srow + static_cast<uint32_t>(dx - gx0);
+          if ((static_cast<uint32_t>(sp[0]) | sp[1] | sp[2] | sp[3]) == 0u) continue;
+          const uint32_t ea0 = full_fga ? sp[0] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[0]) * fg_a);
+          const uint32_t ea1 = full_fga ? sp[1] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[1]) * fg_a);
+          const uint32_t ea2 = full_fga ? sp[2] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[2]) * fg_a);
+          const uint32_t ea3 = full_fga ? sp[3] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[3]) * fg_a);
+          if ((ea0 | ea1 | ea2 | ea3) == 0u) continue;
+          row_hit += (ea0 != 0u) + (ea1 != 0u) + (ea2 != 0u) + (ea3 != 0u);
+          const uint32_t di = static_cast<uint32_t>(dx - x_lo);
+          const v128_t dv = wasm_v128_load(g_row_buf + di * 4u);
+          const v128_t ev = wasm_i32x4_splat(static_cast<int32_t>(ea0 | (ea1 << 8u) | (ea2 << 16u) | (ea3 << 24u)));
+          const v128_t a_lo = wasm_i8x16_swizzle(ev, sw_lo);
+          const v128_t a_hi = wasm_i8x16_swizzle(ev, sw_hi);
+          const v128_t lo = ktx1_blend_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), fg16, a_lo, a_lo, v255, a_mask);
+          const v128_t hi = ktx1_blend_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), fg16, a_hi, a_hi, v255, a_mask);
+          wasm_v128_store(g_row_buf + di * 4u, wasm_u8x16_narrow_i16x8(lo, hi));
+        }
+      }
+#endif
+      for (; dx < x_hi; ++dx) {
         const uint32_t sc = static_cast<uint32_t>(dx - gx0);
         const uint32_t di = static_cast<uint32_t>(dx - x_lo);
         if (is_lcd) {
-          const uint32_t ar = (static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a + 127u) / 255u;
-          const uint32_t ag = (static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a + 127u) / 255u;
-          const uint32_t ab = (static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a + 127u) / 255u;
+          const uint32_t ar = full_fga ? srow[sc * 3u + 0u] : ktx1_div255_round_u32(static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a);
+          const uint32_t ag = full_fga ? srow[sc * 3u + 1u] : ktx1_div255_round_u32(static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a);
+          const uint32_t ab = full_fga ? srow[sc * 3u + 2u] : ktx1_div255_round_u32(static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a);
           const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
           if (amax == 0u) continue;
           dw[di] = blend_px_lcd_u32(dw[di], dst_fmt, fg_r, fg_g, fg_b, ar, ag, ab, amax);
-          pixels_hit++;
+          row_hit++;
         } else {
           const uint8_t cov = srow[sc];
           if (cov == 0u) continue;
-          const uint32_t eff_a = (static_cast<uint32_t>(cov) * fg_a + 127u) / 255u;
+          const uint32_t eff_a = full_fga ? cov : ktx1_div255_round_u32(static_cast<uint32_t>(cov) * fg_a);
           if (eff_a == 0u) continue;
           dw[di] = blend_px_gray_u32(dw[di], dst_fmt, fg_r, fg_g, fg_b, eff_a);
-          pixels_hit++;
+          row_hit++;
         }
       }
-      rc = g_write_all(rva, g_row_buf, span_bytes);
-      if (rc != 0) return rc;
+      pixels_hit += row_hit;
+      if (row_hit != 0u) {
+        rc = g_write_all(rva, g_row_buf, span_bytes);
+        if (rc != 0) return rc;
+      }
     }
   }
   *out_pixels_hit += pixels_hit;
@@ -620,8 +852,8 @@ extern "C" int32_t ktx1_load_font_mem(uint64_t font_va, uint32_t font_size, uint
   }
   if (font_size == 0u || font_size > KTX1_MAX_FONT_SIZE) return -KWFEX_CF_ST_OVERFLOW;
   int32_t rc = 0;
-  if ((rc = kwfex_cf_preflight_read_span(font_va, font_size)) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_write_span(out_handle_va, 8u)) != 0) return rc;
+  if ((rc = dtlb_preflight_r(font_va, font_size)) != 0) return rc;
+  if ((rc = dtlb_preflight_w(out_handle_va, 8u)) != 0) return rc;
 
   uint32_t slot = KTX1_MAX_FACES;
   for (uint32_t i = 0u; i < KTX1_MAX_FACES; ++i) {
@@ -646,7 +878,8 @@ extern "C" int32_t ktx1_load_font_mem(uint64_t font_va, uint32_t font_size, uint
   const uint32_t gen = g_next_gen++;
   if (g_next_gen == 0u) g_next_gen = 1u;
   g_faces[slot].used = 1u; g_faces[slot].gen = gen;
-  g_faces[slot].face = face; g_faces[slot].font_size = font_size; g_faces[slot].font_buf = buf;
+  g_faces[slot].face = face; g_faces[slot].font_size = font_size;
+  g_faces[slot].last_pixel_size = 0u; g_faces[slot].font_buf = buf;
 
   const uint64_t handle = (static_cast<uint64_t>(gen) << 32u) | static_cast<uint64_t>(slot + 1u);
   return g_write_all(out_handle_va, &handle, 8u);
@@ -663,7 +896,8 @@ extern "C" int32_t ktx1_done_face(uint64_t face_handle) {
 }
 
 static int32_t validate_and_preflight_run(
-    const ktx1_text_run_req_v1 *req, uint64_t req_va, ktx1_face_slot_t **out_fs) {
+    const ktx1_text_run_req_v1 *req, uint64_t req_va, ktx1_face_slot_t **out_fs,
+    uint64_t *pf_dib_va, uint64_t *pf_dib_bytes) {
   if (req->magic != KTX1_MAGIC || req->version != KTX1_VERSION) return -KWFEX_CF_ST_BAD_ARG;
   if (req->item_count == 0u || req->item_count > KTX1_MAX_ITEMS) return -KWFEX_CF_ST_BAD_ARG;
   if (req->pixel_size == 0u || req->pixel_size > 128u) return -KWFEX_CF_ST_BAD_ARG;
@@ -680,24 +914,37 @@ static int32_t validate_and_preflight_run(
   if (!fs) return -KWFEX_CF_ST_PROT;
 
   int32_t rc = 0;
-  if ((rc = kwfex_cf_preflight_write_span(req_va + offsetof(ktx1_text_run_req_v1, out_glyphs_drawn), 16u)) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_read_span(req->items_va, items_bytes)) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_read_span(req->dst_dib_va, dib_bytes)) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_write_span(req->dst_dib_va, dib_bytes)) != 0) return rc;
+  if ((rc = dtlb_preflight_w(req_va + offsetof(ktx1_text_run_req_v1, out_glyphs_drawn), 16u)) != 0) return rc;
+  if ((rc = dtlb_preflight_r(req->items_va, items_bytes)) != 0) return rc;
+  if (!pf_dib_va || *pf_dib_va != req->dst_dib_va || *pf_dib_bytes != dib_bytes) {
+    const int32_t rw_rc = kwfex_dtlb_preflight_rw_span(&g_dtlb, req->dst_dib_va, dib_bytes);
+    if (rw_rc < 0) return rw_rc;
+    if (rw_rc != 1) {
+      /* Write-first preflight (Stage AA): resolves COW + mapping in 1 fault/page. */
+      if ((rc = dtlb_preflight_w(req->dst_dib_va, dib_bytes)) != 0) return rc;
+      if ((rc = dtlb_preflight_r(req->dst_dib_va, dib_bytes)) != 0) return rc;
+    }
+    if (pf_dib_va) {
+      *pf_dib_va = req->dst_dib_va;
+      *pf_dib_bytes = dib_bytes;
+    }
+  }
   *out_fs = fs;
   return KWFEX_CF_ST_OK;
 }
 
 static int32_t execute_validated_run_mem1(
     const ktx1_text_run_req_v1 *req, uint64_t req_va, ktx1_face_slot_t *fs,
-    uint32_t *sum_glyphs, uint32_t *sum_hits, uint32_t *sum_misses) {
+    uint32_t *sum_glyphs, uint32_t *sum_hits, uint32_t *sum_misses, ktx1_dst_pin_t *pin) {
   const uint64_t items_bytes = static_cast<uint64_t>(req->item_count) * sizeof(ktx1_glyph_item_v1);
   int32_t rc = 0;
   if ((rc = g_read_all(req->items_va, g_items, static_cast<uint32_t>(items_bytes))) != 0) return rc;
 
   const uint64_t dib_bytes = static_cast<uint64_t>(req->dst_stride) * static_cast<uint64_t>(req->dst_height);
   const uint64_t dib_end = req->dst_dib_va + dib_bytes;
-  reset_dst_win(req->dst_dib_va);
+  /* Caller (ktx1_render_text_run / ktx1_render_runs_batch_v1) resets g_dst_epoch
+   * once per hypercall entry; update only g_dst_base_va per inner batch run! */
+  g_dst_base_va = req->dst_dib_va;
 
   const int32_t cx0 = req->clip_x0 < 0 ? 0 : req->clip_x0;
   const int32_t cy0 = req->clip_y0 < 0 ? 0 : req->clip_y0;
@@ -721,7 +968,7 @@ static int32_t execute_validated_run_mem1(
       if ((rc = blend_glyph_into_mem1(
                req->dst_dib_va, dib_end, req->dst_stride, req->dst_fmt,
                cx0, cy0, cx1, cy1, req->fg_argb,
-               g_items[i].pen_x, g_items[i].pen_y, &g_resolved[i], &pixels_hit)) != 0) {
+               g_items[i].pen_x, g_items[i].pen_y, &g_resolved[i], &pixels_hit, pin)) != 0) {
         return rc;
       }
     }
@@ -739,20 +986,24 @@ static int32_t execute_validated_run_mem1(
 
 extern "C" int32_t ktx1_render_text_run(uint64_t req_va) {
   ensure_init();
+  (void)kwfex_dtlb_check_gen(&g_dtlb);
   int32_t rc = 0;
-  if ((rc = kwfex_cf_preflight_read_span(req_va, sizeof(ktx1_text_run_req_v1))) != 0) return rc;
+  if ((rc = dtlb_preflight_r(req_va, sizeof(ktx1_text_run_req_v1))) != 0) return rc;
   ktx1_text_run_req_v1 req;
   if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
   ktx1_face_slot_t *fs = nullptr;
-  if ((rc = validate_and_preflight_run(&req, req_va, &fs)) != 0) return rc;
-  return execute_validated_run_mem1(&req, req_va, fs, nullptr, nullptr, nullptr);
+  if ((rc = validate_and_preflight_run(&req, req_va, &fs, nullptr, nullptr)) != 0) return rc;
+  reset_dst_win(req.dst_dib_va);
+  ktx1_dst_pin_t pin = { ~0ull, 0u, 0u, 0u };
+  return execute_validated_run_mem1(&req, req_va, fs, nullptr, nullptr, nullptr, &pin);
 }
 
 extern "C" int32_t ktx1_render_runs_batch_v1(uint64_t batch_req_va) {
   ensure_init();
+  (void)kwfex_dtlb_check_gen(&g_dtlb);
   int32_t rc = 0;
-  if ((rc = kwfex_cf_preflight_read_span(batch_req_va, sizeof(ktx1_runs_batch_req_v1))) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_write_span(batch_req_va + offsetof(ktx1_runs_batch_req_v1, out_runs_drawn), 20u)) != 0) return rc;
+  if ((rc = dtlb_preflight_r(batch_req_va, sizeof(ktx1_runs_batch_req_v1))) != 0) return rc;
+  if ((rc = dtlb_preflight_w(batch_req_va + offsetof(ktx1_runs_batch_req_v1, out_runs_drawn), 20u)) != 0) return rc;
 
   ktx1_runs_batch_req_v1 breq;
   if ((rc = g_read_all(batch_req_va, &breq, sizeof(breq))) != 0) return rc;
@@ -764,27 +1015,33 @@ extern "C" int32_t ktx1_render_runs_batch_v1(uint64_t batch_req_va) {
   }
 
   const uint64_t runs_bytes = static_cast<uint64_t>(breq.count) * sizeof(ktx1_text_run_req_v1);
-  if ((rc = kwfex_cf_preflight_read_span(breq.runs_va, runs_bytes)) != 0 ||
+  if ((rc = dtlb_preflight_r(breq.runs_va, runs_bytes)) != 0 ||
       (rc = g_read_all(breq.runs_va, g_batch_runs, static_cast<uint32_t>(runs_bytes))) != 0) {
     g_write_all(batch_req_va + offsetof(ktx1_runs_batch_req_v1, status_out), &rc, 4u);
     return rc;
   }
 
   ktx1_face_slot_t *faces[KTX1_MAX_BATCH];
-  /* Phase 1: Validate & preflight ALL runs BEFORE mutating run #0! */
+  /* Phase 1: Validate & preflight ALL runs BEFORE mutating run #0!
+   * Stage AK: dedup shared (dst_dib_va, dib_bytes) preflight scans across batch runs. */
+  uint64_t pf_dib_va = ~0ull, pf_dib_bytes = 0u;
   for (uint32_t i = 0u; i < breq.count; ++i) {
     const uint64_t rva = breq.runs_va + static_cast<uint64_t>(i) * sizeof(ktx1_text_run_req_v1);
-    if ((rc = validate_and_preflight_run(&g_batch_runs[i], rva, &faces[i])) != 0) {
+    if ((rc = validate_and_preflight_run(&g_batch_runs[i], rva, &faces[i], &pf_dib_va, &pf_dib_bytes)) != 0) {
       g_write_all(batch_req_va + offsetof(ktx1_runs_batch_req_v1, status_out), &rc, 4u);
       return rc;
     }
   }
 
-  /* Phase 2: Render ALL validated runs directly into guest RAM mem0! */
+  /* Phase 2: Render ALL validated runs directly into guest RAM mem0!
+   * Bump g_dst_epoch ONCE per batch hypercall so multi-line runs sharing a DIB
+   * reuse the 1024-slot 4 KiB VPN cache across all lines (zero cross-call stale tags). */
+  reset_dst_win(g_batch_runs[0].dst_dib_va);
+  ktx1_dst_pin_t pin = { ~0ull, 0u, 0u, 0u };
   uint32_t sum_glyphs = 0u, sum_hits = 0u, sum_misses = 0u;
   for (uint32_t i = 0u; i < breq.count; ++i) {
     const uint64_t rva = breq.runs_va + static_cast<uint64_t>(i) * sizeof(ktx1_text_run_req_v1);
-    if ((rc = execute_validated_run_mem1(&g_batch_runs[i], rva, faces[i], &sum_glyphs, &sum_hits, &sum_misses)) != 0) {
+    if ((rc = execute_validated_run_mem1(&g_batch_runs[i], rva, faces[i], &sum_glyphs, &sum_hits, &sum_misses, &pin)) != 0) {
       g_write_all(batch_req_va + offsetof(ktx1_runs_batch_req_v1, status_out), &rc, 4u);
       return rc;
     }
