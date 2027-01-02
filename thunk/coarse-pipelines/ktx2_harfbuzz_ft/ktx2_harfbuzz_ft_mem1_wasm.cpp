@@ -891,6 +891,49 @@ extern "C" void kwfex_mem1_bind_gen_v2(uint64_t gen_off, uint32_t mode, uint32_t
 extern "C" uint64_t kwfex_mem1_dtlb_get_asid_info(void) {
   return (static_cast<uint64_t>(g_dtlb.dirty_epoch) << 32u) | static_cast<uint64_t>(g_dtlb.asid_switches);
 }
+extern "C" uint32_t kwfex_mem1_dtlb_get_victim_hits(void) {
+  return g_dtlb.victim_hits;
+}
+extern "C" uint64_t kwfex_mem1_dtlb_get_range_stats(void) {
+  return (static_cast<uint64_t>(g_dtlb.range_evicted_slots) << 32u) |
+         static_cast<uint64_t>(g_dtlb.range_invalidations);
+}
+extern "C" int32_t kwfex_mem1_dtlb_invalidate_range(uint64_t va, uint64_t len) {
+  const int32_t evicted = ktx2_dtlb_invalidate_range(&g_dtlb, va, len);
+  if (evicted < 0) {
+    reset_dst_win(0u);
+    return evicted;
+  }
+  if (len == 0u) return evicted;
+  /* Selectively evict any overlapping dst window entries (keep disjoint pages warm). */
+  for (uint32_t i = 0u; i < 2u; ++i) {
+    if (g_dst_mru[i].epoch == g_dst_epoch &&
+        ranges_overlap(g_dst_mru[i].va0, g_dst_mru[i].va1 - g_dst_mru[i].va0, va, len)) {
+      g_dst_mru[i].epoch = 0u;
+    }
+  }
+  const uint64_t p0 = va & ~4095ull;
+  const uint64_t p_last = (va + len - 1ull) & ~4095ull;
+  for (uint64_t p = p0; ; p += 4096ull) {
+    const uint32_t slot = static_cast<uint32_t>(p >> 12u) & (KTX2_DST_WIN_SLOTS - 1u);
+    if (g_dst_win[slot].epoch == g_dst_epoch &&
+        ranges_overlap(g_dst_win[slot].va0, g_dst_win[slot].va1 - g_dst_win[slot].va0, va, len)) {
+      const uint64_t w0 = g_dst_win[slot].va0 & ~4095ull;
+      const uint64_t w_last = (g_dst_win[slot].va1 - 1ull) & ~4095ull;
+      for (uint64_t wp = w0; ; wp += 4096ull) {
+        const uint32_t ws = static_cast<uint32_t>(wp >> 12u) & (KTX2_DST_WIN_SLOTS - 1u);
+        if (g_dst_win[ws].epoch == g_dst_epoch && g_dst_win[ws].va0 == g_dst_win[slot].va0 &&
+            wp != p) {
+          g_dst_win[ws].epoch = 0u;
+        }
+        if (wp == w_last) break;
+      }
+      g_dst_win[slot].epoch = 0u;
+    }
+    if (p == p_last) break;
+  }
+  return evicted;
+}
 extern "C" int32_t kwfex_mem1_dtlb_query_span(uint64_t va, uint32_t max_bytes, uint32_t is_write) {
   uint64_t dummy_off = 0u;
   return ktx2_dtlb_resolve_slice(&g_dtlb, va, static_cast<int32_t>(max_bytes), is_write ? 1 : 0, &dummy_off, m1_load_u32);

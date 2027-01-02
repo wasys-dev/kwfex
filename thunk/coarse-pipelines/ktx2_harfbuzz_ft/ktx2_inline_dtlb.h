@@ -27,7 +27,18 @@
 #define KTX2_DTLB_CODE_FLAG   (1ull << 63u)
 #define KTX2_DTLB_MAX_COALESCE_PAGES 64u
 #define KTX2_DTLB_MAX_SLICE   (KTX2_DTLB_MAX_COALESCE_PAGES * 4096u) /* 256 KiB */
+#define KTX2_DTLB_VICTIM_SLOTS 4u
+#define KTX2_DTLB_RANGE_INV_MAX_PAGES 1024ull /* 4 MiB selective limit */
 #define KTX2_DTLB_ST_CODE     (-6)
+
+struct ktx2_dtlb_victim_slot {
+  uint64_t vpn;
+  uint64_t host_page;
+  uint32_t epoch;
+  uint32_t asid_id;
+  uint32_t is_write;
+  uint32_t last_use;
+};
 
 struct ktx2_inline_dtlb_state {
   uint64_t tlb_r_base;
@@ -44,7 +55,134 @@ struct ktx2_inline_dtlb_state {
   uint32_t asid_id;
   uint32_t asid_switches;
   uint32_t dirty_epoch;
+  /* Append-only v2 4-slot R/W+ASID+epoch victim cache & targeted range inv: */
+  struct ktx2_dtlb_victim_slot victim[KTX2_DTLB_VICTIM_SLOTS];
+  uint32_t victim_clock;
+  uint32_t victim_last_idx;
+  uint32_t victim_hits;
+  uint32_t range_invalidations;
+  uint32_t range_evicted_slots;
 };
+
+static inline void ktx2_dtlb_clear_victims(struct ktx2_inline_dtlb_state *st) {
+  for (uint32_t i = 0u; i < KTX2_DTLB_VICTIM_SLOTS; ++i) {
+    st->victim[i].epoch = 0u;
+  }
+}
+
+static inline uint32_t ktx2_dtlb_bump_epoch(struct ktx2_inline_dtlb_state *st) {
+  st->dirty_epoch++;
+  if (st->dirty_epoch == 0u) st->dirty_epoch = 1u;
+  ktx2_dtlb_clear_victims(st);
+  return st->dirty_epoch;
+}
+
+static inline void ktx2_dtlb_victim_insert(
+    struct ktx2_inline_dtlb_state *st,
+    uint64_t vpn,
+    uint64_t host_page,
+    int is_write) {
+  if (st->dirty_epoch == 0u) st->dirty_epoch = 1u;
+  const uint32_t w = is_write ? 1u : 0u;
+  const uint32_t ep = st->dirty_epoch;
+  const uint32_t asid = st->asid_id;
+  const uint32_t li = st->victim_last_idx;
+  if (li < KTX2_DTLB_VICTIM_SLOTS) {
+    const struct ktx2_dtlb_victim_slot *lv = &st->victim[li];
+    if (lv->epoch == ep && lv->asid_id == asid && lv->vpn == vpn &&
+        lv->is_write == w && lv->host_page == host_page) {
+      return;
+    }
+  }
+  uint32_t pick = 0u;
+  uint32_t best_use = st->victim[0].last_use;
+  int found_free = 0;
+  for (uint32_t i = 0u; i < KTX2_DTLB_VICTIM_SLOTS; ++i) {
+    struct ktx2_dtlb_victim_slot *v = &st->victim[i];
+    if (v->epoch == ep && v->asid_id == asid && v->vpn == vpn && v->is_write == w) {
+      v->host_page = host_page;
+      v->last_use = ++st->victim_clock;
+      st->victim_last_idx = i;
+      return;
+    }
+    if (!found_free && (v->epoch != ep || v->asid_id != asid)) {
+      pick = i;
+      found_free = 1;
+    } else if (!found_free && (int32_t)(v->last_use - best_use) < 0) {
+      best_use = v->last_use;
+      pick = i;
+    }
+  }
+  struct ktx2_dtlb_victim_slot *dst = &st->victim[pick];
+  dst->vpn = vpn;
+  dst->host_page = host_page;
+  dst->epoch = ep;
+  dst->asid_id = asid;
+  dst->is_write = w;
+  dst->last_use = ++st->victim_clock;
+  st->victim_last_idx = pick;
+}
+
+static inline int ktx2_dtlb_victim_lookup(
+    struct ktx2_inline_dtlb_state *st,
+    uint64_t vpn,
+    int is_write,
+    uint64_t *out_host_page) {
+  const uint32_t ep = st->dirty_epoch;
+  if (ep == 0u) return 0;
+  const uint32_t w = is_write ? 1u : 0u;
+  const uint32_t asid = st->asid_id;
+  for (uint32_t i = 0u; i < KTX2_DTLB_VICTIM_SLOTS; ++i) {
+    struct ktx2_dtlb_victim_slot *v = &st->victim[i];
+    if (v->epoch == ep && v->asid_id == asid && v->vpn == vpn && v->is_write == w) {
+      if (v->host_page > st->guest_mem_bytes ||
+          (st->guest_mem_bytes - v->host_page) < 4096ull) {
+        v->epoch = 0u;
+        return 0;
+      }
+      v->last_use = ++st->victim_clock;
+      st->victim_last_idx = i;
+      st->victim_hits++;
+      st->hits++;
+      *out_host_page = v->host_page;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Selectively invalidates victim entries overlapping [va, va + len).
+ * Returns >= 0 count of evicted victim slots, or -1 on full shootdown. */
+static inline int32_t ktx2_dtlb_invalidate_range(
+    struct ktx2_inline_dtlb_state *st,
+    uint64_t va,
+    uint64_t len) {
+  st->range_invalidations++;
+  if (len == 0u) return 0;
+  const uint64_t end = va + len;
+  if (end < va) {
+    ktx2_dtlb_bump_epoch(st);
+    return -1;
+  }
+  const uint64_t p0 = va >> 12u;
+  const uint64_t p1 = (end - 1ull) >> 12u;
+  if ((p1 - p0) >= KTX2_DTLB_RANGE_INV_MAX_PAGES) {
+    ktx2_dtlb_bump_epoch(st);
+    return -1;
+  }
+  const uint32_t ep = st->dirty_epoch;
+  if (ep == 0u) return 0;
+  int32_t evicted = 0;
+  for (uint32_t i = 0u; i < KTX2_DTLB_VICTIM_SLOTS; ++i) {
+    struct ktx2_dtlb_victim_slot *v = &st->victim[i];
+    if (v->epoch == ep && v->vpn >= p0 && v->vpn <= p1) {
+      v->epoch = 0u;
+      evicted++;
+      st->range_evicted_slots++;
+    }
+  }
+  return evicted;
+}
 
 static inline uint64_t ktx2_dtlb_load_u64_le(uint64_t off, uint32_t (*rd32)(uint64_t)) {
   const uint64_t lo = (uint64_t)rd32(off);
@@ -89,6 +227,7 @@ static inline void ktx2_dtlb_bind_gen(
     return;
   }
   st->gen_invalidations = 0u;
+  ktx2_dtlb_clear_victims(st);
 }
 
 /* Returns 1 if the bound generation word changed (caller should bump cache epoch). */
@@ -102,7 +241,7 @@ static inline int ktx2_dtlb_poll_gen(
   if (cur != st->last_gen) {
     st->last_gen = cur;
     st->gen_invalidations++;
-    st->dirty_epoch++;
+    ktx2_dtlb_bump_epoch(st);
     return 1;
   }
   return 0;
@@ -127,7 +266,7 @@ static inline int ktx2_dtlb_bind_v2(
     st->asid_switches++;
   }
   if (asid_changed || table_changed) {
-    st->dirty_epoch++;
+    ktx2_dtlb_bump_epoch(st);
     return 1;
   }
   return 0;
@@ -143,7 +282,7 @@ static inline int ktx2_dtlb_bind_gen_v2(
   if (asid_changed) {
     st->asid_id = asid_id;
     st->asid_switches++;
-    st->dirty_epoch++;
+    ktx2_dtlb_bump_epoch(st);
   }
   if (!asid_changed && st->gen_mode == mode && st->gen_off == gen_off) {
     return ktx2_dtlb_poll_gen(st, rd32);
@@ -162,9 +301,12 @@ static inline void ktx2_dtlb_bind(
   st->tlb_r_base = r_ok ? tlb_r_base : 0u;
   st->tlb_w_base = w_ok ? tlb_w_base : 0u;
   st->guest_mem_bytes = (r_ok || w_ok) ? guest_mem_bytes : 0u;
+  ktx2_dtlb_bump_epoch(st);
 }
 
-/* Resolves one 4 KiB guest page directly via C2 ABI 10 DTLB in mem0.
+/* Resolves one 4 KiB guest page directly via C2 ABI 10 DTLB in mem0,
+ * backed by a 4-slot R/W + ASID + epoch victim cache for 64 MiB slot aliases.
+ * CODE_FLAG in the direct-mapped table ALWAYS takes precedence (-6).
  * Returns:  1 = hit (*out_host_page valid, >=4096 bytes in bounds)
  *          -6 = write to CODE_FLAG page (fail closed immediately!)
  *           0 = miss / unbound / INVALID_TAG / RO / COW / OOB (host fallback) */
@@ -190,6 +332,9 @@ static inline int32_t ktx2_dtlb_lookup_page(
     return KTX2_DTLB_ST_CODE;
   }
   if (tag != vpn) {
+    if (ktx2_dtlb_victim_lookup(st, vpn, is_write, out_host_page)) {
+      return 1;
+    }
     st->misses++;
     return 0;
   }
@@ -199,6 +344,7 @@ static inline int32_t ktx2_dtlb_lookup_page(
     st->misses++;
     return 0;
   }
+  ktx2_dtlb_victim_insert(st, vpn, host_page, is_write);
   *out_host_page = host_page;
   st->hits++;
   return 1;

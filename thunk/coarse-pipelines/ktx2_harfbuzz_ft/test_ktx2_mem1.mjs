@@ -2674,6 +2674,189 @@ const asidSw = ex.kwfex_mem1_dtlb_get_asid_info();
 assert.equal(Number(asidSw & 0xffffffffn), sw0 + 1, "ASID switch must increment asid_switches");
 assert.equal(Number(asidSw >> 32n), ep0 + 1, "ASID switch must bump dirty_epoch");
 ex.kwfex_mem1_bind_gen_v2(0n, 0, 0);
+
+/* 22. DTLB v2 4-slot R/W+ASID+epoch victim cache + kwfex_mem1_dtlb_invalidate_range(va, len)
+ *     Proves 0r/0w/0pf warm JS calls on two 64 MiB-aliased canvas buffers (X, Y) while Z occupies
+ *     the shared direct-mapped slot, plus targeted invalidate_range(X) keeping Y/Z warm! */
+const VA_VC_X = 0x62400000n; /* distinct mod 64 MiB (0x02400000) from all other buffers */
+const VA_VC_Y = VA_VC_X + (DTLB_ENTRIES << 12n);        /* +64 MiB exact slot alias with X */
+const VA_VC_Z = VA_VC_Y + (DTLB_ENTRIES << 12n);        /* +128 MiB exact slot alias with X & Y */
+const VA_REQ_Y = 0x10840000n;
+host.allocContig(VA_VC_X, 4096, 0);
+host.allocContig(VA_VC_Y, 4096, 0);
+host.allocContig(VA_VC_Z, 4096, 0);
+host.allocContig(VA_REQ_Y, 4096, 0);
+
+const setDtlbRW = (va, off, wFlags = 0) => {
+  const dv = new DataView(host.guestMem.buffer);
+  const vpn = va >> 12n;
+  const pageBase = vpn << 12n;
+  const add = BigInt.asUintN(64, off - pageBase);
+  const slot = Number(vpn & DTLB_MASK);
+  dv.setBigUint64(Number(TLB_R_BASE) + slot * 16, vpn, true);
+  dv.setBigUint64(Number(TLB_R_BASE) + slot * 16 + 8, add, true);
+  if (wFlags === 0) {
+    dv.setBigUint64(Number(TLB_W_BASE) + slot * 16, vpn, true);
+    dv.setBigUint64(Number(TLB_W_BASE) + slot * 16 + 8, add, true);
+  } else if (wFlags === 2) {
+    dv.setBigUint64(Number(TLB_W_BASE) + slot * 16, vpn | DTLB_CODE_FLAG, true);
+    dv.setBigUint64(Number(TLB_W_BASE) + slot * 16 + 8, 0n, true);
+  } else {
+    dv.setBigUint64(Number(TLB_W_BASE) + slot * 16, DTLB_INVALID, true);
+    dv.setBigUint64(Number(TLB_W_BASE) + slot * 16 + 8, 0n, true);
+  }
+};
+const vcEntryX = host.pageTable.get(VA_VC_X >> 12n);
+const vcEntryY = host.pageTable.get(VA_VC_Y >> 12n);
+const vcEntryZ = host.pageTable.get(VA_VC_Z >> 12n);
+const vcBg = new Uint8Array(4096).fill(0x20);
+const vcSentinelZ = new Uint8Array(4096).fill(0x5a);
+const vcSentinelZSha = sha256(vcSentinelZ);
+const buildVcReq = (dibVa) => {
+  const b = buildReq({ textLen: textBytes.length, flags: KTX2_FLAG_GRAY, dibVa, outGlyphsVa: 0n, outDescsVa: 0n, outCap: 0, penX0: 2, penY0: 12, pixelSize: 12 });
+  const dv = new DataView(b.buffer);
+  dv.setUint32(96, 64, true); dv.setUint32(100, 16, true); dv.setUint32(104, 256, true);
+  dv.setInt32(80, 64, true); dv.setInt32(84, 16, true);
+  return b;
+};
+const vcReqX = buildVcReq(VA_VC_X);
+const vcReqY = buildVcReq(VA_VC_Y);
+host.writeGuest(VA_VC_Z, vcSentinelZ);
+
+// Bind v2 with ASID=7 (clean fresh victim cache)
+dtlbPopulateFromPageTable();
+ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 7);
+const vh0 = ex.kwfex_mem1_dtlb_get_victim_hits();
+
+// 22a. Warm X(R,W) and Y(R,W) into the 4-slot victim cache, then install Z in the shared direct-mapped slot.
+setDtlbRW(VA_VC_X, vcEntryX.off, 0);
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_X, 4096, 0), 4096);
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_X, 4096, 1), 4096);
+setDtlbRW(VA_VC_Y, vcEntryY.off, 0);
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Y, 4096, 0), 4096);
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Y, 4096, 1), 4096);
+setDtlbRW(VA_VC_Z, vcEntryZ.off, 0); /* Z now occupies the ONLY direct-mapped slot for X, Y, Z! */
+
+// 22b. Both X and Y MUST shape+blit cleanly via victim cache with 0r/0w/0pfR/0pfW JS calls!
+host.writeGuest(VA_VC_X, vcBg);
+host.writeGuest(VA_VC_Y, vcBg);
+host.writeGuest(VA_REQ, vcReqX);
+host.resetStats();
+assert.equal(ex.ktx2_shape_and_blit_paragraph(VA_REQ), 0, "64MiB alias X victim-cache blit failed");
+assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0,
+             "64MiB alias X expected 0 JS host calls via victim cache!");
+const vcShaX = sha256(host.readGuest(VA_VC_X, 4096));
+
+host.writeGuest(VA_REQ, vcReqY);
+host.resetStats();
+assert.equal(ex.ktx2_shape_and_blit_paragraph(VA_REQ), 0, "64MiB alias Y victim-cache blit failed");
+assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0,
+             "64MiB alias Y expected 0 JS host calls via victim cache!");
+const vcShaY = sha256(host.readGuest(VA_VC_Y, 4096));
+assert.equal(vcShaX, vcShaY, "64MiB aliased canvas blits X and Y must produce identical SHA-256!");
+assert.notEqual(vcShaX, sha256(vcBg), "64MiB aliased canvas blit X must actually draw pixels!");
+assert.equal(sha256(host.readGuest(VA_VC_Z, 4096)), vcSentinelZSha, "64MiB alias blit corrupted Z!");
+const vhAfterXY = ex.kwfex_mem1_dtlb_get_victim_hits();
+assert.ok(vhAfterXY >= vh0 + 4, `expected >= 4 victim hits across X/Y blits, got ${vhAfterXY - vh0}`);
+
+// 22c. Targeted invalidate_range(X, 4096) keeps Y and Z warm while evicting X!
+const rEv = ex.kwfex_mem1_dtlb_invalidate_range(VA_VC_X, 4096n);
+assert.equal(rEv, 2, `expected invalidate_range(X) to evict X(R)+X(W)=2 slots, got ${rEv}`);
+// Y still hits victim cache (0 JS calls), Z hits direct-mapped table (0 JS calls)!
+host.resetStats();
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Y, 4096, 1), 4096, "Y(W) must remain warm after invalidate_range(X)");
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Z, 4096, 1), 4096, "Z(W) must remain warm after invalidate_range(X)");
+assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0);
+// X now misses both direct-mapped (holds Z) and victim cache -> clean host fallback!
+host.writeGuest(VA_REQ, vcReqX);
+host.resetStats();
+assert.equal(ex.ktx2_shape_and_blit_paragraph(VA_REQ), 0);
+assert.ok(host.stats.preflightWrite >= 1, "invalidated X must miss DTLB and fall back to host!");
+assert.equal(sha256(host.readGuest(VA_VC_Z, 4096)), vcSentinelZSha, "post-invalidate X fallback corrupted Z!");
+
+// CODE_FLAG in direct-mapped table ALWAYS beats victim cache immediately (-6, 0 writes, 0 pfW)!
+setDtlbRW(VA_VC_X, vcEntryX.off, 0);
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_X, 4096, 1), 4096); /* X(W) warm in victim cache */
+setDtlbRW(VA_VC_X, vcEntryX.off, 2); /* X direct-mapped write slot -> CODE_FLAG */
+host.writeGuest(VA_VC_X, vcBg);
+const vcPreCodeSha = sha256(vcBg);
+const vcCode0 = ex.ktx2_dtlb_code_aborts();
+host.writeGuest(VA_REQ, vcReqX);
+host.resetStats();
+assert.equal(ex.ktx2_shape_and_blit_paragraph(VA_REQ), ST_CODE_PAGE, "CODE_FLAG must override warm victim slot!");
+assert.equal(host.stats.preflightWrite, 0, "CODE_FLAG override must abort in-Wasm with 0 pfW!");
+assert.ok(ex.ktx2_dtlb_code_aborts() > vcCode0, "expected code_aborts increment on CODE_FLAG override");
+assert.equal(sha256(host.readGuest(VA_VC_X, 4096)), vcPreCodeSha, "CODE_FLAG override mutated X!");
+
+// Oversized range (>1024 pages / 4 MiB) falls back to full shootdown (-1)
+assert.equal(ex.kwfex_mem1_dtlb_invalidate_range(VA_VC_Y, BigInt(1025 * 4096)), -1,
+             "expected >1024p invalidate_range to trigger full shootdown (-1)");
+// ASID switch (7 -> 8) invalidates victim cache (zero stale cross-ASID hits!)
+setDtlbRW(VA_VC_Y, vcEntryY.off, 0);
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Y, 4096, 1), 4096);
+setDtlbRW(VA_VC_Z, vcEntryZ.off, 0);
+ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 8);
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Y, 4096, 1), 0, "ASID switch 7->8 must drop victim slot Y!");
+
+// 22d. Honest 5-trial [min..max] alternating 64 MiB-aliased X/Y victim-cache benchmark (v8_mock_tlb_only)
+setDtlbRW(VA_VC_X, vcEntryX.off, 0);
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_X, 4096, 0), 4096);
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_X, 4096, 1), 4096);
+setDtlbRW(VA_VC_Y, vcEntryY.off, 0);
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Y, 4096, 0), 4096);
+assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Y, 4096, 1), 4096);
+setDtlbRW(VA_VC_Z, vcEntryZ.off, 0);
+host.writeGuest(VA_REQ, vcReqX);
+host.writeGuest(VA_REQ_Y, vcReqY);
+const VC_ITERS = 160;
+const vcRawMs = [], vcPerMs = [];
+let vcHostCalls = 0;
+for (let w = 0; w < 6; w++) {
+  assert.equal(ex.ktx2_shape_and_blit_paragraph(VA_REQ), 0);
+  assert.equal(ex.ktx2_shape_and_blit_paragraph(VA_REQ_Y), 0);
+}
+const vhBench0 = ex.kwfex_mem1_dtlb_get_victim_hits();
+for (let t = 0; t < 5; t++) {
+  host.resetStats();
+  const t0 = performance.now();
+  for (let i = 0; i < VC_ITERS; i++) {
+    assert.equal(ex.ktx2_shape_and_blit_paragraph(VA_REQ), 0);
+    assert.equal(ex.ktx2_shape_and_blit_paragraph(VA_REQ_Y), 0);
+  }
+  const dt = performance.now() - t0;
+  vcRawMs.push(Number(dt.toFixed(4)));
+  vcPerMs.push(Number((dt / (VC_ITERS * 2)).toFixed(4)));
+  if (t === 0) vcHostCalls = host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+}
+const vhBenchDelta = ex.kwfex_mem1_dtlb_get_victim_hits() - vhBench0;
+assert.equal(vcHostCalls, 0, "alternating 64 MiB-aliased X/Y victim-cache bench expected 0 JS calls!");
+const vcSorted = [...vcPerMs].sort((a, b) => a - b);
+const vcRangeStats = ex.kwfex_mem1_dtlb_get_range_stats();
+const victimCacheReport = {
+  slots: 4,
+  aliasStrideBytes: 64 * 1024 * 1024,
+  zeroJsWarmXY: { r: 0, w: 0, pfR: 0, pfW: 0 },
+  xyBlitSha256Exact: true,
+  zUntouched: true,
+  targetedInvXEvictedSlots: rEv,
+  yzKeptWarmAfterInvX: true,
+  codeFlagOverridesVictim: true,
+  oversizedFullShootdownRc: -1,
+  asidSwitchDropsVictim: true,
+  rangeInvalidationsTotal: Number(vcRangeStats & 0xffffffffn),
+  rangeEvictedSlotsTotal: Number(vcRangeStats >> 32n),
+  benchVictimHitsDelta: vhBenchDelta,
+  benchAltXYMsPerOp: {
+    itersPerTrial: VC_ITERS * 2,
+    reps: 5,
+    minTrialMs: Math.min(...vcRawMs),
+    min: vcSorted[0],
+    median: vcSorted[2],
+    max: vcSorted[4],
+    hostCallsPerTrial: vcHostCalls,
+    trials: vcPerMs,
+  },
+};
 bindDtlb(false);
 
 assert.equal(ex.ktx2_done_face(faceHandle), 0);
@@ -2743,6 +2926,7 @@ const report = {
   stageKGlyphOutline: stageKReport,
   stageLGgoBatch64: stageLReport,
   stageMAbcWidths: stageMReport,
+  dtlbV2VictimCache: victimCacheReport,
 };
 
 if (reportPath) writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
@@ -2758,4 +2942,5 @@ const jTag = stageJReport ? ` j_metrics=EXACT j_host_ms=${stageJReport.benchWarm
 const kTag = stageKReport ? ` k_ggo=EXACT k_host_ms=${stageKReport.benchWarmMsPerCall.hostSlice.median} k_dtlb_ms=${stageKReport.benchWarmMsPerCall.inlineDtlb.median} k_spd=${stageKReport.benchWarmMsPerCall.speedupMedian}x(${stageKReport.benchWarmMsPerCall.verdict})` : "";
 const lTag = stageLReport ? ` l_gb64=EXACT l_host_spd=${stageLReport.bench64Ms.hostSlice.speedupMedian}x(${stageLReport.bench64Ms.hostSlice.verdict}) l_dtlb_spd=${stageLReport.bench64Ms.inlineDtlb.speedupMedian}x(${stageLReport.bench64Ms.inlineDtlb.verdict})` : "";
 const mTag = stageMReport ? ` m_abc=EXACT(nz_kern=${stageMReport.nonzeroKern}) m_host_ms=${stageMReport.benchWarmMsPerCall.hostSlice.median} m_dtlb_ms=${stageMReport.benchWarmMsPerCall.inlineDtlb.median} m_spd=${stageMReport.benchWarmMsPerCall.speedupMedian}x(${stageMReport.benchWarmMsPerCall.verdict})` : "";
-console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag}${b20Tag}${eTag}${fTag}${gTag}${hTag}${iTag}${jTag}${kTag}${lTag}${mTag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);
+const vc4Tag = ` vc4=PASS(0js,ev=${victimCacheReport.targetedInvXEvictedSlots},vh=${victimCacheReport.benchVictimHitsDelta},min_ms=${victimCacheReport.benchAltXYMsPerOp.minTrialMs})`;
+console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag}${b20Tag}${eTag}${fTag}${gTag}${hTag}${iTag}${jTag}${kTag}${lTag}${mTag}${vc4Tag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);
