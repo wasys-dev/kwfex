@@ -2964,7 +2964,7 @@ if (kbtMem1WasmPath) {
     writeDtlbEntry(tlbWBase, coldPage, coldPage >> 12n, coldOff);
 
     /* 5-trial [min..max] full-FB 512x256 clear (>=2.0ms raw trials): v128 general vs memory.fill 0 uniform byte */
-    const FILL_ITERS = 200;
+    const FILL_ITERS = 300;
     const v128S = [], bulkS = [];
     for (let r = 0; r < 5; r++) {
       scatHost.writeBytes(SCAT_CMDS, fillCmdGen);
@@ -3342,7 +3342,7 @@ if (kbtMem1WasmPath) {
     scatHost.roPages.delete(midScatPage);
 
     scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
-    const GL_ITERS = 300;
+    const GL_ITERS = 600;
     const glScS = [], glSmS = [];
     for (let r = 0; r < 5; r++) {
       const t0 = performance.now();
