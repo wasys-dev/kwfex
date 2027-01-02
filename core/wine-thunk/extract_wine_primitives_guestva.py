@@ -63,7 +63,9 @@ FUNCTIONS = (
     "calc_brush_offset",
     "pattern_rects_32",
     "triangle_det",
+    "edge_coord",
     "triangle_coords",
+    "triangle_weights",
     "gradient_rgb_8888",
     "gradient_triangle_8888",
     "gradient_rect_8888",
@@ -78,6 +80,8 @@ typedef uint32_t DWORD;
 typedef int32_t BOOL;
 typedef int32_t INT;
 typedef int32_t LONG;
+typedef int64_t INT64;
+typedef uint64_t UINT64;
 typedef int64_t LONGLONG;
 typedef uint64_t ULONGLONG;
 typedef uint16_t USHORT;
@@ -131,6 +135,12 @@ typedef struct {
   guest_u8_ptr xor;
 } rop_mask_bits;
 #define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
+static inline void *kwfex_priv_memcpy(void *d, const void *s, size_t n) {
+  BYTE *dp = (BYTE *)d; const BYTE *sp = (const BYTE *)s;
+  for (size_t i = 0; i < n; i++) dp[i] = sp[i];
+  return d;
+}
 #define assert(_expr) ((void)0)
 typedef struct kwfex_wine_dib_guest_info_v1 {
   guest_u8_ptr bits_va;           /* offset 0: 64-bit GuestVA field */
@@ -387,6 +397,11 @@ def qualify_guest_pixel_cursors(name, snippet):
         if count_u:
             snippet = updated
             edits.append(f"qualify {count_u} GuestVA uint* cursor(s) in {name}")
+        if name == "gradient_rect_8888":
+            updated, count_mc = re.subn(r'\bmemcpy\s*\(', 'kwfex_priv_memcpy(', snippet)
+            if count_mc:
+                snippet = updated
+                edits.append(f"route {count_mc} private struct memcpy(s) in {name}")
     for old, new in helper_replacements.get(name, []):
         if snippet.count(old) != 1:
             raise RuntimeError(f"{name}: expected exactly one GuestVA cursor declaration: {old}")
