@@ -5021,6 +5021,147 @@ if (dtlbIl2Info) {
   stageAFChecks++; pass();
 }
 
+/* --- 35. Stage AG: 4-module (KBT1+KPF1+KTX2+KDF2) 300p cold mixed R/W + u64 ASID + gen_v2 trace --- */
+const stageAG = {};
+let stageAGChecks = 0;
+if (dtlbIl2Info) {
+  const FB_PAGES = 300;
+  const FB_BASE = 0x00007fff80000000n;
+  const ASID_A = 0x700000001n, ASID_B = 0x800000001n;
+  const genOff = 4096n;
+  const rBases = [8192n, 8192n + 2n * DTLB_BYTES];
+  const wBases = [8192n + DTLB_BYTES, 8192n + 3n * DTLB_BYTES];
+  const pfnBase = 8192n + 4n * DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + BigInt(FB_PAGES * 2 + 4) * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const dv = new DataView(memory.buffer);
+  const u8 = new Uint8Array(memory.buffer);
+  const offFor = (asidIdx, i) => pfnBase + BigInt(asidIdx * FB_PAGES + i) * PAGE;
+  const tagFor = (asidIdx, i) => (asidIdx === 0 ? (i * 5 + 3) : (i * 7 + 11)) & 0xff;
+  for (let a = 0; a < 2; a++) {
+    for (let i = 0; i < FB_PAGES; i++) u8[Number(offFor(a, i))] = tagFor(a, i);
+  }
+  const writeSlot = (base, pva, tag, addVal) => {
+    const off = Number(base) + Number((pva >> 12n) & DTLB_MASK) * 16;
+    dv.setBigUint64(off, tag, true);
+    dv.setBigUint64(off + 8, addVal, true);
+  };
+  let curA = 0, lastStatus = 0, reqPf = 0;
+  const k = {
+    kwfex_c2_dtlb_r_base_v1: () => rBases[curA],
+    kwfex_c2_dtlb_w_base_v1: () => wBases[curA],
+    kwfex_gva_last_status_v1: () => lastStatus,
+    kwfex_gva_required_page_fault_v1: () => reqPf,
+    kwfex_gva_load_u8_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p >= FB_BASE && p < FB_BASE + BigInt(FB_PAGES) * PAGE) {
+        const idx = Number((p - FB_BASE) / PAGE);
+        const po = offFor(curA, idx);
+        writeSlot(rBases[curA], p, p >> 12n, (po - p) & 0xffffffffffffffffn);
+        lastStatus = 0; reqPf = 0; return u8[Number(po)];
+      }
+      writeSlot(rBases[curA], p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 0;
+    },
+    kwfex_gva_check_write_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p >= FB_BASE && p < FB_BASE + BigInt(FB_PAGES) * PAGE) {
+        const idx = Number((p - FB_BASE) / PAGE);
+        const po = offFor(curA, idx);
+        const a = (po - p) & 0xffffffffffffffffn;
+        writeSlot(rBases[curA], p, p >> 12n, a); writeSlot(wBases[curA], p, p >> 12n, a);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      writeSlot(wBases[curA], p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 1;
+    },
+  };
+  const coarse = createAbi10CoarseAdapter({
+    memory, kernel: k, cpu: 0, genOff, genMode: 1, asidId: ASID_A,
+    // Override genArg2 only for mock IL1 Wasm (which expects mode=1); keeps preset asidInfoBytes=24!
+    modules: { kbt1: { mod: dtlbInfo.mod, genArg2: "mode" }, kpf1: dtlbIl2Info.mod, ktx2: dtlbInfo.mod, kdf2: dtlbIl2Info.mod },
+  });
+  coarse.adapter.bus.refiller.setBases(rBases[1], wBases[1]); coarse.adapter.bus.refiller.clearTable();
+  coarse.adapter.bus.refiller.setBases(rBases[0], wBases[0]); coarse.adapter.bus.refiller.clearTable();
+  coarse.adapter.resetStats();
+
+  const { kbt1, kpf1, ktx2, kdf2 } = coarse.instances;
+  const allInsts = [kbt1, kpf1, ktx2, kdf2];
+  let stale = 0, warmJsCalls = 0, falsePfRestarts = 0, totalRefills = 0;
+
+  // ASID A cold interleaved mixed R/W sweep across all 4 modules
+  const rA = coarse.dispatch(() => {
+    for (let i = 0; i < FB_PAGES; i++) {
+      const pva = FB_BASE + BigInt(i) * PAGE;
+      assert.equal(kbt1.exports.kwfex_mem1_preflight_write_span(pva, 4096n), 0);
+      assert.equal(kpf1.exports.kwfex_mem1_preflight_read_span(pva, 4096n), 0);
+      assert.equal(ktx2.exports.kwfex_mem1_preflight_write_span(pva, 4096n), 0);
+      assert.equal(kdf2.exports.kwfex_mem1_preflight_read_span(pva, 4096n), 0);
+    }
+    for (const i of [0, 149, 299]) {
+      const pva = FB_BASE + BigInt(i) * PAGE;
+      for (const inst of allInsts) {
+        assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(pva, 4096, 0, 4300), 4096);
+        const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
+        if (u8[Number(off)] !== tagFor(0, i)) stale++;
+      }
+    }
+    return coarse.getStats().refillCalls;
+  });
+  if (!rA.ok || rA.pfRestart !== 0n) falsePfRestarts++;
+  totalRefills += rA.value;
+
+  // High-word u64 ASID switch (ASID_A -> ASID_B) + mid-trace gen_v2 bump inside bound dispatch
+  curA = 1;
+  coarse.switchAsid(ASID_B);
+  coarse.adapter.resetStats();
+  const rB = coarse.dispatch(() => {
+    for (let i = 0; i < FB_PAGES; i++) {
+      const pva = FB_BASE + BigInt(i) * PAGE;
+      assert.equal(kbt1.exports.kwfex_mem1_preflight_write_span(pva, 4096n), 0);
+      assert.equal(kpf1.exports.kwfex_mem1_preflight_read_span(pva, 4096n), 0);
+      assert.equal(ktx2.exports.kwfex_mem1_preflight_write_span(pva, 4096n), 0);
+      assert.equal(kdf2.exports.kwfex_mem1_preflight_read_span(pva, 4096n), 0);
+    }
+    const rfB = coarse.getStats().refillCalls;
+    coarse.adapter.bumpGen();
+    coarse.adapter.resetStats();
+    for (let i = 0; i < FB_PAGES; i++) {
+      const pva = FB_BASE + BigInt(i) * PAGE;
+      for (const inst of allInsts) assert.equal(inst.exports.kwfex_mem1_preflight_write_span(pva, 4096n), 0);
+    }
+    const stW = coarse.getStats();
+    warmJsCalls = stW.readSlices + stW.writeSlices + stW.preflightReads + stW.preflightWrites;
+    for (const i of [0, 149, 299]) {
+      const pva = FB_BASE + BigInt(i) * PAGE;
+      for (const inst of allInsts) {
+        assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(pva, 4096, 0, 4300), 4096);
+        const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
+        if (u8[Number(off)] !== tagFor(1, i)) stale++;
+      }
+    }
+    return rfB;
+  });
+  if (!rB.ok || rB.pfRestart !== 0n) falsePfRestarts++;
+  totalRefills += rB.value;
+
+  const rep = coarse.getModuleReport();
+  const genSynced = Object.values(rep).every((m) => m.genInvalidations !== null && m.genInvalidations >= 1);
+  assert.equal(rep.kbt1.asidInfoAbi, "out_ptr_24b"); assert.equal(rep.kbt1.dirtyEpoch, null);
+  assert.equal(genSynced, true, "AG1 gen_v2 bump synced across all 4 modules");
+  assert.ok(totalRefills <= 2 * Math.ceil(FB_PAGES / 32), `AG1 totalRefills=${totalRefills}`);
+  assert.equal(falsePfRestarts, 0); assert.equal(warmJsCalls, 0); assert.equal(stale, 0);
+
+  const gRes = coarse.dispatch(() => ktx2.exports.kwfex_mem1_preflight_write_span(FB_BASE + BigInt(FB_PAGES) * PAGE, 4096n));
+  assert.equal(gRes.ok, false); assert.equal(gRes.value, -1); assert.equal(gRes.pfRestart, KWFEX_ABI10_PF_RESTART);
+  const unbindAllOk = allInsts.every((inst) => inst.exports.kwfex_mem1_dtlb_query_span(FB_BASE, 4096, 1, 4300) === 0);
+  assert.equal(unbindAllOk, true);
+
+  stageAG.ag1_4mod_300p_mixed_trace = {
+    refillCalls: totalRefills, falsePfRestarts, warmJsCalls, stale, genSynced,
+    guardPfRestart: Number(gRes.pfRestart), unbindAllOk,
+  };
+  stageAGChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -5055,6 +5196,7 @@ const report = {
   stageADChecks,
   stageAEChecks,
   stageAFChecks,
+  stageAGChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -5089,6 +5231,7 @@ const report = {
   stageAD,
   stageAE,
   stageAF,
+  stageAG,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -5096,7 +5239,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
