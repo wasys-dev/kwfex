@@ -26,6 +26,7 @@ extern "C" {
 #endif
 
 #define KWFEX_ABI10_CPUID_COARSE_LEAF 0x4b575843u /* "KWXC" LE */
+#define KTX2_W32_MAX_FACES            8u          /* matches ktx2_max_faces() */
 
 enum kwfex_ktx2_w32_op {
   KTX2_W32_OP_LOAD_FONT               = 9u,

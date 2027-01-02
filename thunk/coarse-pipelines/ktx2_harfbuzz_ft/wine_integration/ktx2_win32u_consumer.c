@@ -30,7 +30,7 @@ typedef struct ktx2_w32_face_cache_t {
   uint64_t    handle;
 } ktx2_w32_face_cache_t;
 
-static __thread ktx2_w32_face_cache_t g_tls_faces[KTX2_MAX_FACES];
+static __thread ktx2_w32_face_cache_t g_tls_faces[KTX2_W32_MAX_FACES];
 
 static inline int32_t ktx2_w32_cpuid_call(
     uint32_t op, uint64_t req_va, uint64_t aux_va, uint32_t aux_len) {
@@ -85,7 +85,7 @@ int32_t kwfex_ktx2_w32_acquire_face(
   if (!kwfex_ktx2_w32_enabled() || !font_mem || font_size == 0u || !out_handle) {
     return -KWFEX_CF_ST_BAD_ARG;
   }
-  for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
+  for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
     if (g_tls_faces[i].handle != 0u &&
         g_tls_faces[i].font_mem == font_mem &&
         g_tls_faces[i].font_size == font_size) {
@@ -103,7 +103,7 @@ int32_t kwfex_ktx2_w32_acquire_face(
     g_tls_cnt.fallbacks++;
     return rc != 0 ? rc : -KWFEX_CF_ST_PROT;
   }
-  for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
+  for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
     if (g_tls_faces[i].handle == 0u) {
       g_tls_faces[i].font_mem = font_mem;
       g_tls_faces[i].font_size = font_size;
@@ -117,7 +117,7 @@ int32_t kwfex_ktx2_w32_acquire_face(
 
 void kwfex_ktx2_w32_release_all_faces(void) {
   if (!kwfex_ktx2_w32_enabled()) return;
-  for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
+  for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
     if (g_tls_faces[i].handle != 0u) {
       ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[i].handle, 0u);
       g_tls_faces[i].font_mem = NULL;
