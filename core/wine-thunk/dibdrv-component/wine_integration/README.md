@@ -28,7 +28,7 @@ Pure-MIT consumer shim connecting Wine 11.0 (`db11d0fe6a169c457e23d007e20404643d
   (`dst_va`, dims, stride, 32bpp, solid brush, `R2_COPYPEN`, clip/transform flags) and queues all 6 primitives
   + `on_gdi_flush()` / `on_surface_delete(dst_va)` with ZERO stub returns (`KDF2_W32_NO_STUB_COMPILE_OK`).
 - **TLS command batching + lifecycle hardening**: `kwfex_kdf2_w32_queue_*` + `kwfex_kdf2_w32_flush()`
-  (`KWFEX_KDF2_W32_BATCH_CAP=32`, auto-flushes on `dst` switch / overflow / `on_gdi_flush()` / narrowed
+  (`KWFEX_KDF2_W32_BATCH_CAP=64`, auto-flushes on `dst` switch / overflow / `on_gdi_flush()` / narrowed
   `on_surface_delete(dst_va)`, `fork()` PID-change TLS discard, zero new ops, verified by
   `KDF2_W32_CONSUMER_BATCH_OK` & `KDF2_W32_CONSUMER_FORK_DELETE_OK`).
 - Verified in CI with `gcc -std=c11 -O2 -Wall -Wextra -Werror` (`KDF2_W32_CONSUMER_BYPASS_OK`).

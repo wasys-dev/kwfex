@@ -47,14 +47,16 @@ void *GDI_GetObjPtr(HGDIOBJ handle, DWORD type) {
 void GDI_ReleaseObj(HGDIOBJ handle) { (void)handle; }
 
 DWORD WINAPI NtGdiGetRegionData(HRGN hrgn, DWORD count, RGNDATA *data) {
-  if (hrgn == (HRGN)(uintptr_t)0x2002u && data && count >= 48u) {
+  uintptr_t h = (uintptr_t)hrgn;
+  if ((h == 0x2002u || h == 0x2003u || h == 0x2004u) && data && count >= 48u) {
     memset(data, 0, 48u);
     data->rdh.dwSize = 32u;
     data->rdh.iType = RDH_RECTANGLES;
     data->rdh.nCount = 1u;
     data->rdh.nRgnSize = 16u;
     RECT *rc = (RECT *)data->Buffer;
-    rc->left = 8; rc->top = 8; rc->right = 56; rc->bottom = 40;
+    int off = (int)(h - 0x2002u) * 4;
+    rc->left = 8 + off; rc->top = 8 + off; rc->right = 56; rc->bottom = 40;
     return 48u;
   }
   return 0u;
@@ -341,5 +343,30 @@ int main(void) {
   assert(st.dib_sync_flushes == 3u && st.fallbacks == 0u && st.faults == 0u);
   printf("KDF2_%s_DDB_VS_DIBSECTION_OK ddb_batched=1 dib_sync=3 env_calls=4 fallbacks=0\n",
          KDF2_E2E_FLAVOR);
+
+  /* 8. Stage AF: full 50-draw Nuklear frame across 3 scissor panels fits in 1 batch
+   *    (3 deduped SET_CLIP_RGN + 50 draws = 53 <= KWFEX_KDF2_W32_BATCH_CAP=64). */
+  kwfex_kdf2_w32_reset_stats();
+  uint32_t env_pre_af = ctx.env_calls;
+  uint32_t cmds_pre_af = ctx.total_cmds;
+  const HRGN scissors[3] = {
+    (HRGN)(uintptr_t)0x2002u, (HRGN)(uintptr_t)0x2003u, (HRGN)(uintptr_t)0x2004u
+  };
+  for (int i = 0; i < 50; ++i) {
+    pdev.clip = scissors[i < 16 ? 0 : (i < 34 ? 1 : 2)];
+    pdev.brush.style = (i & 1) ? BS_NULL : BS_SOLID;
+    if ((i % 3) == 0) assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 10 + (i % 40), 12 + (i % 24)) == 0);
+    else if ((i % 3) == 1) assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 10, 10, 32 + (i % 20), 28) == 0);
+    else assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 10, 10, 34 + (i % 16), 30, 4, 4) == 0);
+  }
+  assert(ctx.env_calls == env_pre_af && kwfex_kdf2_w32_pending_count() == 53u);
+  assert(kwfex_kdf2_w32_hook_exttextout() == 0);
+  assert(ctx.env_calls == env_pre_af + 1u && ctx.total_cmds == cmds_pre_af + 53u);
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.clip_cmds == 3u && st.fallbacks == 0u && st.faults == 0u);
+  pdev.clip = 0;
+  pdev.brush.style = BS_SOLID;
+  printf("KDF2_%s_NUKLEAR_FULL_FRAME_OK cap=%u draws=50 clip_cmds=3 total_cmds=53 env_calls=1 fallbacks=0\n",
+         KDF2_E2E_FLAVOR, (unsigned)KWFEX_KDF2_W32_BATCH_CAP);
   return 0;
 }

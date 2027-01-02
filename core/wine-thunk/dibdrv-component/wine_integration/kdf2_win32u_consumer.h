@@ -17,8 +17,8 @@ extern "C" {
 
 /* ABI 10 `KWXC` op reserved for KDF2 full-component dibdrv dispatch (matches #124). */
 #define KWFEX_KWXC_OP_KDF2_DISPATCH UINT32_C(15)
-/* Per-thread TLS command ring capacity (<= KWFEX_KDF2_MAX_BATCH_CMDS). */
-#define KWFEX_KDF2_W32_BATCH_CAP       UINT32_C(32)
+/* Per-thread TLS command ring capacity (<= KWFEX_KDF2_MAX_BATCH_CMDS; 64 fits a full 50-draw Nuklear frame). */
+#define KWFEX_KDF2_W32_BATCH_CAP       UINT32_C(64)
 /* Inline TLS RGNDATA clip snapshot limit (covers 1-rect scissor + simple 4-rect clips). */
 #define KWFEX_KDF2_W32_CLIP_MAX_RECTS  UINT32_C(4)
 #define KWFEX_KDF2_W32_CLIP_BYTES      (UINT32_C(32) + KWFEX_KDF2_W32_CLIP_MAX_RECTS * UINT32_C(16))
