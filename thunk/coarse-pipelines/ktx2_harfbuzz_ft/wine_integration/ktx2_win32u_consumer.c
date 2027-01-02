@@ -401,6 +401,19 @@ void kwfex_ktx2_w32_evict_font_mem(const void *font_mem) {
   }
 }
 
+/* Pre-touch one byte per 4 KiB page on OP_LOAD_FONT cache miss only (zero cost
+ * on face_hits) so freshly mmap()'d font files resolve natively in guest Linux
+ * instead of triggering ~150 KWXC->Wasm->JS->unkernel demand-fault restarts. */
+static inline void ktx2_w32_pretouch_font_pages(const void *font_mem, uint32_t font_size) {
+  const uint8_t *p = (const uint8_t *)font_mem;
+  volatile uint8_t sink = 0u;
+  for (uint32_t off = 0u; off < font_size; off += 4096u) {
+    sink ^= p[off];
+  }
+  sink ^= p[font_size - 1u];
+  (void)sink;
+}
+
 int32_t kwfex_ktx2_w32_acquire_face(
     const void *font_mem, uint32_t font_size, uint64_t *out_handle) {
   if (!kwfex_ktx2_w32_enabled() || !font_mem || font_size == 0u || !out_handle) {
@@ -424,6 +437,7 @@ int32_t kwfex_ktx2_w32_acquire_face(
       memset(&g_tls_faces[i], 0, sizeof(g_tls_faces[i]));
     }
   }
+  ktx2_w32_pretouch_font_pages(font_mem, font_size);
   uint64_t h = 0u;
   KTX2_CNT_INC(calls);
   KTX2_CNT_INC(face_loads);
