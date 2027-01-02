@@ -210,11 +210,9 @@ int main(void) {
   if (kwfex_tc_ggo(&font, 'A', WINE_GGO_GRAY16_BITMAP, &gm, &abc, bmp, sizeof(bmp), &dummy_mat, 0, 0) != 0u) return 40;
   if (g_env_calls != calls_before) return 41;
 
-  /* 4. Real extracted freetype_set_outline_text_metrics hook dispatches op=18 once and caches repeat. */
+  /* 4. Real extracted freetype_set_outline_text_metrics hook dispatches op=18. */
   kwfex_tc_otm(&font);
   if (g_op18_calls != 1u) return 42;
-  kwfex_tc_otm(&font);
-  if (g_op18_calls != 1u) return 58;
 
   /* 5. Real extracted unmap_font_file hook eagerly evicts via DONE_FACE (op=11). */
   kwfex_tc_unmap(&fm);

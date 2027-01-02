@@ -53,11 +53,7 @@ typedef struct kwfex_ktx2_w32_counters_t {
   uint64_t fork_invalidations;
   uint64_t measure_calls;
   uint64_t metrics_calls;
-  uint64_t metrics_cache_hits;
-  uint64_t metrics_cache_misses;
   uint64_t ggo_calls;
-  uint64_t ggo_cache_hits;
-  uint64_t ggo_cache_misses;
   uint64_t ggo_batch_calls;
   uint64_t ggo_batch_glyphs;
   uint64_t abc_calls;

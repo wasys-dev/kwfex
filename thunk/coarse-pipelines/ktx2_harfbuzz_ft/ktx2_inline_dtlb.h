@@ -246,8 +246,7 @@ static inline void ktx2_dtlb_bind_gen(
     st->gen_off = 0u;
     return;
   }
-  st->gen_invalidations = 0u;
-  ktx2_dtlb_clear_victims(st);
+  ktx2_dtlb_bump_epoch(st);
 }
 
 /* Returns 1 if the bound generation word changed (caller should bump cache epoch). */
@@ -277,7 +276,8 @@ static inline int ktx2_dtlb_bind_v2(
   const int w_ok = ktx2_dtlb_valid_table(tlb_w_base, guest_mem_bytes);
   const int asid_changed = (asid_id != st->asid_id);
   const int table_changed = (st->tlb_r_base != (r_ok ? tlb_r_base : 0u)) ||
-                            (st->tlb_w_base != (w_ok ? tlb_w_base : 0u));
+                            (st->tlb_w_base != (w_ok ? tlb_w_base : 0u)) ||
+                            (st->guest_mem_bytes != ((r_ok || w_ok) ? guest_mem_bytes : 0u));
   st->tlb_r_base = r_ok ? tlb_r_base : 0u;
   st->tlb_w_base = w_ok ? tlb_w_base : 0u;
   st->guest_mem_bytes = (r_ok || w_ok) ? guest_mem_bytes : 0u;
@@ -308,7 +308,7 @@ static inline int ktx2_dtlb_bind_gen_v2(
     return ktx2_dtlb_poll_gen(st, rd32);
   }
   ktx2_dtlb_bind_gen(st, gen_off, mode, rd32);
-  return asid_changed ? 1 : 0;
+  return 1;
 }
 
 static inline void ktx2_dtlb_bind(
@@ -350,6 +350,7 @@ static inline int32_t ktx2_dtlb_lookup_page(
   const uint64_t tag = ktx2_dtlb_load_u64_le(entry_off, rd32);
   if (is_write && tag == (vpn | KTX2_DTLB_CODE_FLAG)) {
     st->code_aborts++;
+    ktx2_dtlb_bump_epoch(st);
     return KTX2_DTLB_ST_CODE;
   }
   const uint32_t w = is_write ? 1u : 0u;

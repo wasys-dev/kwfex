@@ -117,70 +117,14 @@ static inline uint64_t ktx2_w32_font_fingerprint(const void *font_mem, uint32_t 
   return h;
 }
 
-#define KTX2_W32_GGO_CACHE_SLOTS     128u
-#define KTX2_W32_GGO_CACHE_MAX_BMP   512u
-#define KTX2_W32_METRICS_CACHE_SLOTS 64u
-
-typedef struct ktx2_w32_ggo_cache_entry_t {
-  uint8_t                  valid;
-  uint8_t                  has_bmp;
-  uint16_t                 pad;
-  uint32_t                 pixel_size;
-  uint32_t                 char_or_glyph;
-  uint32_t                 format;
-  uint64_t                 face_handle;
-  ktx2_glyph_outline_req_t req;
-  uint8_t                  bmp[KTX2_W32_GGO_CACHE_MAX_BMP];
-} ktx2_w32_ggo_cache_entry_t;
-
-typedef struct ktx2_w32_metrics_cache_entry_t {
-  uint8_t                 valid;
-  uint8_t                 pad[3];
-  uint32_t                pixel_size;
-  uint64_t                face_handle;
-  ktx2_text_metrics_req_t req;
-} ktx2_w32_metrics_cache_entry_t;
-
+/* Wine dlls/win32u/freetype.c already caches both OUTLINETEXTMETRICW and
+ * rasterized glyph bitmaps per (face, size, gid) in-process (live ABI 10 Linux
+ * logged ggo_hits=0 and metrics_hits=0 across 4/4 PEs). Keep guest-side TLS
+ * strictly lean (~420 B/thread: 8-slot face table + MRU slot + counters). */
 static __thread ktx2_w32_face_cache_t g_tls_faces[KTX2_W32_MAX_FACES];
 static __thread uint32_t g_tls_last_face_slot = 0u;
 static __thread uint64_t g_tls_faces_clock = 0u;
 static __thread long g_tls_faces_pid = 0;
-static __thread ktx2_w32_ggo_cache_entry_t g_tls_ggo_cache[KTX2_W32_GGO_CACHE_SLOTS];
-static __thread ktx2_w32_metrics_cache_entry_t g_tls_metrics_cache[KTX2_W32_METRICS_CACHE_SLOTS];
-
-static inline uint32_t ktx2_w32_ggo_hash(
-    uint64_t h, uint32_t px, uint32_t ch, uint32_t fmt) {
-  uint64_t x = h ^ ((uint64_t)px * 0x9e3779b97f4a7c15ull)
-                 ^ ((uint64_t)ch * 0xbf58476d1ce4e5b9ull)
-                 ^ ((uint64_t)fmt * 0x94d049bb133111ebull);
-  x ^= x >> 30u;
-  x *= 0xbf58476d1ce4e5b9ull;
-  x ^= x >> 27u;
-  return (uint32_t)(x & (KTX2_W32_GGO_CACHE_SLOTS - 1u));
-}
-
-static inline uint32_t ktx2_w32_metrics_hash(uint64_t h, uint32_t px) {
-  uint64_t x = h ^ ((uint64_t)px * 0x9e3779b97f4a7c15ull);
-  x ^= x >> 30u;
-  x *= 0xbf58476d1ce4e5b9ull;
-  x ^= x >> 27u;
-  return (uint32_t)(x & (KTX2_W32_METRICS_CACHE_SLOTS - 1u));
-}
-
-static inline void ktx2_w32_inv_face_caches(uint64_t h) {
-  if (!h) return;
-  for (uint32_t i = 0u; i < KTX2_W32_GGO_CACHE_SLOTS; ++i) {
-    if (g_tls_ggo_cache[i].valid && g_tls_ggo_cache[i].face_handle == h) {
-      g_tls_ggo_cache[i].valid = 0u;
-      g_tls_ggo_cache[i].has_bmp = 0u;
-    }
-  }
-  for (uint32_t i = 0u; i < KTX2_W32_METRICS_CACHE_SLOTS; ++i) {
-    if (g_tls_metrics_cache[i].valid && g_tls_metrics_cache[i].face_handle == h) {
-      g_tls_metrics_cache[i].valid = 0u;
-    }
-  }
-}
 
 static inline long ktx2_w32_cur_pid(void) {
 #if defined(__unix__) || defined(__APPLE__)
@@ -197,8 +141,6 @@ static inline void ktx2_w32_check_fork(void) {
   if (__builtin_expect(g_tls_faces_pid == pid, 1)) return;
   if (g_tls_faces_pid != 0) {
     memset(g_tls_faces, 0, sizeof(g_tls_faces));
-    memset(g_tls_ggo_cache, 0, sizeof(g_tls_ggo_cache));
-    memset(g_tls_metrics_cache, 0, sizeof(g_tls_metrics_cache));
     g_tls_last_face_slot = 0u;
     g_tls_faces_clock = 0u;
     KTX2_CNT_INC(fork_invalidations);
@@ -357,13 +299,12 @@ static inline void ktx2_w32_maybe_log_first_hit(uint32_t op) {
 
 void kwfex_ktx2_w32_dump_stats(void) {
   ktx2_w32_sync_proc_pid();
-  char buf[384];
+  char buf[320];
   int n = snprintf(
       buf, sizeof(buf),
       "KTX2_W32_STATS pid=%ld calls=%llu face_loads=%llu face_hits=%llu "
       "face_evictions=%llu fork_inv=%llu measure=%llu metrics=%llu "
-      "metrics_hits=%llu metrics_misses=%llu "
-      "ggo=%llu ggo_hits=%llu ggo_misses=%llu ggo_batch=%llu ggo_glyphs=%llu abc=%llu fallbacks=%llu\n",
+      "ggo=%llu ggo_batch=%llu ggo_glyphs=%llu abc=%llu fallbacks=%llu\n",
       ktx2_w32_cur_pid(),
       (unsigned long long)__atomic_load_n(&g_proc_cnt.calls, __ATOMIC_RELAXED),
       (unsigned long long)__atomic_load_n(&g_proc_cnt.face_loads, __ATOMIC_RELAXED),
@@ -372,11 +313,7 @@ void kwfex_ktx2_w32_dump_stats(void) {
       (unsigned long long)__atomic_load_n(&g_proc_cnt.fork_invalidations, __ATOMIC_RELAXED),
       (unsigned long long)__atomic_load_n(&g_proc_cnt.measure_calls, __ATOMIC_RELAXED),
       (unsigned long long)__atomic_load_n(&g_proc_cnt.metrics_calls, __ATOMIC_RELAXED),
-      (unsigned long long)__atomic_load_n(&g_proc_cnt.metrics_cache_hits, __ATOMIC_RELAXED),
-      (unsigned long long)__atomic_load_n(&g_proc_cnt.metrics_cache_misses, __ATOMIC_RELAXED),
       (unsigned long long)__atomic_load_n(&g_proc_cnt.ggo_calls, __ATOMIC_RELAXED),
-      (unsigned long long)__atomic_load_n(&g_proc_cnt.ggo_cache_hits, __ATOMIC_RELAXED),
-      (unsigned long long)__atomic_load_n(&g_proc_cnt.ggo_cache_misses, __ATOMIC_RELAXED),
       (unsigned long long)__atomic_load_n(&g_proc_cnt.ggo_batch_calls, __ATOMIC_RELAXED),
       (unsigned long long)__atomic_load_n(&g_proc_cnt.ggo_batch_glyphs, __ATOMIC_RELAXED),
       (unsigned long long)__atomic_load_n(&g_proc_cnt.abc_calls, __ATOMIC_RELAXED),
@@ -485,7 +422,6 @@ void kwfex_ktx2_w32_evict_font_mem(const void *font_mem) {
   ktx2_w32_check_fork();
   for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
     if (g_tls_faces[i].handle != 0u && g_tls_faces[i].font_mem == font_mem) {
-      ktx2_w32_inv_face_caches(g_tls_faces[i].handle);
       ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[i].handle, 0u);
       ktx2_w32_track_handle_remove(g_tls_faces[i].handle);
       KTX2_CNT_INC(face_evictions);
@@ -536,7 +472,6 @@ int32_t kwfex_ktx2_w32_acquire_face(
         return KWFEX_CF_ST_OK;
       }
       /* Same VA reused with different font size/content -> evict stale handle first! */
-      ktx2_w32_inv_face_caches(g_tls_faces[i].handle);
       ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[i].handle, 0u);
       ktx2_w32_track_handle_remove(g_tls_faces[i].handle);
       KTX2_CNT_INC(face_evictions);
@@ -564,7 +499,6 @@ int32_t kwfex_ktx2_w32_acquire_face(
     for (uint32_t i = 1u; i < KTX2_W32_MAX_FACES; ++i) {
       if (g_tls_faces[i].last_use < g_tls_faces[slot].last_use) slot = i;
     }
-    ktx2_w32_inv_face_caches(g_tls_faces[slot].handle);
     ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[slot].handle, 0u);
     ktx2_w32_track_handle_remove(g_tls_faces[slot].handle);
     KTX2_CNT_INC(face_evictions);
@@ -584,7 +518,6 @@ void kwfex_ktx2_w32_release_all_faces(void) {
   ktx2_w32_check_fork();
   for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
     if (g_tls_faces[i].handle != 0u) {
-      ktx2_w32_inv_face_caches(g_tls_faces[i].handle);
       ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[i].handle, 0u);
       ktx2_w32_track_handle_remove(g_tls_faces[i].handle);
       memset(&g_tls_faces[i], 0, sizeof(g_tls_faces[i]));
@@ -635,32 +568,12 @@ int32_t kwfex_ktx2_w32_text_metrics(
   if (!kwfex_ktx2_w32_enabled() || face_handle == 0u || text_units > KTX2_MAX_UTF16_UNITS) {
     return -KWFEX_CF_ST_BAD_ARG;
   }
-  ktx2_w32_check_fork();
-
-  const int metrics_only = (text == NULL || text_units == 0u);
-  const uint32_t cidx = ktx2_w32_metrics_hash(face_handle, pixel_size);
-  ktx2_w32_metrics_cache_entry_t *ce = &g_tls_metrics_cache[cidx];
-  if (metrics_only && ce->valid &&
-      ce->face_handle == face_handle &&
-      ce->pixel_size == pixel_size) {
-    KTX2_CNT_INC(metrics_cache_hits);
-    if (out_req) {
-      *out_req = ce->req;
-      out_req->text_units = 0u;
-      out_req->text_va = 0u;
-      out_req->out_glyph_ids_va = 0u;
-      out_req->out_glyph_ids_cap = 0u;
-      out_req->out_glyphs_mapped = 0u;
-    }
-    return KWFEX_CF_ST_OK;
-  }
-
   ktx2_text_metrics_req_t req;
   memset(&req, 0, sizeof(req));
   req.magic = KTX2_TEXT_METRICS_MAGIC;
   req.version = KTX2_VERSION;
   req.pixel_size = pixel_size;
-  req.text_units = metrics_only ? 0u : text_units;
+  req.text_units = text ? text_units : 0u;
   req.face_handle = face_handle;
   req.text_va = (uint64_t)(uintptr_t)text;
   req.out_glyph_ids_va = (uint64_t)(uintptr_t)out_gids;
@@ -668,21 +581,9 @@ int32_t kwfex_ktx2_w32_text_metrics(
 
   KTX2_CNT_INC(calls);
   KTX2_CNT_INC(metrics_calls);
-  KTX2_CNT_INC(metrics_cache_misses);
   const int32_t rc = ktx2_w32_cpuid_call(
       KTX2_W32_OP_GET_TEXT_METRICS, (uint64_t)(uintptr_t)&req, 0u, 0u);
   if (rc != 0) { KTX2_CNT_INC(fallbacks); return rc; }
-
-  ce->valid = 1u;
-  ce->pixel_size = pixel_size;
-  ce->face_handle = face_handle;
-  ce->req = req;
-  ce->req.text_units = 0u;
-  ce->req.text_va = 0u;
-  ce->req.out_glyph_ids_va = 0u;
-  ce->req.out_glyph_ids_cap = 0u;
-  ce->req.out_glyphs_mapped = 0u;
-
   if (out_req) *out_req = req;
   return KWFEX_CF_ST_OK;
 }
@@ -692,30 +593,6 @@ int32_t kwfex_ktx2_w32_glyph_outline(
     uint32_t format, uint8_t *out_bitmap, uint32_t out_bitmap_cap,
     ktx2_glyph_outline_req_t *out_req) {
   if (!kwfex_ktx2_w32_enabled() || face_handle == 0u) return -KWFEX_CF_ST_BAD_ARG;
-  ktx2_w32_check_fork();
-
-  const uint32_t cidx = ktx2_w32_ggo_hash(face_handle, pixel_size, char_or_glyph, format);
-  ktx2_w32_ggo_cache_entry_t *ce = &g_tls_ggo_cache[cidx];
-  const int wants_bmp = (out_bitmap != NULL && out_bitmap_cap > 0u);
-  if (ce->valid &&
-      ce->face_handle == face_handle &&
-      ce->pixel_size == pixel_size &&
-      ce->char_or_glyph == char_or_glyph &&
-      ce->format == format) {
-    const uint32_t nb = ce->req.out_bitmap_bytes;
-    if (!wants_bmp || nb == 0u ||
-        (ce->has_bmp && nb <= KTX2_W32_GGO_CACHE_MAX_BMP && out_bitmap_cap >= nb)) {
-      if (wants_bmp && nb > 0u) memcpy(out_bitmap, ce->bmp, nb);
-      KTX2_CNT_INC(ggo_cache_hits);
-      if (out_req) {
-        *out_req = ce->req;
-        out_req->out_bitmap_va = (uint64_t)(uintptr_t)out_bitmap;
-        out_req->out_bitmap_cap = wants_bmp ? out_bitmap_cap : 0u;
-      }
-      return KWFEX_CF_ST_OK;
-    }
-  }
-
   ktx2_glyph_outline_req_t req;
   memset(&req, 0, sizeof(req));
   req.magic = KTX2_GLYPH_OUTLINE_MAGIC;
@@ -724,53 +601,14 @@ int32_t kwfex_ktx2_w32_glyph_outline(
   req.char_or_glyph = char_or_glyph;
   req.face_handle = face_handle;
   req.out_bitmap_va = (uint64_t)(uintptr_t)out_bitmap;
-  req.out_bitmap_cap = wants_bmp ? out_bitmap_cap : 0u;
+  req.out_bitmap_cap = out_bitmap ? out_bitmap_cap : 0u;
   req.format = format;
 
   KTX2_CNT_INC(calls);
   KTX2_CNT_INC(ggo_calls);
-  KTX2_CNT_INC(ggo_cache_misses);
   const int32_t rc = ktx2_w32_cpuid_call(
       KTX2_W32_OP_GET_GLYPH_OUTLINE, (uint64_t)(uintptr_t)&req, 0u, 0u);
   if (rc != 0) { KTX2_CNT_INC(fallbacks); return rc; }
-
-  const uint32_t nb = req.out_bitmap_bytes;
-  if (nb == 0u) {
-    ce->valid = 1u;
-    ce->has_bmp = 0u;
-    ce->pixel_size = pixel_size;
-    ce->char_or_glyph = char_or_glyph;
-    ce->format = format;
-    ce->face_handle = face_handle;
-    ce->req = req;
-    ce->req.out_bitmap_va = 0u;
-    ce->req.out_bitmap_cap = 0u;
-  } else if (wants_bmp && nb <= KTX2_W32_GGO_CACHE_MAX_BMP && out_bitmap_cap >= nb) {
-    ce->valid = 1u;
-    ce->has_bmp = 1u;
-    ce->pixel_size = pixel_size;
-    ce->char_or_glyph = char_or_glyph;
-    ce->format = format;
-    ce->face_handle = face_handle;
-    ce->req = req;
-    ce->req.out_bitmap_va = 0u;
-    ce->req.out_bitmap_cap = 0u;
-    memcpy(ce->bmp, out_bitmap, nb);
-  } else if (!wants_bmp &&
-             !(ce->valid && ce->has_bmp && ce->face_handle == face_handle &&
-               ce->pixel_size == pixel_size && ce->char_or_glyph == char_or_glyph &&
-               ce->format == format)) {
-    /* Cache size-probe results (out_bitmap == NULL, nb > 0) without clobbering a full bitmap entry. */
-    ce->valid = 1u;
-    ce->has_bmp = 0u;
-    ce->pixel_size = pixel_size;
-    ce->char_or_glyph = char_or_glyph;
-    ce->format = format;
-    ce->face_handle = face_handle;
-    ce->req = req;
-    ce->req.out_bitmap_va = 0u;
-    ce->req.out_bitmap_cap = 0u;
-  }
   if (out_req) *out_req = req;
   return KWFEX_CF_ST_OK;
 }
