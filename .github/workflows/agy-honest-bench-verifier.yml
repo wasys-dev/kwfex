@@ -52,8 +52,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53295465574'
-          name: consumer-smoke-report-8964c5445cbfd880ad2a9b3517a605b1c1015a9d
+          run-id: '53297789810'
+          name: consumer-smoke-report-7c6cdd587e122c36710720bd6e01fbc61546a4e6
           path: inputs/pr124_smoke
 
       - uses: actions/download-artifact@v4
@@ -73,22 +73,22 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53294968770'
-          name: proton11-consumer-smoke-a39892761ab82c191c814114c3adee707441e7a1
+          run-id: '53298005719'
+          name: proton11-consumer-smoke-d4c1b4c97bed567920c036eeade0a46c1d838a33
           path: inputs/pr130_smoke
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53297476902'
-          name: kwfex-coarse-pipelines-c1fd7030ae027bc9fe27407fd83dbe3a09aa78b1
+          run-id: '53298295150'
+          name: kwfex-coarse-pipelines-0f8afd5c8b3541d51b05a21c8a851a50795fa6b7
           path: inputs/pr122
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53296442315'
-          name: kwfex-llvm-auto-mem1-simd-7672ef72e6d847c9cca1d15dee84d67d17be25d6
+          run-id: '53297782866'
+          name: kwfex-llvm-auto-mem1-simd-85f60326d36901fa660e217fa4d624e1680acbf1
           path: inputs/pr123
 
       - uses: actions/download-artifact@v4
@@ -145,11 +145,11 @@ jobs:
           node tools/truth-audit/audit_consumer_smoke.mjs \
             --smoke-dir inputs/pr130_smoke \
             --baseline-dir inputs/pr130 \
-            --label "#130 53294968770 artifact 18464252703 (GE-Proton11-20 KTX2+KDF2 smoke)" \
+            --label "#130 53298005719 artifact 18465923225 (GE-Proton11-20 KTX2+KDF2 smoke v2)" \
             | tee -a "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           node tools/truth-audit/audit_consumer_smoke.mjs \
             --smoke-dir inputs/pr124_smoke \
             --baseline-dir inputs/pr124 \
-            --label "#124 53295465574 artifact 18465640246 (Wine 11.0 KTX2+KDF2 smoke)" \
+            --label "#124 53297789810 artifact 18465922874 (Wine 11.0 KTX2+KDF2 smoke v2)" \
             | tee -a "$GITHUB_STEP_SUMMARY"
