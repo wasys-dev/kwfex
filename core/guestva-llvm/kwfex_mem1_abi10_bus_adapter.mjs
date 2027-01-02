@@ -175,11 +175,13 @@ export function createAbi10BusAdapter({
     const rawLimit = Number(limitPages);
     const cap = Number.isFinite(rawLimit) ? Math.max(1, Math.min(maxBatch, Math.floor(rawLimit))) : maxBatch;
     const probe = (va) => {
-      if (isWrite) {
-        return kernel.kwfex_gva_check_write_v1(cpu, va, 1) >>> 0;
-      }
-      kernel.kwfex_gva_load_u8_v1(cpu, va);
-      return kernel.kwfex_gva_last_status_v1() >>> 0;
+      const st = isWrite
+        ? (kernel.kwfex_gva_check_write_v1(cpu, va, 1) >>> 0)
+        : (kernel.kwfex_gva_load_u8_v1(cpu, va), kernel.kwfex_gva_last_status_v1() >>> 0);
+      if (st !== KWFEX_ABI10_STATUS_OK) return st;
+      return (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1
+        ? KWFEX_ABI10_STATUS_UNMAPPED
+        : KWFEX_ABI10_STATUS_OK;
     };
     const st0 = probe(startPage);
     if (st0 !== KWFEX_ABI10_STATUS_OK) {

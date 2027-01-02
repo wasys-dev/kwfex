@@ -5433,6 +5433,206 @@ if (dtlbIl2Info) {
   stageAIChecks++; pass();
 }
 
+/* --- 38. Stage AJ: Unaligned cross-page regression suite (all #8795 live-host bug classes) --- */
+const stageAJ = {};
+let stageAJChecks = 0;
+if (dtlbIl2Info) {
+  const BASE = 0x00007fff50000000n;
+  const UNALIGN_VA = BASE + 0x800n;
+  const CROSS_LEN = 0x1000; // [0x800, 0x1800) -> spans page 0 (0x0..0xfff) + page 1 (0x1000..0x1fff)
+  const GUARD_PAGE = BASE + 0x2000n;
+  const rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + 8n * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const dv = new DataView(memory.buffer);
+  const u8 = new Uint8Array(memory.buffer);
+  for (let i = 0; i < 4; i++) u8[Number(pfnBase + BigInt(i) * PAGE)] = (0x41 + i * 7) & 0xff;
+  const snapBefore = sha256(u8.subarray(Number(pfnBase), Number(pfnBase + 4n * PAGE)));
+
+  const writeSlot = (base, pva, tag, addVal) => {
+    const off = Number(base) + Number((pva >> 12n) & DTLB_MASK) * 16;
+    dv.setBigUint64(off, tag, true);
+    dv.setBigUint64(off + 8, addVal, true);
+  };
+  let page2Mode = "cold"; // "cold" | "cow_ro" | "code_flag" | "unmapped"
+  let lastStatus = 0, reqPf = 0, oobGuardProbes = 0, probeLenViolations = 0, stickyRpfInjected = 0;
+  let forceRpfOnPage2Read = false;
+  const k = {
+    kwfex_c2_dtlb_r_base_v1: () => rBase,
+    kwfex_c2_dtlb_w_base_v1: () => wBase,
+    kwfex_gva_last_status_v1: () => lastStatus,
+    kwfex_gva_required_page_fault_v1: () => reqPf,
+    kwfex_gva_load_u8_v1: (_c, va) => {
+      const a = BigInt(va);
+      const p = a & ~PAGE_MASK;
+      if (p >= GUARD_PAGE) oobGuardProbes++;
+      if (p === BASE) {
+        writeSlot(rBase, p, p >> 12n, (pfnBase - p) & 0xffffffffffffffffn);
+        lastStatus = 0; reqPf = 0; return u8[Number(pfnBase)];
+      }
+      if (p === BASE + PAGE) {
+        if (forceRpfOnPage2Read) {
+          // Simulate kernel leaving last_status=0 while required_page_fault_v1()==1
+          stickyRpfInjected++;
+          lastStatus = 0; reqPf = 1; return 0;
+        }
+        if (page2Mode === "unmapped") {
+          writeSlot(rBase, p, INVALID_TAG, 0n);
+          lastStatus = 1; reqPf = 1; return 0;
+        }
+        writeSlot(rBase, p, p >> 12n, (pfnBase + PAGE - p) & 0xffffffffffffffffn);
+        lastStatus = 0; reqPf = 0; return u8[Number(pfnBase + PAGE)];
+      }
+      writeSlot(rBase, p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 0;
+    },
+    kwfex_gva_check_write_v1: (_c, va, len) => {
+      const a = BigInt(va);
+      const n = Number(len) | 0;
+      const p = a & ~PAGE_MASK;
+      if (p >= GUARD_PAGE) oobGuardProbes++;
+      // Verify check_write_v1 never crosses out of the probed page!
+      if ((a & PAGE_MASK) + BigInt(n) > PAGE) probeLenViolations++;
+      if (p === BASE) {
+        const add = (pfnBase - p) & 0xffffffffffffffffn;
+        writeSlot(rBase, p, p >> 12n, add); writeSlot(wBase, p, p >> 12n, add);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      if (p === BASE + PAGE) {
+        if (page2Mode === "cold") {
+          const add = (pfnBase + PAGE - p) & 0xffffffffffffffffn;
+          writeSlot(rBase, p, p >> 12n, add); writeSlot(wBase, p, p >> 12n, add);
+          lastStatus = 0; reqPf = 0; return 0;
+        }
+        if (page2Mode === "cow_ro") {
+          writeSlot(rBase, p, p >> 12n, (pfnBase + PAGE - p) & 0xffffffffffffffffn);
+          writeSlot(wBase, p, INVALID_TAG, 0n);
+          lastStatus = 5; reqPf = 1; return 5;
+        }
+        if (page2Mode === "code_flag") {
+          writeSlot(rBase, p, p >> 12n, (pfnBase + PAGE - p) & 0xffffffffffffffffn);
+          writeSlot(wBase, p, (p >> 12n) | CODE_FLAG, 0n);
+          lastStatus = 2; reqPf = 0; return 2;
+        }
+        writeSlot(wBase, p, INVALID_TAG, 0n);
+        lastStatus = 1; reqPf = 1; return 1;
+      }
+      writeSlot(wBase, p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 1;
+    },
+  };
+  const coarse = createAbi10CoarseAdapter({
+    memory, kernel: k, cpu: 0, asidId: 0xb00000001n,
+    modules: { kpf1: dtlbIl2Info.mod },
+  });
+  const probeMem = new WebAssembly.Memory({ initial: 1n, maximum: 1n, address: "i64" });
+  const rawImps = coarse.adapter.makeImportsFor("probe", () => probeMem).kwfex_guestva_raw;
+  const modes = ["cold", "cow_ro", "code_flag", "unmapped"];
+  let stickyFaults = 0, falsePfRestarts = 0, exactRefillChecks = 0, lastAddrChecks = 0;
+
+  for (const mode of modes) {
+    page2Mode = mode;
+    forceRpfOnPage2Read = false;
+    const expectedRefill = mode === "cold" ? 2 : 1;
+
+    // (1) Cold unaligned page_slice_write_span(BASE+0x800, 0x1000): page 0 always succeeds with slice=0x800,
+    //     tailStopped len=1 clears sticky faults, and refillPages counts ONLY non-faulted pages!
+    coarse.adapter.bus.refiller.clearTable();
+    coarse.adapter.resetStats();
+    lastStatus = 0; reqPf = 0;
+    const psW = coarse.dispatch(() => rawImps.page_slice_write_span(UNALIGN_VA, CROSS_LEN, 0n));
+    assert.equal(psW.value, 0x800, `AJ1 page_slice_write mode=${mode}`);
+    if (!psW.ok || psW.pfRestart !== 0n) falsePfRestarts++;
+    if (lastStatus !== 0 || reqPf !== 0) stickyFaults++;
+    assert.equal(coarse.getStats().refillPages, expectedRefill, `AJ1 exact non-fault refillPages mode=${mode}`);
+    exactRefillChecks++;
+
+    // (2) Cold unaligned preflight_write_span(BASE+0x800, 0x1000)
+    coarse.adapter.bus.refiller.clearTable();
+    coarse.adapter.resetStats();
+    lastStatus = 0; reqPf = 0;
+    const pfW = coarse.dispatch(() => coarse.instances.kpf1.exports.kwfex_mem1_preflight_write_span(UNALIGN_VA, BigInt(CROSS_LEN)));
+    if (mode === "cold") {
+      assert.equal(pfW.ok, true); assert.equal(pfW.value, 0);
+      if (lastStatus !== 0 || reqPf !== 0) stickyFaults++;
+    } else if (mode === "cow_ro") {
+      assert.equal(pfW.ok, false); assert.equal(pfW.value, -5); assert.equal(pfW.pfRestart, KWFEX_ABI10_PF_RESTART);
+    } else if (mode === "code_flag") {
+      assert.equal(pfW.value, -6);
+    } else {
+      assert.equal(pfW.ok, false); assert.equal(pfW.value, -1); assert.equal(pfW.pfRestart, KWFEX_ABI10_PF_RESTART);
+    }
+
+    // (3) Pre-warmed page 0 + cold/faulting page 1 -> unaligned lastAddr (BASE+0x17ff) MUST be checked!
+    coarse.adapter.bus.refiller.clearTable();
+    coarse.adapter.resetStats();
+    lastStatus = 0; reqPf = 0;
+    assert.equal(coarse.dispatch(() => coarse.instances.kpf1.exports.kwfex_mem1_preflight_write_span(BASE, PAGE)).value, 0);
+    coarse.adapter.resetStats();
+    const lastW = coarse.dispatch(() => coarse.instances.kpf1.exports.kwfex_mem1_preflight_write_span(UNALIGN_VA, BigInt(CROSS_LEN)));
+    if (mode === "cold") {
+      assert.equal(lastW.ok, true); assert.equal(lastW.value, 0);
+      assert.equal(coarse.getStats().refillPages, 1, "AJ1 lastAddr cold page 1 installed");
+    } else if (mode === "cow_ro") {
+      assert.equal(lastW.value, -5); assert.equal(lastW.pfRestart, KWFEX_ABI10_PF_RESTART);
+    } else if (mode === "code_flag") {
+      assert.equal(lastW.value, -6);
+    } else {
+      assert.equal(lastW.value, -1); assert.equal(lastW.pfRestart, KWFEX_ABI10_PF_RESTART);
+    }
+    lastAddrChecks++;
+
+    // (4) Unaligned page_slice_read_span & preflight_read_span
+    coarse.adapter.bus.refiller.clearTable();
+    coarse.adapter.resetStats();
+    lastStatus = 0; reqPf = 0;
+    const psR = coarse.dispatch(() => rawImps.page_slice_read_span(UNALIGN_VA, CROSS_LEN, 0n));
+    assert.equal(psR.value, 0x800, `AJ1 page_slice_read mode=${mode}`);
+    if (!psR.ok || psR.pfRestart !== 0n) falsePfRestarts++;
+    if (lastStatus !== 0 || reqPf !== 0) stickyFaults++;
+    assert.equal(coarse.getStats().refillPages, mode === "unmapped" ? 1 : 2, `AJ1 read exact non-fault refillPages mode=${mode}`);
+    exactRefillChecks++;
+
+    // Pre-warmed page 0 read check with unaligned lastAddr
+    coarse.adapter.bus.refiller.clearTable();
+    assert.equal(coarse.dispatch(() => coarse.instances.kpf1.exports.kwfex_mem1_preflight_read_span(BASE, PAGE)).value, 0);
+    const lastR = coarse.dispatch(() => coarse.instances.kpf1.exports.kwfex_mem1_preflight_read_span(UNALIGN_VA, BigInt(CROSS_LEN)));
+    if (mode === "unmapped") {
+      assert.equal(lastR.ok, false); assert.equal(lastR.value, -1); assert.equal(lastR.pfRestart, KWFEX_ABI10_PF_RESTART);
+    } else {
+      assert.equal(lastR.ok, true); assert.equal(lastR.value, 0);
+    }
+    lastAddrChecks++;
+  }
+
+  // (5) rpf==1 with last_status==0 on page 2 stops refill cleanly & clears sticky rpf on page 0
+  page2Mode = "cold";
+  forceRpfOnPage2Read = true;
+  coarse.adapter.bus.refiller.clearTable();
+  coarse.adapter.resetStats();
+  lastStatus = 0; reqPf = 0;
+  const rpfSlice = coarse.dispatch(() => rawImps.page_slice_read_span(UNALIGN_VA, CROSS_LEN, 0n));
+  assert.equal(rpfSlice.value, 0x800, "AJ1 rpf==1 on page 2 still serves valid page 0");
+  assert.equal(rpfSlice.ok, true); assert.equal(rpfSlice.pfRestart, 0n);
+  assert.equal(stickyRpfInjected, 1, "AJ1 rpf==1 trap triggered");
+  assert.equal(coarse.getStats().refillPages, 1, "AJ1 rpf==1 page 2 not counted as installed");
+  if (lastStatus !== 0 || reqPf !== 0) stickyFaults++;
+
+  const snapAfter = sha256(u8.subarray(Number(pfnBase), Number(pfnBase + 4n * PAGE)));
+  const mutatedBytes = snapBefore === snapAfter ? 0 : 1;
+  const unbindAllOk = coarse.instances.kpf1.exports.kwfex_mem1_dtlb_query_span(BASE, 4096, 1, 4300) === 0;
+  assert.equal(oobGuardProbes, 0, "AJ1 zero OOB guard probes");
+  assert.equal(probeLenViolations, 0, "AJ1 zero cross-page check_write_v1 probes");
+  assert.equal(stickyFaults, 0, "AJ1 zero sticky fault leakage");
+  assert.equal(falsePfRestarts, 0, "AJ1 zero false pfRestart=3n");
+  assert.equal(mutatedBytes, 0, "AJ1 zero mutated bytes");
+  assert.equal(unbindAllOk, true, "AJ1 unbindAll on exit");
+
+  stageAJ.aj1_unaligned_cross_page_suite = {
+    modes: modes.length, exactRefillChecks, lastAddrChecks, rpfTrapOk: true,
+    oobGuardProbes, probeLenViolations, stickyFaults, falsePfRestarts, mutatedBytes, unbindAllOk,
+  };
+  stageAJChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -5470,6 +5670,7 @@ const report = {
   stageAGChecks,
   stageAHChecks,
   stageAIChecks,
+  stageAJChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -5507,6 +5708,7 @@ const report = {
   stageAG,
   stageAH,
   stageAI,
+  stageAJ,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -5514,7 +5716,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
