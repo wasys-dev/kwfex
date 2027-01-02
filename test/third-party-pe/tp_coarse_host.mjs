@@ -487,16 +487,42 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
     return BigInt(-8);
   }
 
+  let lastOpStats = [0n, 0n, 0n, 0n, 0n, 0n];
+  const readOpStatsDelta = (advance = false) => {
+    if (!boundInst || typeof boundInst.exports.kbt1_mem1_get_op_stats !== "function" || !privMem) {
+      return null;
+    }
+    const scratchOff = 128;
+    if (privMem.buffer.byteLength < scratchOff + 48) return null;
+    const saved = new Uint8Array(privMem.buffer.slice(scratchOff, scratchOff + 48));
+    boundInst.exports.kbt1_mem1_get_op_stats(BigInt(scratchOff));
+    ensurePrivViews();
+    const cur = [0, 8, 16, 24, 32, 40].map((off) => cachedPrivDv.getBigUint64(scratchOff + off, true));
+    cachedPrivU8.set(saved, scratchOff);
+    const delta = cur.map((v, i) => Number(v >= lastOpStats[i] ? v - lastOpStats[i] : v));
+    if (advance) lastOpStats = cur;
+    return {
+      solid: delta[0],
+      copy: delta[1],
+      glyph_aa16: delta[2],
+      reuse_hits: delta[3],
+      other: delta[4],
+      batches: delta[5],
+    };
+  };
+
   return {
     dispatch,
     getTelemetry: () => {
       const totalSlices = stats.dtlbFastSliceHits + stats.dtlbSlowFallbacks;
+      const opStats = readOpStatsDelta(false);
       return {
         ...stats,
         dtlbTier: stats.inlineDtlbV2Exported ? "v2" : stats.inlineDtlbExported ? "v1" : "none",
         inlineDtlbV2BoundCalls: stats.inlineDtlbV2Exported ? stats.inlineDtlbV2BoundCalls : null,
         asidSwitches: stats.inlineDtlbV2Exported ? stats.asidSwitches : null,
         refillBatchSize: MAX_BATCH_REFILL_PAGES,
+        opStats,
         wasmMs: Number(stats.wasmMs.toFixed(3)),
         hostBoundaryMs: Number(stats.hostBoundaryMs.toFixed(3)),
         dtlbHitRatePct: totalSlices > 0 ? Number(((stats.dtlbFastSliceHits * 100.0) / totalSlices).toFixed(2)) : 0,
@@ -504,10 +530,11 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
     },
     snapshotAndReset: (label, path) => {
       if (fallbackHost?.snapshotAndReset) fallbackHost.snapshotAndReset(label, path);
+      const opStats = readOpStatsDelta(true);
       if (path) {
         const coarsePath = path.replace(/\.json$/, ".coarse.json");
         mkdirSync(dirname(coarsePath), { recursive: true });
-        writeFileSync(coarsePath, `${JSON.stringify({ label, coarse: { ...stats, dtlbTier: stats.inlineDtlbV2Exported ? "v2" : stats.inlineDtlbExported ? "v1" : "none", inlineDtlbV2BoundCalls: stats.inlineDtlbV2Exported ? stats.inlineDtlbV2BoundCalls : null, asidSwitches: stats.inlineDtlbV2Exported ? stats.asidSwitches : null, refillBatchSize: MAX_BATCH_REFILL_PAGES, wasmMs: Number(stats.wasmMs.toFixed(3)), hostBoundaryMs: Number(stats.hostBoundaryMs.toFixed(3)) } }, null, 2)}\n`);
+        writeFileSync(coarsePath, `${JSON.stringify({ label, coarse: { ...stats, dtlbTier: stats.inlineDtlbV2Exported ? "v2" : stats.inlineDtlbExported ? "v1" : "none", inlineDtlbV2BoundCalls: stats.inlineDtlbV2Exported ? stats.inlineDtlbV2BoundCalls : null, asidSwitches: stats.inlineDtlbV2Exported ? stats.asidSwitches : null, refillBatchSize: MAX_BATCH_REFILL_PAGES, opStats, wasmMs: Number(stats.wasmMs.toFixed(3)), hostBoundaryMs: Number(stats.hostBoundaryMs.toFixed(3)) } }, null, 2)}\n`);
       }
       stats.calls = 0; stats.commits = 0; stats.faultUnwinds = 0;
       stats.wasmMs = 0; stats.hostBoundaryMs = 0;

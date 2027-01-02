@@ -252,8 +252,11 @@ try {
       const abStr = autobatchCounters
         ? `ab(q=${autobatchCounters.queued},b=${autobatchCounters.batches},dibSkip=${autobatchCounters.dibsection_skipped},inel=${autobatchCounters.ineligible},err=${autobatchCounters.errors}${abExtra ? `,${abExtra}` : ""})`
         : "ab=none";
+      const opStStr = coarseObj?.coarse?.opStats
+        ? `${coarseObj.coarse.opStats.solid}/${coarseObj.coarse.opStats.copy}/${coarseObj.coarse.opStats.glyph_aa16}/${coarseObj.coarse.opStats.reuse_hits}/${coarseObj.coarse.opStats.other}/${coarseObj.coarse.opStats.batches}`
+        : "n/a";
       const hostStr = coarseObj?.coarse
-        ? `kbt1(calls=${coarseObj.coarse.calls},wasmMs=${coarseObj.coarse.wasmMs},bound=${coarseObj.coarse.inlineDtlbBoundCalls},v2=${coarseObj.coarse.inlineDtlbV2BoundCalls ?? "n/a"},asid=${coarseObj.coarse.asidSwitches ?? "n/a"},slices=${coarseObj.coarse.hostPageSliceCalls},pre=${coarseObj.coarse.dtlbPreRefillHits ?? "n/a"},post=${coarseObj.coarse.dtlbPostRefillHits ?? "n/a"},refill=${coarseObj.coarse.batchRefillCalls ?? "n/a"}/${coarseObj.coarse.batchRefillPages ?? "n/a"},pfR=${coarseObj.coarse.preflightReadCalls},pfW=${coarseObj.coarse.preflightWriteCalls})`
+        ? `kbt1(calls=${coarseObj.coarse.calls},wasmMs=${coarseObj.coarse.wasmMs},bound=${coarseObj.coarse.inlineDtlbBoundCalls},v2=${coarseObj.coarse.inlineDtlbV2BoundCalls ?? "n/a"},asid=${coarseObj.coarse.asidSwitches ?? "n/a"},slices=${coarseObj.coarse.hostPageSliceCalls},pre=${coarseObj.coarse.dtlbPreRefillHits ?? "n/a"},post=${coarseObj.coarse.dtlbPostRefillHits ?? "n/a"},refill=${coarseObj.coarse.batchRefillCalls ?? "n/a"}/${coarseObj.coarse.batchRefillPages ?? "n/a"},pfR=${coarseObj.coarse.preflightReadCalls},pfW=${coarseObj.coarse.preflightWriteCalls},ops=${opStStr})`
         : statsObj?.inlineDtlbBoundCalls !== undefined
           ? `llvm_il(calls=${statsObj.calls},wasmMs=${statsObj.wasmMs},bound=${statsObj.inlineDtlbBoundCalls},v2=${statsObj.inlineDtlbV2BoundCalls ?? "n/a"},asid=${statsObj.asidSwitches ?? "n/a"},ilHits=${statsObj.inlineDtlbHits ?? "n/a"},slices=${statsObj.hostPageSliceCalls},pre=${statsObj.dtlbPreRefillHits},post=${statsObj.dtlbPostRefillHits},refill=${statsObj.batchRefillCalls}/${statsObj.batchRefillPages},pfR=${statsObj.preflightReadCalls},pfW=${statsObj.preflightWriteCalls})`
           : statsObj?.stats
