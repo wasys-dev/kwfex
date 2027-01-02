@@ -1901,8 +1901,10 @@ static int32_t exec_row_split_fallback(
     if ((rc = g_read_all(dst_rva, g_dst_row, row_bytes)) != 0) return rc;
     uint32_t *dw = (uint32_t *)g_dst_row;
     if (c->flags & KBT1_GLYPH_WINE_AA16) {
+      const struct kbt1_wine_aa16_range_v1 *aa16_rg =
+          (const struct kbt1_wine_aa16_range_v1 *)g_aa16_cached_ranges;
       for (uint32_t i = 0u; i < cw; ++i) {
-        dw[i] = glyph_wine_aa16_px_u32(dw[i], g_src_row[i], dst_fmt, c->color_argb, g_aa16_ranges);
+        dw[i] = glyph_wine_aa16_px_u32(dw[i], g_src_row[i], dst_fmt, c->color_argb, aa16_rg);
       }
     } else {
       for (uint32_t i = 0u; i < cw; ++i) {
@@ -2088,7 +2090,9 @@ static int32_t exec_pat_blt_m1(
   return KWFEX_CF_ST_OK;
 }
 
-static int32_t validate_cmd(const struct kbt1_cmd_v1 *c, uint64_t dst_va, uint64_t dst_bytes) {
+static int32_t validate_cmd(
+    const struct kbt1_cmd_v1 *c, uint64_t dst_va, uint64_t dst_bytes,
+    uint32_t *sim_aa16_valid, uint32_t *sim_aa16_color) {
   if (c->op < KBT1_CMD_SOLID_RECT || c->op > KBT1_CMD_PAT_BLT) return -KWFEX_CF_ST_BAD_ARG;
   if (c->op == KBT1_CMD_SOLID_RECT || c->op == KBT1_CMD_SCROLL_SELF) return KWFEX_CF_ST_OK;
   if (c->op == KBT1_CMD_ROP_BLT) {
@@ -2131,12 +2135,24 @@ static int32_t validate_cmd(const struct kbt1_cmd_v1 *c, uint64_t dst_va, uint64
       return -KWFEX_CF_ST_BAD_ARG;
     }
   }
-  const uint64_t aa16_hdr = (c->op == KBT1_CMD_GLYPH_ALPHA8 && (c->flags & KBT1_GLYPH_WINE_AA16))
-      ? KBT1_WINE_AA16_HDR_BYTES : 0u;
+  const int is_a8 = (c->op == KBT1_CMD_GLYPH_ALPHA8);
+  const int is_aa16 = is_a8 && ((c->flags & KBT1_GLYPH_WINE_AA16) != 0u);
+  const int is_reuse = is_a8 && ((c->flags & KBT1_GLYPH_REUSE_LAST_RANGES) != 0u);
+  if (is_reuse) {
+    if (!is_aa16) return -KWFEX_CF_ST_BAD_ARG;
+    if (!*sim_aa16_valid || c->color_argb != *sim_aa16_color) return -KWFEX_CF_ST_BAD_ARG;
+  }
+  const uint64_t aa16_hdr = (is_aa16 && !is_reuse) ? KBT1_WINE_AA16_HDR_BYTES : 0u;
   const uint64_t atlas_bytes = aa16_hdr + (uint64_t)c->src_stride * (uint64_t)c->src_atlas_h;
   if (atlas_bytes > KBT1_MAX_SRC_BYTES) return -KWFEX_CF_ST_OVERFLOW;
   if (ranges_overlap(c->src_va, atlas_bytes, dst_va, dst_bytes)) return -KWFEX_CF_ST_OVERLAP;
-  return preflight_read_span_dedup(c->src_va, atlas_bytes);
+  const int32_t prc = preflight_read_span_dedup(c->src_va, atlas_bytes);
+  if (prc != 0) return prc;
+  if (is_aa16 && !is_reuse) {
+    *sim_aa16_valid = 1u;
+    *sim_aa16_color = c->color_argb;
+  }
+  return KWFEX_CF_ST_OK;
 }
 
 static int32_t exec_scroll_self_m1(
@@ -2219,6 +2235,8 @@ static int32_t exec_tiny_batch_mem1(
   m1_copy_g2p(g_cmds, cmds_off, cmds_bytes);
 
   /* Validate & inline-DTLB preflight all 1..4 cmds BEFORE writing byte 0. */
+  uint32_t sim_aa16_valid = g_aa16_cached_valid;
+  uint32_t sim_aa16_color = g_aa16_cached_color;
   for (uint32_t i = 0u; i < n_cmds; ++i) {
     const struct kbt1_cmd_v1 *c = &g_cmds[i];
     if (c->op != KBT1_CMD_SOLID_RECT &&
@@ -2239,8 +2257,14 @@ static int32_t exec_tiny_batch_mem1(
         c->width > c->src_atlas_w - c->src_x || c->height > c->src_atlas_h - c->src_y) {
       return -KWFEX_CF_ST_BAD_ARG;
     }
-    const uint64_t aa16_hdr = (c->op == KBT1_CMD_GLYPH_ALPHA8 && (c->flags & KBT1_GLYPH_WINE_AA16))
-        ? KBT1_WINE_AA16_HDR_BYTES : 0u;
+    const int is_a8 = (c->op == KBT1_CMD_GLYPH_ALPHA8);
+    const int is_aa16 = is_a8 && ((c->flags & KBT1_GLYPH_WINE_AA16) != 0u);
+    const int is_reuse = is_a8 && ((c->flags & KBT1_GLYPH_REUSE_LAST_RANGES) != 0u);
+    if (is_reuse) {
+      if (!is_aa16) return -KWFEX_CF_ST_BAD_ARG;
+      if (!sim_aa16_valid || c->color_argb != sim_aa16_color) return -KWFEX_CF_ST_BAD_ARG;
+    }
+    const uint64_t aa16_hdr = (is_aa16 && !is_reuse) ? KBT1_WINE_AA16_HDR_BYTES : 0u;
     const uint64_t atlas_bytes = aa16_hdr + (uint64_t)c->src_stride * (uint64_t)c->src_atlas_h;
     if (atlas_bytes > KBT1_MAX_SRC_BYTES) return -KWFEX_CF_ST_OVERFLOW;
     if (ranges_overlap(c->src_va, atlas_bytes, req->dst_dib_va, dib_bytes)) {
@@ -2249,6 +2273,10 @@ static int32_t exec_tiny_batch_mem1(
     rc = kwfex_dtlb_preflight_span(&g_dtlb, c->src_va, atlas_bytes, 0);
     if (rc < 0) return rc;
     if (rc == 0) return 1;
+    if (is_aa16 && !is_reuse) {
+      sim_aa16_valid = 1u;
+      sim_aa16_color = c->color_argb;
+    }
   }
 
   /* Execute with 1-slot page-aligned MRU registers (zero 1024-slot table writes / SplitMix!). */
@@ -2261,6 +2289,19 @@ static int32_t exec_tiny_batch_mem1(
   uint32_t px_drawn = 0u;
   for (uint32_t ci = 0u; ci < n_cmds; ++ci) {
     const struct kbt1_cmd_v1 *c = &g_cmds[ci];
+    const int is_wine_aa16 = (c->op == KBT1_CMD_GLYPH_ALPHA8 && (c->flags & KBT1_GLYPH_WINE_AA16));
+    const int reuse_aa16 = is_wine_aa16 && ((c->flags & KBT1_GLYPH_REUSE_LAST_RANGES) != 0u);
+    if (is_wine_aa16) {
+      if (reuse_aa16) {
+        if (!g_aa16_cached_valid || c->color_argb != g_aa16_cached_color) {
+          return -KWFEX_CF_ST_BAD_ARG;
+        }
+        g_aa16_cache_hits++;
+      } else {
+        if ((rc = g_read_all(c->src_va, g_aa16_ranges, (uint32_t)sizeof(g_aa16_ranges))) != 0) return rc;
+        prepare_aa16_lut(c->color_argb);
+      }
+    }
     const int32_t x_lo = c->dst_x < cx0 ? cx0 : c->dst_x;
     const int32_t y_lo = c->dst_y < cy0 ? cy0 : c->dst_y;
     const int32_t x_hi = (c->dst_x + (int32_t)c->width) > cx1 ? cx1 : (c->dst_x + (int32_t)c->width);
@@ -2290,12 +2331,9 @@ static int32_t exec_tiny_batch_mem1(
     const uint32_t sx_off = (uint32_t)(x_lo - c->dst_x);
     const uint32_t s_bpp = cmd_src_bpp(c);
     const uint32_t s_row_bytes = cw * s_bpp;
-    const int is_wine_aa16 = (c->op == KBT1_CMD_GLYPH_ALPHA8 && (c->flags & KBT1_GLYPH_WINE_AA16));
-    const uint64_t s_base_va = c->src_va + (is_wine_aa16 ? KBT1_WINE_AA16_HDR_BYTES : 0u);
-    if (is_wine_aa16) {
-      if ((rc = g_read_all(c->src_va, g_aa16_ranges, (uint32_t)sizeof(g_aa16_ranges))) != 0) return rc;
-      prepare_aa16_lut(c->color_argb);
-    }
+    const uint64_t s_base_va = c->src_va + ((is_wine_aa16 && !reuse_aa16) ? KBT1_WINE_AA16_HDR_BYTES : 0u);
+    const struct kbt1_wine_aa16_range_v1 *aa16_rg =
+        (const struct kbt1_wine_aa16_range_v1 *)g_aa16_cached_ranges;
     for (int32_t dy = y_lo; dy < y_hi; ++dy) {
       const uint32_t sy = c->src_y + (uint32_t)(dy - c->dst_y);
       const uint64_t d_rva = req->dst_dib_va + (uint64_t)(uint32_t)dy * req->dst_stride + (uint64_t)(uint32_t)x_lo * 4u;
@@ -2321,7 +2359,7 @@ static int32_t exec_tiny_batch_mem1(
           transparent_blt_m1(d_off, s_off, cw, req->dst_fmt, c->src_fmt, c->color_argb, use_simd);
         } else if (c->op == KBT1_CMD_GLYPH_ALPHA8) {
           if (is_wine_aa16) {
-            glyph_wine_aa16_m1(d_off, s_off, cw, req->dst_fmt, c->color_argb, g_aa16_ranges, use_simd);
+            glyph_wine_aa16_m1(d_off, s_off, cw, req->dst_fmt, c->color_argb, aa16_rg, use_simd);
           } else {
             glyph_alpha8_m1(d_off, s_off, cw, req->dst_fmt, c->color_argb, c->flags, use_simd);
           }
@@ -2374,8 +2412,10 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
     if ((rc = preflight_write_span_dedup(req.dst_dib_va, dib_bytes)) != 0) return rc;
   }
   if ((rc = g_read_all(req.cmds_va, g_cmds, (uint32_t)cmds_bytes)) != 0) return rc;
+  uint32_t sim_aa16_valid = g_aa16_cached_valid;
+  uint32_t sim_aa16_color = g_aa16_cached_color;
   for (uint32_t i = 0u; i < req.cmd_count; ++i) {
-    if ((rc = validate_cmd(&g_cmds[i], req.dst_dib_va, dib_bytes)) != 0) return rc;
+    if ((rc = validate_cmd(&g_cmds[i], req.dst_dib_va, dib_bytes, &sim_aa16_valid, &sim_aa16_color)) != 0) return rc;
   }
   g_dst_base_va = req.dst_dib_va;
 
@@ -2408,6 +2448,20 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
                            cx0, cy0, cx1, cy1, use_simd, &px_drawn);
       if (rc != 0) return rc;
       continue;
+    }
+
+    const int is_wine_aa16 = (c->op == KBT1_CMD_GLYPH_ALPHA8 && (c->flags & KBT1_GLYPH_WINE_AA16));
+    const int reuse_aa16 = is_wine_aa16 && ((c->flags & KBT1_GLYPH_REUSE_LAST_RANGES) != 0u);
+    if (is_wine_aa16) {
+      if (reuse_aa16) {
+        if (!g_aa16_cached_valid || c->color_argb != g_aa16_cached_color) {
+          return -KWFEX_CF_ST_BAD_ARG;
+        }
+        g_aa16_cache_hits++;
+      } else {
+        if ((rc = g_read_all(c->src_va, g_aa16_ranges, (uint32_t)sizeof(g_aa16_ranges))) != 0) return rc;
+        prepare_aa16_lut(c->color_argb);
+      }
     }
 
     int32_t x_lo = c->dst_x < cx0 ? cx0 : c->dst_x;
@@ -2473,13 +2527,10 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
 
     const uint32_t s_bpp = cmd_src_bpp(c);
     const uint32_t s_row_bytes = cw * s_bpp;
-    const int is_wine_aa16 = (c->op == KBT1_CMD_GLYPH_ALPHA8 && (c->flags & KBT1_GLYPH_WINE_AA16));
-    const uint64_t s_base_va = c->src_va + (is_wine_aa16 ? KBT1_WINE_AA16_HDR_BYTES : 0u);
+    const uint64_t s_base_va = c->src_va + ((is_wine_aa16 && !reuse_aa16) ? KBT1_WINE_AA16_HDR_BYTES : 0u);
     const uint64_t atlas_end = s_base_va + (uint64_t)c->src_stride * (uint64_t)c->src_atlas_h;
-    if (is_wine_aa16) {
-      if ((rc = g_read_all(c->src_va, g_aa16_ranges, (uint32_t)sizeof(g_aa16_ranges))) != 0) return rc;
-      prepare_aa16_lut(c->color_argb);
-    }
+    const struct kbt1_wine_aa16_range_v1 *aa16_rg =
+        (const struct kbt1_wine_aa16_range_v1 *)g_aa16_cached_ranges;
     g_src_base_va = s_base_va;
     for (int32_t dy = y_lo; dy < y_hi; ++dy) {
       const uint32_t sy = c->src_y + (uint32_t)(dy - c->dst_y);
@@ -2508,7 +2559,7 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
           blend_src_alpha_m1(d_off, s_off, cw, req.dst_fmt, c->src_fmt, c->flags & 0xffu, use_simd);
         } else if (c->op == KBT1_CMD_GLYPH_ALPHA8) {
           if (is_wine_aa16) {
-            glyph_wine_aa16_m1(d_off, s_off, cw, req.dst_fmt, c->color_argb, g_aa16_ranges, use_simd);
+            glyph_wine_aa16_m1(d_off, s_off, cw, req.dst_fmt, c->color_argb, aa16_rg, use_simd);
           } else {
             glyph_alpha8_m1(d_off, s_off, cw, req.dst_fmt, c->color_argb, c->flags, use_simd);
           }

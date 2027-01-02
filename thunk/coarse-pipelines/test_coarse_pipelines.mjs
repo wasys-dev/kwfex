@@ -3618,6 +3618,193 @@ if (kbtMem1WasmPath) {
         `AA16 cache mismatch sha=${mcSmSha === mcScSha} h=${mcHits} m=${mcMisses}`);
       scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
       console.log(`PASS [KBT1_MEM1_AA16_RECIP_CACHE] seq=AABAA hits=${mcHits} misses=${mcMisses} ui_cache=${uiHits}h/${uiMisses}m warm=0r/0w/0pf sha=${mcSmSha.slice(0, 12)} parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+      /* Stage U: KBT1_GLYPH_REUSE_LAST_RANGES (0x8u) — 0B header reuse, exact parity & fail-closed checks */
+      const GL_MASK_A_VA = GL_A8_VA + 128n;     /* directly points to colA mask bytes (0B hdr) */
+      const GL_MASK_B_VA = GL_A8_B_VA + 128n;   /* directly points to colB mask bytes (0B hdr) */
+      const ruN = 18;
+      const ruCmds = Buffer.alloc(ruN * 64);
+      const ruRefCmds = Buffer.alloc(ruN * 64);
+      const writeAa16Cmd = (buf, idx, flags, dx, dy, color, va) => {
+        const o = idx * 64;
+        buf.writeUInt32LE(11, o + 0); buf.writeUInt32LE(flags, o + 4);
+        buf.writeInt32LE(dx, o + 8); buf.writeInt32LE(dy, o + 12);
+        buf.writeUInt32LE(GL_W, o + 16); buf.writeUInt32LE(GL_H, o + 20);
+        buf.writeUInt32LE(color >>> 0, o + 24); buf.writeUInt32LE(0, o + 28);
+        buf.writeBigUInt64LE(va, o + 32); buf.writeUInt32LE(GL_W, o + 40);
+        buf.writeUInt32LE(GL_W, o + 56); buf.writeUInt32LE(GL_H, o + 60);
+      };
+      /* Case 1: [AA16(A,128B), AA16|REUSE(A,0B) x15, AA16(B,128B), AA16|REUSE(B,0B)] */
+      writeAa16Cmd(ruCmds, 0, 2, 10, 12, colA, GL_A8_VA);
+      writeAa16Cmd(ruRefCmds, 0, 2, 10, 12, colA, GL_A8_VA);
+      for (let i = 1; i <= 15; i++) {
+        const dx = 10 + (i % 6) * 64;
+        const dy = 12 + Math.floor(i / 6) * 40;
+        writeAa16Cmd(ruCmds, i, 0x0a, dx, dy, colA, GL_MASK_A_VA);
+        writeAa16Cmd(ruRefCmds, i, 0x02, dx, dy, colA, GL_A8_VA);
+      }
+      writeAa16Cmd(ruCmds, 16, 2, 10, 140, colB, GL_A8_B_VA);
+      writeAa16Cmd(ruRefCmds, 16, 2, 10, 140, colB, GL_A8_B_VA);
+      writeAa16Cmd(ruCmds, 17, 0x0a, 80, 140, colB, GL_MASK_B_VA);
+      writeAa16Cmd(ruRefCmds, 17, 0x02, 80, 140, colB, GL_A8_B_VA);
+      const ruReq = Buffer.from(buildKbtReq(ruN, SCAT_CMDS));
+      ruReq.writeBigUInt64LE(SCAT_DST, 24);
+      scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+      /* Reference (all full 128B hdrs) */
+      scatHost.writeBytes(SCAT_CMDS, ruRefCmds);
+      scatHost.writeBytes(SCAT_REQ, ruReq);
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0, "AA16 reuse ref ok");
+      const ruRefSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+      /* Mixed REUSE scalar */
+      scatHost.writeBytes(SCAT_CMDS, ruCmds);
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      scatHost.resetCounters();
+      ok(scatApi.kbt1_exec_batch_mem1_scalar(SCAT_REQ) === 0 &&
+         scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+         scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+        "AA16 reuse scalar 0/0/0/0 ok");
+      const ruScSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+      /* Mixed REUSE SIMD (warm cache ends on colB -> re-warm colA first for deterministic 17h/1m) */
+      const warmACmds = Buffer.alloc(64);
+      writeAa16Cmd(warmACmds, 0, 2, -1000, -1000, colA, GL_A8_VA);
+      const warmAReq = Buffer.from(buildKbtReq(1, SCAT_CMDS));
+      warmAReq.writeBigUInt64LE(SCAT_DST, 24);
+      scatHost.writeBytes(SCAT_CMDS, warmACmds);
+      scatHost.writeBytes(SCAT_REQ, warmAReq);
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0, "AA16 reuse warm colA ok");
+      const ruH0 = scatApi.kbt1_mem1_aa16_cache_hits();
+      const ruM0 = scatApi.kbt1_mem1_aa16_cache_misses();
+      scatHost.writeBytes(SCAT_CMDS, ruCmds);
+      scatHost.writeBytes(SCAT_REQ, ruReq);
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      scatHost.resetCounters();
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+         scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+         scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+        "AA16 reuse simd 0/0/0/0 ok");
+      const ruSmSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+      const ruHits = scatApi.kbt1_mem1_aa16_cache_hits() - ruH0;
+      const ruMisses = scatApi.kbt1_mem1_aa16_cache_misses() - ruM0;
+      ok(ruScSha === ruRefSha && ruSmSha === ruRefSha && ruHits === 17 && ruMisses === 1,
+        `AA16 reuse mismatch sc=${ruScSha === ruRefSha} sm=${ruSmSha === ruRefSha} h=${ruHits} m=${ruMisses}`);
+
+      /* Case 2: Wine 11.0 oracle parity with AA16|REUSE (0B hdr) */
+      const woCmds = Buffer.alloc(2 * 64);
+      writeAa16Cmd(woCmds, 0, 2, 16, 14, colA, GL_A8_VA);
+      writeAa16Cmd(woCmds, 1, 0x0a, 108, 14, colA, GL_MASK_A_VA);
+      const woReq = Buffer.from(buildKbtReq(2, SCAT_CMDS));
+      woReq.writeBigUInt64LE(SCAT_DST, 24);
+      scatHost.writeBytes(SCAT_CMDS, woCmds);
+      scatHost.writeBytes(SCAT_REQ, woReq);
+      scatHost.writeBytes(SCAT_DST, wDstInit);
+      scatHost.resetCounters();
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+         scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+         scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+        "AA16 reuse wine oracle tiny_batch 0/0/0/0 ok");
+      const woOutBuf = scatHost.readBytes(SCAT_DST, KB_DIB_BYTES);
+      for (let y = 0; y < GL_H; y++) {
+        for (let x = 0; x < GL_W; x++) {
+          const got = woOutBuf.readUInt32LE(((14 + y) * KB_W + (108 + x)) * 4);
+          const exp = aa16OraclePx.readUInt32LE((y * GL_W + x) * 4);
+          ok(got === exp, `AA16 reuse wine oracle mismatch @(${x},${y}) got=0x${got.toString(16)} exp=0x${exp.toString(16)}`);
+        }
+      }
+
+      /* Case 3: Clipped-out setter still loads ranges[17] for following REUSE cmd */
+      const clCmds = Buffer.alloc(2 * 64);
+      const clRefCmds = Buffer.alloc(2 * 64);
+      writeAa16Cmd(clCmds, 0, 2, -1000, -1000, colA, GL_A8_VA);
+      writeAa16Cmd(clCmds, 1, 0x0a, 24, 24, colA, GL_MASK_A_VA);
+      writeAa16Cmd(clRefCmds, 0, 2, -1000, -1000, colA, GL_A8_VA);
+      writeAa16Cmd(clRefCmds, 1, 2, 24, 24, colA, GL_A8_VA);
+      const clReq = Buffer.from(buildKbtReq(2, SCAT_CMDS));
+      clReq.writeBigUInt64LE(SCAT_DST, 24);
+      scatHost.writeBytes(SCAT_CMDS, clRefCmds);
+      scatHost.writeBytes(SCAT_REQ, clReq);
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0, "AA16 reuse clipped ref ok");
+      const clRefSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+      /* Force cache to colB before testing clipped colA setter */
+      const warmBCmds = Buffer.alloc(64);
+      writeAa16Cmd(warmBCmds, 0, 2, -1000, -1000, colB, GL_A8_B_VA);
+      scatHost.writeBytes(SCAT_CMDS, warmBCmds);
+      scatHost.writeBytes(SCAT_REQ, warmAReq);
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0, "AA16 reuse warm colB ok");
+      scatHost.writeBytes(SCAT_CMDS, clCmds);
+      scatHost.writeBytes(SCAT_REQ, clReq);
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0, "AA16 reuse clipped setter ok");
+      ok(sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === clRefSha, "AA16 reuse clipped setter SHA exact");
+
+      /* Case 4: Fail-closed color mismatch (tiny + general paths, 0 bytes mutated) */
+      const badColTiny = Buffer.alloc(2 * 64);
+      writeAa16Cmd(badColTiny, 0, 2, 10, 10, colA, GL_A8_VA);
+      writeAa16Cmd(badColTiny, 1, 0x0a, 60, 10, colB, GL_MASK_B_VA);
+      scatHost.writeBytes(SCAT_CMDS, badColTiny);
+      scatHost.writeBytes(SCAT_REQ, clReq);
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      const beforeFailSha = sha256(kbtOracleFrame);
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -8 &&
+         sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === beforeFailSha,
+        "AA16 reuse tiny color mismatch fail-closed -8");
+      const badColGen = Buffer.alloc(5 * 64);
+      for (let i = 0; i < 4; i++) writeAa16Cmd(badColGen, i, 2, 10 + i * 50, 10, colA, GL_A8_VA);
+      writeAa16Cmd(badColGen, 4, 0x0a, 220, 10, colB, GL_MASK_B_VA);
+      const genFailReq = Buffer.from(buildKbtReq(5, SCAT_CMDS));
+      genFailReq.writeBigUInt64LE(SCAT_DST, 24);
+      scatHost.writeBytes(SCAT_CMDS, badColGen);
+      scatHost.writeBytes(SCAT_REQ, genFailReq);
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -8 &&
+         sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === beforeFailSha,
+        "AA16 reuse general color mismatch fail-closed -8");
+
+      /* Case 5: Fail-closed REUSE (0x8) without WINE_AA16 (0x2) */
+      const badFlagCmd = Buffer.alloc(64);
+      writeAa16Cmd(badFlagCmd, 0, 0x08, 10, 10, colA, GL_MASK_A_VA);
+      scatHost.writeBytes(SCAT_CMDS, badFlagCmd);
+      scatHost.writeBytes(SCAT_REQ, warmAReq);
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -8 &&
+         sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === beforeFailSha,
+        "AA16 reuse without 0x2 fail-closed -8");
+
+      /* Case 6: Fail-closed cold cache on fresh WebAssembly.Instance */
+      const coldInst = new WebAssembly.Instance(m1Mod, {
+        kwfex_guest_mem: { memory: scatMem },
+        kwfex_guestva_raw: scatImps.kwfex_guestva_raw,
+      });
+      coldInst.exports.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+      const coldCmd = Buffer.alloc(64);
+      writeAa16Cmd(coldCmd, 0, 0x0a, 10, 10, colA, GL_MASK_A_VA);
+      scatHost.writeBytes(SCAT_CMDS, coldCmd);
+      scatHost.writeBytes(SCAT_REQ, warmAReq);
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      ok(coldInst.exports.kbt1_exec_batch_mem1(SCAT_REQ) === -8 &&
+         sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === beforeFailSha,
+        "AA16 reuse cold cache fail-closed -8");
+      coldInst.exports.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+
+      /* Case 7: Atomic CODE_FLAG (-6) when AA16|REUSE mask resides on a dedicated CODE page */
+      const GL_MASK_CODE_VA = 0x80_4390_0000n;
+      mapScattered(GL_MASK_CODE_VA, 1, 0x99aa1122);
+      const ruCodeOff = scatHost.pages.get(GL_MASK_CODE_VA);
+      writeDtlbEntry(tlbRBase, GL_MASK_CODE_VA, (GL_MASK_CODE_VA >> 12n) | DTLB_CODE_FLAG, ruCodeOff);
+      const ruCodeCmds = Buffer.alloc(2 * 64);
+      writeAa16Cmd(ruCodeCmds, 0, 2, 10, 10, colB, GL_A8_B_VA);
+      writeAa16Cmd(ruCodeCmds, 1, 0x0a, 60, 10, colB, GL_MASK_CODE_VA);
+      scatHost.writeBytes(SCAT_CMDS, ruCodeCmds);
+      scatHost.writeBytes(SCAT_REQ, clReq);
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -6 &&
+         sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === beforeFailSha,
+        "AA16 reuse CODE_FLAG -6 atomic ok");
+      writeDtlbEntry(tlbRBase, GL_MASK_CODE_VA, GL_MASK_CODE_VA >> 12n, ruCodeOff);
+
+      scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+      console.log(`PASS [KBT1_MEM1_AA16_REUSE_LAST_RANGES] cmds=18 hdr=0B hits=${ruHits} misses=${ruMisses} warm=0r/0w/0pf wine_oracle=exact clipped_setter=exact cold=-8 color_mismatch=-8 missing_aa16=-8 code_flag=-6 tiny_batch=exact sha=${ruSmSha.slice(0, 12)} mode=v8_mock_tlb_only liveLinuxIntegration=false`);
     }
 
     /* Stage M: KBT1_CMD_PAT_BLT (op=13) — 8x8 color tile (with phase offset + RGBA->BGRA),
