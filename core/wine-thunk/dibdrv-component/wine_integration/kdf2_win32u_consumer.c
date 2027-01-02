@@ -20,6 +20,8 @@
 static int g_kdf2_w32_init_done = 0;
 static int g_kdf2_w32_enabled = 0;
 static int g_kdf2_w32_log_stats_reg = 0;
+static int g_kdf2_w32_stats_dumped = 0;
+static int g_kdf2_w32_first_hit_logged = 0;
 static kwfex_kdf2_submit_fn g_submit_fn = NULL;
 static void *g_submit_ctx = NULL;
 static kwfex_kdf2_consumer_stats_v1 g_stats;
@@ -78,23 +80,49 @@ void kwfex_kdf2_w32_dump_stats(void) {
 }
 
 static void kdf2_w32_log_stats_atexit(void) {
+  if (g_kdf2_w32_stats_dumped) return;
   const char *log_env = getenv("KWFEX_KDF2_LOG_STATS");
   if (log_env && log_env[0] == '1' && log_env[1] == '\0') {
+    g_kdf2_w32_stats_dumped = 1;
     kwfex_kdf2_w32_dump_stats();
   }
 }
+
+__attribute__((destructor))
+static void kdf2_w32_log_stats_dtor(void) {
+  kdf2_w32_log_stats_atexit();
+}
+
+static void kdf2_w32_note_first_hit(const char *op_name) {
+  if (__builtin_expect(g_kdf2_w32_first_hit_logged, 1)) return;
+  g_kdf2_w32_first_hit_logged = 1;
+  fprintf(stderr, "KDF2_W32_FIRST_HIT pid=%lu op=%s ready=%d\n",
+          (unsigned long)current_pid(), op_name, g_submit_fn ? 1 : 0);
+  fflush(stderr);
+}
+
+static int32_t default_c2_envelope_submit(
+    uint32_t kwxc_op, const void *batch_hdr, const void *cmds, uint32_t cmd_count, void *user_ctx);
 
 static void ensure_env_init(void) {
   if (__builtin_expect(g_kdf2_w32_init_done, 1)) return;
   g_kdf2_w32_init_done = 1;
   const char *env = getenv("KWFEX_KDF2_WIN32U");
   g_kdf2_w32_enabled = (env && env[0] == '1' && env[1] == '\0') ? 1 : 0;
-  if (!g_kdf2_w32_log_stats_reg) {
-    const char *log_env = getenv("KWFEX_KDF2_LOG_STATS");
-    if (log_env && log_env[0] == '1' && log_env[1] == '\0') {
+  /* Auto-bind C2 #118 envelope dispatcher when live Wine win32u.so loads
+   * with KWFEX_KDF2_WIN32U=1 and no explicit kwfex_kdf2_w32_init() call. */
+  if (g_kdf2_w32_enabled && !g_submit_fn) {
+    g_submit_fn = default_c2_envelope_submit;
+  }
+  const char *log_env = getenv("KWFEX_KDF2_LOG_STATS");
+  if (log_env && log_env[0] == '1' && log_env[1] == '\0') {
+    g_kdf2_w32_first_hit_logged = 0;
+    if (!g_kdf2_w32_log_stats_reg) {
       g_kdf2_w32_log_stats_reg = 1;
       atexit(kdf2_w32_log_stats_atexit);
     }
+  } else {
+    g_kdf2_w32_first_hit_logged = 1;
   }
 }
 
@@ -131,6 +159,11 @@ void kwfex_kdf2_w32_set_enabled(int enabled) {
 int kwfex_kdf2_w32_is_enabled(void) {
   ensure_env_init();
   return g_kdf2_w32_enabled;
+}
+
+int kwfex_kdf2_w32_is_ready(void) {
+  ensure_env_init();
+  return (g_kdf2_w32_enabled && g_submit_fn != NULL) ? 1 : 0;
 }
 
 void kwfex_kdf2_w32_reset_stats(void) {
@@ -171,6 +204,7 @@ static int32_t submit_single(
   hdr.dst_h = dst_h;
   hdr.dst_stride = dst_stride;
   g_stats.calls++;
+  kdf2_w32_note_first_hit("single");
   int32_t rc = g_submit_fn(KWFEX_KWXC_OP_KDF2_DISPATCH, &hdr, cmd, 1u, g_submit_ctx);
   if (rc == 0) {
     g_stats.submitted++;
@@ -195,6 +229,7 @@ int32_t kwfex_kdf2_w32_flush(void) {
   g_tls_hdr.cmd_count = n;
   g_stats.calls++;
   g_stats.batches_flushed++;
+  kdf2_w32_note_first_hit("batch");
   int32_t rc = g_submit_fn(KWFEX_KWXC_OP_KDF2_DISPATCH, &g_tls_hdr, g_tls_cmds, n, g_submit_ctx);
   if (rc == 0) {
     g_stats.submitted += n;

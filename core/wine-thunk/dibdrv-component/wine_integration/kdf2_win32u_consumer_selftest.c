@@ -56,6 +56,13 @@ int main(void) {
   memset(&m, 0, sizeof(m));
   kwfex_kdf2_consumer_stats_v1 st;
 
+  /* 0. Live win32u.so auto-init: KWFEX_KDF2_WIN32U=1 binds default C2 envelope
+   *    even when kwfex_kdf2_w32_init() was never called! */
+  assert(setenv("KWFEX_KDF2_WIN32U", "1", 1) == 0);
+  assert(kwfex_kdf2_w32_is_ready() == 1);
+  assert(unsetenv("KWFEX_KDF2_WIN32U") == 0);
+  printf("KDF2_W32_AUTO_INIT_OK ready=1\n");
+
   /* 1. Default-OFF zero-cost bypass (never calls submit_fn, never queues). */
   kwfex_kdf2_w32_init(mock_submit, &m);
   kwfex_kdf2_w32_set_enabled(0);

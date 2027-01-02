@@ -199,6 +199,8 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -DKWFEX_COARSE_USE_C2_ENVELOPE \
   -o "$OUT/native/kdf2_win32u_consumer_selftest"
 "$OUT/native/kdf2_win32u_consumer_selftest" 2>"$OUT/native/kdf2_w32_stats.err"
 cat "$OUT/native/kdf2_w32_stats.err"
+grep -q '^KDF2_W32_FIRST_HIT ' "$OUT/native/kdf2_w32_stats.err"
+test "$(grep -c '^KDF2_W32_STATS ' "$OUT/native/kdf2_w32_stats.err")" -eq 1
 grep -q '^KDF2_W32_STATS .*lineto=1 rect=1 ellipse=1 roundrect=1 poly=1 grad=1$' "$OUT/native/kdf2_w32_stats.err"
 echo "KDF2_W32_LOG_STATS_ATEXIT_OK"
 
