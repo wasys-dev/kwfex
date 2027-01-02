@@ -4876,7 +4876,13 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
       A.StepGEP = StepG;
       A.WrapSelect = Sel;
       A.ElementType = StepG->getSourceElementType();
-      A.ElementBytes = guestAccessBytes(A.ElementType);
+      A.ElementBytes = 0;
+      for (unsigned B : {1u, 2u, 4u, 8u}) {
+        if (hasConstantByteOffset(StepG, DL, B)) {
+          A.ElementBytes = B;
+          break;
+        }
+      }
       if (!A.ElementBytes) {
         Reason = "wrap_aux_elem_bad";
         return false;
@@ -4924,12 +4930,17 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
           bool Found = false;
           for (WrapAuxStream &A : Out.Aux) {
             if (Ld->getPointerOperand() == A.Phi && A.ElementBytes == AB) {
+              A.ElementType = Ld->getType();
               A.Loads.insert(Ld);
               Found = true;
               break;
             }
           }
-          if (!Found) { Reason = "wrap_load_ptr_bad"; return false; }
+          if (!Found) {
+            Reason = "wrap_load_ptr_bad(ab=" + std::to_string(AB) +
+                     ",is_gep=" + std::to_string(isa<GetElementPtrInst>(Ld->getPointerOperand()) ? 1 : 0) + ")";
+            return false;
+          }
         }
       } else if (AS != 0 || Ld->getType()->isPointerTy()) {
         Reason = "wrap_bad_private_load";
