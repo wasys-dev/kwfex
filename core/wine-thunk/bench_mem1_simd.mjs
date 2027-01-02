@@ -1435,6 +1435,8 @@ const multiBppBench = {};
       assert.equal(ex.kwfex_mem1_stretch_row_32(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), BigInt(P_SP), 3, 0), -6, `${armName} stretch CODE_FLAG`);
       assertZeroM(h.getStats(), `${armName} stretch CODE_FLAG`);
       assert.equal(sha256(h.readBytes(ST_DST, 4096)), sha256(cfD.subarray(0, 4096)), `${armName} stretch CODE_FLAG untouched`);
+      writeDib80M(dv, P_DST, { bitsVa: ST_DST, bpp: 32, w: 16, h: 16, stride: 16 * 4 });
+      writeDib80M(dv, P_SRC, { bitsVa: ST_SRC, bpp: 32, w: 48, h: 16, stride: 48 * 4 });
       writeStretchParams24(dv, P_SP, 48, 16, true);
       h.resetStats();
       assert.equal(ex.kwfex_mem1_shrink_row_32(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), BigInt(P_SP), 1, 0), -6, `${armName} shrink CODE_FLAG`);
