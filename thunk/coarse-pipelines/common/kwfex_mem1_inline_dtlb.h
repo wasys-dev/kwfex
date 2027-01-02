@@ -22,7 +22,9 @@
 
 #include <stdint.h>
 
+#define KWFEX_C2_DTLB_ENTRIES     16384ull
 #define KWFEX_C2_DTLB_MASK        16383ull
+#define KWFEX_C2_DTLB_TABLE_BYTES (KWFEX_C2_DTLB_ENTRIES * 16ull)
 #define KWFEX_C2_DTLB_CODE_FLAG   (1ull << 63u)
 #define KWFEX_C2_DTLB_MAX_SLICE   65536u
 #define KWFEX_C2_DTLB_ST_CODE     (-6)
@@ -45,14 +47,23 @@ uint64_t m1_load_u64(uint64_t guest_off);
 }
 #endif
 
+static inline int kwfex_dtlb_valid_table(uint64_t base, uint64_t guest_mem_bytes) {
+  return (base != 0u) &&
+         ((base & 7ull) == 0u) &&
+         (base <= guest_mem_bytes) &&
+         ((guest_mem_bytes - base) >= KWFEX_C2_DTLB_TABLE_BYTES);
+}
+
 static inline void kwfex_dtlb_bind(
     struct kwfex_inline_dtlb_state *st,
     uint64_t tlb_r_base,
     uint64_t tlb_w_base,
     uint64_t guest_mem_bytes) {
-  st->tlb_r_base = tlb_r_base;
-  st->tlb_w_base = tlb_w_base;
-  st->guest_mem_bytes = guest_mem_bytes;
+  const int r_ok = kwfex_dtlb_valid_table(tlb_r_base, guest_mem_bytes);
+  const int w_ok = kwfex_dtlb_valid_table(tlb_w_base, guest_mem_bytes);
+  st->tlb_r_base = r_ok ? tlb_r_base : 0u;
+  st->tlb_w_base = w_ok ? tlb_w_base : 0u;
+  st->guest_mem_bytes = (r_ok || w_ok) ? guest_mem_bytes : 0u;
 }
 
 /* Resolves one 4 KiB guest page directly via C2 ABI 10 DTLB in mem0.

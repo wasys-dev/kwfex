@@ -631,6 +631,9 @@ if (ktxMem1WasmPath) {
   const xfMem = new WebAssembly.Memory({ address: "i64", initial: 192n }); /* 12 MiB */
   const xfHost = new MockHost64(12 * 1024 * 1024);
   xfHost.back = new Uint8Array(xfMem.buffer);
+  const xfTlbRBase = 4096n;
+  const xfTlbWBase = xfTlbRBase + 16384n * 16n;
+  xfHost.nextOff = xfTlbWBase + 16384n * 16n;
   const xfBase = xfHost.imports();
   let xfDstBase = VA_DIB, xfDstEnd = VA_DIB + BigInt(dibBytes), xfDstWriteSlices = 0;
   const xfTrackedWritePages = new Set();
@@ -726,6 +729,63 @@ if (ktxMem1WasmPath) {
   ok(xfSharedWriteSlices <= Math.ceil(xfSharedDistinct * 1.15),
     `KTX1_MEM1 frag4k KTB1 shared-dst dstWriteSlices=${xfSharedWriteSlices} <= 1.15x*${xfSharedDistinct}`);
   console.log(`PASS [KTX1_MEM1_SCATTERED_4K_PFN] gray=${xfGrayWriteSlices}/${xfGrayDistinct}w lcd=${xfLcdWriteSlices}/${xfLcdDistinct}w ktb20_disjoint=${xfKtbWriteSlices}/${xfKtbDistinct}w ktb20_shared=${xfSharedWriteSlices}/${xfSharedDistinct}w (${(xfSharedWriteSlices / xfSharedDistinct).toFixed(3)}x) parity=exact liveLinuxIntegration=false`);
+
+  /* Adversarial 16384-entry C2 ABI 10 Inline DTLB test on KTX1_MEM1 scattered-4K ktb20_shared */
+  {
+    ok(typeof xf.kwfex_mem1_bind_dtlb === "function", "KTX1_MEM1 exports kwfex_mem1_bind_dtlb");
+    const dv = new DataView(xfMem.buffer);
+    const DTLB_INVALID = 0xffffffffffffffffn;
+    const DTLB_CODE_FLAG = 1n << 63n;
+    for (let i = 0; i < 16384; i++) {
+      dv.setBigUint64(Number(xfTlbRBase) + i * 16, DTLB_INVALID, true);
+      dv.setBigUint64(Number(xfTlbWBase) + i * 16, DTLB_INVALID, true);
+    }
+    const setE = (tb, pva, tag, off) => {
+      const idx = Number((pva >> 12n) & 16383n) * 16;
+      dv.setBigUint64(Number(tb) + idx, tag, true);
+      dv.setBigUint64(Number(tb) + idx + 8, BigInt.asUintN(64, off - pva), true);
+    };
+    for (const [pva, off] of xfHost.pages.entries()) {
+      if (pva >= VA_KTB_DIBS) continue; /* ktb20_shared targets VA_DIB; avoid 64 MiB DTLB alias */
+      setE(xfTlbRBase, pva, pva >> 12n, off);
+      setE(xfTlbWBase, pva, pva >> 12n, off);
+    }
+    xf.kwfex_mem1_bind_dtlb(xfTlbRBase, xfTlbWBase, BigInt(xfMem.buffer.byteLength));
+    xfHost.writeBytes(VA_DIB, bgBuf);
+    xfHost.resetCounters();
+    ok(xf.ktx1_render_runs_batch_v1(VA_KTB_REQ) === 0, "KTX1_MEM1 inline DTLB ktb20_shared ok");
+    ok(xfHost.readSlices === 0 && xfHost.writeSlices === 0 &&
+       xfHost.preflightReads === 0 && xfHost.preflightWrites === 0,
+      `KTX1_MEM1 inline DTLB expected 0/0/0/0, got ${xfHost.readSlices}r/${xfHost.writeSlices}w pf=${xfHost.preflightReads}r/${xfHost.preflightWrites}w`);
+    const xfDtlbSha = sha256(xfHost.readBytes(VA_DIB, dibBytes));
+    /* CODE_FLAG on middle dst page -> -6, 0 JS calls, 0 mutated bytes */
+    const xfMidPage = (VA_DIB + BigInt(Math.floor(nKtxDibPages / 2) * 4096)) & ~PAGE_MASK;
+    const xfMidOff = xfHost.pages.get(xfMidPage);
+    setE(xfTlbWBase, xfMidPage, (xfMidPage >> 12n) | DTLB_CODE_FLAG, xfMidOff);
+    xfHost.writeBytes(VA_DIB, bgBuf);
+    xfHost.resetCounters();
+    ok(xf.ktx1_render_runs_batch_v1(VA_KTB_REQ) === -6 &&
+       xfHost.readSlices === 0 && xfHost.writeSlices === 0 && xfHost.preflightWrites === 0 &&
+       Buffer.from(xfHost.readBytes(VA_DIB, dibBytes)).equals(bgBuf),
+      "KTX1_MEM1 inline DTLB CODE_FLAG -6 zero mutation");
+    /* INVALID_TAG on RO page -> -5 host fallback, 0 mutated bytes */
+    setE(xfTlbWBase, xfMidPage, DTLB_INVALID, 0n);
+    xfHost.roPages.add(xfMidPage);
+    xfHost.resetCounters();
+    ok(xf.ktx1_render_runs_batch_v1(VA_KTB_REQ) === -5 &&
+       xfHost.preflightWrites > 0 && xfHost.writeSlices === 0 &&
+       Buffer.from(xfHost.readBytes(VA_DIB, dibBytes)).equals(bgBuf),
+      "KTX1_MEM1 inline DTLB RO fallback -5 zero mutation");
+    xfHost.roPages.delete(xfMidPage);
+    /* Unbind (0,0,0) -> clean host fallback matching exact SHA-256 */
+    xf.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    xfHost.resetCounters();
+    ok(xf.ktx1_render_runs_batch_v1(VA_KTB_REQ) === 0 &&
+       xfHost.writeSlices > 0 &&
+       sha256(xfHost.readBytes(VA_DIB, dibBytes)) === xfDtlbSha,
+      "KTX1_MEM1 inline DTLB unbind fallback exact");
+    console.log("PASS [KTX1_MEM1_INLINE_DTLB_ZERO_JS] entries=16384 warm_slices=0r/0w warm_pf=0r/0w code_flag=-6 ro_fallback=-5 unbind_fallback=ok parity=exact liveLinuxIntegration=false");
+  }
 
   ok(xm.ktx1_done_face(xmFaceH) === 0, "KTX1_MEM1 done_face ok");
   ok(xm.ktx1_render_text_run(VA_REQ) === -2, "KTX1_MEM1 post-free UAF rejected -2");
@@ -1113,6 +1173,9 @@ if (kadMem1WasmPath) {
   const afMem = new WebAssembly.Memory({ address: "i64", initial: 128n });
   const afHost = new MockHost64(8 * 1024 * 1024);
   afHost.back = new Uint8Array(afMem.buffer);
+  const afTlbRBase = 4096n;
+  const afTlbWBase = afTlbRBase + 16384n * 16n;
+  afHost.nextOff = afTlbWBase + 16384n * 16n;
   const afBase = afHost.imports();
   let afDstWriteSlices = 0;
   const afTrackedWritePages = new Set();
@@ -1192,6 +1255,91 @@ if (kadMem1WasmPath) {
   ok(afKabWriteSlices <= Math.ceil(afKabDistinct * 1.15),
     `KAD1_MEM1 frag4k KAB1 shared-dst dstWriteSlices=${afKabWriteSlices} <= 1.15x*${afKabDistinct}`);
   console.log(`PASS [KAD1_MEM1_SCATTERED_4K_PFN] overwrite=${afOvWriteSlices}/${afOvDistinct}w (${(afOvWriteSlices / afOvDistinct).toFixed(3)}x) blend=${afBlWriteSlices}/${afBlDistinct}w (${(afBlWriteSlices / afBlDistinct).toFixed(3)}x) kab16_shared=${afKabWriteSlices}/${afKabDistinct}w (${(afKabWriteSlices / afKabDistinct).toFixed(3)}x) parity=exact liveLinuxIntegration=false`);
+
+  /* Adversarial 16384-entry C2 ABI 10 Inline DTLB test on KAD1_MEM1 (kab16_shared + KAZ1 zlib) */
+  {
+    const af = afInst.exports;
+    ok(typeof af.kwfex_mem1_bind_dtlb === "function", "KAD1_MEM1 exports kwfex_mem1_bind_dtlb");
+    const afKazReqVa = 0x80_2320_0000n;
+    const afKazDstVa = 0x80_2330_0000n;
+    afHost.mapRange(afKazReqVa, 4096);
+    afHost.mapRange(afKazDstVa, expZlibOut.length);
+    const afKazReq = Buffer.alloc(48);
+    afKazReq.writeUInt32LE(0x315a414b, 0); /* "KAZ1" */
+    afKazReq.writeUInt32LE(1, 4);
+    afKazReq.writeBigUInt64LE(KA_SRC, 8);
+    afKazReq.writeUInt32LE(zlibBytes.length, 16);
+    afKazReq.writeUInt32LE(expZlibOut.length, 20);
+    afKazReq.writeBigUInt64LE(afKazDstVa, 24);
+    afHost.writeBytes(afKazReqVa, afKazReq);
+
+    const dv = new DataView(afMem.buffer);
+    const DTLB_INVALID = 0xffffffffffffffffn;
+    const DTLB_CODE_FLAG = 1n << 63n;
+    for (let i = 0; i < 16384; i++) {
+      dv.setBigUint64(Number(afTlbRBase) + i * 16, DTLB_INVALID, true);
+      dv.setBigUint64(Number(afTlbWBase) + i * 16, DTLB_INVALID, true);
+    }
+    const setE = (tb, pva, tag, off) => {
+      const idx = Number((pva >> 12n) & 16383n) * 16;
+      dv.setBigUint64(Number(tb) + idx, tag, true);
+      dv.setBigUint64(Number(tb) + idx + 8, BigInt.asUintN(64, off - pva), true);
+    };
+    for (const [pva, off] of afHost.pages.entries()) {
+      setE(afTlbRBase, pva, pva >> 12n, off);
+      setE(afTlbWBase, pva, pva >> 12n, off);
+    }
+    af.kwfex_mem1_bind_dtlb(afTlbRBase, afTlbWBase, BigInt(afMem.buffer.byteLength));
+
+    /* Warm KAB1 16-image shared-dst batch -> EXACT 0/0/0/0 JS host calls + exact SHA-256! */
+    afHost.writeBytes(KA_DIB, kadBg);
+    afHost.resetCounters();
+    ok(af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa) === 0, "KAD1_MEM1 inline DTLB kab16 ok");
+    ok(afHost.readSlices === 0 && afHost.writeSlices === 0 &&
+       afHost.preflightReads === 0 && afHost.preflightWrites === 0 &&
+       sha256(afHost.readBytes(KA_DIB, K_DIB_BYTES)) === kadOvSha,
+      `KAD1_MEM1 inline DTLB kab16 got ${afHost.readSlices}r/${afHost.writeSlices}w pf=${afHost.preflightReads}r/${afHost.preflightWrites}w`);
+
+    /* Warm KAZ1 zlib uncompress -> EXACT 0/0/0/0 JS host calls + exact SHA-256! */
+    afHost.writeBytes(KA_SRC, zlibBytes);
+    afHost.resetCounters();
+    ok(af.kad1_zlib_uncompress_v1(afKazReqVa) === 0 &&
+       afHost.readSlices === 0 && afHost.writeSlices === 0 &&
+       afHost.preflightReads === 0 && afHost.preflightWrites === 0 &&
+       sha256(afHost.readBytes(afKazDstVa, expZlibOut.length)) === expZlibSha,
+      `KAD1_MEM1 inline DTLB kaz1 got ${afHost.readSlices}r/${afHost.writeSlices}w pf=${afHost.preflightReads}r/${afHost.preflightWrites}w`);
+
+    /* CODE_FLAG on middle dst page -> -6, 0 JS calls, 0 mutated bytes */
+    afHost.writeBytes(KA_SRC, pngBytes);
+    const afMidPage = (KA_DIB + BigInt(Math.floor(nKadPages / 2) * 4096)) & ~PAGE_MASK;
+    const afMidOff = afHost.pages.get(afMidPage);
+    setE(afTlbWBase, afMidPage, (afMidPage >> 12n) | DTLB_CODE_FLAG, afMidOff);
+    afHost.writeBytes(KA_DIB, kadBg);
+    afHost.resetCounters();
+    ok(af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa) === -6 &&
+       afHost.readSlices === 0 && afHost.writeSlices === 0 && afHost.preflightWrites === 0 &&
+       Buffer.from(afHost.readBytes(KA_DIB, K_DIB_BYTES)).equals(kadBg),
+      "KAD1_MEM1 inline DTLB CODE_FLAG -6 zero mutation");
+
+    /* INVALID_TAG on RO page -> -5 host fallback, 0 mutated bytes */
+    setE(afTlbWBase, afMidPage, DTLB_INVALID, 0n);
+    afHost.roPages.add(afMidPage);
+    afHost.resetCounters();
+    ok(af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa) === -5 &&
+       afHost.preflightWrites > 0 && afHost.writeSlices === 0 &&
+       Buffer.from(afHost.readBytes(KA_DIB, K_DIB_BYTES)).equals(kadBg),
+      "KAD1_MEM1 inline DTLB RO fallback -5 zero mutation");
+    afHost.roPages.delete(afMidPage);
+
+    /* Unbind (0,0,0) -> clean host fallback exact SHA-256 */
+    af.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    afHost.resetCounters();
+    ok(af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa) === 0 &&
+       afHost.writeSlices > 0 &&
+       sha256(afHost.readBytes(KA_DIB, K_DIB_BYTES)) === kadOvSha,
+      "KAD1_MEM1 inline DTLB unbind fallback exact");
+    console.log("PASS [KAD1_MEM1_INLINE_DTLB_ZERO_JS] entries=16384 kab16_slices=0r/0w kab16_pf=0r/0w kaz1_slices=0r/0w kaz1_pf=0r/0w code_flag=-6 ro_fallback=-5 unbind_fallback=ok parity=exact liveLinuxIntegration=false");
+  }
 
   const amBatchSpeedupX = kadBatchMs / Math.max(0.001, amBatchMs);
   kadMem1Report = {
@@ -2377,7 +2525,24 @@ if (kbtMem1WasmPath) {
        scatHost.readSlices > 0 && scatHost.writeSlices > 0 &&
        sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === sha256(scatRef),
       "KBT1_MEM1 inline DTLB unbind (0,0,0) fallback ok");
-    console.log(`PASS [KBT1_MEM1_INLINE_DTLB_ZERO_JS] entries=16384 warm_slices=0r/0w warm_pf=0r/0w code_flag=-6 ro_fallback=-5 unbind_fallback=ok parity=exact liveLinuxIntegration=false`);
+
+    /* Apples-to-apples scattered-4K KBT1_MEM1 JS-hosted vs Inline-DTLB timing (v8_mock_tlb_only). */
+    const jsSamples = [], dtlbSamples = [];
+    for (let r = 0; r < 15; r++) {
+      scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+      const t0 = performance.now();
+      scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      jsSamples.push(performance.now() - t0);
+      scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+      const t1 = performance.now();
+      scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      dtlbSamples.push(performance.now() - t1);
+    }
+    const jsMedMs = median(jsSamples);
+    const dtlbMedMs = median(dtlbSamples);
+    const dtlbSpeedupX = jsMedMs / Math.max(0.001, dtlbMedMs);
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    console.log(`PASS [KBT1_MEM1_INLINE_DTLB_ZERO_JS] entries=16384 warm_slices=0r/0w warm_pf=0r/0w js_hosted_ms=${jsMedMs.toFixed(3)} inline_dtlb_ms=${dtlbMedMs.toFixed(3)} dtlb_vs_js=${dtlbSpeedupX.toFixed(2)}x code_flag=-6 ro_fallback=-5 unbind_fallback=ok parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
   /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:

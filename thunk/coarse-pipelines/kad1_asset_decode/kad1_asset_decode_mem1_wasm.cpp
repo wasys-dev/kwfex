@@ -587,8 +587,8 @@ extern "C" int32_t kad1_decode_batch_v1(uint64_t batch_req_va, uint64_t status_o
 
 extern "C" int32_t kad1_zlib_uncompress_v1(uint64_t req_va) {
   int32_t rc = 0;
-  if ((rc = kwfex_cf_preflight_read_span(req_va, sizeof(kad1_zlib_req_v1))) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_write_span(req_va + offsetof(kad1_zlib_req_v1, out_len), 12u)) != 0) return rc;
+  if ((rc = dtlb_preflight_r(req_va, sizeof(kad1_zlib_req_v1))) != 0) return rc;
+  if ((rc = dtlb_preflight_w(req_va + offsetof(kad1_zlib_req_v1, out_len), 12u)) != 0) return rc;
 
   kad1_zlib_req_v1 req;
   if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
@@ -608,8 +608,8 @@ extern "C" int32_t kad1_zlib_uncompress_v1(uint64_t req_va) {
     g_write_all(req_va + offsetof(kad1_zlib_req_v1, status_out), &rc, 4u);
     return rc;
   }
-  if ((rc = kwfex_cf_preflight_read_span(req.src_va, req.src_len)) != 0 ||
-      (rc = kwfex_cf_preflight_write_span(req.dst_va, req.dst_cap)) != 0) {
+  if ((rc = dtlb_preflight_r(req.src_va, req.src_len)) != 0 ||
+      (rc = dtlb_preflight_w(req.dst_va, req.dst_cap)) != 0) {
     g_write_all(req_va + offsetof(kad1_zlib_req_v1, status_out), &rc, 4u);
     return rc;
   }
