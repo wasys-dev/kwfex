@@ -276,6 +276,21 @@ if [ -n "$PROTON_WINE_DIR" ] && [ -d "$PROTON_WINE_DIR/dlls/win32u/dibdrv" ]; th
     done
     exit 1
   fi
+  if [ -d "$PROTON_WINE_DIR/include" ] && [ -f "$OUT/native/obj/kdf2_win32u_real_bridge_proton.o" ]; then
+    echo "=== PROTON11 PATCHED TU COMPILE ==="
+    (
+      git -C "$PROTON_WINE_DIR" apply "${SCRIPT_DIR}/wine_integration/win32u-dibdrv-kdf2-hook.patch"
+      trap 'git -C "$PROTON_WINE_DIR" apply -R "${SCRIPT_DIR}/wine_integration/win32u-dibdrv-kdf2-hook.patch"' EXIT
+      gcc "${PROTON_FLAGS[@]}" -DKWFEX_KDF2_WIN32U_HOOK -c "$PROTON_WINE_DIR/dlls/win32u/dibdrv/graphics.c" -o "$OUT/native/obj/graphics_kdf2_hook_proton.o"
+      gcc "${PROTON_FLAGS[@]}" -DKWFEX_KDF2_WIN32U_HOOK -c "$PROTON_WINE_DIR/dlls/win32u/dibdrv/bitblt.c" -o "$OUT/native/obj/bitblt_kdf2_hook_proton.o"
+      for sym in kwfex_kdf2_w32_hook_ellipse kwfex_kdf2_w32_hook_lineto kwfex_kdf2_w32_hook_polypolygon \
+                 kwfex_kdf2_w32_hook_rectangle kwfex_kdf2_w32_hook_roundrect kwfex_kdf2_w32_hook_gradientfill; do
+        nm -u "$OUT/native/obj/graphics_kdf2_hook_proton.o" "$OUT/native/obj/bitblt_kdf2_hook_proton.o" | grep -qw "$sym"
+        nm -g --defined-only "$OUT/native/obj/kdf2_win32u_real_bridge_proton.o" | grep -qw "$sym"
+      done
+    )
+    echo "KDF2_PROTON11_PATCHED_TU_COMPILE_OK tus=2 hooks=6"
+  fi
 fi
 # 9. Verify 33-scenario bit-exact SHA-256 parity + fault-safety + import audit + DTLB zero-JS!
 node "${SCRIPT_DIR}/test_dibdrv_component_mem1.mjs" \

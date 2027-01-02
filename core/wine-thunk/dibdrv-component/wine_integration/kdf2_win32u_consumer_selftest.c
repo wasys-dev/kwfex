@@ -2,6 +2,7 @@
 /*
  * Pure-MIT selftest for `kdf2_win32u_consumer.{h,c}` (compiled -Wall -Wextra -Werror).
  */
+#define _POSIX_C_SOURCE 200809L
 #include "kdf2_win32u_consumer.h"
 #include "kdf2_win32u_wine_glue.h"
 #include "kdf2_c2_envelope.h"
@@ -9,6 +10,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct mock_ctx {
@@ -199,5 +201,44 @@ int main(void) {
   assert(kwfex_kdf2_c2_decode_result(0ULL, 1ULL, -6) == -6);
   assert(kwfex_kdf2_c2_decode_result(0ULL, 0ULL, 0) == -8);
   printf("KDF2_W32_C2_ENVELOPE_WIRE_OK env=32 args=40 cenv=32 magic=0x4b575843 op=15 rdx_ok=1 rdx_fail=-8\n");
+
+  /* 7. Real env-var toggle (KWFEX_KDF2_WIN32U=0 vs 1 vs unset) via kwfex_kdf2_w32_init() reset. */
+  memset(&m, 0, sizeof(m));
+  assert(setenv("KWFEX_KDF2_WIN32U", "0", 1) == 0);
+  kwfex_kdf2_w32_init(mock_submit, &m);
+  kwfex_kdf2_w32_reset_stats();
+  assert(kwfex_kdf2_w32_is_enabled() == 0);
+  assert(kwfex_kdf2_w32_try_lineto(0x10000u, 64, 64, 256, 0, 0, 10, 10, 0xffu) == 1);
+  assert(kwfex_kdf2_w32_try_rectangle(0x10000u, 64, 64, 256, 1, 1, 10, 10, 0xffu, 0x22u) == 1);
+  assert(kwfex_kdf2_w32_try_ellipse(0x10000u, 64, 64, 256, 1, 1, 10, 10, 0xffu, 0x22u) == 1);
+  assert(kwfex_kdf2_w32_try_roundrect(0x10000u, 64, 64, 256, 1, 1, 10, 10, 4, 4, 0xffu, 0x22u) == 1);
+  assert(kwfex_kdf2_w32_try_polygon(0x10000u, 64, 64, 256, 0x20000u, 5, 2, 0xffu, 0x22u) == 1);
+  assert(kwfex_kdf2_w32_try_gradient_rect(0x10000u, 64, 64, 256, 0x20000u, 40, 2, 1, 0) == 1);
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.bypassed == 6u && st.calls == 0u && st.submitted == 0u && st.fallbacks == 0u && m.count == 0u);
+
+  assert(setenv("KWFEX_KDF2_WIN32U", "1", 1) == 0);
+  kwfex_kdf2_w32_init(mock_submit, &m);
+  kwfex_kdf2_w32_reset_stats();
+  assert(kwfex_kdf2_w32_is_enabled() == 1);
+  assert(kwfex_kdf2_w32_try_lineto(0x10000u, 64, 64, 256, 0, 0, 10, 10, 0xffu) == 0);
+  assert(m.last_cmd_op == KWFEX_KDF2_OP_LINETO);
+  assert(kwfex_kdf2_w32_try_rectangle(0x10000u, 64, 64, 256, 1, 1, 10, 10, 0xffu, 0x22u) == 0);
+  assert(m.last_cmd_op == KWFEX_KDF2_OP_RECTANGLE);
+  assert(kwfex_kdf2_w32_try_ellipse(0x10000u, 64, 64, 256, 1, 1, 10, 10, 0xffu, 0x22u) == 0);
+  assert(m.last_cmd_op == KWFEX_KDF2_OP_ELLIPSE);
+  assert(kwfex_kdf2_w32_try_roundrect(0x10000u, 64, 64, 256, 1, 1, 10, 10, 4, 4, 0xffu, 0x22u) == 0);
+  assert(m.last_cmd_op == KWFEX_KDF2_OP_ROUNDRECT);
+  assert(kwfex_kdf2_w32_try_polygon(0x10000u, 64, 64, 256, 0x20000u, 5, 2, 0xffu, 0x22u) == 0);
+  assert(m.last_cmd_op == KWFEX_KDF2_OP_POLYGON);
+  assert(kwfex_kdf2_w32_try_gradient_rect(0x10000u, 64, 64, 256, 0x20000u, 40, 2, 1, 0) == 0);
+  assert(m.last_cmd_op == KWFEX_KDF2_OP_GRADIENT_FILL);
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.bypassed == 0u && st.calls == 6u && st.submitted == 6u && st.fallbacks == 0u && m.count == 6u);
+
+  assert(unsetenv("KWFEX_KDF2_WIN32U") == 0);
+  kwfex_kdf2_w32_init(mock_submit, &m);
+  assert(kwfex_kdf2_w32_is_enabled() == 0);
+  printf("KDF2_W32_ENV_TOGGLE_OK env=KWFEX_KDF2_WIN32U unset_enabled=0 off_calls=0 off_bypassed=6 on_calls=6 on_submitted=6\n");
   return 0;
 }
