@@ -139,6 +139,7 @@ static int32_t kbt1_submit_batch(struct kbt1_cmd_v1 *cmds, uint32_t count, uint3
 int main(int argc, char **argv) {
     int coarse_batch = 0;
     int coarse_text = 0;
+    int num_frames = NUM_FRAMES;
     const char *font_path = NULL;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--init-only") == 0) {
@@ -150,6 +151,13 @@ int main(int argc, char **argv) {
             coarse_batch = 1;
         } else if (strcmp(argv[i], "--coarse-text") == 0) {
             coarse_text = 1;
+        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            int v = atoi(argv[++i]);
+            if (v < 1 || v > 1200) {
+                fprintf(stderr, "invalid --frames: %d (expected 1..1200)\n", v);
+                return 1;
+            }
+            num_frames = v;
         } else if (strcmp(argv[i], "--font-path") == 0 && i + 1 < argc) {
             font_path = argv[++i];
         }
@@ -218,7 +226,8 @@ int main(int argc, char **argv) {
 
     double physics_ai_ms = 0.0, tilemap_bg_ms = 0.0, sprite_blend_ms = 0.0;
     double hud_text_ms = 0.0, present_ms = 0.0;
-    double frame_ms[NUM_FRAMES];
+    double *frame_ms = (double *)malloc(sizeof(double) * (size_t)num_frames);
+    if (!frame_ms) return 5;
     uint64_t bitblt_calls = 0, alpha_calls = 0, text_calls = 0, patblt_calls = 0;
     const uint32_t hud_fg_argb = 0xff000000u | (230u << 16) | (240u << 8) | 255u;
     uint32_t score = 0;
@@ -227,7 +236,7 @@ int main(int argc, char **argv) {
     BLENDFUNCTION bf_hit = { AC_SRC_OVER, 0, 180, 0 };
     struct kbt1_cmd_v1 kbt_cmds[KBT1_MAX_CMDS];
 
-    for (int f = 0; f < NUM_FRAMES; ++f) {
+    for (int f = 0; f < num_frames; ++f) {
         QueryPerformanceCounter(&f0);
 
         /* 1. Physics / Collision / AI (pure x86-64) */
@@ -402,7 +411,7 @@ int main(int argc, char **argv) {
             QueryPerformanceCounter(&p0);
             char hud[64];
             int hn = snprintf(hud, sizeof(hud), "FRAME %02d/%d  SCORE %06u  ENT %d",
-                              f + 1, NUM_FRAMES, score, NUM_ENTITIES);
+                              f + 1, num_frames, score, NUM_ENTITIES);
             if (coarse_text) {
                 if (ktx1_draw_ascii_run(ktx1_face, 13u, hud_fg_argb, 12, 9, hud, hn,
                                         back_bits, FB_W, FB_H, &ktx1_glyphs, &ktx1_hits, &ktx1_misses) != 0) {
@@ -462,7 +471,7 @@ int main(int argc, char **argv) {
             FillRect(back_dc, &hp_rc, hp_ok); ++patblt_calls;
             char hud[64];
             int hn = snprintf(hud, sizeof(hud), "FRAME %02d/%d  SCORE %06u  ENT %d",
-                              f + 1, NUM_FRAMES, score, NUM_ENTITIES);
+                              f + 1, num_frames, score, NUM_ENTITIES);
             if (coarse_text) {
                 GdiFlush();
                 if (ktx1_draw_ascii_run(ktx1_face, 13u, hud_fg_argb, 12, 9, hud, hn,
@@ -490,11 +499,17 @@ int main(int argc, char **argv) {
     }
     GdiFlush();
 
-    double sorted[NUM_FRAMES];
-    memcpy(sorted, frame_ms, sizeof(sorted));
-    qsort(sorted, NUM_FRAMES, sizeof(double), cmp_double);
-    double p50_ms = sorted[NUM_FRAMES / 2];
-    double p95_ms = sorted[(NUM_FRAMES * 95) / 100];
+    double *sorted = (double *)malloc(sizeof(double) * (size_t)num_frames);
+    if (!sorted) {
+        free(frame_ms);
+        return 6;
+    }
+    memcpy(sorted, frame_ms, sizeof(double) * (size_t)num_frames);
+    qsort(sorted, (size_t)num_frames, sizeof(double), cmp_double);
+    double p50_ms = sorted[num_frames / 2];
+    double p95_ms = sorted[(num_frames * 95) / 100];
+    free(sorted);
+    free(frame_ms);
 
     char fb_sha[65];
     ksha256_hex(front_bits, (size_t)FB_W * FB_H * 4u, fb_sha);
@@ -535,7 +550,7 @@ int main(int argc, char **argv) {
     double accounted_ms = physics_ai_ms + tilemap_bg_ms + sprite_blend_ms +
                           hud_text_ms + present_ms + setup_and_teardown_ms;
     double untimed_other_ms = total_workload_ms > accounted_ms ? (total_workload_ms - accounted_ms) : 0.0;
-    double fps = total_workload_ms > 0.0 ? (1000.0 * NUM_FRAMES) / total_workload_ms : 0.0;
+    double fps = total_workload_ms > 0.0 ? (1000.0 * (double)num_frames) / total_workload_ms : 0.0;
 
     const char *mode_str = (coarse_batch && coarse_text) ? "coarse_kbt1+ktx1"
                          : coarse_batch ? "coarse_kbt1"
@@ -552,7 +567,7 @@ int main(int argc, char **argv) {
            "\"ktx1_cache_hits\":%u,\"ktx1_cache_misses\":%u,"
            "\"score\":%u,\"checksum_state\":\"0x%llx\",\"final_fb_sha256\":\"%s\"}\n",
            mode_str,
-           FB_W, FB_H, NUM_FRAMES, NUM_ENTITIES,
+           FB_W, FB_H, num_frames, NUM_ENTITIES,
            physics_ai_ms, tilemap_bg_ms, sprite_blend_ms,
            hud_text_ms, present_ms, setup_and_teardown_ms,
            untimed_other_ms, total_workload_ms,

@@ -287,7 +287,11 @@ jobs:
             KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_w64.wasm' | head -n 1)"
           fi
           echo "Using KTX1_WASM=$KTX1_WASM"
-          KAD1_WASM="$(find inputs/coarse-pipelines -name 'kad1_asset_decode_w64.wasm' | head -n 1)"
+          KAD1_WASM="$(find inputs/coarse-pipelines -name 'kad1_asset_decode_mem1_w64.wasm' | head -n 1)"
+          if [ -z "$KAD1_WASM" ]; then
+            KAD1_WASM="$(find inputs/coarse-pipelines -name 'kad1_asset_decode_w64.wasm' | head -n 1)"
+          fi
+          echo "Using KAD1_WASM=$KAD1_WASM"
           KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_mem1_w64.wasm' | head -n 1)"
           if [ -z "$KBT1_WASM" ]; then
             KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_w64.wasm' | head -n 1)"

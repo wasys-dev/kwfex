@@ -218,6 +218,7 @@ try {
   const jobs = [
     { key: "desktop_doc_app", exe: "desktop_doc_app.exe", extraArgs: docExtraArgs, initMarker: "REAL_APP_DOC_INIT_ONLY=PASS", resPrefix: "REAL_APP_DOC_RESULT " },
     { key: "game2d_loop_app", exe: "game2d_loop_app.exe", extraArgs: [...(coarseBatch ? ["--coarse-batch"] : []), ...textExtraArgs], initMarker: "REAL_APP_GAME2D_INIT_ONLY=PASS", resPrefix: "REAL_APP_GAME2D_RESULT " },
+    { key: "game2d_sustained", exe: "game2d_loop_app.exe", extraArgs: ["--frames", "300", ...(coarseBatch ? ["--coarse-batch"] : []), ...textExtraArgs], initMarker: "REAL_APP_GAME2D_INIT_ONLY=PASS", resPrefix: "REAL_APP_GAME2D_RESULT " },
   ];
   if (assetPe) {
     jobs.push({ key: "asset_pack_app", exe: "asset_pack_app.exe", extraArgs: coarseDecode ? ["--coarse-decode"] : [], initMarker: "REAL_APP_ASSET_INIT_ONLY=PASS", resPrefix: "REAL_APP_ASSET_RESULT " });

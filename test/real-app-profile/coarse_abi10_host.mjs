@@ -398,17 +398,21 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
   };
 
   const ktx1Probed = probeMem1Module(ktx1Path ? readFileSync(ktx1Path) : undefined, "KTX1");
+  const kad1Probed = probeMem1Module(kad1Path ? readFileSync(kad1Path) : undefined, "KAD1");
   const kbt1Probed = probeMem1Module(kbt1Path ? readFileSync(kbt1Path) : undefined, "KBT1");
   const ktx1Mem1Mod = ktx1Probed.mem1Mod;
+  const kad1Mem1Mod = kad1Probed.mem1Mod;
   const kbt1Mem1Mod = kbt1Probed.mem1Mod;
   let ktx1Mem1Inst = null;
   let ktx1Mem1BoundMemory = null;
+  let kad1Mem1Inst = null;
+  let kad1Mem1BoundMemory = null;
   let kbt1Mem1Inst = null;
   let kbt1Mem1BoundMemory = null;
 
   const dispatcher = new Abi10CoarseDispatcher({
     ktx1Wasm: ktx1Probed.legacyBytes,
-    kad1Wasm: kad1Path ? readFileSync(kad1Path) : undefined,
+    kad1Wasm: kad1Probed.legacyBytes,
     kbt1Wasm: kbt1Probed.legacyBytes,
     hostHooks,
   });
@@ -422,6 +426,20 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
     instRef.exports.ktx1_init();
     ktx1Mem1Inst = instRef;
     ktx1Mem1BoundMemory = memory;
+    return instRef;
+  }
+
+  function ensureKad1Mem1(memory) {
+    if (kad1Mem1Inst && kad1Mem1BoundMemory === memory) return kad1Mem1Inst;
+    let instRef = null;
+    const imps = hostHooks.createImports(() => instRef.exports.memory);
+    imps.kwfex_guest_mem = { memory };
+    instRef = new WebAssembly.Instance(kad1Mem1Mod, imps);
+    if (typeof instRef.exports.kad1_init === "function") {
+      instRef.exports.kad1_init();
+    }
+    kad1Mem1Inst = instRef;
+    kad1Mem1BoundMemory = memory;
     return instRef;
   }
 
@@ -504,6 +522,31 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
             dispatcher.stats.lruHits += (ex.ktx1_cache_hits() - h0) >>> 0;
             dispatcher.stats.lruMisses += (ex.ktx1_cache_misses() - m0) >>> 0;
           }
+          const snap1 = hostHooks.getSliceStats();
+          dispatcher._recordOp(opName, rc, tw1 - t0, tw1 - tw0, {
+            hits: snap1.hits - snap0.hits,
+            misses: snap1.misses - snap0.misses,
+            codeViolations: (snap1.codeViolations || 0) - (snap0.codeViolations || 0),
+          });
+        } else if ((coarseOp === 4 || coarseOp === 6 || coarseOp === 7) && kad1Mem1Mod) {
+          active.isMem1 = true;
+          const snap0 = hostHooks.getSliceStats();
+          const t0 = performance.now();
+          const inst = ensureKad1Mem1(memory);
+          const ex = inst.exports;
+          let opName = "KAD1_MEM1";
+          const tw0 = performance.now();
+          if (coarseOp === 4) {
+            opName = "KAD1_DECODE_DIB_MEM1";
+            rc = ex.kad1_decode_asset_to_dib(BigInt(reqVa));
+          } else if (coarseOp === 6) {
+            opName = "KAD1_DECODE_BATCH_MEM1";
+            rc = ex.kad1_decode_batch_v1(BigInt(reqVa), BigInt(auxVa));
+          } else {
+            opName = "KAD1_ZLIB_UNCOMPRESS_MEM1";
+            rc = ex.kad1_zlib_uncompress_v1(BigInt(reqVa));
+          }
+          const tw1 = performance.now();
           const snap1 = hostHooks.getSliceStats();
           dispatcher._recordOp(opName, rc, tw1 - t0, tw1 - tw0, {
             hits: snap1.hits - snap0.hits,

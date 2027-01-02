@@ -73,6 +73,27 @@ for (const [wKey, w] of Object.entries(report.workloads)) {
   lines.push(`| \`${wKey}\` | ${fmtMs(b, w.baseline.trial_summary)} | ${fmtMs(c, w.candidate?.trial_summary)} | ${fmtMs(k, w.coarse?.trial_summary)} | ${spd} | ${kspd} | ${tax} | ${parityM1} / ${parityCoarse} | ${notes} |`);
 }
 
+if (report.workloads.game2d_loop_app && report.workloads.game2d_sustained) {
+  const subShare = (w, armKey, name) => {
+    const s = w?.[armKey]?.subsystems?.find((x) => x.subsystem === name);
+    return s ? `${s.ms}ms (${s.share_pct}%)` : "—";
+  };
+  const g60 = report.workloads.game2d_loop_app;
+  const g300 = report.workloads.game2d_sustained;
+  lines.push("");
+  lines.push("### Amdahl's Law Setup Amortization (`60` vs `300` frames)");
+  lines.push("");
+  lines.push("| Workload | Frames | Stock `setup_and_teardown` | Coarse `setup_and_teardown` | Coarse Spd | Stock FPS | Coarse FPS |");
+  lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+  for (const [k, w] of [["game2d_loop_app", g60], ["game2d_sustained", g300]]) {
+    const frames = w.baseline.guest_result.frames ?? "—";
+    const cspd = w.coarse?.whole_app_speedup !== null && w.coarse?.whole_app_speedup !== undefined ? `${w.coarse.whole_app_speedup}×` : "n/a";
+    const bfps = w.baseline.guest_result.fps ?? "—";
+    const cfps = w.coarse?.guest_result?.fps ?? "—";
+    lines.push(`| \`${k}\` | ${frames} | ${subShare(w, "baseline", "setup_and_teardown")} | ${subShare(w, "coarse", "setup_and_teardown")} | ${cspd} | ${bfps} | ${cfps} |`);
+  }
+}
+
 for (const [wKey, w] of Object.entries(report.workloads)) {
   lines.push("");
   lines.push(`### Subsystem Breakdown — \`${wKey}\``);
