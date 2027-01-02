@@ -251,14 +251,21 @@ function auditModule(path) {
             if (popped && popped.isLoop) {
               loopDepth = Math.max(0, loopDepth - 1);
               if (popped.hasSimd) {
-                totals.calls_in_vector_loops += popped.calls.length;
-                if (popped.nestedLoops === 0) {
-                  totals.calls_in_innermost_vector_loops += popped.calls.length;
-                  for (const c of popped.calls) addCount(innerVecCallees, c);
+                const isStackZeroInitOnly =
+                  popped.simdOps <= 2 && popped.v128Ld === 0 && popped.v128St === 1;
+                if (isStackZeroInitOnly) {
+                  totals.calls_in_stack_zeroinit_loops =
+                    (totals.calls_in_stack_zeroinit_loops || 0) + popped.calls.length;
                 } else {
-                  totals.calls_in_outer_vector_loops += popped.calls.length;
+                  totals.calls_in_vector_loops += popped.calls.length;
+                  if (popped.nestedLoops === 0) {
+                    totals.calls_in_innermost_vector_loops += popped.calls.length;
+                    for (const c of popped.calls) addCount(innerVecCallees, c);
+                  } else {
+                    totals.calls_in_outer_vector_loops += popped.calls.length;
+                  }
+                  for (const c of popped.calls) addCount(vecCallees, c);
                 }
-                for (const c of popped.calls) addCount(vecCallees, c);
                 if (popped.calls.length > 0) {
                   const cm = new Map();
                   for (const c of popped.calls) addCount(cm, c);
@@ -445,7 +452,7 @@ for (const r of results) {
   const ivc = r.top_inner_vector_loop_callees.map((c) => `${c.name}:${c.count}`).join(",") || "none";
   const sc = r.top_scalar_loop_callees.map((c) => `${c.name}:${c.count}`).join(",") || "none";
   console.log(
-    `SIMD_AUDIT ${r.module} bytes=${r.bytes} v128_ld=${r.v128_load} v128_st=${r.v128_store} i16x8=${r.i16x8_ops} i32x4=${r.i32x4_ops} vec_calls=${r.calls_in_vector_loops} inner_vec_calls=${r.calls_in_innermost_vector_loops} outer_vec_calls=${r.calls_in_outer_vector_loops} scalar_calls=${r.calls_in_scalar_or_preflight_loops} lget=${r.local_get} lset=${r.local_set} ops=${r.total_ops} top_vec=[${vc}] top_inner_vec=[${ivc}] top_scalar=[${sc}]`
+    `SIMD_AUDIT ${r.module} bytes=${r.bytes} v128_ld=${r.v128_load} v128_st=${r.v128_store} i16x8=${r.i16x8_ops} i32x4=${r.i32x4_ops} vec_calls=${r.calls_in_vector_loops} inner_vec_calls=${r.calls_in_innermost_vector_loops} outer_vec_calls=${r.calls_in_outer_vector_loops} stack_zeroinit_calls=${r.calls_in_stack_zeroinit_loops || 0} scalar_calls=${r.calls_in_scalar_or_preflight_loops} lget=${r.local_get} lset=${r.local_set} ops=${r.total_ops} top_vec=[${vc}] top_inner_vec=[${ivc}] top_scalar=[${sc}]`
   );
   for (const lp of r.simd_loops_with_calls) {
     const cs = lp.callees.map((c) => `${c.name}:${c.count}`).join(",");

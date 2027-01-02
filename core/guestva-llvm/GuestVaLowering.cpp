@@ -362,7 +362,8 @@ bool provenUnsignedDiv255(Value *V, Instruction *At, const DataLayout &DL,
          Maximum.ule(APInt(32, 130177));
 }
 
-Value *buildExactDiv255(Value *X, IRBuilder<> &B, bool UseByteSplit) {
+Value *buildExactDiv255(Value *X, IRBuilder<> &B, bool UseByteSplit,
+                        const DataLayout &DL, Instruction *At) {
   Type *I32 = Type::getInt32Ty(B.getContext());
   if (UseByteSplit) {
     // X = 256*H + L = 255*H + (H+L). For X <= 130177,
@@ -390,9 +391,33 @@ Value *buildExactDiv255(Value *X, IRBuilder<> &B, bool UseByteSplit) {
   // floor((X + 1 + ((X + 1) >> 8)) / 256). Both additions fit in i32
   // (the largest intermediate is 65792), so these NUW flags follow from
   // the range proof performed by GuestVaNarrowDiv255Pass.
-  Value *T = B.CreateAdd(X, ConstantInt::get(I32, 1),
-                         "kwfex.div255.t");
-  cast<BinaryOperator>(T)->setHasNoUnsignedWrap();
+  // Fold (Base + C) + 1 -> Base + (C + 1) directly (e.g. (prod + 127) + 1 -> prod + 128)
+  // so kwfex-narrow-u16-chain emits 1 i16x8.add instead of 2 with zero pre-LV instcombine!
+  Value *T = nullptr;
+  if (auto *Add = dyn_cast<BinaryOperator>(X);
+      Add && Add->getOpcode() == Instruction::Add) {
+    Value *Base = nullptr;
+    ConstantInt *C = nullptr;
+    if (auto *C1 = dyn_cast<ConstantInt>(Add->getOperand(1))) {
+      Base = Add->getOperand(0); C = C1;
+    } else if (auto *C0 = dyn_cast<ConstantInt>(Add->getOperand(0))) {
+      Base = Add->getOperand(1); C = C0;
+    }
+    if (Base && C && C->getValue().ult(APInt(32, 65535))) {
+      APInt BaseMax(32, 0);
+      if (computeUnsignedUpperBound(Base, At, DL, BaseMax) &&
+          BaseMax.ule(APInt(32, 65535))) {
+        T = B.CreateAdd(Base, ConstantInt::get(I32, C->getZExtValue() + 1),
+                        "kwfex.div255.t");
+        cast<BinaryOperator>(T)->setHasNoUnsignedWrap();
+      }
+    }
+  }
+  if (!T) {
+    T = B.CreateAdd(X, ConstantInt::get(I32, 1),
+                    "kwfex.div255.t");
+    cast<BinaryOperator>(T)->setHasNoUnsignedWrap();
+  }
   Value *S = B.CreateLShr(T, ConstantInt::get(I32, 8),
                           "kwfex.div255.s");
   Value *U = B.CreateAdd(T, S, "kwfex.div255.u");
@@ -440,7 +465,7 @@ public:
 
         IRBuilder<> B(I);
         const bool UseByteSplit = Maximum.ugt(APInt(32, 65535));
-        Value *Quotient = buildExactDiv255(Numerator, B, UseByteSplit);
+        Value *Quotient = buildExactDiv255(Numerator, B, UseByteSplit, DL, I);
         I->replaceAllUsesWith(Quotient);
         I->eraseFromParent();
         if (Pattern == "udiv") ++RewrittenUDiv;
