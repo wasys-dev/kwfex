@@ -178,6 +178,7 @@ function ensureInst(memory) {
             const refillEnd = srcVa + BigInt(Math.min(nMax, MAX_BATCH_REFILL_BYTES));
             kernel.kwfex_gva_load_u8_v1(cpu, srcVa);
             if ((kernel.kwfex_gva_last_status_v1() >>> 0) === 0) {
+              let tailStopped = false;
               for (let nextVa = (srcVa & ~PAGE_MASK_BIG) + PAGE_BYTES_BIG; nextVa < refillEnd; nextVa += PAGE_BYTES_BIG) {
                 kernel.kwfex_gva_load_u8_v1(cpu, nextVa);
                 if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) {
@@ -185,9 +186,11 @@ function ensureInst(memory) {
                     stats.dtlbSlowFallbacks++;
                     return -1;
                   }
+                  tailStopped = true;
                   break;
                 }
               }
+              if (tailStopped) kernel.kwfex_gva_load_u8_v1(cpu, srcVa);
               ensureGuestViews(memory.buffer);
               ctx.dv = cachedGuestDv;
               ctx.bufLen = cachedGuestBuf.byteLength;
@@ -231,6 +234,7 @@ function ensureInst(memory) {
             }
             const refillCap = Math.min(nMax, MAX_BATCH_REFILL_BYTES);
             const endVa = dstVa + BigInt(refillCap);
+            let tailStopped = false;
             for (let nextVa = (dstVa & ~PAGE_MASK_BIG) + PAGE_BYTES_BIG; nextVa < endVa; nextVa += PAGE_BYTES_BIG) {
               const rem = Number(endVa - nextVa);
               const nst = kernel.kwfex_gva_check_write_v1(cpu, nextVa, Math.min(rem, PAGE_BYTES)) >>> 0;
@@ -240,9 +244,11 @@ function ensureInst(memory) {
                   stats.dtlbSlowFallbacks++;
                   return nst === 2 ? -6 : nst === 5 ? -5 : -1;
                 }
+                tailStopped = true;
                 break;
               }
             }
+            if (tailStopped) kernel.kwfex_gva_check_write_v1(cpu, dstVa, firstChunk);
             ensureGuestViews(memory.buffer);
             ctx.dv = cachedGuestDv;
             ctx.bufLen = cachedGuestBuf.byteLength;

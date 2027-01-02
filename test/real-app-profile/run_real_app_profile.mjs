@@ -235,7 +235,12 @@ try {
     }
   }
   if (enableKtx2Kdf2Env) {
-    envHeader.push("export KWFEX_KTX2_WIN32U=1", "export KWFEX_KDF2_WIN32U=1");
+    envHeader.push(
+      "export KWFEX_KTX2_WIN32U=1",
+      "export KWFEX_KDF2_WIN32U=1",
+      "export KWFEX_KTX2_LOG_STATS=1",
+      "export KWFEX_KDF2_LOG_STATS=1",
+    );
   }
   if (hasCoarseHost) {
     const activeKind = coarsePipelineKind ?? [ktx1Wasm && "ktx1", kad1Wasm && "kad1", kbt1Wasm && "kbt1"].filter(Boolean).join("+");
@@ -478,7 +483,7 @@ try {
       "export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d",
       ...(overlayWin32u ? ["export KWFEX_WINE_DIB_VTABLE_THUNK=1", "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/real-app/provider.so"] : []),
       ...(autobatch ? ["export KWFEX_WINE_AUTOBATCH=ddb"] : []),
-      ...(enableKtx2Kdf2Env ? ["export KWFEX_KTX2_WIN32U=1", "export KWFEX_KDF2_WIN32U=1"] : []),
+      ...(enableKtx2Kdf2Env ? ["export KWFEX_KTX2_WIN32U=1", "export KWFEX_KDF2_WIN32U=1", "export KWFEX_KTX2_LOG_STATS=1", "export KWFEX_KDF2_LOG_STATS=1"] : []),
       "wine /mnt/app/glyph_rect_probe.exe",
     ].join("\n"), { user: "user", timeout: 90 });
     writeFileSync(join(outDir, `${arm}-glyph-probe-stdout.txt`), gr.out);

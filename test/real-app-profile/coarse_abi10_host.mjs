@@ -239,10 +239,16 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
                 if ((kernel.kwfex_gva_last_status_v1() >>> 0) === 0) {
                   if (active.isMem1) {
                     const refillEnd = srcVa + BigInt(Math.min(nMax, MAX_BATCH_REFILL_BYTES));
+                    let tailStopped = false;
                     for (let nextVa = (srcVa & ~PAGE_MASK_BIG) + PAGE_BYTES_BIG; nextVa < refillEnd; nextVa += PAGE_BYTES_BIG) {
                       readU8(nextVa);
-                      if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) break;
+                      if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) {
+                        tailStopped = true;
+                        break;
+                      }
                     }
+                    // Clear sticky kernel fault flags left by speculative tail probe (#8704).
+                    if (tailStopped) readU8(srcVa);
                   }
                   res = resolveDirectSlice(ctx, va, nMax, false);
                 }
@@ -295,11 +301,17 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
                   return cst === 2 ? -6 : cst === 5 ? -5 : -1;
                 }
                 const refillEnd = dstVa + BigInt(Math.min(nMax, MAX_BATCH_REFILL_BYTES));
+                let tailStopped = false;
                 for (let nextVa = (dstVa & ~PAGE_MASK_BIG) + PAGE_BYTES_BIG; nextVa < refillEnd; nextVa += PAGE_BYTES_BIG) {
                   const rem = Number(refillEnd - nextVa);
                   const nst = kernel.kwfex_gva_check_write_v1(cpu, nextVa, Math.min(rem, PAGE_BYTES)) >>> 0;
-                  if (nst !== 0) break;
+                  if (nst !== 0) {
+                    tailStopped = true;
+                    break;
+                  }
                 }
+                // Clear sticky kernel fault flags left by speculative tail probe (#8704).
+                if (tailStopped) kernel.kwfex_gva_check_write_v1(cpu, dstVa, Math.min(nMax, PAGE_BYTES));
                 res = resolveDirectSlice(ctx, dstVa, nMax, true);
               }
               if (res.faultCode === -6) {
