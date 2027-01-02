@@ -88,7 +88,7 @@ if (p124) {
   for (const [wk, w] of Object.entries(r.workloads ?? {})) {
     const base = w.baseline?.trial_summary;
     const bArg = base ? { trial_count: base.count, median_ms: base.median_ms, min_ms: base.min_ms, max_ms: base.max_ms } : null;
-    for (const [akey, label] of [["baseline", "stock_x86"], ["candidate", "vtable_m1"], ["llvm_mem1", "llvm_auto_mem1_simd"], ["autobatch", "transparent_autobatch"], ["coarse", "coarse_pipeline"]]) {
+    for (const [akey, label] of [["baseline", "stock_x86"], ["control", "stock_on_c2_win32u"], ["candidate", "vtable_m1"], ["llvm_mem1", "llvm_auto_mem1_simd"], ["autobatch", "transparent_autobatch"], ["coarse", "coarse_pipeline"]]) {
       const a = w[akey];
       if (!a?.trial_summary) continue;
       const ts = a.trial_summary;
@@ -171,7 +171,7 @@ if (p129) {
 lines.push("");
 
 // --- 3. PR #130 LIVE GE-Proton11-20 Multi-Subsystem ---
-lines.push("## 3. LIVE ABI 10 LINUX — `GE-Proton11-20` Multi-Subsystem (`#130` `53305490048`)");
+lines.push("## 3. LIVE ABI 10 LINUX — `GE-Proton11-20` Multi-Subsystem (`#130` `53305483066`)");
 lines.push("");
 const p130 = dir130 ? (findFile(dir130, "proton11_multisub_profile_report.json") ?? findFile(dir130, "proton11_multisub_report.json") ?? findMatching(dir130, /proton.*\.json$/i)[0]) : null;
 if (p130) {
@@ -189,7 +189,7 @@ if (p130) {
     for (const [wk, w] of wEntries) {
       const base = w.baseline?.trial_summary;
       const bArg = base ? { trial_count: base.count, median_ms: base.median_ms, min_ms: base.min_ms, max_ms: base.max_ms } : null;
-      for (const [akey, label] of [["baseline", "proton_stock_x86"], ["candidate", "proton_vtable_m1"], ["llvm_mem1", "proton_llvm_mem1"], ["autobatch", "proton_autobatch_ddb"], ["coarse", "proton_coarse_pipeline"]]) {
+      for (const [akey, label] of [["baseline", "proton_stock_x86"], ["control", "proton_stock_on_c2_win32u"], ["candidate", "proton_vtable_m1"], ["llvm_mem1", "proton_llvm_mem1"], ["autobatch", "proton_autobatch_ddb"], ["coarse", "proton_coarse_pipeline"]]) {
         const a = w[akey];
         if (!a?.trial_summary) continue;
         const ts = a.trial_summary;
@@ -230,10 +230,10 @@ if (p123) {
   const r = JSON.parse(readFileSync(p123, "utf8"));
   const sp = r.stretchParity?.checks ? Object.entries(r.stretchParity.checks).map(([k, v]) => `${k}=${v}`).join(",") : "—";
   const info = `liveLinux=${r.liveLinuxIntegration ?? false} stretch=[${sp}] pixelMathChanges=${r.pixelMathChanges ?? 0}`;
-  lines.push(`| \`#123\` | \`53298842354\` | \`${p123.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#123\` | \`53308367950\` | \`${p123.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR123_OK file=${p123.split("/").pop()} ${info}`);
 } else if (dir123) {
-  lines.push("| `#123` | `53298842354` | _(not found)_ | — |");
+  lines.push("| `#123` | `53308367950` | _(not found)_ | — |");
 }
 
 const p126 = findMatching(dir126, /report.*\.json$/i)[0] ?? findMatching(dir126, /\.json$/i)[0];
