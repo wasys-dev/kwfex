@@ -6229,7 +6229,7 @@ if (dtlbIl2Info) {
       writeSlot(wBase, p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 1;
     },
   };
-  const gSeq = [0xfffffffeu, 0xffffffffn, 0n, 1n];
+  const gSeq = [0xfffffffen, 0xffffffffn, 0n, 1n];
   dv.setBigUint64(Number(genOff), gSeq[0], true);
   const coarse = createAbi10CoarseAdapter({
     memory, kernel: k, cpu: 0, genOff, genMode: 1, asidId: 0x1100000001n,
