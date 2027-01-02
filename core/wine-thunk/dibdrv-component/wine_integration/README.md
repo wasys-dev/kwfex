@@ -9,6 +9,10 @@ Pure-MIT consumer shim connecting Wine 11.0 (`db11d0fe6a169c457e23d007e20404643d
 - **Patch**: `win32u-dibdrv-kdf2-hook.patch` — optional compile-time `#ifdef KWFEX_KDF2_WIN32U_HOOK`
   hooks checked with zero-fuzz `git -C <dir> apply --check` in CI against **both** Wine 11.0
   `db11d0fe6a169c457e23d007e20404643d067aa8` and GE-Proton11-20 `ValveSoftware/wine@1d4d61c60193012ae453001e4fe90708e13cbd49`.
+- **C2 #118 envelope alignment**: `kdf2_c2_envelope.h` wraps `KWXC op=15` inside the live 6-register
+  envelope (`RAX=0x40004b57`, `RCX=0x4b564b32`, `arm=2`, `op=1`, `args40=40 B`, `rdx==1ULL` check)
+  under `-DKWFEX_COARSE_USE_C2_ENVELOPE` in both `kdf2_win32u_consumer.c` and `dibdrv_kdf2_live_probe.c`
+  (`KDF2_W32_C2_ENVELOPE_WIRE_OK`).
 - **Dual real-header bridge & roundtrip test**: `kdf2_win32u_real_bridge.c` implements all 6
   `kwfex_kdf2_w32_hook_*` symbols + `hook_gdi_flush` / `hook_surface_delete` extracting real
   `dibdrv_physdev` / `DC_ATTR` fields (zero stubs, zero LGPL in repo; CI-compiled with

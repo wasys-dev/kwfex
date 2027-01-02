@@ -4,6 +4,7 @@
  */
 #include "kdf2_win32u_consumer.h"
 #include "kdf2_win32u_wine_glue.h"
+#include "kdf2_c2_envelope.h"
 #include "dibdrv_kdf2_contract.h"
 
 #include <assert.h>
@@ -181,5 +182,22 @@ int main(void) {
   assert(m.pen_seq[0] == 0x00112233u && m.pen_seq[1] == 0x00112233u);
   assert(kwfex_kdf2_glue_on_gdi_flush() == 0);
   printf("KDF2_W32_NO_STUB_COMPILE_OK hooks=6 real_fields_verified=1 bpp16_fallback=1\n");
+
+  /* 6. C2 #118 envelope wire alignment (exact 32/40/32 B + rdx==1ULL return check). */
+  kwfex_kdf2_c2_coarse_env_v1 cenv;
+  kwfex_kdf2_c2_coarse_args40 args;
+  kwfex_kdf2_c2_call_envelope_v env;
+  uint64_t status_out = 99ULL;
+  kwfex_kdf2_c2_build_envelope(KWFEX_KWXC_OP_KDF2_DISPATCH, 0x111000ULL, 0x222000ULL, 256u, &cenv, &args, &env, &status_out);
+  assert(sizeof(cenv) == 32u && sizeof(args) == 40u && sizeof(env) == 32u);
+  assert(env.magic == KWFEX_KDF2_C2_FT_CALL_MAGIC && env.version == KWFEX_KDF2_C2_FT_CALL_VERSION);
+  assert(env.op == 1u && env.args_bytes == 40u && env.args_va == (uint64_t)(uintptr_t)&args);
+  assert(args.magic == KWFEX_KDF2_CPUID_COARSE_LEAF && args.op == 15u && args.env_va == (uint64_t)(uintptr_t)&cenv);
+  assert(args.aux_va == 0x222000ULL && args.aux_len == 256u && status_out == 0ULL);
+  assert(cenv.op == 15u && cenv.req_va == 0x111000ULL && cenv.aux_va == 0x222000ULL && cenv.aux_len == 256u);
+  assert(kwfex_kdf2_c2_decode_result(0ULL, 1ULL, 0) == 0);
+  assert(kwfex_kdf2_c2_decode_result(0ULL, 1ULL, -6) == -6);
+  assert(kwfex_kdf2_c2_decode_result(0ULL, 0ULL, 0) == -8);
+  printf("KDF2_W32_C2_ENVELOPE_WIRE_OK env=32 args=40 cenv=32 magic=0x4b575843 op=15 rdx_ok=1 rdx_fail=-8\n");
   return 0;
 }

@@ -4,6 +4,7 @@
  * consumer shim implementation (direct + TLS batching, zero Wine LGPL code).
  */
 #include "kdf2_win32u_consumer.h"
+#include "kdf2_c2_envelope.h"
 #include "dibdrv_kdf2_contract.h"
 
 #include <stdlib.h>
@@ -55,8 +56,23 @@ static void ensure_env_init(void) {
   g_kdf2_w32_enabled = (env && env[0] == '1' && env[1] == '\0') ? 1 : 0;
 }
 
+static int32_t default_c2_envelope_submit(
+    uint32_t kwxc_op, const void *batch_hdr, const void *cmds, uint32_t cmd_count, void *user_ctx) {
+  (void)user_ctx;
+#if defined(KWFEX_COARSE_USE_C2_ENVELOPE) && defined(__x86_64__)
+  return kwfex_kdf2_c2_cpuid_submit(
+      kwxc_op,
+      (uint64_t)(uintptr_t)batch_hdr,
+      (uint64_t)(uintptr_t)cmds,
+      cmd_count * (uint32_t)sizeof(kwfex_kdf2_cmd_v1));
+#else
+  (void)kwxc_op; (void)batch_hdr; (void)cmds; (void)cmd_count;
+  return 1;
+#endif
+}
+
 void kwfex_kdf2_w32_init(kwfex_kdf2_submit_fn submit_fn, void *user_ctx) {
-  g_submit_fn = submit_fn;
+  g_submit_fn = submit_fn ? submit_fn : default_c2_envelope_submit;
   g_submit_ctx = user_ctx;
   g_tls_count = 0u;
   g_tls_pid = current_pid();

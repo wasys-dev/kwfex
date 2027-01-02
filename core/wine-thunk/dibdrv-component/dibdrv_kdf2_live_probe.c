@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "dibdrv_kdf2_contract.h"
+#include "wine_integration/kdf2_c2_envelope.h"
 
 #define PROBE_W       64
 #define PROBE_H       64
@@ -160,6 +161,23 @@ int main(int argc, char **argv) {
       fprintf(stderr, "KDF2_LIVE_PROBE_WRITE_FAIL %s\n", req_path);
       return 3;
     }
+  } else {
+#if defined(KWFEX_COARSE_USE_C2_ENVELOPE) && defined(__x86_64__)
+    for (int i = 1; i < argc; ++i) {
+      if (strcmp(argv[i], "--submit") == 0) {
+        int32_t rc = kwfex_kdf2_c2_cpuid_submit(
+            KWFEX_KDF2_C2_OP_DISPATCH,
+            (uint64_t)(uintptr_t)&hdr,
+            (uint64_t)(uintptr_t)cmds,
+            n * (uint32_t)sizeof(cmds[0]));
+        if (rc != 0) {
+          free(dst); free(src); free(scratch);
+          fprintf(stderr, "KDF2_LIVE_PROBE_SUBMIT_FAIL rc=%d\n", (int)rc);
+          return 4;
+        }
+      }
+    }
+#endif
   }
 
   uint64_t dst_h = fnv1a_64((const uint8_t *)dst, PROBE_BYTES);

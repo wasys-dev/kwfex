@@ -186,12 +186,13 @@ echo "NATIVE_ORACLE_BUILT=1"
 
 # 8. Build & smoke-check live ABI 10 Linux KDF2 probe + win32u consumer (-Wall -Wextra -Werror)
 echo "=== LIVE ABI 10 KDF2 PROBE ==="
-gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" \
+gcc -std=c11 -O2 -Wall -Wextra -Werror -DKWFEX_COARSE_USE_C2_ENVELOPE -I"${SCRIPT_DIR}" \
   "${SCRIPT_DIR}/dibdrv_kdf2_live_probe.c" -o "$OUT/native/dibdrv_kdf2_live_probe"
 "$OUT/native/dibdrv_kdf2_live_probe" --dump-req "$OUT/native/live_probe.req"
 
 echo "=== KDF2 WIN32U CONSUMER SELFTEST ==="
-gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" -I"${SCRIPT_DIR}/wine_integration" \
+gcc -std=c11 -O2 -Wall -Wextra -Werror -DKWFEX_COARSE_USE_C2_ENVELOPE \
+  -I"${SCRIPT_DIR}" -I"${SCRIPT_DIR}/wine_integration" \
   "${SCRIPT_DIR}/wine_integration/kdf2_win32u_consumer.c" \
   "${SCRIPT_DIR}/wine_integration/kdf2_win32u_wine_glue.c" \
   "${SCRIPT_DIR}/wine_integration/kdf2_win32u_consumer_selftest.c" \
