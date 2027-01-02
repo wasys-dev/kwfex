@@ -2676,7 +2676,7 @@ if (kbtMem1WasmPath) {
      * prime non-integer ratios & clipped rects under inline DTLB (0r/0w/0pfR/0pfW). */
     const wineExactCoord = (rel, srcExt, dstExt) => {
       if (srcExt <= 1 || dstExt <= 1) return 0;
-      const num = (2 * rel + 1) * srcExt - 1;
+      const num = (2 * rel + 1) * srcExt;
       const s = Math.floor(num / (2 * dstExt));
       return s < srcExt ? s : (srcExt - 1);
     };
@@ -2745,9 +2745,10 @@ if (kbtMem1WasmPath) {
     }
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
 
-    /* Stage E1: Unaligned cross-4K-page rects (dst_va = page+137, src_va = page+3900) on scattered PFNs! */
-    const E1_DST_BASE = 0x80_4500_0000n;
-    const E1_SRC_BASE = 0x80_4600_0000n;
+    /* Stage E1: Unaligned cross-4K-page rects (dst_va = page+137, src_va = page+3900) on scattered PFNs!
+     * Keep VAs inside [0x80_4000_0000, 0x80_4400_0000) so zero 64 MiB DTLB slot aliasing with SCAT_REQ/CMDS! */
+    const E1_DST_BASE = 0x80_4320_0000n;
+    const E1_SRC_BASE = 0x80_4330_0000n;
     const E1_DST_VA = E1_DST_BASE + 137n;
     const E1_SRC_VA = E1_SRC_BASE + 3900n;
     const E1_W = 64, E1_H = 32, E1_STRIDE = E1_W * 4;
@@ -2796,7 +2797,7 @@ if (kbtMem1WasmPath) {
       "KBT1_MEM1 Stage E1 unaligned cross-4K (+137/+3900) zero-JS exact");
 
     /* Stage E2: Mid-span CODE_FLAG during contiguous multi-page coalescing (p0,p1 ok; p2 CODE_FLAG; p3 ok) */
-    const E2_VA = 0x80_4700_0000n;
+    const E2_VA = 0x80_4340_0000n;
     scatHost.mapRange(E2_VA, 16384);
     const e2Init = new Uint8Array(16384); e2Init.fill(0x5a);
     scatHost.writeBytes(E2_VA, e2Init);

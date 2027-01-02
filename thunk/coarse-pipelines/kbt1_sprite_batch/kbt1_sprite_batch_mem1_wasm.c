@@ -1048,11 +1048,11 @@ static int32_t read_src_px_fmt_m1(
 }
 
 /* Pure-MIT closed-form midpoint Bresenham nearest-neighbor coordinate mapping
- * (independently derived for top-down positive extents, matching Wine 11.0
- * COLORONCOLOR stretch/shrink stepping without copying LGPL code). */
+ * matching Wine 11.0 db11d0fe calc_1d_stretch_params (err_start = 3*dx - 2*dy,
+ * err_add_1 = 2*(dx - dy), err_add_2 = 2*dx; zero LGPL code copied). */
 static inline uint32_t wine_exact_stretch_coord(uint32_t rel, uint32_t src_ext, uint32_t dst_ext) {
   if (src_ext <= 1u || dst_ext <= 1u) return 0u;
-  const uint64_t num = (2ull * (uint64_t)rel + 1ull) * (uint64_t)src_ext - 1ull;
+  const uint64_t num = (2ull * (uint64_t)rel + 1ull) * (uint64_t)src_ext;
   const uint64_t den = 2ull * (uint64_t)dst_ext;
   const uint32_t s = (uint32_t)(num / den);
   return s < src_ext ? s : (src_ext - 1u);
