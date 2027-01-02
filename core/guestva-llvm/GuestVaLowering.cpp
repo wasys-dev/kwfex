@@ -218,25 +218,48 @@ bool computeUnsignedUpperBound(Value *V, Instruction *At,
                                const DataLayout &DL, APInt &Maximum,
                                unsigned Depth = 0);
 
-static Value *stripZExts(Value *V) {
-  while (auto *Z = dyn_cast_or_null<ZExtInst>(V)) V = Z->getOperand(0);
+// Peels zext unconditionally, and peels trunc only when the truncated source is
+// proven to fit inside the destination bit-width (so kvfex-narrow-u16-chain's
+// `zext(trunc(x))` round-trips remain transparent to complementary-blend proofs).
+static Value *stripPreservingCasts(Value *V, Instruction *At,
+                                   const DataLayout &DL, unsigned Depth) {
+  for (unsigned Steps = 0; Steps < 6 && V && Depth < 18; ++Steps) {
+    if (auto *Z = dyn_cast<ZExtInst>(V)) {
+      V = Z->getOperand(0);
+      continue;
+    }
+    if (auto *T = dyn_cast<TruncInst>(V)) {
+      Value *Src = T->getOperand(0);
+      unsigned DstW = T->getType()->getIntegerBitWidth();
+      unsigned SrcW = Src->getType()->getIntegerBitWidth();
+      APInt SrcMax(SrcW, 0);
+      if (computeUnsignedUpperBound(Src, At, DL, SrcMax, Depth + 2) &&
+          SrcMax.getActiveBits() <= DstW) {
+        V = Src;
+        continue;
+      }
+    }
+    break;
+  }
   return V;
 }
 
 static bool isComplementaryPair(Value *W1, Value *W2, Instruction *At,
-                                const DataLayout &DL, uint64_t &KOut) {
-  W1 = stripZExts(W1);
-  W2 = stripZExts(W2);
+                                const DataLayout &DL, uint64_t &KOut,
+                                unsigned Depth = 2) {
+  if (Depth > 18) return false;
+  W1 = stripPreservingCasts(W1, At, DL, Depth);
+  W2 = stripPreservingCasts(W2, At, DL, Depth);
   auto matchOne = [&](Value *A, Value *B) -> bool {
     auto *BO = dyn_cast_or_null<BinaryOperator>(B);
     if (!BO) return false;
     if (BO->getOpcode() == Instruction::Sub) {
       auto *C = dyn_cast<ConstantInt>(BO->getOperand(0));
       if (!C || C->getValue().getActiveBits() > 16) return false;
-      Value *Sub = stripZExts(BO->getOperand(1));
+      Value *Sub = stripPreservingCasts(BO->getOperand(1), At, DL, Depth + 1);
       if (Sub != A) return false;
       APInt AMax(A->getType()->getIntegerBitWidth(), 0);
-      if (!computeUnsignedUpperBound(A, At, DL, AMax, 2)) return false;
+      if (!computeUnsignedUpperBound(A, At, DL, AMax, Depth + 2)) return false;
       unsigned MaxW = std::max(AMax.getBitWidth(), C->getValue().getBitWidth());
       if (AMax.zext(MaxW).ugt(C->getValue().zext(MaxW))) return false;
       KOut = C->getZExtValue();
@@ -246,15 +269,15 @@ static bool isComplementaryPair(Value *W1, Value *W2, Instruction *At,
       ConstantInt *C = nullptr;
       Value *X = nullptr;
       if (auto *C1 = dyn_cast<ConstantInt>(BO->getOperand(1))) {
-        X = stripZExts(BO->getOperand(0)); C = C1;
+        X = stripPreservingCasts(BO->getOperand(0), At, DL, Depth + 1); C = C1;
       } else if (auto *C0 = dyn_cast<ConstantInt>(BO->getOperand(0))) {
-        X = stripZExts(BO->getOperand(1)); C = C0;
+        X = stripPreservingCasts(BO->getOperand(1), At, DL, Depth + 1); C = C0;
       }
       if (!C || X != A) return false;
       uint64_t K = C->getZExtValue();
       if (K != 255 && K != 65535) return false;
       APInt AMax(A->getType()->getIntegerBitWidth(), 0);
-      if (!computeUnsignedUpperBound(A, At, DL, AMax, 2)) return false;
+      if (!computeUnsignedUpperBound(A, At, DL, AMax, Depth + 2)) return false;
       unsigned MaxW = std::max(AMax.getBitWidth(), 32u);
       if (AMax.zext(MaxW).ugt(APInt(MaxW, K))) return false;
       KOut = K;
@@ -271,29 +294,32 @@ static bool isComplementaryPair(Value *W1, Value *W2, Instruction *At,
 static bool tryComplementaryBlendBound(BinaryOperator *Add, Instruction *At,
                                        const DataLayout &DL, APInt &OutBound,
                                        unsigned Depth) {
-  if (!Add || Add->getOpcode() != Instruction::Add || Depth > 20) return false;
+  if (!Add || Add->getOpcode() != Instruction::Add || Depth > 16) return false;
   const unsigned Width = Add->getType()->getIntegerBitWidth();
   auto checkTwoMuls = [&](Value *M1V, Value *M2V, const APInt &Extra) -> bool {
-    auto *M1 = dyn_cast_or_null<BinaryOperator>(stripZExts(M1V));
-    auto *M2 = dyn_cast_or_null<BinaryOperator>(stripZExts(M2V));
+    auto *M1 = dyn_cast_or_null<BinaryOperator>(
+        stripPreservingCasts(M1V, At, DL, Depth + 1));
+    auto *M2 = dyn_cast_or_null<BinaryOperator>(
+        stripPreservingCasts(M2V, At, DL, Depth + 1));
     if (!M1 || M1->getOpcode() != Instruction::Mul ||
         !M2 || M2->getOpcode() != Instruction::Mul)
       return false;
     for (unsigned I = 0; I < 2; ++I) {
       for (unsigned J = 0; J < 2; ++J) {
         uint64_t K = 0;
-        if (!isComplementaryPair(M1->getOperand(I), M2->getOperand(J), At, DL, K))
+        if (!isComplementaryPair(M1->getOperand(I), M2->getOperand(J), At, DL,
+                                 K, Depth + 2))
           continue;
         Value *A = M1->getOperand(1 - I);
         Value *B = M2->getOperand(1 - J);
         APInt AMax(A->getType()->getIntegerBitWidth(), 0);
         APInt BMax(B->getType()->getIntegerBitWidth(), 0);
-        if (!computeUnsignedUpperBound(A, At, DL, AMax, Depth + 1) ||
-            !computeUnsignedUpperBound(B, At, DL, BMax, Depth + 1))
+        if (!computeUnsignedUpperBound(A, At, DL, AMax, Depth + 2) ||
+            !computeUnsignedUpperBound(B, At, DL, BMax, Depth + 2))
           continue;
+        if (AMax.getActiveBits() > Width || BMax.getActiveBits() > Width) continue;
         APInt AB = AMax.zextOrTrunc(Width);
         APInt BB = BMax.zextOrTrunc(Width);
-        if (AMax.getActiveBits() > Width || BMax.getActiveBits() > Width) continue;
         APInt MaxData = AB.ugt(BB) ? AB : BB;
         bool Ovf1 = false, Ovf2 = false;
         APInt Prod = MaxData.umul_ov(APInt(Width, K), Ovf1);
@@ -308,14 +334,14 @@ static bool tryComplementaryBlendBound(BinaryOperator *Add, Instruction *At,
   };
   Value *L = Add->getOperand(0), *R = Add->getOperand(1);
   if (checkTwoMuls(L, R, APInt(Width, 0))) return true;
-  if (auto *LA = dyn_cast<BinaryOperator>(stripZExts(L));
+  if (auto *LA = dyn_cast<BinaryOperator>(stripPreservingCasts(L, At, DL, Depth + 1));
       LA && LA->getOpcode() == Instruction::Add) {
     if (auto *C = dyn_cast<ConstantInt>(LA->getOperand(1)))
       if (checkTwoMuls(LA->getOperand(0), R, C->getValue().zextOrTrunc(Width))) return true;
     if (auto *C = dyn_cast<ConstantInt>(LA->getOperand(0)))
       if (checkTwoMuls(LA->getOperand(1), R, C->getValue().zextOrTrunc(Width))) return true;
   }
-  if (auto *RA = dyn_cast<BinaryOperator>(stripZExts(R));
+  if (auto *RA = dyn_cast<BinaryOperator>(stripPreservingCasts(R, At, DL, Depth + 1));
       RA && RA->getOpcode() == Instruction::Add) {
     if (auto *C = dyn_cast<ConstantInt>(RA->getOperand(1)))
       if (checkTwoMuls(L, RA->getOperand(0), C->getValue().zextOrTrunc(Width))) return true;
@@ -323,13 +349,13 @@ static bool tryComplementaryBlendBound(BinaryOperator *Add, Instruction *At,
       if (checkTwoMuls(L, RA->getOperand(1), C->getValue().zextOrTrunc(Width))) return true;
   }
   if (auto *C = dyn_cast<ConstantInt>(R)) {
-    if (auto *LA = dyn_cast<BinaryOperator>(stripZExts(L));
+    if (auto *LA = dyn_cast<BinaryOperator>(stripPreservingCasts(L, At, DL, Depth + 1));
         LA && LA->getOpcode() == Instruction::Add)
       if (checkTwoMuls(LA->getOperand(0), LA->getOperand(1), C->getValue().zextOrTrunc(Width)))
         return true;
   }
   if (auto *C = dyn_cast<ConstantInt>(L)) {
-    if (auto *RA = dyn_cast<BinaryOperator>(stripZExts(R));
+    if (auto *RA = dyn_cast<BinaryOperator>(stripPreservingCasts(R, At, DL, Depth + 1));
         RA && RA->getOpcode() == Instruction::Add)
       if (checkTwoMuls(RA->getOperand(0), RA->getOperand(1), C->getValue().zextOrTrunc(Width)))
         return true;
@@ -6481,9 +6507,6 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
     MDNode *SS = MDB.createAnonymousAliasScope(Dom, "src");
     MDNode *DList = MDNode::get(C, {DS});
     MDNode *SList = MDNode::get(C, {SS});
-    const bool VecDualStride = !Shape.Backwards && DualStride &&
-                               VectorizableBacking && Shape.SrcPhi != nullptr;
-    MDNode *FSParallelGroup = VecDualStride ? MDNode::getDistinct(C, {}) : nullptr;
 
     IRBuilder<> FB(FastBody);
     Value *ElemIdx = Shape.Backwards
@@ -6527,8 +6550,6 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
         if (auto *Ld = dyn_cast<LoadInst>(&I)) {
           auto *BL = FB.CreateLoad(Ld->getType(), Ptr, Ld->getName() + ".backing");
           BL->setAlignment(Ld->getAlign());
-          if (FSParallelGroup)
-            BL->setMetadata(LLVMContext::MD_access_group, FSParallelGroup);
           if (Shape.SrcPhi) {
             BL->setMetadata(LLVMContext::MD_alias_scope, A.IsDst ? DList : SList);
             BL->setMetadata(LLVMContext::MD_noalias, A.IsDst ? SList : DList);
@@ -6537,8 +6558,6 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
         } else if (auto *St = dyn_cast<StoreInst>(&I)) {
           auto *BS = FB.CreateStore(St->getValueOperand(), Ptr);
           BS->setAlignment(St->getAlign());
-          if (FSParallelGroup)
-            BS->setMetadata(LLVMContext::MD_access_group, FSParallelGroup);
           if (Shape.SrcPhi) {
             BS->setMetadata(LLVMContext::MD_alias_scope, DList);
             BS->setMetadata(LLVMContext::MD_noalias, SList);
@@ -6557,10 +6576,8 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
         Cl->setOperand(Op, loopMappedValue(Cl->getOperand(Op), ValMap));
     FIdx->addIncoming(FB.CreateAdd(FIdx, ConstantInt::get(I32, 1)), FastBody);
     BranchInst *FastBack = FB.CreateBr(FastHdr);
-    // Enable vectorization (VF=4 + parallel_accesses) on forward dual-stride loops (e.g. 24->32bpp).
-    setLoopVectorization(FastBack, VecDualStride,
-                         VectorizableBacking && !VecDualStride,
-                         VecDualStride ? 4 : 0, FSParallelGroup);
+    // Keep stride-3/12 loops scalar (Wasm SIMD128 has no stride-3 gather; VF=4 regressed c24 1.74x).
+    setLoopVectorization(FastBack, false, VectorizableBacking);
   }
 
   IRBuilder<> FD(FastDone);
