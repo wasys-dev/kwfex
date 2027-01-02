@@ -2392,6 +2392,218 @@ if (wineAa16ExhPath && wineAa16OraclePath) {
   }
 }
 
+/* --- 19. Stage Q: op=6 pat_blt (PATCOPY/PATINVERT/DSTINVERT) + op=7 stretch_wine_exact + ops 1..7 batch --- */
+const stageQ = {};
+let stageQChecks = 0;
+{
+  const ROP3_PATCOPY   = 0x00F00021;
+  const ROP3_PATINVERT = 0x005A0049;
+  const ROP3_DSTINVERT = 0x00550009;
+  const KPF1_GLYPH_WINE_AA16 = 0x2;
+  const KPF1_GLYPH_ZERO_DST_ALPHA = 0x4;
+
+  const patBytes = makePattern(8 * 8 * 4, 0xaa11);
+  const patDv = new DataView(patBytes.buffer, patBytes.byteOffset, patBytes.byteLength);
+  const patRef = (init, w, h, st, dx, dy, ox, oy, rop3) => {
+    const out = new Uint8Array(init);
+    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const off = y * st + x * 4;
+        const d = dv.getUint32(off, true);
+        if (rop3 === ROP3_DSTINVERT) {
+          dv.setUint32(off, (~d) >>> 0, true);
+        } else {
+          const px = (dx + x - ox) & 7;
+          const py = (dy + y - oy) & 7;
+          const p = patDv.getUint32((py * 8 + px) * 4, true);
+          dv.setUint32(off, (rop3 === ROP3_PATCOPY ? p : (d ^ p)) >>> 0, true);
+        }
+      }
+    }
+    return out;
+  };
+  const stretchRef = (src, sw, sh, sst, dw, dh, dstSt) => {
+    const out = new Uint8Array(dh * dstSt);
+    const sdv = new DataView(src.buffer, src.byteOffset, src.byteLength);
+    const ddv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    for (let dy = 0; dy < dh; dy++) {
+      const sy = Math.floor((dy * sh) / dh);
+      for (let dx = 0; dx < dw; dx++) {
+        const sx = Math.floor((dx * sw) / dw);
+        ddv.setUint32(dy * dstSt + dx * 4, sdv.getUint32(sy * sst + sx * 4, true), true);
+      }
+    }
+    return out;
+  };
+
+  const variants = [
+    ["il1", dtlbInfo],
+    ...(dtlbIl2Info ? [["il2", dtlbIl2Info]] : []),
+  ];
+  for (const [label, dMod] of variants) {
+    // Q1: pat_blt PATCOPY/PATINVERT/DSTINVERT with non-zero brush origin on scattered-4K PFNs
+    const hQ1 = createDtlbMem1Host();
+    const DST_VA = 0x00007ffff0000000n, PAT_VA = 0x0000555505200000n;
+    const W = 53, H = 37, ST = W * 4, BYTES = H * ST;
+    hQ1.mapFragmented(DST_VA + 0x0ff0n, BYTES + 4096); // force cross-4K page split!
+    hQ1.mapFragmented(PAT_VA, 4096);
+    hQ1.writeBytes(PAT_VA, patBytes);
+    const iQ1 = instantiateWith(dMod, hQ1);
+    iQ1.exports.kwfex_mem1_bind_dtlb(hQ1.tlbRBase, hQ1.tlbWBase, BigInt(hQ1.memory.buffer.byteLength));
+    const init1 = makePattern(BYTES, 0xbb22);
+    for (const [rName, rop3] of [["patcopy", ROP3_PATCOPY], ["patinvert", ROP3_PATINVERT], ["dstinvert", ROP3_DSTINVERT]]) {
+      const va = DST_VA + 0x0ff0n;
+      hQ1.writeBytes(va, init1);
+      hQ1.resetStats();
+      const rc = iQ1.exports.kwfex_mem1_pat_blt_v1(va, ST, 5, 7, W, H, rop3 === ROP3_DSTINVERT ? 0n : PAT_VA, 32, 3, 5, rop3);
+      assert.equal(rc, 0, `Q1 ${label} ${rName} rc=${rc}`);
+      assert.equal(hQ1.stats.readSlices + hQ1.stats.writeSlices + hQ1.stats.preflightReads + hQ1.stats.preflightWrites, 0, `Q1 ${label} ${rName} 0 JS calls`);
+      const exp = patRef(init1, W, H, ST, 5, 7, 3, 5, rop3);
+      assert.equal(sha256(hQ1.readBytes(va, BYTES)), sha256(exp), `Q1 ${label} ${rName} SHA-256 mismatch`);
+    }
+    stageQ[`q1_patblt_${label}`] = { rops: 3, crossPage: true, totalJsCalls: 0, exact: true };
+    stageQChecks++; pass();
+
+    // Q2: stretch_wine_exact upscale, downscale, identity on scattered-4K + overlap -7
+    const hQ2 = createDtlbMem1Host();
+    const SD = 0x00007ffff0000000n, SS = 0x0000555505600000n;
+    hQ2.mapFragmented(SD, 111 * 71 * 4 + 8192);
+    hQ2.mapFragmented(SS, 111 * 71 * 4 + 8192);
+    const iQ2 = instantiateWith(dMod, hQ2);
+    iQ2.exports.kwfex_mem1_bind_dtlb(hQ2.tlbRBase, hQ2.tlbWBase, BigInt(hQ2.memory.buffer.byteLength));
+    for (const [sName, sw, sh, dw, dh] of [
+      ["upscale", 37, 23, 111, 71],
+      ["downscale", 111, 71, 37, 23],
+      ["identity", 48, 24, 48, 24],
+    ]) {
+      const srcBuf = makePattern(sh * sw * 4, 0xcc33 + sw);
+      hQ2.writeBytes(SS + 0x0ff0n, srcBuf);
+      hQ2.writeBytes(SD + 0x0ff4n, new Uint8Array(dh * dw * 4));
+      hQ2.resetStats();
+      const rc = iQ2.exports.kwfex_mem1_stretch_wine_exact_v1(SD + 0x0ff4n, dw * 4, dw, dh, SS + 0x0ff0n, sw * 4, sw, sh);
+      assert.equal(rc, 0, `Q2 ${label} ${sName} rc=${rc}`);
+      assert.equal(hQ2.stats.readSlices + hQ2.stats.writeSlices + hQ2.stats.preflightReads + hQ2.stats.preflightWrites, 0, `Q2 ${label} ${sName} 0 JS calls`);
+      const exp = stretchRef(srcBuf, sw, sh, sw * 4, dw, dh, dw * 4);
+      assert.equal(sha256(hQ2.readBytes(SD + 0x0ff4n, dh * dw * 4)), sha256(exp), `Q2 ${label} ${sName} SHA-256 mismatch`);
+    }
+    const ovlSnap = makePattern(48 * 24 * 4, 0xdd44);
+    hQ2.writeBytes(SD, ovlSnap);
+    assert.equal(iQ2.exports.kwfex_mem1_stretch_wine_exact_v1(SD + 64n, 48 * 4, 48, 24, SD, 48 * 4, 48, 24), -7, `Q2 ${label} overlap -7`);
+    assert.equal(sha256(hQ2.readBytes(SD, 48 * 24 * 4)), sha256(ovlSnap), `Q2 ${label} overlap mutated!`);
+    stageQ[`q2_stretch_${label}`] = { modes: 3, overlapRc: -7, totalJsCalls: 0, exact: true };
+    stageQChecks++; pass();
+  }
+
+  // Q3: Full ops 1..7 atomic rollback + 140-item (20x7) mixed batch bench (IL2, 0/0/0/0 JS calls, minTrialMs >= 2.0 ms)
+  if (dtlbIl2Info && wineAa16OraclePath) {
+    const oracleBuf = readFileSync(wineAa16OraclePath);
+    const OW = 48, OH = 24, O_PX = OW * OH;
+    const hdrAndMask = new Uint8Array(oracleBuf.subarray(0, 128 + O_PX));
+    const hQ = createDtlbMem1Host();
+    const FB_W = 512, FB_H = 128, FB_ST = FB_W * 4, FB_BYTES = FB_H * FB_ST;
+    const DST_VA = 0x00007ffff0000000n, SRC_VA = 0x0000555504200000n;
+    const AA_VA = 0x0000555504600000n, LCD_VA = 0x0000555504a00000n;
+    const PAT_VA = 0x0000555505200000n, STR_VA = 0x0000555505600000n;
+    const BATCH_VA = 0x00007fffd4c00000n, RECTS_VA = 0x00007fffd5400000n;
+    const FAULT_VA = 0x00007fffef800000n;
+    const N = 140;
+    hQ.mapFragmented(DST_VA, FB_BYTES);
+    hQ.mapFragmented(SRC_VA, FB_BYTES);
+    hQ.mapFragmented(AA_VA, 4096);
+    hQ.mapFragmented(LCD_VA, OW * OH * 4 + 4096);
+    hQ.mapFragmented(PAT_VA, 4096);
+    hQ.mapFragmented(STR_VA, 32 * 16 * 4 + 4096);
+    hQ.mapFragmented(BATCH_VA, N * 192 + 4096);
+    hQ.mapFragmented(RECTS_VA, N * 16 + 4096);
+    hQ.mapContig(FAULT_VA, 4096);
+
+    const initFb = makePattern(FB_BYTES, 0xee55);
+    hQ.writeBytes(DST_VA, initFb);
+    hQ.writeBytes(SRC_VA, makePattern(FB_BYTES, 0xee56));
+    hQ.writeBytes(AA_VA, hdrAndMask);
+    hQ.writeBytes(LCD_VA, makePattern(OW * OH * 4, 0xee57));
+    hQ.writeBytes(PAT_VA, patBytes);
+    hQ.writeBytes(STR_VA, makePattern(32 * 16 * 4, 0xee58));
+
+    const batchBuf = new Uint8Array(N * 192);
+    const rectsBuf = new Uint8Array(N * 16);
+    for (let k = 0; k < N; k++) {
+      const gx = (k * 13) % (FB_W - OW);
+      const gy = (k * 7) % (FB_H - OH);
+      const rva = RECTS_VA + BigInt(k * 16);
+      rectsBuf.set(encodeRects([[gx, gy, gx + OW, gy + OH]]), k * 16);
+      const kind = k % 7;
+      let q;
+      if (kind === 0) q = encodeKpf1({ op: 1, numRects: 1, dstVa: DST_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, xorM: (0xff102030 + k) >>> 0 });
+      else if (kind === 1) q = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: FB_W, srcH: FB_H, srcStride: FB_ST, ox: 0, oy: 0, rop2: 13 });
+      else if (kind === 2) q = encodeKpf1({ op: 3, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: FB_W, srcH: FB_H, srcStride: FB_ST, ox: 0, oy: 0, ca: 180 });
+      else if (kind === 3) q = encodeKpf1({ op: 4, numRects: 1, dstVa: DST_VA, srcVa: AA_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: OW, srcH: OH, srcStride: OW, srcBpp: 8, ox: -gx, oy: -gy, xorM: 0xd8ffeeaa, flags: KPF1_GLYPH_WINE_AA16 });
+      else if (kind === 4) q = encodeKpf1({ op: 5, numRects: 1, dstVa: DST_VA, srcVa: LCD_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: OW, srcH: OH, srcStride: OW * 4, srcBpp: 32, ox: -gx, oy: -gy, xorM: 0xffeeddcc, flags: KPF1_GLYPH_ZERO_DST_ALPHA });
+      else if (kind === 5) q = encodeKpf1({ op: 6, numRects: 1, dstVa: DST_VA, srcVa: PAT_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: 8, srcH: 8, srcStride: 32, ox: 3, oy: 5, rop2: (k & 1) ? ROP3_PATINVERT : ROP3_PATCOPY });
+      else q = encodeKpf1({ op: 7, numRects: 1, dstVa: DST_VA, srcVa: STR_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: 32, srcH: 16, srcStride: 32 * 4, ox: 0, oy: 0, xorM: (32 | (16 << 16)) >>> 0 });
+      batchBuf.set(q, k * 192);
+    }
+    hQ.writeBytes(RECTS_VA, rectsBuf);
+    hQ.writeBytes(BATCH_VA, batchBuf);
+    const iQ = instantiateWith(dtlbIl2Info, hQ);
+    iQ.exports.kwfex_mem1_bind_dtlb(hQ.tlbRBase, hQ.tlbWBase, BigInt(hQ.memory.buffer.byteLength));
+    hQ.resetStats();
+    assert.equal(iQ.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, N), 0, "Q3 batch140 rc");
+    assert.equal(hQ.stats.readSlices + hQ.stats.writeSlices + hQ.stats.preflightReads + hQ.stats.preflightWrites, 0, "Q3 batch140 0 JS calls");
+    const batSha = sha256(hQ.readBytes(DST_VA, FB_BYTES));
+    hQ.writeBytes(DST_VA, initFb);
+    for (let k = 0; k < N; k++) assert.equal(iQ.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA + BigInt(k * 192), 1), 0);
+    assert.equal(sha256(hQ.readBytes(DST_VA, FB_BYTES)), batSha, "Q3 batch140 parity vs 140x1");
+
+    // Atomic rollback: 7 valid ops followed by op=7 stretch onto CODE_FLAG/COW_RO/UNMAPPED -> 0 bytes mutated!
+    const snap = makePattern(FB_BYTES, 0xff66), snapF = makePattern(4096, 0xff67);
+    const rBad = RECTS_VA;
+    for (const [fName, targetVa, expRc, setup] of [
+      ["code_flag", FAULT_VA, -6, () => hQ.setMode(FAULT_VA, 4096, { codeMarked: true })],
+      ["cow_ro", FAULT_VA, -5, () => hQ.setMode(FAULT_VA, 4096, { cowRo: true })],
+      ["unmapped", FAULT_VA + 65536n, -1, () => {}],
+    ]) {
+      hQ.setMode(FAULT_VA, 4096, {});
+      hQ.writeBytes(DST_VA, snap);
+      hQ.writeBytes(FAULT_VA, snapF);
+      setup();
+      const b8 = new Uint8Array(8 * 192);
+      b8.set(batchBuf.subarray(0, 7 * 192), 0);
+      const qBad = encodeKpf1({ op: 7, numRects: 1, dstVa: targetVa, srcVa: STR_VA, rectsVa: rBad, w: OW, h: OH, stride: OW * 4, srcW: 32, srcH: 16, srcStride: 32 * 4, ox: 0, oy: 0, xorM: (32 | (16 << 16)) >>> 0 });
+      b8.set(qBad, 7 * 192);
+      hQ.writeBytes(BATCH_VA + 0n, b8);
+      hQ.resetStats();
+      const brc = iQ.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, 8);
+      assert.equal(brc, expRc, `Q3 ${fName} expected ${expRc}, got ${brc}`);
+      if (sha256(hQ.readBytes(DST_VA, FB_BYTES)) !== sha256(snap) || sha256(hQ.readBytes(FAULT_VA, 4096)) !== sha256(snapF)) {
+        if (fName === "code_flag") codeFlagDirectWriteViolations++;
+        throw new Error(`Q3 ${fName} mutated prior items!`);
+      }
+      if (fName === "code_flag") assert.equal(hQ.stats.writeSlices + hQ.stats.preflightWrites, 0);
+    }
+    hQ.writeBytes(BATCH_VA, batchBuf); // restore clean 140-item batch for bench
+    const iters = 15;
+    hQ.resetStats();
+    const sepStats = measure5Trials(() => {
+      for (let k = 0; k < N; k++) iQ.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA + BigInt(k * 192), 1);
+    }, 2, 5, iters);
+    const batStats = measure5Trials(() => {
+      iQ.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, N);
+    }, 2, 5, iters);
+    assert.equal(hQ.stats.readSlices + hQ.stats.writeSlices + hQ.stats.preflightReads + hQ.stats.preflightWrites, 0);
+    const speedup = Number((sepStats.medianMs / batStats.medianMs).toFixed(3));
+    const verdict = batStats.maxMs < sepStats.minMs ? "BATCH_FASTER" : sepStats.maxMs < batStats.minMs ? "SEPARATE_FASTER" : "INCONCLUSIVE";
+    stageQ.q3_ops1to7_140_il2 = {
+      items: N, iters, totalJsCalls: 0, faults: 3, mutatedBytes: 0,
+      separateMs: sepStats.medianMs, separateMin: sepStats.minMs, separateMax: sepStats.maxMs,
+      batchMs: batStats.medianMs, batchMin: batStats.minMs, batchMax: batStats.maxMs,
+      speedup, verdict,
+    };
+    stageQChecks++; pass();
+  }
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -2410,6 +2622,7 @@ const report = {
   stageNChecks,
   stageOChecks,
   stagePChecks,
+  stageQChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -2428,6 +2641,7 @@ const report = {
   stageN,
   stageO,
   stageP,
+  stageQ,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -2435,7 +2649,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +

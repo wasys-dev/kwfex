@@ -988,13 +988,19 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
 #define KPF1_GLYPH_WINE_AA16          0x2u /* op=4: Wine 11.0 0..16 intensity map; mask_va = 128B ranges[17] hdr + mask */
 #define KPF1_GLYPH_ZERO_DST_ALPHA     0x4u
 #define KPF1_WINE_AA16_HDR_BYTES      128u
+#define KPF1_ROP3_PATCOPY             0x00F00021u
+#define KPF1_ROP3_PATINVERT           0x005A0049u
+#define KPF1_ROP3_DSTINVERT           0x00550009u
 
 typedef struct {
   uint32_t op;
   uint32_t kpf1_flags;
   uint32_t rw, rh;
+  uint32_t src_rw, src_rh;
   int32_t  dst_stride, src_stride;
+  int32_t  ox, oy;
   uint32_t xor_m;
+  uint32_t rop3;
   uint64_t dst_va, src_va, hdr_va;
   uint64_t dlen, slen;
   uint64_t fast_dst_off, fast_src_off;
@@ -1061,7 +1067,7 @@ static inline int32_t parse_and_validate_kpf1(const uint8_t req[KWFEX_MEM1_KPF1_
   uint64_t rva   = rd_u64_p(req, 32);
   uint32_t flag_mask = (op == 4u || op == 5u) ? ~7u : ~3u;
   if (magic != 0x4b504631u || ver != 1u || fmt != 0u || nrect != 1u || rva == 0u ||
-      (op < 1u || op > 5u) || (flags & flag_mask) != 0u) {
+      (op < 1u || op > 7u) || (flags & flag_mask) != 0u) {
     return 1;
   }
   int32_t dw = rd_i32_p(req, 64 + 16), dh = rd_i32_p(req, 64 + 20), dst = rd_i32_p(req, 64 + 24);
@@ -1098,9 +1104,14 @@ static inline int32_t parse_and_validate_kpf1(const uint8_t req[KWFEX_MEM1_KPF1_
   out->kpf1_flags = flags;
   out->rw = (uint32_t)rw;
   out->rh = (uint32_t)rh;
+  out->src_rw = (uint32_t)rw;
+  out->src_rh = (uint32_t)rh;
   out->dst_stride = dst;
   out->src_stride = 0;
+  out->ox = rl;
+  out->oy = rt;
   out->xor_m = rd_u32_p(req, 44);
+  out->rop3 = rd_u32_p(req, 28);
   out->dst_va = dva;
   out->src_va = 0u;
   out->hdr_va = 0u;
@@ -1113,6 +1124,69 @@ static inline int32_t parse_and_validate_kpf1(const uint8_t req[KWFEX_MEM1_KPF1_
 
   if (op == 1u) {
     if (rd_u32_p(req, 40) != 0u) return 1;
+    return 0;
+  }
+  if (op == 6u) {
+    uint32_t rop3 = rd_u32_p(req, 28);
+    if (rop3 != KPF1_ROP3_PATCOPY && rop3 != KPF1_ROP3_PATINVERT && rop3 != KPF1_ROP3_DSTINVERT) {
+      return 1;
+    }
+    out->rop3 = rop3;
+    out->ox = rl - rd_i32_p(req, 20);
+    out->oy = rt - rd_i32_p(req, 24);
+    if (rop3 == KPF1_ROP3_DSTINVERT) return 0;
+    uint32_t sbpp = rd_u32_p(req, 128 + 28);
+    int32_t sw = rd_i32_p(req, 128 + 16), sh = rd_i32_p(req, 128 + 20), sst = rd_i32_p(req, 128 + 24);
+    uint64_t sbits = rd_u64_p(req, 128 + 0);
+    if (sbpp != 32u || sw != 8 || sh != 8 || sst < 32 || sbits == 0u ||
+        (rd_u32_p(req, 128 + 56) >> 16) != 0u || rd_u32_p(req, 128 + 60) != 0u) {
+      return 1;
+    }
+    uint64_t slen = (uint64_t)7u * (uint64_t)(uint32_t)sst + 32u;
+    if (sbits > UINT64_MAX - (slen - 1u)) return -1;
+    out->src_va = sbits;
+    out->src_stride = sst;
+    out->src_rw = 8u;
+    out->src_rh = 8u;
+    out->slen = slen;
+    return 0;
+  }
+  if (op == 7u) {
+    uint32_t sbpp = rd_u32_p(req, 128 + 28);
+    int32_t sw = rd_i32_p(req, 128 + 16), sh = rd_i32_p(req, 128 + 20), sst = rd_i32_p(req, 128 + 24);
+    int32_t ox = rd_i32_p(req, 20), oy = rd_i32_p(req, 24);
+    uint64_t sbits = rd_u64_p(req, 128 + 0);
+    if (sbpp != 32u || sw <= 0 || sh <= 0 || sst <= 0 || sbits == 0u ||
+        (rd_u32_p(req, 128 + 56) >> 16) != 0u || rd_u32_p(req, 128 + 60) != 0u) {
+      return 1;
+    }
+    uint32_t packed = rd_u32_p(req, 44);
+    uint32_t srw = (packed == 0u) ? (uint32_t)sw : (packed & 0xffffu);
+    uint32_t srh = (packed == 0u) ? (uint32_t)sh : (packed >> 16u);
+    if (srw == 0u || srh == 0u || ox < 0 || oy < 0 ||
+        (uint64_t)(uint32_t)ox + srw > (uint64_t)(uint32_t)sw ||
+        (uint64_t)(uint32_t)oy + srh > (uint64_t)(uint32_t)sh) {
+      return 1;
+    }
+    uint64_t s_st = (uint64_t)(uint32_t)sst;
+    uint64_t s_row = (uint64_t)srw * 4u;
+    if (s_row > s_st) return -1;
+    uint64_t sy_off = (uint64_t)(uint32_t)oy * s_st;
+    uint64_t sx_off = (uint64_t)(uint32_t)ox * 4u;
+    uint64_t s_last = (uint64_t)(srh - 1u) * s_st;
+    if (s_last > UINT64_MAX - s_row) return -1;
+    uint64_t slen = s_last + s_row;
+    if (sbits > UINT64_MAX - sy_off || sbits + sy_off > UINT64_MAX - sx_off) return -1;
+    uint64_t sva = sbits + sy_off + sx_off;
+    if (sva > UINT64_MAX - (slen - 1u)) return -1;
+    uint64_t dend = dva + (dlen - 1u);
+    uint64_t send = sva + (slen - 1u);
+    if (!(dend < sva || send < dva)) return -7;
+    out->src_va = sva;
+    out->src_stride = sst;
+    out->src_rw = srw;
+    out->src_rh = srh;
+    out->slen = slen;
     return 0;
   }
   if (op == 2u && rd_i32_p(req, 28) != 13) return 1;
@@ -1169,6 +1243,14 @@ static inline int32_t glyph_subpixel_lcd_exec(
     uint64_t lcd_mask_va, int32_t mask_stride,
     uint32_t width_px, uint32_t height,
     uint32_t fg_bgra, uint32_t zero_dst_alpha);
+static inline int32_t pat_blt_exec(
+    uint64_t dst_va, int32_t dst_stride,
+    uint32_t width_px, uint32_t height,
+    uint64_t pat_va, int32_t pat_stride,
+    int32_t pat_x0, int32_t pat_y0, uint32_t rop3);
+static inline int32_t stretch_wine_exact_exec(
+    uint64_t dst_va, int32_t dst_stride, uint32_t dst_w, uint32_t dst_h,
+    uint64_t src_va, int32_t src_stride, uint32_t src_w, uint32_t src_h);
 
 __attribute__((visibility("default")))
 int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
@@ -1222,17 +1304,18 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
 
     int32_t wrc = preflight_rect_plane_no_epoch(it->dst_va, it->dst_stride, row_bytes, it->rh, 1);
     if (wrc != 0) return wrc;
-    if (it->op == 3u || it->op == 4u || it->op == 5u) {
+    if (it->op == 3u || it->op == 4u || it->op == 5u || (it->op == 6u && it->rop3 != KPF1_ROP3_PATCOPY)) {
       int32_t drc = preflight_rect_plane_no_epoch(it->dst_va, it->dst_stride, row_bytes, it->rh, 0);
       if (drc != 0) return drc;
     }
-    if (it->op >= 2u) {
+    if (it->op >= 2u && !(it->op == 6u && it->rop3 == KPF1_ROP3_DSTINVERT)) {
       if (it->op == 4u && (it->kpf1_flags & KPF1_GLYPH_WINE_AA16) != 0u) {
         int32_t hrc = kwfex_mem1_preflight_read_span(it->hdr_va, (uint64_t)KPF1_WINE_AA16_HDR_BYTES);
         if (hrc != 0) return hrc;
       }
-      uint32_t s_row = (it->op == 4u) ? it->rw : row_bytes;
-      int32_t src_rc = preflight_rect_plane_no_epoch(it->src_va, it->src_stride, s_row, it->rh, 0);
+      uint32_t s_row = (it->op == 4u) ? it->rw : (it->op == 6u ? 32u : (it->op == 7u ? it->src_rw * 4u : row_bytes));
+      uint32_t s_h = (it->op == 6u) ? 8u : (it->op == 7u ? it->src_rh : it->rh);
+      int32_t src_rc = preflight_rect_plane_no_epoch(it->src_va, it->src_stride, s_row, s_h, 0);
       if (src_rc != 0) return src_rc;
     }
     if (it->op == 3u || it->cross_stride_overlap) {
@@ -1265,6 +1348,14 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
     } else if (it->op == 5u) {
       int32_t rc = glyph_subpixel_lcd_exec(it->dst_va, it->dst_stride, it->src_va, it->src_stride, it->rw, it->rh, it->xor_m,
                                            (it->kpf1_flags & KPF1_GLYPH_ZERO_DST_ALPHA) != 0u);
+      if (rc != 0) return rc;
+    } else if (it->op == 6u) {
+      int32_t rc = pat_blt_exec(it->dst_va, it->dst_stride, it->rw, it->rh,
+                                it->src_va, it->src_stride, it->ox, it->oy, it->rop3);
+      if (rc != 0) return rc;
+    } else if (it->op == 7u) {
+      int32_t rc = stretch_wine_exact_exec(it->dst_va, it->dst_stride, it->rw, it->rh,
+                                           it->src_va, it->src_stride, it->src_rw, it->src_rh);
       if (rc != 0) return rc;
     } else {
       g_dst_bound_start = g_dst_bound_end = 0u;
@@ -1778,4 +1869,252 @@ int32_t kwfex_mem1_glyph_subpixel_lcd_v1(
   int32_t mrc = preflight_rect_plane_no_epoch(lcd_mask_va, mask_stride, (uint32_t)row, height, 0);
   if (mrc != 0) return mrc;
   return glyph_subpixel_lcd_exec(dst_va, dst_stride, lcd_mask_va, mask_stride, width_px, height, fg_bgra, 0u);
+}
+
+/*
+ * Stage Q SIMD128 (v128) Win32 8x8 tiled pattern/hatch PatBlt directly on `mem0`:
+ *   - PATCOPY   (0x00F00021): D = P
+ *   - PATINVERT (0x005A0049): D = D ^ P
+ *   - DSTINVERT (0x00550009): D = ~D (no pattern surface needed)
+ * Exact modulo-8 brush origin `(pat_x0, pat_y0)` matching Win32 SetBrushOrgEx.
+ */
+static inline int32_t pat_blt_exec(
+    uint64_t dst_va, int32_t dst_stride,
+    uint32_t width_px, uint32_t height,
+    uint64_t pat_va, int32_t pat_stride,
+    int32_t pat_x0, int32_t pat_y0, uint32_t rop3) {
+  uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
+  uint32_t pat_dbl[8][16];
+  if (rop3 != KPF1_ROP3_DSTINVERT) {
+    uint8_t row_raw[32];
+    uint64_t p_st = (uint64_t)(uint32_t)pat_stride;
+    for (uint32_t py = 0u; py < 8u; ++py) {
+      if (read_bytes_from_mem0(pat_va + (uint64_t)py * p_st, row_raw, 32u) != 0) return -1;
+      for (uint32_t px = 0u; px < 8u; ++px) {
+        uint32_t v = rd_u32_p(row_raw, px * 4u);
+        pat_dbl[py][px] = v;
+        pat_dbl[py][px + 8u] = v;
+      }
+    }
+  }
+  v128_t all1 = wasm_i32x4_splat(-1);
+
+  for (uint32_t y = 0u; y < height; ++y) {
+    uint64_t dst_row_va = dst_va + (uint64_t)y * d_st;
+    uint32_t py = ((uint32_t)pat_y0 + y) & 7u;
+    uint32_t x = 0u;
+    while (x < width_px) {
+      uint32_t rem_px = width_px - x;
+      uint64_t d_off = 0u;
+      int32_t dg = cached_lookup_span(dst_row_va + (uint64_t)x * 4u, (int32_t)(rem_px * 4u),
+                                      (uint32_t)(uintptr_t)&d_off, g_wmru, g_wcache, 1);
+      if (dg <= 0) return dg;
+      uint32_t n_px = (uint32_t)dg >> 2u;
+      uint32_t px0 = ((uint32_t)pat_x0 + x) & 7u;
+      if (n_px == 0u) {
+        uint64_t pva = dst_row_va + (uint64_t)x * 4u;
+        if (rop3 == KPF1_ROP3_DSTINVERT) {
+          uint32_t dv = (uint32_t)split_load_le(pva, 4u);
+          split_store_le(pva, 4u, (uint64_t)(~dv));
+        } else if (rop3 == KPF1_ROP3_PATCOPY) {
+          split_store_le(pva, 4u, (uint64_t)pat_dbl[py][px0]);
+        } else {
+          uint32_t dv = (uint32_t)split_load_le(pva, 4u);
+          split_store_le(pva, 4u, (uint64_t)(dv ^ pat_dbl[py][px0]));
+        }
+        x++;
+        continue;
+      }
+      uint32_t i = 0u;
+      if (rop3 == KPF1_ROP3_DSTINVERT) {
+        while (i + 4u <= n_px) {
+          uint64_t bo = d_off + (uint64_t)i * 4u;
+          m1_store_v128(bo, wasm_v128_xor(m1_load_v128(bo), all1));
+          i += 4u;
+        }
+        while (i < n_px) {
+          uint64_t bo = d_off + (uint64_t)i * 4u;
+          m1_store_u32(bo, ~m1_load_u32(bo));
+          i++;
+        }
+      } else {
+        v128_t pv0 = wasm_v128_load(&pat_dbl[py][px0]);
+        v128_t pv1 = wasm_v128_load(&pat_dbl[py][px0 + 4u]);
+        if (rop3 == KPF1_ROP3_PATCOPY) {
+          while (i + 8u <= n_px) {
+            uint64_t bo = d_off + (uint64_t)i * 4u;
+            m1_store_v128(bo, pv0);
+            m1_store_v128(bo + 16u, pv1);
+            i += 8u;
+          }
+          if (i + 4u <= n_px) {
+            m1_store_v128(d_off + (uint64_t)i * 4u, pv0);
+            i += 4u;
+          }
+          while (i < n_px) {
+            m1_store_u32(d_off + (uint64_t)i * 4u, pat_dbl[py][(px0 + i) & 7u]);
+            i++;
+          }
+        } else {
+          while (i + 8u <= n_px) {
+            uint64_t bo = d_off + (uint64_t)i * 4u;
+            m1_store_v128(bo, wasm_v128_xor(m1_load_v128(bo), pv0));
+            m1_store_v128(bo + 16u, wasm_v128_xor(m1_load_v128(bo + 16u), pv1));
+            i += 8u;
+          }
+          if (i + 4u <= n_px) {
+            uint64_t bo = d_off + (uint64_t)i * 4u;
+            m1_store_v128(bo, wasm_v128_xor(m1_load_v128(bo), pv0));
+            i += 4u;
+          }
+          while (i < n_px) {
+            uint64_t bo = d_off + (uint64_t)i * 4u;
+            m1_store_u32(bo, m1_load_u32(bo) ^ pat_dbl[py][(px0 + i) & 7u]);
+            i++;
+          }
+        }
+      }
+      x += n_px;
+    }
+  }
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_pat_blt_v1(
+    uint64_t dst_va, int32_t dst_stride,
+    int32_t dst_x, int32_t dst_y,
+    uint32_t width_px, uint32_t height,
+    uint64_t pat_va, int32_t pat_stride,
+    int32_t brush_ox, int32_t brush_oy,
+    uint32_t rop3) {
+  if (width_px == 0u || height == 0u) return 0;
+  if (dst_stride <= 0 || width_px > 0x1ffffffeu) return -1;
+  if (rop3 != KPF1_ROP3_PATCOPY && rop3 != KPF1_ROP3_PATINVERT && rop3 != KPF1_ROP3_DSTINVERT) return 1;
+  uint64_t row = (uint64_t)width_px * 4u;
+  uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
+  if (row > d_st) return -1;
+  uint64_t d_last = (uint64_t)(height - 1u) * d_st;
+  if (d_last > UINT64_MAX - row || dst_va > UINT64_MAX - (d_last + row - 1u)) return -1;
+  if (rop3 != KPF1_ROP3_DSTINVERT) {
+    if (pat_va == 0u || pat_stride < 32) return 1;
+    uint64_t p_last = 7u * (uint64_t)(uint32_t)pat_stride;
+    if (p_last > UINT64_MAX - 32u || pat_va > UINT64_MAX - (p_last + 31u)) return -1;
+  }
+
+  maybe_sync_gen();
+  epoch_bump();
+
+  int32_t wrc = preflight_rect_plane_no_epoch(dst_va, dst_stride, (uint32_t)row, height, 1);
+  if (wrc != 0) return wrc;
+  if (rop3 != KPF1_ROP3_PATCOPY) {
+    int32_t drc = preflight_rect_plane_no_epoch(dst_va, dst_stride, (uint32_t)row, height, 0);
+    if (drc != 0) return drc;
+  }
+  if (rop3 != KPF1_ROP3_DSTINVERT) {
+    int32_t prc = preflight_rect_plane_no_epoch(pat_va, pat_stride, 32u, 8u, 0);
+    if (prc != 0) return prc;
+  }
+  return pat_blt_exec(dst_va, dst_stride, width_px, height, pat_va, pat_stride, dst_x - brush_ox, dst_y - brush_oy, rop3);
+}
+
+/*
+ * Stage Q exact COLORONCOLOR nearest-neighbor 32bpp StretchBlt directly on `mem0`:
+ *   - `sx = (dx * src_w) / dst_w`, `sy = (dy * src_h) / dst_h` (exact DDA, zero inner div!)
+ *   - Vertical repeat reuses previous destination row via `bulk_rect_copy_exec` (`memory.copy 0 0`).
+ *   - Overlap returns `-7` (`OVERLAP`) before mutating byte 0.
+ */
+static inline int32_t stretch_wine_exact_exec(
+    uint64_t dst_va, int32_t dst_stride, uint32_t dst_w, uint32_t dst_h,
+    uint64_t src_va, int32_t src_stride, uint32_t src_w, uint32_t src_h) {
+  if (dst_w == src_w && dst_h == src_h) {
+    return bulk_rect_copy_exec(dst_va, dst_stride, src_va, src_stride, dst_w, dst_h);
+  }
+  uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
+  uint64_t s_st = (uint64_t)(uint32_t)src_stride;
+  uint32_t sx_step = src_w / dst_w;
+  uint32_t sx_rem  = src_w % dst_w;
+  uint32_t sy_step = src_h / dst_h;
+  uint32_t sy_rem  = src_h % dst_h;
+  uint32_t sy = 0u, sy_acc = 0u, prev_sy = 0xffffffffu;
+  uint64_t prev_dst_row = 0u;
+
+  for (uint32_t dy = 0u; dy < dst_h; ++dy) {
+    uint64_t dst_row_va = dst_va + (uint64_t)dy * d_st;
+    if (dy > 0u && sy == prev_sy) {
+      int32_t crc = bulk_rect_copy_exec(dst_row_va, dst_stride, prev_dst_row, dst_stride, dst_w, 1u);
+      if (crc != 0) return crc;
+    } else if (dst_w == src_w) {
+      uint64_t src_row_va = src_va + (uint64_t)sy * s_st;
+      int32_t crc = bulk_rect_copy_exec(dst_row_va, dst_stride, src_row_va, src_stride, dst_w, 1u);
+      if (crc != 0) return crc;
+    } else {
+      uint64_t src_row_va = src_va + (uint64_t)sy * s_st;
+      uint32_t dx = 0u, sx = 0u, sx_acc = 0u;
+      while (dx < dst_w) {
+        uint64_t d_off = 0u, s_off = 0u;
+        int32_t dg = cached_lookup_span(dst_row_va + (uint64_t)dx * 4u, (int32_t)((dst_w - dx) * 4u),
+                                        (uint32_t)(uintptr_t)&d_off, g_wmru, g_wcache, 1);
+        if (dg <= 0) return dg;
+        int32_t sg = cached_lookup_span(src_row_va + (uint64_t)sx * 4u, (int32_t)((src_w - sx) * 4u),
+                                        (uint32_t)(uintptr_t)&s_off, g_rmru, g_rcache, 0);
+        if (sg <= 0) return sg;
+        uint32_t d_avail = (uint32_t)dg >> 2u;
+        uint32_t s_avail = (uint32_t)sg >> 2u;
+        if (d_avail == 0u || s_avail == 0u) {
+          uint32_t px = (s_avail > 0u) ? m1_load_u32(s_off)
+                                       : (uint32_t)split_load_le(src_row_va + (uint64_t)sx * 4u, 4u);
+          if (d_avail > 0u) m1_store_u32(d_off, px);
+          else split_store_le(dst_row_va + (uint64_t)dx * 4u, 4u, (uint64_t)px);
+          dx++;
+          sx += sx_step;
+          sx_acc += sx_rem;
+          if (sx_acc >= dst_w) { sx_acc -= dst_w; sx++; }
+          continue;
+        }
+        uint32_t sx0 = sx;
+        uint32_t i = 0u;
+        while (i < d_avail && (sx - sx0) < s_avail) {
+          m1_store_u32(d_off + (uint64_t)i * 4u, m1_load_u32(s_off + (uint64_t)(sx - sx0) * 4u));
+          i++;
+          sx += sx_step;
+          sx_acc += sx_rem;
+          if (sx_acc >= dst_w) { sx_acc -= dst_w; sx++; }
+        }
+        dx += i;
+      }
+    }
+    prev_sy = sy;
+    prev_dst_row = dst_row_va;
+    sy += sy_step;
+    sy_acc += sy_rem;
+    if (sy_acc >= dst_h) { sy_acc -= dst_h; sy++; }
+  }
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_stretch_wine_exact_v1(
+    uint64_t dst_va, int32_t dst_stride, uint32_t dst_w, uint32_t dst_h,
+    uint64_t src_va, int32_t src_stride, uint32_t src_w, uint32_t src_h) {
+  if (dst_w == 0u || dst_h == 0u) return 0;
+  if (src_w == 0u || src_h == 0u || dst_stride <= 0 || src_stride <= 0) return -1;
+  if (dst_w > 0x1ffffffeu || src_w > 0x1ffffffeu) return -1;
+  uint64_t d_row = (uint64_t)dst_w * 4u, s_row = (uint64_t)src_w * 4u;
+  uint64_t d_st = (uint64_t)(uint32_t)dst_stride, s_st = (uint64_t)(uint32_t)src_stride;
+  if (d_row > d_st || s_row > s_st) return -1;
+  uint64_t d_last = (uint64_t)(dst_h - 1u) * d_st, s_last = (uint64_t)(src_h - 1u) * s_st;
+  if (d_last > UINT64_MAX - d_row || s_last > UINT64_MAX - s_row) return -1;
+  uint64_t dlen = d_last + d_row, slen = s_last + s_row;
+  if (dst_va > UINT64_MAX - (dlen - 1u) || src_va > UINT64_MAX - (slen - 1u)) return -1;
+  if (!((dst_va + (dlen - 1u)) < src_va || (src_va + (slen - 1u)) < dst_va)) return -7;
+
+  maybe_sync_gen();
+  epoch_bump();
+
+  int32_t wrc = preflight_rect_plane_no_epoch(dst_va, dst_stride, (uint32_t)d_row, dst_h, 1);
+  if (wrc != 0) return wrc;
+  int32_t src_rc = preflight_rect_plane_no_epoch(src_va, src_stride, (uint32_t)s_row, src_h, 0);
+  if (src_rc != 0) return src_rc;
+  return stretch_wine_exact_exec(dst_va, dst_stride, dst_w, dst_h, src_va, src_stride, src_w, src_h);
 }
