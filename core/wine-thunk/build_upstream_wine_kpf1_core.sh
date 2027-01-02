@@ -43,7 +43,7 @@ opt-22 -verify-each -load-pass-plugin "$PASS_SO" \
 KWFEX_GUESTVA_REPORT="$OUT_DIR/wine-simd-provenance.json" \
   opt-22 -verify-each -load-pass-plugin "$PASS_SO" \
   -passes=kwfex-guestva-lower -S "$OUT_DIR/wine-simd-backing.ll" \
-  -o "$OUT_DIR/wine-simd-markers.ll" 2>"$OUT_DIR/wine-simd-lower.log"
+  -o "$OUT_DIR/wine-simd-markers.ll" 2>"$OUT_DIR/wine-simd-lower.log" || { tail -n 80 "$OUT_DIR/wine-simd-lower.log" >&2; exit 1; }
 grep -E 'KWFEX_GUESTVA_(AUTO_HOIST|BACKING_LOWERED|LOWERED|EXTENDED)|KWFEX_NARROW_.*SUMMARY' "$OUT_DIR/wine-simd.log" "$OUT_DIR/wine-simd-lower.log" | sed 's/^/WINE_LLVM /' || true
 
 clang-22 --target=wasm64-unknown-unknown -O2 -msimd128 \

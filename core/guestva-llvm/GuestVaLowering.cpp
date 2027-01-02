@@ -6014,6 +6014,7 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
   Value *Cap32 = CntTy->getBitWidth() == 32 ? Capped : SB.CreateTrunc(Capped, I32);
   Value *ReqBytes = SB.CreateMul(Cap32, ConstantInt::get(I32, Stride));
   Value *DstVA = SB.CreatePtrToInt(StatePhis.lookup(Shape.DstPhi), I64, "fs.dst.va");
+  MarkSliceVA(DstVA);
   Value *DstStartVA = DstVA;
   Value *SrcStartVA = nullptr;
   Value *SafeBytes = ReqBytes;
@@ -6033,6 +6034,7 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
     Value *SrcEndVA = nullptr;
     if (Shape.SrcPhi) {
       Value *SrcVA = SB.CreatePtrToInt(StatePhis.lookup(Shape.SrcPhi), I64, "fs.src.va");
+      MarkSliceVA(SrcVA);
       SrcEndVA = Shape.EndOffBytes ? SB.CreateAdd(SrcVA, EndOffC, "fs.src.end") : SrcVA;
       Value *SrcRawPO = SB.CreateAnd(SrcEndVA, ConstantInt::get(I64, 4095));
       Value *SrcPO64 = SB.CreateSelect(
@@ -6051,6 +6053,7 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
     Ok = SB.CreateICmpUGT(SafeElems, ConstantInt::get(I32, 0));
   } else if (Shape.SrcPhi) {
     SrcStartVA = SB.CreatePtrToInt(StatePhis.lookup(Shape.SrcPhi), I64, "fs.src.va");
+    MarkSliceVA(SrcStartVA);
   }
   MarkSliceVA(DstStartVA);
   for (unsigned Idx = 0; Idx < 3; ++Idx)
