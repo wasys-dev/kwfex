@@ -4492,6 +4492,8 @@ void buildConditionalNestedPageSliceLoop(Function &F,
 struct WrapAuxStream {
   PHINode *Phi = nullptr;
   Value *ResetBase = nullptr;
+  Value *EndBase = nullptr;
+  bool EndIsInclusive = false;
   GetElementPtrInst *StepGEP = nullptr;
   SelectInst *WrapSelect = nullptr;
   Type *ElementType = nullptr;
@@ -4672,84 +4674,71 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
       return false;
     }
   }
-  if (!Out.Counter || IntNonCounter.size() != 1 || PtrPhis.size() < 2 || PtrPhis.size() > 3) {
+  if (!Out.Counter || IntNonCounter.size() > 1 || PtrPhis.size() < 2 || PtrPhis.size() > 3) {
     unsigned CmpOnPtr = (Cmp->getOperand(0)->getType()->isPointerTy() ||
                          Cmp->getOperand(1)->getType()->isPointerTy()) ? 1u : 0u;
-    std::string PtrInfo;
-    for (PHINode *P : PtrPhis) {
-      Value *PB = P->getIncomingValue(P->getBasicBlockIndex(Header));
-      if (!PtrInfo.empty()) PtrInfo += ";";
-      if (isa<GetElementPtrInst>(PB)) PtrInfo += "gep";
-      else if (auto *S = dyn_cast<SelectInst>(PB)) {
-        PtrInfo += "sel(";
-        PtrInfo += isa<ICmpInst>(S->getCondition())
-            ? std::to_string(static_cast<unsigned>(cast<ICmpInst>(S->getCondition())->getPredicate()))
-            : "nc";
-        PtrInfo += ",";
-        PtrInfo += isa<GetElementPtrInst>(S->getTrueValue()) ? "g" : (L.isLoopInvariant(S->getTrueValue()) ? "inv" : "o");
-        PtrInfo += ",";
-        PtrInfo += isa<GetElementPtrInst>(S->getFalseValue()) ? "g" : (L.isLoopInvariant(S->getFalseValue()) ? "inv" : "o");
-        PtrInfo += ")";
-      } else PtrInfo += "other";
-    }
     Reason = "wrap_counts(cnt=" + std::to_string(Out.Counter ? 1 : 0) +
              ",ints=" + std::to_string(IntNonCounter.size()) +
              ",ptrs=" + std::to_string(PtrPhis.size()) +
              ",pred=" + std::to_string(static_cast<unsigned>(Cmp->getPredicate())) +
              ",eot=" + std::to_string(ExitOnTrue ? 1 : 0) +
-             ",cp=" + std::to_string(CmpOnPtr) +
-             ",pinfo=" + PtrInfo + ")";
+             ",cp=" + std::to_string(CmpOnPtr) + ")";
     return false;
   }
 
-  // Match wrap-index PHI: ox_next = select (ox + 1 == brush_w), 0, ox + 1
-  PHINode *OxPhi = IntNonCounter[0];
-  auto *OxSel = dyn_cast<SelectInst>(OxPhi->getIncomingValue(OxPhi->getBasicBlockIndex(Header)));
-  if (!OxSel) {
-    Reason = "wrap_ox_not_select";
-    return false;
-  }
-  auto *OxCmp = dyn_cast<ICmpInst>(OxSel->getCondition());
-  if (!OxCmp) {
-    Reason = "wrap_ox_cond_not_icmp";
-    return false;
-  }
-  auto *ZeroC = dyn_cast<ConstantInt>(OxSel->getTrueValue());
-  bool ResetOnTrue = ZeroC && ZeroC->isZero();
-  if (!ResetOnTrue) {
-    ZeroC = dyn_cast<ConstantInt>(OxSel->getFalseValue());
-    if (!ZeroC || !ZeroC->isZero()) {
-      Reason = "wrap_ox_reset_not_zero";
+  // Match optional wrap-index PHI: ox_next = select (ox + 1 == brush_w), 0, ox + 1.
+  // When IntNonCounter is empty, Aux streams wrap via EndPtr comparison (StepG == EndBase).
+  ICmpInst *OxCmp = nullptr;
+  bool ResetOnTrue = true;
+  if (IntNonCounter.size() == 1) {
+    PHINode *OxPhi = IntNonCounter[0];
+    auto *OxSel = dyn_cast<SelectInst>(OxPhi->getIncomingValue(OxPhi->getBasicBlockIndex(Header)));
+    if (!OxSel) {
+      Reason = "wrap_ox_not_select";
       return false;
     }
+    OxCmp = dyn_cast<ICmpInst>(OxSel->getCondition());
+    if (!OxCmp) {
+      Reason = "wrap_ox_cond_not_icmp";
+      return false;
+    }
+    auto *ZeroC = dyn_cast<ConstantInt>(OxSel->getTrueValue());
+    ResetOnTrue = ZeroC && ZeroC->isZero();
+    if (!ResetOnTrue) {
+      ZeroC = dyn_cast<ConstantInt>(OxSel->getFalseValue());
+      if (!ZeroC || !ZeroC->isZero()) {
+        Reason = "wrap_ox_reset_not_zero";
+        return false;
+      }
+    }
+    Value *OxIncV = ResetOnTrue ? OxSel->getFalseValue() : OxSel->getTrueValue();
+    auto *OxInc = dyn_cast<BinaryOperator>(OxIncV);
+    if (!OxInc || OxInc->getOpcode() != Instruction::Add ||
+        (OxInc->getOperand(0) != OxPhi && OxInc->getOperand(1) != OxPhi)) {
+      Reason = "wrap_ox_not_add1";
+      return false;
+    }
+    auto *OxOne = dyn_cast<ConstantInt>(OxInc->getOperand(OxInc->getOperand(0) == OxPhi ? 1 : 0));
+    if (!OxOne || !OxOne->isOne()) {
+      Reason = "wrap_ox_step_not_1";
+      return false;
+    }
+    bool OxEq = (ResetOnTrue && OxCmp->getPredicate() == ICmpInst::ICMP_EQ) ||
+                (!ResetOnTrue && OxCmp->getPredicate() == ICmpInst::ICMP_NE);
+    if (!OxEq || (OxCmp->getOperand(0) != OxInc && OxCmp->getOperand(1) != OxInc)) {
+      Reason = "wrap_ox_cmp_not_eq_width";
+      return false;
+    }
+    Value *BrushW = OxCmp->getOperand(OxCmp->getOperand(0) == OxInc ? 1 : 0);
+    SmallPtrSet<Instruction *, 8> WVis;
+    if (!isCondHoistableTripExpr(BrushW, L, WVis) || !BrushW->getType()->isIntegerTy()) {
+      Reason = "wrap_brush_width_not_hoistable";
+      return false;
+    }
+    Out.OxPhi = OxPhi;
+    Out.OxWrapSelect = OxSel;
+    Out.BrushWidth = BrushW;
   }
-  Value *OxIncV = ResetOnTrue ? OxSel->getFalseValue() : OxSel->getTrueValue();
-  auto *OxInc = dyn_cast<BinaryOperator>(OxIncV);
-  if (!OxInc || OxInc->getOpcode() != Instruction::Add ||
-      (OxInc->getOperand(0) != OxPhi && OxInc->getOperand(1) != OxPhi)) {
-    Reason = "wrap_ox_not_add1";
-    return false;
-  }
-  auto *OxOne = dyn_cast<ConstantInt>(OxInc->getOperand(OxInc->getOperand(0) == OxPhi ? 1 : 0));
-  if (!OxOne || !OxOne->isOne()) {
-    Reason = "wrap_ox_step_not_1";
-    return false;
-  }
-  bool OxEq = (ResetOnTrue && OxCmp->getPredicate() == ICmpInst::ICMP_EQ) ||
-              (!ResetOnTrue && OxCmp->getPredicate() == ICmpInst::ICMP_NE);
-  if (!OxEq || (OxCmp->getOperand(0) != OxInc && OxCmp->getOperand(1) != OxInc)) {
-    Reason = "wrap_ox_cmp_not_eq_width";
-    return false;
-  }
-  Value *BrushW = OxCmp->getOperand(OxCmp->getOperand(0) == OxInc ? 1 : 0);
-  SmallPtrSet<Instruction *, 8> WVis;
-  if (!isCondHoistableTripExpr(BrushW, L, WVis) || !BrushW->getType()->isIntegerTy()) {
-    Reason = "wrap_brush_width_not_hoistable";
-    return false;
-  }
-  Out.OxPhi = OxPhi;
-  Out.OxWrapSelect = OxSel;
-  Out.BrushWidth = BrushW;
 
   // Classify pointer PHIs: 1 unit-stride Dst + 1..2 Select-wrapped Aux streams.
   PHINode *DstPhi = nullptr;
@@ -4765,12 +4754,28 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
       AllowedGEPs.insert(GEP);
     } else if (auto *Sel = dyn_cast<SelectInst>(Back)) {
       auto *SCmp = dyn_cast<ICmpInst>(Sel->getCondition());
-      bool Inv = false;
-      if (!sameWrapCmp(OxCmp, SCmp, Inv)) {
-        Reason = "wrap_aux_cond_mismatch";
+      if (!SCmp) {
+        Reason = "wrap_aux_cond_not_icmp";
         return false;
       }
-      bool AuxResetOnTrue = Inv ? !ResetOnTrue : ResetOnTrue;
+      bool AuxResetOnTrue = true;
+      Value *EndBase = nullptr;
+      bool EndIsInclusive = false;
+      if (OxCmp) {
+        bool Inv = false;
+        if (!sameWrapCmp(OxCmp, SCmp, Inv)) {
+          Reason = "wrap_aux_cond_mismatch";
+          return false;
+        }
+        AuxResetOnTrue = Inv ? !ResetOnTrue : ResetOnTrue;
+      } else {
+        if (SCmp->getPredicate() == ICmpInst::ICMP_EQ) AuxResetOnTrue = true;
+        else if (SCmp->getPredicate() == ICmpInst::ICMP_NE) AuxResetOnTrue = false;
+        else {
+          Reason = "wrap_end_pred_not_eq";
+          return false;
+        }
+      }
       Value *ResetV = AuxResetOnTrue ? Sel->getTrueValue() : Sel->getFalseValue();
       Value *StepV  = AuxResetOnTrue ? Sel->getFalseValue() : Sel->getTrueValue();
       auto *StepG = dyn_cast<GetElementPtrInst>(StepV);
@@ -4780,9 +4785,26 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
         Reason = "wrap_aux_step_or_reset_bad";
         return false;
       }
+      if (!OxCmp) {
+        Value *O0 = SCmp->getOperand(0), *O1 = SCmp->getOperand(1);
+        if (O0 == StepG && L.isLoopInvariant(O1) && pointerAS(O1) == 1) {
+          EndBase = O1; EndIsInclusive = false;
+        } else if (O1 == StepG && L.isLoopInvariant(O0) && pointerAS(O0) == 1) {
+          EndBase = O0; EndIsInclusive = false;
+        } else if (O0 == P && L.isLoopInvariant(O1) && pointerAS(O1) == 1) {
+          EndBase = O1; EndIsInclusive = true;
+        } else if (O1 == P && L.isLoopInvariant(O0) && pointerAS(O0) == 1) {
+          EndBase = O0; EndIsInclusive = true;
+        } else {
+          Reason = "wrap_end_cmp_unrecognized";
+          return false;
+        }
+      }
       WrapAuxStream A;
       A.Phi = P;
       A.ResetBase = ResetV;
+      A.EndBase = EndBase;
+      A.EndIsInclusive = EndIsInclusive;
       A.StepGEP = StepG;
       A.WrapSelect = Sel;
       A.ElementType = StepG->getSourceElementType();
@@ -4931,29 +4953,66 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
     StatePhis[Phi] = S;
     S->addIncoming(Phi->getIncomingValue(Phi->getBasicBlockIndex(Preheader)), Preheader);
   }
+  const bool EndPtrMode = (Shape.OxPhi == nullptr);
   PHINode *CntState = StatePhis.lookup(Shape.Counter);
-  PHINode *OxState = StatePhis.lookup(Shape.OxPhi);
+  PHINode *OxState = EndPtrMode ? nullptr : StatePhis.lookup(Shape.OxPhi);
   DenseMap<Value *, Value *> Clones;
   Value *TripBnd = cloneTripExpression(Shape.Bound, *Shape.L, CB, Clones);
-  Value *BrushW = cloneTripExpression(Shape.BrushWidth, *Shape.L, CB, Clones);
-  Value *BrushWI32 = BrushW->getType()->isIntegerTy(32)
-      ? BrushW : CB.CreateTrunc(BrushW, I32, "wrap.bw32");
-  Value *OxStateI32 = OxState->getType()->isIntegerTy(32)
-      ? static_cast<Value *>(OxState) : CB.CreateTrunc(OxState, I32, "wrap.ox32");
+  Value *BrushWI32 = nullptr;
+  Value *OxStateI32 = nullptr;
   Value *Rem = Shape.CountsDown
       ? static_cast<Value *>(CntState)
       : CB.CreateSub(TripBnd, CntState, "wrap.rem");
   Value *HasRem = Shape.CountsDown
       ? CB.CreateICmpNE(CntState, ConstantInt::get(CntState->getType(), 0))
-      : CB.CreateICmpULT(CntState, TripBnd);
-  Value *NzTrip = CB.CreateICmpNE(TripBnd, ConstantInt::get(TripBnd->getType(), 0));
-  Value *ValidBW = CB.CreateAnd(
-      CB.CreateICmpSGT(BrushWI32, ConstantInt::get(I32, 0)),
-      CB.CreateICmpSLE(BrushWI32, ConstantInt::get(I32, 4096)));
-  Value *ValidOx = CB.CreateAnd(
-      CB.CreateICmpSGE(OxStateI32, ConstantInt::get(I32, 0)),
-      CB.CreateICmpSLT(OxStateI32, BrushWI32));
-  Value *SeedOk = CB.CreateAnd(NzTrip, CB.CreateAnd(ValidBW, ValidOx));
+      : (Shape.SignedBound ? CB.CreateICmpSLT(CntState, TripBnd)
+                           : CB.CreateICmpULT(CntState, TripBnd));
+  Value *SeedOk = HasRem;
+  SmallVector<Value *, 2> EndAuxStartVAs, EndAuxReqBs, EndAuxElems, EndAuxInitIdxs;
+  if (!EndPtrMode) {
+    Value *BrushW = cloneTripExpression(Shape.BrushWidth, *Shape.L, CB, Clones);
+    BrushWI32 = BrushW->getType()->isIntegerTy(32)
+        ? BrushW : CB.CreateTrunc(BrushW, I32, "wrap.bw32");
+    OxStateI32 = OxState->getType()->isIntegerTy(32)
+        ? static_cast<Value *>(OxState) : CB.CreateTrunc(OxState, I32, "wrap.ox32");
+    Value *ValidBW = CB.CreateAnd(
+        CB.CreateICmpSGT(BrushWI32, ConstantInt::get(I32, 0)),
+        CB.CreateICmpSLE(BrushWI32, ConstantInt::get(I32, 4096)));
+    Value *ValidOx = CB.CreateAnd(
+        CB.CreateICmpSGE(OxStateI32, ConstantInt::get(I32, 0)),
+        CB.CreateICmpSLT(OxStateI32, BrushWI32));
+    SeedOk = CB.CreateAnd(SeedOk, CB.CreateAnd(ValidBW, ValidOx));
+  } else {
+    for (unsigned K = 0; K < Shape.Aux.size(); ++K) {
+      const WrapAuxStream &A = Shape.Aux[K];
+      unsigned AShift = 0;
+      while ((1u << AShift) < A.ElementBytes) ++AShift;
+      Value *StartVA = CB.CreatePtrToInt(A.ResetBase, I64, "wrap.end.start.va");
+      cast<Instruction>(StartVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+      Value *RawEndVA = CB.CreatePtrToInt(A.EndBase, I64, "wrap.end.raw.va");
+      cast<Instruction>(RawEndVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+      Value *EndVA = A.EndIsInclusive
+          ? CB.CreateAdd(RawEndVA, ConstantInt::get(I64, A.ElementBytes))
+          : RawEndVA;
+      Value *InitVA = CB.CreatePtrToInt(StatePhis.lookup(A.Phi), I64, "wrap.end.init.va");
+      cast<Instruction>(InitVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+      Value *LenB = CB.CreateSub(EndVA, StartVA);
+      Value *InitD = CB.CreateSub(InitVA, StartVA);
+      Value *AlignMask = ConstantInt::get(I64, A.ElementBytes - 1u);
+      Value *AOk = CB.CreateAnd(
+          CB.CreateICmpUGT(EndVA, StartVA),
+          CB.CreateICmpULE(LenB, ConstantInt::get(I64, 16384)));
+      AOk = CB.CreateAnd(AOk, CB.CreateICmpEQ(CB.CreateAnd(LenB, AlignMask), ConstantInt::get(I64, 0)));
+      AOk = CB.CreateAnd(AOk, CB.CreateAnd(CB.CreateICmpUGE(InitVA, StartVA),
+                                           CB.CreateICmpULT(InitVA, EndVA)));
+      AOk = CB.CreateAnd(AOk, CB.CreateICmpEQ(CB.CreateAnd(InitD, AlignMask), ConstantInt::get(I64, 0)));
+      SeedOk = CB.CreateAnd(SeedOk, AOk);
+      EndAuxStartVAs.push_back(StartVA);
+      EndAuxReqBs.push_back(CB.CreateTrunc(LenB, I32, "wrap.end.reqb"));
+      EndAuxElems.push_back(CB.CreateTrunc(CB.CreateLShr(LenB, ConstantInt::get(I64, AShift)), I32, "wrap.end.elems"));
+      EndAuxInitIdxs.push_back(CB.CreateTrunc(CB.CreateLShr(InitD, ConstantInt::get(I64, AShift)), I32, "wrap.end.initidx"));
+    }
+  }
   CB.CreateCondBr(SeedOk, Ready, Header);
 
   IRBuilder<> RB(Ready);
@@ -4968,21 +5027,26 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
   Value *DstReqB = SB.CreateMul(Cap32, ConstantInt::get(I32, Shape.Dst.ElementBytes));
   Value *DstVA = SB.CreatePtrToInt(StatePhis.lookup(Shape.Dst.Phi), I64, "wrap.dst.va");
   cast<Instruction>(DstVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
-  // Verify each AuxInit == ResetBase + OxState * AuxElemBytes
+  // Verify each AuxInit == ResetBase + OxState * AuxElemBytes (in OxPhi mode).
   Value *InitMatch = ConstantInt::getTrue(C);
   SmallVector<Value *, 2> AuxVAs, AuxReqBs;
   for (unsigned K = 0; K < Shape.Aux.size(); ++K) {
-    const WrapAuxStream &A = Shape.Aux[K];
-    Value *BaseVA = SB.CreatePtrToInt(A.ResetBase, I64, "wrap.aux.base.va");
-    cast<Instruction>(BaseVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
-    Value *CurVA = SB.CreatePtrToInt(StatePhis.lookup(A.Phi), I64, "wrap.aux.cur.va");
-    cast<Instruction>(CurVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
-    Value *ExpVA = SB.CreateAdd(
-        BaseVA, SB.CreateMul(SB.CreateZExt(OxStateI32, I64),
-                             ConstantInt::get(I64, A.ElementBytes)));
-    InitMatch = SB.CreateAnd(InitMatch, SB.CreateICmpEQ(CurVA, ExpVA));
-    AuxVAs.push_back(BaseVA);
-    AuxReqBs.push_back(SB.CreateMul(BrushWI32, ConstantInt::get(I32, A.ElementBytes)));
+    if (!EndPtrMode) {
+      const WrapAuxStream &A = Shape.Aux[K];
+      Value *BaseVA = SB.CreatePtrToInt(A.ResetBase, I64, "wrap.aux.base.va");
+      cast<Instruction>(BaseVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+      Value *CurVA = SB.CreatePtrToInt(StatePhis.lookup(A.Phi), I64, "wrap.aux.cur.va");
+      cast<Instruction>(CurVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+      Value *ExpVA = SB.CreateAdd(
+          BaseVA, SB.CreateMul(SB.CreateZExt(OxStateI32, I64),
+                               ConstantInt::get(I64, A.ElementBytes)));
+      InitMatch = SB.CreateAnd(InitMatch, SB.CreateICmpEQ(CurVA, ExpVA));
+      AuxVAs.push_back(BaseVA);
+      AuxReqBs.push_back(SB.CreateMul(BrushWI32, ConstantInt::get(I32, A.ElementBytes)));
+    } else {
+      AuxVAs.push_back(EndAuxStartVAs[K]);
+      AuxReqBs.push_back(EndAuxReqBs[K]);
+    }
   }
   auto OffPtr = [&](unsigned Idx, IRBuilder<> &B) -> Value * {
     return B.CreateInBoundsGEP(OffArrTy, Offsets,
@@ -5036,8 +5100,18 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
   IRBuilder<> FH(FastHdr);
   PHINode *FIdx = FH.CreatePHI(I32, 2, "wrap.fidx");
   FIdx->addIncoming(ConstantInt::get(I32, 0), FastPre);
-  PHINode *FOx = FH.CreatePHI(Shape.OxPhi->getType(), 2, "wrap.fox");
-  FOx->addIncoming(OxState, FastPre);
+  PHINode *FOx = nullptr;
+  SmallVector<PHINode *, 2> FAuxIdxs;
+  if (!EndPtrMode) {
+    FOx = FH.CreatePHI(Shape.OxPhi->getType(), 2, "wrap.fox");
+    FOx->addIncoming(OxState, FastPre);
+  } else {
+    for (unsigned K = 0; K < Shape.Aux.size(); ++K) {
+      PHINode *FA = FH.CreatePHI(I32, 2, "wrap.faux");
+      FA->addIncoming(EndAuxInitIdxs[K], FastPre);
+      FAuxIdxs.push_back(FA);
+    }
+  }
   FH.CreateCondBr(FH.CreateICmpULT(FIdx, ChunkElems), FastBody, FastDone);
 
   MDBuilder MDB(C);
@@ -5050,17 +5124,27 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
   IRBuilder<> FB(FastBody);
   Value *RawDst = FB.CreateGEP(Shape.Dst.ElementType, DstRoot, FB.CreateZExt(FIdx, I64));
   SmallVector<Value *, 2> RawAux;
-  Value *FOx64 = FB.CreateZExt(FOx, I64);
-  for (unsigned K = 0; K < Shape.Aux.size(); ++K)
-    RawAux.push_back(FB.CreateGEP(Shape.Aux[K].ElementType, AuxRoots[K], FOx64));
+  if (!EndPtrMode) {
+    Value *FOx64 = FB.CreateZExt(FOx, I64);
+    for (unsigned K = 0; K < Shape.Aux.size(); ++K)
+      RawAux.push_back(FB.CreateGEP(Shape.Aux[K].ElementType, AuxRoots[K], FOx64));
+  } else {
+    for (unsigned K = 0; K < Shape.Aux.size(); ++K)
+      RawAux.push_back(FB.CreateGEP(Shape.Aux[K].ElementType, AuxRoots[K],
+                                    FB.CreateZExt(FAuxIdxs[K], I64)));
+  }
 
   SmallPtrSet<Instruction *, 8> SkipInsts;
   for (const WrapAuxStream &A : Shape.Aux) {
     SkipInsts.insert(A.StepGEP);
     SkipInsts.insert(A.WrapSelect);
+    if (EndPtrMode) {
+      if (auto *SC = dyn_cast<Instruction>(A.WrapSelect->getCondition()))
+        SkipInsts.insert(SC);
+    }
   }
   DenseMap<Value *, Value *> ValMap;
-  ValMap[Shape.OxPhi] = FOx;
+  if (!EndPtrMode) ValMap[Shape.OxPhi] = FOx;
   SmallVector<Instruction *, 32> ToRemap;
   for (Instruction &I : *Header) {
     if (isa<PHINode>(&I) || isa<DbgInfoIntrinsic>(&I) || &I == Header->getTerminator()) continue;
@@ -5104,7 +5188,16 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
     for (unsigned Op = 0; Op != Cl->getNumOperands(); ++Op)
       Cl->setOperand(Op, loopMappedValue(Cl->getOperand(Op), ValMap));
   FIdx->addIncoming(FB.CreateAdd(FIdx, ConstantInt::get(I32, 1)), FastBody);
-  FOx->addIncoming(loopMappedValue(Shape.OxWrapSelect, ValMap), FastBody);
+  if (!EndPtrMode) {
+    FOx->addIncoming(loopMappedValue(Shape.OxWrapSelect, ValMap), FastBody);
+  } else {
+    for (unsigned K = 0; K < Shape.Aux.size(); ++K) {
+      Value *NA = FB.CreateAdd(FAuxIdxs[K], ConstantInt::get(I32, 1));
+      Value *NW = FB.CreateSelect(FB.CreateICmpEQ(NA, EndAuxElems[K]),
+                                  ConstantInt::get(I32, 0), NA);
+      FAuxIdxs[K]->addIncoming(NW, FastBody);
+    }
+  }
   FB.CreateBr(FastHdr);
 
   IRBuilder<> FD(FastDone);
@@ -5116,16 +5209,19 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
       Value *Cur = StatePhis.lookup(Phi);
       Value *Next = Shape.CountsDown ? FD.CreateSub(Cur, Step) : FD.CreateAdd(Cur, Step);
       StatePhis.lookup(Phi)->addIncoming(Next, FastDone);
-    } else if (Phi == Shape.OxPhi) {
+    } else if (!EndPtrMode && Phi == Shape.OxPhi) {
       StatePhis.lookup(Phi)->addIncoming(FOx, FastDone);
     } else if (Phi == Shape.Dst.Phi) {
       StatePhis.lookup(Phi)->addIncoming(
           FD.CreateGEP(Shape.Dst.ElementType, StatePhis.lookup(Phi), ChunkElems), FastDone);
     } else {
-      for (const WrapAuxStream &A : Shape.Aux) {
+      for (unsigned K = 0; K < Shape.Aux.size(); ++K) {
+        const WrapAuxStream &A = Shape.Aux[K];
         if (Phi == A.Phi) {
+          Value *IdxV = EndPtrMode ? static_cast<Value *>(FAuxIdxs[K])
+                                   : static_cast<Value *>(FOx);
           StatePhis.lookup(Phi)->addIncoming(
-              FD.CreateGEP(A.ElementType, A.ResetBase, FD.CreateZExt(FOx, I64)), FastDone);
+              FD.CreateGEP(A.ElementType, A.ResetBase, FD.CreateZExt(IdxV, I64)), FastDone);
           break;
         }
       }
