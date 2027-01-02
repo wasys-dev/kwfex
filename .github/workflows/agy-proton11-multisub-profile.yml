@@ -304,10 +304,10 @@ jobs:
       KTX2_ARTIFACT_ID: '18459929127'
       KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-7535481a32c23e24057c2511200dc8ebd1334589
       KTX2_DIGEST: sha256:1cedb26ff18ec597806ee4202e108c039c00c6da4b2fd614c026e076ee0c10df
-      KDF2_RUN_ID: '53285842366'
-      KDF2_ARTIFACT_ID: '18460403080'
-      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-28f56d5dbf03fbbf736414d2cc38dae7583ad428
-      KDF2_DIGEST: sha256:f001a230e48f42cd8c42af975ae97dd98cac7fb711951d81f9692738336d2941
+      KDF2_RUN_ID: '53286599912'
+      KDF2_ARTIFACT_ID: '18461645578'
+      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-c94af40555a3398418d68b3abe995eeb26ee6c63
+      KDF2_DIGEST: sha256:6bc0bb29141b2a8920d2b803f13aadbb735fa8d3181339670a17a6e81799632c
       # Explicit opt-in live consumer hooks (default OFF so baseline & 6 core arms stay untouched).
       # #127 Stage P ge-proton-freetype-ktx2-hook.patch (-DKWFEX_KTX2_WIN32U_HOOK)
       # #128 Stage T win32u-dibdrv-kdf2-hook.patch (-DKWFEX_KDF2_WIN32U_HOOK)
