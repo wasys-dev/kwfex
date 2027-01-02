@@ -199,13 +199,12 @@ static void run_case_onto(
   *out_lines = (uint32_t)(line_idx + 1);
 }
 
-static void run_case_utf16(
+static void run_case_utf16_onto(
     FT_Face ft_face, hb_font_t *hb_font, hb_buffer_t *hb_buf,
     const uint16_t *u16, uint32_t unit_count, uint32_t pixel_size, uint32_t flags,
     int32_t pen_x0, int32_t pen_y0, uint32_t fg_argb,
     int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1,
     uint32_t dib_w, uint32_t dib_h, uint32_t max_line_width, uint8_t *dib) {
-  init_bg_dib(dib, dib_w, dib_h);
   hb_font_set_scale(hb_font, (int)(pixel_size * 64u), (int)(pixel_size * 64u));
   hb_font_set_ppem(hb_font, pixel_size, pixel_size);
   hb_buffer_reset(hb_buf);
@@ -372,10 +371,31 @@ int main(int argc, char **argv) {
   const int32_t u16_cx0 = 20, u16_cy0 = 10, u16_cx1 = 560, u16_cy1 = 82;
   uint8_t *dib_u16_gray = (uint8_t *)malloc((size_t)dib_w * dib_h * 4u);
   uint8_t *dib_u16_lcd  = (uint8_t *)malloc((size_t)dib_w * dib_h * 4u);
-  run_case_utf16(ft_face, hfont, hbuf, u16_sample, u16_units, 20u, KTX2_FLAG_GRAY,
-                 12, 32, fg_argb, u16_cx0, u16_cy0, u16_cx1, u16_cy1, dib_w, dib_h, 480u, dib_u16_gray);
-  run_case_utf16(ft_face, hfont, hbuf, u16_sample, u16_units, 20u, KTX2_FLAG_LCD_RGB,
-                 12, 32, fg_argb, u16_cx0, u16_cy0, u16_cx1, u16_cy1, dib_w, dib_h, 480u, dib_u16_lcd);
+  run_case_utf16_onto(ft_face, hfont, hbuf, u16_sample, u16_units, 20u, KTX2_FLAG_GRAY,
+                      12, 32, fg_argb, u16_cx0, u16_cy0, u16_cx1, u16_cy1, dib_w, dib_h, 480u, (init_bg_dib(dib_u16_gray, dib_w, dib_h), dib_u16_gray));
+  run_case_utf16_onto(ft_face, hfont, hbuf, u16_sample, u16_units, 20u, KTX2_FLAG_LCD_RGB,
+                      12, 32, fg_argb, u16_cx0, u16_cy0, u16_cx1, u16_cy1, dib_w, dib_h, 480u, (init_bg_dib(dib_u16_lcd, dib_w, dib_h), dib_u16_lcd));
+
+  /* Stage D: Multi-run UTF-16LE document batch oracle (4 mixed-style lines). */
+  uint8_t *dib_u16_batch = (uint8_t *)malloc((size_t)dib_w * dib_h * 4u);
+  init_bg_dib(dib_u16_batch, dib_w, dib_h);
+  struct oracle_batch_run {
+    uint32_t pixel_size, flags, fg_argb;
+    int32_t pen_x0, pen_y0, clip_x0, clip_y0, clip_x1, clip_y1;
+  };
+  const struct oracle_batch_run b_runs[4] = {
+    { 14u, KTX2_FLAG_GRAY,    0xffffffffu, 10, 20,  8,  4, 600, 30 },
+    { 18u, KTX2_FLAG_LCD_RGB, 0xffffd27fu, 16, 46, 12, 26, 560, 56 },
+    { 22u, KTX2_FLAG_GRAY,    0xff7fe5ffu, 12, 76, 12, 54, 520, 86 },
+    { 16u, KTX2_FLAG_LCD_RGB, 0xffb8ff9eu, 20, 102, 18, 82, 580, 114 },
+  };
+  for (uint32_t r = 0; r < 4u; ++r) {
+    run_case_utf16_onto(ft_face, hfont, hbuf, u16_sample, u16_units,
+                        b_runs[r].pixel_size, b_runs[r].flags,
+                        b_runs[r].pen_x0, b_runs[r].pen_y0, b_runs[r].fg_argb,
+                        b_runs[r].clip_x0, b_runs[r].clip_y0, b_runs[r].clip_x1, b_runs[r].clip_y1,
+                        dib_w, dib_h, 0u, dib_u16_batch);
+  }
 
   ktx2_layout_report_t layout;
   ktx2_fill_layout_report(&layout);
@@ -394,6 +414,9 @@ int main(int argc, char **argv) {
     write_file_all(argv[11], dib_u16_gray, (size_t)dib_w * dib_h * 4u);
     write_file_all(argv[12], dib_u16_lcd,  (size_t)dib_w * dib_h * 4u);
   }
+  if (argc >= 14) {
+    write_file_all(argv[13], dib_u16_batch, (size_t)dib_w * dib_h * 4u);
+  }
 
   if (argc >= 8) {
     FILE *mf = fopen(argv[7], "w");
@@ -409,6 +432,14 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < u16_units; ++i) fprintf(mf, "%s%u", i ? "," : "", (unsigned)u16_sample[i]);
     fprintf(mf, "],\n");
     fprintf(mf, "  \"utf16Clip\": [%d, %d, %d, %d],\n", u16_cx0, u16_cy0, u16_cx1, u16_cy1);
+    fprintf(mf, "  \"u16BatchRuns\": [");
+    for (uint32_t r = 0; r < 4u; ++r) {
+      fprintf(mf, "%s{\"pixelSize\":%u,\"flags\":%u,\"fgArgb\":%u,\"penX0\":%d,\"penY0\":%d,\"clip\":[%d,%d,%d,%d]}",
+              r ? "," : "", b_runs[r].pixel_size, b_runs[r].flags, b_runs[r].fg_argb,
+              b_runs[r].pen_x0, b_runs[r].pen_y0,
+              b_runs[r].clip_x0, b_runs[r].clip_y0, b_runs[r].clip_x1, b_runs[r].clip_y1);
+    }
+    fprintf(mf, "],\n");
     fprintf(mf, "  \"width\": %u, \"height\": %u, \"pixelSize\": %u, \"maxLineWidth\": 480,\n", dib_w, dib_h, px_sz);
     fprintf(mf, "  \"penX0\": 12, \"penY0\": 32, \"fgArgb\": %u,\n", fg_argb);
     fprintf(mf, "  \"gray\": { \"glyphCount\": %u, \"glyphsDrawn\": %u, \"pixelsHit\": %u, \"advanceX26_6\": %d, \"lines\": %u },\n",
@@ -433,7 +464,7 @@ int main(int argc, char **argv) {
   hb_blob_destroy(blob);
   FT_Done_Face(ft_face);
   FT_Done_FreeType(ft_lib);
-  free(dib_u16_gray); free(dib_u16_lcd);
+  free(dib_u16_batch); free(dib_u16_gray); free(dib_u16_lcd);
   free(dib_cyr); free(dib_dia); free(dib_ms);
   free(dib_gray); free(dib_lcd); free(dib_tmp); free(font_buf);
   return 0;

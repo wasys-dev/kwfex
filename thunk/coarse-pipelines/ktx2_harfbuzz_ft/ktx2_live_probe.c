@@ -5,18 +5,18 @@
  *
  * Matches PR #124's exact KWXC ABI 10 envelope (`kwfex_abi10_coarse_env_v1`,
  * 32 bytes) with non-colliding KTX2 op selectors:
- *   9  = KTX2_LOAD_FONT       (req_va = font_va, aux_va = out_handle_va, aux_len = font_size)
- *   10 = KTX2_SHAPE_PARAGRAPH (req_va = ktx2_paragraph_req_t*)
- *   11 = KTX2_DONE_FACE       (aux_va = face_handle)
- *   12 = KTX2_EXPORT_LAYOUT   (aux_va = out_layout_va)
+ *   9  = KTX2_LOAD_FONT         (req_va = font_va, aux_va = out_handle_va, aux_len = font_size)
+ *   10 = KTX2_SHAPE_PARAGRAPH   (req_va = ktx2_paragraph_req_t*)
+ *   11 = KTX2_DONE_FACE         (aux_va = face_handle)
+ *   12 = KTX2_EXPORT_LAYOUT     (aux_va = out_layout_va)
+ *   13 = KTX2_SHAPE_UTF16       (req_va = ktx2_paragraph_req_t*, KTX2_UTF16_MAGIC)
+ *   14 = KTX2_SHAPE_UTF16_BATCH (req_va = ktx2_utf16_batch_req_t*, KTX2_UTF16_BATCH_MAGIC)
  *
  * Subtests executed on real Linux ABI 10 (via fork() + mmap() + mprotect()):
  *   1. LP64 Transparent Shared-Object Layout Proof (0 consumer struct patching).
  *   2. HarfBuzz OpenType shaping (ligatures + kerning) & FreeType rasterization.
- *   3. fork() COW isolation: child renders paragraph into shared MAP_PRIVATE DIB
- *      and writes shaped glyphs/descs; parent's 0xA5 pages remain 100% untouched.
- *   4. PROT_READ zero-mutation: child attempts paragraph blit onto PROT_READ 0xA5
- *      page; verifies rejected (rc == -5 / -2 / SIGSEGV) AND 0 bytes mutated.
+ *   3. fork() COW isolation (op 10 UTF-8, op 13 UTF-16LE LCD, op 14 4-run batch).
+ *   4. PROT_READ zero-mutation (op 10 + op 14 batch).
  *   5. Zero private-memory pointer leaks (every glyph_desc.reserved_zero == 0).
  */
 #define _GNU_SOURCE
@@ -35,10 +35,12 @@
 #define KWFEX_ABI10_CPUID_COARSE_LEAF 0x4b575843u /* "KWXC" LE */
 
 enum kwfex_ktx2_coarse_op {
-  KWFEX_COARSE_OP_KTX2_LOAD_FONT       = 9u,
-  KWFEX_COARSE_OP_KTX2_SHAPE_PARAGRAPH = 10u,
-  KWFEX_COARSE_OP_KTX2_DONE_FACE       = 11u,
-  KWFEX_COARSE_OP_KTX2_EXPORT_LAYOUT   = 12u,
+  KWFEX_COARSE_OP_KTX2_LOAD_FONT         = 9u,
+  KWFEX_COARSE_OP_KTX2_SHAPE_PARAGRAPH   = 10u,
+  KWFEX_COARSE_OP_KTX2_DONE_FACE         = 11u,
+  KWFEX_COARSE_OP_KTX2_EXPORT_LAYOUT     = 12u,
+  KWFEX_COARSE_OP_KTX2_SHAPE_UTF16       = 13u,
+  KWFEX_COARSE_OP_KTX2_SHAPE_UTF16_BATCH = 14u,
 };
 
 struct __attribute__((packed)) kwfex_ktx2_env_v1 {
@@ -280,22 +282,150 @@ int main(int argc, char **argv) {
     if (ro_page[i] != 0xa5u) ro_mut++;
   }
 
+  /* 5. Stage D: KWXC op 13 (UTF-16LE ClearType/LCD + clip rect) fork() COW test */
+  static const uint16_t u16_probe_text[] = {
+    'W','A','V','E',' ','f','i',' ','f','l',' ',
+    0x041F,0x0440,0x0438,0x0432,0x0435,0x0442,' ',
+    'c','a','f','e',0x0301,' ',0x20AC,'4','2','!'
+  };
+  const uint32_t u16_probe_units = (uint32_t)(sizeof(u16_probe_text) / sizeof(u16_probe_text[0]));
+  uint8_t *u16_dib = (uint8_t *)mmap(NULL, dib_bytes, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (u16_dib == MAP_FAILED) return 12;
+  memset(u16_dib, 0xa5, dib_bytes);
+  pid_t u16_pid = fork();
+  if (u16_pid < 0) return 13;
+  if (u16_pid == 0) {
+    ktx2_paragraph_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.magic = KTX2_UTF16_MAGIC;
+    req.version = KTX2_VERSION;
+    req.text_len = u16_probe_units;
+    req.pixel_size = 20u;
+    req.face_handle = face_handle;
+    req.text_va = (uint64_t)(uintptr_t)u16_probe_text;
+    req.pen_x0 = 12; req.pen_y0 = 32;
+    req.fg_argb = 0xffffffffu;
+    req.dst_fmt = KTX2_FMT_BGRA;
+    req.clip_x0 = 16; req.clip_y0 = 8; req.clip_x1 = 480; req.clip_y1 = 56;
+    req.dst_dib_va = (uint64_t)(uintptr_t)u16_dib;
+    req.dst_width = dib_w; req.dst_height = dib_h; req.dst_stride = dib_w * 4u;
+    req.flags = KTX2_FLAG_LCD_RGB;
+    int32_t rc = kwfex_ktx2_call(
+        KWFEX_COARSE_OP_KTX2_SHAPE_UTF16, (uint64_t)(uintptr_t)&req, 0u, 0u);
+    _exit((rc == 0 && req.out_glyph_count > 0u && req.out_pixels_hit > 0u) ? 0 : 25);
+  }
+  int u16_st = 0;
+  if (waitpid(u16_pid, &u16_st, 0) != u16_pid) return 14;
+  int u16_child_exit = WIFEXITED(u16_st) ? WEXITSTATUS(u16_st) : -WTERMSIG(u16_st);
+  int u16_parent_untouched = 1;
+  for (size_t i = 0; i < dib_bytes; ++i) {
+    if (u16_dib[i] != 0xa5u) { u16_parent_untouched = 0; break; }
+  }
+
+  /* 6. Stage D: KWXC op 14 (4-run multi-line UTF-16LE batch) fork() COW + PROT_READ */
+  uint8_t *batch_dib = (uint8_t *)mmap(NULL, dib_bytes, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (batch_dib == MAP_FAILED) return 15;
+  memset(batch_dib, 0xa5, dib_bytes);
+  ktx2_utf16_run_t b_runs[4];
+  memset(b_runs, 0, sizeof(b_runs));
+  const uint32_t b_px[4] = { 14u, 16u, 18u, 14u };
+  const uint32_t b_fl[4] = { KTX2_FLAG_GRAY, KTX2_FLAG_LCD_RGB, KTX2_FLAG_GRAY, KTX2_FLAG_LCD_RGB };
+  const int32_t  b_y[4]  = { 16, 32, 48, 60 };
+  for (uint32_t r = 0u; r < 4u; ++r) {
+    b_runs[r].text_va = (uint64_t)(uintptr_t)u16_probe_text;
+    b_runs[r].text_units = u16_probe_units;
+    b_runs[r].pixel_size = b_px[r];
+    b_runs[r].pen_x0 = 8 + (int32_t)r * 4;
+    b_runs[r].pen_y0 = b_y[r];
+    b_runs[r].fg_argb = 0xffffffffu;
+    b_runs[r].flags = b_fl[r];
+    b_runs[r].clip_x0 = 0; b_runs[r].clip_y0 = 0; b_runs[r].clip_x1 = (int32_t)dib_w; b_runs[r].clip_y1 = (int32_t)dib_h;
+  }
+
+  pid_t bpid = fork();
+  if (bpid < 0) return 16;
+  if (bpid == 0) {
+    ktx2_utf16_batch_req_t breq;
+    memset(&breq, 0, sizeof(breq));
+    breq.magic = KTX2_UTF16_BATCH_MAGIC;
+    breq.version = KTX2_VERSION;
+    breq.run_count = 4u;
+    breq.dst_fmt = KTX2_FMT_BGRA;
+    breq.face_handle = face_handle;
+    breq.runs_va = (uint64_t)(uintptr_t)b_runs;
+    breq.dst_dib_va = (uint64_t)(uintptr_t)batch_dib;
+    breq.dst_width = dib_w; breq.dst_height = dib_h; breq.dst_stride = dib_w * 4u;
+    int32_t rc = kwfex_ktx2_call(
+        KWFEX_COARSE_OP_KTX2_SHAPE_UTF16_BATCH, (uint64_t)(uintptr_t)&breq, 0u, 0u);
+    _exit((rc == 0 && breq.out_runs_done == 4u && breq.out_pixels_hit > 0u) ? 0 : 26);
+  }
+  int bst = 0;
+  if (waitpid(bpid, &bst, 0) != bpid) return 17;
+  int batch_child_exit = WIFEXITED(bst) ? WEXITSTATUS(bst) : -WTERMSIG(bst);
+  int batch_parent_untouched = 1;
+  for (size_t i = 0; i < dib_bytes; ++i) {
+    if (batch_dib[i] != 0xa5u) { batch_parent_untouched = 0; break; }
+  }
+
+  pid_t brpid = fork();
+  if (brpid < 0) return 18;
+  if (brpid == 0) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = ro_sigsegv_handler;
+    sigaction(SIGSEGV, &sa, NULL);
+    ktx2_utf16_batch_req_t breq;
+    memset(&breq, 0, sizeof(breq));
+    breq.magic = KTX2_UTF16_BATCH_MAGIC;
+    breq.version = KTX2_VERSION;
+    breq.run_count = 4u;
+    breq.dst_fmt = KTX2_FMT_BGRA;
+    breq.face_handle = face_handle;
+    breq.runs_va = (uint64_t)(uintptr_t)b_runs;
+    breq.dst_dib_va = (uint64_t)(uintptr_t)ro_page;
+    breq.dst_width = 64u; breq.dst_height = 16u; breq.dst_stride = 256u;
+    int32_t rc = kwfex_ktx2_call(
+        KWFEX_COARSE_OP_KTX2_SHAPE_UTF16_BATCH, (uint64_t)(uintptr_t)&breq, 0u, 0u);
+    _exit(rc != 0 ? 10 : 0);
+  }
+  int brst = 0;
+  if (waitpid(brpid, &brst, 0) != brpid) return 19;
+  int batch_ro_rejected = (WIFSIGNALED(brst) && WTERMSIG(brst) == SIGSEGV) ||
+                          (WIFEXITED(brst) && (WEXITSTATUS(brst) == 42 || WEXITSTATUS(brst) == 10));
+  size_t batch_ro_mut = 0u;
+  for (size_t i = 0u; i < ro_bytes; ++i) {
+    if (ro_page[i] != 0xa5u) batch_ro_mut++;
+  }
+
   kwfex_ktx2_call(KWFEX_COARSE_OP_KTX2_DONE_FACE, 0u, face_handle, 0u);
 
   int ok = layout_ok && (cow_child_exit == 0) && parent_untouched &&
-           (cs.ptr_leaks == 0u) && ro_rejected && (ro_mut == 0u);
+           (cs.ptr_leaks == 0u) && ro_rejected && (ro_mut == 0u) &&
+           (u16_child_exit == 0) && u16_parent_untouched &&
+           (batch_child_exit == 0) && batch_parent_untouched &&
+           batch_ro_rejected && (batch_ro_mut == 0u);
   printf("KTX2_LIVE_PROBE_RESULT {\"ok\":%s,\"lp64_layout_ok\":%s,\"ktx2_rc\":%d,"
          "\"glyph_count\":%u,\"glyphs_drawn\":%u,\"pixels_hit\":%u,\"ptr_leaks\":%u,"
          "\"dib_fnv1a\":\"%08x\",\"cow_child_exit\":%d,\"parent_untouched\":%s,"
-         "\"minflt_delta\":%ld,\"ro_mode\":\"%s\",\"ro_mutated_bytes\":%zu}\n",
+         "\"minflt_delta\":%ld,\"ro_mode\":\"%s\",\"ro_mutated_bytes\":%zu,"
+         "\"u16_op13_exit\":%d,\"u16_parent_untouched\":%s,"
+         "\"batch_op14_exit\":%d,\"batch_parent_untouched\":%s,"
+         "\"batch_ro_rejected\":%s,\"batch_ro_mutated_bytes\":%zu}\n",
          ok ? "true" : "false",
          layout_ok ? "true" : "false",
          (int)cs.rc, cs.glyph_count, cs.glyphs_drawn, cs.pixels_hit, cs.ptr_leaks,
          cs.dib_hash, cow_child_exit,
          parent_untouched ? "true" : "false",
-         cs.minflt_delta, ro_mode, ro_mut);
+         cs.minflt_delta, ro_mode, ro_mut,
+         u16_child_exit, u16_parent_untouched ? "true" : "false",
+         batch_child_exit, batch_parent_untouched ? "true" : "false",
+         batch_ro_rejected ? "true" : "false", batch_ro_mut);
   fflush(stdout);
 
+  munmap(batch_dib, dib_bytes);
+  munmap(u16_dib, dib_bytes);
   munmap(ro_page, ro_bytes);
   munmap(cow_dib, dib_bytes);
   free(font_buf);

@@ -147,6 +147,7 @@ static uint32_t g_cache_misses_total = 0u;
 /* Scratch buffers in private mem1 */
 static uint8_t             g_text_buf[KTX2_MAX_TEXT_BYTES];
 static uint16_t            g_utf16_buf[KTX2_MAX_UTF16_UNITS] __attribute__((aligned(4)));
+static ktx2_utf16_run_t    g_batch_runs[KTX2_MAX_BATCH_RUNS];
 static ktx2_shaped_glyph_t g_shaped[KTX2_MAX_GLYPHS];
 static ktx2_glyph_desc_t   g_descs[KTX2_MAX_GLYPHS];
 static uint8_t             g_fallback_bmp[64u * 1024u];
@@ -1007,4 +1008,155 @@ extern "C" int32_t ktx2_shape_and_blit_paragraph(uint64_t req_va) {
 
 extern "C" int32_t ktx2_shape_and_blit_utf16_v1(uint64_t req_va) {
   return execute_shape_and_blit_internal(req_va, 1);
+}
+
+/* Stage D: Multi-run UTF-16LE document batch in ONE Wasm call.
+ * 100% atomic multi-run preflight: if ANY run hits UNMAPPED (-1), COW_RO (-5),
+ * CODE_PAGE (-6), or OVERLAP (-7), ZERO bytes are mutated across runs 0..N-1. */
+extern "C" int32_t ktx2_shape_and_blit_utf16_batch_v1(uint64_t req_va) {
+  ensure_init();
+  if (ktx2_dtlb_poll_gen(&g_dtlb, m1_load_u32)) reset_dst_win(0u);
+  if (!g_ft_lib || !g_hb_buf) {
+    const int32_t irc = ktx2_init();
+    if (irc != 0) return irc;
+  }
+
+  int32_t rc = 0;
+  if ((rc = dtlb_pf_read(req_va, sizeof(ktx2_utf16_batch_req_t))) != 0) return rc;
+  ktx2_utf16_batch_req_t req;
+  if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
+
+  if (req.magic != KTX2_UTF16_BATCH_MAGIC || req.version != KTX2_VERSION) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.run_count == 0u || req.run_count > KTX2_MAX_BATCH_RUNS) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.dst_fmt > KTX2_FMT_RGBA || req.direction > KTX2_DIR_RTL) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.dst_width == 0u || req.dst_width > KTX2_MAX_DIB_W ||
+      req.dst_height == 0u || req.dst_height > KTX2_MAX_DIB_H ||
+      req.dst_stride < req.dst_width * 4u) return -KWFEX_CF_ST_BAD_ARG;
+
+  const uint64_t dib_bytes = static_cast<uint64_t>(req.dst_stride) * static_cast<uint64_t>(req.dst_height);
+  if (dib_bytes > KTX2_MAX_DIB_BYTES) return -KWFEX_CF_ST_OVERFLOW;
+  const uint64_t runs_bytes = static_cast<uint64_t>(req.run_count) * sizeof(ktx2_utf16_run_t);
+
+  if (ranges_overlap(req_va, sizeof(req), req.dst_dib_va, dib_bytes) ||
+      ranges_overlap(req.runs_va, runs_bytes, req.dst_dib_va, dib_bytes)) {
+    return -KWFEX_CF_ST_OVERLAP;
+  }
+
+  ktx2_face_slot_t *fs = resolve_face(req.face_handle);
+  if (!fs) return -KWFEX_CF_ST_PROT;
+
+  /* Atomic whole-batch preflight: req_out + runs[] + entire dst DIB. */
+  if ((rc = dtlb_pf_write(req_va + KTX2_BATCH_REQ_OUT_OFFSET, KTX2_BATCH_REQ_OUT_BYTES)) != 0) return rc;
+  if ((rc = dtlb_pf_read(req.runs_va, runs_bytes)) != 0) return rc;
+  if ((rc = dtlb_pf_read(req.dst_dib_va, dib_bytes)) != 0) return rc;
+  if ((rc = dtlb_pf_write(req.dst_dib_va, dib_bytes)) != 0) return rc;
+
+  if ((rc = g_read_all(req.runs_va, g_batch_runs, static_cast<uint32_t>(runs_bytes))) != 0) return rc;
+
+  /* Atomic validation & read-preflight across ALL runs BEFORE mutating any DIB byte. */
+  for (uint32_t r = 0u; r < req.run_count; ++r) {
+    const ktx2_utf16_run_t &run = g_batch_runs[r];
+    if (run.text_units == 0u || run.text_units > KTX2_MAX_UTF16_UNITS) return -KWFEX_CF_ST_BAD_ARG;
+    if (run.pixel_size == 0u || run.pixel_size > 128u) return -KWFEX_CF_ST_BAD_ARG;
+    const uint32_t tbytes = run.text_units * 2u;
+    if (ranges_overlap(run.text_va, tbytes, req.dst_dib_va, dib_bytes)) return -KWFEX_CF_ST_OVERLAP;
+    if ((rc = dtlb_pf_read(run.text_va, tbytes)) != 0) return rc;
+  }
+
+  /* Execute all runs with ONE shared 1024-slot 4 KiB VPN write window! */
+  const uint64_t dib_end = req.dst_dib_va + dib_bytes;
+  reset_dst_win(req.dst_dib_va);
+  const int32_t max_w_26_6 = static_cast<int32_t>(req.max_line_width) * 64;
+
+  uint32_t total_glyphs = 0u, total_drawn = 0u, total_hits = 0u, total_misses = 0u, total_px = 0u;
+
+  for (uint32_t r = 0u; r < req.run_count; ++r) {
+    const ktx2_utf16_run_t &run = g_batch_runs[r];
+    const uint32_t tbytes = run.text_units * 2u;
+    if ((rc = g_read_all(run.text_va, g_utf16_buf, tbytes)) != 0) return rc;
+
+    if (fs->hb_pixel_size != run.pixel_size) {
+      hb_font_set_scale(fs->hb_font,
+                        static_cast<int>(run.pixel_size * 64u),
+                        static_cast<int>(run.pixel_size * 64u));
+      hb_font_set_ppem(fs->hb_font, run.pixel_size, run.pixel_size);
+      fs->hb_pixel_size = run.pixel_size;
+    }
+
+    hb_buffer_reset(g_hb_buf);
+    hb_buffer_add_utf16(g_hb_buf, g_utf16_buf,
+                        static_cast<int>(run.text_units), 0u, static_cast<int>(run.text_units));
+    if (req.direction == KTX2_DIR_LTR) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_LTR);
+    else if (req.direction == KTX2_DIR_RTL) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_RTL);
+    hb_buffer_guess_segment_properties(g_hb_buf);
+
+    hb_feature_t features[3];
+    unsigned int num_features = 0u;
+    if (run.flags & KTX2_FLAG_NO_LIGATURES) {
+      features[num_features++] = { HB_TAG('l','i','g','a'), 0u, 0u, static_cast<unsigned int>(-1) };
+      features[num_features++] = { HB_TAG('c','l','i','g'), 0u, 0u, static_cast<unsigned int>(-1) };
+    }
+    if (run.flags & KTX2_FLAG_NO_KERNING) {
+      features[num_features++] = { HB_TAG('k','e','r','n'), 0u, 0u, static_cast<unsigned int>(-1) };
+    }
+    hb_shape(fs->hb_font, g_hb_buf, num_features ? features : nullptr, num_features);
+
+    unsigned int glyph_count = 0u;
+    const hb_glyph_info_t *ginfo = hb_buffer_get_glyph_infos(g_hb_buf, &glyph_count);
+    const hb_glyph_position_t *gpos = hb_buffer_get_glyph_positions(g_hb_buf, &glyph_count);
+    if (glyph_count > KTX2_MAX_GLYPHS) return -KWFEX_CF_ST_OVERFLOW;
+
+    const uint32_t mode = (run.flags & KTX2_FLAG_LCD_RGB) ? KTX2_FLAG_LCD_RGB : KTX2_FLAG_GRAY;
+    const int32_t line_height_px = static_cast<int32_t>(run.pixel_size + (run.pixel_size / 4u) + 2u);
+    const int32_t cx0 = run.clip_x0 < 0 ? 0 : run.clip_x0;
+    const int32_t cy0 = run.clip_y0 < 0 ? 0 : run.clip_y0;
+    const int32_t cx1 = run.clip_x1 > static_cast<int32_t>(req.dst_width) ? static_cast<int32_t>(req.dst_width) : run.clip_x1;
+    const int32_t cy1 = run.clip_y1 > static_cast<int32_t>(req.dst_height) ? static_cast<int32_t>(req.dst_height) : run.clip_y1;
+
+    int32_t cursor_x_26_6 = 0;
+    int32_t line_idx = 0;
+    total_glyphs += glyph_count;
+
+    for (uint32_t i = 0u; i < glyph_count; ++i) {
+      const uint32_t gid = ginfo[i].codepoint;
+      const int32_t x_adv = gpos[i].x_advance;
+      const int32_t x_off = gpos[i].x_offset;
+      const int32_t y_off = gpos[i].y_offset;
+      if (max_w_26_6 > 0 && cursor_x_26_6 > 0 && (cursor_x_26_6 + x_adv) > max_w_26_6) {
+        cursor_x_26_6 = 0;
+        line_idx++;
+      }
+      const int32_t pen_x_px = run.pen_x0 + ktx2_round_26_6(cursor_x_26_6 + x_off);
+      const int32_t pen_y_px = run.pen_y0 + line_idx * line_height_px - ktx2_round_26_6(y_off);
+      cursor_x_26_6 += x_adv;
+
+      if ((rc = cache_lookup_or_raster_gid(
+               req.face_handle, fs, run.pixel_size, gid, mode,
+               &g_resolved[i], &total_hits, &total_misses)) != 0) {
+        return rc;
+      }
+      if (g_resolved[i].width > 0u && g_resolved[i].rows > 0u) total_drawn++;
+
+      if (cx0 < cx1 && cy0 < cy1) {
+        if ((rc = blend_glyph_into_mem1(
+                 req.dst_dib_va, dib_end, req.dst_stride, req.dst_fmt,
+                 cx0, cy0, cx1, cy1, run.fg_argb,
+                 pen_x_px, pen_y_px, &g_resolved[i], &total_px)) != 0) {
+          return rc;
+        }
+      }
+    }
+  }
+
+  const uint32_t out_stats[8] = {
+    req.run_count,
+    total_glyphs,
+    total_drawn,
+    total_hits,
+    total_misses,
+    total_px,
+    0u,
+    0u /* status_out = KWFEX_CF_ST_OK */
+  };
+  return g_write_all(req_va + KTX2_BATCH_REQ_OUT_OFFSET, out_stats, KTX2_BATCH_REQ_OUT_BYTES);
 }

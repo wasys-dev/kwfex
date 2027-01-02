@@ -28,6 +28,7 @@ const oracleDiaPath = opt("--oracle-dia");
 const oracleMsPath = opt("--oracle-ms");
 const oracleU16GrayPath = opt("--oracle-u16-gray");
 const oracleU16LcdPath = opt("--oracle-u16-lcd");
+const oracleU16BatchPath = opt("--oracle-u16-batch");
 const reportPath = opt("--report");
 
 assert.ok(wasmPath && fontPath && oracleGrayPath && oracleLcdPath &&
@@ -46,6 +47,7 @@ const ST_OVERLAP = -7;
 
 const KTX2_MAGIC = 0x3258544b;
 const KTX2_UTF16_MAGIC = 0x3631544b;
+const KTX2_UTF16_BATCH_MAGIC = 0x3631424b;
 const KTX2_VERSION = 1;
 const KTX2_FMT_BGRA = 0;
 const KTX2_FLAG_GRAY = 0;
@@ -220,6 +222,7 @@ const oracleDia = oracleDiaPath ? readFileSync(oracleDiaPath) : null;
 const oracleMs = oracleMsPath ? readFileSync(oracleMsPath) : null;
 const oracleU16Gray = oracleU16GrayPath ? readFileSync(oracleU16GrayPath) : null;
 const oracleU16Lcd = oracleU16LcdPath ? readFileSync(oracleU16LcdPath) : null;
+const oracleU16Batch = oracleU16BatchPath ? readFileSync(oracleU16BatchPath) : null;
 
 const DTLB_ENTRIES = 16384n;
 const DTLB_MASK = 16383n;
@@ -894,6 +897,200 @@ if (oracleU16Gray && oracleU16Lcd && Array.isArray(oracleMeta.utf16Units) && Arr
   };
 }
 
+/* 11. Stage D: Multi-run UTF-16LE document batch (ktx2_shape_and_blit_utf16_batch_v1, KWXC op 14)
+ *     - Bit-exact SHA-256 parity vs native x86-64 oracle on scattered 4K PFNs (0r/0w/0pfR/0pfW)
+ *     - 100% atomic multi-run preflight: run N-1 UNMAPPED (-1), COW_RO (-5), CODE_FLAG (-6) -> 0 bytes mutated!
+ *     - Honest 5-trial [min..max] 20-run batch vs 20 single-run calls benchmark (v8_mock_tlb_only) */
+let u16BatchSha = null;
+let u16BatchReport = null;
+let benchU16Batch20 = null;
+if (oracleU16Batch && Array.isArray(oracleMeta.utf16Units) && Array.isArray(oracleMeta.u16BatchRuns)) {
+  const VA_BATCH_REQ  = 0x10808000n;
+  const VA_BATCH_RUNS = 0x10809000n;
+  const VA_TEXT_U16_B = 0x10807000n; /* already allocated by section 10 */
+  host.allocContig(VA_BATCH_REQ, 4096, 0);
+  host.allocContig(VA_BATCH_RUNS, 4096, 4);
+
+  function buildBatchRunsBuf(runs) {
+    const buf = new ArrayBuffer(runs.length * 48);
+    const dv = new DataView(buf);
+    for (let i = 0; i < runs.length; i++) {
+      const r = runs[i];
+      const o = i * 48;
+      dv.setBigUint64(o + 0, r.textVa, true);
+      dv.setUint32(o + 8, r.textUnits, true);
+      dv.setUint32(o + 12, r.pixelSize, true);
+      dv.setInt32(o + 16, r.penX0, true);
+      dv.setInt32(o + 20, r.penY0, true);
+      dv.setUint32(o + 24, r.fgArgb, true);
+      dv.setUint32(o + 28, r.flags, true);
+      dv.setInt32(o + 32, r.clip[0], true);
+      dv.setInt32(o + 36, r.clip[1], true);
+      dv.setInt32(o + 40, r.clip[2], true);
+      dv.setInt32(o + 44, r.clip[3], true);
+    }
+    return new Uint8Array(buf);
+  }
+  function buildBatchReqBuf(runCount, dibVa, maxLineWidth = 0) {
+    const buf = new ArrayBuffer(96);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_UTF16_BATCH_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, runCount, true);
+    dv.setUint32(12, KTX2_FMT_BGRA, true);
+    dv.setBigUint64(16, faceHandle, true);
+    dv.setBigUint64(24, VA_BATCH_RUNS, true);
+    dv.setBigUint64(32, dibVa, true);
+    dv.setUint32(40, oracleMeta.width, true);
+    dv.setUint32(44, oracleMeta.height, true);
+    dv.setUint32(48, oracleMeta.width * 4, true);
+    dv.setUint32(52, maxLineWidth, true);
+    dv.setUint32(56, 0, true);
+    dv.setUint32(60, 0, true);
+    return new Uint8Array(buf);
+  }
+
+  const u16Len = oracleMeta.utf16Units.length;
+  const parityRuns = oracleMeta.u16BatchRuns.map((r) => ({
+    textVa: VA_TEXT_U16_B,
+    textUnits: u16Len,
+    pixelSize: r.pixelSize,
+    penX0: r.penX0,
+    penY0: r.penY0,
+    fgArgb: r.fgArgb,
+    flags: r.flags,
+    clip: r.clip,
+  }));
+
+  /* 11a. Bit-exact SHA-256 parity on scattered 4K PFNs with inline DTLB (0r/0w/0pfR/0pfW) */
+  dtlbPopulateFromPageTable();
+  bindDtlb(true);
+  host.writeGuest(VA_DIB_SC, bgDib);
+  host.writeGuest(VA_BATCH_RUNS, buildBatchRunsBuf(parityRuns));
+  host.writeGuest(VA_BATCH_REQ, buildBatchReqBuf(parityRuns.length, VA_DIB_SC, 0));
+  host.resetStats();
+  assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_BATCH_REQ), 0, "u16 batch parity failed");
+  const batchOut = new DataView(host.readGuest(VA_BATCH_REQ + 64n, 32).buffer);
+  assert.equal(batchOut.getUint32(0, true), parityRuns.length, "out_runs_done mismatch");
+  assert.ok(batchOut.getUint32(20, true) > 0, "expected out_pixels_hit > 0");
+  const gotBatchDib = host.readGuest(VA_DIB_SC, dibBytesLen);
+  u16BatchSha = sha256(gotBatchDib);
+  assert.equal(u16BatchSha, sha256(oracleU16Batch), "UTF-16LE batch DIB SHA-256 mismatch vs native oracle!");
+  assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0,
+               "UTF-16LE batch expected 0 JS host calls under warm inline DTLB!");
+
+  /* 11b. Atomic multi-run fault safety: run N-1 UNMAPPED (-1), COW_RO (-5), CODE_FLAG (-6) -> 0 bytes mutated! */
+  const sentinelB = makeBgDib(oracleMeta.width, oracleMeta.height);
+  for (let i = 0; i < 64; i++) sentinelB[i] = 0x3c;
+
+  // Case 1: last run (index 3) has UNMAPPED text_va 0x50000000 -> runs 0..2 MUST NOT mutate DIB!
+  const unmappedLastRuns = parityRuns.map((r, i) => i === parityRuns.length - 1 ? { ...r, textVa: 0x50000000n } : r);
+  host.writeGuest(VA_DIB, sentinelB);
+  const beforeUnm = sha256(host.readGuest(VA_DIB, dibBytesLen));
+  host.writeGuest(VA_BATCH_RUNS, buildBatchRunsBuf(unmappedLastRuns));
+  host.writeGuest(VA_BATCH_REQ, buildBatchReqBuf(unmappedLastRuns.length, VA_DIB, 0));
+  assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_BATCH_REQ), ST_UNMAPPED, "batch last-run UNMAPPED must return -1");
+  assert.equal(sha256(host.readGuest(VA_DIB, dibBytesLen)), beforeUnm, "batch last-run UNMAPPED mutated runs 0..N-2!");
+
+  // Case 2: COW_RO on last DIB page -> runs 0..N-1 MUST NOT mutate DIB!
+  host.writeGuest(VA_BATCH_RUNS, buildBatchRunsBuf(parityRuns));
+  host.writeGuest(VA_BATCH_REQ, buildBatchReqBuf(parityRuns.length, VA_DIB, 0));
+  host.setPageFlags(lastDibPage, PAGE_SIZE, 1);
+  dtlbPopulateFromPageTable();
+  bindDtlb(true);
+  assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_BATCH_REQ), ST_COW_RO, "batch COW_RO must return -5");
+  host.setPageFlags(lastDibPage, PAGE_SIZE, 0);
+  assert.equal(sha256(host.readGuest(VA_DIB, dibBytesLen)), beforeUnm, "batch COW_RO mutated DIB!");
+
+  // Case 3: CODE_FLAG on last DIB page -> runs 0..N-1 MUST NOT mutate DIB!
+  host.setPageFlags(lastDibPage, PAGE_SIZE, 2);
+  dtlbPopulateFromPageTable();
+  bindDtlb(true);
+  assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_BATCH_REQ), ST_CODE_PAGE, "batch CODE_FLAG must return -6");
+  host.setPageFlags(lastDibPage, PAGE_SIZE, 0);
+  assert.equal(sha256(host.readGuest(VA_DIB, dibBytesLen)), beforeUnm, "batch CODE_FLAG mutated DIB!");
+
+  u16BatchReport = {
+    runs: parityRuns.length,
+    sha256Exact: true,
+    zeroJsWarmDtlb: { r: 0, w: 0, pfR: 0, pfW: 0 },
+    atomicLastRunUnmappedRc: ST_UNMAPPED,
+    atomicCowRoRc: ST_COW_RO,
+    atomicCodeFlagRc: ST_CODE_PAGE,
+    mutatedBytesOnFault: 0,
+  };
+
+  /* 11c. Honest 5-trial [min..max] 20-run batch vs 20 single-run calls benchmark (scattered 4K, v8_mock_tlb_only) */
+  const N_RUNS = 20;
+  const runs20 = [];
+  for (let i = 0; i < N_RUNS; i++) {
+    const base = parityRuns[i % parityRuns.length];
+    runs20.push({ ...base, penY0: 14 + (i % 6) * 18, clip: [0, 0, oracleMeta.width, oracleMeta.height] });
+  }
+  host.writeGuest(VA_BATCH_RUNS, buildBatchRunsBuf(runs20));
+  host.writeGuest(VA_BATCH_REQ, buildBatchReqBuf(N_RUNS, VA_DIB_SC, 0));
+
+  const VA_SINGLES = 0x1080a000n;
+  host.allocContig(VA_SINGLES, 4096, 0);
+  const singleReqs = runs20.map((r) => buildReq({
+    magic: KTX2_UTF16_MAGIC, textLen: r.textUnits, flags: r.flags, dibVa: VA_DIB_SC,
+    textVa: r.textVa, outGlyphsVa: 0n, outDescsVa: 0n, outCap: 0,
+    pixelSize: r.pixelSize, penX0: r.penX0, penY0: r.penY0, maxLineWidth: 0, clip: r.clip,
+  }));
+  const allSingleBuf = new Uint8Array(N_RUNS * 152);
+  for (let i = 0; i < N_RUNS; i++) allSingleBuf.set(singleReqs[i], i * 152);
+  host.writeGuest(VA_SINGLES, allSingleBuf);
+
+  function bench20Pair(useInlineDtlb, iters) {
+    dtlbPopulateFromPageTable();
+    bindDtlb(useInlineDtlb);
+    for (let w = 0; w < 3; w++) {
+      assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_BATCH_REQ), 0);
+      for (let i = 0; i < N_RUNS; i++) assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_SINGLES + BigInt(i * 152)), 0);
+    }
+    const sRaw = [], sPer = [], bRaw = [], bPer = [];
+    let sHostCalls = 0, bHostCalls = 0;
+    for (let t = 0; t < 5; t++) {
+      host.resetStats();
+      let t0 = performance.now();
+      for (let k = 0; k < iters; k++) {
+        for (let i = 0; i < N_RUNS; i++) assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_SINGLES + BigInt(i * 152)), 0);
+      }
+      let dt = performance.now() - t0;
+      sRaw.push(Number(dt.toFixed(4)));
+      sPer.push(Number((dt / iters).toFixed(4)));
+      if (t === 0) sHostCalls = host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+
+      host.resetStats();
+      t0 = performance.now();
+      for (let k = 0; k < iters; k++) {
+        assert.equal(ex.ktx2_shape_and_blit_utf16_batch_v1(VA_BATCH_REQ), 0);
+      }
+      dt = performance.now() - t0;
+      bRaw.push(Number(dt.toFixed(4)));
+      bPer.push(Number((dt / iters).toFixed(4)));
+      if (t === 0) bHostCalls = host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
+    }
+    const sSort = [...sPer].sort((a, b) => a - b);
+    const bSort = [...bPer].sort((a, b) => a - b);
+    const speedup = Number((sSort[2] / Math.max(0.0001, bSort[2])).toFixed(3));
+    const disjoint = bSort[4] < sSort[0] || sSort[4] < bSort[0];
+    return {
+      runsPerBatch: N_RUNS,
+      itersPerTrial: iters,
+      single20: { minTrialMs: Math.min(...sRaw), min: sSort[0], median: sSort[2], max: sSort[4], hostCallsPerTrial: sHostCalls, trials: sPer },
+      batch1:   { minTrialMs: Math.min(...bRaw), min: bSort[0], median: bSort[2], max: bSort[4], hostCallsPerTrial: bHostCalls, trials: bPer },
+      speedupMedian: speedup,
+      verdict: disjoint && bSort[4] < sSort[0] ? "BATCH_FASTER" : "INCONCLUSIVE",
+    };
+  }
+  benchU16Batch20 = {
+    hostSlice: bench20Pair(false, 8),
+    inlineDtlb: bench20Pair(true, 8),
+  };
+  bindDtlb(false);
+}
+
 assert.equal(ex.ktx2_done_face(faceHandle), 0);
 
 const report = {
@@ -917,6 +1114,7 @@ const report = {
   multiSizeSha256: msSha,
   utf16GraySha256: utf16GraySha,
   utf16LcdSha256: utf16LcdSha,
+  utf16BatchSha256: u16BatchSha,
   zeroPrivatePointerLeaks: true,
   ligaturesApplied: oracleMeta.ligatureDelta,
   kerningDelta26_6: oracleMeta.kerningDelta26_6,
@@ -949,9 +1147,12 @@ const report = {
   utf16ZeroJs,
   bindGen: bindGenReport,
   benchUtf16Scattered4kMsPerParagraph: benchUtf16,
+  utf16Batch: u16BatchReport,
+  benchUtf16Batch20Ms: benchU16Batch20,
 };
 
 if (reportPath) writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n");
 console.log(JSON.stringify(report, null, 2));
 const u16Tag = benchUtf16 ? ` u16_0js=PASS u16_host_ms=${benchUtf16.hostSlice.median} u16_dtlb_ms=${benchUtf16.inlineDtlb.median} u16_verdict=${benchUtf16.verdict} u16_speedup=${benchUtf16.speedupMedian}x` : "";
-console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);
+const b20Tag = benchU16Batch20 ? ` b20_host_spd=${benchU16Batch20.hostSlice.speedupMedian}x(${benchU16Batch20.hostSlice.verdict}) b20_dtlb_spd=${benchU16Batch20.inlineDtlb.speedupMedian}x(${benchU16Batch20.inlineDtlb.verdict})` : "";
+console.log(`KTX2_MEM1_TEST_OK env=v8_mock_tlb_only liveLinuxIntegration=false imports=5 lp64=EXACT sc_ratio=${sliceRatio.toFixed(3)} dtlb_0js=PASS dtlb_host_ms=${benchHostSlice.median} dtlb_0js_ms=${benchInlineDtlb.median} verdict=${dtlbVerdict} speedup=${dtlbSpeedup}x${u16Tag}${b20Tag} lig_delta=${oracleMeta.ligatureDelta} kern_delta=${oracleMeta.kerningDelta26_6}`);
