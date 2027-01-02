@@ -115,7 +115,7 @@ if (p124) {
 lines.push("");
 
 // --- 2. PR #129 LIVE Wine 11.0 Third-Party PEs ---
-lines.push("## 2. LIVE ABI 10 LINUX — `Wine 11.0` Third-Party Upstream PEs (`#129` `53285745855`, 6 PEs `tp1..tp6`)");
+lines.push("## 2. LIVE ABI 10 LINUX — `Wine 11.0` Third-Party Upstream PEs (`#129` `53288584629`, 6 PEs `tp1..tp6`)");
 lines.push("");
 const p129 = findFile(dir129, "third_party_pe_report.json");
 if (p129) {
@@ -167,7 +167,7 @@ if (p129) {
 lines.push("");
 
 // --- 3. PR #130 LIVE GE-Proton11-20 Multi-Subsystem ---
-lines.push("## 3. LIVE ABI 10 LINUX — `GE-Proton11-20` Multi-Subsystem (`#130` `53285747708`)");
+lines.push("## 3. LIVE ABI 10 LINUX — `GE-Proton11-20` Multi-Subsystem (`#130` `53288601800`)");
 lines.push("");
 const p130 = dir130 ? (findFile(dir130, "proton11_multisub_profile_report.json") ?? findFile(dir130, "proton11_multisub_report.json") ?? findMatching(dir130, /proton.*\.json$/i)[0]) : null;
 if (p130) {
