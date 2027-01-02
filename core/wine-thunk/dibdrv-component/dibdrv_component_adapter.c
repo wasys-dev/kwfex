@@ -1166,7 +1166,9 @@ static void comp_copy_rect(const dib_info *dst, const RECT *rc, const dib_info *
   if (g_clip_count > 0u) {
     RECT clipped[KWFEX_KDF2_MAX_CLIP_RECTS];
     int cn = comp_clip_rect(rc, clipped, KWFEX_KDF2_MAX_CLIP_RECTS);
-    if (cn > 0) comp_submit_kpf1_in_module(&q, clipped, cn);
+    for (int i = 0; i < cn && g_fault == 0; ++i) {
+      comp_submit_kpf1_in_module(&q, &clipped[i], 1);
+    }
     return;
   }
   comp_submit_kpf1_in_module(&q, rc, 1);
