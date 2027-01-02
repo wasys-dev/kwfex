@@ -376,17 +376,17 @@ def qualify_guest_pixel_cursors(name, snippet):
              "                if(offset.y == brush->height)\n                {\n                    start_xor = (guest_u32_ptr)bits->xor;"),
         ],
         "gradient_triangle_8888": [],
-        "gradient_rect_8888": [
-            ("    DWORD *ptr = get_pixel_ptr_32( dib, rc->left, rc->top );",
-             "    guest_u32_ptr ptr = get_pixel_ptr_32( dib, rc->left, rc->top );"),
-        ],
+        "gradient_rect_8888": [],
     }
-    if name == "gradient_triangle_8888":
+    if name in ("gradient_triangle_8888", "gradient_rect_8888"):
         updated, count = re.subn(r'\bDWORD\s*\*\s*([a-z_][a-z0-9_]*)', r'guest_u32_ptr \1', snippet)
-        if count < 1:
-            raise RuntimeError("gradient_triangle_8888: expected at least one DWORD * cursor")
-        snippet = updated
-        edits.append(f"qualify {count} GuestVA DWORD* cursor(s) in {name}")
+        if count:
+            snippet = updated
+            edits.append(f"qualify {count} GuestVA DWORD* cursor(s) in {name}")
+        updated, count_u = re.subn(r'\bunsigned\s+int\s*\*\s*([a-z_][a-z0-9_]*)', r'guest_u32_ptr \1', snippet)
+        if count_u:
+            snippet = updated
+            edits.append(f"qualify {count_u} GuestVA uint* cursor(s) in {name}")
     for old, new in helper_replacements.get(name, []):
         if snippet.count(old) != 1:
             raise RuntimeError(f"{name}: expected exactly one GuestVA cursor declaration: {old}")
