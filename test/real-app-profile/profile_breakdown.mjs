@@ -281,6 +281,8 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
         hostPageSliceWriteCalls: Number(lStats.hostPageSliceWriteCalls ?? 0),
         hostPreflightCalls: Number(lStats.hostPreflightCalls ?? 0),
         dtlbFastSliceHits: Number(lStats.dtlbFastSliceHits ?? 0),
+        dtlbPreRefillHits: Number(lStats.dtlbPreRefillHits ?? 0),
+        dtlbPostRefillHits: Number(lStats.dtlbPostRefillHits ?? 0),
         dtlbSlowFallbacks: Number(lStats.dtlbSlowFallbacks ?? 0),
         dtlbHitRatePct: Number(lStats.dtlbHitRatePct ?? 0),
       } : null,
@@ -448,7 +450,7 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
     const ld = llvmSummary.dtlb
       ? ` inline_dtlb_bound=${llvmSummary.dtlb.inline_dtlb_bound} bound_calls=${llvmSummary.dtlb.inlineDtlbBoundCalls} ` +
         `host_slices=${llvmSummary.dtlb.hostPageSliceCalls}(r=${llvmSummary.dtlb.hostPageSliceReadCalls}/w=${llvmSummary.dtlb.hostPageSliceWriteCalls}/pf=${llvmSummary.dtlb.hostPreflightCalls}) ` +
-        `dtlb_fast=${llvmSummary.dtlb.dtlbFastSliceHits}/${llvmSummary.dtlb.dtlbFastSliceHits + llvmSummary.dtlb.dtlbSlowFallbacks}(${llvmSummary.dtlb.dtlbHitRatePct}%)`
+        `dtlb_fast=${llvmSummary.dtlb.dtlbFastSliceHits}/${llvmSummary.dtlb.dtlbFastSliceHits + llvmSummary.dtlb.dtlbSlowFallbacks}(${llvmSummary.dtlb.dtlbHitRatePct}%,pre=${llvmSummary.dtlb.dtlbPreRefillHits},post=${llvmSummary.dtlb.dtlbPostRefillHits})`
       : "";
     console.log(
       `llvm_mem1: steady_workload_ms=${lb.steady_workload_ms}${fmtTrials(llvmSummary.trial_summary)} ` +
