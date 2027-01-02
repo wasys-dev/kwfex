@@ -310,10 +310,10 @@ jobs:
       KTX2_ARTIFACT_ID: '18468278626'
       KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-f70ade5601c7047123ef81c91906ea7b34f36830
       KTX2_DIGEST: sha256:871e9fc969842764624603815d0daa212fa48b5761bd6b5217c2d804e7f695ab
-      KDF2_RUN_ID: '53299290074'
-      KDF2_ARTIFACT_ID: '18466810189'
-      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-9c8af335b43d247d8f4314a39208e520f68f7111
-      KDF2_DIGEST: sha256:78bf2172f410a5d94cb5fc7f34117b43ad35347eb400e43d8f2956a9902d5ee0
+      KDF2_RUN_ID: '53306969631'
+      KDF2_ARTIFACT_ID: '18468548603'
+      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-6a31995fdf1f5a92d1d6e4908be29cb364e483cb
+      KDF2_DIGEST: sha256:1e3faab9b4c9b29623da16f925659d3e8f5ead6f6c8c4405f4c0028ddcc7addf
       # Explicit opt-in live consumer hooks (default OFF so baseline & 6 core arms stay untouched).
       # #127 Stage P ge-proton-freetype-ktx2-hook.patch (-DKWFEX_KTX2_WIN32U_HOOK)
       # #128 Stage T win32u-dibdrv-kdf2-hook.patch (-DKWFEX_KDF2_WIN32U_HOOK)
@@ -616,7 +616,7 @@ jobs:
             --autobatch-mode ddb \
             --trials 3
 
-          # Arm 5: proton_coarse_pipeline (pinned #122 18469580264 + #127 KTX2 18468278626 + #128 KDF2 18466810189 + all 5 live probes)
+          # Arm 5: proton_coarse_pipeline (pinned #122 18469580264 + #127 KTX2 18468278626 + #128 KDF2 18468548603 + all 5 live probes)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_coarse_pipeline \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -699,12 +699,12 @@ jobs:
       KTX2_ARTIFACT_ID: '18468278626'
       KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-f70ade5601c7047123ef81c91906ea7b34f36830
       KTX2_DIGEST: sha256:871e9fc969842764624603815d0daa212fa48b5761bd6b5217c2d804e7f695ab
-      KDF2_RUN_ID: '53299290074'
-      KDF2_ARTIFACT_ID: '18466810189'
-      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-9c8af335b43d247d8f4314a39208e520f68f7111
-      KDF2_DIGEST: sha256:78bf2172f410a5d94cb5fc7f34117b43ad35347eb400e43d8f2956a9902d5ee0
+      KDF2_RUN_ID: '53306969631'
+      KDF2_ARTIFACT_ID: '18468548603'
+      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-6a31995fdf1f5a92d1d6e4908be29cb364e483cb
+      KDF2_DIGEST: sha256:1e3faab9b4c9b29623da16f925659d3e8f5ead6f6c8c4405f4c0028ddcc7addf
       KTX2_REF: d0ca07cb8d9a5b4a120ae4c65197ea57b8e201ee
-      KDF2_REF: 9c8af335b43d247d8f4314a39208e520f68f7111
+      KDF2_REF: 6a31995fdf1f5a92d1d6e4908be29cb364e483cb
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -838,6 +838,16 @@ jobs:
           git -C "$PROTON_WINE_SRC" apply "$PWD/test/proton-profile/thunk/win32u-dib-vtable-m1-hook.patch"
           git -C "$PROTON_WINE_SRC" apply "/tmp/ktx2-ov/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ge-proton-freetype-ktx2-hook.patch"
           git -C "$PROTON_WINE_SRC" apply "/tmp/kdf2-ov/core/wine-thunk/dibdrv-component/wine_integration/win32u-dibdrv-kdf2-hook.patch"
+          # Ensure dibdrv_GetImage flushes pending intra-frame KDF2 draws when no ExtTextOut/PatBlt/PutImage intervenes (#128 Stage AD.3).
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            let s = fs.readFileSync(p, "utf8");
+            const anchor = "    kwfex_autobatch_flush_if_dst(pdev->dib.bits.ptr);\n";
+            if (s.split(anchor).length !== 2) throw new Error("dibdrv_GetImage anchor mismatch");
+            const inject = "    { extern int kwfex_kdf2_w32_hook_gdi_flush(void); kwfex_kdf2_w32_hook_gdi_flush(); }\n";
+            fs.writeFileSync(p, s.replace(anchor, anchor + inject));
+          ' "$PROTON_WINE_SRC/dlls/win32u/dibdrv/bitblt.c"
           cp /tmp/ktx2-ov/thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_contract_v1.h "$PROTON_WINE_SRC/dlls/win32u/"
           cp /tmp/ktx2-ov/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.{h,c} "$PROTON_WINE_SRC/dlls/win32u/"
           cp /tmp/kdf2-ov/core/wine-thunk/dibdrv-component/dibdrv_kdf2_contract.h "$PROTON_WINE_SRC/dlls/win32u/dibdrv/"
@@ -911,6 +921,7 @@ jobs:
           grep -qE "HAVE_FREETYPE|SONAME_LIBFREETYPE" /tmp/proton-k-build/include/config.h || { echo "ERROR: FreeType missing"; exit 1; }
           grep -qE "SONAME_LIBEGL" /tmp/proton-k-build/include/config.h || { echo "ERROR: EGL missing"; exit 1; }
           readelf -h "$BUILT_SO" | grep -q 'Advanced Micro Devices X86-64'
+          nm -g "$BUILT_SO" | grep -q kwfex_kdf2_w32_hook_exttextout || { echo "ERROR: kwfex_kdf2_w32_hook_exttextout missing"; exit 1; }
           strip --strip-unneeded "$BUILT_SO"
           cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/proton11-win32u-consumer-smoke/win32u.so"
           ls -lh "$GITHUB_WORKSPACE/out/proton11-win32u-consumer-smoke/win32u.so"
