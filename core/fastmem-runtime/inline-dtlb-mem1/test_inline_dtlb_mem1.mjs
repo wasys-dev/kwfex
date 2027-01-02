@@ -5881,6 +5881,90 @@ let stageAMChecks = 0;
   stageAMChecks++; pass();
 }
 
+/* --- 42. Stage AN: End-to-end 4-module telemetry JSON round-trip + codeFlagDirectWriteViolations===0 --- */
+const stageAN = {};
+let stageANChecks = 0;
+if (dtlbIl2Info) {
+  const BASE = 0x00007fff20000000n;
+  const CODE_VA = BASE + PAGE;
+  const COW_VA = BASE + 2n * PAGE;
+  const rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + 6n * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const dv = new DataView(memory.buffer);
+  const writeSlot = (base, pva, tag, addVal) => {
+    const off = Number(base) + Number((pva >> 12n) & DTLB_MASK) * 16;
+    dv.setBigUint64(off, tag, true);
+    dv.setBigUint64(off + 8, addVal, true);
+  };
+  let lastStatus = 0, reqPf = 0;
+  const k = {
+    kwfex_c2_dtlb_r_base_v1: () => rBase,
+    kwfex_c2_dtlb_w_base_v1: () => wBase,
+    kwfex_gva_last_status_v1: () => lastStatus,
+    kwfex_gva_required_page_fault_v1: () => reqPf,
+    kwfex_gva_load_u8_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p === BASE || p === CODE_VA || p === COW_VA) {
+        const idx = (p - BASE) / PAGE;
+        writeSlot(rBase, p, p >> 12n, (pfnBase + idx * PAGE - p) & 0xffffffffffffffffn);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      writeSlot(rBase, p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 0;
+    },
+    kwfex_gva_check_write_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p === BASE) {
+        const a = (pfnBase - p) & 0xffffffffffffffffn;
+        writeSlot(rBase, p, p >> 12n, a); writeSlot(wBase, p, p >> 12n, a);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      if (p === CODE_VA) {
+        writeSlot(rBase, p, p >> 12n, (pfnBase + PAGE - p) & 0xffffffffffffffffn);
+        writeSlot(wBase, p, (p >> 12n) | CODE_FLAG, 0n);
+        lastStatus = 2; reqPf = 0; return 2;
+      }
+      if (p === COW_VA) {
+        writeSlot(rBase, p, p >> 12n, (pfnBase + 2n * PAGE - p) & 0xffffffffffffffffn);
+        writeSlot(wBase, p, INVALID_TAG, 0n);
+        lastStatus = 5; reqPf = 1; return 5;
+      }
+      writeSlot(wBase, p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 1;
+    },
+  };
+  const coarse = createAbi10CoarseAdapter({
+    memory, kernel: k, cpu: 0, asidId: 0xe00000001n,
+    modules: {
+      kbt1: { mod: dtlbInfo.mod, genArg2: "mode" },
+      kpf1: dtlbIl2Info.mod,
+      ktx2: dtlbInfo.mod,
+      kdf2: dtlbIl2Info.mod,
+    },
+  });
+  coarse.adapter.bus.refiller.clearTable();
+  coarse.adapter.resetStats();
+  assert.equal(coarse.preflightSpan(BASE, PAGE, true), 0);
+  assert.equal(coarse.preflightSpan(CODE_VA, PAGE, true), -6);
+  assert.equal(coarse.preflightSpan(COW_VA, PAGE, true), -5);
+  const rawJson = JSON.stringify(coarse.getBusTelemetrySchema({ label: "v8_mock_tlb_only", liveLinuxIntegration: false }));
+  const parsed = JSON.parse(rawJson);
+  const v = validateBusTelemetrySchema(parsed);
+  assert.equal(v.ok, true, `AN1 schema check failed: ${v.errors.join(",")}`);
+  assert.equal(parsed.moduleCount, 4);
+  assert.equal(parsed.codeFlagBlocked, 1);
+  assert.equal(parsed.cowRoBlocked, 1);
+  assert.equal(parsed.lastPfRestart, "3");
+  assert.equal(parsed.modules.kbt1.dirtyEpoch, "n/a");
+  assert.equal(codeFlagDirectWriteViolations, 0, "AN1 zero CODE_FLAG direct write violations");
+
+  stageAN.an1_telemetry_roundtrip_and_codeflag_zero = {
+    schemaOk: v.ok, modules: parsed.moduleCount, codeFlagBlocked: parsed.codeFlagBlocked,
+    cowRoBlocked: parsed.cowRoBlocked, lastPfRestart: parsed.lastPfRestart,
+    codeFlagViolations: codeFlagDirectWriteViolations, kbt1Abi24Na: true,
+  };
+  stageANChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -5922,6 +6006,7 @@ const report = {
   stageAKChecks,
   stageALChecks,
   stageAMChecks,
+  stageANChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -5963,6 +6048,7 @@ const report = {
   stageAK,
   stageAL,
   stageAM,
+  stageAN,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -5970,7 +6056,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} stageAMChecks=${stageAMChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} stageAMChecks=${stageAMChecks} stageANChecks=${stageANChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
