@@ -13,7 +13,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,24 +8041,638 @@
+@@ -8036,24 +8041,649 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -168,6 +168,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    uint8_t  valid;
 +} kwfex_ab_dib_entry;
 +static kwfex_ab_dib_entry kwfex_ab_dib_tab[1024];
++static uint32_t kwfex_ab_ddb_seen = 0;
 +
 +void kwfex_ab_mark_dib_kind(const void *bits_ptr, int is_dibsection);
 +void kwfex_ab_mark_dib_kind(const void *bits_ptr, int is_dibsection)
@@ -175,18 +176,20 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    uint64_t va = (uint64_t)(uintptr_t)bits_ptr;
 +    uint32_t slot;
 +    if (!va) return;
++    if (is_dibsection && !__atomic_load_n(&kwfex_ab_ddb_seen, __ATOMIC_RELAXED)) return;
 +    slot = (uint32_t)((va >> 4) ^ (va >> 16) ^ (va >> 28)) & 1023u;
 +    __atomic_store_n(&kwfex_ab_dib_tab[slot].valid, 0, __ATOMIC_RELEASE);
 +    __atomic_store_n(&kwfex_ab_dib_tab[slot].va, va, __ATOMIC_RELAXED);
 +    __atomic_store_n(&kwfex_ab_dib_tab[slot].is_dib, is_dibsection ? 1u : 0u, __ATOMIC_RELAXED);
 +    __atomic_store_n(&kwfex_ab_dib_tab[slot].valid, 1, __ATOMIC_RELEASE);
++    if (!is_dibsection) __atomic_store_n(&kwfex_ab_ddb_seen, 1u, __ATOMIC_RELEASE);
 +}
 +
 +static int kwfex_ab_is_dibsection(const void *bits_ptr)
 +{
 +    uint64_t va = (uint64_t)(uintptr_t)bits_ptr;
 +    uint32_t slot;
-+    if (!va) return 1;
++    if (!va || !__atomic_load_n(&kwfex_ab_ddb_seen, __ATOMIC_ACQUIRE)) return 1;
 +    slot = (uint32_t)((va >> 4) ^ (va >> 16) ^ (va >> 28)) & 1023u;
 +    if (__atomic_load_n(&kwfex_ab_dib_tab[slot].valid, __ATOMIC_ACQUIRE) &&
 +        __atomic_load_n(&kwfex_ab_dib_tab[slot].va, __ATOMIC_RELAXED) == va)
@@ -259,6 +262,14 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    kwfex_vt_fn = fn;
 +    __atomic_store_n(&kwfex_vt_state, 1, __ATOMIC_RELEASE);
 +    return fn;
++}
++
++int kwfex_ab_active(void);
++int kwfex_ab_active(void)
++{
++    if (__builtin_expect(__atomic_load_n(&kwfex_vt_state, __ATOMIC_ACQUIRE) == 0, 0))
++        kwfex_vt_get_fn();
++    return __atomic_load_n(&kwfex_ab_mode, __ATOMIC_ACQUIRE) >= 1;
 +}
 +
 +static void kwfex_vt_fill_surface(kwfex_vt_surface_va_v1 *s, const dib_info *d)
@@ -748,7 +759,7 @@ diff --git a/dlls/win32u/dibdrv/dc.c b/dlls/win32u/dibdrv/dc.c
 diff --git a/dlls/win32u/bitblt.c b/dlls/win32u/bitblt.c
 --- a/dlls/win32u/bitblt.c
 +++ b/dlls/win32u/bitblt.c
-@@ -593,6 +593,74 @@
+@@ -593,6 +593,75 @@
  
      if (!rop_uses_src( rop )) return NtGdiPatBlt( hdcDst, xDst, yDst, widthDst, heightDst, rop );
  
@@ -757,12 +768,13 @@ diff --git a/dlls/win32u/bitblt.c b/dlls/win32u/bitblt.c
 +        get_gdi_object_type( hdcDst ) == NTGDI_OBJ_MEMDC &&
 +        get_gdi_object_type( hdcSrc ) == NTGDI_OBJ_MEMDC)
 +    {
++        extern int kwfex_ab_active(void);
 +        extern int kwfex_ab_try_stretch_blt(
 +            const void *dst_bits, int dst_w, int dst_h, int dst_stride,
 +            const void *src_bits, int src_w, int src_h, int src_stride,
 +            int dst_x, int dst_y, int dst_rw, int dst_rh,
 +            int src_x, int src_y, int src_rw, int src_rh);
-+        DC *d_dst = get_dc_ptr( hdcDst );
++        DC *d_dst = kwfex_ab_active() ? get_dc_ptr( hdcDst ) : NULL;
 +        if (d_dst)
 +        {
 +            DC *d_src = get_dc_ptr( hdcSrc );
@@ -823,7 +835,7 @@ diff --git a/dlls/win32u/bitblt.c b/dlls/win32u/bitblt.c
      if (!(dcDst = get_dc_ptr( hdcDst ))) return FALSE;
  
      if ((dcSrc = get_dc_ptr( hdcSrc )))
-@@ -862,6 +930,75 @@
+@@ -862,6 +931,76 @@
      if(widthDest < 0 || heightDest < 0 || widthSrc < 0 || heightSrc < 0) {
          TRACE("Cannot mirror\n");
          return FALSE;
@@ -834,11 +846,12 @@ diff --git a/dlls/win32u/bitblt.c b/dlls/win32u/bitblt.c
 +        get_gdi_object_type( hdcDest ) == NTGDI_OBJ_MEMDC &&
 +        get_gdi_object_type( hdcSrc ) == NTGDI_OBJ_MEMDC)
 +    {
++        extern int kwfex_ab_active(void);
 +        extern int kwfex_ab_try_transparent_blt(
 +            const void *dst_bits, int dst_w, int dst_h, int dst_stride,
 +            const void *src_bits, int src_w, int src_h, int src_stride,
 +            int dst_x, int dst_y, int src_x, int src_y, int w, int h, unsigned int key_argb);
-+        DC *dc_dst = get_dc_ptr( hdcDest );
++        DC *dc_dst = kwfex_ab_active() ? get_dc_ptr( hdcDest ) : NULL;
 +        if (dc_dst)
 +        {
 +            DC *dc_s = get_dc_ptr( hdcSrc );
