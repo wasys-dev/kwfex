@@ -3134,7 +3134,7 @@ if (kbtMem1WasmPath) {
     const spr64SimdSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
     ok(spr64SimdSha === spr64ScalarSha,
       `KBT1_MEM1 sprite64 simd2x SHA-256 mismatch: ${spr64SimdSha} != ${spr64ScalarSha}`);
-    const SPR64_ITERS = 24;
+    const SPR64_ITERS = 36;
     const spr64ScS = [], spr64SmS = [];
     for (let r = 0; r < 5; r++) {
       const t0 = performance.now();
@@ -3505,6 +3505,145 @@ if (kbtMem1WasmPath) {
       scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
       console.log(`PASS [KBT1_MEM1_NUKLEAR_UI256_AA16] cmds=256x${UI_ITERS} warm=0r/0w/0pf sha=${uiSmSha.slice(0, 12)} scalar_ms=${uiScM.toFixed(3)}[${Math.min(...uiScS).toFixed(3)}..${Math.max(...uiScS).toFixed(3)}] simd_ms=${uiSmM.toFixed(3)}[${Math.min(...uiSmS).toFixed(3)}..${Math.max(...uiSmS).toFixed(3)}] minTrialMs=${uiMinTrial.toFixed(3)} simd_vs_scalar=${(uiScM / Math.max(0.001, uiSmM)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
     }
+
+    /* Stage M: KBT1_CMD_PAT_BLT (op=13) — 8x8 color tile (with phase offset + RGBA->BGRA),
+     * 8x8 1bpp mono hatch mask, PATINVERT (solid + tiled), DSTINVERT + MASK_RGB24 + ZERO_ALPHA,
+     * warm inline DTLB 0r/0w/0pf, exact JS reference + scalar/SIMD parity, atomic -6/-5/-1! */
+    const PAT_TILE_VA = 0x80_4380_0000n;
+    const PAT_MONO_VA = 0x80_4380_1000n;
+    mapScattered(PAT_TILE_VA, 1, 0x51a7beef);
+    mapScattered(PAT_MONO_VA, 1, 0x62b8c0de);
+    const patTileBuf = Buffer.alloc(8 * 8 * 4);
+    for (let y = 0; y < 8; y++) {
+      for (let x = 0; x < 8; x++) {
+        /* RGBA source tile so swap_rb is exercised when dst_fmt=BGRA */
+        const o = (y * 8 + x) * 4;
+        patTileBuf[o + 0] = (0x20 + x * 27) & 0xff; /* R */
+        patTileBuf[o + 1] = (0x40 + y * 23) & 0xff; /* G */
+        patTileBuf[o + 2] = (0x80 + (x + y) * 15) & 0xff; /* B */
+        patTileBuf[o + 3] = 0xcc; /* A */
+      }
+    }
+    const patMonoBuf = Buffer.from([0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55]); /* 50% checkerboard */
+    scatHost.writeBytes(PAT_TILE_VA, patTileBuf);
+    scatHost.writeBytes(PAT_MONO_VA, patMonoBuf);
+    for (const [pva, off] of scatHost.pages.entries()) {
+      if (pva === PAT_TILE_VA || pva === PAT_MONO_VA) writeDtlbEntry(tlbRBase, pva, pva >> 12n, off);
+    }
+    const patCmds = Buffer.alloc(5 * 64);
+    /* cmd 0: 32bpp 8x8 RGBA tile COPY with origin phase (3,5) + MASK_RGB24 (0x100) */
+    patCmds.writeUInt32LE(13, 0); patCmds.writeUInt32LE(0x100, 4);
+    patCmds.writeInt32LE(11, 8); patCmds.writeInt32LE(7, 12);
+    patCmds.writeUInt32LE(35, 16); patCmds.writeUInt32LE(19, 20);
+    patCmds.writeUInt32LE(0, 24); patCmds.writeUInt32LE(1, 28); /* RGBA */
+    patCmds.writeBigUInt64LE(PAT_TILE_VA, 32); patCmds.writeUInt32LE(32, 40);
+    patCmds.writeUInt32LE(3, 44); patCmds.writeUInt32LE(5, 48);
+    patCmds.writeUInt32LE(8, 56); patCmds.writeUInt32LE(8, 60);
+    /* cmd 1: 8x8 1bpp mono hatch COPY (flags=0x400), fg=0xffe0a020, bg=0xff102030 */
+    patCmds.writeUInt32LE(13, 64 + 0); patCmds.writeUInt32LE(0x400, 64 + 4);
+    patCmds.writeInt32LE(60, 64 + 8); patCmds.writeInt32LE(10, 64 + 12);
+    patCmds.writeUInt32LE(29, 64 + 16); patCmds.writeUInt32LE(17, 64 + 20);
+    patCmds.writeUInt32LE(0xffe0a020, 64 + 24);
+    patCmds.writeBigUInt64LE(PAT_MONO_VA, 64 + 32); patCmds.writeUInt32LE(1, 64 + 40);
+    patCmds.writeUInt32LE(1, 64 + 44); patCmds.writeUInt32LE(2, 64 + 48);
+    patCmds.writeUInt32LE(0xff102030, 64 + 52);
+    /* cmd 2: solid PATINVERT (rop=2, src_va=0) */
+    patCmds.writeUInt32LE(13, 128 + 0); patCmds.writeUInt32LE(2, 128 + 4);
+    patCmds.writeInt32LE(100, 128 + 8); patCmds.writeInt32LE(12, 128 + 12);
+    patCmds.writeUInt32LE(27, 128 + 16); patCmds.writeUInt32LE(15, 128 + 20);
+    patCmds.writeUInt32LE(0x0055aa33, 128 + 24);
+    /* cmd 3: mono hatch PATINVERT (rop=2 | MONO=0x400 | ZERO_ALPHA=0x200) */
+    patCmds.writeUInt32LE(13, 192 + 0); patCmds.writeUInt32LE(2 | 0x400 | 0x200, 192 + 4);
+    patCmds.writeInt32LE(140, 192 + 8); patCmds.writeInt32LE(12, 192 + 12);
+    patCmds.writeUInt32LE(24, 192 + 16); patCmds.writeUInt32LE(16, 192 + 20);
+    patCmds.writeUInt32LE(0xffffffff, 192 + 24);
+    patCmds.writeBigUInt64LE(PAT_MONO_VA, 192 + 32);
+    patCmds.writeUInt32LE(0x00000000, 192 + 52);
+    /* cmd 4: DSTINVERT (rop=1 | MASK_RGB24=0x100) */
+    patCmds.writeUInt32LE(13, 256 + 0); patCmds.writeUInt32LE(1 | 0x100, 256 + 4);
+    patCmds.writeInt32LE(180, 256 + 8); patCmds.writeInt32LE(12, 256 + 12);
+    patCmds.writeUInt32LE(23, 256 + 16); patCmds.writeUInt32LE(13, 256 + 20);
+
+    const patRef = Buffer.from(kbtOracleFrame);
+    const patRefDv = new DataView(patRef.buffer, patRef.byteOffset, patRef.byteLength);
+    const argbToBgra = (c) => (((c & 0xff) << 0) | (((c >>> 8) & 0xff) << 8) | (((c >>> 16) & 0xff) << 16) | (((c >>> 24) & 0xff) << 24)) >>> 0;
+    const patTileAt = (px, py) => {
+      const o = ((py & 7) * 8 + (px & 7)) * 4;
+      const r = patTileBuf[o], g = patTileBuf[o + 1], b = patTileBuf[o + 2], a = patTileBuf[o + 3];
+      return (b | (g << 8) | (r << 16) | (a << 24)) >>> 0;
+    };
+    const patMonoAt = (px, py, fg, bg) => (((patMonoBuf[py & 7] >>> (7 - (px & 7))) & 1) ? fg : bg) >>> 0;
+    const applyPatRef = (x0, y0, w, h, rop, flags, fn) => {
+      for (let y = y0; y < y0 + h; y++) {
+        for (let x = x0; x < x0 + w; x++) {
+          const off = (y * KB_W + x) * 4;
+          const d = patRefDv.getUint32(off, true);
+          const p = fn(x, y);
+          let r = rop === 1 ? (~d >>> 0) : (rop === 2 ? ((d ^ p) >>> 0) : p);
+          if (flags & 0x100) r = ((r & 0x00ffffff) | (d & 0xff000000)) >>> 0;
+          else if (flags & 0x200) r = (r & 0x00ffffff) >>> 0;
+          patRefDv.setUint32(off, r, true);
+        }
+      }
+    };
+    applyPatRef(11, 7, 35, 19, 0, 0x100, (x, y) => patTileAt(x + 3, y + 5));
+    applyPatRef(60, 10, 29, 17, 0, 0x400, (x, y) => patMonoAt(x + 1, y + 2, argbToBgra(0xffe0a020), argbToBgra(0xff102030)));
+    applyPatRef(100, 12, 27, 15, 2, 0, () => argbToBgra(0x0055aa33));
+    applyPatRef(140, 12, 24, 16, 2, 0x600, (x, y) => patMonoAt(x, y, 0xffffffff, 0));
+    applyPatRef(180, 12, 23, 13, 1, 0x100, () => 0);
+    const patRefSha = sha256(patRef);
+
+    const patReq = Buffer.from(buildKbtReq(5, SCAT_CMDS));
+    patReq.writeBigUInt64LE(SCAT_DST, 24);
+    scatHost.writeBytes(SCAT_CMDS, patCmds);
+    scatHost.writeBytes(SCAT_REQ, patReq);
+    scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1_scalar(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "KBT1_MEM1 PAT_BLT scalar inline DTLB 0/0/0/0 ok");
+    const patScSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "KBT1_MEM1 PAT_BLT simd inline DTLB 0/0/0/0 ok");
+    const patSmSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+    ok(patScSha === patRefSha && patSmSha === patRefSha,
+      `KBT1_MEM1 PAT_BLT SHA mismatch sc=${patScSha.slice(0, 12)} sm=${patSmSha.slice(0, 12)} ref=${patRefSha.slice(0, 12)}`);
+
+    /* Atomic CODE_FLAG -6, COW_RO -5, UNMAPPED -1 zero-mutation checks on PAT_BLT. */
+    const patInitSha = sha256(kbtOracleFrame);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    writeDtlbEntry(tlbWBase, midScatPage, midVpn | DTLB_CODE_FLAG, midOff);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -6 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === patInitSha,
+      "KBT1_MEM1 PAT_BLT CODE_FLAG -6 zero mutation");
+    writeDtlbEntry(tlbWBase, midScatPage, midVpn, midOff);
+
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    scatHost.roPages.add(midScatPage);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -5 &&
+       sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === patInitSha,
+      "KBT1_MEM1 PAT_BLT COW_RO -5 zero mutation");
+    scatHost.roPages.delete(midScatPage);
+
+    scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+    const patBadCmds = Buffer.from(patCmds);
+    patBadCmds.writeBigUInt64LE(0x80_9999_0000n, 32);
+    scatHost.writeBytes(SCAT_CMDS, patBadCmds);
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -1 &&
+       sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === patInitSha,
+      "KBT1_MEM1 PAT_BLT UNMAPPED -1 zero mutation");
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    console.log(`PASS [KBT1_MEM1_PAT_BLT] ops=tile8x8+mono_hatch+patinvert+dstinvert warm=0r/0w/0pf code_flag=-6 cow_ro=-5 unmapped=-1 sha=${patSmSha.slice(0, 12)} parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
   /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:

@@ -36,7 +36,19 @@ enum {
   KBT1_CMD_ROP_BLT           = 10u, /* Bitwise ROPs: flags&0xff = KBT1_ROP_*, flags&0x300 = alpha mask mode */
   KBT1_CMD_GLYPH_ALPHA8      = 11u, /* 8-bit coverage mask (bpp=1) + color_argb fg -> 32bpp dst (flags: KBT1_GLYPH_*) */
   KBT1_CMD_GLYPH_SUBPIXEL_LCD = 12u, /* 32bpp RGB-alpha mask (bpp=4) + color_argb fg -> 32bpp dst (flags: KBT1_GLYPH_*) */
+  KBT1_CMD_PAT_BLT            = 13u, /* 8x8 tiled pattern/hatch fill + DSTINVERT/PATINVERT ROPs (flags: KBT1_PAT_*) */
 };
+
+/* Sub-ops & flags for KBT1_CMD_PAT_BLT (op=13):
+ *   flags&0xff  = KBT1_PAT_ROP_* (COPY=0, DSTINVERT=1, PATINVERT=2)
+ *   flags&0x300 = alpha mask mode (reuses KBT1_ROP_MASK_RGB24 / KBT1_ROP_ZERO_ALPHA)
+ *   flags&0x400 = KBT1_PAT_FLAG_MONO_MASK: src_va -> 8 B 1bpp 8x8 mask (bit=1 -> color_argb, bit=0 -> reserved0)
+ *   src_va==0 (no MONO_MASK, ROP!=DSTINVERT) -> solid brush color_argb; else 32bpp 8x8 tile (src_atlas_w==h==8)
+ *   src_x&7, src_y&7 = brush origin phase offset */
+#define KBT1_PAT_ROP_COPY       0u
+#define KBT1_PAT_ROP_DSTINVERT  1u
+#define KBT1_PAT_ROP_PATINVERT  2u
+#define KBT1_PAT_FLAG_MONO_MASK 0x400u
 
 /* Optional bit flags for KBT1_CMD_GLYPH_ALPHA8 (op=11) / KBT1_CMD_GLYPH_SUBPIXEL_LCD (op=12): */
 #define KBT1_GLYPH_PRESERVE_DST_ALPHA 0x1u /* Keep destination byte 3 unchanged */

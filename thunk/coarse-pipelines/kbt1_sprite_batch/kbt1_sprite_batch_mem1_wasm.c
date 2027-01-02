@@ -1127,6 +1127,51 @@ static inline uint32_t cmd_src_bpp(const struct kbt1_cmd_v1 *c) {
 
 static struct kbt1_wine_aa16_range_v1 g_aa16_ranges[17];
 
+/* Exact precomputed integer reciprocal tables for Wine 11.0 aa_color:
+ * For any d in [1, 255] and x = delta * k in [0, d*d]:
+ *   M = ceil(2^24 / d) = (16777216 + d - 1) / d
+ *   (x * M) >> 24 == floor(x / d) identically (0 errors across all 5.59M triples),
+ *   and x * M <= d * (2^24 + d) <= 4,278,255,105 < 2^32. */
+struct kbt1_wine_aa16_lut_v1 {
+  int valid;
+  uint32_t m_hi[3], m_lo[3];
+  uint32_t k_hi[17][3];
+  uint32_t k_lo[17][3];
+};
+static struct kbt1_wine_aa16_lut_v1 g_aa16_lut;
+static uint32_t g_pat_tile[8][8];
+
+static inline void prepare_aa16_lut(uint32_t text_argb) {
+  const uint32_t tr = (text_argb >> 16u) & 0xffu;
+  const uint32_t tg = (text_argb >> 8u) & 0xffu;
+  const uint32_t tb = text_argb & 0xffu;
+  g_aa16_lut.m_hi[0] = (tr < 255u) ? ((16777216u + (254u - tr)) / (255u - tr)) : 0u;
+  g_aa16_lut.m_hi[1] = (tg < 255u) ? ((16777216u + (254u - tg)) / (255u - tg)) : 0u;
+  g_aa16_lut.m_hi[2] = (tb < 255u) ? ((16777216u + (254u - tb)) / (255u - tb)) : 0u;
+  g_aa16_lut.m_lo[0] = (tr > 0u) ? ((16777216u + (tr - 1u)) / tr) : 0u;
+  g_aa16_lut.m_lo[1] = (tg > 0u) ? ((16777216u + (tg - 1u)) / tg) : 0u;
+  g_aa16_lut.m_lo[2] = (tb > 0u) ? ((16777216u + (tb - 1u)) / tb) : 0u;
+  int ok = 1;
+  for (uint32_t i = 0u; i < 17u; ++i) {
+    const struct kbt1_wine_aa16_range_v1 *rg = &g_aa16_ranges[i];
+    if (rg->r_min > tr || rg->r_max < tr ||
+        rg->g_min > tg || rg->g_max < tg ||
+        rg->b_min > tb || rg->b_max < tb) {
+      ok = 0;
+      g_aa16_lut.k_hi[i][0] = g_aa16_lut.k_hi[i][1] = g_aa16_lut.k_hi[i][2] = 0u;
+      g_aa16_lut.k_lo[i][0] = g_aa16_lut.k_lo[i][1] = g_aa16_lut.k_lo[i][2] = 0u;
+    } else {
+      g_aa16_lut.k_hi[i][0] = (uint32_t)rg->r_max - tr;
+      g_aa16_lut.k_hi[i][1] = (uint32_t)rg->g_max - tg;
+      g_aa16_lut.k_hi[i][2] = (uint32_t)rg->b_max - tb;
+      g_aa16_lut.k_lo[i][0] = tr - (uint32_t)rg->r_min;
+      g_aa16_lut.k_lo[i][1] = tg - (uint32_t)rg->g_min;
+      g_aa16_lut.k_lo[i][2] = tb - (uint32_t)rg->b_min;
+    }
+  }
+  g_aa16_lut.valid = ok;
+}
+
 static inline uint32_t wine_aa_color(uint32_t dst, uint32_t text, uint32_t min_c, uint32_t max_c) {
   if (dst == text) return dst;
   if (dst > text) {
@@ -1134,6 +1179,18 @@ static inline uint32_t wine_aa_color(uint32_t dst, uint32_t text, uint32_t min_c
   }
   return text - ((text - dst) * (text - min_c)) / text;
 }
+
+#ifdef __wasm_simd128__
+static inline v128_t wine_aa_ch_u32x4(
+    v128_t ch, v128_t vt, v128_t v0,
+    v128_t k_hi, v128_t m_hi, v128_t k_lo, v128_t m_lo) {
+  const v128_t d_hi = wasm_i32x4_max(wasm_i32x4_sub(ch, vt), v0);
+  const v128_t d_lo = wasm_i32x4_max(wasm_i32x4_sub(vt, ch), v0);
+  const v128_t adj_hi = wasm_u32x4_shr(wasm_i32x4_mul(wasm_i32x4_mul(d_hi, k_hi), m_hi), 24);
+  const v128_t adj_lo = wasm_u32x4_shr(wasm_i32x4_mul(wasm_i32x4_mul(d_lo, k_lo), m_lo), 24);
+  return wasm_i32x4_sub(wasm_i32x4_add(vt, adj_hi), adj_lo);
+}
+#endif
 
 static inline uint32_t glyph_wine_aa16_px_u32(
     uint32_t dpx, uint32_t cov, uint32_t dst_fmt, uint32_t text_argb,
@@ -1162,13 +1219,40 @@ static inline void glyph_wine_aa16_m1(
 #ifdef __wasm_simd128__
   if (use_simd) {
     const v128_t solid_vec = wasm_i32x4_splat((int32_t)solid_px);
-    for (; i + 4u <= count; i += 4u) {
+    const v128_t v_one_u8 = wasm_i8x16_splat(1);
+    const v128_t v0 = wasm_i32x4_splat(0);
+    const v128_t v1 = wasm_i32x4_splat(1);
+    const v128_t v16 = wasm_i32x4_splat(16);
+    const v128_t vff = wasm_i32x4_splat(0xff);
+    const v128_t vtr = wasm_i32x4_splat((int32_t)((text_argb >> 16u) & 0xffu));
+    const v128_t vtg = wasm_i32x4_splat((int32_t)((text_argb >> 8u) & 0xffu));
+    const v128_t vtb = wasm_i32x4_splat((int32_t)(text_argb & 0xffu));
+    const v128_t mhr = wasm_i32x4_splat((int32_t)g_aa16_lut.m_hi[0]);
+    const v128_t mhg = wasm_i32x4_splat((int32_t)g_aa16_lut.m_hi[1]);
+    const v128_t mhb = wasm_i32x4_splat((int32_t)g_aa16_lut.m_hi[2]);
+    const v128_t mlr = wasm_i32x4_splat((int32_t)g_aa16_lut.m_lo[0]);
+    const v128_t mlg = wasm_i32x4_splat((int32_t)g_aa16_lut.m_lo[1]);
+    const v128_t mlb = wasm_i32x4_splat((int32_t)g_aa16_lut.m_lo[2]);
+    const int is_bgra = (dst_fmt == KBT1_FMT_BGRA);
+    const int lut_ok = g_aa16_lut.valid;
+    while (i + 4u <= count) {
+      /* 16-byte v128 skip scan: bypass 16 transparent (<=1) pixels in 1 op. */
+      if (i + 16u <= count) {
+        const v128_t c16 = m1_load_v128(s_off + (uint64_t)i);
+        if (!wasm_v128_any_true(wasm_u8x16_gt(c16, v_one_u8))) {
+          i += 16u;
+          continue;
+        }
+      }
       const uint64_t soff = s_off + (uint64_t)i;
       uint32_t c0, c1, c2, c3;
       if ((soff & 3ull) == 0u) {
         const uint32_t c4 = m1_load_u32(soff);
-        /* 1-op skip: all 4 bytes <= 1 iff (c4 & 0xfefefefe) == 0! */
-        if ((c4 & 0xfefefefeu) == 0u) continue;
+        /* 1-op skip: all 4 bytes <= 1 iff (c4 & 0xfefefefe) == 0. */
+        if ((c4 & 0xfefefefeu) == 0u) {
+          i += 4u;
+          continue;
+        }
         c0 = c4 & 0xffu;
         c1 = (c4 >> 8u) & 0xffu;
         c2 = (c4 >> 16u) & 0xffu;
@@ -1178,27 +1262,67 @@ static inline void glyph_wine_aa16_m1(
         c1 = m1_load_u8_safe(soff + 1u);
         c2 = m1_load_u8_safe(soff + 2u);
         c3 = m1_load_u8_safe(soff + 3u);
-        if ((c0 | c1 | c2 | c3) <= 1u) continue;
+        if ((c0 | c1 | c2 | c3) <= 1u) {
+          i += 4u;
+          continue;
+        }
       }
       const uint64_t doff = d_off + (uint64_t)i * 4u;
       /* Fast-store 4 opaque glyph stem pixels (zero dst load). */
       if (c0 >= 16u && c1 >= 16u && c2 >= 16u && c3 >= 16u) {
         m1_store_v128(doff, solid_vec);
+        i += 4u;
         continue;
       }
-      /* Pure-integer Wine 11.0 aa_color on active 2..15 pixels (avoids slow f32x4_div). */
-      if (c0 >= 2u) {
-        m1_store_u32(doff + 0u, (c0 >= 16u) ? solid_px : glyph_wine_aa16_px_u32(m1_load_u32(doff + 0u), c0, dst_fmt, text_argb, ranges));
+      if (lut_ok) {
+        const uint32_t i0 = (c0 < 17u) ? c0 : 0u;
+        const uint32_t i1 = (c1 < 17u) ? c1 : 0u;
+        const uint32_t i2 = (c2 < 17u) ? c2 : 0u;
+        const uint32_t i3 = (c3 < 17u) ? c3 : 0u;
+        const v128_t dv = m1_load_v128(doff);
+        const v128_t ch0 = wasm_v128_and(dv, vff);
+        const v128_t dg = wasm_v128_and(wasm_u32x4_shr(dv, 8), vff);
+        const v128_t ch2 = wasm_v128_and(wasm_u32x4_shr(dv, 16), vff);
+        const v128_t dr = is_bgra ? ch2 : ch0;
+        const v128_t db = is_bgra ? ch0 : ch2;
+        const v128_t khr = wasm_i32x4_make((int32_t)g_aa16_lut.k_hi[i0][0], (int32_t)g_aa16_lut.k_hi[i1][0],
+                                           (int32_t)g_aa16_lut.k_hi[i2][0], (int32_t)g_aa16_lut.k_hi[i3][0]);
+        const v128_t khg = wasm_i32x4_make((int32_t)g_aa16_lut.k_hi[i0][1], (int32_t)g_aa16_lut.k_hi[i1][1],
+                                           (int32_t)g_aa16_lut.k_hi[i2][1], (int32_t)g_aa16_lut.k_hi[i3][1]);
+        const v128_t khb = wasm_i32x4_make((int32_t)g_aa16_lut.k_hi[i0][2], (int32_t)g_aa16_lut.k_hi[i1][2],
+                                           (int32_t)g_aa16_lut.k_hi[i2][2], (int32_t)g_aa16_lut.k_hi[i3][2]);
+        const v128_t klr = wasm_i32x4_make((int32_t)g_aa16_lut.k_lo[i0][0], (int32_t)g_aa16_lut.k_lo[i1][0],
+                                           (int32_t)g_aa16_lut.k_lo[i2][0], (int32_t)g_aa16_lut.k_lo[i3][0]);
+        const v128_t klg = wasm_i32x4_make((int32_t)g_aa16_lut.k_lo[i0][1], (int32_t)g_aa16_lut.k_lo[i1][1],
+                                           (int32_t)g_aa16_lut.k_lo[i2][1], (int32_t)g_aa16_lut.k_lo[i3][1]);
+        const v128_t klb = wasm_i32x4_make((int32_t)g_aa16_lut.k_lo[i0][2], (int32_t)g_aa16_lut.k_lo[i1][2],
+                                           (int32_t)g_aa16_lut.k_lo[i2][2], (int32_t)g_aa16_lut.k_lo[i3][2]);
+        const v128_t orv = wine_aa_ch_u32x4(dr, vtr, v0, khr, mhr, klr, mlr);
+        const v128_t ogv = wine_aa_ch_u32x4(dg, vtg, v0, khg, mhg, klg, mlg);
+        const v128_t obv = wine_aa_ch_u32x4(db, vtb, v0, khb, mhb, klb, mlb);
+        const v128_t aa_px = is_bgra
+            ? wasm_v128_or(wasm_v128_or(obv, wasm_i32x4_shl(ogv, 8)), wasm_i32x4_shl(orv, 16))
+            : wasm_v128_or(wasm_v128_or(orv, wasm_i32x4_shl(ogv, 8)), wasm_i32x4_shl(obv, 16));
+        const v128_t cov_v = wasm_i32x4_make((int32_t)c0, (int32_t)c1, (int32_t)c2, (int32_t)c3);
+        const v128_t skip_mask = wasm_u32x4_le(cov_v, v1);
+        const v128_t solid_mask = wasm_u32x4_ge(cov_v, v16);
+        const v128_t res = wasm_v128_bitselect(dv, wasm_v128_bitselect(solid_vec, aa_px, solid_mask), skip_mask);
+        m1_store_v128(doff, res);
+      } else {
+        if (c0 >= 2u) {
+          m1_store_u32(doff + 0u, (c0 >= 16u) ? solid_px : glyph_wine_aa16_px_u32(m1_load_u32(doff + 0u), c0, dst_fmt, text_argb, ranges));
+        }
+        if (c1 >= 2u) {
+          m1_store_u32(doff + 4u, (c1 >= 16u) ? solid_px : glyph_wine_aa16_px_u32(m1_load_u32(doff + 4u), c1, dst_fmt, text_argb, ranges));
+        }
+        if (c2 >= 2u) {
+          m1_store_u32(doff + 8u, (c2 >= 16u) ? solid_px : glyph_wine_aa16_px_u32(m1_load_u32(doff + 8u), c2, dst_fmt, text_argb, ranges));
+        }
+        if (c3 >= 2u) {
+          m1_store_u32(doff + 12u, (c3 >= 16u) ? solid_px : glyph_wine_aa16_px_u32(m1_load_u32(doff + 12u), c3, dst_fmt, text_argb, ranges));
+        }
       }
-      if (c1 >= 2u) {
-        m1_store_u32(doff + 4u, (c1 >= 16u) ? solid_px : glyph_wine_aa16_px_u32(m1_load_u32(doff + 4u), c1, dst_fmt, text_argb, ranges));
-      }
-      if (c2 >= 2u) {
-        m1_store_u32(doff + 8u, (c2 >= 16u) ? solid_px : glyph_wine_aa16_px_u32(m1_load_u32(doff + 8u), c2, dst_fmt, text_argb, ranges));
-      }
-      if (c3 >= 2u) {
-        m1_store_u32(doff + 12u, (c3 >= 16u) ? solid_px : glyph_wine_aa16_px_u32(m1_load_u32(doff + 12u), c3, dst_fmt, text_argb, ranges));
-      }
+      i += 4u;
     }
   }
 #else
@@ -1676,13 +1800,171 @@ static int32_t exec_row_split_fallback(
   return g_write_all(dst_rva, g_dst_row, row_bytes);
 }
 
+static inline uint32_t pat_apply_px(uint32_t d, uint32_t p, uint32_t rop, uint32_t flags) {
+  uint32_t r = p;
+  if (rop == KBT1_PAT_ROP_DSTINVERT) r = ~d;
+  else if (rop == KBT1_PAT_ROP_PATINVERT) r = d ^ p;
+  if (flags & KBT1_ROP_MASK_RGB24) r = (r & 0x00ffffffu) | (d & 0xff000000u);
+  else if (flags & KBT1_ROP_ZERO_ALPHA) r &= 0x00ffffffu;
+  return r;
+}
+
+static int32_t load_pat_tile_m1(const struct kbt1_cmd_v1 *c, uint32_t dst_fmt) {
+  const uint32_t rop = c->flags & 0xffu;
+  if (rop == KBT1_PAT_ROP_DSTINVERT) return KWFEX_CF_ST_OK;
+  if (c->src_va == 0u) {
+    const uint32_t solid = pack_color(c->color_argb, dst_fmt);
+    for (uint32_t y = 0u; y < 8u; ++y) {
+      for (uint32_t x = 0u; x < 8u; ++x) g_pat_tile[y][x] = solid;
+    }
+    return KWFEX_CF_ST_OK;
+  }
+  if (c->flags & KBT1_PAT_FLAG_MONO_MASK) {
+    uint8_t bits[8];
+    const int32_t rc = g_read_all(c->src_va, bits, 8u);
+    if (rc != 0) return rc;
+    const uint32_t fg = pack_color(c->color_argb, dst_fmt);
+    const uint32_t bg = pack_color(c->reserved0, dst_fmt);
+    for (uint32_t y = 0u; y < 8u; ++y) {
+      const uint32_t b = bits[y];
+      for (uint32_t x = 0u; x < 8u; ++x) {
+        g_pat_tile[y][x] = ((b >> (7u - x)) & 1u) ? fg : bg;
+      }
+    }
+    return KWFEX_CF_ST_OK;
+  }
+  for (uint32_t y = 0u; y < 8u; ++y) {
+    uint32_t row[8];
+    const int32_t rc = g_read_all(c->src_va + (uint64_t)y * (uint64_t)c->src_stride, row, 32u);
+    if (rc != 0) return rc;
+    for (uint32_t x = 0u; x < 8u; ++x) {
+      g_pat_tile[y][x] = (dst_fmt == c->src_fmt) ? row[x] : swap_rb_u32(row[x]);
+    }
+  }
+  return KWFEX_CF_ST_OK;
+}
+
+static inline void pat_blt_row_m1(
+    uint64_t d_off, uint32_t count, const uint32_t *p8, uint32_t rop, uint32_t flags, int use_simd) {
+  const int keep_a = (flags & KBT1_ROP_MASK_RGB24) != 0u;
+  const int zero_a = (flags & KBT1_ROP_ZERO_ALPHA) != 0u;
+  uint32_t i = 0u;
+#ifdef __wasm_simd128__
+  if (use_simd) {
+    const v128_t pv0 = wasm_i32x4_make((int32_t)p8[0], (int32_t)p8[1], (int32_t)p8[2], (int32_t)p8[3]);
+    const v128_t pv1 = wasm_i32x4_make((int32_t)p8[4], (int32_t)p8[5], (int32_t)p8[6], (int32_t)p8[7]);
+    const v128_t v_rgb = wasm_i32x4_splat(0x00ffffff);
+    const v128_t v_a   = wasm_i32x4_splat((int32_t)0xff000000u);
+    if (rop == KBT1_PAT_ROP_COPY && !keep_a && !zero_a) {
+      for (; i + 8u <= count; i += 8u) {
+        const uint64_t doff = d_off + (uint64_t)i * 4u;
+        m1_store_v128(doff, pv0);
+        m1_store_v128(doff + 16u, pv1);
+      }
+      if (i + 4u <= count) {
+        m1_store_v128(d_off + (uint64_t)i * 4u, pv0);
+        i += 4u;
+      }
+    } else {
+      for (; i + 8u <= count; i += 8u) {
+        const uint64_t doff = d_off + (uint64_t)i * 4u;
+        const v128_t dv0 = m1_load_v128(doff);
+        const v128_t dv1 = m1_load_v128(doff + 16u);
+        v128_t rv0 = pv0, rv1 = pv1;
+        if (rop == KBT1_PAT_ROP_DSTINVERT) { rv0 = wasm_v128_not(dv0); rv1 = wasm_v128_not(dv1); }
+        else if (rop == KBT1_PAT_ROP_PATINVERT) { rv0 = wasm_v128_xor(dv0, pv0); rv1 = wasm_v128_xor(dv1, pv1); }
+        if (keep_a) { rv0 = wasm_v128_bitselect(dv0, rv0, v_a); rv1 = wasm_v128_bitselect(dv1, rv1, v_a); }
+        else if (zero_a) { rv0 = wasm_v128_and(rv0, v_rgb); rv1 = wasm_v128_and(rv1, v_rgb); }
+        m1_store_v128(doff, rv0);
+        m1_store_v128(doff + 16u, rv1);
+      }
+      if (i + 4u <= count) {
+        const uint64_t doff = d_off + (uint64_t)i * 4u;
+        const v128_t dv0 = m1_load_v128(doff);
+        v128_t rv0 = pv0;
+        if (rop == KBT1_PAT_ROP_DSTINVERT) rv0 = wasm_v128_not(dv0);
+        else if (rop == KBT1_PAT_ROP_PATINVERT) rv0 = wasm_v128_xor(dv0, pv0);
+        if (keep_a) rv0 = wasm_v128_bitselect(dv0, rv0, v_a);
+        else if (zero_a) rv0 = wasm_v128_and(rv0, v_rgb);
+        m1_store_v128(doff, rv0);
+        i += 4u;
+      }
+    }
+  }
+#else
+  (void)use_simd;
+#endif
+  for (; i < count; ++i) {
+    const uint64_t doff = d_off + (uint64_t)i * 4u;
+    const uint32_t dpx = (rop == KBT1_PAT_ROP_COPY && !keep_a) ? 0u : m1_load_u32(doff);
+    m1_store_u32(doff, pat_apply_px(dpx, p8[i & 7u], rop, flags));
+  }
+}
+
+static int32_t exec_pat_blt_m1(
+    const struct kbt1_cmd_v1 *c, uint64_t dst_va, uint64_t dib_end,
+    uint32_t dst_stride, uint32_t dst_fmt,
+    int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1, int use_simd, uint32_t *out_px) {
+  int32_t x_lo = c->dst_x < cx0 ? cx0 : c->dst_x;
+  int32_t y_lo = c->dst_y < cy0 ? cy0 : c->dst_y;
+  int32_t x_hi = (c->dst_x + (int32_t)c->width) > cx1 ? cx1 : (c->dst_x + (int32_t)c->width);
+  int32_t y_hi = (c->dst_y + (int32_t)c->height) > cy1 ? cy1 : (c->dst_y + (int32_t)c->height);
+  if (x_lo >= x_hi || y_lo >= y_hi) return KWFEX_CF_ST_OK;
+
+  const int32_t lrc = load_pat_tile_m1(c, dst_fmt);
+  if (lrc != 0) return lrc;
+
+  const uint32_t rop = c->flags & 0xffu;
+  const int need_dst = (rop != KBT1_PAT_ROP_COPY) || ((c->flags & KBT1_ROP_MASK_RGB24) != 0u);
+  const uint32_t cw = (uint32_t)(x_hi - x_lo);
+  const uint32_t row_bytes = cw * 4u;
+  const uint32_t phase_x = (uint32_t)(x_lo + (int32_t)c->src_x) & 7u;
+
+  for (int32_t dy = y_lo; dy < y_hi; ++dy) {
+    const uint32_t *src8 = g_pat_tile[(uint32_t)(dy + (int32_t)c->src_y) & 7u];
+    uint32_t p8[8];
+    for (uint32_t k = 0u; k < 8u; ++k) p8[k] = src8[(phase_x + k) & 7u];
+    const uint64_t d_rva = dst_va + (uint64_t)(uint32_t)dy * dst_stride + (uint64_t)(uint32_t)x_lo * 4u;
+    uint64_t d_off = 0u;
+    const int32_t drc = dst_row_slice(d_rva, row_bytes, dib_end, &d_off);
+    if (drc == 0) {
+      pat_blt_row_m1(d_off, cw, p8, rop, c->flags, use_simd);
+    } else if (drc == KBT1_MEM1_SPLIT_SLICE) {
+      int32_t rc = 0;
+      if (need_dst && (rc = g_read_all(d_rva, g_dst_row, row_bytes)) != 0) return rc;
+      uint32_t *dw = (uint32_t *)g_dst_row;
+      for (uint32_t i = 0u; i < cw; ++i) dw[i] = pat_apply_px(dw[i], p8[i & 7u], rop, c->flags);
+      if ((rc = g_write_all(d_rva, g_dst_row, row_bytes)) != 0) return rc;
+    } else {
+      return drc;
+    }
+    *out_px += cw;
+  }
+  return KWFEX_CF_ST_OK;
+}
+
 static int32_t validate_cmd(const struct kbt1_cmd_v1 *c, uint64_t dst_va, uint64_t dst_bytes) {
-  if (c->op < KBT1_CMD_SOLID_RECT || c->op > KBT1_CMD_GLYPH_SUBPIXEL_LCD) return -KWFEX_CF_ST_BAD_ARG;
+  if (c->op < KBT1_CMD_SOLID_RECT || c->op > KBT1_CMD_PAT_BLT) return -KWFEX_CF_ST_BAD_ARG;
   if (c->op == KBT1_CMD_SOLID_RECT || c->op == KBT1_CMD_SCROLL_SELF) return KWFEX_CF_ST_OK;
   if (c->op == KBT1_CMD_ROP_BLT) {
     const uint32_t rop = c->flags & 0xffu;
     if (rop < KBT1_ROP_DSTINVERT || rop > KBT1_ROP_SRCPAINT) return -KWFEX_CF_ST_BAD_ARG;
     if (rop == KBT1_ROP_DSTINVERT || rop == KBT1_ROP_PATINVERT) return KWFEX_CF_ST_OK;
+  }
+  if (c->op == KBT1_CMD_PAT_BLT) {
+    const uint32_t rop = c->flags & 0xffu;
+    if (rop > KBT1_PAT_ROP_PATINVERT) return -KWFEX_CF_ST_BAD_ARG;
+    if (rop == KBT1_PAT_ROP_DSTINVERT || c->src_va == 0u) return KWFEX_CF_ST_OK;
+    if (c->flags & KBT1_PAT_FLAG_MONO_MASK) {
+      if (ranges_overlap(c->src_va, 8u, dst_va, dst_bytes)) return -KWFEX_CF_ST_OVERLAP;
+      return preflight_read_span_dedup(c->src_va, 8u);
+    }
+    if (c->src_fmt > KBT1_FMT_RGBA) return -KWFEX_CF_ST_BAD_ARG;
+    if (c->src_atlas_w != 8u || c->src_atlas_h != 8u || c->src_stride < 32u) return -KWFEX_CF_ST_BAD_ARG;
+    const uint64_t pat_bytes = (uint64_t)c->src_stride * 8u;
+    if (pat_bytes > KBT1_MAX_SRC_BYTES) return -KWFEX_CF_ST_OVERFLOW;
+    if (ranges_overlap(c->src_va, pat_bytes, dst_va, dst_bytes)) return -KWFEX_CF_ST_OVERLAP;
+    return preflight_read_span_dedup(c->src_va, pat_bytes);
   }
   const int allow_packed_fmt = (c->op == KBT1_CMD_BLIT_OPAQUE || c->op == KBT1_CMD_STRETCH_RECT);
   if (c->src_fmt > (allow_packed_fmt ? KBT1_FMT_BGR24 : KBT1_FMT_RGBA)) return -KWFEX_CF_ST_BAD_ARG;
@@ -1867,6 +2149,7 @@ static int32_t exec_tiny_batch_mem1(
     const uint64_t s_base_va = c->src_va + (is_wine_aa16 ? KBT1_WINE_AA16_HDR_BYTES : 0u);
     if (is_wine_aa16) {
       if ((rc = g_read_all(c->src_va, g_aa16_ranges, (uint32_t)sizeof(g_aa16_ranges))) != 0) return rc;
+      prepare_aa16_lut(c->color_argb);
     }
     for (int32_t dy = y_lo; dy < y_hi; ++dy) {
       const uint32_t sy = c->src_y + (uint32_t)(dy - c->dst_y);
@@ -1974,6 +2257,13 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
       if (rc != 0) return rc;
       continue;
     }
+    if (c->op == KBT1_CMD_PAT_BLT) {
+      g_src_base_va = c->src_va;
+      rc = exec_pat_blt_m1(c, req.dst_dib_va, dib_end, req.dst_stride, req.dst_fmt,
+                           cx0, cy0, cx1, cy1, use_simd, &px_drawn);
+      if (rc != 0) return rc;
+      continue;
+    }
 
     int32_t x_lo = c->dst_x < cx0 ? cx0 : c->dst_x;
     int32_t y_lo = c->dst_y < cy0 ? cy0 : c->dst_y;
@@ -2043,6 +2333,7 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
     const uint64_t atlas_end = s_base_va + (uint64_t)c->src_stride * (uint64_t)c->src_atlas_h;
     if (is_wine_aa16) {
       if ((rc = g_read_all(c->src_va, g_aa16_ranges, (uint32_t)sizeof(g_aa16_ranges))) != 0) return rc;
+      prepare_aa16_lut(c->color_argb);
     }
     g_src_base_va = s_base_va;
     for (int32_t dy = y_lo; dy < y_hi; ++dy) {

@@ -346,6 +346,43 @@ jobs:
                           fwrite(&out, 4, 1, f);
                       }}
                   }}
+              }} else if (strcmp(mode, "recip") == 0) {{
+                  unsigned long long total = 0, diffs = 0;
+                  for (uint32_t text = 0; text <= 255; text++) {{
+                      const uint32_t m_hi = (text < 255u) ? ((16777216u + (254u - text)) / (255u - text)) : 0u;
+                      const uint32_t m_lo = (text > 0u) ? ((16777216u + (text - 1u)) / text) : 0u;
+                      for (uint32_t dst = 0; dst <= 255; dst++) {{
+                          for (uint32_t k = 0; k <= 16; k++) {{
+                              const uint32_t min_c = (text * (16u - k)) / 16u;
+                              const uint32_t max_c = text + ((255u - text) * (16u - k)) / 16u;
+                              const uint32_t d_hi = (dst > text) ? (dst - text) : 0u;
+                              const uint32_t d_lo = (dst < text) ? (text - dst) : 0u;
+                              const uint32_t k_hi = max_c - text;
+                              const uint32_t k_lo = text - min_c;
+                              const uint32_t adj_hi = ((d_hi * k_hi) * m_hi) >> 24u;
+                              const uint32_t adj_lo = ((d_lo * k_lo) * m_lo) >> 24u;
+                              const uint32_t fast = text + adj_hi - adj_lo;
+                              const uint32_t ref = aa_color((BYTE)dst, (BYTE)text, (BYTE)min_c, (BYTE)max_c);
+                              total++;
+                              if (fast != ref) diffs++;
+                          }}
+                      }}
+                  }}
+                  /* Exhaustive (d=1..255, delta=0..d, k=0..d) check across ALL valid intensity ranges. */
+                  unsigned long long triples = 0, tdiffs = 0;
+                  for (uint32_t d = 1; d <= 255; d++) {{
+                      const uint32_t m = (16777216u + d - 1u) / d;
+                      for (uint32_t delta = 0; delta <= d; delta++) {{
+                          for (uint32_t k = 0; k <= d; k++) {{
+                              const uint32_t x = delta * k;
+                              triples++;
+                              if (((x * m) >> 24u) != (x / d)) tdiffs++;
+                          }}
+                      }}
+                  }}
+                  printf("WINE_AA16_RECIP_EXHAUSTIVE_OK pairs=%llu diffs=%llu triples=%llu tdiffs=%llu\\n",
+                         total, diffs, triples, tdiffs);
+                  if (diffs != 0 || tdiffs != 0) {{ fclose(f); return 1; }}
               }}
               fclose(f);
               return 0;
@@ -356,6 +393,7 @@ jobs:
           clang -std=c11 -O2 -Wall -Wextra -Werror out/wine_stretch_ref/wine_glyph_oracle.c -o out/wine_stretch_ref/wine_glyph_oracle
           ./out/wine_stretch_ref/wine_glyph_oracle aa16 out/wine_aa16_oracle.bin
           ./out/wine_stretch_ref/wine_glyph_oracle lcd out/wine_lcd_oracle.bin
+          ./out/wine_stretch_ref/wine_glyph_oracle recip /dev/null
           echo "WINE_GLYPH_ORACLE_OK aa16=$(wc -c < out/wine_aa16_oracle.bin)B lcd=$(wc -c < out/wine_lcd_oracle.bin)B"
 
           # Compile & run portable freestanding 256-entry autobatch queue unit test + dump KBT1 wire batch
