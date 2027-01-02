@@ -60,7 +60,7 @@ jobs:
             const lines = [
               "## AGY In-Wasm Direct C2 DTLB on `mem0` (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)",
               "",
-              `- **Checks**: ${r.checks} (E: ${r.stageEChecks ?? 0}, G: ${r.stageGChecks ?? 0}, H: ${r.stageHChecks ?? 0}, I: ${r.stageIChecks ?? 0}, K: ${r.stageKChecks ?? 0}, L: ${r.stageLChecks ?? 0}, M: ${r.stageMChecks ?? 0}, N: ${r.stageNChecks ?? 0}, O: ${r.stageOChecks ?? 0}, P: ${r.stagePChecks ?? 0}, Q: ${r.stageQChecks ?? 0}, R: ${r.stageRChecks ?? 0}, S: ${r.stageSChecks ?? 0}, T: ${r.stageTChecks ?? 0}, IL2: ${r.il2Checks ?? 0}) · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
+              `- **Checks**: ${r.checks} (E: ${r.stageEChecks ?? 0}, G: ${r.stageGChecks ?? 0}, H: ${r.stageHChecks ?? 0}, I: ${r.stageIChecks ?? 0}, K: ${r.stageKChecks ?? 0}, L: ${r.stageLChecks ?? 0}, M: ${r.stageMChecks ?? 0}, N: ${r.stageNChecks ?? 0}, O: ${r.stageOChecks ?? 0}, P: ${r.stagePChecks ?? 0}, Q: ${r.stageQChecks ?? 0}, R: ${r.stageRChecks ?? 0}, S: ${r.stageSChecks ?? 0}, T: ${r.stageTChecks ?? 0}, U: ${r.stageUChecks ?? 0}, IL2: ${r.il2Checks ?? 0}) · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
               `- **CODE_FLAG (-6)**: \`status=${r.codeFlagTest.status}\`, \`directRc=${r.codeFlagTest.directRc}\`, \`jsWriteSlicesOnDirect=${r.codeFlagTest.jsWriteSlicesOnDirect}\`, \`codeFlagAborts=${r.codeFlagTest.codeFlagAborts}\``,
               "",
               "| Variant | 256×256 Layout | Op | JS median [min..max] (ms) | JS slices (r/w/pfR/pfW) | Direct DTLB median [min..max] (ms) | DTLB slices | Speedup | Verdict |",
@@ -165,6 +165,14 @@ jobs:
             if (r.stageT && r.stageT.t2_non_alias_warm) {
               const t2 = r.stageT.t2_non_alias_warm;
               lines.push("", `- **Stage T2 (non-aliasing warm \`query_span\`, \`iters=${t2.iters}\`, \`0/0/0/0\` JS calls)**: **${t2.medianMs} ms [${t2.minMs}..${t2.maxMs}]**`);
+            }
+            if (r.stageU && r.stageU.u1_targeted_inv) {
+              const u1 = r.stageU.u1_targeted_inv;
+              lines.push("", `- **Stage U1 (targeted \`invalidate_range(X)\` keeping \`64 MiB\`-aliased \`Y/Z\` warm)**: \`cow=${u1.xCowRc}\`, \`codeFlag=${u1.xCodeFlagRc}\`, \`yz_js=${u1.yzWarmJsCalls}\`, \`evicted=${u1.evictedCow}\`, \`mutatedBytes=0\``);
+            }
+            if (r.stageU && r.stageU.u2_host_v2) {
+              const u2 = r.stageU.u2_host_v2;
+              lines.push("", `- **Stage U2 (\`kwfex_mem1_dtlb_host_v2.mjs\` unbind-on-throw + pre/post split + warm \`Y/Z\`, \`iters=${u2.iters}\`)**: \`unbind=${u2.unbindOnThrowOk}\`, \`pre=${u2.preRefillHits}/post=${u2.postRefillHits}\`, **${u2.medianMs} ms [${u2.minMs}..${u2.maxMs}]** (\`0/0/0/0\` JS calls)`);
             }
             const md = lines.join("\n") + "\n";
             process.stdout.write(md);

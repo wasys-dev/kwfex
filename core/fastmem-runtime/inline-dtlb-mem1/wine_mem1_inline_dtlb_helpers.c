@@ -337,6 +337,73 @@ uint64_t kwfex_mem1_dtlb_get_victim_hits(void) {
   return g_victim_hits;
 }
 
+/*
+ * Stage U: Targeted range invalidation across MRU, 4-slot victim cache,
+ * 2-way cold cache, and bound fast-path intervals — leaves unrelated hot
+ * surfaces (even 64 MiB-aliased ones!) completely warm!
+ */
+static inline void invalidate_slot_if_overlap(win_slot_t *sl, uint64_t start_p, uint64_t end_last, uint32_t ep, uint32_t *ev) {
+  if (sl->epoch != ep || sl->span_len == 0u) return;
+  uint64_t sl_last = (sl->va_base <= UINT64_MAX - (uint64_t)(sl->span_len - 1u))
+      ? (sl->va_base + (uint64_t)(sl->span_len - 1u)) : UINT64_MAX;
+  if (!(sl_last < start_p || end_last < sl->va_base)) {
+    sl->epoch = 0u;
+    (*ev)++;
+  }
+}
+
+__attribute__((visibility("default")))
+uint32_t kwfex_mem1_dtlb_invalidate_range(uint64_t va, uint64_t len) {
+  if (len == 0u) return 0u;
+  if (va > UINT64_MAX - (len - 1u)) {
+    epoch_bump();
+    return 0xffffffffu;
+  }
+  uint64_t start_p = va & ~(uint64_t)(VPN_SIZE - 1u);
+  uint64_t end_last = ((va + (len - 1u)) & ~(uint64_t)(VPN_SIZE - 1u)) + (uint64_t)(VPN_SIZE - 1u);
+  uint64_t start_vpn = start_p >> VPN_SHIFT;
+  uint64_t end_vpn = end_last >> VPN_SHIFT;
+  if ((end_vpn - start_vpn) >= 1024u) {
+    epoch_bump();
+    return 0xffffffffu;
+  }
+  uint32_t ep = g_mem1_epoch;
+  uint32_t evicted = 0u;
+  invalidate_slot_if_overlap(&g_rmru[0], start_p, end_last, ep, &evicted);
+  invalidate_slot_if_overlap(&g_rmru[1], start_p, end_last, ep, &evicted);
+  invalidate_slot_if_overlap(&g_wmru[0], start_p, end_last, ep, &evicted);
+  invalidate_slot_if_overlap(&g_wmru[1], start_p, end_last, ep, &evicted);
+  for (uint32_t i = 0u; i < KWFEX_VICTIM_SLOTS; ++i) {
+    if (g_victim_r[i].valid && g_victim_r[i].vpn >= start_vpn && g_victim_r[i].vpn <= end_vpn) {
+      g_victim_r[i].valid = 0u;
+      evicted++;
+    }
+    if (g_victim_w[i].valid && g_victim_w[i].vpn >= start_vpn && g_victim_w[i].vpn <= end_vpn) {
+      g_victim_w[i].valid = 0u;
+      evicted++;
+    }
+  }
+  uint64_t n_pages = (end_vpn - start_vpn) + 1u;
+  uint32_t n_sets = (n_pages > (uint64_t)CACHE_SETS) ? CACHE_SETS : (uint32_t)n_pages;
+  uint32_t base_idx = (uint32_t)(start_vpn & (uint64_t)(CACHE_SETS - 1u));
+  for (uint32_t k = 0u; k < n_sets; ++k) {
+    uint32_t si = (base_idx + k) & (CACHE_SETS - 1u);
+    invalidate_slot_if_overlap(&g_rcache[si].way[0], start_p, end_last, ep, &evicted);
+    invalidate_slot_if_overlap(&g_rcache[si].way[1], start_p, end_last, ep, &evicted);
+    invalidate_slot_if_overlap(&g_wcache[si].way[0], start_p, end_last, ep, &evicted);
+    invalidate_slot_if_overlap(&g_wcache[si].way[1], start_p, end_last, ep, &evicted);
+  }
+  if (g_dst_bound_end > g_dst_bound_start &&
+      !((g_dst_bound_end - 1u) < start_p || end_last < g_dst_bound_start)) {
+    g_dst_bound_start = g_dst_bound_end = 0u;
+  }
+  if (g_src_bound_end > g_src_bound_start &&
+      !((g_src_bound_end - 1u) < start_p || end_last < g_src_bound_start)) {
+    g_src_bound_start = g_src_bound_end = 0u;
+  }
+  return evicted;
+}
+
 /* Stage R+T: Reusable direct 64-page (256 KiB) coalesced span query with 4-slot victim cache. */
 __attribute__((visibility("default")))
 int32_t kwfex_mem1_dtlb_query_span(uint64_t va, int32_t req_bytes, int32_t is_write, uint32_t out_off_ptr) {

@@ -31,6 +31,7 @@ import {
   KWFEX_DTLB_BATCH_REFILL_PAGES,
   createDtlbBatchRefiller,
 } from "../../guestva-llvm/kwfex_dtlb_batch_refill_32p.mjs";
+import { createUnifiedDtlbHostV2 } from "../../guestva-llvm/kwfex_mem1_dtlb_host_v2.mjs";
 
 const [jsBasePath, inlineDtlbPath, provPath, outJson, jsBaseIl2Path, inlineDtlbIl2Path, handRefPath, wineAa16OraclePath, wineAa16ExhPath] = process.argv.slice(2);
 if (!outJson) {
@@ -3270,6 +3271,128 @@ let stageTChecks = 0;
   stageTChecks++; pass();
 }
 
+/* --- 23. Stage U: Targeted invalidate_range + unified kwfex_mem1_dtlb_host_v2.mjs --- */
+const stageU = {};
+let stageUChecks = 0;
+{
+  const querySpan = (inst, va, req, isWrite) => {
+    const ptr = 4300;
+    const got = inst.exports.kwfex_mem1_dtlb_query_span(va, req, isWrite ? 1 : 0, ptr);
+    const off = got > 0 ? new DataView(inst.exports.memory.buffer).getBigUint64(ptr, true) : 0n;
+    return { got, off };
+  };
+  const dMod = dtlbIl2Info || dtlbInfo;
+  const X = 0x00007fffd0000000n, Y = 0x00007fffd4000000n, Z = 0x00007fffd8000000n; // ALL slot 0 (64 MiB stride)!
+  const rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+  const totalBytes = Number(pfnBase + 8n * PAGE);
+  const memPages = Math.ceil(totalBytes / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const u8 = new Uint8Array(memory.buffer);
+  const pages = new Map([
+    [X, { off: pfnBase + 0n * PAGE, cowRo: false, codeMarked: false }],
+    [Y, { off: pfnBase + 1n * PAGE, cowRo: false, codeMarked: false }],
+    [Z, { off: pfnBase + 2n * PAGE, cowRo: false, codeMarked: false }],
+  ]);
+  u8.fill(0x31, Number(pages.get(X).off), Number(pages.get(X).off + PAGE));
+  u8.fill(0x32, Number(pages.get(Y).off), Number(pages.get(Y).off + PAGE));
+  u8.fill(0x33, Number(pages.get(Z).off), Number(pages.get(Z).off + PAGE));
+
+  const host = createUnifiedDtlbHostV2({
+    memory, tlbRBase: rBase, tlbWBase: wBase,
+    resolvePage: (pva) => pages.get(pva) || null,
+    asidId: 1n, refillBatchPages: KWFEX_DTLB_BATCH_REFILL_PAGES,
+  });
+  let privMem = null;
+  const inst = new WebAssembly.Instance(dMod.mod, host.makeImports(() => privMem));
+  privMem = inst.exports.memory;
+
+  // U1: Targeted invalidateRange(X, 4096) rejects X (-5 COW, -6 CODE_FLAG) while Y/Z stay warm (0/0/0/0 JS calls)!
+  host.refiller.clearTable();
+  host.withBound(inst, () => {
+    for (const va of [X, Y, Z]) {
+      assert.equal(inst.exports.kwfex_mem1_preflight_write_span(va, 4096n), 0);
+      assert.equal(querySpan(inst, va, 4096, true).got, 4096);
+      assert.equal(querySpan(inst, va, 4096, false).got, 4096);
+    }
+    const snapX = new Uint8Array(memory.buffer.slice(Number(pages.get(X).off), Number(pages.get(X).off + PAGE)));
+    // Mark X COW_RO & selectively invalidate ONLY X (no global epoch bump!)
+    pages.get(X).cowRo = true;
+    const evCow = host.invalidateRange(inst, X, 4096n);
+    assert.ok(evCow > 0, `U1 expected evCow>0, got ${evCow}`);
+    host.resetStats();
+    assert.equal(inst.exports.kwfex_mem1_preflight_write_span(X, 4096n), -5, "U1 X COW expected -5");
+    assert.equal(sha256(new Uint8Array(memory.buffer.slice(Number(pages.get(X).off), Number(pages.get(X).off + PAGE)))), sha256(snapX));
+
+    // Y & Z MUST STILL HIT warm victim/DTLB with EXACT 0/0/0/0 JS calls!
+    inst.exports.kwfex_mem1_dtlb_reset_stats();
+    host.resetStats();
+    const qyW = querySpan(inst, Y, 4096, true), qyR = querySpan(inst, Y, 4096, false);
+    const qzW = querySpan(inst, Z, 4096, true), qzR = querySpan(inst, Z, 4096, false);
+    assert.equal(qyW.got, 4096); assert.equal(qzW.got, 4096);
+    assert.equal(u8[Number(qyR.off)], 0x32); assert.equal(u8[Number(qzR.off)], 0x33);
+    const stYz = host.getStats();
+    assert.equal(stYz.readSlices + stYz.writeSlices + stYz.preflightReads + stYz.preflightWrites, 0, "U1 Y/Z stayed warm with 0 JS calls after invalidating X");
+
+    // Mark X CODE_FLAG & selectively invalidate ONLY X -> immediate -6, 0 JS write fallback, Y/Z still warm!
+    pages.get(X).cowRo = false;
+    pages.get(X).codeMarked = true;
+    host.invalidateRange(inst, X, 4096n);
+    host.resetStats();
+    assert.equal(inst.exports.kwfex_mem1_preflight_write_span(X, 4096n), -6, "U1 X CODE_FLAG expected -6");
+    assert.equal(host.getStats().writeSlices + host.getStats().preflightWrites, 0, "U1 CODE_FLAG 0 JS write fallback");
+    assert.equal(querySpan(inst, Y, 4096, true).got, 4096);
+    assert.equal(querySpan(inst, Z, 4096, true).got, 4096);
+    const stAfterCf = host.getStats();
+    assert.equal(stAfterCf.readSlices + stAfterCf.writeSlices + stAfterCf.preflightReads + stAfterCf.preflightWrites, 0, "U1 Y/Z stayed warm after X CODE_FLAG");
+    stageU.u1_targeted_inv = { xCowRc: -5, xCodeFlagRc: -6, yzWarmJsCalls: 0, mutatedBytes: 0, evictedCow: evCow };
+    stageUChecks++; pass();
+  });
+
+  // U2: try/finally safe unbind + pre/post refill hit split + honest 5-trial warm bench (minTrialMs >= 2.0 ms)
+  pages.get(X).codeMarked = false;
+  host.refiller.setEntry(X, pages.get(X), true);
+  let threw = false;
+  try {
+    host.withBound(inst, () => {
+      throw new Error("boom_inside_withBound");
+    });
+  } catch { threw = true; }
+  assert.ok(threw);
+  // After throw inside withBound, DTLB MUST be unbound so query_span returns 0 (never stale!)
+  assert.equal(querySpan(inst, X, 4096, true).got, 0, "U2 try/finally must unbind DTLB on throw");
+
+  // Verify exact dtlbPreRefillHits=0 / dtlbPostRefillHits>0 split on cold slice refill
+  host.refiller.clearTable();
+  host.resetStats();
+  const sRet = host.makeImports(() => privMem).kwfex_guestva_raw.page_slice_write_span(Y, 4096, 4300);
+  assert.equal(sRet, 4096);
+  const stSplit = host.getStats();
+  assert.equal(stSplit.dtlbPreRefillHits, 0, "U2 cold refill preHits must be 0");
+  assert.equal(stSplit.dtlbPostRefillHits, 1, "U2 cold refill postHits must be 1");
+
+  // Warm 5-trial bench on Y+Z 64 MiB-aliased pair via unified host (0/0/0/0 JS calls, minTrialMs >= 2.0 ms)
+  let u2Stats = null;
+  host.withBound(inst, () => {
+    for (const va of [Y, Z]) {
+      assert.equal(inst.exports.kwfex_mem1_preflight_write_span(va, 4096n), 0);
+      querySpan(inst, va, 4096, true);
+    }
+    host.resetStats();
+    const iters = 20000;
+    u2Stats = measure5Trials(() => {
+      querySpan(inst, Y, 4096, true);
+      querySpan(inst, Z, 4096, true);
+    }, 2, 5, iters);
+    const stW = host.getStats();
+    assert.equal(stW.readSlices + stW.writeSlices + stW.preflightReads + stW.preflightWrites, 0);
+    stageU.u2_host_v2 = {
+      unbindOnThrowOk: true, preRefillHits: stSplit.dtlbPreRefillHits, postRefillHits: stSplit.dtlbPostRefillHits,
+      iters, medianMs: u2Stats.medianMs, minMs: u2Stats.minMs, maxMs: u2Stats.maxMs, totalJsCalls: 0,
+    };
+  });
+  stageUChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -3292,6 +3415,7 @@ const report = {
   stageRChecks,
   stageSChecks,
   stageTChecks,
+  stageUChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -3314,6 +3438,7 @@ const report = {
   stageR,
   stageS,
   stageT,
+  stageU,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -3321,7 +3446,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +

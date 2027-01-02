@@ -67,6 +67,7 @@ typedef struct kwfex_mem1_dtlb_core_v2 {
   uint64_t asid_id;
   uint64_t asid_switches;
   uint64_t dirty_epoch;
+  uint64_t range_invalidations;
   uint32_t victim_rr_w;
   uint32_t victim_pad;
   kwfex_mem1_dtlb_v2_victim_t victim_r[KWFEX_MEM1_DTLB_V2_VICTIM_SLOTS];
@@ -119,6 +120,40 @@ static inline void kwfex_mem1_dtlb_v2_victim_invalidate_vpn(
   for (uint32_t i = 0u; i < KWFEX_MEM1_DTLB_V2_VICTIM_SLOTS; ++i) {
     if (tbl[i].valid && tbl[i].vpn == vpn) tbl[i].valid = 0u;
   }
+}
+
+/*
+ * Selectively evict ONLY victim entries overlapping [va, va + len), leaving
+ * unrelated hot pages (even 64 MiB-aliased ones!) warm. Falls back to full
+ * `dirty_epoch++` shootdown for overflow or spans >= 1024 pages.
+ * Returns number of evicted victim slots (or 0xffffffffu on full shootdown).
+ */
+static inline uint32_t kwfex_mem1_dtlb_v2_invalidate_range(
+    kwfex_mem1_dtlb_core_v2_t *st, uint64_t va, uint64_t len) {
+  if (!st || len == 0u) return 0u;
+  st->range_invalidations++;
+  if (va > UINT64_MAX - (len - 1u)) {
+    st->dirty_epoch++;
+    return 0xffffffffu;
+  }
+  uint64_t start_vpn = va >> KWFEX_TLB_PAGE_SHIFT;
+  uint64_t end_vpn   = (va + (len - 1u)) >> KWFEX_TLB_PAGE_SHIFT;
+  if ((end_vpn - start_vpn) >= 1024u) {
+    st->dirty_epoch++;
+    return 0xffffffffu;
+  }
+  uint32_t evicted = 0u;
+  for (uint32_t i = 0u; i < KWFEX_MEM1_DTLB_V2_VICTIM_SLOTS; ++i) {
+    if (st->victim_r[i].valid && st->victim_r[i].vpn >= start_vpn && st->victim_r[i].vpn <= end_vpn) {
+      st->victim_r[i].valid = 0u;
+      evicted++;
+    }
+    if (st->victim_w[i].valid && st->victim_w[i].vpn >= start_vpn && st->victim_w[i].vpn <= end_vpn) {
+      st->victim_w[i].valid = 0u;
+      evicted++;
+    }
+  }
+  return evicted;
 }
 
 static inline int kwfex_mem1_dtlb_v2_victim_lookup(

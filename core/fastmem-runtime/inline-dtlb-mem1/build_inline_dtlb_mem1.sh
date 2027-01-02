@@ -66,6 +66,7 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_dtlb_get_gen_invalidations \
   --export=kwfex_mem1_dtlb_get_asid_info \
   --export=kwfex_mem1_dtlb_get_victim_hits \
+  --export=kwfex_mem1_dtlb_invalidate_range \
   --export=kwfex_mem1_dtlb_query_span \
   --export=kwfex_mem1_bulk_fill_v1 \
   --export=kwfex_mem1_bulk_copy_v1 \
@@ -140,6 +141,7 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_dtlb_get_gen_invalidations \
   --export=kwfex_mem1_dtlb_get_asid_info \
   --export=kwfex_mem1_dtlb_get_victim_hits \
+  --export=kwfex_mem1_dtlb_invalidate_range \
   --export=kwfex_mem1_dtlb_query_span \
   --export=kwfex_mem1_bulk_fill_v1 \
   --export=kwfex_mem1_bulk_copy_v1 \
@@ -397,12 +399,23 @@ int main(void) {
   /* CODE_FLAG on vaA must invalidate victim entry & return -6 immediately! */
   set_tlb(wb, vaA, offA, KWFEX_TLB_CODE_FLAG);
   if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != KWFEX_FM_ST_CODE_FLAG) return 6;
+  /* Targeted invalidate_range(vaB) must evict vaB while keeping vaA hot! */
+  set_tlb(wb, vaA, offA, 0u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096) return 7;
+  set_tlb(wb, vaB, offB, 0u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaB, 4096, 1, &out) != 4096) return 8;
+  uint32_t ev = kwfex_mem1_dtlb_v2_invalidate_range(&st, vaB, 4096u);
+  if (ev == 0u) return 9;
+  uint64_t vh_before = st.stats.victim_hits;
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096 || out != offA) return 10;
+  if (st.stats.victim_hits != vh_before + 1u) return 11;
   return 0;
 }
 CEOF
 clang -std=c11 -O2 -Wall -Wextra -Werror -I"${REPO_ROOT}/core/guestva-llvm" "$OUT/check_core_v2.c" -o "$OUT/check_core_v2"
 "$OUT/check_core_v2"
-echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4"
+node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_dtlb_host_v2.mjs"
+echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok"
 
 # 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)
 node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
