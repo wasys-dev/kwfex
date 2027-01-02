@@ -51,6 +51,18 @@ extern "C" {
   void *memcpy(void *dst, const void *src, size_t n);
 
 typedef uint32_t __attribute__((__aligned__(1))) kwfex_u32_ua;
+typedef uint64_t __attribute__((__aligned__(1))) kwfex_u64_ua;
+
+static inline void kad1_zero_bytes(void *p, size_t n) {
+  uint8_t *d = static_cast<uint8_t *>(p);
+  size_t i = 0u;
+#ifdef __wasm_simd128__
+  const v128_t z = wasm_i8x16_splat(0);
+  for (; i + 16u <= n; i += 16u) wasm_v128_store(d + i, z);
+#endif
+  for (; i + 8u <= n; i += 8u) *reinterpret_cast<kwfex_u64_ua *>(d + i) = 0u;
+  for (; i < n; ++i) d[i] = 0u;
+}
 
 #ifdef KWFEX_PNG_SIMD_FILTER
   /* Pure-MIT Wasm SIMD128 PNG row unfilter hooks (RFC 2083 §6; zero libpng source). */
@@ -632,8 +644,7 @@ static int32_t decode_zlib_rgba_mem(uint32_t src_len, uint32_t w, uint32_t h) {
   const uint64_t expected = static_cast<uint64_t>(w) * h * 4u;
   if (expected > KAD1_MAX_DIB_BYTES) return -KWFEX_CF_ST_OVERFLOW;
   z_stream strm;
-  volatile uint8_t *vs = reinterpret_cast<volatile uint8_t *>(&strm);
-  for (size_t i = 0u; i < sizeof(strm); ++i) vs[i] = 0u;
+  kad1_zero_bytes(&strm, sizeof(strm));
   strm.zalloc = kwfex_z_priv_alloc;
   strm.zfree = kwfex_z_priv_free;
   strm.opaque = nullptr;
@@ -1105,8 +1116,7 @@ extern "C" int32_t kad1_zlib_uncompress_v1(uint64_t req_va) {
   }
 
   z_stream strm;
-  volatile uint8_t *vs = reinterpret_cast<volatile uint8_t *>(&strm);
-  for (size_t i = 0u; i < sizeof(strm); ++i) vs[i] = 0u;
+  kad1_zero_bytes(&strm, sizeof(strm));
   strm.zalloc = kwfex_z_priv_alloc;
   strm.zfree = kwfex_z_priv_free;
   strm.opaque = nullptr;

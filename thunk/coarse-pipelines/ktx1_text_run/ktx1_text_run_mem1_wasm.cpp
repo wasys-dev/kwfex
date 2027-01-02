@@ -346,8 +346,17 @@ static inline int32_t dst_span_slice(uint64_t va, uint32_t bytes, uint64_t dib_e
 }
 
 static void zero_bytes(void *p, size_t n) {
-  volatile uint8_t *vp = static_cast<volatile uint8_t *>(p);
-  for (size_t i = 0u; i < n; ++i) vp[i] = 0u;
+  uint8_t *d = static_cast<uint8_t *>(p);
+  size_t i = 0u;
+#ifdef __wasm_simd128__
+  const v128_t z = wasm_i8x16_splat(0);
+  for (; i + 16u <= n; i += 16u) wasm_v128_store(d + i, z);
+#endif
+  for (; i + 8u <= n; i += 8u) {
+    typedef uint64_t __attribute__((__aligned__(1))) ktx1_u64_ua;
+    *reinterpret_cast<ktx1_u64_ua *>(d + i) = 0u;
+  }
+  for (; i < n; ++i) d[i] = 0u;
 }
 static void copy_bytes(void *dst, const void *src, size_t n) {
   uint8_t *d = static_cast<uint8_t *>(dst);
@@ -490,6 +499,13 @@ static int32_t cache_lookup_or_raster(
     g_cache_pool_top += aligned;
   }
   ktx1_cache_entry_t *e = &g_cache[slot_idx];
+  if (e->valid) {
+    const uint32_t old_hidx = cache_hash_idx(
+        e->face_handle, e->pixel_size, e->codepoint, e->mode);
+    if (g_cache_hash[old_hidx] == static_cast<uint8_t>(slot_idx + 1u)) {
+      g_cache_hash[old_hidx] = 0u;
+    }
+  }
   e->valid = 1u; e->face_handle = face_handle; e->pixel_size = pixel_size;
   e->codepoint = codepoint; e->mode = mode; e->pixel_mode = s->bitmap.pixel_mode;
   e->width = s->bitmap.width; e->rows = s->bitmap.rows; e->pitch = s->bitmap.pitch;

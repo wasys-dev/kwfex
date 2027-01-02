@@ -1605,13 +1605,18 @@ if (kadMem1WasmPath) {
        afHost.readSlices === 0 && afHost.writeSlices === 0 &&
        afHost.preflightReads === 0 && afHost.preflightWrites === 0,
       "KAD1_MEM1 batch16 arena inline DTLB 0/0/0/0 ok");
+    const ARENA_BENCH_ITERS = 2;
     const afFineS = [], afCoarseS = [];
     for (let r = 0; r < 5; r++) {
       const t0 = performance.now();
-      for (let i = 0; i < N_BATCH; i++) af.kad1_decode_asset_to_dib(afBatchItmVa + BigInt(i * 80));
+      for (let k = 0; k < ARENA_BENCH_ITERS; k++) {
+        for (let i = 0; i < N_BATCH; i++) af.kad1_decode_asset_to_dib(afBatchItmVa + BigInt(i * 80));
+      }
       afFineS.push(performance.now() - t0);
       const t1 = performance.now();
-      af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa);
+      for (let k = 0; k < ARENA_BENCH_ITERS; k++) {
+        af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa);
+      }
       afCoarseS.push(performance.now() - t1);
     }
     const afFineM = median(afFineS), afCoarseM = median(afCoarseS);
@@ -1619,7 +1624,7 @@ if (kadMem1WasmPath) {
     ok(af.kad1_shared_allocs() === af.kad1_shared_frees(), "KAD1_MEM1 post-bench alloc/free balanced");
     ok(af.kad1_mem1_arena_fallbacks() === 0, "KAD1_MEM1 post-bench zero arena fallbacks");
     af.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
-    console.log(`PASS [KAD1_MEM1_BATCH16_ARENA] warm=0r/0w/0pf arena_fb=0 fine16_ms=${afFineM.toFixed(3)}[${Math.min(...afFineS).toFixed(3)}..${Math.max(...afFineS).toFixed(3)}] coarse1_ms=${afCoarseM.toFixed(3)}[${Math.min(...afCoarseS).toFixed(3)}..${Math.max(...afCoarseS).toFixed(3)}] minTrialMs=${afMinTrial.toFixed(3)} coarse_vs_fine=${(afFineM / Math.max(0.001, afCoarseM)).toFixed(2)}x allocs=${af.kad1_shared_allocs()} frees=${af.kad1_shared_frees()} mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+    console.log(`PASS [KAD1_MEM1_BATCH16_ARENA] iters=${ARENA_BENCH_ITERS} warm=0r/0w/0pf arena_fb=0 fine16_ms=${afFineM.toFixed(3)}[${Math.min(...afFineS).toFixed(3)}..${Math.max(...afFineS).toFixed(3)}] coarse1_ms=${afCoarseM.toFixed(3)}[${Math.min(...afCoarseS).toFixed(3)}..${Math.max(...afCoarseS).toFixed(3)}] minTrialMs=${afMinTrial.toFixed(3)} coarse_vs_fine=${(afFineM / Math.max(0.001, afCoarseM)).toFixed(2)}x allocs=${af.kad1_shared_allocs()} frees=${af.kad1_shared_frees()} mode=v8_mock_tlb_only liveLinuxIntegration=false`);
 
     /* Stage AJ: KAD1 batch16 >=3.0ms same-run benchmark (js_hosted vs inline_dtlb, PNG+AVG4/PAETH4+RGBA->BGRA). */
     const KAD_BENCH_ITERS = 2;
