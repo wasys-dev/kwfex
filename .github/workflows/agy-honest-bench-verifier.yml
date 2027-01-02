@@ -72,15 +72,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53290940457'
-          name: kwfex-llvm-auto-mem1-simd-b6a146e5bcfea86b3e25773ed806fa38c68a88fd
+          run-id: '53292055978'
+          name: kwfex-llvm-auto-mem1-simd-3e65d490a565d791e7d1bae0277a45ab0ac1c5f3
           path: inputs/pr123
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53289472476'
-          name: kwfex-inline-dtlb-mem1-15a73fe1cce5a2414fb9434041c536ed40c2718e
+          run-id: '53291268862'
+          name: kwfex-inline-dtlb-mem1-816e6e613d8daab343bbaf48fe5c149275607edb
           path: inputs/pr126
 
       - uses: actions/download-artifact@v4
