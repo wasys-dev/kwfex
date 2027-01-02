@@ -1,3 +1,4 @@
+diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 --- a/dlls/win32u/dibdrv/primitives.c
 +++ b/dlls/win32u/dibdrv/primitives.c
 @@ -23,6 +23,11 @@
@@ -412,6 +413,7 @@
 +    kwfex_ab_shrink_row_32,
 +    kwfex_ab_halftone_888
  };
+diff --git a/dlls/win32u/gdiobj.c b/dlls/win32u/gdiobj.c
 --- a/dlls/win32u/gdiobj.c
 +++ b/dlls/win32u/gdiobj.c
 @@ -857,9 +857,11 @@
@@ -437,6 +439,7 @@
      return TRUE;  /* FIXME */
  }
  
+diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
 --- a/dlls/win32u/dibdrv/bitblt.c
 +++ b/dlls/win32u/dibdrv/bitblt.c
 @@ -888,10 +888,12 @@

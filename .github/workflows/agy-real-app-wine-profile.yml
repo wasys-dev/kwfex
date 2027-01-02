@@ -210,8 +210,8 @@ jobs:
           git -C /tmp/wine-vt-src init -q
           git -C /tmp/wine-vt-src fetch -q --depth=1 https://github.com/wine-mirror/wine.git "$WINE_PIN"
           git -C /tmp/wine-vt-src checkout -q FETCH_HEAD
-          git -C /tmp/wine-vt-src apply --recount --check "$PWD/test/real-app-profile/thunk/win32u-dib-vtable-m1-hook.patch"
-          git -C /tmp/wine-vt-src apply --recount "$PWD/test/real-app-profile/thunk/win32u-dib-vtable-m1-hook.patch"
+          git -C /tmp/wine-vt-src apply --check "$PWD/test/real-app-profile/thunk/win32u-dib-vtable-m1-hook.patch"
+          git -C /tmp/wine-vt-src apply "$PWD/test/real-app-profile/thunk/win32u-dib-vtable-m1-hook.patch"
           cd /tmp/wine-vt-build
           /tmp/wine-vt-src/configure \
             --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
