@@ -180,7 +180,7 @@ const OP = {
   LINETO: 6, POLYLINE: 7, ELLIPSE: 8, ROUNDRECT: 9, EXTFLOODFILL: 10,
   SET_CLIP_RGN: 11, SELECT_BRUSH: 12, POLYGON: 13, ARC: 14, CHORD: 15,
   POLYPOLYLINE: 16, PIE: 17, GRADIENT_FILL: 18, GLYPH_ALPHA8: 19,
-  GLYPH_LCD: 20,
+  GLYPH_LCD: 20, NON32_BATCH: 21,
 };
 const FLAG_SELF_COPY = 1;
 const BS = { SOLID: 0, NULL: 1, HATCHED: 2, PATTERN: 3 };
@@ -464,6 +464,16 @@ const scenarios = [
       { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00221830 },
       { op: OP.GLYPH_LCD, l: 20, t: 20, aux0: 16, aux1: 16, auxVa: AUX_VA, auxBytes: glyphLcdBytes.length, pen: 0x00ffdd66 },
     ] },
+  { name: "glyph_subpixel_lcd_gamma1800", engine: "verbatim_wine_dibdrv", aux: glyphLcdBytes, cmds: [
+      { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00221830 },
+      { op: OP.GLYPH_LCD, l: 20, t: 20, rop: 1, aux0: 16, aux1: 16, auxVa: AUX_VA, auxBytes: glyphLcdBytes.length, pen: 0x00ffdd66 },
+    ] },
+  { name: "non32_rgb565_batch", engine: "verbatim_wine_dibdrv", cmds: [
+      { op: OP.NON32_BATCH, aux0: 16 },
+    ] },
+  { name: "non32_rgb888_batch", engine: "verbatim_wine_dibdrv", cmds: [
+      { op: OP.NON32_BATCH, aux0: 24 },
+    ] },
 ];
 
 const results = [];
@@ -527,6 +537,7 @@ try {
     { name: "fault_cow_ro_stretchblt", mode: { cowRo: true }, expect: -5, cmd: { op: OP.STRETCHBLT, l: 8, t: 8, r: 56, b: 56, sx: 0, sy: 0, sw: 16, sh: 16, rop: SRCCOPY } },
     { name: "fault_code_flag_rectangle", mode: { codeMarked: true }, expect: -6, cmd: { op: OP.RECTANGLE, l: 4, t: 4, r: 60, b: 60, pen: 0xffffff, brush: 0x112233 } },
     { name: "fault_code_flag_roundrect", mode: { codeMarked: true }, expect: -6, cmd: { op: OP.ROUNDRECT, l: 4, t: 4, r: 60, b: 60, aux0: 12, aux1: 12, pen: 0xffffff, brush: 0x112233 } },
+    { name: "fault_code_flag_non32_rgb565", mode: { codeMarked: true }, expect: -6, cmd: { op: OP.NON32_BATCH, aux0: 16 } },
     { name: "fault_unmapped_patblt", unmapped: true, expect: -1, cmd: { op: OP.PATBLT, l: 0, t: 0, r: 16, b: 16, rop: PATCOPY, brush: 0x00ff0000 } },
   ];
   for (const ft of faultTests) {

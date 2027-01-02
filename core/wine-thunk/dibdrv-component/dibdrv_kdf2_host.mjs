@@ -40,6 +40,7 @@ export const KDF2_OP = Object.freeze({
   GRADIENT_FILL: 18,
   GLYPH_ALPHA8: 19,
   GLYPH_LCD: 20,
+  NON32_BATCH: 21,
 });
 
 export const KDF2_FLAG = Object.freeze({
