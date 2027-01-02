@@ -266,35 +266,28 @@ jobs:
           curl -fsSL --retry 4 --retry-delay 2 \
             "https://raw.githubusercontent.com/wine-mirror/wine/db11d0fe6a169c457e23d007e20404643d067aa8/dlls/win32u/dibdrv/primitives.c" \
             -o out/wine_stretch_ref/primitives.c
+          curl -fsSL --retry 4 --retry-delay 2 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/db11d0fe6a169c457e23d007e20404643d067aa8/dlls/win32u/dibdrv/dibdrv.h" \
+            -o out/wine_stretch_ref/dibdrv.h
           python3 - << 'PYEOF'
           import re
-          src = open("out/wine_stretch_ref/bitblt.c", "r", encoding="utf-8").read()
-          m = re.search(r"static [^\n]*calc_1d_stretch_params\s*\([^)]*\)\s*\{.*?\n\}", src, re.S)
-          if m:
-              print("=== WINE 11.0 db11d0fe calc_1d_stretch_params ===")
-              print(m.group(0))
-          else:
-              print("NOTE: calc_1d_stretch_params regex miss; printing stretch_params refs")
-              for line in src.splitlines():
-                  if "calc_1d_stretch" in line or "err_add" in line or "err_start" in line:
-                      print(line)
           psrc = open("out/wine_stretch_ref/primitives.c", "r", encoding="utf-8").read()
-          for fn in ("aa_rgb", "blend_subpixel", "draw_glyph_8888", "draw_subpixel_glyph_8888"):
-              pm = re.search(r"static [^\n]*" + fn + r"\s*\([^)]*\)\s*\{.*?\n\}", psrc, re.S)
+          hsrc = open("out/wine_stretch_ref/dibdrv.h", "r", encoding="utf-8").read()
+          for fn in ("aa_color", "blend_color"):
+              pm = re.search(r"static inline [^\n]*" + fn + r"\s*\([^)]*\)\s*\{.*?\n\}", psrc, re.S)
               if pm:
                   print(f"=== WINE 11.0 db11d0fe {fn} ===")
                   print(pm.group(0))
-              else:
-                  print(f"NOTE: {fn} not matched directly in primitives.c")
-          for pat in (r"struct intensity_range\s*\{.*?\};", r"struct font_gamma_ramp\s*\{.*?\};"):
-              sm = re.search(pat, psrc, re.S)
-              if sm:
-                  print("=== WINE 11.0 db11d0fe struct ===")
-                  print(sm.group(0))
-          for line in psrc.splitlines():
-              if "aa_rgb" in line or "intensity_range" in line or "gamma_ramp" in line:
-                  if len(line) < 160:
-                      print("REF:", line)
+          for name, body in (("primitives.c", psrc), ("dibdrv.h", hsrc)):
+              for pat in (r"struct intensity_range\s*\{.*?\};", r"struct font_gamma_ramp\s*\{.*?\};"):
+                  sm = re.search(pat, body, re.S)
+                  if sm:
+                      print(f"=== WINE 11.0 db11d0fe {name} ===")
+                      print(sm.group(0))
+          for i, line in enumerate(psrc.splitlines(), 1):
+              if "aa_color(" in line or "blend_color(" in line:
+                  if "static inline" in line:
+                      print(f"DEF {i}: {line}")
           PYEOF
 
           # Compile & run portable freestanding 256-entry autobatch queue unit test + dump KBT1 wire batch
