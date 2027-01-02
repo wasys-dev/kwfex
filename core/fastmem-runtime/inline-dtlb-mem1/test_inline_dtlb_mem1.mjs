@@ -6338,26 +6338,24 @@ if (dtlbIl2Info) {
   });
   const insts = Object.values(coarse.instances);
   coarse.adapter.bus.refiller.clearTable();
-  let stale = 0;
+  let stale = 0, repWarm0, repWarm1;
+  const warmRounds = 8;
   coarse.dispatch(() => {
     for (const inst of insts) assert.equal(inst.exports.kwfex_mem1_preflight_write_span(VA, PAGE), 0);
-    return 0;
-  });
-  const repWarm0 = coarse.getModuleReport();
-  const warmRounds = 8;
-  countingWarm = true;
-  for (let r = 0; r < warmRounds; r++) {
-    coarse.dispatch(() => {
+    repWarm0 = coarse.getModuleReport();
+    countingWarm = true;
+    for (let r = 0; r < warmRounds; r++) {
+      coarse.adapter.bindAll();
       for (const inst of insts) {
         assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(VA, 4096, 1, 4300), 4096);
         const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
         if (u8[Number(off)] !== tags[0]) stale++;
       }
-      return 0;
-    });
-  }
-  countingWarm = false;
-  const repWarm1 = coarse.getModuleReport();
+    }
+    countingWarm = false;
+    repWarm1 = coarse.getModuleReport();
+    return 0;
+  });
   const epochPreserved = Object.keys(repWarm0).every(
     (n) => repWarm0[n].dirtyEpoch === null || repWarm1[n].dirtyEpoch === repWarm0[n].dirtyEpoch
   );
