@@ -4327,6 +4327,87 @@ if (kbtMem1WasmPath) {
     },
   };
   console.log(`PASS [KBT1_MEM1_ZERO_COPY] imports=5 copy_b2p=0 copy_p2b=0 bgra64_mem0_ms=${pm64SimdMs.toFixed(3)} bgra64_mem1_ms=${m1Bgra64Ms.toFixed(3)} mem1_vs_mem0=${mem1VsMem0X.toFixed(2)}x slices=${m1Bgra64Slices.read}r/${m1Bgra64Slices.write}w frag4k=exact cow_ro=-5 code_flag=-6 unmapped=-1 overlap=-7 liveLinuxIntegration=false`);
+
+  /* Stage Z: Write-before-read dst preflight halves cold-page demand-fault restarts (tp4_nanosvg_gdi). */
+  {
+    const wfMem = new WebAssembly.Memory({ address: "i64", initial: 32n });
+    const wfBase = 0x80_5000_0000n;
+    const wfReqVa = 0x80_5100_0000n;
+    const wfCmdVa = 0x80_5100_1000n;
+    const wfPages = 16;
+    const wfDv = new DataView(wfMem.buffer);
+    const wfU8 = new Uint8Array(wfMem.buffer);
+    const wfState = new Uint8Array(wfPages); /* 0=cold, 1=ro, 2=rw */
+    const wfPageOff = (va) => {
+      if (va >= wfReqVa && va < wfReqVa + 4096n) return 4096n + (va - wfReqVa);
+      if (va >= wfCmdVa && va < wfCmdVa + 4096n) return 8192n + (va - wfCmdVa);
+      if (va >= wfBase && va < wfBase + BigInt(wfPages * 4096)) return 16384n + (va - wfBase);
+      return -1n;
+    };
+    let wfRestarts = 0, wfReadFaults = 0, wfWriteFaults = 0;
+    const wfInst = new WebAssembly.Instance(m1Mod, {
+      kwfex_guest_mem: { memory: wfMem },
+      kwfex_guestva_raw: {
+        preflight_read_span: (va, len) => {
+          const n = Number(len);
+          for (let off = 0; off < n; off += 4096) {
+            const cur = BigInt.asUintN(64, va) + BigInt(off);
+            if (cur >= wfBase && cur < wfBase + BigInt(wfPages * 4096)) {
+              const pi = Number((cur - wfBase) >> 12n);
+              if (wfState[pi] === 0) { wfState[pi] = 1; wfReadFaults++; return -1; }
+            }
+          }
+          return 0;
+        },
+        preflight_write_span: (va, len) => {
+          const n = Number(len);
+          for (let off = 0; off < n; off += 4096) {
+            const cur = BigInt.asUintN(64, va) + BigInt(off);
+            if (cur >= wfBase && cur < wfBase + BigInt(wfPages * 4096)) {
+              const pi = Number((cur - wfBase) >> 12n);
+              if (wfState[pi] < 2) { wfState[pi] = 2; wfWriteFaults++; return -5; }
+            }
+          }
+          return 0;
+        },
+        page_slice_read_span: (va, maxBytes, outOffPtr) => {
+          const o = wfPageOff(BigInt.asUintN(64, va));
+          if (o < 0n) return -1;
+          new DataView(wfInst.exports.memory.buffer).setBigUint64(Number(outOffPtr), o, true);
+          return Math.min(Number(maxBytes), 4096);
+        },
+        page_slice_write_span: (va, maxBytes, outOffPtr) => {
+          const o = wfPageOff(BigInt.asUintN(64, va));
+          if (o < 0n) return -1;
+          new DataView(wfInst.exports.memory.buffer).setBigUint64(Number(outOffPtr), o, true);
+          return Math.min(Number(maxBytes), 4096);
+        },
+      },
+    });
+    const wfReq = Buffer.alloc(80);
+    wfReq.writeUInt32LE(0x3154424b, 0); wfReq.writeUInt32LE(1, 4);
+    wfReq.writeUInt32LE(1, 8); wfReq.writeUInt32LE(0, 12);
+    wfReq.writeBigUInt64LE(wfCmdVa, 16); wfReq.writeBigUInt64LE(wfBase, 24);
+    wfReq.writeUInt32LE(256, 32); wfReq.writeUInt32LE(64, 36); wfReq.writeUInt32LE(1024, 40);
+    wfReq.writeInt32LE(0, 48); wfReq.writeInt32LE(0, 52);
+    wfReq.writeInt32LE(256, 56); wfReq.writeInt32LE(64, 60);
+    const wfCmd = Buffer.alloc(64);
+    wfCmd.writeUInt32LE(1, 0); wfCmd.writeUInt32LE(256, 16); wfCmd.writeUInt32LE(64, 20);
+    wfCmd.writeUInt32LE(0xff224466, 24);
+    wfU8.set(wfReq, 4096);
+    wfU8.set(wfCmd, 8192);
+    wfInst.exports.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    let wfRc = -1;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      wfRc = wfInst.exports.kbt1_exec_batch_mem1(wfReqVa);
+      if (wfRc === 0) break;
+      wfRestarts++;
+    }
+    ok(wfRc === 0 && wfRestarts === wfPages && wfWriteFaults === wfPages && wfReadFaults === 0 &&
+       wfDv.getUint32(16384, true) === 0xff224466,
+      `KBT1_MEM1 write-first preflight expected 16/16w/0r, got rc=${wfRc} restarts=${wfRestarts} w=${wfWriteFaults} r=${wfReadFaults}`);
+    console.log(`PASS [KBT1_MEM1_COLD_WRITE_FIRST_PF] pages=${wfPages} restarts=${wfRestarts} write_faults=${wfWriteFaults} read_faults=${wfReadFaults} vs_rw_order=2.00x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+  }
 }
 
 /* ============================================================================

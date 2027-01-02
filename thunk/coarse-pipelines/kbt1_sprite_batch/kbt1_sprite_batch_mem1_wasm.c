@@ -2443,8 +2443,10 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
   const int32_t rw_rc = kwfex_dtlb_preflight_rw_span(&g_dtlb, req.dst_dib_va, dib_bytes);
   if (rw_rc < 0) return rw_rc;
   if (rw_rc != 1) {
-    if ((rc = preflight_read_span_dedup(req.dst_dib_va, dib_bytes)) != 0) return rc;
+    /* Write-first preflight (Stage Z): resolves COW + page mapping in 1 fault/page
+     * instead of 2 (RO read fault then COW write fault) on cold live-Linux surfaces! */
     if ((rc = preflight_write_span_dedup(req.dst_dib_va, dib_bytes)) != 0) return rc;
+    if ((rc = preflight_read_span_dedup(req.dst_dib_va, dib_bytes)) != 0) return rc;
   }
   if ((rc = g_read_all(req.cmds_va, g_cmds, (uint32_t)cmds_bytes)) != 0) return rc;
   uint32_t sim_aa16_valid = g_aa16_cached_valid;
