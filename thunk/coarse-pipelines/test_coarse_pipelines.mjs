@@ -457,6 +457,7 @@ ktxHost.roPages.delete(ktbLine10Page);
 /* Clean 20-line KTB1 batch (1 crossing) vs 20 individual ktx1_render_text_run calls */
 const ktbBatchSamples = [];
 for (let rep = 0; rep < 5; rep++) {
+  for (let i = 0; i < N_KTB; i++) ktxHost.writeBytes(VA_KTB_DIBS + BigInt(i * dibBytes), bgBuf);
   const t0 = performance.now();
   ok(ktx.ktx1_render_runs_batch_v1(VA_KTB_REQ) === 0, "KTB1 20-line batch ok");
   ktbBatchSamples.push(performance.now() - t0);
@@ -476,6 +477,7 @@ for (let i = 0; i < N_KTB; i++) {
 }
 const ktbFineSamples = [];
 for (let rep = 0; rep < 5; rep++) {
+  for (let i = 0; i < N_KTB; i++) ktxHost.writeBytes(VA_KTB_DIBS + BigInt(i * dibBytes), bgBuf);
   const t0 = performance.now();
   for (let i = 0; i < N_KTB; i++) {
     ok(ktx.ktx1_render_text_run(VA_KTB_RUNS + BigInt(i * 96)) === 0, `KTB1 fine line ${i} ok`);
