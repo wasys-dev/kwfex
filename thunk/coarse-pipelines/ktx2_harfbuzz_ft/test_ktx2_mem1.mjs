@@ -3449,6 +3449,7 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   const memLen28 = BigInt(host.guestMem.buffer.byteLength);
   dtlbPopulateFromPageTable();
   ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen28, 8n);
+  const livePre28 = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
   assert.equal(ex.ktx2_load_font_mem(VA_F28, fontBytes.length, VA_R28), 0);
   const fh28 = readH28();
 
@@ -3516,9 +3517,9 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   }
   assert.equal(baseHashes[0], baseHashes[3], "LTR baseline self-consistency");
 
-  // Force 200 alternating hb_shape() cache-miss calls on persistent g_hb_buf -> 0 leaks, 0 mem growth, EXACT parity!
-  const live0 = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
-  const mem0 = ex.memory.buffer.byteLength;
+  // Force 200 alternating hb_shape() cache-miss calls on persistent g_hb_buf -> 0 steady-state leaks, 0 mem growth, EXACT parity!
+  let liveWarm = 0;
+  let memWarm = 0;
   const kp28 = [["A", "V"], ["T", "o"], ["W", "a"], ["V", "A"]];
   const trialMs = [];
   let op16Slices = 0, op21Slices = 0;
@@ -3542,17 +3543,23 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
     assert.equal(ex.ktx2_get_char_abc_widths_v1(VA_R28), 0);
     op21Slices += host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite;
     trialMs.push(performance.now() - t0);
+    if (t === 0) {
+      liveWarm = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
+      memWarm = ex.memory.buffer.byteLength;
+    }
   }
-  const live1 = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
-  const memGrowth = ex.memory.buffer.byteLength - mem0;
+  const liveEnd = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
+  const memGrowth = ex.memory.buffer.byteLength - memWarm;
   const s28 = [...trialMs].sort((a, b) => a - b);
   assert.equal(op16Slices, 0, `op=16 warm DTLB expected 0 slices/pf, got ${op16Slices}`);
   assert.equal(op21Slices, 0, `op=21 warm DTLB expected 0 slices/pf, got ${op21Slices}`);
-  assert.equal(live1, live0, `hb_buf reuse leaked priv allocs: ${live1} vs ${live0}`);
+  assert.equal(liveEnd, liveWarm, `hb_buf reuse steady-state leaked priv allocs: ${liveEnd} vs ${liveWarm}`);
   assert.equal(memGrowth, 0, `hb_buf reuse grew linear memory by ${memGrowth} B`);
   assert.equal(ex.ktx2_done_face(fh28), 0);
+  const livePostDone = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
+  assert.equal(livePostDone, livePre28, `hb_buf/shape_plan not freed on DONE_FACE: ${livePostDone} vs ${livePre28}`);
   ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 8n);
-  console.log(`KTX2_HB_BUF_REUSE_AND_ZERO_SLICE_OK misses=200 parity=EXACT live_delta=${live1 - live0} mem_growth_b=${memGrowth} op16_warm_slices=${op16Slices} op21_warm_slices=${op21Slices} med_ms=${s28[2].toFixed(3)}[${s28[0].toFixed(3)}..${s28[4].toFixed(3)}] min_ms_ok=${s28[0] >= 3.0 ? 1 : 0} mode=v8_mock_tlb_only`);
+  console.log(`KTX2_HB_BUF_REUSE_AND_ZERO_SLICE_OK misses=200 parity=EXACT steady_delta=${liveEnd - liveWarm} post_done_delta=${livePostDone - livePre28} mem_growth_b=${memGrowth} op16_warm_slices=${op16Slices} op21_warm_slices=${op21Slices} med_ms=${s28[2].toFixed(3)}[${s28[0].toFixed(3)}..${s28[4].toFixed(3)}] min_ms_ok=${s28[0] >= 3.0 ? 1 : 0} mode=v8_mock_tlb_only`);
 }
 
 const report = {
