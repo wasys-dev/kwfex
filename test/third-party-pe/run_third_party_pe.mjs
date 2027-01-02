@@ -243,7 +243,7 @@ try {
       const statsObj = existsSync(tStatsPath) ? JSON.parse(readFileSync(tStatsPath, "utf8")) : null;
       const coarseObj = existsSync(tCoarsePath) ? JSON.parse(readFileSync(tCoarsePath, "utf8")) : null;
       const vtStr = vtableCounters
-        ? `vt(acc=${vtableCounters.accepted},fb=${vtableCounters.pre_accept_fb},x86=${vtableCounters.stock_x86},hv=${vtableCounters.hv_lines ?? "n/a"},dl=${vtableCounters.diag_lines ?? "n/a"},ab=${vtableCounters.autobatch})`
+        ? `vt(acc=${vtableCounters.accepted},fb=${vtableCounters.pre_accept_fb},x86=${vtableCounters.stock_x86},hv=${vtableCounters.hv_lines ?? "n/a"},dl=${vtableCounters.diag_lines ?? "n/a"},lfb=${vtableCounters.lfb_and ?? "n/a"}/${vtableCounters.lfb_oob ?? "n/a"}/${vtableCounters.lfb_runs ?? "n/a"}/${vtableCounters.lfb_enq ?? "n/a"},ob=${vtableCounters.ob ?? "n/a"},ab=${vtableCounters.autobatch})`
         : "vt=none";
       const abCoreKeys = new Set(["queued", "batches", "dibsection_skipped", "ineligible", "errors"]);
       const abExtra = autobatchCounters

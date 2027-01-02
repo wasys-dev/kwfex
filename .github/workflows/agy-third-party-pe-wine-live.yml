@@ -308,8 +308,8 @@ jobs:
     timeout-minutes: 55
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53285456822'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-69ffeabe3aec60fc92e40bf0bd8393561ab31015
+      COARSE_RUN_ID: '53288051689'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-c6dae7eecf3aea35a414f3096ac4a8f8108fab73
       LLVM_MEM1_RUN_ID: '53285833233'
       LLVM_MEM1_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-9331cb5cc818cc2e1a565e22ae375c8b28559df5
     steps:
