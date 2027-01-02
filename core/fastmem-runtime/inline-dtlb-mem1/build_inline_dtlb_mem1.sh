@@ -53,6 +53,7 @@ clang-22 --target=wasm64-unknown-unknown -std=c11 -O3 -msimd128 -ffreestanding -
 
 wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
   --export=kwfex_mem1_dispatch_v1 \
+  --export=kwfex_mem1_dispatch_batch_v1 \
   --export=kwfex_mem1_bind_dtlb \
   --export=kwfex_mem1_bind_gen \
   --export=kwfex_mem1_dtlb_get_gen_invalidations \
@@ -116,6 +117,7 @@ node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
 
 wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
   --export=kwfex_mem1_dispatch_v1 \
+  --export=kwfex_mem1_dispatch_batch_v1 \
   --export=kwfex_mem1_bind_dtlb \
   --export=kwfex_mem1_bind_gen \
   --export=kwfex_mem1_dtlb_get_gen_invalidations \

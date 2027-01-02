@@ -60,7 +60,7 @@ jobs:
             const lines = [
               "## AGY In-Wasm Direct C2 DTLB on `mem0` (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)",
               "",
-              `- **Checks**: ${r.checks} (E: ${r.stageEChecks ?? 0}, G: ${r.stageGChecks ?? 0}, H: ${r.stageHChecks ?? 0}, I: ${r.stageIChecks ?? 0}, K: ${r.stageKChecks ?? 0}, IL2: ${r.il2Checks ?? 0}) · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
+              `- **Checks**: ${r.checks} (E: ${r.stageEChecks ?? 0}, G: ${r.stageGChecks ?? 0}, H: ${r.stageHChecks ?? 0}, I: ${r.stageIChecks ?? 0}, K: ${r.stageKChecks ?? 0}, L: ${r.stageLChecks ?? 0}, IL2: ${r.il2Checks ?? 0}) · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
               `- **CODE_FLAG (-6)**: \`status=${r.codeFlagTest.status}\`, \`directRc=${r.codeFlagTest.directRc}\`, \`jsWriteSlicesOnDirect=${r.codeFlagTest.jsWriteSlicesOnDirect}\`, \`codeFlagAborts=${r.codeFlagTest.codeFlagAborts}\``,
               "",
               "| Variant | 256×256 Layout | Op | JS median [min..max] (ms) | JS slices (r/w/pfR/pfW) | Direct DTLB median [min..max] (ms) | DTLB slices | Speedup | Verdict |",
@@ -113,6 +113,14 @@ jobs:
               for (const [nm, b] of Object.entries(r.stageI.paddedBlendDiagnosis)) {
                 lines.push(`| \`${nm}\` | ${b.rw}×${b.rh} | ${b.stride} | ${b.af} | ${b.jsMs} [${b.jsMin}..${b.jsMax}] | ${b.dtlbMs} [${b.dtlbMin}..${b.dtlbMax}] | ${b.nsPerPx} | **${b.speedup}×** | \`${b.verdict}\` |`);
               }
+            }
+            if (r.stageL && r.stageL.l3_nuklear128_il2) {
+              const l3 = r.stageL.l3_nuklear128_il2;
+              lines.push("", `### Stage L3: 128-Widget Nuklear-like Frame (\`IL2\`, \`0/0/0/0\` JS calls, \`iters=${l3.iters}\`, \`v8_mock_tlb_only\`)`, "",
+                "| Path | median [min..max] (ms) | Speedup | Verdict |",
+                "|---|---:|---:|---|",
+                `| \`128 × dispatch_v1\` | ${l3.singleMs} [${l3.singleMin}..${l3.singleMax}] | 1.000× | baseline |`,
+                `| \`1 × dispatch_batch_v1\` | ${l3.batchMs} [${l3.batchMin}..${l3.batchMax}] | **${l3.speedup}×** | \`${l3.verdict}\` |`);
             }
             const md = lines.join("\n") + "\n";
             process.stdout.write(md);

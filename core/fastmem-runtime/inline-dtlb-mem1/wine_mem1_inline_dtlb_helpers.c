@@ -648,32 +648,55 @@ int32_t kwfex_mem1_bulk_copy_v1(uint64_t dst_va, uint64_t src_va, uint64_t len) 
  *   - Both perform atomic multi-page preflight across ALL touched rows BEFORE
  *     mutating a single byte (-6 CODE_FLAG, -5 COW_RO, -1 UNMAPPED).
  */
-__attribute__((visibility("default")))
-int32_t kwfex_mem1_bulk_rect_fill32_v1(
+static inline int32_t read_bytes_from_mem0(uint64_t va, uint8_t *dst, uint32_t len) {
+  uint32_t done = 0u;
+  while (done < len) {
+    uint64_t off = 0u;
+    int32_t got = cached_lookup_span(va + (uint64_t)done, (int32_t)(len - done),
+                                     (uint32_t)(uintptr_t)&off, g_rmru, g_rcache, 0);
+    if (got <= 0) return got;
+    uint32_t n = (uint32_t)got;
+    uint32_t i = 0u;
+    while (i + 8u <= n) {
+      uint64_t v = m1_load_u64(off + i);
+      __builtin_memcpy(dst + done + i, &v, 8);
+      i += 8u;
+    }
+    while (i < n) {
+      dst[done + i] = (uint8_t)m1_load_u8(off + i);
+      i++;
+    }
+    done += n;
+  }
+  return 0;
+}
+
+static inline int32_t preflight_rect_plane_no_epoch(
+    uint64_t base_va, int32_t stride, uint32_t row_bytes, uint32_t height, int is_write) {
+  uint64_t st = (uint64_t)(uint32_t)stride;
+  uint64_t last_off = (uint64_t)(height - 1u) * st;
+  uint64_t total_span = last_off + (uint64_t)row_bytes;
+  if (row_bytes == st) {
+    return is_write
+        ? kwfex_mem1_preflight_write_span(base_va, total_span)
+        : kwfex_mem1_preflight_read_span(base_va, total_span);
+  }
+  for (uint32_t y = 0u; y < height; ++y) {
+    uint64_t row_va = base_va + (uint64_t)y * st;
+    int32_t rc = is_write
+        ? kwfex_mem1_preflight_write_span(row_va, (uint64_t)row_bytes)
+        : kwfex_mem1_preflight_read_span(row_va, (uint64_t)row_bytes);
+    if (rc != 0) return rc;
+  }
+  return 0;
+}
+
+static inline int32_t bulk_rect_fill32_exec(
     uint64_t dst_va, int32_t dst_stride, uint32_t width_px, uint32_t height, uint32_t bgra) {
-  if (width_px == 0u || height == 0u) return 0;
-  if (dst_stride <= 0) return -1;
   uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
   uint64_t row_bytes = (uint64_t)width_px * 4u;
-  if (row_bytes > d_st) return -1;
-  uint64_t last_off = (uint64_t)(height - 1u) * d_st;
-  if (last_off > UINT64_MAX - row_bytes) return -1;
-  uint64_t total_span = last_off + row_bytes;
-  if (dst_va > UINT64_MAX - (total_span - 1u)) return -1;
-
-  maybe_sync_gen();
-  epoch_bump();
+  uint64_t total_span = (uint64_t)(height - 1u) * d_st + row_bytes;
   int packed = (row_bytes == d_st);
-  if (packed) {
-    int32_t prc = kwfex_mem1_preflight_write_span(dst_va, total_span);
-    if (prc != 0) return prc;
-  } else {
-    for (uint32_t y = 0u; y < height; ++y) {
-      int32_t prc = kwfex_mem1_preflight_write_span(dst_va + (uint64_t)y * d_st, row_bytes);
-      if (prc != 0) return prc;
-    }
-  }
-
   int is_uniform = (((bgra & 0xffu) * 0x01010101u) == bgra);
   if (packed && is_uniform) {
     return bulk_fill_span_unchecked(dst_va, bgra & 0xffu, total_span);
@@ -709,43 +732,20 @@ int32_t kwfex_mem1_bulk_rect_fill32_v1(
   return 0;
 }
 
-__attribute__((visibility("default")))
-int32_t kwfex_mem1_bulk_rect_copy_v1(
+static inline int32_t bulk_rect_copy_exec(
     uint64_t dst_va, int32_t dst_stride,
     uint64_t src_va, int32_t src_stride,
     uint32_t width_px, uint32_t height) {
-  if (width_px == 0u || height == 0u) return 0;
-  if (dst_stride <= 0 || src_stride <= 0) return -1;
   uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
   uint64_t s_st = (uint64_t)(uint32_t)src_stride;
+  if (dst_va == src_va && d_st == s_st) return 0;
   uint64_t row_bytes = (uint64_t)width_px * 4u;
-  if (row_bytes > d_st || row_bytes > s_st) return -1;
   uint64_t d_last = (uint64_t)(height - 1u) * d_st;
   uint64_t s_last = (uint64_t)(height - 1u) * s_st;
-  if (d_last > UINT64_MAX - row_bytes || s_last > UINT64_MAX - row_bytes) return -1;
   uint64_t d_total = d_last + row_bytes;
-  uint64_t s_total = s_last + row_bytes;
-  if (dst_va > UINT64_MAX - (d_total - 1u) || src_va > UINT64_MAX - (s_total - 1u)) return -1;
-  if (dst_va == src_va && d_st == s_st) return 0;
-
-  maybe_sync_gen();
-  epoch_bump();
-  int packed = (row_bytes == d_st && row_bytes == s_st);
-  if (packed) {
-    int32_t wrc = kwfex_mem1_preflight_write_span(dst_va, d_total);
-    if (wrc != 0) return wrc;
-    int32_t rrc = kwfex_mem1_preflight_read_span(src_va, s_total);
-    if (rrc != 0) return rrc;
+  if (row_bytes == d_st && row_bytes == s_st) {
     return bulk_copy_span_unchecked(dst_va, src_va, d_total);
   }
-  for (uint32_t y = 0u; y < height; ++y) {
-    int32_t wrc = kwfex_mem1_preflight_write_span(dst_va + (uint64_t)y * d_st, row_bytes);
-    if (wrc != 0) return wrc;
-    int32_t rrc = kwfex_mem1_preflight_read_span(src_va + (uint64_t)y * s_st, row_bytes);
-    if (rrc != 0) return rrc;
-  }
-  /* Vertical order: bottom-to-top when dst starts below/after src OR (for
-   * differing strides) when dst's final row crosses past src's final row. */
   if (dst_va >= src_va || (d_st != s_st && (dst_va + d_last) > (src_va + s_last))) {
     for (uint32_t i = height; i > 0u; --i) {
       uint32_t y = i - 1u;
@@ -761,6 +761,54 @@ int32_t kwfex_mem1_bulk_rect_copy_v1(
     }
   }
   return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_bulk_rect_fill32_v1(
+    uint64_t dst_va, int32_t dst_stride, uint32_t width_px, uint32_t height, uint32_t bgra) {
+  if (width_px == 0u || height == 0u) return 0;
+  if (dst_stride <= 0 || width_px > 0x1ffffffeu) return -1;
+  uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
+  uint64_t row_bytes = (uint64_t)width_px * 4u;
+  if (row_bytes > d_st) return -1;
+  uint64_t last_off = (uint64_t)(height - 1u) * d_st;
+  if (last_off > UINT64_MAX - row_bytes) return -1;
+  uint64_t total_span = last_off + row_bytes;
+  if (dst_va > UINT64_MAX - (total_span - 1u)) return -1;
+
+  maybe_sync_gen();
+  epoch_bump();
+  int32_t prc = preflight_rect_plane_no_epoch(dst_va, dst_stride, (uint32_t)row_bytes, height, 1);
+  if (prc != 0) return prc;
+  return bulk_rect_fill32_exec(dst_va, dst_stride, width_px, height, bgra);
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_bulk_rect_copy_v1(
+    uint64_t dst_va, int32_t dst_stride,
+    uint64_t src_va, int32_t src_stride,
+    uint32_t width_px, uint32_t height) {
+  if (width_px == 0u || height == 0u) return 0;
+  if (dst_stride <= 0 || src_stride <= 0 || width_px > 0x1ffffffeu) return -1;
+  uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
+  uint64_t s_st = (uint64_t)(uint32_t)src_stride;
+  uint64_t row_bytes = (uint64_t)width_px * 4u;
+  if (row_bytes > d_st || row_bytes > s_st) return -1;
+  uint64_t d_last = (uint64_t)(height - 1u) * d_st;
+  uint64_t s_last = (uint64_t)(height - 1u) * s_st;
+  if (d_last > UINT64_MAX - row_bytes || s_last > UINT64_MAX - row_bytes) return -1;
+  uint64_t d_total = d_last + row_bytes;
+  uint64_t s_total = s_last + row_bytes;
+  if (dst_va > UINT64_MAX - (d_total - 1u) || src_va > UINT64_MAX - (s_total - 1u)) return -1;
+  if (dst_va == src_va && d_st == s_st) return 0;
+
+  maybe_sync_gen();
+  epoch_bump();
+  int32_t wrc = preflight_rect_plane_no_epoch(dst_va, dst_stride, (uint32_t)row_bytes, height, 1);
+  if (wrc != 0) return wrc;
+  int32_t rrc = preflight_rect_plane_no_epoch(src_va, src_stride, (uint32_t)row_bytes, height, 0);
+  if (rrc != 0) return rrc;
+  return bulk_rect_copy_exec(dst_va, dst_stride, src_va, src_stride, width_px, height);
 }
 
 /*
@@ -871,11 +919,15 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
                     (dbits + dy + dx) <= UINT64_MAX - (dlen - 1u) &&
                     sbits <= UINT64_MAX - sy_off && sbits + sy_off <= UINT64_MAX - sx_off &&
                     (sbits + sy_off + sx_off) <= UINT64_MAX - (slen - 1u)) {
-                  int32_t st = kwfex_mem1_bulk_rect_copy_v1(
-                      dbits + dy + dx, dst, sbits + sy_off + sx_off, sst,
-                      (uint32_t)rw, (uint32_t)rh);
-                  *status_out = st;
-                  return st == 0 ? 0 : -1;
+                  uint64_t dva = dbits + dy + dx;
+                  uint64_t sva = sbits + sy_off + sx_off;
+                  int cross_ov = (dst != sst) && !((dva + dlen <= sva) || (sva + slen <= dva));
+                  if (!cross_ov) {
+                    int32_t st = kwfex_mem1_bulk_rect_copy_v1(
+                        dva, dst, sva, sst, (uint32_t)rw, (uint32_t)rh);
+                    *status_out = st;
+                    return st == 0 ? 0 : -1;
+                  }
                 }
               }
             }
@@ -914,4 +966,189 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
     }
   }
   return kwfex_wine_dib_prim_dispatch_v1(req_ptr, status_out);
+}
+
+/*
+ * Stage L zero-copy GuestVA KPF1 batch entrypoint (`1..256` descriptors):
+ *   - Reads 192 B KPF1 descriptors directly from `mem0` (`batch_va`) with ONE
+ *     `maybe_sync_gen()` + ONE `epoch_bump()` across the entire batch.
+ *   - Phase 1 performs ATOMIC whole-batch preflight across ALL items BEFORE
+ *     mutating byte 0 (`-6 CODE_FLAG`, `-5 COW_RO`, `-1 UNMAPPED` on item N-1
+ *     leave items 0..N-1 100% untouched with zero JS bypass on CODE_FLAG!).
+ *   - Phase 2 executes single-rect 32bpp pure `solid` (`and_mask==0`) and
+ *     `R2_COPYPEN` (`rop2==13`) via Bulk2D `memory.fill 0` / `memory.copy 0 0`
+ *     (crossing-stride overlapping copies delegate to verbatim Wine 11.0), and
+ *     100% of `blend` (`op==3`) via verbatim Wine 11.0 `primitives.c`
+ *     (`pixelMathChanges=0`).
+ */
+#define KWFEX_MEM1_MAX_BATCH_COUNT 256u
+#define KWFEX_MEM1_KPF1_BYTES      192u
+
+typedef struct {
+  uint32_t op;
+  uint32_t rw, rh;
+  int32_t  dst_stride, src_stride;
+  uint32_t xor_m;
+  uint64_t dst_va, src_va;
+  uint64_t dlen, slen;
+  int      cross_stride_overlap;
+} batch_parsed_t;
+
+static inline int32_t parse_and_validate_kpf1(const uint8_t req[KWFEX_MEM1_KPF1_BYTES], batch_parsed_t *out) {
+  uint32_t magic = rd_u32_p(req, 0);
+  uint32_t ver   = rd_u32_p(req, 4);
+  uint32_t op    = rd_u32_p(req, 8);
+  uint32_t fmt   = rd_u32_p(req, 12);
+  uint32_t nrect = rd_u32_p(req, 16);
+  uint32_t flags = rd_u32_p(req, 52);
+  uint64_t rva   = rd_u64_p(req, 32);
+  if (magic != 0x4b504631u || ver != 1u || fmt != 0u || nrect != 1u || rva == 0u ||
+      (op != 1u && op != 2u && op != 3u) || (flags & ~3u) != 0u) {
+    return 1;
+  }
+  int32_t dw = rd_i32_p(req, 64 + 16), dh = rd_i32_p(req, 64 + 20), dst = rd_i32_p(req, 64 + 24);
+  uint32_t dbpp = rd_u32_p(req, 64 + 28), dfmt = rd_u32_p(req, 64 + 56);
+  uint64_t dbits = rd_u64_p(req, 64 + 0);
+  if (dbpp != 32u || (dfmt >> 16) != 0u || rd_u32_p(req, 64 + 60) != 0u || dw <= 0 || dh <= 0 || dst <= 0) {
+    return 1;
+  }
+  if (rva > UINT64_MAX - 15u) return -1;
+  int32_t rc_r = kwfex_mem1_preflight_read_span(rva, 16u);
+  if (rc_r != 0) return rc_r;
+  uint8_t rb_bytes[16];
+  if (read_bytes_from_mem0(rva, rb_bytes, 16u) != 0) return -1;
+  int32_t rl = rd_i32_p(rb_bytes, 0);
+  int32_t rt = rd_i32_p(rb_bytes, 4);
+  int32_t rr = rd_i32_p(rb_bytes, 8);
+  int32_t rb = rd_i32_p(rb_bytes, 12);
+  int32_t rw = rr - rl, rh = rb - rt;
+  if (rl < 0 || rt < 0 || rw <= 0 || rh <= 0 || rr > dw || rb > dh) return 1;
+  if ((uint32_t)rw > 0x1ffffffeu) return -1;
+  uint64_t row_bytes = (uint64_t)(uint32_t)rw * 4u;
+  uint64_t d_st = (uint64_t)(uint32_t)dst;
+  if (row_bytes > d_st) return -1;
+  uint64_t dy = (uint64_t)rt * d_st;
+  uint64_t dx = (uint64_t)rl * 4u;
+  uint64_t d_last = (uint64_t)(uint32_t)(rh - 1) * d_st;
+  if (d_last > UINT64_MAX - row_bytes) return -1;
+  uint64_t dlen = d_last + row_bytes;
+  if (dbits > UINT64_MAX - dy || dbits + dy > UINT64_MAX - dx) return -1;
+  uint64_t dva = dbits + dy + dx;
+  if (dva > UINT64_MAX - (dlen - 1u)) return -1;
+
+  out->op = op;
+  out->rw = (uint32_t)rw;
+  out->rh = (uint32_t)rh;
+  out->dst_stride = dst;
+  out->src_stride = 0;
+  out->xor_m = rd_u32_p(req, 44);
+  out->dst_va = dva;
+  out->src_va = 0u;
+  out->dlen = dlen;
+  out->slen = 0u;
+  out->cross_stride_overlap = 0;
+
+  if (op == 1u) {
+    if (rd_u32_p(req, 40) != 0u) return 1;
+    return 0;
+  }
+  if (op == 2u && rd_i32_p(req, 28) != 13) return 1;
+  if (rd_u32_p(req, 128 + 28) != 32u || (rd_u32_p(req, 128 + 56) >> 16) != 0u || rd_u32_p(req, 128 + 60) != 0u) {
+    return 1;
+  }
+  int32_t sw = rd_i32_p(req, 128 + 16), sh = rd_i32_p(req, 128 + 20), sst = rd_i32_p(req, 128 + 24);
+  int32_t ox = rd_i32_p(req, 20), oy = rd_i32_p(req, 24);
+  uint64_t sbits = rd_u64_p(req, 128 + 0);
+  int64_t sx = (int64_t)rl + ox, sy = (int64_t)rt + oy;
+  if (sw <= 0 || sh <= 0 || sst <= 0 || sx < 0 || sy < 0 || sx + rw > sw || sy + rh > sh) return 1;
+  uint64_t s_st = (uint64_t)(uint32_t)sst;
+  if (row_bytes > s_st) return -1;
+  uint64_t sy_off = (uint64_t)sy * s_st;
+  uint64_t sx_off = (uint64_t)sx * 4u;
+  uint64_t s_last = (uint64_t)(uint32_t)(rh - 1) * s_st;
+  if (s_last > UINT64_MAX - row_bytes) return -1;
+  uint64_t slen = s_last + row_bytes;
+  if (sbits > UINT64_MAX - sy_off || sbits + sy_off > UINT64_MAX - sx_off) return -1;
+  uint64_t sva = sbits + sy_off + sx_off;
+  if (sva > UINT64_MAX - (slen - 1u)) return -1;
+
+  out->src_stride = sst;
+  out->src_va = sva;
+  out->slen = slen;
+  if (op == 2u && d_st != s_st) {
+    int disjoint = (dva + dlen <= sva) || (sva + slen <= dva);
+    if (!disjoint) out->cross_stride_overlap = 1;
+  }
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
+  if (count == 0u) return 0;
+  if (batch_va == 0u || count > KWFEX_MEM1_MAX_BATCH_COUNT) return -1;
+  uint64_t total_desc_bytes = (uint64_t)count * (uint64_t)KWFEX_MEM1_KPF1_BYTES;
+  if (batch_va > UINT64_MAX - (total_desc_bytes - 1u)) return -1;
+
+  maybe_sync_gen();
+  epoch_bump();
+
+  int32_t prc = kwfex_mem1_preflight_read_span(batch_va, total_desc_bytes);
+  if (prc != 0) return prc;
+
+  /* Phase 1: Atomic whole-batch preflight (0 bytes mutated on any fault/reject!) */
+  for (uint32_t i = 0u; i < count; ++i) {
+    uint8_t req[KWFEX_MEM1_KPF1_BYTES];
+    if (read_bytes_from_mem0(batch_va + (uint64_t)i * (uint64_t)KWFEX_MEM1_KPF1_BYTES, req, KWFEX_MEM1_KPF1_BYTES) != 0) {
+      return -1;
+    }
+    batch_parsed_t it;
+    int32_t vrc = parse_and_validate_kpf1(req, &it);
+    if (vrc != 0) return vrc;
+    uint32_t row_bytes = it.rw * 4u;
+    int32_t wrc = preflight_rect_plane_no_epoch(it.dst_va, it.dst_stride, row_bytes, it.rh, 1);
+    if (wrc != 0) return wrc;
+    if (it.op == 3u) {
+      int32_t drc = preflight_rect_plane_no_epoch(it.dst_va, it.dst_stride, row_bytes, it.rh, 0);
+      if (drc != 0) return drc;
+    }
+    if (it.op == 2u || it.op == 3u) {
+      int32_t src_rc = preflight_rect_plane_no_epoch(it.src_va, it.src_stride, row_bytes, it.rh, 0);
+      if (src_rc != 0) return src_rc;
+    }
+  }
+
+  /* Phase 2: Commit all items with ZERO extra epoch_bump() calls! */
+  for (uint32_t i = 0u; i < count; ++i) {
+    uint8_t req[KWFEX_MEM1_KPF1_BYTES];
+    if (read_bytes_from_mem0(batch_va + (uint64_t)i * (uint64_t)KWFEX_MEM1_KPF1_BYTES, req, KWFEX_MEM1_KPF1_BYTES) != 0) {
+      return -1;
+    }
+    batch_parsed_t it;
+    if (parse_and_validate_kpf1(req, &it) != 0) return -1;
+    if (it.op == 1u) {
+      int32_t rc = bulk_rect_fill32_exec(it.dst_va, it.dst_stride, it.rw, it.rh, it.xor_m);
+      if (rc != 0) return rc;
+    } else if (it.op == 2u && !it.cross_stride_overlap) {
+      int32_t rc = bulk_rect_copy_exec(it.dst_va, it.dst_stride, it.src_va, it.src_stride, it.rw, it.rh);
+      if (rc != 0) return rc;
+    } else {
+      g_dst_bound_start = g_dst_bound_end = 0u;
+      g_src_bound_start = g_src_bound_end = 0u;
+      uint32_t row_bytes = it.rw * 4u;
+      if ((uint32_t)it.dst_stride == row_bytes && it.dst_va <= UINT64_MAX - it.dlen) {
+        g_dst_bound_start = it.dst_va;
+        g_dst_bound_end   = it.dst_va + it.dlen;
+      }
+      if ((uint32_t)it.src_stride == row_bytes && it.src_va <= UINT64_MAX - it.slen) {
+        g_src_bound_start = it.src_va;
+        g_src_bound_end   = it.src_va + it.slen;
+      }
+      int32_t st_out = 0;
+      int32_t rc = kwfex_wine_dib_prim_dispatch_v1(req, &st_out);
+      if (rc != 0 || st_out != 0) return st_out != 0 ? st_out : -1;
+    }
+  }
+  g_dst_bound_start = g_dst_bound_end = 0u;
+  g_src_bound_start = g_src_bound_end = 0u;
+  return 0;
 }

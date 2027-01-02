@@ -1543,6 +1543,191 @@ let stageKChecks = 0;
   }
 }
 
+/* --- 14. Stage L: Zero-copy GuestVA KPF1 multi-call batch dispatch (Nuklear-style 128-widget frame) --- */
+const stageL = {};
+let stageLChecks = 0;
+{
+  const FB_W = 512, FB_H = 256, FB_STRIDE = FB_W * 4, FB_BYTES = FB_H * FB_STRIDE; // 32 pages
+  const SRC_W = 128, SRC_H = 128, SRC_STRIDE = SRC_W * 4, SRC_BYTES = SRC_H * SRC_STRIDE; // 16 pages
+  const BATCH_VA = 0x00007fffd2000000n;
+  const RECTS_VA = 0x00007fffd3000000n;
+  const N_WIDGETS = 128;
+  const KPF1_BYTES = 192;
+  const backInit = makePattern(FB_BYTES, 0xd101);
+  const srcInit = makePattern(SRC_BYTES, 0xd102);
+
+  // Build 128 realistic Nuklear-profile widgets: tiny solid (8x8..120x20), copy (16x16..64x24), blend (16x16..64x24, af=1 & af=0)
+  const buildBatch = (dstVa, srcVa, { crossStrideItem = false } = {}) => {
+    const rects = new Uint8Array(N_WIDGETS * 16);
+    const rdv = new DataView(rects.buffer);
+    const descs = new Uint8Array(N_WIDGETS * KPF1_BYTES);
+    const singleReqs = [];
+    for (let i = 0; i < N_WIDGETS; i++) {
+      const x = (i * 29) % (FB_W - 128);
+      const y = (i * 19) % (FB_H - 28);
+      const w = i % 3 === 0 ? (16 + (i * 7) % 104) : (16 + (i * 5) % 48);
+      const h = 8 + (i * 3) % 16;
+      rdv.setInt32(i * 16 + 0, x, true);
+      rdv.setInt32(i * 16 + 4, y, true);
+      rdv.setInt32(i * 16 + 8, x + w, true);
+      rdv.setInt32(i * 16 + 12, y + h, true);
+      const rva = RECTS_VA + BigInt(i * 16);
+      let req;
+      if (i % 4 === 0) {
+        req = encodeKpf1({ op: 1, numRects: 1, dstVa, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_STRIDE, xorM: (0xff000000 | ((i * 37) & 0xff) << 16 | ((i * 73) & 0xff) << 8 | ((i * 19) & 0xff)) >>> 0 });
+      } else if (i % 4 === 1) {
+        const sx = (i * 11) % (SRC_W - w);
+        const sy = (i * 13) % (SRC_H - h);
+        req = encodeKpf1({ op: 2, numRects: 1, dstVa, srcVa, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_STRIDE, srcW: SRC_W, srcH: SRC_H, srcStride: SRC_STRIDE, ox: sx - x, oy: sy - y, rop2: 13 });
+      } else if (crossStrideItem && i === N_WIDGETS - 1) {
+        // Crossing-stride self-overlap (srcStride=FB_STRIDE+4 != dstStride) delegated safely to verbatim Wine copy_rect_32
+        req = encodeKpf1({ op: 2, numRects: 1, dstVa, srcVa: dstVa, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_STRIDE, srcW: FB_W - 1, srcH: 160, srcStride: FB_STRIDE + 4, ox: 0, oy: 0, rop2: 13 });
+      } else {
+        const sx = (i * 7) % (SRC_W - w);
+        const sy = (i * 17) % (SRC_H - h);
+        req = encodeKpf1({ op: 3, numRects: 1, dstVa, srcVa, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_STRIDE, srcW: SRC_W, srcH: SRC_H, srcStride: SRC_STRIDE, ox: sx - x, oy: sy - y, ca: 160 + (i & 63), af: i & 1 });
+      }
+      descs.set(req, i * KPF1_BYTES);
+      singleReqs.push(req);
+    }
+    return { rects, descs, singleReqs };
+  };
+
+  const variants = [
+    ["il1", dtlbInfo],
+    ...(dtlbIl2Info ? [["il2", dtlbIl2Info]] : []),
+  ];
+  for (const [label, dMod] of variants) {
+    const hSingle = createDtlbMem1Host();
+    const hBatch = createDtlbMem1Host();
+    const { rects, descs, singleReqs } = buildBatch(DST_VA, SRC_VA, { crossStrideItem: true });
+    for (const h of [hSingle, hBatch]) {
+      h.mapFragmented(DST_VA, FB_BYTES);
+      h.mapFragmented(SRC_VA, SRC_BYTES);
+      h.mapFragmented(BATCH_VA, N_WIDGETS * KPF1_BYTES);
+      h.mapFragmented(RECTS_VA, N_WIDGETS * 16);
+      h.writeBytes(DST_VA, backInit);
+      h.writeBytes(SRC_VA, srcInit);
+      h.writeBytes(BATCH_VA, descs);
+      h.writeBytes(RECTS_VA, rects);
+    }
+    const iSingle = instantiateWith(dMod, hSingle);
+    const iBatch = instantiateWith(dMod, hBatch);
+    iSingle.exports.kwfex_mem1_bind_dtlb(hSingle.tlbRBase, hSingle.tlbWBase, BigInt(hSingle.memory.buffer.byteLength));
+    iBatch.exports.kwfex_mem1_bind_dtlb(hBatch.tlbRBase, hBatch.tlbWBase, BigInt(hBatch.memory.buffer.byteLength));
+
+    // L1: Exact SHA-256 parity (128 single calls vs 1 batch call, 0/0/0/0 JS calls!)
+    hSingle.resetStats();
+    for (const q of singleReqs) {
+      assert.equal(runReq(iSingle, q).status, 0, `L1 ${label} single status`);
+    }
+    hBatch.resetStats();
+    const bRc = iBatch.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, N_WIDGETS);
+    assert.equal(bRc, 0, `L1 ${label} batch rc=${bRc}`);
+    assert.equal(sha256(hBatch.readBytes(DST_VA, FB_BYTES)), sha256(hSingle.readBytes(DST_VA, FB_BYTES)), `L1 ${label} SHA-256 mismatch`);
+    const sJs = hSingle.stats.readSlices + hSingle.stats.writeSlices + hSingle.stats.preflightReads + hSingle.stats.preflightWrites;
+    const bJs = hBatch.stats.readSlices + hBatch.stats.writeSlices + hBatch.stats.preflightReads + hBatch.stats.preflightWrites;
+    assert.equal(sJs, 0, `L1 ${label} single expected 0 JS calls`);
+    assert.equal(bJs, 0, `L1 ${label} batch expected 0 JS calls`);
+    // Boundary guards: count=0 -> 0, count>256 -> -1, batch_va=0 -> -1
+    assert.equal(iBatch.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, 0), 0);
+    assert.equal(iBatch.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, 257), -1);
+    assert.equal(iBatch.exports.kwfex_mem1_dispatch_batch_v1(0n, 1), -1);
+    stageL[`l1_parity_${label}`] = { widgets: N_WIDGETS, batchRc: bRc, singleJsCalls: sJs, batchJsCalls: bJs, exactSha256: true };
+    stageLChecks++; pass();
+
+    // L2: Atomic whole-batch fault isolation (CODE_FLAG -6, COW_RO -5, UNMAPPED -1 on last item N-1 -> 0 bytes mutated!)
+    const faultDst = 0x00007fffef500000n;
+    const hF = createDtlbMem1Host();
+    hF.mapFragmented(DST_VA, FB_BYTES);
+    hF.mapFragmented(SRC_VA, SRC_BYTES);
+    hF.mapContig(faultDst, 4096);
+    hF.mapFragmented(BATCH_VA, N_WIDGETS * KPF1_BYTES);
+    hF.mapFragmented(RECTS_VA, N_WIDGETS * 16);
+    const fBatch = buildBatch(DST_VA, SRC_VA);
+    const lastIdx = N_WIDGETS - 1;
+    const fRdv = new DataView(fBatch.rects.buffer);
+    fRdv.setInt32(lastIdx * 16 + 0, 0, true);
+    fRdv.setInt32(lastIdx * 16 + 4, 0, true);
+    fRdv.setInt32(lastIdx * 16 + 8, 16, true);
+    fRdv.setInt32(lastIdx * 16 + 12, 16, true);
+    const iF = instantiateWith(dMod, hF);
+    iF.exports.kwfex_mem1_bind_dtlb(hF.tlbRBase, hF.tlbWBase, BigInt(hF.memory.buffer.byteLength));
+    const snapDst = makePattern(FB_BYTES, 0xd201);
+    const snapFault = makePattern(4096, 0xd202);
+    const lastCases = [
+      ["code_flag", faultDst, -6, () => hF.setMode(faultDst, 4096, { codeMarked: true })],
+      ["cow_ro", faultDst, -5, () => hF.setMode(faultDst, 4096, { cowRo: true })],
+      ["unmapped", faultDst + 65536n, -1, () => {}],
+    ];
+    for (const [fName, targetVa, expRc, setup] of lastCases) {
+      hF.setMode(faultDst, 4096, {});
+      hF.writeBytes(DST_VA, snapDst);
+      hF.writeBytes(SRC_VA, srcInit);
+      hF.writeBytes(faultDst, snapFault);
+      setup();
+      const lastReq = encodeKpf1({ op: 1, numRects: 1, dstVa: targetVa, rectsVa: RECTS_VA + BigInt(lastIdx * 16), w: 16, h: 16, stride: 64, xorM: 0xff112233 });
+      fBatch.descs.set(lastReq, lastIdx * KPF1_BYTES);
+      hF.writeBytes(BATCH_VA, fBatch.descs);
+      hF.writeBytes(RECTS_VA, fBatch.rects);
+      hF.resetStats();
+      const rc = iF.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, N_WIDGETS);
+      assert.equal(rc, expRc, `L2 ${label} ${fName} expected ${expRc}, got ${rc}`);
+      if (sha256(hF.readBytes(DST_VA, FB_BYTES)) !== sha256(snapDst) ||
+          sha256(hF.readBytes(faultDst, 4096)) !== sha256(snapFault)) {
+        if (fName === "code_flag") codeFlagDirectWriteViolations++;
+        throw new Error(`L2 ${label} ${fName} mutated bytes before preflight fault!`);
+      }
+      if (fName === "code_flag") {
+        assert.equal(hF.stats.writeSlices + hF.stats.preflightWrites, 0, `L2 ${label} CODE_FLAG bypassed to JS!`);
+      }
+    }
+    stageL[`l2_faults_${label}`] = { codeFlagRc: -6, cowRoRc: -5, unmappedRc: -1, mutatedBytes: 0, codeFlagJsWriteBypass: 0 };
+    stageLChecks++; pass();
+  }
+
+  // L3: Honest 5-trial [min..max] benchmark (128-widget Nuklear-like UI frame: 128 single calls vs 1 batch call, IL2, 0/0/0/0 JS calls)
+  if (dtlbIl2Info) {
+    const hB = createDtlbMem1Host();
+    const { rects, descs, singleReqs } = buildBatch(DST_VA, SRC_VA);
+    hB.mapFragmented(DST_VA, FB_BYTES);
+    hB.mapFragmented(SRC_VA, SRC_BYTES);
+    hB.mapFragmented(BATCH_VA, N_WIDGETS * KPF1_BYTES);
+    hB.mapFragmented(RECTS_VA, N_WIDGETS * 16);
+    hB.writeBytes(DST_VA, backInit);
+    hB.writeBytes(SRC_VA, srcInit);
+    hB.writeBytes(BATCH_VA, descs);
+    hB.writeBytes(RECTS_VA, rects);
+    const iB = instantiateWith(dtlbIl2Info, hB);
+    iB.exports.kwfex_mem1_bind_dtlb(hB.tlbRBase, hB.tlbWBase, BigInt(hB.memory.buffer.byteLength));
+    const iters = 30;
+    hB.resetStats();
+    const singleStats = measure5Trials(() => {
+      for (const q of singleReqs) runReq(iB, q);
+    }, 3, 5, iters);
+    const singleJs = hB.stats.readSlices + hB.stats.writeSlices + hB.stats.preflightReads + hB.stats.preflightWrites;
+    assert.equal(singleJs, 0);
+    hB.resetStats();
+    const batchStats = measure5Trials(() => {
+      iB.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, N_WIDGETS);
+    }, 3, 5, iters);
+    const batchJs = hB.stats.readSlices + hB.stats.writeSlices + hB.stats.preflightReads + hB.stats.preflightWrites;
+    assert.equal(batchJs, 0);
+    const overlap = singleStats.minMs <= batchStats.maxMs && batchStats.minMs <= singleStats.maxMs;
+    const speedup = Number((singleStats.medianMs / Math.max(batchStats.medianMs, 0.001)).toFixed(3));
+    stageL.l3_nuklear128_il2 = {
+      widgets: N_WIDGETS,
+      iters,
+      singleMs: singleStats.medianMs, singleMin: singleStats.minMs, singleMax: singleStats.maxMs,
+      batchMs: batchStats.medianMs, batchMin: batchStats.minMs, batchMax: batchStats.maxMs,
+      speedup,
+      verdict: overlap ? "INCONCLUSIVE" : (batchStats.medianMs < singleStats.medianMs ? "BATCH_FASTER" : "SINGLE_FASTER"),
+      totalJsCalls: 0,
+    };
+    stageLChecks++; pass();
+  }
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -1556,6 +1741,7 @@ const report = {
   stageHChecks,
   stageIChecks,
   stageKChecks,
+  stageLChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -1569,6 +1755,7 @@ const report = {
   stageH,
   stageI,
   stageK,
+  stageL,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -1576,7 +1763,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
