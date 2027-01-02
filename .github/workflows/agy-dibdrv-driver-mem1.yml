@@ -58,6 +58,8 @@ jobs:
           set -euo pipefail
           OUT="$RUNNER_TEMP/dibdrv_comp_out"
           node --check core/wine-thunk/dibdrv-component/test_dibdrv_component_mem1.mjs
+          node --check core/wine-thunk/dibdrv-component/abi10_kdf2_adapter.mjs
+          node --check core/wine-thunk/dibdrv-component/dibdrv_kdf2_host.mjs
           chmod +x core/guestva-llvm/build_pass.sh \
                    core/wine-thunk/build_upstream_wine_kpf1_core.sh \
                    core/wine-thunk/build_upstream_wine_dibdrv_core.sh \

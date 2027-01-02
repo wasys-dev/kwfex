@@ -84,6 +84,8 @@ wasm-ld-22 -mwasm64 --no-entry --gc-sections --allow-undefined --export-memory \
   --export=kwfex_mem1_dtlb_hits \
   --export=kwfex_mem1_dtlb_misses \
   --export=kwfex_mem1_dtlb_code_flag_blocked \
+  --export=__kwfex_gva_raw_load_u32 \
+  --export=__kwfex_gva_raw_store_u32 \
   --export=kwfex_mem1_page_slice_read_span \
   --export=kwfex_mem1_page_slice_write_span \
   --export=kwfex_mem1_page_slice_rw_span \
@@ -172,7 +174,19 @@ gcc -O2 -Wl,--gc-sections "${NAT_FLAGS[@]}" \
   -lm -lpthread -o "$OUT/dibdrv_native_oracle"
 echo "NATIVE_ORACLE_BUILT=1"
 
-# 8. Run 18-scenario bit-exact SHA-256 parity + fault-safety + import audit!
+# 8. Build & smoke-check live ABI 10 Linux KDF2 probe (-Wall -Wextra -Werror)
+echo "=== LIVE ABI 10 KDF2 PROBE ==="
+gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" \
+  "${SCRIPT_DIR}/dibdrv_kdf2_live_probe.c" -o "$OUT/native/dibdrv_kdf2_live_probe"
+"$OUT/native/dibdrv_kdf2_live_probe" --dump-req "$OUT/native/live_probe.req"
+
+# Inspect exact Wine 11.0 stretch_params & pattern-brush hooks for Stage D Part 2
+echo "=== STAGE D2 SIGNATURES ==="
+grep -n -A 10 "struct stretch_params" "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" || true
+grep -n -A 6 "stretch_row_8888\|shrink_row_8888" "$WINE_DIR/dlls/win32u/dibdrv/primitives.c" | head -n 20 || true
+grep -n -A 25 "BS_PATTERN\|create_brush_dib" "$WINE_DIR/dlls/win32u/dibdrv/objects.c" | head -n 35 || true
+
+# 9. Run 18-scenario bit-exact SHA-256 parity + fault-safety + import audit + DTLB zero-JS!
 node "${SCRIPT_DIR}/test_dibdrv_component_mem1.mjs" \
   "$OUT/wine-dibdrv-component-mem1.wasm" \
   "$OUT/dibdrv_native_oracle" \

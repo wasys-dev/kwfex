@@ -367,14 +367,54 @@ static inline uint64_t checked_off(uint64_t va, uint32_t bytes, int is_write) {
   return off;
 }
 
+static inline uint64_t split_load_le(uint64_t va, uint32_t bytes) {
+  uint64_t v = 0u;
+  for (uint32_t i = 0u; i < bytes; ++i) {
+    uint64_t off = checked_off(va + i, 1u, 0);
+    v |= ((uint64_t)(m1_load_u8(off) & 0xffu)) << (i * 8u);
+  }
+  return v;
+}
+
+static inline void split_store_le(uint64_t va, uint64_t v, uint32_t bytes) {
+  for (uint32_t i = 0u; i < bytes; ++i) {
+    uint64_t off = checked_off(va + i, 1u, 1);
+    m1_store_u8(off, (uint32_t)((v >> (i * 8u)) & 0xffu));
+  }
+}
+
 __attribute__((visibility("default"))) uint32_t __kwfex_gva_raw_load_u8(uint64_t va)  { return m1_load_u8(checked_off(va, 1u, 0)); }
-__attribute__((visibility("default"))) uint32_t __kwfex_gva_raw_load_u16(uint64_t va) { return m1_load_u16(checked_off(va, 2u, 0)); }
-__attribute__((visibility("default"))) uint32_t __kwfex_gva_raw_load_u32(uint64_t va) { return m1_load_u32(checked_off(va, 4u, 0)); }
-__attribute__((visibility("default"))) uint64_t __kwfex_gva_raw_load_u64(uint64_t va) { return m1_load_u64(checked_off(va, 8u, 0)); }
+__attribute__((visibility("default"))) uint32_t __kwfex_gva_raw_load_u16(uint64_t va) {
+  uint64_t off = 0u;
+  if (kwfex_mem1_page_slice_read_span(va, 2, (uint32_t)(uintptr_t)&off) >= 2) return m1_load_u16(off);
+  return (uint32_t)split_load_le(va, 2u);
+}
+__attribute__((visibility("default"))) uint32_t __kwfex_gva_raw_load_u32(uint64_t va) {
+  uint64_t off = 0u;
+  if (kwfex_mem1_page_slice_read_span(va, 4, (uint32_t)(uintptr_t)&off) >= 4) return m1_load_u32(off);
+  return (uint32_t)split_load_le(va, 4u);
+}
+__attribute__((visibility("default"))) uint64_t __kwfex_gva_raw_load_u64(uint64_t va) {
+  uint64_t off = 0u;
+  if (kwfex_mem1_page_slice_read_span(va, 8, (uint32_t)(uintptr_t)&off) >= 8) return m1_load_u64(off);
+  return split_load_le(va, 8u);
+}
 __attribute__((visibility("default"))) void __kwfex_gva_raw_store_u8(uint64_t va, uint32_t v)  { m1_store_u8(checked_off(va, 1u, 1), v); }
-__attribute__((visibility("default"))) void __kwfex_gva_raw_store_u16(uint64_t va, uint32_t v) { m1_store_u16(checked_off(va, 2u, 1), v); }
-__attribute__((visibility("default"))) void __kwfex_gva_raw_store_u32(uint64_t va, uint32_t v) { m1_store_u32(checked_off(va, 4u, 1), v); }
-__attribute__((visibility("default"))) void __kwfex_gva_raw_store_u64(uint64_t va, uint64_t v) { m1_store_u64(checked_off(va, 8u, 1), v); }
+__attribute__((visibility("default"))) void __kwfex_gva_raw_store_u16(uint64_t va, uint32_t v) {
+  uint64_t off = 0u;
+  if (kwfex_mem1_page_slice_write_span(va, 2, (uint32_t)(uintptr_t)&off) >= 2) { m1_store_u16(off, v); return; }
+  split_store_le(va, (uint64_t)v, 2u);
+}
+__attribute__((visibility("default"))) void __kwfex_gva_raw_store_u32(uint64_t va, uint32_t v) {
+  uint64_t off = 0u;
+  if (kwfex_mem1_page_slice_write_span(va, 4, (uint32_t)(uintptr_t)&off) >= 4) { m1_store_u32(off, v); return; }
+  split_store_le(va, (uint64_t)v, 4u);
+}
+__attribute__((visibility("default"))) void __kwfex_gva_raw_store_u64(uint64_t va, uint64_t v) {
+  uint64_t off = 0u;
+  if (kwfex_mem1_page_slice_write_span(va, 8, (uint32_t)(uintptr_t)&off) >= 8) { m1_store_u64(off, v); return; }
+  split_store_le(va, v, 8u);
+}
 
 static inline uint32_t rd_u32_p(const uint8_t *p, uint32_t off) { uint32_t v; __builtin_memcpy(&v, p + off, 4); return v; }
 static inline int32_t  rd_i32_p(const uint8_t *p, uint32_t off) { int32_t v;  __builtin_memcpy(&v, p + off, 4); return v; }

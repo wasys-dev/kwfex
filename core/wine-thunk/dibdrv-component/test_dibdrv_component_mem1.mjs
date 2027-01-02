@@ -323,7 +323,7 @@ const patBytes = makeChecker8x8();
 
 const scenarios = [
   { name: "patblt_solid_patcopy", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.PATBLT, l: 8, t: 8, r: 56, b: 48, rop: PATCOPY, brush: 0x003366cc }] },
-  { name: "patblt_patinvert_rop", engine: "pure_mit_mem0_helper", cmds: [{ op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, rop: PATINVERT, brush: 0x0055aa33 }] },
+  { name: "patblt_patinvert_rop", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, rop: PATINVERT, brush: 0x0055aa33 }] },
   { name: "bitblt_srccopy_disjoint", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.BITBLT, l: 8, t: 8, r: 48, b: 48, sx: 4, sy: 4, rop: SRCCOPY }] },
   { name: "bitblt_srccopy_self_overlap", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.BITBLT, flags: FLAG_SELF_COPY, l: 12, t: 12, r: 44, b: 44, sx: 8, sy: 8, rop: SRCCOPY }] },
   { name: "alphablend_const_alpha", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.ALPHABLEND, l: 8, t: 8, r: 56, b: 56, sx: 4, sy: 4, ca: 160, af: 0 }] },
@@ -350,7 +350,7 @@ const scenarios = [
       { op: OP.ELLIPSE, l: 4, t: 4, r: 60, b: 60, pen: 0x00ffffff, brush: 0x00dd4411 },
       { op: OP.SET_CLIP_RGN, aux0: 0 },
     ] },
-  { name: "hatch_brush_bs_hatched", engine: "pure_mit_mem0_helper", cmds: [{ op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, brushStyle: BS.HATCHED, brushHatch: 5, brush: 0x00ee8822 }] },
+  { name: "hatch_brush_bs_hatched", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, brushStyle: BS.HATCHED, brushHatch: 5, brush: 0x00ee8822 }] },
   { name: "pattern_brush_bs_pattern", engine: "pure_mit_mem0_helper", aux: patBytes, cmds: [
       { op: OP.SELECT_BRUSH, brushStyle: BS.PATTERN, aux0: 8, aux1: 8, auxVa: AUX_VA, auxBytes: patBytes.length },
       { op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, brushStyle: BS.PATTERN },
@@ -537,7 +537,44 @@ try {
   const ubCounts = host.getCounts();
   assert.ok(ubCounts.readSlices > 0 && ubCounts.writeSlices > 0, "post-unbind must use host page_slice");
   assert.equal(sha256(host.readBytes(DST_VA, LEN)), dOracleSha, "post-unbind SHA mismatch");
-  console.log(`KDF2_INLINE_DTLB_ZERO_JS_PASS warm_slices=${dtlbCounts.readSlices}r/${dtlbCounts.writeSlices}w warm_pf=${dtlbCounts.preflightReads}r/${dtlbCounts.preflightWrites}w dtlb_hits=${dtlbHits} dtlb_misses=${dtlbMisses} code_flag=-6 blocked=${cfBlocked} invalid_cow_ro=-5 unbind_ok=1`);
+
+  // 6. Stage D: Mid-span CODE_FLAG on page 1 of a multi-page contiguous write (0 bytes mutated on page 1!)
+  host.setMode(DST_VA, LEN, { cowRo: false, codeMarked: false });
+  host.writeBytes(DST_VA, dstBase);
+  const page1Va = DST_VA + 4096n;
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE, { writeTag: (p) => (p === page1Va ? "CODE_FLAG" : undefined) });
+  assert.equal(ex.kwfex_mem1_bind_dtlb(TLB_R_BASE, TLB_W_BASE, memBytes) | 0, 0, "mid-span bind_dtlb failed");
+  ex.kwfex_mem1_dtlb_stats_reset();
+  host.resetCounts();
+  ex.kwfex_comp_reset_state();
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(encodeHdr({ cmdCount: 1, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA }), hdrPtr);
+    m1.set(encodeCmd({ op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x000000ff }), cmdsPtr);
+  }
+  const midRc = ex.kwfex_comp_kdf2_dispatch() | 0;
+  assert.equal(midRc, -6, `mid-span CODE_FLAG must return -6, got ${midRc}`);
+  assert.equal(sha256(host.readBytes(page1Va, 4096)), sha256(dstBase.subarray(4096, 8192)), "mid-span CODE_FLAG mutated page 1!");
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), baseSha, "mid-span CODE_FLAG mutated dst!");
+  assert.ok((ex.kwfex_mem1_dtlb_code_flag_blocked() >>> 0) >= 1, "mid-span CODE_FLAG counter must increment");
+
+  // 7. Stage D: Unaligned cross-4K-page u32 LE split read/write (offset +4094 across scattered PFNs, 0 JS calls!)
+  host.setMode(DST_VA, LEN, { cowRo: false, codeMarked: false });
+  host.writeBytes(DST_VA, dstBase);
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+  assert.equal(ex.kwfex_mem1_bind_dtlb(TLB_R_BASE, TLB_W_BASE, memBytes) | 0, 0, "split bind_dtlb failed");
+  host.resetCounts();
+  const splitVa = DST_VA + 4094n;
+  const splitVal = 0xdeadbeef >>> 0;
+  ex.__kwfex_gva_raw_store_u32(splitVa, splitVal);
+  const splitGot = ex.__kwfex_gva_raw_load_u32(splitVa) >>> 0;
+  assert.equal(splitGot, splitVal, `cross-page split_u32 mismatch got=0x${splitGot.toString(16)}`);
+  const splitCounts = host.getCounts();
+  assert.equal(splitCounts.readSlices, 0, `split_u32 expected 0 readSlices, got ${splitCounts.readSlices}`);
+  assert.equal(splitCounts.writeSlices, 0, `split_u32 expected 0 writeSlices, got ${splitCounts.writeSlices}`);
+  ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+
+  console.log(`KDF2_INLINE_DTLB_ZERO_JS_PASS warm_slices=${dtlbCounts.readSlices}r/${dtlbCounts.writeSlices}w warm_pf=${dtlbCounts.preflightReads}r/${dtlbCounts.preflightWrites}w dtlb_hits=${dtlbHits} dtlb_misses=${dtlbMisses} code_flag=-6 blocked=${cfBlocked} invalid_cow_ro=-5 unbind_ok=1 midspan_code_flag=-6 split_u32_ok=1`);
 
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",
@@ -568,6 +605,8 @@ try {
       codeFlagBlocked: cfBlocked,
       invalidTagCowRoRc: -5,
       unbindFallbackOk: true,
+      midspanCodeFlagRc: midRc,
+      splitU32CrossPageOk: true,
     },
     scenariosPassed: results.length,
     scenariosTotal: scenarios.length,

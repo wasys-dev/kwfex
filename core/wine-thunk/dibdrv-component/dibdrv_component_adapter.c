@@ -1005,14 +1005,79 @@ static void comp_blend_rects(const dib_info *dst, int num, const RECT *rc, const
   comp_submit_kpf1_in_module(&q, rc, num);
 }
 
+static void comp_pattern_rects(const dib_info *dib, int num, const RECT *rc,
+                               const POINT *origin, const dib_info *brush,
+                               const rop_mask_bits *bits) {
+  if (g_fault != 0 || num <= 0) return;
+  RECT clipped_buf[256];
+  const RECT *use_rc = rc;
+  int use_n = num;
+  if (g_clip_count > 0u) {
+    int cn = 0;
+    for (int i = 0; i < num; ++i) {
+      cn += comp_clip_rect(&rc[i], clipped_buf + cn, (uint32_t)(256 - cn));
+      if (cn >= 256) break;
+    }
+    if (cn <= 0) return;
+    use_rc = clipped_buf;
+    use_n = cn;
+  }
+#if !KWFEX_COMP_WASM64
+  funcs_8888.pattern_rects(dib, use_n, use_rc, origin, brush, bits);
+  g_mem0_pixel_ops++;
+  return;
+#else
+  int32_t pf = comp_preflight_rect_list(dib, use_n, use_rc, 1);
+  if (pf != 0) { g_fault = pf; return; }
+  uint64_t base = (uint64_t)(uintptr_t)dib->bits.ptr;
+  POINT orig_zero = { 0, 0 };
+  const POINT *orig = origin ? origin : &orig_zero;
+  uint32_t row_buf[256];
+  for (int i = 0; i < use_n; ++i) {
+    int l = use_rc[i].left, t = use_rc[i].top, r = use_rc[i].right, b = use_rc[i].bottom;
+    if (l < 0) l = 0;
+    if (t < 0) t = 0;
+    if (r > dib->width) r = dib->width;
+    if (b > dib->height) b = dib->height;
+    if (l >= r || t >= b) continue;
+    for (int y = t; y < b; ++y) {
+      uint64_t row_va = base + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dib->stride;
+      for (int x0 = l; x0 < r; x0 += 256) {
+        int cw = r - x0;
+        if (cw > 256) cw = 256;
+        for (int k = 0; k < cw; ++k) {
+          int32_t rc_r = comp_guest_read_u32(row_va + (uint64_t)(uint32_t)(x0 + k) * 4u, &row_buf[k]);
+          if (rc_r != 0) { g_fault = rc_r; return; }
+        }
+        dib_info tmp = *dib;
+        tmp.bits.ptr = row_buf;
+        tmp.stride = cw * 4;
+        tmp.width = cw;
+        tmp.height = 1;
+        tmp.rect.left = 0; tmp.rect.top = 0; tmp.rect.right = cw; tmp.rect.bottom = 1;
+        RECT local_rc = { 0, 0, cw, 1 };
+        POINT local_orig = { orig->x - x0, orig->y - y };
+        funcs_8888.pattern_rects(&tmp, 1, &local_rc, &local_orig, brush, bits);
+        for (int k = 0; k < cw; ++k) {
+          int32_t rc_w = comp_guest_write_u32(row_va + (uint64_t)(uint32_t)(x0 + k) * 4u, row_buf[k]);
+          if (rc_w != 0) { g_fault = rc_w; return; }
+        }
+      }
+    }
+  }
+  g_mem0_pixel_ops++;
+#endif
+}
+
 static void init_comp_funcs_8888(void) {
   static int initialized;
   if (initialized) return;
   g_comp_funcs_8888 = funcs_8888;
-  g_comp_funcs_8888.solid_rects = comp_solid_rects;
-  g_comp_funcs_8888.solid_line  = comp_solid_line;
-  g_comp_funcs_8888.copy_rect   = comp_copy_rect;
-  g_comp_funcs_8888.blend_rects = comp_blend_rects;
+  g_comp_funcs_8888.solid_rects   = comp_solid_rects;
+  g_comp_funcs_8888.solid_line    = comp_solid_line;
+  g_comp_funcs_8888.copy_rect     = comp_copy_rect;
+  g_comp_funcs_8888.blend_rects   = comp_blend_rects;
+  g_comp_funcs_8888.pattern_rects = comp_pattern_rects;
   initialized = 1;
 }
 
@@ -1253,18 +1318,9 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
   switch (cmd->op) {
     case KWFEX_KDF2_OP_PATBLT: {
       if (cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
-      if (cmd->brush_style == KWFEX_KDF2_BS_HATCHED || cmd->brush_style == KWFEX_KDF2_BS_PATTERN) {
+      if (cmd->brush_style == KWFEX_KDF2_BS_PATTERN) {
         RECT r = { cmd->l, cmd->t, cmd->r, cmd->b };
         return comp_exec_brush_rect_mem0(&g_dst_pdev.dib, &r, cmd->brush_style, cmd->brush_hatch, cmd->brush_colorref);
-      }
-      if (cmd->rop == PATINVERT || cmd->rop == DSTINVERT) {
-        RECT r = { cmd->l, cmd->t, cmd->r, cmd->b };
-        RECT clipped[KWFEX_KDF2_MAX_CLIP_RECTS];
-        int cn = comp_clip_rect(&r, clipped, KWFEX_KDF2_MAX_CLIP_RECTS);
-        uint32_t and_m = 0x00ffffffu;
-        uint32_t xor_m = (cmd->rop == DSTINVERT) ? 0x00ffffffu : colorref_to_xrgb(cmd->brush_colorref);
-        comp_apply_solid_rop_mem0(&g_dst_pdev.dib, cn, clipped, and_m, xor_m);
-        return g_fault;
       }
       dibdrv_SelectBrush(&g_dst_pdev.dev, COMP_BRUSH_HANDLE, NULL);
       fill_coords(&dc, cmd->l, cmd->t, cmd->r - cmd->l, cmd->b - cmd->t);
