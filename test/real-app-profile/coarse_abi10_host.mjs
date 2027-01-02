@@ -809,9 +809,11 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
               rc = (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
                 (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) ? -5 : -1;
             } else {
-              ex.kwfex_comp_reset_state();
               const tw0 = performance.now();
-              rc = runWithOptionalInlineDtlb(inst, () => ex.kwfex_comp_kdf2_dispatch() | 0);
+              rc = runWithOptionalInlineDtlb(inst, () => {
+                ex.kwfex_comp_reset_state();
+                return ex.kwfex_comp_kdf2_dispatch() | 0;
+              });
               const tw1 = performance.now();
               if (auxVa !== 0n) {
                 const resBytes = new Uint8Array(ex.memory.buffer, resPtr, 32);
