@@ -3279,6 +3279,162 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   console.log(`KTX2_50PROC_HEAP_STABILITY_OK procs=50 loads=150 clean_exits=${cleanExits} leaked_procs=${leakedProcs} lru_evicted=${lruEvicted} surviving=${surviving} mem_start_mib=${toMib(memStart)} mem_mid_mib=${toMib(memMid)} mem_end_mib=${toMib(memEnd)} steady_growth_b=${steadyGrowth} leak_delta=${liveAfter - liveBefore}`);
 }
 
+/* 27. AS1/AT1/AR DTLB contract parity + in-Wasm face MRU + GGO_NATIVE direct mem1 audit */
+{
+  const VA_F27 = 0x12800000n; /* non-aliasing mod-64 MiB copy allocated in 25b */
+  const VA_R27 = VA_REQ;
+  const VA_B27 = VA_REQ_Y;
+  const readH27 = () => new DataView(host.readGuest(VA_R27, 8).buffer).getBigUint64(0, true);
+  const memLen = BigInt(host.guestMem.buffer.byteLength);
+  const setWriteSlot = (va, off) => {
+    const dv = new DataView(host.guestMem.buffer);
+    const vpn = va >> 12n;
+    const slot = Number(vpn & DTLB_MASK);
+    dv.setBigUint64(Number(TLB_W_BASE) + slot * 16, vpn, true);
+    dv.setBigUint64(Number(TLB_W_BASE) + slot * 16 + 8, BigInt.asUintN(64, off - (vpn << 12n)), true);
+  };
+  const offOf = (va) => host.pageTable.get(va >> 12n).off;
+  const buildGgoNative = (fh, ch, bmpVa = 0n, bmpCap = 0) => {
+    const buf = new ArrayBuffer(112);
+    const dv = new DataView(buf);
+    dv.setUint32(0, 0x39314f47, true);
+    dv.setUint32(4, 1, true);
+    dv.setUint32(8, 24, true);
+    dv.setUint32(12, ch, true);
+    dv.setBigUint64(16, fh, true);
+    dv.setBigUint64(24, bmpVa, true);
+    dv.setUint32(32, bmpCap, true);
+    dv.setUint32(36, 2, true); /* KTX2_GGO_NATIVE */
+    host.writeGuest(VA_R27, new Uint8Array(buf));
+  };
+
+  // (a) AT1: is_bound under gen_mode==0 + repeat same-ASID preserves warm DTLB + unbind/rebind
+  dtlbPopulateFromPageTable();
+  ex.kwfex_mem1_bind_gen_v2(0n, 0, 7n);
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen, 7n);
+  assert.equal(ex.kwfex_mem1_dtlb_is_bound(), 1, "is_bound must be 1 with gen_mode==0");
+  assert.equal(ex.ktx2_load_font_mem(VA_F27, fontBytes.length, VA_R27), 0);
+  const fh27 = readH27();
+  const epA = ex.kwfex_mem1_dtlb_get_asid_info() >> 32n;
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen, 7n);
+  assert.equal(ex.kwfex_mem1_dtlb_get_asid_info() >> 32n, epA, "same-ASID gen_mode==0 repeat must not bump epoch");
+  host.resetStats();
+  buildGgoNative(fh27, 65);
+  assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_R27), 0);
+  assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0,
+               "gen_mode==0 bound repeat must stay 0r/0w/0pf");
+  ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 7n);
+  assert.equal(ex.kwfex_mem1_dtlb_is_bound(), 0, "is_bound must be 0 after unbind");
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen, 7n);
+  assert.equal(ex.kwfex_mem1_dtlb_is_bound(), 1, "is_bound must be 1 after rebind");
+
+  // (b) AR: 1024p selective vs 1025p O(1) 0xffffffffu shootdown
+  setWriteSlot(VA_VC_X, offOf(VA_VC_X));
+  assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_X, 4096, 1), 4096);
+  setWriteSlot(VA_VC_Y, offOf(VA_VC_Y));
+  assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Y, 4096, 1), 4096);
+  const vhBefore1024 = ex.kwfex_mem1_dtlb_get_victim_hits();
+  const epBefore1024 = ex.kwfex_mem1_dtlb_get_asid_info() >> 32n;
+  const rc1024 = ex.kwfex_mem1_dtlb_invalidate_range(0x50000000n, BigInt(1024 * 4096));
+  assert.ok(rc1024 >= 0, `1024p invalidate_range must be selective (>=0), got ${rc1024}`);
+  assert.equal(ex.kwfex_mem1_dtlb_get_asid_info() >> 32n, epBefore1024, "1024p selective must not bump dirty_epoch");
+  assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_X, 4096, 1), 4096);
+  assert.equal(ex.kwfex_mem1_dtlb_get_victim_hits(), vhBefore1024 + 1, "1024p selective must keep disjoint victim warm");
+  const rc1025 = ex.kwfex_mem1_dtlb_invalidate_range(0x50000000n, BigInt(1025 * 4096));
+  assert.equal(rc1025 >>> 0, 0xffffffff, `1025p invalidate_range must return 0xffffffffu, got ${rc1025}`);
+  assert.equal(ex.kwfex_mem1_dtlb_get_asid_info() >> 32n, epBefore1024 + 1n, "1025p shootdown must bump dirty_epoch");
+  assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_X, 4096, 1), 0, "1025p shootdown must clear victim");
+
+  // (c) AS1: dirty_epoch 32-bit wraparound skipping 0u sentinel + clearing stale shadow(epoch=1)
+  // First verify victim entry at 0xfffffffe is cleared across 0xffffffff -> 1 wraparound.
+  ex.ktx2_test_set_dirty_epoch(0xfffffffe);
+  setWriteSlot(VA_VC_X, offOf(VA_VC_X));
+  assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_X, 4096, 1), 4096);
+  setWriteSlot(VA_VC_Y, offOf(VA_VC_Y));
+  assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Y, 4096, 1), 4096);
+  ex.kwfex_mem1_cache_reset();
+  assert.equal(ex.kwfex_mem1_dtlb_get_asid_info() >> 32n, 0xffffffffn, "epoch must advance to 0xffffffff");
+  ex.kwfex_mem1_cache_reset();
+  assert.equal(ex.kwfex_mem1_dtlb_get_asid_info() >> 32n, 1n, "epoch wrap must skip 0u sentinel -> 1u");
+  assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_X, 4096, 1), 0, "wrapped epoch=1 must clear old victim");
+  // Next prove shadow(epoch=1) itself is cleared when 0xffffffff wraps to 1 (no false promotion!).
+  setWriteSlot(VA_VC_X, offOf(VA_VC_X));
+  assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_X, 4096, 1), 4096); /* shadow = (VA_VC_X, epoch=1) */
+  ex.ktx2_test_set_dirty_epoch(0xffffffff);
+  ex.kwfex_mem1_cache_reset(); /* wraps 0xffffffff -> 1 and clears shadows */
+  assert.equal(ex.kwfex_mem1_dtlb_get_asid_info() >> 32n, 1n, "second epoch wrap must skip 0u sentinel -> 1u");
+  const vhWrap = ex.kwfex_mem1_dtlb_get_victim_hits();
+  setWriteSlot(VA_VC_Y, offOf(VA_VC_Y));
+  assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Y, 4096, 1), 4096);
+  setWriteSlot(VA_VC_Z, offOf(VA_VC_Z));
+  assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_X, 4096, 1), 0, "wrapped epoch=1 must not revive stale shadow");
+  assert.equal(ex.kwfex_mem1_dtlb_get_victim_hits(), vhWrap, "wrapped epoch=1 must produce 0 stale victim hits");
+
+  // (d) AS1: 64-bit gen_word 32-bit crossing + 64-bit wraparound
+  const genOff27 = TLB_R_BASE - 4096n;
+  const gdv = new DataView(host.guestMem.buffer);
+  gdv.setBigUint64(Number(genOff27), 0xfffffffen, true);
+  ex.kwfex_mem1_bind_gen_v2(genOff27, 1, 7n);
+  let prevInv = ex.kwfex_mem1_dtlb_get_gen_invalidations();
+  let prevEp = ex.kwfex_mem1_dtlb_get_asid_info() >> 32n;
+  for (const gval of [0xffffffffn, 0x100000000n, 0xffffffffffffffffn, 0n, 1n]) {
+    gdv.setBigUint64(Number(genOff27), gval, true);
+    buildGgoNative(fh27, 65);
+    assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_R27), 0);
+    const curInv = ex.kwfex_mem1_dtlb_get_gen_invalidations();
+    const curEp = ex.kwfex_mem1_dtlb_get_asid_info() >> 32n;
+    assert.equal(curInv, prevInv + 1n, `gen_word wrap step ${gval} must bump gen_invalidations`);
+    assert.equal(curEp, prevEp + 1n, `gen_word wrap step ${gval} must bump dirty_epoch`);
+    // Repeat unchanged must NOT bump
+    assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_R27), 0);
+    assert.equal(ex.kwfex_mem1_dtlb_get_gen_invalidations(), curInv, "unchanged gen_word must not re-invalidate");
+    assert.equal(ex.kwfex_mem1_dtlb_get_asid_info() >> 32n, curEp, "unchanged gen_word must not churn epoch");
+    prevInv = curInv;
+    prevEp = curEp;
+  }
+  ex.kwfex_mem1_bind_gen_v2(0n, 0, 7n);
+
+  // (e) GGO_NATIVE direct mem1 write parity (0r/0w/0pf, zero dst mutation) + MRU face invalidation
+  dtlbPopulateFromPageTable();
+  const sentinel27 = new Uint8Array(4096).fill(0x5a);
+  host.writeGuest(VA_B27, sentinel27);
+  ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 7n);
+  const hostNative = [];
+  for (const ch of [65, 103, 87, 32]) {
+    buildGgoNative(fh27, ch, VA_B27, 4096);
+    assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_R27), 0);
+    hostNative.push(Buffer.from(host.readGuest(VA_R27 + 56n, 56)));
+  }
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen, 7n);
+  // Warm VA_R27 with one call, then audit 0r/0w/0pf across all 4 glyphs
+  buildGgoNative(fh27, 65, VA_B27, 4096);
+  assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_R27), 0);
+  host.resetStats();
+  const dtlbNative = [];
+  for (const ch of [65, 103, 87, 32]) {
+    buildGgoNative(fh27, ch, VA_B27, 4096);
+    assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_R27), 0);
+    dtlbNative.push(Buffer.from(host.readGuest(VA_R27 + 56n, 56)));
+  }
+  const natSlices = host.stats.sliceRead + host.stats.sliceWrite;
+  const natPf = host.stats.preflightRead + host.stats.preflightWrite;
+  assert.equal(natSlices, 0, `GGO_NATIVE warm expected 0 slices, got ${natSlices}`);
+  assert.equal(natPf, 0, `GGO_NATIVE warm expected 0 preflights, got ${natPf}`);
+  for (let i = 0; i < hostNative.length; i++) {
+    assert.equal(sha256(dtlbNative[i]), sha256(hostNative[i]), `GGO_NATIVE parity mismatch idx=${i}`);
+  }
+  const bmp27 = host.readGuest(VA_B27, 4096);
+  for (let i = 0; i < 4096; i++) assert.equal(bmp27[i], 0x5a, `GGO_NATIVE mutated bmp byte ${i}`);
+
+  // Verify MRU active-font handle invalidation on DONE_FACE (stale handle rejected)
+  assert.equal(ex.ktx2_done_face(fh27), 0);
+  buildGgoNative(fh27, 65);
+  assert.ok(ex.ktx2_get_glyph_outline_metrics_v1(VA_R27) < 0, "freed MRU face handle must be rejected");
+  ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 7n);
+  console.log(`KTX2_DTLB_AS1_AT1_AR_OK is_bound_gen0=1 unbind=0 rebind=1 inv1024p=selective shootdown1025p=0xffffffff epoch_wrap_skip0=1 shadow_cleared=1 gen_u64_wrap_steps=5 mode=v8_mock_tlb_only`);
+  console.log(`KTX2_GGO_NATIVE_MEM1_OK glyphs=4 warm_slices=${natSlices}r/0w warm_pf=${natPf}r/0w parity=EXACT sentinel_mutated=0 mru_inv=1 mode=v8_mock_tlb_only`);
+}
+
 const report = {
   pipeline: "KTX2_HARFBUZZ_FREETYPE_MEM1",
   environment: "v8_mock_tlb_only",

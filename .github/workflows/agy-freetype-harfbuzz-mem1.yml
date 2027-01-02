@@ -176,7 +176,9 @@ jobs:
             --export=kwfex_mem1_dtlb_get_range_stats \
             --export=kwfex_mem1_dtlb_invalidate_range \
             --export=kwfex_mem1_dtlb_query_span \
+            --export=kwfex_mem1_dtlb_is_bound \
             --export=ktx2_test_gen_word_addr \
+            --export=ktx2_test_set_dirty_epoch \
             --export=ktx2_dtlb_hits --export=ktx2_dtlb_misses \
             --export=ktx2_dtlb_code_aborts --export=ktx2_dtlb_reset_stats \
             out/ktx2_w64/ft_*.o \

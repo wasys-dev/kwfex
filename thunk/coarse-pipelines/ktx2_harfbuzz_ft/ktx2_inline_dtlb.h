@@ -75,15 +75,30 @@ struct ktx2_inline_dtlb_state {
   uint32_t range_evicted_slots;
 };
 
+static inline int ktx2_dtlb_is_bound(const struct ktx2_inline_dtlb_state *st) {
+  return (st != 0) && (st->tlb_r_base != 0u) && (st->tlb_w_base != 0u);
+}
+
 static inline void ktx2_dtlb_clear_victims(struct ktx2_inline_dtlb_state *st) {
   for (uint32_t i = 0u; i < KTX2_DTLB_VICTIM_SLOTS; ++i) {
     st->victim[i].epoch = 0u;
   }
 }
 
+static inline void ktx2_dtlb_clear_shadows(struct ktx2_inline_dtlb_state *st) {
+  for (uint32_t i = 0u; i < KTX2_DTLB_ENTRIES; ++i) {
+    st->shadow[0][i].epoch = 0u;
+    st->shadow[1][i].epoch = 0u;
+  }
+}
+
 static inline uint32_t ktx2_dtlb_bump_epoch(struct ktx2_inline_dtlb_state *st) {
+  if (!st) return 0u;
   st->dirty_epoch++;
-  if (st->dirty_epoch == 0u) st->dirty_epoch = 1u;
+  if (st->dirty_epoch == 0u) {
+    st->dirty_epoch = 1u;
+    ktx2_dtlb_clear_shadows(st);
+  }
   ktx2_dtlb_clear_victims(st);
   return st->dirty_epoch;
 }
