@@ -32,7 +32,6 @@ M1_IMP("store_u16")  extern void m1_store_u16(uint64_t off, uint32_t v);
 M1_IMP("store_u32")  extern void m1_store_u32(uint64_t off, uint32_t v);
 M1_IMP("store_u64")  extern void m1_store_u64(uint64_t off, uint64_t v);
 M1_IMP("store_v128") extern void m1_store_v128(uint64_t off, v128_t v);
-M1_IMP("copy_g2g")   extern void m1_copy_g2g(uint64_t dst, uint64_t src, uint32_t len);
 M1_IMP("fill_b")     extern void m1_fill_b(uint64_t off, uint32_t byte_val, uint32_t len);
 
 /* Entry from wine_atomic_preflight_guestva.c */
@@ -263,8 +262,10 @@ __attribute__((visibility("default"))) void __kwfex_gva_raw_store_u16(uint64_t v
 __attribute__((visibility("default"))) void __kwfex_gva_raw_store_u32(uint64_t va, uint32_t v) { m1_store_u32(checked_off(va, 4u, 1), v); }
 __attribute__((visibility("default"))) void __kwfex_gva_raw_store_u64(uint64_t va, uint64_t v) { m1_store_u64(checked_off(va, 8u, 1), v); }
 
-/* Minimal KPF1 layout reader for zero-speculation rect bounds & packed solid/copy fast paths.
- * Matches core/contracts/kwfex_dibdrv_prim_contract_v1.h (192 B KPF1 request). */
+/* Minimal KPF1 layout reader for zero-speculation active-rect bounds ONLY.
+ * Matches core/contracts/kwfex_dibdrv_prim_contract_v1.h (192 B KPF1 request).
+ * NO fast-path bypass: 100% of solid, copy, and blend execute verbatim Wine 11.0
+ * primitives.c via kwfex_wine_dib_prim_dispatch_v1 (pixel_math_changes=0). */
 static inline uint32_t rd_u32_p(const uint8_t *p, uint32_t off) {
   uint32_t v; __builtin_memcpy(&v, p + off, 4); return v;
 }
@@ -275,46 +276,9 @@ static inline uint64_t rd_u64_p(const uint8_t *p, uint32_t off) {
   uint64_t v; __builtin_memcpy(&v, p + off, 8); return v;
 }
 
-static inline int validate_contig_write(uint64_t va, uint64_t total, uint64_t *out_off0, int *out_contig) {
-  uint64_t rem = total, cur = va, expected = 0u, first_off = 0u;
-  int contig = 1, first = 1;
-  while (rem > 0u) {
-    int32_t req = rem > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)rem;
-    uint64_t off = 0u;
-    int32_t got = cached_lookup_span(cur, req, (uint32_t)(uintptr_t)&off, g_wmru, g_wcache, 1);
-    if (got <= 0) return got == 0 ? -1 : got;
-    if (first) { first_off = off; expected = off + (uint32_t)got; first = 0; }
-    else { if (off != expected) contig = 0; expected = off + (uint32_t)got; }
-    cur += (uint32_t)got;
-    rem -= (uint32_t)got;
-  }
-  *out_off0 = first_off;
-  *out_contig = contig;
-  return 0;
-}
-
-static inline int validate_contig_read(uint64_t va, uint64_t total, uint64_t *out_off0, int *out_contig) {
-  uint64_t rem = total, cur = va, expected = 0u, first_off = 0u;
-  int contig = 1, first = 1;
-  while (rem > 0u) {
-    int32_t req = rem > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)rem;
-    uint64_t off = 0u;
-    int32_t got = cached_lookup_span(cur, req, (uint32_t)(uintptr_t)&off, g_rmru, g_rcache, 0);
-    if (got <= 0) return got == 0 ? -1 : got;
-    if (first) { first_off = off; expected = off + (uint32_t)got; first = 0; }
-    else { if (off != expected) contig = 0; expected = off + (uint32_t)got; }
-    cur += (uint32_t)got;
-    rem -= (uint32_t)got;
-  }
-  *out_off0 = first_off;
-  *out_contig = contig;
-  return 0;
-}
-
-/* Safe entrypoint: bumps O(1) cache epoch, records strict active rect bounds (zero
- * over-probing past rect end), and dispatches packed 1-rect solid/copy with full
- * pre-write fault validation; ALL blend/overlap/padded/multi-rect/fault paths run
- * verbatim Wine 11.0 primitives.c (`kwfex_wine_dib_prim_dispatch_v1`). */
+/* Safe entrypoint: bumps O(1) cache epoch, records validated active-rect bounds
+ * (pure scalar arithmetic, zero loops, never over-probes past rect end), and
+ * delegates 100% of operations to verbatim Wine 11.0 primitives.c. */
 __attribute__((visibility("default")))
 int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
   epoch_bump();
@@ -343,24 +307,12 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
           if (rl >= 0 && rt >= 0 && rw > 0 && rh > 0 && rr <= dw && rb <= dh) {
             uint64_t dstart = dbits + (uint64_t)rt * (uint64_t)(uint32_t)dst + (uint64_t)rl * 4u;
             uint64_t dlen   = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)dst + (uint64_t)rw * 4u;
-            int d_packed = (dst == rw * 4);
-            if (d_packed && dstart <= UINT64_MAX - dlen) {
+            if (dst == rw * 4 && dstart <= UINT64_MAX - dlen) {
               g_dst_bound_start = dstart;
               g_dst_bound_end   = dstart + dlen;
             }
-            if (op == 1u && d_packed && dstart <= UINT64_MAX - dlen &&
-                rd_u32_p(p, 40) == 0u && (flags & 2u) == 0u) {
-              uint32_t xor_m = rd_u32_p(p, 44);
-              uint64_t d_off0 = 0u; int d_contig = 0;
-              int rc = validate_contig_write(dstart, dlen, &d_off0, &d_contig);
-              if (rc < 0) { *status_out = rc; return -1; }
-              if (d_contig && dlen <= 0xffffffffULL) {
-                kwfex_mem1_fill_u32(d_off0, xor_m, (uint32_t)(dlen >> 2));
-                *status_out = 0;
-                return 0;
-              }
-            } else if ((op == 2u || op == 3u) && rd_u32_p(p, 128 + 28) == 32u &&
-                       (rd_u32_p(p, 128 + 56) >> 16) == 0u && rd_u32_p(p, 128 + 60) == 0u) {
+            if ((op == 2u || op == 3u) && rd_u32_p(p, 128 + 28) == 32u &&
+                (rd_u32_p(p, 128 + 56) >> 16) == 0u && rd_u32_p(p, 128 + 60) == 0u) {
               int32_t sw = rd_i32_p(p, 128 + 16), sh = rd_i32_p(p, 128 + 20), sst = rd_i32_p(p, 128 + 24);
               int32_t ox = rd_i32_p(p, 20), oy = rd_i32_p(p, 24);
               uint64_t sbits = rd_u64_p(p, 128 + 0);
@@ -368,29 +320,9 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
               if (sw > 0 && sh > 0 && sst > 0 && sx >= 0 && sy >= 0 && sx + rw <= sw && sy + rh <= sh) {
                 uint64_t sstart = sbits + (uint64_t)sy * (uint64_t)(uint32_t)sst + (uint64_t)sx * 4u;
                 uint64_t slen   = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)sst + (uint64_t)rw * 4u;
-                int s_packed = (sst == rw * 4);
-                if (s_packed && sstart <= UINT64_MAX - slen) {
+                if (sst == rw * 4 && sstart <= UINT64_MAX - slen) {
                   g_src_bound_start = sstart;
                   g_src_bound_end   = sstart + slen;
-                }
-                if (op == 2u && d_packed && s_packed &&
-                    dstart <= UINT64_MAX - dlen && sstart <= UINT64_MAX - slen &&
-                    rd_i32_p(p, 28) == 13 &&
-                    (flags & 2u) == 0u && dbits != sbits && dlen == slen && dlen <= 0xffffffffULL) {
-                  uint64_t d_off0 = 0u, s_off0 = 0u;
-                  int d_contig = 0, s_contig = 0;
-                  int rc = validate_contig_write(dstart, dlen, &d_off0, &d_contig);
-                  if (rc < 0) { *status_out = rc; return -1; }
-                  rc = validate_contig_read(sstart, slen, &s_off0, &s_contig);
-                  if (rc < 0) { *status_out = rc; return -1; }
-                  if (d_contig && s_contig) {
-                    uint64_t dist = d_off0 > s_off0 ? (d_off0 - s_off0) : (s_off0 - d_off0);
-                    if (dist >= dlen) {
-                      m1_copy_g2g(d_off0, s_off0, (uint32_t)dlen);
-                      *status_out = 0;
-                      return 0;
-                    }
-                  }
                 }
               }
             }
