@@ -594,7 +594,7 @@ jobs:
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
       KTX2_REF: 8bb78c09260b478fa8975a8aa41b13b0d6cd7aff
-      KDF2_REF: 3759a3b03a90f154527d9b64a9a55db165dd33d9
+      KDF2_REF: 85fbc5f4ef9f14ce6438912531a2624a2ce085f9
       HOST124_REF: 17fe213528a2e92e73981cd2ed63f732a3399698
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -656,8 +656,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53311511459'
-          name: kwfex-dibdrv-component-mem1-3759a3b03a90f154527d9b64a9a55db165dd33d9
+          run-id: '53312767824'
+          name: kwfex-dibdrv-component-mem1-85fbc5f4ef9f14ce6438912531a2624a2ce085f9
           path: inputs/kdf2-mem1
 
       - name: Install Wine build deps & fetch #127/#128 consumer overlays + Wine 11.0
