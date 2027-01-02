@@ -1382,6 +1382,7 @@ if (kadMem1WasmPath) {
        Buffer.from(afHost.readBytes(KA_DIB, K_DIB_BYTES)).equals(kadBg),
       "KAD1_MEM1 inline DTLB RO fallback -5 zero mutation");
     afHost.roPages.delete(afMidPage);
+    setE(afTlbWBase, afMidPage, afMidPage >> 12n, afMidOff);
 
     /* Unbind (0,0,0) -> clean host fallback exact SHA-256 */
     af.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
