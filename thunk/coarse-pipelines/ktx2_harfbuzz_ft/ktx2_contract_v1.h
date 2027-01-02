@@ -73,7 +73,7 @@ typedef struct ktx2_glyph_desc_t {
   uint32_t bitmap_crc32;  /* @36 IEEE CRC-32 of rendered glyph bitmap bytes */
 } ktx2_glyph_desc_t;
 
-/* Coarse paragraph shaping + rasterization request packet (144 bytes, LP64 identical). */
+/* Coarse paragraph shaping + rasterization request packet (152 bytes, LP64 identical). */
 typedef struct ktx2_paragraph_req_t {
   uint32_t magic;              /* @0   KTX2_MAGIC ("KTX2" LE) */
   uint32_t version;            /* @4   KTX2_VERSION (1) */

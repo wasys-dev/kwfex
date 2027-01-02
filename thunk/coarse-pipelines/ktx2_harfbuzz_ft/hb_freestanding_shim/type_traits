@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT
- * Minimal freestanding <type_traits> for upstream HarfBuzz 10.1.0 (wasm64, zero libstdc++). */
+ * Comprehensive freestanding <type_traits> for upstream HarfBuzz 10.1.0
+ * (wasm64, zero libstdc++, powered by Clang 18 type-trait builtins). */
 #ifndef KWFEX_HB_SHIM_TYPE_TRAITS
 #define KWFEX_HB_SHIM_TYPE_TRAITS
 
@@ -8,6 +9,7 @@
 namespace std {
 using ::size_t;
 using ::ptrdiff_t;
+using nullptr_t = decltype(nullptr);
 
 template <class T, T v> struct integral_constant {
   static constexpr T value = v;
@@ -18,6 +20,8 @@ template <class T, T v> struct integral_constant {
 };
 using true_type = integral_constant<bool, true>;
 using false_type = integral_constant<bool, false>;
+
+template <class...> using void_t = void;
 
 template <bool B, class T = void> struct enable_if {};
 template <class T> struct enable_if<true, T> { using type = T; };
@@ -40,50 +44,181 @@ template <class T> struct remove_cv { using type = typename remove_volatile<type
 template <class T> using remove_cv_t = typename remove_cv<T>::type;
 template <class T> using remove_cvref_t = remove_cv_t<remove_reference_t<T>>;
 
+template <class T> struct remove_extent { using type = T; };
+template <class T> struct remove_extent<T[]> { using type = T; };
+template <class T, size_t N> struct remove_extent<T[N]> { using type = T; };
+template <class T> using remove_extent_t = typename remove_extent<T>::type;
+
+template <class T> struct remove_pointer { using type = T; };
+template <class T> struct remove_pointer<T*> { using type = T; };
+template <class T> struct remove_pointer<T* const> { using type = T; };
+template <class T> struct remove_pointer<T* volatile> { using type = T; };
+template <class T> struct remove_pointer<T* const volatile> { using type = T; };
+template <class T> using remove_pointer_t = typename remove_pointer<T>::type;
+
 template <class T> struct is_lvalue_reference : false_type {};
 template <class T> struct is_lvalue_reference<T&> : true_type {};
+template <class T> struct is_rvalue_reference : false_type {};
+template <class T> struct is_rvalue_reference<T&&> : true_type {};
+template <class T> struct is_reference : integral_constant<bool, is_lvalue_reference<T>::value || is_rvalue_reference<T>::value> {};
 
 template <class T, class U> struct is_same : false_type {};
 template <class T> struct is_same<T, T> : true_type {};
 
 template <class T> struct is_void : is_same<remove_cv_t<T>, void> {};
-template <class T> struct is_pointer : false_type {};
-template <class T> struct is_pointer<T*> : true_type {};
+template <class T> struct is_null_pointer : is_same<remove_cv_t<T>, nullptr_t> {};
+template <class T> struct is_pointer_h : false_type {};
+template <class T> struct is_pointer_h<T*> : true_type {};
+template <class T> struct is_pointer : is_pointer_h<remove_cv_t<T>> {};
 template <class T> struct is_const : false_type {};
 template <class T> struct is_const<const T> : true_type {};
+template <class T> struct is_volatile : false_type {};
+template <class T> struct is_volatile<volatile T> : true_type {};
 
+template <class T> struct is_array : false_type {};
+template <class T> struct is_array<T[]> : true_type {};
+template <class T, size_t N> struct is_array<T[N]> : true_type {};
+
+template <class T> struct is_function : integral_constant<bool, !is_const<const T>::value && !is_reference<T>::value> {};
+
+template <class T> struct add_const { using type = const T; };
+template <class T> struct add_volatile { using type = volatile T; };
+template <class T> struct add_cv { using type = const volatile T; };
 template <class T> struct add_lvalue_reference { using type = T&; };
 template <> struct add_lvalue_reference<void> { using type = void; };
 template <class T> struct add_rvalue_reference { using type = T&&; };
 template <> struct add_rvalue_reference<void> { using type = void; };
+template <class T> struct add_pointer { using type = remove_reference_t<T>*; };
+template <class T> using add_lvalue_reference_t = typename add_lvalue_reference<T>::type;
+template <class T> using add_rvalue_reference_t = typename add_rvalue_reference<T>::type;
+template <class T> using add_pointer_t = typename add_pointer<T>::type;
 
-template <class T> typename add_rvalue_reference<T>::type declval() noexcept;
+template <class T> add_rvalue_reference_t<T> declval() noexcept;
 
+template <class T> struct decay {
+private:
+  using U = remove_reference_t<T>;
+public:
+  using type = conditional_t<
+      is_array<U>::value,
+      remove_extent_t<U>*,
+      conditional_t<is_function<U>::value, add_pointer_t<U>, remove_cv_t<U>>>;
+};
+template <class T> using decay_t = typename decay<T>::type;
+
+template <class T> struct is_integral_h : false_type {};
+template <> struct is_integral_h<bool> : true_type {};
+template <> struct is_integral_h<char> : true_type {};
+template <> struct is_integral_h<signed char> : true_type {};
+template <> struct is_integral_h<unsigned char> : true_type {};
+template <> struct is_integral_h<wchar_t> : true_type {};
+template <> struct is_integral_h<char16_t> : true_type {};
+template <> struct is_integral_h<char32_t> : true_type {};
+template <> struct is_integral_h<short> : true_type {};
+template <> struct is_integral_h<unsigned short> : true_type {};
+template <> struct is_integral_h<int> : true_type {};
+template <> struct is_integral_h<unsigned int> : true_type {};
+template <> struct is_integral_h<long> : true_type {};
+template <> struct is_integral_h<unsigned long> : true_type {};
+template <> struct is_integral_h<long long> : true_type {};
+template <> struct is_integral_h<unsigned long long> : true_type {};
+template <class T> struct is_integral : is_integral_h<remove_cv_t<T>> {};
+
+template <class T> struct is_floating_point_h : false_type {};
+template <> struct is_floating_point_h<float> : true_type {};
+template <> struct is_floating_point_h<double> : true_type {};
+template <> struct is_floating_point_h<long double> : true_type {};
+template <class T> struct is_floating_point : is_floating_point_h<remove_cv_t<T>> {};
+
+template <class T> struct is_arithmetic : integral_constant<bool, is_integral<T>::value || is_floating_point<T>::value> {};
+template <class T> struct is_fundamental : integral_constant<bool, is_arithmetic<T>::value || is_void<T>::value || is_null_pointer<T>::value> {};
+
+template <class T> struct is_enum : integral_constant<bool, __is_enum(T)> {};
+template <class T> struct is_union : integral_constant<bool, __is_union(T)> {};
+template <class T> struct is_class : integral_constant<bool, __is_class(T)> {};
+template <class T> struct is_empty : integral_constant<bool, __is_empty(T)> {};
+template <class T> struct is_abstract : integral_constant<bool, __is_abstract(T)> {};
+template <class T> struct is_polymorphic : integral_constant<bool, __is_polymorphic(T)> {};
+template <class T> struct is_final : integral_constant<bool, __is_final(T)> {};
+template <class T> struct is_trivial : integral_constant<bool, __is_trivial(T)> {};
 template <class T> struct is_trivially_copyable : integral_constant<bool, __is_trivially_copyable(T)> {};
 template <class T> struct is_trivially_destructible : integral_constant<bool, __is_trivially_destructible(T)> {};
 template <class T> struct is_standard_layout : integral_constant<bool, __is_standard_layout(T)> {};
-template <class T> struct is_enum : integral_constant<bool, __is_enum(T)> {};
-template <class T> struct is_class : integral_constant<bool, __is_class(T)> {};
+template <class T> struct is_pod : integral_constant<bool, __is_pod(T)> {};
+template <class T> struct is_scalar : integral_constant<bool, is_arithmetic<T>::value || is_enum<T>::value || is_pointer<T>::value || is_null_pointer<T>::value> {};
+template <class T> struct is_object : integral_constant<bool, is_scalar<T>::value || is_array<T>::value || is_union<T>::value || is_class<T>::value> {};
+
+template <class T, bool = is_arithmetic<T>::value> struct is_signed_h : false_type {};
+template <class T> struct is_signed_h<T, true> : integral_constant<bool, T(-1) < T(0)> {};
+template <class T> struct is_signed : is_signed_h<remove_cv_t<T>> {};
+template <class T, bool = is_arithmetic<T>::value> struct is_unsigned_h : false_type {};
+template <class T> struct is_unsigned_h<T, true> : integral_constant<bool, T(0) < T(-1)> {};
+template <class T> struct is_unsigned : is_unsigned_h<remove_cv_t<T>> {};
+
 template <class T, class U> struct is_convertible : integral_constant<bool, __is_convertible_to(T, U)> {};
 template <class Base, class Derived> struct is_base_of : integral_constant<bool, __is_base_of(Base, Derived)> {};
-template <class T> struct is_signed : integral_constant<bool, static_cast<bool>(T(-1) < T(0))> {};
-template <class T> struct is_unsigned : integral_constant<bool, !is_signed<T>::value> {};
+template <class T, class... Args> struct is_constructible : integral_constant<bool, __is_constructible(T, Args...)> {};
+template <class T> struct is_default_constructible : integral_constant<bool, __is_constructible(T)> {};
+template <class T> struct is_copy_constructible : integral_constant<bool, __is_constructible(T, add_lvalue_reference_t<const T>)> {};
+template <class T> struct is_move_constructible : integral_constant<bool, __is_constructible(T, add_rvalue_reference_t<T>)> {};
+template <class T, class U> struct is_assignable : integral_constant<bool, __is_assignable(T, U)> {};
+template <class T> struct is_copy_assignable : integral_constant<bool, __is_assignable(add_lvalue_reference_t<T>, add_lvalue_reference_t<const T>)> {};
+template <class T> struct is_move_assignable : integral_constant<bool, __is_assignable(add_lvalue_reference_t<T>, add_rvalue_reference_t<T>)> {};
+template <class T, class... Args> struct is_trivially_constructible : integral_constant<bool, __is_trivially_constructible(T, Args...)> {};
+template <class T> struct is_trivially_default_constructible : integral_constant<bool, __is_trivially_constructible(T)> {};
+template <class T> struct is_trivially_copy_constructible : integral_constant<bool, __is_trivially_constructible(T, add_lvalue_reference_t<const T>)> {};
+template <class T> struct is_trivially_move_constructible : integral_constant<bool, __is_trivially_constructible(T, add_rvalue_reference_t<T>)> {};
+template <class T, class U> struct is_trivially_assignable : integral_constant<bool, __is_trivially_assignable(T, U)> {};
+template <class T> struct is_trivially_copy_assignable : integral_constant<bool, __is_trivially_assignable(add_lvalue_reference_t<T>, add_lvalue_reference_t<const T>)> {};
+template <class T> struct is_trivially_move_assignable : integral_constant<bool, __is_trivially_assignable(add_lvalue_reference_t<T>, add_rvalue_reference_t<T>)> {};
+template <class T, class... Args> struct is_nothrow_constructible : integral_constant<bool, __is_nothrow_constructible(T, Args...)> {};
+template <class T> struct is_nothrow_default_constructible : integral_constant<bool, __is_nothrow_constructible(T)> {};
+template <class T> struct is_nothrow_copy_constructible : integral_constant<bool, __is_nothrow_constructible(T, add_lvalue_reference_t<const T>)> {};
+template <class T> struct is_nothrow_move_constructible : integral_constant<bool, __is_nothrow_constructible(T, add_rvalue_reference_t<T>)> {};
+template <class T> struct is_nothrow_move_assignable : integral_constant<bool, __is_nothrow_assignable(add_lvalue_reference_t<T>, add_rvalue_reference_t<T>)> {};
+template <class T> struct is_destructible : integral_constant<bool, __is_destructible(T)> {};
+template <class T> struct is_nothrow_destructible : integral_constant<bool, __is_nothrow_destructible(T)> {};
 
-template <class T> struct is_integral : false_type {};
-template <> struct is_integral<bool> : true_type {};
-template <> struct is_integral<char> : true_type {};
-template <> struct is_integral<signed char> : true_type {};
-template <> struct is_integral<unsigned char> : true_type {};
-template <> struct is_integral<short> : true_type {};
-template <> struct is_integral<unsigned short> : true_type {};
-template <> struct is_integral<int> : true_type {};
-template <> struct is_integral<unsigned int> : true_type {};
-template <> struct is_integral<long> : true_type {};
-template <> struct is_integral<unsigned long> : true_type {};
-template <> struct is_integral<long long> : true_type {};
-template <> struct is_integral<unsigned long long> : true_type {};
+template <class T> struct underlying_type { using type = __underlying_type(T); };
+template <class T> using underlying_type_t = typename underlying_type<T>::type;
 
-using nullptr_t = decltype(nullptr);
+template <class T> struct make_signed { using type = __make_signed(T); };
+template <class T> using make_signed_t = typename make_signed<T>::type;
+template <class T> struct make_unsigned { using type = __make_unsigned(T); };
+template <class T> using make_unsigned_t = typename make_unsigned<T>::type;
+
+template <class T> struct alignment_of : integral_constant<size_t, alignof(T)> {};
+template <size_t Len, size_t Align = 16>
+struct aligned_storage { struct type { alignas(Align) unsigned char data[Len]; }; };
+
+template <class T> struct type_identity { using type = T; };
+
+template <class... Ts> struct common_type;
+template <class T> struct common_type<T> { using type = decay_t<T>; };
+template <class T, class U> struct common_type<T, U> {
+  using type = decay_t<decltype(true ? declval<T>() : declval<U>())>;
+};
+template <class T, class U, class... R> struct common_type<T, U, R...> {
+  using type = typename common_type<typename common_type<T, U>::type, R...>::type;
+};
+template <class... Ts> using common_type_t = typename common_type<Ts...>::type;
+
+template <class T, class U> inline constexpr bool is_same_v = is_same<T, U>::value;
+template <class T> inline constexpr bool is_integral_v = is_integral<T>::value;
+template <class T> inline constexpr bool is_floating_point_v = is_floating_point<T>::value;
+template <class T> inline constexpr bool is_pointer_v = is_pointer<T>::value;
+template <class T> inline constexpr bool is_reference_v = is_reference<T>::value;
+template <class T> inline constexpr bool is_const_v = is_const<T>::value;
+template <class T> inline constexpr bool is_enum_v = is_enum<T>::value;
+template <class T> inline constexpr bool is_class_v = is_class<T>::value;
+template <class T> inline constexpr bool is_signed_v = is_signed<T>::value;
+template <class T> inline constexpr bool is_unsigned_v = is_unsigned<T>::value;
+template <class T> inline constexpr bool is_void_v = is_void<T>::value;
+template <class T> inline constexpr bool is_trivially_copyable_v = is_trivially_copyable<T>::value;
+template <class T> inline constexpr bool is_trivially_destructible_v = is_trivially_destructible<T>::value;
+template <class T, class U> inline constexpr bool is_convertible_v = is_convertible<T, U>::value;
+template <class B, class D> inline constexpr bool is_base_of_v = is_base_of<B, D>::value;
+template <class T, class... A> inline constexpr bool is_constructible_v = is_constructible<T, A...>::value;
 
 } /* namespace std */
 
