@@ -271,10 +271,11 @@ const char *__cdecl __wine_dbg_strdup(const char *s) { return s; }
 #define COMP_MAX_RGNS      32u
 #define COMP_MAX_RGN_RECTS 256u
 typedef struct comp_rgn_slot {
-  int      used;
-  uint32_t count;
-  RECT     bounds;
-  RECT     rects[COMP_MAX_RGN_RECTS];
+  int        used;
+  WINEREGION wr;
+  uint32_t   count;
+  RECT       bounds;
+  RECT       rects[COMP_MAX_RGN_RECTS];
 } comp_rgn_slot;
 
 static comp_rgn_slot g_rgns[COMP_MAX_RGNS];
@@ -300,15 +301,19 @@ static HRGN comp_rgn_alloc(void) {
 static void comp_rgn_recalc_bounds(comp_rgn_slot *s) {
   if (s->count == 0u) {
     s->bounds.left = s->bounds.top = s->bounds.right = s->bounds.bottom = 0;
-    return;
+  } else {
+    s->bounds = s->rects[0];
+    for (uint32_t i = 1u; i < s->count; ++i) {
+      if (s->rects[i].left   < s->bounds.left)   s->bounds.left   = s->rects[i].left;
+      if (s->rects[i].top    < s->bounds.top)    s->bounds.top    = s->rects[i].top;
+      if (s->rects[i].right  > s->bounds.right)  s->bounds.right  = s->rects[i].right;
+      if (s->rects[i].bottom > s->bounds.bottom) s->bounds.bottom = s->rects[i].bottom;
+    }
   }
-  s->bounds = s->rects[0];
-  for (uint32_t i = 1u; i < s->count; ++i) {
-    if (s->rects[i].left   < s->bounds.left)   s->bounds.left   = s->rects[i].left;
-    if (s->rects[i].top    < s->bounds.top)    s->bounds.top    = s->rects[i].top;
-    if (s->rects[i].right  > s->bounds.right)  s->bounds.right  = s->rects[i].right;
-    if (s->rects[i].bottom > s->bounds.bottom) s->bounds.bottom = s->rects[i].bottom;
-  }
+  s->wr.size = (INT)COMP_MAX_RGN_RECTS;
+  s->wr.numRects = (INT)s->count;
+  s->wr.rects = s->rects;
+  s->wr.extents = s->bounds;
 }
 
 static BOOL comp_rgn_add_rect(comp_rgn_slot *s, int l, int t, int r, int b) {
@@ -458,6 +463,114 @@ BOOL NtGdiDeleteObjectApp(HANDLE obj) {
   return TRUE;
 }
 
+static void comp_sort_i32(INT *arr, uint32_t n) {
+  for (uint32_t i = 1u; i < n; ++i) {
+    INT key = arr[i];
+    uint32_t j = i;
+    while (j > 0u && arr[j - 1u] > key) { arr[j] = arr[j - 1u]; --j; }
+    arr[j] = key;
+  }
+}
+
+static uint32_t comp_uniq_i32(INT *arr, uint32_t n) {
+  if (n == 0u) return 0u;
+  comp_sort_i32(arr, n);
+  uint32_t w = 1u;
+  for (uint32_t i = 1u; i < n; ++i) {
+    if (arr[i] != arr[w - 1u]) arr[w++] = arr[i];
+  }
+  return w;
+}
+
+static int comp_rgn_covers_cell(const comp_rgn_slot *s, INT x0, INT y0) {
+  for (uint32_t i = 0u; i < s->count; ++i) {
+    const RECT *r = &s->rects[i];
+    if (x0 >= r->left && x0 < r->right && y0 >= r->top && y0 < r->bottom) return 1;
+  }
+  return 0;
+}
+
+INT NtGdiCombineRgn(HRGN hdst, HRGN hsrc1, HRGN hsrc2, INT mode) {
+  int di = comp_rgn_idx(hdst);
+  int i1 = comp_rgn_idx(hsrc1);
+  if (di < 0 || i1 < 0) return ERROR;
+  const comp_rgn_slot *s1 = &g_rgns[i1];
+  if (mode == RGN_COPY) {
+    RECT tmp[COMP_MAX_RGN_RECTS];
+    uint32_t n = s1->count;
+    for (uint32_t i = 0u; i < n; ++i) tmp[i] = s1->rects[i];
+    comp_rgn_slot *d = &g_rgns[di];
+    for (uint32_t i = 0u; i < n; ++i) d->rects[i] = tmp[i];
+    d->count = n;
+    comp_rgn_recalc_bounds(d);
+    return d->count == 0u ? NULLREGION : (d->count == 1u ? SIMPLEREGION : COMPLEXREGION);
+  }
+  int i2 = comp_rgn_idx(hsrc2);
+  if (i2 < 0) return ERROR;
+  const comp_rgn_slot *s2 = &g_rgns[i2];
+
+  INT ys[COMP_MAX_RGN_RECTS * 4u];
+  uint32_t ny = 0u;
+  for (uint32_t i = 0u; i < s1->count; ++i) { ys[ny++] = s1->rects[i].top; ys[ny++] = s1->rects[i].bottom; }
+  for (uint32_t i = 0u; i < s2->count; ++i) { ys[ny++] = s2->rects[i].top; ys[ny++] = s2->rects[i].bottom; }
+  ny = comp_uniq_i32(ys, ny);
+
+  RECT out[COMP_MAX_RGN_RECTS];
+  uint32_t out_n = 0u;
+  for (uint32_t yi = 0u; yi + 1u < ny; ++yi) {
+    INT y0 = ys[yi], y1 = ys[yi + 1u];
+    if (y0 >= y1) continue;
+    INT xs[COMP_MAX_RGN_RECTS * 4u];
+    uint32_t nx = 0u;
+    for (uint32_t i = 0u; i < s1->count; ++i) {
+      if (s1->rects[i].top <= y0 && s1->rects[i].bottom >= y1) {
+        xs[nx++] = s1->rects[i].left; xs[nx++] = s1->rects[i].right;
+      }
+    }
+    for (uint32_t i = 0u; i < s2->count; ++i) {
+      if (s2->rects[i].top <= y0 && s2->rects[i].bottom >= y1) {
+        xs[nx++] = s2->rects[i].left; xs[nx++] = s2->rects[i].right;
+      }
+    }
+    nx = comp_uniq_i32(xs, nx);
+    INT run_l = 0, run_r = 0;
+    int in_run = 0;
+    for (uint32_t xi = 0u; xi + 1u < nx; ++xi) {
+      INT x0 = xs[xi], x1 = xs[xi + 1u];
+      if (x0 >= x1) continue;
+      int a = comp_rgn_covers_cell(s1, x0, y0);
+      int b = comp_rgn_covers_cell(s2, x0, y0);
+      int keep = 0;
+      switch (mode) {
+        case RGN_AND:  keep = (a && b); break;
+        case RGN_OR:   keep = (a || b); break;
+        case RGN_XOR:  keep = (a ^ b);  break;
+        case RGN_DIFF: keep = (a && !b); break;
+        default: return ERROR;
+      }
+      if (keep) {
+        if (in_run && run_r == x0) { run_r = x1; }
+        else {
+          if (in_run && out_n < COMP_MAX_RGN_RECTS) {
+            RECT r = { run_l, y0, run_r, y1 };
+            out[out_n++] = r;
+          }
+          run_l = x0; run_r = x1; in_run = 1;
+        }
+      }
+    }
+    if (in_run && out_n < COMP_MAX_RGN_RECTS) {
+      RECT r = { run_l, y0, run_r, y1 };
+      out[out_n++] = r;
+    }
+  }
+  comp_rgn_slot *d = &g_rgns[di];
+  for (uint32_t i = 0u; i < out_n; ++i) d->rects[i] = out[i];
+  d->count = out_n;
+  comp_rgn_recalc_bounds(d);
+  return d->count == 0u ? NULLREGION : (d->count == 1u ? SIMPLEREGION : COMPLEXREGION);
+}
+
 /* ============================================================================
  * 4. Remaining irreducible Win32u callbacks (explicit non-env traps on wasm64;
  *    never called by any of our 18+ scenarios -> trapHits == 0).
@@ -466,14 +579,25 @@ BOOL NtGdiDeleteObjectApp(HANDLE obj) {
 #define COMP_TRAP_IMP(nm) __attribute__((import_module("kwfex_win32u_trap"), import_name(nm)))
 COMP_TRAP_IMP("GDI_GetObjPtr")             extern void *comp_trap_GDI_GetObjPtr(HGDIOBJ, DWORD);
 COMP_TRAP_IMP("GDI_ReleaseObj")            extern void  comp_trap_GDI_ReleaseObj(HGDIOBJ);
-COMP_TRAP_IMP("NtGdiCombineRgn")           extern INT   comp_trap_NtGdiCombineRgn(HRGN, HRGN, HRGN, INT);
 COMP_TRAP_IMP("NtGdiGetGlyphOutline")      extern ULONG comp_trap_NtGdiGetGlyphOutline(HDC, UINT, UINT, GLYPHMETRICS *, ULONG, void *, const MAT2 *, BOOL);
 COMP_TRAP_IMP("create_polypolygon_region") extern HRGN  comp_trap_create_polypolygon_region(const POINT *, const INT *, INT, INT, const RECT *);
 COMP_TRAP_IMP("free_gdi_path")             extern void  comp_trap_free_gdi_path(struct gdi_path *);
 
-void *GDI_GetObjPtr(HGDIOBJ h, DWORD t) { return comp_trap_GDI_GetObjPtr(h, t); }
-void  GDI_ReleaseObj(HGDIOBJ h) { comp_trap_GDI_ReleaseObj(h); }
-INT   NtGdiCombineRgn(HRGN d, HRGN s1, HRGN s2, INT m) { return comp_trap_NtGdiCombineRgn(d, s1, s2, m); }
+void *GDI_GetObjPtr(HGDIOBJ h, DWORD t) {
+  if (t == NTGDI_OBJ_REGION) {
+    int idx = comp_rgn_idx((HRGN)h);
+    if (idx >= 0) {
+      comp_rgn_recalc_bounds(&g_rgns[idx]);
+      return &g_rgns[idx].wr;
+    }
+    return NULL;
+  }
+  return comp_trap_GDI_GetObjPtr(h, t);
+}
+void GDI_ReleaseObj(HGDIOBJ h) {
+  if (comp_rgn_idx((HRGN)h) >= 0) return;
+  comp_trap_GDI_ReleaseObj(h);
+}
 ULONG NtGdiGetGlyphOutline(HDC hdc, UINT ch, UINT fmt, GLYPHMETRICS *gm, ULONG sz, void *buf, const MAT2 *mat, BOOL ir) {
   return comp_trap_NtGdiGetGlyphOutline(hdc, ch, fmt, gm, sz, buf, mat, ir);
 }
@@ -483,9 +607,22 @@ HRGN  create_polypolygon_region(const POINT *p, const INT *c, INT n, INT m, cons
 void  free_gdi_path(struct gdi_path *p) { comp_trap_free_gdi_path(p); }
 #else
 static uint32_t g_native_trap_hits = 0u;
-void *GDI_GetObjPtr(HGDIOBJ h, DWORD t) { (void)h; (void)t; g_native_trap_hits++; return NULL; }
-void  GDI_ReleaseObj(HGDIOBJ h) { (void)h; g_native_trap_hits++; }
-INT   NtGdiCombineRgn(HRGN d, HRGN s1, HRGN s2, INT m) { (void)d;(void)s1;(void)s2;(void)m; g_native_trap_hits++; return ERROR; }
+void *GDI_GetObjPtr(HGDIOBJ h, DWORD t) {
+  if (t == NTGDI_OBJ_REGION) {
+    int idx = comp_rgn_idx((HRGN)h);
+    if (idx >= 0) {
+      comp_rgn_recalc_bounds(&g_rgns[idx]);
+      return &g_rgns[idx].wr;
+    }
+    return NULL;
+  }
+  g_native_trap_hits++;
+  return NULL;
+}
+void GDI_ReleaseObj(HGDIOBJ h) {
+  if (comp_rgn_idx((HRGN)h) >= 0) return;
+  g_native_trap_hits++;
+}
 ULONG NtGdiGetGlyphOutline(HDC hdc, UINT ch, UINT fmt, GLYPHMETRICS *gm, ULONG sz, void *buf, const MAT2 *mat, BOOL ir) {
   (void)hdc;(void)ch;(void)fmt;(void)gm;(void)sz;(void)buf;(void)mat;(void)ir; g_native_trap_hits++; return GDI_ERROR;
 }
