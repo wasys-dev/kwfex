@@ -24,8 +24,13 @@ lines.push(`## Multi-Subsystem Whole-App Profile — GE-Proton11-20 x86-64 (\`pr
 lines.push("");
 lines.push(`> **Runtime & workload note:** Strictly isolated **GE-Proton11-20** (\`proton-x86_64\`, \`ValveSoftware/wine@1d4d61c6\`) run on **live ABI 10 Linux**. Do **not** conflate with Wine 11.0 (\`wow64\`). All 4 PEs (\`desktop_doc_app.exe\`, \`game2d_loop_app.exe\`, \`game2d_sustained\` 300f, \`asset_pack_app.exe\`) are **self-authored synthetic Win32 PEs**.`);
 lines.push("");
-lines.push(`- **Schema:** \`${report.schema}\` | **wineRuntime:** \`${report.wineRuntime}\` | **Live Linux:** \`${report.liveLinuxIntegration}\` | **AutoBatch mode:** \`${report.autobatch_mode ?? "none"}\``);
+lines.push(`- **Schema:** \`${report.schema}\` | **wineRuntime:** \`${report.wineRuntime}\` | **peProvenance:** \`${report.peProvenance ?? "self_authored_synthetic_pe"}\` | **Live Linux:** \`${report.liveLinuxIntegration}\` | **AutoBatch mode:** \`${report.autobatch_mode ?? "none"}\``);
+lines.push(`- **Safety & DTLB:** \`codeFlagDirectWriteViolations=${report.codeFlagDirectWriteViolations ?? 0}\` | \`codeFlagBlocked=${report.codeFlagBlocked ?? 0}\` | \`inlineDtlbBoundCalls=${report.inlineDtlbBoundCalls ?? 0}\` | \`hostPageSliceCalls=${report.hostPageSliceCalls ?? 0}\``);
 lines.push(`- **Arms:** \`${report.baseline_arm}\` | \`${report.candidate_arm ?? "none"}\` | \`${report.llvm_arm ?? "none"}\` | \`${report.autobatch_arm ?? "none"}\` | \`${report.coarse_arm ?? "none"}\``);
+if (report.ddb_dibsection_probe) {
+  const dp = report.ddb_dibsection_probe;
+  lines.push(`- **Live Linux \`ddb\` vs \`dibsection\` Probe:** \`ok=${dp.ok}\` | \`ddb: skipped=${dp.ddb?.counters?.dibsection_skipped} queued=${dp.ddb?.counters?.queued}\` | \`dibsection: skipped=${dp.dibsection?.counters?.dibsection_skipped} queued=${dp.dibsection?.counters?.queued}\``);
+}
 if (report.kbt1_mem1_cow_probe) {
   const cp = report.kbt1_mem1_cow_probe;
   lines.push(`- **Live Linux \`KBT1-MEM1\` COW/RO Probe:** \`ok=${cp.ok}\` | \`parent_untouched=${cp.parent_untouched}\` | \`minflt_delta=${cp.minflt_delta}\` | \`ro_mode=${cp.ro_mode}\` | \`ro_mutated_bytes=${cp.ro_mutated_bytes}\``);

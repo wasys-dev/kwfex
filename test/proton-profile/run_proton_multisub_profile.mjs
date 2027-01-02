@@ -41,6 +41,7 @@ const assetPe = opt("--asset-pe") ? resolve(opt("--asset-pe")) : null;
 const kbt1CowProbe = opt("--kbt1-cow-probe") ? resolve(opt("--kbt1-cow-probe")) : null;
 const kad1CowProbe = opt("--kad1-cow-probe") ? resolve(opt("--kad1-cow-probe")) : null;
 const ktx1LiveProbe = opt("--ktx1-live-probe") ? resolve(opt("--ktx1-live-probe")) : null;
+const ddbProbe = opt("--ddb-probe") ? resolve(opt("--ddb-probe")) : null;
 const probeFont = opt("--probe-font") ? resolve(opt("--probe-font")) : null;
 const trials = Math.max(1, Number(opt("--trials", "1")) | 0);
 const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u")) : null;
@@ -119,6 +120,7 @@ if (assetPe) cpAsset(assetPe, "asset_pack_app.exe");
 if (kbt1CowProbe) cpAsset(kbt1CowProbe, "kbt1_mem1_cow_probe");
 if (kad1CowProbe) cpAsset(kad1CowProbe, "kad1_mem1_cow_probe");
 if (ktx1LiveProbe) cpAsset(ktx1LiveProbe, "ktx1_live_probe");
+if (ddbProbe) cpAsset(ddbProbe, "ddb_dibsection_probe.exe");
 if (probeFont) cpAsset(probeFont, "probe_font.ttf");
 if (overlayWin32u) cpAsset(overlayWin32u, "win32u_overlay.so");
 if (providerSo) cpAsset(providerSo, "win32u_provider.so");
@@ -167,6 +169,7 @@ const rawTiming = {
   schema: "kwfex.proton11_multisub_profile.arm_raw.v1",
   wineRuntime: WINE_RUNTIME,
   protonFlavour: PROTON_FLAVOUR,
+  peProvenance: "self_authored_synthetic_pe",
   workloadOrigin: "self-authored synthetic Win32 PEs",
   arm,
   liveLinuxIntegration: true,
@@ -441,6 +444,55 @@ try {
       throw new Error(`ktx1_live_probe failed (${arm}): code=${kr.code} ${JSON.stringify(kpayload)}`);
     }
     console.log(`KTX1_LIVE_PROBE_PASS arm=${arm} gray=${kpayload.gray_glyphs} lcd=${kpayload.lcd_glyphs} ktb1_runs=${kpayload.ktb1_runs} minflt_delta=${kpayload.minflt_delta} ro_mode=${kpayload.ro_mode} ro_mutated_bytes=${kpayload.ro_mutated_bytes}`);
+  }
+
+  if (ddbProbe && overlayWin32u && providerSo) {
+    const parseAbCounters = (stderr) => {
+      const m = stderr.match(/Z2_AUTOBATCH_GUEST_COUNTERS ([^\r\n]+)/);
+      if (!m) return null;
+      const obj = {};
+      for (const tok of m[1].trim().split(/\s+/)) {
+        const eq = tok.indexOf("=");
+        if (eq > 0) {
+          const k = tok.slice(0, eq);
+          const v = Number(tok.slice(eq + 1));
+          obj[k] = Number.isFinite(v) ? v : tok.slice(eq + 1);
+        }
+      }
+      return obj;
+    };
+    const ddbResults = {};
+    for (const mode of ["ddb", "dibsection"]) {
+      const dr = await runCmd([
+        ...envHeader,
+        `export KWFEX_WINE_AUTOBATCH=${mode}`,
+        "wine /mnt/app/ddb_dibsection_probe.exe",
+      ].join("\n"), { user: "user", timeout: 120 });
+      writeFileSync(join(outDir, `${arm}-ddb-probe-${mode}-stdout.txt`), dr.out);
+      writeFileSync(join(outDir, `${arm}-ddb-probe-${mode}-stderr.txt`), dr.err);
+      const line = dr.out.split(/\r?\n/).find((l) => l.startsWith("DDB_DIBSECTION_PROBE_RESULT "));
+      if (dr.code !== 0 || !line) {
+        throw new Error(`ddb_dibsection_probe.exe (${mode}) failed (${arm}): code=${dr.code}\n${dr.out}\n${dr.err}`);
+      }
+      const payload = JSON.parse(line.slice("DDB_DIBSECTION_PROBE_RESULT ".length));
+      const counters = parseAbCounters(dr.err);
+      globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_ddb_probe_${mode}`, join(outDir, `${arm}-ddb-probe-${mode}-stats.json`));
+      if (!payload.ok || !counters) {
+        throw new Error(`ddb_dibsection_probe (${mode}) invalid result: payload=${JSON.stringify(payload)} counters=${JSON.stringify(counters)}`);
+      }
+      if (Number(counters.errors ?? 0) !== 0) {
+        throw new Error(`ddb_dibsection_probe (${mode}) non-zero errors: ${JSON.stringify(counters)}`);
+      }
+      if (mode === "ddb" && Number(counters.dibsection_skipped ?? 0) < 1) {
+        throw new Error(`ddb_dibsection_probe (ddb) expected dibsection_skipped >= 1, got ${JSON.stringify(counters)}`);
+      }
+      if (mode === "dibsection" && (Number(counters.dibsection_skipped ?? 0) !== 0 || Number(counters.queued ?? 0) < 2)) {
+        throw new Error(`ddb_dibsection_probe (dibsection) expected dibsection_skipped == 0 && queued >= 2, got ${JSON.stringify(counters)}`);
+      }
+      ddbResults[mode] = { payload, counters };
+      console.log(`PROTON11_DDB_PROBE_PASS arm=${arm} mode=${mode} queued=${counters.queued ?? 0} dibsection_skipped=${counters.dibsection_skipped ?? 0} ddb_px=${payload.ddb_px} dib_px=${payload.dib_px}`);
+    }
+    writeFileSync(join(outDir, `${arm}-ddb-probe.json`), `${JSON.stringify({ ok: true, wineRuntime: WINE_RUNTIME, ...ddbResults }, null, 2)}\n`);
   }
 
   await runCmd([...envHeader, "wineserver -k || true"].join("\n"), { user: "user", timeout: 30 }).catch(() => {});

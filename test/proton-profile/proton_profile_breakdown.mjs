@@ -62,6 +62,9 @@ function buildBuckets(entry, stats, coarseStats = null) {
   let lruHits = 0;
   let lruMisses = 0;
   let codeViolations = 0;
+  let codeFlagBlocked = 0;
+  let inlineDtlbBoundCalls = 0;
+  let hostPageSliceCalls = 0;
 
   if (stats) {
     hostCalls += Number(stats.hostOverhead?.hostDispatchCalls ?? 0);
@@ -74,6 +77,10 @@ function buildBuckets(entry, stats, coarseStats = null) {
     sameRipRestarts += Number(stats.sameRipRestarts ?? 0);
     pixelStagingBytes += Number(stats.copyAccounting?.pixelStagingBytes ?? 0);
     metadataCopyBytes += Number(stats.copyAccounting?.metadataCopyBytes ?? 0);
+    codeViolations += Number(stats.codeFlagDirectWriteViolations ?? 0);
+    codeFlagBlocked += Number(stats.codeFlagBlocked ?? 0);
+    inlineDtlbBoundCalls += Number(stats.inlineDtlbBoundCalls ?? 0);
+    hostPageSliceCalls += Number(stats.hostPageSliceCalls ?? 0);
   }
   if (coarseStats?.coarse) {
     const cs = coarseStats.coarse;
@@ -84,6 +91,9 @@ function buildBuckets(entry, stats, coarseStats = null) {
     lruHits += Number(cs.lruHits ?? 0);
     lruMisses += Number(cs.lruMisses ?? 0);
     codeViolations += Number(cs.codeFlagDirectWriteViolations ?? 0);
+    codeFlagBlocked += Number(cs.codeFlagBlocked ?? 0);
+    inlineDtlbBoundCalls += Number(cs.inlineDtlbBoundCalls ?? 0);
+    hostPageSliceCalls += Number(cs.hostPageSliceCalls ?? 0);
   }
   if (codeViolations !== 0) {
     throw new Error(`FATAL: codeFlagDirectWriteViolations=${codeViolations}`);
@@ -117,6 +127,9 @@ function buildBuckets(entry, stats, coarseStats = null) {
     lru_hits: lruHits,
     lru_misses: lruMisses,
     code_flag_violations: codeViolations,
+    code_flag_blocked: codeFlagBlocked,
+    inline_dtlb_bound_calls: inlineDtlbBoundCalls,
+    host_page_slice_calls: hostPageSliceCalls,
   };
 }
 
@@ -175,8 +188,13 @@ const report = {
   schema: "kwfex.proton11_multisub_profile.report.v1",
   wineRuntime: EXPECTED_RUNTIME,
   liveLinuxIntegration: true,
+  peProvenance: "self_authored_synthetic_pe",
   runtime: "GE-Proton11-20 x86-64 (ABI 10 Linux)",
   workloadOrigin: "self-authored synthetic Win32 PEs",
+  codeFlagDirectWriteViolations: 0,
+  codeFlagBlocked: 0,
+  inlineDtlbBoundCalls: 0,
+  hostPageSliceCalls: 0,
   baseline_arm: baselineArm,
   candidate_arm: candidateArm,
   llvm_arm: llvmArm,
@@ -386,9 +404,20 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
     top_3_remaining_bottlenecks: top3Remaining,
   };
 
+  for (const s of [bBuckets, candSummary?.buckets, llvmSummary?.buckets, abSummary?.buckets, coarseSummary?.buckets]) {
+    if (!s) continue;
+    report.codeFlagDirectWriteViolations += Number(s.code_flag_violations ?? 0);
+    report.codeFlagBlocked += Number(s.code_flag_blocked ?? 0);
+    report.inlineDtlbBoundCalls += Number(s.inline_dtlb_bound_calls ?? 0);
+    report.hostPageSliceCalls += Number(s.host_page_slice_calls ?? 0);
+  }
+  if (report.codeFlagDirectWriteViolations !== 0) {
+    throw new Error(`FATAL: codeFlagDirectWriteViolations=${report.codeFlagDirectWriteViolations}`);
+  }
+
   const fmtTrials = (ts) => (ts && ts.count > 1 ? ` trials=${ts.median_ms}[${ts.min_ms}..${ts.max_ms}]` : "");
   console.log(`\n=== [GE-Proton11-20] ${wKey} ===`);
-  console.log(`baseline(${baselineArm}): steady_ms=${bBuckets.steady_workload_ms}${fmtTrials(bEntry.trial_summary)} sha=${bEntry.guest_result.final_fb_sha256.slice(0, 12)}`);
+  console.log(`baseline(${baselineArm}): steady_ms=${bBuckets.steady_workload_ms}${fmtTrials(bEntry.trial_summary)} sha=${bEntry.guest_result.final_fb_sha256}`);
   if (candSummary) {
     const cb = candSummary.buckets;
     console.log(`vtable_m1(${candidateArm}): steady_ms=${cb.steady_workload_ms}${fmtTrials(candSummary.trial_summary)} calls=${cb.thunk_calls} spd=${wholeAppSpeedup}x parity=${parityOk}`);
@@ -426,6 +455,13 @@ if (ktx1Probe) {
   report.ktx1_live_probe = ktx1Probe;
   if (!ktx1Probe.ok || ktx1Probe.ro_mutated_bytes !== 0 || !ktx1Probe.parent_untouched) {
     parityFailures.push(`ktx1_live_probe failed: ${JSON.stringify(ktx1Probe)}`);
+  }
+}
+const ddbProbe = autobatchArm ? readJsonIfExists(join(outDir, `${autobatchArm}-ddb-probe.json`)) : null;
+if (ddbProbe) {
+  report.ddb_dibsection_probe = ddbProbe;
+  if (!ddbProbe.ok || Number(ddbProbe.ddb?.counters?.dibsection_skipped ?? 0) < 1 || Number(ddbProbe.dibsection?.counters?.dibsection_skipped ?? -1) !== 0) {
+    parityFailures.push(`ddb_dibsection_probe failed: ${JSON.stringify(ddbProbe)}`);
   }
 }
 

@@ -107,6 +107,10 @@ jobs:
             -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
             -o out/proton11-pe/ktx1_live_probe \
             test/real-app-profile/pe/ktx1_live_probe.c
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
+            -o out/proton11-pe/ddb_dibsection_probe.exe \
+            test/proton-profile/pe/ddb_dibsection_probe.c \
+            -lgdi32 -luser32
           sha256sum out/proton11-pe/*.exe out/proton11-pe/*.so out/proton11-pe/kbt1_mem1_cow_probe out/proton11-pe/kad1_mem1_cow_probe out/proton11-pe/ktx1_live_probe > out/proton11-pe/SHA256SUMS
           cat out/proton11-pe/SHA256SUMS
 
@@ -174,31 +178,28 @@ jobs:
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update -qq
           sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y -q --no-install-recommends \
-            flex bison gcc make pkg-config patch zstd tar libfreetype-dev libfontconfig-dev binutils
+            flex bison gcc make pkg-config git zstd tar libfreetype-dev libfontconfig-dev binutils
+          rm -rf /tmp/proton-vt-src /tmp/proton-vt-build
           mkdir -p /tmp/proton-vt-src /tmp/proton-vt-build out/proton11-win32u-overlay
           if [ -d inputs/proton-source-overlay/source-overlay/wine/dlls/win32u ]; then
-            PROTON_WINE_SRC="$PWD/inputs/proton-source-overlay/source-overlay/wine"
+            cp -a inputs/proton-source-overlay/source-overlay/wine /tmp/proton-vt-src/wine
           else
             TARBALL="$(find inputs/proton-source-overlay -name 'wine-ge-proton-source.tar.zst' | head -n 1)"
             test -n "$TARBALL"
             tar -I zstd -xf "$TARBALL" -C /tmp/proton-vt-src
-            PROTON_WINE_SRC="/tmp/proton-vt-src/wine"
           fi
+          PROTON_WINE_SRC="/tmp/proton-vt-src/wine"
           test -d "$PROTON_WINE_SRC/dlls/win32u"
           PATCH_FILE="$PWD/${{ steps.patch-key.outputs.patch_file }}"
-          echo "=== Strict zero-fuzz patch check against GE-Proton11-20 ValveSoftware/wine@1d4d61c6 ==="
-          if ! patch -d "$PROTON_WINE_SRC" --dry-run -Np1 --fuzz=0 < "$PATCH_FILE" > /tmp/proton-patch-check.log 2>&1; then
-            echo "ERROR: zero-fuzz patch check failed on GE-Proton11-20 source tree:"
+          git -C "$PROTON_WINE_SRC" init -q
+          echo "=== Strict zero-fuzz git apply --check against GE-Proton11-20 ValveSoftware/wine@1d4d61c6 ==="
+          if ! git -C "$PROTON_WINE_SRC" apply --check "$PATCH_FILE" > /tmp/proton-patch-check.log 2>&1; then
+            echo "ERROR: zero-fuzz git apply --check failed on GE-Proton11-20 source tree:"
             cat /tmp/proton-patch-check.log
-            echo "=== Anchor diagnostics ==="
-            for f in dlls/win32u/dibdrv/primitives.c dlls/win32u/gdiobj.c dlls/win32u/dibdrv/bitblt.c dlls/win32u/dibdrv/dc.c; do
-              echo "--- $f (total lines: $(wc -l < "$PROTON_WINE_SRC/$f")) ---"
-              grep -nE 'dibdrv_solid_rects|dibdrv_copy_rect|dibdrv_blend_rects|dibdrv_StretchBlt|nulldrv_StretchBlt|funcs_8888|get_dib_driver_funcs|create_dib_bitmap' "$PROTON_WINE_SRC/$f" | head -n 30 || true
-            done
             exit 1
           fi
-          cat /tmp/proton-patch-check.log
-          patch -d "$PROTON_WINE_SRC" -Np1 --fuzz=0 < "$PATCH_FILE"
+          git -C "$PROTON_WINE_SRC" apply "$PATCH_FILE"
+          echo "GIT_APPLY_STRICT_OK"
           cd /tmp/proton-vt-build
           "$PROTON_WINE_SRC/configure" \
             --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
@@ -447,6 +448,7 @@ jobs:
             --overlay-win32u "$PWD/inputs/proton11-win32u/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --kbt1-wasm "$PWD/$KBT1_WASM" \
+            --ddb-probe "$PWD/inputs/pe/ddb_dibsection_probe.exe" \
             --autobatch-mode ddb \
             --trials 3
 
