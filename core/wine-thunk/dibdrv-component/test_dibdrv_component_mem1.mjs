@@ -1801,6 +1801,112 @@ try {
     console.log(`KDF2_DTLB_TABLE_WRAP_OK va=0x3ffc000 full_span=32768 warm_slices=0r/0w guard_stop=16384 oob_probes=0 code_flag=-6 code_flag_bump=1 mutated_bytes=0 mode=v8_mock_tlb_only`);
   }
 
+  // 17j. Stage AV (#9066): tp6-shaped 3-cmd PatBlt(PATCOPY, BS_SOLID) batch under
+  //      inline DTLB v2 proves KWFEX_KDF2_OP_PATBLT itself has 0r/0w warm slices
+  //      and 0 dtlb misses (zero hidden uncached guest accesses).
+  {
+    host.setMode(DST_VA, LEN, {});
+    host.writeBytes(DST_VA, dstBase);
+    host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+    setSlot0(DST_VA, dstOff0, "OK");
+    assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, ASID_TP2) | 0, 0);
+    assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_TP2) | 0, 0);
+    const tp6Cmds = [
+      { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 16, rop: PATCOPY, brush: 0x002d2d2d },
+      { op: OP.PATBLT, l: 4, t: 18, r: 60, b: 32, rop: PATCOPY, brush: 0x00557799 },
+      { op: OP.PATBLT, l: 8, t: 36, r: 56, b: 48, rop: PATCOPY, brush: 0x00aa8844 },
+    ];
+    const tp6Hdr = encodeHdr({ cmdCount: tp6Cmds.length, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA });
+    const tp6Bytes = tp6Cmds.map(encodeCmd);
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(tp6Hdr, hdrPtr);
+    tp6Bytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128));
+    ex.kwfex_comp_reset_state();
+    // Cold batch 0 populates DTLB v2
+    assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, "17j cold tp6 PatBlt batch 0 failed");
+    const tp6Sha = sha256(host.readBytes(DST_VA, LEN));
+    host.resetCounts();
+    ex.kwfex_mem1_dtlb_stats_reset();
+    for (let i = 1; i <= 5; i++) {
+      assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, `17j warm tp6 PatBlt batch ${i} failed`);
+    }
+    const tw = host.getCounts();
+    const tHits = ex.kwfex_mem1_dtlb_hits() >>> 0;
+    const tMiss = ex.kwfex_mem1_dtlb_misses() >>> 0;
+    assert.equal(tw.readSlices, 0, `17j tp6 expected 0 readSlices, got ${tw.readSlices}`);
+    assert.equal(tw.writeSlices, 0, `17j tp6 expected 0 writeSlices, got ${tw.writeSlices}`);
+    assert.equal(tw.preflightReads, 0, `17j tp6 expected 0 preflightReads, got ${tw.preflightReads}`);
+    assert.equal(tw.preflightWrites, 0, `17j tp6 expected 0 preflightWrites, got ${tw.preflightWrites}`);
+    assert.equal(tMiss, 0, `17j tp6 expected 0 dtlbMisses, got ${tMiss}`);
+    assert.equal(sha256(host.readBytes(DST_VA, LEN)), tp6Sha, "17j tp6 PatBlt warm SHA mismatch");
+    assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
+    console.log(`KDF2_TP6_PATBLT3_ZERO_SLICE_OK cmds=3 warm_batches=5 warm_slices=0r/0w warm_pf=0r/0w dtlb_hits=${tHits} dtlb_misses=0 mode=v8_mock_tlb_only`);
+  }
+
+  // 17k. Stage AV (#9066): unaligned sub-page tail & len=0 contract (matches #126 BE1).
+  {
+    const TAIL_U = 0x555502800000n;     // P1 mapped, P2 unmapped
+    const TAIL_M = 0x555502900000n;     // P1+P2 mapped
+    const p1u = new Uint8Array(4096);
+    const p1m = new Uint8Array(4096);
+    for (let i = 0; i < 4096; i++) { p1u[i] = (i * 7 + 5) & 0xff; p1m[i] = (i * 11 + 9) & 0xff; }
+    const p1uSha = sha256(p1u), p1mSha = sha256(p1m);
+    host.mapFragmented(TAIL_U, 4096);
+    host.writeBytes(TAIL_U, p1u);
+    host.mapFragmented(TAIL_M, 8192);
+    host.writeBytes(TAIL_M, p1m);
+    const offTu = host.getPageOff(TAIL_U);
+    const offTm = host.getPageOff(TAIL_M);
+    const ASID_TAIL = 21n;
+    assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, ASID_TAIL) | 0, 0);
+    // (a) va=page+4095, len=1 with P2 unmapped AND P2 CODE_FLAG: 0 probes/faults on P2!
+    host.setMode(TAIL_M + 4096n, 4096, { codeMarked: true });
+    host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+    assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_TAIL) | 0, 0);
+    ex.kwfex_mem1_cache_reset();
+    ex.kwfex_mem1_dtlb_stats_reset();
+    const cf0 = ex.kwfex_mem1_dtlb_code_flag_blocked() >>> 0;
+    assert.equal(ex.kwfex_mem1_page_slice_write_span(TAIL_U + 4095n, 1, outOffPtr) | 0, 1);
+    assert.equal(new DataView(ex.memory.buffer).getBigUint64(outOffPtr, true), offTu + 4095n);
+    assert.equal(ex.kwfex_mem1_page_slice_write_span(TAIL_M + 4095n, 1, outOffPtr) | 0, 1);
+    assert.equal(new DataView(ex.memory.buffer).getBigUint64(outOffPtr, true), offTm + 4095n);
+    assert.equal(ex.kwfex_mem1_dtlb_code_flag_blocked() >>> 0, cf0, "17k len=1 must not probe P2 CODE_FLAG");
+    // (b) Straddling u16 (4095, len=2) & u32 (4093, len=4): P1 stops at boundary, P2 returns -1/-5/-6!
+    assert.equal(ex.kwfex_mem1_page_slice_write_span(TAIL_U + 4095n, 2, outOffPtr) | 0, 1);
+    assert.equal(ex.kwfex_mem1_page_slice_write_span(TAIL_U + 4096n, 1, outOffPtr) | 0, -1);
+    assert.equal(ex.kwfex_mem1_page_slice_write_span(TAIL_U + 4093n, 4, outOffPtr) | 0, 3);
+    assert.equal(ex.kwfex_mem1_page_slice_write_span(TAIL_U + 4096n, 1, outOffPtr) | 0, -1);
+    // CODE_FLAG on P2 -> -6 + epoch bump
+    const epT0 = ex.kwfex_mem1_dtlb_get_epoch() >>> 0;
+    assert.equal(ex.kwfex_mem1_page_slice_write_span(TAIL_M + 4095n, 2, outOffPtr) | 0, 1);
+    assert.equal(ex.kwfex_mem1_page_slice_write_span(TAIL_M + 4096n, 1, outOffPtr) | 0, -6);
+    assert.notEqual(ex.kwfex_mem1_dtlb_get_epoch() >>> 0, epT0, "17k P2 CODE_FLAG must bump epoch");
+    // COW_RO on P2 -> -5
+    host.setMode(TAIL_M + 4096n, 4096, { cowRo: true });
+    host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE, { writeTag: (p) => (p === TAIL_M + 4096n ? "INVALID" : undefined) });
+    ex.kwfex_mem1_cache_reset();
+    assert.equal(ex.kwfex_mem1_page_slice_write_span(TAIL_M + 4093n, 4, outOffPtr) | 0, 3);
+    assert.equal(ex.kwfex_mem1_page_slice_write_span(TAIL_M + 4096n, 1, outOffPtr) | 0, -5);
+    // (c) len=0 at unmapped / CODE_FLAG VA -> 0 with 0 probes/faults!
+    host.setMode(TAIL_M + 4096n, 4096, { codeMarked: true });
+    host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+    ex.kwfex_mem1_cache_reset();
+    ex.kwfex_mem1_dtlb_stats_reset();
+    host.resetCounts();
+    assert.equal(ex.kwfex_mem1_page_slice_write_span(TAIL_U + 4096n, 0, outOffPtr) | 0, 0);
+    assert.equal(ex.kwfex_mem1_page_slice_write_span(TAIL_M + 4096n, 0, outOffPtr) | 0, 0);
+    assert.equal(ex.kwfex_mem1_dtlb_hits() >>> 0, 0);
+    assert.equal(ex.kwfex_mem1_dtlb_misses() >>> 0, 0);
+    assert.equal(ex.kwfex_mem1_dtlb_code_flag_blocked() >>> 0, 0);
+    const zc = host.getCounts();
+    assert.equal(zc.readSlices + zc.writeSlices, 0, "17k len=0 must not call host");
+    host.setMode(TAIL_M + 4096n, 4096, {});
+    assert.equal(sha256(host.readBytes(TAIL_U, 4096)), p1uSha, "17k p1u mutated");
+    assert.equal(sha256(host.readBytes(TAIL_M, 4096)), p1mSha, "17k p1m mutated");
+    assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
+    console.log(`KDF2_SUBPAGE_TAIL_FAULT_OK tail1_ok=2 straddle_faults=-1,-5,-6 len0_noop=2 probes=0 code_flag_bump=1 mutated_p1_bytes=0 mode=v8_mock_tlb_only`);
+  }
+
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",
     mode: "v8_mock_tlb_only",
