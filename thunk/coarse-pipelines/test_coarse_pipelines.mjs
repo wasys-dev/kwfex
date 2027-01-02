@@ -1032,10 +1032,10 @@ ok(sha256(kbtHost.readBytes(KB_DIB, KB_DIB_BYTES)) === pm64SimdSha, "KBT1 BGRA64
 const pm64SimdMs = median(pm64SimdSamples);
 const pm64ScalarMs = median(pm64ScalarSamples);
 const pm64SimdX = pm64ScalarMs / Math.max(0.001, pm64SimdMs);
-/* Verify KBT1_PREMUL_FLAG_CONST_ONLY (AlphaFormat=0) & TRUNC255 exact parity + dirty-row wb */
+/* Verify KBT1_PREMUL_FLAG_CONST_ONLY (exact Wine 11.0 AlphaFormat=0 single-round) & TRUNC255 */
 for (const [label, flags, constOnly, trunc255] of [
-  ["const_only_round", 0x100 | 180, true, false],
-  ["const_only_trunc", 0x300 | 180, true, true],
+  ["const_only_round", 0x100 | 180, true,  false],
+  ["const_only_trunc", 0x300 | 180, true,  true],
   ["premul_trunc",     0x200 | 180, false, true],
 ]) {
   const cmd = Buffer.alloc(64);
@@ -1058,18 +1058,25 @@ for (const [label, flags, constOnly, trunc255] of [
   const bias = trunc255 ? 0 : 127;
   const ref = new Uint8Array(kbtOracleFrame);
   const ca = flags & 0xff;
+  const ica = 255 - ca;
   for (let y = 0; y < 128; y++) {
     for (let x = 0; x < 128; x++) {
       const si = (y * 128 + x) * 4, di = (y * KB_W + x) * 4;
-      const sa = constOnly ? 255 : pmAtlas[si + 3];
-      if (!constOnly && sa === 0) continue;
-      const saEff = Math.floor((sa * ca + bias) / 255);
-      const invA = 255 - saEff;
-      for (let c = 0; c < 3; c++) {
-        const sc = Math.floor((pmAtlas[si + c] * ca + bias) / 255);
-        ref[di + c] = Math.min(255, sc + Math.floor((kbtOracleFrame[di + c] * invA + bias) / 255));
+      if (constOnly) {
+        for (let c = 0; c < 4; c++) {
+          ref[di + c] = Math.floor((pmAtlas[si + c] * ca + kbtOracleFrame[di + c] * ica + bias) / 255);
+        }
+      } else {
+        const sa = pmAtlas[si + 3];
+        if (sa === 0) continue;
+        const saEff = Math.floor((sa * ca + bias) / 255);
+        const invA = 255 - saEff;
+        for (let c = 0; c < 3; c++) {
+          const sc = Math.floor((pmAtlas[si + c] * ca + bias) / 255);
+          ref[di + c] = Math.min(255, sc + Math.floor((kbtOracleFrame[di + c] * invA + bias) / 255));
+        }
+        ref[di + 3] = Math.min(255, saEff + Math.floor((kbtOracleFrame[di + 3] * invA + bias) / 255));
       }
-      ref[di + 3] = Math.min(255, saEff + Math.floor((kbtOracleFrame[di + 3] * invA + bias) / 255));
     }
   }
   const refSha = sha256(ref);
@@ -1179,7 +1186,7 @@ if (kbtMem1WasmPath) {
       `KBT1_MEM1 SCROLL_SELF ${dir} SHA-256 exact`);
   }
 
-  /* BLIT_PREMUL_ALPHA (ca=255, 180, const_only_round, const_only_trunc, premul_trunc) */
+  /* BLIT_PREMUL_ALPHA (ca=255, 180, const_only_round/trunc single-round Wine AF0, premul_trunc) */
   m1Host.writeBytes(KB_ATLAS, pmAtlas);
   for (const [label, flags, constOnly, trunc255] of [
     ["premul_255",       255,          false, false],
@@ -1200,19 +1207,26 @@ if (kbtMem1WasmPath) {
     ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, `KBT1_MEM1 ${label} ok`);
     const bias = trunc255 ? 0 : 127;
     const ca = flags & 0xff;
+    const ica = 255 - ca;
     const ref = new Uint8Array(kbtOracleFrame);
     for (let y = 0; y < 128; y++) {
       for (let x = 0; x < 128; x++) {
         const si = (y * 128 + x) * 4, di = (y * KB_W + x) * 4;
-        const sa = constOnly ? 255 : pmAtlas[si + 3];
-        if (!constOnly && sa === 0) continue;
-        const saEff = ca === 255 ? sa : Math.floor((sa * ca + bias) / 255);
-        const invA = 255 - saEff;
-        for (let c = 0; c < 3; c++) {
-          const sc = ca === 255 ? pmAtlas[si + c] : Math.floor((pmAtlas[si + c] * ca + bias) / 255);
-          ref[di + c] = Math.min(255, sc + Math.floor((kbtOracleFrame[di + c] * invA + bias) / 255));
+        if (constOnly) {
+          for (let c = 0; c < 4; c++) {
+            ref[di + c] = Math.floor((pmAtlas[si + c] * ca + kbtOracleFrame[di + c] * ica + bias) / 255);
+          }
+        } else {
+          const sa = pmAtlas[si + 3];
+          if (sa === 0) continue;
+          const saEff = ca === 255 ? sa : Math.floor((sa * ca + bias) / 255);
+          const invA = 255 - saEff;
+          for (let c = 0; c < 3; c++) {
+            const sc = ca === 255 ? pmAtlas[si + c] : Math.floor((pmAtlas[si + c] * ca + bias) / 255);
+            ref[di + c] = Math.min(255, sc + Math.floor((kbtOracleFrame[di + c] * invA + bias) / 255));
+          }
+          ref[di + 3] = Math.min(255, saEff + Math.floor((kbtOracleFrame[di + 3] * invA + bias) / 255));
         }
-        ref[di + 3] = Math.min(255, saEff + Math.floor((kbtOracleFrame[di + 3] * invA + bias) / 255));
       }
     }
     ok(sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES)) === sha256(ref),

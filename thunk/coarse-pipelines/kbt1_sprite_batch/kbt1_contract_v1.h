@@ -31,7 +31,7 @@ enum {
 };
 
 /* Optional bit flags for kbt1_cmd_v1.flags when op == KBT1_CMD_BLIT_PREMUL_ALPHA: */
-#define KBT1_PREMUL_FLAG_CONST_ONLY 0x100u /* AlphaFormat=0: ignore src.a, apply const_alpha uniformly */
+#define KBT1_PREMUL_FLAG_CONST_ONLY 0x100u /* Exact Wine 11.0 AlphaFormat=0: single-round (s*ca + d*(255-ca))/255 across BGRA */
 #define KBT1_PREMUL_FLAG_TRUNC255   0x200u /* Truncating x/255 rounding (vs default (x+127)/255) */
 
 /* Optional bit flags for kbt1_batch_req_v1.flags (@44): */
