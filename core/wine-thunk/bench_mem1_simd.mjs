@@ -329,10 +329,13 @@ function createMem1Host(maxPages = 4096) {
 const benchStats = (fn, warm = 5, reps = 7, targetTrialMs = 8.0) => {
   for (let i = 0; i < warm; i++) fn();
   let iters = 16;
-  while (iters < 1048576) {
+  const cal = () => {
     const t0 = performance.now();
     for (let i = 0; i < iters; i++) fn();
-    const dt = performance.now() - t0;
+    return performance.now() - t0;
+  };
+  while (iters < 1048576) {
+    const dt = Math.min(cal(), cal());
     if (dt >= targetTrialMs) break;
     iters = dt < 0.05 ? iters * 16 : Math.min(1048576, Math.ceil(iters * (targetTrialMs / Math.max(dt, 0.01)) * 1.4));
   }

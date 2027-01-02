@@ -99,9 +99,11 @@ node "${SCRIPT_DIR}/fastmem-runtime/guestva_inline_emitter.mjs" "$OUT/e2e-simd-m
   --max-span-pages=16 --emit-page-slice --emit-write-probe-import --counters \
   --backing-min-pages 46 --backing-max-pages 32768 \
   --out-d "$OUT/e2e-up64-simd.wasm" --report "$OUT/emit-report-up64-simd.json"
+# G.26 replaced 16 redundant byte_split div255 fallbacks in blend_rects_8888 with exact 4-op i16x8
+# shifts (i32x4: 154->82, bytes: 40853->40567, fewer redundant i16x8 icmp/add/and -> i16x8=146).
 node "${SCRIPT_DIR}/guestva-llvm/audit_simd_loop_codegen.mjs" --bench \
   --assert-inner-vec-calls-zero \
-  --min-i16x8 "wine-kpf1-core-up64.wasm=150" \
+  --min-i16x8 "wine-kpf1-core-up64.wasm=140" \
   --map "e2e-up64.wasm=$OUT/emit-report-up64.json" \
   --map "e2e-up64-simd.wasm=$OUT/emit-report-up64-simd.json" \
   --map "wine-kpf1-core-up64.wasm=$OUT/wine_kpf1/emit-report-wine-kpf1-up64.json" \
