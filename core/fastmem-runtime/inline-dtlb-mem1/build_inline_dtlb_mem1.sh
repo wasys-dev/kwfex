@@ -45,7 +45,7 @@ node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
   --out "$OUT/js_base/wine-kpf1-mem1-js-baseline.wasm" \
   --require-mem0-copy 1
 
-# 4. (b) Build NEW In-Wasm Direct C2 DTLB module (EXACT 5 imports preserved!)
+# 4. (b) Build NEW In-Wasm Direct C2 DTLB module (IL=1, EXACT 5 imports preserved!)
 clang-22 --target=wasm64-unknown-unknown -std=c11 -O3 -msimd128 -ffreestanding -fno-builtin \
   -Wall -Wextra -Werror -I"${SCRIPT_DIR}" \
   -c "${SCRIPT_DIR}/wine_mem1_inline_dtlb_helpers.c" \
@@ -75,20 +75,81 @@ node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
   --out "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb.wasm" \
   --require-mem0-copy 1
 
-# 5. Audit SIMD hot-loop codegen (enforce inner_vec_calls=0, i16x8>=150!)
+# 4b. Build IL=2 (-force-vector-interleave=2, 8 px/iter = 2x VF8) variants for #124 live Linux!
+opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
+  -mattr=+simd128 -force-vector-interleave=2 \
+  -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine<no-verify-fixpoint>,gvn,sccp,adce,dse,loop-mssa(licm))' \
+  -S "$OUT/wine_kpf1/wine-primitives.ll" -o "$OUT/wine_kpf1/wine-simd-il2-backing.ll" \
+  2>"$OUT/wine_kpf1/wine-simd-il2.log"
+opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
+  -passes=kwfex-guestva-lower -S "$OUT/wine_kpf1/wine-simd-il2-backing.ll" \
+  -o "$OUT/wine_kpf1/wine-simd-il2-markers.ll" 2>"$OUT/wine_kpf1/wine-simd-il2-lower.log"
+clang-22 --target=wasm64-unknown-unknown -O3 -msimd128 -fno-vectorize -fno-slp-vectorize \
+  -c "$OUT/wine_kpf1/wine-simd-il2-markers.ll" -o "$OUT/wine-primitives-simd-il2.o"
+
+wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+  --export=kwfex_mem1_dispatch_v1 \
+  --export=kwfex_mem1_cache_reset \
+  --export=kwfex_mem1_page_slice_read_span \
+  --export=kwfex_mem1_page_slice_write_span \
+  --export=kwfex_mem1_page_slice_rw_span \
+  --export=kwfex_mem1_fill_u32 \
+  --export=kwfex_wine_dib_prim_dispatch_v1 \
+  --export=kwfex_c1_m1_dispatch_guard_v1 \
+  "$OUT/wine-primitives-simd-il2.o" \
+  "$OUT/wine_kpf1/wine-preflight.o" \
+  "$OUT/js_base/wine_mem1_runtime_helpers.o" \
+  -o "$OUT/js_base/wine-kpf1-mem1-js-il2-pre.wasm"
+
+node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
+  --in "$OUT/js_base/wine-kpf1-mem1-js-il2-pre.wasm" \
+  --out "$OUT/js_base/wine-kpf1-mem1-js-baseline-il2.wasm" \
+  --require-mem0-copy 1
+
+wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+  --export=kwfex_mem1_dispatch_v1 \
+  --export=kwfex_mem1_bind_dtlb \
+  --export=kwfex_mem1_dtlb_reset_stats \
+  --export=kwfex_mem1_dtlb_get_stats \
+  --export=kwfex_mem1_cache_reset \
+  --export=kwfex_mem1_page_slice_read_span \
+  --export=kwfex_mem1_page_slice_write_span \
+  --export=kwfex_mem1_page_slice_rw_span \
+  --export=kwfex_mem1_preflight_read_span \
+  --export=kwfex_mem1_preflight_write_span \
+  --export=kwfex_mem1_fill_u32 \
+  --export=kwfex_wine_dib_prim_dispatch_v1 \
+  --export=kwfex_c1_m1_dispatch_guard_v1 \
+  "$OUT/wine-primitives-simd-il2.o" \
+  "$OUT/wine_kpf1/wine-preflight.o" \
+  "$OUT/inline_dtlb/wine_mem1_inline_dtlb_helpers.o" \
+  -o "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb-il2-pre.wasm"
+
+node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
+  --in "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb-il2-pre.wasm" \
+  --out "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb-il2.wasm" \
+  --require-mem0-copy 1
+
+# 5. Audit SIMD hot-loop codegen (enforce inner_vec_calls=0, IL=1 i16x8>=150, IL=2 i16x8>=300!)
 node "${REPO_ROOT}/core/guestva-llvm/audit_simd_loop_codegen.mjs" \
   --assert-inner-vec-calls-zero \
   --min-i16x8 "wine-kpf1-mem1-js-baseline.wasm=150" \
   --min-i16x8 "wine-kpf1-mem1-inline-dtlb.wasm=150" \
+  --min-i16x8 "wine-kpf1-mem1-js-baseline-il2.wasm=300" \
+  --min-i16x8 "wine-kpf1-mem1-inline-dtlb-il2.wasm=300" \
   "$OUT/js_base/wine-kpf1-mem1-js-baseline.wasm" \
   "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb.wasm" \
+  "$OUT/js_base/wine-kpf1-mem1-js-baseline-il2.wasm" \
+  "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb-il2.wasm" \
   --out "$OUT/simd-audit-inline-dtlb.json"
 
-# 6. Adversarial V8 parity, safety & timing benchmark (`v8_mock_tlb_only`)
+# 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)
 node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
   "$OUT/js_base/wine-kpf1-mem1-js-baseline.wasm" \
   "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb.wasm" \
   "$OUT/wine_kpf1/wine-kpf1-core-provenance.json" \
-  "$OUT/inline-dtlb-mem1-report.json"
+  "$OUT/inline-dtlb-mem1-report.json" \
+  "$OUT/js_base/wine-kpf1-mem1-js-baseline-il2.wasm" \
+  "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb-il2.wasm"
 
 (cd "$OUT" && find . -maxdepth 2 -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
