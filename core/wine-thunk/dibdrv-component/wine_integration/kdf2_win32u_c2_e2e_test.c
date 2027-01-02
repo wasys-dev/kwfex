@@ -697,5 +697,66 @@ int main(void) {
   assert(st.barrier_skipped_box == 3u && st.barrier_flushes == 3u && st.fallbacks == 0u && st.faults == 0u);
   printf("KDF2_%s_NONZERO_DCRECT_PARITY_OK hooks_bypass=7 vport_bypass=6 patblt_devcoord=1 bar_skip=3 bar_fl=3\n",
          KDF2_E2E_FLAVOR);
+
+  /* 15. Stage AS (#9029): exhaustive Win32 DC state fail-closed guards with
+   *     barrier_dst flush before bypassing to stock Wine. */
+  kwfex_kdf2_w32_reset_stats();
+  pdev.clip = 0;
+  pdev.dib.rect.left = 0; pdev.dib.rect.top = 0;
+  pdev.dib.rect.right = pdev.dib.width; pdev.dib.rect.bottom = pdev.dib.height;
+  pdev.brush.style = BS_SOLID;
+  pdev.pen_style = PS_SOLID; pdev.pen_width = 1; pdev.pen_uses_region = 0;
+  pdev.pen_endcap = PS_ENDCAP_ROUND; pdev.pen_join = PS_JOIN_ROUND;
+  pdev.pen_brush.style = BS_SOLID;
+  /* 15a. rop_mode != R2_COPYPEN */
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 2, 2, 12, 12) == 0);
+  attr.rop_mode = R2_NOT;
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 2, 2, 12, 12) == 1);
+  assert(kwfex_kdf2_w32_pending_count() == 0u);
+  attr.rop_mode = R2_COPYPEN;
+  /* 15b. Dashed / geometric / wide / non-round endcap / non-round join pens */
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 2, 2, 12, 12) == 0);
+  pdev.pen_style = PS_DASH;
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 20, 20) == 1);
+  assert(kwfex_kdf2_w32_pending_count() == 0u);
+  pdev.pen_style = PS_SOLID;
+  pdev.pen_uses_region = 1;
+  assert(kwfex_kdf2_w32_hook_ellipse(&pdev.dev, 2, 2, 14, 14) == 1);
+  pdev.pen_uses_region = 0;
+  pdev.pen_width = 3;
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 2, 2, 14, 14, 4, 4) == 1);
+  pdev.pen_width = 1;
+  pdev.pen_endcap = PS_ENDCAP_FLAT;
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 20, 20) == 1);
+  pdev.pen_endcap = PS_ENDCAP_ROUND;
+  pdev.pen_join = PS_JOIN_MITER;
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 2, 2, 12, 12) == 1);
+  pdev.pen_join = PS_JOIN_ROUND;
+  /* 15c. Non-identity xformWorld2Vport (scale/shear/translate) */
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 2, 2, 12, 12) == 0);
+  dc.xformWorld2Vport.eM11 = 2.0f; dc.xformWorld2Vport.eM22 = 1.0f;
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 2, 2, 12, 12) == 1);
+  assert(kwfex_kdf2_w32_pending_count() == 0u);
+  /* Identity xformWorld2Vport stays fast! */
+  dc.xformWorld2Vport.eM11 = 1.0f; dc.xformWorld2Vport.eM22 = 1.0f;
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 2, 2, 12, 12) == 0);
+  assert(kwfex_kdf2_w32_hook_gdi_flush() == 0);
+  /* 15d. Invalid poly_fill_mode fails closed; ALTERNATE & WINDING accepted. */
+  attr.poly_fill_mode = 99;
+  assert(kwfex_kdf2_w32_hook_polypolygon(&pdev.dev, tri_pts, tri_cnt, 1u) == 1);
+  attr.poly_fill_mode = ALTERNATE;
+  assert(kwfex_kdf2_w32_hook_polypolygon(&pdev.dev, tri_pts, tri_cnt, 1u) == 0);
+  attr.poly_fill_mode = WINDING;
+  assert(kwfex_kdf2_w32_hook_polypolygon(&pdev.dev, tri_pts, tri_cnt, 1u) == 0);
+  /* 15e. Non-solid brush (BS_HATCHED) fails closed & flushes pending batch. */
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 2, 2, 12, 12) == 0);
+  pdev.brush.style = BS_HATCHED;
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 2, 2, 12, 12) == 1);
+  assert(kwfex_kdf2_w32_pending_count() == 0u);
+  pdev.brush.style = BS_SOLID;
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.barrier_flushes == 4u && st.fallbacks == 0u && st.faults == 0u);
+  printf("KDF2_%s_GDI_STATE_FAILCLOSED_OK rop=1 pen_guards=5 xform_id=1 poly_mode=2 brush=1 bar_fl=4\n",
+         KDF2_E2E_FLAVOR);
   return 0;
 }

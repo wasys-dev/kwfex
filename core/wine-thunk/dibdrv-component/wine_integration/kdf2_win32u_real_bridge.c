@@ -28,16 +28,25 @@ static int extract_view_common(
   if (!pdev || !dc || !dc->attr) return 0;
   if (require_pen &&
       (pdev->pen_uses_region || pdev->pen_style != PS_SOLID ||
-       pdev->pen_width > 1 || pdev->pen_brush.style != BS_SOLID)) {
+       pdev->pen_width < 0 || pdev->pen_width > 1 ||
+       pdev->pen_endcap != PS_ENDCAP_ROUND || pdev->pen_join != PS_JOIN_ROUND ||
+       pdev->pen_brush.style != BS_SOLID)) {
     return 0;
   }
   if (dc->attr->map_mode != 0 && dc->attr->map_mode != MM_TEXT) return 0;
   if (dc->attr->graphics_mode == GM_ADVANCED) return 0;
-  if (require_pen &&
-      (dc->attr->wnd_org.x != 0 || dc->attr->wnd_org.y != 0 ||
-       dc->attr->vport_org.x != 0 || dc->attr->vport_org.y != 0 ||
-       (dc->attr->layout & LAYOUT_RTL) != 0)) {
-    return 0;
+  if (require_pen) {
+    if (dc->attr->wnd_org.x != 0 || dc->attr->wnd_org.y != 0 ||
+        dc->attr->vport_org.x != 0 || dc->attr->vport_org.y != 0 ||
+        (dc->attr->layout & LAYOUT_RTL) != 0) {
+      return 0;
+    }
+    const XFORM *xf = &dc->xformWorld2Vport;
+    int xf_zero = (xf->eM11 == 0.0f && xf->eM12 == 0.0f && xf->eM21 == 0.0f &&
+                   xf->eM22 == 0.0f && xf->eDx == 0.0f && xf->eDy == 0.0f);
+    int xf_id = (xf->eM11 == 1.0f && xf->eM12 == 0.0f && xf->eM21 == 0.0f &&
+                 xf->eM22 == 1.0f && xf->eDx == 0.0f && xf->eDy == 0.0f);
+    if (!xf_zero && !xf_id) return 0;
   }
   if (dc->attr->rop_mode != 0 && dc->attr->rop_mode != R2_COPYPEN) return 0;
   if (pdev->brush.style != BS_SOLID && pdev->brush.style != BS_NULL) return 0;
@@ -217,12 +226,18 @@ int kwfex_kdf2_w32_hook_polypolygon(
     return 1;
   }
   DC *dc = get_physdev_dc(dev);
+  uint32_t pfm = (uint32_t)dc->attr->poly_fill_mode;
+  if (pfm != 0u && pfm != ALTERNATE && pfm != WINDING) {
+    (void)kwfex_kdf2_w32_hook_barrier_dst(dev);
+    kwfex_kdf2_w32_note_bypass();
+    return 1;
+  }
   int32_t frc = kwfex_kdf2_w32_flush();
   if (frc < 0) return (int)frc;
   return (int)kwfex_kdf2_w32_try_polygon_ex(
       v.dst_va, v.dst_w, v.dst_h, v.dst_stride,
       (uint64_t)(uintptr_t)pt, (uint32_t)counts[0],
-      (uint32_t)dc->attr->poly_fill_mode, v.pen_colorref, v.brush_colorref, v.brush_style);
+      pfm, v.pen_colorref, v.brush_colorref, v.brush_style);
 }
 
 int kwfex_kdf2_w32_hook_gradientfill(
