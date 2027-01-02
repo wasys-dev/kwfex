@@ -41,8 +41,8 @@ if (autobatchDdb && !kbt1Wasm) {
   throw new Error("--autobatch-ddb requires --kbt1-wasm");
 }
 if (kbt1Wasm) {
-  const { createCoarseAbi10Host } = await import(pathToFileURL(resolve("test/real-app-profile/coarse_abi10_host.mjs")).href);
-  globalThis.__kwfexFastmemHost = createCoarseAbi10Host({
+  const { createTpCoarseHost } = await import(pathToFileURL(resolve("test/third-party-pe/tp_coarse_host.mjs")).href);
+  globalThis.__kwfexFastmemHost = createTpCoarseHost({
     kbt1Path: kbt1Wasm,
     fallbackHost: globalThis.__kwfexFastmemHost ?? null,
   });
@@ -206,21 +206,37 @@ try {
       if (t > 0 && payload.final_fb_sha256 !== trialRecords[0].payload.final_fb_sha256) {
         throw new Error(`${job.exe} non-deterministic final_fb_sha256 across trials (${arm}): t0=${trialRecords[0].payload.final_fb_sha256} t${t}=${payload.final_fb_sha256}`);
       }
-      const abMatch = wr.err.match(/Z2_AUTOBATCH_GUEST_COUNTERS ([^\r\n]+)/);
-      let autobatchCounters = null;
-      if (abMatch) {
-        autobatchCounters = {};
-        for (const tok of abMatch[1].trim().split(/\s+/)) {
+      const parseKv = (re) => {
+        const m = wr.err.match(re);
+        if (!m) return null;
+        const obj = {};
+        for (const tok of m[1].trim().split(/\s+/)) {
           const eq = tok.indexOf("=");
           if (eq > 0) {
             const k = tok.slice(0, eq);
             const v = Number(tok.slice(eq + 1));
-            autobatchCounters[k] = Number.isFinite(v) ? v : tok.slice(eq + 1);
+            obj[k] = Number.isFinite(v) ? v : tok.slice(eq + 1);
           }
         }
-      }
-      trialRecords.push({ t, wall_ms: wr.ms, payload, autobatchCounters, statsPath: tStatsPath, coarsePath: tCoarsePath });
-      console.log(`TP_PE_RUN_PASS arm=${arm} workload=${job.key} trial=${t + 1}/${trials} wall_ms=${wr.ms} qpc_ms=${payload.total_workload_ms} fps=${payload.fps} sha=${payload.final_fb_sha256.slice(0, 12)}`);
+        return obj;
+      };
+      const autobatchCounters = parseKv(/Z2_AUTOBATCH_GUEST_COUNTERS ([^\r\n]+)/);
+      const vtableCounters = parseKv(/Z2_VTABLE_M1_GUEST_COUNTERS ([^\r\n]+)/);
+      const statsObj = existsSync(tStatsPath) ? JSON.parse(readFileSync(tStatsPath, "utf8")) : null;
+      const coarseObj = existsSync(tCoarsePath) ? JSON.parse(readFileSync(tCoarsePath, "utf8")) : null;
+      const vtStr = vtableCounters
+        ? `vt(acc=${vtableCounters.accepted},fb=${vtableCounters.pre_accept_fb},x86=${vtableCounters.stock_x86},ab=${vtableCounters.autobatch})`
+        : "vt=none";
+      const abStr = autobatchCounters
+        ? `ab(q=${autobatchCounters.queued},b=${autobatchCounters.batches},dibSkip=${autobatchCounters.dibsection_skipped},inel=${autobatchCounters.ineligible},err=${autobatchCounters.errors})`
+        : "ab=none";
+      const hostStr = coarseObj?.coarse
+        ? `kbt1(calls=${coarseObj.coarse.calls},wasmMs=${coarseObj.coarse.wasmMs},bound=${coarseObj.coarse.inlineDtlbBoundCalls},slices=${coarseObj.coarse.hostPageSliceCalls})`
+        : statsObj?.stats
+          ? `m1(calls=${statsObj.stats.calls ?? 0},wasmMs=${statsObj.stats.wasmMs ?? 0},fast=${statsObj.stats.dtlbFastSliceHits ?? 0})`
+          : "host=none";
+      trialRecords.push({ t, wall_ms: wr.ms, payload, autobatchCounters, vtableCounters, statsPath: tStatsPath, coarsePath: tCoarsePath, stderrTail: wr.err.slice(-500) });
+      console.log(`TP_PE_RUN_PASS arm=${arm} workload=${job.key} trial=${t + 1}/${trials} wall_ms=${wr.ms} qpc_ms=${payload.total_workload_ms} fps=${payload.fps} sha=${payload.final_fb_sha256.slice(0, 12)} ${vtStr} ${abStr} ${hostStr}`);
     }
 
     const sorted = [...trialRecords].sort((a, b) => Number(a.payload.total_workload_ms) - Number(b.payload.total_workload_ms));
@@ -236,7 +252,9 @@ try {
       process_wall_ms: med.wall_ms,
       guest_result: med.payload,
       has_thunk_stats: Boolean(globalThis.__kwfexFastmemHost),
-      ...(med.autobatchCounters ? { autobatch_counters: med.autobatchCounters } : {}),
+      autobatch_counters: med.autobatchCounters,
+      vtable_counters: med.vtableCounters,
+      guest_stderr_tail: med.stderrTail,
       trial_summary: {
         count: trialRecords.length,
         median_ms: msList[Math.floor(msList.length / 2)],

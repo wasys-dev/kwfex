@@ -65,8 +65,8 @@ const sumStatsField = (obj, k) => {
 const mdLines = [
   "## Genuine Third-Party Open-Source Windows PEs (`third_party_upstream_pe` · Live ABI 10 Linux Wine 11.0)",
   "",
-  "| Workload | Upstream | Arm | Median QPC (ms) | FPS | Speedup vs `stock_x86` | `fb_sha256` | `copyB` | `errors` | `codeFlagViol` | DDB `queued` |",
-  "| --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |",
+  "| Workload | Upstream | Arm | Median QPC (ms) | FPS | Speedup | `fb_sha256` | `vt(acc/fb/x86)` | `wasm_ms` | `dtlb_fast`/`bound`/`slices` | `guest_ab(q/b/dibSkip/inel)` | `copyB` | `err` | `cfViol` |",
+  "| --- | --- | --- | ---: | ---: | ---: | --- | --- | ---: | --- | --- | ---: | ---: | ---: |",
 ];
 
 for (const wk of workloadKeys) {
@@ -93,10 +93,21 @@ for (const wk of workloadKeys) {
     const stats = loadJson(join(dir, `${a}-${wk}-stats.json`));
     const coarse = loadJson(join(dir, `${a}-${wk}-stats.coarse.json`));
     const copyB = sumStatsField(stats, "copyB") + sumStatsField(coarse, "copyB");
-    const abErr = Number(aw.autobatch_counters?.errors ?? 0);
-    const cfViol = Number(stats?.codeFlagDirectWriteViolations ?? coarse?.codeFlagDirectWriteViolations ?? 0);
-    const queued = Number(aw.autobatch_counters?.queued ?? 0);
+    const ab = aw.autobatch_counters ?? null;
+    const vt = aw.vtable_counters ?? null;
+    const cobj = coarse?.coarse ?? null;
+    const sobj = stats?.stats ?? stats ?? null;
+    const abErr = Number(ab?.errors ?? 0);
+    const cfViol = Number(sobj?.codeFlagDirectWriteViolations ?? cobj?.codeFlagDirectWriteViolations ?? 0);
+    const wasmMs = Number(cobj?.wasmMs ?? sobj?.wasmMs ?? 0);
+    const dtlbFast = Number(cobj?.dtlbFastSliceHits ?? sobj?.dtlbFastSliceHits ?? 0);
+    const inlineBound = cobj ? Number(cobj.inlineDtlbBoundCalls ?? 0) : "n/a";
+    const hostSlices = cobj ? Number(cobj.hostPageSliceCalls ?? 0) : "n/a";
     const ddbOk = sha === baseSha;
+
+    const vtCell = vt ? `${vt.accepted ?? 0}/${vt.pre_accept_fb ?? 0}/${vt.stock_x86 ?? 0}` : "n/a";
+    const abCell = ab ? `${ab.queued ?? 0}/${ab.batches ?? 0}/${ab.dibsection_skipped ?? 0}/${ab.ineligible ?? 0}` : "n/a";
+    const dtlbCell = `${dtlbFast}/${inlineBound}/${hostSlices}`;
 
     if (!ddbOk) {
       report.parity_ok = false;
@@ -124,11 +135,16 @@ for (const wk of workloadKeys) {
       copyB,
       autobatch_errors: abErr,
       codeFlagDirectWriteViolations: cfViol,
-      autobatch_counters: aw.autobatch_counters ?? null,
+      wasm_ms: wasmMs,
+      dtlb_fast_hits: dtlbFast,
+      inline_dtlb_bound_calls: cobj ? Number(cobj.inlineDtlbBoundCalls ?? 0) : null,
+      host_page_slice_calls: cobj ? Number(cobj.hostPageSliceCalls ?? 0) : null,
+      vtable_counters: vt,
+      autobatch_counters: ab,
     };
 
     mdLines.push(
-      `| \`${wk}\` | ${aw.guest_result.upstream} | \`${a}\` | ${ms.toFixed(2)} | ${fps.toFixed(2)} | ${speedup.toFixed(3)}x | \`${sha.slice(0, 12)}\` | ${copyB} | ${abErr} | ${cfViol} | ${queued} |`
+      `| \`${wk}\` | ${aw.guest_result.upstream} | \`${a}\` | ${ms.toFixed(2)} | ${fps.toFixed(2)} | ${speedup.toFixed(3)}x | \`${sha.slice(0, 12)}\` | \`${vtCell}\` | ${wasmMs.toFixed(2)} | \`${dtlbCell}\` | \`${abCell}\` | ${copyB} | ${abErr} | ${cfViol} |`
     );
   }
   report.workloads[wk] = wEntry;

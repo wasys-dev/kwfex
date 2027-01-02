@@ -48,6 +48,7 @@ jobs:
             gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix cmake ninja-build curl tar git
           node --check test/third-party-pe/run_third_party_pe.mjs
           node --check test/third-party-pe/compare_third_party_pe.mjs
+          node --check test/third-party-pe/tp_coarse_host.mjs
 
       - name: Fetch & cross-compile pinned SDL2 2.30.11 (zlib license) static libSDL2.a
         run: |
@@ -215,10 +216,10 @@ jobs:
     timeout-minutes: 55
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53267211713'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-84c3ea01bdba12a2e3c02ebc070c090125ca0af1
-      LLVM_MEM1_RUN_ID: '53267138632'
-      LLVM_MEM1_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-2ca30885be300a089023e6f1fa5bb84e3dc23eaa
+      COARSE_RUN_ID: '53271651394'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-ab0a6a79a77c9a7ea74c1caa27858b5e6caea977
+      LLVM_MEM1_RUN_ID: '53272368441'
+      LLVM_MEM1_ARTIFACT_NAME: kwfex-inline-dtlb-mem1-bf98e677009dd24c4c3519e38483186f3b87cb59
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
