@@ -2662,17 +2662,26 @@ assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_COAL + BigInt(17 * 4096), PAGE_SIZ
              "expected direct CODE_FLAG (-6) at page 17");
 host.setPageFlags(VA_COAL + BigInt(17 * 4096), PAGE_SIZE, 0);
 dtlbPopulateFromPageTable();
-// Steady-state same-ASID bind_gen_v2 must NOT churn dirty_epoch or asid_switches!
+// Changing (gen_off, mode) at same ASID bumps dirty_epoch once (matching core_v2.h:270-271),
+// while steady-state repeat bind_gen_v2(same gen_off, mode, asid) must NOT churn dirty_epoch or asid_switches!
+const asidPreGen = ex.kwfex_mem1_dtlb_get_asid_info();
+const epPreGen = Number(asidPreGen >> 32n);
+assert.equal(epPreGen, ep0 + 1, "CODE_FLAG (-6) lookup must bump dirty_epoch once");
 const genOffN = TLB_R_BASE - 4096n;
 ex.kwfex_mem1_bind_gen_v2(genOffN, 1, 1n);
+const asidAfterGen = ex.kwfex_mem1_dtlb_get_asid_info();
+const epAfterGen = Number(asidAfterGen >> 32n);
+assert.equal(Number(asidAfterGen & 0xffffffffn), sw0, "same-ASID must not increment asid_switches");
+assert.equal(epAfterGen, epPreGen + 1, "gen_off/mode change must bump dirty_epoch once");
+ex.kwfex_mem1_bind_gen_v2(genOffN, 1, 1n);
 const asidSame = ex.kwfex_mem1_dtlb_get_asid_info();
-assert.equal(Number(asidSame & 0xffffffffn), sw0, "same-ASID must not increment asid_switches");
-assert.equal(Number(asidSame >> 32n), ep0, "same-ASID must not churn dirty_epoch");
+assert.equal(Number(asidSame & 0xffffffffn), sw0, "same-ASID repeat must not increment asid_switches");
+assert.equal(Number(asidSame >> 32n), epAfterGen, "same-(gen_off,mode,asid) repeat must not churn dirty_epoch");
 // Switch ASID 1n -> 2n MUST bump both asid_switches and dirty_epoch!
 ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 2n);
 const asidSw = ex.kwfex_mem1_dtlb_get_asid_info();
 assert.equal(Number(asidSw & 0xffffffffn), sw0 + 1, "ASID switch must increment asid_switches");
-assert.equal(Number(asidSw >> 32n), ep0 + 1, "ASID switch must bump dirty_epoch");
+assert.equal(Number(asidSw >> 32n), epAfterGen + 1, "ASID switch must bump dirty_epoch");
 ex.kwfex_mem1_bind_gen_v2(0n, 0, 0n);
 
 /* 22. DTLB v2 4-slot R/W+ASID+epoch victim cache + kwfex_mem1_dtlb_invalidate_range(va, len)
