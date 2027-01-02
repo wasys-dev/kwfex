@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { auditReport, classifyTrialComparison } from "./audit_truth_gates.mjs";
+import { auditReport, auditCHeaderText, classifyTrialComparison } from "./audit_truth_gates.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const loadFixture = (name) => JSON.parse(readFileSync(resolve(here, "fixtures", name), "utf8"));
@@ -208,6 +208,40 @@ check("passes_full_sha256_live_report_cleanly", () => {
   const r = auditReport(full);
   assert.equal(r.ok, true, JSON.stringify(r.errors));
   assert.ok(!hasWarn(r, "TRUNCATED_SHA256_PREFIX_12"));
+});
+
+// 14. C/Wasm DTLB header safety linter catches missing CODE_FLAG/bounds/overflow/align checks.
+check("c_header_linter_accepts_safe_dtlb_header_and_rejects_gaps", () => {
+  const goodHdr = `
+    #include "kwfex_fastmem_tlb_contract_v1.h"
+    static inline uint64_t kwfex_mem1_dtlb_validate_base(uint64_t base, uint64_t mem_bytes) {
+      if ((base & UINT64_C(7)) != 0u) return 0u;
+      return base;
+    }
+    static inline int32_t dtlb_lookup_span(int is_write, uint64_t tag, uint64_t vpn, uint64_t host_page, uint64_t mem_bytes) {
+      if (is_write && tag == (vpn | KWFEX_TLB_CODE_FLAG)) return -6;
+      if (host_page > mem_bytes || (mem_bytes - host_page) < 4096u) return 0;
+      if (host_page > UINT64_MAX - 4096u) return 0;
+      return 4096;
+    }
+  `;
+  assert.deepEqual(auditCHeaderText("kwfex_mem1_inline_dtlb.h", goodHdr), []);
+
+  const badHdr = `
+    static inline uint64_t kwfex_mem1_dtlb_validate_base(uint64_t base, uint64_t mem_bytes) {
+      return base;
+    }
+    static inline int32_t dtlb_lookup_span(int is_write, uint64_t tag, uint64_t vpn, uint64_t host_page, uint64_t mem_bytes) {
+      if (tag == KWFEX_TLB_CODE_FLAG) return -6;
+      return 4096;
+    }
+  `;
+  const codes = new Set(auditCHeaderText("kwfex_mem1_inline_dtlb.h", badHdr).map((f) => f.code));
+  assert.ok(codes.has("HDR_CODE_FLAG_UNVERIFIED_SOURCE"));
+  assert.ok(codes.has("HDR_MISSING_CODE_FLAG_WRITE_CHECK"));
+  assert.ok(codes.has("HDR_MISSING_HOST_PAGE_BOUNDS_CHECK"));
+  assert.ok(codes.has("HDR_MISSING_UINT64_OVERFLOW_GUARD"));
+  assert.ok(codes.has("HDR_MISSING_TLB_BASE_ALIGN_CHECK"));
 });
 
 console.log(`TRUTH_GATE_SELF_TESTS=PASS total=${passed}`);

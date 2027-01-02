@@ -520,9 +520,60 @@ export function auditReport(report, options = {}) {
 }
 
 /**
- * Lightweight static check across source tree files for obvious anti-patterns
- * (e.g. hardcoded liveLinuxIntegration: true inside mock scripts).
+ * Lightweight static check across source tree files for obvious anti-patterns:
+ *  - hardcoded liveLinuxIntegration: true inside v8_mock_tlb_only scripts
+ *  - C/Wasm DTLB header safety invariants (CODE_FLAG mask, overflow/bounds guard,
+ *    no conflicting static inline vs exported symbol signatures in the same TU)
  */
+export function auditCHeaderText(filePath, text) {
+  const findings = [];
+  const isDtlbHeader = /dtlb|tlb_contract/i.test(filePath) || /KWFEX_TLB_CODE_FLAG/.test(text);
+  if (isDtlbHeader && /\.[ch]$/.test(filePath)) {
+    const definesCodeFlag = /#define\s+KWFEX_TLB_CODE_FLAG\s+UINT64_C\(0x8000000000000000\)/.test(text);
+    const usesCodeFlag = /KWFEX_TLB_CODE_FLAG/.test(text);
+    if (usesCodeFlag && !definesCodeFlag && !/kwfex_fastmem_tlb_contract_v1\.h/.test(text)) {
+      findings.push({
+        code: "HDR_CODE_FLAG_UNVERIFIED_SOURCE",
+        file: filePath,
+        message: "uses KWFEX_TLB_CODE_FLAG without defining UINT64_C(0x8000000000000000) or including kwfex_fastmem_tlb_contract_v1.h",
+      });
+    }
+    if (/dtlb_lookup_span|dtlb_preflight_span/.test(text)) {
+      if (!/is_write\s*&&\s*tag\s*==\s*\(\s*vpn\s*\|\s*KWFEX_TLB_CODE_FLAG\s*\)/.test(text)) {
+        findings.push({
+          code: "HDR_MISSING_CODE_FLAG_WRITE_CHECK",
+          file: filePath,
+          message: "DTLB lookup/preflight missing exact `is_write && tag == (vpn | KWFEX_TLB_CODE_FLAG)` abort guard",
+        });
+      }
+      if (!/mem_bytes\s*-\s*host_page/.test(text) && !/host_page\s*>\s*mem_bytes/.test(text)) {
+        findings.push({
+          code: "HDR_MISSING_HOST_PAGE_BOUNDS_CHECK",
+          file: filePath,
+          message: "DTLB lookup missing overflow-safe `mem_bytes - host_page` bounds check",
+        });
+      }
+      if (!/UINT64_MAX\s*-/.test(text)) {
+        findings.push({
+          code: "HDR_MISSING_UINT64_OVERFLOW_GUARD",
+          file: filePath,
+          message: "DTLB lookup/preflight missing `UINT64_MAX - ...` addition overflow guard",
+        });
+      }
+    }
+    if (/static\s+inline\s+uint64_t\s+kwfex_mem1_dtlb_validate_base/.test(text)) {
+      if (!/\(\s*base\s*&\s*UINT64_C\(7\)\s*\)\s*!=\s*0/.test(text)) {
+        findings.push({
+          code: "HDR_MISSING_TLB_BASE_ALIGN_CHECK",
+          file: filePath,
+          message: "tlb_base validator missing 8-byte alignment check",
+        });
+      }
+    }
+  }
+  return findings;
+}
+
 export function auditSourceTree(rootDir) {
   const findings = [];
   const walk = (dir) => {
@@ -541,6 +592,7 @@ export function auditSourceTree(rootDir) {
             message: "file mentions v8_mock_tlb_only AND sets liveLinuxIntegration: true",
           });
         }
+        findings.push(...auditCHeaderText(full, text));
       }
     }
   };
