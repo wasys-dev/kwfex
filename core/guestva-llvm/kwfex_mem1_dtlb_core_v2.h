@@ -83,6 +83,10 @@ static inline uint64_t kwfex_mem1_dtlb_v2_validate_base(uint64_t base, uint64_t 
   return base;
 }
 
+static inline int kwfex_mem1_dtlb_v2_is_bound(const kwfex_mem1_dtlb_core_v2_t *st) {
+  return (st != 0 && st->tlb_r_base != 0u && st->tlb_w_base != 0u) ? 1 : 0;
+}
+
 static inline int kwfex_mem1_dtlb_v2_has_active_gen(const kwfex_mem1_dtlb_core_v2_t *st) {
   return (st != 0 && st->gen_mode != 0u && st->gen_off != 0u) ? 1 : 0;
 }

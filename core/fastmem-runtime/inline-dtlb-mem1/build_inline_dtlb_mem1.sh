@@ -546,6 +546,39 @@ int main(void) {
   if (kwfex_mem1_dtlb_v2_bind(&st, rb, wb, mb_ap, 7u) != 1) return 70;
   set_tlb(wb, vaA, offA, 0u);
   if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096 || out != offA) return 71;
+  /* Stage AT1: kwfex_mem1_dtlb_v2_is_bound(st) contract under gen_mode == 0 (live C2 kernel!) */
+  if (kwfex_mem1_dtlb_v2_is_bound(0) != 0) return 72;
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 0u, 0u, 7u) != 1) return 73;
+  if (kwfex_mem1_dtlb_v2_is_bound(&st) != 1 || kwfex_mem1_dtlb_v2_has_active_gen(&st) != 0) return 74;
+  (void)kwfex_mem1_dtlb_v2_bind(&st, rb, 0u, mb_ap, 7u);
+  if (kwfex_mem1_dtlb_v2_is_bound(&st) != 0) return 75; /* partial bind fails is_bound */
+  if (kwfex_mem1_dtlb_v2_bind(&st, rb, wb, mb_ap, 7u) != 1) return 76;
+  if (kwfex_mem1_dtlb_v2_is_bound(&st) != 1 || kwfex_mem1_dtlb_v2_has_active_gen(&st) != 0) return 77;
+  set_tlb(wb, vaA, offA, 0u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096 || out != offA) return 78;
+  set_tlb(wb, vaB, offB, 0u); /* slot-0 alias leaves vaA in victim[] */
+  uint64_t ep_at = st.dirty_epoch, miss_at = st.stats.misses, vh_at = st.stats.victim_hits;
+  for (uint32_t c = 0u; c < 16u; ++c) {
+    if (kwfex_mem1_dtlb_v2_bind(&st, rb, wb, mb_ap, 7u) != 0) return 79;
+    if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096 || out != offA) return 80;
+  }
+  if (st.dirty_epoch != ep_at || st.stats.misses != miss_at || st.stats.victim_hits != vh_at + 16u) return 81;
+  (void)kwfex_mem1_dtlb_v2_invalidate_range(&st, vaA, 4096u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 0) return 82;
+  /* Re-populate vaA -> cache_reset (bump_epoch) evicts stale victim */
+  set_tlb(wb, vaA, offA, 0u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096) return 83;
+  set_tlb(wb, vaB, offB, 0u);
+  (void)kwfex_mem1_dtlb_v2_bump_epoch(&st);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 0) return 84;
+  /* Re-populate vaA -> ASID switch immediately evicts stale victim */
+  set_tlb(wb, vaA, offA, 0u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096) return 85;
+  set_tlb(wb, vaB, offB, 0u);
+  if (kwfex_mem1_dtlb_v2_bind(&st, rb, wb, mb_ap, 8u) != 1) return 86;
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 0) return 87;
+  /* Unbind (0,0) -> is_bound == 0 */
+  if (kwfex_mem1_dtlb_v2_bind(&st, 0u, 0u, 0u, 8u) != 1 || kwfex_mem1_dtlb_v2_is_bound(&st) != 0) return 88;
   return 0;
 }
 CEOF
@@ -562,6 +595,7 @@ int kwfex_core_v2_wasm64_probe(uint64_t rb, uint64_t wb, uint64_t mb, uint64_t v
   __builtin_memset(&st, 0, sizeof(st));
   uint64_t out = 0u;
   (void)kwfex_mem1_dtlb_v2_bind(&st, rb, wb, mb, 1u);
+  if (!kwfex_mem1_dtlb_v2_is_bound(&st)) return -2;
   if (kwfex_mem1_dtlb_v2_has_active_gen(&st)) return -1;
   return kwfex_mem1_dtlb_v2_lookup_span_direct(&st, va, 4096, 1, &out);
 }
@@ -570,7 +604,7 @@ clang-22 --target=wasm64-unknown-unknown -ffreestanding -O2 -Wall -Wextra -Werro
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_dtlb_host_v2.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_multi_module_dtlb_bus.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_abi10_bus_adapter.mjs"
-echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok ao1_contract=ok ap1_contract=ok aq1_contract=ok ar1_contract=ok as1_contract=ok frontends=c11,cpp17,wasm64"
+echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok ao1_contract=ok ap1_contract=ok aq1_contract=ok ar1_contract=ok as1_contract=ok at1_contract=ok frontends=c11,cpp17,wasm64"
 
 # 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)
 node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \

@@ -6285,6 +6285,141 @@ if (dtlbIl2Info) {
   stageASChecks++; pass();
 }
 
+/* --- 46. Stage AT1: gen_mode==0 live C2 kernel bind_dtlb_v2 warm-reuse + invalidate/ASID/unbind contract --- */
+const stageAT = {};
+let stageATChecks = 0;
+if (dtlbIl2Info) {
+  const VA = 0x00007fff09000000n;
+  const rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + 8n * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const dv = new DataView(memory.buffer);
+  const u8 = new Uint8Array(memory.buffer);
+  const tags = [0x91, 0x92, 0x93];
+  for (let i = 0; i < tags.length; i++) u8[Number(pfnBase + BigInt(i) * PAGE)] = tags[i];
+  const writeSlot = (base, pva, tag, addVal) => {
+    const off = Number(base) + Number((pva >> 12n) & DTLB_MASK) * 16;
+    dv.setBigUint64(off, tag, true);
+    dv.setBigUint64(off + 8, addVal, true);
+  };
+  let curOff = pfnBase, lastStatus = 0, reqPf = 0, warmJsCalls = 0, countingWarm = false;
+  const k = {
+    kwfex_c2_dtlb_r_base_v1: () => rBase,
+    kwfex_c2_dtlb_w_base_v1: () => wBase,
+    kwfex_gva_last_status_v1: () => lastStatus,
+    kwfex_gva_required_page_fault_v1: () => reqPf,
+    kwfex_gva_load_u8_v1: (_c, va) => {
+      if (countingWarm) warmJsCalls++;
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p === VA) {
+        writeSlot(rBase, p, p >> 12n, (curOff - p) & 0xffffffffffffffffn);
+        lastStatus = 0; reqPf = 0; return u8[Number(curOff)];
+      }
+      writeSlot(rBase, p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 0;
+    },
+    kwfex_gva_check_write_v1: (_c, va) => {
+      if (countingWarm) warmJsCalls++;
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p === VA) {
+        const a = (curOff - p) & 0xffffffffffffffffn;
+        writeSlot(rBase, p, p >> 12n, a); writeSlot(wBase, p, p >> 12n, a);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      writeSlot(wBase, p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 1;
+    },
+  };
+  const coarse = createAbi10CoarseAdapter({
+    memory, kernel: k, cpu: 0, genOff: 0n, genMode: 0, asidId: 0x3300000001n,
+    modules: {
+      kbt1: { mod: dtlbInfo.mod, genArg2: "mode" },
+      ktx2: dtlbInfo.mod,
+      kdf2: dtlbIl2Info.mod,
+    },
+  });
+  const insts = Object.values(coarse.instances);
+  coarse.adapter.bus.refiller.clearTable();
+  let stale = 0;
+  coarse.dispatch(() => {
+    for (const inst of insts) assert.equal(inst.exports.kwfex_mem1_preflight_write_span(VA, PAGE), 0);
+    return 0;
+  });
+  const repWarm0 = coarse.getModuleReport();
+  const warmRounds = 8;
+  countingWarm = true;
+  for (let r = 0; r < warmRounds; r++) {
+    coarse.dispatch(() => {
+      for (const inst of insts) {
+        assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(VA, 4096, 1, 4300), 4096);
+        const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
+        if (u8[Number(off)] !== tags[0]) stale++;
+      }
+      return 0;
+    });
+  }
+  countingWarm = false;
+  const repWarm1 = coarse.getModuleReport();
+  const epochPreserved = Object.keys(repWarm0).every(
+    (n) => repWarm0[n].dirtyEpoch === null || repWarm1[n].dirtyEpoch === repWarm0[n].dirtyEpoch
+  );
+  // invalidateRange broadcast + new backing page (0x92)
+  curOff = pfnBase + PAGE;
+  writeSlot(rBase, VA, VA >> 12n, (curOff - VA) & 0xffffffffffffffffn);
+  writeSlot(wBase, VA, VA >> 12n, (curOff - VA) & 0xffffffffffffffffn);
+  const invRes = coarse.invalidateRange(VA, PAGE);
+  const invEvicted = Boolean(invRes && typeof invRes.totalEvicted === "number");
+  coarse.dispatch(() => {
+    for (const inst of insts) {
+      assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(VA, 4096, 0, 4300), 4096);
+      const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
+      if (u8[Number(off)] !== tags[1]) stale++;
+    }
+    return 0;
+  });
+  // ASID switch + new backing page (0x93)
+  const repAsid0 = coarse.getModuleReport();
+  curOff = pfnBase + 2n * PAGE;
+  writeSlot(rBase, VA, VA >> 12n, (curOff - VA) & 0xffffffffffffffffn);
+  writeSlot(wBase, VA, VA >> 12n, (curOff - VA) & 0xffffffffffffffffn);
+  coarse.switchAsid(0x3300000002n);
+  coarse.dispatch(() => {
+    for (const inst of insts) {
+      assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(VA, 4096, 0, 4300), 4096);
+      const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
+      if (u8[Number(off)] !== tags[2]) stale++;
+    }
+    return 0;
+  });
+  const repAsid1 = coarse.getModuleReport();
+  const asidEvicted = Object.keys(repAsid0).every(
+    (n) => (repAsid0[n].asidSwitches === null || repAsid1[n].asidSwitches > repAsid0[n].asidSwitches) &&
+           (repAsid0[n].dirtyEpoch === null || repAsid1[n].dirtyEpoch > repAsid0[n].dirtyEpoch)
+  );
+  // unbindAll -> query returns 0 -> rebind warm hit on tags[2]
+  coarse.unbindAll();
+  const unbindOk = insts.every((inst) => inst.exports.kwfex_mem1_dtlb_query_span(VA, 4096, 1, 4300) === 0);
+  let rebindWarmOk = true;
+  coarse.dispatch(() => {
+    for (const inst of insts) {
+      assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(VA, 4096, 0, 4300), 4096);
+      const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
+      if (u8[Number(off)] !== tags[2]) rebindWarmOk = false;
+    }
+    return 0;
+  });
+  assert.equal(stale, 0, "AT1 zero stale hits under gen_mode==0");
+  assert.equal(warmJsCalls, 0, "AT1 zero warm JS calls across same-ASID dispatch cycles");
+  assert.equal(epochPreserved, true, "AT1 dirty_epoch preserved across same-ASID gen_mode==0 dispatches");
+  assert.equal(invEvicted, true, "AT1 invalidateRange broadcast succeeded");
+  assert.equal(asidEvicted, true, "AT1 ASID switch bumped asidSwitches & dirtyEpoch across all 3 modules");
+  assert.equal(unbindOk, true, "AT1 unbindAll cleared all 3 modules");
+  assert.equal(rebindWarmOk, true, "AT1 rebind warm hit matches latest page");
+
+  stageAT.at1_is_bound_gen0_contract = {
+    instances: insts.length, warmRounds, warmJsCalls, epochPreserved, invEvicted, asidEvicted, unbindOk, rebindWarmOk, stale,
+  };
+  stageATChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -6330,6 +6465,7 @@ const report = {
   stageAQChecks,
   stageARChecks,
   stageASChecks,
+  stageATChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -6375,6 +6511,7 @@ const report = {
   stageAQ,
   stageAR,
   stageAS,
+  stageAT,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -6382,7 +6519,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} stageAMChecks=${stageAMChecks} stageANChecks=${stageANChecks} stageAQChecks=${stageAQChecks} stageARChecks=${stageARChecks} stageASChecks=${stageASChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} stageAMChecks=${stageAMChecks} stageANChecks=${stageANChecks} stageAQChecks=${stageAQChecks} stageARChecks=${stageARChecks} stageASChecks=${stageASChecks} stageATChecks=${stageATChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
