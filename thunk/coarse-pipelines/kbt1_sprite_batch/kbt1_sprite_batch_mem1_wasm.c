@@ -522,6 +522,10 @@ static inline void blend_row_m1(uint64_t d_off, uint64_t s_off, uint32_t count, 
   }
 }
 
+static inline uint32_t swap_rb_u32(uint32_t px) {
+  return ((px & 0xffu) << 16u) | ((px >> 16u) & 0xffu) | (px & 0xff00ff00u);
+}
+
 static inline uint32_t fmt_bpp(uint32_t fmt) {
   if (fmt == KBT1_FMT_RGB565) return 2u;
   if (fmt == KBT1_FMT_BGR24)  return 3u;
@@ -719,10 +723,6 @@ static inline uint32_t blend_src_alpha_px_u32(
   if (oa_ > 255u) oa_ = 255u;
   if (dst_fmt == KBT1_FMT_BGRA) return ob_ | (og_ << 8u) | (or_ << 16u) | (oa_ << 24u);
   return or_ | (og_ << 8u) | (ob_ << 16u) | (oa_ << 24u);
-}
-
-static inline uint32_t swap_rb_u32(uint32_t px) {
-  return ((px & 0xffu) << 16u) | ((px >> 16u) & 0xffu) | (px & 0xff00ff00u);
 }
 
 static inline uint32_t key_to_src_fmt(uint32_t key_argb, uint32_t src_fmt) {
