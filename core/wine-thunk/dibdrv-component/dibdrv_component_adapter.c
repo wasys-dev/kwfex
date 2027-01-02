@@ -682,7 +682,6 @@ void free_heap_bits(struct gdi_image_bits *bits) { if (bits && bits->is_copy) __
  * 5. Component State, Telemetry & Unified In-Module KPF1 / Zero-Copy mem0 Ops
  * ============================================================================ */
 static primitive_funcs g_comp_funcs_8888;
-static int32_t  g_fault = 0;
 static uint32_t g_in_module_kpf1_calls = 0u;
 static uint32_t g_mem0_pixel_ops = 0u;
 static uint64_t g_rect_scratch_va = 0u;
@@ -692,6 +691,8 @@ static RECT     g_clip_rects[KWFEX_KDF2_MAX_CLIP_RECTS];
 static uint32_t g_pat_pixels[64];
 static uint32_t g_pat_w = 0u, g_pat_h = 0u;
 static _Alignas(16) uint8_t g_pat_dib_packed[sizeof(BITMAPINFOHEADER) + 64u * 4u];
+
+static int32_t  g_fault = 0;
 
 /* Mirror Wine 11.0 nulldrv_AlphaBlend / nulldrv_StretchBlt into dibdrv. */
 static BOOL shim_nulldrv_AlphaBlend(
@@ -708,7 +709,6 @@ static BOOL shim_nulldrv_AlphaBlend(
   return (err == ERROR_SUCCESS);
 }
 
-static int32_t g_fault;
 static int comp_clip_rect(const RECT *in, RECT *out, uint32_t cap);
 
 static BOOL comp_stretch_via_funcs_8888(
@@ -755,22 +755,33 @@ static BOOL comp_stretch_via_funcs_8888(
       int sy = src->y + (int)(((int64_t)(2 * rel_y + 1) * sh) / (2 * dh));
       if (sy < 0 || sy >= src_dib->height) continue;
       int cx0 = clipped[ci].left, cx1 = clipped[ci].right;
-      /* Map left clip edge via closed-form Wine COLORONCOLOR coordinate. */
+      /* Exact Bresenham phase preservation when left-clipped (rel_x0 > 0). */
       int rel_x0 = cx0 - dst->x;
-      int sx0 = src->x + (int)(((int64_t)(2 * rel_x0 + 1) * sw) / (2 * dw));
-      if (sx0 < 0 || sx0 >= src_dib->width) continue;
-      hp.length = (unsigned int)(cx1 - cx0);
-      if (hstretch) {
-        int rem_src = sw - (sx0 - src->x);
-        int rem_dst = dw - rel_x0;
-        hp.err_start = 3 * rem_src - 2 * rem_dst;
-        hp.err_add_1 = 2 * (rem_src - rem_dst);
-        hp.err_add_2 = 2 * rem_src;
+      int sx0 = src->x;
+      struct stretch_params row_hp = hp;
+      if (rel_x0 > 0) {
+        if (hstretch) {
+          int err = row_hp.err_start;
+          for (int rx = 0; rx < rel_x0; ++rx) {
+            if (err >= 0) { sx0 += row_hp.src_inc; err += row_hp.err_add_1; }
+            else          { err += row_hp.err_add_2; }
+          }
+          row_hp.err_start = err;
+        } else {
+          sx0 = src->x + (int)(((int64_t)(2 * rel_x0 + 1) * sw) / (2 * dw));
+          int rem_src = sw - (sx0 - src->x);
+          int rem_dst = dw - rel_x0;
+          row_hp.err_start = 2 * rem_dst - rem_src;
+          row_hp.err_add_1 = 2 * (rem_dst - rem_src);
+          row_hp.err_add_2 = 2 * rem_dst;
+        }
       }
+      if (sx0 < 0 || sx0 >= src_dib->width) continue;
+      row_hp.length = (unsigned int)(cx1 - cx0);
       POINT dpt = { cx0, dy };
       POINT spt = { sx0, sy };
-      if (hstretch) dst_dib->funcs->stretch_row(dst_dib, &dpt, src_dib, &spt, &hp, COLORONCOLOR, FALSE);
-      else          dst_dib->funcs->shrink_row(dst_dib, &dpt, src_dib, &spt, &hp, COLORONCOLOR, FALSE);
+      if (hstretch) dst_dib->funcs->stretch_row(dst_dib, &dpt, src_dib, &spt, &row_hp, COLORONCOLOR, FALSE);
+      else          dst_dib->funcs->shrink_row(dst_dib, &dpt, src_dib, &spt, &row_hp, COLORONCOLOR, FALSE);
       if (g_fault != 0) return FALSE;
     }
   }

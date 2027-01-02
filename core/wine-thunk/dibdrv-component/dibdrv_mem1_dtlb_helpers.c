@@ -204,6 +204,9 @@ __attribute__((visibility("default"))) uint64_t kwfex_mem1_test_gen_word_addr(vo
   return (uint64_t)(uintptr_t)&g_test_gen_word;
 }
 
+static inline int32_t dtlb_lookup_span(
+    uint64_t va, int32_t req_bytes, int is_write, uint64_t *out_off);
+
 /* Bulk 2D padded-stride memory.copy 0 0 fast path with atomic multi-page
  * CODE_FLAG/COW_RO preflight and 8-direction self-overlap safety. */
 __attribute__((visibility("default")))
@@ -244,7 +247,11 @@ int32_t kwfex_mem1_bulk_rect_copy_v1(
   }
 
   /* 2. Overlap-safe row order + memmove-safe cross-page column order. */
-  int rev_y = (dst_va > src_va);
+  uint64_t d_last = dst_va + (uint64_t)(uint32_t)(height_px - 1) * (uint64_t)(uint32_t)dst_stride;
+  uint64_t s_last = src_va + (uint64_t)(uint32_t)(height_px - 1) * (uint64_t)(uint32_t)src_stride;
+  int rev_y = (dst_stride == src_stride)
+      ? (dst_va > src_va)
+      : (d_last > s_last && dst_va < s_last + row_bytes);
   for (int32_t yi = 0; yi < height_px; ++yi) {
     int32_t y = rev_y ? (height_px - 1 - yi) : yi;
     uint64_t drow = dst_va + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dst_stride;
