@@ -310,8 +310,8 @@ jobs:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
       COARSE_RUN_ID: '53282028343'
       COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-ad06f2cafbc22fb7a2863d59d2ce3a60b32d3d91
-      LLVM_MEM1_RUN_ID: '53282580443'
-      LLVM_MEM1_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-10aa2732318164a0a90b0b8f15493111755f189f
+      LLVM_MEM1_RUN_ID: '53284917109'
+      LLVM_MEM1_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-4b12677fd8a75d6e3eece61657e4e7c1ec322925
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
