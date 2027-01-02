@@ -223,8 +223,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53286191406'
-          name: kwfex-dibdrv-component-mem1-3341b81d3e2f39ce9db8fe6a1e6511b09eeda12f
+          run-id: '53286599912'
+          name: kwfex-dibdrv-component-mem1-c94af40555a3398418d68b3abe995eeb26ee6c63
           path: inputs/kdf2-mem1
 
       - name: Compute M1 vtable win32u.so cache key
@@ -457,8 +457,8 @@ jobs:
     timeout-minutes: 20
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      KTX2_REF: 5b45cdaf93614ac9f2efc206a6bf9b1d46f0f2af
-      KDF2_REF: 28f56d5dbf03fbbf736414d2cc38dae7583ad428
+      KTX2_REF: 800361c58e8934525e9f4512e87c8bc1cc788f30
+      KDF2_REF: c94af40555a3398418d68b3abe995eeb26ee6c63
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
