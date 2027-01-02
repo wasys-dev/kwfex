@@ -42,10 +42,28 @@ const kbt1Wasm = opt("--kbt1-wasm") ? resolve(opt("--kbt1-wasm")) : null;
 const autobatchDdb = args.includes("--autobatch-ddb");
 const timeoutSecs = Number(opt("--timeout", "360"));
 
+const ktx2Wasm = opt("--ktx2-wasm") ? resolve(opt("--ktx2-wasm")) : null;
+const kdf2Wasm = opt("--kdf2-wasm") ? resolve(opt("--kdf2-wasm")) : null;
+const coarseHostModule = opt("--coarse-host-module") ? resolve(opt("--coarse-host-module")) : null;
+const enableKtx2Kdf2Env = args.includes("--enable-ktx2-kdf2-env");
+
 if (autobatchDdb && !kbt1Wasm) {
   throw new Error("--autobatch-ddb requires --kbt1-wasm");
 }
-if (kbt1Wasm) {
+if ((ktx2Wasm || kdf2Wasm) && !coarseHostModule) {
+  throw new Error("--ktx2-wasm/--kdf2-wasm require --coarse-host-module (pinned #124 coarse_abi10_host.mjs)");
+}
+if (coarseHostModule && (ktx2Wasm || kdf2Wasm)) {
+  // Opt-in combined KBT1 + KTX2 + KDF2 consumer smoke: reuse the pinned #124 ABI 10 coarse host
+  // (fetched from git at a fixed commit in CI; nothing third-party is committed here).
+  const { createCoarseAbi10Host } = await import(pathToFileURL(coarseHostModule).href);
+  globalThis.__kwfexFastmemHost = createCoarseAbi10Host({
+    ktx2Path: ktx2Wasm,
+    kdf2Path: kdf2Wasm,
+    kbt1Path: kbt1Wasm,
+    fallbackHost: globalThis.__kwfexFastmemHost ?? null,
+  });
+} else if (kbt1Wasm) {
   const { createTpCoarseHost } = await import(pathToFileURL(resolve("test/third-party-pe/tp_coarse_host.mjs")).href);
   globalThis.__kwfexFastmemHost = createTpCoarseHost({
     kbt1Path: kbt1Wasm,
@@ -169,7 +187,15 @@ try {
     }
   }
   if (kbt1Wasm) {
-    envHeader.push("export KWFEX_COARSE_PIPELINE_KIND=kbt1");
+    envHeader.push(`export KWFEX_COARSE_PIPELINE_KIND=${[ktx2Wasm && "ktx2", kdf2Wasm && "kdf2", "kbt1"].filter(Boolean).join("+")}`);
+  }
+  if (enableKtx2Kdf2Env) {
+    envHeader.push(
+      "export KWFEX_KTX2_WIN32U=1",
+      "export KWFEX_KDF2_WIN32U=1",
+      "export KWFEX_KTX2_LOG_STATS=1",
+      "export KWFEX_KDF2_LOG_STATS=1",
+    );
   }
 
   const jobs = [
@@ -262,8 +288,21 @@ try {
           : statsObj?.stats
             ? `m1(calls=${statsObj.stats.calls ?? 0},wasmMs=${statsObj.stats.wasmMs ?? 0},fast=${statsObj.stats.dtlbFastSliceHits ?? 0})`
             : "host=none";
-      trialRecords.push({ t, wall_ms: wr.ms, payload, autobatchCounters, vtableCounters, statsPath: tStatsPath, coarsePath: tCoarsePath, stderrTail: wr.err.slice(-500) });
-      console.log(`TP_PE_RUN_PASS arm=${arm} workload=${job.key} trial=${t + 1}/${trials} wall_ms=${wr.ms} qpc_ms=${payload.total_workload_ms} fps=${payload.fps} sha=${payload.final_fb_sha256.slice(0, 12)} ${vtStr} ${abStr} ${hostStr}`);
+      // Opt-in consumer smoke: raw guest-side KTX2/KDF2 consumer markers (n/a unless the env is enabled).
+      const consumerLines = enableKtx2Kdf2Env
+        ? wr.err.split(/\r?\n/).filter((l) => /^(KTX2|KDF2)_W32_(FIRST_HIT|STATS)\b/.test(l))
+        : [];
+      const ktx2Stats = consumerLines.filter((l) => l.startsWith("KTX2_W32_STATS"));
+      const kdf2Stats = consumerLines.filter((l) => l.startsWith("KDF2_W32_STATS"));
+      const sumKv = (lines, key) => lines.reduce((a, l) => {
+        const m = l.match(new RegExp(`\\b${key}=(\\d+)`));
+        return a + (m ? Number(m[1]) : 0);
+      }, 0);
+      const consumerStr = enableKtx2Kdf2Env
+        ? ` consumer(ktx2_first_hit=${consumerLines.filter((l) => l.startsWith("KTX2_W32_FIRST_HIT")).length},ktx2_calls=${sumKv(ktx2Stats, "calls")},ktx2_ggo=${sumKv(ktx2Stats, "ggo")},ktx2_fallbacks=${sumKv(ktx2Stats, "fallbacks")},kdf2_first_hit=${consumerLines.filter((l) => l.startsWith("KDF2_W32_FIRST_HIT")).length},kdf2_calls=${sumKv(kdf2Stats, "calls")},kdf2_submitted=${sumKv(kdf2Stats, "submitted")},kdf2_fallbacks=${sumKv(kdf2Stats, "fallbacks")},kdf2_bypassed=${sumKv(kdf2Stats, "bypassed")})`
+        : "";
+      trialRecords.push({ t, wall_ms: wr.ms, payload, autobatchCounters, vtableCounters, statsPath: tStatsPath, coarsePath: tCoarsePath, stderrTail: wr.err.slice(-500), consumerLines });
+      console.log(`TP_PE_RUN_PASS arm=${arm} workload=${job.key} trial=${t + 1}/${trials} wall_ms=${wr.ms} qpc_ms=${payload.total_workload_ms} fps=${payload.fps} sha=${payload.final_fb_sha256.slice(0, 12)} ${vtStr} ${abStr} ${hostStr}${consumerStr}`);
     }
 
     const sorted = [...trialRecords].sort((a, b) => Number(a.payload.total_workload_ms) - Number(b.payload.total_workload_ms));
@@ -282,6 +321,7 @@ try {
       autobatch_counters: med.autobatchCounters,
       vtable_counters: med.vtableCounters,
       guest_stderr_tail: med.stderrTail,
+      consumer_markers: enableKtx2Kdf2Env ? med.consumerLines : null,
       trial_summary: {
         count: trialRecords.length,
         median_ms: msList[Math.floor(msList.length / 2)],
