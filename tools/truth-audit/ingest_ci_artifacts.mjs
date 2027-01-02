@@ -219,10 +219,10 @@ const p122 = dir122 ? (findFile(dir122, "coarse_pipelines_report.json") ?? findM
 if (p122) {
   const r = JSON.parse(readFileSync(p122, "utf8"));
   const info = `schema=${r.schema ?? "coarse"} liveLinux=${r.liveLinuxIntegration ?? false}`;
-  lines.push(`| \`#122\` | \`53318758115\` | \`${p122.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#122\` | \`53319112347\` | \`${p122.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR122_OK file=${p122.split("/").pop()} ${info}`);
 } else if (dir122) {
-  lines.push("| `#122` | `53318758115` | _(artifact checked; no top-level JSON report)_ | `see CI log 55x AT all benches >= 5.0ms` |");
+  lines.push("| `#122` | `53319112347` | _(artifact checked; no top-level JSON report)_ | `see CI log 56x AU all benches >= 3.7ms` |");
 }
 
 const p123 = dir123 ? (findFile(dir123, "mem1-simd-bench.json") ?? findMatching(dir123, /report.*\.json$/i)[0] ?? findMatching(dir123, /\.json$/i)[0]) : null;
@@ -230,10 +230,10 @@ if (p123) {
   const r = JSON.parse(readFileSync(p123, "utf8"));
   const sp = r.stretchParity?.checks ? Object.entries(r.stretchParity.checks).map(([k, v]) => `${k}=${v}`).join(",") : "—";
   const info = `liveLinux=${r.liveLinuxIntegration ?? false} stretch=[${sp}] pixelMathChanges=${r.pixelMathChanges ?? 0}`;
-  lines.push(`| \`#123\` | \`53317299338\` | \`${p123.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#123\` | \`53319037478\` | \`${p123.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR123_OK file=${p123.split("/").pop()} ${info}`);
 } else if (dir123) {
-  lines.push("| `#123` | `53317299338` | _(not found)_ | — |");
+  lines.push("| `#123` | `53319037478` | _(not found)_ | — |");
 }
 
 const p126 = findMatching(dir126, /report.*\.json$/i)[0] ?? findMatching(dir126, /\.json$/i)[0];
@@ -273,10 +273,10 @@ if (p128) {
   const traps = r.win32uTrapImports ?? r.win32u_traps ?? "?";
   const trapsHit = r.trapHits ?? r.traps_hit ?? "?";
   const info = `scenarios=${r.scenariosPassed ?? sc.length}/${r.scenariosTotal ?? sc.length} traps=${traps} traps_hit=${trapsHit} engines=[${engStr}]`;
-  lines.push(`| \`#128\` | \`53318467717\` | \`${p128.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#128\` | \`53319193834\` | \`${p128.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR128_OK file=${p128.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#128` | `53318467717` | _(not found)_ | — |");
+  lines.push("| `#128` | `53319193834` | _(not found)_ | — |");
 }
 
 const md = `${lines.join("\n")}\n`;
