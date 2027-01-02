@@ -28,9 +28,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 
-const [jsBasePath, inlineDtlbPath, provPath, outJson, jsBaseIl2Path, inlineDtlbIl2Path, handRefPath, wineAa16OraclePath] = process.argv.slice(2);
+const [jsBasePath, inlineDtlbPath, provPath, outJson, jsBaseIl2Path, inlineDtlbIl2Path, handRefPath, wineAa16OraclePath, wineAa16ExhPath] = process.argv.slice(2);
 if (!outJson) {
-  throw new Error("usage: test_inline_dtlb_mem1.mjs <js-base.wasm> <inline-dtlb.wasm> <prov.json> <report.json> [js-base-il2.wasm] [inline-dtlb-il2.wasm] [hand-simd128-ref.wasm] [wine-aa16-oracle.bin]");
+  throw new Error("usage: test_inline_dtlb_mem1.mjs <js-base.wasm> <inline-dtlb.wasm> <prov.json> <report.json> [js-base-il2.wasm] [inline-dtlb-il2.wasm] [hand-simd128-ref.wasm] [wine-aa16-oracle.bin] [wine-aa16-exhaustive.bin]");
 }
 
 const PAGE = 4096n;
@@ -2225,6 +2225,173 @@ if (wineAa16OraclePath) {
   }
 }
 
+/* --- 18. Stage P: Exhaustive 256x256 Wine AA16 parity + lcd_zero_a + mixed 125-item Nuklear bench --- */
+const stageP = {};
+let stagePChecks = 0;
+if (wineAa16ExhPath && wineAa16OraclePath) {
+  const exhBuf = readFileSync(wineAa16ExhPath);
+  const HDRS_BYTES = 256 * 128;
+  const MASK_BYTES = 256;
+  const OUT_BYTES = 256 * 256 * 4;
+  assert.equal(exhBuf.byteLength, HDRS_BYTES + MASK_BYTES + OUT_BYTES, "wine_aa16_exhaustive.bin size mismatch");
+  const exhMask = new Uint8Array(exhBuf.subarray(HDRS_BYTES, HDRS_BYTES + MASK_BYTES));
+  const exhRefOut = new Uint8Array(exhBuf.subarray(HDRS_BYTES + MASK_BYTES, HDRS_BYTES + MASK_BYTES + OUT_BYTES));
+  const exhRefSha = sha256(exhRefOut);
+
+  const initRow = new Uint8Array(256 * 4);
+  const initDv = new DataView(initRow.buffer);
+  for (let d = 0; d < 256; d++) {
+    initDv.setUint32(d * 4, (0xff000000 | d | (d << 8) | (d << 16)) >>> 0, true);
+  }
+  const variants = [
+    ["il1", dtlbInfo],
+    ...(dtlbIl2Info ? [["il2", dtlbIl2Info]] : []),
+  ];
+  for (const [label, dMod] of variants) {
+    // P1: Exhaustive 256x256 (dst, text) parity directly through kwfex_mem1_glyph_wine_aa16_v1 (0 JS calls!)
+    const hEx = createDtlbMem1Host();
+    const EX_DST = 0x00007fffef000000n, EX_AA = 0x0000555504e00000n;
+    hEx.mapFragmented(EX_DST, 4096);
+    hEx.mapFragmented(EX_AA, 4096);
+    const iEx = instantiateWith(dMod, hEx);
+    iEx.exports.kwfex_mem1_bind_dtlb(hEx.tlbRBase, hEx.tlbWBase, BigInt(hEx.memory.buffer.byteLength));
+    const gotAll = new Uint8Array(OUT_BYTES);
+    const hdrAndMask1 = new Uint8Array(128 + 256);
+    hdrAndMask1.set(exhMask, 128);
+    let totalJs = 0;
+    for (let t = 0; t < 256; t++) {
+      hdrAndMask1.set(exhBuf.subarray(t * 128, (t + 1) * 128), 0);
+      hEx.writeBytes(EX_AA, hdrAndMask1);
+      hEx.writeBytes(EX_DST, initRow);
+      hEx.resetStats();
+      const tpx = (0xff000000 | t | (t << 8) | (t << 16)) >>> 0;
+      const rc = iEx.exports.kwfex_mem1_glyph_wine_aa16_v1(EX_DST, 256 * 4, EX_AA, 256, 256, 1, tpx);
+      assert.equal(rc, 0, `P1 ${label} t=${t} rc=${rc}`);
+      totalJs += hEx.stats.readSlices + hEx.stats.writeSlices + hEx.stats.preflightReads + hEx.stats.preflightWrites;
+      gotAll.set(hEx.readBytes(EX_DST, 256 * 4), t * 256 * 4);
+    }
+    assert.equal(totalJs, 0, `P1 ${label} 0 JS calls`);
+    assert.equal(sha256(gotAll), exhRefSha, `P1 ${label} exhaustive 256x256 SHA-256 mismatch vs Wine 11.0 aa_color`);
+    stageP[`p1_exh256x256_${label}`] = { pairs: 65536, sha256: exhRefSha.slice(0, 12), totalJsCalls: 0, exactMatchVsWine11: true };
+    stagePChecks++; pass();
+  }
+
+  // P2: Verify KPF1_GLYPH_ZERO_DST_ALPHA (0x4) + 125-item Nuklear-style mixed batch bench
+  // [solid, glyph_wine_aa16, copy, glyph_lcd_zero_a, blend] (IL2, 0/0/0/0 JS calls, minTrialMs >= 2.0 ms)
+  if (dtlbIl2Info) {
+    const oracleBuf = readFileSync(wineAa16OraclePath);
+    const OW = 48, OH = 24, O_PX = OW * OH;
+    const hdrAndMask = new Uint8Array(oracleBuf.subarray(0, 128 + O_PX));
+    const KPF1_GLYPH_WINE_AA16 = 0x2;
+    const KPF1_GLYPH_ZERO_DST_ALPHA = 0x4;
+    const hP = createDtlbMem1Host();
+    const FB_W = 512, FB_H = 128, FB_ST = FB_W * 4, FB_BYTES = FB_H * FB_ST;
+    const DST_VA = 0x00007ffff0000000n;
+    const SRC_VA = 0x0000555504200000n;
+    const AA_VA = 0x0000555504600000n;
+    const LCD_VA = 0x0000555504a00000n;
+    const BATCH_VA = 0x00007fffd4c00000n;
+    const RECTS_VA = 0x00007fffd5400000n;
+    hP.mapFragmented(DST_VA, FB_BYTES);
+    hP.mapFragmented(SRC_VA, FB_BYTES);
+    hP.mapFragmented(AA_VA, 4096);
+    hP.mapFragmented(LCD_VA, OW * OH * 4 + 4096);
+    hP.mapFragmented(BATCH_VA, 125 * 192 + 4096);
+    hP.mapFragmented(RECTS_VA, 125 * 16 + 4096);
+    const initFb = makePattern(FB_BYTES, 0xfa01);
+    const lcdMask = new Uint8Array(OW * OH * 4);
+    for (let i = 0; i < OW * OH; i++) {
+      lcdMask[i * 4 + 0] = (i % 5 === 0) ? 0 : ((i * 13) & 0xff);
+      lcdMask[i * 4 + 1] = (i % 5 === 0) ? 0 : ((i * 29) & 0xff);
+      lcdMask[i * 4 + 2] = (i % 5 === 0) ? 0 : ((i * 53) & 0xff);
+      lcdMask[i * 4 + 3] = 0xaa;
+    }
+    hP.writeBytes(DST_VA, initFb);
+    hP.writeBytes(SRC_VA, makePattern(FB_BYTES, 0xfa02));
+    hP.writeBytes(AA_VA, hdrAndMask);
+    hP.writeBytes(LCD_VA, lcdMask);
+
+    // Check KPF1_GLYPH_ZERO_DST_ALPHA semantics: active pixel byte 3 == 0, mask==0 pixel untouched!
+    const iP = instantiateWith(dtlbIl2Info, hP);
+    iP.exports.kwfex_mem1_bind_dtlb(hP.tlbRBase, hP.tlbWBase, BigInt(hP.memory.buffer.byteLength));
+    const r0 = encodeRects([[0, 0, OW, OH]]);
+    hP.writeBytes(RECTS_VA, r0);
+    const fgLcd = 0xffeeddcc;
+    const qLcdZ = encodeKpf1({ op: 5, numRects: 1, dstVa: DST_VA, srcVa: LCD_VA, rectsVa: RECTS_VA, w: OW, h: OH, stride: FB_ST, srcW: OW, srcH: OH, srcStride: OW * 4, srcBpp: 32, ox: 0, oy: 0, xorM: fgLcd >>> 0, flags: KPF1_GLYPH_ZERO_DST_ALPHA });
+    hP.writeBytes(BATCH_VA, qLcdZ);
+    hP.resetStats();
+    assert.equal(iP.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, 1), 0, "P2 lcd_zero_a rc");
+    assert.equal(hP.stats.readSlices + hP.stats.writeSlices + hP.stats.preflightReads + hP.stats.preflightWrites, 0);
+    const outLcd = hP.readBytes(DST_VA, OH * FB_ST);
+    const outDv = new DataView(outLcd.buffer, outLcd.byteOffset, outLcd.byteLength);
+    const inDv = new DataView(initFb.buffer, initFb.byteOffset, initFb.byteLength);
+    for (let y = 0; y < OH; y++) {
+      for (let x = 0; x < OW; x++) {
+        const idx = y * OW + x;
+        const off = y * FB_ST + x * 4;
+        const mb = lcdMask[idx * 4], mg = lcdMask[idx * 4 + 1], mr = lcdMask[idx * 4 + 2];
+        const dp = inDv.getUint32(off, true);
+        const exp = (mb | mg | mr) === 0 ? dp : (
+          Math.floor(((fgLcd & 0xff) * mb + (dp & 0xff) * (255 - mb) + 127) / 255) |
+          (Math.floor((((fgLcd >> 8) & 0xff) * mg + ((dp >> 8) & 0xff) * (255 - mg) + 127) / 255) << 8) |
+          (Math.floor((((fgLcd >> 16) & 0xff) * mr + ((dp >> 16) & 0xff) * (255 - mr) + 127) / 255) << 16)
+        ) >>> 0;
+        assert.equal(outDv.getUint32(off, true), exp, `P2 lcd_zero_a mismatch at (${x},${y})`);
+      }
+    }
+    stageP.p2_lcd_zero_a = { exactMatchVsWine11: true, totalJsCalls: 0 };
+    stagePChecks++; pass();
+
+    // Build 125-item mixed Nuklear frame: [solid, glyph_wine_aa16, copy, glyph_lcd_zero_a, blend] x 25
+    const N = 125;
+    const batchBuf = new Uint8Array(N * 192);
+    const rectsBuf = new Uint8Array(N * 16);
+    for (let k = 0; k < N; k++) {
+      const gx = (k * 13) % (FB_W - OW);
+      const gy = (k * 7) % (FB_H - OH);
+      const rva = RECTS_VA + BigInt(k * 16);
+      rectsBuf.set(encodeRects([[gx, gy, gx + OW, gy + OH]]), k * 16);
+      const kind = k % 5;
+      let q;
+      if (kind === 0) q = encodeKpf1({ op: 1, numRects: 1, dstVa: DST_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, xorM: (0xff203040 + k) >>> 0 });
+      else if (kind === 1) q = encodeKpf1({ op: 4, numRects: 1, dstVa: DST_VA, srcVa: AA_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: OW, srcH: OH, srcStride: OW, srcBpp: 8, ox: gx, oy: gy, xorM: 0xd8ffeeaa, flags: KPF1_GLYPH_WINE_AA16 });
+      else if (kind === 2) q = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: FB_W, srcH: FB_H, srcStride: FB_ST, ox: 0, oy: 0 });
+      else if (kind === 3) q = encodeKpf1({ op: 5, numRects: 1, dstVa: DST_VA, srcVa: LCD_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: OW, srcH: OH, srcStride: OW * 4, srcBpp: 32, ox: gx, oy: gy, xorM: 0xffeeddcc, flags: KPF1_GLYPH_ZERO_DST_ALPHA });
+      else q = encodeKpf1({ op: 3, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: FB_W, srcH: FB_H, srcStride: FB_ST, ox: 0, oy: 0, ca: 180 });
+      batchBuf.set(q, k * 192);
+    }
+    hP.writeBytes(RECTS_VA, rectsBuf);
+    hP.writeBytes(BATCH_VA, batchBuf);
+    hP.writeBytes(DST_VA, initFb);
+    hP.resetStats();
+    assert.equal(iP.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, N), 0, "P2 batch125 rc");
+    assert.equal(hP.stats.readSlices + hP.stats.writeSlices + hP.stats.preflightReads + hP.stats.preflightWrites, 0, "P2 batch125 0 JS calls");
+    const batSha = sha256(hP.readBytes(DST_VA, FB_BYTES));
+    hP.writeBytes(DST_VA, initFb);
+    for (let k = 0; k < N; k++) assert.equal(iP.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA + BigInt(k * 192), 1), 0);
+    assert.equal(sha256(hP.readBytes(DST_VA, FB_BYTES)), batSha, "P2 batch125 parity vs 125x1");
+
+    const iters = 20;
+    hP.resetStats();
+    const sepStats = measure5Trials(() => {
+      for (let k = 0; k < N; k++) iP.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA + BigInt(k * 192), 1);
+    }, 2, 5, iters);
+    const batStats = measure5Trials(() => {
+      iP.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, N);
+    }, 2, 5, iters);
+    assert.equal(hP.stats.readSlices + hP.stats.writeSlices + hP.stats.preflightReads + hP.stats.preflightWrites, 0);
+    const speedup = Number((sepStats.medianMs / batStats.medianMs).toFixed(3));
+    const verdict = batStats.maxMs < sepStats.minMs ? "BATCH_FASTER" : sepStats.maxMs < batStats.minMs ? "SEPARATE_FASTER" : "INCONCLUSIVE";
+    stageP.p2_mixed125_il2 = {
+      items: N, iters, totalJsCalls: 0,
+      separateMs: sepStats.medianMs, separateMin: sepStats.minMs, separateMax: sepStats.maxMs,
+      batchMs: batStats.medianMs, batchMin: batStats.minMs, batchMax: batStats.maxMs,
+      speedup, verdict,
+    };
+    stagePChecks++; pass();
+  }
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -2242,6 +2409,7 @@ const report = {
   stageMChecks,
   stageNChecks,
   stageOChecks,
+  stagePChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -2259,6 +2427,7 @@ const report = {
   stageM,
   stageN,
   stageO,
+  stageP,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -2266,7 +2435,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +

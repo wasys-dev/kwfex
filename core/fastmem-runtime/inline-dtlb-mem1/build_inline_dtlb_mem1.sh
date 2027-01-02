@@ -226,8 +226,13 @@ static inline DWORD aa_rgb(BYTE r_d, BYTE g_d, BYTE b_d, DWORD text, const struc
          | ((DWORD)aa_color(g_d, (BYTE)(text >> 8), range->g_min, range->g_max) << 8)
          | ((DWORD)aa_color(r_d, (BYTE)(text >> 16), range->r_min, range->r_max) << 16);
 }}
+static inline BYTE fast_aa_ch(BYTE dc, BYTE tc, uint32_t hi_m, uint32_t lo_m) {{
+    if (dc == tc) return dc;
+    if (dc > tc)  return (BYTE)((tc + (((uint32_t)(dc - tc) * hi_m) >> 16u)) & 0xffu);
+    return (BYTE)((tc - (((uint32_t)(tc - dc) * lo_m) >> 16u)) & 0xffu);
+}}
 int main(int argc, char **argv) {{
-    if (argc != 2) return 2;
+    if (argc != 3) return 2;
     FILE *f = fopen(argv[1], "wb");
     if (!f) return 3;
     const DWORD dst0 = 0xff203040u;
@@ -264,14 +269,83 @@ int main(int argc, char **argv) {{
     fwrite(init_dst, 4, 24 * 48, f);
     fwrite(out_dst, 4, 24 * 48, f);
     fclose(f);
-    return 0;
+
+    /* Stage P1 exhaustive proof: ALL 256 x 256 x 14 (dst, text, cov) triples + corner min/max */
+    FILE *fe = fopen(argv[2], "wb");
+    if (!fe) return 3;
+    BYTE exh_mask[256];
+    for (int x = 0; x < 256; x++) exh_mask[x] = (BYTE)(2 + (x % 14));
+    uint64_t triples = 0, mismatches = 0;
+    for (int t = 0; t < 256; t++) {{
+        BYTE tc = (BYTE)t;
+        struct intensity_range trng[17];
+        memset(trng, 0, sizeof(trng));
+        for (int i = 0; i < 17; i++) {{
+            BYTE mn = (BYTE)((tc * (16 - i)) / 16);
+            BYTE mx = (BYTE)(tc + ((255 - tc) * (16 - i)) / 16);
+            trng[i].r_min = mn; trng[i].r_max = mx;
+            trng[i].g_min = mn; trng[i].g_max = mx;
+            trng[i].b_min = mn; trng[i].b_max = mx;
+        }}
+        fwrite(trng, 1, sizeof(trng), fe);
+        fwrite(pad, 1, sizeof(pad), fe);
+        for (int cov = 2; cov <= 15; cov++) {{
+            uint32_t tcu = (uint32_t)tc, mn = trng[cov].r_min, mx = trng[cov].r_max;
+            uint32_t hi_m = (tcu < 255u) ? (((mx - tcu) << 16u) + (254u - tcu)) / (255u - tcu) : 0u;
+            uint32_t lo_m = (tcu > 0u)   ? (((tcu - mn) << 16u) + (tcu - 1u)) / tcu : 0u;
+            for (int d = 0; d < 256; d++) {{
+                BYTE ref = aa_rgb((BYTE)d, (BYTE)d, (BYTE)d, (DWORD)(tcu | (tcu << 8) | (tcu << 16)), &trng[cov]) & 0xffu;
+                BYTE got = fast_aa_ch((BYTE)d, tc, hi_m, lo_m);
+                triples++;
+                if (ref != got) mismatches++;
+            }}
+        }}
+        /* Extreme range corners (min=0, max=255) and (min=tc, max=tc) */
+        for (int mode = 0; mode < 2; mode++) {{
+            uint32_t tcu = (uint32_t)tc;
+            uint32_t mn = mode == 0 ? 0u : tcu;
+            uint32_t mx = mode == 0 ? 255u : tcu;
+            uint32_t hi_m = (tcu < 255u) ? (((mx - tcu) << 16u) + (254u - tcu)) / (255u - tcu) : 0u;
+            uint32_t lo_m = (tcu > 0u)   ? (((tcu - mn) << 16u) + (tcu - 1u)) / tcu : 0u;
+            for (int d = 0; d < 256; d++) {{
+                BYTE ref = aa_color((BYTE)d, tc, (BYTE)mn, (BYTE)mx);
+                BYTE got = fast_aa_ch((BYTE)d, tc, hi_m, lo_m);
+                triples++;
+                if (ref != got) mismatches++;
+            }}
+        }}
+    }}
+    fwrite(exh_mask, 1, sizeof(exh_mask), fe);
+    for (int t = 0; t < 256; t++) {{
+        BYTE tc = (BYTE)t;
+        DWORD tpx = 0xff000000u | (DWORD)tc | ((DWORD)tc << 8) | ((DWORD)tc << 16);
+        struct intensity_range trng[17];
+        memset(trng, 0, sizeof(trng));
+        for (int i = 0; i < 17; i++) {{
+            BYTE mn = (BYTE)((tc * (16 - i)) / 16);
+            BYTE mx = (BYTE)(tc + ((255 - tc) * (16 - i)) / 16);
+            trng[i].r_min = mn; trng[i].r_max = mx;
+            trng[i].g_min = mn; trng[i].g_max = mx;
+            trng[i].b_min = mn; trng[i].b_max = mx;
+        }}
+        DWORD row_out[256];
+        for (int d = 0; d < 256; d++) {{
+            BYTE cov = exh_mask[d];
+            row_out[d] = aa_rgb((BYTE)d, (BYTE)d, (BYTE)d, tpx, &trng[cov]);
+        }}
+        fwrite(row_out, 4, 256, fe);
+    }}
+    fclose(fe);
+    fprintf(stdout, "WINE_AA16_EXHAUSTIVE_OK triples=%llu mismatches=%llu\\n",
+            (unsigned long long)triples, (unsigned long long)mismatches);
+    return mismatches == 0 ? 0 : 4;
 }}
 """
 open(sys.argv[2], "w", encoding="utf-8").write(code)
 PYEOF
 clang -O2 -Wall -Wextra -Werror "$OUT/wine_aa16_oracle.c" -o "$OUT/wine_aa16_oracle"
-"$OUT/wine_aa16_oracle" "$OUT/wine_aa16_oracle.bin"
-echo "WINE_AA16_ORACLE_OK bytes=$(wc -c < "$OUT/wine_aa16_oracle.bin")"
+"$OUT/wine_aa16_oracle" "$OUT/wine_aa16_oracle.bin" "$OUT/wine_aa16_exhaustive.bin"
+echo "WINE_AA16_ORACLE_OK bytes=$(wc -c < "$OUT/wine_aa16_oracle.bin") exh_bytes=$(wc -c < "$OUT/wine_aa16_exhaustive.bin")"
 
 # 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)
 node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
@@ -282,6 +356,7 @@ node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
   "$OUT/js_base/wine-kpf1-mem1-js-baseline-il2.wasm" \
   "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb-il2.wasm" \
   "$OUT/hand/hand-simd128-ref.wasm" \
-  "$OUT/wine_aa16_oracle.bin"
+  "$OUT/wine_aa16_oracle.bin" \
+  "$OUT/wine_aa16_exhaustive.bin"
 
 (cd "$OUT" && find . -maxdepth 2 -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)
