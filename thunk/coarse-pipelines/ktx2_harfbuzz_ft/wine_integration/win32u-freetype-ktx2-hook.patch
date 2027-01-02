@@ -11,7 +11,7 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +#endif
  
  #ifdef SONAME_LIBFREETYPE
-@@ -3115,5 +3119,37 @@
+@@ -3115,7 +3119,39 @@
            font->matrix.eM21, font->matrix.eM22);
  
      format &= ~GGO_UNHINTED;
@@ -49,7 +49,9 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +        }
 +    }
 +#endif
-@@ -3324,5 +3360,14 @@
+ 
+     vertical_metrics = (tategaki && FT_HAS_VERTICAL(ft_face));
+@@ -3324,6 +3360,15 @@
      TRACE("font=%p\n", font);
  
      if (!font->scalable) return FALSE;
@@ -64,3 +66,4 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +    }
 +#endif
  
+     /* note: we store actual pointers in the names instead of offsets,
