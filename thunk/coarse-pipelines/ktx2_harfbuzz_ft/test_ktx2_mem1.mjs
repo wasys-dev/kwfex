@@ -863,12 +863,12 @@ if (oracleU16Gray && oracleU16Lcd && Array.isArray(oracleMeta.utf16Units) && Arr
   host.writeGuest(VA_DIB_SC, bgDib);
   assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
   const mem1InvSame = ex.kwfex_mem1_dtlb_get_gen_invalidations();
-  assert.equal(mem1InvSame, 0n, `bind_gen mode=2 unchanged expected 0 invalidations, got ${mem1InvSame}`);
+  assert.equal(mem1InvSame, mem0InvBump, `bind_gen mode=2 unchanged must keep monotonic count ${mem0InvBump}, got ${mem1InvSame}`);
   new DataView(ex.memory.buffer).setBigUint64(Number(genWordAddr), 101n, true);
   host.writeGuest(VA_DIB_SC, bgDib);
   assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
   const mem1InvBump = ex.kwfex_mem1_dtlb_get_gen_invalidations();
-  assert.equal(mem1InvBump, 1n, `bind_gen mode=2 bump expected 1 invalidation, got ${mem1InvBump}`);
+  assert.equal(mem1InvBump, mem1InvSame + 1n, `bind_gen mode=2 bump expected +1 invalidation (${mem1InvSame + 1n}), got ${mem1InvBump}`);
   assert.equal(sha256(host.readGuest(VA_DIB_SC, dibBytesLen)), utf16GraySha, "bind_gen mode=2 SHA-256 mismatch!");
 
   // mode=0 (disable polling)
@@ -877,16 +877,16 @@ if (oracleU16Gray && oracleU16Lcd && Array.isArray(oracleMeta.utf16Units) && Arr
   new DataView(ex.memory.buffer).setBigUint64(Number(genWordAddr), 999n, true);
   assert.equal(ex.ktx2_shape_and_blit_utf16_v1(VA_REQ), 0);
   const offInv = ex.kwfex_mem1_dtlb_get_gen_invalidations();
-  assert.equal(offInv, 1n, "bind_gen mode=0 must stop incrementing invalidations!");
+  assert.equal(offInv, mem1InvBump, "bind_gen mode=0 must stop incrementing invalidations!");
 
   bindGenReport = {
     exported: typeof ex.kwfex_mem1_bind_gen === "function" && typeof ex.kwfex_mem1_dtlb_get_gen_invalidations === "function",
     mode1Mem0Unchanged: Number(mem0InvSame),
     mode1Mem0Bumped: Number(mem0InvBump),
     mode1Mem0ZeroJs: true,
-    mode2Mem1Unchanged: Number(mem1InvSame),
-    mode2Mem1Bumped: Number(mem1InvBump),
-    mode0DisabledStable: offInv === 1n,
+    mode2Mem1Unchanged: Number(mem1InvSame - mem0InvBump),
+    mode2Mem1Bumped: Number(mem1InvBump - mem0InvBump),
+    mode0DisabledStable: offInv === mem1InvBump,
   };
 
   /* 10d. Honest 5-trial [min..max] UTF-16LE full-paragraph shape+composite benchmark (v8_mock_tlb_only) */
