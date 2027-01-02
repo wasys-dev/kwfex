@@ -810,9 +810,25 @@ static void comp_solid_line(const dib_info *dib, const POINT *start, const struc
 
 static void comp_copy_rect(const dib_info *dst, const RECT *rc, const dib_info *src,
                            const POINT *origin, int rop2, int overlap) {
-  (void)overlap;
   if (g_fault != 0) return;
   if (rop2 != R2_COPYPEN) { g_fault = KWFEX_DIB_ST_EINVAL; return; }
+#if !KWFEX_COMP_WASM64
+  if (g_clip_count == 0u) {
+    funcs_8888.copy_rect(dst, rc, src, origin, rop2, overlap);
+    g_mem0_pixel_ops++;
+    return;
+  }
+  RECT clipped[KWFEX_KDF2_MAX_CLIP_RECTS];
+  int cn = comp_clip_rect(rc, clipped, KWFEX_KDF2_MAX_CLIP_RECTS);
+  for (int i = 0; i < cn; ++i) {
+    POINT orig = { origin->x + (clipped[i].left - rc->left),
+                   origin->y + (clipped[i].top  - rc->top) };
+    funcs_8888.copy_rect(dst, &clipped[i], src, &orig, rop2, overlap);
+  }
+  if (cn > 0) g_mem0_pixel_ops++;
+  return;
+#else
+  (void)overlap;
   kwfex_dibdrv_prim_req_v1 q;
   comp_fill_base_req(&q, KWFEX_DIB_OP_COPY_RECT, dst, src);
   q.offset_x = origin->x - rc->left;
@@ -825,6 +841,7 @@ static void comp_copy_rect(const dib_info *dst, const RECT *rc, const dib_info *
     return;
   }
   comp_submit_kpf1_in_module(&q, rc, 1);
+#endif
 }
 
 static void comp_blend_rects(const dib_info *dst, int num, const RECT *rc, const dib_info *src,
