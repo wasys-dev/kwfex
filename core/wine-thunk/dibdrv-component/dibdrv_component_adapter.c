@@ -2056,7 +2056,7 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
         d_dib.compression = s_dib.compression = BI_RGB;
         d_dib.rect.right = s_dib.rect.right = d32.rect.right = W;
         d_dib.rect.bottom = s_dib.rect.bottom = d32.rect.bottom = H;
-        d_dib.color_table = s_dib.color_table = s_pal;
+        d_dib.color_table = s_dib.color_table = (const RGBQUAD *)s_pal;
         d_dib.color_table_size = s_dib.color_table_size = (bpp == 1u) ? 2u : 256u;
         d_dib.bits.ptr = s_n32_dst; d_dib.funcs = pf;
         s_dib.bits.ptr = s_n32_src; s_dib.funcs = pf;
