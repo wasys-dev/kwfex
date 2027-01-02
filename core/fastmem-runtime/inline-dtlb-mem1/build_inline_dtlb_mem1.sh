@@ -430,14 +430,15 @@ int main(void) {
   if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2056u, 9u, 1u) != 0 || st.gen_mode != 0u || st.gen_off != 0u) return 20;
   if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2056u, 1u, 1u) != 1) return 21;
   if (kwfex_mem1_dtlb_v2_bind_gen(&st, (uint64_t)sizeof(dummy_mem), 1u, 1u) != 0 || st.gen_mode != 0u || st.gen_off != 0u) return 22;
-  /* (c) invalidate_range >= 1024p O(1) shootdown (0xffffffffu + dirty_epoch++) */
+  /* (c) invalidate_range: 1024p stays selective, 1025p triggers O(1) shootdown (0xffffffffu + dirty_epoch++) */
+  if (kwfex_mem1_dtlb_v2_invalidate_range(&st, vaA, 1024u * 4096u) == 0xffffffffu) return 23;
   uint64_t ep_sh = st.dirty_epoch;
-  if (kwfex_mem1_dtlb_v2_invalidate_range(&st, vaA, 1024u * 4096u) != 0xffffffffu) return 23;
-  if (st.dirty_epoch != ep_sh + 1u) return 24;
+  if (kwfex_mem1_dtlb_v2_invalidate_range(&st, vaA, 1025u * 4096u) != 0xffffffffu) return 24;
+  if (st.dirty_epoch != ep_sh + 1u) return 25;
   /* (d) guest_mem_bytes resize epoch bump with identical (r,w,asid) */
   uint64_t ep_rs = st.dirty_epoch;
-  if (kwfex_mem1_dtlb_v2_bind(&st, rb, wb, (uint64_t)sizeof(dummy_mem) - 4096u, 1u) != 1) return 25;
-  if (st.dirty_epoch != ep_rs + 1u) return 26;
+  if (kwfex_mem1_dtlb_v2_bind(&st, rb, wb, (uint64_t)sizeof(dummy_mem) - 4096u, 1u) != 1) return 26;
+  if (st.dirty_epoch != ep_rs + 1u) return 27;
   return 0;
 }
 CEOF
