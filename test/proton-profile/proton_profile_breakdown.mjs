@@ -17,6 +17,7 @@ const opt = (n, d = null) => {
 
 const outDir = resolve(opt("--dir", "out/proton11-multisub-profile"));
 const baselineArm = opt("--baseline", "proton_stock_x86");
+const controlArm = opt("--control-arm", null);
 const candidateArm = opt("--candidate", null);
 const llvmArm = opt("--llvm-arm", null);
 const autobatchArm = opt("--autobatch", null);
@@ -179,6 +180,7 @@ const loadArm = (armName) => {
   return { raw, exit };
 };
 
+const { raw: ctrlRaw, exit: ctrlExit } = loadArm(controlArm);
 const { raw: candRaw, exit: candExit } = loadArm(candidateArm);
 const { raw: llvmRaw, exit: llvmExit } = loadArm(llvmArm);
 const { raw: abRaw, exit: abExit } = loadArm(autobatchArm);
@@ -200,6 +202,7 @@ const report = {
   inlineDtlbBoundCalls: 0,
   hostPageSliceCalls: 0,
   baseline_arm: baselineArm,
+  control_arm: controlArm,
   candidate_arm: candidateArm,
   llvm_arm: llvmArm,
   autobatch_arm: autobatchArm,
@@ -207,6 +210,7 @@ const report = {
   autobatch_mode: abRaw?.autobatch_mode ?? null,
   elf_identity: {
     [baselineArm]: baseRaw.elf_identity ?? null,
+    ...(controlArm && ctrlRaw ? { [controlArm]: ctrlRaw.elf_identity ?? null } : {}),
     ...(candidateArm && candRaw ? { [candidateArm]: candRaw.elf_identity ?? null } : {}),
     ...(llvmArm && llvmRaw ? { [llvmArm]: llvmRaw.elf_identity ?? null } : {}),
     ...(autobatchArm && abRaw ? { [autobatchArm]: abRaw.elf_identity ?? null } : {}),
@@ -215,6 +219,7 @@ const report = {
   coarse_pipeline_slot: coarseRaw?.coarse_pipeline ?? abRaw?.coarse_pipeline ?? { status: "none" },
   vm_halts: {
     [baselineArm]: baseExit,
+    ...(controlArm ? { [controlArm]: ctrlExit } : {}),
     ...(candidateArm ? { [candidateArm]: candExit } : {}),
     ...(llvmArm ? { [llvmArm]: llvmExit } : {}),
     ...(autobatchArm ? { [autobatchArm]: abExit } : {}),
@@ -234,6 +239,26 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
   const bStats = readJsonIfExists(join(outDir, `${baselineArm}-${wKey}-stats.json`));
   const bBuckets = buildBuckets(bEntry, bStats);
   const bSubs = subsystemBreakdown(wKey, bEntry.guest_result);
+
+  let ctrlSummary = null;
+  if (ctrlRaw?.workloads?.[wKey]) {
+    const ctEntry = ctrlRaw.workloads[wKey];
+    const ctStats = readJsonIfExists(join(outDir, `${controlArm}-${wKey}-stats.json`));
+    const ctBuckets = buildBuckets(ctEntry, ctStats);
+    const par = checkWorkloadParity(wKey, bEntry.guest_result, ctEntry.guest_result);
+    if (!par.ok) {
+      parityFailures.push(`control parity mismatch on ${wKey}: fbExact=${par.fbExact} extraExact=${par.extraExact}`);
+    }
+    ctrlSummary = {
+      buckets: ctBuckets,
+      guest_result: ctEntry.guest_result,
+      parity_ok: par.ok,
+      parity_note: par.ok ? "exact" : "MISMATCH",
+      delta_vs_stock_ms: round4(ctBuckets.steady_workload_ms - bBuckets.steady_workload_ms),
+      whole_app_speedup: ctBuckets.steady_workload_ms > 0 ? round4(bBuckets.steady_workload_ms / ctBuckets.steady_workload_ms) : null,
+      trial_summary: ctEntry.trial_summary ?? null,
+    };
+  }
 
   let candSummary = null;
   let wholeAppSpeedup = null;
@@ -428,6 +453,7 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
       guest_result: bEntry.guest_result,
       trial_summary: bEntry.trial_summary ?? null,
     },
+    control: ctrlSummary,
     candidate: candSummary,
     llvm_mem1: llvmSummary,
     autobatch: abSummary,

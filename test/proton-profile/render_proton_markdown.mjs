@@ -26,7 +26,7 @@ lines.push(`> **Runtime & workload note:** Strictly isolated **GE-Proton11-20** 
 lines.push("");
 lines.push(`- **Schema:** \`${report.schema}\` | **wineRuntime:** \`${report.wineRuntime}\` | **peProvenance:** \`${report.peProvenance ?? "mixed_per_workload"}\` | **Live Linux:** \`${report.liveLinuxIntegration}\` | **AutoBatch mode:** \`${report.autobatch_mode ?? "none"}\``);
 lines.push(`- **Safety & DTLB:** \`codeFlagDirectWriteViolations=${report.codeFlagDirectWriteViolations ?? 0}\` | \`codeFlagBlocked=${report.codeFlagBlocked ?? 0}\` | \`inlineDtlbBoundCalls=${report.inlineDtlbBoundCalls ?? 0}\` | \`hostPageSliceCalls=${report.hostPageSliceCalls ?? 0}\``);
-lines.push(`- **Arms:** \`${report.baseline_arm}\` | \`${report.candidate_arm ?? "none"}\` | \`${report.llvm_arm ?? "none"}\` | \`${report.autobatch_arm ?? "none"}\` | \`${report.coarse_arm ?? "none"}\``);
+lines.push(`- **Arms:** \`${report.baseline_arm}\`${report.control_arm ? ` | \`${report.control_arm}\`` : ""} | \`${report.candidate_arm ?? "none"}\` | \`${report.llvm_arm ?? "none"}\` | \`${report.autobatch_arm ?? "none"}\` | \`${report.coarse_arm ?? "none"}\``);
 if (report.ddb_dibsection_probe) {
   const dp = report.ddb_dibsection_probe;
   lines.push(`- **Live Linux \`ddb\` vs \`dibsection\` Probe:** \`ok=${dp.ok}\` | \`ddb: skipped=${dp.ddb?.counters?.dibsection_skipped} queued=${dp.ddb?.counters?.queued}\` | \`dibsection: skipped=${dp.dibsection?.counters?.dibsection_skipped} queued=${dp.dibsection?.counters?.queued}\``);
@@ -54,8 +54,8 @@ if (report.kdf2_live_probe) {
 lines.push("");
 lines.push("### End-to-End 5-Arm Summary (`[min..max]` across 3 trials)");
 lines.push("");
-lines.push("| Workload | Class | Stock x86 (ms) | Vtable M1 (ms) | LLVM Inline-DTLB (ms) | AutoBatch DDB (ms) | Coarse (ms) | AB `copyB` | Coarse `copyB` | DTLB (LLVM/AB/C) | Parity (M1/LLVM/AB/C) |");
-lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |");
+lines.push("| Workload | Class | Stock x86 (ms) | Ctrl C2+win32u (ms) | Vtable M1 (ms) | LLVM Inline-DTLB (ms) | AutoBatch DDB (ms) | Coarse (ms) | AB `copyB` | Coarse `copyB` | DTLB (LLVM/AB/C) | Parity (M1/LLVM/AB/C) |");
+lines.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |");
 
 const fmtMs = (buckets, ts) => {
   if (!buckets) return "—";
@@ -73,6 +73,7 @@ const fmtDtlb = (d) => {
 
 for (const [wKey, w] of Object.entries(report.workloads)) {
   const b = fmtMs(w.baseline.buckets, w.baseline.trial_summary);
+  const ct = fmtMs(w.control?.buckets, w.control?.trial_summary);
   const c = fmtMs(w.candidate?.buckets, w.candidate?.trial_summary);
   const l = fmtMs(w.llvm_mem1?.buckets, w.llvm_mem1?.trial_summary);
   const ab = fmtMs(w.autobatch?.buckets, w.autobatch?.trial_summary);
@@ -85,7 +86,7 @@ for (const [wKey, w] of Object.entries(report.workloads)) {
   const pAb = w.autobatch?.parity_note ?? "—";
   const pK = w.coarse?.parity_note ?? "—";
   const cls = w.peProvenance ?? "self_authored_synthetic_pe";
-  lines.push(`| \`${wKey}\` | \`${cls}\` | ${b} | ${c} | ${l} | ${ab} | ${k} | ${abCopy} | ${kCopy} | ${dtlbStr} | ${pM1}/${pL}/${pAb}/${pK} |`);
+  lines.push(`| \`${wKey}\` | \`${cls}\` | ${b} | ${ct} | ${c} | ${l} | ${ab} | ${k} | ${abCopy} | ${kCopy} | ${dtlbStr} | ${pM1}/${pL}/${pAb}/${pK} |`);
 }
 
 const abCounterEntries = Object.entries(report.workloads).filter(([, w]) => w.autobatch?.guest_counters);

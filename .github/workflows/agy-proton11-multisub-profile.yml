@@ -288,10 +288,10 @@ jobs:
       PROTON_DATA_ARTIFACT_ID: '18294957493'
       PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
       PROTON_DATA_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
-      LLVM_RUN_ID: '53284917109'
-      LLVM_ARTIFACT_ID: '18461030523'
-      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-4b12677fd8a75d6e3eece61657e4e7c1ec322925
-      LLVM_DIGEST: sha256:0ad3ecbbafa0925608ad67042e038ec709c07e10de450147b71412d9c1471862
+      LLVM_RUN_ID: '53285466809'
+      LLVM_ARTIFACT_ID: '18459629236'
+      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-9c59b8c01a1cbdf863a3d41b2678b7f4873c3a66
+      LLVM_DIGEST: sha256:f47403a1025278336128d18b4fd83f08213dca48c21de42dad42277ec3fe7b09
       COARSE_RUN_ID: '53285456822'
       COARSE_ARTIFACT_ID: '18461060746'
       COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-69ffeabe3aec60fc92e40bf0bd8393561ab31015
@@ -304,10 +304,10 @@ jobs:
       KTX2_ARTIFACT_ID: '18460087411'
       KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-3b5921401e865296e794c8757c8d5f95c2b3c2e7
       KTX2_DIGEST: sha256:6967f68757093918bd20bfeeab0b35f143b8f48e768565d48992490e8c842c49
-      KDF2_RUN_ID: '53285529463'
-      KDF2_ARTIFACT_ID: '18459819048'
-      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-51de993d69948bc3836f563a81cd4f04e5e6cea6
-      KDF2_DIGEST: sha256:47b58870f44f74617e4c3b1efc5d366992d043b6c4814465a43b1d627b8a4339
+      KDF2_RUN_ID: '53285525245'
+      KDF2_ARTIFACT_ID: '18460881306'
+      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-fbb20460d2db9a40140f68159d7db7f0c199a0ea
+      KDF2_DIGEST: sha256:df1b1d8c7ccdcb3481cef617227d7a1f2c8c519f2fa49f9d0e5bf3a54432cde4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -506,6 +506,28 @@ jobs:
             --probe-font "$PROBE_FONT" \
             --trials 3
 
+          # Arm 1b (diagnostic control): proton_stock_on_c2_win32u (C2 kernel + stripped patched win32u.so, hooks OFF; proton_stock_x86 stays sacred!)
+          node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
+            --arm proton_stock_on_c2_win32u \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --proton-data-img "$PROTON_DATA_IMG" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/proton11-multisub-profile" \
+            --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
+            --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
+            --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --tp1-pe "$PWD/$TP1_PE" \
+            --tp2-pe "$PWD/$TP2_PE" \
+            --tp3-pe "$PWD/$TP3_PE" \
+            --tp4-pe "$PWD/$TP4_PE" \
+            "${TP5_FLAG[@]}" \
+            "${TP6_FLAG[@]}" \
+            --probe-font "$PROBE_FONT" \
+            --overlay-win32u "$PWD/inputs/proton11-win32u/win32u.so" \
+            --trials 3
+
           # Arm 2: proton_vtable_m1
           NODE_OPTIONS="--import=$PWD/test/real-app-profile/thunk/abi10_vtable_m1_preload.mjs" \
           KWFEX_WINE_VTABLE_ARM="manual_v128" \
@@ -616,6 +638,7 @@ jobs:
           node test/proton-profile/proton_profile_breakdown.mjs \
             --dir "$PWD/out/proton11-multisub-profile" \
             --baseline proton_stock_x86 \
+            --control-arm proton_stock_on_c2_win32u \
             --candidate proton_vtable_m1 \
             --llvm-arm proton_llvm_auto_mem1_simd \
             --autobatch proton_transparent_autobatch_ddb \
