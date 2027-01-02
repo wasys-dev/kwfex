@@ -6851,6 +6851,322 @@ static void buildSubByteReadLoop(Function &F, const SubByteReadLoop &Shape) {
   }
 }
 
+struct Nibble4bppReadLoop {
+  Loop *L = nullptr;
+  BasicBlock *Header = nullptr;
+  BasicBlock *Preheader = nullptr;
+  BasicBlock *Latch = nullptr;
+  BasicBlock *Exit = nullptr;
+  BasicBlock *OddBB = nullptr;
+  BasicBlock *EvenBB = nullptr;
+  PHINode *CntPhi = nullptr;
+  Value *CntBack = nullptr;
+  PHINode *PosPhi = nullptr;
+  Value *PosInit = nullptr;
+  Value *PosBack = nullptr;
+  PHINode *SrcPhi = nullptr;
+  Value *SrcInit = nullptr;
+  Value *Bound = nullptr;
+  bool SignedBound = false;
+  Value *DstBase = nullptr;
+  Value *LutBase = nullptr;
+  Align DstAlign = Align(4);
+  Align LutAlign = Align(4);
+  SmallVector<std::pair<PHINode *, unsigned>, 4> ExitPhis; // 0=cnt,1=cntBack
+};
+
+static bool matchNibble4bppReadLoop(Loop &L, const DataLayout &DL,
+                                    Nibble4bppReadLoop &Out) {
+  if (!L.isInnermost() || L.getBlocks().size() != 4) return false;
+  BasicBlock *Header = L.getHeader();
+  BasicBlock *Preheader = L.getLoopPreheader();
+  BasicBlock *Latch = L.getLoopLatch();
+  BasicBlock *Exit = L.getExitBlock();
+  if (!Header || !Preheader || !Latch || !Exit ||
+      Latch == Header || Exit->getSinglePredecessor() != Latch)
+    return false;
+
+  // Header must branch on ((pos & 1) == 0) -> EvenBB, else OddBB.
+  auto *HBr = dyn_cast<BranchInst>(Header->getTerminator());
+  if (!HBr || !HBr->isConditional()) return false;
+  auto *HCmp = dyn_cast<ICmpInst>(HBr->getCondition());
+  if (!HCmp || HCmp->getPredicate() != ICmpInst::ICMP_EQ) return false;
+  auto *CZero = dyn_cast<ConstantInt>(HCmp->getOperand(1));
+  auto *HAnd = dyn_cast<BinaryOperator>(HCmp->getOperand(0));
+  if (!CZero || !CZero->isZero() || !HAnd || HAnd->getOpcode() != Instruction::And)
+    return false;
+  auto *COne = dyn_cast<ConstantInt>(HAnd->getOperand(1));
+  auto *PosPhi = dyn_cast<PHINode>(HAnd->getOperand(0));
+  if (!COne || !COne->isOne() || !PosPhi || PosPhi->getParent() != Header ||
+      !PosPhi->getType()->isIntegerTy(32))
+    return false;
+  BasicBlock *EvenBB = HBr->getSuccessor(0);
+  BasicBlock *OddBB = HBr->getSuccessor(1);
+  if (EvenBB == OddBB || EvenBB->getSinglePredecessor() != Header ||
+      OddBB->getSinglePredecessor() != Header ||
+      EvenBB->getSingleSuccessor() != Latch ||
+      OddBB->getSingleSuccessor() != Latch)
+    return false;
+
+  // Identify exactly 3 PHIs in Header: CntPhi (i64/i32 0,+1), PosPhi (i32 +1), SrcPhi (AS1 ptr).
+  PHINode *CntPhi = nullptr, *SrcPhi = nullptr;
+  for (PHINode &P : Header->phis()) {
+    if (P.getNumIncomingValues() != 2 ||
+        P.getBasicBlockIndex(Preheader) < 0 ||
+        P.getBasicBlockIndex(Latch) < 0)
+      return false;
+    if (&P == PosPhi) continue;
+    if (P.getType()->isPointerTy() && pointerAS(&P) == 1 && !SrcPhi) SrcPhi = &P;
+    else if ((P.getType()->isIntegerTy(32) || P.getType()->isIntegerTy(64)) && !CntPhi) CntPhi = &P;
+    else return false;
+  }
+  if (!CntPhi || !SrcPhi) return false;
+  auto *PInit = PosPhi->getIncomingValue(PosPhi->getBasicBlockIndex(Preheader));
+  auto *PBack = dyn_cast<BinaryOperator>(PosPhi->getIncomingValue(PosPhi->getBasicBlockIndex(Latch)));
+  if (!PBack || PBack->getOpcode() != Instruction::Add || PBack->getOperand(0) != PosPhi ||
+      !isa<ConstantInt>(PBack->getOperand(1)) || !cast<ConstantInt>(PBack->getOperand(1))->isOne() ||
+      !L.isLoopInvariant(PInit))
+    return false;
+  auto *CInit = dyn_cast<ConstantInt>(CntPhi->getIncomingValue(CntPhi->getBasicBlockIndex(Preheader)));
+  auto *CBack = dyn_cast<BinaryOperator>(CntPhi->getIncomingValue(CntPhi->getBasicBlockIndex(Latch)));
+  if (!CInit || !CInit->isZero() || !CBack || CBack->getOpcode() != Instruction::Add ||
+      CBack->getOperand(0) != CntPhi ||
+      !isa<ConstantInt>(CBack->getOperand(1)) || !cast<ConstantInt>(CBack->getOperand(1))->isOne())
+    return false;
+  Value *SrcInit = SrcPhi->getIncomingValue(SrcPhi->getBasicBlockIndex(Preheader));
+  if (!L.isLoopInvariant(SrcInit)) return false;
+
+  // Match OddBB: load i8 *SrcPhi, and 15, gep SrcPhi + 1.
+  LoadInst *OddLd = nullptr; BinaryOperator *OddAnd = nullptr; GetElementPtrInst *OddStep = nullptr;
+  for (Instruction &I : *OddBB) {
+    if (&I == OddBB->getTerminator() || isa<DbgInfoIntrinsic>(&I)) continue;
+    if (auto *Ld = dyn_cast<LoadInst>(&I); Ld && !OddLd && Ld->getPointerOperand() == SrcPhi &&
+        Ld->getType()->isIntegerTy(8) && !Ld->isAtomic() && !Ld->isVolatile()) { OddLd = Ld; continue; }
+    if (auto *BO = dyn_cast<BinaryOperator>(&I); BO && !OddAnd && BO->getOpcode() == Instruction::And &&
+        BO->getOperand(0) == OddLd && isa<ConstantInt>(BO->getOperand(1)) &&
+        cast<ConstantInt>(BO->getOperand(1))->getZExtValue() == 15) { OddAnd = BO; continue; }
+    if (auto *G = dyn_cast<GetElementPtrInst>(&I); G && !OddStep && G->getPointerOperand() == SrcPhi &&
+        G->getNumIndices() == 1 && G->getSourceElementType()->isIntegerTy(8) &&
+        isa<ConstantInt>(*G->idx_begin()) && cast<ConstantInt>(*G->idx_begin())->isOne()) { OddStep = G; continue; }
+    return false;
+  }
+  if (!OddLd || !OddAnd || !OddStep) return false;
+
+  // Match EvenBB: load i8 *SrcPhi, lshr 4.
+  LoadInst *EvenLd = nullptr; BinaryOperator *EvenShr = nullptr;
+  for (Instruction &I : *EvenBB) {
+    if (&I == EvenBB->getTerminator() || isa<DbgInfoIntrinsic>(&I)) continue;
+    if (auto *Ld = dyn_cast<LoadInst>(&I); Ld && !EvenLd && Ld->getPointerOperand() == SrcPhi &&
+        Ld->getType()->isIntegerTy(8) && !Ld->isAtomic() && !Ld->isVolatile()) { EvenLd = Ld; continue; }
+    if (auto *BO = dyn_cast<BinaryOperator>(&I); BO && !EvenShr && BO->getOpcode() == Instruction::LShr &&
+        BO->getOperand(0) == EvenLd && isa<ConstantInt>(BO->getOperand(1)) &&
+        cast<ConstantInt>(BO->getOperand(1))->getZExtValue() == 4) { EvenShr = BO; continue; }
+    return false;
+  }
+  if (!EvenLd || !EvenShr) return false;
+
+  // Match Latch: 2 PHIs (nibble, next SrcPhi), LUT load from AllocaInst, AS1 i32 store to DstBase[CntPhi].
+  PHINode *NibPhi = nullptr, *NextSrcPhi = nullptr;
+  for (PHINode &P : Latch->phis()) {
+    if (P.getNumIncomingValues() != 2) return false;
+    int EIdx = P.getBasicBlockIndex(EvenBB), OIdx = P.getBasicBlockIndex(OddBB);
+    if (EIdx < 0 || OIdx < 0) return false;
+    if (P.getType()->isIntegerTy(8) && P.getIncomingValue(EIdx) == EvenShr &&
+        P.getIncomingValue(OIdx) == OddAnd) NibPhi = &P;
+    else if (P.getType()->isPointerTy() && P.getIncomingValue(EIdx) == SrcPhi &&
+             P.getIncomingValue(OIdx) == OddStep) NextSrcPhi = &P;
+    else return false;
+  }
+  if (!NibPhi || !NextSrcPhi ||
+      SrcPhi->getIncomingValue(SrcPhi->getBasicBlockIndex(Latch)) != NextSrcPhi)
+    return false;
+
+  LoadInst *LutLd = nullptr; StoreInst *DstSt = nullptr;
+  GetElementPtrInst *LutGep = nullptr, *DstGep = nullptr;
+  for (Instruction &I : *Latch) {
+    if (isa<PHINode>(&I) || isa<DbgInfoIntrinsic>(&I) || &I == Latch->getTerminator()) continue;
+    if (auto *St = dyn_cast<StoreInst>(&I)) {
+      if (DstSt || St->isAtomic() || St->isVolatile() || !St->getValueOperand()->getType()->isIntegerTy(32))
+        return false;
+      DstSt = St;
+      continue;
+    }
+    if (auto *Ld = dyn_cast<LoadInst>(&I)) {
+      if (LutLd || Ld->isAtomic() || Ld->isVolatile() || pointerAS(Ld->getPointerOperand()) != 0 ||
+          !Ld->getType()->isIntegerTy(32))
+        return false;
+      LutLd = Ld;
+      continue;
+    }
+    if (auto *G = dyn_cast<GetElementPtrInst>(&I)) {
+      if (G->getPointerAddressSpace() == 1 && !DstGep && G->getNumIndices() == 1 &&
+          *G->idx_begin() == CntPhi && L.isLoopInvariant(G->getPointerOperand()) &&
+          DL.getTypeStoreSize(G->getSourceElementType()) == 4) { DstGep = G; continue; }
+      if (G->getPointerAddressSpace() == 0 && !LutGep && G->getNumIndices() == 1 &&
+          DL.getTypeStoreSize(G->getSourceElementType()) == 4 &&
+          isa<AllocaInst>(getUnderlyingObject(G->getPointerOperand()))) { LutGep = G; continue; }
+      return false;
+    }
+  }
+  if (!LutLd || !DstSt || !LutGep || !DstGep ||
+      LutLd->getPointerOperand() != LutGep ||
+      DstSt->getPointerOperand() != DstGep ||
+      DstSt->getValueOperand() != LutLd)
+    return false;
+  // Verify LutGep index is zext(NibPhi).
+  auto *LutIdx = dyn_cast<ZExtInst>(*LutGep->idx_begin());
+  if (!LutIdx || LutIdx->getOperand(0) != NibPhi) return false;
+
+  auto *LBr = dyn_cast<BranchInst>(Latch->getTerminator());
+  if (!LBr || !LBr->isConditional()) return false;
+  bool ExitOnTrue = (LBr->getSuccessor(0) == Exit);
+  auto *LCmp = dyn_cast<ICmpInst>(LBr->getCondition());
+  if (!LCmp || (LCmp->getOperand(0) != CBack && LCmp->getOperand(1) != CBack)) return false;
+  Value *Bnd = LCmp->getOperand(LCmp->getOperand(0) == CBack ? 1 : 0);
+  bool SignedLess = (LCmp->getPredicate() == ICmpInst::ICMP_SLT && !ExitOnTrue && LCmp->getOperand(0) == CBack);
+  bool UnsignedLess = (LCmp->getPredicate() == ICmpInst::ICMP_ULT && !ExitOnTrue && LCmp->getOperand(0) == CBack);
+  SmallPtrSet<Instruction *, 8> Vis;
+  if (!Bnd || Bnd->getType() != CntPhi->getType() ||
+      !isCondHoistableTripExpr(Bnd, L, Vis) || !(SignedLess || UnsignedLess))
+    return false;
+
+  for (PHINode &EP : Exit->phis()) {
+    if (EP.getNumIncomingValues() != 1 || EP.getIncomingBlock(0) != Latch) return false;
+    Value *EV = EP.getIncomingValue(0);
+    if (EV == CntPhi) Out.ExitPhis.push_back({&EP, 0});
+    else if (EV == CBack) Out.ExitPhis.push_back({&EP, 1});
+    else return false;
+  }
+
+  Out.L = &L; Out.Header = Header; Out.Preheader = Preheader; Out.Latch = Latch; Out.Exit = Exit;
+  Out.OddBB = OddBB; Out.EvenBB = EvenBB;
+  Out.CntPhi = CntPhi; Out.CntBack = CBack;
+  Out.PosPhi = PosPhi; Out.PosInit = PInit; Out.PosBack = PBack;
+  Out.SrcPhi = SrcPhi; Out.SrcInit = SrcInit;
+  Out.Bound = Bnd; Out.SignedBound = SignedLess;
+  Out.DstBase = DstGep->getPointerOperand();
+  Out.LutBase = LutGep->getPointerOperand();
+  Out.DstAlign = DstSt->getAlign();
+  Out.LutAlign = LutLd->getAlign();
+  return true;
+}
+
+static void buildNibble4bppReadLoop(Function &F, const Nibble4bppReadLoop &Shape) {
+  Module &M = *F.getParent();
+  LLVMContext &C = F.getContext();
+  Type *I8 = Type::getInt8Ty(C);
+  Type *I32 = Type::getInt32Ty(C);
+  Type *I64 = Type::getInt64Ty(C);
+  PointerType *BackingPtrTy = PointerType::get(C, 2);
+
+  FunctionType *SpanTy = FunctionType::get(I32, {I64, I32, I32}, false);
+  FunctionCallee WriteSlice = addWasmImport(
+      M, "__kwfex_auto_page_slice_write_span", "kwfex_guestva_raw",
+      "page_slice_write_span", SpanTy);
+  FunctionCallee ReadSlice = addWasmImport(
+      M, "__kwfex_auto_page_slice_read_span", "kwfex_guestva_raw",
+      "page_slice_read_span", SpanTy);
+
+  BasicBlock *Preheader = Shape.Preheader;
+  BasicBlock *Header = Shape.Header;
+  BasicBlock *Exit = Shape.Exit;
+  BasicBlock *Check = BasicBlock::Create(C, "nib4.slice.check", &F, Header);
+  BasicBlock *FastInit = BasicBlock::Create(C, "nib4.slice.fast.init", &F, Header);
+  BasicBlock *FastHdr = BasicBlock::Create(C, "nib4.slice.fast.hdr", &F, Header);
+  BasicBlock *FastBody = BasicBlock::Create(C, "nib4.slice.fast.body", &F, Header);
+
+  IRBuilder<> EntryB(&*F.getEntryBlock().getFirstInsertionPt());
+  ArrayType *OffArrTy = ArrayType::get(I64, 2);
+  AllocaInst *Offsets = EntryB.CreateAlloca(OffArrTy, nullptr, "nib4.slice.offs");
+  auto OffPtr = [&](unsigned Idx, IRBuilder<> &B) -> Value * {
+    return B.CreateInBoundsGEP(OffArrTy, Offsets,
+                               {ConstantInt::get(I32, 0), ConstantInt::get(I32, Idx)});
+  };
+  auto MarkSliceVA = [&](Value *V) {
+    if (auto *I = dyn_cast<Instruction>(V))
+      I->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+  };
+
+  cast<BranchInst>(Preheader->getTerminator())->setSuccessor(0, Check);
+  IRBuilder<> CB(Check);
+  DenseMap<Value *, Value *> Clones;
+  Value *TripBnd = cloneTripExpression(Shape.Bound, *Shape.L, CB, Clones);
+  auto *CntTy = cast<IntegerType>(Shape.CntPhi->getType());
+  Value *PosOk = Shape.SignedBound
+      ? CB.CreateICmpSGT(TripBnd, ConstantInt::get(CntTy, 0))
+      : CB.CreateICmpNE(TripBnd, ConstantInt::get(CntTy, 0));
+  Value *InCap = CB.CreateICmpULE(TripBnd, ConstantInt::get(CntTy, 16384u));
+  Value *Cap32 = CntTy->getBitWidth() == 32 ? TripBnd : CB.CreateTrunc(TripBnd, I32);
+  Value *DstReqBytes = CB.CreateMul(Cap32, ConstantInt::get(I32, 4));
+  // Starting nibble parity p0 = posInit & 1; bytes read = ((p0 + Cap32 + 1) >> 1).
+  Value *P0 = CB.CreateAnd(Shape.PosInit, ConstantInt::get(I32, 1));
+  Value *SrcReqBytes = CB.CreateLShr(
+      CB.CreateAdd(CB.CreateAdd(P0, Cap32), ConstantInt::get(I32, 1)),
+      ConstantInt::get(I32, 1));
+  Value *DstVA = CB.CreatePtrToInt(Shape.DstBase, I64, "nib4.dst.va");
+  Value *SrcVA = CB.CreatePtrToInt(Shape.SrcInit, I64, "nib4.src.va");
+  MarkSliceVA(DstVA);
+  MarkSliceVA(SrcVA);
+  CB.CreateStore(ConstantInt::get(I64, 0), OffPtr(0, CB));
+  CB.CreateStore(ConstantInt::get(I64, 0), OffPtr(1, CB));
+  Value *DWB = CB.CreateCall(WriteSlice, {DstVA, DstReqBytes, CB.CreatePtrToInt(OffPtr(0, CB), I32)});
+  Value *SRB = CB.CreateCall(ReadSlice, {SrcVA, SrcReqBytes, CB.CreatePtrToInt(OffPtr(1, CB), I32)});
+  Value *DstOff = CB.CreateLoad(I64, OffPtr(0, CB));
+  Value *SrcOff = CB.CreateLoad(I64, OffPtr(1, CB));
+  Value *DCB64 = CB.CreateZExt(DstReqBytes, I64);
+  Value *SCB64 = CB.CreateZExt(SrcReqBytes, I64);
+  Value *Disj = CB.CreateOr(CB.CreateICmpULE(CB.CreateAdd(DstOff, DCB64), SrcOff),
+                            CB.CreateICmpULE(CB.CreateAdd(SrcOff, SCB64), DstOff));
+  Value *Ok = CB.CreateAnd(CB.CreateAnd(PosOk, InCap),
+                           CB.CreateAnd(CB.CreateAnd(CB.CreateICmpEQ(DWB, DstReqBytes),
+                                                     CB.CreateICmpEQ(SRB, SrcReqBytes)),
+                                        Disj));
+  CB.CreateCondBr(Ok, FastInit, Header);
+
+  IRBuilder<> FIB(FastInit);
+  auto *DstRoot = cast<Instruction>(FIB.CreateIntToPtr(DstOff, BackingPtrTy, "nib4.dst.root"));
+  DstRoot->setMetadata("kwfex.backing.slice.root", MDNode::get(C, {}));
+  auto *SrcRoot = cast<Instruction>(FIB.CreateIntToPtr(SrcOff, BackingPtrTy, "nib4.src.root"));
+  SrcRoot->setMetadata("kwfex.backing.slice.root", MDNode::get(C, {}));
+  Value *CapCnt = CntTy->getBitWidth() == 32 ? static_cast<Value *>(Cap32)
+                                             : FIB.CreateZExt(Cap32, CntTy);
+  FIB.CreateBr(FastHdr);
+
+  IRBuilder<> FH(FastHdr);
+  PHINode *FIdx = FH.CreatePHI(I32, 2, "nib4.fidx");
+  FIdx->addIncoming(ConstantInt::get(I32, 0), FastInit);
+  FH.CreateCondBr(FH.CreateICmpULT(FIdx, Cap32), FastBody, Exit);
+
+  IRBuilder<> FB(FastBody);
+  Value *NibPos = FB.CreateAdd(P0, FIdx);
+  Value *ByteIdx = FB.CreateZExt(FB.CreateLShr(NibPos, ConstantInt::get(I32, 1)), I64);
+  auto *SrcB = FB.CreateLoad(I8, FB.CreateGEP(I8, SrcRoot, ByteIdx), "nib4.byte");
+  SrcB->setAlignment(Align(1));
+  Value *IsOdd = FB.CreateICmpNE(FB.CreateAnd(NibPos, ConstantInt::get(I32, 1)),
+                                 ConstantInt::get(I32, 0));
+  Value *LoNib = FB.CreateAnd(SrcB, ConstantInt::get(I8, 15));
+  Value *HiNib = FB.CreateLShr(SrcB, ConstantInt::get(I8, 4));
+  Value *Nib = FB.CreateZExt(FB.CreateSelect(IsOdd, LoNib, HiNib), I64);
+  auto *Color = FB.CreateLoad(I32, FB.CreateGEP(I32, Shape.LutBase, Nib), "nib4.color");
+  Color->setAlignment(Shape.LutAlign);
+  auto *DstSt = FB.CreateStore(Color, FB.CreateGEP(I32, DstRoot, FIdx));
+  DstSt->setAlignment(Shape.DstAlign);
+  FIdx->addIncoming(FB.CreateAdd(FIdx, ConstantInt::get(I32, 1)), FastBody);
+  BranchInst *FastBack = FB.CreateBr(FastHdr);
+  setLoopVectorization(FastBack, false, true);
+
+  Shape.CntPhi->setIncomingBlock(Shape.CntPhi->getBasicBlockIndex(Preheader), Check);
+  Shape.PosPhi->setIncomingBlock(Shape.PosPhi->getBasicBlockIndex(Preheader), Check);
+  Shape.SrcPhi->setIncomingBlock(Shape.SrcPhi->getBasicBlockIndex(Preheader), Check);
+  for (auto &Pair : Shape.ExitPhis) {
+    Value *FV = (Pair.second == 0)
+        ? FIB.CreateSub(CapCnt, ConstantInt::get(CntTy, 1))
+        : static_cast<Value *>(CapCnt);
+    if (auto *Inst = dyn_cast<Instruction>(FV)) Inst->moveBefore(FastInit->getTerminator());
+    Pair.first->addIncoming(FV, FastHdr);
+  }
+}
+
 class GuestVaHoistPageSlicePass : public PassInfoMixin<GuestVaHoistPageSlicePass> {
   bool VectorizableBacking;
   bool PackedByteU32Candidate;
@@ -6904,6 +7220,7 @@ public:
       SmallVector<WrapSrcPatternLoop, 4> MatchedWrapLoops;
       SmallVector<FixedStrideLoop, 4> MatchedFixedStrideLoops;
       SmallVector<SubByteReadLoop, 4> MatchedSubByteLoops;
+      SmallVector<Nibble4bppReadLoop, 4> MatchedNibble4bppLoops;
       for (Loop *L : Innermost) {
         NestedPageSliceLoop Inner;
         std::string InnerReason;
@@ -6932,6 +7249,11 @@ public:
             continue;
           }
           if (VectorizableBacking && InnerReason == "innermost_loop_not_single_block") {
+            Nibble4bppReadLoop Nib4;
+            if (matchNibble4bppReadLoop(*L, M.getDataLayout(), Nib4)) {
+              MatchedNibble4bppLoops.push_back(std::move(Nib4));
+              continue;
+            }
             ConditionalPageSliceLoop Cond;
             std::string CondReason;
             if (matchConditionalNestedPageSliceLoop(*L, M.getDataLayout(), Cond, CondReason)) {
@@ -6989,6 +7311,14 @@ public:
                << " dst_width_bytes=" << SB.DstElemBytes
                << " src_bit_shift=" << SB.BitShift
                << " checked_fallback=1\n";
+      }
+      for (const Nibble4bppReadLoop &N4 : MatchedNibble4bppLoops) {
+        buildNibble4bppReadLoop(F, N4);
+        ++Hoisted;
+        ++ReadWrite;
+        errs() << "KWFEX_GUESTVA_AUTO_HOIST_NIBBLE4 fn=" << F.getName()
+               << " loop=" << N4.Header->getName()
+               << " dst_width_bytes=4 checked_fallback=1\n";
       }
       for (const WrapSrcPatternLoop &Wrap : MatchedWrapLoops) {
         buildWrapSrcPatternLoop(F, Wrap);
