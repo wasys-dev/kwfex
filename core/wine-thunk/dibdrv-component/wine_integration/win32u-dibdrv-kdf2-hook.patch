@@ -1,6 +1,6 @@
 --- a/dlls/win32u/dibdrv/graphics.c
 +++ b/dlls/win32u/dibdrv/graphics.c
-@@ -897,8 +897,12 @@
+@@ -897,9 +897,13 @@
  BOOL dibdrv_ExtTextOut( PHYSDEV dev, INT x, INT y, UINT flags,
                          const RECT *rect, LPCWSTR str, UINT count, const INT *dx )
  {
@@ -13,6 +13,7 @@
 +    extern int kwfex_kdf2_w32_hook_exttextout( void );
 +    (void)kwfex_kdf2_w32_hook_exttextout();
 +#endif
+     if (!pdev->font) return FALSE;
 @@ -995,4 +999,8 @@
  BOOL dibdrv_Ellipse( PHYSDEV dev, INT left, INT top, INT right, INT bottom )
  {
