@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { auditReport, auditCHeaderText, classifyTrialComparison } from "./audit_truth_gates.mjs";
+import { auditReport, auditCHeaderText, auditPEAndCounterText, classifyTrialComparison } from "./audit_truth_gates.mjs";
 import { buildHonestDashboard } from "./render_honest_dashboard.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -362,6 +362,31 @@ check("pr123_v2_schema_enforces_min_trial_ms_and_spreads", () => {
   assert.equal(r.ok, false);
   assert.ok(hasCode(r, "BENCH_MIN_TRIAL_MS_TOO_SHORT"));
   assert.ok(hasCode(r, "BENCH_INSUFFICIENT_REPS"));
+});
+
+// 21. Static catches for CreateCompatibleBitmap on DIBSection-selected DC & silent `?.queued ?? 0`.
+check("pe_ddb_and_counter_null_coercion_linters", () => {
+  const badC = `
+    HDC mem = CreateCompatibleDC(NULL);
+    HBITMAP proto = CreateDIBSection(mem, &bmi, 0, &bits, NULL, 0);
+    SelectObject(mem, proto);
+    HBITMAP ddb = CreateCompatibleBitmap(mem, 512, 512);
+  `;
+  assert.ok(auditPEAndCounterText("tp1_sdl2_sprite.c", badC).some((f) => f.code === "PE_CCB_ON_DIBSECTION_DC"));
+
+  const goodC = `
+    HDC screen_dc = GetDC(NULL);
+    HDC ddb_dc = CreateCompatibleDC(screen_dc);
+    HBITMAP dib = CreateDIBSection(screen_dc, &bmi, 0, &bits, NULL, 0);
+    SelectObject(ddb_dc, dib);
+    HBITMAP ddb = CreateCompatibleBitmap(screen_dc, 512, 512);
+  `;
+  assert.deepEqual(auditPEAndCounterText("ddb_dibsection_probe.c", goodC), []);
+
+  const badMjs = "const queued = Number(aw.autobatch_counters?.queued ?? 0);";
+  assert.ok(auditPEAndCounterText("compare_third_party_pe.mjs", badMjs).some((f) => f.code === "COUNTER_SILENT_NULL_TO_ZERO"));
+  const goodMjs = "const queued = aw.autobatch_counters?.queued ?? 'n/a';";
+  assert.deepEqual(auditPEAndCounterText("compare_third_party_pe.mjs", goodMjs), []);
 });
 
 console.log(`TRUTH_GATE_SELF_TESTS=PASS total=${passed}`);

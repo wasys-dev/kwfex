@@ -709,6 +709,42 @@ export function auditCHeaderText(filePath, text) {
   return findings;
 }
 
+export function auditPEAndCounterText(filePath, text) {
+  const findings = [];
+  if (/\.c$/.test(filePath)) {
+    // Catch Win32/Wine footgun: CreateCompatibleBitmap() on a DC that had a CreateDIBSection selected
+    // produces a DIBSection (is_bitmapobj_dib == 1), NOT a true DDB!
+    const createsDib = /CreateDIBSection\s*\(/.test(text);
+    const selectsInto = [...text.matchAll(/SelectObject\s*\(\s*(\w+)\s*,/g)].map((m) => m[1]);
+    for (const m of text.matchAll(/CreateCompatibleBitmap\s*\(\s*(\w+)\s*,/g)) {
+      const dcVar = m[1];
+      if (createsDib && selectsInto.includes(dcVar) && !/GetDC\s*\(\s*NULL\s*\)/.test(dcVar)) {
+        // Ignore if dcVar was assigned directly from GetDC(NULL).
+        const isScreenDc = new RegExp(`\\b${dcVar}\\s*=\\s*GetDC\\s*\\(\\s*NULL\\s*\\)`).test(text);
+        if (!isScreenDc) {
+          findings.push({
+            code: "PE_CCB_ON_DIBSECTION_DC",
+            file: filePath,
+            message: `CreateCompatibleBitmap(${dcVar}, ...) called on DC with SelectObject() + CreateDIBSection() in TU — Wine creates a DIBSection (is_bitmapobj_dib==1), not a true DDB`,
+          });
+        }
+      }
+    }
+  }
+  if (/\.mjs$/.test(filePath)) {
+    // Catch silent null/undefined -> 0 coercion on autobatch telemetry counters.
+    const badCoerce = /\?\.\s*(queued|dibsection_skipped|batches|flushed)\s*\?\?\s*0\b/;
+    if (badCoerce.test(text)) {
+      findings.push({
+        code: "COUNTER_SILENT_NULL_TO_ZERO",
+        file: filePath,
+        message: "autobatch counter silently coerced from undefined/null to 0 (`?.queued ?? 0` or `?.dibsection_skipped ?? 0`) — report n/a or fail explicitly",
+      });
+    }
+  }
+  return findings;
+}
+
 export function auditSourceTree(rootDir) {
   const findings = [];
   const walk = (dir) => {
@@ -728,6 +764,7 @@ export function auditSourceTree(rootDir) {
           });
         }
         findings.push(...auditCHeaderText(full, text));
+        findings.push(...auditPEAndCounterText(full, text));
       }
     }
   };
