@@ -46,6 +46,9 @@ extern int32_t kwfex_wine_dib_prim_dispatch_v1(const void *req_ptr, int32_t *sta
 extern int32_t kwfex_c1_atomic_blend_32_runtime_alpha(
     const void *dst, const void *rect, const void *src, const void *offset,
     uint32_t source_alpha, uint32_t alpha_format);
+extern void kwfex_wine_blend_8888_runtime_alpha(
+    const void *dst, const void *rect, const void *src, const void *offset,
+    uint32_t source_alpha, uint32_t alpha_format);
 extern int32_t kwfex_c1_atomic_solid_16(const void *dst, const void *rect, uint32_t and_m, uint32_t xor_m);
 extern int32_t kwfex_c1_atomic_solid_24(const void *dst, const void *rect, uint32_t and_m, uint32_t xor_m);
 extern int32_t kwfex_c1_atomic_copy_rect_16(
@@ -1100,6 +1103,61 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
 #define KWFEX_MEM1_KPF1_BYTES      192u
 
 typedef struct {
+  int32_t left, top, right, bottom;
+} batch_rect_t;
+
+typedef struct {
+  int32_t x, y;
+} batch_point_t;
+
+typedef struct {
+  uint64_t bits_va;
+  uint64_t color_table_va;
+  int32_t  bit_count;
+  int32_t  width;
+  int32_t  height;
+  int32_t  stride;
+  uint32_t compression;
+  uint32_t red_mask;
+  uint32_t green_mask;
+  uint32_t blue_mask;
+  int32_t  red_shift;
+  int32_t  green_shift;
+  int32_t  blue_shift;
+  int32_t  red_len;
+  int32_t  green_len;
+  int32_t  blue_len;
+  uint32_t access_perms;
+  uint32_t reserved;
+} batch_dib_info_t;
+
+_Static_assert(sizeof(batch_dib_info_t) == 80u, "batch_dib_info_t must match Wine dib_info (80 B)");
+_Static_assert(__builtin_offsetof(batch_dib_info_t, bits_va) == 0u, "bits_va ABI");
+_Static_assert(__builtin_offsetof(batch_dib_info_t, color_table_va) == 8u, "color_table_va ABI");
+_Static_assert(__builtin_offsetof(batch_dib_info_t, stride) == 28u, "stride ABI");
+
+static inline void batch_surface_to_dib(batch_dib_info_t *out, const uint8_t *req, uint32_t base) {
+  out->bits_va        = rd_u64_p(req, base + 0u);
+  out->color_table_va = rd_u64_p(req, base + 8u);
+  out->bit_count      = (int32_t)rd_u32_p(req, base + 28u);
+  out->width          = rd_i32_p(req, base + 16u);
+  out->height         = rd_i32_p(req, base + 20u);
+  out->stride         = rd_i32_p(req, base + 24u);
+  out->compression    = rd_u32_p(req, base + 32u);
+  out->red_mask       = rd_u32_p(req, base + 36u);
+  out->green_mask     = rd_u32_p(req, base + 40u);
+  out->blue_mask      = rd_u32_p(req, base + 44u);
+  out->red_shift      = (int32_t)req[base + 52u];
+  out->green_shift    = (int32_t)req[base + 53u];
+  out->blue_shift     = (int32_t)req[base + 54u];
+  out->red_len        = (int32_t)req[base + 55u];
+  out->green_len      = (int32_t)req[base + 56u];
+  out->blue_len       = (int32_t)req[base + 57u];
+  out->access_perms   = 3u;
+  out->reserved       = 0u;
+}
+
+typedef struct {
   uint64_t dst_va;
   uint64_t src_va;
   uint64_t dst_off;
@@ -1112,6 +1170,10 @@ typedef struct {
   uint32_t xor_m;
   int32_t  dst_stride;
   int32_t  src_stride;
+  int32_t  rl;
+  int32_t  rt;
+  int32_t  ox;
+  int32_t  oy;
   uint8_t  cross_stride_overlap;
   uint8_t  dst_contig;
   uint8_t  src_contig;
@@ -1143,32 +1205,75 @@ static inline int32_t batch_read_bytes_mem0(uint64_t va, uint8_t *dst, uint32_t 
   return 0;
 }
 
+/* Direct-DTLB preflight helpers: zero writes/evictions on 2-slot MRU / 2-way cache! */
 static inline int32_t batch_preflight_span_no_epoch(uint64_t va, uint64_t len, int is_write) {
   uint64_t pos = 0u;
   while (pos < len) {
     uint64_t rem = len - pos;
     int32_t ask = rem > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)rem;
+    uint64_t cur = va + pos;
     uint64_t off = 0u;
-    int32_t got = is_write
-        ? cached_lookup_span(va + pos, ask, (uint32_t)(uintptr_t)&off, g_wmru, g_wcache, 1)
-        : cached_lookup_span(va + pos, ask, (uint32_t)(uintptr_t)&off, g_rmru, g_rcache, 0);
-    if (got < 0) return got;
-    if (got == 0) return -1;
+    int32_t got = dtlb_lookup_span_direct(cur, ask, is_write, &off);
+    if (got == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+    if (got <= 0) {
+      got = is_write
+          ? cached_lookup_span(cur, ask, (uint32_t)(uintptr_t)&off, g_wmru, g_wcache, 1)
+          : cached_lookup_span(cur, ask, (uint32_t)(uintptr_t)&off, g_rmru, g_rcache, 0);
+      if (got < 0) return got;
+      if (got == 0) return -1;
+    }
     pos += (uint64_t)(uint32_t)got;
   }
   return 0;
 }
 
-static inline int32_t batch_preflight_rect_no_epoch(
-    uint64_t va, int32_t stride, uint64_t row_bytes, uint32_t height, int is_write) {
+static inline int32_t batch_preflight_rect_seeded(
+    uint64_t va, int32_t stride, uint64_t row_bytes, uint32_t height, int is_write,
+    uint64_t checked_start, uint64_t checked_end) {
   uint64_t st = (uint64_t)(uint32_t)stride;
   if (row_bytes == st) {
     uint64_t total = (uint64_t)(height - 1u) * st + row_bytes;
-    return batch_preflight_span_no_epoch(va, total, is_write);
+    if (checked_end > checked_start && va == checked_start && total <= checked_end - va) {
+      return 0;
+    }
+    uint64_t skip = (checked_end > checked_start && va == checked_start && checked_end > va)
+        ? (checked_end - va) : 0u;
+    if (skip >= total) return 0;
+    return batch_preflight_span_no_epoch(va + skip, total - skip, is_write);
   }
   for (uint32_t y = 0u; y < height; ++y) {
-    int32_t rc = batch_preflight_span_no_epoch(va + (uint64_t)y * st, row_bytes, is_write);
-    if (rc != 0) return rc;
+    uint64_t row_va = va + (uint64_t)y * st;
+    if (checked_end > checked_start && row_va >= checked_start && row_va < checked_end &&
+        row_bytes <= checked_end - row_va) {
+      continue;
+    }
+    uint64_t pos = 0u;
+    if (checked_end > checked_start && row_va >= checked_start && row_va < checked_end) {
+      pos = checked_end - row_va;
+      if (pos >= row_bytes) continue;
+    }
+    while (pos < row_bytes) {
+      uint64_t cur = row_va + pos;
+      uint64_t rem = row_bytes - pos;
+      uint64_t ask64 = rem > (uint64_t)WIN_SIZE ? (uint64_t)WIN_SIZE : rem;
+      /* Validate through end of the exact same 4 KiB page (zero extra pages probed!)
+       * so the next padded-stride row inside this page skips DTLB lookup cleanly. */
+      uint64_t page_left = (uint64_t)KWFEX_TLB_PAGE_SIZE - (cur & KWFEX_TLB_PAGE_MASK);
+      int32_t ask = (int32_t)(ask64 > page_left ? ask64 : page_left);
+      uint64_t off = 0u;
+      int32_t got = dtlb_lookup_span_direct(cur, ask, is_write, &off);
+      if (got == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+      if (got <= 0) {
+        got = is_write
+            ? cached_lookup_span(cur, (int32_t)ask64, (uint32_t)(uintptr_t)&off, g_wmru, g_wcache, 1)
+            : cached_lookup_span(cur, (int32_t)ask64, (uint32_t)(uintptr_t)&off, g_rmru, g_rcache, 0);
+        if (got < 0) return got;
+        if (got == 0) return -1;
+      }
+      checked_start = cur;
+      checked_end   = cur + (uint64_t)(uint32_t)got;
+      pos += (uint64_t)(uint32_t)got;
+    }
   }
   return 0;
 }
@@ -1343,6 +1448,10 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
     it->xor_m = xor_m;
     it->dst_stride = dst;
     it->src_stride = 0;
+    it->rl = rl;
+    it->rt = rt;
+    it->ox = 0;
+    it->oy = 0;
     it->cross_stride_overlap = 0u;
     it->dst_contig = 0u;
     it->src_contig = 0u;
@@ -1350,6 +1459,7 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
 
     if (op == 1u) {
       if (and_m != 0u) return 1;
+      uint64_t dw_cs = 0u, dw_ce = 0u;
       if (dlen <= (uint64_t)WIN_SIZE) {
         uint64_t doff = 0u;
         int32_t wdgot = dtlb_lookup_span_direct(dva, (int32_t)dlen, 1, &doff);
@@ -1357,10 +1467,13 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
         if (wdgot >= (int32_t)dlen) {
           it->dst_off = doff;
           it->dst_contig = 1u;
+        } else if (wdgot > 0) {
+          dw_cs = dva;
+          dw_ce = dva + (uint64_t)(uint32_t)wdgot;
         }
       }
       if (!it->dst_contig) {
-        int32_t wrc = batch_preflight_rect_no_epoch(dva, dst, row_bytes, (uint32_t)rh, 1);
+        int32_t wrc = batch_preflight_rect_seeded(dva, dst, row_bytes, (uint32_t)rh, 1, dw_cs, dw_ce);
         if (wrc != 0) return wrc;
       }
       continue;
@@ -1420,6 +1533,8 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
     it->src_stride = sst;
     it->src_va = sva;
     it->slen = slen;
+    it->ox = ox;
+    it->oy = oy;
     if (op == 2u && d_st != s_st) {
       int disjoint = (dva + dlen <= sva) || (sva + slen <= dva);
       if (!disjoint) it->cross_stride_overlap = 1u;
@@ -1432,7 +1547,9 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
       }
     }
 
-    /* 1-lookup tiny-widget fast path for dst (and dst-read when blend) + src. */
+    /* 1-lookup tiny-widget fast path for dst (and dst-read when blend) + src,
+     * seeding failed partial spans straight into direct-DTLB preflight (0 MRU thrash!). */
+    uint64_t dw_cs = 0u, dw_ce = 0u, dr_cs = 0u, dr_ce = 0u, sr_cs = 0u, sr_ce = 0u;
     if (dlen <= (uint64_t)WIN_SIZE) {
       uint64_t doff = 0u;
       int32_t wdgot = dtlb_lookup_span_direct(dva, (int32_t)dlen, 1, &doff);
@@ -1444,18 +1561,28 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
           if (drdgot >= (int32_t)dlen) {
             it->dst_off = doff;
             it->dst_contig = 1u;
+          } else {
+            dw_cs = dva;
+            dw_ce = dva + dlen;
+            if (drdgot > 0) {
+              dr_cs = dva;
+              dr_ce = dva + (uint64_t)(uint32_t)drdgot;
+            }
           }
         } else {
           it->dst_off = doff;
           it->dst_contig = 1u;
         }
+      } else if (wdgot > 0) {
+        dw_cs = dva;
+        dw_ce = dva + (uint64_t)(uint32_t)wdgot;
       }
     }
     if (!it->dst_contig) {
-      int32_t wrc = batch_preflight_rect_no_epoch(dva, dst, row_bytes, (uint32_t)rh, 1);
+      int32_t wrc = batch_preflight_rect_seeded(dva, dst, row_bytes, (uint32_t)rh, 1, dw_cs, dw_ce);
       if (wrc != 0) return wrc;
       if (op == 3u) {
-        int32_t drc = batch_preflight_rect_no_epoch(dva, dst, row_bytes, (uint32_t)rh, 0);
+        int32_t drc = batch_preflight_rect_seeded(dva, dst, row_bytes, (uint32_t)rh, 0, dr_cs, dr_ce);
         if (drc != 0) return drc;
       }
     }
@@ -1466,16 +1593,21 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
       if (rdgot >= (int32_t)slen) {
         it->src_off = soff;
         it->src_contig = 1u;
+      } else if (rdgot > 0) {
+        sr_cs = sva;
+        sr_ce = sva + (uint64_t)(uint32_t)rdgot;
       }
     }
     if (!it->src_contig) {
-      int32_t src_rc = batch_preflight_rect_no_epoch(sva, sst, row_bytes, (uint32_t)rh, 0);
+      int32_t src_rc = batch_preflight_rect_seeded(sva, sst, row_bytes, (uint32_t)rh, 0, sr_cs, sr_ce);
       if (src_rc != 0) return src_rc;
     }
   }
 
   /* Phase 2: Commit ALL items using cached g_batch_parsed[] with ZERO extra
-   * epoch_bump(), ZERO req[192]/RECT re-parse, and direct mem0 offsets when no host miss occurred! */
+   * epoch_bump(), ZERO req[192]/RECT re-parse, ZERO duplicate blend preflight
+   * (direct verbatim Wine kwfex_wine_blend_8888_runtime_alpha when zero host misses),
+   * and direct mem0 offsets for contiguous solid/copy! */
   int no_host_miss = (g_dtlb_stats.misses == misses_before && g_dtlb_stats.unbound_calls == unbound_before);
   for (uint32_t i = 0u; i < count; ++i) {
     const batch_parsed_t *it = &g_batch_parsed[i];
@@ -1523,12 +1655,24 @@ int32_t kwfex_mem1_dispatch_batch_v1(uint64_t batch_va, uint32_t count) {
         g_src_bound_start = it->src_va;
         g_src_bound_end   = it->src_va + it->slen;
       }
-      int32_t st_out = 0;
-      int32_t rc = kwfex_wine_dib_prim_dispatch_v1(g_batch_reqs[i], &st_out);
-      if (rc != 0 || st_out != 0) {
-        g_dst_bound_start = g_dst_bound_end = 0u;
-        g_src_bound_start = g_src_bound_end = 0u;
-        return st_out != 0 ? st_out : -1;
+      if (it->op == 3u && no_host_miss) {
+        /* 100% verbatim Wine 11.0 primitives.c blend_8888_runtime_alpha (zero duplicate preflight!) */
+        batch_dib_info_t dst_dib, src_dib;
+        batch_surface_to_dib(&dst_dib, g_batch_reqs[i], 64u);
+        batch_surface_to_dib(&src_dib, g_batch_reqs[i], 128u);
+        batch_rect_t r = { it->rl, it->rt, it->rl + (int32_t)it->rw, it->rt + (int32_t)it->rh };
+        batch_point_t off = { it->ox, it->oy };
+        kwfex_wine_blend_8888_runtime_alpha(
+            &dst_dib, &r, &src_dib, &off,
+            (uint32_t)g_batch_reqs[i][50u], (uint32_t)g_batch_reqs[i][51u]);
+      } else {
+        int32_t st_out = 0;
+        int32_t rc = kwfex_wine_dib_prim_dispatch_v1(g_batch_reqs[i], &st_out);
+        if (rc != 0 || st_out != 0) {
+          g_dst_bound_start = g_dst_bound_end = 0u;
+          g_src_bound_start = g_src_bound_end = 0u;
+          return st_out != 0 ? st_out : -1;
+        }
       }
     }
   }
