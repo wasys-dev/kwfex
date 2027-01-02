@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * Pure-MIT C2 #118 ABI 10 6-register envelope wire helper matching
- * `test/real-app-profile/pe/c2_coarse_call.h` (artifact 18316168022)
+ * `test/real-app-profile/pe/c2_coarse_call.h`
  * byte-for-byte for `KWXC op=15` (`KDF2`).
  *
  * ZERO Wine LGPL source. Compiles cleanly under `-std=c11 -Wall -Wextra -Werror`.
