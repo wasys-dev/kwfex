@@ -50,12 +50,6 @@ static inline void ktx2_w32_sync_proc_pid(void) {
   __atomic_store_n(&g_proc_last_fb_rc, 0, __ATOMIC_RELAXED);
 }
 
-static inline void ktx2_w32_record_fallback(uint32_t op, int32_t rc) {
-  KTX2_CNT_INC(fallbacks);
-  __atomic_store_n(&g_proc_last_fb_op, op, __ATOMIC_RELAXED);
-  __atomic_store_n(&g_proc_last_fb_rc, rc, __ATOMIC_RELAXED);
-}
-
 static inline void ktx2_w32_track_handle_add(uint64_t h) {
   if (!h) return;
   ktx2_w32_sync_proc_pid();
@@ -85,6 +79,12 @@ static inline void ktx2_w32_track_handle_remove(uint64_t h) {
   __atomic_fetch_add(&g_proc_cnt.field, (uint64_t)(delta), __ATOMIC_RELAXED); \
 } while (0)
 #define KTX2_CNT_INC(field) KTX2_CNT_ADD(field, 1u)
+
+static inline void ktx2_w32_record_fallback(uint32_t op, int32_t rc) {
+  KTX2_CNT_INC(fallbacks);
+  __atomic_store_n(&g_proc_last_fb_op, op, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_proc_last_fb_rc, rc, __ATOMIC_RELAXED);
+}
 
 typedef struct ktx2_w32_face_cache_t {
   const void *font_mem;
