@@ -459,24 +459,14 @@ def main():
     for name in FUNCTIONS:
         if name == "triangle_coords":
             src_all = "".join(lines)
-            me = re.search(r'(?m)^[^\n;]*\bedge_coord\s*\([^;]*\)\s*\{', src_all)
+            me = re.search(r'(?m)^[^\n;=]*\b(?:int|INT|LONG|unsigned\s+int|double|float)\s+edge_coord\s*\([^;{}]*\)\s*\{', src_all)
             if not me:
-                # Fallback: grab contiguous lines defining edge_coord (even if static inline or split header)
-                ml = [i for i, ln in enumerate(lines) if "edge_coord(" in ln and "return" not in ln and not ln.strip().startswith("if") and not ln.strip().startswith("*")]
-                if not ml:
+                # Try matching a #define edge_coord macro directly
+                try:
+                    output.append("\n" + find_define(lines, "edge_coord") + "\n")
+                except RuntimeError:
+                    # Fallback: match definition right after declaration line containing edge_coord
                     raise RuntimeError("expected one upstream definition of edge_coord")
-                es = ml[0]
-                if es > 0 and "static" in lines[es - 1]:
-                    es -= 1
-                depth, opened, ee = 0, False, es
-                for idx in range(es, len(lines)):
-                    for ch in lines[idx]:
-                        if ch == "{": depth += 1; opened = True
-                        elif ch == "}": depth -= 1
-                    if opened and depth == 0:
-                        ee = idx + 1
-                        break
-                output.append("\n" + "".join(lines[es:ee]) + "\n")
             else:
                 es = me.start()
                 depth, opened, ee = 0, False, me.end() - 1
