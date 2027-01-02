@@ -62,7 +62,7 @@ const encodeRects = (list) => {
   });
   return b;
 };
-const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, rectsVa = 0n, w, h, stride, srcW = w, srcH = h, srcStride = stride, ox = 0, oy = 0, rop2 = 0, xorM = 0, ca = 191, af = 1, flags = 0 }) => {
+const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, rectsVa = 0n, w, h, stride, srcW = w, srcH = h, srcStride = stride, srcBpp = 32, ox = 0, oy = 0, rop2 = 0, xorM = 0, ca = 191, af = 1, flags = 0 }) => {
   const b = new Uint8Array(192);
   const dv = new DataView(b.buffer);
   dv.setUint32(0, 0x4b504631, true);
@@ -83,7 +83,7 @@ const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, rectsVa = 0n, w, h, strid
   if (srcVa !== 0n) {
     dv.setBigUint64(128, srcVa, true);
     dv.setInt32(144, srcW, true); dv.setInt32(148, srcH, true); dv.setInt32(152, srcStride, true);
-    dv.setUint32(156, 32, true);
+    dv.setUint32(156, srcBpp >>> 0, true);
   }
   return b;
 };
@@ -1857,6 +1857,257 @@ let stageMChecks = 0;
   }
 }
 
+/* --- 16. Stage N: ClearType/LCD glyph_subpixel_lcd_v1 + zero-barrier mixed UI batch (ops 1..5) --- */
+const stageN = {};
+let stageNChecks = 0;
+{
+  const lcdRef = (dstInit, dStride, maskBuf, mStride, w, h, fgBgra) => {
+    const out = new Uint8Array(dstInit);
+    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    const mv = new DataView(maskBuf.buffer, maskBuf.byteOffset, maskBuf.byteLength);
+    const fb = fgBgra & 0xff, fg = (fgBgra >>> 8) & 0xff, fr = (fgBgra >>> 16) & 0xff;
+    const ch = (f, d, a) => ((f * a + d * (255 - a) + 127) / 255) | 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const mp = mv.getUint32(y * mStride + x * 4, true) & 0x00ffffff;
+        if (mp === 0) continue;
+        const off = y * dStride + x * 4;
+        const dp = dv.getUint32(off, true);
+        const res = (ch(fb, dp & 0xff, mp & 0xff) |
+                    (ch(fg, (dp >>> 8) & 0xff, (mp >>> 8) & 0xff) << 8) |
+                    (ch(fr, (dp >>> 16) & 0xff, (mp >>> 16) & 0xff) << 16) |
+                    (dp & 0xff000000)) >>> 0;
+        dv.setUint32(off, res, true);
+      }
+    }
+    return out;
+  };
+  const makeLcdMask = (w, h, mStride, seed) => {
+    const b = new Uint8Array(h * mStride);
+    const dv = new DataView(b.buffer);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let px;
+        if (y === 0) px = 0xff000000; // RGB all 0 with high byte 0xff -> MUST skip & preserve dst!
+        else if (y === 1) px = 0xffffffff;
+        else px = (0xff000000 | (((x * 41 + y * 17 + seed) & 0xff) << 16) | (((x * 23 + y * 59 + seed) & 0xff) << 8) | ((x * 61 + y * 13 + seed) & 0xff)) >>> 0;
+        dv.setUint32(y * mStride + x * 4, px, true);
+      }
+    }
+    return b;
+  };
+  const makeA8Mask = (w, h, mStride, seed) => {
+    const b = new Uint8Array(h * mStride);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) b[y * mStride + x] = y === 0 ? 0 : (y === 1 ? 255 : ((x * 31 + y * 47 + seed) & 0xff));
+    }
+    return b;
+  };
+
+  const variants = [
+    ["il1", dtlbInfo],
+    ...(dtlbIl2Info ? [["il2", dtlbIl2Info]] : []),
+  ];
+  for (const [label, dMod] of variants) {
+    // N1: Standalone glyph_subpixel_lcd_v1 parity (scattered 4K + odd width 19 + cross-4K unaligned + faults)
+    const hDt = createDtlbMem1Host();
+    const dstVa = 0x00007fffef300000n;
+    const lcdVa = 0x0000555503000000n;
+    const W = 19, H = 18, D_ST = 128, M_ST = 96;
+    const alloc = 16384;
+    hDt.mapFragmented(dstVa, alloc);
+    hDt.mapFragmented(lcdVa, alloc);
+    const iDt = instantiateWith(dMod, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+    const dInit = makePattern(alloc, 0xf101);
+    const lBuf = makeLcdMask(W, H, M_ST, 0x77);
+    const fg = 0x42e09030; // distinct alpha byte 0x42 proves dst alpha preserved verbatim!
+
+    for (const [cName, dOff, mOff] of [["aligned", 0, 0], ["cross_4k_unaligned", 4094, 4092]]) {
+      const workD = new Uint8Array(dInit);
+      const refSub = lcdRef(workD.subarray(dOff, dOff + H * D_ST), D_ST, lBuf, M_ST, W, H, fg);
+      const refFull = new Uint8Array(dInit);
+      refFull.set(refSub, dOff);
+      hDt.writeBytes(dstVa, dInit);
+      hDt.writeBytes(lcdVa + BigInt(mOff), lBuf);
+      hDt.resetStats();
+      const rc = iDt.exports.kwfex_mem1_glyph_subpixel_lcd_v1(dstVa + BigInt(dOff), D_ST, lcdVa + BigInt(mOff), M_ST, W, H, fg >>> 0);
+      assert.equal(rc, 0, `N1 ${label} ${cName} rc=${rc}`);
+      assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0, `N1 ${label} ${cName} 0 JS calls`);
+      assert.equal(sha256(hDt.readBytes(dstVa, alloc)), sha256(refFull), `N1 ${label} ${cName} SHA-256 mismatch`);
+    }
+    // Atomic faults on last row
+    const lastRowPage = dstVa + 4096n;
+    const snap = makePattern(alloc, 0xf109);
+    for (const [fName, targetD, expRc, setup] of [
+      ["code_flag", dstVa + 3800n, -6, () => hDt.setMode(lastRowPage, 4096, { codeMarked: true })],
+      ["cow_ro", dstVa + 3800n, -5, () => hDt.setMode(lastRowPage, 4096, { cowRo: true })],
+      ["unmapped", dstVa + 65536n, -1, () => {}],
+    ]) {
+      hDt.setMode(lastRowPage, 4096, {});
+      hDt.writeBytes(dstVa, snap);
+      setup();
+      hDt.resetStats();
+      const rc = iDt.exports.kwfex_mem1_glyph_subpixel_lcd_v1(targetD, 512, lcdVa, M_ST, W, 4, fg >>> 0);
+      assert.equal(rc, expRc, `N1 ${label} ${fName} expected ${expRc}, got ${rc}`);
+      if (sha256(hDt.readBytes(dstVa, alloc)) !== sha256(snap)) {
+        if (fName === "code_flag") codeFlagDirectWriteViolations++;
+        throw new Error(`N1 ${label} ${fName} mutated memory!`);
+      }
+      if (fName === "code_flag") assert.equal(hDt.stats.writeSlices + hDt.stats.preflightWrites, 0);
+    }
+    stageN[`n1_lcd_${label}`] = { cases: 2, faults: 3, totalJsCalls: 0, exactSha256: true, dstAlphaPreserved: true };
+    stageNChecks++; pass();
+
+    // N2: Zero-barrier mixed UI batch [solid(1) -> glyph_alpha8(4) -> copy(2) -> glyph_lcd(5) -> blend(3)]
+    const hRef = createDtlbMem1Host(), hBat = createDtlbMem1Host();
+    const FB_W = 256, FB_H = 128, FB_ST = FB_W * 4, FB_BYTES = FB_H * FB_ST;
+    const SRC_W = 64, SRC_H = 64, SRC_ST = SRC_W * 4, SRC_BYTES = SRC_H * SRC_ST;
+    const A8_VA = 0x0000555503400000n, LCD_VA = 0x0000555503800000n;
+    const BATCH_VA = 0x00007fffd4000000n, RECTS_VA = 0x00007fffd5000000n;
+    const FAULT_VA = 0x00007fffef700000n;
+    const fbInit = makePattern(FB_BYTES, 0xf201), srcInit = makePattern(SRC_BYTES, 0xf202);
+    const a8Buf = makeA8Mask(24, 16, 24, 0x11);
+    const lcdBuf = makeLcdMask(24, 16, 96, 0x22);
+    const rects = encodeRects([
+      [0, 0, 120, 28],
+      [8, 6, 32, 22],
+      [130, 8, 194, 40],
+      [44, 6, 68, 22],
+      [10, 48, 74, 80],
+    ]);
+    const descs = new Uint8Array(5 * 192);
+    const qSol = encodeKpf1({ op: 1, numRects: 1, dstVa: DST_VA, rectsVa: RECTS_VA + 0n, w: FB_W, h: FB_H, stride: FB_ST, xorM: 0xff223344 });
+    const qA8 = encodeKpf1({ op: 4, numRects: 1, dstVa: DST_VA, srcVa: A8_VA, rectsVa: RECTS_VA + 16n, w: FB_W, h: FB_H, stride: FB_ST, srcW: 24, srcH: 16, srcStride: 24, srcBpp: 8, ox: -8, oy: -6, xorM: 0xffe8e8e8 });
+    const qCp = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: RECTS_VA + 32n, w: FB_W, h: FB_H, stride: FB_ST, srcW: SRC_W, srcH: SRC_H, srcStride: SRC_ST, ox: -130, oy: -8, rop2: 13 });
+    const qLcd = encodeKpf1({ op: 5, numRects: 1, dstVa: DST_VA, srcVa: LCD_VA, rectsVa: RECTS_VA + 48n, w: FB_W, h: FB_H, stride: FB_ST, srcW: 24, srcH: 16, srcStride: 96, srcBpp: 32, ox: -44, oy: -6, xorM: 0xff30d0ff });
+    const qBl = encodeKpf1({ op: 3, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: RECTS_VA + 64n, w: FB_W, h: FB_H, stride: FB_ST, srcW: SRC_W, srcH: SRC_H, srcStride: SRC_ST, ox: -10, oy: -48, ca: 180, af: 1 });
+    [qSol, qA8, qCp, qLcd, qBl].forEach((q, idx) => descs.set(q, idx * 192));
+
+    for (const h of [hRef, hBat]) {
+      h.mapFragmented(DST_VA, FB_BYTES);
+      h.mapFragmented(SRC_VA, SRC_BYTES);
+      h.mapFragmented(A8_VA, 4096);
+      h.mapFragmented(LCD_VA, 4096);
+      h.mapContig(FAULT_VA, 4096);
+      h.mapFragmented(BATCH_VA, 4096);
+      h.mapFragmented(RECTS_VA, 4096);
+      h.writeBytes(DST_VA, fbInit);
+      h.writeBytes(SRC_VA, srcInit);
+      h.writeBytes(A8_VA, a8Buf);
+      h.writeBytes(LCD_VA, lcdBuf);
+      h.writeBytes(BATCH_VA, descs);
+      h.writeBytes(RECTS_VA, rects);
+    }
+    const iRef = instantiateWith(dMod, hRef), iBat = instantiateWith(dMod, hBat);
+    iRef.exports.kwfex_mem1_bind_dtlb(hRef.tlbRBase, hRef.tlbWBase, BigInt(hRef.memory.buffer.byteLength));
+    iBat.exports.kwfex_mem1_bind_dtlb(hBat.tlbRBase, hBat.tlbWBase, BigInt(hBat.memory.buffer.byteLength));
+    hRef.resetStats(); hBat.resetStats();
+    assert.equal(runReq(iRef, qSol).status, 0);
+    assert.equal(iRef.exports.kwfex_mem1_glyph_alpha8_v1(DST_VA + BigInt(6 * FB_ST + 8 * 4), FB_ST, A8_VA, 24, 24, 16, 0xffe8e8e8), 0);
+    assert.equal(runReq(iRef, qCp).status, 0);
+    assert.equal(iRef.exports.kwfex_mem1_glyph_subpixel_lcd_v1(DST_VA + BigInt(6 * FB_ST + 44 * 4), FB_ST, LCD_VA, 96, 24, 16, 0xff30d0ff), 0);
+    assert.equal(runReq(iRef, qBl).status, 0);
+    assert.equal(iBat.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, 5), 0);
+    assert.equal(sha256(hBat.readBytes(DST_VA, FB_BYTES)), sha256(hRef.readBytes(DST_VA, FB_BYTES)), `N2 ${label} mixed batch SHA-256 mismatch`);
+    assert.equal(hBat.stats.readSlices + hBat.stats.writeSlices + hBat.stats.preflightReads + hBat.stats.preflightWrites, 0, `N2 ${label} 0 JS calls`);
+
+    // Atomic fault on LAST item (op=5 glyph_lcd hitting CODE_FLAG / COW_RO / UNMAPPED) -> 0 bytes mutated across items 0..4!
+    const snapF = makePattern(4096, 0xf209);
+    for (const [fName, targetVa, expRc, setup] of [
+      ["code_flag", FAULT_VA, -6, () => hBat.setMode(FAULT_VA, 4096, { codeMarked: true })],
+      ["cow_ro", FAULT_VA, -5, () => hBat.setMode(FAULT_VA, 4096, { cowRo: true })],
+      ["unmapped", FAULT_VA + 65536n, -1, () => {}],
+    ]) {
+      hBat.setMode(FAULT_VA, 4096, {});
+      hBat.writeBytes(DST_VA, fbInit);
+      hBat.writeBytes(FAULT_VA, snapF);
+      setup();
+      const qBadLcd = encodeKpf1({ op: 5, numRects: 1, dstVa: targetVa, srcVa: LCD_VA, rectsVa: RECTS_VA + 80n, w: 24, h: 16, stride: 96, srcW: 24, srcH: 16, srcStride: 96, srcBpp: 32, ox: 0, oy: 0, xorM: 0xff30d0ff });
+      const badRect = encodeRects([[0, 0, 24, 16]]);
+      hBat.writeBytes(RECTS_VA + 80n, badRect);
+      hBat.writeBytes(BATCH_VA + 4n * 192n, qBadLcd);
+      hBat.resetStats();
+      const rc = iBat.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, 5);
+      assert.equal(rc, expRc, `N2 ${label} ${fName} expected ${expRc}, got ${rc}`);
+      if (sha256(hBat.readBytes(DST_VA, FB_BYTES)) !== sha256(fbInit) ||
+          sha256(hBat.readBytes(FAULT_VA, 4096)) !== sha256(snapF)) {
+        if (fName === "code_flag") codeFlagDirectWriteViolations++;
+        throw new Error(`N2 ${label} ${fName} mutated prior items!`);
+      }
+      if (fName === "code_flag") assert.equal(hBat.stats.writeSlices + hBat.stats.preflightWrites, 0);
+    }
+    stageN[`n2_mixed_batch_${label}`] = { ops: [1, 4, 2, 5, 3], totalJsCalls: 0, exactSha256: true, lastGlyphFaultAtomicity: true };
+    stageNChecks++; pass();
+  }
+
+  // N3: 5-trial [min..max] zero-barrier mixed UI batch (125 interleaved solid/copy/a8/lcd/blend items, IL2, 0/0/0/0 JS calls)
+  if (dtlbIl2Info) {
+    const hB = createDtlbMem1Host();
+    const FB_W = 512, FB_H = 256, FB_ST = FB_W * 4, FB_BYTES = FB_H * FB_ST;
+    const SRC_W = 64, SRC_H = 64, SRC_ST = SRC_W * 4, SRC_BYTES = SRC_H * SRC_ST;
+    const A8_VA = 0x0000555503c00000n, LCD_VA = 0x0000555504000000n;
+    const BATCH_VA = 0x00007fffd6000000n, RECTS_VA = 0x00007fffd7000000n;
+    const N = 125;
+    hB.mapFragmented(DST_VA, FB_BYTES);
+    hB.mapFragmented(SRC_VA, SRC_BYTES);
+    hB.mapFragmented(A8_VA, 4096);
+    hB.mapFragmented(LCD_VA, 4096);
+    hB.mapFragmented(BATCH_VA, N * 192);
+    hB.mapFragmented(RECTS_VA, N * 16);
+    hB.writeBytes(DST_VA, makePattern(FB_BYTES, 0xf301));
+    hB.writeBytes(SRC_VA, makePattern(SRC_BYTES, 0xf302));
+    hB.writeBytes(A8_VA, makeA8Mask(16, 16, 16, 0x31));
+    hB.writeBytes(LCD_VA, makeLcdMask(16, 16, 64, 0x41));
+    const rects = new Uint8Array(N * 16), rdv = new DataView(rects.buffer), descs = new Uint8Array(N * 192);
+    const singles = [];
+    for (let i = 0; i < N; i++) {
+      const x = (i * 23) % (FB_W - 64), y = (i * 17) % (FB_H - 24);
+      const w = 16, h = 16;
+      rdv.setInt32(i * 16, x, true); rdv.setInt32(i * 16 + 4, y, true);
+      rdv.setInt32(i * 16 + 8, x + w, true); rdv.setInt32(i * 16 + 12, y + h, true);
+      const rva = RECTS_VA + BigInt(i * 16);
+      const kind = i % 5;
+      let q;
+      if (kind === 0) q = encodeKpf1({ op: 1, numRects: 1, dstVa: DST_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, xorM: 0xff224466 });
+      else if (kind === 1) q = encodeKpf1({ op: 4, numRects: 1, dstVa: DST_VA, srcVa: A8_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: 16, srcH: 16, srcStride: 16, srcBpp: 8, ox: -x, oy: -y, xorM: 0xfff0f0f0 });
+      else if (kind === 2) q = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: SRC_W, srcH: SRC_H, srcStride: SRC_ST, ox: -x, oy: -y, rop2: 13 });
+      else if (kind === 3) q = encodeKpf1({ op: 5, numRects: 1, dstVa: DST_VA, srcVa: LCD_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: 16, srcH: 16, srcStride: 64, srcBpp: 32, ox: -x, oy: -y, xorM: 0xff30d0ff });
+      else q = encodeKpf1({ op: 3, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: rva, w: FB_W, h: FB_H, stride: FB_ST, srcW: SRC_W, srcH: SRC_H, srcStride: SRC_ST, ox: -x, oy: -y, ca: 192, af: 1 });
+      descs.set(q, i * 192);
+      singles.push({ kind, x, y, q });
+    }
+    hB.writeBytes(RECTS_VA, rects);
+    hB.writeBytes(BATCH_VA, descs);
+    const iB = instantiateWith(dtlbIl2Info, hB);
+    iB.exports.kwfex_mem1_bind_dtlb(hB.tlbRBase, hB.tlbWBase, BigInt(hB.memory.buffer.byteLength));
+    const iters = 30;
+    hB.resetStats();
+    const sepStats = measure5Trials(() => {
+      for (const s of singles) {
+        if (s.kind === 1) iB.exports.kwfex_mem1_glyph_alpha8_v1(DST_VA + BigInt(s.y * FB_ST + s.x * 4), FB_ST, A8_VA, 16, 16, 16, 0xfff0f0f0);
+        else if (s.kind === 3) iB.exports.kwfex_mem1_glyph_subpixel_lcd_v1(DST_VA + BigInt(s.y * FB_ST + s.x * 4), FB_ST, LCD_VA, 64, 16, 16, 0xff30d0ff);
+        else runReq(iB, s.q);
+      }
+    }, 3, 5, iters);
+    hB.resetStats();
+    const batStats = measure5Trials(() => {
+      iB.exports.kwfex_mem1_dispatch_batch_v1(BATCH_VA, N);
+    }, 3, 5, iters);
+    assert.equal(hB.stats.readSlices + hB.stats.writeSlices + hB.stats.preflightReads + hB.stats.preflightWrites, 0);
+    const overlap = sepStats.minMs <= batStats.maxMs && batStats.minMs <= sepStats.maxMs;
+    stageN.n3_mixed125_il2 = {
+      items: N, iters,
+      separateMs: sepStats.medianMs, separateMin: sepStats.minMs, separateMax: sepStats.maxMs,
+      batchMs: batStats.medianMs, batchMin: batStats.minMs, batchMax: batStats.maxMs,
+      speedup: Number((sepStats.medianMs / Math.max(batStats.medianMs, 0.001)).toFixed(3)),
+      verdict: overlap ? "INCONCLUSIVE" : (batStats.medianMs < sepStats.medianMs ? "BATCH_FASTER" : "SEPARATE_FASTER"),
+      totalJsCalls: 0,
+    };
+    stageNChecks++; pass();
+  }
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -1872,6 +2123,7 @@ const report = {
   stageKChecks,
   stageLChecks,
   stageMChecks,
+  stageNChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -1887,6 +2139,7 @@ const report = {
   stageK,
   stageL,
   stageM,
+  stageN,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -1894,7 +2147,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
