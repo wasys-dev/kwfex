@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { auditReport, auditCHeaderText, classifyTrialComparison } from "./audit_truth_gates.mjs";
+import { buildHonestDashboard } from "./render_honest_dashboard.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const loadFixture = (name) => JSON.parse(readFileSync(resolve(here, "fixtures", name), "utf8"));
@@ -242,6 +243,33 @@ check("c_header_linter_accepts_safe_dtlb_header_and_rejects_gaps", () => {
   assert.ok(codes.has("HDR_MISSING_HOST_PAGE_BOUNDS_CHECK"));
   assert.ok(codes.has("HDR_MISSING_UINT64_OVERFLOW_GUARD"));
   assert.ok(codes.has("HDR_MISSING_TLB_BASE_ALIGN_CHECK"));
+});
+
+// 15. Honest dashboard partitions live Wine, live GE-Proton, and V8 mock strictly, and refuses failing reports.
+check("honest_dashboard_partitions_runtimes_and_fails_closed", () => {
+  const r123 = loadFixture("pr123_53267138632_sanitized.json");
+  const r122 = loadFixture("pr122_53267211713_sanitized.json");
+  const r124 = loadFixture("pr124_53266587398_sanitized.json");
+  const proton = clone(r124);
+  proton.id = "synthetic-proton-fixture";
+  proton.wineRuntime = "GE-Proton11-20";
+
+  const okDash = buildHonestDashboard([r123, r122, r124, proton]);
+  assert.equal(okDash.ok, true, JSON.stringify(okDash.rejected));
+  assert.deepEqual(okDash.acceptedCounts, { live_wine: 1, live_proton: 1, v8_mock: 2 });
+  assert.ok(okDash.markdown.includes("## 1. LIVE ABI 10 LINUX (`Wine 11.0`)"));
+  assert.ok(okDash.markdown.includes("## 2. LIVE ABI 10 LINUX (`GE-Proton11-20`)"));
+  assert.ok(okDash.markdown.includes("## 3. V8 MOCK TLB ONLY (`liveLinuxIntegration: false`)"));
+  assert.ok(okDash.markdown.includes("INCONCLUSIVE"));
+  assert.ok(okDash.markdown.includes("synthetic-proton-fixture"));
+
+  const bad = clone(r123);
+  bad.liveLinuxIntegration = true;
+  const failDash = buildHonestDashboard([r124, bad]);
+  assert.equal(failDash.ok, false);
+  assert.equal(failDash.markdown, null);
+  assert.equal(failDash.rejected.length, 1);
+  assert.equal(failDash.rejected[0].id, "pr123-53267138632");
 });
 
 console.log(`TRUTH_GATE_SELF_TESTS=PASS total=${passed}`);

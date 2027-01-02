@@ -34,10 +34,11 @@ jobs:
         run: |
           set -euo pipefail
           node --check tools/truth-audit/audit_truth_gates.mjs
+          node --check tools/truth-audit/render_honest_dashboard.mjs
           node --check tools/truth-audit/test_truth_gates.mjs
           node tools/truth-audit/test_truth_gates.mjs
 
-      - name: Audit sanitized CI snapshots (#122, #123, #124) & scan source tree
+      - name: Audit sanitized CI snapshots (#122, #123, #124) & render honest dashboard
         run: |
           set -euo pipefail
           node tools/truth-audit/audit_truth_gates.mjs \
@@ -45,3 +46,8 @@ jobs:
             tools/truth-audit/fixtures/pr123_53267138632_sanitized.json \
             tools/truth-audit/fixtures/pr122_53267211713_sanitized.json \
             tools/truth-audit/fixtures/pr124_53266587398_sanitized.json
+          node tools/truth-audit/render_honest_dashboard.mjs \
+            tools/truth-audit/fixtures/pr123_53267138632_sanitized.json \
+            tools/truth-audit/fixtures/pr122_53267211713_sanitized.json \
+            tools/truth-audit/fixtures/pr124_53266587398_sanitized.json \
+            >> "$GITHUB_STEP_SUMMARY"
