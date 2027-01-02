@@ -373,7 +373,7 @@ for (const layout of ["contig", "scattered_4k"]) {
 
     for (const op of ["solid", "copy", "blend"]) {
       const opId = op === "solid" ? 1 : op === "copy" ? 2 : 3;
-      const req = encodeKpf1({ op: opId, numRects: 1, dstVa: DST_VA, srcVa: opId === 1 ? 0n : SRC_VA, rectsVa: RECT_VA, w: dim, h: dim, stride, xorM: 0xff336699, ca: 191, af: 1 });
+      const req = encodeKpf1({ op: opId, numRects: 1, dstVa: DST_VA, srcVa: opId === 1 ? 0n : SRC_VA, rectsVa: RECT_VA, w: dim, h: dim, stride, rop2: opId === 2 ? 13 : 0, xorM: 0xff336699, ca: 191, af: 1 });
       for (const h of [hJs, hDt]) {
         h.writeBytes(DST_VA, dInit);
         if (opId !== 1) h.writeBytes(SRC_VA, sInit);
@@ -382,8 +382,10 @@ for (const layout of ["contig", "scattered_4k"]) {
       iDt.exports.kwfex_mem1_dtlb_reset_stats();
       const rJs = runReq(iJs, req);
       const rDt = runReq(iDt, req);
-      assert.equal(rJs.rc, 0); assert.equal(rJs.status, 0);
-      assert.equal(rDt.rc, 0); assert.equal(rDt.status, 0);
+      assert.equal(rJs.rc, 0, `${layout} ${dim} ${op} js rc=${rJs.rc} status=${rJs.status}`);
+      assert.equal(rJs.status, 0, `${layout} ${dim} ${op} js status=${rJs.status}`);
+      assert.equal(rDt.rc, 0, `${layout} ${dim} ${op} dt rc=${rDt.rc} status=${rDt.status}`);
+      assert.equal(rDt.status, 0, `${layout} ${dim} ${op} dt status=${rDt.status}`);
 
       const outJs = hJs.readBytes(DST_VA, total);
       const outDt = hDt.readBytes(DST_VA, total);
@@ -520,7 +522,7 @@ let codeFlagTest = {};
   hDt.writeBytes(SRC_VA, pA);
   hDt.writeBytes(RECT_VA, encodeRects([[0, 0, 64, 16]]));
   const iDt = instantiateWith(dtlbInfo, hDt);
-  const req = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: RECT_VA, w: 64, h: 16, stride: 256 });
+  const req = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: RECT_VA, w: 64, h: 16, stride: 256, rop2: 13 });
 
   // 5a. Bind -> copy pA (0 host calls)
   iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
@@ -587,8 +589,11 @@ for (const layout of ["contig", "scattered_4k"]) {
   bench[layout] = {};
   for (const op of ["solid", "copy", "blend"]) {
     const opId = op === "solid" ? 1 : op === "copy" ? 2 : 3;
-    const req = encodeKpf1({ op: opId, numRects: 1, dstVa: DST_VA, srcVa: opId === 1 ? 0n : SRC_VA, rectsVa: RECT_VA, w: dim, h: dim, stride, xorM: 0xff112233, ca: 191, af: 1 });
-    for (let k = 0; k < 20; k++) { runReq(iJs, req); runReq(iDt, req); }
+    const req = encodeKpf1({ op: opId, numRects: 1, dstVa: DST_VA, srcVa: opId === 1 ? 0n : SRC_VA, rectsVa: RECT_VA, w: dim, h: dim, stride, rop2: opId === 2 ? 13 : 0, xorM: 0xff112233, ca: 191, af: 1 });
+    for (let k = 0; k < 20; k++) {
+      assert.equal(runReq(iJs, req).rc, 0, `bench warmup js ${layout} ${op}`);
+      assert.equal(runReq(iDt, req).rc, 0, `bench warmup dt ${layout} ${op}`);
+    }
     hJs.resetStats();
     const t0 = performance.now();
     for (let k = 0; k < iters; k++) runReq(iJs, req);
@@ -629,6 +634,7 @@ const report = {
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
   `INLINE_DTLB_MEM1_PASS checks=${checks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
-  `scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms(${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w)->${bench.scattered_4k.blend.inlineDtlbMs}ms(0r/0w) ` +
+  `scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms(${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
+  `->${bench.scattered_4k.blend.inlineDtlbMs}ms(0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x`
 );
