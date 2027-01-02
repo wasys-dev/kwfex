@@ -4515,6 +4515,9 @@ struct WrapSrcPatternLoop {
   PHINode *OxPhi = nullptr;
   SelectInst *OxWrapSelect = nullptr;
   Value *BrushWidth = nullptr;
+  PHINode *EndRefPhi = nullptr;
+  Value *EndRefBase = nullptr;
+  bool EndRefInclusive = false;
   bool ReadsDst = false;
   NestedPageSliceLoop::GuestStream Dst;
   SmallPtrSet<LoadInst *, 4> DstLoads;
@@ -4542,6 +4545,20 @@ static bool sameWrapCmp(ICmpInst *A, ICmpInst *B, bool &Inverted) {
     return true;
   }
   return false;
+}
+
+static bool isCondHoistablePtrExpr(Value *V, Loop &L,
+                                   SmallPtrSetImpl<Instruction *> &Visited) {
+  if (L.isLoopInvariant(V)) return pointerAS(V) == 1;
+  auto *GEP = dyn_cast<GetElementPtrInst>(V);
+  if (!GEP || !L.contains(GEP) || GEP->getPointerAddressSpace() != 1)
+    return false;
+  if (!isCondHoistablePtrExpr(GEP->getPointerOperand(), L, Visited))
+    return false;
+  for (Value *Idx : GEP->indices()) {
+    if (!isCondHoistableTripExpr(Idx, L, Visited)) return false;
+  }
+  return true;
 }
 
 static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
@@ -4740,6 +4757,22 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
     Out.BrushWidth = BrushW;
   }
 
+  // Pre-collect Select-wrapped aux step GEPs so shared end-compare resolves regardless of PHI order.
+  DenseMap<Value *, PHINode *> AuxStepToPhi;
+  DenseMap<Value *, PHINode *> AuxPhiMap;
+  for (PHINode *P : PtrPhis) {
+    Value *Back = P->getIncomingValue(P->getBasicBlockIndex(Header));
+    if (auto *Sel = dyn_cast<SelectInst>(Back)) {
+      if (auto *G = dyn_cast<GetElementPtrInst>(Sel->getTrueValue());
+          G && G->getPointerOperand() == P && isUnitGuestPointerStep(G, DL))
+        AuxStepToPhi[G] = P;
+      if (auto *G = dyn_cast<GetElementPtrInst>(Sel->getFalseValue());
+          G && G->getPointerOperand() == P && isUnitGuestPointerStep(G, DL))
+        AuxStepToPhi[G] = P;
+      AuxPhiMap[P] = P;
+    }
+  }
+
   // Classify pointer PHIs: 1 unit-stride Dst + 1..2 Select-wrapped Aux streams.
   PHINode *DstPhi = nullptr;
   SmallPtrSet<GetElementPtrInst *, 8> AllowedGEPs;
@@ -4800,20 +4833,25 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
       }
       if (!OxCmp && !FirstAuxCmp) {
         Value *O0 = SCmp->getOperand(0), *O1 = SCmp->getOperand(1);
-        if (O0 == StepG && L.isLoopInvariant(O1) && pointerAS(O1) == 1) {
-          EndBase = O1; EndIsInclusive = false;
-        } else if (O1 == StepG && L.isLoopInvariant(O0) && pointerAS(O0) == 1) {
-          EndBase = O0; EndIsInclusive = false;
-        } else if (O0 == P && L.isLoopInvariant(O1) && pointerAS(O1) == 1) {
-          EndBase = O1; EndIsInclusive = true;
-        } else if (O1 == P && L.isLoopInvariant(O0) && pointerAS(O0) == 1) {
-          EndBase = O0; EndIsInclusive = true;
+        SmallPtrSet<Instruction *, 8> EVis0, EVis1;
+        bool H0 = isCondHoistablePtrExpr(O0, L, EVis0);
+        bool H1 = isCondHoistablePtrExpr(O1, L, EVis1);
+        if (AuxStepToPhi.contains(O0) && H1) {
+          EndBase = O1; EndIsInclusive = false; Out.EndRefPhi = AuxStepToPhi.lookup(O0);
+        } else if (AuxStepToPhi.contains(O1) && H0) {
+          EndBase = O0; EndIsInclusive = false; Out.EndRefPhi = AuxStepToPhi.lookup(O1);
+        } else if (AuxPhiMap.contains(O0) && H1) {
+          EndBase = O1; EndIsInclusive = true; Out.EndRefPhi = AuxPhiMap.lookup(O0);
+        } else if (AuxPhiMap.contains(O1) && H0) {
+          EndBase = O0; EndIsInclusive = true; Out.EndRefPhi = AuxPhiMap.lookup(O1);
         } else {
           auto Describe = [&](Value *V) -> const char * {
-            if (V == StepG) return "step";
-            if (V == P) return "phi";
+            if (AuxStepToPhi.contains(V)) return "auxstep";
+            if (AuxPhiMap.contains(V)) return "auxphi";
+            if (V == DstPhi) return "dstphi";
             if (isa<ConstantInt>(V)) return "cint";
             if (L.isLoopInvariant(V)) return V->getType()->isPointerTy() ? "invp" : "invi";
+            if (isa<GetElementPtrInst>(V)) return "gep";
             if (V->getType()->isPointerTy()) return "ptr";
             if (isa<BinaryOperator>(V)) return "bin";
             return "oth";
@@ -4822,6 +4860,9 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
                    ",p=" + std::to_string(static_cast<unsigned>(SCmp->getPredicate())) + ")";
           return false;
         }
+        if (auto *EG = dyn_cast<GetElementPtrInst>(EndBase)) AllowedGEPs.insert(EG);
+        Out.EndRefBase = EndBase;
+        Out.EndRefInclusive = EndIsInclusive;
         FirstAuxCmp = SCmp;
         FirstAuxResetOnTrue = AuxResetOnTrue;
         FirstEndBase = EndBase;
@@ -5010,8 +5051,20 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
         CB.CreateICmpSLT(OxStateI32, BrushWI32));
     SeedOk = CB.CreateAnd(SeedOk, CB.CreateAnd(ValidBW, ValidOx));
   } else {
-    Value *SharedLenB = nullptr;
+    const WrapAuxStream *RefAux = &Shape.Aux[0];
+    for (const WrapAuxStream &A : Shape.Aux)
+      if (A.Phi == Shape.EndRefPhi) { RefAux = &A; break; }
+    Value *RefStartVA = CB.CreatePtrToInt(RefAux->ResetBase, I64, "wrap.end.refstart.va");
+    cast<Instruction>(RefStartVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+    Value *ClonedEnd = cloneTripExpression(Shape.EndRefBase, *Shape.L, CB, Clones);
+    Value *RawEndVA = CB.CreatePtrToInt(ClonedEnd, I64, "wrap.end.raw.va");
+    cast<Instruction>(RawEndVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+    Value *RefEndVA = Shape.EndRefInclusive
+        ? CB.CreateAdd(RawEndVA, ConstantInt::get(I64, RefAux->ElementBytes))
+        : RawEndVA;
+    Value *SharedLenB = CB.CreateSub(RefEndVA, RefStartVA);
     Value *SharedInitD = nullptr;
+    SeedOk = CB.CreateAnd(SeedOk, CB.CreateICmpUGT(RefEndVA, RefStartVA));
     for (unsigned K = 0; K < Shape.Aux.size(); ++K) {
       const WrapAuxStream &A = Shape.Aux[K];
       unsigned AShift = 0;
@@ -5021,18 +5074,7 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
       Value *InitVA = CB.CreatePtrToInt(StatePhis.lookup(A.Phi), I64, "wrap.end.init.va");
       cast<Instruction>(InitVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
       Value *LenB = SharedLenB;
-      Value *EndVA = nullptr;
-      if (!LenB) {
-        Value *RawEndVA = CB.CreatePtrToInt(A.EndBase, I64, "wrap.end.raw.va");
-        cast<Instruction>(RawEndVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
-        EndVA = A.EndIsInclusive
-            ? CB.CreateAdd(RawEndVA, ConstantInt::get(I64, A.ElementBytes))
-            : RawEndVA;
-        LenB = CB.CreateSub(EndVA, StartVA);
-        SharedLenB = LenB;
-      } else {
-        EndVA = CB.CreateAdd(StartVA, LenB);
-      }
+      Value *EndVA = CB.CreateAdd(StartVA, LenB);
       Value *InitD = CB.CreateSub(InitVA, StartVA);
       if (!SharedInitD) SharedInitD = InitD;
       Value *AlignMask = ConstantInt::get(I64, A.ElementBytes - 1u);
