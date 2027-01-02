@@ -635,6 +635,29 @@ int main(void) {
   set_tlb(wb, va_wrap_tbl + 4u * 4096u, off_wrap_tbl + 4u * 4096u, KWFEX_TLB_CODE_FLAG);
   if (kwfex_mem1_dtlb_v2_preflight_span_direct(&st, va_wrap_tbl, 5u * 4096u, 1) != KWFEX_FM_ST_CODE_FLAG) return 109;
   if (st.dirty_epoch != ep_bd + 1u) return 110;
+  /* Stage BE1: unaligned sub-page tail + len=0 no-op + straddling u16/u32 atomic fault checks */
+  uint64_t va_be = UINT64_C(0x7fff08000000), off_be = 640000u;
+  set_tlb(wb, va_be, off_be, 0u);
+  set_tlb(wb, va_be + 4096u, off_be + 4096u, KWFEX_TLB_INVALID_TAG);
+  /* (a) len=1 at page+4095 must NOT touch unmapped or CODE_FLAG page+1 */
+  if (kwfex_mem1_dtlb_v2_preflight_span_direct(&st, va_be + 4095u, 1u, 1) != KWFEX_FM_ST_OK) return 111;
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, va_be + 4095u, 1, 1, &out) != 1 || out != off_be + 4095u) return 112;
+  /* (b) len=2 at page+4095 and len=4 at page+4093 fail closed on unmapped page+1 */
+  if (kwfex_mem1_dtlb_v2_preflight_span_direct(&st, va_be + 4095u, 2u, 1) != KWFEX_FM_ST_FALLBACK) return 113;
+  if (kwfex_mem1_dtlb_v2_preflight_span_direct(&st, va_be + 4093u, 4u, 1) != KWFEX_FM_ST_FALLBACK) return 114;
+  /* (c) CODE_FLAG page+1: len=1 succeeds, len=2/4 return -6 and bump dirty_epoch */
+  set_tlb(wb, va_be + 4096u, off_be + 4096u, KWFEX_TLB_CODE_FLAG);
+  if (kwfex_mem1_dtlb_v2_preflight_span_direct(&st, va_be + 4095u, 1u, 1) != KWFEX_FM_ST_OK) return 115;
+  uint64_t ep_be = st.dirty_epoch;
+  if (kwfex_mem1_dtlb_v2_preflight_span_direct(&st, va_be + 4095u, 2u, 1) != KWFEX_FM_ST_CODE_FLAG) return 116;
+  if (st.dirty_epoch != ep_be + 1u) return 117;
+  if (kwfex_mem1_dtlb_v2_preflight_span_direct(&st, va_be + 4093u, 4u, 1) != KWFEX_FM_ST_CODE_FLAG) return 118;
+  if (st.dirty_epoch != ep_be + 2u) return 119;
+  /* (d) len=0 at unmapped / CODE_FLAG VA returns OK with zero epoch bump */
+  uint64_t ep_be0 = st.dirty_epoch;
+  if (kwfex_mem1_dtlb_v2_preflight_span_direct(&st, va_be + 4096u, 0u, 1) != KWFEX_FM_ST_OK) return 120;
+  if (kwfex_mem1_dtlb_v2_preflight_span_direct(&st, va_be + 8192u, 0u, 1) != KWFEX_FM_ST_OK) return 121;
+  if (st.dirty_epoch != ep_be0) return 122;
   return 0;
 }
 CEOF
@@ -660,7 +683,7 @@ clang-22 --target=wasm64-unknown-unknown -ffreestanding -O2 -Wall -Wextra -Werro
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_dtlb_host_v2.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_multi_module_dtlb_bus.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_abi10_bus_adapter.mjs"
-echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok ao1_contract=ok ap1_contract=ok aq1_contract=ok ar1_contract=ok as1_contract=ok at1_contract=ok ba1_contract=ok bd1_contract=ok frontends=c11,cpp17,wasm64"
+echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok ao1_contract=ok ap1_contract=ok aq1_contract=ok ar1_contract=ok as1_contract=ok at1_contract=ok ba1_contract=ok bd1_contract=ok be1_contract=ok frontends=c11,cpp17,wasm64"
 
 # 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)
 node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
