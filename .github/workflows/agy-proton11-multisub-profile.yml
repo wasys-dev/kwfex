@@ -89,9 +89,9 @@ jobs:
             test/real-app-profile/pe/asset_pack_app.c \
             "$RUNNER_TEMP/zlib-out/libz.a" -lmsimg32 -lgdi32 -luser32
           gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
-            -I test/real-app-profile/thunk -I test/real-app-profile/coarse/abi10 -I test/real-app-profile/coarse/kbt1_sprite_batch \
+            -I test/proton-profile/thunk -I test/real-app-profile/thunk -I test/real-app-profile/coarse/abi10 \
             -o out/proton11-pe/libkwfex_wine_vtable_c2_provider.so \
-            test/real-app-profile/thunk/wine_c2_vtable_provider.c
+            test/proton-profile/thunk/wine_c2_vtable_provider.c
           gcc -std=c11 -O2 -static -Wall -Wextra -Werror \
             -DKWFEX_COARSE_USE_C2_ENVELOPE \
             -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
@@ -151,7 +151,9 @@ jobs:
         id: patch-key
         run: |
           set -euo pipefail
-          if [ -f test/proton-profile/win32u-proton11-dib-vtable-m1-hook.patch ]; then
+          if [ -f test/proton-profile/thunk/win32u-dib-vtable-m1-hook.patch ]; then
+            PATCH_FILE="test/proton-profile/thunk/win32u-dib-vtable-m1-hook.patch"
+          elif [ -f test/proton-profile/win32u-proton11-dib-vtable-m1-hook.patch ]; then
             PATCH_FILE="test/proton-profile/win32u-proton11-dib-vtable-m1-hook.patch"
           else
             PATCH_FILE="test/real-app-profile/thunk/win32u-dib-vtable-m1-hook.patch"
@@ -286,10 +288,10 @@ jobs:
       LLVM_ARTIFACT_ID: '18457712041'
       LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-bb2239d5c5267c68ad091dcbef295118cf23ce80
       LLVM_DIGEST: sha256:0e033070d9c26587b31c8ed2f412cf8a049d8dde6babff918a04e1784d2d6c56
-      COARSE_RUN_ID: '53278233107'
-      COARSE_ARTIFACT_ID: '18456844539'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-13e43e54b5cd5a8845604e3dbc135f45ac487555
-      COARSE_DIGEST: sha256:26dece46b36e7bfe8b63624775bc5986b5d7f09fefef2b56a9de335e612ce30a
+      COARSE_RUN_ID: '53279021683'
+      COARSE_ARTIFACT_ID: '18456834847'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-e34469c413577b80babf7a9663e526d8b12e1e36
+      COARSE_DIGEST: sha256:a8df2b8dfc28c1aa727778980ffe7a7e7e1a60922a5b5f71028c226dec15da58
       TP_PE_RUN_ID: '53274284498'
       TP_PE_ARTIFACT_ID: '18455673249'
       TP_PE_ARTIFACT_NAME: third-party-pe-78d8ba094786a1e4cf29acd731cf615c44c32501
