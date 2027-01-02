@@ -136,6 +136,7 @@ typedef struct {
 } rop_mask_bits;
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define max(a, b) ((a) > (b) ? (a) : (b))
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define assert(_expr) ((void)0)
 typedef struct kwfex_wine_dib_guest_info_v1 {
   guest_u8_ptr bits_va;           /* offset 0: 64-bit GuestVA field */
@@ -417,6 +418,11 @@ def qualify_guest_pixel_cursors(name, snippet):
              'guest_u8_ptr src_start = get_pixel_ptr_1(src, src_rect->left, src_rect->top);'),
             (r'\bconst\s+RGBQUAD\s*\*\s*color_table\s*=\s*get_dib_color_table\(\s*src\s*\);',
              'guest_rgbquad_ptr color_table = get_dib_color_table( src );'),
+            (r'src->funcs\s*==\s*&funcs_8888',
+             '(src->compression == BI_RGB && src->red_mask == 0x00ff0000u && src->green_mask == 0x0000ff00u && src->blue_mask == 0x000000ffu)'),
+            (r'src->funcs\s*==\s*&funcs_555',
+             '(src->compression == BI_RGB && src->red_mask == 0x7c00u && src->green_mask == 0x03e0u && src->blue_mask == 0x001fu)'),
+            (r'src->rect\.left', '0'),
         ]:
             snippet, c = re.subn(pat, rep, snippet)
             if c:
@@ -481,6 +487,9 @@ def main():
     # Replace the short declaration marker with the exact upstream object block.
     output.pop()
     output.extend(lines[object_start:object_end + 1])
+    pm1_start, pm1_end = find_block(lines, "pixel_masks_1", is_object=True)
+    output.append("\n")
+    output.extend(lines[pm1_start:pm1_end + 1])
 
     header_path = os.path.join(os.path.dirname(source_path), "dibdrv.h")
     header_lines = open(header_path, "rb").read().decode("utf-8").splitlines(keepends=True) if os.path.exists(header_path) else []
