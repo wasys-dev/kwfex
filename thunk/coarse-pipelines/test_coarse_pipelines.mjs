@@ -2185,6 +2185,14 @@ if (kbtMem1WasmPath) {
     const scatMem = new WebAssembly.Memory({ address: "i64", initial: 128n }); /* 8 MiB */
     const scatHost = new MockHost64(8 * 1024 * 1024);
     scatHost.back = new Uint8Array(scatMem.buffer);
+    /* Reserve 16384-entry C2 ABI 10 read/write DTLB tables directly in mem0 (512 KiB). */
+    const DTLB_ENTRIES = 16384;
+    const DTLB_MASK = 16383n;
+    const DTLB_INVALID = 0xffffffffffffffffn;
+    const DTLB_CODE_FLAG = 1n << 63n;
+    const tlbRBase = 4096n;
+    const tlbWBase = tlbRBase + BigInt(DTLB_ENTRIES * 16);
+    scatHost.nextOff = tlbWBase + BigInt(DTLB_ENTRIES * 16);
     const scatImps = scatHost.imports();
     const scatInst = new WebAssembly.Instance(m1Mod, {
       kwfex_guest_mem: { memory: scatMem },
@@ -2303,6 +2311,73 @@ if (kbtMem1WasmPath) {
     ok(scatHost.preflightReads <= 24,
       `KBT1_MEM1 scattered-4k preflightReads=${scatHost.preflightReads} <= 24`);
     console.log(`PASS [KBT1_MEM1_SCATTERED_4K_PFN] dst_pages=${SCAT_DST_PAGES} spr_pages=${N_SCAT_SPR * 2} distinct_4k=${distinctTouched4k} slices=${scatHost.readSlices}r/${scatHost.writeSlices}w (total=${totalScatSlices}, ratio=${(totalScatSlices / distinctTouched4k).toFixed(3)}x) pf=${scatHost.preflightReads}r/${scatHost.preflightWrites}w cow_ro=-5 code_flag=-6 parity=exact liveLinuxIntegration=false`);
+
+    /* Adversarial 16384-entry In-Wasm C2 ABI 10 DTLB test (0 JS host calls on warm DTLB!):
+     * populates both read & write DTLB tables directly in mem0 for all scattered 4 KiB PFNs. */
+    ok(typeof scatApi.kwfex_mem1_bind_dtlb === "function", "KBT1_MEM1 exports kwfex_mem1_bind_dtlb");
+    const dtlbDv = new DataView(scatMem.buffer);
+    for (let i = 0; i < DTLB_ENTRIES; i++) {
+      dtlbDv.setBigUint64(Number(tlbRBase) + i * 16, DTLB_INVALID, true);
+      dtlbDv.setBigUint64(Number(tlbWBase) + i * 16, DTLB_INVALID, true);
+    }
+    const writeDtlbEntry = (tableBase, pva, tagVal, hostOff) => {
+      const slot = Number((pva >> 12n) & DTLB_MASK);
+      const off = Number(tableBase) + slot * 16;
+      dtlbDv.setBigUint64(off, tagVal, true);
+      dtlbDv.setBigUint64(off + 8, BigInt.asUintN(64, hostOff - pva), true);
+    };
+    for (const [pva, hostOff] of scatHost.pages.entries()) {
+      const vpn = pva >> 12n;
+      writeDtlbEntry(tlbRBase, pva, vpn, hostOff);
+      writeDtlbEntry(tlbWBase, pva, vpn, hostOff);
+    }
+
+    const memBytes = BigInt(scatMem.buffer.byteLength);
+    scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+
+    /* Warm DTLB scattered-4k frame batch: EXACT 0 JS page_slice & 0 JS preflight calls! */
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0, "KBT1_MEM1 inline DTLB batch ok");
+    ok(scatHost.readSlices === 0 && scatHost.writeSlices === 0,
+      `KBT1_MEM1 inline DTLB page_slice=${scatHost.readSlices}r/${scatHost.writeSlices}w (expected 0/0)`);
+    ok(scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      `KBT1_MEM1 inline DTLB preflight=${scatHost.preflightReads}r/${scatHost.preflightWrites}w (expected 0/0)`);
+    ok(sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === sha256(scatRef),
+      "KBT1_MEM1 inline DTLB SHA-256 exact");
+
+    /* CODE_FLAG (1<<63) on write table -> fail closed with -6, 0 JS calls, 0 bytes mutated! */
+    const midOff = scatHost.pages.get(midScatPage);
+    const midVpn = midScatPage >> 12n;
+    writeDtlbEntry(tlbWBase, midScatPage, midVpn | DTLB_CODE_FLAG, midOff);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -6 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightWrites === 0 &&
+       Buffer.from(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)).equals(kbtOracleFrame),
+      "KBT1_MEM1 inline DTLB CODE_FLAG -6 fail-closed zero mutation");
+
+    /* INVALID_TAG on RO page -> clean host fallback returning -5, 0 bytes mutated! */
+    writeDtlbEntry(tlbWBase, midScatPage, DTLB_INVALID, 0n);
+    scatHost.roPages.add(midScatPage);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -5 &&
+       scatHost.preflightWrites > 0 &&
+       scatHost.writeSlices === 0 &&
+       Buffer.from(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)).equals(kbtOracleFrame),
+      "KBT1_MEM1 inline DTLB INVALID_TAG RO fallback -5 zero mutation");
+    scatHost.roPages.delete(midScatPage);
+    writeDtlbEntry(tlbWBase, midScatPage, midVpn, midOff);
+
+    /* Unbind (0,0,0) -> clean 100% host fallback with exact SHA-256 parity! */
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices > 0 && scatHost.writeSlices > 0 &&
+       sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === sha256(scatRef),
+      "KBT1_MEM1 inline DTLB unbind (0,0,0) fallback ok");
+    console.log(`PASS [KBT1_MEM1_INLINE_DTLB_ZERO_JS] entries=16384 warm_slices=0r/0w warm_pf=0r/0w code_flag=-6 ro_fallback=-5 unbind_fallback=ok parity=exact liveLinuxIntegration=false`);
   }
 
   /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:

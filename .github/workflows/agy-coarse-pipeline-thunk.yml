@@ -92,7 +92,7 @@ jobs:
           clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
             -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -msimd128 -mno-atomics -Wall -Wextra -Werror \
             -I "$FT_CFG" -isystem "$FT_ROOT/include" \
-            -I thunk/coarse-pipelines/ktx1_text_run \
+            -I thunk/coarse-pipelines/common -I thunk/coarse-pipelines/ktx1_text_run \
             -c thunk/coarse-pipelines/ktx1_text_run/ktx1_text_run_mem1_wasm.cpp -o out/ft_mem1_w64/ktx1_text_run_mem1_wasm.o
           wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=131072 \
             --export=ktx1_ptr_size --export=ktx1_long_size \
@@ -100,6 +100,7 @@ jobs:
             --export=ktx1_priv_allocs --export=ktx1_priv_frees \
             --export=ktx1_reset_cache --export=ktx1_init --export=ktx1_load_font_mem \
             --export=ktx1_done_face --export=ktx1_render_text_run --export=ktx1_render_runs_batch_v1 \
+            --export=kwfex_mem1_bind_dtlb \
             out/ft_w64/ft_libc.o out/ft_w64/ftinit.o out/ft_w64/ftbase.o out/ft_w64/sfnt.o \
             out/ft_w64/truetype.o out/ft_w64/smooth.o out/ft_w64/raster.o \
             out/ft_mem1_w64/ktx1_text_run_mem1_wasm.o -o out/ktx1_text_run_mem1_raw.wasm
@@ -187,14 +188,14 @@ jobs:
             -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 \
             -I out/png_shim -I "$P_SHIM" -I "$Z_SHIM" \
             -isystem "$Z_ROOT" -isystem "$PNG_ROOT" \
-            -I thunk/coarse-pipelines/kad1_asset_decode \
+            -I thunk/coarse-pipelines/common -I thunk/coarse-pipelines/kad1_asset_decode \
             -c thunk/coarse-pipelines/kad1_asset_decode/kad1_asset_decode_mem1_wasm.cpp \
             -o out/png_mem1_w64/kad1_asset_decode_mem1_wasm.o
           wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=131072 \
             --export=kad1_ptr_size --export=kad1_long_size \
             --export=kad1_shared_allocs --export=kad1_shared_frees \
             --export=kad1_decode_asset_to_dib --export=kad1_decode_batch_v1 \
-            --export=kad1_zlib_uncompress_v1 \
+            --export=kad1_zlib_uncompress_v1 --export=kwfex_mem1_bind_dtlb \
             out/png_w64/p_libc.o out/png_w64/png*.o \
             out/png_mem1_w64/kad1_asset_decode_mem1_wasm.o out/zlib_w64/*.o \
             -o out/kad1_asset_decode_mem1_raw.wasm
@@ -232,12 +233,13 @@ jobs:
           # --- 3b. KBT1-MEM1 Zero-Copy Multi-Memory (kwfex_guest_mem.memory + SIMD128) ---
           clang --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin \
             -O2 -msimd128 -mno-atomics -Wall -Wextra -Werror \
-            -I thunk/coarse-pipelines/kbt1_sprite_batch \
+            -I thunk/coarse-pipelines/common -I thunk/coarse-pipelines/kbt1_sprite_batch \
             -c thunk/coarse-pipelines/kbt1_sprite_batch/kbt1_sprite_batch_mem1_wasm.c \
             -o out/kbt_w64/kbt1_sprite_batch_mem1_wasm.o
           wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=65536 \
             --export=kbt1_mem1_ptr_size --export=kbt1_mem1_long_size \
             --export=kbt1_exec_batch_mem1 --export=kbt1_exec_batch_mem1_scalar \
+            --export=kwfex_mem1_bind_dtlb \
             out/kbt_w64/kbt1_sprite_batch_mem1_wasm.o -o out/kbt1_sprite_batch_mem1_raw.wasm
           node --check thunk/coarse-pipelines/kbt1_sprite_batch/patch_kbt1_mem1.mjs
           node thunk/coarse-pipelines/kbt1_sprite_batch/patch_kbt1_mem1.mjs \

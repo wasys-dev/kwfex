@@ -27,6 +27,7 @@
 #endif
 
 #include "kbt1_contract_v1.h"
+#include "kwfex_mem1_inline_dtlb.h"
 
 #define KWFEX_CF_ST_OK         0
 #define KWFEX_CF_ST_UNMAPPED   1
@@ -123,6 +124,11 @@ static uint64_t g_src_base_va;
 
 static struct pf_tag g_pf_r_tab[KBT1_PF_TAB_SLOTS];
 static struct pf_tag g_pf_w_tab[KBT1_PF_TAB_SLOTS];
+static struct kwfex_inline_dtlb_state g_dtlb;
+
+void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes) {
+  kwfex_dtlb_bind(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes);
+}
 
 static inline uint32_t splitmix_slot(uint64_t key, uint32_t mask) {
   uint32_t h = (uint32_t)(key ^ (key >> 32u));
@@ -153,6 +159,9 @@ static inline void reset_batch_caches(uint64_t dst_base_va) {
 
 static int32_t preflight_read_span_dedup(uint64_t va, uint64_t len) {
   if (len == 0u) return KWFEX_CF_ST_OK;
+  const int32_t fast_rc = kwfex_dtlb_preflight_span(&g_dtlb, va, len, 0);
+  if (fast_rc == 1) return KWFEX_CF_ST_OK;
+  if (fast_rc < 0) return fast_rc;
   const uint64_t end = va + len;
   if (end < va) return -KWFEX_CF_ST_OVERFLOW;
   const uint64_t p0 = va & ~4095ull;
@@ -199,6 +208,9 @@ static int32_t preflight_read_span_dedup(uint64_t va, uint64_t len) {
 
 static int32_t preflight_write_span_dedup(uint64_t va, uint64_t len) {
   if (len == 0u) return KWFEX_CF_ST_OK;
+  const int32_t fast_rc = kwfex_dtlb_preflight_span(&g_dtlb, va, len, 1);
+  if (fast_rc == 1) return KWFEX_CF_ST_OK;
+  if (fast_rc < 0) return fast_rc;
   const uint64_t end = va + len;
   if (end < va) return -KWFEX_CF_ST_OVERFLOW;
   const uint64_t p0 = va & ~4095ull;
@@ -257,7 +269,9 @@ static int32_t g_read_all(uint64_t va, void *dst, uint32_t len) {
   while (pos < len) {
     const uint32_t rem = len - pos;
     const int32_t req = (int32_t)(rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : rem);
-    const int32_t n = kwfex_cf_page_slice_read_span(va + (uint64_t)pos, req, &off);
+    const uint64_t cur = va + (uint64_t)pos;
+    int32_t n = kwfex_dtlb_resolve_slice(&g_dtlb, cur, req, 0, &off);
+    if (n == 0) n = kwfex_cf_page_slice_read_span(cur, req, &off);
     if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
     m1_copy_g2p(out + pos, off, (uint64_t)(uint32_t)n);
     pos += (uint32_t)n;
@@ -272,7 +286,9 @@ static int32_t g_write_all(uint64_t va, const void *src, uint32_t len) {
   while (pos < len) {
     const uint32_t rem = len - pos;
     const int32_t req = (int32_t)(rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : rem);
-    const int32_t n = kwfex_cf_page_slice_write_span(va + (uint64_t)pos, req, &off);
+    const uint64_t cur = va + (uint64_t)pos;
+    int32_t n = kwfex_dtlb_resolve_slice(&g_dtlb, cur, req, 1, &off);
+    if (n == 0) n = kwfex_cf_page_slice_write_span(cur, req, &off);
     if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
     m1_copy_p2g(off, in + pos, (uint64_t)(uint32_t)n);
     pos += (uint32_t)n;
@@ -347,7 +363,8 @@ static inline int32_t dst_row_slice(uint64_t va, uint32_t bytes, uint64_t dib_en
   const uint64_t rem = dib_end - page_va;
   const int32_t req = (int32_t)(rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : rem);
   uint64_t off = 0u;
-  const int32_t n = kwfex_cf_page_slice_write_span(page_va, req, &off);
+  int32_t n = kwfex_dtlb_resolve_slice(&g_dtlb, page_va, req, 1, &off);
+  if (n == 0) n = kwfex_cf_page_slice_write_span(page_va, req, &off);
   if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
   const uint64_t q_end = page_va + (uint64_t)(uint32_t)n;
   if (va >= page_va && va < q_end) {
@@ -384,7 +401,8 @@ static inline int32_t src_row_slice(uint64_t va, uint32_t bytes, uint64_t atlas_
   const uint64_t rem = atlas_end - page_va;
   const int32_t req = (int32_t)(rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : rem);
   uint64_t off = 0u;
-  const int32_t n = kwfex_cf_page_slice_read_span(page_va, req, &off);
+  int32_t n = kwfex_dtlb_resolve_slice(&g_dtlb, page_va, req, 0, &off);
+  if (n == 0) n = kwfex_cf_page_slice_read_span(page_va, req, &off);
   if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
   const uint64_t q_end = page_va + (uint64_t)(uint32_t)n;
   if (va >= page_va && va < q_end) {

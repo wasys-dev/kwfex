@@ -33,6 +33,7 @@ assert.ok(inPath && outPath, "Usage: patch_kbt1_mem1.mjs --in <in.wasm> --out <o
 
 const INLINE_MEM1_OPS = new Map([
   ["load_u32",   [0x28, 0x00, 0x00]],       /* i32.load   mem0 align=0 off=0 */
+  ["load_u64",   [0x29, 0x00, 0x00]],       /* i64.load   mem0 align=0 off=0 */
   ["store_u32",  [0x36, 0x00, 0x00]],       /* i32.store  mem0 align=0 off=0 */
   ["load_v128",  [0xfd, 0x00, 0x00, 0x00]], /* v128.load  mem0 align=0 off=0 */
   ["store_v128", [0xfd, 0x0b, 0x00, 0x00]], /* v128.store mem0 align=0 off=0 */
@@ -446,6 +447,7 @@ const hasSeq = (seq) => {
   return false;
 };
 assert.ok(hasSeq([0xfd, 0x00, 0x00, 0x00]), "missing inlined v128.load (mem0)");
+assert.ok(hasSeq([0x29, 0x00, 0x00]),       "missing inlined i64.load (mem0 DTLB)");
 assert.ok(hasSeq([0xfd, 0x0b, 0x00, 0x00]), "missing inlined v128.store (mem0)");
 assert.ok(hasSeq([0xfc, 0x0a, 0x00, 0x00]), "missing inlined memory.copy (g2g)");
 assert.ok(hasSeq([0xfc, 0x0a, 0x01, 0x00]), "missing inlined memory.copy (g2p)");

@@ -25,6 +25,7 @@
 #include <zlib.h>
 
 #include "kad1_contract_v1.h"
+#include "kwfex_mem1_inline_dtlb.h"
 
 #define KWFEX_CF_ST_OK         0
 #define KWFEX_CF_ST_UNMAPPED   1
@@ -116,6 +117,25 @@ static uint32_t g_dst_epoch = 0u;
 static slice_win_t g_dst_mru[2];
 static slice_win_t g_dst_win[KAD1_DST_WIN_SLOTS];
 static uint64_t g_dst_base_va = 0u;
+static kwfex_inline_dtlb_state g_dtlb = { 0u, 0u, 0u };
+
+extern "C" void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes) {
+  kwfex_dtlb_bind(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes);
+}
+
+static inline int32_t dtlb_preflight_r(uint64_t va, uint64_t len) {
+  const int32_t rc = kwfex_dtlb_preflight_span(&g_dtlb, va, len, 0);
+  if (rc == 1) return KWFEX_CF_ST_OK;
+  if (rc < 0) return rc;
+  return kwfex_cf_preflight_read_span(va, len);
+}
+
+static inline int32_t dtlb_preflight_w(uint64_t va, uint64_t len) {
+  const int32_t rc = kwfex_dtlb_preflight_span(&g_dtlb, va, len, 1);
+  if (rc == 1) return KWFEX_CF_ST_OK;
+  if (rc < 0) return rc;
+  return kwfex_cf_preflight_write_span(va, len);
+}
 
 static inline int ranges_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen) {
   if (alen == 0u || blen == 0u) return 0;
@@ -132,7 +152,9 @@ static int32_t g_read_all(uint64_t va, void *dst, uint32_t len) {
   while (pos < len) {
     const uint32_t rem = len - pos;
     const int32_t req = static_cast<int32_t>(rem > KAD1_MAX_SLICE_BYTES ? KAD1_MAX_SLICE_BYTES : rem);
-    const int32_t n = kwfex_cf_page_slice_read_span(va + static_cast<uint64_t>(pos), req, &off);
+    const uint64_t cur = va + static_cast<uint64_t>(pos);
+    int32_t n = kwfex_dtlb_resolve_slice(&g_dtlb, cur, req, 0, &off);
+    if (n == 0) n = kwfex_cf_page_slice_read_span(cur, req, &off);
     if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
     m1_copy_g2p(out + pos, off, static_cast<uint64_t>(static_cast<uint32_t>(n)));
     pos += static_cast<uint32_t>(n);
@@ -147,7 +169,9 @@ static int32_t g_write_all(uint64_t va, const void *src, uint32_t len) {
   while (pos < len) {
     const uint32_t rem = len - pos;
     const int32_t req = static_cast<int32_t>(rem > KAD1_MAX_SLICE_BYTES ? KAD1_MAX_SLICE_BYTES : rem);
-    const int32_t n = kwfex_cf_page_slice_write_span(va + static_cast<uint64_t>(pos), req, &off);
+    const uint64_t cur = va + static_cast<uint64_t>(pos);
+    int32_t n = kwfex_dtlb_resolve_slice(&g_dtlb, cur, req, 1, &off);
+    if (n == 0) n = kwfex_cf_page_slice_write_span(cur, req, &off);
     if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
     m1_copy_p2g(off, in + pos, static_cast<uint64_t>(static_cast<uint32_t>(n)));
     pos += static_cast<uint32_t>(n);
@@ -212,7 +236,8 @@ static inline int32_t dst_span_slice(uint64_t va, uint32_t bytes, uint64_t dib_e
   const uint64_t rem = dib_end - page_va;
   const int32_t req = static_cast<int32_t>(rem > KAD1_MAX_SLICE_BYTES ? KAD1_MAX_SLICE_BYTES : rem);
   uint64_t off = 0u;
-  const int32_t n = kwfex_cf_page_slice_write_span(page_va, req, &off);
+  int32_t n = kwfex_dtlb_resolve_slice(&g_dtlb, page_va, req, 1, &off);
+  if (n == 0) n = kwfex_cf_page_slice_write_span(page_va, req, &off);
   if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
   const uint64_t q_end = page_va + static_cast<uint64_t>(static_cast<uint32_t>(n));
   if (va >= page_va && va < q_end) {
@@ -365,12 +390,12 @@ static int32_t validate_and_preflight_one(const kad1_decode_req_v1 *req, uint64_
 
   const int do_blend = (req->flags & KAD1_FLAG_ALPHA_BLEND) != 0u;
   int32_t rc = 0;
-  if ((rc = kwfex_cf_preflight_write_span(entry_va + offsetof(kad1_decode_req_v1, out_img_width), 12u)) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_read_span(req->src_va, req->src_len)) != 0) return rc;
+  if ((rc = dtlb_preflight_w(entry_va + offsetof(kad1_decode_req_v1, out_img_width), 12u)) != 0) return rc;
+  if ((rc = dtlb_preflight_r(req->src_va, req->src_len)) != 0) return rc;
   if (do_blend) {
-    if ((rc = kwfex_cf_preflight_read_span(req->dst_dib_va, dib_bytes)) != 0) return rc;
+    if ((rc = dtlb_preflight_r(req->dst_dib_va, dib_bytes)) != 0) return rc;
   }
-  return kwfex_cf_preflight_write_span(req->dst_dib_va, dib_bytes);
+  return dtlb_preflight_w(req->dst_dib_va, dib_bytes);
 }
 
 static int32_t execute_one_validated_mem1(const kad1_decode_req_v1 *req, uint64_t entry_va, uint32_t *out_bytes) {
@@ -494,7 +519,7 @@ static int32_t execute_one_validated_mem1(const kad1_decode_req_v1 *req, uint64_
 
 extern "C" int32_t kad1_decode_asset_to_dib(uint64_t req_va) {
   int32_t rc = 0;
-  if ((rc = kwfex_cf_preflight_read_span(req_va, sizeof(kad1_decode_req_v1))) != 0) return rc;
+  if ((rc = dtlb_preflight_r(req_va, sizeof(kad1_decode_req_v1))) != 0) return rc;
   kad1_decode_req_v1 req;
   if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
   if ((rc = validate_and_preflight_one(&req, req_va)) != 0) return rc;
@@ -506,11 +531,11 @@ extern "C" int32_t kad1_decode_batch_v1(uint64_t batch_req_va, uint64_t status_o
   int32_t rc = 0;
   int status_ok = 0;
   if (status_out_va != 0u) {
-    if ((rc = kwfex_cf_preflight_write_span(status_out_va, 4u)) != 0) return rc;
+    if ((rc = dtlb_preflight_w(status_out_va, 4u)) != 0) return rc;
     status_ok = 1;
   }
-  if ((rc = kwfex_cf_preflight_read_span(batch_req_va, sizeof(kad1_batch_req_v1))) != 0 ||
-      (rc = kwfex_cf_preflight_write_span(batch_req_va + offsetof(kad1_batch_req_v1, out_decoded), 8u)) != 0) {
+  if ((rc = dtlb_preflight_r(batch_req_va, sizeof(kad1_batch_req_v1))) != 0 ||
+      (rc = dtlb_preflight_w(batch_req_va + offsetof(kad1_batch_req_v1, out_decoded), 8u)) != 0) {
     if (status_ok) g_write_all(status_out_va, &rc, 4u);
     return rc;
   }
@@ -528,7 +553,7 @@ extern "C" int32_t kad1_decode_batch_v1(uint64_t batch_req_va, uint64_t status_o
   }
 
   const uint64_t items_bytes = static_cast<uint64_t>(breq.count) * sizeof(kad1_decode_req_v1);
-  if ((rc = kwfex_cf_preflight_read_span(breq.items_va, items_bytes)) != 0 ||
+  if ((rc = dtlb_preflight_r(breq.items_va, items_bytes)) != 0 ||
       (rc = g_read_all(breq.items_va, g_batch_items, static_cast<uint32_t>(items_bytes))) != 0) {
     if (status_ok) g_write_all(status_out_va, &rc, 4u);
     return rc;

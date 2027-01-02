@@ -1,0 +1,151 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Shared pure-C99/C++20 In-Wasm Direct C2 ABI 10 DTLB Lookup for zero-copy
+ * multi-memory (`mem0` = kwfex_guest_mem.memory) coarse pipelines:
+ *   KBT1_MEM1, KTX1_MEM1, KAD1_MEM1.
+ *
+ * Adds ZERO Wasm imports (reuses stripped/inlined `kwfex_mem1_raw.load_u64`
+ * -> `i64.load mem0 align=0 off=0`, opcode [0x29, 0x00, 0x00]).
+ *
+ * Exact C2 #118 ABI 10 layout (verified against kwfex_inline_layout_value_v1):
+ *   - 16,384 entries x 16 bytes per table (read table & write table)
+ *   - tag @ +0 (u64): equals `vpn` on hit, `vpn | (1ULL<<63)` on CODE_PAGE
+ *   - add @ +8 (u64): `host_page_off = (uint64_t)(page_base + add)` (mod 2^64)
+ *
+ * Safety invariants:
+ *   - `tlb_r_base == 0` or `tlb_w_base == 0` => unbound (100% host fallback).
+ *   - Write to `tag == (vpn | CODE_FLAG)` => returns -6 IMMEDIATELY (zero writes).
+ *   - Any miss / INVALID_TAG / RO / COW / OOB => returns 0 (host fallback).
+ */
+#ifndef KWFEX_MEM1_INLINE_DTLB_H
+#define KWFEX_MEM1_INLINE_DTLB_H
+
+#include <stdint.h>
+
+#define KWFEX_C2_DTLB_MASK        16383ull
+#define KWFEX_C2_DTLB_CODE_FLAG   (1ull << 63u)
+#define KWFEX_C2_DTLB_MAX_SLICE   65536u
+#define KWFEX_C2_DTLB_ST_CODE     (-6)
+
+struct kwfex_inline_dtlb_state {
+  uint64_t tlb_r_base;
+  uint64_t tlb_w_base;
+  uint64_t guest_mem_bytes;
+};
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Stripped & inlined by patch_kbt1_mem1.mjs / common/patch_mem1.mjs -> i64.load mem0. */
+__attribute__((import_module("kwfex_mem1_raw"), import_name("load_u64")))
+uint64_t m1_load_u64(uint64_t guest_off);
+
+#ifdef __cplusplus
+}
+#endif
+
+static inline void kwfex_dtlb_bind(
+    struct kwfex_inline_dtlb_state *st,
+    uint64_t tlb_r_base,
+    uint64_t tlb_w_base,
+    uint64_t guest_mem_bytes) {
+  st->tlb_r_base = tlb_r_base;
+  st->tlb_w_base = tlb_w_base;
+  st->guest_mem_bytes = guest_mem_bytes;
+}
+
+/* Resolves one 4 KiB guest page directly via C2 ABI 10 DTLB in mem0.
+ * Returns:  1 = hit (*out_host_page valid, >=4096 bytes in bounds)
+ *          -6 = write to CODE_FLAG page (fail closed immediately!)
+ *           0 = miss / unbound / INVALID_TAG / RO / COW / OOB (host fallback) */
+static inline int32_t kwfex_dtlb_lookup_page(
+    const struct kwfex_inline_dtlb_state *st,
+    uint64_t page_base,
+    int is_write,
+    uint64_t *out_host_page) {
+  const uint64_t tlb_base = is_write ? st->tlb_w_base : st->tlb_r_base;
+  if (tlb_base == 0u || st->guest_mem_bytes < 4096ull) return 0;
+  const uint64_t vpn = page_base >> 12u;
+  const uint64_t entry_off = tlb_base + ((vpn & KWFEX_C2_DTLB_MASK) << 4u);
+  if (entry_off < tlb_base ||
+      entry_off > st->guest_mem_bytes ||
+      st->guest_mem_bytes - entry_off < 16ull) {
+    return 0;
+  }
+  const uint64_t tag = m1_load_u64(entry_off);
+  if (is_write && tag == (vpn | KWFEX_C2_DTLB_CODE_FLAG)) {
+    return KWFEX_C2_DTLB_ST_CODE;
+  }
+  if (tag != vpn) return 0;
+  const uint64_t add = m1_load_u64(entry_off + 8u);
+  const uint64_t host_page = page_base + add;
+  if (host_page > st->guest_mem_bytes || st->guest_mem_bytes - host_page < 4096ull) {
+    return 0;
+  }
+  *out_host_page = host_page;
+  return 1;
+}
+
+/* Resolves and coalesces contiguous DTLB-backed physical pages up to
+ * min(max_bytes, 64 KiB). Returns >0 (byte count), -6 (CODE_FLAG write),
+ * or 0 (miss -> fall back to host page_slice_*_span). */
+static inline int32_t kwfex_dtlb_resolve_slice(
+    const struct kwfex_inline_dtlb_state *st,
+    uint64_t va,
+    int32_t max_bytes,
+    int is_write,
+    uint64_t *out_off) {
+  if (max_bytes <= 0) return 0;
+  const uint32_t n_max = (uint32_t)max_bytes > KWFEX_C2_DTLB_MAX_SLICE
+      ? KWFEX_C2_DTLB_MAX_SLICE : (uint32_t)max_bytes;
+  const uint64_t page_base0 = va & ~4095ull;
+  const uint32_t page_off0 = (uint32_t)(va & 4095ull);
+  uint64_t host_page0 = 0u;
+  const int32_t first = kwfex_dtlb_lookup_page(st, page_base0, is_write, &host_page0);
+  if (first != 1) return first; /* -6 or 0 */
+
+  *out_off = host_page0 + (uint64_t)page_off0;
+  uint32_t total = 4096u - page_off0;
+  if (total >= n_max) return (int32_t)n_max;
+
+  uint64_t next_va = page_base0 + 4096ull;
+  uint64_t expected_host = host_page0 + 4096ull;
+  while (total < n_max && next_va != 0u) {
+    uint64_t next_host = 0u;
+    const int32_t rc = kwfex_dtlb_lookup_page(st, next_va, is_write, &next_host);
+    if (rc != 1 || next_host != expected_host) break;
+    const uint32_t rem = n_max - total;
+    total += (rem < 4096u) ? rem : 4096u;
+    next_va += 4096ull;
+    expected_host += 4096ull;
+  }
+  return (int32_t)total;
+}
+
+/* Preflights [va, va+len) entirely in mem0 DTLB when all pages are warm.
+ * Returns:  1 = ALL pages authorized (0 JS host calls!)
+ *          -6 = write hits CODE_FLAG page (fail closed immediately!)
+ *           0 = unbound / overflow / any miss (fall back to host preflight). */
+static inline int32_t kwfex_dtlb_preflight_span(
+    const struct kwfex_inline_dtlb_state *st,
+    uint64_t va,
+    uint64_t len,
+    int is_write) {
+  const uint64_t tlb_base = is_write ? st->tlb_w_base : st->tlb_r_base;
+  if (tlb_base == 0u) return 0;
+  if (len == 0u) return 1;
+  const uint64_t end = va + len;
+  if (end < va) return 0;
+  const uint64_t p0 = va & ~4095ull;
+  const uint64_t p_last = (end - 1ull) & ~4095ull;
+  uint64_t hp = 0u;
+  for (uint64_t p = p0; ; p += 4096ull) {
+    const int32_t rc = kwfex_dtlb_lookup_page(st, p, is_write, &hp);
+    if (rc != 1) return rc; /* -6 or 0 */
+    if (p == p_last) break;
+  }
+  return 1;
+}
+
+#endif /* KWFEX_MEM1_INLINE_DTLB_H */
