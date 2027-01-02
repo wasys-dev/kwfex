@@ -4592,6 +4592,66 @@ if (dtlbIl2Info) {
   });
 }
 
+/* --- 30. Stage AB: `#122` `genArg2: "memBytes"` + `asidInfoBytes: 24` bus contract parity --- */
+const stageAB = {};
+let stageABChecks = 0;
+if (dtlbIl2Info) {
+  const genOff = 4096n, rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + 4n * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const Y_VA = 0x00007fffd4000000n;
+  const bus = createMultiModuleDtlbBus({
+    memory, tlbRBase: rBase, tlbWBase: wBase,
+    resolvePage: (p) => (p === Y_VA ? { off: pfnBase, cowRo: false, codeMarked: false } : null),
+    genOff, genMode: 1, asidId: 0x300000001n,
+  });
+  let pm1 = null, pm2 = null;
+  const iKbtRaw = new WebAssembly.Instance(dtlbInfo.mod, bus.makeImportsFor("kbt1", () => pm1));
+  const iKpf1 = new WebAssembly.Instance(dtlbIl2Info.mod, bus.makeImportsFor("kpf1", () => pm2));
+  pm1 = iKbtRaw.exports.memory; pm2 = iKpf1.exports.memory;
+  let capturedArg2 = null;
+  const kbt1Shim = {
+    exports: {
+      ...iKbtRaw.exports,
+      kwfex_mem1_bind_gen_v2: (gOff, arg2, aid) => {
+        capturedArg2 = arg2;
+        // Forward with mode=1 to real IL1 Wasm module after asserting arg2 === memBytes!
+        return iKbtRaw.exports.kwfex_mem1_bind_gen_v2(gOff, 1, aid);
+      },
+      kwfex_mem1_dtlb_get_asid_info: (ptr) => {
+        iKbtRaw.exports.kwfex_mem1_dtlb_get_asid_info(ptr);
+        // Deliberately poison offset +24 to prove bus NEVER reads past 24 B when asidInfoBytes === 24!
+        new DataView(iKbtRaw.exports.memory.buffer).setBigUint64(Number(ptr) + 24, 0xdeadbeefdeadbeefn, true);
+      },
+    },
+  };
+  bus.registerModule("kbt1", kbt1Shim, { genArg2: "memBytes", asidInfoBytes: 24 });
+  bus.registerModule("kpf1", iKpf1);
+  let unbindAllOk = false;
+  bus.withAllBound(() => {
+    assert.equal(capturedArg2, BigInt(memory.buffer.byteLength), "AB1 kbt1 bind_gen_v2 arg2 === memBytes");
+    bus.bumpGen();
+    assert.equal(iKbtRaw.exports.kwfex_mem1_preflight_write_span(Y_VA, 4096n), 0);
+    assert.equal(iKpf1.exports.kwfex_mem1_preflight_write_span(Y_VA, 4096n), 0);
+    const rep = bus.getModuleReport();
+    assert.equal(rep.kbt1.asidInfoAbi, "out_ptr_24b");
+    assert.equal(rep.kbt1.dirtyEpoch, null, "AB1 24B struct must report dirtyEpoch=null");
+    assert.ok(rep.kbt1.genInvalidations >= 1 && rep.kpf1.genInvalidations >= 1);
+    assert.equal(rep.kpf1.asidInfoAbi, "out_ptr_struct");
+    assert.ok(rep.kpf1.dirtyEpoch !== null);
+    stageAB.ab1_gen_arg2_and_24b = {
+      genArg2Exact: true, abi24: rep.kbt1.asidInfoAbi, dirtyEpochNa: rep.kbt1.dirtyEpoch === null,
+      genInvalidations: rep.kbt1.genInvalidations, unbindAllOk: false,
+    };
+  });
+  const q1 = iKbtRaw.exports.kwfex_mem1_dtlb_query_span(Y_VA, 4096, 1, 4300);
+  const q2 = iKpf1.exports.kwfex_mem1_dtlb_query_span(Y_VA, 4096, 1, 4300);
+  unbindAllOk = q1 === 0 && q2 === 0;
+  assert.equal(unbindAllOk, true);
+  stageAB.ab1_gen_arg2_and_24b.unbindAllOk = unbindAllOk;
+  stageABChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -4621,6 +4681,7 @@ const report = {
   stageYChecks,
   stageZChecks,
   stageAAChecks,
+  stageABChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -4650,6 +4711,7 @@ const report = {
   stageY,
   stageZ,
   stageAA,
+  stageAB,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -4657,7 +4719,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +

@@ -74,7 +74,8 @@ adapter.invalidateRange(va, len); // read-only on kernel C2 DTLB; evicts [va, va
 
 - `adapter.getStats()` reports exact `readSlices`, `writeSlices`, `preflightReads`, `preflightWrites`, `dtlbPreRefillHits`, `dtlbPostRefillHits`, `refillCalls`, `refillPages`, `codeFlagRejects`, `cowRoRejects`, `unmappedRejects`, and `pfRestarts`.
 - `adapter.getModuleReport()` returns `null` for unsupported `v1` counters (`victimHits`, `genInvalidations`); `adapter.getFormattedModuleReport()` formats them as `"n/a"` (never coerced to `0`).
-- `kwfex_mem1_bind_dtlb_v2` / `kwfex_mem1_bind_gen_v2` pass full 64-bit `BigInt` `asid_id` (`u64`); `getModuleReport()` transparently supports both `kwfex_mem1_dtlb_get_asid_info(out_ptr) -> void` (`asidInfoAbi: "out_ptr_struct"`) and `kwfex_mem1_dtlb_get_asid_info() -> u64` (`(epoch << 32) | switches`, `asidInfoAbi: "packed_u64"`, `genInvalidations: null`).
+- `kwfex_mem1_bind_dtlb_v2` / `kwfex_mem1_bind_gen_v2` pass full 64-bit `BigInt` `asid_id` (`u64`); `getModuleReport()` transparently supports `kwfex_mem1_dtlb_get_asid_info(out_ptr) -> void` (`out_ptr_struct` 32 B default, or `out_ptr_24b` when registered with `{ asidInfoBytes: 24 }` leaving `dirtyEpoch: null`) and `() -> u64` (`packed_u64` `(epoch << 32) | switches`, e.g. `KTX2`, leaving `genInvalidations: null`).
+- For modules whose `kwfex_mem1_bind_gen_v2` takes `(gen_off, guest_mem_bytes, asid_id)` (e.g. `KTX1`/`KAD1`/`KBT1`), register with `{ genArg2: "memBytes", asidInfoBytes: 24 }` so arg 2 receives `BigInt(memory.buffer.byteLength)` instead of `genMode`.
 
 ## Hard Invariants
 

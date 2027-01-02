@@ -84,7 +84,8 @@ export function createMultiModuleDtlbBus({
     }
     if (gMode > 0 && gOff !== 0n) {
       if (entry.caps.hasBindGenV2) {
-        ex.kwfex_mem1_bind_gen_v2(gOff, gMode, aid);
+        const arg2 = entry.genArg2 === "memBytes" ? BigInt(memory.buffer.byteLength) : gMode;
+        ex.kwfex_mem1_bind_gen_v2(gOff, arg2, aid);
       } else if (entry.caps.hasBindGenV1) {
         ex.kwfex_mem1_bind_gen(gOff, gMode);
       }
@@ -100,9 +101,11 @@ export function createMultiModuleDtlbBus({
     }
   };
 
-  const registerModule = (name, inst) => {
+  const registerModule = (name, inst, opts = {}) => {
     const caps = detectDtlbCapabilities(inst);
-    const entry = { name, inst, caps };
+    const genArg2 = opts.genArg2 === "memBytes" ? "memBytes" : "mode";
+    const asidInfoBytes = opts.asidInfoBytes === 24 ? 24 : 32;
+    const entry = { name, inst, caps, genArg2, asidInfoBytes };
     modules.set(name, entry);
     return caps;
   };
@@ -252,13 +255,13 @@ export function createMultiModuleDtlbBus({
           asidSwitches = Number(packed & 0xffffffffn);
           dirtyEpoch = Number(packed >> 32n);
         } else if (ex.memory && ex.memory.buffer) {
-          // Struct `(u32/u64 out_ptr) -> void` ABI (KPF1 / KBT1 / KDF2).
+          // Struct `(u32/u64 out_ptr) -> void` ABI (32 B default, or 24 B for KTX1/KAD1/KBT1).
           fn(scratchPtr);
           const dv = new DataView(ex.memory.buffer);
-          asidInfoAbi = "out_ptr_struct";
+          asidInfoAbi = entry.asidInfoBytes === 24 ? "out_ptr_24b" : "out_ptr_struct";
           asidSwitches = Number(dv.getBigUint64(scratchPtr + 8, true));
           genInvalidations = Number(dv.getBigUint64(scratchPtr + 16, true));
-          dirtyEpoch = Number(dv.getBigUint64(scratchPtr + 24, true));
+          dirtyEpoch = entry.asidInfoBytes === 24 ? null : Number(dv.getBigUint64(scratchPtr + 24, true));
         }
       }
       out[name] = {
