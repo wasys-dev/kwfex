@@ -19,6 +19,9 @@ curl -fsSL --max-time 45 \
   "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_REF}/dlls/win32u/dibdrv/primitives.c" \
   -o "$OUT_DIR/primitives.c"
 curl -fsSL --max-time 45 \
+  "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_REF}/dlls/win32u/dibdrv/dibdrv.h" \
+  -o "$OUT_DIR/dibdrv.h"
+curl -fsSL --max-time 45 \
   "https://raw.githubusercontent.com/wine-mirror/wine/${WINE_REF}/COPYING.LIB" \
   -o "$OUT_DIR/WINE-COPYING.LIB"
 
@@ -38,12 +41,12 @@ opt-22 -verify-each -load-pass-plugin "$PASS_SO" \
   -mattr=+simd128 \
   -passes='ipsccp<func-spec>,cgscc(inline),function(simplifycfg),function(loop-simplify),function(loop-mssa(licm),loop(simple-loop-unswitch<nontrivial>),simplifycfg,loop-simplify),kwfex-guestva-hoist-page-slice-vector-packed,kwfex-guestva-hoist-private-invariant-loads,kwfex-guestva-enable-simd128,kwfex-narrow-div255,kwfex-narrow-u16-chain,function(loop-mssa(licm),loop(loop-idiom),loop-vectorize,instcombine<no-verify-fixpoint>,gvn,sccp,adce,dse,loop-mssa(licm))' \
   -S "$OUT_DIR/wine-primitives.ll" -o "$OUT_DIR/wine-simd-backing.ll" \
-  2>"$OUT_DIR/wine-simd.log"
+  2>"$OUT_DIR/wine-simd.log" || { tail -n 80 "$OUT_DIR/wine-simd.log" >&2; exit 1; }
 
 KWFEX_GUESTVA_REPORT="$OUT_DIR/wine-simd-provenance.json" \
   opt-22 -verify-each -load-pass-plugin "$PASS_SO" \
   -passes=kwfex-guestva-lower -S "$OUT_DIR/wine-simd-backing.ll" \
-  -o "$OUT_DIR/wine-simd-markers.ll" 2>"$OUT_DIR/wine-simd-lower.log"
+  -o "$OUT_DIR/wine-simd-markers.ll" 2>"$OUT_DIR/wine-simd-lower.log" || { tail -n 80 "$OUT_DIR/wine-simd-lower.log" >&2; exit 1; }
 grep -E 'KWFEX_GUESTVA_(AUTO_HOIST|BACKING_LOWERED|LOWERED|EXTENDED)|KWFEX_NARROW_.*SUMMARY' "$OUT_DIR/wine-simd.log" "$OUT_DIR/wine-simd-lower.log" | sed 's/^/WINE_LLVM /' || true
 
 clang-22 --target=wasm64-unknown-unknown -O2 -msimd128 \

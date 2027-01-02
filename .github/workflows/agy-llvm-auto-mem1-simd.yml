@@ -1,0 +1,210 @@
+name: AGY LLVM Auto-mem1 SIMD (verbatim Wine 11.0 primitives.c)
+
+on:
+  pull_request:
+    paths:
+      - "core/guestva-llvm/**"
+      - "core/fastmem-runtime/patch_llvm_mem1.mjs"
+      - "core/wine-thunk/wine_mem1_runtime_helpers.c"
+      - "core/wine-thunk/hand_simd128_ref.c"
+      - "core/wine-thunk/build_mem1_simd_bench.sh"
+      - "core/wine-thunk/bench_mem1_simd.mjs"
+      - "core/wine-thunk/test_dibdrv_mem1_e2e.mjs"
+      - ".github/workflows/agy-llvm-auto-mem1-simd.yml"
+  push:
+    branches:
+      - "agy/llvm-auto-mem1-simd"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  llvm-auto-mem1-simd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout kwfex
+        uses: actions/checkout@v4
+
+      - name: Sparse-checkout pinned Wine 11.0 (db11d0fe) for 6/6 dibdrv TUs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: wine-mirror/wine
+          ref: db11d0fe6a169c457e23d007e20404643d067aa8
+          path: vendor/wine
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            include
+            dlls/win32u
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - name: Install clang-22 / lld-22 / llvm-22-dev / wabt / gcc / python3
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg wabt gcc python3 >/dev/null
+          curl -fsSL --max-time 60 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /etc/apt/sources.list.d/llvm.gpg
+          echo "deb [signed-by=/etc/apt/sources.list.d/llvm.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22 lld-22 llvm-22-dev >/dev/null
+          clang-22 --version | head -n 1
+          opt-22 --version | head -n 1
+          wasm-ld-22 --version | head -n 1
+          node -v
+
+      - name: Build & benchmark verbatim Wine 11.0 LLVM Auto-mem1-SIMD vs mem0 & hand SIMD128
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/mem1_simd_out"
+          node --check core/fastmem-runtime/patch_llvm_mem1.mjs
+          node --check core/wine-thunk/bench_mem1_simd.mjs
+          node --check core/wine-thunk/test_dibdrv_mem1_e2e.mjs
+          chmod +x core/guestva-llvm/build_pass.sh \
+                   core/wine-thunk/build_upstream_wine_kpf1_core.sh \
+                   core/wine-thunk/build_upstream_wine_dibdrv_core.sh \
+                   core/wine-thunk/build_mem1_simd_bench.sh
+          WINE_FULL_DIR="$PWD/vendor/wine" core/wine-thunk/build_mem1_simd_bench.sh "$OUT"
+
+          # Render concise step summary
+          node -e '
+            const fs = require("node:fs");
+            const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const d6 = fs.existsSync(process.argv[2]) ? JSON.parse(fs.readFileSync(process.argv[2], "utf8")) : null;
+            const lines = [
+              "## AGY LLVM Auto-mem1-SIMD (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)",
+              "",
+              `- **Checks**: ${r.checks} · **Imports**: ${r.importsPerMem1Module} (\`env\`=${r.envImports}, \`wasi\`=${r.wasiImports}) · **copy_b2p/p2b**: ${r.copyB2P}/${r.copyP2B} · **pixel_math_changes**: ${r.pixelMathChanges}`,
+              ...(d6 ? [`- **6/6 \`dibdrv\` mem1 E2E**: \`${d6.tus}\` TUs · ${d6.checks} checks · \`kpf1_calls\`=${d6.kpf1Calls} · \`trap_hits\`=${d6.trapHits} · \`dibdrv_imports\`=${d6.dibdrvImports} · \`prim_imports\`=${d6.primImports} · \`env/wasi\`=${d6.envImports}/${d6.wasiImports} · \`dibdrv_wrapper_inlined_mem1_ops=0\` (delegates pixel loops to \`wine-kpf1-mem1-simd.wasm\` via \`KPF1\`)`] : []),
+              "",
+              "| Size | Op | `mem0` LLVM (ms) | `mem1` IL1 (ms) | `mem1` IL2 (ms) | Hand IL1 (ms) | Hand IL2 (ms) | Hand pure (ms) | IL1/`hand_IL1` | IL2/`hand_IL2` | LLVM/`pure` |",
+              "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ];
+            const minT = (d) => {
+              let m = Infinity;
+              for (const op of ["solid_ms", "copy_ms", "blend_ms"]) {
+                const sp = d[op] && d[op].spreads;
+                if (sp) for (const v of Object.values(sp)) if (v && typeof v.min_trial_ms === "number" && v.min_trial_ms < m) m = v.min_trial_ms;
+              }
+              return Number.isFinite(m) ? `${m} ms` : "n/a";
+            };
+            for (const [sz, d] of Object.entries(r.benchmarks)) {
+              for (const op of ["solid_ms", "copy_ms", "blend_ms"]) {
+                const m = d[op];
+                const il2 = m.mem1_llvm_il2 !== undefined ? m.mem1_llvm_il2 : "—";
+                const hil2 = m.hand_simd_il2 !== undefined ? m.hand_simd_il2 : "—";
+                const hpure = m.hand_pure_il2 !== undefined ? `${m.hand_pure}/${m.hand_pure_il2}` : m.hand_pure;
+                const il2r = m.il2_vs_hand_il2 !== undefined ? `${m.il2_vs_hand_il2}×` : "—";
+                const lp = m.il2_vs_pure_il2 !== undefined ? `${m.llvm_vs_pure}×/${m.il2_vs_pure_il2}×` : `${m.llvm_vs_pure}×`;
+                lines.push(`| ${sz} | \`${op.replace("_ms", "")}\` | ${m.mem0_llvm} | ${m.mem1_llvm} | ${il2} | ${m.hand_simd} | ${hil2} | ${hpure} | ${m.llvm_vs_hand}× | ${il2r} | ${lp} |`);
+              }
+              lines.push(`| ${sz} | _min raw trial_ | ≥${minT(d)} | | | | | | | | |`);
+            }
+            lines.push("", "| Size | Op | `mem1` IL1 slices (r/w) | `mem1` IL2 slices (r/w) | Hand slices (r/w) |", "|---|---|---:|---:|---:|");
+            for (const [sz, d] of Object.entries(r.benchmarks)) {
+              const fmt = (s) => s ? `${s.readSlices}/${s.writeSlices}` : "—";
+              lines.push(`| ${sz} | \`solid\` | ${fmt(d.mem1_solid_host_slices)} | — | ${fmt(d.hand_solid_host_slices)} |`);
+              lines.push(`| ${sz} | \`copy\` | ${fmt(d.mem1_copy_host_slices)} | — | ${fmt(d.hand_copy_host_slices)} |`);
+              lines.push(`| ${sz} | \`blend\` | ${fmt(d.mem1_blend_host_slices)} | ${fmt(d.mem1_il2_blend_host_slices)} | ${fmt(d.hand_blend_il2_host_slices)} |`);
+            }
+            if (r.inlineDtlb && r.inlineDtlb.modules) {
+              lines.push("", `### In-Wasm Direct C2 DTLB (\`warm_slices=${r.inlineDtlb.warmSlicesCheck}\`, \`codeFlagDirectWriteViolations=${r.inlineDtlb.codeFlagDirectWriteViolations}\`)`, "", "| Module | Op (scattered-4K 256×256) | JS-hosted (ms) | Inline-DTLB (ms) | Speedup |", "|---|---|---:|---:|---:|");
+              for (const [arm, md] of Object.entries(r.inlineDtlb.modules)) {
+                const sc = md.scattered_4k_256x256;
+                for (const op of ["solid_ms", "copy_ms", "blend_ms"]) {
+                  const m = sc[op];
+                  lines.push(`| \`${arm}\` | \`${op.replace("_ms", "")}\` | ${m.js_hosted} | ${m.inline_dtlb} | ${m.speedup}× |`);
+                }
+              }
+            }
+            if (r.stretchParity) {
+              lines.push("", `- **Native x86-64 Wine 11.0 \`stretch_row_32\`/\`shrink_row_32\` Oracle (\`${r.stretchParity.oracle}\`)**: ${Object.entries(r.stretchParity.checks).map(([k, v]) => `\`${k}\`=${v}`).join(", ")} (\`0r/0w/0pfR/0pfW\`)`);
+            }
+            if (r.multiBppInlineDtlbBench && r.multiBppInlineDtlbBench.il2) {
+              const b1 = r.multiBppInlineDtlbBench.il1, b2 = r.multiBppInlineDtlbBench.il2;
+              lines.push("", "### Multi-bpp / Multi-rect Scattered-4K Inline-DTLB (`0r/0w/0pfR/0pfW`, 7 reps, per-op from raw trial `>=2.0 ms`)", "", "| Op | IL1 median [min..max] (minTrial) | IL2 median [min..max] (minTrial) |", "|---|---:|---:|");
+              for (const k of Object.keys(b2)) {
+                lines.push(`| \`${k.replace("_ms", "")}\` | ${b1[k].median} [${b1[k].min}..${b1[k].max}] (t≥${b1[k].min_trial_ms}ms) | ${b2[k].median} [${b2[k].min}..${b2[k].max}] (t≥${b2[k].min_trial_ms}ms) |`);
+              }
+            }
+            if (r.subrectBulk2dBench && r.subrectBulk2dBench.il2) {
+              lines.push("", "### Padded-Stride Sub-Rect onto `512×256` (`dst_stride=2048`, scattered-4K, `0r/0w/0pfR/0pfW`, per-op from raw trial `>=2.0 ms`)", "", "| Sub-rect | Op | IL1 median [min..max] (minTrial) | IL2 median [min..max] (minTrial) |", "|---|---|---:|---:|");
+              for (const sz of Object.keys(r.subrectBulk2dBench.il2)) {
+                if (sz === "nuklear_tiny_widgets") continue;
+                const s1 = r.subrectBulk2dBench.il1[sz], s2 = r.subrectBulk2dBench.il2[sz];
+                for (const op of ["solid_ms", "copy_ms", "blend_ms"]) {
+                  lines.push(`| \`${sz}\` | \`${op.replace("_ms", "")}\` | ${s1[op].median} [${s1[op].min}..${s1[op].max}] (t≥${s1[op].min_trial_ms}ms) | ${s2[op].median} [${s2[op].min}..${s2[op].max}] (t≥${s2[op].min_trial_ms}ms) |`);
+                }
+              }
+              const nk = r.subrectBulk2dBench.il2.nuklear_tiny_widgets;
+              if (nk) {
+                lines.push("", "### Nuklear Tiny-Widget Profile (`IL2`, `512×256` `stride=2048`, `0r/0w/0pfR/0pfW`)", "", "| Layout | Widget | Solid (ms) | Copy (ms) | Blend (ms) |", "|---|---|---:|---:|---:|");
+                for (const lay of ["scattered_4k", "contig"]) {
+                  for (const wk of ["16x16", "120x20", "64x18"]) {
+                    const w = nk[lay][wk];
+                    lines.push(`| \`${lay}\` | \`${wk}\` | ${w.solid_ms.median} | ${w.copy_ms.median} | ${w.blend_ms.median} |`);
+                  }
+                }
+              }
+            }
+            if (r.dispatchBatch && r.dispatchBatch.il2) {
+              lines.push("", "### Stage B: 128-Widget Nuklear-like Batch (`kwfex_mem1_dispatch_batch_v1`, `0r/0w/0pfR/0pfW`, `v8_mock_tlb_only`)", "", "| Arm | Layout | `128 × dispatch_v1` (ms) | `1 × dispatch_batch_v1` (ms) | Speedup | Verdict |", "|---|---|---:|---:|---:|---|");
+              for (const arm of ["il1", "il2"]) {
+                const db = r.dispatchBatch[arm];
+                if (!db) continue;
+                for (const lay of ["contig", "scattered_4k"]) {
+                  const x = db[lay];
+                  lines.push(`| \`${arm}\` | \`${lay}\` | ${x.single.median} [${x.single.min}..${x.single.max}] (t≥${x.single.min_trial_ms}ms) | ${x.batch.median} [${x.batch.min}..${x.batch.max}] (t≥${x.batch.min_trial_ms}ms) | **${x.speedup}×** | \`${x.verdict}\` |`);
+                }
+              }
+            }
+            if (r.glyphStageC) {
+              const gc = r.glyphStageC;
+              lines.push("", `- **Stage C Native Wine 11.0 Verbatim Glyph Oracle (\`${gc.oracle}\`)**: ${Object.entries(gc.checks).map(([k, v]) => `\`${k}\`=${v}`).join(", ")} (\`0r/0w/0pfR/0pfW\`, \`CODE_FLAG -6\`/\`COW_RO -5\`/\`UNMAPPED -1\` rollback!)`);
+              if (gc.mixedBatch && gc.mixedBatch.il2) {
+                lines.push("", "### Stage C: Zero-Barrier Mixed UI+Glyph Batch (`ops 1..5`: solid, `glyph_aa16`, copy, `glyph_lcd`, `blend`)", "", "| Arm | Layout | Separate (ms) | `1 × dispatch_batch_v1` (ms) | Speedup | Verdict |", "|---|---|---:|---:|---:|---|");
+                for (const arm of ["il1", "il2"]) {
+                  const mb = gc.mixedBatch[arm];
+                  if (!mb) continue;
+                  lines.push(`| \`${arm}\` | \`mixed_128\` | ${mb.single.median} [${mb.single.min}..${mb.single.max}] (t≥${mb.single.min_trial_ms}ms) | ${mb.batch.median} [${mb.batch.min}..${mb.batch.max}] (t≥${mb.batch.min_trial_ms}ms) | **${mb.speedup}×** | \`${mb.verdict}\` |`);
+                }
+              }
+              if (gc.opBreakdownMs) {
+                lines.push("", "#### `mixed_128` Per-Op Breakdown (`IL2`, `0r/0w/0pfR/0pfW`, verbatim Wine 11.0 `pixel_math_changes=0`)", "", "| Op | Median (ms) |", "|---|---:|");
+                for (const [ok, ov] of Object.entries(gc.opBreakdownMs)) {
+                  lines.push(`| \`${ok}\` | ${ov.median} [${ov.min}..${ov.max}] |`);
+                }
+              }
+            }
+            if (r.stageDPatStretch) {
+              const sd = r.stageDPatStretch;
+              lines.push("", `- **Stage D Native Wine 11.0 \`pattern_rects_32\` + Rect \`stretch\`/\`shrink\` Oracle (\`${sd.oracle}\`)**: ${Object.entries(sd.checks).map(([k, v]) => `\`${k}\`=${v}`).join(", ")} (\`0r/0w/0pfR/0pfW\`, \`CODE_FLAG -6\`/\`COW_RO -5\`/\`UNMAPPED -1\` across \`ops 1..7\`!)`);
+            }
+            const md = lines.join("\n") + "\n";
+            process.stdout.write(md);
+            if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+          ' "$OUT/mem1-simd-bench.json" "$OUT/dibdrv-mem1-e2e.json"
+
+      - name: Upload mem1 auto-SIMD benchmark & modules
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwfex-llvm-auto-mem1-simd-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/mem1_simd_out/mem1-simd-bench.json
+            ${{ runner.temp }}/mem1_simd_out/dibdrv-mem1-e2e.json
+            ${{ runner.temp }}/mem1_simd_out/simd-audit-mem1.json
+            ${{ runner.temp }}/mem1_simd_out/mem1/wine-kpf1-mem1-simd.wasm
+            ${{ runner.temp }}/mem1_simd_out/mem1/wine-kpf1-mem1-simd-il2.wasm
+            ${{ runner.temp }}/mem1_simd_out/wine_dibdrv/wine-dibdrv-core-mem1-w64.wasm
+            ${{ runner.temp }}/mem1_simd_out/hand/hand-simd128-ref.wasm
+            ${{ runner.temp }}/mem1_simd_out/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: warn

@@ -101,6 +101,34 @@ extern int32_t kwfex_up_try_copy_runs(uint64_t dst, uint64_t src, int32_t stride
 extern void kwfex_wine_m1_blend_rects_8888(const dib_info *, int32_t,
                                            const RECT *, const dib_info *,
                                            const POINT *, uint32_t, uint32_t);
+extern void kwfex_wine_blend_32_runtime_alpha(const dib_info *, const RECT *,
+                                              const dib_info *, const POINT *,
+                                              uint32_t, uint32_t);
+extern void kwfex_wine_solid_16(const dib_info *, const RECT *, uint32_t, uint32_t);
+extern void kwfex_wine_solid_24(const dib_info *, const RECT *, uint32_t, uint32_t);
+extern void kwfex_wine_copy_rect_16(const dib_info *, const RECT *,
+                                    const dib_info *, const POINT *,
+                                    int32_t, int32_t);
+extern void kwfex_wine_copy_rect_24(const dib_info *, const RECT *,
+                                    const dib_info *, const POINT *,
+                                    int32_t, int32_t);
+extern void kwfex_wine_blend_555_runtime_alpha(const dib_info *, const RECT *,
+                                               const dib_info *, const POINT *,
+                                               uint32_t, uint32_t);
+extern void kwfex_wine_blend_565_runtime_alpha(const dib_info *, const RECT *,
+                                               const dib_info *, const POINT *,
+                                               uint32_t, uint32_t);
+typedef struct kwfex_stretch_params_v1 {
+  int32_t err_start, err_add_1, err_add_2;
+  uint32_t length;
+  int32_t dst_inc, src_inc;
+} kwfex_stretch_params_v1;
+extern void kwfex_wine_stretch_row_32(const dib_info *, const POINT *,
+                                      const dib_info *, const POINT *,
+                                      const kwfex_stretch_params_v1 *, int32_t, int32_t);
+extern void kwfex_wine_shrink_row_32(const dib_info *, const POINT *,
+                                     const dib_info *, const POINT *,
+                                     const kwfex_stretch_params_v1 *, int32_t, int32_t);
 
 enum { C1_M1_MAX_RECTS = 256, C1_M1_R2_COPYPEN = 13,
        C1_M1_OVERLAP_BELOW = 1, C1_M1_OVERLAP_RIGHT = 2,
@@ -245,7 +273,7 @@ static int add_signed_va(uint64_t base, int64_t delta, uint64_t *result) {
   return 1;
 }
 
-enum { C1_SPAN_READ = 0, C1_SPAN_WRITE = 1, C1_MAX_SPAN_BYTES = 65536,
+enum { C1_SPAN_READ = 0, C1_SPAN_WRITE = 1, C1_MAX_SPAN_BYTES = 262144,
        C1_GUEST_PAGE_BYTES = 4096 };
 
 static uint32_t private_offset_pointer(uint64_t *offset) {
@@ -1195,4 +1223,209 @@ int32_t kwfex_wine_dib_prim_local_v1(
   rects[0] = (RECT){ l0, t0, r0, b0 };
   if (request->num_rects == 2u) rects[1] = (RECT){ l1, t1, r1, b1 };
   return c1_m1_dispatch_rects(request, status_out, rects);
+}
+
+/* Multi-bpp atomic preflight wrappers around verbatim Wine 11.0 primitives.c. */
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_blend_32_runtime_alpha(
+    const dib_info *dst, const RECT *rect, const dib_info *src,
+    const POINT *offset, uint32_t source_alpha, uint32_t alpha_format) {
+  int32_t row_bytes, height;
+  uint64_t dst_va, src_va;
+  int32_t status = blend_preflight(dst, rect, src, offset, &row_bytes,
+                                   &height, &dst_va, &src_va);
+  if (status < 0) return status;
+  if (status == 0) return 0;
+  kwfex_wine_blend_32_runtime_alpha(dst, rect, src, offset,
+                                    source_alpha, alpha_format);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_solid_16(const dib_info *dst, const RECT *rect,
+                                 uint32_t and_mask, uint32_t xor_mask) {
+  int32_t width, height;
+  int32_t shape = rect_dimensions(rect, &width, &height);
+  if (shape <= 0) return shape;
+  if (!dst || dst->bit_count != 16) return -1;
+  uint64_t dst_va;
+  if (pixel_rect_start_bytes(dst, rect->left, rect->top, 2, &dst_va) != 0) return -1;
+  int32_t row_bytes = width * 2;
+  int32_t status = preflight_rect_plane(dst_va, dst->stride, row_bytes, height, C1_SPAN_WRITE);
+  if (status != 0) return status;
+  if (and_mask != 0u) {
+    status = preflight_rect_plane(dst_va, dst->stride, row_bytes, height, C1_SPAN_READ);
+    if (status != 0) return status;
+  }
+  kwfex_wine_solid_16(dst, rect, and_mask, xor_mask);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_solid_24(const dib_info *dst, const RECT *rect,
+                                 uint32_t and_mask, uint32_t xor_mask) {
+  int32_t width, height;
+  int32_t shape = rect_dimensions(rect, &width, &height);
+  if (shape <= 0) return shape;
+  if (!dst || dst->bit_count != 24) return -1;
+  uint64_t dst_va;
+  if (pixel_rect_start_bytes(dst, rect->left, rect->top, 3, &dst_va) != 0) return -1;
+  int32_t row_bytes = width * 3;
+  int32_t status = preflight_rect_plane(dst_va, dst->stride, row_bytes, height, C1_SPAN_WRITE);
+  if (status != 0) return status;
+  if (and_mask != 0u) {
+    status = preflight_rect_plane(dst_va, dst->stride, row_bytes, height, C1_SPAN_READ);
+    if (status != 0) return status;
+  }
+  kwfex_wine_solid_24(dst, rect, and_mask, xor_mask);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_copy_rect_16(const dib_info *dst, const RECT *rect,
+                                     const dib_info *src, const POINT *origin,
+                                     int32_t rop2, int32_t overlap) {
+  int32_t width, height;
+  int32_t shape = rect_dimensions(rect, &width, &height);
+  if (shape <= 0) return shape;
+  if (!dst || !src || !origin || dst->bit_count != 16 || src->bit_count != 16) return -1;
+  if (rop2 != C1_M1_R2_COPYPEN) return C1_M1_FALLBACK_UNSUPPORTED;
+  uint64_t dst_va, src_va;
+  if (pixel_rect_start_bytes(dst, rect->left, rect->top, 2, &dst_va) != 0 ||
+      pixel_rect_start_bytes(src, origin->x, origin->y, 2, &src_va) != 0)
+    return -1;
+  int32_t row_bytes = width * 2;
+  int32_t status = preflight_rect_plane(dst_va, dst->stride, row_bytes, height, C1_SPAN_WRITE);
+  if (status != 0) return status;
+  status = preflight_rect_plane(src_va, src->stride, row_bytes, height, C1_SPAN_READ);
+  if (status != 0) return status;
+  kwfex_wine_copy_rect_16(dst, rect, src, origin, rop2, overlap);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_copy_rect_24(const dib_info *dst, const RECT *rect,
+                                     const dib_info *src, const POINT *origin,
+                                     int32_t rop2, int32_t overlap) {
+  int32_t width, height;
+  int32_t shape = rect_dimensions(rect, &width, &height);
+  if (shape <= 0) return shape;
+  if (!dst || !src || !origin || dst->bit_count != 24 || src->bit_count != 24) return -1;
+  if (rop2 != C1_M1_R2_COPYPEN) return C1_M1_FALLBACK_UNSUPPORTED;
+  uint64_t dst_va, src_va;
+  if (pixel_rect_start_bytes(dst, rect->left, rect->top, 3, &dst_va) != 0 ||
+      pixel_rect_start_bytes(src, origin->x, origin->y, 3, &src_va) != 0)
+    return -1;
+  int32_t row_bytes = width * 3;
+  int32_t status = preflight_rect_plane(dst_va, dst->stride, row_bytes, height, C1_SPAN_WRITE);
+  if (status != 0) return status;
+  status = preflight_rect_plane(src_va, src->stride, row_bytes, height, C1_SPAN_READ);
+  if (status != 0) return status;
+  kwfex_wine_copy_rect_24(dst, rect, src, origin, rop2, overlap);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_blend_555_runtime_alpha(
+    const dib_info *dst, const RECT *rect, const dib_info *src,
+    const POINT *offset, uint32_t source_alpha, uint32_t alpha_format) {
+  int32_t row_bytes, height;
+  uint64_t dst_va, src_va;
+  int32_t status = blend_preflight_16(dst, rect, src, offset, &row_bytes,
+                                      &height, &dst_va, &src_va);
+  if (status < 0) return status;
+  if (status == 0) return 0;
+  kwfex_wine_blend_555_runtime_alpha(dst, rect, src, offset,
+                                     source_alpha, alpha_format);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_blend_565_runtime_alpha(
+    const dib_info *dst, const RECT *rect, const dib_info *src,
+    const POINT *offset, uint32_t source_alpha, uint32_t alpha_format) {
+  int32_t row_bytes, height;
+  uint64_t dst_va, src_va;
+  int32_t status = blend_preflight_16(dst, rect, src, offset, &row_bytes,
+                                      &height, &dst_va, &src_va);
+  if (status < 0) return status;
+  if (status == 0) return 0;
+  kwfex_wine_blend_565_runtime_alpha(dst, rect, src, offset,
+                                     source_alpha, alpha_format);
+  return 0;
+}
+
+static int32_t stretch_row_preflight_32(
+    const dib_info *dst, const POINT *dst_start,
+    const dib_info *src, const POINT *src_start,
+    const kwfex_stretch_params_v1 *params, int32_t mode, int32_t keep_dst, int is_shrink) {
+  if (!dst || !dst_start || !src || !src_start || !params) return -1;
+  if (dst->bit_count != 32 || src->bit_count != 32) return C1_M1_FALLBACK_UNSUPPORTED;
+  if (mode < 1 || mode > 3) return C1_M1_FALLBACK_UNSUPPORTED;
+  if (params->length == 0u) return 0;
+  if (params->length > 65536u) return -1;
+  if (params->dst_inc != 1 && params->dst_inc != -1 && params->dst_inc != 0) return -1;
+  if (params->src_inc != 1 && params->src_inc != -1 && params->src_inc != 0) return -1;
+  if (dst_start->y < 0 || dst_start->y >= dst->height ||
+      src_start->y < 0 || src_start->y >= src->height) return -1;
+
+  uint32_t len = params->length;
+  /* Compute exact secondary-axis step count using int64_t (zero UB). */
+  uint32_t sec_steps = 0u;
+  int64_t err = (int64_t)params->err_start;
+  for (uint32_t i = 0u; i + 1u < len; ++i) {
+    if (err > 0) {
+      sec_steps++;
+      err += (int64_t)params->err_add_1;
+    } else {
+      err += (int64_t)params->err_add_2;
+    }
+  }
+  uint32_t dst_span = is_shrink ? (sec_steps + 1u) : len;
+  uint32_t src_span = is_shrink ? len : (sec_steps + 1u);
+
+  int64_t dst_end_x = (int64_t)dst_start->x + (int64_t)(dst_span - 1u) * (int64_t)params->dst_inc;
+  int64_t src_end_x = (int64_t)src_start->x + (int64_t)(src_span - 1u) * (int64_t)params->src_inc;
+  int64_t dmin = (int64_t)dst_start->x < dst_end_x ? (int64_t)dst_start->x : dst_end_x;
+  int64_t dmax = (int64_t)dst_start->x > dst_end_x ? (int64_t)dst_start->x : dst_end_x;
+  int64_t smin = (int64_t)src_start->x < src_end_x ? (int64_t)src_start->x : src_end_x;
+  int64_t smax = (int64_t)src_start->x > src_end_x ? (int64_t)src_start->x : src_end_x;
+  if (dmin < 0 || dmax >= dst->width || smin < 0 || smax >= src->width) return -1;
+
+  uint64_t dst_va = 0u, src_va = 0u;
+  if (pixel_rect_start(dst, (int32_t)dmin, dst_start->y, &dst_va) != 0 ||
+      pixel_rect_start(src, (int32_t)smin, src_start->y, &src_va) != 0) return -1;
+  uint64_t dbytes = (uint64_t)(dmax - dmin + 1) * 4u;
+  uint64_t sbytes = (uint64_t)(smax - smin + 1) * 4u;
+  int32_t st = probe_region(dst_va, dbytes, C1_SPAN_WRITE);
+  if (st != 0) return st;
+  st = probe_region(src_va, sbytes, C1_SPAN_READ);
+  if (st != 0) return st;
+  if (mode != 3 && (is_shrink || keep_dst)) {
+    st = probe_region(dst_va, dbytes, C1_SPAN_READ);
+    if (st != 0) return st;
+  }
+  return 1;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_stretch_row_32(
+    const dib_info *dst, const POINT *dst_start,
+    const dib_info *src, const POINT *src_start,
+    const kwfex_stretch_params_v1 *params, int32_t mode, int32_t keep_dst) {
+  int32_t st = stretch_row_preflight_32(dst, dst_start, src, src_start, params, mode, keep_dst, 0);
+  if (st <= 0) return st;
+  kwfex_wine_stretch_row_32(dst, dst_start, src, src_start, params, mode, keep_dst);
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_c1_atomic_shrink_row_32(
+    const dib_info *dst, const POINT *dst_start,
+    const dib_info *src, const POINT *src_start,
+    const kwfex_stretch_params_v1 *params, int32_t mode, int32_t keep_dst) {
+  int32_t st = stretch_row_preflight_32(dst, dst_start, src, src_start, params, mode, keep_dst, 1);
+  if (st <= 0) return st;
+  kwfex_wine_shrink_row_32(dst, dst_start, src, src_start, params, mode, keep_dst);
+  return 0;
 }

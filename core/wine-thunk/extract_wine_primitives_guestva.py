@@ -27,8 +27,20 @@ FUNCTIONS = (
     "blend_argb_alpha",
     "blend_rgb",
     "do_rop_32",
+    "do_rop_16",
+    "do_rop_8",
+    "do_rop_codes_32",
+    "do_rop_codes_16",
+    "do_rop_codes_8",
+    "do_rop_codes_line_16",
+    "do_rop_codes_line_rev_16",
+    "do_rop_codes_line_8",
+    "do_rop_codes_line_rev_8",
     "memset_32",
+    "memset_16",
     "solid_rects_32",
+    "solid_rects_24",
+    "solid_rects_16",
     "blend_rects_8888",
     "blend_rects_32",
     "blend_rects_555",
@@ -36,6 +48,27 @@ FUNCTIONS = (
     "copy_rect_bits_32",
     "copy_rect_bits_rev_32",
     "copy_rect_32",
+    "copy_rect_24",
+    "copy_rect_16",
+    "rop_codes_from_stretch_mode",
+    "stretch_row_32",
+    "shrink_row_32",
+    "aa_color",
+    "aa_rgb",
+    "draw_glyph_8888",
+    "blend_color_gamma",
+    "blend_subpixel",
+    "draw_subpixel_glyph_8888",
+    "calc_offset",
+    "calc_brush_offset",
+    "pattern_rects_32",
+    "gradient_rgb_8888",
+    "triangle_coords",
+    "triangle_det",
+    "triangle_weights",
+    "gradient_triangle_8888",
+    "gradient_rect_8888",
+    "convert_to_8888",
 )
 
 BOUNDARY = r'''/* C1 boundary overlay: H3's private 80-byte descriptor, with typed AS1 fields. */
@@ -45,9 +78,20 @@ typedef uint8_t BYTE;
 typedef uint16_t WORD;
 typedef uint32_t DWORD;
 typedef int32_t BOOL;
+typedef int32_t INT;
+typedef int32_t LONG;
+typedef int64_t INT64;
+typedef uint64_t UINT64;
+typedef int64_t LONGLONG;
+typedef uint64_t ULONGLONG;
+typedef uint16_t USHORT;
+typedef uint16_t COLOR16;
+typedef struct { LONG x, y; COLOR16 Red, Green, Blue, Alpha; } TRIVERTEX;
+enum { GRADIENT_FILL_RECT_H = 0, GRADIENT_FILL_RECT_V = 1, GRADIENT_FILL_TRIANGLE = 2 };
 typedef uint8_t __attribute__((address_space(1))) *guest_u8_ptr;
 typedef const uint8_t __attribute__((address_space(1))) *guest_const_u8_ptr;
 typedef uint16_t __attribute__((address_space(1))) *guest_u16_ptr;
+typedef const uint16_t __attribute__((address_space(1))) *guest_const_u16_ptr;
 typedef uint32_t __attribute__((address_space(1))) *guest_u32_ptr;
 typedef const uint32_t __attribute__((address_space(1))) *guest_const_u32_ptr;
 typedef struct { BYTE rgbBlue, rgbGreen, rgbRed, rgbReserved; } RGBQUAD;
@@ -66,6 +110,33 @@ enum {
 };
 #define OVERLAP_BELOW 1
 #define OVERLAP_RIGHT 2
+#define STRETCH_ANDSCANS 1
+#define STRETCH_ORSCANS 2
+#define STRETCH_DELETESCANS 3
+#define TRUE 1
+#define FALSE 0
+struct stretch_params {
+  int err_start, err_add_1, err_add_2;
+  unsigned int length;
+  int dst_inc, src_inc;
+};
+struct intensity_range {
+  BYTE r_min, r_max;
+  BYTE g_min, g_max;
+  BYTE b_min, b_max;
+};
+struct font_gamma_ramp {
+  uint32_t gamma;
+  BYTE encode[256];
+  BYTE decode[256];
+};
+typedef struct {
+  guest_u8_ptr and;
+  guest_u8_ptr xor;
+} rop_mask_bits;
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define assert(_expr) ((void)0)
 typedef struct kwfex_wine_dib_guest_info_v1 {
   guest_u8_ptr bits_va;           /* offset 0: 64-bit GuestVA field */
@@ -101,9 +172,57 @@ static inline guest_u32_ptr get_pixel_ptr_32(const dib_info *dib, int x, int y) 
   const int64_t byte_delta = (int64_t)y * (int64_t)dib->stride + (int64_t)x * 4;
   return (guest_u32_ptr)(dib->bits_va + byte_delta);
 }
+static inline guest_u32_ptr get_pixel_ptr_24_dword(const dib_info *dib, int x, int y) {
+  const int64_t row_delta = (int64_t)y * (int64_t)dib->stride;
+  return (guest_u32_ptr)(dib->bits_va + row_delta) + (x * 3) / 4;
+}
+static inline guest_u8_ptr get_pixel_ptr_24(const dib_info *dib, int x, int y) {
+  const int64_t byte_delta = (int64_t)y * (int64_t)dib->stride + (int64_t)x * 3;
+  return (guest_u8_ptr)(dib->bits_va + byte_delta);
+}
 static inline guest_u16_ptr get_pixel_ptr_16(const dib_info *dib, int x, int y) {
   const int64_t byte_delta = (int64_t)y * (int64_t)dib->stride + (int64_t)x * 2;
   return (guest_u16_ptr)(dib->bits_va + byte_delta);
+}
+static inline guest_u8_ptr get_pixel_ptr_8(const dib_info *dib, int x, int y) {
+  const int64_t byte_delta = (int64_t)y * (int64_t)dib->stride + (int64_t)x;
+  return (guest_u8_ptr)(dib->bits_va + byte_delta);
+}
+static inline guest_u8_ptr get_pixel_ptr_4(const dib_info *dib, int x, int y) {
+  const int64_t byte_delta = (int64_t)y * (int64_t)dib->stride + (x >> 1);
+  return (guest_u8_ptr)(dib->bits_va + byte_delta);
+}
+static inline guest_u8_ptr get_pixel_ptr_1(const dib_info *dib, int x, int y) {
+  const int64_t byte_delta = (int64_t)y * (int64_t)dib->stride + (x >> 3);
+  return (guest_u8_ptr)(dib->bits_va + byte_delta);
+}
+static inline guest_rgbquad_ptr get_dib_color_table(const dib_info *dib) {
+  return dib->color_table_va;
+}
+static inline guest_u8_ptr kwfex_guest_memset(guest_u8_ptr dst, int v, size_t n) {
+  uint8_t b = (uint8_t)v;
+  for (size_t i = 0; i < n; ++i) dst[i] = b;
+  return dst;
+}
+#define memset(d, v, n) kwfex_guest_memset((guest_u8_ptr)(d), (v), (n))
+
+/* Public Win32 GDI ROP2 truth table (R2_BLACK=1 .. R2_WHITE=16): A=(P&a1)^a2, X=(P&x1)^x2 */
+struct rop_codes { DWORD a1, a2, x1, x2; };
+static inline void get_rop_codes(INT rop, struct rop_codes *codes) {
+  static const DWORD a_tab[16][2] = {
+    {0u, 0u}, {~0u, ~0u}, {~0u, ~0u}, {0u, 0u},
+    {~0u, 0u}, {0u, ~0u}, {0u, ~0u}, {~0u, 0u},
+    {~0u, 0u}, {0u, ~0u}, {0u, ~0u}, {~0u, 0u},
+    {0u, 0u}, {~0u, ~0u}, {~0u, ~0u}, {0u, 0u},
+  };
+  static const DWORD x_tab[16][2] = {
+    {0u, 0u}, {~0u, ~0u}, {0u, 0u}, {~0u, ~0u},
+    {~0u, 0u}, {0u, ~0u}, {~0u, 0u}, {0u, ~0u},
+    {0u, 0u}, {~0u, ~0u}, {0u, 0u}, {~0u, ~0u},
+    {~0u, 0u}, {0u, ~0u}, {~0u, 0u}, {0u, ~0u},
+  };
+  codes->a1 = a_tab[rop - 1][0]; codes->a2 = a_tab[rop - 1][1];
+  codes->x1 = x_tab[rop - 1][0]; codes->x2 = x_tab[rop - 1][1];
 }
 
 typedef uint64_t __attribute__((address_space(1), aligned(1), may_alias)) guest_unaligned_u64;
@@ -123,14 +242,13 @@ static inline void copy_guest_16_backward(guest_u8_ptr dst, guest_const_u8_ptr s
   *(guest_unaligned_u64 *)dst = *(guest_const_unaligned_u64 *)src;
 }
 
-/* Boundary implementation for the pinned copy_rect_32 memmove branch. */
-static inline guest_u32_ptr memmove(guest_u32_ptr dst,
-                                    guest_const_u32_ptr src, size_t bytes) {
-  guest_u32_ptr result = dst;
-  guest_u8_ptr dst_bytes = (guest_u8_ptr)dst;
-  guest_const_u8_ptr src_bytes = (guest_const_u8_ptr)src;
-  if (dst == (guest_u32_ptr)src) return result;
-  int forward = dst < (guest_u32_ptr)src;
+/* Boundary implementation for pinned copy_rect_{32,24,16} memmove branches. */
+static inline guest_u8_ptr kwfex_guest_memmove(guest_u8_ptr dst_bytes,
+                                               guest_const_u8_ptr src_bytes,
+                                               size_t bytes) {
+  guest_u8_ptr result = dst_bytes;
+  if (dst_bytes == src_bytes) return result;
+  int forward = dst_bytes < src_bytes;
   /* Preflight checks permissions, not physical alias ordering. Use wide
    * accesses only when the compiler's span guard proves the order safe. */
   int wide = 0;
@@ -153,11 +271,17 @@ static inline guest_u32_ptr memmove(guest_u32_ptr dst,
   }
   return result;
 }
+#define memmove(d, s, n) kwfex_guest_memmove((guest_u8_ptr)(d), (guest_const_u8_ptr)(s), (n))
+#define memcpy(d, s, n) kwfex_guest_memmove((guest_u8_ptr)(d), (guest_const_u8_ptr)(s), (n))
 '''
 
 def find_block(lines, name, is_object=False):
     if is_object:
-        pattern = re.compile(r"^static const DWORD\s+" + re.escape(name) + r"\s*\[")
+        pattern = re.compile(
+            r"^static const (?:DWORD|BYTE|WORD|UINT|INT|int|unsigned char|unsigned int|char)\s+"
+            + re.escape(name)
+            + r"\s*\["
+        )
     else:
         pattern = re.compile(r"^static\s+(?:inline\s+)?[^;\n]*\b" + re.escape(name) + r"\s*\(")
     matches = [i for i, line in enumerate(lines) if pattern.match(line)]
@@ -201,8 +325,29 @@ def qualify_guest_pixel_cursors(name, snippet):
     edits = []
     helper_replacements = {
         "do_rop_32": [("do_rop_32(DWORD *ptr", "do_rop_32(guest_u32_ptr ptr")],
+        "do_rop_16": [("do_rop_16(WORD *ptr", "do_rop_16(guest_u16_ptr ptr")],
+        "do_rop_8": [("do_rop_8(BYTE *ptr", "do_rop_8(guest_u8_ptr ptr")],
+        "do_rop_codes_32": [("do_rop_codes_32(DWORD *dst", "do_rop_codes_32(guest_u32_ptr dst")],
+        "do_rop_codes_16": [("do_rop_codes_16(WORD *dst", "do_rop_codes_16(guest_u16_ptr dst")],
+        "do_rop_codes_8": [("do_rop_codes_8(BYTE *dst", "do_rop_codes_8(guest_u8_ptr dst")],
+        "do_rop_codes_line_16": [("do_rop_codes_line_16(WORD *dst, const WORD *src",
+                                  "do_rop_codes_line_16(guest_u16_ptr dst, guest_const_u16_ptr src")],
+        "do_rop_codes_line_rev_16": [("do_rop_codes_line_rev_16(WORD *dst, const WORD *src",
+                                      "do_rop_codes_line_rev_16(guest_u16_ptr dst, guest_const_u16_ptr src")],
+        "do_rop_codes_line_8": [("do_rop_codes_line_8(BYTE *dst, const BYTE *src",
+                                 "do_rop_codes_line_8(guest_u8_ptr dst, guest_const_u8_ptr src")],
+        "do_rop_codes_line_rev_8": [("do_rop_codes_line_rev_8(BYTE *dst, const BYTE *src",
+                                     "do_rop_codes_line_rev_8(guest_u8_ptr dst, guest_const_u8_ptr src")],
         "memset_32": [("memset_32( DWORD *start", "memset_32( guest_u32_ptr start")],
+        "memset_16": [("memset_16( WORD *start", "memset_16( guest_u16_ptr start")],
         "solid_rects_32": [("    DWORD *ptr, *start;", "    guest_u32_ptr ptr, start;")],
+        "solid_rects_24": [
+            ("    DWORD *ptr, *start;", "    guest_u32_ptr ptr, start;"),
+            ("    BYTE *byte_ptr, *byte_start;", "    guest_u8_ptr byte_ptr, byte_start;"),
+            ("dib->rect.left + rc->left", "0 + rc->left"),
+            ("dib->rect.left + rc->right", "0 + rc->right"),
+        ],
+        "solid_rects_16": [("    WORD *ptr, *start;", "    guest_u16_ptr ptr, start;")],
         "copy_rect_bits_32": [
             ("copy_rect_bits_32( DWORD *dst_start, const DWORD *src_start",
              "copy_rect_bits_32( guest_u32_ptr dst_start, guest_const_u32_ptr src_start"),
@@ -217,7 +362,75 @@ def qualify_guest_pixel_cursors(name, snippet):
         ],
         "copy_rect_32": [("    DWORD *dst_start, *src_start;",
                           "    guest_u32_ptr dst_start, src_start;")],
+        "copy_rect_24": [("    BYTE *dst_start, *src_start;",
+                          "    guest_u8_ptr dst_start, src_start;")],
+        "copy_rect_16": [("    WORD *dst_start, *src_start;",
+                          "    guest_u16_ptr dst_start, src_start;")],
+        "stretch_row_32": [
+            ("    DWORD *dst_ptr = get_pixel_ptr_32( dst_dib, dst_start->x, dst_start->y );",
+             "    guest_u32_ptr dst_ptr = get_pixel_ptr_32( dst_dib, dst_start->x, dst_start->y );"),
+            ("    DWORD *src_ptr = get_pixel_ptr_32( src_dib, src_start->x, src_start->y );",
+             "    guest_u32_ptr src_ptr = get_pixel_ptr_32( src_dib, src_start->x, src_start->y );"),
+        ],
+        "shrink_row_32": [
+            ("    DWORD *dst_ptr = get_pixel_ptr_32( dst_dib, dst_start->x, dst_start->y );",
+             "    guest_u32_ptr dst_ptr = get_pixel_ptr_32( dst_dib, dst_start->x, dst_start->y );"),
+            ("    DWORD *src_ptr = get_pixel_ptr_32( src_dib, src_start->x, src_start->y );",
+             "    guest_u32_ptr src_ptr = get_pixel_ptr_32( src_dib, src_start->x, src_start->y );"),
+        ],
+        "draw_glyph_8888": [
+            ("    DWORD *dst_ptr = get_pixel_ptr_32( dib, rect->left, rect->top );",
+             "    guest_u32_ptr dst_ptr = get_pixel_ptr_32( dib, rect->left, rect->top );"),
+            ("    const BYTE *glyph_ptr = get_pixel_ptr_8( glyph, origin->x, origin->y );",
+             "    guest_const_u8_ptr glyph_ptr = get_pixel_ptr_8( glyph, origin->x, origin->y );"),
+        ],
+        "draw_subpixel_glyph_8888": [
+            ("    DWORD *dst_ptr = get_pixel_ptr_32( dib, rect->left, rect->top );",
+             "    guest_u32_ptr dst_ptr = get_pixel_ptr_32( dib, rect->left, rect->top );"),
+            ("    const DWORD *glyph_ptr = get_pixel_ptr_32( glyph, origin->x, origin->y );",
+             "    guest_const_u32_ptr glyph_ptr = get_pixel_ptr_32( glyph, origin->x, origin->y );"),
+        ],
+        "pattern_rects_32": [
+            ("    DWORD *ptr, *start, *start_and, *and_ptr, *start_xor, *xor_ptr;",
+             "    guest_u32_ptr ptr, start, start_and, and_ptr, start_xor, xor_ptr;"),
+            ("        start_xor = (DWORD*)bits->xor + offset.y * brush->stride / 4;",
+             "        start_xor = (guest_u32_ptr)bits->xor + offset.y * brush->stride / 4;"),
+            ("            start_and = (DWORD*)bits->and + offset.y * brush->stride / 4;",
+             "            start_and = (guest_u32_ptr)bits->and + offset.y * brush->stride / 4;"),
+            ("                    start_and = bits->and;\n                    start_xor = bits->xor;",
+             "                    start_and = (guest_u32_ptr)bits->and;\n                    start_xor = (guest_u32_ptr)bits->xor;"),
+            ("                if(offset.y == brush->height)\n                {\n                    start_xor = bits->xor;",
+             "                if(offset.y == brush->height)\n                {\n                    start_xor = (guest_u32_ptr)bits->xor;"),
+        ],
     }
+    if name == "gradient_rect_8888":
+        updated, count = re.subn(r'\bDWORD\s*\*\s*([a-z_][a-z0-9_]*)', r'guest_u32_ptr \1', snippet)
+        if count:
+            snippet = updated
+            edits.append(f"qualify {count} GuestVA DWORD* cursor(s) in {name}")
+    if name == "convert_to_8888":
+        for pat, rep in [
+            (r'\bDWORD\s*\*\s*dst_start\s*=\s*get_pixel_ptr_32\(dst,\s*0,\s*0\),\s*\*dst_pixel,\s*src_val;',
+             'guest_u32_ptr dst_start = get_pixel_ptr_32(dst, 0, 0), dst_pixel; DWORD src_val;'),
+            (r'\bDWORD\s*\*\s*src_start\s*=\s*get_pixel_ptr_32\(src,\s*src_rect->left,\s*src_rect->top\),\s*\*src_pixel;',
+             'guest_u32_ptr src_start = get_pixel_ptr_32(src, src_rect->left, src_rect->top), src_pixel;'),
+            (r'\bBYTE\s*\*\s*src_start\s*=\s*get_pixel_ptr_(24|8|4)\(src,\s*src_rect->left,\s*src_rect->top\),\s*\*src_pixel;',
+             r'guest_u8_ptr src_start = get_pixel_ptr_\1(src, src_rect->left, src_rect->top), src_pixel;'),
+            (r'\bWORD\s*\*\s*src_start\s*=\s*get_pixel_ptr_16\(src,\s*src_rect->left,\s*src_rect->top\),\s*\*src_pixel;',
+             'guest_u16_ptr src_start = get_pixel_ptr_16(src, src_rect->left, src_rect->top), src_pixel;'),
+            (r'\bBYTE\s*\*\s*src_start\s*=\s*get_pixel_ptr_1\(src,\s*src_rect->left,\s*src_rect->top\);',
+             'guest_u8_ptr src_start = get_pixel_ptr_1(src, src_rect->left, src_rect->top);'),
+            (r'\bconst\s+RGBQUAD\s*\*\s*color_table\s*=\s*get_dib_color_table\(\s*src\s*\);',
+             'guest_rgbquad_ptr color_table = get_dib_color_table( src );'),
+            (r'src->funcs\s*==\s*&funcs_8888',
+             '(src->compression == BI_RGB && src->red_mask == 0x00ff0000u && src->green_mask == 0x0000ff00u && src->blue_mask == 0x000000ffu)'),
+            (r'src->funcs\s*==\s*&funcs_555',
+             '(src->compression == BI_RGB && src->red_mask == 0x7c00u && src->green_mask == 0x03e0u && src->blue_mask == 0x001fu)'),
+            (r'src->rect\.left', '0'),
+        ]:
+            snippet, c = re.subn(pat, rep, snippet)
+            if c:
+                edits.append(f"qualify {c} GuestVA cursor(s) in {name}")
     for old, new in helper_replacements.get(name, []):
         if snippet.count(old) != 1:
             raise RuntimeError(f"{name}: expected exactly one GuestVA cursor declaration: {old}")
@@ -274,13 +487,44 @@ def main():
         "\n" + find_define(lines, "ROPS_WITHOUT_COPY") + "\n",
         "\nstatic const DWORD field_masks[33] =\n",
     ]
+    header_path = os.path.join(os.path.dirname(source_path), "dibdrv.h")
+    header_lines = open(header_path, "rb").read().decode("utf-8").splitlines(keepends=True) if os.path.exists(header_path) else []
     object_start, object_end = find_block(lines, "field_masks", is_object=True)
     # Replace the short declaration marker with the exact upstream object block.
     output.pop()
     output.extend(lines[object_start:object_end + 1])
-
+    try:
+        pm1_lines = lines
+        pm1_start, pm1_end = find_block(pm1_lines, "pixel_masks_1", is_object=True)
+    except RuntimeError:
+        if not header_lines:
+            hits = [i + 1 for i, l in enumerate(lines) if "pixel_masks_1" in l]
+            raise RuntimeError(f"pixel_masks_1 not found in primitives.c (hits={hits[:10]}) and no dibdrv.h")
+        pm1_lines = header_lines
+        try:
+            pm1_start, pm1_end = find_block(pm1_lines, "pixel_masks_1", is_object=True)
+        except RuntimeError as exc:
+            c_hits = [f"c:{i + 1}" for i, l in enumerate(lines) if "pixel_masks_1" in l]
+            h_hits = [f"h:{i + 1}" for i, l in enumerate(header_lines) if "pixel_masks_1" in l]
+            raise RuntimeError(f"{exc} (hits={(c_hits + h_hits)[:10]})") from exc
+    output.append("\n")
+    output.extend(pm1_lines[pm1_start:pm1_end + 1])
     upstream = []
     for name in FUNCTIONS:
+        if name == "triangle_coords":
+            if not header_lines:
+                raise RuntimeError(f"missing adjacent dibdrv.h for verbatim edge_coord: {header_path}")
+            es, ee = find_block(header_lines, "edge_coord")
+            ec_snippet = "".join(header_lines[es:ee + 1])
+            output.append("\n" + ec_snippet + "\n")
+            upstream.append({
+                "symbol": "edge_coord",
+                "source_file": "dlls/win32u/dibdrv/dibdrv.h",
+                "first_line": es + 1,
+                "last_line": ee + 1,
+                "sha256": hashlib.sha256(ec_snippet.encode("utf-8")).hexdigest(),
+                "type_edits": [],
+            })
         start, end = find_block(lines, name)
         original_snippet = "".join(lines[start:end + 1])
         snippet, type_edits = qualify_guest_pixel_cursors(name, original_snippet)
@@ -423,6 +667,104 @@ void kwfex_wine_m1_blend_rects_8888(const dib_info *dst, int32_t num_rects,
     0, 0, (BYTE)source_alpha, (BYTE)alpha_format
   };
   blend_rects_8888(dst, num_rects, rects, src, offset, blend);
+}
+
+/* Multi-bpp verbatim Wine 11.0 slot adapters (blend_32 runtime alpha, solid/copy 16 & 24 bpp). */
+__attribute__((noinline, visibility("default")))
+void kwfex_wine_blend_32_runtime_alpha(const dib_info *dst, const RECT *rect,
+                                       const dib_info *src, const POINT *offset,
+                                       uint32_t source_alpha,
+                                       uint32_t alpha_format) {
+  const BLENDFUNCTION blend = {
+    0, 0, (BYTE)source_alpha, (BYTE)alpha_format
+  };
+  blend_rects_32(dst, 1, rect, src, offset, blend);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_solid_16(const dib_info *dst, const RECT *rect,
+                         uint32_t and_mask, uint32_t xor_mask) {
+  solid_rects_16(dst, 1, rect, and_mask, xor_mask);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_solid_24(const dib_info *dst, const RECT *rect,
+                         uint32_t and_mask, uint32_t xor_mask) {
+  solid_rects_24(dst, 1, rect, and_mask, xor_mask);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_copy_rect_16(const dib_info *dst, const RECT *rect,
+                             const dib_info *src, const POINT *origin,
+                             int32_t rop2, int32_t overlap) {
+  copy_rect_16(dst, rect, src, origin, rop2, overlap);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_copy_rect_24(const dib_info *dst, const RECT *rect,
+                             const dib_info *src, const POINT *origin,
+                             int32_t rop2, int32_t overlap) {
+  copy_rect_24(dst, rect, src, origin, rop2, overlap);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_blend_555_runtime_alpha(const dib_info *dst, const RECT *rect,
+                                        const dib_info *src, const POINT *offset,
+                                        uint32_t source_alpha,
+                                        uint32_t alpha_format) {
+  const BLENDFUNCTION blend = {
+    0, 0, (BYTE)source_alpha, (BYTE)alpha_format
+  };
+  blend_rects_555(dst, 1, rect, src, offset, blend);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_blend_565_runtime_alpha(const dib_info *dst, const RECT *rect,
+                                        const dib_info *src, const POINT *offset,
+                                        uint32_t source_alpha,
+                                        uint32_t alpha_format) {
+  const BLENDFUNCTION blend = {
+    0, 0, (BYTE)source_alpha, (BYTE)alpha_format
+  };
+  blend_rects_16(dst, 1, rect, src, offset, blend);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_stretch_row_32(const dib_info *dst, const POINT *dst_start,
+                               const dib_info *src, const POINT *src_start,
+                               const struct stretch_params *params, int32_t mode,
+                               int32_t keep_dst) {
+  stretch_row_32(dst, dst_start, src, src_start, params, mode, keep_dst);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_shrink_row_32(const dib_info *dst, const POINT *dst_start,
+                              const dib_info *src, const POINT *src_start,
+                              const struct stretch_params *params, int32_t mode,
+                              int32_t keep_dst) {
+  shrink_row_32(dst, dst_start, src, src_start, params, mode, keep_dst);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_draw_glyph_8888(const dib_info *dib, const RECT *rect,
+                                const dib_info *glyph, const POINT *origin,
+                                uint32_t text_pixel,
+                                const struct intensity_range *ranges) {
+  draw_glyph_8888(dib, rect, glyph, origin, text_pixel, ranges);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_draw_subpixel_glyph_8888(const dib_info *dib, const RECT *rect,
+                                         const dib_info *glyph, const POINT *origin,
+                                         uint32_t text_pixel,
+                                         const struct font_gamma_ramp *gamma_ramp) {
+  draw_subpixel_glyph_8888(dib, rect, glyph, origin, text_pixel, gamma_ramp);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_pattern_rects_32(const dib_info *dib, int32_t num, const RECT *rc,
+                                 const POINT *origin, const dib_info *brush,
+                                 const rop_mask_bits *bits) {
+  pattern_rects_32(dib, num, rc, origin, brush, bits);
+}
+__attribute__((visibility("default")))
+int32_t kwfex_wine_gradient_rect_8888(const dib_info *dib, const RECT *rc,
+                                      const TRIVERTEX *v, int32_t mode) {
+  return gradient_rect_8888(dib, rc, v, mode);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_convert_to_8888(dib_info *dst, const dib_info *src,
+                                const RECT *src_rect, int32_t dither) {
+  convert_to_8888(dst, src, src_rect, dither);
 }
 ''')
 
