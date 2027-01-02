@@ -439,6 +439,33 @@ int main(void) {
   uint64_t ep_rs = st.dirty_epoch;
   if (kwfex_mem1_dtlb_v2_bind(&st, rb, wb, (uint64_t)sizeof(dummy_mem) - 4096u, 1u) != 1) return 26;
   if (st.dirty_epoch != ep_rs + 1u) return 27;
+  /* Stage AP1: repeated component-style same-ASID batch cycles preserve warm victim[] + dirty_epoch;
+   * intervening gen_word bump immediately invalidates via bind_gen_v2! */
+  _Static_assert(KWFEX_MEM1_DTLB_V2_MAX_COALESCE_PAGES == 64u, "max coalesce 64p");
+  _Static_assert(KWFEX_MEM1_DTLB_V2_REFILL_BATCH_PAGES == 32u, "refill batch 32p");
+  _Static_assert(KWFEX_MEM1_DTLB_V2_VICTIM_SLOTS == 4u, "victim slots 4");
+  uint64_t mb_ap = (uint64_t)sizeof(dummy_mem);
+  (void)kwfex_mem1_dtlb_v2_bind(&st, rb, wb, mb_ap, 7u);
+  gval = 10u;
+  memcpy(dummy_mem + 2048u, &gval, 8);
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2048u, 1u, 7u) != 1) return 28;
+  set_tlb(wb, vaA, offA, 0u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096 || out != offA) return 29;
+  set_tlb(wb, vaB, offB, 0u); /* slot-0 alias keeps vaA in victim[] */
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaB, 4096, 1, &out) != 4096 || out != offB) return 30;
+  uint64_t ep_ap = st.dirty_epoch, miss_ap = st.stats.misses, vh_ap = st.stats.victim_hits;
+  for (uint32_t c = 0u; c < 32u; ++c) {
+    if (kwfex_mem1_dtlb_v2_bind(&st, rb, wb, mb_ap, 7u) != 0) return 31;
+    if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2048u, 1u, 7u) != 0) return 32;
+    if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096 || out != offA) return 33;
+  }
+  if (st.dirty_epoch != ep_ap || st.stats.misses != miss_ap || st.stats.victim_hits != vh_ap + 32u) return 34;
+  gval = 11u;
+  memcpy(dummy_mem + 2048u, &gval, 8);
+  uint64_t gi_ap = st.gen_invalidations;
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2048u, 1u, 7u) != 1) return 35;
+  if (st.dirty_epoch != ep_ap + 1u || st.gen_invalidations != gi_ap + 1u) return 36;
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 0) return 37;
   return 0;
 }
 CEOF
@@ -447,7 +474,7 @@ clang -std=c11 -O2 -Wall -Wextra -Werror -I"${REPO_ROOT}/core/guestva-llvm" "$OU
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_dtlb_host_v2.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_multi_module_dtlb_bus.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_abi10_bus_adapter.mjs"
-echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok ao1_contract=ok"
+echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok ao1_contract=ok ap1_contract=ok"
 
 # 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)
 node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
