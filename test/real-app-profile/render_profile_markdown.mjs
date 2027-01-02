@@ -1,0 +1,120 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/*
+ * Renders `real_app_profile_report.json` as honest GitHub Markdown tables
+ * (for `$GITHUB_STEP_SUMMARY`), strictly tagging runtime (`wine11` vs
+ * `ge-proton11-20`) so measurements are never conflated.
+ */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+const args = process.argv.slice(2);
+const opt = (n, d = null) => {
+  const i = args.indexOf(n);
+  return i >= 0 ? args[i + 1] : d;
+};
+
+const reportPath = resolve(opt("--report", "out/real-app-profile/real_app_profile_report.json"));
+const runtimeTag = opt("--runtime", "wine11");
+if (runtimeTag !== "wine11" && runtimeTag !== "ge-proton11-20") {
+  throw new Error(`invalid --runtime: ${runtimeTag} (expected wine11 | ge-proton11-20)`);
+}
+
+const report = JSON.parse(readFileSync(reportPath, "utf8"));
+const runtimeLabel = runtimeTag === "wine11" ? "Wine 11.0 x86-64" : "GE-Proton11-20 x86-64";
+const baseArm = report.baseline_arm;
+const candArm = report.candidate_arm;
+const coarseArm = report.coarse_arm ?? null;
+const lines = [];
+
+lines.push(`## Real-App Whole-System Profile — ${runtimeLabel} (\`${runtimeTag}\`)`);
+lines.push("");
+lines.push(`- **Schema:** \`${report.schema}\` | **Live Linux:** \`${report.liveLinuxIntegration}\` | **Baseline:** \`${baseArm}\` | **Vtable M1:** \`${candArm ?? "none"}\` | **Coarse:** \`${coarseArm ?? "none"}\``);
+lines.push(`- **Coarse pipeline slot:** \`${report.coarse_pipeline_slot?.status ?? "unknown"}\``);
+if (report.kbt1_mem1_cow_probe) {
+  const cp = report.kbt1_mem1_cow_probe;
+  lines.push(`- **Live Linux \`KBT1-MEM1\` COW/RO Probe:** \`ok=${cp.ok}\` | \`parent_untouched=${cp.parent_untouched}\` | \`minflt_delta=${cp.minflt_delta}\` | \`ro_mode=${cp.ro_mode}\` | \`ro_mutated_bytes=${cp.ro_mutated_bytes}\``);
+}
+if (report.ktx1_live_probe) {
+  const kp = report.ktx1_live_probe;
+  lines.push(`- **Live Linux \`KTX1/KTB1\` (FreeType 2.13.3) Probe:** \`ok=${kp.ok}\` | \`gray=${kp.gray_glyphs}\` (\`warm=${kp.gray_warm_hits}\`) | \`lcd=${kp.lcd_glyphs}\` | \`ktb1_runs=${kp.ktb1_runs}\` | \`parent_untouched=${kp.parent_untouched}\` | \`minflt_delta=${kp.minflt_delta}\` | \`ro_mode=${kp.ro_mode}\` | \`ro_mutated_bytes=${kp.ro_mutated_bytes}\``);
+}
+lines.push("");
+lines.push("### End-to-End Whole-App Summary");
+lines.push("");
+lines.push("| Workload | Stock (ms) | Vtable M1 (ms) | Coarse (ms) | M1 Spd | Coarse Spd | Host Tax (μs/call) | Parity (M1 / Coarse) | Notes |");
+lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- |");
+
+const fmtMs = (buckets, ts) => {
+  if (!buckets) return "—";
+  if (ts && ts.count > 1) return `${ts.median_ms} [${ts.min_ms}..${ts.max_ms}]`;
+  return `${buckets.steady_workload_ms}`;
+};
+for (const [wKey, w] of Object.entries(report.workloads)) {
+  const b = w.baseline.buckets;
+  const c = w.candidate?.buckets ?? null;
+  const k = w.coarse?.buckets ?? null;
+  const spd = w.amdahl_whole_app_speedup !== null ? `${w.amdahl_whole_app_speedup}×` : "n/a";
+  const kspd = w.coarse?.whole_app_speedup !== null && w.coarse?.whole_app_speedup !== undefined ? `${w.coarse.whole_app_speedup}×` : "n/a";
+  const tax = k ? `${k.us_per_call}` : (c ? `${c.us_per_call}` : "n/a");
+  const parityM1 = w.parity_ok === null ? "—" : w.parity_ok ? "exact" : "MISMATCH";
+  const parityCoarse = w.coarse ? w.coarse.parity_note : "—";
+  let notes = `top: ${w.top_bottleneck.subsystem} (${w.top_bottleneck.share_pct}%)`;
+  if (w.game2d_metrics) {
+    const bts = w.baseline.trial_summary;
+    const kts = w.coarse?.trial_summary;
+    const fpsStr = (bts?.count > 1 && kts?.count > 1)
+      ? `FPS ${bts.median_fps} [${bts.min_fps}..${bts.max_fps}]→${kts.median_fps} [${kts.min_fps}..${kts.max_fps}]`
+      : `FPS ${w.game2d_metrics.stock_fps}→${w.game2d_metrics.thunk_fps}${w.coarse ? `→${w.coarse.guest_result.fps}` : ""}`;
+    notes = w.coarse ? `${fpsStr} (calls=${w.coarse.coarse_calls})` : `${fpsStr} (${w.game2d_metrics.game2d_fps_ratio}×)`;
+  } else if (w.baseline.guest_result.fps) {
+    notes = `FPS ${w.baseline.guest_result.fps}, p50 ${w.baseline.guest_result.p50_frame_ms}ms, p95 ${w.baseline.guest_result.p95_frame_ms}ms`;
+  }
+  lines.push(`| \`${wKey}\` | ${fmtMs(b, w.baseline.trial_summary)} | ${fmtMs(c, w.candidate?.trial_summary)} | ${fmtMs(k, w.coarse?.trial_summary)} | ${spd} | ${kspd} | ${tax} | ${parityM1} / ${parityCoarse} | ${notes} |`);
+}
+
+if (report.workloads.game2d_loop_app && report.workloads.game2d_sustained) {
+  const subShare = (w, armKey, name) => {
+    const s = w?.[armKey]?.subsystems?.find((x) => x.subsystem === name);
+    return s ? `${s.ms}ms (${s.share_pct}%)` : "—";
+  };
+  const g60 = report.workloads.game2d_loop_app;
+  const g300 = report.workloads.game2d_sustained;
+  lines.push("");
+  lines.push("### Amdahl's Law Setup Amortization (`60` vs `300` frames)");
+  lines.push("");
+  lines.push("| Workload | Frames | Stock `setup_and_teardown` | Coarse `setup_and_teardown` | Coarse Spd | Stock FPS | Coarse FPS |");
+  lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+  for (const [k, w] of [["game2d_loop_app", g60], ["game2d_sustained", g300]]) {
+    const frames = w.baseline.guest_result.frames ?? "—";
+    const cspd = w.coarse?.whole_app_speedup !== null && w.coarse?.whole_app_speedup !== undefined ? `${w.coarse.whole_app_speedup}×` : "n/a";
+    const bfps = w.baseline.guest_result.fps ?? "—";
+    const cfps = w.coarse?.guest_result?.fps ?? "—";
+    lines.push(`| \`${k}\` | ${frames} | ${subShare(w, "baseline", "setup_and_teardown")} | ${subShare(w, "coarse", "setup_and_teardown")} | ${cspd} | ${bfps} | ${cfps} |`);
+  }
+}
+
+for (const [wKey, w] of Object.entries(report.workloads)) {
+  lines.push("");
+  lines.push(`### Subsystem Breakdown — \`${wKey}\``);
+  lines.push("");
+  if (w.subsystem_comparison) {
+    lines.push("| Subsystem | Stock (ms) | Thunked (ms) | Speedup | Status | Stock Share | Amdahl Max |");
+    lines.push("| --- | ---: | ---: | ---: | :---: | ---: | ---: |");
+    for (const r of w.subsystem_comparison) {
+      const sub = w.baseline.subsystems.find((s) => s.subsystem === r.subsystem);
+      lines.push(`| \`${r.subsystem}\` | ${r.stock_ms} | ${r.thunk_ms} | ${r.speedup ?? "n/a"}× | \`${r.status}\` | ${r.stock_share_pct}% | ${sub?.amdahl_max_speedup_if_infinite ?? "n/a"}× |`);
+    }
+  } else {
+    lines.push("| Subsystem | Stock (ms) | Share | Amdahl Max Ceiling |");
+    lines.push("| --- | ---: | ---: | ---: |");
+    for (const s of w.baseline.subsystems) {
+      lines.push(`| \`${s.subsystem}\` | ${s.ms} | ${s.share_pct}% | ${s.amdahl_max_speedup_if_infinite}× |`);
+    }
+  }
+  const top3 = (w.top_3_remaining_bottlenecks ?? []).map((x) => `\`${x.name}\` ${x.ms}ms (${x.share_pct}%)`).join(", ");
+  lines.push("");
+  lines.push(`**Top 3 remaining bottlenecks:** ${top3}`);
+}
+
+process.stdout.write(`${lines.join("\n")}\n`);

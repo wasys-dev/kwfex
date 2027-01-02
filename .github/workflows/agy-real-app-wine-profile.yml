@@ -1,0 +1,343 @@
+# SPDX-License-Identifier: MIT
+name: AGY Real Windows App & 2D Game Wine 11.0 Profiler
+
+on:
+  pull_request:
+    paths:
+      - 'test/real-app-profile/**'
+      - '.github/workflows/agy-real-app-wine-profile.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: agy-real-app-profile-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-pe-workloads:
+    name: Build desktop_doc_app.exe (zlib 1.3.1) & game2d_loop_app.exe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      ZLIB_VERSION: 1.3.1
+      ZLIB_SHA256: 9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Install MinGW-w64 cross-compiler & check JS syntax
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update -qq
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y -q --no-install-recommends \
+            gcc-mingw-w64-x86-64-posix curl tar xz-utils make
+          node --check test/real-app-profile/run_real_app_profile.mjs
+          node --check test/real-app-profile/profile_breakdown.mjs
+          node --check test/real-app-profile/render_profile_markdown.mjs
+          node --check test/real-app-profile/coarse_abi10_host.mjs
+          node --check test/real-app-profile/coarse/abi10/abi10_coarse_dispatcher.mjs
+          node --check test/real-app-profile/thunk/abi10_inline_d_bridge.mjs
+          node --check test/real-app-profile/thunk/abi10_multiop_dispatcher.mjs
+          node --check test/real-app-profile/thunk/abi10_vtable_m1_preload.mjs
+
+      - name: Build static zlib 1.3.1 for Windows x86-64 (MinGW)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/zlib-src" "$RUNNER_TEMP/zlib-out"
+          curl -fsSL --retry 3 "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz" \
+            -o "$RUNNER_TEMP/zlib.tar.gz"
+          echo "${ZLIB_SHA256}  $RUNNER_TEMP/zlib.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/zlib.tar.gz" -C "$RUNNER_TEMP/zlib-src" --strip-components=1
+          CC=x86_64-w64-mingw32-gcc-posix
+          command -v "$CC" >/dev/null || CC=x86_64-w64-mingw32-gcc
+          AR=x86_64-w64-mingw32-ar
+          cd "$RUNNER_TEMP/zlib-src"
+          for src in adler32.c compress.c crc32.c deflate.c inffast.c inflate.c inftrees.c trees.c uncompr.c zutil.c; do
+            "$CC" -O2 -DNO_GZIP -c "$src" -o "$RUNNER_TEMP/zlib-out/${src%.c}.o"
+          done
+          "$AR" rcs "$RUNNER_TEMP/zlib-out/libz.a" "$RUNNER_TEMP/zlib-out"/*.o
+          ls -la "$RUNNER_TEMP/zlib-out/libz.a"
+
+      - name: Compile desktop_doc_app.exe & game2d_loop_app.exe
+        run: |
+          set -euo pipefail
+          CC=x86_64-w64-mingw32-gcc-posix
+          command -v "$CC" >/dev/null || CC=x86_64-w64-mingw32-gcc
+          mkdir -p out/real-app-pe
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I "$RUNNER_TEMP/zlib-src" -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
+            -o out/real-app-pe/desktop_doc_app.exe \
+            test/real-app-profile/pe/desktop_doc_app.c \
+            "$RUNNER_TEMP/zlib-out/libz.a" -lmsimg32 -lgdi32 -luser32
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
+            -o out/real-app-pe/game2d_loop_app.exe \
+            test/real-app-profile/pe/game2d_loop_app.c \
+            -lmsimg32 -lgdi32 -luser32
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I "$RUNNER_TEMP/zlib-src" -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
+            -o out/real-app-pe/asset_pack_app.exe \
+            test/real-app-profile/pe/asset_pack_app.c \
+            "$RUNNER_TEMP/zlib-out/libz.a" -lmsimg32 -lgdi32 -luser32
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -I test/real-app-profile/thunk \
+            -o out/real-app-pe/libkwfex_wine_vtable_c2_provider.so \
+            test/real-app-profile/thunk/wine_c2_vtable_provider.c
+          gcc -std=c11 -O2 -static -Wall -Wextra -Werror \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
+            -o out/real-app-pe/kbt1_mem1_cow_probe \
+            test/real-app-profile/pe/kbt1_mem1_cow_probe.c
+          gcc -std=c11 -O2 -static -Wall -Wextra -Werror \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
+            -o out/real-app-pe/ktx1_live_probe \
+            test/real-app-profile/pe/ktx1_live_probe.c
+          ls -lh out/real-app-pe/
+          sha256sum out/real-app-pe/*.exe out/real-app-pe/*.so out/real-app-pe/kbt1_mem1_cow_probe out/real-app-pe/ktx1_live_probe > out/real-app-pe/SHA256SUMS
+          cat out/real-app-pe/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: real-app-profile-pe-${{ github.sha }}
+          path: out/real-app-pe
+          retention-days: 14
+
+  live-abi10-profile-compare:
+    name: Live ABI 10 Linux Wine 11.0 3-Arm Profile (stock vs vtable_m1 vs coarse)
+    needs: [build-pe-workloads]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
+      COARSE_RUN_ID: '53242132782'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-b79e0005ccb54bd886215f079b9d58e9692e8a6b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: real-app-profile-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52933427651'
+          name: kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163
+          path: inputs/c2-kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53063478751'
+          name: wine-win32u-inline-cd-9a3154679e28e3bc96b4b2e9936348f4df4ccda6
+          path: inputs/h3-inline-cd
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.COARSE_RUN_ID }}
+          name: ${{ env.COARSE_ARTIFACT_NAME }}
+          path: inputs/coarse-pipelines
+
+      - name: Compute M1 vtable win32u.so cache key
+        id: vt-build
+        run: |
+          set -euo pipefail
+          PATCH_SHA="$(sha256sum test/real-app-profile/thunk/win32u-dib-vtable-m1-hook.patch | awk '{print $1}')"
+          echo "patch_sha=$PATCH_SHA" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        id: vt-cache
+        with:
+          path: out/win32u-vtable-m1
+          key: agy-real-app-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-u2404
+
+      - name: Compile M1 vtable win32u.so overlay (with FreeType+Fontconfig parity) if cache miss
+        if: steps.vt-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            flex bison gcc make pkg-config git libfreetype-dev libfontconfig-dev
+          mkdir -p /tmp/wine-vt-src /tmp/wine-vt-build out/win32u-vtable-m1
+          git -C /tmp/wine-vt-src init -q
+          git -C /tmp/wine-vt-src fetch -q --depth=1 https://github.com/wine-mirror/wine.git "$WINE_PIN"
+          git -C /tmp/wine-vt-src checkout -q FETCH_HEAD
+          git -C /tmp/wine-vt-src apply --recount --check "$PWD/test/real-app-profile/thunk/win32u-dib-vtable-m1-hook.patch"
+          git -C /tmp/wine-vt-src apply --recount "$PWD/test/real-app-profile/thunk/win32u-dib-vtable-m1-hook.patch"
+          cd /tmp/wine-vt-build
+          /tmp/wine-vt-src/configure \
+            --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
+            --without-alsa --without-pulse --without-dbus --without-gnutls --without-cups \
+            --without-sane --without-gphoto --without-usb --without-opencl --without-v4l2 \
+            --without-netapi --without-pcap --without-krb5 --without-ldap --without-ffmpeg \
+            --without-gstreamer --without-oss --without-udev --without-sdl --without-wayland \
+            --without-pcsclite \
+            >/tmp/wine-vt-cfg.log 2>&1 || { tail -n 80 /tmp/wine-vt-cfg.log; exit 1; }
+          make -j"$(nproc)" dlls/win32u/x86_64-unix/win32u.so >/tmp/wine-vt-make.log 2>&1 || \
+            make -j"$(nproc)" dlls/win32u/win32u.so >/tmp/wine-vt-make.log 2>&1 || \
+            { tail -n 100 /tmp/wine-vt-make.log; exit 1; }
+          BUILT_SO="$(find /tmp/wine-vt-build/dlls/win32u -name win32u.so | head -n 1)"
+          test -n "$BUILT_SO"
+          grep -qE "HAVE_FREETYPE|SONAME_LIBFREETYPE" /tmp/wine-vt-build/include/config.h || { echo "ERROR: FreeType missing in win32u build"; tail -n 40 /tmp/wine-vt-cfg.log; exit 1; }
+          cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
+          sha256sum "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
+
+      - name: Boot ABI 10 Linux Wine 11.0 (stock_x86 vs thunked_vtable_m1) and compare both real apps
+        timeout-minutes: 28
+        run: |
+          set -euo pipefail
+          UNKERNEL="$RUNNER_TEMP/unkernel-real-app"
+          cp -a vendor/unkernel "$UNKERNEL"
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const src = fs.readFileSync(p, "utf8");
+            const anchor = "\t\tconst imports: Record<string, Record<string, unknown>> = {\n\t\t\tenv: { memory: this.memory },\n\t\t\tunkernel,\n\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n";
+            if (src.split(anchor).length !== 2) throw new Error("anchor mismatch");
+            const repl = anchor + "\t\timports.kwfex_fex = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexFastmemHost; if (!h) throw new Error(\"kwfex_fex.dispatch missing\"); return h.dispatch(this.exports, this.memory, ...args); } };\n";
+            fs.writeFileSync(p, src.replace(anchor, repl));
+          ' "$UNKERNEL/js/core/kernel.ts"
+
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          wdir="$RUNNER_TEMP/real-app-vm-work"
+          mkdir -p "$wdir" out/real-app-profile
+
+          PROBE_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          if [ ! -f "$PROBE_FONT" ]; then
+            sudo apt-get -o Acquire::Retries=3 update -qq
+            sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends fonts-dejavu-core
+          fi
+          test -f "$PROBE_FONT"
+
+          node --experimental-strip-types test/real-app-profile/run_real_app_profile.mjs \
+            --arm stock_x86 \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/real-app-profile" \
+            --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
+            --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
+            --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --trials 3
+
+          NODE_OPTIONS="--import=$PWD/test/real-app-profile/thunk/abi10_vtable_m1_preload.mjs" \
+          KWFEX_WINE_VTABLE_ARM="manual_v128" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_H3_DIR="$PWD/inputs/h3-inline-cd" \
+          node --experimental-strip-types test/real-app-profile/run_real_app_profile.mjs \
+            --arm thunked_vtable_m1 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/real-app-profile" \
+            --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
+            --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
+            --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --trials 3
+
+          KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_mem1_w64.wasm' | head -n 1)"
+          if [ -z "$KTX1_WASM" ]; then
+            KTX1_WASM="$(find inputs/coarse-pipelines -name 'ktx1_text_run_w64.wasm' | head -n 1)"
+          fi
+          echo "Using KTX1_WASM=$KTX1_WASM"
+          KAD1_WASM="$(find inputs/coarse-pipelines -name 'kad1_asset_decode_mem1_w64.wasm' | head -n 1)"
+          if [ -z "$KAD1_WASM" ]; then
+            KAD1_WASM="$(find inputs/coarse-pipelines -name 'kad1_asset_decode_w64.wasm' | head -n 1)"
+          fi
+          echo "Using KAD1_WASM=$KAD1_WASM"
+          KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_mem1_w64.wasm' | head -n 1)"
+          if [ -z "$KBT1_WASM" ]; then
+            KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_w64.wasm' | head -n 1)"
+          fi
+          echo "Using KBT1_WASM=$KBT1_WASM"
+          test -n "$KTX1_WASM" -a -n "$KAD1_WASM" -a -n "$KBT1_WASM"
+
+          node --experimental-strip-types test/real-app-profile/run_real_app_profile.mjs \
+            --arm coarse_pipeline \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/real-app-profile" \
+            --doc-pe "$PWD/inputs/pe/desktop_doc_app.exe" \
+            --game-pe "$PWD/inputs/pe/game2d_loop_app.exe" \
+            --asset-pe "$PWD/inputs/pe/asset_pack_app.exe" \
+            --kbt1-cow-probe "$PWD/inputs/pe/kbt1_mem1_cow_probe" \
+            --ktx1-live-probe "$PWD/inputs/pe/ktx1_live_probe" \
+            --probe-font "$PROBE_FONT" \
+            --ktx1-wasm "$PWD/$KTX1_WASM" \
+            --kad1-wasm "$PWD/$KAD1_WASM" \
+            --kbt1-wasm "$PWD/$KBT1_WASM" \
+            --coarse-batch \
+            --coarse-decode \
+            --coarse-zlib \
+            --trials 3
+
+          node test/real-app-profile/profile_breakdown.mjs \
+            --dir "$PWD/out/real-app-profile" \
+            --baseline stock_x86 \
+            --candidate thunked_vtable_m1 \
+            --coarse coarse_pipeline \
+            --out "$PWD/out/real-app-profile/real_app_profile_report.json" \
+            | tee out/real-app-profile/summary-banner.txt
+
+          node test/real-app-profile/render_profile_markdown.mjs \
+            --report "$PWD/out/real-app-profile/real_app_profile_report.json" \
+            --runtime wine11 \
+            | tee out/real-app-profile/real_app_profile_summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload real-app profile report & raw logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-app-profile-report-${{ github.sha }}
+          path: out/real-app-profile
+          retention-days: 14
+          if-no-files-found: warn
