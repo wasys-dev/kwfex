@@ -115,7 +115,7 @@ if (p124) {
 lines.push("");
 
 // --- 2. PR #129 LIVE Wine 11.0 Third-Party PEs ---
-lines.push("## 2. LIVE ABI 10 LINUX — `Wine 11.0` Third-Party Upstream PEs (`#129` `53293331653`, 6 PEs `tp1..tp6`)");
+lines.push("## 2. LIVE ABI 10 LINUX — `Wine 11.0` Third-Party Upstream PEs (`#129` `53298387875`, 6 PEs `tp1..tp6`)");
 lines.push("");
 const p129 = findFile(dir129, "third_party_pe_report.json");
 if (p129) {
@@ -167,7 +167,7 @@ if (p129) {
 lines.push("");
 
 // --- 3. PR #130 LIVE GE-Proton11-20 Multi-Subsystem ---
-lines.push("## 3. LIVE ABI 10 LINUX — `GE-Proton11-20` Multi-Subsystem (`#130` `53294968770`)");
+lines.push("## 3. LIVE ABI 10 LINUX — `GE-Proton11-20` Multi-Subsystem (`#130` `53298008375`)");
 lines.push("");
 const p130 = dir130 ? (findFile(dir130, "proton11_multisub_profile_report.json") ?? findFile(dir130, "proton11_multisub_report.json") ?? findMatching(dir130, /proton.*\.json$/i)[0]) : null;
 if (p130) {
@@ -253,10 +253,10 @@ if (p127) {
   const bg = r.bindGen ? `m1=${r.bindGen.mode1Mem0Bumped}/m2=${r.bindGen.mode2Mem1Bumped}` : "—";
   const u16 = r.utf16ZeroJs ? "ok" : "—";
   const info = `env=${r.environment ?? r.env_kind ?? "v8_mock_tlb_only"} imports=${impCount} lp64=${lp64} utf16_0js=${u16} bindGen=${bg}`;
-  lines.push(`| \`#127\` | \`53299681050\` | \`${p127.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#127\` | \`53300500022\` | \`${p127.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR127_OK file=${p127.split("/").pop()} ${info}`);
 } else {
-  lines.push("| `#127` | `53299681050` | _(not found)_ | — |");
+  lines.push("| `#127` | `53300500022` | _(not found)_ | — |");
 }
 
 const p128 = findFile(dir128, "dibdrv-component-mem1-report.json") ?? findMatching(dir128, /\.json$/i)[0];
