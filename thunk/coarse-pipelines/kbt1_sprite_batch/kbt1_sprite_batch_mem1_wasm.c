@@ -1605,6 +1605,7 @@ static inline void glyph_wine_aa16_m1(
   if (use_simd) {
     const v128_t solid_vec = wasm_i32x4_splat((int32_t)solid_px);
     const v128_t v_one_u8 = wasm_i8x16_splat(1);
+    const v128_t v_16_u8 = wasm_i8x16_splat(16);
     const v128_t v0 = wasm_i32x4_splat(0);
     const v128_t v1 = wasm_i32x4_splat(1);
     const v128_t v16 = wasm_i32x4_splat(16);
@@ -1629,10 +1630,19 @@ static inline void glyph_wine_aa16_m1(
     const v128_t t_klg = lut_ok ? wasm_v128_load(g_aa16_lut.sw_k_lo[1]) : v0;
     const v128_t t_klb = lut_ok ? wasm_v128_load(g_aa16_lut.sw_k_lo[2]) : v0;
     while (i + 4u <= count) {
-      /* 16-byte v128 skip scan: bypass 16 transparent (<=1) pixels in 1 op. */
+      /* 16-byte v128 skip/solid scan: bypass 16 transparent (<=1) or solid (>=16) pixels in 1 op. */
       if (i + 16u <= count) {
         const v128_t c16 = m1_load_v128(s_off + (uint64_t)i);
         if (!wasm_v128_any_true(wasm_u8x16_gt(c16, v_one_u8))) {
+          i += 16u;
+          continue;
+        }
+        if (!wasm_v128_any_true(wasm_u8x16_lt(c16, v_16_u8))) {
+          const uint64_t doff16 = d_off + (uint64_t)i * 4u;
+          m1_store_v128(doff16, solid_vec);
+          m1_store_v128(doff16 + 16u, solid_vec);
+          m1_store_v128(doff16 + 32u, solid_vec);
+          m1_store_v128(doff16 + 48u, solid_vec);
           i += 16u;
           continue;
         }
