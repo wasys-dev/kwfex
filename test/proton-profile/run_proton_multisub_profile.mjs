@@ -307,6 +307,7 @@ try {
   if (consumerHooksOn) {
     envHeader.push(
       "export KWFEX_KTX2_WIN32U=1",
+      "export KWFEX_KTX2_LOG_STATS=1",
       "export KWFEX_KDF2_WIN32U=1",
     );
   }
