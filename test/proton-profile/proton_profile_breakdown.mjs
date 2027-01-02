@@ -225,7 +225,7 @@ const report = {
 
 const parityFailures = [];
 
-for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "asset_pack_app", "tp1_sdl2_sprite", "tp2_nuklear_gdi", "tp3_miniz_stb_gdi", "tp4_nanosvg_gdi"]) {
+for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "asset_pack_app", "tp1_sdl2_sprite", "tp2_nuklear_gdi", "tp3_miniz_stb_gdi", "tp4_nanosvg_gdi", "tp5_microui_gdi"]) {
   const bEntry = baseRaw.workloads[wKey];
   if (!bEntry) {
     if (wKey === "asset_pack_app" || wKey === "game2d_sustained" || wKey.startsWith("tp")) continue;
@@ -467,6 +467,23 @@ if (ktx1Probe) {
   report.ktx1_live_probe = ktx1Probe;
   if (!ktx1Probe.ok || ktx1Probe.ro_mutated_bytes !== 0 || !ktx1Probe.parent_untouched) {
     parityFailures.push(`ktx1_live_probe failed: ${JSON.stringify(ktx1Probe)}`);
+  }
+}
+const ktx2Probe = coarseArm ? readJsonIfExists(join(outDir, `${coarseArm}-ktx2-probe.json`)) : null;
+if (ktx2Probe) {
+  report.ktx2_live_probe = ktx2Probe;
+  if (
+    !ktx2Probe.ok || ktx2Probe.ro_mutated_bytes !== 0 || !ktx2Probe.parent_untouched ||
+    (ktx2Probe.batch_ro_mutated_bytes ?? 0) !== 0 || (ktx2Probe.measure_ro_mutated_bytes ?? 0) !== 0
+  ) {
+    parityFailures.push(`ktx2_live_probe failed: ${JSON.stringify(ktx2Probe)}`);
+  }
+}
+const kdf2Probe = coarseArm ? readJsonIfExists(join(outDir, `${coarseArm}-kdf2-probe.json`)) : null;
+if (kdf2Probe) {
+  report.kdf2_live_probe = kdf2Probe;
+  if (!kdf2Probe.ok || kdf2Probe.ro_mutated_bytes !== 0 || !kdf2Probe.parent_untouched || kdf2Probe.trap_hits !== 0) {
+    parityFailures.push(`kdf2_live_probe failed: ${JSON.stringify(kdf2Probe)}`);
   }
 }
 const ddbProbe = autobatchArm ? readJsonIfExists(join(outDir, `${autobatchArm}-ddb-probe.json`)) : null;

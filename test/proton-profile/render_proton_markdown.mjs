@@ -43,6 +43,14 @@ if (report.ktx1_live_probe) {
   const kp = report.ktx1_live_probe;
   lines.push(`- **Live Linux \`KTX1/KTB1\` (FreeType) Probe:** \`ok=${kp.ok}\` | \`gray=${kp.gray_glyphs}\` (\`warm=${kp.gray_warm_hits}\`) | \`lcd=${kp.lcd_glyphs}\` | \`ktb1_runs=${kp.ktb1_runs}\` | \`parent_untouched=${kp.parent_untouched}\` | \`minflt_delta=${kp.minflt_delta}\` | \`ro_mode=${kp.ro_mode}\` | \`ro_mutated_bytes=${kp.ro_mutated_bytes}\``);
 }
+if (report.ktx2_live_probe) {
+  const k2 = report.ktx2_live_probe;
+  lines.push(`- **Live Linux \`KTX2\` (FreeType 2.13.3 + HarfBuzz 10.1.0, ops 9..14,16..18) Probe:** \`ok=${k2.ok}\` | \`glyphs=${k2.glyph_count}\` | \`dual_face=${k2.dual_face_loaded}\` | \`m16=${k2.measure_op16_ok}\` | \`m17=${k2.mbatch_op17_ok}\` | \`m18=${k2.metrics_op18_ok}\` | \`parent_untouched=${k2.parent_untouched}\` | \`ro_mutated_bytes=${k2.ro_mutated_bytes}\``);
+}
+if (report.kdf2_live_probe) {
+  const f2 = report.kdf2_live_probe;
+  lines.push(`- **Live Linux \`KDF2\` (Wine 11.0 \`dibdrv\` component, op=15) Probe:** \`ok=${f2.ok}\` | \`cmds=${f2.cmds_completed}\` | \`kpf1=${f2.in_module_kpf1_calls}\` | \`traps=${f2.trap_hits}\` | \`parent_untouched=${f2.parent_untouched}\` | \`ro_mode=${f2.ro_mode}\` | \`ro_mutated_bytes=${f2.ro_mutated_bytes}\``);
+}
 lines.push("");
 lines.push("### End-to-End 5-Arm Summary (`[min..max]` across 3 trials)");
 lines.push("");

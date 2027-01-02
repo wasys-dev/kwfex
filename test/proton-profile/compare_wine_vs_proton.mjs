@@ -108,7 +108,7 @@ const armDefs = [
   { key: "coarse", label: "coarse_pipeline" },
 ];
 
-const workloads = ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "asset_pack_app", "tp1_sdl2_sprite", "tp2_nuklear_gdi", "tp3_miniz_stb_gdi", "tp4_nanosvg_gdi"];
+const workloads = ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "asset_pack_app", "tp1_sdl2_sprite", "tp2_nuklear_gdi", "tp3_miniz_stb_gdi", "tp4_nanosvg_gdi", "tp5_microui_gdi"];
 const wineAbMode = wineReport.autobatch_mode ?? wineReport.workloads?.game2d_loop_app?.autobatch?.mode ?? "unspecified";
 const protonAbMode = protonReport.autobatch_mode ?? "unspecified";
 

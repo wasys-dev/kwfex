@@ -42,11 +42,15 @@ const tp1Pe = opt("--tp1-pe") ? resolve(opt("--tp1-pe")) : null;
 const tp2Pe = opt("--tp2-pe") ? resolve(opt("--tp2-pe")) : null;
 const tp3Pe = opt("--tp3-pe") ? resolve(opt("--tp3-pe")) : null;
 const tp4Pe = opt("--tp4-pe") ? resolve(opt("--tp4-pe")) : null;
+const tp5Pe = opt("--tp5-pe") ? resolve(opt("--tp5-pe")) : null;
 const kbt1CowProbe = opt("--kbt1-cow-probe") ? resolve(opt("--kbt1-cow-probe")) : null;
 const kad1CowProbe = opt("--kad1-cow-probe") ? resolve(opt("--kad1-cow-probe")) : null;
 const ktx1LiveProbe = opt("--ktx1-live-probe") ? resolve(opt("--ktx1-live-probe")) : null;
+const ktx2LiveProbe = opt("--ktx2-live-probe") ? resolve(opt("--ktx2-live-probe")) : null;
+const kdf2LiveProbe = opt("--kdf2-live-probe") ? resolve(opt("--kdf2-live-probe")) : null;
 const ddbProbe = opt("--ddb-probe") ? resolve(opt("--ddb-probe")) : null;
 const probeFont = opt("--probe-font") ? resolve(opt("--probe-font")) : null;
+const probeFontBold = opt("--probe-font-bold") ? resolve(opt("--probe-font-bold")) : null;
 const trials = Math.max(1, Number(opt("--trials", "1")) | 0);
 const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u")) : null;
 const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
@@ -62,6 +66,8 @@ const coarseText = args.includes("--coarse-text");
 const coarseZlib = args.includes("--coarse-zlib");
 const fontPath = opt("--font-path", null);
 const ktx1Wasm = opt("--ktx1-wasm") ? resolve(opt("--ktx1-wasm")) : null;
+const ktx2Wasm = opt("--ktx2-wasm") ? resolve(opt("--ktx2-wasm")) : null;
+const kdf2Wasm = opt("--kdf2-wasm") ? resolve(opt("--kdf2-wasm")) : null;
 const kad1Wasm = opt("--kad1-wasm") ? resolve(opt("--kad1-wasm")) : null;
 const kbt1Wasm = opt("--kbt1-wasm") ? resolve(opt("--kbt1-wasm")) : null;
 const timeoutSecs = Number(opt("--timeout", "360"));
@@ -83,15 +89,27 @@ if (!existsSync(protonDataImg)) {
   throw new Error(`missing GE-Proton11-20 writable data image: ${protonDataImg}`);
 }
 
-const hasCoarseHost = Boolean(ktx1Wasm || kad1Wasm || kbt1Wasm);
+const hasCoarseHost = Boolean(ktx1Wasm || kad1Wasm || kbt1Wasm || ktx2Wasm || kdf2Wasm);
 if (hasCoarseHost) {
-  const { createCoarseAbi10Host } = await import("../real-app-profile/coarse_abi10_host.mjs");
-  globalThis.__kwfexFastmemHost = createCoarseAbi10Host({
-    ktx1Path: ktx1Wasm,
-    kad1Path: kad1Wasm,
-    kbt1Path: kbt1Wasm,
-    fallbackHost: globalThis.__kwfexFastmemHost ?? null,
-  });
+  if (ktx2Wasm || kdf2Wasm) {
+    const { createProtonCoarseHost } = await import("./proton_ktx2_kdf2_host.mjs");
+    globalThis.__kwfexFastmemHost = createProtonCoarseHost({
+      ktx1Path: ktx1Wasm,
+      kad1Path: kad1Wasm,
+      kbt1Path: kbt1Wasm,
+      ktx2Path: ktx2Wasm,
+      kdf2Path: kdf2Wasm,
+      fallbackHost: globalThis.__kwfexFastmemHost ?? null,
+    });
+  } else {
+    const { createCoarseAbi10Host } = await import("../real-app-profile/coarse_abi10_host.mjs");
+    globalThis.__kwfexFastmemHost = createCoarseAbi10Host({
+      ktx1Path: ktx1Wasm,
+      kad1Path: kad1Wasm,
+      kbt1Path: kbt1Wasm,
+      fallbackHost: globalThis.__kwfexFastmemHost ?? null,
+    });
+  }
 }
 
 mkdirSync(outDir, { recursive: true });
@@ -125,11 +143,15 @@ if (tp1Pe) cpAsset(tp1Pe, "tp1_sdl2_sprite.exe");
 if (tp2Pe) cpAsset(tp2Pe, "tp2_nuklear_gdi.exe");
 if (tp3Pe) cpAsset(tp3Pe, "tp3_miniz_stb_gdi.exe");
 if (tp4Pe) cpAsset(tp4Pe, "tp4_nanosvg_gdi.exe");
+if (tp5Pe) cpAsset(tp5Pe, "tp5_microui_gdi.exe");
 if (kbt1CowProbe) cpAsset(kbt1CowProbe, "kbt1_mem1_cow_probe");
 if (kad1CowProbe) cpAsset(kad1CowProbe, "kad1_mem1_cow_probe");
 if (ktx1LiveProbe) cpAsset(ktx1LiveProbe, "ktx1_live_probe");
+if (ktx2LiveProbe) cpAsset(ktx2LiveProbe, "ktx2_live_probe");
+if (kdf2LiveProbe) cpAsset(kdf2LiveProbe, "kdf2_live_probe");
 if (ddbProbe) cpAsset(ddbProbe, "ddb_dibsection_probe.exe");
 if (probeFont) cpAsset(probeFont, "probe_font.ttf");
+if (probeFontBold) cpAsset(probeFontBold, "probe_font_bold.ttf");
 if (overlayWin32u) cpAsset(overlayWin32u, "win32u_overlay.so");
 if (providerSo) cpAsset(providerSo, "win32u_provider.so");
 
@@ -302,6 +324,9 @@ try {
   if (tp4Pe) {
     jobs.push({ key: "tp4_nanosvg_gdi", exe: "tp4_nanosvg_gdi.exe", extraArgs: [], initMarker: "TP4_NANOSVG_INIT_ONLY=PASS", resPrefix: "TP_PE_RESULT ", peProvenance: "third_party_upstream_pe" });
   }
+  if (tp5Pe) {
+    jobs.push({ key: "tp5_microui_gdi", exe: "tp5_microui_gdi.exe", extraArgs: [], initMarker: "TP5_MICROUI_INIT_ONLY=PASS", resPrefix: "TP_PE_RESULT ", peProvenance: "third_party_upstream_pe" });
+  }
 
   const prefixPrep = await runCmd([
     ...envHeader,
@@ -465,6 +490,46 @@ try {
       throw new Error(`ktx1_live_probe failed (${arm}): code=${kr.code} ${JSON.stringify(kpayload)}`);
     }
     console.log(`KTX1_LIVE_PROBE_PASS arm=${arm} gray=${kpayload.gray_glyphs} lcd=${kpayload.lcd_glyphs} ktb1_runs=${kpayload.ktb1_runs} minflt_delta=${kpayload.minflt_delta} ro_mode=${kpayload.ro_mode} ro_mutated_bytes=${kpayload.ro_mutated_bytes}`);
+  }
+
+  if (ktx2LiveProbe && ktx2Wasm) {
+    const k2args = `${probeFont ? " /mnt/app/probe_font.ttf" : ""}${probeFontBold ? " /mnt/app/probe_font_bold.ttf" : ""}`;
+    const k2r = await runCmd(`cp -f /mnt/app/ktx2_live_probe /tmp/ktx2_live_probe && chmod +x /tmp/ktx2_live_probe && /tmp/ktx2_live_probe${k2args}`, { user: "user", timeout: 120 });
+    writeFileSync(join(outDir, `${arm}-ktx2-probe-stdout.txt`), k2r.out);
+    writeFileSync(join(outDir, `${arm}-ktx2-probe-stderr.txt`), k2r.err);
+    const k2line = k2r.out.split(/\r?\n/).find((l) => l.startsWith("KTX2_LIVE_PROBE_RESULT "));
+    if (!k2line) {
+      throw new Error(`ktx2_live_probe missing result marker (${arm}): code=${k2r.code}\n${k2r.out}\n${k2r.err}`);
+    }
+    const k2payload = JSON.parse(k2line.slice("KTX2_LIVE_PROBE_RESULT ".length));
+    writeFileSync(join(outDir, `${arm}-ktx2-probe.json`), `${JSON.stringify(k2payload, null, 2)}\n`);
+    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_ktx2_probe`, join(outDir, `${arm}-ktx2-probe-stats.json`));
+    if (
+      k2r.code !== 0 || !k2payload.ok ||
+      k2payload.ro_mutated_bytes !== 0 || !k2payload.parent_untouched ||
+      (k2payload.batch_ro_mutated_bytes ?? 0) !== 0 ||
+      (k2payload.measure_ro_mutated_bytes ?? 0) !== 0
+    ) {
+      throw new Error(`ktx2_live_probe failed (${arm}): code=${k2r.code} ${JSON.stringify(k2payload)}`);
+    }
+    console.log(`KTX2_LIVE_PROBE_PASS arm=${arm} glyphs=${k2payload.glyph_count} drawn=${k2payload.glyphs_drawn} dual=${k2payload.dual_face_loaded} m16=${k2payload.measure_op16_ok} m17=${k2payload.mbatch_op17_ok} m18=${k2payload.metrics_op18_ok} ro_mutated_bytes=${k2payload.ro_mutated_bytes}`);
+  }
+
+  if (kdf2LiveProbe && kdf2Wasm) {
+    const f2r = await runCmd("cp -f /mnt/app/kdf2_live_probe /tmp/kdf2_live_probe && chmod +x /tmp/kdf2_live_probe && /tmp/kdf2_live_probe", { user: "user", timeout: 90 });
+    writeFileSync(join(outDir, `${arm}-kdf2-probe-stdout.txt`), f2r.out);
+    writeFileSync(join(outDir, `${arm}-kdf2-probe-stderr.txt`), f2r.err);
+    const f2line = f2r.out.split(/\r?\n/).find((l) => l.startsWith("KDF2_LIVE_PROBE_RESULT "));
+    if (!f2line) {
+      throw new Error(`kdf2_live_probe missing result marker (${arm}): code=${f2r.code}\n${f2r.out}\n${f2r.err}`);
+    }
+    const f2payload = JSON.parse(f2line.slice("KDF2_LIVE_PROBE_RESULT ".length));
+    writeFileSync(join(outDir, `${arm}-kdf2-probe.json`), `${JSON.stringify(f2payload, null, 2)}\n`);
+    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_kdf2_probe`, join(outDir, `${arm}-kdf2-probe-stats.json`));
+    if (f2r.code !== 0 || !f2payload.ok || f2payload.ro_mutated_bytes !== 0 || !f2payload.parent_untouched || f2payload.trap_hits !== 0) {
+      throw new Error(`kdf2_live_probe failed (${arm}): code=${f2r.code} ${JSON.stringify(f2payload)}`);
+    }
+    console.log(`KDF2_LIVE_PROBE_PASS arm=${arm} cmds=${f2payload.cmds_completed} kpf1=${f2payload.in_module_kpf1_calls} traps=${f2payload.trap_hits} ro_mode=${f2payload.ro_mode} ro_mutated_bytes=${f2payload.ro_mutated_bytes}`);
   }
 
   if (ddbProbe && overlayWin32u && providerSo) {
