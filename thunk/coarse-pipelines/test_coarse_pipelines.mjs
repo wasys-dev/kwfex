@@ -3793,21 +3793,21 @@ if (kbtMem1WasmPath) {
         "AA16 reuse cold cache fail-closed -8");
       coldInst.exports.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
 
-      /* Case 7: Atomic CODE_FLAG (-6) when AA16|REUSE mask resides on a dedicated CODE page */
-      const GL_MASK_CODE_VA = 0x80_4390_0000n;
-      mapScattered(GL_MASK_CODE_VA, 1, 0x99aa1122);
-      const ruCodeOff = scatHost.pages.get(GL_MASK_CODE_VA);
-      writeDtlbEntry(tlbRBase, GL_MASK_CODE_VA, (GL_MASK_CODE_VA >> 12n) | DTLB_CODE_FLAG, ruCodeOff);
+      /* Case 7: Atomic CODE_FLAG (-6) on untouched midScatPage with AA16|REUSE batch (0 JS calls, 0 mutation) */
+      writeDtlbEntry(tlbWBase, midScatPage, midVpn | DTLB_CODE_FLAG, midOff);
       const ruCodeCmds = Buffer.alloc(2 * 64);
       writeAa16Cmd(ruCodeCmds, 0, 2, 10, 10, colB, GL_A8_B_VA);
-      writeAa16Cmd(ruCodeCmds, 1, 0x0a, 60, 10, colB, GL_MASK_CODE_VA);
+      writeAa16Cmd(ruCodeCmds, 1, 0x0a, 60, 10, colB, GL_MASK_B_VA);
       scatHost.writeBytes(SCAT_CMDS, ruCodeCmds);
       scatHost.writeBytes(SCAT_REQ, clReq);
       scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      scatHost.resetCounters();
       ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -6 &&
+         scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+         scatHost.preflightReads === 0 && scatHost.preflightWrites === 0 &&
          sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === beforeFailSha,
         "AA16 reuse CODE_FLAG -6 atomic ok");
-      writeDtlbEntry(tlbRBase, GL_MASK_CODE_VA, GL_MASK_CODE_VA >> 12n, ruCodeOff);
+      writeDtlbEntry(tlbWBase, midScatPage, midVpn, midOff);
 
       scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
       console.log(`PASS [KBT1_MEM1_AA16_REUSE_LAST_RANGES] cmds=18 hdr=0B hits=${ruHits} misses=${ruMisses} warm=0r/0w/0pf wine_oracle=exact clipped_setter=exact cold=-8 color_mismatch=-8 missing_aa16=-8 code_flag=-6 tiny_batch=exact sha=${ruSmSha.slice(0, 12)} mode=v8_mock_tlb_only liveLinuxIntegration=false`);
