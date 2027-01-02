@@ -41,10 +41,15 @@ clang-22 --target=wasm64-unknown-unknown -std=c11 -O3 -msimd128 -ffreestanding -
   -Wall -Wextra -Werror -c "${SCRIPT_DIR}/dibdrv_mem1_dtlb_helpers.c" \
   -o "$OUT/kpf1/wine_mem1_runtime_helpers.o"
 
-# Inspect exact Wine 11.0 primitive_funcs table & GDI_GetObjPtr call sites for Stage C/D
-echo "=== WINE 11.0 PRIMITIVE_FUNCS ==="
-awk '/^typedef struct/{buf=$0; keep=1; next} keep{buf=buf"\n"$0; if($0~/^\} *primitive_funcs;/){print buf; exit} if($0~/^\}/){keep=0; buf=""}}' "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" || true
-grep -n "dibdrv_Ellipse\|dibdrv_RoundRect\|GDI_GetObjPtr\|get_dc_ptr\|get_physdev_dc\|NtGdiCombineRgn\|create_polypolygon_region" "$WINE_DIR/dlls/win32u/dibdrv/"*.c || true
+# Inspect exact Wine 11.0 GDI_GetObjPtr(NTGDI_OBJ_REGION) caller & region.c viability
+echo "=== GDI_GetObjPtr / REGION STRUCT / DIBDRV CALLER ==="
+grep -n "GDI_GetObjPtr\|get_region_data\|WINEREGION\|struct region\|NTGDI_OBJ_REGION" "$WINE_DIR/dlls/win32u/ntgdi_private.h" "$WINE_DIR/dlls/win32u/dib.c" "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" || true
+echo "=== ROUNDRECT/ELLIPSE REGION CALLS ==="
+grep -n "CreateEllipticRgn\|CreateRoundRectRgn\|CreateRectRgn\|CombineRgn\|GDI_GetObjPtr\|get_region\|region_data\|add_rect\|DeleteObject\|polypolygon" "$WINE_DIR/dlls/win32u/dibdrv/graphics.c" | head -n 60 || true
+echo "=== WASM FUNC 223/240/245/246 ==="
+# Also list undefined symbols of dibdrv region.c if compiled later
+grep -n "^BOOL \|^HRGN \|^INT \|^DWORD \|^static " "$WINE_DIR/dlls/win32u/region.c" | grep -E "NtGdi|create_poly|add_rect|get_region|alloc_gdi" | head -n 30 || true
+grep -n "GDI_GetObjPtr\|alloc_gdi_handle\|free_gdi_handle\|get_gdi_object\|release_gdi_object" "$WINE_DIR/dlls/win32u/region.c" | head -n 20 || true
 
 # 2. Reuse build_upstream_wine_dibdrv_core.sh to patch winnt.h + compile ALL 6/6 verbatim Wine 11.0 TUs!
 "${THUNK_DIR}/build_upstream_wine_dibdrv_core.sh" "$OUT/dibdrv_w64" "$WINE_DIR"
