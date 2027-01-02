@@ -598,10 +598,12 @@ static int32_t validate_and_preflight_one(const kad1_decode_req_v1 *req, uint64_
   int32_t rc = 0;
   if ((rc = dtlb_preflight_w(entry_va + offsetof(kad1_decode_req_v1, out_img_width), 12u)) != 0) return rc;
   if ((rc = dtlb_preflight_r(req->src_va, req->src_len)) != 0) return rc;
+  /* Write-first preflight (Stage AA): resolves COW + mapping in 1 fault/page. */
+  if ((rc = dtlb_preflight_w(req->dst_dib_va, dib_bytes)) != 0) return rc;
   if (do_blend) {
     if ((rc = dtlb_preflight_r(req->dst_dib_va, dib_bytes)) != 0) return rc;
   }
-  return dtlb_preflight_w(req->dst_dib_va, dib_bytes);
+  return KWFEX_CF_ST_OK;
 }
 
 static int32_t execute_one_validated_mem1(const kad1_decode_req_v1 *req, uint64_t entry_va, uint32_t *out_bytes) {
@@ -809,8 +811,9 @@ extern "C" int32_t kad1_decode_batch_v1(uint64_t batch_req_va, uint64_t status_o
         const int32_t rw_rc = kwfex_dtlb_preflight_rw_span(&g_dtlb, req->dst_dib_va, dib_bytes);
         if (rw_rc < 0) { rc = rw_rc; if (status_ok) g_write_all(status_out_va, &rc, 4u); return rc; }
         if (rw_rc != 1) {
-          if ((rc = dtlb_preflight_r(req->dst_dib_va, dib_bytes)) != 0 ||
-              (rc = dtlb_preflight_w(req->dst_dib_va, dib_bytes)) != 0) {
+          /* Write-first preflight (Stage AA): resolves COW + mapping in 1 fault/page. */
+          if ((rc = dtlb_preflight_w(req->dst_dib_va, dib_bytes)) != 0 ||
+              (rc = dtlb_preflight_r(req->dst_dib_va, dib_bytes)) != 0) {
             if (status_ok) g_write_all(status_out_va, &rc, 4u);
             return rc;
           }

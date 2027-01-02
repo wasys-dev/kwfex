@@ -753,8 +753,13 @@ static int32_t validate_and_preflight_run(
   int32_t rc = 0;
   if ((rc = dtlb_preflight_w(req_va + offsetof(ktx1_text_run_req_v1, out_glyphs_drawn), 16u)) != 0) return rc;
   if ((rc = dtlb_preflight_r(req->items_va, items_bytes)) != 0) return rc;
-  if ((rc = dtlb_preflight_r(req->dst_dib_va, dib_bytes)) != 0) return rc;
-  if ((rc = dtlb_preflight_w(req->dst_dib_va, dib_bytes)) != 0) return rc;
+  const int32_t rw_rc = kwfex_dtlb_preflight_rw_span(&g_dtlb, req->dst_dib_va, dib_bytes);
+  if (rw_rc < 0) return rw_rc;
+  if (rw_rc != 1) {
+    /* Write-first preflight (Stage AA): resolves COW + mapping in 1 fault/page. */
+    if ((rc = dtlb_preflight_w(req->dst_dib_va, dib_bytes)) != 0) return rc;
+    if ((rc = dtlb_preflight_r(req->dst_dib_va, dib_bytes)) != 0) return rc;
+  }
   *out_fs = fs;
   return KWFEX_CF_ST_OK;
 }

@@ -555,9 +555,15 @@ if (ktxMem1WasmPath) {
   xmHost.writeBytes(VA_REQ, xmReqGray);
   xmHost.roPages.add(midDibPage);
   xmHost.resetCounters();
+  const xmPfOrder = [];
+  const origXmR = xmHost.checkRead.bind(xmHost), origXmW = xmHost.checkWrite.bind(xmHost);
+  xmHost.checkRead = (va, len) => { if (BigInt.asUintN(64, va) === VA_DIB) xmPfOrder.push("R"); return origXmR(va, len); };
+  xmHost.checkWrite = (va, len) => { if (BigInt.asUintN(64, va) === VA_DIB) xmPfOrder.push("W"); return origXmW(va, len); };
   ok(xm.ktx1_render_text_run(VA_REQ) === -5 && xmHost.writeSlices === 0 &&
+     xmPfOrder.length === 1 && xmPfOrder[0] === "W" &&
      Buffer.from(xmHost.readBytes(VA_DIB, dibBytes)).equals(bgBuf),
-    "KTX1_MEM1 COW-RO -5 zero mutation");
+    `KTX1_MEM1 COW-RO -5 write-first zero mutation order=${xmPfOrder.join(",")}`);
+  xmHost.checkRead = origXmR; xmHost.checkWrite = origXmW;
   xmHost.roPages.delete(midDibPage);
 
   xmHost.codePages.add(midDibPage);
@@ -1120,12 +1126,20 @@ if (kadMem1WasmPath) {
   amHost.writeBytes(KA_REQ, buildKadReq({ flags: 0, srcVa: KA_SRC, srcLen: pngBytes.length }));
 
   /* Fault isolation: COW_RO=-5, CODE_PAGE=-6, UNMAPPED=-1, OVERLAP=-7 */
+  amHost.writeBytes(KA_REQ, buildKadReq({ flags: 1, srcVa: KA_SRC, srcLen: pngBytes.length }));
   amHost.roPages.add(kMidPage);
   amHost.resetCounters();
+  const amPfOrder = [];
+  const origAmR = amHost.checkRead.bind(amHost), origAmW = amHost.checkWrite.bind(amHost);
+  amHost.checkRead = (va, len) => { if (BigInt.asUintN(64, va) === KA_DIB) amPfOrder.push("R"); return origAmR(va, len); };
+  amHost.checkWrite = (va, len) => { if (BigInt.asUintN(64, va) === KA_DIB) amPfOrder.push("W"); return origAmW(va, len); };
   ok(am.kad1_decode_asset_to_dib(KA_REQ) === -5 && amHost.writeSlices === 0 &&
+     amPfOrder.length === 1 && amPfOrder[0] === "W" &&
      Buffer.from(amHost.readBytes(KA_DIB, K_DIB_BYTES)).equals(kadBg),
-    "KAD1_MEM1 COW-RO -5 zero mutation");
+    `KAD1_MEM1 COW-RO -5 write-first zero mutation order=${amPfOrder.join(",")}`);
+  amHost.checkRead = origAmR; amHost.checkWrite = origAmW;
   amHost.roPages.delete(kMidPage);
+  amHost.writeBytes(KA_REQ, buildKadReq({ flags: 0, srcVa: KA_SRC, srcLen: pngBytes.length }));
 
   amHost.codePages.add(kMidPage);
   amHost.resetCounters();
