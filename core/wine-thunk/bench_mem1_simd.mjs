@@ -2276,8 +2276,13 @@ if (glyphOraclePath) {
     assert.equal(sha256(h.readBytes(B_DST_S, FB_LEN)), sepMixHash, `${armName} C3 mixed ops 1..5 parity`);
     checks++;
 
-    const spSep = benchStats(runSepMix, 3, 7, 3.0);
-    const spBat = benchStats(() => ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, N_MIX), 3, 7, 3.0);
+    // Clean warmup pairs before timed mixed_128 trials (outliers never dropped; raw [min..max] reported).
+    for (let w = 0; w < 5; w++) {
+      assert.equal(runSepMix(), 0, `${armName} C3 warmup sep rc`);
+      assert.equal(ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, N_MIX) | 0, 0, `${armName} C3 warmup batch rc`);
+    }
+    const spSep = benchStats(runSepMix, 5, 7, 3.0);
+    const spBat = benchStats(() => ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, N_MIX), 5, 7, 3.0);
     const spu = Number((spSep.median / spBat.median).toFixed(3));
     const vrd = spBat.max < spSep.min ? "BATCH_FASTER" : spSep.max < spBat.min ? "SINGLE_FASTER" : "INCONCLUSIVE";
     mixedBatch[armName] = { single: spSep, batch: spBat, speedup: spu, verdict: vrd, items: N_MIX };
@@ -2321,7 +2326,7 @@ if (glyphOraclePath) {
   const mb2 = mixedBatch.il2 || mixedBatch.il1;
   console.log(
     `MEM1_GLYPH_STAGE_C=PASS oracle_cases=4 arms=il1,il2 warm_slices=0r/0w/0pfR/0pfW code_flag=-6 cow_ro=-5 unmapped=-1 ` +
-    `mixed128=${mb2.single.median}->${mb2.batch.median}ms(${mb2.speedup}x,${mb2.verdict},t>=${mb2.batch.min_trial_ms}ms) ` +
+    `mixed128=${mb2.single.median}[${mb2.single.min}..${mb2.single.max}]->${mb2.batch.median}[${mb2.batch.min}..${mb2.batch.max}]ms(${mb2.speedup}x,${mb2.verdict},t>=${mb2.batch.min_trial_ms}ms) ` +
     `op_ms(s=${opBreakdownMs.solid_32x18.median},c=${opBreakdownMs.copy_32x18.median},b=${opBreakdownMs.blend_32x18.median},aa16=${opBreakdownMs.glyph_aa16_19x18.median},lcdN=${opBreakdownMs.glyph_lcd_null_19x18.median},lcdG=${opBreakdownMs.glyph_lcd_gamma1800_19x18.median})`
   );
 }
