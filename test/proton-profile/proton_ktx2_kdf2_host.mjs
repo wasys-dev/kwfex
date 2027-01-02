@@ -23,6 +23,7 @@ const INVALID_TAG = 0xffffffffffffffffn;
 const CODE_FLAG = 1n << 63n;
 const MAX_STAGE_BYTES = 4096;
 const MAX_DIRECT_SLICE_BYTES = 65536;
+const BATCH_REFILL_PAGES = 32;
 
 const KTX2_OPS = new Set([9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20]);
 const KDF2_OP = 15;
@@ -187,12 +188,17 @@ export function createProtonCoarseHost({
             ctx.bufLen = memory.buffer.byteLength;
             let res = resolveDirectSlice(ctx, va, nMax, false);
             if (!res.hit) {
-              kernel.kwfex_gva_load_u8_v1(cpu, u64(va));
-              if ((kernel.kwfex_gva_last_status_v1() >>> 0) === 0) {
+              const addr = u64(va);
+              const pages = Math.min(BATCH_REFILL_PAGES, Math.ceil(nMax / PAGE_BYTES));
+              for (let i = 0; i < pages; i++) {
+                const pAddr = addr + BigInt(i * PAGE_BYTES);
+                if (i > 0 && lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbRBase, pAddr & ~PAGE_MASK_BIG, false).hit) continue;
+                kernel.kwfex_gva_load_u8_v1(cpu, pAddr);
+                if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) break;
                 ctx.dv = new DataView(memory.buffer);
                 ctx.bufLen = memory.buffer.byteLength;
-                res = resolveDirectSlice(ctx, va, nMax, false);
               }
+              res = resolveDirectSlice(ctx, va, nMax, false);
             }
             if (res.hit) {
               new DataView(getPrivMem().buffer).setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
@@ -223,6 +229,17 @@ export function createProtonCoarseHost({
               }
               ctx.dv = new DataView(memory.buffer);
               ctx.bufLen = memory.buffer.byteLength;
+              const pages = Math.min(BATCH_REFILL_PAGES, Math.ceil(nMax / PAGE_BYTES));
+              for (let i = 1; i < pages; i++) {
+                const pAddr = dstVa + BigInt(i * PAGE_BYTES);
+                const lres = lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbWBase, pAddr & ~PAGE_MASK_BIG, true);
+                if (lres.faultCode === -6) break;
+                if (lres.hit) continue;
+                const nst = kernel.kwfex_gva_check_write_v1(cpu, pAddr, Math.min(PAGE_BYTES, nMax - i * PAGE_BYTES)) >>> 0;
+                if (nst !== 0) break;
+                ctx.dv = new DataView(memory.buffer);
+                ctx.bufLen = memory.buffer.byteLength;
+              }
               res = resolveDirectSlice(ctx, dstVa, nMax, true);
             }
             if (res.faultCode === -6) { extraStats.codeFlagBlocked++; extraStats.dtlbSlowFallbacks++; return -6; }
@@ -457,7 +474,7 @@ export function createProtonCoarseHost({
       if (path && (ktx2Mod || kdf2Mod)) {
         const extraPath = path.replace(/\.json$/, ".ktx2_kdf2.json");
         mkdirSync(dirname(extraPath), { recursive: true });
-        writeFileSync(extraPath, `${JSON.stringify({ label, wineRuntime: "GE-Proton11-20", ...extraStats }, null, 2)}\n`);
+        writeFileSync(extraPath, `${JSON.stringify({ label, wineRuntime: "GE-Proton11-20", dtlbRefillBatchPages: BATCH_REFILL_PAGES, ...extraStats }, null, 2)}\n`);
       }
       extraStats.calls = 0;
       extraStats.hostPageSliceCalls = 0;

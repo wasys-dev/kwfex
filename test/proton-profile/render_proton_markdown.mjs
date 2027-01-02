@@ -64,10 +64,11 @@ const fmtMs = (buckets, ts) => {
 };
 const fmtDtlb = (d) => {
   if (!d) return "—";
+  const rz = d.dtlbRefillBatchPages ? ` r${d.dtlbRefillBatchPages}p` : "";
   if (d.dtlbPreRefillHits !== undefined || d.dtlbPostRefillHits !== undefined) {
-    return `${d.dtlbHitRatePct}% (${d.dtlbPreRefillHits ?? 0}/${d.dtlbPostRefillHits ?? 0})`;
+    return `${d.dtlbHitRatePct}% (${d.dtlbPreRefillHits ?? 0}/${d.dtlbPostRefillHits ?? 0}${rz})`;
   }
-  return `${d.dtlbHitRatePct}%`;
+  return `${d.dtlbHitRatePct}%${rz}`;
 };
 
 for (const [wKey, w] of Object.entries(report.workloads)) {

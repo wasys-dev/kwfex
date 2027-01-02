@@ -27,7 +27,7 @@ const DTLB_MASK_BIG = 16383n;
 const INVALID_TAG = 0xffffffffffffffffn;
 const CODE_FLAG = 1n << 63n;
 const MAX_DIRECT_SLICE_BYTES = 65536;
-const BATCH_REFILL_PAGES = 16;
+const BATCH_REFILL_PAGES = 32;
 const REQ_OFF = 4096;
 const STATUS_OFF = 4304;
 const SENTINEL_STATUS = 0x7fffffff;
@@ -420,6 +420,7 @@ function buildReport(label) {
     dtlbPreRefillHits: stats.dtlbPreRefillHits,
     dtlbPostRefillHits: stats.dtlbPostRefillHits,
     dtlbSlowFallbacks: stats.dtlbSlowFallbacks,
+    dtlbRefillBatchPages: BATCH_REFILL_PAGES,
     dtlbHitRatePct: totalSlices > 0 ? Number(((stats.dtlbFastSliceHits * 100.0) / totalSlices).toFixed(2)) : 0,
     inlineDtlbBoundCalls: stats.inlineDtlbBoundCalls,
     hostPageSliceCalls: stats.hostPageSliceCalls,
