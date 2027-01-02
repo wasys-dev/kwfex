@@ -371,7 +371,7 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
     checks++;
   }
 
-  // Record host page_slice counts for ONE solid, copy, and blend dispatch on (b) — assert zero DST/SRC hash thrash!
+  // Record host page_slice counts for ONE solid, copy, and blend dispatch on (b), (b2), and (c)
   hostB.resetStats();
   assert.equal(runB(qSol, rcs), 0);
   const bSolidSlices = hostB.getStats();
@@ -382,6 +382,24 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
   hostB.resetStats();
   assert.equal(runB(qBl, rcs), 0);
   const bBlendSlices = hostB.getStats();
+  let b2BlendSlices = null;
+  if (runB2 && hostB2) {
+    hostB2.mapContig(DST_VA, LEN); hostB2.mapContig(SRC_VA, LEN); hostB2.mapContig(RECTS_VA, 4096);
+    hostB2.writeBytes(DST_VA, dInit); hostB2.writeBytes(SRC_VA, sBuf);
+    hostB2.resetStats();
+    assert.equal(runB2(qBl, rcs), 0, `${label} blend B2 slice rc`);
+    b2BlendSlices = hostB2.getStats();
+  }
+  hostC.resetStats();
+  assert.equal(exC.hand_solid_8888(DST_VA, W, H, ST, solColor), 0);
+  const cSolidSlices = hostC.getStats();
+  hostC.resetStats();
+  assert.equal(exC.hand_copy_8888(DST_VA, SRC_VA, W, H, ST), 0);
+  const cCopySlices = hostC.getStats();
+  hostC.resetStats();
+  assert.equal(exC.hand_blend_8888_il2(DST_VA, SRC_VA, W, H, ST, 191), 0);
+  const cBlendSlices = hostC.getStats();
+
   const maxExpectedReadSlices = Math.ceil(LEN / 65536) * 2 + 1;
   assert.ok(
     bBlendSlices.readSlices <= maxExpectedReadSlices,
@@ -460,6 +478,10 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
     mem1_solid_host_slices: bSolidSlices,
     mem1_copy_host_slices: bCopySlices,
     mem1_blend_host_slices: bBlendSlices,
+    ...(b2BlendSlices ? { mem1_il2_blend_host_slices: b2BlendSlices } : {}),
+    hand_solid_host_slices: cSolidSlices,
+    hand_copy_host_slices: cCopySlices,
+    hand_blend_il2_host_slices: cBlendSlices,
   };
 }
 
@@ -514,6 +536,54 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
     else hostB.setMode(faultPage, 4096, {});
     checks++;
   }
+
+  // Adjacent-guard-page negative test: COW_RO (-5) & UNMAPPED (-1) immediately at end of 64x64 rect!
+  // Proves zero-speculation bounded coalescing NEVER probes 1 byte past the active rect!
+  const GDST = 0x0000600030000000n, GSRC = 0x0000600040000000n;
+  for (const gMode of ["cow_ro", "unmapped"]) {
+    hostB.mapContig(GDST, LEN + 4096);
+    hostB.mapContig(GSRC, LEN + 4096);
+    const guardInit = makePattern(4096, 0xfeedface);
+    hostB.writeBytes(GDST + BigInt(LEN), guardInit);
+    hostB.writeBytes(GSRC + BigInt(LEN), guardInit);
+    if (gMode === "cow_ro") {
+      hostB.setMode(GDST + BigInt(LEN), 4096, { cowRo: true });
+      hostB.setMode(GSRC + BigInt(LEN), 4096, { cowRo: true });
+    } else {
+      hostB.unmapRange(GDST + BigInt(LEN), 4096);
+      hostB.unmapRange(GSRC + BigInt(LEN), 4096);
+    }
+    const expSol = new Uint8Array(LEN);
+    new Uint32Array(expSol.buffer).fill(0x00123456);
+    hostB.writeBytes(GDST, dInit); hostB.writeBytes(GSRC, sBuf);
+    assert.equal(runB(encodeKpf1({ op: 1, numRects: 1, dstVa: GDST, rectsVa: RECTS_VA, w: W, h: H, stride: ST, xorM: 0x00123456 }), rcs), 0, `adj guard ${gMode} solid rc`);
+    assert.equal(sha256(hostB.readBytes(GDST, LEN)), sha256(expSol), `adj guard ${gMode} solid parity`);
+    hostB.writeBytes(GDST, dInit);
+    assert.equal(runB(encodeKpf1({ op: 2, numRects: 1, dstVa: GDST, srcVa: GSRC, rectsVa: RECTS_VA, w: W, h: H, stride: ST, rop2: 13 }), rcs), 0, `adj guard ${gMode} copy rc`);
+    assert.equal(sha256(hostB.readBytes(GDST, LEN)), sha256(sBuf), `adj guard ${gMode} copy parity`);
+    hostB.writeBytes(GDST, dInit);
+    assert.equal(runB(encodeKpf1({ op: 3, numRects: 1, dstVa: GDST, srcVa: GSRC, rectsVa: RECTS_VA, w: W, h: H, stride: ST, ca: 191, af: 1 }), rcs), 0, `adj guard ${gMode} blend rc`);
+    assert.equal(sha256(hostB.readBytes(GDST, LEN)), sha256(blendRef(dInit, sBuf, W, H, ST, 191, 1)), `adj guard ${gMode} blend parity`);
+    if (gMode === "cow_ro") {
+      assert.equal(sha256(hostB.readBytes(GDST + BigInt(LEN), 4096)), sha256(guardInit), `adj guard cow_ro untouched`);
+    }
+    checks++;
+  }
+
+  // Padded-stride (stride=512, row_bytes=256) coalescing check: 64 rows in 8x 4 KiB pages!
+  const PST = 512, PLEN = PST * H;
+  const PDST = 0x0000600050000000n, PSRC = 0x0000600060000000n;
+  hostB.mapContig(PDST, PLEN); hostB.mapContig(PSRC, PLEN);
+  const pdInit = makePattern(PLEN, 0x12345678), psBuf = makePattern(PLEN, 0x87654321);
+  hostB.writeBytes(PDST, pdInit); hostB.writeBytes(PSRC, psBuf);
+  hostB.resetStats();
+  assert.equal(runB(encodeKpf1({ op: 3, numRects: 1, dstVa: PDST, srcVa: PSRC, rectsVa: RECTS_VA, w: W, h: H, stride: PST, ca: 191, af: 1 }), rcs), 0, "padded blend rc");
+  const paddedSlices = hostB.getStats();
+  assert.equal(sha256(hostB.readBytes(PDST, PLEN)), sha256(blendRef(pdInit, psBuf, W, H, PST, 191, 1)), "padded blend parity");
+  assert.ok(paddedSlices.writeSlices <= 9, `padded blend writeSlices=${paddedSlices.writeSlices} > expected <=9`);
+  assert.ok(paddedSlices.readSlices <= 18, `padded blend readSlices=${paddedSlices.readSlices} > expected <=18`);
+  console.log(`MEM1_PADDED_STRIDE_64x64=PASS readSlices=${paddedSlices.readSlices} writeSlices=${paddedSlices.writeSlices}`);
+  checks++;
 }
 
 dispA.destroy();

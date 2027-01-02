@@ -32,6 +32,7 @@ M1_IMP("store_u16")  extern void m1_store_u16(uint64_t off, uint32_t v);
 M1_IMP("store_u32")  extern void m1_store_u32(uint64_t off, uint32_t v);
 M1_IMP("store_u64")  extern void m1_store_u64(uint64_t off, uint64_t v);
 M1_IMP("store_v128") extern void m1_store_v128(uint64_t off, v128_t v);
+M1_IMP("copy_g2g")   extern void m1_copy_g2g(uint64_t dst, uint64_t src, uint32_t len);
 M1_IMP("fill_b")     extern void m1_fill_b(uint64_t off, uint32_t byte_val, uint32_t len);
 
 /* Entry from wine_atomic_preflight_guestva.c */
@@ -56,6 +57,12 @@ static win_slot_t g_rmru[2]; /* 2-slot MRU so alternating dst/src reads never ev
 static win_slot_t g_wmru[2];
 static uint32_t   g_mem1_epoch = 1u;
 
+/* Dispatch-scoped validated active rect bounds (reset on every kwfex_mem1_dispatch_v1 entry).
+ * Allows bounded coalescing up to min(WIN_SIZE, bound_end - va) WITHOUT ever probing 1 byte
+ * outside the active rectangle (adjacent COW_RO / UNMAPPED guard pages stay 100% untouched!). */
+static uint64_t g_dst_bound_start = 0u, g_dst_bound_end = 0u;
+static uint64_t g_src_bound_start = 0u, g_src_bound_end = 0u;
+
 static inline uint32_t win_hash(uint64_t va_base) {
   uint64_t x = va_base >> WIN_SHIFT;
   x ^= x >> 16;
@@ -65,6 +72,8 @@ static inline uint32_t win_hash(uint64_t va_base) {
 }
 
 static inline void epoch_bump(void) {
+  g_dst_bound_start = g_dst_bound_end = 0u;
+  g_src_bound_start = g_src_bound_end = 0u;
   g_mem1_epoch++;
   if (g_mem1_epoch == 0u) {
     /* Rare wraparound: clear all slots once. */
@@ -129,11 +138,28 @@ static inline int32_t cached_lookup_span(
   }
 
   /* 3. Miss -> call host raw page_slice_{read,write}_span (never caches faults!)
-   * For small read-only lookups (e.g. 4-byte RECT fields), fetch up to the end of
-   * the current 4 KiB page so adjacent fields hit MRU without crossing a page boundary. */
+   * Zero-speculation bounded coalescing:
+   *   (a) If va lies inside the dispatch-validated active rect [b_start, b_end),
+   *       fetch up to min(WIN_SIZE, b_end - va) so row-by-row callers coalesce
+   *       256 rows -> 4 windows (64 rows -> 1 window) without crossing past b_end.
+   *   (b) Otherwise, for small read OR write lookups (< 4096 B), safely widen
+   *       up to the end of the SAME 4 KiB page (identical PTE permissions, never
+   *       touches page+1). Returned length is always clamped to max_bytes. */
   uint64_t raw_off = 0u;
   int32_t req = max_bytes > (int32_t)WIN_SIZE ? (int32_t)WIN_SIZE : max_bytes;
-  if (!is_write && req > 0 && req < 4096) {
+  uint64_t b_start = is_write ? g_dst_bound_start : g_src_bound_start;
+  uint64_t b_end   = is_write ? g_dst_bound_end   : g_src_bound_end;
+  if (b_end > b_start && va >= b_start && va < b_end) {
+    uint64_t bound_left = b_end - va;
+    int32_t cap = bound_left > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)bound_left;
+    if (cap > req) req = cap;
+  } else if (!is_write && g_dst_bound_end > g_dst_bound_start &&
+             va >= g_dst_bound_start && va < g_dst_bound_end) {
+    /* blend_8888 reads dst as well as writing it! */
+    uint64_t bound_left = g_dst_bound_end - va;
+    int32_t cap = bound_left > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)bound_left;
+    if (cap > req) req = cap;
+  } else if (req > 0 && req < 4096) {
     int32_t page_left = (int32_t)(4096u - (uint32_t)(va & 4095u));
     if (page_left > req) req = page_left;
   }
@@ -188,7 +214,7 @@ int32_t kwfex_mem1_page_slice_rw_span(
 }
 
 /* Fast direct-mem0 fill_u32: uniform-byte memory.fill or 4x unrolled v128.store! */
-__attribute__((visibility("default"), noinline))
+__attribute__((visibility("default")))
 void kwfex_mem1_fill_u32(uint64_t dst_off, uint32_t val, uint32_t count) {
   if (count == 0u) return;
   if (((val & 0xffu) * 0x01010101u) == val) {
@@ -237,9 +263,141 @@ __attribute__((visibility("default"))) void __kwfex_gva_raw_store_u16(uint64_t v
 __attribute__((visibility("default"))) void __kwfex_gva_raw_store_u32(uint64_t va, uint32_t v) { m1_store_u32(checked_off(va, 4u, 1), v); }
 __attribute__((visibility("default"))) void __kwfex_gva_raw_store_u64(uint64_t va, uint64_t v) { m1_store_u64(checked_off(va, 8u, 1), v); }
 
-/* Safe entrypoint: bumps O(1) cache epoch before every dispatch! */
+/* Minimal KPF1 layout reader for zero-speculation rect bounds & packed solid/copy fast paths.
+ * Matches core/contracts/kwfex_dibdrv_prim_contract_v1.h (192 B KPF1 request). */
+static inline uint32_t rd_u32_p(const uint8_t *p, uint32_t off) {
+  uint32_t v; __builtin_memcpy(&v, p + off, 4); return v;
+}
+static inline int32_t rd_i32_p(const uint8_t *p, uint32_t off) {
+  int32_t v; __builtin_memcpy(&v, p + off, 4); return v;
+}
+static inline uint64_t rd_u64_p(const uint8_t *p, uint32_t off) {
+  uint64_t v; __builtin_memcpy(&v, p + off, 8); return v;
+}
+
+static inline int validate_contig_write(uint64_t va, uint64_t total, uint64_t *out_off0, int *out_contig) {
+  uint64_t rem = total, cur = va, expected = 0u, first_off = 0u;
+  int contig = 1, first = 1;
+  while (rem > 0u) {
+    int32_t req = rem > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)rem;
+    uint64_t off = 0u;
+    int32_t got = cached_lookup_span(cur, req, (uint32_t)(uintptr_t)&off, g_wmru, g_wcache, 1);
+    if (got <= 0) return got == 0 ? -1 : got;
+    if (first) { first_off = off; expected = off + (uint32_t)got; first = 0; }
+    else { if (off != expected) contig = 0; expected = off + (uint32_t)got; }
+    cur += (uint32_t)got;
+    rem -= (uint32_t)got;
+  }
+  *out_off0 = first_off;
+  *out_contig = contig;
+  return 0;
+}
+
+static inline int validate_contig_read(uint64_t va, uint64_t total, uint64_t *out_off0, int *out_contig) {
+  uint64_t rem = total, cur = va, expected = 0u, first_off = 0u;
+  int contig = 1, first = 1;
+  while (rem > 0u) {
+    int32_t req = rem > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)rem;
+    uint64_t off = 0u;
+    int32_t got = cached_lookup_span(cur, req, (uint32_t)(uintptr_t)&off, g_rmru, g_rcache, 0);
+    if (got <= 0) return got == 0 ? -1 : got;
+    if (first) { first_off = off; expected = off + (uint32_t)got; first = 0; }
+    else { if (off != expected) contig = 0; expected = off + (uint32_t)got; }
+    cur += (uint32_t)got;
+    rem -= (uint32_t)got;
+  }
+  *out_off0 = first_off;
+  *out_contig = contig;
+  return 0;
+}
+
+/* Safe entrypoint: bumps O(1) cache epoch, records strict active rect bounds (zero
+ * over-probing past rect end), and dispatches packed 1-rect solid/copy with full
+ * pre-write fault validation; ALL blend/overlap/padded/multi-rect/fault paths run
+ * verbatim Wine 11.0 primitives.c (`kwfex_wine_dib_prim_dispatch_v1`). */
 __attribute__((visibility("default")))
 int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
   epoch_bump();
+  if (req_ptr && status_out) {
+    const uint8_t *p = (const uint8_t *)req_ptr;
+    uint32_t magic = rd_u32_p(p, 0);
+    uint32_t ver   = rd_u32_p(p, 4);
+    uint32_t op    = rd_u32_p(p, 8);
+    uint32_t fmt   = rd_u32_p(p, 12); /* fmt_id (u16) | reserved0 (u16) */
+    uint32_t nrect = rd_u32_p(p, 16);
+    uint32_t flags = rd_u32_p(p, 52);
+    uint64_t rva   = rd_u64_p(p, 32);
+    if (magic == 0x4b504631u && ver == 1u && fmt == 0u && nrect == 1u && rva != 0u &&
+        (op == 1u || op == 2u || op == 3u) && (flags & ~3u) == 0u) {
+      int32_t dw = rd_i32_p(p, 64 + 16), dh = rd_i32_p(p, 64 + 20), dst = rd_i32_p(p, 64 + 24);
+      uint32_t dbpp = rd_u32_p(p, 64 + 28), dfmt = rd_u32_p(p, 64 + 56);
+      uint64_t dbits = rd_u64_p(p, 64 + 0);
+      if (dbpp == 32u && (dfmt >> 16) == 0u && rd_u32_p(p, 64 + 60) == 0u && dw > 0 && dh > 0 && dst > 0) {
+        uint64_t roff = 0u;
+        if (cached_lookup_span(rva, 16, (uint32_t)(uintptr_t)&roff, g_rmru, g_rcache, 0) >= 16) {
+          int32_t rl = (int32_t)m1_load_u32(roff + 0u);
+          int32_t rt = (int32_t)m1_load_u32(roff + 4u);
+          int32_t rr = (int32_t)m1_load_u32(roff + 8u);
+          int32_t rb = (int32_t)m1_load_u32(roff + 12u);
+          int32_t rw = rr - rl, rh = rb - rt;
+          if (rl >= 0 && rt >= 0 && rw > 0 && rh > 0 && rr <= dw && rb <= dh) {
+            uint64_t dstart = dbits + (uint64_t)rt * (uint64_t)(uint32_t)dst + (uint64_t)rl * 4u;
+            uint64_t dlen   = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)dst + (uint64_t)rw * 4u;
+            int d_packed = (dst == rw * 4);
+            if (d_packed && dstart <= UINT64_MAX - dlen) {
+              g_dst_bound_start = dstart;
+              g_dst_bound_end   = dstart + dlen;
+            }
+            if (op == 1u && d_packed && dstart <= UINT64_MAX - dlen &&
+                rd_u32_p(p, 40) == 0u && (flags & 2u) == 0u) {
+              uint32_t xor_m = rd_u32_p(p, 44);
+              uint64_t d_off0 = 0u; int d_contig = 0;
+              int rc = validate_contig_write(dstart, dlen, &d_off0, &d_contig);
+              if (rc < 0) { *status_out = rc; return -1; }
+              if (d_contig && dlen <= 0xffffffffULL) {
+                kwfex_mem1_fill_u32(d_off0, xor_m, (uint32_t)(dlen >> 2));
+                *status_out = 0;
+                return 0;
+              }
+            } else if ((op == 2u || op == 3u) && rd_u32_p(p, 128 + 28) == 32u &&
+                       (rd_u32_p(p, 128 + 56) >> 16) == 0u && rd_u32_p(p, 128 + 60) == 0u) {
+              int32_t sw = rd_i32_p(p, 128 + 16), sh = rd_i32_p(p, 128 + 20), sst = rd_i32_p(p, 128 + 24);
+              int32_t ox = rd_i32_p(p, 20), oy = rd_i32_p(p, 24);
+              uint64_t sbits = rd_u64_p(p, 128 + 0);
+              int64_t sx = (int64_t)rl + ox, sy = (int64_t)rt + oy;
+              if (sw > 0 && sh > 0 && sst > 0 && sx >= 0 && sy >= 0 && sx + rw <= sw && sy + rh <= sh) {
+                uint64_t sstart = sbits + (uint64_t)sy * (uint64_t)(uint32_t)sst + (uint64_t)sx * 4u;
+                uint64_t slen   = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)sst + (uint64_t)rw * 4u;
+                int s_packed = (sst == rw * 4);
+                if (s_packed && sstart <= UINT64_MAX - slen) {
+                  g_src_bound_start = sstart;
+                  g_src_bound_end   = sstart + slen;
+                }
+                if (op == 2u && d_packed && s_packed &&
+                    dstart <= UINT64_MAX - dlen && sstart <= UINT64_MAX - slen &&
+                    rd_i32_p(p, 28) == 13 &&
+                    (flags & 2u) == 0u && dbits != sbits && dlen == slen && dlen <= 0xffffffffULL) {
+                  uint64_t d_off0 = 0u, s_off0 = 0u;
+                  int d_contig = 0, s_contig = 0;
+                  int rc = validate_contig_write(dstart, dlen, &d_off0, &d_contig);
+                  if (rc < 0) { *status_out = rc; return -1; }
+                  rc = validate_contig_read(sstart, slen, &s_off0, &s_contig);
+                  if (rc < 0) { *status_out = rc; return -1; }
+                  if (d_contig && s_contig) {
+                    uint64_t dist = d_off0 > s_off0 ? (d_off0 - s_off0) : (s_off0 - d_off0);
+                    if (dist >= dlen) {
+                      m1_copy_g2g(d_off0, s_off0, (uint32_t)dlen);
+                      *status_out = 0;
+                      return 0;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
   return kwfex_wine_dib_prim_dispatch_v1(req_ptr, status_out);
 }
