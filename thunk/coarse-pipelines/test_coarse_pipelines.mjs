@@ -30,6 +30,7 @@ const kadZlibPath = opt("--kad-zlib");
 const kadOracleOvPath = opt("--kad-oracle-ov");
 const kadOracleBlPath = opt("--kad-oracle-bl");
 const kbtWasmPath = opt("--kbt-w64");
+const kbtMem1WasmPath = opt("--kbt-mem1-w64");
 const kbtAtlasPath = opt("--kbt-atlas");
 const kbtCmdsPath = opt("--kbt-cmds");
 const kbtOracleFramePath = opt("--kbt-oracle-frame");
@@ -1090,6 +1091,193 @@ kbtHost.writeBytes(KB_ATLAS, kbtAtlas);
 console.log(`PASS [KBT1_PREMUL_ALPHA_WIN32] ca=255,180 flags=const_only,trunc255 src_fmt=BGRA simd_vs_scalar_vs_ref=exact bgra64_scalar_ms=${pm64ScalarMs.toFixed(3)} bgra64_simd_ms=${pm64SimdMs.toFixed(3)} bgra64_simd_vs_scalar=${pm64SimdX.toFixed(2)}x dirty_wb_slices=${dirtyWbSlices} liveLinuxIntegration=false`);
 
 /* ============================================================================
+ * 3b. KBT1-MEM1 — Zero-Copy Multi-Memory `kwfex_guest_mem.memory` Verification
+ * ============================================================================ */
+let kbtMem1Report = null;
+if (kbtMem1WasmPath) {
+  const m1Mod = new WebAssembly.Module(readFileSync(kbtMem1WasmPath));
+  const m1Imps = WebAssembly.Module.imports(m1Mod);
+  ok(m1Imps.length === 5, `KBT1_MEM1 exact 5 imports (got ${m1Imps.length})`);
+  const m1MemImp = m1Imps.find((i) => i.kind === "memory");
+  ok(m1MemImp && m1MemImp.module === "kwfex_guest_mem" && m1MemImp.name === "memory",
+    "KBT1_MEM1 imports kwfex_guest_mem.memory");
+  for (const i of m1Imps) {
+    ok(i.module === "kwfex_guest_mem" || i.module === "kwfex_guestva_raw",
+      `KBT1_MEM1 forbidden import ${i.module}.${i.name}`);
+  }
+
+  const m1GuestMem = new WebAssembly.Memory({ address: "i64", initial: 128n }); /* 8 MiB */
+  const m1Host = new MockHost64(8 * 1024 * 1024);
+  m1Host.back = new Uint8Array(m1GuestMem.buffer); /* Zero-copy backing IS guest RAM! */
+  const m1BaseImps = m1Host.imports();
+  const m1Inst = new WebAssembly.Instance(m1Mod, {
+    kwfex_guest_mem: { memory: m1GuestMem },
+    kwfex_guestva_raw: m1BaseImps.kwfex_guestva_raw,
+  });
+  m1Host.inst = m1Inst;
+  const kbtM1 = m1Inst.exports;
+  ok(kbtM1.memory !== m1GuestMem, "KBT1_MEM1 private memory distinct from guest RAM");
+  ok(kbtM1.kbt1_mem1_ptr_size() === 8 && kbtM1.kbt1_mem1_long_size() === 8,
+    "KBT1_MEM1 wasm64 LP64 ptr=8 long=8");
+
+  m1Host.mapRange(KB_REQ, 4096);
+  m1Host.mapRange(KB_CMDS, Math.max(kbtCmdsRaw.length, pm64Cmds.length));
+  m1Host.mapRange(KB_ATLAS, kbtAtlas.length);
+  m1Host.mapRange(KB_DIB, KB_DIB_BYTES);
+  m1Host.writeBytes(KB_ATLAS, kbtAtlas);
+  m1Host.writeBytes(KB_CMDS, kbtCmdsRaw);
+  m1Host.writeBytes(KB_DIB, kbtZeroBg);
+  m1Host.writeBytes(KB_REQ, buildKbtReq());
+
+  /* Fault isolation: COW_RO=-5, CODE_PAGE=-6, UNMAPPED=-1, OVERLAP=-7 */
+  m1Host.roPages.add(kbMidPage);
+  m1Host.resetCounters();
+  ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === -5 &&
+     m1Host.writeSlices === 0 &&
+     Buffer.from(m1Host.readBytes(KB_DIB, KB_DIB_BYTES)).equals(kbtZeroBg),
+    "KBT1_MEM1 COW-RO -5 zero mutation");
+  m1Host.roPages.delete(kbMidPage);
+
+  m1Host.codePages.add(kbMidPage);
+  m1Host.resetCounters();
+  ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === -6 && m1Host.writeSlices === 0,
+    "KBT1_MEM1 CODE_PAGE -6 zero writes");
+  m1Host.codePages.delete(kbMidPage);
+
+  const m1SavedOff = m1Host.pages.get(kbLastPage);
+  m1Host.unmapPage(kbLastPage);
+  ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === -1, "KBT1_MEM1 UNMAPPED -1");
+  m1Host.pages.set(kbLastPage, m1SavedOff);
+
+  m1Host.writeBytes(KB_REQ, buildKbtReq(1, KB_DIB + 64n));
+  ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === -7, "KBT1_MEM1 OVERLAP -7");
+
+  /* Parity vs native oracle on the 64-cmd frame batch (RGBA->BGRA + SOLID + ALPHA) */
+  m1Host.writeBytes(KB_REQ, buildKbtReq());
+  m1Host.writeBytes(KB_DIB, kbtZeroBg);
+  m1Host.resetCounters();
+  ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, "KBT1_MEM1 64-cmd batch ok");
+  ok(sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES)) === kbtOracleSha,
+    "KBT1_MEM1 64-cmd batch SHA-256 exact match vs native oracle");
+  const m1Stats64 = Buffer.from(m1Host.readBytes(KB_REQ + 64n, 8));
+  ok(m1Stats64.readUInt32LE(0) === cmdCount && m1Stats64.readUInt32LE(4) > 0,
+    "KBT1_MEM1 out_cmds_done/pixels ok");
+
+  /* SCROLL_SELF 4-dir bit-exact parity */
+  for (const [dir, sx, sy, dx, dy, rw, rh] of scrollDirs) {
+    const cmd = Buffer.alloc(64);
+    cmd.writeUInt32LE(5, 0);
+    cmd.writeInt32LE(dx, 8); cmd.writeInt32LE(dy, 12);
+    cmd.writeUInt32LE(rw, 16); cmd.writeUInt32LE(rh, 20);
+    cmd.writeUInt32LE(sx, 44); cmd.writeUInt32LE(sy, 48);
+    m1Host.writeBytes(KB_CMDS, cmd);
+    m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+    m1Host.writeBytes(KB_REQ, buildKbtReq(1, KB_CMDS));
+    ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, `KBT1_MEM1 SCROLL_SELF ${dir} ok`);
+    const exp = refScrollSelf(kbtOracleFrame, KB_W, KB_H, sx, sy, dx, dy, rw, rh);
+    ok(sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES)) === sha256(exp),
+      `KBT1_MEM1 SCROLL_SELF ${dir} SHA-256 exact`);
+  }
+
+  /* BLIT_PREMUL_ALPHA (ca=255, 180, const_only_round, const_only_trunc, premul_trunc) */
+  m1Host.writeBytes(KB_ATLAS, pmAtlas);
+  for (const [label, flags, constOnly, trunc255] of [
+    ["premul_255",       255,          false, false],
+    ["premul_180",       180,          false, false],
+    ["const_only_round", 0x100 | 180,  true,  false],
+    ["const_only_trunc", 0x300 | 180,  true,  true],
+    ["premul_trunc",     0x200 | 180,  false, true],
+  ]) {
+    const cmd = Buffer.alloc(64);
+    cmd.writeUInt32LE(6, 0); cmd.writeUInt32LE(flags, 4);
+    cmd.writeInt32LE(0, 8); cmd.writeInt32LE(0, 12);
+    cmd.writeUInt32LE(128, 16); cmd.writeUInt32LE(128, 20);
+    cmd.writeUInt32LE(0, 28); cmd.writeBigUInt64LE(KB_ATLAS, 32);
+    cmd.writeUInt32LE(128 * 4, 40); cmd.writeUInt32LE(128, 56); cmd.writeUInt32LE(128, 60);
+    m1Host.writeBytes(KB_CMDS, cmd);
+    m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+    m1Host.writeBytes(KB_REQ, buildKbtReq(1, KB_CMDS));
+    ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, `KBT1_MEM1 ${label} ok`);
+    const bias = trunc255 ? 0 : 127;
+    const ca = flags & 0xff;
+    const ref = new Uint8Array(kbtOracleFrame);
+    for (let y = 0; y < 128; y++) {
+      for (let x = 0; x < 128; x++) {
+        const si = (y * 128 + x) * 4, di = (y * KB_W + x) * 4;
+        const sa = constOnly ? 255 : pmAtlas[si + 3];
+        if (!constOnly && sa === 0) continue;
+        const saEff = ca === 255 ? sa : Math.floor((sa * ca + bias) / 255);
+        const invA = 255 - saEff;
+        for (let c = 0; c < 3; c++) {
+          const sc = ca === 255 ? pmAtlas[si + c] : Math.floor((pmAtlas[si + c] * ca + bias) / 255);
+          ref[di + c] = Math.min(255, sc + Math.floor((kbtOracleFrame[di + c] * invA + bias) / 255));
+        }
+        ref[di + 3] = Math.min(255, saEff + Math.floor((kbtOracleFrame[di + 3] * invA + bias) / 255));
+      }
+    }
+    ok(sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES)) === sha256(ref),
+      `KBT1_MEM1 ${label} SHA-256 exact`);
+  }
+
+  /* 64-cmd BGRA->BGRA game2d benchmark: mem1 zero-copy vs mem0 copy! */
+  m1Host.writeBytes(KB_CMDS, pm64Cmds);
+  m1Host.writeBytes(KB_REQ, buildKbtReq(64, KB_CMDS));
+  m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+  for (let w = 0; w < 3; w++) { ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, "KBT1_MEM1 BGRA64 warm"); }
+  const m1Bgra64Samples = [];
+  for (let r = 0; r < 11; r++) {
+    m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+    m1Host.resetCounters();
+    const t0 = performance.now();
+    ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, "KBT1_MEM1 BGRA64 ok");
+    m1Bgra64Samples.push(performance.now() - t0);
+  }
+  const m1Bgra64Sha = sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES));
+  ok(m1Bgra64Sha === pm64SimdSha, "KBT1_MEM1 BGRA64 SHA-256 exact match vs mem0 KBT1");
+  const m1Bgra64Ms = median(m1Bgra64Samples);
+  const m1Bgra64Slices = { read: m1Host.readSlices, write: m1Host.writeSlices };
+  const mem1VsMem0X = pm64SimdMs / Math.max(0.001, m1Bgra64Ms);
+
+  /* Fragmented 4 KiB PFN stress test: reverse physical page order on DIB! */
+  const fragMem = new WebAssembly.Memory({ address: "i64", initial: 128n });
+  const fragHost = new MockHost64(8 * 1024 * 1024);
+  fragHost.back = new Uint8Array(fragMem.buffer);
+  const fragBaseImps = fragHost.imports();
+  const fragInst = new WebAssembly.Instance(m1Mod, {
+    kwfex_guest_mem: { memory: fragMem },
+    kwfex_guestva_raw: fragBaseImps.kwfex_guestva_raw,
+  });
+  fragHost.inst = fragInst;
+  fragHost.mapRange(KB_REQ, 4096);
+  fragHost.mapRange(KB_CMDS, pm64Cmds.length);
+  fragHost.mapRange(KB_ATLAS, pmAtlas.length);
+  const nDibPages = Math.ceil(KB_DIB_BYTES / 4096);
+  for (let p = nDibPages - 1; p >= 0; p--) {
+    fragHost.mapRange(KB_DIB + BigInt(p * 4096), 4096);
+  }
+  fragHost.writeBytes(KB_ATLAS, pmAtlas);
+  fragHost.writeBytes(KB_CMDS, pm64Cmds);
+  fragHost.writeBytes(KB_DIB, kbtOracleFrame);
+  fragHost.writeBytes(KB_REQ, buildKbtReq(64, KB_CMDS));
+  ok(fragInst.exports.kbt1_exec_batch_mem1(KB_REQ) === 0, "KBT1_MEM1 fragmented 4K PFN ok");
+  ok(sha256(fragHost.readBytes(KB_DIB, KB_DIB_BYTES)) === pm64SimdSha,
+    "KBT1_MEM1 fragmented 4K PFN SHA-256 exact match");
+
+  kbtMem1Report = {
+    imports: m1Imps.length,
+    guestMemImport: "kwfex_guest_mem.memory",
+    copyB2pCalls: 0,
+    copyP2bCalls: 0,
+    bgra64Slices: m1Bgra64Slices,
+    bgra64Ms: Number(m1Bgra64Ms.toFixed(3)),
+    mem0Bgra64Ms: Number(pm64SimdMs.toFixed(3)),
+    speedupVsMem0X: Number(mem1VsMem0X.toFixed(2)),
+    fragmented4kPfnParity: "exact",
+  };
+  console.log(`PASS [KBT1_MEM1_ZERO_COPY] imports=5 copy_b2p=0 copy_p2b=0 bgra64_mem0_ms=${pm64SimdMs.toFixed(3)} bgra64_mem1_ms=${m1Bgra64Ms.toFixed(3)} mem1_vs_mem0=${mem1VsMem0X.toFixed(2)}x slices=${m1Bgra64Slices.read}r/${m1Bgra64Slices.write}w frag4k=exact cow_ro=-5 code_flag=-6 unmapped=-1 overlap=-7 liveLinuxIntegration=false`);
+}
+
+/* ============================================================================
  * 4. ABI 10 Resident Coarse Dispatcher Smoke Test (KTX1 + KAD1 + KBT1)
  * ============================================================================ */
 const dispHost = new MockHost64(12 * 1024 * 1024);
@@ -1231,6 +1419,7 @@ const report = {
       note: "modeled_9_5us_per_crossing_added_to_measured_v8_ms_not_live_linux",
     },
   },
+  ...(kbtMem1Report ? { kbt1Mem1: kbtMem1Report } : {}),
   abi10DispatcherTelemetry: tel,
 };
 if (reportOut) {
@@ -1248,6 +1437,7 @@ if (summaryMdOut) {
     `| \`KAD1\` Single | 128×128 RGBA8 PNG / raw zlib | 1 | — / ${pngMs.toFixed(3)} (zlib ${zlibMs.toFixed(3)}) | — | \`${kadOvSha.slice(0, 12)}\` / \`${kadBlSha.slice(0, 12)}\` | 6 (\`env=0\`) |`,
     `| \`KAB1\` Batch | 16× 128×128 RGBA8 PNGs (atomic preflight) | ${N_BATCH} → 1 | ${kadFine16Ms.toFixed(3)} / ${kadBatchMs.toFixed(3)} | ${kadBatchModeledFineMs.toFixed(3)} → ${kadBatchModeledCoarseMs.toFixed(3)} | \`${kadOvSha.slice(0, 12)}\` (16/16) | 6 (\`env=0\`) |`,
     `| \`KBT1\` SIMD128 | 64-cmd 512×256 frame (scalar ${kbtScalarMs.toFixed(3)} ms, **${kbtSimdSpeedup.toFixed(2)}×** SIMD) | ${cmdCount} → 1 | ${kbtFineMs.toFixed(3)} / ${kbtCoarseMs.toFixed(3)} | ${kbtModeledFineMs.toFixed(3)} → ${kbtModeledCoarseMs.toFixed(3)} (**${kbtModeledSpeedup.toFixed(1)}×**) | \`${kbtOracleSha.slice(0, 12)}\` | 6 (\`env=0\`) |`,
+    ...(kbtMem1Report ? [`| \`KBT1_MEM1\` Zero-Copy | 64-cmd BGRA frame (\`copy_b2p/p2b=0\`, frag4K exact, **${kbtMem1Report.speedupVsMem0X.toFixed(2)}×** vs mem0) | ${cmdCount} → 1 | ${kbtMem1Report.mem0Bgra64Ms.toFixed(3)} (mem0) / ${kbtMem1Report.bgra64Ms.toFixed(3)} (mem1) | — | \`${pm64SimdSha.slice(0, 12)}\` | 5 (\`mem1\`, \`env=0\`) |`] : []),
     "",
     `Checks: **${checks}** passed | Fault isolation: \`COW_RO=-5\`, \`CODE_PAGE=-6\`, \`UNMAPPED=-1\`, \`OVERLAP=-7\` (0 DIB bytes mutated) | ABI 10 dispatcher: \`calls=${tel.calls} commits=${tel.commits} pre_accept_fb=${tel.preAcceptFallbacks} code_violations=${tel.codeFlagDirectWriteViolations}\`.`,
     "> Modeled `9.5 μs/crossing` figures add Codex's measured ABI 10 boundary tax separately to V8 compute ms and are **not** live Linux wall-time measurements.",

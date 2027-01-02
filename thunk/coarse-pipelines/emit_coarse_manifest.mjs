@@ -16,9 +16,10 @@ const outPath = opt("--out");
 const ktxPath = opt("--ktx-w64");
 const kadPath = opt("--kad-w64");
 const kbtPath = opt("--kbt-w64");
+const kbtMem1Path = opt("--kbt-mem1-w64");
 assert.ok(outPath && ktxPath && kadPath && kbtPath, "missing required args");
 
-function inspectModule(filePath, contract, upstream) {
+function inspectModule(filePath, contract, upstream, extra = {}) {
   const bytes = readFileSync(filePath);
   const sha256 = createHash("sha256").update(bytes).digest("hex");
   const mod = new WebAssembly.Module(bytes);
@@ -38,7 +39,22 @@ function inspectModule(filePath, contract, upstream) {
     importCount: imports.length,
     envImports,
     exports,
+    ...extra,
   };
+}
+
+const modules = [
+  inspectModule(ktxPath, "KTX1", "FreeType 2.13.3 (FTL) + 128-entry LRU + LCD RGB + SIMD128"),
+  inspectModule(kadPath, "KAD1+KAB1", "libpng 1.6.44 (libpng) + zlib 1.3.1 (zlib) single-module"),
+  inspectModule(kbtPath, "KBT1", "SIMD128 i16x8 sprite/tilemap frame batch (pure MIT)"),
+];
+if (kbtMem1Path) {
+  modules.push(inspectModule(
+    kbtMem1Path,
+    "KBT1_MEM1",
+    "Zero-copy multi-memory kwfex_guest_mem.memory SIMD128 sprite/tilemap batch (pure MIT)",
+    { multiMemory: true, guestMemImport: "kwfex_guest_mem.memory" },
+  ));
 }
 
 const manifest = {
@@ -47,11 +63,7 @@ const manifest = {
   liveLinuxIntegration: false,
   abi10CpuidLeaf: "0x4b575843",
   envImportsTotal: 0,
-  modules: [
-    inspectModule(ktxPath, "KTX1", "FreeType 2.13.3 (FTL) + 128-entry LRU + LCD RGB + SIMD128"),
-    inspectModule(kadPath, "KAD1+KAB1", "libpng 1.6.44 (libpng) + zlib 1.3.1 (zlib) single-module"),
-    inspectModule(kbtPath, "KBT1", "SIMD128 i16x8 sprite/tilemap frame batch (pure MIT)"),
-  ],
+  modules,
 };
 mkdirSync(dirname(outPath), { recursive: true });
 writeFileSync(outPath, `${JSON.stringify(manifest, null, 2)}\n`);
