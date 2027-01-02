@@ -200,10 +200,10 @@ int main(int argc, char **argv) {
   dib_info dd = { dbuf, dst_w, rows, dst_w * 4 };
   struct stretch_params p;
   if (!is_shrink) {
-    p.err_start = 2 * src_w - dst_w; p.err_add_1 = 2 * (src_w - dst_w); p.err_add_2 = 2 * src_w;
+    p.err_start = 3 * src_w - 2 * dst_w; p.err_add_1 = 2 * src_w - 2 * dst_w; p.err_add_2 = 2 * src_w;
     p.length = (unsigned)dst_w; p.dst_inc = 1; p.src_inc = 1;
   } else {
-    p.err_start = 2 * dst_w - src_w; p.err_add_1 = 2 * (dst_w - src_w); p.err_add_2 = 2 * dst_w;
+    p.err_start = 3 * dst_w - 2 * src_w; p.err_add_1 = 2 * dst_w - 2 * src_w; p.err_add_2 = 2 * dst_w;
     p.length = (unsigned)src_w; p.dst_inc = 1; p.src_inc = 1;
   }
   for (int y = 0; y < rows; ++y) {

@@ -1359,13 +1359,13 @@ const multiBppBench = {};
   };
   const writeStretchParams24 = (dv, off, srcW, dstW, isShrink) => {
     if (!isShrink) {
-      dv.setInt32(off + 0, 2 * srcW - dstW, true);
-      dv.setInt32(off + 4, 2 * (srcW - dstW), true);
+      dv.setInt32(off + 0, 3 * srcW - 2 * dstW, true);
+      dv.setInt32(off + 4, 2 * srcW - 2 * dstW, true);
       dv.setInt32(off + 8, 2 * srcW, true);
       dv.setUint32(off + 12, dstW >>> 0, true);
     } else {
-      dv.setInt32(off + 0, 2 * dstW - srcW, true);
-      dv.setInt32(off + 4, 2 * (dstW - srcW), true);
+      dv.setInt32(off + 0, 3 * dstW - 2 * srcW, true);
+      dv.setInt32(off + 4, 2 * dstW - 2 * srcW, true);
       dv.setInt32(off + 8, 2 * dstW, true);
       dv.setUint32(off + 12, srcW >>> 0, true);
     }
