@@ -678,7 +678,31 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
   const W = 64, H = 64;
   const MDST = 0x00007fff20000000n, MSRC = 0x0000555520000000n;
 
-  // 1. blend_rects_32 (both AC_SRC_ALPHA=0 and AC_SRC_ALPHA=1, ca=191/220/255) on scattered 4 KiB PFNs
+  // 1. blend_rects_32 (both AC_SRC_ALPHA=0 and AC_SRC_ALPHA=1, ca=191/220/255) on scattered 4 KiB PFNs.
+  // Exact Wine 11.0 primitives.c:4667-4683 & 4733-4740 semantics: 32-bit RGB (no alpha channel; bits 24..31 = 0).
+  const blend32Ref = (dIn, sIn, w, h, st, ca, af) => {
+    const out = new Uint8Array(dIn);
+    const ov = new DataView(out.buffer), sv = new DataView(sIn.buffer);
+    const d255 = (x) => Math.floor((x + 127) / 255);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const off = y * st + x * 4;
+      const dp = ov.getUint32(off, true), sp = sv.getUint32(off, true);
+      const db = dp & 0xff, dg = (dp >>> 8) & 0xff, dr = (dp >>> 16) & 0xff;
+      const sb = sp & 0xff, sg = (sp >>> 8) & 0xff, sr = (sp >>> 16) & 0xff, sa = (sp >>> 24) & 0xff;
+      let rb, rg, rr;
+      if (af & 1) {
+        const scb = d255(sb * ca), scg = d255(sg * ca), scr = d255(sr * ca), sca = d255(sa * ca);
+        const ia = 255 - sca;
+        rb = scb + d255(db * ia); rg = scg + d255(dg * ia); rr = scr + d255(dr * ia);
+      } else {
+        const ia = 255 - ca;
+        rb = d255(sb * ca + db * ia); rg = d255(sg * ca + dg * ia); rr = d255(sr * ca + dr * ia);
+      }
+      const val = ((rb | (rg << 8) | (rr << 16)) >>> 0);
+      ov.setUint32(off, (val & 0x00ffffff) >>> 0, true);
+    }
+    return out;
+  };
   const ST32 = W * 4, LEN32 = ST32 * H;
   hostB.mapFragmented(MDST, LEN32);
   hostB.mapFragmented(MSRC, LEN32);
@@ -691,7 +715,7 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
     writeRect16(dv, P_RC, 0, 0, W, H);
     writePoint8(dv, P_PT, 0, 0);
     assert.equal(exB.kwfex_mem1_blend_32_runtime_alpha(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), ca, af), 0, `blend_32 af=${af} ca=${ca} rc`);
-    assert.equal(sha256(hostB.readBytes(MDST, LEN32)), sha256(blendRef(d32, s32, W, H, ST32, ca, af)), `blend_32 af=${af} ca=${ca} parity`);
+    assert.equal(sha256(hostB.readBytes(MDST, LEN32)), sha256(blend32Ref(d32, s32, W, H, ST32, ca, af)), `blend_32 af=${af} ca=${ca} parity`);
     checks++;
   }
 

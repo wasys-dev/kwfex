@@ -64,12 +64,17 @@ function readSleb(b, pos) {
   return [v, p];
 }
 
-function skipMemarg(b, p) {
+function readMemargInfo(b, p) {
   const [align, p1] = readUleb(b, p);
   let p2 = p1;
-  if (align & 0x40) [, p2] = readUleb(b, p2);
+  let memidx = 0;
+  if (align & 0x40) [memidx, p2] = readUleb(b, p2);
   while (b[p2++] & 0x80) { /* u64 offset */ }
-  return p2;
+  return { memidx, next: p2 };
+}
+
+function skipMemarg(b, p) {
+  return readMemargInfo(b, p).next;
 }
 
 function parseMeta(b, helperMap) {
@@ -229,8 +234,11 @@ function auditModule(path) {
           }
           return null;
         };
+        let prevWasV128ConstZero = false;
         while (q < pbEnd) {
           const op = b[q++];
+          const wasConstZero = prevWasV128ConstZero;
+          prevWasV128ConstZero = false;
           totals.total_ops++;
           if (op === 0x02 || op === 0x03 || op === 0x04) {
             const [, qn] = readSleb(b, q);
@@ -239,7 +247,7 @@ function auditModule(path) {
             if (isLoop) {
               const parent = findInnermostLoop();
               if (parent) parent.nestedLoops++;
-              blockStack.push({ isLoop, hasSimd: false, simdOps: 0, v128Ld: 0, v128St: 0, nestedLoops: 0, depth: loopDepth + 1, calls: [] });
+              blockStack.push({ isLoop, hasSimd: false, simdOps: 0, v128Ld: 0, v128St: 0, constZeroV128: 0, zeroInitMem1Stores: 0, nestedLoops: 0, depth: loopDepth + 1, calls: [] });
               loopDepth++;
               fnHasLoop = true;
               if (loopDepth > totals.max_loop_depth) totals.max_loop_depth = loopDepth;
@@ -251,8 +259,14 @@ function auditModule(path) {
             if (popped && popped.isLoop) {
               loopDepth = Math.max(0, loopDepth - 1);
               if (popped.hasSimd) {
+                /* Strict check: ONLY classify as stack zero-init when the loop's sole SIMD
+                 * ops are `v128.const 0; v128.store mem1` (private stack, NEVER mem0 guest RAM!). */
                 const isStackZeroInitOnly =
-                  popped.simdOps <= 2 && popped.v128Ld === 0 && popped.v128St === 1;
+                  popped.simdOps === 2 &&
+                  popped.v128Ld === 0 &&
+                  popped.v128St === 1 &&
+                  popped.constZeroV128 === 1 &&
+                  popped.zeroInitMem1Stores === 1;
                 if (isStackZeroInitOnly) {
                   totals.calls_in_stack_zeroinit_loops =
                     (totals.calls_in_stack_zeroinit_loops || 0) + popped.calls.length;
@@ -337,8 +351,27 @@ function auditModule(path) {
             const [sub, qn] = readUleb(b, q);
             q = qn;
             if (sub <= 10 || (sub >= 92 && sub <= 95)) { q = skipMemarg(b, q); totals.v128_load++; if (lp) lp.v128Ld++; }
-            else if (sub === 11) { q = skipMemarg(b, q); totals.v128_store++; if (lp) lp.v128St++; }
-            else if (sub === 12 || sub === 13) { q += 16; if (sub === 13) totals.shuffle_swizzle++; }
+            else if (sub === 11) {
+              const mi = readMemargInfo(b, q);
+              q = mi.next;
+              totals.v128_store++;
+              if (lp) {
+                lp.v128St++;
+                if (mi.memidx === 1 && wasConstZero) lp.zeroInitMem1Stores++;
+              }
+            }
+            else if (sub === 12 || sub === 13) {
+              let allZero = sub === 12;
+              if (allZero) {
+                for (let k = 0; k < 16; k++) if (b[q + k] !== 0) { allZero = false; break; }
+              }
+              q += 16;
+              if (sub === 12 && allZero) {
+                prevWasV128ConstZero = true;
+                if (lp) lp.constZeroV128++;
+              }
+              if (sub === 13) totals.shuffle_swizzle++;
+            }
             else if (sub === 14) { totals.shuffle_swizzle++; }
             else if (sub >= 21 && sub <= 34) { q += 1; if (sub % 2 === 1) totals.extract_lane++; else totals.replace_lane++; }
             else if (sub >= 84 && sub <= 91) { q = skipMemarg(b, q); q += 1; totals.v128_load++; if (lp) lp.v128Ld++; }
