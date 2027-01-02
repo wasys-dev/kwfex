@@ -13,7 +13,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,24 +8041,701 @@
+@@ -8036,24 +8041,773 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -100,6 +100,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +static uint64_t kwfex_vt_pre_accept_fb = 0;
 +static uint64_t kwfex_vt_post_accept_err = 0;
 +static uint64_t kwfex_ab_hv_lines_queued = 0;
++static uint64_t kwfex_ab_diag_lines_queued = 0;
 +static __thread int kwfex_vt_busy = 0;
 +static __thread int kwfex_ab_has_pending = 0;
 +static __thread uint64_t kwfex_ab_pending_dst = 0;
@@ -212,12 +213,13 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +{
 +    if (__atomic_load_n(&kwfex_vt_state, __ATOMIC_ACQUIRE) == 1)
 +    {
-+        fprintf(stderr, "Z2_VTABLE_M1_GUEST_COUNTERS accepted=%llu stock_x86=%llu pre_accept_fb=%llu post_accept_err=%llu hv_lines=%llu autobatch=%d\n",
++        fprintf(stderr, "Z2_VTABLE_M1_GUEST_COUNTERS accepted=%llu stock_x86=%llu pre_accept_fb=%llu post_accept_err=%llu hv_lines=%llu diag_lines=%llu autobatch=%d\n",
 +                (unsigned long long)kwfex_vt_accepted_calls,
 +                (unsigned long long)kwfex_vt_stock_x86_calls,
 +                (unsigned long long)kwfex_vt_pre_accept_fb,
 +                (unsigned long long)kwfex_vt_post_accept_err,
 +                (unsigned long long)kwfex_ab_hv_lines_queued,
++                (unsigned long long)kwfex_ab_diag_lines_queued,
 +                kwfex_ab_mode);
 +        fflush(stderr);
 +    }
@@ -542,27 +544,96 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +            int no_step = (params->err_add_1 == 0 && params->err_add_2 == 0 &&
 +                           (int64_t)params->err_start + (int64_t)params->bias < 0);
 +            int len = (int)params->length;
-+            RECT lrc;
++            RECT lrcs[64];
++            uint32_t nruns = 0;
++            int is_diag = 0;
 +            int ok = 0;
 +            if (params->x_major && (params->x_inc == 1 || params->x_inc == -1) &&
 +                (params->y_inc == 0 || no_step))
 +            {
 +                int x0 = (params->x_inc == 1) ? start->x : (start->x - len + 1);
-+                lrc.left = x0; lrc.right = x0 + len;
-+                lrc.top = start->y; lrc.bottom = start->y + 1;
-+                ok = (len > 0 && lrc.left >= 0 && lrc.top >= 0 &&
-+                      lrc.right <= dib->width && lrc.bottom <= dib->height);
++                lrcs[0].left = x0; lrcs[0].right = x0 + len;
++                lrcs[0].top = start->y; lrcs[0].bottom = start->y + 1;
++                ok = (len > 0 && lrcs[0].left >= 0 && lrcs[0].top >= 0 &&
++                      lrcs[0].right <= dib->width && lrcs[0].bottom <= dib->height);
++                nruns = ok ? 1u : 0u;
 +            }
 +            else if (!params->x_major && (params->y_inc == 1 || params->y_inc == -1) &&
 +                     (params->x_inc == 0 || no_step))
 +            {
 +                int y0 = (params->y_inc == 1) ? start->y : (start->y - len + 1);
-+                lrc.left = start->x; lrc.right = start->x + 1;
-+                lrc.top = y0; lrc.bottom = y0 + len;
-+                ok = (len > 0 && lrc.left >= 0 && lrc.top >= 0 &&
-+                      lrc.right <= dib->width && lrc.bottom <= dib->height);
++                lrcs[0].left = start->x; lrcs[0].right = start->x + 1;
++                lrcs[0].top = y0; lrcs[0].bottom = y0 + len;
++                ok = (len > 0 && lrcs[0].left >= 0 && lrcs[0].top >= 0 &&
++                      lrcs[0].right <= dib->width && lrcs[0].bottom <= dib->height);
++                nruns = ok ? 1u : 0u;
 +            }
-+            if (ok)
++            else if (len > 0 && len <= 1024 &&
++                     params->x_inc >= -1 && params->x_inc <= 1 &&
++                     params->y_inc >= -1 && params->y_inc <= 1 &&
++                     (params->x_major ? params->x_inc != 0 : params->y_inc != 0))
++            {
++                /* Exact Wine 11.0 db11d0fe solid_line_32 Bresenham run-merger -> 1px SOLID_RECTs. */
++                int x = start->x, y = start->y;
++                int r0 = x, r1 = x, rfixed = y;
++                int64_t err = params->err_start;
++                int i;
++                is_diag = 1;
++                ok = 1;
++                for (i = 0; i < len; ++i)
++                {
++                    if (x < 0 || y < 0 || x >= dib->width || y >= dib->height) { ok = 0; break; }
++                    if (params->x_major)
++                    {
++                        if (i == 0) { r0 = r1 = x; rfixed = y; }
++                        else if (y == rfixed) { if (x < r0) r0 = x; if (x > r1) r1 = x; }
++                        else
++                        {
++                            if (nruns >= 64u) { ok = 0; break; }
++                            lrcs[nruns].left = r0; lrcs[nruns].right = r1 + 1;
++                            lrcs[nruns].top = rfixed; lrcs[nruns].bottom = rfixed + 1;
++                            nruns++;
++                            r0 = r1 = x; rfixed = y;
++                        }
++                        if (err + (int64_t)params->bias > 0) { y += params->y_inc; err += params->err_add_1; }
++                        else { err += params->err_add_2; }
++                        x += params->x_inc;
++                    }
++                    else
++                    {
++                        if (i == 0) { r0 = r1 = y; rfixed = x; }
++                        else if (x == rfixed) { if (y < r0) r0 = y; if (y > r1) r1 = y; }
++                        else
++                        {
++                            if (nruns >= 64u) { ok = 0; break; }
++                            lrcs[nruns].left = rfixed; lrcs[nruns].right = rfixed + 1;
++                            lrcs[nruns].top = r0; lrcs[nruns].bottom = r1 + 1;
++                            nruns++;
++                            r0 = r1 = y; rfixed = x;
++                        }
++                        if (err + (int64_t)params->bias > 0) { x += params->x_inc; err += params->err_add_1; }
++                        else { err += params->err_add_2; }
++                        y += params->y_inc;
++                    }
++                }
++                if (ok)
++                {
++                    if (nruns >= 64u) ok = 0;
++                    else if (params->x_major)
++                    {
++                        lrcs[nruns].left = r0; lrcs[nruns].right = r1 + 1;
++                        lrcs[nruns].top = rfixed; lrcs[nruns].bottom = rfixed + 1;
++                        nruns++;
++                    }
++                    else
++                    {
++                        lrcs[nruns].left = rfixed; lrcs[nruns].right = rfixed + 1;
++                        lrcs[nruns].top = r0; lrcs[nruns].bottom = r1 + 1;
++                        nruns++;
++                    }
++                }
++            }
++            if (ok && nruns > 0u)
 +            {
 +                kwfex_vt_prim_req_v1 req;
 +                memset(&req, 0, sizeof(req));
@@ -570,14 +641,15 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +                req.version = 1u;
 +                req.op = 1u; /* KWFEX_DIB_OP_SOLID_RECTS */
 +                req.fmt_id = 0u;
-+                req.num_rects = 1u;
-+                req.rects_va = (uint64_t)(uintptr_t)&lrc;
++                req.num_rects = nruns;
++                req.rects_va = (uint64_t)(uintptr_t)lrcs;
 +                req.and_mask = 0u;
 +                req.xor_mask = (uint32_t)xor;
 +                kwfex_vt_fill_surface(&req.dst, dib);
 +                if (kwfex_ab_try_enqueue(&req, abm))
 +                {
-+                    __atomic_add_fetch(&kwfex_ab_hv_lines_queued, 1, __ATOMIC_RELAXED);
++                    if (is_diag) __atomic_add_fetch(&kwfex_ab_diag_lines_queued, 1, __ATOMIC_RELAXED);
++                    else __atomic_add_fetch(&kwfex_ab_hv_lines_queued, 1, __ATOMIC_RELAXED);
 +                    return;
 +                }
 +            }
