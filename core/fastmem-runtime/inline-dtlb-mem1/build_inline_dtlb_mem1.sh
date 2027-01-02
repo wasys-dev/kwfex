@@ -514,6 +514,38 @@ int main(void) {
   if (kwfex_mem1_dtlb_v2_has_active_gen(&st) != 1) return 55;
   if (kwfex_mem1_dtlb_v2_bind_gen(&st, 0u, 0u, 7u) != 1) return 56;
   if (kwfex_mem1_dtlb_v2_has_active_gen(&st) != 0) return 57;
+  /* Stage AS1: 32-bit gen_word wraparound (0xfffffffe->0xffffffff->0->1), dirty_epoch wraparound
+   * (skipping 0u sentinel), and unbind -> rebind -> warm! */
+  uint64_t gseq[4] = { 0xfffffffeu, 0xffffffffu, 0u, 1u };
+  memcpy(dummy_mem + 2048u, &gseq[0], 8);
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2048u, 1u, 7u) != 1) return 58;
+  uint64_t gi_as = st.gen_invalidations;
+  for (uint32_t s = 1u; s < 4u; ++s) {
+    memcpy(dummy_mem + 2048u, &gseq[s], 8);
+    uint64_t ep_s = st.dirty_epoch;
+    if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2048u, 1u, 7u) != 1) return 59;
+    if (st.dirty_epoch != ep_s + 1u) return 60;
+  }
+  if (st.gen_invalidations != gi_as + 3u) return 61;
+  /* dirty_epoch 32-bit crossing + 64-bit wraparound skipping 0u sentinel */
+  st.dirty_epoch = 0xfffffffeu;
+  if (kwfex_mem1_dtlb_v2_bump_epoch(&st) != 0xffffffffu) return 62;
+  if (kwfex_mem1_dtlb_v2_bump_epoch(&st) != UINT64_C(0x100000000)) return 63;
+  st.dirty_epoch = UINT64_MAX - 1u;
+  set_tlb(wb, vaA, offA, 0u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096) return 64;
+  set_tlb(wb, vaB, offB, 0u); /* vaA stays in victim[] tagged with UINT64_MAX-1 */
+  uint64_t vh_as = st.stats.victim_hits;
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096 || st.stats.victim_hits != vh_as + 1u) return 64;
+  if (kwfex_mem1_dtlb_v2_bump_epoch(&st) != UINT64_MAX) return 65;
+  if (kwfex_mem1_dtlb_v2_bump_epoch(&st) != 1u) return 66; /* skipped 0u sentinel! */
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 0) return 67;
+  /* unbind (0,0) -> rebind -> warm */
+  if (kwfex_mem1_dtlb_v2_bind(&st, 0u, 0u, 0u, 7u) != 1) return 68;
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 0) return 69;
+  if (kwfex_mem1_dtlb_v2_bind(&st, rb, wb, mb_ap, 7u) != 1) return 70;
+  set_tlb(wb, vaA, offA, 0u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096 || out != offA) return 71;
   return 0;
 }
 CEOF
@@ -538,7 +570,7 @@ clang-22 --target=wasm64-unknown-unknown -ffreestanding -O2 -Wall -Wextra -Werro
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_dtlb_host_v2.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_multi_module_dtlb_bus.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_abi10_bus_adapter.mjs"
-echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok ao1_contract=ok ap1_contract=ok aq1_contract=ok ar1_contract=ok frontends=c11,cpp17,wasm64"
+echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok ao1_contract=ok ap1_contract=ok aq1_contract=ok ar1_contract=ok as1_contract=ok frontends=c11,cpp17,wasm64"
 
 # 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)
 node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \

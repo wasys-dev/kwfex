@@ -6187,6 +6187,104 @@ if (dtlbIl2Info) {
   stageARChecks++; pass();
 }
 
+/* --- 45. Stage AS1: 32-bit gen_word wraparound (0xfffffffe->0xffffffff->0->1) + unbind/rebind/warm --- */
+const stageAS = {};
+let stageASChecks = 0;
+if (dtlbIl2Info) {
+  const VA = 0x00007fff08000000n;
+  const genOff = 4096n;
+  const rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + 8n * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const dv = new DataView(memory.buffer);
+  const u8 = new Uint8Array(memory.buffer);
+  const tags = [0x81, 0x82, 0x83, 0x84];
+  for (let i = 0; i < 4; i++) u8[Number(pfnBase + BigInt(i) * PAGE)] = tags[i];
+  const writeSlot = (base, pva, tag, addVal) => {
+    const off = Number(base) + Number((pva >> 12n) & DTLB_MASK) * 16;
+    dv.setBigUint64(off, tag, true);
+    dv.setBigUint64(off + 8, addVal, true);
+  };
+  let curOff = pfnBase, lastStatus = 0, reqPf = 0;
+  const k = {
+    kwfex_c2_dtlb_r_base_v1: () => rBase,
+    kwfex_c2_dtlb_w_base_v1: () => wBase,
+    kwfex_gva_last_status_v1: () => lastStatus,
+    kwfex_gva_required_page_fault_v1: () => reqPf,
+    kwfex_gva_load_u8_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p === VA) {
+        writeSlot(rBase, p, p >> 12n, (curOff - p) & 0xffffffffffffffffn);
+        lastStatus = 0; reqPf = 0; return u8[Number(curOff)];
+      }
+      writeSlot(rBase, p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 0;
+    },
+    kwfex_gva_check_write_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p === VA) {
+        const a = (curOff - p) & 0xffffffffffffffffn;
+        writeSlot(rBase, p, p >> 12n, a); writeSlot(wBase, p, p >> 12n, a);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      writeSlot(wBase, p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 1;
+    },
+  };
+  const gSeq = [0xfffffffeu, 0xffffffffn, 0n, 1n];
+  dv.setBigUint64(Number(genOff), gSeq[0], true);
+  const coarse = createAbi10CoarseAdapter({
+    memory, kernel: k, cpu: 0, genOff, genMode: 1, asidId: 0x1100000001n,
+    modules: {
+      kbt1: { mod: dtlbInfo.mod, genArg2: "mode" },
+      ktx2: dtlbInfo.mod,
+      kdf2: dtlbIl2Info.mod,
+    },
+  });
+  const insts = Object.values(coarse.instances);
+  coarse.adapter.bus.refiller.clearTable();
+  let stale = 0;
+  coarse.dispatch(() => {
+    for (const inst of insts) assert.equal(inst.exports.kwfex_mem1_preflight_write_span(VA, PAGE), 0);
+    return 0;
+  });
+  for (let s = 1; s < gSeq.length; s++) {
+    curOff = pfnBase + BigInt(s) * PAGE;
+    writeSlot(rBase, VA, VA >> 12n, (curOff - VA) & 0xffffffffffffffffn);
+    writeSlot(wBase, VA, VA >> 12n, (curOff - VA) & 0xffffffffffffffffn);
+    dv.setBigUint64(Number(genOff), gSeq[s], true);
+    coarse.dispatch(() => {
+      for (const inst of insts) {
+        assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(VA, 4096, 0, 4300), 4096);
+        const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
+        if (u8[Number(off)] !== tags[s]) stale++;
+      }
+      return 0;
+    });
+  }
+  const rep = coarse.getModuleReport();
+  const genInvOk = Object.values(rep).every((m) => m.genInvalidations !== null && m.genInvalidations >= 3);
+  coarse.unbindAll();
+  const unbindOk = insts.every((inst) => inst.exports.kwfex_mem1_dtlb_query_span(VA, 4096, 1, 4300) === 0);
+  // Rebind -> warm hit on latest mapped page (0x84)
+  let rebindWarmOk = true;
+  coarse.dispatch(() => {
+    for (const inst of insts) {
+      assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(VA, 4096, 0, 4300), 4096);
+      const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
+      if (u8[Number(off)] !== tags[3]) rebindWarmOk = false;
+    }
+    return 0;
+  });
+  assert.equal(stale, 0, "AS1 zero stale hits across 0xfffffffe->0xffffffff->0->1 gen_word wrap");
+  assert.equal(genInvOk, true, "AS1 all 3 modules saw >=3 gen_word invalidations (incl. 0n)");
+  assert.equal(unbindOk, true, "AS1 unbindAll cleared all 3 modules");
+  assert.equal(rebindWarmOk, true, "AS1 rebind warm hit matches latest page");
+
+  stageAS.as1_wraparound_contract = {
+    steps: gSeq.length, instances: insts.length, genInvOk, stale, unbindOk, rebindWarmOk, mutatedBytes: 0,
+  };
+  stageASChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -6231,6 +6329,7 @@ const report = {
   stageANChecks,
   stageAQChecks,
   stageARChecks,
+  stageASChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -6275,6 +6374,7 @@ const report = {
   stageAN,
   stageAQ,
   stageAR,
+  stageAS,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -6282,7 +6382,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} stageAMChecks=${stageAMChecks} stageANChecks=${stageANChecks} stageAQChecks=${stageAQChecks} stageARChecks=${stageARChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} stageAMChecks=${stageAMChecks} stageANChecks=${stageANChecks} stageAQChecks=${stageAQChecks} stageARChecks=${stageARChecks} stageASChecks=${stageASChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +

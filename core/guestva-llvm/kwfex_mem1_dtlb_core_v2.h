@@ -87,6 +87,13 @@ static inline int kwfex_mem1_dtlb_v2_has_active_gen(const kwfex_mem1_dtlb_core_v
   return (st != 0 && st->gen_mode != 0u && st->gen_off != 0u) ? 1 : 0;
 }
 
+static inline uint64_t kwfex_mem1_dtlb_v2_bump_epoch(kwfex_mem1_dtlb_core_v2_t *st) {
+  if (!st) return 0u;
+  st->dirty_epoch++;
+  if (st->dirty_epoch == 0u) st->dirty_epoch = 1u;
+  return st->dirty_epoch;
+}
+
 static inline void kwfex_mem1_dtlb_v2_reset_stats(kwfex_mem1_dtlb_core_v2_t *st) {
   if (!st) return;
   st->stats.hits = 0u;
@@ -137,13 +144,13 @@ static inline uint32_t kwfex_mem1_dtlb_v2_invalidate_range(
   if (!st || len == 0u) return 0u;
   st->range_invalidations++;
   if (va > UINT64_MAX - (len - 1u)) {
-    st->dirty_epoch++;
+    (void)kwfex_mem1_dtlb_v2_bump_epoch(st);
     return 0xffffffffu;
   }
   uint64_t start_vpn = va >> KWFEX_TLB_PAGE_SHIFT;
   uint64_t end_vpn   = (va + (len - 1u)) >> KWFEX_TLB_PAGE_SHIFT;
   if ((end_vpn - start_vpn) >= 1024u) {
-    st->dirty_epoch++;
+    (void)kwfex_mem1_dtlb_v2_bump_epoch(st);
     return 0xffffffffu;
   }
   uint32_t evicted = 0u;
@@ -201,7 +208,7 @@ static inline int kwfex_mem1_dtlb_v2_bind(
       st->asid_id = asid_id;
       st->asid_switches++;
     }
-    st->dirty_epoch++;
+    (void)kwfex_mem1_dtlb_v2_bump_epoch(st);
     return 1;
   }
   return 0;
@@ -223,7 +230,7 @@ static inline int kwfex_mem1_dtlb_v2_sync_gen(kwfex_mem1_dtlb_core_v2_t *st) {
   if (cur != st->last_gen) {
     st->last_gen = cur;
     st->gen_invalidations++;
-    st->dirty_epoch++;
+    (void)kwfex_mem1_dtlb_v2_bump_epoch(st);
     return 1;
   }
   return 0;
@@ -248,14 +255,14 @@ static inline int kwfex_mem1_dtlb_v2_bind_gen(
     st->gen_mode = 0u;
     st->gen_off = 0u;
     st->last_gen = 0u;
-    st->dirty_epoch++;
+    (void)kwfex_mem1_dtlb_v2_bump_epoch(st);
     return 1;
   }
   if (mode == 1u) {
     if (st->guest_mem_bytes < 8u || gen_off > st->guest_mem_bytes - 8u) {
       st->gen_mode = 0u;
       st->gen_off = 0u;
-      if (asid_changed) { st->dirty_epoch++; return 1; }
+      if (asid_changed) { (void)kwfex_mem1_dtlb_v2_bump_epoch(st); return 1; }
       return 0;
     }
     st->gen_mode = 1u;
@@ -268,10 +275,10 @@ static inline int kwfex_mem1_dtlb_v2_bind_gen(
   } else {
     st->gen_mode = 0u;
     st->gen_off = 0u;
-    if (asid_changed) { st->dirty_epoch++; return 1; }
+    if (asid_changed) { (void)kwfex_mem1_dtlb_v2_bump_epoch(st); return 1; }
     return 0;
   }
-  st->dirty_epoch++;
+  (void)kwfex_mem1_dtlb_v2_bump_epoch(st);
   return 1;
 }
 
@@ -304,7 +311,7 @@ static inline int32_t kwfex_mem1_dtlb_v2_lookup_span_direct(
   uint64_t tag       = KWFEX_MEM1_DTLB_V2_LOAD_U64(entry_off);
   if (is_write && tag == (vpn | KWFEX_TLB_CODE_FLAG)) {
     kwfex_mem1_dtlb_v2_victim_invalidate_vpn(st, vpn, 1);
-    st->dirty_epoch++;
+    (void)kwfex_mem1_dtlb_v2_bump_epoch(st);
     st->stats.code_flag_aborts++;
     return KWFEX_FM_ST_CODE_FLAG;
   }
@@ -388,7 +395,7 @@ static inline int32_t kwfex_mem1_dtlb_v2_preflight_span_direct(
     uint64_t tag = KWFEX_MEM1_DTLB_V2_LOAD_U64(entry_off);
     if (is_write && tag == (vpn | KWFEX_TLB_CODE_FLAG)) {
       kwfex_mem1_dtlb_v2_victim_invalidate_vpn(st, vpn, 1);
-      st->dirty_epoch++;
+      (void)kwfex_mem1_dtlb_v2_bump_epoch(st);
       st->stats.code_flag_aborts++;
       return KWFEX_FM_ST_CODE_FLAG;
     }
