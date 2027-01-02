@@ -1203,6 +1203,7 @@ static void init_dib32_pdev(
   attr->rop_mode = R2_COPYPEN;
   attr->graphics_mode = GM_COMPATIBLE;
   attr->arc_direction = AD_COUNTERCLOCKWISE;
+  attr->stretch_blt_mode = COLORONCOLOR;
 }
 
 static void fill_coords(struct bitblt_coords *c, int x, int y, int w, int h) {
