@@ -165,12 +165,15 @@ int main(void) {
   if (h_map == 0u || g_op9_loads != 1u) return 3;
   if (kwfex_ktx2_w32_get_cached_face(map_buf, sizeof(map_buf)) != h_map) return 4;
 
-  /* 3. Real extracted freetype_get_glyph_outline hook: GGO_METRICS, GRAY8, WINE_AA16, GLYPH_INDEX. */
+  /* 3. Real extracted freetype_get_glyph_outline hook: METRICS, BITMAP, GRAY2, GRAY4, GRAY8, WINE_AA16, GLYPH_INDEX. */
   GLYPHMETRICS gm;
   ABC abc;
   uint8_t bmp[512];
-  const UINT fmts[4] = {
+  const UINT fmts[7] = {
     GGO_METRICS,
+    GGO_BITMAP,
+    GGO_GRAY2_BITMAP,
+    GGO_GRAY4_BITMAP,
     GGO_GRAY8_BITMAP,
     WINE_GGO_GRAY16_BITMAP,
     WINE_GGO_GRAY16_BITMAP | GGO_GLYPH_INDEX
@@ -178,14 +181,17 @@ int main(void) {
   /* Wine font.c always translates char->glyph index and strips GGO_GLYPH_INDEX
    * before calling freetype_get_glyph_outline, so the hook must always pass
    * KTX2_GGO_GLYPH_INDEX | KTX2_GGO_WINE_EXACT to match Wine bbox/metrics/rounding. */
-  const uint32_t exp_kfmts[4] = {
+  const uint32_t exp_kfmts[7] = {
     KTX2_GGO_METRICS | KTX2_GGO_GLYPH_INDEX | KTX2_GGO_WINE_EXACT,
+    KTX2_GGO_BITMAP | KTX2_GGO_GLYPH_INDEX | KTX2_GGO_WINE_EXACT,
+    KTX2_GGO_GRAY2_BITMAP | KTX2_GGO_GLYPH_INDEX | KTX2_GGO_WINE_EXACT,
+    KTX2_GGO_GRAY4_BITMAP | KTX2_GGO_GLYPH_INDEX | KTX2_GGO_WINE_EXACT,
     KTX2_GGO_GRAY8_BITMAP | KTX2_GGO_GLYPH_INDEX | KTX2_GGO_WINE_EXACT,
     KTX2_GGO_WINE_AA16 | KTX2_GGO_GLYPH_INDEX | KTX2_GGO_WINE_EXACT,
     KTX2_GGO_WINE_AA16 | KTX2_GGO_GLYPH_INDEX | KTX2_GGO_WINE_EXACT
   };
-  const UINT exp_bytes[4] = { 1u, 208u, 208u, 208u };
-  for (int i = 0; i < 4; ++i) {
+  const UINT exp_bytes[7] = { 1u, 208u, 208u, 208u, 208u, 208u, 208u };
+  for (int i = 0; i < 7; ++i) {
     memset(&gm, 0, sizeof(gm));
     memset(&abc, 0, sizeof(abc));
     UINT rc = kwfex_tc_ggo(&font, 'A', fmts[i], &gm, &abc, bmp, sizeof(bmp), NULL, 0, 0);
@@ -272,7 +278,7 @@ int main(void) {
   uint64_t h_rec = kwfex_ktx2_font_handle(&font);
   if (h_rec == 0u) return 57;
   kwfex_ktx2_w32_release_all_faces();
-  printf("%s env_calls=%u op9=%u op11=%u op18=%u ggo=4/4 fork_inv=1 rdx_fail=-8 fail_graceful=ok(fb=%llu,leak=0)\n",
+  printf("%s env_calls=%u op9=%u op11=%u op18=%u ggo=7/7 fork_inv=1 rdx_fail=-8 fail_graceful=ok(fb=%llu,leak=0)\n",
          KWFEX_HOOK_TAG, g_env_calls, g_op9_loads, g_op11_dones, g_op18_calls,
          (unsigned long long)(fb_after.fallbacks - fb_before.fallbacks));
   return 0;

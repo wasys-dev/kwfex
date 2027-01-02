@@ -311,6 +311,9 @@ jobs:
           struct child_font;
           struct font_transform;
           #define GGO_METRICS 0u
+          #define GGO_BITMAP 1u
+          #define GGO_GRAY2_BITMAP 4u
+          #define GGO_GRAY4_BITMAP 5u
           #define GGO_GRAY8_BITMAP 6u
           #define GGO_GLYPH_INDEX 0x80u
           #define WINE_GGO_GRAY16_BITMAP 10u

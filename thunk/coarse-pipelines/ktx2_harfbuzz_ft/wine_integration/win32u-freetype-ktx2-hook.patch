@@ -53,7 +53,7 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
          free( mapping );
      }
  }
-@@ -3115,7 +3145,58 @@
+@@ -3115,7 +3145,61 @@
            font->matrix.eM21, font->matrix.eM22);
  
      format &= ~GGO_UNHINTED;
@@ -67,6 +67,9 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +        uint32_t base_fmt = format & ~GGO_GLYPH_INDEX;
 +        uint32_t kfmt = 0xffffffffu;
 +        if (base_fmt == GGO_METRICS) kfmt = KTX2_GGO_METRICS;
++        else if (base_fmt == GGO_BITMAP) kfmt = KTX2_GGO_BITMAP;
++        else if (base_fmt == GGO_GRAY2_BITMAP) kfmt = KTX2_GGO_GRAY2_BITMAP;
++        else if (base_fmt == GGO_GRAY4_BITMAP) kfmt = KTX2_GGO_GRAY4_BITMAP;
 +        else if (base_fmt == GGO_GRAY8_BITMAP) kfmt = KTX2_GGO_GRAY8_BITMAP;
 +        else if (base_fmt == WINE_GGO_GRAY16_BITMAP) kfmt = KTX2_GGO_WINE_AA16;
 +        if (kh && kfmt != 0xffffffffu)
@@ -112,7 +115,7 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +#endif
  
      vertical_metrics = (tategaki && FT_HAS_VERTICAL(ft_face));
-@@ -3324,6 +3405,15 @@
+@@ -3324,6 +3408,15 @@
      TRACE("font=%p\n", font);
  
      if (!font->scalable) return FALSE;

@@ -2045,8 +2045,8 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
       if (slot->format != FT_GLYPH_FORMAT_OUTLINE) return -45;
       pitch = gp;
       bytes = static_cast<uint32_t>(total64);
-      if (req.out_bitmap_va != 0u && req.out_bitmap_cap > 0u) {
-        if (bytes == 0u || req.out_bitmap_cap < bytes) return -KWFEX_CF_ST_OVERFLOW;
+      if (req.out_bitmap_va != 0u && req.out_bitmap_cap > 0u && bytes > 0u) {
+        if (req.out_bitmap_cap < bytes) return -KWFEX_CF_ST_OVERFLOW;
         if ((rc = dtlb_pf_write(req.out_bitmap_va, bytes)) != 0) return rc;
         zero_bytes(g_ggo_buf, bytes);
         /* FT_Outline_Translate mutates slot->outline in place -> invalidate cached load! */

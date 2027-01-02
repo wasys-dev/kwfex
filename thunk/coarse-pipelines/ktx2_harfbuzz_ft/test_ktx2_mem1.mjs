@@ -3037,6 +3037,10 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   }
   assert.ok(inkBits > 10, `GGO_BITMAP expected ink bits, got ${inkBits}`);
 
+  // Space glyph (' ', ch=32) with non-NULL buffer MUST return rc=0 & bytes=0 (never -3 overflow!)
+  const gsp = runWeGgo(10, 24, 32, true);
+  assert.equal(gsp.bytes, 0, `space glyph WINE_EXACT must return bytes=0, got ${gsp.bytes}`);
+
   // Warm zero-host-slice check across ALL formats (METRICS, BITMAP, NATIVE, GRAY2, GRAY4, GRAY8, GRAY16)
   runWeGgo(2, 24, 65, false, 0);
   host.resetStats();
@@ -3081,7 +3085,7 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   };
   host.writeGuest(VA_WE_REQ, writeReq(65));
   host.writeGuest(VA_WE_REQ_B, writeReq(66));
-  const GGO_ITERS = 7500;
+  const GGO_ITERS = 40000;
   const coldTrials = [];
   const hotTrials = [];
   for (let t = 0; t < 5; t++) {
@@ -3127,7 +3131,7 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
     assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0);
     return [...trials].sort((a, b) => a - b);
   };
-  const G8_ITERS = 700;
+  const G8_ITERS = 1200;
   const g1S = benchFmt(1, G8_ITERS);
   const g4S = benchFmt(5, G8_ITERS);
   const g8S = benchFmt(6, G8_ITERS);
