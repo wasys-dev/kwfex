@@ -3088,6 +3088,64 @@ if (kbtMem1WasmPath) {
     const bJm = median(b256Js), bDm = median(b256Dt);
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     console.log(`PASS [KBT1_MEM1_BURST256_64X64] rects=256x4 stretch_clip=2(0r/0w/0pf) js_hosted_ms=${bJm.toFixed(3)}[${Math.min(...b256Js).toFixed(3)}..${Math.max(...b256Js).toFixed(3)}] inline_dtlb_ms=${bDm.toFixed(3)}[${Math.min(...b256Dt).toFixed(3)}..${Math.max(...b256Dt).toFixed(3)}] dtlb_vs_js=${(bJm / Math.max(0.001, bDm)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+    /* 64-sprite game2d burst: 2x unrolled v128 TRANSPARENT_BLT (op=8) + BLEND_SRC_ALPHA (op=9)
+     * mixing BGRA->BGRA, RGBA->BGRA, ca=255, and ca=192 on scattered 4K PFNs (0r/0w/0pfR/0pfW). */
+    const spr64Cmds = Buffer.alloc(64 * 64);
+    for (let i = 0; i < 64; i++) {
+      const o = i * 64;
+      const dx = (i * 17) % (KB_W - SCAT_SPR_W);
+      const dy = (i * 11) % (KB_H - SCAT_SPR_H);
+      const sfmt = (i & 2) ? 1 : 0; /* mix BGRA & RGBA */
+      spr64Cmds.writeInt32LE(dx, o + 8); spr64Cmds.writeInt32LE(dy, o + 12);
+      spr64Cmds.writeUInt32LE(SCAT_SPR_W, o + 16); spr64Cmds.writeUInt32LE(SCAT_SPR_H, o + 20);
+      spr64Cmds.writeBigUInt64LE(SCAT_SPR + BigInt((i % N_SCAT_SPR) * SCAT_SPR_BYTES), o + 32);
+      spr64Cmds.writeUInt32LE(SCAT_SPR_STRIDE, o + 40);
+      spr64Cmds.writeUInt32LE(sfmt, o + 44);
+      spr64Cmds.writeUInt32LE(SCAT_SPR_W, o + 56); spr64Cmds.writeUInt32LE(SCAT_SPR_H, o + 60);
+      if ((i & 1) === 0) {
+        spr64Cmds.writeUInt32LE(8, o + 0); /* KBT1_CMD_TRANSPARENT_BLT */
+        spr64Cmds.writeUInt32LE(0x00ff00ff, o + 24); /* color key */
+      } else {
+        spr64Cmds.writeUInt32LE(9, o + 0); /* KBT1_CMD_BLEND_SRC_ALPHA */
+        spr64Cmds.writeUInt32LE((i & 4) ? 255 : 192, o + 4);
+      }
+    }
+    const s64Req = Buffer.from(buildKbtReq(64, SCAT_CMDS));
+    s64Req.writeBigUInt64LE(SCAT_DST, 24);
+    scatHost.writeBytes(SCAT_CMDS, spr64Cmds);
+    scatHost.writeBytes(SCAT_REQ, s64Req);
+    scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1_scalar(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "KBT1_MEM1 sprite64 scalar inline DTLB 0/0/0/0 ok");
+    const spr64ScalarSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "KBT1_MEM1 sprite64 simd2x inline DTLB 0/0/0/0 ok");
+    const spr64SimdSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+    ok(spr64SimdSha === spr64ScalarSha,
+      `KBT1_MEM1 sprite64 simd2x SHA-256 mismatch: ${spr64SimdSha} != ${spr64ScalarSha}`);
+    const SPR64_ITERS = 24;
+    const spr64ScS = [], spr64SmS = [];
+    for (let r = 0; r < 5; r++) {
+      const t0 = performance.now();
+      for (let k = 0; k < SPR64_ITERS; k++) scatApi.kbt1_exec_batch_mem1_scalar(SCAT_REQ);
+      spr64ScS.push(performance.now() - t0);
+      const t1 = performance.now();
+      for (let k = 0; k < SPR64_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      spr64SmS.push(performance.now() - t1);
+    }
+    const s64ScM = median(spr64ScS), s64SmM = median(spr64SmS);
+    const s64MinTrial = Math.min(...spr64ScS, ...spr64SmS);
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    console.log(`PASS [KBT1_MEM1_SPRITE64_SIMD2X] ops=transparent_blt+blend_src_alpha sprites=64x${SPR64_ITERS} warm=0r/0w/0pf sha=${spr64SimdSha.slice(0, 12)} scalar_ms=${s64ScM.toFixed(3)}[${Math.min(...spr64ScS).toFixed(3)}..${Math.max(...spr64ScS).toFixed(3)}] simd2x_ms=${s64SmM.toFixed(3)}[${Math.min(...spr64SmS).toFixed(3)}..${Math.max(...spr64SmS).toFixed(3)}] minTrialMs=${s64MinTrial.toFixed(3)} simd_vs_scalar=${(s64ScM / Math.max(0.001, s64SmM)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
   /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:

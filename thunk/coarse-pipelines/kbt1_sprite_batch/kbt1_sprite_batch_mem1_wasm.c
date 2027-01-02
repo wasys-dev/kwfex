@@ -955,6 +955,42 @@ static inline uint32_t key_to_src_fmt(uint32_t key_argb, uint32_t src_fmt) {
   return (src_fmt == KBT1_FMT_BGRA) ? (b | (g << 8u) | (r << 16u)) : (r | (g << 8u) | (b << 16u));
 }
 
+#ifdef __wasm_simd128__
+static inline void transparent_blt_4px_m1(
+    uint64_t doff, v128_t sv, v128_t rgb_mask, v128_t key_vec, int swap_rb) {
+  const v128_t eq = wasm_i32x4_eq(wasm_v128_and(sv, rgb_mask), key_vec);
+  if (wasm_i32x4_all_true(eq)) return;
+  if (swap_rb) {
+    sv = wasm_i8x16_shuffle(sv, sv, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+  }
+  if (!wasm_v128_any_true(eq)) {
+    m1_store_v128(doff, sv);
+    return;
+  }
+  const v128_t dv = m1_load_v128(doff);
+  m1_store_v128(doff, wasm_v128_bitselect(dv, sv, eq));
+}
+
+static inline void blend_src_alpha_4px_m1(
+    uint64_t doff, v128_t sv, v128_t v255, v128_t v_ca, v128_t a_byte_mask,
+    int swap_rb, int use_ca) {
+  if (!wasm_v128_any_true(sv)) return;
+  if (swap_rb) {
+    sv = wasm_i8x16_shuffle(sv, sv, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+  }
+  if (!use_ca && wasm_i32x4_all_true(wasm_i32x4_eq(wasm_v128_and(sv, a_byte_mask), a_byte_mask))) {
+    m1_store_v128(doff, sv);
+    return;
+  }
+  const v128_t dv = m1_load_v128(doff);
+  const v128_t lo = blend_premul_pair_u16x8(
+      wasm_u16x8_extend_low_u8x16(dv), wasm_u16x8_extend_low_u8x16(sv), v255, v_ca, use_ca);
+  const v128_t hi = blend_premul_pair_u16x8(
+      wasm_u16x8_extend_high_u8x16(dv), wasm_u16x8_extend_high_u8x16(sv), v255, v_ca, use_ca);
+  m1_store_v128(doff, wasm_u8x16_narrow_i16x8(lo, hi));
+}
+#endif
+
 static inline void transparent_blt_m1(
     uint64_t d_off, uint64_t s_off, uint32_t count,
     uint32_t dst_fmt, uint32_t src_fmt, uint32_t key_argb, int use_simd) {
@@ -965,31 +1001,30 @@ static inline void transparent_blt_m1(
     const v128_t rgb_mask = wasm_i32x4_splat(0x00ffffff);
     const v128_t key_vec = wasm_i32x4_splat((int32_t)key_src);
     if (dst_fmt == src_fmt) {
-      for (; i + 4u <= count; i += 4u) {
+      for (; i + 8u <= count; i += 8u) {
+        const uint64_t soff = s_off + (uint64_t)i * 4u;
         const uint64_t doff = d_off + (uint64_t)i * 4u;
+        const v128_t sv0 = m1_load_v128(soff);
+        const v128_t sv1 = m1_load_v128(soff + 16u);
+        transparent_blt_4px_m1(doff, sv0, rgb_mask, key_vec, 0);
+        transparent_blt_4px_m1(doff + 16u, sv1, rgb_mask, key_vec, 0);
+      }
+      for (; i + 4u <= count; i += 4u) {
         const v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
-        const v128_t eq = wasm_i32x4_eq(wasm_v128_and(sv, rgb_mask), key_vec);
-        if (wasm_i32x4_all_true(eq)) continue;
-        if (!wasm_v128_any_true(eq)) {
-          m1_store_v128(doff, sv);
-          continue;
-        }
-        const v128_t dv = m1_load_v128(doff);
-        m1_store_v128(doff, wasm_v128_bitselect(dv, sv, eq));
+        transparent_blt_4px_m1(d_off + (uint64_t)i * 4u, sv, rgb_mask, key_vec, 0);
       }
     } else {
-      for (; i + 4u <= count; i += 4u) {
+      for (; i + 8u <= count; i += 8u) {
+        const uint64_t soff = s_off + (uint64_t)i * 4u;
         const uint64_t doff = d_off + (uint64_t)i * 4u;
-        v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
-        const v128_t eq = wasm_i32x4_eq(wasm_v128_and(sv, rgb_mask), key_vec);
-        if (wasm_i32x4_all_true(eq)) continue;
-        sv = wasm_i8x16_shuffle(sv, sv, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
-        if (!wasm_v128_any_true(eq)) {
-          m1_store_v128(doff, sv);
-          continue;
-        }
-        const v128_t dv = m1_load_v128(doff);
-        m1_store_v128(doff, wasm_v128_bitselect(dv, sv, eq));
+        const v128_t sv0 = m1_load_v128(soff);
+        const v128_t sv1 = m1_load_v128(soff + 16u);
+        transparent_blt_4px_m1(doff, sv0, rgb_mask, key_vec, 1);
+        transparent_blt_4px_m1(doff + 16u, sv1, rgb_mask, key_vec, 1);
+      }
+      for (; i + 4u <= count; i += 4u) {
+        const v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
+        transparent_blt_4px_m1(d_off + (uint64_t)i * 4u, sv, rgb_mask, key_vec, 1);
       }
     }
   }
@@ -1011,17 +1046,63 @@ static inline void blend_src_alpha_m1(
   if (use_simd) {
     const v128_t v255 = wasm_i16x8_splat(255);
     const v128_t v_ca = wasm_i16x8_splat((int16_t)ca);
-    const int use_ca = (ca != 255u);
-    for (; i + 4u <= count; i += 4u) {
-      const uint64_t doff = d_off + (uint64_t)i * 4u;
-      v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
-      if (dst_fmt != src_fmt) {
-        sv = wasm_i8x16_shuffle(sv, sv, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    const v128_t a_byte_mask = wasm_i32x4_splat((int32_t)0xff000000u);
+    if (dst_fmt == src_fmt) {
+      if (ca == 255u) {
+        for (; i + 8u <= count; i += 8u) {
+          const uint64_t soff = s_off + (uint64_t)i * 4u;
+          const uint64_t doff = d_off + (uint64_t)i * 4u;
+          const v128_t sv0 = m1_load_v128(soff);
+          const v128_t sv1 = m1_load_v128(soff + 16u);
+          blend_src_alpha_4px_m1(doff, sv0, v255, v_ca, a_byte_mask, 0, 0);
+          blend_src_alpha_4px_m1(doff + 16u, sv1, v255, v_ca, a_byte_mask, 0, 0);
+        }
+        for (; i + 4u <= count; i += 4u) {
+          const v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
+          blend_src_alpha_4px_m1(d_off + (uint64_t)i * 4u, sv, v255, v_ca, a_byte_mask, 0, 0);
+        }
+      } else {
+        for (; i + 8u <= count; i += 8u) {
+          const uint64_t soff = s_off + (uint64_t)i * 4u;
+          const uint64_t doff = d_off + (uint64_t)i * 4u;
+          const v128_t sv0 = m1_load_v128(soff);
+          const v128_t sv1 = m1_load_v128(soff + 16u);
+          blend_src_alpha_4px_m1(doff, sv0, v255, v_ca, a_byte_mask, 0, 1);
+          blend_src_alpha_4px_m1(doff + 16u, sv1, v255, v_ca, a_byte_mask, 0, 1);
+        }
+        for (; i + 4u <= count; i += 4u) {
+          const v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
+          blend_src_alpha_4px_m1(d_off + (uint64_t)i * 4u, sv, v255, v_ca, a_byte_mask, 0, 1);
+        }
       }
-      const v128_t dv = m1_load_v128(doff);
-      const v128_t lo = blend_premul_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), wasm_u16x8_extend_low_u8x16(sv), v255, v_ca, use_ca);
-      const v128_t hi = blend_premul_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), wasm_u16x8_extend_high_u8x16(sv), v255, v_ca, use_ca);
-      m1_store_v128(doff, wasm_u8x16_narrow_i16x8(lo, hi));
+    } else {
+      if (ca == 255u) {
+        for (; i + 8u <= count; i += 8u) {
+          const uint64_t soff = s_off + (uint64_t)i * 4u;
+          const uint64_t doff = d_off + (uint64_t)i * 4u;
+          const v128_t sv0 = m1_load_v128(soff);
+          const v128_t sv1 = m1_load_v128(soff + 16u);
+          blend_src_alpha_4px_m1(doff, sv0, v255, v_ca, a_byte_mask, 1, 0);
+          blend_src_alpha_4px_m1(doff + 16u, sv1, v255, v_ca, a_byte_mask, 1, 0);
+        }
+        for (; i + 4u <= count; i += 4u) {
+          const v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
+          blend_src_alpha_4px_m1(d_off + (uint64_t)i * 4u, sv, v255, v_ca, a_byte_mask, 1, 0);
+        }
+      } else {
+        for (; i + 8u <= count; i += 8u) {
+          const uint64_t soff = s_off + (uint64_t)i * 4u;
+          const uint64_t doff = d_off + (uint64_t)i * 4u;
+          const v128_t sv0 = m1_load_v128(soff);
+          const v128_t sv1 = m1_load_v128(soff + 16u);
+          blend_src_alpha_4px_m1(doff, sv0, v255, v_ca, a_byte_mask, 1, 1);
+          blend_src_alpha_4px_m1(doff + 16u, sv1, v255, v_ca, a_byte_mask, 1, 1);
+        }
+        for (; i + 4u <= count; i += 4u) {
+          const v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
+          blend_src_alpha_4px_m1(d_off + (uint64_t)i * 4u, sv, v255, v_ca, a_byte_mask, 1, 1);
+        }
+      }
     }
   }
 #else
