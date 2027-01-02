@@ -3707,6 +3707,168 @@ if (dtlbIl2Info) {
   });
 }
 
+/* --- 26. Stage X: 3-module heterogeneous v1+v2 shared DTLB bus fault-recovery stress --- */
+const stageX = {};
+let stageXChecks = 0;
+if (dtlbIl2Info) {
+  const querySpan = (inst, va, req, isWrite) => {
+    const ptr = 4300;
+    const got = inst.exports.kwfex_mem1_dtlb_query_span(va, req, isWrite ? 1 : 0, ptr);
+    const off = got > 0 ? new DataView(inst.exports.memory.buffer).getBigUint64(ptr, true) : 0n;
+    return { got, off };
+  };
+  const X = 0x00007fffd0000000n, Y = 0x00007fffd4000000n, Z = 0x00007fffd8000000n; // ALL slot 0 (64 MiB stride)!
+  const ASIDS = 2;
+  const genOff = 4096n;
+  const asidR = [8192n, 8192n + 2n * DTLB_BYTES];
+  const asidW = [8192n + DTLB_BYTES, 8192n + 3n * DTLB_BYTES];
+  const pfnBase = 8192n + 4n * DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + 16n * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const u8 = new Uint8Array(memory.buffer);
+  const asidPages = [
+    new Map([
+      [X, { off: pfnBase + 0n * PAGE, cowRo: false, codeMarked: false }],
+      [Y, { off: pfnBase + 1n * PAGE, cowRo: false, codeMarked: false }],
+      [Z, { off: pfnBase + 2n * PAGE, cowRo: false, codeMarked: false }],
+    ]),
+    new Map([
+      [X, { off: pfnBase + 4n * PAGE, cowRo: false, codeMarked: false }],
+      [Y, { off: pfnBase + 5n * PAGE, cowRo: false, codeMarked: false }],
+      [Z, { off: pfnBase + 6n * PAGE, cowRo: false, codeMarked: false }],
+    ]),
+  ];
+  const tags = [[0x1a, 0x1b, 0x1c], [0x2a, 0x2b, 0x2c]];
+  const vas = [X, Y, Z];
+  for (let a = 0; a < ASIDS; a++) {
+    vas.forEach((va, idx) => {
+      const off = asidPages[a].get(va).off;
+      u8.fill(tags[a][idx], Number(off), Number(off + PAGE));
+    });
+  }
+  let curAsidIdx = 0;
+  const bus = createMultiModuleDtlbBus({
+    memory, tlbRBase: asidR[0], tlbWBase: asidW[0],
+    resolvePage: (pva) => asidPages[curAsidIdx].get(pva) || null,
+    genOff, genMode: 1, asidId: 1n,
+  });
+  let pm1 = null, pm2 = null, pm3 = null;
+  const i1 = new WebAssembly.Instance(dtlbInfo.mod, bus.makeImportsFor("il1_v2", () => pm1));
+  const i2 = new WebAssembly.Instance(dtlbIl2Info.mod, bus.makeImportsFor("il2_v2", () => pm2));
+  const i3Raw = new WebAssembly.Instance(dtlbInfo.mod, bus.makeImportsFor("v1_legacy", () => pm3));
+  pm1 = i1.exports.memory; pm2 = i2.exports.memory; pm3 = i3Raw.exports.memory;
+  const v1Shim = {
+    exports: {
+      memory: i3Raw.exports.memory,
+      kwfex_mem1_bind_dtlb: i3Raw.exports.kwfex_mem1_bind_dtlb,
+      kwfex_mem1_bind_gen: i3Raw.exports.kwfex_mem1_bind_gen,
+      kwfex_mem1_cache_reset: i3Raw.exports.kwfex_mem1_cache_reset,
+      kwfex_mem1_preflight_read_span: i3Raw.exports.kwfex_mem1_preflight_read_span,
+      kwfex_mem1_preflight_write_span: i3Raw.exports.kwfex_mem1_preflight_write_span,
+      kwfex_mem1_dtlb_query_span: i3Raw.exports.kwfex_mem1_dtlb_query_span,
+    },
+  };
+  assert.equal(bus.registerModule("il1_v2", i1).tier, "v2");
+  assert.equal(bus.registerModule("il2_v2", i2).tier, "v2");
+  assert.equal(bus.registerModule("v1_legacy", v1Shim).tier, "v1");
+
+  let stale = 0, cowFaults = 0, execFaults = 0, v2WarmJs = 0;
+  bus.refiller.clearTable();
+  bus.withAllBound(() => {
+    const ROUNDS = 32;
+    for (let r = 0; r < ROUNDS; r++) {
+      const a = r & 1;
+      curAsidIdx = a;
+      bus.switchAsid(a + 1, asidR[a], asidW[a]);
+      const mp = asidPages[a];
+      const pgX = mp.get(X);
+      const origX = u8[Number(pgX.off)];
+
+      // Warm X, Y, Z across all 3 modules for current ASID
+      pgX.cowRo = false; pgX.codeMarked = false;
+      bus.invalidateRange(X, 4096n);
+      for (const va of vas) {
+        for (const inst of [i1, i2, v1Shim]) {
+          assert.equal(inst.exports.kwfex_mem1_preflight_write_span(va, 4096n), 0);
+          const q = querySpan(inst, va, 4096, false);
+          if (q.got > 0 && u8[Number(q.off)] !== tags[a][vas.indexOf(va)]) stale++;
+        }
+      }
+      // COW (-5) on X -> broadcast invalidateRange(X): all 3 reject X, v2 keeps Y/Z warm at 0 JS calls!
+      pgX.cowRo = true;
+      const invCow = bus.invalidateRange(X, 4096n);
+      assert.equal(invCow.byModule.v1_legacy, 0, "X1 v1_legacy falls back to cache_reset");
+      bus.resetStats();
+      assert.equal(i1.exports.kwfex_mem1_preflight_write_span(X, 4096n), -5);
+      assert.equal(i2.exports.kwfex_mem1_preflight_write_span(X, 4096n), -5);
+      assert.equal(v1Shim.exports.kwfex_mem1_preflight_write_span(X, 4096n), -5);
+      cowFaults += 3;
+      bus.resetStats();
+      for (const inst of [i1, i2]) {
+        const qy = querySpan(inst, Y, 4096, true), qz = querySpan(inst, Z, 4096, true);
+        assert.equal(qy.got, 4096); assert.equal(qz.got, 4096);
+      }
+      let st = bus.getBusStats();
+      v2WarmJs += st.readSlices + st.writeSlices + st.preflightReads + st.preflightWrites;
+
+      // CODE_FLAG (-6) on X -> all 3 reject X with 0 JS write fallback, v2 keeps Y/Z warm at 0 JS calls!
+      pgX.cowRo = false; pgX.codeMarked = true;
+      bus.invalidateRange(X, 4096n);
+      bus.resetStats();
+      assert.equal(i1.exports.kwfex_mem1_preflight_write_span(X, 4096n), -6);
+      assert.equal(i2.exports.kwfex_mem1_preflight_write_span(X, 4096n), -6);
+      assert.equal(v1Shim.exports.kwfex_mem1_preflight_write_span(X, 4096n), -6);
+      assert.equal(bus.getBusStats().writeSlices + bus.getBusStats().preflightWrites, 0, "X1 0 JS write fallback on CODE_FLAG");
+      execFaults += 3;
+      bus.resetStats();
+      for (const inst of [i1, i2]) {
+        assert.equal(querySpan(inst, Y, 4096, true).got, 4096);
+        assert.equal(querySpan(inst, Z, 4096, true).got, 4096);
+      }
+      st = bus.getBusStats();
+      v2WarmJs += st.readSlices + st.writeSlices + st.preflightReads + st.preflightWrites;
+      if (u8[Number(pgX.off)] !== origX) {
+        codeFlagDirectWriteViolations++;
+        throw new Error(`X1 r=${r} mutated X!`);
+      }
+      pgX.codeMarked = false;
+    }
+    assert.equal(stale, 0, "X1 stale=0 across v1+v2+2 ASIDs");
+    assert.equal(v2WarmJs, 0, "X1 v2 Y/Z stayed warm with 0 JS calls across all 32 rounds");
+    const rep = bus.getModuleReport();
+    assert.equal(rep.v1_legacy.victimHits, null, "X1 v1_legacy victimHits must be null");
+    assert.equal(rep.v1_legacy.genInvalidations, null, "X1 v1_legacy genInvalidations must be null");
+    assert.ok(rep.il1_v2.victimHits !== null && rep.il2_v2.victimHits !== null);
+    stageX.x1_hetero_bus = {
+      modules: 3, asids: ASIDS, rounds: ROUNDS, stale, cowFaults, execFaults,
+      v2WarmJsCalls: v2WarmJs, v1NullCountersExact: true, mutatedBytes: 0,
+    };
+    stageXChecks++; pass();
+
+    // X2: 5-trial warm bench across all 3 heterogeneous modules (Y/Z, 0/0/0/0 JS calls, minTrialMs >= 2.0 ms)
+    curAsidIdx = 0;
+    bus.switchAsid(1, asidR[0], asidW[0]);
+    for (const va of [Y, Z]) {
+      for (const inst of [i1, i2, v1Shim]) {
+        assert.equal(inst.exports.kwfex_mem1_preflight_write_span(va, 4096n), 0);
+        assert.equal(querySpan(inst, va, 4096, true).got, 4096);
+      }
+    }
+    bus.resetStats();
+    const x2Iters = 10000;
+    const x2Stats = measure5Trials(() => {
+      querySpan(i1, Y, 4096, true); querySpan(i2, Z, 4096, true); querySpan(v1Shim, Y, 4096, true);
+      querySpan(i1, Z, 4096, true); querySpan(i2, Y, 4096, true); querySpan(v1Shim, Z, 4096, true);
+    }, 2, 5, x2Iters);
+    const stX2 = bus.getBusStats();
+    assert.equal(stX2.readSlices + stX2.writeSlices + stX2.preflightReads + stX2.preflightWrites, 0);
+    stageX.x2_hetero_warm = {
+      modules: 3, iters: x2Iters, medianMs: x2Stats.medianMs, minMs: x2Stats.minMs, maxMs: x2Stats.maxMs, totalJsCalls: 0,
+    };
+    stageXChecks++; pass();
+  });
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -3732,6 +3894,7 @@ const report = {
   stageUChecks,
   stageVChecks,
   stageWChecks,
+  stageXChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -3757,6 +3920,7 @@ const report = {
   stageU,
   stageV,
   stageW,
+  stageX,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -3764,7 +3928,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
