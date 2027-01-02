@@ -232,7 +232,7 @@ jobs:
         id: vt-cache
         with:
           path: out/win32u-vtable-m1
-          key: agy-real-app-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-ab4-u2404
+          key: agy-real-app-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-ab5-strip-u2404
 
       - name: Compile M1 vtable win32u.so overlay (with FreeType+Fontconfig parity) if cache miss
         if: steps.vt-cache.outputs.cache-hit != 'true'
@@ -262,7 +262,9 @@ jobs:
           BUILT_SO="$(find /tmp/wine-vt-build/dlls/win32u -name win32u.so | head -n 1)"
           test -n "$BUILT_SO"
           grep -qE "HAVE_FREETYPE|SONAME_LIBFREETYPE" /tmp/wine-vt-build/include/config.h || { echo "ERROR: FreeType missing in win32u build"; tail -n 40 /tmp/wine-vt-cfg.log; exit 1; }
+          strip --strip-unneeded "$BUILT_SO"
           cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
+          ls -lh "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
           sha256sum "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
 
       - name: Boot ABI 10 Linux Wine 11.0 (stock vs vtable_m1 vs llvm_mem1 vs transparent_autobatch vs coarse) and compare all 4 apps
