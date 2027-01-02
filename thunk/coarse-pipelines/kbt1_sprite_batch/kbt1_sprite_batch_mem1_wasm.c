@@ -38,8 +38,8 @@
 
 #define KBT1_MEM1_SPLIT_SLICE (-99)
 #define KBT1_MAX_SLICE_BYTES  65536u
-#define KBT1_DST_WIN_SLOTS    32u
-#define KBT1_ATLAS_WIN_SLOTS  64u
+#define KBT1_DST_WIN_SLOTS    1024u /* 4 MiB (= KBT1_MAX_DIB_BYTES) zero-conflict VPN map */
+#define KBT1_ATLAS_WIN_SLOTS  1024u /* 4 MiB zero-conflict VPN map for scattered 4 KiB PFNs */
 #define KBT1_PF_TAB_SLOTS     512u
 
 /* 4 authorized GuestVA resolver imports (exact ABI match with coarse_fastmem_v1.h). */
@@ -295,57 +295,78 @@ static inline void mru_promote(struct slice_win mru[2], const struct slice_win *
   }
 }
 
-static inline int dst_win_lookup(uint64_t va, uint32_t bytes, uint64_t *out_off) {
-  if (win_hit(&g_dst_mru[0], va, bytes, out_off)) return 1;
-  if (win_hit(&g_dst_mru[1], va, bytes, out_off)) {
-    const struct slice_win tmp = g_dst_mru[1];
-    g_dst_mru[1] = g_dst_mru[0];
-    g_dst_mru[0] = tmp;
+static inline int win_lookup(
+    struct slice_win mru[2],
+    struct slice_win *tab,
+    uint32_t mask,
+    uint64_t va,
+    uint32_t bytes,
+    uint64_t *out_off) {
+  if (win_hit(&mru[0], va, bytes, out_off)) return 1;
+  if (win_hit(&mru[1], va, bytes, out_off)) {
+    const struct slice_win tmp = mru[1];
+    mru[1] = mru[0];
+    mru[0] = tmp;
     return 1;
   }
-  const uint32_t slot = splitmix_slot(va >> 16u, KBT1_DST_WIN_SLOTS - 1u);
-  if (win_hit(&g_dst_win[slot], va, bytes, out_off)) {
-    mru_promote(g_dst_mru, &g_dst_win[slot]);
-    return 1;
-  }
-  /* Check adjacent bucket when a 64 KiB slice straddles a 64 KiB VA boundary. */
-  const uint32_t slot_p = splitmix_slot((va >> 16u) - 1ull, KBT1_DST_WIN_SLOTS - 1u);
-  if (win_hit(&g_dst_win[slot_p], va, bytes, out_off)) {
-    mru_promote(g_dst_mru, &g_dst_win[slot_p]);
+  /* Direct-mapped 4 KiB VPN index: 0 intra-DIB conflicts up to 4 MiB even on
+   * completely scattered demand-paged Linux 4 KiB PFNs! */
+  const uint32_t slot = (uint32_t)(va >> 12u) & mask;
+  if (win_hit(&tab[slot], va, bytes, out_off)) {
+    mru_promote(mru, &tab[slot]);
     return 1;
   }
   return 0;
 }
 
-static inline int32_t dst_row_slice(uint64_t va, uint32_t bytes, uint64_t dib_end, uint64_t *out_off) {
-  if (dst_win_lookup(va, bytes, out_off)) return KWFEX_CF_ST_OK;
-  /* Align query down to 64 KiB DIB bucket so scattered sprites share <=16 spans per 1 MiB FB! */
-  const uint64_t q_va = g_dst_base_va + ((va - g_dst_base_va) & ~0xffffull);
-  const uint64_t q_rem = dib_end - q_va;
-  const int32_t q_req = (int32_t)(q_rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : q_rem);
-  uint64_t q_off = 0u;
-  const int32_t qn = kwfex_cf_page_slice_write_span(q_va, q_req, &q_off);
-  if (qn < 0) return qn;
-  if (qn > 0) {
-    const uint64_t q_end = q_va + (uint64_t)(uint32_t)qn;
-    if (va >= q_va && va < q_end && (uint64_t)bytes <= (q_end - va)) {
-      const struct slice_win w = { q_va, q_end, q_off, g_batch_epoch };
-      g_dst_win[splitmix_slot(q_va >> 16u, KBT1_DST_WIN_SLOTS - 1u)] = w;
-      mru_promote(g_dst_mru, &w);
-      *out_off = q_off + (va - q_va);
-      return KWFEX_CF_ST_OK;
-    }
+static inline void win_insert_span(
+    struct slice_win mru[2],
+    struct slice_win *tab,
+    uint32_t mask,
+    uint64_t va0,
+    uint64_t va1,
+    uint64_t off) {
+  const struct slice_win w = { va0, va1, off, g_batch_epoch };
+  const uint64_t p_first = va0 & ~4095ull;
+  const uint64_t p_last = (va1 - 1ull) & ~4095ull;
+  for (uint64_t p = p_first; ; p += 4096ull) {
+    tab[(uint32_t)(p >> 12u) & mask] = w;
+    if (p == p_last) break;
   }
-  /* Fragmented 4 KiB PFN fallback: query exact row VA. */
-  const uint64_t rem = dib_end - va;
+  mru_promote(mru, &w);
+}
+
+static inline int32_t dst_row_slice(uint64_t va, uint32_t bytes, uint64_t dib_end, uint64_t *out_off) {
+  if (win_lookup(g_dst_mru, g_dst_win, KBT1_DST_WIN_SLOTS - 1u, va, bytes, out_off)) {
+    return KWFEX_CF_ST_OK;
+  }
+  /* Align down ONLY to the current 4 KiB page (clamped >= g_dst_base_va):
+   * 1 host call per scattered 4 KiB PFN, or 1 call per contiguous 64 KiB run! */
+  uint64_t page_va = va & ~4095ull;
+  if (page_va < g_dst_base_va) page_va = g_dst_base_va;
+  const uint64_t rem = dib_end - page_va;
   const int32_t req = (int32_t)(rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : rem);
   uint64_t off = 0u;
-  const int32_t n = kwfex_cf_page_slice_write_span(va, req, &off);
+  const int32_t n = kwfex_cf_page_slice_write_span(page_va, req, &off);
   if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
-  if ((uint32_t)n >= bytes) {
-    const struct slice_win w = { va, va + (uint64_t)(uint32_t)n, off, g_batch_epoch };
-    g_dst_win[splitmix_slot(va >> 16u, KBT1_DST_WIN_SLOTS - 1u)] = w;
-    mru_promote(g_dst_mru, &w);
+  const uint64_t q_end = page_va + (uint64_t)(uint32_t)n;
+  if (va >= page_va && va < q_end) {
+    win_insert_span(g_dst_mru, g_dst_win, KBT1_DST_WIN_SLOTS - 1u, page_va, q_end, off);
+    if ((uint64_t)bytes <= (q_end - va)) {
+      *out_off = off + (va - page_va);
+      return KWFEX_CF_ST_OK;
+    }
+    /* Current 4 KiB page is now cached; row crosses a scattered page boundary. */
+    return KBT1_MEM1_SPLIT_SLICE;
+  }
+  if (page_va == va) return KBT1_MEM1_SPLIT_SLICE;
+  /* Rare sub-page boundary before va: query exact row VA once. */
+  const uint64_t rrem = dib_end - va;
+  const int32_t rreq = (int32_t)(rrem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : rrem);
+  const int32_t rn = kwfex_cf_page_slice_write_span(va, rreq, &off);
+  if (rn <= 0) return rn < 0 ? rn : -KWFEX_CF_ST_UNMAPPED;
+  if ((uint32_t)rn >= bytes) {
+    win_insert_span(g_dst_mru, g_dst_win, KBT1_DST_WIN_SLOTS - 1u, va, va + (uint64_t)(uint32_t)rn, off);
     *out_off = off;
     return KWFEX_CF_ST_OK;
   }
@@ -353,51 +374,34 @@ static inline int32_t dst_row_slice(uint64_t va, uint32_t bytes, uint64_t dib_en
 }
 
 static inline int32_t src_row_slice(uint64_t va, uint32_t bytes, uint64_t atlas_end, uint64_t *out_off) {
-  if (win_hit(&g_src_mru[0], va, bytes, out_off)) return KWFEX_CF_ST_OK;
-  if (win_hit(&g_src_mru[1], va, bytes, out_off)) {
-    const struct slice_win tmp = g_src_mru[1];
-    g_src_mru[1] = g_src_mru[0];
-    g_src_mru[0] = tmp;
+  if (win_lookup(g_src_mru, g_src_win, KBT1_ATLAS_WIN_SLOTS - 1u, va, bytes, out_off)) {
     return KWFEX_CF_ST_OK;
   }
-  const uint32_t slot = splitmix_slot(va >> 16u, KBT1_ATLAS_WIN_SLOTS - 1u);
-  if (win_hit(&g_src_win[slot], va, bytes, out_off)) {
-    mru_promote(g_src_mru, &g_src_win[slot]);
-    return KWFEX_CF_ST_OK;
-  }
-  const uint32_t slot_p = splitmix_slot((va >> 16u) - 1ull, KBT1_ATLAS_WIN_SLOTS - 1u);
-  if (win_hit(&g_src_win[slot_p], va, bytes, out_off)) {
-    mru_promote(g_src_mru, &g_src_win[slot_p]);
-    return KWFEX_CF_ST_OK;
-  }
-  /* Align query down to 64 KiB atlas bucket when src_base_va is set (prevents intra-atlas thrash). */
-  if (g_src_base_va != 0u && va >= g_src_base_va) {
-    const uint64_t q_va = g_src_base_va + ((va - g_src_base_va) & ~0xffffull);
-    const uint64_t q_rem = atlas_end - q_va;
-    const int32_t q_req = (int32_t)(q_rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : q_rem);
-    uint64_t q_off = 0u;
-    const int32_t qn = kwfex_cf_page_slice_read_span(q_va, q_req, &q_off);
-    if (qn < 0) return qn;
-    if (qn > 0) {
-      const uint64_t q_end = q_va + (uint64_t)(uint32_t)qn;
-      if (va >= q_va && va < q_end && (uint64_t)bytes <= (q_end - va)) {
-        const struct slice_win w = { q_va, q_end, q_off, g_batch_epoch };
-        g_src_win[splitmix_slot(q_va >> 16u, KBT1_ATLAS_WIN_SLOTS - 1u)] = w;
-        mru_promote(g_src_mru, &w);
-        *out_off = q_off + (va - q_va);
-        return KWFEX_CF_ST_OK;
-      }
-    }
-  }
-  const uint64_t rem = atlas_end - va;
+  /* Align down ONLY to the current 4 KiB page (clamped >= g_src_base_va when set):
+   * zero wasted 64 KiB speculative probes on scattered Linux 4 KiB PFNs! */
+  uint64_t page_va = (g_src_base_va != 0u) ? (va & ~4095ull) : va;
+  if (g_src_base_va != 0u && page_va < g_src_base_va) page_va = g_src_base_va;
+  const uint64_t rem = atlas_end - page_va;
   const int32_t req = (int32_t)(rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : rem);
   uint64_t off = 0u;
-  const int32_t n = kwfex_cf_page_slice_read_span(va, req, &off);
+  const int32_t n = kwfex_cf_page_slice_read_span(page_va, req, &off);
   if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
-  if ((uint32_t)n >= bytes) {
-    const struct slice_win w = { va, va + (uint64_t)(uint32_t)n, off, g_batch_epoch };
-    g_src_win[splitmix_slot(va >> 16u, KBT1_ATLAS_WIN_SLOTS - 1u)] = w;
-    mru_promote(g_src_mru, &w);
+  const uint64_t q_end = page_va + (uint64_t)(uint32_t)n;
+  if (va >= page_va && va < q_end) {
+    win_insert_span(g_src_mru, g_src_win, KBT1_ATLAS_WIN_SLOTS - 1u, page_va, q_end, off);
+    if ((uint64_t)bytes <= (q_end - va)) {
+      *out_off = off + (va - page_va);
+      return KWFEX_CF_ST_OK;
+    }
+    return KBT1_MEM1_SPLIT_SLICE;
+  }
+  if (page_va == va) return KBT1_MEM1_SPLIT_SLICE;
+  const uint64_t rrem = atlas_end - va;
+  const int32_t rreq = (int32_t)(rrem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : rrem);
+  const int32_t rn = kwfex_cf_page_slice_read_span(va, rreq, &off);
+  if (rn <= 0) return rn < 0 ? rn : -KWFEX_CF_ST_UNMAPPED;
+  if ((uint32_t)rn >= bytes) {
+    win_insert_span(g_src_mru, g_src_win, KBT1_ATLAS_WIN_SLOTS - 1u, va, va + (uint64_t)(uint32_t)rn, off);
     *out_off = off;
     return KWFEX_CF_ST_OK;
   }

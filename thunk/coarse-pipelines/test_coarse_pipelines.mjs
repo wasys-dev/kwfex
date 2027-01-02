@@ -2049,6 +2049,134 @@ if (kbtMem1WasmPath) {
     "KBT1_MEM1 48-surface batch SHA-256 exact");
   console.log(`PASS [KBT1_MEM1_64SLOT_DEDUP] surfs=48 s48_ms=${s48Ms.toFixed(3)} s48_slices=${m1Host.readSlices}r/${m1Host.writeSlices}w s48_pf=${m1Host.preflightReads}r/${m1Host.preflightWrites}w shared64_pf=${dedupStats.pfR}r/${dedupStats.pfW}w shared64_slices=${dedupStats.slR}r/${dedupStats.slW}w late_cow_ro=-5 liveLinuxIntegration=false`);
 
+  /* Live-Linux scattered 4 KiB PFN cache-thrash stress test:
+   * 512 KiB dst (128 non-adjacent shuffled PFNs + 4 KiB backing guard gaps)
+   * + 16 sprites * 8 KiB (32 non-adjacent shuffled PFNs + 4 KiB guard gaps),
+   * 64 cmds repeatedly ping-ponging across distinct 4 KiB pages inside the SAME
+   * 64 KiB VA windows. Asserts exact SHA-256 parity, page_slice <= 1.1x distinct
+   * touched 4 KiB pages, and late COW_RO (-5) / CODE_FLAG (-6) zero mutation! */
+  {
+    const scatMem = new WebAssembly.Memory({ address: "i64", initial: 128n }); /* 8 MiB */
+    const scatHost = new MockHost64(8 * 1024 * 1024);
+    scatHost.back = new Uint8Array(scatMem.buffer);
+    const scatImps = scatHost.imports();
+    const scatInst = new WebAssembly.Instance(m1Mod, {
+      kwfex_guest_mem: { memory: scatMem },
+      kwfex_guestva_raw: scatImps.kwfex_guestva_raw,
+    });
+    scatHost.inst = scatInst;
+    const scatApi = scatInst.exports;
+
+    const mapScattered = (va, nPages, seedInit) => {
+      const order = Array.from({ length: nPages }, (_, i) => i);
+      let seed = seedInit >>> 0;
+      for (let i = order.length - 1; i > 0; i--) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        const j = seed % (i + 1);
+        const tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+      }
+      for (const p of order) {
+        const pva = (BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK) + BigInt(p * 4096);
+        ok(scatHost.nextOff + 4096n <= BigInt(scatHost.back.length), "scatHost backing ok");
+        scatHost.pages.set(pva, scatHost.nextOff);
+        scatHost.nextOff += 8192n; /* 4 KiB PFN + 4 KiB unmapped backing gap -> always 4 KiB slices! */
+      }
+    };
+
+    const SCAT_REQ = 0x80_4200_0000n;
+    const SCAT_CMDS = 0x80_4210_0000n;
+    const SCAT_DST = 0x80_4000_0000n;
+    const SCAT_SPR = 0x80_4100_0000n;
+    const SCAT_DST_PAGES = KB_DIB_BYTES / 4096; /* 128 pages (512 KiB) */
+    const N_SCAT_SPR = 16;
+    const SCAT_SPR_W = 64, SCAT_SPR_H = 32, SCAT_SPR_STRIDE = SCAT_SPR_W * 4;
+    const SCAT_SPR_BYTES = SCAT_SPR_STRIDE * SCAT_SPR_H; /* 8 KiB = 2 scattered PFNs each */
+    const N_SCAT_CMDS = 64;
+
+    scatHost.mapRange(SCAT_REQ, 4096);
+    scatHost.mapRange(SCAT_CMDS, N_SCAT_CMDS * 64);
+    mapScattered(SCAT_DST, SCAT_DST_PAGES, 0x9e3779b9);
+    mapScattered(SCAT_SPR, N_SCAT_SPR * 2, 0x85ebca6b);
+
+    const scatSprBufs = [];
+    for (let s = 0; s < N_SCAT_SPR; s++) {
+      const buf = new Uint8Array(SCAT_SPR_BYTES);
+      for (let i = 0; i < SCAT_SPR_BYTES; i += 4) {
+        buf[i + 0] = (s * 17 + i) & 0xff;
+        buf[i + 1] = (s * 31 + (i >> 2) * 3) & 0xff;
+        buf[i + 2] = (s * 13 + (i >> 4) * 7) & 0xff;
+        buf[i + 3] = 0xff;
+      }
+      scatSprBufs.push(buf);
+      scatHost.writeBytes(SCAT_SPR + BigInt(s * SCAT_SPR_BYTES), buf);
+    }
+
+    const scatCmds = Buffer.alloc(N_SCAT_CMDS * 64);
+    const scatRef = new Uint8Array(kbtOracleFrame);
+    for (let ci = 0; ci < N_SCAT_CMDS; ci++) {
+      /* Band-major order: 8 consecutive cmds bounce repeatedly across the SAME 16 4 KiB
+       * pages inside one 64 KiB window before moving to the next 64 KiB band! */
+      const band = Math.floor(ci / 8);
+      const col = ci % 8;
+      const dx = col * SCAT_SPR_W;
+      const dy = band * SCAT_SPR_H;
+      const si = (band * 5 + col * 3) % N_SCAT_SPR;
+      const sVa = SCAT_SPR + BigInt(si * SCAT_SPR_BYTES);
+      const o = ci * 64;
+      scatCmds.writeUInt32LE(2, o + 0); /* BLIT_OPAQUE */
+      scatCmds.writeInt32LE(dx, o + 8); scatCmds.writeInt32LE(dy, o + 12);
+      scatCmds.writeUInt32LE(SCAT_SPR_W, o + 16); scatCmds.writeUInt32LE(SCAT_SPR_H, o + 20);
+      scatCmds.writeUInt32LE(0, o + 28);
+      scatCmds.writeBigUInt64LE(sVa, o + 32);
+      scatCmds.writeUInt32LE(SCAT_SPR_STRIDE, o + 40);
+      scatCmds.writeUInt32LE(SCAT_SPR_W, o + 56); scatCmds.writeUInt32LE(SCAT_SPR_H, o + 60);
+      const sb = scatSprBufs[si];
+      for (let y = 0; y < SCAT_SPR_H; y++) {
+        scatRef.set(sb.subarray(y * SCAT_SPR_STRIDE, (y + 1) * SCAT_SPR_STRIDE),
+          ((dy + y) * KB_W + dx) * 4);
+      }
+    }
+
+    const scatReq = Buffer.from(buildKbtReq(N_SCAT_CMDS, SCAT_CMDS));
+    scatReq.writeBigUInt64LE(SCAT_DST, 24);
+    scatHost.writeBytes(SCAT_CMDS, scatCmds);
+    scatHost.writeBytes(SCAT_REQ, scatReq);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+
+    /* Distinct touched 4 KiB pages = 1 (req) + 1 (cmds) + 32 (sprites) + 128 (dst) = 162 */
+    const distinctTouched4k = 1 + 1 + N_SCAT_SPR * 2 + SCAT_DST_PAGES;
+    const maxAllowedSlices = Math.floor(distinctTouched4k * 1.1);
+
+    /* Late COW_RO (-5) on scattered page in middle of 512 KiB canvas -> 0 bytes mutated */
+    const midScatPage = SCAT_DST + BigInt(67 * 4096);
+    scatHost.roPages.add(midScatPage);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -5 &&
+       scatHost.writeSlices === 0 &&
+       Buffer.from(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)).equals(kbtOracleFrame),
+      "KBT1_MEM1 scattered-4k late COW_RO -5 zero mutation");
+    scatHost.roPages.delete(midScatPage);
+
+    /* Late CODE_FLAG (-6) on scattered page -> 0 bytes mutated */
+    scatHost.codePages.add(midScatPage);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -6 &&
+       scatHost.writeSlices === 0 &&
+       Buffer.from(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)).equals(kbtOracleFrame),
+      "KBT1_MEM1 scattered-4k late CODE_FLAG -6 zero mutation");
+    scatHost.codePages.delete(midScatPage);
+
+    /* Main scattered-4k frame batch: exact SHA-256 + host slice bound <= 1.1x distinct pages */
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0, "KBT1_MEM1 scattered-4k batch ok");
+    const totalScatSlices = scatHost.readSlices + scatHost.writeSlices;
+    ok(sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === sha256(scatRef),
+      "KBT1_MEM1 scattered-4k SHA-256 exact");
+    ok(totalScatSlices <= maxAllowedSlices,
+      `KBT1_MEM1 scattered-4k slices=${totalScatSlices} <= 1.1x*${distinctTouched4k}=${maxAllowedSlices}`);
+    console.log(`PASS [KBT1_MEM1_SCATTERED_4K_PFN] dst_pages=${SCAT_DST_PAGES} spr_pages=${N_SCAT_SPR * 2} distinct_4k=${distinctTouched4k} slices=${scatHost.readSlices}r/${scatHost.writeSlices}w (total=${totalScatSlices}, ratio=${(totalScatSlices / distinctTouched4k).toFixed(3)}x) pf=${scatHost.preflightReads}r/${scatHost.preflightWrites}w cow_ro=-5 code_flag=-6 parity=exact liveLinuxIntegration=false`);
+  }
+
   kbtMem1Report = {
     imports: m1Imps.length,
     guestMemImport: "kwfex_guest_mem.memory",
