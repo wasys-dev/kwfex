@@ -180,13 +180,19 @@ static int32_t preflight_read_span_dedup(uint64_t va, uint64_t len) {
   for (uint64_t p = p0; ; p += 4096ull) {
     const uint64_t vpn = p >> 12u;
     const uint32_t slot = splitmix_slot(vpn, KBT1_PF_TAB_SLOTS - 1u);
-    const int hit = (g_pf_r_tab[slot].epoch == g_batch_epoch && g_pf_r_tab[slot].vpn == vpn);
+    int hit = (g_pf_r_tab[slot].epoch == g_batch_epoch && g_pf_r_tab[slot].vpn == vpn);
+    if (!hit && g_dtlb.tlb_r_base != 0u) {
+      uint64_t hp = 0u;
+      const int32_t drc = kwfex_dtlb_lookup_page(&g_dtlb, p, 0, &hp);
+      if (drc < 0) return drc;
+      if (drc == 1) hit = 1;
+    }
     if (!hit && !in_run) {
       run_start = p;
       in_run = 1;
     } else if (hit && in_run) {
-      const uint64_t run_len = p - run_start;
-      const int32_t rc = kwfex_cf_preflight_read_span(run_start, run_len);
+      const uint64_t q_va = (run_start < va) ? va : run_start;
+      const int32_t rc = kwfex_cf_preflight_read_span(q_va, p - q_va);
       if (rc != 0) return rc;
       for (uint64_t q = run_start; q < p; q += 4096ull) {
         const uint64_t qvpn = q >> 12u;
@@ -199,9 +205,8 @@ static int32_t preflight_read_span_dedup(uint64_t va, uint64_t len) {
     if (p == p_last) break;
   }
   if (in_run) {
-    const uint64_t run_end = p_last + 4096ull;
     const uint64_t q_va = (run_start < va) ? va : run_start;
-    const uint64_t q_end = (run_end > end) ? end : run_end;
+    const uint64_t q_end = (p_last == ~4095ull) ? end : ((p_last + 4096ull > end) ? end : p_last + 4096ull);
     const int32_t rc = kwfex_cf_preflight_read_span(q_va, q_end - q_va);
     if (rc != 0) return rc;
     for (uint64_t q = run_start; ; q += 4096ull) {
@@ -229,12 +234,19 @@ static int32_t preflight_write_span_dedup(uint64_t va, uint64_t len) {
   for (uint64_t p = p0; ; p += 4096ull) {
     const uint64_t vpn = p >> 12u;
     const uint32_t slot = splitmix_slot(vpn, KBT1_PF_TAB_SLOTS - 1u);
-    const int hit = (g_pf_w_tab[slot].epoch == g_batch_epoch && g_pf_w_tab[slot].vpn == vpn);
+    int hit = (g_pf_w_tab[slot].epoch == g_batch_epoch && g_pf_w_tab[slot].vpn == vpn);
+    if (!hit && g_dtlb.tlb_w_base != 0u) {
+      uint64_t hp = 0u;
+      const int32_t drc = kwfex_dtlb_lookup_page(&g_dtlb, p, 1, &hp);
+      if (drc < 0) return drc;
+      if (drc == 1) hit = 1;
+    }
     if (!hit && !in_run) {
       run_start = p;
       in_run = 1;
     } else if (hit && in_run) {
-      const int32_t rc = kwfex_cf_preflight_write_span(run_start, p - run_start);
+      const uint64_t q_va = (run_start < va) ? va : run_start;
+      const int32_t rc = kwfex_cf_preflight_write_span(q_va, p - q_va);
       if (rc != 0) return rc;
       for (uint64_t q = run_start; q < p; q += 4096ull) {
         const uint64_t qvpn = q >> 12u;
@@ -247,9 +259,8 @@ static int32_t preflight_write_span_dedup(uint64_t va, uint64_t len) {
     if (p == p_last) break;
   }
   if (in_run) {
-    const uint64_t run_end = p_last + 4096ull;
     const uint64_t q_va = (run_start < va) ? va : run_start;
-    const uint64_t q_end = (run_end > end) ? end : run_end;
+    const uint64_t q_end = (p_last == ~4095ull) ? end : ((p_last + 4096ull > end) ? end : p_last + 4096ull);
     const int32_t rc = kwfex_cf_preflight_write_span(q_va, q_end - q_va);
     if (rc != 0) return rc;
     for (uint64_t q = run_start; ; q += 4096ull) {

@@ -670,8 +670,8 @@ extern "C" int32_t ktx1_load_font_mem(uint64_t font_va, uint32_t font_size, uint
   }
   if (font_size == 0u || font_size > KTX1_MAX_FONT_SIZE) return -KWFEX_CF_ST_OVERFLOW;
   int32_t rc = 0;
-  if ((rc = kwfex_cf_preflight_read_span(font_va, font_size)) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_write_span(out_handle_va, 8u)) != 0) return rc;
+  if ((rc = dtlb_preflight_r(font_va, font_size)) != 0) return rc;
+  if ((rc = dtlb_preflight_w(out_handle_va, 8u)) != 0) return rc;
 
   uint32_t slot = KTX1_MAX_FACES;
   for (uint32_t i = 0u; i < KTX1_MAX_FACES; ++i) {

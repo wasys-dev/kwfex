@@ -75,12 +75,14 @@ static inline void kwfex_dtlb_bind_gen(
     struct kwfex_inline_dtlb_state *st,
     uint64_t gen_off,
     uint64_t guest_mem_bytes) {
+  const uint64_t lim = st->guest_mem_bytes;
   if (gen_off != 0u &&
       (gen_off & 7ull) == 0u &&
-      gen_off <= guest_mem_bytes &&
-      (guest_mem_bytes - gen_off) >= 8ull) {
+      lim >= 8ull &&
+      gen_off <= lim - 8ull &&
+      guest_mem_bytes <= lim &&
+      (guest_mem_bytes == 0u || (gen_off <= guest_mem_bytes && (guest_mem_bytes - gen_off) >= 8ull))) {
     st->gen_off = gen_off;
-    st->guest_mem_bytes = guest_mem_bytes;
     st->last_gen = m1_load_u64(gen_off);
   } else {
     st->gen_off = 0u;

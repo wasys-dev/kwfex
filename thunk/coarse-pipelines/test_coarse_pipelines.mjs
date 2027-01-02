@@ -63,9 +63,15 @@ class MockHost64 {
     this.writeSlices = 0;
     this.preflightReads = 0;
     this.preflightWrites = 0;
+    this.preflightReadBytes = 0;
+    this.preflightWriteBytes = 0;
     this.inst = null;
   }
-  resetCounters() { this.readSlices = 0; this.writeSlices = 0; this.preflightReads = 0; this.preflightWrites = 0; }
+  resetCounters() {
+    this.readSlices = 0; this.writeSlices = 0;
+    this.preflightReads = 0; this.preflightWrites = 0;
+    this.preflightReadBytes = 0; this.preflightWriteBytes = 0;
+  }
   mapRange(va, len) {
     const start = BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK;
     const n = Math.ceil(len / 4096);
@@ -139,8 +145,8 @@ class MockHost64 {
   imports() {
     return {
       kwfex_guestva_raw: {
-        preflight_read_span: (va, len) => { this.preflightReads++; return this.checkRead(va, len); },
-        preflight_write_span: (va, len) => { this.preflightWrites++; return this.checkWrite(va, len); },
+        preflight_read_span: (va, len) => { this.preflightReads++; this.preflightReadBytes += Number(len); return this.checkRead(va, len); },
+        preflight_write_span: (va, len) => { this.preflightWrites++; this.preflightWriteBytes += Number(len); return this.checkWrite(va, len); },
         page_slice_read_span: (va, maxB, outOffPtr) => {
           const cur = BigInt.asUintN(64, BigInt(va));
           const pva = cur & ~PAGE_MASK;
@@ -2927,21 +2933,53 @@ if (kbtMem1WasmPath) {
       "gen_reloads stays 1 when gen unchanged");
     scatApi.kwfex_mem1_bind_gen(0n, 0n);
 
-    /* 5-trial [min..max] full-FB 512x256 clear: v128 general vs memory.fill 0 uniform byte */
+    /* Ensure invalid/oversized kwfex_mem1_bind_gen never clobbers DTLB guest_mem_bytes. */
+    scatApi.kwfex_mem1_bind_gen(GEN_OFF, 16n);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "bind_gen(tiny) fails closed without clobbering DTLB bounds");
+    scatApi.kwfex_mem1_bind_gen(GEN_OFF, memBytes + 4096n);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "bind_gen(oversized) fails closed without clobbering DTLB bounds");
+
+    /* Partial cold-page preflight: evict 1 page of 128-page SCAT_DST from DTLB;
+     * host preflight must be called ONLY for that 1 cold page (4096 B), NOT all 128! */
+    const coldPage = SCAT_DST + 64n * 4096n;
+    const coldOff = scatHost.pages.get(coldPage);
+    ok(coldOff !== undefined, "coldPage mapped in scatHost");
+    writeDtlbEntry(tlbRBase, coldPage, 0xffffffffffffffffn, 0n);
+    writeDtlbEntry(tlbWBase, coldPage, 0xffffffffffffffffn, 0n);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.preflightReads === 1 && scatHost.preflightWrites === 1 &&
+       scatHost.preflightReadBytes === 4096 && scatHost.preflightWriteBytes === 4096 &&
+       sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === sha256(whiteRef),
+      `partial cold-page preflight expected 1r/1w 4096B each, got pf=${scatHost.preflightReads}r(${scatHost.preflightReadBytes}B)/${scatHost.preflightWrites}w(${scatHost.preflightWriteBytes}B)`);
+    writeDtlbEntry(tlbRBase, coldPage, coldPage >> 12n, coldOff);
+    writeDtlbEntry(tlbWBase, coldPage, coldPage >> 12n, coldOff);
+
+    /* 5-trial [min..max] full-FB 512x256 clear (>=2.0ms raw trials): v128 general vs memory.fill 0 uniform byte */
+    const FILL_ITERS = 200;
     const v128S = [], bulkS = [];
     for (let r = 0; r < 5; r++) {
       scatHost.writeBytes(SCAT_CMDS, fillCmdGen);
       const t0 = performance.now();
-      for (let k = 0; k < 20; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      for (let k = 0; k < FILL_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
       v128S.push(performance.now() - t0);
       scatHost.writeBytes(SCAT_CMDS, fillCmdUnif);
       const t1 = performance.now();
-      for (let k = 0; k < 20; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      for (let k = 0; k < FILL_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
       bulkS.push(performance.now() - t1);
     }
     const vm = median(v128S), bm = median(bulkS);
+    const fillMinTrialMs = Math.min(...v128S, ...bulkS);
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
-    console.log(`PASS [KBT1_MEM1_BULK_FILL_GEN] clear512x256x20_v128_ms=${vm.toFixed(3)}[${Math.min(...v128S).toFixed(3)}..${Math.max(...v128S).toFixed(3)}] bulk_fill_ms=${bm.toFixed(3)}[${Math.min(...bulkS).toFixed(3)}..${Math.max(...bulkS).toFixed(3)}] bulk_vs_v128=${(vm / Math.max(0.001, bm)).toFixed(2)}x gen_reload=ok mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+    console.log(`PASS [KBT1_MEM1_BULK_FILL_GEN] clear512x256x${FILL_ITERS}_v128_ms=${vm.toFixed(3)}[${Math.min(...v128S).toFixed(3)}..${Math.max(...v128S).toFixed(3)}] bulk_fill_ms=${bm.toFixed(3)}[${Math.min(...bulkS).toFixed(3)}..${Math.max(...bulkS).toFixed(3)}] minTrialMs=${fillMinTrialMs.toFixed(3)} bulk_vs_v128=${(vm / Math.max(0.001, bm)).toFixed(2)}x partial_cold_pf=1r/1w(4096B) gen_reload=ok mode=v8_mock_tlb_only liveLinuxIntegration=false`);
 
     /* Negative-offset / clipped sub-rect KBT1_STRETCH_WINE_EXACT + 256-rect 64x64 padded-stride burst */
     const stClipCases = [
