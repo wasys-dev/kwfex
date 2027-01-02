@@ -1734,6 +1734,73 @@ try {
     console.log(`KDF2_SPLITPAGE_FAULT_OK regions=cmd,aux,scratch,dst faults=-1,-5,-6 cases=10 mutated_p1_bytes=0 mode=v8_mock_tlb_only`);
   }
 
+  // 17i. Stage AU (#9057): DTLB 16384-slot table wrap boundary (va=0x3ffc000,
+  //      index 16380..16383 -> 0..3): contiguous wrap coalescing, unmapped
+  //      index 0 guard (0 OOB probes past 16383), and CODE_FLAG (-6) epoch_bump.
+  {
+    const WRAP_VA = 0x3ffc000n;               // vpn 16380..16387 -> idx 16380..16383, 0..3
+    const WRAP_HOST = BigInt(26 * 1024 * 1024);
+    assert.ok(WRAP_HOST + 8n * 4096n <= memBytes, "17i WRAP_HOST slab fits in mem0");
+    const dvW = new DataView(host.memory.buffer);
+    const wrapInit = new Uint8Array(8 * 4096);
+    for (let i = 0; i < wrapInit.length; i++) wrapInit[i] = (i * 19 + 3) & 0xff;
+    new Uint8Array(host.memory.buffer).set(wrapInit, Number(WRAP_HOST));
+    const wrapSha0 = sha256(wrapInit);
+    const saveGuard0 = dvW.getBigUint64(Number(TLB_W_BASE + 262144n), true);
+    const saveGuard8 = dvW.getBigUint64(Number(TLB_W_BASE + 262144n + 8n), true);
+    dvW.setBigUint64(Number(TLB_W_BASE + 262144n), 0xdeadbeefcafebaben, true);
+    dvW.setBigUint64(Number(TLB_W_BASE + 262144n + 8n), 0x0123456789abcdefn, true);
+    const setWrapEntry = (pageIdx, hostOff, writeMode) => {
+      const pva = WRAP_VA + BigInt(pageIdx) * 4096n;
+      const vpn = pva >> 12n;
+      const idx = vpn & 16383n;
+      const addDelta = BigInt.asUintN(64, hostOff - pva);
+      dvW.setBigUint64(Number(TLB_R_BASE + idx * 16n), vpn, true);
+      dvW.setBigUint64(Number(TLB_R_BASE + idx * 16n + 8n), addDelta, true);
+      if (writeMode === "CODE_FLAG") {
+        dvW.setBigUint64(Number(TLB_W_BASE + idx * 16n), vpn | (1n << 63n), true);
+        dvW.setBigUint64(Number(TLB_W_BASE + idx * 16n + 8n), 0n, true);
+      } else if (writeMode === "INVALID") {
+        dvW.setBigUint64(Number(TLB_W_BASE + idx * 16n), 0xffffffffffffffffn, true);
+        dvW.setBigUint64(Number(TLB_W_BASE + idx * 16n + 8n), 0n, true);
+      } else {
+        dvW.setBigUint64(Number(TLB_W_BASE + idx * 16n), vpn, true);
+        dvW.setBigUint64(Number(TLB_W_BASE + idx * 16n + 8n), addDelta, true);
+      }
+    };
+    const ASID_WRAP = 19n;
+    assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, ASID_WRAP) | 0, 0);
+    assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_WRAP) | 0, 0);
+    // (a) All 8 pages contiguous & valid across 16380..16383 -> 0..3: coalesces full 32 KiB with 0 JS calls!
+    for (let i = 0; i < 8; i++) setWrapEntry(i, WRAP_HOST + BigInt(i) * 4096n, "OK");
+    ex.kwfex_mem1_cache_reset();
+    host.resetCounts();
+    const gotFull = ex.kwfex_mem1_page_slice_write_span(WRAP_VA, 8 * 4096, outOffPtr) | 0;
+    assert.equal(gotFull, 8 * 4096, `17i full wrap coalesce expected 32768, got ${gotFull}`);
+    assert.equal(new DataView(ex.memory.buffer).getBigUint64(outOffPtr, true), WRAP_HOST, "17i wrap hostOff mismatch");
+    const wcFull = host.getCounts();
+    assert.equal(wcFull.readSlices, 0, "17i full wrap readSlices");
+    assert.equal(wcFull.writeSlices, 0, "17i full wrap writeSlices");
+    // (b) Wrapped index 0 invalid (unmapped guard): stops cleanly at 4*4096, 0 OOB probes past 16383!
+    setWrapEntry(4, WRAP_HOST + 4n * 4096n, "INVALID");
+    ex.kwfex_mem1_cache_reset();
+    const gotHalf = ex.kwfex_mem1_page_slice_write_span(WRAP_VA, 8 * 4096, outOffPtr) | 0;
+    assert.equal(gotHalf, 4 * 4096, `17i guard stop expected 16384, got ${gotHalf}`);
+    assert.equal(dvW.getBigUint64(Number(TLB_W_BASE + 262144n), true), 0xdeadbeefcafebaben, "17i guard0 clobbered");
+    assert.equal(dvW.getBigUint64(Number(TLB_W_BASE + 262144n + 8n), true), 0x0123456789abcdefn, "17i guard8 clobbered");
+    // (c) Wrapped index 0 (va=0x4000000) marked CODE_FLAG (-6): bumps epoch & mutates 0 bytes!
+    setWrapEntry(4, WRAP_HOST + 4n * 4096n, "CODE_FLAG");
+    ex.kwfex_mem1_cache_reset();
+    const epWrap0 = ex.kwfex_mem1_dtlb_get_epoch() >>> 0;
+    assert.equal(ex.kwfex_mem1_page_slice_write_span(WRAP_VA + 4n * 4096n, 4096, outOffPtr) | 0, -6, "17i wrapped idx0 CODE_FLAG must return -6");
+    assert.notEqual(ex.kwfex_mem1_dtlb_get_epoch() >>> 0, epWrap0, "17i CODE_FLAG must bump epoch");
+    assert.equal(sha256(new Uint8Array(host.memory.buffer, Number(WRAP_HOST), 8 * 4096)), wrapSha0, "17i wrap slab mutated!");
+    dvW.setBigUint64(Number(TLB_W_BASE + 262144n), saveGuard0, true);
+    dvW.setBigUint64(Number(TLB_W_BASE + 262144n + 8n), saveGuard8, true);
+    assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
+    console.log(`KDF2_DTLB_TABLE_WRAP_OK va=0x3ffc000 full_span=32768 warm_slices=0r/0w guard_stop=16384 oob_probes=0 code_flag=-6 code_flag_bump=1 mutated_bytes=0 mode=v8_mock_tlb_only`);
+  }
+
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",
     mode: "v8_mock_tlb_only",
