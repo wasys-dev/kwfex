@@ -153,6 +153,18 @@ uint32_t kbt1_mem1_dtlb_invalidate_range(uint64_t va, uint64_t len) {
   return kwfex_dtlb_invalidate_range(&g_dtlb, va, len);
 }
 
+uint32_t kwfex_mem1_dtlb_invalidate_range(uint64_t va, uint64_t len) {
+  return kwfex_dtlb_invalidate_range(&g_dtlb, va, len);
+}
+
+void kwfex_mem1_cache_reset(void) {
+  kwfex_dtlb_cache_reset(&g_dtlb);
+}
+
+void kwfex_mem1_dtlb_get_asid_info(uint64_t out_ptr) {
+  kwfex_dtlb_write_asid_info(&g_dtlb, out_ptr);
+}
+
 void kwfex_mem1_bind_gen(uint64_t gen_off, uint64_t guest_mem_bytes) {
   kwfex_dtlb_bind_gen(&g_dtlb, gen_off, guest_mem_bytes);
 }

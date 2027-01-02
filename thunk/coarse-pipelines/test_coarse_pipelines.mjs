@@ -4377,6 +4377,67 @@ const report = {
   ...(kadMem1Report ? { kad1Mem1: kadMem1Report } : {}),
   abi10DispatcherTelemetry: tel,
 };
+/* Stage W: Unified 3-module (KTX1/KAD1/KBT1) DTLB v2 bus parity check (zero v1 fallback, u64 ASID). */
+if (ktxMem1WasmPath && kadMem1WasmPath && kbtMem1WasmPath) {
+  const v2Mem = new WebAssembly.Memory({ initial: 16, maximum: 64, address: "i64" });
+  const v2Bytes = BigInt(v2Mem.buffer.byteLength);
+  const v2RBase = 4096n;
+  const v2WBase = v2RBase + 16384n * 16n;
+  const v2Stubs = {
+    kwfex_guest_mem: { memory: v2Mem },
+    kwfex_guestva_raw: {
+      preflight_read_span: () => 0,
+      preflight_write_span: () => 0,
+      page_slice_read_span: () => 0,
+      page_slice_write_span: () => 0,
+    },
+  };
+  const v2Specs = [
+    ["KTX1_MEM1", ktxMem1WasmPath],
+    ["KAD1_MEM1", kadMem1WasmPath],
+    ["KBT1_MEM1", kbtMem1WasmPath],
+  ];
+  for (const [label, wasmPath] of v2Specs) {
+    const mod = new WebAssembly.Module(readFileSync(wasmPath));
+    ok(WebAssembly.Module.imports(mod).length === 5, `${label} imports===5`);
+    const inst = new WebAssembly.Instance(mod, v2Stubs);
+    const ex = inst.exports;
+    for (const fn of [
+      "kwfex_mem1_bind_dtlb_v2",
+      "kwfex_mem1_bind_gen_v2",
+      "kwfex_mem1_dtlb_invalidate_range",
+      "kwfex_mem1_cache_reset",
+      "kwfex_mem1_dtlb_get_asid_info",
+    ]) {
+      ok(typeof ex[fn] === "function", `${label} exports ${fn}`);
+    }
+    const scrOff = ex.memory.buffer.byteLength - 32;
+    const saved = new Uint8Array(ex.memory.buffer, scrOff, 24).slice();
+    const readInfo = () => {
+      ex.kwfex_mem1_dtlb_get_asid_info(BigInt(scrOff));
+      const dv = new DataView(ex.memory.buffer, scrOff, 24);
+      return [dv.getBigUint64(0, true), dv.getBigUint64(8, true), dv.getBigUint64(16, true)];
+    };
+    const asidLo = 0x1_0000_0007n;
+    const asidHi = 0x2_0000_0007n; /* high-word-only 64-bit switch! */
+    ex.kwfex_mem1_bind_dtlb_v2(v2RBase, v2WBase, v2Bytes, asidLo);
+    const [a0, s0] = readInfo();
+    ok(a0 === asidLo && s0 === 1n, `${label} bind_dtlb_v2 initial u64 asid ok`);
+    ex.kwfex_mem1_bind_dtlb_v2(v2RBase, v2WBase, v2Bytes, asidLo);
+    const [a1, s1] = readInfo();
+    ok(a1 === asidLo && s1 === 1n, `${label} same-ASID bind zero churn`);
+    ex.kwfex_mem1_bind_dtlb_v2(v2RBase, v2WBase, v2Bytes, asidHi);
+    const [a2, s2] = readInfo();
+    ok(a2 === asidHi && s2 === 2n, `${label} high-word-only u64 ASID switch ok`);
+    ex.kwfex_mem1_bind_gen_v2(32n, v2Bytes, asidHi);
+    ok(ex.kwfex_mem1_dtlb_invalidate_range(0x1000n, 4096n) === 0, `${label} invalidate_range ok`);
+    ex.kwfex_mem1_cache_reset();
+    ex.kwfex_mem1_bind_gen_v2(0n, 0n, asidHi);
+    ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, asidHi);
+    new Uint8Array(ex.memory.buffer, scrOff, 24).set(saved);
+  }
+  console.log("PASS [COARSE_3MOD_DTLB_V2_BUS_PARITY] mods=KTX1,KAD1,KBT1 tier=v2 asid64=1 hiword_switch=ok same_asid_churn=0 inv_range=ok cache_reset=ok asid_info=24B imports=5 mode=v8_mock_tlb_only liveLinuxIntegration=false");
+}
 if (reportOut) {
   mkdirSync(dirname(reportOut), { recursive: true });
   writeFileSync(reportOut, `${JSON.stringify(report, null, 2)}\n`);

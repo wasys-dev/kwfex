@@ -83,6 +83,23 @@ static inline void kwfex_dtlb_clear_victim(struct kwfex_inline_dtlb_state *st) {
   st->victim_next = 0u;
 }
 
+static inline void kwfex_dtlb_cache_reset(struct kwfex_inline_dtlb_state *st) {
+  st->dirty_epoch++;
+  if (st->dirty_epoch == 0u) st->dirty_epoch = 1u;
+  kwfex_dtlb_clear_victim(st);
+}
+
+/* Writes [asid_id, asid_switches, gen_reloads] (3 x u64 LE, 24 B) to out_ptr in private mem1. */
+static inline void kwfex_dtlb_write_asid_info(
+    const struct kwfex_inline_dtlb_state *st,
+    uint64_t out_ptr) {
+  if (out_ptr == 0u) return;
+  uint64_t *p = (uint64_t *)(uintptr_t)out_ptr;
+  p[0] = st->asid_id;
+  p[1] = (uint64_t)st->asid_switches;
+  p[2] = (uint64_t)st->gen_reloads;
+}
+
 /* Selectively evicts ONLY victim-cache entries overlapping [va, va+len),
  * leaving unrelated hot 64 MiB-aliased surfaces warm. Returns evicted count. */
 static inline uint32_t kwfex_dtlb_invalidate_range(

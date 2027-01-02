@@ -301,8 +301,29 @@ extern "C" void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, u
   kwfex_dtlb_bind(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes);
 }
 
+extern "C" void kwfex_mem1_bind_dtlb_v2(
+    uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes, uint64_t asid_id) {
+  kwfex_dtlb_bind_v2(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes, asid_id);
+}
+
 extern "C" void kwfex_mem1_bind_gen(uint64_t gen_off, uint64_t guest_mem_bytes) {
   kwfex_dtlb_bind_gen(&g_dtlb, gen_off, guest_mem_bytes);
+}
+
+extern "C" void kwfex_mem1_bind_gen_v2(uint64_t gen_off, uint64_t guest_mem_bytes, uint64_t asid_id) {
+  kwfex_dtlb_bind_gen_v2(&g_dtlb, gen_off, guest_mem_bytes, asid_id);
+}
+
+extern "C" uint32_t kwfex_mem1_dtlb_invalidate_range(uint64_t va, uint64_t len) {
+  return kwfex_dtlb_invalidate_range(&g_dtlb, va, len);
+}
+
+extern "C" void kwfex_mem1_cache_reset(void) {
+  kwfex_dtlb_cache_reset(&g_dtlb);
+}
+
+extern "C" void kwfex_mem1_dtlb_get_asid_info(uint64_t out_ptr) {
+  kwfex_dtlb_write_asid_info(&g_dtlb, out_ptr);
 }
 
 extern "C" uint32_t kad1_mem1_gen_reloads(void) { return g_dtlb.gen_reloads; }
