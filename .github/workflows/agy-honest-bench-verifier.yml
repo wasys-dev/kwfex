@@ -87,8 +87,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53296093035'
-          name: kwfex-llvm-auto-mem1-simd-ddfe7b8869090463e5c278c8e74a124589d9eaa5
+          run-id: '53296442315'
+          name: kwfex-llvm-auto-mem1-simd-7672ef72e6d847c9cca1d15dee84d67d17be25d6
           path: inputs/pr123
 
       - uses: actions/download-artifact@v4

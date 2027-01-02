@@ -140,7 +140,9 @@ if (args.baselineDir) {
 const textFiles = smokeFiles.filter((f) => /\.(txt|log|out|err)$/i.test(f));
 const ktx2StatsLines = [];
 const kdf2StatsLines = [];
-const interestRe = /KTX2|KDF2|W32_STATS|Z2_AUTOBATCH|Z2_VTABLE|POST_ACCEPT|EXEC_FAULT|ro_mutated|parent_untouched|PROTON_COMBINED|SIGSEGV|FATAL|panic/i;
+const ktx2FirstHits = [];
+const kdf2FirstHits = [];
+const interestRe = /KTX2|KDF2|W32_STATS|W32_FIRST_HIT|Z2_AUTOBATCH|Z2_VTABLE|POST_ACCEPT|EXEC_FAULT|ro_mutated|parent_untouched|PROTON_COMBINED|SIGSEGV|FATAL|panic/i;
 
 outLines.push("### Stderr / Text Log Forensics");
 outLines.push("```text");
@@ -151,8 +153,12 @@ for (const f of textFiles) {
   const matched = allLines.filter((l) => interestRe.test(l));
   const k2 = allLines.filter((l) => /KTX2_W32_STATS/i.test(l));
   const kf = allLines.filter((l) => /KDF2_W32_STATS/i.test(l));
-  for (const l of k2) ktx2StatsLines.push(`${rel}: ${l}`);
-  for (const l of kf) kdf2StatsLines.push(`${rel}: ${l}`);
+  const k2f = allLines.filter((l) => /KTX2_W32_FIRST_HIT/i.test(l));
+  const kff = allLines.filter((l) => /KDF2_W32_FIRST_HIT/i.test(l));
+  for (const l of k2) ktx2StatsLines.push({ rel, line: l });
+  for (const l of kf) kdf2StatsLines.push({ rel, line: l });
+  for (const l of k2f) ktx2FirstHits.push(`${rel}: ${l}`);
+  for (const l of kff) kdf2FirstHits.push(`${rel}: ${l}`);
   if (matched.length === 0) {
     outLines.push(`${rel}: (0 matching lines; total_lines=${allLines.length})`);
   } else {
@@ -172,6 +178,8 @@ let jsonKtx2NonZero = false;
 let jsonKdf2NonZero = false;
 let jsonKtx2Present = false;
 let jsonKdf2Present = false;
+let ktx2LeakedSlots = 0;
+let ktx2LeakSeen = false;
 
 outLines.push("### JSON Stats & Hash Forensics");
 outLines.push("```text");
@@ -186,6 +194,14 @@ for (const f of jsonFiles) {
   }
   const leaves = [];
   collectMatchingLeaves(data, "", jsonKeyRe, leaves);
+  if (/-t0-stats\.coarse\.json$/i.test(rel) || /-glyph-probe-stats\.coarse\.json$/i.test(rel)) {
+    const c = data?.coarse?.byOp?.KTX2_LOAD_FONT_MEM1?.commits;
+    const d = data?.coarse?.byOp?.KTX2_DONE_FACE_MEM1?.calls ?? 0;
+    if (typeof c === "number") {
+      ktx2LeakSeen = true;
+      ktx2LeakedSlots += (c - d);
+    }
+  }
   outLines.push(`${rel}: (${leaves.length} matching fields)`);
   for (const [k, v] of leaves.slice(0, 120)) {
     outLines.push(`  ${k}=${JSON.stringify(v)}`);
@@ -206,8 +222,8 @@ for (const f of jsonFiles) {
 outLines.push("```");
 outLines.push("");
 
-// --- Cross-check pixel SHA-256 / FNV parity vs #130 baseline ---
-outLines.push("### Pixel SHA-256 / Hash Parity Check vs `#130` `proton_stock_x86`");
+// --- Cross-check pixel SHA-256 / FNV parity vs baseline ---
+outLines.push("### Pixel SHA-256 / Hash Parity Check vs Baseline JSON");
 if (smokeHashes.length === 0) {
   outLines.push("- **WARNING**: Zero hash/SHA-256 fields found inside smoke JSON artifacts!");
 } else {
@@ -230,17 +246,59 @@ if (smokeHashes.length === 0) {
 }
 outLines.push("");
 
-// --- Brutally honest summary verdict ---
-const ktx2Std = detectNonZeroStat(ktx2StatsLines.join("\n"), /KTX2_W32_STATS/i);
-const kdf2Std = detectNonZeroStat(kdf2StatsLines.join("\n"), /KDF2_W32_STATS/i);
+// --- Parse per-line stats for strict verdict flags ---
+function parseKv(line) {
+  const kv = {};
+  for (const [, k, v] of line.matchAll(/([a-zA-Z0-9_]+)\s*=\s*(-?\d+)/g)) {
+    kv[k] = Number(v);
+  }
+  return kv;
+}
+
+const ktx2Text = ktx2StatsLines.map((x) => `${x.rel}: ${x.line}`).join("\n");
+const kdf2Text = kdf2StatsLines.map((x) => `${x.rel}: ${x.line}`).join("\n");
+const ktx2Std = detectNonZeroStat(ktx2Text, /KTX2_W32_STATS/i);
+const kdf2Std = detectNonZeroStat(kdf2Text, /KDF2_W32_STATS/i);
+
+const ktx2Main = ktx2StatsLines.filter((x) => !/-init-stderr\.txt$/i.test(x.rel));
+let ktx2AllPesHit = ktx2Main.length > 0;
+const ktx2FallbackPes = [];
+for (const entry of ktx2Main) {
+  const kv = parseKv(entry.line);
+  const calls = kv.calls ?? 0;
+  const hits = (kv.face_hits ?? 0) + (kv.ggo ?? 0);
+  const fb = kv.fallbacks ?? 0;
+  if (!(hits > 0 && fb < calls)) {
+    ktx2AllPesHit = false;
+    ktx2FallbackPes.push(`${entry.rel}(calls=${calls},hits=${hits},fb=${fb})`);
+  }
+}
+
+let kdf2LiveSubmitted = 0;
+let kdf2UnaccountedEntries = 0;
+for (const entry of kdf2StatsLines) {
+  const kv = parseKv(entry.line);
+  const sub = kv.submitted ?? 0;
+  const byp = kv.bypassed ?? 0;
+  const fb = kv.fallbacks ?? 0;
+  const ops = (kv.lineto ?? 0) + (kv.rect ?? 0) + (kv.ellipse ?? 0) + (kv.roundrect ?? 0) + (kv.poly ?? 0) + (kv.grad ?? 0);
+  kdf2LiveSubmitted += sub;
+  const accounted = sub + byp + fb;
+  if (ops > accounted) kdf2UnaccountedEntries += (ops - accounted);
+}
 
 outLines.push("### Brutally Honest Combined-Hook Verdict");
+outLines.push(`- **KTX2_W32_FIRST_HIT**: \`count=${ktx2FirstHits.length}\`${ktx2FirstHits.length > 0 ? ` (${ktx2FirstHits.slice(0, 5).join("; ")})` : ""}`);
+outLines.push(`- **KDF2_W32_FIRST_HIT**: \`count=${kdf2FirstHits.length}\`${kdf2FirstHits.length > 0 ? ` (${kdf2FirstHits.slice(0, 5).join("; ")})` : ""}`);
 outLines.push(`- **KTX2_W32_STATS in stderr**: \`present=${ktx2Std.present}\` \`count=${ktx2StatsLines.length}\` \`nonZero=${ktx2Std.nonZero}\``);
 outLines.push(`- **KDF2_W32_STATS in stderr**: \`present=${kdf2Std.present}\` \`count=${kdf2StatsLines.length}\` \`nonZero=${kdf2Std.nonZero}\``);
 outLines.push(`- **KTX2 in stats JSON**: \`present=${jsonKtx2Present}\` \`nonZero=${jsonKtx2NonZero}\``);
 outLines.push(`- **KDF2 in stats JSON**: \`present=${jsonKdf2Present}\` \`nonZero=${jsonKdf2NonZero}\``);
+outLines.push(`- **ktx2_all_pes_hit**: \`${ktx2AllPesHit}\` (checked=${ktx2Main.length}${ktx2FallbackPes.length > 0 ? `, fallback_only=[${ktx2FallbackPes.join(", ")}]` : ""})`);
+outLines.push(`- **ktx2_leaked_face_slots**: \`${ktx2LeakSeen ? ktx2LeakedSlots : "n/a"}\` (sum of \`LOAD_FONT.commits - DONE_FACE.calls\`)`);
+outLines.push(`- **kdf2_live_submitted**: \`${kdf2LiveSubmitted}\` (\`kdf2_live_submitted_gt_0=${kdf2LiveSubmitted > 0}\`, \`kdf2_unaccounted_entries=${kdf2UnaccountedEntries}\`)`);
 outLines.push(`- **KTX2_HOOK_FIRED**: \`${(ktx2Std.nonZero || jsonKtx2NonZero) ? "YES" : "NO (0 or absent — DO NOT CLAIM FIRING)"}\``);
-outLines.push(`- **KDF2_HOOK_FIRED**: \`${(kdf2Std.nonZero || jsonKdf2NonZero) ? "YES" : "NO (0 or absent — DO NOT CLAIM FIRING)"}\``);
+outLines.push(`- **KDF2_HOOK_FIRED**: \`${(kdf2Std.nonZero || jsonKdf2NonZero || kdf2LiveSubmitted > 0) ? "YES" : "NO (0 or absent — DO NOT CLAIM FIRING)"}\``);
 outLines.push("");
 
 process.stdout.write(`${outLines.join("\n")}\n`);
