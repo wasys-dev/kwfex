@@ -642,7 +642,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
             misses: snap1.misses - snap0.misses,
             codeViolations: (snap1.codeViolations || 0) - (snap0.codeViolations || 0),
           });
-        } else if ((coarseOp === 9 || coarseOp === 10 || coarseOp === 11 || coarseOp === 12) && ktx2Mem1Mod) {
+        } else if (((coarseOp >= 9 && coarseOp <= 14) || (coarseOp >= 16 && coarseOp <= 18)) && ktx2Mem1Mod) {
           active.isMem1 = true;
           const snap0 = hostHooks.getSliceStats();
           const t0 = performance.now();
@@ -662,13 +662,28 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
             } else if (coarseOp === 11) {
               opName = "KTX2_DONE_FACE_MEM1";
               return ex.ktx2_done_face(BigInt(auxVa));
-            } else {
+            } else if (coarseOp === 12) {
               opName = "KTX2_EXPORT_LAYOUT_MEM1";
               return ex.ktx2_export_layout_report(BigInt(auxVa));
+            } else if (coarseOp === 13) {
+              opName = "KTX2_SHAPE_UTF16_MEM1";
+              return ex.ktx2_shape_and_blit_utf16_v1(BigInt(reqVa));
+            } else if (coarseOp === 14) {
+              opName = "KTX2_SHAPE_UTF16_BATCH_MEM1";
+              return ex.ktx2_shape_and_blit_utf16_batch_v1(BigInt(reqVa));
+            } else if (coarseOp === 16) {
+              opName = "KTX2_MEASURE_UTF16_MEM1";
+              return ex.ktx2_measure_utf16_v1(BigInt(reqVa));
+            } else if (coarseOp === 17) {
+              opName = "KTX2_MEASURE_UTF16_BATCH_MEM1";
+              return ex.ktx2_measure_utf16_batch_v1(BigInt(reqVa));
+            } else {
+              opName = "KTX2_GET_TEXT_METRICS_MEM1";
+              return ex.ktx2_get_text_metrics_v1(BigInt(reqVa));
             }
           });
           const tw1 = performance.now();
-          if (coarseOp === 10) {
+          if (coarseOp === 10 || coarseOp === 13 || coarseOp === 14 || coarseOp === 16 || coarseOp === 17) {
             dispatcher.stats.lruHits += (ex.ktx2_cache_hits() - h0) >>> 0;
             dispatcher.stats.lruMisses += (ex.ktx2_cache_misses() - m0) >>> 0;
           }

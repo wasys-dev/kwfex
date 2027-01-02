@@ -47,13 +47,19 @@
 #define KWFEX_KDF2_OP_LINETO          6u
 #define KWFEX_KDF2_OP_ELLIPSE         8u
 #define KWFEX_KDF2_OP_ROUNDRECT       9u
+#define KWFEX_KDF2_OP_GLYPH_ALPHA8    19u
+#define KWFEX_KDF2_OP_GLYPH_LCD       20u
 #define KWFEX_KDF2_FLAG_SELF_COPY     1u
 
 #define PROBE_W                       64
 #define PROBE_H                       64
 #define PROBE_STRIDE                  (PROBE_W * 4)
 #define PROBE_BYTES                   (PROBE_STRIDE * PROBE_H)
-#define PROBE_CMDS                    8u
+#define PROBE_CMDS                    10u
+#define GLYPH_W                       16u
+#define GLYPH_H                       16u
+#define GLYPH_ALPHA_BYTES             (GLYPH_W * GLYPH_H)
+#define GLYPH_LCD_BYTES               (GLYPH_W * GLYPH_H * 4u)
 
 struct __attribute__((packed)) kwfex_kdf2_env_v1 {
     uint32_t op;
@@ -172,7 +178,8 @@ static void init_surfaces(uint32_t *dst, uint32_t *src) {
 static void fill_canonical_batch(
     struct kwfex_kdf2_batch_hdr_v1 *hdr,
     struct kwfex_kdf2_cmd_v1 *cmds,
-    uint64_t dst_va, uint64_t src_va, uint64_t scratch_va) {
+    uint64_t dst_va, uint64_t src_va, uint64_t scratch_va,
+    uint64_t glyph_a_va, uint64_t glyph_lcd_va) {
     memset(hdr, 0, sizeof(*hdr));
     memset(cmds, 0, PROBE_CMDS * sizeof(*cmds));
     hdr->magic = KWFEX_KDF2_MAGIC;
@@ -228,6 +235,20 @@ static void fill_canonical_batch(
     cmds[7].l = 4; cmds[7].t = 40; cmds[7].r = 28; cmds[7].b = 58;
     cmds[7].sx = 16; cmds[7].sy = 16;
     cmds[7].rop = 0x00cc0020u;
+
+    cmds[8].op = KWFEX_KDF2_OP_GLYPH_ALPHA8;
+    cmds[8].l = 16; cmds[8].t = 16;
+    cmds[8].aux0 = GLYPH_W; cmds[8].aux1 = GLYPH_H;
+    cmds[8].aux_va = glyph_a_va;
+    cmds[8].aux_bytes = GLYPH_ALPHA_BYTES;
+    cmds[8].pen_colorref = 0x00ffeeaau;
+
+    cmds[9].op = KWFEX_KDF2_OP_GLYPH_LCD;
+    cmds[9].l = 20; cmds[9].t = 20;
+    cmds[9].aux0 = GLYPH_W; cmds[9].aux1 = GLYPH_H;
+    cmds[9].aux_va = glyph_lcd_va;
+    cmds[9].aux_bytes = GLYPH_LCD_BYTES;
+    cmds[9].pen_colorref = 0x00ffdd66u;
 }
 
 struct child_info {
@@ -244,12 +265,27 @@ int main(void) {
                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     uint8_t *scratch = (uint8_t *)mmap(NULL, 4096u, PROT_READ | PROT_WRITE,
                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *glyph_page = (uint8_t *)mmap(NULL, 4096u, PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     uint8_t *ro_page = (uint8_t *)mmap(NULL, PROBE_BYTES, PROT_READ | PROT_WRITE,
                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (dst == MAP_FAILED || src == MAP_FAILED || scratch == MAP_FAILED || ro_page == MAP_FAILED) {
+    if (dst == MAP_FAILED || src == MAP_FAILED || scratch == MAP_FAILED ||
+        glyph_page == MAP_FAILED || ro_page == MAP_FAILED) {
         return 2;
     }
     memset(scratch, 0, 4096u);
+    memset(glyph_page, 0, 4096u);
+    uint8_t *glyph_a = glyph_page;
+    uint32_t *glyph_lcd = (uint32_t *)(glyph_page + 512u);
+    for (uint32_t y = 0; y < GLYPH_H; ++y) {
+        for (uint32_t x = 0; x < GLYPH_W; ++x) {
+            glyph_a[y * GLYPH_W + x] = (uint8_t)((x + y) & 15u ? ((x + y) % 17u) : 16u);
+            uint32_t r = (x * 23u) & 0xffu;
+            uint32_t g = (y * 23u) & 0xffu;
+            uint32_t b = ((x + y) * 12u) & 0xffu;
+            glyph_lcd[y * GLYPH_W + x] = (x == 0u && y == 0u) ? 0u : (x == GLYPH_W - 1u ? 0x00ffffffu : ((r << 16) | (g << 8) | b));
+        }
+    }
     init_surfaces(dst, src);
     memset(ro_page, 0xa5, PROBE_BYTES);
     if (mprotect(ro_page, PROBE_BYTES, PROT_READ) != 0) return 3;
@@ -263,7 +299,9 @@ int main(void) {
     fill_canonical_batch(&pkg.hdr, pkg.cmds,
                          (uint64_t)(uintptr_t)dst,
                          (uint64_t)(uintptr_t)src,
-                         (uint64_t)(uintptr_t)scratch);
+                         (uint64_t)(uintptr_t)scratch,
+                         (uint64_t)(uintptr_t)glyph_a,
+                         (uint64_t)(uintptr_t)glyph_lcd);
 
     /* 1. fork() COW isolation test */
     int pfd[2];
@@ -304,7 +342,9 @@ int main(void) {
     fill_canonical_batch(&pkg.hdr, pkg.cmds,
                          (uint64_t)(uintptr_t)ro_page,
                          (uint64_t)(uintptr_t)src,
-                         (uint64_t)(uintptr_t)scratch);
+                         (uint64_t)(uintptr_t)scratch,
+                         (uint64_t)(uintptr_t)glyph_a,
+                         (uint64_t)(uintptr_t)glyph_lcd);
     pid_t rpid = fork();
     if (rpid < 0) return 7;
     if (rpid == 0) {
@@ -356,6 +396,7 @@ int main(void) {
     fflush(stdout);
 
     munmap(ro_page, PROBE_BYTES);
+    munmap(glyph_page, 4096u);
     munmap(scratch, 4096u);
     munmap(src, PROBE_BYTES);
     munmap(dst, PROBE_BYTES);

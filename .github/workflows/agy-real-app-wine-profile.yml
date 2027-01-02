@@ -201,22 +201,22 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53276573681'
-          name: kwfex-llvm-auto-mem1-simd-a22b082ea507569bc5956bd187dce06be0f30a38
+          run-id: '53278333588'
+          name: kwfex-llvm-auto-mem1-simd-bb2239d5c5267c68ad091dcbef295118cf23ce80
           path: inputs/llvm-mem1
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53276583180'
-          name: kwfex-ktx2-mem1-c219ff26e6156f8c7d6b827f7eeb5c1012994d49
+          run-id: '53278718471'
+          name: kwfex-ktx2-mem1-a40ab2b04c897d19ced25e1be2f35dbd407ff45f
           path: inputs/ktx2-mem1
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53276339121'
-          name: kwfex-dibdrv-component-mem1-97d166883e02d4c50d714ac0321a70860fec9ef1
+          run-id: '53278240685'
+          name: kwfex-dibdrv-component-mem1-f1775d576c6eaaaf6b94b1e0ef0078c551057135
           path: inputs/kdf2-mem1
 
       - name: Compute M1 vtable win32u.so cache key
