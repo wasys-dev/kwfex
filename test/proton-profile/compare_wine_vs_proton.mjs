@@ -70,8 +70,11 @@ function extractArm(w, armKey) {
 
 function compareIntervals(wArm, pArm) {
   if (!wArm || !pArm) return { verdict: "MISSING", ratio: null, overlap: null };
-  const overlap = wArm.min <= pArm.max && pArm.min <= wArm.max;
   const ratio = pArm.med > 0 ? round4(wArm.med / pArm.med) : null;
+  if (wArm.count < 3 || pArm.count < 3) {
+    return { verdict: "INCONCLUSIVE", ratio, overlap: null, reason: "insufficient_trials" };
+  }
+  const overlap = wArm.min <= pArm.max && pArm.min <= wArm.max;
   if (overlap) {
     return { verdict: "INCONCLUSIVE", ratio, overlap: true };
   }

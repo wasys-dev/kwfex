@@ -75,7 +75,7 @@ for (const [wKey, w] of Object.entries(report.workloads)) {
 const abCounterEntries = Object.entries(report.workloads).filter(([, w]) => w.autobatch?.guest_counters);
 if (abCounterEntries.length > 0) {
   lines.push("");
-  lines.push("### Transparent AutoBatch Guest Flush Breakdown (`--autobatch-mode ddb`)");
+  lines.push(`### Transparent AutoBatch Guest Flush Breakdown (\`--autobatch-mode ${report.autobatch_mode ?? "unknown"}\`)`);
   lines.push("");
   lines.push("| Workload | Queued | Batches | Flushed | `dst_sw` | `hazard` | `overflow` | `barrier` | `scroll` | `ineligible` | `dibsection_skipped` | Errors |");
   lines.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
