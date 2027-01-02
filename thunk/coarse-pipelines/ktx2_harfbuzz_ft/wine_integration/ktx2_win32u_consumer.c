@@ -610,7 +610,11 @@ int32_t kwfex_ktx2_w32_glyph_outline(
         (ce->has_bmp && nb <= KTX2_W32_GGO_CACHE_MAX_BMP && out_bitmap_cap >= nb)) {
       if (wants_bmp && nb > 0u) memcpy(out_bitmap, ce->bmp, nb);
       KTX2_CNT_INC(ggo_cache_hits);
-      if (out_req) *out_req = ce->req;
+      if (out_req) {
+        *out_req = ce->req;
+        out_req->out_bitmap_va = (uint64_t)(uintptr_t)out_bitmap;
+        out_req->out_bitmap_cap = wants_bmp ? out_bitmap_cap : 0u;
+      }
       return KWFEX_CF_ST_OK;
     }
   }
@@ -642,6 +646,8 @@ int32_t kwfex_ktx2_w32_glyph_outline(
     ce->format = format;
     ce->face_handle = face_handle;
     ce->req = req;
+    ce->req.out_bitmap_va = 0u;
+    ce->req.out_bitmap_cap = 0u;
   } else if (wants_bmp && nb <= KTX2_W32_GGO_CACHE_MAX_BMP && out_bitmap_cap >= nb) {
     ce->valid = 1u;
     ce->has_bmp = 1u;
@@ -650,7 +656,23 @@ int32_t kwfex_ktx2_w32_glyph_outline(
     ce->format = format;
     ce->face_handle = face_handle;
     ce->req = req;
+    ce->req.out_bitmap_va = 0u;
+    ce->req.out_bitmap_cap = 0u;
     memcpy(ce->bmp, out_bitmap, nb);
+  } else if (!wants_bmp &&
+             !(ce->valid && ce->has_bmp && ce->face_handle == face_handle &&
+               ce->pixel_size == pixel_size && ce->char_or_glyph == char_or_glyph &&
+               ce->format == format)) {
+    /* Cache size-probe results (out_bitmap == NULL, nb > 0) without clobbering a full bitmap entry. */
+    ce->valid = 1u;
+    ce->has_bmp = 0u;
+    ce->pixel_size = pixel_size;
+    ce->char_or_glyph = char_or_glyph;
+    ce->format = format;
+    ce->face_handle = face_handle;
+    ce->req = req;
+    ce->req.out_bitmap_va = 0u;
+    ce->req.out_bitmap_cap = 0u;
   }
   if (out_req) *out_req = req;
   return KWFEX_CF_ST_OK;

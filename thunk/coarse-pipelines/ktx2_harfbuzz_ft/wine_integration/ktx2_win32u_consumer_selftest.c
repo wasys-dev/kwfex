@@ -195,11 +195,18 @@ int main(void) {
     if (g2.out_bitmap_bytes != g1.out_bitmap_bytes || memcmp(gbmp_dst, gbmp_src, 360u) != 0) return 54;
   }
   if (kwfex_ktx2_w32_glyph_outline(gh, 24u, 'A', KTX2_GGO_WINE_AA16 | KTX2_GGO_WINE_EXACT, NULL, 0u, &gq) != 0) return 55;
-  if (g_mock_calls != mc0 + 1u || gq.out_bitmap_bytes != 360u) return 56;
+  if (g_mock_calls != mc0 + 1u || gq.out_bitmap_bytes != 360u || gq.out_bitmap_va != 0u || gq.out_bitmap_cap != 0u) return 56;
   /* Buffer too small (16 B < 360 B) MUST bypass cache safely */
   uint8_t tiny[16];
   if (kwfex_ktx2_w32_glyph_outline(gh, 24u, 'A', KTX2_GGO_WINE_AA16 | KTX2_GGO_WINE_EXACT, tiny, sizeof(tiny), &gq) != 0) return 57;
   if (g_mock_calls != mc0 + 2u) return 58;
+  /* Size-probe (out_bitmap == NULL, nb == 360) caches size/metrics and upgrades cleanly on full fetch */
+  if (kwfex_ktx2_w32_glyph_outline(gh, 24u, 'C', KTX2_GGO_WINE_AA16 | KTX2_GGO_WINE_EXACT, NULL, 0u, &gq) != 0) return 66;
+  uint32_t mc_sp = g_mock_calls;
+  if (kwfex_ktx2_w32_glyph_outline(gh, 24u, 'C', KTX2_GGO_WINE_AA16 | KTX2_GGO_WINE_EXACT, NULL, 0u, &gq) != 0) return 67;
+  if (g_mock_calls != mc_sp || gq.out_bitmap_bytes != 360u || gq.out_bitmap_va != 0u || gq.out_bitmap_cap != 0u) return 68;
+  if (kwfex_ktx2_w32_glyph_outline(gh, 24u, 'C', KTX2_GGO_WINE_AA16 | KTX2_GGO_WINE_EXACT, gbmp_dst, sizeof(gbmp_dst), &gq) != 0) return 69;
+  if (g_mock_calls != mc_sp + 1u) return 70;
   /* GGO_METRICS hits locally across repeated calls */
   if (kwfex_ktx2_w32_glyph_outline(gh, 24u, 'B', KTX2_GGO_METRICS | KTX2_GGO_WINE_EXACT, NULL, 0u, &g1) != 0) return 59;
   uint32_t mc_m = g_mock_calls;
@@ -214,7 +221,7 @@ int main(void) {
   kwfex_ktx2_w32_evict_font_mem(gfont);
   kwfex_ktx2_w32_counters_t gc;
   kwfex_ktx2_w32_get_counters(&gc);
-  if (gc.ggo_cache_hits != 4u || gc.ggo_cache_misses != 4u) return 65;
+  if (gc.ggo_cache_hits != 5u || gc.ggo_cache_misses != 6u) return 65;
   printf("KTX2_W32_GGO_CACHE_OK hits=%llu misses=%llu mock_cpuid_saved=%llu\n",
          (unsigned long long)gc.ggo_cache_hits, (unsigned long long)gc.ggo_cache_misses,
          (unsigned long long)gc.ggo_cache_hits);
