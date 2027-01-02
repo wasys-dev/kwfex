@@ -115,6 +115,16 @@ jobs:
                 }
               }
             }
+            if (r.stretchParity) {
+              lines.push("", `- **Native x86-64 Wine 11.0 \`stretch_row_32\`/\`shrink_row_32\` Oracle (\`${r.stretchParity.oracle}\`)**: ${Object.entries(r.stretchParity.checks).map(([k, v]) => `\`${k}\`=${v}`).join(", ")} (\`0r/0w/0pfR/0pfW\`)`);
+            }
+            if (r.multiBppInlineDtlbBench && r.multiBppInlineDtlbBench.il2) {
+              const b1 = r.multiBppInlineDtlbBench.il1, b2 = r.multiBppInlineDtlbBench.il2;
+              lines.push("", "### Multi-bpp / Multi-rect Scattered-4K Inline-DTLB (`0r/0w/0pfR/0pfW`, 7 reps)", "", "| Op | IL1 (ms) | IL2 (ms) |", "|---|---:|---:|");
+              for (const k of Object.keys(b2)) {
+                lines.push(`| \`${k.replace("_ms", "")}\` | ${b1[k].median} [${b1[k].min}..${b1[k].max}] | ${b2[k].median} [${b2[k].min}..${b2[k].max}] |`);
+              }
+            }
             const md = lines.join("\n") + "\n";
             process.stdout.write(md);
             if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);

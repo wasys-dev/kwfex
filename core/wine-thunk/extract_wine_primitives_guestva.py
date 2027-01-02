@@ -29,6 +29,7 @@ FUNCTIONS = (
     "do_rop_32",
     "do_rop_16",
     "do_rop_8",
+    "do_rop_codes_32",
     "do_rop_codes_16",
     "do_rop_codes_8",
     "do_rop_codes_line_16",
@@ -49,6 +50,9 @@ FUNCTIONS = (
     "copy_rect_32",
     "copy_rect_24",
     "copy_rect_16",
+    "rop_codes_from_stretch_mode",
+    "stretch_row_32",
+    "shrink_row_32",
 )
 
 BOUNDARY = r'''/* C1 boundary overlay: H3's private 80-byte descriptor, with typed AS1 fields. */
@@ -81,6 +85,16 @@ enum {
 };
 #define OVERLAP_BELOW 1
 #define OVERLAP_RIGHT 2
+#define STRETCH_ANDSCANS 1
+#define STRETCH_ORSCANS 2
+#define STRETCH_DELETESCANS 3
+#define TRUE 1
+#define FALSE 0
+struct stretch_params {
+  int err_start, err_add_1, err_add_2;
+  unsigned int length;
+  int dst_inc, src_inc;
+};
 #define assert(_expr) ((void)0)
 typedef struct kwfex_wine_dib_guest_info_v1 {
   guest_u8_ptr bits_va;           /* offset 0: 64-bit GuestVA field */
@@ -245,6 +259,7 @@ def qualify_guest_pixel_cursors(name, snippet):
         "do_rop_32": [("do_rop_32(DWORD *ptr", "do_rop_32(guest_u32_ptr ptr")],
         "do_rop_16": [("do_rop_16(WORD *ptr", "do_rop_16(guest_u16_ptr ptr")],
         "do_rop_8": [("do_rop_8(BYTE *ptr", "do_rop_8(guest_u8_ptr ptr")],
+        "do_rop_codes_32": [("do_rop_codes_32(DWORD *dst", "do_rop_codes_32(guest_u32_ptr dst")],
         "do_rop_codes_16": [("do_rop_codes_16(WORD *dst", "do_rop_codes_16(guest_u16_ptr dst")],
         "do_rop_codes_8": [("do_rop_codes_8(BYTE *dst", "do_rop_codes_8(guest_u8_ptr dst")],
         "do_rop_codes_line_16": [("do_rop_codes_line_16(WORD *dst, const WORD *src",
@@ -283,6 +298,18 @@ def qualify_guest_pixel_cursors(name, snippet):
                           "    guest_u8_ptr dst_start, src_start;")],
         "copy_rect_16": [("    WORD *dst_start, *src_start;",
                           "    guest_u16_ptr dst_start, src_start;")],
+        "stretch_row_32": [
+            ("    DWORD *dst_ptr = get_pixel_ptr_32( dst_dib, dst_start->x, dst_start->y );",
+             "    guest_u32_ptr dst_ptr = get_pixel_ptr_32( dst_dib, dst_start->x, dst_start->y );"),
+            ("    DWORD *src_ptr = get_pixel_ptr_32( src_dib, src_start->x, src_start->y );",
+             "    guest_u32_ptr src_ptr = get_pixel_ptr_32( src_dib, src_start->x, src_start->y );"),
+        ],
+        "shrink_row_32": [
+            ("    DWORD *dst_ptr = get_pixel_ptr_32( dst_dib, dst_start->x, dst_start->y );",
+             "    guest_u32_ptr dst_ptr = get_pixel_ptr_32( dst_dib, dst_start->x, dst_start->y );"),
+            ("    DWORD *src_ptr = get_pixel_ptr_32( src_dib, src_start->x, src_start->y );",
+             "    guest_u32_ptr src_ptr = get_pixel_ptr_32( src_dib, src_start->x, src_start->y );"),
+        ],
     }
     for old, new in helper_replacements.get(name, []):
         if snippet.count(old) != 1:
@@ -543,6 +570,20 @@ void kwfex_wine_blend_565_runtime_alpha(const dib_info *dst, const RECT *rect,
     0, 0, (BYTE)source_alpha, (BYTE)alpha_format
   };
   blend_rects_16(dst, 1, rect, src, offset, blend);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_stretch_row_32(const dib_info *dst, const POINT *dst_start,
+                               const dib_info *src, const POINT *src_start,
+                               const struct stretch_params *params, int32_t mode,
+                               int32_t keep_dst) {
+  stretch_row_32(dst, dst_start, src, src_start, params, mode, keep_dst);
+}
+__attribute__((visibility("default")))
+void kwfex_wine_shrink_row_32(const dib_info *dst, const POINT *dst_start,
+                              const dib_info *src, const POINT *src_start,
+                              const struct stretch_params *params, int32_t mode,
+                              int32_t keep_dst) {
+  shrink_row_32(dst, dst_start, src, src_start, params, mode, keep_dst);
 }
 ''')
 

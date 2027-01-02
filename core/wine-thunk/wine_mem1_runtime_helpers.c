@@ -52,6 +52,12 @@ extern int32_t kwfex_c1_atomic_blend_555_runtime_alpha(
 extern int32_t kwfex_c1_atomic_blend_565_runtime_alpha(
     const void *dst, const void *rect, const void *src, const void *offset,
     uint32_t source_alpha, uint32_t alpha_format);
+extern int32_t kwfex_c1_atomic_stretch_row_32(
+    const void *dst, const void *dst_start, const void *src, const void *src_start,
+    const void *params, int32_t mode, int32_t keep_dst);
+extern int32_t kwfex_c1_atomic_shrink_row_32(
+    const void *dst, const void *dst_start, const void *src, const void *src_start,
+    const void *params, int32_t mode, int32_t keep_dst);
 
 /* 2-way set-associative 4 KiB VPN cache (128 sets x 2 ways = 256 read + 256 write slots)
  * + 2-slot MRU fast-hit.
@@ -622,4 +628,18 @@ int32_t kwfex_mem1_blend_565_runtime_alpha(
     uint32_t source_alpha, uint32_t alpha_format) {
   epoch_bump();
   return kwfex_c1_atomic_blend_565_runtime_alpha(dst, rect, src, offset, source_alpha, alpha_format);
+}
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_stretch_row_32(
+    const void *dst, const void *dst_start, const void *src, const void *src_start,
+    const void *params, int32_t mode, int32_t keep_dst) {
+  epoch_bump();
+  return kwfex_c1_atomic_stretch_row_32(dst, dst_start, src, src_start, params, mode, keep_dst);
+}
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_shrink_row_32(
+    const void *dst, const void *dst_start, const void *src, const void *src_start,
+    const void *params, int32_t mode, int32_t keep_dst) {
+  epoch_bump();
+  return kwfex_c1_atomic_shrink_row_32(dst, dst_start, src, src_start, params, mode, keep_dst);
 }

@@ -49,6 +49,8 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_copy_rect_24 \
   --export=kwfex_mem1_blend_555_runtime_alpha \
   --export=kwfex_mem1_blend_565_runtime_alpha \
+  --export=kwfex_mem1_stretch_row_32 \
+  --export=kwfex_mem1_shrink_row_32 \
   --export=kwfex_wine_dib_prim_dispatch_v1 \
   --export=kwfex_c1_m1_dispatch_guard_v1 \
   "$OUT/mem1/wine-primitives-simd-o3.o" \
@@ -90,6 +92,8 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_copy_rect_24 \
   --export=kwfex_mem1_blend_555_runtime_alpha \
   --export=kwfex_mem1_blend_565_runtime_alpha \
+  --export=kwfex_mem1_stretch_row_32 \
+  --export=kwfex_mem1_shrink_row_32 \
   --export=kwfex_wine_dib_prim_dispatch_v1 \
   --export=kwfex_c1_m1_dispatch_guard_v1 \
   "$OUT/mem1/wine-primitives-simd-il2.o" \
@@ -133,6 +137,105 @@ node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
   --out "$OUT/hand/hand-simd128-ref.wasm" \
   --require-i16x8-mul 1
 
+# Report LLVM auto-hoist & narrow counts for multi-bpp functions
+grep -E 'KWFEX_GUESTVA_AUTO_HOIST|KWFEX_NARROW_.*SUMMARY' "$OUT/mem1/wine-simd-il2.log" | sed 's/^/WINE_IL2_LLVM /' || true
+
+# Build native x86-64 Wine 11.0 db11d0fe oracle for stretch_row_32 / shrink_row_32 (ZERO LGPL in repo!)
+python3 - "$OUT/wine_kpf1/primitives.c" "$OUT/mem1/stretch_oracle.c" <<'PY'
+import pathlib, re, sys
+src_lines = pathlib.Path(sys.argv[1]).read_text().splitlines(keepends=True)
+def grab(name):
+    pat = re.compile(r"^static\s+(?:inline\s+)?[^;\n]*\b" + re.escape(name) + r"\s*\(")
+    idx = [i for i, l in enumerate(src_lines) if pat.match(l)]
+    assert len(idx) == 1, f"expected 1 {name}, got {len(idx)}"
+    s = idx[0]; d = 0; o = False
+    for e in range(s, len(src_lines)):
+        for ch in src_lines[e]:
+            if ch == "{": d += 1; o = True
+            elif ch == "}": d -= 1
+        if o and d == 0:
+            return "".join(src_lines[s:e+1])
+    raise RuntimeError(name)
+hdr = r'''#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint8_t BYTE; typedef uint16_t WORD; typedef uint32_t DWORD; typedef int32_t BOOL; typedef int32_t INT;
+typedef struct { int32_t x, y; } POINT;
+typedef struct { BYTE *bits; int32_t width, height, stride; } dib_info;
+enum { R2_BLACK=1, R2_MASKPEN=9, R2_COPYPEN=13, R2_MERGEPEN=15 };
+#define STRETCH_ANDSCANS 1
+#define STRETCH_ORSCANS 2
+#define STRETCH_DELETESCANS 3
+#define TRUE 1
+#define FALSE 0
+struct stretch_params { int err_start, err_add_1, err_add_2; unsigned int length; int dst_inc, src_inc; };
+struct rop_codes { DWORD a1, a2, x1, x2; };
+static inline void get_rop_codes(INT rop, struct rop_codes *c) {
+  static const DWORD a[16][2] = {{0,0},{~0u,~0u},{~0u,~0u},{0,0},{~0u,0},{0,~0u},{0,~0u},{~0u,0},{~0u,0},{0,~0u},{0,~0u},{~0u,0},{0,0},{~0u,~0u},{~0u,~0u},{0,0}};
+  static const DWORD x[16][2] = {{0,0},{~0u,~0u},{0,0},{~0u,~0u},{~0u,0},{0,~0u},{~0u,0},{0,~0u},{0,0},{~0u,~0u},{0,0},{~0u,~0u},{~0u,0},{0,~0u},{~0u,0},{0,~0u}};
+  c->a1 = a[rop-1][0]; c->a2 = a[rop-1][1]; c->x1 = x[rop-1][0]; c->x2 = x[rop-1][1];
+}
+static inline DWORD *get_pixel_ptr_32(const dib_info *d, int x, int y) {
+  return (DWORD *)(d->bits + (int64_t)y * d->stride + (int64_t)x * 4);
+}
+'''
+main = r'''
+static void make_pat(uint8_t *out, uint32_t len, uint32_t seed) {
+  uint32_t x = 0x9e3779b9u ^ seed;
+  for (uint32_t i = 0; i < len; i += 4) {
+    x = x * 1664525u + 1013904223u;
+    out[i] = x & 0xffu; out[i+1] = (x>>8) & 0xffu; out[i+2] = (x>>16) & 0xffu; out[i+3] = (x>>24) & 0xffu;
+  }
+}
+int main(int argc, char **argv) {
+  if (argc != 6) return 2;
+  int is_shrink = argv[1][0] == 'k';
+  int src_w = atoi(argv[2]), dst_w = atoi(argv[3]), mode = atoi(argv[4]), keep_dst = atoi(argv[5]);
+  int rows = 16;
+  uint32_t slen = (uint32_t)(src_w * 4 * rows), dlen = (uint32_t)(dst_w * 4 * rows);
+  uint8_t sbuf[16384], dbuf[16384];
+  make_pat(sbuf, slen, 0x55aa3311u ^ (uint32_t)src_w);
+  make_pat(dbuf, dlen, 0x1133aa55u ^ (uint32_t)dst_w);
+  dib_info sd = { sbuf, src_w, rows, src_w * 4 };
+  dib_info dd = { dbuf, dst_w, rows, dst_w * 4 };
+  struct stretch_params p;
+  if (!is_shrink) {
+    p.err_start = 2 * src_w - dst_w; p.err_add_1 = 2 * (src_w - dst_w); p.err_add_2 = 2 * src_w;
+    p.length = (unsigned)dst_w; p.dst_inc = 1; p.src_inc = 1;
+  } else {
+    p.err_start = 2 * dst_w - src_w; p.err_add_1 = 2 * (dst_w - src_w); p.err_add_2 = 2 * dst_w;
+    p.length = (unsigned)src_w; p.dst_inc = 1; p.src_inc = 1;
+  }
+  for (int y = 0; y < rows; ++y) {
+    POINT dp = { 0, y }, sp = { 0, y };
+    if (!is_shrink) stretch_row_32(&dd, &dp, &sd, &sp, &p, mode, keep_dst);
+    else shrink_row_32(&dd, &dp, &sd, &sp, &p, mode, keep_dst);
+  }
+  fwrite(dbuf, 1, dlen, stdout);
+  return 0;
+}
+'''
+body = "#include <stdlib.h>\n" + hdr + "\n".join(grab(n) for n in ("do_rop_32", "do_rop_codes_32", "rop_codes_from_stretch_mode", "stretch_row_32", "shrink_row_32")) + main
+pathlib.Path(sys.argv[2]).write_text(body)
+PY
+gcc -O2 "$OUT/mem1/stretch_oracle.c" -o "$OUT/mem1/stretch_oracle"
+python3 - "$OUT/mem1/stretch_oracle" "$OUT/stretch-oracle.json" <<'PY'
+import hashlib, json, subprocess, sys
+exe, out = sys.argv[1], sys.argv[2]
+cases = [
+    ("stretch", 16, 48, 3, 0), ("stretch", 16, 48, 1, 1), ("stretch", 16, 48, 2, 1),
+    ("stretch", 37, 113, 3, 0), ("stretch", 37, 113, 1, 1), ("stretch", 37, 113, 2, 1),
+    ("shrink", 48, 24, 3, 0), ("shrink", 48, 24, 1, 0), ("shrink", 48, 24, 2, 1),
+    ("shrink", 113, 37, 3, 0), ("shrink", 113, 37, 1, 1), ("shrink", 113, 37, 2, 0),
+]
+res = []
+for kind, sw, dw, mode, keep in cases:
+    raw = subprocess.check_output([exe, "k" if kind == "shrink" else "s", str(sw), str(dw), str(mode), str(keep)])
+    res.append({"kind": kind, "src_w": sw, "dst_w": dw, "rows": 16, "mode": mode, "keep_dst": keep, "sha256": hashlib.sha256(raw).hexdigest()})
+open(out, "w").write(json.dumps({"oracle": "native-x86_64-wine-11.0-db11d0fe", "cases": res}, indent=2) + "\n")
+print(f"STRETCH_ORACLE_OK cases={len(res)}")
+PY
+
 # 5. Apples-to-apples parity, safety & timing benchmark (mem0 vs mem1-IL1 vs mem1-IL2 vs hand-SIMD128)
 node "${SCRIPT_DIR}/bench_mem1_simd.mjs" \
   "$OUT/wine_kpf1/wine-kpf1-core-up64.wasm" \
@@ -140,7 +243,8 @@ node "${SCRIPT_DIR}/bench_mem1_simd.mjs" \
   "$OUT/hand/hand-simd128-ref.wasm" \
   "$OUT/wine_kpf1/wine-kpf1-core-provenance.json" \
   "$OUT/mem1-simd-bench.json" \
-  "$OUT/mem1/wine-kpf1-mem1-simd-il2.wasm"
+  "$OUT/mem1/wine-kpf1-mem1-simd-il2.wasm" \
+  "$OUT/stretch-oracle.json"
 
 # 6. Full 6/6 verbatim Wine 11.0 dibdrv TUs shifted to zero-copy mem1 + composed with wine-kpf1-mem1-simd.wasm
 if [[ -n "${WINE_FULL_DIR:-}" ]]; then

@@ -21,9 +21,9 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createResidentThunkDispatcher } from "./resident_thunk_dispatcher.mjs";
 
-const [mem0Path, mem1Path, handPath, provPath, outJson, mem1Il2Path] = process.argv.slice(2);
+const [mem0Path, mem1Path, handPath, provPath, outJson, mem1Il2Path, stretchOraclePath] = process.argv.slice(2);
 if (!outJson) {
-  throw new Error("usage: bench_mem1_simd.mjs <mem0.wasm> <mem1.wasm> <hand.wasm> <prov.json> <report.json> [mem1-il2.wasm]");
+  throw new Error("usage: bench_mem1_simd.mjs <mem0.wasm> <mem1.wasm> <hand.wasm> <prov.json> <report.json> [mem1-il2.wasm] [stretch-oracle.json]");
 }
 
 const sha256 = (u8) => createHash("sha256").update(u8).digest("hex");
@@ -1324,6 +1324,260 @@ const inlineDtlbResults = {
   );
 }
 
+// Verbatim Wine 11.0 stretch_row_32 / shrink_row_32 oracle parity (native x86-64 db11d0fe)
+// + 7-rep scattered-4K Inline-DTLB (0r/0w/0pfR/0pfW) benchmarks across multi-bpp & multi-rect!
+let stretchParityResults = null;
+const multiBppBench = {};
+{
+  const writeDib80M = (dv, off, { bitsVa, bpp, w, h, stride, rm = 0x00ff0000, gm = 0x0000ff00, bm = 0x000000ff, rs = 16, gs = 8, bs = 0, rl = 8, gl = 8, bl = 8 }) => {
+    for (let i = 0; i < 80; i += 4) dv.setUint32(off + i, 0, true);
+    dv.setBigUint64(off + 0, bitsVa, true);
+    dv.setBigUint64(off + 8, 0n, true);
+    dv.setInt32(off + 16, bpp, true);
+    dv.setInt32(off + 20, w, true);
+    dv.setInt32(off + 24, h, true);
+    dv.setInt32(off + 28, stride, true);
+    dv.setUint32(off + 32, 0, true);
+    dv.setUint32(off + 36, rm >>> 0, true);
+    dv.setUint32(off + 40, gm >>> 0, true);
+    dv.setUint32(off + 44, bm >>> 0, true);
+    dv.setInt32(off + 48, rs, true);
+    dv.setInt32(off + 52, gs, true);
+    dv.setInt32(off + 56, bs, true);
+    dv.setInt32(off + 60, rl, true);
+    dv.setInt32(off + 64, gl, true);
+    dv.setInt32(off + 68, bl, true);
+    dv.setUint32(off + 72, 3, true);
+    dv.setUint32(off + 76, 0, true);
+  };
+  const writeRect16M = (dv, off, l, t, r, b) => {
+    dv.setInt32(off + 0, l, true); dv.setInt32(off + 4, t, true);
+    dv.setInt32(off + 8, r, true); dv.setInt32(off + 12, b, true);
+  };
+  const writePoint8M = (dv, off, x, y) => {
+    dv.setInt32(off + 0, x, true); dv.setInt32(off + 4, y, true);
+  };
+  const writeStretchParams24 = (dv, off, srcW, dstW, isShrink) => {
+    if (!isShrink) {
+      dv.setInt32(off + 0, 2 * srcW - dstW, true);
+      dv.setInt32(off + 4, 2 * (srcW - dstW), true);
+      dv.setInt32(off + 8, 2 * srcW, true);
+      dv.setUint32(off + 12, dstW >>> 0, true);
+    } else {
+      dv.setInt32(off + 0, 2 * dstW - srcW, true);
+      dv.setInt32(off + 4, 2 * (dstW - srcW), true);
+      dv.setInt32(off + 8, 2 * dstW, true);
+      dv.setUint32(off + 12, srcW >>> 0, true);
+    }
+    dv.setInt32(off + 16, 1, true);
+    dv.setInt32(off + 20, 1, true);
+  };
+  const assertZeroM = (s, lbl) => {
+    assert.equal(s.readSlices, 0, `${lbl}: readSlices=${s.readSlices}`);
+    assert.equal(s.writeSlices, 0, `${lbl}: writeSlices=${s.writeSlices}`);
+    assert.equal(s.preflightReads, 0, `${lbl}: preflightReads=${s.preflightReads}`);
+    assert.equal(s.preflightWrites, 0, `${lbl}: preflightWrites=${s.preflightWrites}`);
+  };
+
+  const P_DST = 8192, P_SRC = 8272, P_RC = 8352, P_PT = 8368, P_SP = 8384;
+  const ST_SRC = 0x00007fff68000000n; // idx 0..3
+  const ST_DST = 0x0000555568400000n; // idx 1024..1027
+  const M_DST16 = 0x00007fff69000000n, M_SRC16 = 0x0000555569400000n;
+  const M_DST24 = 0x00007fff6a000000n, M_SRC24 = 0x000055556a400000n;
+  const M_DST32 = 0x00007fff6b000000n, M_SRC32 = 0x000055556b400000n;
+  const M_RECTS = 0x000055556b800000n;
+
+  const arms = [["il1", hostB, exB]];
+  if (hostB2 && exB2) arms.push(["il2", hostB2, exB2]);
+
+  const oracle = stretchOraclePath ? JSON.parse(readFileSync(stretchOraclePath, "utf8")) : null;
+  if (oracle) {
+    stretchParityResults = { oracle: oracle.oracle, cases: oracle.cases.length, checks: {} };
+    for (const [armName, h, ex] of arms) {
+      const tlb = h.allocDtlbTables();
+      ex.kwfex_mem1_bind_dtlb(tlb.tlbRBase, tlb.tlbWBase, tlb.guestMemBytes);
+      h.mapFragmented(ST_SRC, 16384);
+      h.mapFragmented(ST_DST, 16384);
+      let passed = 0;
+      for (const c of oracle.cases) {
+        const isShrink = c.kind === "shrink";
+        const slen = c.src_w * 4 * c.rows, dlen = c.dst_w * 4 * c.rows;
+        const sbuf = makePattern(slen, 0x55aa3311 ^ c.src_w);
+        const dbuf = makePattern(dlen, 0x1133aa55 ^ c.dst_w);
+        h.writeBytes(ST_SRC, sbuf);
+        h.writeBytes(ST_DST, dbuf);
+        const dv = new DataView(ex.memory.buffer);
+        writeDib80M(dv, P_DST, { bitsVa: ST_DST, bpp: 32, w: c.dst_w, h: c.rows, stride: c.dst_w * 4 });
+        writeDib80M(dv, P_SRC, { bitsVa: ST_SRC, bpp: 32, w: c.src_w, h: c.rows, stride: c.src_w * 4 });
+        writeStretchParams24(dv, P_SP, c.src_w, c.dst_w, isShrink);
+        const fn = isShrink ? ex.kwfex_mem1_shrink_row_32 : ex.kwfex_mem1_stretch_row_32;
+        h.resetStats();
+        for (let y = 0; y < c.rows; y++) {
+          writePoint8M(dv, P_RC, 0, y);
+          writePoint8M(dv, P_PT, 0, y);
+          assert.equal(fn(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), BigInt(P_SP), c.mode, c.keep_dst), 0, `${armName} ${c.kind} ${c.src_w}->${c.dst_w} m=${c.mode} rc`);
+        }
+        assertZeroM(h.getStats(), `${armName} ${c.kind} ${c.src_w}->${c.dst_w} m=${c.mode}`);
+        assert.equal(sha256(h.readBytes(ST_DST, dlen)), c.sha256, `${armName} ${c.kind} ${c.src_w}->${c.dst_w} m=${c.mode} oracle parity`);
+        passed++;
+        checks++;
+      }
+      // CODE_FLAG (-6) check on stretch_row_32 & shrink_row_32 page 0
+      const cfD = makePattern(8192, 0x99887766);
+      h.writeBytes(ST_DST, cfD);
+      h.setMode(ST_DST, 4096, { codeMarked: true });
+      const dv = new DataView(ex.memory.buffer);
+      writeDib80M(dv, P_DST, { bitsVa: ST_DST, bpp: 32, w: 48, h: 16, stride: 48 * 4 });
+      writeDib80M(dv, P_SRC, { bitsVa: ST_SRC, bpp: 32, w: 16, h: 16, stride: 16 * 4 });
+      writePoint8M(dv, P_RC, 0, 0); writePoint8M(dv, P_PT, 0, 0);
+      writeStretchParams24(dv, P_SP, 16, 48, false);
+      h.resetStats();
+      assert.equal(ex.kwfex_mem1_stretch_row_32(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), BigInt(P_SP), 3, 0), -6, `${armName} stretch CODE_FLAG`);
+      assertZeroM(h.getStats(), `${armName} stretch CODE_FLAG`);
+      assert.equal(sha256(h.readBytes(ST_DST, 4096)), sha256(cfD.subarray(0, 4096)), `${armName} stretch CODE_FLAG untouched`);
+      writeStretchParams24(dv, P_SP, 48, 16, true);
+      h.resetStats();
+      assert.equal(ex.kwfex_mem1_shrink_row_32(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), BigInt(P_SP), 1, 0), -6, `${armName} shrink CODE_FLAG`);
+      assertZeroM(h.getStats(), `${armName} shrink CODE_FLAG`);
+      h.setMode(ST_DST, 4096, {});
+      checks += 2;
+      stretchParityResults.checks[armName] = `${passed}/${oracle.cases.length}+code_flag`;
+    }
+    console.log(`MEM1_STRETCH_ORACLE=PASS cases=${oracle.cases.length} arms=${arms.map((a) => a[0]).join(",")} warm_slices=0r/0w/0pfR/0pfW`);
+  }
+
+  // 7-rep scattered-4K Inline-DTLB (0r/0w/0pfR/0pfW) benchmarks: multi-bpp + multi-rect clipped blend_rects + stretch/shrink
+  for (const [armName, h, ex] of arms) {
+    const tlb = h.allocDtlbTables();
+    ex.kwfex_mem1_bind_dtlb(tlb.tlbRBase, tlb.tlbWBase, tlb.guestMemBytes);
+    const W = 64, H = 64;
+    const ST16 = W * 2, L16 = ST16 * H;
+    const ST24 = W * 3, L24 = ST24 * H;
+    const ST32 = W * 4, L32 = ST32 * H;
+    h.mapFragmented(M_DST16, L16); h.mapFragmented(M_SRC16, L16);
+    h.mapFragmented(M_DST24, L24); h.mapFragmented(M_SRC24, L24);
+    h.mapFragmented(M_DST32, 128 * 128 * 4); h.mapFragmented(M_SRC32, 128 * 128 * 4);
+    h.mapContig(M_RECTS, 4096);
+    h.writeBytes(M_DST16, makePattern(L16, 0x10101010));
+    h.writeBytes(M_SRC16, makePattern(L16, 0x20202020));
+    h.writeBytes(M_DST24, makePattern(L24, 0x30303030));
+    h.writeBytes(M_SRC24, makePattern(L24, 0x40404040));
+    const md128 = makePattern(128 * 128 * 4, 0x50505050);
+    const ms128 = makePattern(128 * 128 * 4, 0x60606060);
+    h.writeBytes(M_DST32, md128);
+    h.writeBytes(M_SRC32, ms128);
+
+    const benchOne = (lbl, setupFn, callFn) => {
+      setupFn();
+      h.resetStats();
+      assert.equal(callFn(), 0, `${armName} ${lbl} rc`);
+      assertZeroM(h.getStats(), `${armName} ${lbl}`);
+      return benchStats(callFn);
+    };
+
+    const dv0 = () => new DataView(ex.memory.buffer);
+    const bSolid16 = benchOne("solid_16", () => {
+      const dv = dv0();
+      writeDib80M(dv, P_DST, { bitsVa: M_DST16, bpp: 16, w: W, h: H, stride: ST16, rm: 0xf800, gm: 0x07e0, bm: 0x001f, rs: 11, gs: 5, bs: 0, rl: 5, gl: 6, bl: 5 });
+      writeRect16M(dv, P_RC, 0, 0, W, H);
+    }, () => ex.kwfex_mem1_solid_16(BigInt(P_DST), BigInt(P_RC), 0, 0xf81f));
+
+    const bCopy16 = benchOne("copy_16", () => {
+      const dv = dv0();
+      writeDib80M(dv, P_DST, { bitsVa: M_DST16, bpp: 16, w: W, h: H, stride: ST16, rm: 0xf800, gm: 0x07e0, bm: 0x001f, rs: 11, gs: 5, bs: 0, rl: 5, gl: 6, bl: 5 });
+      writeDib80M(dv, P_SRC, { bitsVa: M_SRC16, bpp: 16, w: W, h: H, stride: ST16, rm: 0xf800, gm: 0x07e0, bm: 0x001f, rs: 11, gs: 5, bs: 0, rl: 5, gl: 6, bl: 5 });
+      writeRect16M(dv, P_RC, 0, 0, W, H); writePoint8M(dv, P_PT, 0, 0);
+    }, () => ex.kwfex_mem1_copy_rect_16(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 13, 0));
+
+    const bBlend555 = benchOne("blend_555", () => {
+      const dv = dv0();
+      writeDib80M(dv, P_DST, { bitsVa: M_DST16, bpp: 16, w: W, h: H, stride: ST16, rm: 0x7c00, gm: 0x03e0, bm: 0x001f, rs: 10, gs: 5, bs: 0, rl: 5, gl: 5, bl: 5 });
+      writeDib80M(dv, P_SRC, { bitsVa: M_SRC32, bpp: 32, w: W, h: H, stride: ST32 });
+      writeRect16M(dv, P_RC, 0, 0, W, H); writePoint8M(dv, P_PT, 0, 0);
+    }, () => ex.kwfex_mem1_blend_555_runtime_alpha(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 191, 1));
+
+    const bBlend565 = benchOne("blend_565", () => {
+      const dv = dv0();
+      writeDib80M(dv, P_DST, { bitsVa: M_DST16, bpp: 16, w: W, h: H, stride: ST16, rm: 0xf800, gm: 0x07e0, bm: 0x001f, rs: 11, gs: 5, bs: 0, rl: 5, gl: 6, bl: 5 });
+      writeDib80M(dv, P_SRC, { bitsVa: M_SRC32, bpp: 32, w: W, h: H, stride: ST32 });
+      writeRect16M(dv, P_RC, 0, 0, W, H); writePoint8M(dv, P_PT, 0, 0);
+    }, () => ex.kwfex_mem1_blend_565_runtime_alpha(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 191, 1));
+
+    const bSolid24 = benchOne("solid_24", () => {
+      const dv = dv0();
+      writeDib80M(dv, P_DST, { bitsVa: M_DST24, bpp: 24, w: W, h: H, stride: ST24 });
+      writeRect16M(dv, P_RC, 0, 0, W, H);
+    }, () => ex.kwfex_mem1_solid_24(BigInt(P_DST), BigInt(P_RC), 0, 0x003388cc));
+
+    const bCopy24 = benchOne("copy_24", () => {
+      const dv = dv0();
+      writeDib80M(dv, P_DST, { bitsVa: M_DST24, bpp: 24, w: W, h: H, stride: ST24 });
+      writeDib80M(dv, P_SRC, { bitsVa: M_SRC24, bpp: 24, w: W, h: H, stride: ST24 });
+      writeRect16M(dv, P_RC, 0, 0, W, H); writePoint8M(dv, P_PT, 0, 0);
+    }, () => ex.kwfex_mem1_copy_rect_24(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), 13, 0));
+
+    // Multi-rect clipped blend_rects (4 non-adjacent clipped rects across 128x128 scattered 4K PFNs)
+    const mrBytes = encodeRects([[4, 4, 60, 28], [68, 36, 124, 60], [8, 68, 120, 92], [16, 100, 112, 124]]);
+    const qMR = encodeKpf1({ op: 3, numRects: 4, dstVa: M_DST32, srcVa: M_SRC32, rectsVa: M_RECTS, w: 128, h: 128, stride: 512, ca: 191, af: 1 });
+    const runMR = () => {
+      const dv = dv0();
+      new Uint8Array(ex.memory.buffer).set(qMR, 4096);
+      dv.setInt32(4304, 0x7fffffff, true);
+      const ret = ex.kwfex_mem1_dispatch_v1(4096n, 4304n) | 0;
+      return ret === 0 ? 0 : dv.getInt32(4304, true) | 0;
+    };
+    const bMultiRectBlend = benchOne("multirect_blend_4r_128x128", () => {
+      h.writeBytes(M_RECTS, mrBytes);
+    }, runMR);
+
+    // Verify stretch_row_32 (37->113, 16 rows) & shrink_row_32 (113->37, 16 rows) timing under Inline-DTLB
+    const bStretch37 = benchOne("stretch_37to113_16r", () => {
+      const dv = dv0();
+      writeDib80M(dv, P_DST, { bitsVa: ST_DST, bpp: 32, w: 113, h: 16, stride: 113 * 4 });
+      writeDib80M(dv, P_SRC, { bitsVa: ST_SRC, bpp: 32, w: 37, h: 16, stride: 37 * 4 });
+      writeStretchParams24(dv, P_SP, 37, 113, false);
+    }, () => {
+      const dv = dv0();
+      for (let y = 0; y < 16; y++) {
+        writePoint8M(dv, P_RC, 0, y); writePoint8M(dv, P_PT, 0, y);
+        const rc = ex.kwfex_mem1_stretch_row_32(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), BigInt(P_SP), 3, 0);
+        if (rc !== 0) return rc;
+      }
+      return 0;
+    });
+    const bShrink113 = benchOne("shrink_113to37_16r", () => {
+      const dv = dv0();
+      writeDib80M(dv, P_DST, { bitsVa: ST_DST, bpp: 32, w: 37, h: 16, stride: 37 * 4 });
+      writeDib80M(dv, P_SRC, { bitsVa: ST_SRC, bpp: 32, w: 113, h: 16, stride: 113 * 4 });
+      writeStretchParams24(dv, P_SP, 113, 37, true);
+    }, () => {
+      const dv = dv0();
+      for (let y = 0; y < 16; y++) {
+        writePoint8M(dv, P_RC, 0, y); writePoint8M(dv, P_PT, 0, y);
+        const rc = ex.kwfex_mem1_shrink_row_32(BigInt(P_DST), BigInt(P_RC), BigInt(P_SRC), BigInt(P_PT), BigInt(P_SP), 3, 0);
+        if (rc !== 0) return rc;
+      }
+      return 0;
+    });
+
+    multiBppBench[armName] = {
+      solid_16_ms: bSolid16,
+      copy_16_ms: bCopy16,
+      blend_555_ms: bBlend555,
+      blend_565_ms: bBlend565,
+      solid_24_ms: bSolid24,
+      copy_24_ms: bCopy24,
+      multirect_blend_4r_128x128_ms: bMultiRectBlend,
+      stretch_37to113_16r_ms: bStretch37,
+      shrink_113to37_16r_ms: bShrink113,
+    };
+  }
+  const m2 = multiBppBench.il2 || multiBppBench.il1;
+  console.log(
+    `MEM1_MULTIBPP_DTLB_BENCH=PASS warm_slices=0r/0w/0pfR/0pfW s16=${m2.solid_16_ms.median} c16=${m2.copy_16_ms.median} b555=${m2.blend_555_ms.median} b565=${m2.blend_565_ms.median} s24=${m2.solid_24_ms.median} c24=${m2.copy_24_ms.median} mr_blend=${m2.multirect_blend_4r_128x128_ms.median} str=${m2.stretch_37to113_16r_ms.median} shr=${m2.shrink_113to37_16r_ms.median}`
+  );
+}
+
 dispA.destroy();
 
 const report = {
@@ -1347,6 +1601,8 @@ const report = {
   },
   benchmarks: benchResults,
   inlineDtlb: inlineDtlbResults,
+  ...(stretchParityResults ? { stretchParity: stretchParityResults } : {}),
+  multiBppInlineDtlbBench: multiBppBench,
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(`LLVM_AUTO_MEM1_SIMD=PASS checks=${checks} imports=5 env_imports=0 wasi_imports=0 copy_b2p=0 copy_p2b=0 pixel_math_changes=0`);
