@@ -3703,7 +3703,7 @@ if (kbtMem1WasmPath) {
          scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
          scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
         "AA16 reuse wine oracle tiny_batch 0/0/0/0 ok");
-      const woOutBuf = scatHost.readBytes(SCAT_DST, KB_DIB_BYTES);
+      const woOutBuf = Buffer.from(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
       for (let y = 0; y < GL_H; y++) {
         for (let x = 0; x < GL_W; x++) {
           const got = woOutBuf.readUInt32LE(((14 + y) * KB_W + (108 + x)) * 4);
