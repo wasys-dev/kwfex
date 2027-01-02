@@ -90,7 +90,8 @@ const encodeKpf1 = ({ op, numRects, dstVa, srcVa = 0n, rectsVa = 0n, w, h, strid
 const div255 = (x) => { const t = (x + 127) | 0; return ((t + 1) + (t >>> 8)) >>> 8; };
 const blendRef = (dInit, sBuf, w, h, stride, ca, af) => {
   const out = new Uint8Array(dInit);
-  const ov = new DataView(out.buffer), sv = new DataView(sBuf.buffer);
+  const ov = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  const sv = new DataView(sBuf.buffer, sBuf.byteOffset, sBuf.byteLength);
   const ica = 255 - ca;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
