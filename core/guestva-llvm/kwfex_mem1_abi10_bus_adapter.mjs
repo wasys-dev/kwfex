@@ -249,6 +249,7 @@ export function createAbi10BusAdapter({
     const base = BigInt(va);
     const s = base & ~KWFEX_DTLB_PAGE_MASK;
     const e = (base + lenBig - 1n) & ~KWFEX_DTLB_PAGE_MASK;
+    let didRefill = false;
     for (let p = s; p <= e; p += KWFEX_DTLB_PAGE_SIZE) {
       const ent = lookupTlbEntry(p, isWrite);
       if (isWrite && ent.codeFlag) {
@@ -258,12 +259,14 @@ export function createAbi10BusAdapter({
         return -6;
       }
       if (ent.valid) {
-        stats.dtlbPreRefillHits++;
+        if (didRefill) stats.dtlbPostRefillHits++;
+        else stats.dtlbPreRefillHits++;
         continue;
       }
       const remPagesBig = ((e - p) >> 12n) + 1n;
       const remPages = remPagesBig > BigInt(maxBatch) ? maxBatch : Number(remPagesBig);
       const rf = refillViaKernel(p, isWrite, remPages);
+      didRefill = true;
       if (!rf.ok) return rf.rc;
       const after = lookupTlbEntry(p, isWrite);
       if (isWrite && after.codeFlag) {
