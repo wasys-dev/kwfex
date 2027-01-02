@@ -98,35 +98,15 @@ if m:
     body = m.group(1)
     for idx, vb in enumerate(re.findall(r"(^vector\.body[^:]*:.*?)(?=^\S|\Z)", body, re.S | re.M)):
         lines = vb.splitlines()
-        print(f"G26_BLEND_VB[{idx}] {lines[0].strip()} ({len(lines)} lines)")
-        if idx in (0, 1, 2):
-            for l in lines[:80]:
-                print(f"G26_B{idx} {l}")
-    # Count icmp/zext/trunc/select/phi patterns across blend_rects_8888 vector bodies
-    for pat in ("kwfex.div255", "kwfex.u16chain", "icmp", "zext", "trunc", "select", "alias.scope", "noalias"):
+        v8i16 = len(re.findall(r"<8 x i16>", vb))
+        v8i32 = len(re.findall(r"<8 x i32>", vb))
+        icmp = len(re.findall(r"\bicmp\b", vb))
+        print(f"G26_BLEND_VB[{idx}] {lines[0].split(';')[0].strip()} lines={len(lines)} v8i16={v8i16} v8i32={v8i32} icmp={icmp}")
+    for pat in ("kwfex.div255", "kwfex.u16chain", "icmp", "zext", "trunc", "alias.scope", "noalias", "access.group", "parallel_accesses"):
         print(f"G26_BLEND_CNT {pat}={len(re.findall(pat, body))}")
-m2 = re.search(r"^define\b[^\n]*@kwfex_wine_convert_to_8888\([^\n]*\)\s*[^\n]*\{(.*?)^\}", txt, re.S | re.M)
-if m2:
-    b2 = m2.group(1)
-    for nm in ("fs.slice.fast.body", "for.body229.i", "vector.body2876", "vector.body2801", "vector.body2748"):
-        mm = re.search(rf"(^{re.escape(nm)}[^:]*:.*?)(?=^\S|\Z)", b2, re.S | re.M)
-        if mm:
-            ls = mm.group(1).splitlines()
-            print(f"G26_CONV {nm} ({len(ls)} lines)")
-            for l in ls[:55]:
-                print(f"G26_C_{nm} {l}")
 PY
-# Check per-function Wasm SIMD opcode breakdown in wine-kpf1-mem1-simd-il2.wasm vs hand
-python3 - "$OUT/mem1/wine-simd-il2-backing.ll" "$OUT/mem1/wine-simd-il2.log" <<'PY'
-import re, sys
-log = open(sys.argv[2]).read()
-print("G26_LOG_REMARKS", len(re.findall(r"remark:", log)))
-for l in log.splitlines():
-    if "blend_rects_8888" in l or "range_rejected" in l or "vector_width=" in l:
-        if "blend_rects_8888" in l or "convert_to_8888" in l:
-            if "KWFEX_NARROW_U16_CHAIN_REWRITE" not in l:
-                print("G26_LOG", l)
-PY
+grep -c 'algorithm=byte_split' "$OUT/mem1/wine-simd-il2.log" | sed 's/^/G26_BYTE_SPLIT_COUNT=/' || true
+grep -E 'KWFEX_NARROW_DIV255_SUMMARY' "$OUT/mem1/wine-simd-il2.log" | sed 's/^/G26_DIV255 /' || true
 KWFEX_GUESTVA_PROBE_PROFILE=up-fault-unwind \
   opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
   -passes=kwfex-guestva-lower -S "$OUT/mem1/wine-simd-il2-backing.ll" \

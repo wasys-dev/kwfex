@@ -326,15 +326,15 @@ function createMem1Host(maxPages = 4096) {
 // Truth-gate compliant multi-trial timer: auto-calibrates `iters` so EVERY single
 // trial lasts >= targetTrialMs (2.0 ms, well above sub-us timer floor!) and records
 // median, min, max, reps, and iters.
-const benchStats = (fn, warm = 5, reps = 7, targetTrialMs = 3.0) => {
+const benchStats = (fn, warm = 5, reps = 7, targetTrialMs = 5.0) => {
   for (let i = 0; i < warm; i++) fn();
   let iters = 16;
-  while (iters < 65536) {
+  while (iters < 262144) {
     const t0 = performance.now();
     for (let i = 0; i < iters; i++) fn();
     const dt = performance.now() - t0;
     if (dt >= targetTrialMs) break;
-    iters = dt < 0.05 ? iters * 16 : Math.min(65536, Math.ceil(iters * (targetTrialMs / Math.max(dt, 0.01)) * 1.4));
+    iters = dt < 0.05 ? iters * 16 : Math.min(262144, Math.ceil(iters * (targetTrialMs / Math.max(dt, 0.01)) * 1.4));
   }
   const perOp = [];
   let minTrialMs = Infinity;
