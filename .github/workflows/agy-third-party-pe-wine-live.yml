@@ -26,6 +26,10 @@ jobs:
       SDL2_SHA256: '8b8d4aef2038533da814965220f88f77d60dfa0f32685f80ead65e501337da7f'
       NUKLEAR_REPO: 'https://github.com/Immediate-Mode-UI/Nuklear.git'
       NUKLEAR_COMMIT: '242f35efa067a46c595645eeda7b1771ea1f83b1'
+      MINIZ_REPO: 'https://github.com/richgel999/miniz.git'
+      MINIZ_COMMIT: '77d0dce8627735138c51770d1799a1ef48f2117d'
+      STB_REPO: 'https://github.com/nothings/stb.git'
+      STB_COMMIT: '21866938dc8288aec83f31bb02e655a0d3847cd7'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -75,17 +79,35 @@ jobs:
           cmake --build "$RUNNER_TEMP/sdl2-build" --target install -j"$(nproc)"
           ls -lh "$RUNNER_TEMP/sdl2-install/lib/libSDL2.a"
 
-      - name: Fetch pinned Nuklear 4.12.8 (Public Domain / MIT)
+      - name: Fetch pinned Nuklear 4.12.8, miniz 3.1.2 & stb (Public Domain / MIT)
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/nuklear-src"
+          mkdir -p "$RUNNER_TEMP/nuklear-src" "$RUNNER_TEMP/miniz-src" "$RUNNER_TEMP/stb-src"
           git -C "$RUNNER_TEMP/nuklear-src" init -q
           git -C "$RUNNER_TEMP/nuklear-src" fetch -q --depth=1 "$NUKLEAR_REPO" "$NUKLEAR_COMMIT"
           git -C "$RUNNER_TEMP/nuklear-src" checkout -q FETCH_HEAD
           test "$(git -C "$RUNNER_TEMP/nuklear-src" rev-parse HEAD)" = "$NUKLEAR_COMMIT"
-          sha256sum "$RUNNER_TEMP/nuklear-src/nuklear.h" "$RUNNER_TEMP/nuklear-src/demo/gdi/nuklear_gdi.h"
 
-      - name: Compile tp1_sdl2_sprite.exe, tp2_nuklear_gdi.exe & vtable provider .so
+          git -C "$RUNNER_TEMP/miniz-src" init -q
+          git -C "$RUNNER_TEMP/miniz-src" fetch -q --depth=1 "$MINIZ_REPO" "$MINIZ_COMMIT"
+          git -C "$RUNNER_TEMP/miniz-src" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/miniz-src" rev-parse HEAD)" = "$MINIZ_COMMIT"
+
+          git -C "$RUNNER_TEMP/stb-src" init -q
+          git -C "$RUNNER_TEMP/stb-src" fetch -q --depth=1 "$STB_REPO" "$STB_COMMIT"
+          git -C "$RUNNER_TEMP/stb-src" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/stb-src" rev-parse HEAD)" = "$STB_COMMIT"
+
+          sha256sum \
+            "$RUNNER_TEMP/nuklear-src/nuklear.h" \
+            "$RUNNER_TEMP/nuklear-src/demo/gdi/nuklear_gdi.h" \
+            "$RUNNER_TEMP/miniz-src/miniz.c" \
+            "$RUNNER_TEMP/miniz-src/miniz.h" \
+            "$RUNNER_TEMP/stb-src/stb_image.h" \
+            "$RUNNER_TEMP/stb-src/stb_image_write.h" \
+            "$RUNNER_TEMP/stb-src/stb_truetype.h"
+
+      - name: Compile tp1_sdl2_sprite.exe, tp2_nuklear_gdi.exe, tp3_miniz_stb_gdi.exe & vtable provider .so
         run: |
           set -euo pipefail
           CC=x86_64-w64-mingw32-gcc-posix
@@ -112,6 +134,29 @@ jobs:
             "$RUNNER_TEMP/tp2_nuklear_impl.o" \
             -lm -lgdi32 -luser32 -lmsimg32
 
+          "$CC" -std=c11 -O2 -w -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_APIS -c \
+            -I "$RUNNER_TEMP/miniz-src" \
+            -o "$RUNNER_TEMP/miniz.o" "$RUNNER_TEMP/miniz-src/miniz.c"
+          "$CC" -std=c11 -O2 -w -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_APIS -c \
+            -I "$RUNNER_TEMP/miniz-src" \
+            -o "$RUNNER_TEMP/miniz_tdef.o" "$RUNNER_TEMP/miniz-src/miniz_tdef.c"
+          "$CC" -std=c11 -O2 -w -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_APIS -c \
+            -I "$RUNNER_TEMP/miniz-src" \
+            -o "$RUNNER_TEMP/miniz_tinfl.o" "$RUNNER_TEMP/miniz-src/miniz_tinfl.c"
+          "$CC" -std=c11 -O2 -w -c \
+            -I "$RUNNER_TEMP/stb-src" \
+            -o "$RUNNER_TEMP/tp3_miniz_stb_impl.o" \
+            test/third-party-pe/pe/tp3_miniz_stb_impl.c
+
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static -mconsole \
+            -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_APIS \
+            -I "$RUNNER_TEMP/miniz-src" -I "$RUNNER_TEMP/stb-src" -I test/third-party-pe/pe \
+            -o out/third-party-pe/tp3_miniz_stb_gdi.exe \
+            test/third-party-pe/pe/tp3_miniz_stb_gdi.c \
+            "$RUNNER_TEMP/miniz.o" "$RUNNER_TEMP/miniz_tdef.o" "$RUNNER_TEMP/miniz_tinfl.o" \
+            "$RUNNER_TEMP/tp3_miniz_stb_impl.o" \
+            -lm -lgdi32 -luser32 -lmsimg32
+
           gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
             -I test/real-app-profile/thunk -I test/real-app-profile/coarse/abi10 -I test/real-app-profile/coarse/kbt1_sprite_batch \
             -o out/third-party-pe/libkwfex_wine_vtable_c2_provider.so \
@@ -119,6 +164,9 @@ jobs:
 
           NK_H_SHA="$(sha256sum "$RUNNER_TEMP/nuklear-src/nuklear.h" | awk '{print $1}')"
           NK_GDI_SHA="$(sha256sum "$RUNNER_TEMP/nuklear-src/demo/gdi/nuklear_gdi.h" | awk '{print $1}')"
+          MZ_C_SHA="$(sha256sum "$RUNNER_TEMP/miniz-src/miniz.c" | awk '{print $1}')"
+          STBI_SHA="$(sha256sum "$RUNNER_TEMP/stb-src/stb_image.h" | awk '{print $1}')"
+          STBTT_SHA="$(sha256sum "$RUNNER_TEMP/stb-src/stb_truetype.h" | awk '{print $1}')"
           cat > out/third-party-pe/upstream-manifest.json <<EOF
           {
             "workload_class": "third_party_upstream_pe",
@@ -135,6 +183,18 @@ jobs:
               "commit": "${NUKLEAR_COMMIT}",
               "nuklear_h_sha256": "${NK_H_SHA}",
               "nuklear_gdi_h_sha256": "${NK_GDI_SHA}"
+            },
+            "tp3_miniz_stb": {
+              "miniz_project": "richgel999/miniz",
+              "miniz_version": "3.1.2",
+              "miniz_license": "MIT",
+              "miniz_commit": "${MINIZ_COMMIT}",
+              "miniz_c_sha256": "${MZ_C_SHA}",
+              "stb_project": "nothings/stb",
+              "stb_license": "Public Domain / MIT",
+              "stb_commit": "${STB_COMMIT}",
+              "stb_image_h_sha256": "${STBI_SHA}",
+              "stb_truetype_h_sha256": "${STBTT_SHA}"
             }
           }
           EOF
@@ -289,6 +349,13 @@ jobs:
           mkdir -p "$wdir" out/third-party-pe-report
           cp -f inputs/pe/upstream-manifest.json out/third-party-pe-report/upstream-manifest.json
 
+          PROBE_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          if [ ! -f "$PROBE_FONT" ]; then
+            sudo apt-get -o Acquire::Retries=3 update -qq
+            sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends fonts-dejavu-core
+          fi
+          test -f "$PROBE_FONT"
+
           # Arm 1: stock_x86 baseline
           node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
             --arm stock_x86 \
@@ -299,6 +366,8 @@ jobs:
             --out "$PWD/out/third-party-pe-report" \
             --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
             --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+            --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
+            --tp3-font "$PROBE_FONT" \
             --trials 3
 
           # Arm 2: vtable_m1 (fine-grained zero-copy mem1 Wasm)
@@ -315,6 +384,8 @@ jobs:
             --out "$PWD/out/third-party-pe-report" \
             --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
             --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+            --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
+            --tp3-font "$PROBE_FONT" \
             --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
@@ -329,6 +400,8 @@ jobs:
             --out "$PWD/out/third-party-pe-report" \
             --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
             --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+            --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
+            --tp3-font "$PROBE_FONT" \
             --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --kbt1-wasm "$PWD/$KBT1_WASM" \

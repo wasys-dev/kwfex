@@ -29,6 +29,7 @@ const outDir = resolve(opt("--out"));
 const tp1Pe = resolve(opt("--tp1-pe"));
 const tp2Pe = resolve(opt("--tp2-pe"));
 const tp3Pe = opt("--tp3-pe") ? resolve(opt("--tp3-pe")) : null;
+const tp3Font = opt("--tp3-font") ? resolve(opt("--tp3-font")) : null;
 const trials = Math.max(1, Number(opt("--trials", "3")) | 0);
 const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u")) : null;
 const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
@@ -75,6 +76,7 @@ const cpAsset = (src, dst) => {
 cpAsset(tp1Pe, "tp1_sdl2_sprite.exe");
 cpAsset(tp2Pe, "tp2_nuklear_gdi.exe");
 if (tp3Pe) cpAsset(tp3Pe, "tp3_miniz_stb_gdi.exe");
+if (tp3Font) cpAsset(tp3Font, "dejavu_sans.ttf");
 if (overlayWin32u) cpAsset(overlayWin32u, "win32u_overlay.so");
 if (providerSo) cpAsset(providerSo, "win32u_provider.so");
 
@@ -163,11 +165,12 @@ try {
   }
 
   const jobs = [
-    { key: "tp1_sdl2_sprite", exe: "tp1_sdl2_sprite.exe", initMarker: "TP1_SDL2_INIT_ONLY=PASS" },
-    { key: "tp2_nuklear_gdi", exe: "tp2_nuklear_gdi.exe", initMarker: "TP2_NUKLEAR_INIT_ONLY=PASS" },
+    { key: "tp1_sdl2_sprite", exe: "tp1_sdl2_sprite.exe", extraArgs: "", initMarker: "TP1_SDL2_INIT_ONLY=PASS" },
+    { key: "tp2_nuklear_gdi", exe: "tp2_nuklear_gdi.exe", extraArgs: "", initMarker: "TP2_NUKLEAR_INIT_ONLY=PASS" },
   ];
   if (tp3Pe) {
-    jobs.push({ key: "tp3_miniz_stb_gdi", exe: "tp3_miniz_stb_gdi.exe", initMarker: "TP3_MINIZ_STB_INIT_ONLY=PASS" });
+    const fArg = tp3Font ? " --font Z:/mnt/app/dejavu_sans.ttf" : "";
+    jobs.push({ key: "tp3_miniz_stb_gdi", exe: "tp3_miniz_stb_gdi.exe", extraArgs: fArg, initMarker: "TP3_MINIZ_STB_INIT_ONLY=PASS" });
   }
 
   const prefixPrep = await runCmd([
@@ -189,7 +192,7 @@ try {
 
     const trialRecords = [];
     for (let t = 0; t < trials; t++) {
-      const wr = await runCmd([...envHeader, `wine /mnt/app/${job.exe}`].join("\n"), { user: "user", timeout: timeoutSecs });
+      const wr = await runCmd([...envHeader, `wine /mnt/app/${job.exe}${job.extraArgs}`].join("\n"), { user: "user", timeout: timeoutSecs });
       writeFileSync(join(outDir, `${arm}-${job.key}-t${t}-stdout.txt`), wr.out);
       writeFileSync(join(outDir, `${arm}-${job.key}-t${t}-stderr.txt`), wr.err);
       const line = wr.out.split(/\r?\n/).find((l) => l.startsWith("TP_PE_RESULT "));
