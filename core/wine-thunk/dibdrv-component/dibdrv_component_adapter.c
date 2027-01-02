@@ -572,16 +572,118 @@ INT NtGdiCombineRgn(HRGN hdst, HRGN hsrc1, HRGN hsrc2, INT mode) {
   return d->count == 0u ? NULLREGION : (d->count == 1u ? SIMPLEREGION : COMPLEXREGION);
 }
 
+static int comp_i32_cmp_asc(const void *a, const void *b) {
+  INT x = *(const INT *)a, y = *(const INT *)b;
+  return (x > y) - (x < y);
+}
+
+typedef struct comp_poly_edge_hit {
+  INT x;
+  INT dir;
+} comp_poly_edge_hit;
+
+static void comp_sort_hits(comp_poly_edge_hit *arr, uint32_t n) {
+  for (uint32_t i = 1u; i < n; ++i) {
+    comp_poly_edge_hit key = arr[i];
+    uint32_t j = i;
+    while (j > 0u && arr[j - 1u].x > key.x) { arr[j] = arr[j - 1u]; --j; }
+    arr[j] = key;
+  }
+}
+
+/* Pure-MIT deterministic integer scanline polygon/polypolygon region builder
+ * (eliminates create_polypolygon_region from win32u_traps and unlocks verbatim
+ * Wine 11.0 dibdrv_Polygon / dibdrv_PolyPolygon with zero FP drift!). */
+HRGN create_polypolygon_region(const POINT *pts, const INT *counts, INT nbpolygons, INT mode, const RECT *clip) {
+  (void)comp_i32_cmp_asc;
+  if (!pts || !counts || nbpolygons <= 0) return NULL;
+  INT ymin = 0, ymax = 0;
+  int have_y = 0;
+  INT off = 0;
+  for (INT p = 0; p < nbpolygons; ++p) {
+    INT c = counts[p];
+    if (c < 0) return NULL;
+    for (INT i = 0; i < c; ++i) {
+      INT py = pts[off + i].y;
+      if (!have_y) { ymin = py; ymax = py; have_y = 1; }
+      else { if (py < ymin) ymin = py; if (py > ymax) ymax = py; }
+    }
+    off += c;
+  }
+  if (!have_y || ymin >= ymax) return comp_rgn_alloc();
+  if (clip) {
+    if (ymin < clip->top) ymin = clip->top;
+    if (ymax > clip->bottom) ymax = clip->bottom;
+  }
+  if (ymin >= ymax || (int64_t)ymax - ymin > 512) return comp_rgn_alloc();
+
+  HRGN h = comp_rgn_alloc();
+  if (!h) return NULL;
+  comp_rgn_slot *s = &g_rgns[comp_rgn_idx(h)];
+
+  for (INT y = ymin; y < ymax; ++y) {
+    int64_t sy2 = (int64_t)2 * y + 1;
+    comp_poly_edge_hit hits[256];
+    uint32_t nh = 0u;
+    off = 0;
+    for (INT p = 0; p < nbpolygons; ++p) {
+      INT c = counts[p];
+      for (INT i = 0; i < c; ++i) {
+        INT j = (i + 1 == c) ? 0 : (i + 1);
+        int64_t x0 = pts[off + i].x, y0 = pts[off + i].y;
+        int64_t x1 = pts[off + j].x, y1 = pts[off + j].y;
+        if (y0 == y1) continue;
+        int64_t y0_2 = 2 * y0, y1_2 = 2 * y1;
+        INT dir = 0;
+        if (y0_2 <= sy2 && sy2 < y1_2) dir = 1;
+        else if (y1_2 <= sy2 && sy2 < y0_2) dir = -1;
+        else continue;
+        int64_t num = (sy2 - y0_2) * (x1 - x0);
+        int64_t den = y1_2 - y0_2;
+        int64_t x_hit = x0 + (num / den);
+        if (nh < 256u) { hits[nh].x = (INT)x_hit; hits[nh].dir = dir; nh++; }
+      }
+      off += c;
+    }
+    comp_sort_hits(hits, nh);
+    INT wind = 0;
+    int inside = 0;
+    INT xl = 0;
+    for (uint32_t i = 0u; i < nh; ++i) {
+      int was_in = inside;
+      if (mode == WINDING) { wind += hits[i].dir; inside = (wind != 0); }
+      else                 { inside = !inside; }
+      if (!was_in && inside) { xl = hits[i].x; }
+      else if (was_in && !inside) {
+        INT xr = hits[i].x;
+        if (clip) {
+          if (xl < clip->left) xl = clip->left;
+          if (xr > clip->right) xr = clip->right;
+        }
+        if (xl < xr) {
+          if (s->count > 0u && s->rects[s->count - 1u].bottom == y &&
+              s->rects[s->count - 1u].left == xl && s->rects[s->count - 1u].right == xr) {
+            s->rects[s->count - 1u].bottom = y + 1;
+          } else {
+            comp_rgn_add_rect(s, xl, y, xr, y + 1);
+          }
+        }
+      }
+    }
+  }
+  comp_rgn_recalc_bounds(s);
+  return h;
+}
+
 /* ============================================================================
  * 4. Remaining irreducible Win32u callbacks (explicit non-env traps on wasm64;
- *    never called by any of our 18+ scenarios -> trapHits == 0).
+ *    never called by any of our 20 scenarios -> trapHits == 0).
  * ============================================================================ */
 #if KWFEX_COMP_WASM64
 #define COMP_TRAP_IMP(nm) __attribute__((import_module("kwfex_win32u_trap"), import_name(nm)))
 COMP_TRAP_IMP("GDI_GetObjPtr")             extern void *comp_trap_GDI_GetObjPtr(HGDIOBJ, DWORD);
 COMP_TRAP_IMP("GDI_ReleaseObj")            extern void  comp_trap_GDI_ReleaseObj(HGDIOBJ);
 COMP_TRAP_IMP("NtGdiGetGlyphOutline")      extern ULONG comp_trap_NtGdiGetGlyphOutline(HDC, UINT, UINT, GLYPHMETRICS *, ULONG, void *, const MAT2 *, BOOL);
-COMP_TRAP_IMP("create_polypolygon_region") extern HRGN  comp_trap_create_polypolygon_region(const POINT *, const INT *, INT, INT, const RECT *);
 COMP_TRAP_IMP("free_gdi_path")             extern void  comp_trap_free_gdi_path(struct gdi_path *);
 
 void *GDI_GetObjPtr(HGDIOBJ h, DWORD t) {
@@ -601,9 +703,6 @@ void GDI_ReleaseObj(HGDIOBJ h) {
 }
 ULONG NtGdiGetGlyphOutline(HDC hdc, UINT ch, UINT fmt, GLYPHMETRICS *gm, ULONG sz, void *buf, const MAT2 *mat, BOOL ir) {
   return comp_trap_NtGdiGetGlyphOutline(hdc, ch, fmt, gm, sz, buf, mat, ir);
-}
-HRGN  create_polypolygon_region(const POINT *p, const INT *c, INT n, INT m, const RECT *clip) {
-  return comp_trap_create_polypolygon_region(p, c, n, m, clip);
 }
 void  free_gdi_path(struct gdi_path *p) { comp_trap_free_gdi_path(p); }
 #else
@@ -626,9 +725,6 @@ void GDI_ReleaseObj(HGDIOBJ h) {
 }
 ULONG NtGdiGetGlyphOutline(HDC hdc, UINT ch, UINT fmt, GLYPHMETRICS *gm, ULONG sz, void *buf, const MAT2 *mat, BOOL ir) {
   (void)hdc;(void)ch;(void)fmt;(void)gm;(void)sz;(void)buf;(void)mat;(void)ir; g_native_trap_hits++; return GDI_ERROR;
-}
-HRGN  create_polypolygon_region(const POINT *p, const INT *c, INT n, INT m, const RECT *clip) {
-  (void)p;(void)c;(void)n;(void)m;(void)clip; g_native_trap_hits++; return NULL;
 }
 void  free_gdi_path(struct gdi_path *p) { (void)p; g_native_trap_hits++; }
 #endif
@@ -1253,6 +1349,21 @@ static void comp_shrink_row(
   comp_scale_row_common(dst_dib, dst_start, src_dib, src_start, params, mode, keep_dst, 1);
 }
 
+static DWORD comp_get_pixel(const dib_info *dib, int x, int y) {
+#if !KWFEX_COMP_WASM64
+  return funcs_8888.get_pixel(dib, x, y);
+#else
+  if (!dib || x < 0 || y < 0 || x >= dib->width || y >= dib->height || dib->stride <= 0) return 0u;
+  uint32_t px = 0u;
+  uint64_t va = (uint64_t)(uintptr_t)dib->bits.ptr +
+                (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dib->stride +
+                (uint64_t)(uint32_t)x * 4u;
+  int32_t rc = comp_guest_read_u32(va, &px);
+  if (rc != 0) { g_fault = rc; return 0u; }
+  return px;
+#endif
+}
+
 static void init_comp_funcs_8888(void) {
   static int initialized;
   if (initialized) return;
@@ -1264,6 +1375,7 @@ static void init_comp_funcs_8888(void) {
   g_comp_funcs_8888.pattern_rects = comp_pattern_rects;
   g_comp_funcs_8888.stretch_row   = comp_stretch_row;
   g_comp_funcs_8888.shrink_row    = comp_shrink_row;
+  g_comp_funcs_8888.get_pixel     = comp_get_pixel;
   initialized = 1;
 }
 
@@ -1602,6 +1714,18 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
       dibdrv_SelectPen(&g_dst_pdev.dev, COMP_PEN_HANDLE, NULL);
       dibdrv_SelectBrush(&g_dst_pdev.dev, COMP_BRUSH_HANDLE, NULL);
       ok = dibdrv_RoundRect(&g_dst_pdev.dev, cmd->l, cmd->t, cmd->r, cmd->b, (INT)cmd->aux0, (INT)cmd->aux1);
+      break;
+    }
+    case KWFEX_KDF2_OP_POLYGON: {
+      if (cmd->aux0 < 3u || cmd->aux0 > KWFEX_KDF2_MAX_POLY_PTS || cmd->aux_va == 0u)
+        return KWFEX_DIB_ST_EINVAL;
+      POINT pts[KWFEX_KDF2_MAX_POLY_PTS];
+      int32_t rc = comp_guest_read_bytes(cmd->aux_va, pts, cmd->aux0 * (uint32_t)sizeof(POINT));
+      if (rc != 0) return rc;
+      g_dst_attr.poly_fill_mode = (cmd->aux1 == ALTERNATE) ? ALTERNATE : WINDING;
+      dibdrv_SelectPen(&g_dst_pdev.dev, COMP_PEN_HANDLE, NULL);
+      dibdrv_SelectBrush(&g_dst_pdev.dev, COMP_BRUSH_HANDLE, NULL);
+      ok = dibdrv_Polygon(&g_dst_pdev.dev, pts, (INT)cmd->aux0);
       break;
     }
     case KWFEX_KDF2_OP_EXTFLOODFILL: {

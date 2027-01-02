@@ -32,6 +32,7 @@ export const KDF2_OP = Object.freeze({
   EXTFLOODFILL: 10,
   SET_CLIP_RGN: 11,
   SELECT_BRUSH: 12,
+  POLYGON: 13,
 });
 
 export const KDF2_FLAG = Object.freeze({

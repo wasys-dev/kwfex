@@ -178,7 +178,7 @@ function createSharedMem1Host(maxPages = 4096) {
 const OP = {
   PATBLT: 1, ALPHABLEND: 2, STRETCHBLT: 3, BITBLT: 4, RECTANGLE: 5,
   LINETO: 6, POLYLINE: 7, ELLIPSE: 8, ROUNDRECT: 9, EXTFLOODFILL: 10,
-  SET_CLIP_RGN: 11, SELECT_BRUSH: 12,
+  SET_CLIP_RGN: 11, SELECT_BRUSH: 12, POLYGON: 13,
 };
 const FLAG_SELF_COPY = 1;
 const BS = { SOLID: 0, NULL: 1, HATCHED: 2, PATTERN: 3 };
@@ -318,6 +318,8 @@ const makeChecker8x8 = () => {
 };
 
 const rgnBytes = makeRgndata([[4, 4, 24, 24], [36, 8, 56, 32], [12, 40, 52, 58]]);
+const leftClipRgn = makeRgndata([[19, 12, 50, 50]]);
+const starPolyBytes = makePolyline([[32, 6], [48, 56], [8, 24], [56, 24], [16, 56]]);
 const polyBytes = makePolyline([[6, 6], [58, 10], [48, 56], [10, 44], [6, 6]]);
 const patBytes = makeChecker8x8();
 
@@ -362,6 +364,15 @@ const scenarios = [
       { op: OP.STRETCHBLT, l: 34, t: 10, r: 58, b: 34, sx: 0, sy: 0, sw: 16, sh: 16, rop: SRCCOPY },
       { op: OP.ALPHABLEND, l: 12, t: 20, r: 44, b: 52, sx: 8, sy: 8, ca: 180, af: 1 },
       { op: OP.BITBLT, flags: FLAG_SELF_COPY, l: 4, t: 40, r: 28, b: 58, sx: 16, sy: 16, rop: SRCCOPY },
+    ] },
+  { name: "polygon_winding_fill", engine: "verbatim_wine_dibdrv", aux: starPolyBytes, cmds: [
+      { op: OP.POLYGON, aux0: 5, aux1: 2, auxVa: AUX_VA, auxBytes: starPolyBytes.length, pen: 0x00ffffff, brush: 0x00cc4422 },
+    ] },
+  { name: "stretchblt_left_clipped_up_and_down", engine: "verbatim_wine_dibdrv", aux: leftClipRgn, cmds: [
+      { op: OP.SET_CLIP_RGN, aux0: 1, auxVa: AUX_VA, auxBytes: leftClipRgn.length },
+      { op: OP.STRETCHBLT, l: 8, t: 8, r: 56, b: 56, sx: 4, sy: 4, sw: 16, sh: 16, rop: SRCCOPY },
+      { op: OP.STRETCHBLT, l: 8, t: 8, r: 32, b: 32, sx: 8, sy: 8, sw: 48, sh: 48, rop: SRCCOPY },
+      { op: OP.SET_CLIP_RGN, aux0: 0 },
     ] },
 ];
 
@@ -694,6 +705,55 @@ try {
   const kdf2Speedup = +(kdf2HostStats.med / kdf2DtlbStats.med).toFixed(3);
   const kdf2Disjoint = kdf2DtlbStats.max < kdf2HostStats.min;
   console.log(`KDF2_STAGE_E_GEN_AND_BULK2D_PASS gen_mode1=1 gen_mode2=1 gen_off=1 bulk2d_0js=1 bulk2d_ovl=1 bulk2d_code_flag=-6 kdf2_host_ms=${kdf2HostStats.med.toFixed(3)}[${kdf2HostStats.min.toFixed(3)}..${kdf2HostStats.max.toFixed(3)}] kdf2_dtlb_ms=${kdf2DtlbStats.med.toFixed(3)}[${kdf2DtlbStats.min.toFixed(3)}..${kdf2DtlbStats.max.toFixed(3)}] speedup=${kdf2Speedup}x verdict=${kdf2Disjoint ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE"} bulk2d_copy_ms=${bulkCopyStats.med.toFixed(3)}[${bulkCopyStats.min.toFixed(3)}..${bulkCopyStats.max.toFixed(3)}]`);
+
+  // 11. Stage F: 20-command real UI/game-frame KDF2 5-trial [min..max] benchmark (minTrialMs >= 2.0 ms)
+  const ui20Cmds = [
+    { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 64, rop: PATCOPY, brush: 0x00181824 },
+    { op: OP.PATBLT, l: 0, t: 0, r: 64, b: 10, rop: PATCOPY, brush: 0x00334466 },
+    { op: OP.PATBLT, l: 2, t: 12, r: 20, b: 62, rop: PATCOPY, brush: 0x00242434 },
+    { op: OP.RECTANGLE, l: 22, t: 12, r: 62, b: 36, pen: 0x008899aa, brush: 0x002a3040 },
+    { op: OP.ROUNDRECT, l: 24, t: 38, r: 42, b: 50, aux0: 6, aux1: 6, pen: 0x0000ffcc, brush: 0x00116655 },
+    { op: OP.ROUNDRECT, l: 44, t: 38, r: 62, b: 50, aux0: 6, aux1: 6, pen: 0x00ff8844, brush: 0x00663322 },
+    { op: OP.ELLIPSE, l: 4, t: 14, r: 18, b: 28, pen: 0x00ffffff, brush: 0x00994422 },
+    { op: OP.LINETO, l: 0, t: 10, r: 63, b: 10, pen: 0x00aabbcc },
+    { op: OP.LINETO, l: 20, t: 10, r: 20, b: 63, pen: 0x00556677 },
+    { op: OP.LINETO, l: 24, t: 18, r: 58, b: 18, pen: 0x00ddeeff },
+    { op: OP.PATBLT, l: 24, t: 52, r: 62, b: 60, rop: PATINVERT, brush: 0x00112233 },
+    { op: OP.PATBLT, l: 4, t: 32, r: 18, b: 44, brushStyle: BS.HATCHED, brushHatch: 2, brush: 0x0066aaee },
+    { op: OP.BITBLT, l: 24, t: 20, r: 40, b: 34, sx: 4, sy: 4, rop: SRCCOPY },
+    { op: OP.BITBLT, flags: FLAG_SELF_COPY, l: 42, t: 20, r: 58, b: 34, sx: 24, sy: 20, rop: SRCCOPY },
+    { op: OP.ALPHABLEND, l: 24, t: 20, r: 40, b: 34, sx: 8, sy: 8, ca: 180, af: 1 },
+    { op: OP.ALPHABLEND, l: 42, t: 20, r: 58, b: 34, sx: 12, sy: 12, ca: 140, af: 0 },
+    { op: OP.STRETCHBLT, l: 4, t: 46, r: 18, b: 60, sx: 0, sy: 0, sw: 8, sh: 8, rop: SRCCOPY },
+    { op: OP.LINETO, l: 24, t: 56, r: 60, b: 56, pen: 0x0000ff88 },
+    { op: OP.RECTANGLE, l: 2, t: 2, r: 62, b: 62, pen: 0x00445566, brush: 0x00000000 },
+    { op: OP.PATBLT, l: 56, t: 2, r: 62, b: 8, rop: PATCOPY, brush: 0x00ee3322 },
+  ];
+  const ui20Hdr = encodeHdr({ cmdCount: ui20Cmds.length, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA });
+  const ui20CmdBytes = ui20Cmds.map(encodeCmd);
+  // Pre-stage header & commands once (realistic resident KDF2 frame replay)
+  { const m1 = new Uint8Array(ex.memory.buffer); m1.set(ui20Hdr, hdrPtr); ui20CmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128)); }
+  host.setMode(DST_VA, LEN, { cowRo: false, codeMarked: false });
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+  assert.equal(ex.kwfex_mem1_bind_dtlb(TLB_R_BASE, TLB_W_BASE, memBytes) | 0, 0);
+  host.resetCounts();
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, "ui20 dtlb warm check failed");
+  const ui20Counts = host.getCounts();
+  assert.equal(ui20Counts.readSlices, 0, `ui20 expected 0 readSlices, got ${ui20Counts.readSlices}`);
+  assert.equal(ui20Counts.writeSlices, 0, `ui20 expected 0 writeSlices, got ${ui20Counts.writeSlices}`);
+  let ui20Iters = 10;
+  while (ui20Iters < 2000) {
+    const t0 = performance.now();
+    for (let i = 0; i < ui20Iters; i++) ex.kwfex_comp_kdf2_dispatch();
+    if (performance.now() - t0 >= 2.5) break;
+    ui20Iters *= 2;
+  }
+  const ui20DtlbStats = runBench(() => { ex.kwfex_comp_kdf2_dispatch(); }, ui20Iters, 5);
+  assert.equal(ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n) | 0, 0);
+  const ui20HostStats = runBench(() => { ex.kwfex_comp_kdf2_dispatch(); }, ui20Iters, 5);
+  const ui20Speedup = +(ui20HostStats.med / ui20DtlbStats.med).toFixed(3);
+  const ui20Verdict = ui20DtlbStats.max < ui20HostStats.min ? "INLINE_DTLB_FASTER" : (ui20HostStats.max < ui20DtlbStats.min ? "HOST_FASTER" : "INCONCLUSIVE");
+  console.log(`KDF2_UI20_BENCH_PASS cmds=20 iters=${ui20Iters} warm_slices=${ui20Counts.readSlices}r/${ui20Counts.writeSlices}w host_ms=${ui20HostStats.med.toFixed(3)}[${ui20HostStats.min.toFixed(3)}..${ui20HostStats.max.toFixed(3)}] dtlb_ms=${ui20DtlbStats.med.toFixed(3)}[${ui20DtlbStats.min.toFixed(3)}..${ui20DtlbStats.max.toFixed(3)}] speedup=${ui20Speedup}x verdict=${ui20Verdict} mode=v8_mock_tlb_only`);
 
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",
