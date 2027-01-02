@@ -6455,6 +6455,7 @@ struct SubByteReadLoop {
   LoadInst *SrcLoad = nullptr;
   GetElementPtrInst *DstGep = nullptr;
   GetElementPtrInst *SrcGep = nullptr;
+  SmallVector<std::pair<PHINode *, unsigned>, 4> ExitPhis; // 0=cnt,1=cntBack,2=pos,3=posBack
 };
 
 static bool unwrapShiftedPos(Value *Idx, PHINode *PosPhi, unsigned &OutShift) {
@@ -6485,12 +6486,8 @@ static bool matchSubByteReadLoop(Loop &L, const DataLayout &DL,
   BasicBlock *Preheader = L.getLoopPreheader();
   BasicBlock *Exit = L.getExitBlock();
   if (!Header || !Preheader || !Exit || L.getLoopLatch() != Header ||
-      Exit->getSinglePredecessor() != Header || !Exit->phis().empty()) {
-    Reason = "sb_bad_cfg(ph=" + std::to_string(Preheader ? 1 : 0) +
-             ",ex=" + std::to_string(Exit ? 1 : 0) +
-             ",la=" + std::to_string(L.getLoopLatch() == Header ? 1 : 0) +
-             ",sp=" + std::to_string((Exit && Exit->getSinglePredecessor() == Header) ? 1 : 0) +
-             ",ep=" + std::to_string((Exit && Exit->phis().empty()) ? 1 : 0) + ")";
+      Exit->getSinglePredecessor() != Header) {
+    Reason = "sb_bad_cfg";
     return false;
   }
   auto *Br = dyn_cast<BranchInst>(Header->getTerminator());
@@ -6659,6 +6656,21 @@ static bool matchSubByteReadLoop(Loop &L, const DataLayout &DL,
     Reason = "sb_missing_src_or_dst";
     return false;
   }
+  for (PHINode &EP : Exit->phis()) {
+    if (EP.getNumIncomingValues() != 1 || EP.getIncomingBlock(0) != Header) {
+      Reason = "sb_exit_phi_shape";
+      return false;
+    }
+    Value *EV = EP.getIncomingValue(0);
+    if (EV == CntPhi) Out.ExitPhis.push_back({&EP, 0});
+    else if (EV == CntUpd) Out.ExitPhis.push_back({&EP, 1});
+    else if (EV == PosPhi) Out.ExitPhis.push_back({&EP, 2});
+    else if (EV == PosUpd) Out.ExitPhis.push_back({&EP, 3});
+    else {
+      Reason = "sb_exit_phi_val";
+      return false;
+    }
+  }
   Out.L = &L;
   Out.Header = Header;
   Out.Preheader = Preheader;
@@ -6820,6 +6832,23 @@ static void buildSubByteReadLoop(Function &F, const SubByteReadLoop &Shape) {
                                  ConstantInt::get(CntTy, 0));
   Shape.CntPhi->setIncomingBlock(Shape.CntPhi->getBasicBlockIndex(Preheader), Check);
   Shape.PosPhi->setIncomingBlock(Shape.PosPhi->getBasicBlockIndex(Preheader), Check);
+  if (!Shape.ExitPhis.empty()) {
+    IRBuilder<> EB(FastInit->getTerminator());
+    Value *CapCnt = CntTy->getBitWidth() == 32 ? static_cast<Value *>(Cap32)
+                                               : EB.CreateZExt(Cap32, CntTy);
+    Value *CapPos = PosTy->getBitWidth() == 32 ? static_cast<Value *>(Cap32)
+                                               : EB.CreateZExt(Cap32, PosTy);
+    Value *EndPos = EB.CreateAdd(PosInitPos, CapPos);
+    for (auto &Pair : Shape.ExitPhis) {
+      PHINode *EP = Pair.first;
+      Value *FV = nullptr;
+      if (Pair.second == 0) FV = EB.CreateSub(CapCnt, ConstantInt::get(CntTy, 1));
+      else if (Pair.second == 1) FV = CapCnt;
+      else if (Pair.second == 2) FV = EB.CreateSub(EndPos, ConstantInt::get(PosTy, 1));
+      else FV = EndPos;
+      EP->addIncoming(FV, FastHdr);
+    }
+  }
 }
 
 class GuestVaHoistPageSlicePass : public PassInfoMixin<GuestVaHoistPageSlicePass> {
