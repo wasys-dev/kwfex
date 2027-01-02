@@ -26,7 +26,19 @@ const opt = (k) => { const i = args.indexOf(k); return i < 0 ? undefined : args[
 const inPath = opt("--in");
 const outPath = opt("--out");
 const requireI16x8Mul = opt("--require-i16x8-mul") !== "0";
-assert.ok(inPath && outPath, "usage: patch_llvm_mem1.mjs --in <in.wasm> --out <out.wasm> [--require-i16x8-mul 0|1]");
+const requireV128 = opt("--require-v128") !== "0";
+const requireMem0Copy = opt("--require-mem0-copy") === "1";
+const passthroughRaw = opt("--passthrough-modules") || "";
+const passthroughModules = new Set(
+  passthroughRaw.split(",").map((s) => s.trim()).filter(Boolean)
+);
+for (const pm of passthroughModules) {
+  assert.ok(pm !== "env" && !pm.startsWith("wasi_"), `forbidden passthrough module ${pm}`);
+}
+assert.ok(
+  inPath && outPath,
+  "usage: patch_llvm_mem1.mjs --in <in.wasm> --out <out.wasm> [--require-i16x8-mul 0|1] [--require-v128 0|1] [--require-mem0-copy 0|1] [--passthrough-modules m1,m2]"
+);
 
 const INLINE_OPS = new Map([
   ["load_u8",    [0x2d, 0x00, 0x00]],             /* i32.load8_u  mem0 align=0 off=0 */
@@ -41,9 +53,10 @@ const INLINE_OPS = new Map([
   ["store_v64",  [0xfd, 0x5b, 0x00, 0x00, 0x00]], /* v128.store64_lane mem0 align=0 off=0 lane=0 */
   ["load_v128",  [0xfd, 0x00, 0x00, 0x00]],       /* v128.load    mem0 align=0 off=0 */
   ["store_v128", [0xfd, 0x0b, 0x00, 0x00]],       /* v128.store   mem0 align=0 off=0 */
-  ["copy_b2b",   [0xad, 0xfc, 0x0a, 0x00, 0x00]], /* i64.extend_i32_u; memory.copy 0 0 */
-  ["copy_g2g",   [0xad, 0xfc, 0x0a, 0x00, 0x00]], /* i64.extend_i32_u; memory.copy 0 0 */
-  ["fill_b",     [0xad, 0xfc, 0x0b, 0x00]],       /* i64.extend_i32_u; memory.fill 0 */
+  ["copy_b2b",     [0xad, 0xfc, 0x0a, 0x00, 0x00]], /* i64.extend_i32_u; memory.copy 0 0 */
+  ["copy_g2g",     [0xad, 0xfc, 0x0a, 0x00, 0x00]], /* i64.extend_i32_u; memory.copy 0 0 */
+  ["memory_copy",  [0xad, 0xfc, 0x0a, 0x00, 0x00]], /* i64.extend_i32_u; memory.copy 0 0 */
+  ["fill_b",       [0xad, 0xfc, 0x0b, 0x00]],       /* i64.extend_i32_u; memory.fill 0 */
 ]);
 
 const KEPT_HOST_IMPORTS = new Set([
@@ -190,6 +203,9 @@ const keptImports = [[
       } else if (mod === "kwfex_guestva_raw" && KEPT_HOST_IMPORTS.has(name)) {
         if (name === "page_slice_read_span") oldRawReadSpanIdx = oldIdx;
         if (name === "page_slice_write_span") oldRawWriteSpanIdx = oldIdx;
+        oldToNewFunc.set(oldIdx, newFuncImportCount++);
+        keptImports.push([...r.buf.subarray(start, r.pos)]);
+      } else if (passthroughModules.has(mod)) {
         oldToNewFunc.set(oldIdx, newFuncImportCount++);
         keptImports.push([...r.buf.subarray(start, r.pos)]);
       } else {
@@ -471,11 +487,17 @@ const outBytes = Buffer.concat(outParts);
 assert.ok(WebAssembly.validate(outBytes), "FATAL: patched mem1 wasm failed WebAssembly.validate()");
 const mod = new WebAssembly.Module(outBytes);
 const imps = WebAssembly.Module.imports(mod);
-assert.equal(imps.length, 5, `expected exact 5 imports, got ${imps.length}: ${JSON.stringify(imps)}`);
+if (passthroughModules.size === 0) {
+  assert.equal(imps.length, 5, `expected exact 5 imports, got ${imps.length}: ${JSON.stringify(imps)}`);
+}
 const memImp = imps.find((i) => i.kind === "memory");
 assert.ok(memImp && memImp.module === "kwfex_guest_mem" && memImp.name === "memory", "missing kwfex_guest_mem.memory");
 for (const i of imps) {
-  assert.ok(i.module === "kwfex_guest_mem" || i.module === "kwfex_guestva_raw", `forbidden import ${i.module}.${i.name}`);
+  assert.ok(
+    i.module === "kwfex_guest_mem" || i.module === "kwfex_guestva_raw" || passthroughModules.has(i.module),
+    `forbidden import ${i.module}.${i.name}`
+  );
+  assert.ok(i.module !== "env" && !i.module.startsWith("wasi_"), `forbidden env/wasi import ${i.module}.${i.name}`);
 }
 
 const hasSeq = (seq) => {
@@ -485,15 +507,21 @@ const hasSeq = (seq) => {
   }
   return false;
 };
-assert.ok(hasSeq([0xfd, 0x00, 0x00, 0x00]), "missing inlined v128.load (mem0)");
-assert.ok(hasSeq([0xfd, 0x0b, 0x00, 0x00]), "missing inlined v128.store (mem0)");
+if (requireV128) {
+  assert.ok(hasSeq([0xfd, 0x00, 0x00, 0x00]), "missing inlined v128.load (mem0)");
+  assert.ok(hasSeq([0xfd, 0x0b, 0x00, 0x00]), "missing inlined v128.store (mem0)");
+}
 if (requireI16x8Mul) {
   assert.ok(hasSeq([0xfd, 0x95, 0x01]), "missing SIMD128 i16x8.mul (0xfd 0x95 0x01)");
+}
+const hasMem0Copy = hasSeq([0xfc, 0x0a, 0x00, 0x00]);
+if (requireMem0Copy) {
+  assert.ok(hasMem0Copy, "missing native memory.copy 0 0 (0xfc 0x0a 0x00 0x00)");
 }
 assert.equal(hasSeq([0xfc, 0x0a, 0x01, 0x00]), false, "forbidden memory.copy g2p bounce found");
 assert.equal(hasSeq([0xfc, 0x0a, 0x00, 0x01]), false, "forbidden memory.copy p2g bounce found");
 
 writeFileSync(outPath, outBytes);
 console.log(
-  `PATCH_LLVM_MEM1_OK bytes=${outBytes.length} imports=${imps.length} inlined_mem1_ops=${totalInlined} shifted_priv_ops=${totalShifted} cache_redirects=${totalCacheRedirects} remapped_elems=${remappedElems} copy_b2p=0 copy_p2b=0`
+  `PATCH_LLVM_MEM1_OK bytes=${outBytes.length} imports=${imps.length} inlined_mem1_ops=${totalInlined} shifted_priv_ops=${totalShifted} cache_redirects=${totalCacheRedirects} remapped_elems=${remappedElems} mem0_copy=${hasMem0Copy ? 1 : 0} copy_b2p=0 copy_p2b=0`
 );

@@ -165,15 +165,15 @@ int32_t kwfex_mem1_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_
   return cached_lookup_span(va, max_bytes, out_off_ptr, g_wmru, g_wcache, 1);
 }
 
-/* Safe physical alias-aware rw_span built directly over cached read+write windows! */
+/* Safe physical alias-aware rw_span built directly over inline cached read+write windows! */
 __attribute__((visibility("default"), noinline))
 int32_t kwfex_mem1_page_slice_rw_span(
     uint64_t dst_va, uint64_t src_va, int32_t max_bytes, uint32_t out_off_ptr) {
   if (max_bytes <= 0) return 0;
   uint64_t dst_off = 0u, src_off = 0u;
-  int32_t wlen = kwfex_mem1_page_slice_write_span(dst_va, max_bytes, (uint32_t)(uintptr_t)&dst_off);
+  int32_t wlen = cached_lookup_span(dst_va, max_bytes, (uint32_t)(uintptr_t)&dst_off, g_wmru, g_wcache, 1);
   if (wlen <= 0) return wlen;
-  int32_t rlen = kwfex_mem1_page_slice_read_span(src_va, wlen, (uint32_t)(uintptr_t)&src_off);
+  int32_t rlen = cached_lookup_span(src_va, wlen, (uint32_t)(uintptr_t)&src_off, g_rmru, g_rcache, 0);
   if (rlen <= 0) return rlen;
   int32_t len = rlen < wlen ? rlen : wlen;
   /* Enforce non-overlapping physical ranges (or exact identity dst_off == src_off). */

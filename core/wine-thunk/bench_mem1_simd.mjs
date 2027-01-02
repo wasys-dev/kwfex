@@ -339,8 +339,14 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
     checks++;
   }
 
-  // Record host page_slice counts for ONE blend dispatch on (b) — assert zero DST/SRC hash thrash!
-  // Expected: 1 (RECTS_VA page-clamped read) + ceil(LEN/65536) (SRC) + ceil(LEN/65536) (DST)
+  // Record host page_slice counts for ONE solid, copy, and blend dispatch on (b) — assert zero DST/SRC hash thrash!
+  hostB.resetStats();
+  assert.equal(runB(qSol, rcs), 0);
+  const bSolidSlices = hostB.getStats();
+  hostB.resetStats();
+  assert.equal(runB(qCp, rcs), 0);
+  const bCopySlices = hostB.getStats();
+  // Expected blend: 1 (RECTS_VA page-clamped read) + ceil(LEN/65536) (SRC) + ceil(LEN/65536) (DST)
   hostB.resetStats();
   assert.equal(runB(qBl, rcs), 0);
   const bBlendSlices = hostB.getStats();
@@ -348,6 +354,11 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
   assert.ok(
     bBlendSlices.readSlices <= maxExpectedReadSlices,
     `${label} mem1 cache thrash: readSlices=${bBlendSlices.readSlices} > expected <=${maxExpectedReadSlices}`
+  );
+  const maxExpectedCopyReadSlices = Math.ceil(LEN / 65536) + 1;
+  assert.ok(
+    bCopySlices.readSlices <= maxExpectedCopyReadSlices,
+    `${label} mem1 copy cache thrash: readSlices=${bCopySlices.readSlices} > expected <=${maxExpectedCopyReadSlices}`
   );
 
   // Warmed median timing
@@ -377,6 +388,8 @@ for (const [label, W, H] of [["64x64", 64, 64], ["256x256", 256, 256]]) {
     solid_ms: { mem0_llvm: aSol, mem1_llvm: bSol, hand_simd: cSol, mem1_vs_mem0: Number((aSol / bSol).toFixed(2)), llvm_vs_hand: Number((bSol / cSol).toFixed(2)) },
     copy_ms:  { mem0_llvm: aCp,  mem1_llvm: bCp,  hand_simd: cCp,  mem1_vs_mem0: Number((aCp / bCp).toFixed(2)),   llvm_vs_hand: Number((bCp / cCp).toFixed(2)) },
     blend_ms: { mem0_llvm: aBl,  mem1_llvm: bBl,  ...(b2Bl !== null ? { mem1_llvm_il2: b2Bl, il2_vs_hand: Number((b2Bl / cBl).toFixed(2)) } : {}), hand_simd: cBl, mem1_vs_mem0: Number((aBl / bBl).toFixed(2)), llvm_vs_hand: Number((bBl / cBl).toFixed(2)) },
+    mem1_solid_host_slices: bSolidSlices,
+    mem1_copy_host_slices: bCopySlices,
     mem1_blend_host_slices: bBlendSlices,
   };
 }

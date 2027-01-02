@@ -43,7 +43,8 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
 
 node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
   --in "$OUT/mem1/wine-kpf1-mem1-pre.wasm" \
-  --out "$OUT/mem1/wine-kpf1-mem1-simd.wasm"
+  --out "$OUT/mem1/wine-kpf1-mem1-simd.wasm" \
+  --require-mem0-copy 1
 
 # 3b. Build (b2) interleave=2 variant (8 px/iter = 2x VF8) for apples-to-apples CI comparison!
 opt-22 -verify-each -load-pass-plugin "$OUT/libKwfexGuestVaFrontend.so" \
@@ -71,7 +72,8 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   -o "$OUT/mem1/wine-kpf1-mem1-il2-pre.wasm"
 node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
   --in "$OUT/mem1/wine-kpf1-mem1-il2-pre.wasm" \
-  --out "$OUT/mem1/wine-kpf1-mem1-simd-il2.wasm"
+  --out "$OUT/mem1/wine-kpf1-mem1-simd-il2.wasm" \
+  --require-mem0-copy 1
 
 # Audit SIMD hot-loop codegen (enforce inner_vec_calls=0, i16x8>=150!)
 node "${REPO_ROOT}/core/guestva-llvm/audit_simd_loop_codegen.mjs" \
@@ -108,5 +110,23 @@ node "${SCRIPT_DIR}/bench_mem1_simd.mjs" \
   "$OUT/wine_kpf1/wine-kpf1-core-provenance.json" \
   "$OUT/mem1-simd-bench.json" \
   "$OUT/mem1/wine-kpf1-mem1-simd-il2.wasm"
+
+# 6. Full 6/6 verbatim Wine 11.0 dibdrv TUs shifted to zero-copy mem1 + composed with wine-kpf1-mem1-simd.wasm
+if [[ -n "${WINE_FULL_DIR:-}" ]]; then
+  mkdir -p "$OUT/wine_dibdrv"
+  "${SCRIPT_DIR}/build_upstream_wine_dibdrv_core.sh" "$OUT/wine_dibdrv" "$WINE_FULL_DIR"
+  node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
+    --in "$OUT/wine_dibdrv/wine-dibdrv-core-w64.wasm" \
+    --out "$OUT/wine_dibdrv/wine-dibdrv-core-mem1-w64.wasm" \
+    --passthrough-modules kwfex_win32u_trap,kwfex_lmm \
+    --require-v128 0 \
+    --require-i16x8-mul 0 \
+    --require-mem0-copy 0
+  node "${SCRIPT_DIR}/test_dibdrv_mem1_e2e.mjs" \
+    "$OUT/wine_dibdrv/wine-dibdrv-core-mem1-w64.wasm" \
+    "$OUT/mem1/wine-kpf1-mem1-simd.wasm" \
+    "$OUT/wine_dibdrv/wine-dibdrv-core-provenance.json" \
+    "$OUT/dibdrv-mem1-e2e.json"
+fi
 
 (cd "$OUT" && find . -maxdepth 2 -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)

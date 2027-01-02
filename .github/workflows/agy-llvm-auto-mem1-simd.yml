@@ -9,6 +9,7 @@ on:
       - "core/wine-thunk/hand_simd128_ref.c"
       - "core/wine-thunk/build_mem1_simd_bench.sh"
       - "core/wine-thunk/bench_mem1_simd.mjs"
+      - "core/wine-thunk/test_dibdrv_mem1_e2e.mjs"
       - ".github/workflows/agy-llvm-auto-mem1-simd.yml"
   push:
     branches:
@@ -25,6 +26,18 @@ jobs:
     steps:
       - name: Checkout kwfex
         uses: actions/checkout@v4
+
+      - name: Sparse-checkout pinned Wine 11.0 (db11d0fe) for 6/6 dibdrv TUs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: wine-mirror/wine
+          ref: db11d0fe6a169c457e23d007e20404643d067aa8
+          path: vendor/wine
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            include
+            dlls/win32u
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -53,33 +66,39 @@ jobs:
           OUT="$RUNNER_TEMP/mem1_simd_out"
           node --check core/fastmem-runtime/patch_llvm_mem1.mjs
           node --check core/wine-thunk/bench_mem1_simd.mjs
+          node --check core/wine-thunk/test_dibdrv_mem1_e2e.mjs
           chmod +x core/guestva-llvm/build_pass.sh \
                    core/wine-thunk/build_upstream_wine_kpf1_core.sh \
+                   core/wine-thunk/build_upstream_wine_dibdrv_core.sh \
                    core/wine-thunk/build_mem1_simd_bench.sh
-          core/wine-thunk/build_mem1_simd_bench.sh "$OUT"
+          WINE_FULL_DIR="$PWD/vendor/wine" core/wine-thunk/build_mem1_simd_bench.sh "$OUT"
 
           # Render concise step summary
           node -e '
             const fs = require("node:fs");
             const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const d6 = fs.existsSync(process.argv[2]) ? JSON.parse(fs.readFileSync(process.argv[2], "utf8")) : null;
             const lines = [
               "## AGY LLVM Auto-mem1-SIMD (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)",
               "",
               `- **Checks**: ${r.checks} · **Imports**: ${r.importsPerMem1Module} (\`env\`=${r.envImports}, \`wasi\`=${r.wasiImports}) · **copy_b2p/p2b**: ${r.copyB2P}/${r.copyP2B} · **pixel_math_changes**: ${r.pixelMathChanges}`,
+              ...(d6 ? [`- **6/6 \`dibdrv\` mem1 E2E**: \`${d6.tus}\` TUs · ${d6.checks} checks · \`kpf1_calls\`=${d6.kpf1Calls} · \`trap_hits\`=${d6.trapHits} · \`dibdrv_imports\`=${d6.dibdrvImports} · \`prim_imports\`=${d6.primImports} · \`env/wasi\`=${d6.envImports}/${d6.wasiImports}`] : []),
               "",
-              "| Size | Op | `mem0` LLVM (ms) | `mem1` LLVM (ms) | Hand SIMD128 (ms) | `mem1`/`mem0` | LLVM/`hand` |",
-              "|---|---|---:|---:|---:|---:|---:|",
+              "| Size | Op | `mem0` LLVM (ms) | `mem1` IL1 (ms) | `mem1` IL2 (ms) | Hand SIMD128 (ms) | `mem1`/`mem0` | IL1/`hand` | IL2/`hand` |",
+              "|---|---|---:|---:|---:|---:|---:|---:|---:|",
             ];
             for (const [sz, d] of Object.entries(r.benchmarks)) {
               for (const op of ["solid_ms", "copy_ms", "blend_ms"]) {
                 const m = d[op];
-                lines.push(`| ${sz} | \`${op.replace("_ms", "")}\` | ${m.mem0_llvm} | ${m.mem1_llvm} | ${m.hand_simd} | ${m.mem1_vs_mem0}× | ${m.llvm_vs_hand}× |`);
+                const il2 = m.mem1_llvm_il2 !== undefined ? m.mem1_llvm_il2 : "—";
+                const il2r = m.il2_vs_hand !== undefined ? `${m.il2_vs_hand}×` : "—";
+                lines.push(`| ${sz} | \`${op.replace("_ms", "")}\` | ${m.mem0_llvm} | ${m.mem1_llvm} | ${il2} | ${m.hand_simd} | ${m.mem1_vs_mem0}× | ${m.llvm_vs_hand}× | ${il2r} |`);
               }
             }
             const md = lines.join("\n") + "\n";
             process.stdout.write(md);
             if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
-          ' "$OUT/mem1-simd-bench.json"
+          ' "$OUT/mem1-simd-bench.json" "$OUT/dibdrv-mem1-e2e.json"
 
       - name: Upload mem1 auto-SIMD benchmark & modules
         if: always()
@@ -88,8 +107,11 @@ jobs:
           name: kwfex-llvm-auto-mem1-simd-${{ github.sha }}
           path: |
             ${{ runner.temp }}/mem1_simd_out/mem1-simd-bench.json
+            ${{ runner.temp }}/mem1_simd_out/dibdrv-mem1-e2e.json
             ${{ runner.temp }}/mem1_simd_out/simd-audit-mem1.json
             ${{ runner.temp }}/mem1_simd_out/mem1/wine-kpf1-mem1-simd.wasm
+            ${{ runner.temp }}/mem1_simd_out/mem1/wine-kpf1-mem1-simd-il2.wasm
+            ${{ runner.temp }}/mem1_simd_out/wine_dibdrv/wine-dibdrv-core-mem1-w64.wasm
             ${{ runner.temp }}/mem1_simd_out/hand/hand-simd128-ref.wasm
             ${{ runner.temp }}/mem1_simd_out/SHA256SUMS
           retention-days: 14
