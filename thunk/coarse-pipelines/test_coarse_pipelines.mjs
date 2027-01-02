@@ -36,6 +36,7 @@ const kbtMem1WasmPath = opt("--kbt-mem1-w64");
 const kbtAtlasPath = opt("--kbt-atlas");
 const kbtCmdsPath = opt("--kbt-cmds");
 const kbtOracleFramePath = opt("--kbt-oracle-frame");
+const abqBatchPath = opt("--abq-batch");
 const reportOut = opt("--report");
 const summaryMdOut = opt("--summary-md");
 
@@ -706,7 +707,25 @@ if (ktxMem1WasmPath) {
     ok(sha256(xfHost.readBytes(VA_KTB_DIBS + BigInt(i * dibBytes), dibBytes)) === ktbExpectedShas[i],
       `KTX1_MEM1 frag4k KTB1 line #${i} SHA-256 exact`);
   }
-  console.log(`PASS [KTX1_MEM1_SCATTERED_4K_PFN] gray=${xfGrayWriteSlices}/${xfGrayDistinct}w lcd=${xfLcdWriteSlices}/${xfLcdDistinct}w ktb20=${xfKtbWriteSlices}/${xfKtbDistinct}w (${(xfKtbWriteSlices / xfKtbDistinct).toFixed(3)}x) parity=exact liveLinuxIntegration=false`);
+  /* Shared-DIB 20-line KTB1 batch on ONE scattered 4 KiB-PFN dst DIB (VA_DIB):
+   * proves g_dst_epoch++ happens ONCE per batch hypercall (~23w vs 460w!). */
+  const xfSharedRuns = Buffer.from(xfKtbRuns);
+  for (let i = 0; i < N_KTB; i++) xfSharedRuns.writeBigUInt64LE(VA_DIB, i * 96 + 56);
+  xfHost.writeBytes(VA_DIB, bgBuf);
+  xfHost.writeBytes(VA_KTB_RUNS, xfSharedRuns);
+  xfDstBase = VA_DIB; xfDstEnd = VA_DIB + BigInt(dibBytes);
+  xfTrackedWritePages.clear(); xfDstWriteSlices = 0;
+  xfHost.resetCounters();
+  ok(xf.ktx1_render_runs_batch_v1(VA_KTB_REQ) === 0, "KTX1_MEM1 frag4k KTB1 shared-dst ok");
+  const xfSharedWriteSlices = xfDstWriteSlices;
+  const xfSharedDistinct = Math.max(1, xfTrackedWritePages.size);
+  ok(Buffer.from(xfHost.readBytes(VA_KTB_REQ + 24n, 4)).readUInt32LE(0) === N_KTB,
+    "KTX1_MEM1 frag4k KTB1 shared-dst out_runs_drawn=20");
+  ok(!Buffer.from(xfHost.readBytes(VA_DIB, dibBytes)).equals(bgBuf),
+    "KTX1_MEM1 frag4k KTB1 shared-dst pixels updated");
+  ok(xfSharedWriteSlices <= Math.ceil(xfSharedDistinct * 1.15),
+    `KTX1_MEM1 frag4k KTB1 shared-dst dstWriteSlices=${xfSharedWriteSlices} <= 1.15x*${xfSharedDistinct}`);
+  console.log(`PASS [KTX1_MEM1_SCATTERED_4K_PFN] gray=${xfGrayWriteSlices}/${xfGrayDistinct}w lcd=${xfLcdWriteSlices}/${xfLcdDistinct}w ktb20_disjoint=${xfKtbWriteSlices}/${xfKtbDistinct}w ktb20_shared=${xfSharedWriteSlices}/${xfSharedDistinct}w (${(xfSharedWriteSlices / xfSharedDistinct).toFixed(3)}x) parity=exact liveLinuxIntegration=false`);
 
   ok(xm.ktx1_done_face(xmFaceH) === 0, "KTX1_MEM1 done_face ok");
   ok(xm.ktx1_render_text_run(VA_REQ) === -2, "KTX1_MEM1 post-free UAF rejected -2");
@@ -1138,7 +1157,41 @@ if (kadMem1WasmPath) {
   const afBlDistinct = Math.max(1, afTrackedWritePages.size);
   ok(afBlWriteSlices <= Math.ceil(afBlDistinct * 1.15),
     `KAD1_MEM1 frag4k blend dstWriteSlices=${afBlWriteSlices} <= 1.15x*${afBlDistinct}`);
-  console.log(`PASS [KAD1_MEM1_SCATTERED_4K_PFN] overwrite=${afOvWriteSlices}/${afOvDistinct}w (${(afOvWriteSlices / afOvDistinct).toFixed(3)}x) blend=${afBlWriteSlices}/${afBlDistinct}w (${(afBlWriteSlices / afBlDistinct).toFixed(3)}x) parity=exact liveLinuxIntegration=false`);
+  /* Shared-DIB 16-image KAB1 batch on ONE scattered 4 KiB-PFN dst DIB (KA_DIB):
+   * proves g_dst_epoch++ happens ONCE per batch hypercall (no 16x cache reset!). */
+  const afBatchReqVa = 0x80_2300_0000n;
+  const afBatchStVa  = 0x80_2301_0000n;
+  const afBatchItmVa = 0x80_2310_0000n;
+  afHost.mapRange(afBatchReqVa, 4096);
+  afHost.mapRange(afBatchStVa, 4096);
+  afHost.mapRange(afBatchItmVa, N_BATCH * 80);
+  const afBatchItems = Buffer.alloc(N_BATCH * 80);
+  for (let i = 0; i < N_BATCH; i++) {
+    const e = buildKadReq({ flags: 0, srcVa: KA_SRC, srcLen: pngBytes.length });
+    e.writeBigUInt64LE(KA_DIB, 40);
+    e.copy(afBatchItems, i * 80);
+  }
+  const afBatchReq = Buffer.alloc(32);
+  afBatchReq.writeUInt32LE(0x3142414b, 0); /* "KAB1" */
+  afBatchReq.writeUInt32LE(1, 4);
+  afBatchReq.writeUInt32LE(N_BATCH, 8);
+  afBatchReq.writeBigUInt64LE(afBatchItmVa, 16);
+  afHost.writeBytes(afBatchItmVa, afBatchItems);
+  afHost.writeBytes(afBatchReqVa, afBatchReq);
+  afHost.writeBytes(KA_DIB, kadBg);
+  afTrackedWritePages.clear(); afDstWriteSlices = 0;
+  afHost.resetCounters();
+  ok(afInst.exports.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa) === 0,
+    "KAD1_MEM1 frag4k KAB1 shared-dst ok");
+  const afKabWriteSlices = afDstWriteSlices;
+  const afKabDistinct = Math.max(1, afTrackedWritePages.size);
+  ok(Buffer.from(afHost.readBytes(afBatchReqVa + 24n, 4)).readUInt32LE(0) === N_BATCH,
+    "KAD1_MEM1 frag4k KAB1 shared-dst out_decoded=16");
+  ok(sha256(afHost.readBytes(KA_DIB, K_DIB_BYTES)) === kadOvSha,
+    "KAD1_MEM1 frag4k KAB1 shared-dst SHA-256 exact");
+  ok(afKabWriteSlices <= Math.ceil(afKabDistinct * 1.15),
+    `KAD1_MEM1 frag4k KAB1 shared-dst dstWriteSlices=${afKabWriteSlices} <= 1.15x*${afKabDistinct}`);
+  console.log(`PASS [KAD1_MEM1_SCATTERED_4K_PFN] overwrite=${afOvWriteSlices}/${afOvDistinct}w (${(afOvWriteSlices / afOvDistinct).toFixed(3)}x) blend=${afBlWriteSlices}/${afBlDistinct}w (${(afBlWriteSlices / afBlDistinct).toFixed(3)}x) kab16_shared=${afKabWriteSlices}/${afKabDistinct}w (${(afKabWriteSlices / afKabDistinct).toFixed(3)}x) parity=exact liveLinuxIntegration=false`);
 
   const amBatchSpeedupX = kadBatchMs / Math.max(0.001, amBatchMs);
   kadMem1Report = {
@@ -2247,7 +2300,46 @@ if (kbtMem1WasmPath) {
       "KBT1_MEM1 scattered-4k SHA-256 exact");
     ok(totalScatSlices <= maxAllowedSlices,
       `KBT1_MEM1 scattered-4k slices=${totalScatSlices} <= 1.1x*${distinctTouched4k}=${maxAllowedSlices}`);
+    ok(scatHost.preflightReads <= 24,
+      `KBT1_MEM1 scattered-4k preflightReads=${scatHost.preflightReads} <= 24`);
     console.log(`PASS [KBT1_MEM1_SCATTERED_4K_PFN] dst_pages=${SCAT_DST_PAGES} spr_pages=${N_SCAT_SPR * 2} distinct_4k=${distinctTouched4k} slices=${scatHost.readSlices}r/${scatHost.writeSlices}w (total=${totalScatSlices}, ratio=${(totalScatSlices / distinctTouched4k).toFixed(3)}x) pf=${scatHost.preflightReads}r/${scatHost.preflightWrites}w cow_ro=-5 code_flag=-6 parity=exact liveLinuxIntegration=false`);
+  }
+
+  /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:
+   * executes raw kbt1_batch_req_v1 + kbt1_cmd_v1[] dumped straight by C header! */
+  if (abqBatchPath) {
+    const abqRaw = Buffer.from(readFileSync(abqBatchPath));
+    ok(abqRaw.length === 80 + 2 * 64, `ABQ batch wire size=${abqRaw.length} == 208`);
+    const abqReq = Buffer.from(abqRaw.subarray(0, 80));
+    const abqCmds = Buffer.from(abqRaw.subarray(80));
+    abqReq.writeBigUInt64LE(KB_CMDS, 16); /* Host marshals cmds_va */
+    const sprBuf = new Uint8Array(16 * 16 * 4);
+    for (let i = 0; i < sprBuf.length; i += 4) {
+      sprBuf[i + 0] = (i * 3 + 0x11) & 0xff;
+      sprBuf[i + 1] = (i * 5 + 0x22) & 0xff;
+      sprBuf[i + 2] = (i * 7 + 0x33) & 0xff;
+      sprBuf[i + 3] = 0xff;
+    }
+    const abqRef = new Uint8Array(kbtOracleFrame);
+    for (let y = 20; y < 52; y++) {
+      for (let x = 16; x < 64; x++) {
+        const o = (y * KB_W + x) * 4;
+        abqRef[o + 0] = 0x99; abqRef[o + 1] = 0x66; abqRef[o + 2] = 0x33; abqRef[o + 3] = 0xff;
+      }
+    }
+    for (let y = 0; y < 16; y++) {
+      abqRef.set(sprBuf.subarray(y * 64, (y + 1) * 64), ((24 + y) * KB_W + 24) * 4);
+    }
+    m1Host.writeBytes(KB_SURFS, sprBuf);
+    m1Host.writeBytes(KB_CMDS, abqCmds);
+    m1Host.writeBytes(KB_REQ, abqReq);
+    m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+    ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, "ABQ->KBT1_MEM1 exec ok");
+    ok(Buffer.from(m1Host.readBytes(KB_REQ + 64n, 4)).readUInt32LE(0) === 2,
+      "ABQ->KBT1_MEM1 out_cmds_done=2");
+    ok(sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES)) === sha256(abqRef),
+      "ABQ->KBT1_MEM1 SHA-256 exact");
+    console.log("PASS [ABQ_TO_KBT1_MEM1_E2E] wire_bytes=208 cmds=2 out_cmds_done=2 parity=exact liveLinuxIntegration=false");
   }
 
   kbtMem1Report = {

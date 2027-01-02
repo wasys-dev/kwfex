@@ -253,12 +253,12 @@ jobs:
             echo "KBT1_MEM1_WAT_SKIPPED=older_wabt_no_multi_memory_verified_by_node26_validate_and_binary_scan"
           fi
 
-          # Compile & run portable freestanding 64-entry autobatch queue unit test
+          # Compile & run portable freestanding 256-entry autobatch queue unit test + dump KBT1 wire batch
           clang -std=c11 -O2 -Wall -Wextra -Werror \
             -I thunk/coarse-pipelines/common \
             thunk/coarse-pipelines/common/test_autobatch_queue.c \
             -o out/test_autobatch_queue
-          ./out/test_autobatch_queue
+          ./out/test_autobatch_queue out/abq_batch.bin
 
           # Compile-check ABI 10 single-hypercall guest header
           printf '#include "abi10_coarse_guest_v1.h"\nint main(void){return (int)sizeof(struct kwfex_abi10_coarse_env_v1);}\n' > out/check_abi10_hdr.c
@@ -287,6 +287,7 @@ jobs:
             --kbt-atlas out/kbt1_atlas.rgba \
             --kbt-cmds out/kbt1_cmds.bin \
             --kbt-oracle-frame out/kbt1_oracle_frame.bgra \
+            --abq-batch out/abq_batch.bin \
             --report out/coarse_pipelines_report.json \
             --summary-md out/coarse_pipelines_summary.md | tee out/coarse-pipelines-summary.txt
           node --check thunk/coarse-pipelines/emit_coarse_manifest.mjs

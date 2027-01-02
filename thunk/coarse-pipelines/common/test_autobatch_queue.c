@@ -65,7 +65,26 @@ static struct kbt1_cmd_v1 make_blit(uint32_t op, uint64_t src_va, uint32_t strid
   return c;
 }
 
-int main(void) {
+struct dump_ctx {
+  const char *path;
+  uint32_t dumped;
+};
+
+static int32_t dump_flush(
+    void *user_ctx,
+    const struct kbt1_batch_req_v1 *req,
+    const struct kbt1_cmd_v1 *cmds) {
+  struct dump_ctx *d = (struct dump_ctx *)user_ctx;
+  FILE *fp = fopen(d->path, "wb");
+  assert(fp != NULL);
+  assert(fwrite(req, sizeof(*req), 1u, fp) == 1u);
+  assert(fwrite(cmds, sizeof(*cmds), req->cmd_count, fp) == req->cmd_count);
+  assert(fclose(fp) == 0);
+  d->dumped = req->cmd_count;
+  return 0;
+}
+
+int main(int argc, char **argv) {
   const uint64_t DDB_A   = 0x10000000ull; /* 256 KiB: [0x10000000, 0x10040000) */
   const uint64_t DDB_B   = 0x20000000ull;
   const uint64_t DIB_SEC = 0x30000000ull;
@@ -210,6 +229,27 @@ int main(void) {
   struct kbt1_cmd_v1 wrap_src = make_blit(KBT1_CMD_BLIT_OPAQUE, UINT64_MAX - 15ull, 16u, 1u, 7);
   assert(kwfex_abq_enqueue(&q, KWFEX_SURF_CLASS_DDB, DDB_A, W, H, STRIDE, KBT1_FMT_BGRA, 0, 0, 256, 256, &wrap_src) == KWFEX_ABQ_SYNC_REQUIRED);
   assert(ctx.calls == 1u && q.count == 0u && q.stats.sync_required_overlap == 1u);
+
+  /* 10. Optional end-to-end wire payload dump for direct execution by KBT1_MEM1 in CI. */
+  if (argc >= 2) {
+    struct dump_ctx dctx = { argv[1], 0u };
+    struct kwfex_abq dq;
+    kwfex_abq_init(&dq, 0, dump_flush, &dctx);
+    const uint64_t KB_DIB_VA  = 0x8032000000ull;
+    const uint64_t KB_SURF_VA = 0x8034000000ull;
+    struct kbt1_cmd_v1 fill = { 0 };
+    fill.op = KBT1_CMD_SOLID_RECT;
+    fill.dst_x = 16; fill.dst_y = 20; fill.width = 48u; fill.height = 32u;
+    fill.color_argb = 0xff336699u;
+    struct kbt1_cmd_v1 spr = { 0 };
+    spr.op = KBT1_CMD_BLIT_OPAQUE;
+    spr.dst_x = 24; spr.dst_y = 24; spr.width = 16u; spr.height = 16u;
+    spr.src_fmt = KBT1_FMT_BGRA; spr.src_va = KB_SURF_VA;
+    spr.src_stride = 64u; spr.src_atlas_w = 16u; spr.src_atlas_h = 16u;
+    assert(kwfex_abq_enqueue(&dq, KWFEX_SURF_CLASS_DDB, KB_DIB_VA, 512u, 256u, 2048u, KBT1_FMT_BGRA, 0, 0, 512, 256, &fill) == KWFEX_ABQ_OK);
+    assert(kwfex_abq_enqueue(&dq, KWFEX_SURF_CLASS_DDB, KB_DIB_VA, 512u, 256u, 2048u, KBT1_FMT_BGRA, 0, 0, 512, 256, &spr) == KWFEX_ABQ_OK);
+    assert(kwfex_abq_flush_all(&dq) == KWFEX_ABQ_OK && dctx.dumped == 2u);
+  }
 
   printf("PASS [AUTOBATCH_QUEUE] cap=%u dibsec_safe=ok dibsec_optin=ok dst_src_barrier=ok gap_skip=ok fifo256=ok war=ok faults=-5,-6\n",
          (unsigned)KWFEX_ABQ_CAP);

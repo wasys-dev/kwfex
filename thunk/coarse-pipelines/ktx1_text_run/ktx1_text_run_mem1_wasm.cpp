@@ -716,7 +716,9 @@ static int32_t execute_validated_run_mem1(
 
   const uint64_t dib_bytes = static_cast<uint64_t>(req->dst_stride) * static_cast<uint64_t>(req->dst_height);
   const uint64_t dib_end = req->dst_dib_va + dib_bytes;
-  reset_dst_win(req->dst_dib_va);
+  /* Caller (ktx1_render_text_run / ktx1_render_runs_batch_v1) resets g_dst_epoch
+   * once per hypercall entry; update only g_dst_base_va per inner batch run! */
+  g_dst_base_va = req->dst_dib_va;
 
   const int32_t cx0 = req->clip_x0 < 0 ? 0 : req->clip_x0;
   const int32_t cy0 = req->clip_y0 < 0 ? 0 : req->clip_y0;
@@ -764,6 +766,7 @@ extern "C" int32_t ktx1_render_text_run(uint64_t req_va) {
   if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
   ktx1_face_slot_t *fs = nullptr;
   if ((rc = validate_and_preflight_run(&req, req_va, &fs)) != 0) return rc;
+  reset_dst_win(req.dst_dib_va);
   return execute_validated_run_mem1(&req, req_va, fs, nullptr, nullptr, nullptr);
 }
 
@@ -799,7 +802,10 @@ extern "C" int32_t ktx1_render_runs_batch_v1(uint64_t batch_req_va) {
     }
   }
 
-  /* Phase 2: Render ALL validated runs directly into guest RAM mem0! */
+  /* Phase 2: Render ALL validated runs directly into guest RAM mem0!
+   * Bump g_dst_epoch ONCE per batch hypercall so multi-line runs sharing a DIB
+   * reuse the 1024-slot 4 KiB VPN cache across all lines (zero cross-call stale tags). */
+  reset_dst_win(g_batch_runs[0].dst_dib_va);
   uint32_t sum_glyphs = 0u, sum_hits = 0u, sum_misses = 0u;
   for (uint32_t i = 0u; i < breq.count; ++i) {
     const uint64_t rva = breq.runs_va + static_cast<uint64_t>(i) * sizeof(ktx1_text_run_req_v1);

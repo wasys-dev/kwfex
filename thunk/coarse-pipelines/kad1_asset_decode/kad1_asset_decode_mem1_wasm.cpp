@@ -389,7 +389,9 @@ static int32_t execute_one_validated_mem1(const kad1_decode_req_v1 *req, uint64_
 
   const uint64_t dib_bytes = static_cast<uint64_t>(req->dst_stride) * static_cast<uint64_t>(req->dst_height);
   const uint64_t dib_end = req->dst_dib_va + dib_bytes;
-  reset_dst_win(req->dst_dib_va);
+  /* Caller (kad1_decode_asset_to_dib / kad1_decode_batch_v1) resets g_dst_epoch
+   * once per hypercall entry; update only g_dst_base_va per inner batch item! */
+  g_dst_base_va = req->dst_dib_va;
 
   const int32_t x_lo = req->dst_x < 0 ? 0 : req->dst_x;
   const int32_t y_lo = req->dst_y < 0 ? 0 : req->dst_y;
@@ -496,6 +498,7 @@ extern "C" int32_t kad1_decode_asset_to_dib(uint64_t req_va) {
   kad1_decode_req_v1 req;
   if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
   if ((rc = validate_and_preflight_one(&req, req_va)) != 0) return rc;
+  reset_dst_win(req.dst_dib_va);
   return execute_one_validated_mem1(&req, req_va, nullptr);
 }
 
@@ -539,6 +542,9 @@ extern "C" int32_t kad1_decode_batch_v1(uint64_t batch_req_va, uint64_t status_o
     }
   }
 
+  /* Bump g_dst_epoch ONCE per batch hypercall so multi-asset atlas decodes
+   * sharing a DIB reuse the 1024-slot 4 KiB VPN cache (zero cross-call stale tags). */
+  reset_dst_win(g_batch_items[0].dst_dib_va);
   uint32_t total_bytes = 0u;
   for (uint32_t i = 0u; i < breq.count; ++i) {
     const uint64_t eva = breq.items_va + static_cast<uint64_t>(i) * sizeof(kad1_decode_req_v1);

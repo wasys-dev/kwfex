@@ -40,7 +40,7 @@
 #define KBT1_MAX_SLICE_BYTES  65536u
 #define KBT1_DST_WIN_SLOTS    1024u /* 4 MiB (= KBT1_MAX_DIB_BYTES) zero-conflict VPN map */
 #define KBT1_ATLAS_WIN_SLOTS  1024u /* 4 MiB zero-conflict VPN map for scattered 4 KiB PFNs */
-#define KBT1_PF_TAB_SLOTS     512u
+#define KBT1_PF_TAB_SLOTS     2048u /* Reduces SplitMix collisions across 160+ scattered 4K pages */
 
 /* 4 authorized GuestVA resolver imports (exact ABI match with coarse_fastmem_v1.h). */
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
