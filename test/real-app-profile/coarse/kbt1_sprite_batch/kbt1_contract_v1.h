@@ -38,6 +38,15 @@ enum {
 
 /* Optional bit flags for KBT1_CMD_GLYPH_ALPHA8 (op=11) / KBT1_CMD_GLYPH_SUBPIXEL_LCD (op=12): */
 #define KBT1_GLYPH_PRESERVE_DST_ALPHA 0x1u /* Keep destination byte 3 unchanged */
+#define KBT1_GLYPH_WINE_AA16          0x2u /* Exact Wine 11.0 0..16 aa_color + 128 B ranges[17] header at src_va */
+#define KBT1_GLYPH_ZERO_DST_ALPHA     0x4u /* Force destination byte 3 to 0 (Wine 11.0 0x00RRGGBB) */
+#define KBT1_WINE_AA16_HDR_BYTES      128u /* 17 * 6 B intensity_range (102 B) + 26 B zero pad */
+
+struct __attribute__((packed)) kbt1_wine_aa16_range_v1 {
+  uint8_t r_min, r_max;
+  uint8_t g_min, g_max;
+  uint8_t b_min, b_max;
+};
 
 /* Flags & packed source-dimension helpers for KBT1_CMD_STRETCH_RECT (op=7): */
 #define KBT1_STRETCH_NEAREST      0u
