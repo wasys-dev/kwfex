@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: MIT
+/*
+ * ABI 10 `unkernel` Drop-In Multi-Module Inline-DTLB Bus Adapter
+ * (`core/guestva-llvm/kwfex_mem1_abi10_bus_adapter.mjs`).
+ *
+ * Bridges `kwfex_mem1_multi_module_dtlb_bus.mjs` directly to `unkernel` ABI 10's
+ * live `kernel` exports:
+ *   - `kwfex_gva_load_u8_v1(cpu, va)`
+ *   - `kwfex_gva_check_write_v1(cpu, va, len)`
+ *   - `kwfex_gva_last_status_v1()`
+ *   - `kwfex_gva_required_page_fault_v1()`
+ *   - `kwfex_c2_dtlb_r_base_v1(cpu)` / `kwfex_c2_dtlb_w_base_v1(cpu)`
+ *     (also accepts `kwfex_inline_tlb_read_base_v1` / `kwfex_inline_tlb_write_base_v1`)
+ *
+ * Guarantees:
+ *   - 32-page contiguous batch refill on cold DTLB misses (halts immediately
+ *     before the first non-zero ABI 10 fault status).
+ *   - Exact forensic split: `dtlbPreRefillHits` vs `dtlbPostRefillHits`.
+ *   - Strict ABI 10 fault status translation:
+ *       `status=0 -> 0`
+ *       `status=2 -> -6` (`CODE_FLAG`, zero JS write fallback)
+ *       `status=5 -> -5` (`COW_RO`)
+ *       other    -> -1   (`UNMAPPED` / generic fault)
+ *       `required_page_fault_v1()==1 -> pfRestart = 3n`
+ *   - Honest `null` / `"n/a"` reporting for unsupported v1 module counters.
+ *   - `try/finally` guaranteed `unbindAll()` across all resident modules.
+ */
+import {
+  KWFEX_DTLB_BATCH_REFILL_PAGES,
+  KWFEX_DTLB_CODE_FLAG,
+  KWFEX_DTLB_INVALID_TAG,
+  KWFEX_DTLB_PAGE_MASK,
+  KWFEX_DTLB_PAGE_SIZE,
+} from "./kwfex_dtlb_batch_refill_32p.mjs";
+import { createMultiModuleDtlbBus } from "./kwfex_mem1_multi_module_dtlb_bus.mjs";
+
+export const KWFEX_ABI10_STATUS_OK = 0;
+export const KWFEX_ABI10_STATUS_UNMAPPED = 1;
+export const KWFEX_ABI10_STATUS_CODE_FLAG = 2;
+export const KWFEX_ABI10_STATUS_COW_RO = 5;
+export const KWFEX_ABI10_PF_RESTART = 3n;
+
+export function translateAbi10Status(status) {
+  const s = status >>> 0;
+  if (s === KWFEX_ABI10_STATUS_OK) return 0;
+  if (s === KWFEX_ABI10_STATUS_CODE_FLAG) return -6;
+  if (s === KWFEX_ABI10_STATUS_COW_RO) return -5;
+  return -1;
+}
+
+function readKernelBase(kernel, cpu, primaryName, fallbackName) {
+  if (typeof kernel[primaryName] === "function") return BigInt.asUintN(64, BigInt(kernel[primaryName](cpu)));
+  if (typeof kernel[fallbackName] === "function") return BigInt.asUintN(64, BigInt(kernel[fallbackName](cpu)));
+  throw new Error(`createAbi10BusAdapter: missing kernel export ${primaryName} (or ${fallbackName})`);
+}
+
+export function createAbi10BusAdapter({
+  memory,
+  kernel,
+  cpu = 0,
+  genOff = 0n,
+  genMode = 0,
+  asidId = 1n,
+  refillBatchPages = KWFEX_DTLB_BATCH_REFILL_PAGES,
+}) {
+  if (!memory || !memory.buffer) {
+    throw new Error("createAbi10BusAdapter: memory required");
+  }
+  if (!kernel) {
+    throw new Error("createAbi10BusAdapter: kernel required");
+  }
+  for (const fn of [
+    "kwfex_gva_load_u8_v1",
+    "kwfex_gva_check_write_v1",
+    "kwfex_gva_last_status_v1",
+    "kwfex_gva_required_page_fault_v1",
+  ]) {
+    if (typeof kernel[fn] !== "function") {
+      throw new Error(`createAbi10BusAdapter: missing kernel export ${fn}`);
+    }
+  }
+  const maxBatch = Math.max(1, Math.min(64, Number(refillBatchPages) | 0));
+  const getBases = () => ({
+    tlbRBase: readKernelBase(kernel, cpu, "kwfex_c2_dtlb_r_base_v1", "kwfex_inline_tlb_read_base_v1"),
+    tlbWBase: readKernelBase(kernel, cpu, "kwfex_c2_dtlb_w_base_v1", "kwfex_inline_tlb_write_base_v1"),
+  });
+  let { tlbRBase: curRBase, tlbWBase: curWBase } = getBases();
+  let curAsid = BigInt(asidId);
+
+  const stats = {
+    readSlices: 0,
+    writeSlices: 0,
+    preflightReads: 0,
+    preflightWrites: 0,
+    dtlbPreRefillHits: 0,
+    dtlbPostRefillHits: 0,
+    refillCalls: 0,
+    refillPages: 0,
+    codeFlagRejects: 0,
+    cowRoRejects: 0,
+    unmappedRejects: 0,
+    pfRestarts: 0,
+    lastPfRestart: 0n,
+    lastFaultStatus: 0,
+    lastFaultRc: 0,
+  };
+
+  const lookupTlbEntry = (pageVa, isWrite) => {
+    const p = BigInt(pageVa) & ~KWFEX_DTLB_PAGE_MASK;
+    const vpn = p >> 12n;
+    const base = isWrite ? curWBase : curRBase;
+    const slot = Number(vpn & 16383n);
+    const off = Number(base) + slot * 16;
+    if (off < 0 || off + 16 > memory.buffer.byteLength) {
+      return { valid: false, codeFlag: false, hostPage: 0n };
+    }
+    const dv = new DataView(memory.buffer);
+    const tag = dv.getBigUint64(off, true);
+    const add = dv.getBigUint64(off + 8, true);
+    if (tag === KWFEX_DTLB_INVALID_TAG) {
+      return { valid: false, codeFlag: false, hostPage: 0n };
+    }
+    if (isWrite && tag === (vpn | KWFEX_DTLB_CODE_FLAG)) {
+      return { valid: false, codeFlag: true, hostPage: 0n };
+    }
+    if (tag !== vpn) {
+      return { valid: false, codeFlag: false, hostPage: 0n };
+    }
+    const hostPage = BigInt.asUintN(64, p + add);
+    if (hostPage + KWFEX_DTLB_PAGE_SIZE > BigInt(memory.buffer.byteLength)) {
+      return { valid: false, codeFlag: false, hostPage: 0n };
+    }
+    return { valid: true, codeFlag: false, hostPage };
+  };
+
+  // Non-mutating resolver for `bus.invalidateRange`: preserves kernel-owned C2 DTLB tags verbatim.
+  const resolveFromKernelTlb = (pageVa) => {
+    const r = lookupTlbEntry(pageVa, false);
+    const w = lookupTlbEntry(pageVa, true);
+    if (!r.valid && !w.valid && !w.codeFlag) return null;
+    if (w.codeFlag) return { off: r.valid ? r.hostPage : 0n, cowRo: false, codeMarked: true };
+    if (r.valid && !w.valid) return { off: r.hostPage, cowRo: true, codeMarked: false };
+    return { off: w.hostPage, cowRo: false, codeMarked: false };
+  };
+
+  const bus = createMultiModuleDtlbBus({
+    memory,
+    tlbRBase: curRBase,
+    tlbWBase: curWBase,
+    resolvePage: resolveFromKernelTlb,
+    genOff,
+    genMode,
+    asidId: curAsid,
+    refillBatchPages: maxBatch,
+  });
+
+  const recordFault = (status) => {
+    const s = status >>> 0;
+    const rc = translateAbi10Status(s);
+    stats.lastFaultStatus = s;
+    stats.lastFaultRc = rc;
+    if (rc === -6) stats.codeFlagRejects++;
+    else if (rc === -5) stats.cowRoRejects++;
+    else stats.unmappedRejects++;
+    if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+      stats.pfRestarts++;
+      stats.lastPfRestart = KWFEX_ABI10_PF_RESTART;
+    }
+    return rc;
+  };
+
+  const refillViaKernel = (startPage, isWrite) => {
+    stats.refillCalls++;
+    const probe = (va) => {
+      if (isWrite) {
+        return kernel.kwfex_gva_check_write_v1(cpu, va, 1) >>> 0;
+      }
+      kernel.kwfex_gva_load_u8_v1(cpu, va);
+      return kernel.kwfex_gva_last_status_v1() >>> 0;
+    };
+    const st0 = probe(startPage);
+    if (st0 !== KWFEX_ABI10_STATUS_OK) {
+      return { ok: false, rc: recordFault(st0), installed: 0 };
+    }
+    let installed = 1;
+    for (let i = 1; i < maxBatch; i++) {
+      const nextVa = startPage + BigInt(i) * KWFEX_DTLB_PAGE_SIZE;
+      const st = probe(nextVa);
+      if (st !== KWFEX_ABI10_STATUS_OK) break;
+      installed++;
+    }
+    stats.refillPages += installed;
+    return { ok: true, rc: 0, installed };
+  };
+
+  const pageSlice = (privMem, va, maxBytes, outPtr, isWrite) => {
+    if (isWrite) stats.writeSlices++; else stats.readSlices++;
+    const addr = BigInt(va);
+    const pbase = addr & ~KWFEX_DTLB_PAGE_MASK;
+    const poff = addr & KWFEX_DTLB_PAGE_MASK;
+    let ent = lookupTlbEntry(pbase, isWrite);
+    if (isWrite && ent.codeFlag) {
+      stats.codeFlagRejects++;
+      stats.lastFaultStatus = KWFEX_ABI10_STATUS_CODE_FLAG;
+      stats.lastFaultRc = -6;
+      return -6;
+    }
+    if (ent.valid) {
+      stats.dtlbPreRefillHits++;
+    } else {
+      const rf = refillViaKernel(pbase, isWrite);
+      if (!rf.ok) return rf.rc;
+      ent = lookupTlbEntry(pbase, isWrite);
+      if (isWrite && ent.codeFlag) {
+        stats.codeFlagRejects++;
+        stats.lastFaultStatus = KWFEX_ABI10_STATUS_CODE_FLAG;
+        stats.lastFaultRc = -6;
+        return -6;
+      }
+      if (!ent.valid) {
+        stats.unmappedRejects++;
+        return -1;
+      }
+      stats.dtlbPostRefillHits++;
+    }
+    new DataView(privMem.buffer).setBigUint64(Number(outPtr), ent.hostPage + poff, true);
+    return Math.min(Number(maxBytes), Number(KWFEX_DTLB_PAGE_SIZE - poff));
+  };
+
+  const preflight = (va, len, isWrite) => {
+    if (isWrite) stats.preflightWrites++; else stats.preflightReads++;
+    if (Number(len) <= 0) return 0;
+    const base = BigInt(va);
+    const s = base & ~KWFEX_DTLB_PAGE_MASK;
+    const e = (base + BigInt(len) - 1n) & ~KWFEX_DTLB_PAGE_MASK;
+    for (let p = s; p <= e; p += KWFEX_DTLB_PAGE_SIZE) {
+      const ent = lookupTlbEntry(p, isWrite);
+      if (isWrite && ent.codeFlag) {
+        stats.codeFlagRejects++;
+        stats.lastFaultStatus = KWFEX_ABI10_STATUS_CODE_FLAG;
+        stats.lastFaultRc = -6;
+        return -6;
+      }
+      if (ent.valid) {
+        stats.dtlbPreRefillHits++;
+        continue;
+      }
+      const rf = refillViaKernel(p, isWrite);
+      if (!rf.ok) return rf.rc;
+      const after = lookupTlbEntry(p, isWrite);
+      if (isWrite && after.codeFlag) {
+        stats.codeFlagRejects++;
+        return -6;
+      }
+      if (!after.valid) {
+        stats.unmappedRejects++;
+        return -1;
+      }
+      stats.dtlbPostRefillHits++;
+    }
+    return 0;
+  };
+
+  const makeImportsFor = (_name, getPrivMem) => ({
+    kwfex_guest_mem: { memory },
+    kwfex_guestva_raw: {
+      page_slice_read_span:  (va, n, outPtr) => pageSlice(getPrivMem(), va, n, outPtr, false),
+      page_slice_write_span: (va, n, outPtr) => pageSlice(getPrivMem(), va, n, outPtr, true),
+      preflight_read_span:   (va, n) => preflight(va, n, false),
+      preflight_write_span:  (va, n) => preflight(va, n, true),
+    },
+  });
+
+  const syncBasesFromKernel = () => {
+    const next = getBases();
+    curRBase = next.tlbRBase;
+    curWBase = next.tlbWBase;
+    return next;
+  };
+
+  const bindAll = (opts = {}) => {
+    syncBasesFromKernel();
+    if (opts.asidId !== undefined) curAsid = BigInt(opts.asidId);
+    bus.bindAll({ tlbRBase: curRBase, tlbWBase: curWBase, asidId: curAsid, ...opts });
+  };
+
+  const switchAsid = (nextAsidId) => {
+    syncBasesFromKernel();
+    curAsid = BigInt(nextAsidId);
+    bus.switchAsid(curAsid, curRBase, curWBase);
+  };
+
+  const withAllBound = (fn, opts = {}) => {
+    syncBasesFromKernel();
+    if (opts.asidId !== undefined) curAsid = BigInt(opts.asidId);
+    return bus.withAllBound(fn, { tlbRBase: curRBase, tlbWBase: curWBase, asidId: curAsid, ...opts });
+  };
+
+  const withAbi10Dispatch = (fn, opts = {}) => {
+    stats.lastPfRestart = 0n;
+    stats.lastFaultStatus = 0;
+    stats.lastFaultRc = 0;
+    syncBasesFromKernel();
+    if (opts.asidId !== undefined) curAsid = BigInt(opts.asidId);
+    return bus.withAllBound(() => {
+      const value = fn();
+      if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+        const st = kernel.kwfex_gva_last_status_v1() >>> 0;
+        stats.pfRestarts++;
+        stats.lastPfRestart = KWFEX_ABI10_PF_RESTART;
+        stats.lastFaultStatus = st;
+        stats.lastFaultRc = translateAbi10Status(st);
+        return { ok: false, value, pfRestart: KWFEX_ABI10_PF_RESTART, status: st, rc: stats.lastFaultRc };
+      }
+      return { ok: true, value, pfRestart: 0n, status: 0, rc: 0 };
+    }, { tlbRBase: curRBase, tlbWBase: curWBase, asidId: curAsid, ...opts });
+  };
+
+  const invalidateRange = (va, len) => {
+    syncBasesFromKernel();
+    bus.refiller.setBases(curRBase, curWBase);
+    return bus.invalidateRange(va, len);
+  };
+
+  const getFormattedModuleReport = (scratchPtr = 4200) => {
+    const raw = bus.getModuleReport(scratchPtr);
+    const out = {};
+    for (const [name, info] of Object.entries(raw)) {
+      out[name] = {
+        tier: info.tier,
+        victimHits: info.victimHits === null ? "n/a" : String(info.victimHits),
+        genInvalidations: info.genInvalidations === null ? "n/a" : String(info.genInvalidations),
+      };
+    }
+    return out;
+  };
+
+  const resetStats = () => {
+    stats.readSlices = 0;
+    stats.writeSlices = 0;
+    stats.preflightReads = 0;
+    stats.preflightWrites = 0;
+    stats.dtlbPreRefillHits = 0;
+    stats.dtlbPostRefillHits = 0;
+    stats.refillCalls = 0;
+    stats.refillPages = 0;
+    stats.codeFlagRejects = 0;
+    stats.cowRoRejects = 0;
+    stats.unmappedRejects = 0;
+    stats.pfRestarts = 0;
+    stats.lastPfRestart = 0n;
+    stats.lastFaultStatus = 0;
+    stats.lastFaultRc = 0;
+    bus.resetStats();
+  };
+
+  return {
+    bus,
+    registerModule: bus.registerModule,
+    unregisterModule: bus.unregisterModule,
+    bindAll,
+    unbindAll: bus.unbindAll,
+    withAllBound,
+    withAbi10Dispatch,
+    switchAsid,
+    bumpGen: bus.bumpGen,
+    invalidateRange,
+    makeImportsFor,
+    getModuleReport: bus.getModuleReport,
+    getFormattedModuleReport,
+    getStats: () => ({ ...stats, moduleCount: bus.getBusStats().moduleCount }),
+    resetStats,
+  };
+}
