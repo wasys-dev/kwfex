@@ -1194,7 +1194,7 @@ if (kadMem1WasmPath) {
   });
   afHost.inst = afInst;
   afHost.mapRange(KA_REQ, 4096);
-  afHost.mapRange(KA_SRC, pngBytes.length);
+  afHost.mapRange(KA_SRC, Math.max(pngBytes.length, zlibBytes.length));
   const nKadPages = Math.ceil(K_DIB_BYTES / 4096);
   for (let p = nKadPages - 1; p >= 0; p--) afHost.mapRange(KA_DIB + BigInt(p * 4096), 4096);
   afHost.writeBytes(KA_SRC, pngBytes);
@@ -2538,11 +2538,13 @@ if (kbtMem1WasmPath) {
       scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
       dtlbSamples.push(performance.now() - t1);
     }
+    const jsMin = Math.min(...jsSamples), jsMax = Math.max(...jsSamples);
+    const dtlbMin = Math.min(...dtlbSamples), dtlbMax = Math.max(...dtlbSamples);
     const jsMedMs = median(jsSamples);
     const dtlbMedMs = median(dtlbSamples);
     const dtlbSpeedupX = jsMedMs / Math.max(0.001, dtlbMedMs);
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
-    console.log(`PASS [KBT1_MEM1_INLINE_DTLB_ZERO_JS] entries=16384 warm_slices=0r/0w warm_pf=0r/0w js_hosted_ms=${jsMedMs.toFixed(3)} inline_dtlb_ms=${dtlbMedMs.toFixed(3)} dtlb_vs_js=${dtlbSpeedupX.toFixed(2)}x code_flag=-6 ro_fallback=-5 unbind_fallback=ok parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+    console.log(`PASS [KBT1_MEM1_INLINE_DTLB_ZERO_JS] entries=16384 warm_slices=0r/0w warm_pf=0r/0w js_hosted_ms=${jsMedMs.toFixed(3)}[${jsMin.toFixed(3)}..${jsMax.toFixed(3)}] inline_dtlb_ms=${dtlbMedMs.toFixed(3)}[${dtlbMin.toFixed(3)}..${dtlbMax.toFixed(3)}] dtlb_vs_js=${dtlbSpeedupX.toFixed(2)}x code_flag=-6 ro_fallback=-5 unbind_fallback=ok parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
   /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:
