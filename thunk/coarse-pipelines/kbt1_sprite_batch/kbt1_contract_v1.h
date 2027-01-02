@@ -34,7 +34,12 @@ enum {
   KBT1_CMD_TRANSPARENT_BLT   = 8u, /* Win32 TransparentBlt 32bpp chroma-key: skip src_rgb == (color_argb&0x00ffffffu) */
   KBT1_CMD_BLEND_SRC_ALPHA   = 9u, /* Exact Wine 11.0 AC_SRC_ALPHA premul + SourceConstantAlpha (flags&0xff) */
   KBT1_CMD_ROP_BLT           = 10u, /* Bitwise ROPs: flags&0xff = KBT1_ROP_*, flags&0x300 = alpha mask mode */
+  KBT1_CMD_GLYPH_ALPHA8      = 11u, /* 8-bit coverage mask (bpp=1) + color_argb fg -> 32bpp dst (flags: KBT1_GLYPH_*) */
+  KBT1_CMD_GLYPH_SUBPIXEL_LCD = 12u, /* 32bpp RGB-alpha mask (bpp=4) + color_argb fg -> 32bpp dst (flags: KBT1_GLYPH_*) */
 };
+
+/* Optional bit flags for KBT1_CMD_GLYPH_ALPHA8 (op=11) / KBT1_CMD_GLYPH_SUBPIXEL_LCD (op=12): */
+#define KBT1_GLYPH_PRESERVE_DST_ALPHA 0x1u /* Keep destination byte 3 unchanged */
 
 /* Sub-ops & optional byte-3 alpha flags for KBT1_CMD_ROP_BLT (op=10): */
 #define KBT1_ROP_DSTINVERT   1u    /* No src: dst = ~dst */

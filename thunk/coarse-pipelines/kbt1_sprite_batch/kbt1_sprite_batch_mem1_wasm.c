@@ -1116,6 +1116,193 @@ static inline void blend_src_alpha_m1(
   }
 }
 
+/* Page-safe single-byte load from mem0 via aligned u32 load (zero new imports). */
+static inline uint32_t m1_load_u8_safe(uint64_t off) {
+  return (m1_load_u32(off & ~3ull) >> (uint32_t)((off & 3ull) * 8u)) & 0xffu;
+}
+
+static inline uint32_t cmd_src_bpp(const struct kbt1_cmd_v1 *c) {
+  return (c->op == KBT1_CMD_GLYPH_ALPHA8) ? 1u : fmt_bpp(c->src_fmt);
+}
+
+static inline uint32_t glyph_alpha8_px_u32(
+    uint32_t dpx, uint32_t cov, uint32_t dst_fmt, uint32_t fg_argb, uint32_t flags) {
+  if (cov == 0u) return dpx;
+  const uint32_t fg_a = (fg_argb >> 24u) & 0xffu;
+  if (fg_a == 0u) return dpx;
+  const uint32_t eff_a = (fg_a == 255u) ? cov : ((cov * fg_a + 127u) / 255u);
+  if (eff_a == 0u) return dpx;
+  const uint32_t inv_a = 255u - eff_a;
+  const uint32_t fg_r = (fg_argb >> 16u) & 0xffu;
+  const uint32_t fg_g = (fg_argb >> 8u) & 0xffu;
+  const uint32_t fg_b = fg_argb & 0xffu;
+  const uint32_t dr = (dst_fmt == KBT1_FMT_BGRA) ? ((dpx >> 16u) & 0xffu) : (dpx & 0xffu);
+  const uint32_t dg = (dpx >> 8u) & 0xffu;
+  const uint32_t db = (dst_fmt == KBT1_FMT_BGRA) ? (dpx & 0xffu) : ((dpx >> 16u) & 0xffu);
+  const uint32_t da = (dpx >> 24u) & 0xffu;
+  const uint32_t or_ = (fg_r * eff_a + dr * inv_a + 127u) / 255u;
+  const uint32_t og_ = (fg_g * eff_a + dg * inv_a + 127u) / 255u;
+  const uint32_t ob_ = (fg_b * eff_a + db * inv_a + 127u) / 255u;
+  const uint32_t oa_ = (flags & KBT1_GLYPH_PRESERVE_DST_ALPHA)
+      ? da
+      : (eff_a + (da * inv_a + 127u) / 255u);
+  if (dst_fmt == KBT1_FMT_BGRA) return ob_ | (og_ << 8u) | (or_ << 16u) | (oa_ << 24u);
+  return or_ | (og_ << 8u) | (ob_ << 16u) | (oa_ << 24u);
+}
+
+static inline uint32_t glyph_lcd_px_u32(
+    uint32_t dpx, uint32_t spx, uint32_t dst_fmt, uint32_t src_fmt, uint32_t fg_argb, uint32_t flags) {
+  const uint32_t fg_a = (fg_argb >> 24u) & 0xffu;
+  if (fg_a == 0u || (spx & 0x00ffffffu) == 0u) return dpx;
+  const uint32_t sr = (src_fmt == KBT1_FMT_BGRA) ? ((spx >> 16u) & 0xffu) : (spx & 0xffu);
+  const uint32_t sg = (spx >> 8u) & 0xffu;
+  const uint32_t sb = (src_fmt == KBT1_FMT_BGRA) ? (spx & 0xffu) : ((spx >> 16u) & 0xffu);
+  const uint32_t ar = (fg_a == 255u) ? sr : ((sr * fg_a + 127u) / 255u);
+  const uint32_t ag = (fg_a == 255u) ? sg : ((sg * fg_a + 127u) / 255u);
+  const uint32_t ab = (fg_a == 255u) ? sb : ((sb * fg_a + 127u) / 255u);
+  const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
+  if (amax == 0u) return dpx;
+  const uint32_t fg_r = (fg_argb >> 16u) & 0xffu;
+  const uint32_t fg_g = (fg_argb >> 8u) & 0xffu;
+  const uint32_t fg_b = fg_argb & 0xffu;
+  const uint32_t dr = (dst_fmt == KBT1_FMT_BGRA) ? ((dpx >> 16u) & 0xffu) : (dpx & 0xffu);
+  const uint32_t dg = (dpx >> 8u) & 0xffu;
+  const uint32_t db = (dst_fmt == KBT1_FMT_BGRA) ? (dpx & 0xffu) : ((dpx >> 16u) & 0xffu);
+  const uint32_t da = (dpx >> 24u) & 0xffu;
+  const uint32_t or_ = (fg_r * ar + dr * (255u - ar) + 127u) / 255u;
+  const uint32_t og_ = (fg_g * ag + dg * (255u - ag) + 127u) / 255u;
+  const uint32_t ob_ = (fg_b * ab + db * (255u - ab) + 127u) / 255u;
+  const uint32_t oa_ = (flags & KBT1_GLYPH_PRESERVE_DST_ALPHA)
+      ? da
+      : (amax + (da * (255u - amax) + 127u) / 255u);
+  if (dst_fmt == KBT1_FMT_BGRA) return ob_ | (og_ << 8u) | (or_ << 16u) | (oa_ << 24u);
+  return or_ | (og_ << 8u) | (ob_ << 16u) | (oa_ << 24u);
+}
+
+static inline void glyph_alpha8_m1(
+    uint64_t d_off, uint64_t s_off, uint32_t count,
+    uint32_t dst_fmt, uint32_t fg_argb, uint32_t flags, int use_simd) {
+  const uint32_t fg_a = (fg_argb >> 24u) & 0xffu;
+  if (fg_a == 0u) return;
+  uint32_t i = 0u;
+#ifdef __wasm_simd128__
+  if (use_simd) {
+    const v128_t v255 = wasm_i16x8_splat(255);
+    const v128_t a_mask = wasm_i16x8_make(0, 0, 0, -1, 0, 0, 0, -1);
+    const int16_t fg_r = (int16_t)((fg_argb >> 16u) & 0xffu);
+    const int16_t fg_g = (int16_t)((fg_argb >> 8u) & 0xffu);
+    const int16_t fg_b = (int16_t)(fg_argb & 0xffu);
+    const int16_t c0 = (dst_fmt == KBT1_FMT_BGRA) ? fg_b : fg_r;
+    const int16_t c2 = (dst_fmt == KBT1_FMT_BGRA) ? fg_r : fg_b;
+    const v128_t fg16 = wasm_i16x8_make(c0, fg_g, c2, 0, c0, fg_g, c2, 0);
+    const int preserve_a = (flags & KBT1_GLYPH_PRESERVE_DST_ALPHA) != 0u;
+    for (; i + 4u <= count; i += 4u) {
+      const uint64_t soff = s_off + (uint64_t)i;
+      const uint32_t cov0 = m1_load_u8_safe(soff + 0u);
+      const uint32_t cov1 = m1_load_u8_safe(soff + 1u);
+      const uint32_t cov2 = m1_load_u8_safe(soff + 2u);
+      const uint32_t cov3 = m1_load_u8_safe(soff + 3u);
+      if ((cov0 | cov1 | cov2 | cov3) == 0u) continue;
+      const uint32_t ea0 = (fg_a == 255u) ? cov0 : ((cov0 * fg_a + 127u) / 255u);
+      const uint32_t ea1 = (fg_a == 255u) ? cov1 : ((cov1 * fg_a + 127u) / 255u);
+      const uint32_t ea2 = (fg_a == 255u) ? cov2 : ((cov2 * fg_a + 127u) / 255u);
+      const uint32_t ea3 = (fg_a == 255u) ? cov3 : ((cov3 * fg_a + 127u) / 255u);
+      if ((ea0 | ea1 | ea2 | ea3) == 0u) continue;
+      const uint64_t doff = d_off + (uint64_t)i * 4u;
+      const v128_t dv = m1_load_v128(doff);
+      const v128_t d_lo = wasm_u16x8_extend_low_u8x16(dv);
+      const v128_t d_hi = wasm_u16x8_extend_high_u8x16(dv);
+      const v128_t a_lo = wasm_i16x8_make((int16_t)ea0, (int16_t)ea0, (int16_t)ea0, (int16_t)ea0,
+                                          (int16_t)ea1, (int16_t)ea1, (int16_t)ea1, (int16_t)ea1);
+      const v128_t a_hi = wasm_i16x8_make((int16_t)ea2, (int16_t)ea2, (int16_t)ea2, (int16_t)ea2,
+                                          (int16_t)ea3, (int16_t)ea3, (int16_t)ea3, (int16_t)ea3);
+      const v128_t inv_lo = wasm_i16x8_sub(v255, a_lo);
+      const v128_t inv_hi = wasm_i16x8_sub(v255, a_hi);
+      const v128_t rgb_lo = div255_round_u16x8(wasm_i16x8_add(wasm_i16x8_mul(fg16, a_lo), wasm_i16x8_mul(d_lo, inv_lo)));
+      const v128_t rgb_hi = div255_round_u16x8(wasm_i16x8_add(wasm_i16x8_mul(fg16, a_hi), wasm_i16x8_mul(d_hi, inv_hi)));
+      const v128_t ao_lo = preserve_a ? d_lo : wasm_i16x8_add(a_lo, div255_round_u16x8(wasm_i16x8_mul(d_lo, inv_lo)));
+      const v128_t ao_hi = preserve_a ? d_hi : wasm_i16x8_add(a_hi, div255_round_u16x8(wasm_i16x8_mul(d_hi, inv_hi)));
+      const v128_t lo = wasm_v128_bitselect(ao_lo, rgb_lo, a_mask);
+      const v128_t hi = wasm_v128_bitselect(ao_hi, rgb_hi, a_mask);
+      m1_store_v128(doff, wasm_u8x16_narrow_i16x8(lo, hi));
+    }
+  }
+#else
+  (void)use_simd;
+#endif
+  for (; i < count; ++i) {
+    const uint32_t cov = m1_load_u8_safe(s_off + (uint64_t)i);
+    if (cov == 0u) continue;
+    const uint64_t doff = d_off + (uint64_t)i * 4u;
+    m1_store_u32(doff, glyph_alpha8_px_u32(m1_load_u32(doff), cov, dst_fmt, fg_argb, flags));
+  }
+}
+
+static inline void glyph_lcd_m1(
+    uint64_t d_off, uint64_t s_off, uint32_t count,
+    uint32_t dst_fmt, uint32_t src_fmt, uint32_t fg_argb, uint32_t flags, int use_simd) {
+  const uint32_t fg_a = (fg_argb >> 24u) & 0xffu;
+  if (fg_a == 0u) return;
+  uint32_t i = 0u;
+#ifdef __wasm_simd128__
+  if (use_simd) {
+    const v128_t v255 = wasm_i16x8_splat(255);
+    const v128_t v_fga = wasm_i16x8_splat((int16_t)fg_a);
+    const v128_t rgb_mask = wasm_i32x4_splat(0x00ffffff);
+    const v128_t a_mask = wasm_i16x8_make(0, 0, 0, -1, 0, 0, 0, -1);
+    const int16_t fg_r = (int16_t)((fg_argb >> 16u) & 0xffu);
+    const int16_t fg_g = (int16_t)((fg_argb >> 8u) & 0xffu);
+    const int16_t fg_b = (int16_t)(fg_argb & 0xffu);
+    const int16_t c0 = (dst_fmt == KBT1_FMT_BGRA) ? fg_b : fg_r;
+    const int16_t c2 = (dst_fmt == KBT1_FMT_BGRA) ? fg_r : fg_b;
+    const v128_t fg16 = wasm_i16x8_make(c0, fg_g, c2, 0, c0, fg_g, c2, 0);
+    const int swap_rb = (dst_fmt != src_fmt);
+    const int preserve_a = (flags & KBT1_GLYPH_PRESERVE_DST_ALPHA) != 0u;
+    const int scale_a = (fg_a != 255u);
+    for (; i + 4u <= count; i += 4u) {
+      v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
+      if (!wasm_v128_any_true(wasm_v128_and(sv, rgb_mask))) continue;
+      if (swap_rb) {
+        sv = wasm_i8x16_shuffle(sv, sv, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+      }
+      v128_t a_lo = wasm_u16x8_extend_low_u8x16(sv);
+      v128_t a_hi = wasm_u16x8_extend_high_u8x16(sv);
+      if (scale_a) {
+        a_lo = div255_round_u16x8(wasm_i16x8_mul(a_lo, v_fga));
+        a_hi = div255_round_u16x8(wasm_i16x8_mul(a_hi, v_fga));
+      }
+      const v128_t mx_lo0 = wasm_u16x8_max(
+          wasm_i16x8_shuffle(a_lo, a_lo, 0, 0, 0, 0, 4, 4, 4, 4),
+          wasm_i16x8_shuffle(a_lo, a_lo, 1, 1, 1, 1, 5, 5, 5, 5));
+      const v128_t am_lo = wasm_u16x8_max(mx_lo0, wasm_i16x8_shuffle(a_lo, a_lo, 2, 2, 2, 2, 6, 6, 6, 6));
+      const v128_t mx_hi0 = wasm_u16x8_max(
+          wasm_i16x8_shuffle(a_hi, a_hi, 0, 0, 0, 0, 4, 4, 4, 4),
+          wasm_i16x8_shuffle(a_hi, a_hi, 1, 1, 1, 1, 5, 5, 5, 5));
+      const v128_t am_hi = wasm_u16x8_max(mx_hi0, wasm_i16x8_shuffle(a_hi, a_hi, 2, 2, 2, 2, 6, 6, 6, 6));
+      const uint64_t doff = d_off + (uint64_t)i * 4u;
+      const v128_t dv = m1_load_v128(doff);
+      const v128_t d_lo = wasm_u16x8_extend_low_u8x16(dv);
+      const v128_t d_hi = wasm_u16x8_extend_high_u8x16(dv);
+      const v128_t rgb_lo = div255_round_u16x8(wasm_i16x8_add(wasm_i16x8_mul(fg16, a_lo), wasm_i16x8_mul(d_lo, wasm_i16x8_sub(v255, a_lo))));
+      const v128_t rgb_hi = div255_round_u16x8(wasm_i16x8_add(wasm_i16x8_mul(fg16, a_hi), wasm_i16x8_mul(d_hi, wasm_i16x8_sub(v255, a_hi))));
+      const v128_t ao_lo = preserve_a ? d_lo : wasm_i16x8_add(am_lo, div255_round_u16x8(wasm_i16x8_mul(d_lo, wasm_i16x8_sub(v255, am_lo))));
+      const v128_t ao_hi = preserve_a ? d_hi : wasm_i16x8_add(am_hi, div255_round_u16x8(wasm_i16x8_mul(d_hi, wasm_i16x8_sub(v255, am_hi))));
+      const v128_t lo = wasm_v128_bitselect(ao_lo, rgb_lo, a_mask);
+      const v128_t hi = wasm_v128_bitselect(ao_hi, rgb_hi, a_mask);
+      m1_store_v128(doff, wasm_u8x16_narrow_i16x8(lo, hi));
+    }
+  }
+#else
+  (void)use_simd;
+#endif
+  for (; i < count; ++i) {
+    const uint32_t spx = m1_load_u32(s_off + (uint64_t)i * 4u);
+    if ((spx & 0x00ffffffu) == 0u) continue;
+    const uint64_t doff = d_off + (uint64_t)i * 4u;
+    m1_store_u32(doff, glyph_lcd_px_u32(m1_load_u32(doff), spx, dst_fmt, src_fmt, fg_argb, flags));
+  }
+}
+
 static inline uint32_t bilerp_px_u32(
     uint32_t p00, uint32_t p10, uint32_t p01, uint32_t p11, uint32_t fx, uint32_t fy) {
   const uint32_t ifx = 256u - fx;
@@ -1343,6 +1530,15 @@ static int32_t exec_row_split_fallback(
     }
     return g_write_all(dst_rva, g_dst_row, row_bytes);
   }
+  if (c->op == KBT1_CMD_GLYPH_ALPHA8) {
+    if ((rc = g_read_all(src_rva, g_src_row, cw)) != 0) return rc;
+    if ((rc = g_read_all(dst_rva, g_dst_row, row_bytes)) != 0) return rc;
+    uint32_t *dw = (uint32_t *)g_dst_row;
+    for (uint32_t i = 0u; i < cw; ++i) {
+      dw[i] = glyph_alpha8_px_u32(dw[i], g_src_row[i], dst_fmt, c->color_argb, c->flags);
+    }
+    return g_write_all(dst_rva, g_dst_row, row_bytes);
+  }
   if ((rc = g_read_all(src_rva, g_src_row, row_bytes)) != 0) return rc;
   const uint32_t *sw = (const uint32_t *)g_src_row;
   uint32_t *dw = (uint32_t *)g_dst_row;
@@ -1369,6 +1565,8 @@ static int32_t exec_row_split_fallback(
   } else if (c->op == KBT1_CMD_BLEND_SRC_ALPHA) {
     const uint32_t ca = c->flags & 0xffu;
     for (uint32_t i = 0u; i < cw; ++i) dw[i] = blend_src_alpha_px_u32(dw[i], sw[i], dst_fmt, c->src_fmt, ca);
+  } else if (c->op == KBT1_CMD_GLYPH_SUBPIXEL_LCD) {
+    for (uint32_t i = 0u; i < cw; ++i) dw[i] = glyph_lcd_px_u32(dw[i], sw[i], dst_fmt, c->src_fmt, c->color_argb, c->flags);
   } else {
     for (uint32_t i = 0u; i < cw; ++i) dw[i] = blend_px_u32(dw[i], sw[i], dst_fmt, c->src_fmt, c->flags & 0xffu, 1);
   }
@@ -1376,7 +1574,7 @@ static int32_t exec_row_split_fallback(
 }
 
 static int32_t validate_cmd(const struct kbt1_cmd_v1 *c, uint64_t dst_va, uint64_t dst_bytes) {
-  if (c->op < KBT1_CMD_SOLID_RECT || c->op > KBT1_CMD_ROP_BLT) return -KWFEX_CF_ST_BAD_ARG;
+  if (c->op < KBT1_CMD_SOLID_RECT || c->op > KBT1_CMD_GLYPH_SUBPIXEL_LCD) return -KWFEX_CF_ST_BAD_ARG;
   if (c->op == KBT1_CMD_SOLID_RECT || c->op == KBT1_CMD_SCROLL_SELF) return KWFEX_CF_ST_OK;
   if (c->op == KBT1_CMD_ROP_BLT) {
     const uint32_t rop = c->flags & 0xffu;
@@ -1385,7 +1583,7 @@ static int32_t validate_cmd(const struct kbt1_cmd_v1 *c, uint64_t dst_va, uint64
   }
   const int allow_packed_fmt = (c->op == KBT1_CMD_BLIT_OPAQUE || c->op == KBT1_CMD_STRETCH_RECT);
   if (c->src_fmt > (allow_packed_fmt ? KBT1_FMT_BGR24 : KBT1_FMT_RGBA)) return -KWFEX_CF_ST_BAD_ARG;
-  const uint32_t bpp = fmt_bpp(c->src_fmt);
+  const uint32_t bpp = cmd_src_bpp(c);
   if (c->src_atlas_w == 0u || c->src_atlas_h == 0u || c->src_stride < c->src_atlas_w * bpp) {
     return -KWFEX_CF_ST_BAD_ARG;
   }
@@ -1494,12 +1692,15 @@ static int32_t exec_tiny_batch_mem1(
     if (c->op != KBT1_CMD_SOLID_RECT &&
         c->op != KBT1_CMD_BLIT_OPAQUE &&
         c->op != KBT1_CMD_TRANSPARENT_BLT &&
-        c->op != KBT1_CMD_BLEND_SRC_ALPHA) {
+        c->op != KBT1_CMD_BLEND_SRC_ALPHA &&
+        c->op != KBT1_CMD_GLYPH_ALPHA8 &&
+        c->op != KBT1_CMD_GLYPH_SUBPIXEL_LCD) {
       return 1; /* let general path handle STRETCH/SCROLL/ROP/ALPHA_OVER/PREMUL */
     }
     if (c->op == KBT1_CMD_SOLID_RECT) continue;
     if (c->src_fmt > KBT1_FMT_RGBA) return -KWFEX_CF_ST_BAD_ARG;
-    if (c->src_atlas_w == 0u || c->src_atlas_h == 0u || c->src_stride < c->src_atlas_w * 4u) {
+    const uint32_t bpp = cmd_src_bpp(c);
+    if (c->src_atlas_w == 0u || c->src_atlas_h == 0u || c->src_stride < c->src_atlas_w * bpp) {
       return -KWFEX_CF_ST_BAD_ARG;
     }
     if (c->src_x > c->src_atlas_w || c->src_y > c->src_atlas_h ||
@@ -1553,13 +1754,15 @@ static int32_t exec_tiny_batch_mem1(
       continue;
     }
     const uint32_t sx_off = (uint32_t)(x_lo - c->dst_x);
+    const uint32_t s_bpp = cmd_src_bpp(c);
+    const uint32_t s_row_bytes = cw * s_bpp;
     for (int32_t dy = y_lo; dy < y_hi; ++dy) {
       const uint32_t sy = c->src_y + (uint32_t)(dy - c->dst_y);
       const uint64_t d_rva = req->dst_dib_va + (uint64_t)(uint32_t)dy * req->dst_stride + (uint64_t)(uint32_t)x_lo * 4u;
-      const uint64_t s_rva = c->src_va + (uint64_t)sy * c->src_stride + (uint64_t)(c->src_x + sx_off) * 4u;
+      const uint64_t s_rva = c->src_va + (uint64_t)sy * c->src_stride + (uint64_t)(c->src_x + sx_off) * s_bpp;
       const uint32_t d_poff = (uint32_t)(d_rva & 4095ull);
       const uint32_t s_poff = (uint32_t)(s_rva & 4095ull);
-      if (d_poff + row_bytes <= 4096u && s_poff + row_bytes <= 4096u) {
+      if (d_poff + row_bytes <= 4096u && s_poff + s_row_bytes <= 4096u) {
         const uint64_t d_pva = d_rva & ~4095ull;
         const uint64_t s_pva = s_rva & ~4095ull;
         if (d_pva != last_d_pva) {
@@ -1576,6 +1779,10 @@ static int32_t exec_tiny_batch_mem1(
           copy_opaque_m1(d_off, s_off, cw, req->dst_fmt, c->src_fmt);
         } else if (c->op == KBT1_CMD_TRANSPARENT_BLT) {
           transparent_blt_m1(d_off, s_off, cw, req->dst_fmt, c->src_fmt, c->color_argb, use_simd);
+        } else if (c->op == KBT1_CMD_GLYPH_ALPHA8) {
+          glyph_alpha8_m1(d_off, s_off, cw, req->dst_fmt, c->color_argb, c->flags, use_simd);
+        } else if (c->op == KBT1_CMD_GLYPH_SUBPIXEL_LCD) {
+          glyph_lcd_m1(d_off, s_off, cw, req->dst_fmt, c->src_fmt, c->color_argb, c->flags, use_simd);
         } else {
           blend_src_alpha_m1(d_off, s_off, cw, req->dst_fmt, c->src_fmt, c->flags & 0xffu, use_simd);
         }
@@ -1713,7 +1920,7 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
       }
     }
 
-    const uint32_t s_bpp = fmt_bpp(c->src_fmt);
+    const uint32_t s_bpp = cmd_src_bpp(c);
     const uint32_t s_row_bytes = cw * s_bpp;
     const uint64_t atlas_end = c->src_va + (uint64_t)c->src_stride * (uint64_t)c->src_atlas_h;
     g_src_base_va = c->src_va;
@@ -1742,6 +1949,10 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
           transparent_blt_m1(d_off, s_off, cw, req.dst_fmt, c->src_fmt, c->color_argb, use_simd);
         } else if (c->op == KBT1_CMD_BLEND_SRC_ALPHA) {
           blend_src_alpha_m1(d_off, s_off, cw, req.dst_fmt, c->src_fmt, c->flags & 0xffu, use_simd);
+        } else if (c->op == KBT1_CMD_GLYPH_ALPHA8) {
+          glyph_alpha8_m1(d_off, s_off, cw, req.dst_fmt, c->color_argb, c->flags, use_simd);
+        } else if (c->op == KBT1_CMD_GLYPH_SUBPIXEL_LCD) {
+          glyph_lcd_m1(d_off, s_off, cw, req.dst_fmt, c->src_fmt, c->color_argb, c->flags, use_simd);
         } else {
           blend_row_m1(d_off, s_off, cw, req.dst_fmt, c->src_fmt, c->flags & 0xffu, 1);
         }

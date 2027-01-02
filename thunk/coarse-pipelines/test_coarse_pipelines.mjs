@@ -3192,7 +3192,7 @@ if (kbtMem1WasmPath) {
       "KBT1_MEM1 nuklear tiny-batch CODE_FLAG -6 zero mutation");
     writeDtlbEntry(tlbWBase, midScatPage, midVpn, midOff);
 
-    const NK_CALLS = 2000;
+    const NK_CALLS = 4000;
     const nkJsS = [], nkDtS = [];
     for (let r = 0; r < 5; r++) {
       scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
@@ -3208,6 +3208,154 @@ if (kbtMem1WasmPath) {
     const nkMinTrial = Math.min(...nkJsS, ...nkDtS);
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     console.log(`PASS [KBT1_MEM1_NUKLEAR_TINY2] calls=${NK_CALLS}x2cmds warm=0r/0w/0pf code_flag=-6 sha=${nkSmSha.slice(0, 12)} js_hosted_ms=${nkJsM.toFixed(3)}[${Math.min(...nkJsS).toFixed(3)}..${Math.max(...nkJsS).toFixed(3)}] inline_dtlb_ms=${nkDtM.toFixed(3)}[${Math.min(...nkDtS).toFixed(3)}..${Math.max(...nkDtS).toFixed(3)}] minTrialMs=${nkMinTrial.toFixed(3)} dtlb_vs_js=${(nkJsM / Math.max(0.001, nkDtM)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+    /* Nuklear 7,140-barrier killer: interleaved [SOLID_RECT -> GLYPH_ALPHA8 (op=11) ->
+     * SOLID_RECT -> GLYPH_SUBPIXEL_LCD (op=12)] in ONE batch (0r/0w/0pfR/0pfW, exact parity). */
+    const GL_A8_VA = 0x80_4360_0000n;
+    const GL_LCD_VA = 0x80_4370_0000n;
+    const GL_W = 48, GL_H = 24;
+    const glA8Bytes = GL_W * GL_H;
+    const glLcdBytes = GL_W * GL_H * 4;
+    mapScattered(GL_A8_VA, 1, 0x31415926);
+    mapScattered(GL_LCD_VA, Math.ceil(glLcdBytes / 4096), 0x27182818);
+    const glA8Buf = new Uint8Array(glA8Bytes);
+    const glLcdBuf = new Uint8Array(glLcdBytes);
+    for (let y = 0; y < GL_H; y++) {
+      for (let x = 0; x < GL_W; x++) {
+        glA8Buf[y * GL_W + x] = ((x + y) % 5 === 0) ? 0 : ((x * 11 + y * 17) & 0xff);
+        const li = (y * GL_W + x) * 4;
+        if ((x + y * 3) % 7 === 0) {
+          glLcdBuf[li + 0] = 0; glLcdBuf[li + 1] = 0; glLcdBuf[li + 2] = 0; glLcdBuf[li + 3] = 0;
+        } else {
+          glLcdBuf[li + 0] = (x * 7 + y * 3) & 0xff;  /* B */
+          glLcdBuf[li + 1] = (x * 13 + y * 5) & 0xff; /* G */
+          glLcdBuf[li + 2] = (x * 19 + y * 11) & 0xff; /* R */
+          glLcdBuf[li + 3] = 0;
+        }
+      }
+    }
+    scatHost.writeBytes(GL_A8_VA, glA8Buf);
+    scatHost.writeBytes(GL_LCD_VA, glLcdBuf);
+    for (const [pva, off] of scatHost.pages.entries()) {
+      if ((pva >= GL_A8_VA && pva < GL_A8_VA + 4096n) ||
+          (pva >= GL_LCD_VA && pva < GL_LCD_VA + BigInt(Math.ceil(glLcdBytes / 4096) * 4096))) {
+        writeDtlbEntry(tlbRBase, pva, pva >> 12n, off);
+      }
+    }
+    const glCmds = Buffer.alloc(4 * 64);
+    /* cmd 0: SOLID_RECT */
+    glCmds.writeUInt32LE(1, 0); glCmds.writeInt32LE(10, 8); glCmds.writeInt32LE(10, 12);
+    glCmds.writeUInt32LE(80, 16); glCmds.writeUInt32LE(32, 20); glCmds.writeUInt32LE(0xff203040, 24);
+    /* cmd 1: GLYPH_ALPHA8 (op=11) */
+    glCmds.writeUInt32LE(11, 64 + 0); glCmds.writeUInt32LE(0, 64 + 4);
+    glCmds.writeInt32LE(16, 64 + 8); glCmds.writeInt32LE(14, 64 + 12);
+    glCmds.writeUInt32LE(GL_W, 64 + 16); glCmds.writeUInt32LE(GL_H, 64 + 20);
+    glCmds.writeUInt32LE(0xd8ffeeaa, 64 + 24); glCmds.writeUInt32LE(0, 64 + 28);
+    glCmds.writeBigUInt64LE(GL_A8_VA, 64 + 32); glCmds.writeUInt32LE(GL_W, 64 + 40);
+    glCmds.writeUInt32LE(GL_W, 64 + 56); glCmds.writeUInt32LE(GL_H, 64 + 60);
+    /* cmd 2: SOLID_RECT */
+    glCmds.writeUInt32LE(1, 128 + 0); glCmds.writeInt32LE(100, 128 + 8); glCmds.writeInt32LE(10, 128 + 12);
+    glCmds.writeUInt32LE(80, 128 + 16); glCmds.writeUInt32LE(32, 128 + 20); glCmds.writeUInt32LE(0xff102535, 128 + 24);
+    /* cmd 3: GLYPH_SUBPIXEL_LCD (op=12, preserve_dst_alpha=1) */
+    glCmds.writeUInt32LE(12, 192 + 0); glCmds.writeUInt32LE(1, 192 + 4);
+    glCmds.writeInt32LE(108, 192 + 8); glCmds.writeInt32LE(14, 192 + 12);
+    glCmds.writeUInt32LE(GL_W, 192 + 16); glCmds.writeUInt32LE(GL_H, 192 + 20);
+    glCmds.writeUInt32LE(0xf0ffffff, 192 + 24); glCmds.writeUInt32LE(0, 192 + 28);
+    glCmds.writeBigUInt64LE(GL_LCD_VA, 192 + 32); glCmds.writeUInt32LE(GL_W * 4, 192 + 40);
+    glCmds.writeUInt32LE(GL_W, 192 + 56); glCmds.writeUInt32LE(GL_H, 192 + 60);
+
+    /* Independent JS reference matching KTX1 blend_px_{gray,lcd}_u32 */
+    const glRef = new Uint8Array(kbtOracleFrame);
+    const glRefDv = new DataView(glRef.buffer);
+    for (let y = 10; y < 42; y++) {
+      for (let x = 10; x < 90; x++) glRefDv.setUint32((y * KB_W + x) * 4, 0xff203040, true);
+    }
+    for (let y = 0; y < GL_H; y++) {
+      for (let x = 0; x < GL_W; x++) {
+        const cov = glA8Buf[y * GL_W + x];
+        if (!cov) continue;
+        const ea = Math.floor((cov * 0xd8 + 127) / 255);
+        if (!ea) continue;
+        const ia = 255 - ea, di = ((14 + y) * KB_W + (16 + x)) * 4;
+        glRef[di + 0] = Math.floor((0xaa * ea + glRef[di + 0] * ia + 127) / 255);
+        glRef[di + 1] = Math.floor((0xee * ea + glRef[di + 1] * ia + 127) / 255);
+        glRef[di + 2] = Math.floor((0xff * ea + glRef[di + 2] * ia + 127) / 255);
+        glRef[di + 3] = ea + Math.floor((glRef[di + 3] * ia + 127) / 255);
+      }
+    }
+    for (let y = 10; y < 42; y++) {
+      for (let x = 100; x < 180; x++) glRefDv.setUint32((y * KB_W + x) * 4, 0xff102535, true);
+    }
+    for (let y = 0; y < GL_H; y++) {
+      for (let x = 0; x < GL_W; x++) {
+        const li = (y * GL_W + x) * 4;
+        const ab = Math.floor((glLcdBuf[li + 0] * 0xf0 + 127) / 255);
+        const ag = Math.floor((glLcdBuf[li + 1] * 0xf0 + 127) / 255);
+        const ar = Math.floor((glLcdBuf[li + 2] * 0xf0 + 127) / 255);
+        if ((ar | ag | ab) === 0) continue;
+        const di = ((14 + y) * KB_W + (108 + x)) * 4;
+        glRef[di + 0] = Math.floor((0xff * ab + glRef[di + 0] * (255 - ab) + 127) / 255);
+        glRef[di + 1] = Math.floor((0xff * ag + glRef[di + 1] * (255 - ag) + 127) / 255);
+        glRef[di + 2] = Math.floor((0xff * ar + glRef[di + 2] * (255 - ar) + 127) / 255);
+        /* preserve_dst_alpha=1: byte 3 unchanged */
+      }
+    }
+    const glReq = Buffer.from(buildKbtReq(4, SCAT_CMDS));
+    glReq.writeBigUInt64LE(SCAT_DST, 24);
+    scatHost.writeBytes(SCAT_CMDS, glCmds);
+    scatHost.writeBytes(SCAT_REQ, glReq);
+    scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1_scalar(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "KBT1_MEM1 glyph scalar inline DTLB 0/0/0/0 ok");
+    const glScSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "KBT1_MEM1 glyph simd inline DTLB 0/0/0/0 ok");
+    const glSmSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+    const glRefSha = sha256(glRef);
+    ok(glScSha === glRefSha && glSmSha === glRefSha,
+      `KBT1_MEM1 glyph SHA-256 mismatch sc=${glScSha.slice(0, 12)} sm=${glSmSha.slice(0, 12)} ref=${glRefSha.slice(0, 12)}`);
+
+    /* CODE_FLAG (-6) & COW_RO (-5) zero-mutation on interleaved glyph batch */
+    writeDtlbEntry(tlbWBase, midScatPage, midVpn | DTLB_CODE_FLAG, midOff);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -6 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       Buffer.from(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)).equals(kbtOracleFrame),
+      "KBT1_MEM1 glyph CODE_FLAG -6 zero mutation");
+    writeDtlbEntry(tlbWBase, midScatPage, midVpn, midOff);
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    scatHost.roPages.add(midScatPage);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -5 &&
+       Buffer.from(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)).equals(kbtOracleFrame),
+      "KBT1_MEM1 glyph COW_RO -5 zero mutation");
+    scatHost.roPages.delete(midScatPage);
+
+    scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+    const GL_ITERS = 300;
+    const glScS = [], glSmS = [];
+    for (let r = 0; r < 5; r++) {
+      const t0 = performance.now();
+      for (let k = 0; k < GL_ITERS; k++) scatApi.kbt1_exec_batch_mem1_scalar(SCAT_REQ);
+      glScS.push(performance.now() - t0);
+      const t1 = performance.now();
+      for (let k = 0; k < GL_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      glSmS.push(performance.now() - t1);
+    }
+    const glScM = median(glScS), glSmM = median(glSmS);
+    const glMinTrial = Math.min(...glScS, ...glSmS);
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    console.log(`PASS [KBT1_MEM1_GLYPH_ALPHA8_LCD] cmds=4(solid+a8+solid+lcd)x${GL_ITERS} warm=0r/0w/0pf code_flag=-6 cow_ro=-5 sha=${glSmSha.slice(0, 12)} scalar_ms=${glScM.toFixed(3)}[${Math.min(...glScS).toFixed(3)}..${Math.max(...glScS).toFixed(3)}] simd_ms=${glSmM.toFixed(3)}[${Math.min(...glSmS).toFixed(3)}..${Math.max(...glSmS).toFixed(3)}] minTrialMs=${glMinTrial.toFixed(3)} simd_vs_scalar=${(glScM / Math.max(0.001, glSmM)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
   /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:

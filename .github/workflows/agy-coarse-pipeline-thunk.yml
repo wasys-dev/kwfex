@@ -263,6 +263,9 @@ jobs:
           curl -fsSL --retry 4 --retry-delay 2 \
             "https://raw.githubusercontent.com/wine-mirror/wine/db11d0fe6a169c457e23d007e20404643d067aa8/dlls/win32u/dibdrv/bitblt.c" \
             -o out/wine_stretch_ref/bitblt.c
+          curl -fsSL --retry 4 --retry-delay 2 \
+            "https://raw.githubusercontent.com/wine-mirror/wine/db11d0fe6a169c457e23d007e20404643d067aa8/dlls/win32u/dibdrv/primitives.c" \
+            -o out/wine_stretch_ref/primitives.c
           python3 - << 'PYEOF'
           import re
           src = open("out/wine_stretch_ref/bitblt.c", "r", encoding="utf-8").read()
@@ -275,6 +278,14 @@ jobs:
               for line in src.splitlines():
                   if "calc_1d_stretch" in line or "err_add" in line or "err_start" in line:
                       print(line)
+          psrc = open("out/wine_stretch_ref/primitives.c", "r", encoding="utf-8").read()
+          for fn in ("blend_color_8888", "draw_glyph_8888", "draw_subpixel_glyph_8888"):
+              pm = re.search(r"static [^\n]*" + fn + r"\s*\([^)]*\)\s*\{.*?\n\}", psrc, re.S)
+              if pm:
+                  print(f"=== WINE 11.0 db11d0fe {fn} ===")
+                  print(pm.group(0))
+              else:
+                  print(f"NOTE: {fn} not matched directly in primitives.c")
           PYEOF
 
           # Compile & run portable freestanding 256-entry autobatch queue unit test + dump KBT1 wire batch
