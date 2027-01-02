@@ -273,7 +273,7 @@ static int add_signed_va(uint64_t base, int64_t delta, uint64_t *result) {
   return 1;
 }
 
-enum { C1_SPAN_READ = 0, C1_SPAN_WRITE = 1, C1_MAX_SPAN_BYTES = 65536,
+enum { C1_SPAN_READ = 0, C1_SPAN_WRITE = 1, C1_MAX_SPAN_BYTES = 262144,
        C1_GUEST_PAGE_BYTES = 4096 };
 
 static uint32_t private_offset_pointer(uint64_t *offset) {

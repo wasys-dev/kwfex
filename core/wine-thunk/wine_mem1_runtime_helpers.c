@@ -902,9 +902,34 @@ static inline int32_t bulk_fill_span_unchecked(uint64_t dst_va, uint32_t bv, uin
 static inline int32_t bulk_rect_fill32_unchecked(
     uint64_t dst_va, uint64_t d_st, uint64_t row_bytes, uint32_t height, uint32_t bgra) {
   int is_uniform = (((bgra & 0xffu) * 0x01010101u) == bgra);
-  if (row_bytes == d_st && is_uniform) {
+  if (row_bytes == d_st) {
     uint64_t total_span = (uint64_t)(height - 1u) * d_st + row_bytes;
-    return bulk_fill_span_unchecked(dst_va, bgra & 0xffu, total_span);
+    if (is_uniform) {
+      return bulk_fill_span_unchecked(dst_va, bgra & 0xffu, total_span);
+    }
+    uint64_t pos = 0u;
+    while (pos < total_span) {
+      uint64_t rem = total_span - pos;
+      int32_t ask = rem > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)rem;
+      uint64_t dst_off = 0u;
+      int32_t got = cached_lookup_span(dst_va + pos, ask, (uint32_t)(uintptr_t)&dst_off, g_wmru, g_wcache, 1);
+      if (got <= 0) return got;
+      uint32_t n = (uint32_t)got;
+      if ((pos & 3u) == 0u && n >= 4u) {
+        uint32_t cnt = n >> 2u;
+        kwfex_mem1_fill_u32(dst_off, bgra, cnt);
+        uint32_t done_b = cnt << 2u;
+        for (uint32_t i = done_b; i < n; ++i) {
+          m1_store_u8(dst_off + i, (bgra >> ((((uint32_t)pos + i) & 3u) * 8u)) & 0xffu);
+        }
+      } else {
+        for (uint32_t i = 0u; i < n; ++i) {
+          m1_store_u8(dst_off + i, (bgra >> ((((uint32_t)pos + i) & 3u) * 8u)) & 0xffu);
+        }
+      }
+      pos += (uint64_t)n;
+    }
+    return 0;
   }
   uint32_t bv = bgra & 0xffu;
   for (uint32_t y = 0u; y < height; ++y) {
@@ -948,9 +973,14 @@ static inline int32_t bulk_rect_fill32_internal(
     uint64_t dst_off = 0u;
     int32_t dgot = dtlb_lookup_span_direct(dst_va, (int32_t)total_span, 1, &dst_off);
     if (dgot == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+    if (dgot < (int32_t)total_span && g_dtlb_r_base == 0u && g_dtlb_w_base == 0u) {
+      dgot = cached_lookup_span(dst_va, (int32_t)total_span, (uint32_t)(uintptr_t)&dst_off, g_wmru, g_wcache, 1);
+      if (dgot == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+    }
     if (dgot >= (int32_t)total_span) {
-      if (row_bytes == d_st && is_uniform) {
-        m1_fill_b(dst_off, bgra & 0xffu, (uint32_t)total_span);
+      if (row_bytes == d_st) {
+        if (is_uniform) m1_fill_b(dst_off, bgra & 0xffu, (uint32_t)total_span);
+        else kwfex_mem1_fill_u32(dst_off, bgra, (uint32_t)(total_span >> 2u));
         return 0;
       }
       uint32_t bv = bgra & 0xffu;
@@ -982,8 +1012,15 @@ static inline int32_t bulk_rect_copy32_internal(
     uint64_t dst_off = 0u, src_off = 0u;
     int32_t wdgot = dtlb_lookup_span_direct(dst_va, (int32_t)d_total, 1, &dst_off);
     if (wdgot == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+    if (wdgot < (int32_t)d_total && g_dtlb_r_base == 0u && g_dtlb_w_base == 0u) {
+      wdgot = cached_lookup_span(dst_va, (int32_t)d_total, (uint32_t)(uintptr_t)&dst_off, g_wmru, g_wcache, 1);
+      if (wdgot == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+    }
     if (wdgot >= (int32_t)d_total) {
       int32_t rdgot = dtlb_lookup_span_direct(src_va, (int32_t)s_total, 0, &src_off);
+      if (rdgot < (int32_t)s_total && g_dtlb_r_base == 0u && g_dtlb_w_base == 0u) {
+        rdgot = cached_lookup_span(src_va, (int32_t)s_total, (uint32_t)(uintptr_t)&src_off, g_rmru, g_rcache, 0);
+      }
       if (rdgot >= (int32_t)s_total) {
         if (dst_va == src_va && d_st == s_st) return 0;
         if (row_bytes == d_st && row_bytes == s_st) {
