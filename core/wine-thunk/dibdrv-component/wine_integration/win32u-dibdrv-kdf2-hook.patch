@@ -10,8 +10,8 @@
      RECT bounds;
  
 +#ifdef KWFEX_KDF2_WIN32U_HOOK
-+    extern int kwfex_kdf2_w32_hook_barrier_dst( PHYSDEV );
-+    (void)kwfex_kdf2_w32_hook_barrier_dst( dev );
++    extern int kwfex_kdf2_w32_hook_barrier_exttextout( PHYSDEV, UINT, const RECT *, UINT );
++    (void)kwfex_kdf2_w32_hook_barrier_exttextout( dev, flags, rect, count );
 +#endif
      if (!pdev->font) return FALSE;
 @@ -995,4 +999,8 @@

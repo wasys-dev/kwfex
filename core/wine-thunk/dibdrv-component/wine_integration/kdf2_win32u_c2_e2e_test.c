@@ -45,6 +45,7 @@ void *GDI_GetObjPtr(HGDIOBJ handle, DWORD type) {
   return NULL;
 }
 void GDI_ReleaseObj(HGDIOBJ handle) { (void)handle; }
+void lp_to_dp(DC *dc, POINT *points, INT count) { (void)dc; (void)points; (void)count; }
 
 DWORD WINAPI NtGdiGetRegionData(HRGN hrgn, DWORD count, RGNDATA *data) {
   uintptr_t h = (uintptr_t)hrgn;
@@ -71,6 +72,7 @@ extern int kwfex_kdf2_w32_hook_gradientfill(PHYSDEV dev, TRIVERTEX *v, ULONG nv,
 extern int kwfex_kdf2_w32_hook_exttextout(void);
 extern int kwfex_kdf2_w32_hook_patblt(PHYSDEV dev, const struct bitblt_coords *dst, DWORD rop);
 extern int kwfex_kdf2_w32_hook_barrier_dst(PHYSDEV dev);
+extern int kwfex_kdf2_w32_hook_barrier_exttextout(PHYSDEV dev, UINT flags, const RECT *rect, UINT count);
 extern int kwfex_kdf2_w32_hook_barrier_coords(PHYSDEV dev, const struct bitblt_coords *dst);
 extern int kwfex_kdf2_w32_hook_barrier_blt(PHYSDEV dst_dev, PHYSDEV src_dev, const struct bitblt_coords *dst);
 extern int kwfex_kdf2_w32_hook_gdi_flush(void);
@@ -89,7 +91,29 @@ typedef struct mock_c2_ctx {
 
 static uint32_t g_pf_order[8];
 static uint32_t g_pf_order_n = 0u;
+static uint32_t g_kbt1_q[8];
+static uint32_t g_kbt1_n = 0u;
+static uint32_t g_kbt1_flushes = 0u;
+static uint32_t g_bidir_order[16];
+static uint32_t g_bidir_n = 0u;
+static PHYSDEV  g_bidir_dev = NULL;
+static int      g_bidir_mode = 0;
+static int      g_in_kbt1_flush = 0;
+
 static void mock_pre_flush(void) {
+  if (g_bidir_mode) {
+    if (g_in_kbt1_flush || g_kbt1_n == 0u) return;
+    g_in_kbt1_flush = 1;
+    g_kbt1_flushes++;
+    /* Simulate real Wine barrier call mid-KBT1 flush (must be safe no-op!). */
+    if (g_bidir_dev) (void)kwfex_kdf2_w32_hook_barrier_dst(g_bidir_dev);
+    for (uint32_t i = 0u; i < g_kbt1_n; ++i) {
+      if (g_bidir_n < 16u) g_bidir_order[g_bidir_n++] = g_kbt1_q[i];
+    }
+    g_kbt1_n = 0u;
+    g_in_kbt1_flush = 0;
+    return;
+  }
   if (g_pf_order_n < 8u) g_pf_order[g_pf_order_n++] = 1u;
   /* Re-entrant flush inside pre_flush_fn must be a safe no-op! */
   (void)kwfex_kdf2_w32_flush();
@@ -97,6 +121,14 @@ static void mock_pre_flush(void) {
 
 static int32_t mock_c2_env_submit(
     uint32_t kwxc_op, const void *batch_hdr, const void *cmds, uint32_t cmd_count, void *user_ctx) {
+  if (g_bidir_mode) {
+    const kwfex_kdf2_cmd_v1 *cs = (const kwfex_kdf2_cmd_v1 *)cmds;
+    for (uint32_t i = 0u; i < cmd_count; ++i) {
+      if (cs[i].op != KWFEX_KDF2_OP_SET_CLIP_RGN && g_bidir_n < 16u) {
+        g_bidir_order[g_bidir_n++] = cs[i].pen_colorref ? cs[i].pen_colorref : cs[i].brush_colorref;
+      }
+    }
+  }
   if (g_pf_order_n < 8u) g_pf_order[g_pf_order_n++] = 2u;
   mock_c2_ctx *ctx = (mock_c2_ctx *)user_ctx;
   kwfex_kdf2_c2_coarse_env_v1 cenv;
@@ -539,6 +571,57 @@ int main(void) {
          g_pf_order[2] == 1u && g_pf_order[3] == 2u);
   kwfex_kdf2_w32_set_pre_flush_fn(NULL);
   printf("KDF2_%s_PRE_FLUSH_BARRIER_OK batched=1 single=1 reentrant_safe=1 order=1,2,1,2\n",
+         KDF2_E2E_FLAVOR);
+
+  /* 13. Stage AQ (#8983): bidirectional KBT1 <-> KDF2 re-entrant interleaving
+   *     preserves exact draw order 1,2,3,4,5,6 with zero recursion/double-flush,
+   *     plus ExtTextOut ETO_OPAQUE / ETO_CLIPPED device-coord barrier filtering. */
+  g_kbt1_n = 0u; g_kbt1_flushes = 0u; g_bidir_n = 0u; g_in_kbt1_flush = 0;
+  g_bidir_dev = &pdev.dev;
+  g_bidir_mode = 1;
+  kwfex_kdf2_w32_set_pre_flush_fn(mock_pre_flush);
+  kwfex_kdf2_w32_reset_stats();
+  dc.hBitmap = (HBITMAP)(uintptr_t)0x3001u;
+  pdev.clip = 0;
+  pdev.brush.style = BS_SOLID;
+  /* KBT1(1) -> KDF2(2,3) -> KDF2 flush -> KBT1(4) -> KDF2(5) -> KDF2 flush -> KBT1(6) -> KBT1 flush */
+  g_kbt1_q[g_kbt1_n++] = 1u;
+  pdev.pen_brush.colorref = 2u; pdev.brush.colorref = 2u;
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 4, 4, 20, 18, 4, 4) == 0);
+  pdev.pen_brush.colorref = 3u; pdev.brush.colorref = 3u;
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 18, 16) == 0);
+  assert(kwfex_kdf2_w32_hook_gdi_flush() == 0);
+  g_kbt1_q[g_kbt1_n++] = 4u;
+  pdev.pen_brush.colorref = 5u; pdev.brush.colorref = 5u;
+  assert(kwfex_kdf2_w32_hook_patblt(&pdev.dev, &b_pat_in, PATCOPY) == 0);
+  assert(kwfex_kdf2_w32_hook_gdi_flush() == 0);
+  g_kbt1_q[g_kbt1_n++] = 6u;
+  mock_pre_flush();
+  assert(g_kbt1_flushes == 3u && g_bidir_n == 6u &&
+         g_bidir_order[0] == 1u && g_bidir_order[1] == 2u && g_bidir_order[2] == 3u &&
+         g_bidir_order[3] == 4u && g_bidir_order[4] == 5u && g_bidir_order[5] == 6u);
+  g_bidir_mode = 0;
+  kwfex_kdf2_w32_set_pre_flush_fn(NULL);
+  /* ExtTextOut barrier filtering checks (count=0 noop, disjoint ETO_OPAQUE/CLIPPED skip, overlap/GM_ADVANCED flush). */
+  kwfex_kdf2_w32_reset_stats();
+  pdev.pen_brush.colorref = 0x0011aa22u; pdev.brush.colorref = 0x0033bb44u;
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 22, 20, 4, 4) == 0);
+  RECT rc_disj = { 40, 28, 60, 44 };
+  RECT rc_ovlp = { 12, 12, 28, 24 };
+  assert(kwfex_kdf2_w32_hook_barrier_exttextout(&pdev.dev, 0u, NULL, 0u) == 0);
+  assert(kwfex_kdf2_w32_hook_barrier_exttextout(&pdev.dev, ETO_OPAQUE, &rc_disj, 0u) == 0);
+  assert(kwfex_kdf2_w32_hook_barrier_exttextout(&pdev.dev, ETO_CLIPPED, &rc_disj, 4u) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 1u);
+  assert(kwfex_kdf2_w32_hook_barrier_exttextout(&pdev.dev, ETO_OPAQUE, &rc_ovlp, 0u) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 0u);
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 22, 20, 4, 4) == 0);
+  attr.graphics_mode = GM_ADVANCED;
+  assert(kwfex_kdf2_w32_hook_barrier_exttextout(&pdev.dev, ETO_CLIPPED, &rc_disj, 4u) == 0);
+  attr.graphics_mode = GM_COMPATIBLE;
+  assert(kwfex_kdf2_w32_pending_count() == 0u);
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.barrier_skipped_box == 2u && st.barrier_flushes == 2u && st.fallbacks == 0u && st.faults == 0u);
+  printf("KDF2_%s_BIDIR_KBT1_INTERLEAVE_OK ops=6 order=1,2,3,4,5,6 kbt1_flushes=3 eto_skip_box=2 eto_fl=2\n",
          KDF2_E2E_FLAVOR);
   return 0;
 }

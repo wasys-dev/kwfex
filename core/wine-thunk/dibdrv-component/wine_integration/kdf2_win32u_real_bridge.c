@@ -247,6 +247,35 @@ int kwfex_kdf2_w32_hook_barrier_dst(PHYSDEV dev) {
   return (int)kwfex_kdf2_w32_flush_if_dst((uint64_t)(uintptr_t)pdev->dib.bits.ptr);
 }
 
+int kwfex_kdf2_w32_hook_barrier_exttextout(
+    PHYSDEV dev, UINT flags, const RECT *rect, UINT count) {
+  if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 0;
+  if (__builtin_expect(kwfex_kdf2_w32_pending_count() == 0u, 1)) return 0;
+  if (count == 0u && (flags & ETO_OPAQUE) == 0u) return 0;
+  dibdrv_physdev *pdev = dev ? get_dibdrv_pdev(dev) : NULL;
+  DC *dc = dev ? get_physdev_dc(dev) : NULL;
+  if (!pdev || !pdev->dib.bits.ptr || !dc || !dc->attr) {
+    return (int)kwfex_kdf2_w32_flush_if_dst(0u);
+  }
+  uint64_t dst_va = (uint64_t)(uintptr_t)pdev->dib.bits.ptr;
+  if (rect && ((flags & ETO_CLIPPED) != 0u || (count == 0u && (flags & ETO_OPAQUE) != 0u)) &&
+      dc->attr->graphics_mode != GM_ADVANCED &&
+      (dc->attr->map_mode == 0 || dc->attr->map_mode == MM_TEXT)) {
+    POINT pts[2] = { { rect->left, rect->top }, { rect->right, rect->bottom } };
+    lp_to_dp(dc, pts, 2);
+    int32_t l = (int32_t)(pts[0].x < pts[1].x ? pts[0].x : pts[1].x);
+    int32_t r = (int32_t)(pts[0].x > pts[1].x ? pts[0].x : pts[1].x);
+    int32_t t = (int32_t)(pts[0].y < pts[1].y ? pts[0].y : pts[1].y);
+    int32_t b = (int32_t)(pts[0].y > pts[1].y ? pts[0].y : pts[1].y);
+    if (l < r && t < b) {
+      return (int)kwfex_kdf2_w32_flush_if_dst_overlap(
+          dst_va, pad_lo(l), pad_lo(t), pad_hi(r), pad_hi(b));
+    }
+    return 0;
+  }
+  return (int)kwfex_kdf2_w32_flush_if_dst(dst_va);
+}
+
 int kwfex_kdf2_w32_hook_barrier_coords(PHYSDEV dev, const struct bitblt_coords *dst) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 0;
   if (__builtin_expect(kwfex_kdf2_w32_pending_count() == 0u, 1)) return 0;

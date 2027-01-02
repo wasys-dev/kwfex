@@ -30,6 +30,7 @@ void *GDI_GetObjPtr(HGDIOBJ handle, DWORD type) {
   return NULL;
 }
 void GDI_ReleaseObj(HGDIOBJ handle) { (void)handle; }
+void lp_to_dp(DC *dc, POINT *points, INT count) { (void)dc; (void)points; (void)count; }
 
 DWORD WINAPI NtGdiGetRegionData(HRGN hrgn, DWORD count, RGNDATA *data) {
   if (hrgn == (HRGN)(uintptr_t)0x2002u && data && count >= 48u) {
