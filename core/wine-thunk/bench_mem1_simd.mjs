@@ -2684,12 +2684,86 @@ if (patStretchOraclePath) {
       ex.kwfex_mem1_bind_dtlb(BigInt(tlb2.tlbRBase), BigInt(tlb2.tlbWBase), gMemBytes);
       dChecks[`${armName}_dtlb_v2`] = `64p=${g1Coalesced},vh=${vh},inv=${evCnt}`;
       checks++;
+
+      // Stage G.16: verbatim Wine 11.0 gradient_rect_8888 native x86-64 oracle parity + bench + faults
+      {
+        const GDW = 64, GDH = 64, GDL = GDW * 4 * GDH;
+        const gInit = makePattern(GDL, 0x31323334);
+        const P_GV = 10496;
+        const writeGradVerts = (dvw) => {
+          dvw.setInt32(P_GV + 0, 4, true); dvw.setInt32(P_GV + 4, 4, true);
+          dvw.setUint16(P_GV + 8, 0x1000, true); dvw.setUint16(P_GV + 10, 0x4000, true);
+          dvw.setUint16(P_GV + 12, 0xe000, true); dvw.setUint16(P_GV + 14, 0xff00, true);
+          dvw.setInt32(P_GV + 16, 60, true); dvw.setInt32(P_GV + 20, 60, true);
+          dvw.setUint16(P_GV + 24, 0xf000, true); dvw.setUint16(P_GV + 26, 0xc000, true);
+          dvw.setUint16(P_GV + 28, 0x2000, true); dvw.setUint16(P_GV + 30, 0xff00, true);
+        };
+        const writeDibG = (dvw, bitsVa) => {
+          dvw.setBigUint64(P_DST + 0, bitsVa, true);
+          dvw.setBigUint64(P_DST + 8, 0n, true);
+          dvw.setInt32(P_DST + 16, 32, true);
+          dvw.setInt32(P_DST + 20, GDW, true);
+          dvw.setInt32(P_DST + 24, GDH, true);
+          dvw.setInt32(P_DST + 28, GDW * 4, true);
+          dvw.setUint32(P_DST + 32, 0, true);
+          dvw.setUint32(P_DST + 36, 0x00ff0000, true);
+          dvw.setUint32(P_DST + 40, 0x0000ff00, true);
+          dvw.setUint32(P_DST + 44, 0x000000ff, true);
+          dvw.setInt32(P_DST + 48, 16, true); dvw.setInt32(P_DST + 52, 8, true); dvw.setInt32(P_DST + 56, 0, true);
+          dvw.setInt32(P_DST + 60, 8, true); dvw.setInt32(P_DST + 64, 8, true); dvw.setInt32(P_DST + 68, 8, true);
+          dvw.setUint32(P_DST + 72, 0, true); dvw.setUint32(P_DST + 76, 0, true);
+        };
+        for (const [gnm, gmode] of [["grad_h", 0], ["grad_v", 1]]) {
+          const expEntry = oracle.cases.find((c) => c.case === gnm);
+          assert.ok(expEntry, `missing oracle case ${gnm}`);
+          const dvw = new DataView(ex.memory.buffer);
+          writeDibG(dvw, B_DST_S);
+          dvw.setInt32(P_RC + 0, 4, true); dvw.setInt32(P_RC + 4, 4, true);
+          dvw.setInt32(P_RC + 8, 60, true); dvw.setInt32(P_RC + 12, 60, true);
+          writeGradVerts(dvw);
+          h.writeBytes(B_DST_S, gInit);
+          assert.equal(ex.kwfex_mem1_gradient_rect_8888(BigInt(P_DST), BigInt(P_RC), BigInt(P_GV), gmode) | 0, 0, `${armName} ${gnm} warm rc`);
+          h.writeBytes(B_DST_S, gInit);
+          h.resetStats();
+          assert.equal(ex.kwfex_mem1_gradient_rect_8888(BigInt(P_DST), BigInt(P_RC), BigInt(P_GV), gmode) | 0, 0, `${armName} ${gnm} rc`);
+          assertZeroD(h.getStats(), `${armName} ${gnm} 0r/0w/0pf`);
+          assert.equal(sha256(h.readBytes(B_DST_S, GDL)), expEntry.sha256, `${armName} ${gnm} native oracle parity`);
+          dTimings[`${armName}_${gnm}_ms`] = benchStats(() => ex.kwfex_mem1_gradient_rect_8888(BigInt(P_DST), BigInt(P_RC), BigInt(P_GV), gmode) | 0, 5, 7, 6.0);
+          dChecks[`${armName}_${gnm}`] = "EXACT";
+          checks++;
+        }
+        // Fault checks (CODE_FLAG -6, COW_RO -5, UNMAPPED -1) with 0 bytes mutated
+        const gSnap = sha256(gInit.subarray(0, 4096));
+        for (const [fnm, expRc, mode] of [["code_flag", -6, { codeMarked: true }], ["cow_ro", -5, { cowRo: true }], ["unmapped", -1, { unmap: true }]]) {
+          h.writeBytes(B_DST_S, gInit);
+          if (mode.unmap) h.unmapRange(B_DST_S, 4096);
+          else h.setMode(B_DST_S, 4096, mode);
+          const dvw = new DataView(ex.memory.buffer);
+          writeDibG(dvw, B_DST_S);
+          dvw.setInt32(P_RC + 0, 4, true); dvw.setInt32(P_RC + 4, 4, true);
+          dvw.setInt32(P_RC + 8, 60, true); dvw.setInt32(P_RC + 12, 60, true);
+          writeGradVerts(dvw);
+          h.resetStats();
+          assert.equal(ex.kwfex_mem1_gradient_rect_8888(BigInt(P_DST), BigInt(P_RC), BigInt(P_GV), 0) | 0, expRc, `${armName} grad fault ${fnm}`);
+          if (fnm === "code_flag") assertZeroD(h.getStats(), `${armName} grad fault code_flag`);
+          if (mode.unmap) {
+            h.mapFragmented(B_DST_S, 4096);
+          } else {
+            assert.equal(sha256(h.readBytes(B_DST_S, 4096)), gSnap, `${armName} grad fault ${fnm} untouched`);
+            h.setMode(B_DST_S, 4096, {});
+          }
+          checks++;
+        }
+      }
     }
   }
   stageDPatStretch = { oracle: oracle.oracle, checks: dChecks, timings: dTimings };
   const pC = dTimings.il2_pat_copy_ms || dTimings.il1_pat_copy_ms;
   const pAX = dTimings.il2_pat_andxor_ms || dTimings.il1_pat_andxor_ms;
+  const gH = dTimings.il2_grad_h_ms || dTimings.il1_grad_h_ms;
+  const gV = dTimings.il2_grad_v_ms || dTimings.il1_grad_v_ms;
   console.log(`MEM1_STAGE_D_PAT_STRETCH=PASS oracle_cases=6 ops=1..7 arms=il1,il2 warm_slices=0r/0w/0pfR/0pfW code_flag=-6 cow_ro=-5 unmapped=-1 pat_copy=${pC.median}[${pC.min}..${pC.max}]ms pat_andxor=${pAX.median}[${pAX.min}..${pAX.max}]ms`);
+  console.log(`MEM1_GRADIENT_RECT_8888=PASS oracle_cases=2 arms=il1,il2 warm_slices=0r/0w/0pfR/0pfW code_flag=-6 cow_ro=-5 unmapped=-1 grad_h=${gH.median}[${gH.min}..${gH.max}]ms(t>=${gH.min_trial_ms}ms) grad_v=${gV.median}[${gV.min}..${gV.max}]ms(t>=${gV.min_trial_ms}ms)`);
   console.log(`MEM1_DTLB_V2=PASS coalesce=64p alias=64MiB victim_hits>0 inv_range=ok asid_churn=0 il1=(${dChecks.il1_dtlb_v2})${dChecks.il2_dtlb_v2 ? ` il2=(${dChecks.il2_dtlb_v2})` : ""}`);
 }
 

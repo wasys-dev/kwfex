@@ -39,6 +39,7 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_glyph_lcd_v1 \
   --export=kwfex_mem1_pattern_rects_32_v1 \
   --export=kwfex_mem1_stretch_rect_32_v1 \
+  --export=kwfex_mem1_gradient_rect_8888 \
   --export=kwfex_mem1_cache_reset \
   --export=kwfex_mem1_bind_dtlb \
   --export=kwfex_mem1_bind_dtlb_v2 \
@@ -99,6 +100,7 @@ wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=6
   --export=kwfex_mem1_glyph_lcd_v1 \
   --export=kwfex_mem1_pattern_rects_32_v1 \
   --export=kwfex_mem1_stretch_rect_32_v1 \
+  --export=kwfex_mem1_gradient_rect_8888 \
   --export=kwfex_mem1_cache_reset \
   --export=kwfex_mem1_bind_dtlb \
   --export=kwfex_mem1_bind_dtlb_v2 \
@@ -385,26 +387,30 @@ print(f"GLYPH_ORACLE_OK cases={len(cases)}")
 PY
 
 # Build native x86-64 Wine 11.0 db11d0fe oracle for pattern_rects_32 & vertical stretch/shrink rect (ZERO LGPL in repo!)
-python3 - "$OUT/wine_kpf1/primitives.c" "$OUT/mem1/pat_stretch_oracle.c" <<'PY'
+python3 - "$OUT/wine_kpf1/primitives.c" "$OUT/mem1/pat_stretch_oracle.c" "$OUT/wine_kpf1/dibdrv.h" <<'PY'
 import pathlib, re, sys
 src_lines = pathlib.Path(sys.argv[1]).read_text().splitlines(keepends=True)
-def grab(name):
+hdr_lines = pathlib.Path(sys.argv[3]).read_text().splitlines(keepends=True)
+def grab(name, lines=src_lines):
     pat = re.compile(r"^static\s+(?:inline\s+)?[^;\n]*\b" + re.escape(name) + r"\s*\(")
-    idx = [i for i, l in enumerate(src_lines) if pat.match(l)]
+    idx = [i for i, l in enumerate(lines) if pat.match(l)]
     assert len(idx) == 1, f"expected 1 {name}, got {len(idx)}"
     s = idx[0]; d = 0; o = False
-    for e in range(s, len(src_lines)):
-        for ch in src_lines[e]:
+    for e in range(s, len(lines)):
+        for ch in lines[e]:
             if ch == "{": d += 1; o = True
             elif ch == "}": d -= 1
         if o and d == 0:
-            return "".join(src_lines[s:e+1])
+            return "".join(lines[s:e+1])
     raise RuntimeError(name)
 hdr = r'''#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 typedef uint8_t BYTE; typedef uint16_t WORD; typedef uint32_t DWORD; typedef int32_t BOOL; typedef int32_t INT;
+typedef int32_t LONG; typedef int64_t INT64; typedef uint64_t UINT64; typedef uint16_t USHORT; typedef uint16_t COLOR16;
+typedef struct { LONG x, y; COLOR16 Red, Green, Blue, Alpha; } TRIVERTEX;
+enum { GRADIENT_FILL_RECT_H = 0, GRADIENT_FILL_RECT_V = 1, GRADIENT_FILL_TRIANGLE = 2 };
 typedef struct { int32_t left, top, right, bottom; } RECT;
 typedef struct { int32_t x, y; } POINT;
 typedef struct { BYTE *bits; int32_t width, height, stride; } dib_info;
@@ -423,6 +429,7 @@ static inline void get_rop_codes(INT rop, struct rop_codes *c) {
 #define TRUE 1
 #define FALSE 0
 #define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
 static inline DWORD *get_pixel_ptr_32(const dib_info *d, int x, int y) {
   return (DWORD *)(d->bits + (int64_t)y * d->stride + (int64_t)x * 4);
 }
@@ -486,17 +493,31 @@ int main(int argc, char **argv) {
     fwrite(dbuf, 1, dlen, stdout);
     return 0;
   }
+  if (strcmp(argv[1], "grad_h") == 0 || strcmp(argv[1], "grad_v") == 0) {
+    int dw = 64, dh = 64, dlen = dw * 4 * dh;
+    make_pat(dbuf, (uint32_t)dlen, 0x31323334u);
+    dib_info dd = { dbuf, dw, dh, dw * 4 };
+    RECT rc = { 4, 4, 60, 60 };
+    TRIVERTEX v[2] = {
+      { 4, 4, 0x1000, 0x4000, 0xe000, 0xff00 },
+      { 60, 60, 0xf000, 0xc000, 0x2000, 0xff00 },
+    };
+    int mode = strcmp(argv[1], "grad_h") == 0 ? GRADIENT_FILL_RECT_H : GRADIENT_FILL_RECT_V;
+    gradient_rect_8888(&dd, &rc, v, mode);
+    fwrite(dbuf, 1, (size_t)dlen, stdout);
+    return 0;
+  }
   return 3;
 }
 '''
-body = hdr + "\n".join(grab(n) for n in ("do_rop_32", "do_rop_codes_32", "rop_codes_from_stretch_mode", "stretch_row_32", "shrink_row_32", "calc_offset", "calc_brush_offset", "pattern_rects_32")) + main
+body = hdr + grab("edge_coord", hdr_lines) + "\n" + "\n".join(grab(n) for n in ("memset_32", "do_rop_32", "do_rop_codes_32", "rop_codes_from_stretch_mode", "stretch_row_32", "shrink_row_32", "calc_offset", "calc_brush_offset", "pattern_rects_32", "gradient_rgb_8888", "triangle_coords", "triangle_det", "triangle_weights", "gradient_triangle_8888", "gradient_rect_8888")) + main
 pathlib.Path(sys.argv[2]).write_text(body)
 PY
 gcc -O2 "$OUT/mem1/pat_stretch_oracle.c" -o "$OUT/mem1/pat_stretch_oracle"
 python3 - "$OUT/mem1/pat_stretch_oracle" "$OUT/pat-stretch-oracle.json" <<'PY'
 import hashlib, json, subprocess, sys
 exe, out = sys.argv[1], sys.argv[2]
-names = ["pat_copy", "pat_andxor", "sr_16x16_48x32_3", "sr_16x16_48x32_1", "sr_48x32_19x13_3", "sr_48x32_19x13_2"]
+names = ["pat_copy", "pat_andxor", "sr_16x16_48x32_3", "sr_16x16_48x32_1", "sr_48x32_19x13_3", "sr_48x32_19x13_2", "grad_h", "grad_v"]
 cases = []
 for nm in names:
     raw = subprocess.check_output([exe, nm])

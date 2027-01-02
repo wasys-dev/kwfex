@@ -58,6 +58,8 @@ extern void kwfex_wine_draw_subpixel_glyph_8888(
 extern void kwfex_wine_pattern_rects_32(
     const void *dib, int32_t num, const void *rc, const void *origin,
     const void *brush, const void *bits);
+extern int32_t kwfex_wine_gradient_rect_8888(
+    const void *dib, const void *rc, const void *v, int32_t mode);
 extern void kwfex_wine_stretch_row_32(
     const void *dst, const void *dst_start, const void *src, const void *src_start,
     const void *params, int32_t mode, int32_t keep_dst);
@@ -2317,5 +2319,28 @@ int32_t kwfex_mem1_stretch_rect_32_v1(
       if (ey >= 0) { dy++; ey += a1; rk = keep_dst; } else { ey += a2; rk = 1; }
     }
   }
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_gradient_rect_8888(
+    const void *dib, const void *rc_ptr, const void *verts_ptr, int32_t mode) {
+  if (!dib || !rc_ptr || !verts_ptr || mode < 0 || mode > 2) return -1;
+  maybe_sync_gen();
+  epoch_bump();
+  const batch_dib_info_t *d = (const batch_dib_info_t *)dib;
+  const batch_rect_t *rc = (const batch_rect_t *)rc_ptr;
+  if (d->bit_count != 32 || d->stride <= 0) return -1;
+  int32_t rw = rc->right - rc->left, rh = rc->bottom - rc->top;
+  if (rw < 0 || rh < 0 || rc->left < 0 || rc->top < 0 ||
+      rc->right > d->width || rc->bottom > d->height)
+    return -1;
+  if (rw == 0 || rh == 0) return 0;
+  uint64_t d_st = (uint64_t)(uint32_t)d->stride;
+  uint64_t d_rb = (uint64_t)(uint32_t)rw * 4u;
+  uint64_t dva = d->bits_va + (uint64_t)(uint32_t)rc->top * d_st + (uint64_t)(uint32_t)rc->left * 4u;
+  int32_t wrc = batch_preflight_rect_seeded(dva, d->stride, d_rb, (uint32_t)rh, 1, 0u, 0u);
+  if (wrc != 0) return wrc;
+  kwfex_wine_gradient_rect_8888(dib, rc_ptr, verts_ptr, mode);
   return 0;
 }
