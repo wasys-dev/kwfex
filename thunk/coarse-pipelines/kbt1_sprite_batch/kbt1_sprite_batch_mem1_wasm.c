@@ -522,6 +522,178 @@ static inline void blend_row_m1(uint64_t d_off, uint64_t s_off, uint32_t count, 
   }
 }
 
+static inline uint32_t fmt_bpp(uint32_t fmt) {
+  if (fmt == KBT1_FMT_RGB565) return 2u;
+  if (fmt == KBT1_FMT_BGR24)  return 3u;
+  return 4u;
+}
+
+static inline uint32_t promote_rgb565_to_px(uint16_t v, uint32_t dst_fmt) {
+  const uint32_t r5 = (v >> 11u) & 31u;
+  const uint32_t g6 = (v >> 5u) & 63u;
+  const uint32_t b5 = v & 31u;
+  const uint32_t r8 = (r5 << 3u) | (r5 >> 2u);
+  const uint32_t g8 = (g6 << 2u) | (g6 >> 4u);
+  const uint32_t b8 = (b5 << 3u) | (b5 >> 2u);
+  if (dst_fmt == KBT1_FMT_BGRA) return b8 | (g8 << 8u) | (r8 << 16u) | 0xff000000u;
+  return r8 | (g8 << 8u) | (b8 << 16u) | 0xff000000u;
+}
+
+static inline uint32_t promote_bgr24_to_px(uint32_t b, uint32_t g, uint32_t r, uint32_t dst_fmt) {
+  if (dst_fmt == KBT1_FMT_BGRA) return b | (g << 8u) | (r << 16u) | 0xff000000u;
+  return r | (g << 8u) | (b << 16u) | 0xff000000u;
+}
+
+/* Read one pixel from a packed BGR24 row in guest mem0 (byte-safe via u32 load). */
+static inline uint32_t load_bgr24_px_m1(uint64_t row_off, uint32_t x, uint32_t dst_fmt) {
+  const uint64_t p = row_off + (uint64_t)x * 3u;
+  const uint64_t a = p & ~3ull;
+  const uint32_t sh = (uint32_t)(p & 3ull) * 8u;
+  uint64_t v = (uint64_t)m1_load_u32(a) >> sh;
+  if ((p & 3ull) > 1ull) v |= (uint64_t)m1_load_u32(a + 4u) << (32u - sh);
+  return promote_bgr24_to_px((uint32_t)(v & 0xffu), (uint32_t)((v >> 8u) & 0xffu), (uint32_t)((v >> 16u) & 0xffu), dst_fmt);
+}
+
+static inline uint32_t load_rgb565_px_m1(uint64_t row_off, uint32_t x, uint32_t dst_fmt) {
+  const uint64_t p = row_off + (uint64_t)x * 2u;
+  const uint32_t w = m1_load_u32(p & ~3ull);
+  const uint16_t v = (uint16_t)((w >> ((uint32_t)(p & 2ull) * 8u)) & 0xffffu);
+  return promote_rgb565_to_px(v, dst_fmt);
+}
+
+static inline void copy_rgb565_row_m1(
+    uint64_t d_off, uint64_t s_off, uint32_t count, uint32_t dst_fmt, int use_simd) {
+  uint32_t i = 0u;
+#ifdef __wasm_simd128__
+  if (use_simd) {
+    const v128_t m31 = wasm_i32x4_splat(31);
+    const v128_t m63 = wasm_i32x4_splat(63);
+    const v128_t va  = wasm_i32x4_splat((int32_t)0xff000000u);
+    for (; i + 4u <= count; i += 4u) {
+      const uint32_t w0 = m1_load_u32(s_off + (uint64_t)i * 2u);
+      const uint32_t w1 = m1_load_u32(s_off + (uint64_t)i * 2u + 4u);
+      const v128_t px = wasm_i32x4_make(
+          (int32_t)(w0 & 0xffffu), (int32_t)(w0 >> 16u),
+          (int32_t)(w1 & 0xffffu), (int32_t)(w1 >> 16u));
+      const v128_t r5 = wasm_v128_and(wasm_u32x4_shr(px, 11), m31);
+      const v128_t g6 = wasm_v128_and(wasm_u32x4_shr(px, 5), m63);
+      const v128_t b5 = wasm_v128_and(px, m31);
+      const v128_t r8 = wasm_v128_or(wasm_i32x4_shl(r5, 3), wasm_u32x4_shr(r5, 2));
+      const v128_t g8 = wasm_v128_or(wasm_i32x4_shl(g6, 2), wasm_u32x4_shr(g6, 4));
+      const v128_t b8 = wasm_v128_or(wasm_i32x4_shl(b5, 3), wasm_u32x4_shr(b5, 2));
+      const v128_t out = (dst_fmt == KBT1_FMT_BGRA)
+          ? wasm_v128_or(wasm_v128_or(b8, wasm_i32x4_shl(g8, 8)), wasm_v128_or(wasm_i32x4_shl(r8, 16), va))
+          : wasm_v128_or(wasm_v128_or(r8, wasm_i32x4_shl(g8, 8)), wasm_v128_or(wasm_i32x4_shl(b8, 16), va));
+      m1_store_v128(d_off + (uint64_t)i * 4u, out);
+    }
+  }
+#else
+  (void)use_simd;
+#endif
+  for (; i < count; ++i) {
+    m1_store_u32(d_off + (uint64_t)i * 4u, load_rgb565_px_m1(s_off, i, dst_fmt));
+  }
+}
+
+static inline void copy_bgr24_row_m1(
+    uint64_t d_off, uint64_t s_off, uint32_t count, uint32_t dst_fmt) {
+  uint32_t i = 0u;
+  for (; i + 4u <= count; i += 4u) {
+    const uint64_t p = s_off + (uint64_t)i * 3u;
+    const uint32_t w0 = m1_load_u32(p);
+    const uint32_t w1 = m1_load_u32(p + 4u);
+    const uint32_t w2 = m1_load_u32(p + 8u);
+    const uint32_t p0 = promote_bgr24_to_px(w0 & 0xffu, (w0 >> 8u) & 0xffu, (w0 >> 16u) & 0xffu, dst_fmt);
+    const uint32_t p1 = promote_bgr24_to_px((w0 >> 24u) & 0xffu, w1 & 0xffu, (w1 >> 8u) & 0xffu, dst_fmt);
+    const uint32_t p2 = promote_bgr24_to_px((w1 >> 16u) & 0xffu, (w1 >> 24u) & 0xffu, w2 & 0xffu, dst_fmt);
+    const uint32_t p3 = promote_bgr24_to_px((w2 >> 8u) & 0xffu, (w2 >> 16u) & 0xffu, (w2 >> 24u) & 0xffu, dst_fmt);
+    m1_store_u32(d_off + (uint64_t)i * 4u + 0u,  p0);
+    m1_store_u32(d_off + (uint64_t)i * 4u + 4u,  p1);
+    m1_store_u32(d_off + (uint64_t)i * 4u + 8u,  p2);
+    m1_store_u32(d_off + (uint64_t)i * 4u + 12u, p3);
+  }
+  for (; i < count; ++i) {
+    m1_store_u32(d_off + (uint64_t)i * 4u, load_bgr24_px_m1(s_off, i, dst_fmt));
+  }
+}
+
+static inline uint32_t rop_apply_px(uint32_t d, uint32_t s, uint32_t rop, uint32_t flags) {
+  uint32_t r = d;
+  if (rop == KBT1_ROP_DSTINVERT) r = ~d;
+  else if (rop == KBT1_ROP_PATINVERT) r = d ^ s;
+  else if (rop == KBT1_ROP_SRCINVERT) r = d ^ s;
+  else if (rop == KBT1_ROP_SRCAND)    r = d & s;
+  else if (rop == KBT1_ROP_SRCPAINT)  r = d | s;
+  if (flags & KBT1_ROP_MASK_RGB24) r = (r & 0x00ffffffu) | (d & 0xff000000u);
+  else if (flags & KBT1_ROP_ZERO_ALPHA) r &= 0x00ffffffu;
+  return r;
+}
+
+static inline void rop_no_src_row_m1(
+    uint64_t d_off, uint32_t count, uint32_t rop, uint32_t flags, uint32_t pat_px, int use_simd) {
+  uint32_t i = 0u;
+#ifdef __wasm_simd128__
+  if (use_simd) {
+    const v128_t v_pat = wasm_i32x4_splat((int32_t)pat_px);
+    const v128_t v_rgb = wasm_i32x4_splat(0x00ffffff);
+    const v128_t v_a   = wasm_i32x4_splat((int32_t)0xff000000u);
+    const int keep_a = (flags & KBT1_ROP_MASK_RGB24) != 0u;
+    const int zero_a = (flags & KBT1_ROP_ZERO_ALPHA) != 0u;
+    for (; i + 4u <= count; i += 4u) {
+      const uint64_t doff = d_off + (uint64_t)i * 4u;
+      const v128_t dv = m1_load_v128(doff);
+      v128_t rv = (rop == KBT1_ROP_DSTINVERT) ? wasm_v128_not(dv) : wasm_v128_xor(dv, v_pat);
+      if (keep_a) rv = wasm_v128_bitselect(dv, rv, v_a);
+      else if (zero_a) rv = wasm_v128_and(rv, v_rgb);
+      m1_store_v128(doff, rv);
+    }
+  }
+#else
+  (void)use_simd;
+#endif
+  for (; i < count; ++i) {
+    const uint64_t doff = d_off + (uint64_t)i * 4u;
+    m1_store_u32(doff, rop_apply_px(m1_load_u32(doff), pat_px, rop, flags));
+  }
+}
+
+static inline void rop_src_row_m1(
+    uint64_t d_off, uint64_t s_off, uint32_t count, uint32_t dst_fmt, uint32_t src_fmt,
+    uint32_t rop, uint32_t flags, int use_simd) {
+  uint32_t i = 0u;
+#ifdef __wasm_simd128__
+  if (use_simd) {
+    const v128_t v_rgb = wasm_i32x4_splat(0x00ffffff);
+    const v128_t v_a   = wasm_i32x4_splat((int32_t)0xff000000u);
+    const int keep_a = (flags & KBT1_ROP_MASK_RGB24) != 0u;
+    const int zero_a = (flags & KBT1_ROP_ZERO_ALPHA) != 0u;
+    for (; i + 4u <= count; i += 4u) {
+      const uint64_t doff = d_off + (uint64_t)i * 4u;
+      v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
+      if (dst_fmt != src_fmt) {
+        sv = wasm_i8x16_shuffle(sv, sv, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+      }
+      const v128_t dv = m1_load_v128(doff);
+      v128_t rv = dv;
+      if (rop == KBT1_ROP_SRCINVERT)     rv = wasm_v128_xor(dv, sv);
+      else if (rop == KBT1_ROP_SRCAND)   rv = wasm_v128_and(dv, sv);
+      else if (rop == KBT1_ROP_SRCPAINT) rv = wasm_v128_or(dv, sv);
+      if (keep_a) rv = wasm_v128_bitselect(dv, rv, v_a);
+      else if (zero_a) rv = wasm_v128_and(rv, v_rgb);
+      m1_store_v128(doff, rv);
+    }
+  }
+#else
+  (void)use_simd;
+#endif
+  for (; i < count; ++i) {
+    const uint64_t doff = d_off + (uint64_t)i * 4u;
+    uint32_t spx = m1_load_u32(s_off + (uint64_t)i * 4u);
+    if (dst_fmt != src_fmt) spx = swap_rb_u32(spx);
+    m1_store_u32(doff, rop_apply_px(m1_load_u32(doff), spx, rop, flags));
+  }
+}
+
 static inline uint32_t blend_src_alpha_px_u32(
     uint32_t dpx, uint32_t spx, uint32_t dst_fmt, uint32_t src_fmt, uint32_t ca) {
   const uint32_t sr0 = (src_fmt == KBT1_FMT_BGRA) ? ((spx >> 16u) & 0xffu) : (spx & 0xffu);
@@ -658,17 +830,35 @@ static inline uint32_t bilerp_px_u32(
   return out;
 }
 
-static int32_t read_src_px_m1(
-    uint64_t src_va, uint64_t atlas_end, uint32_t src_stride, uint32_t sx, uint32_t sy, uint32_t *out_px) {
-  const uint64_t pva = src_va + (uint64_t)sy * src_stride + (uint64_t)sx * 4u;
+static int32_t read_src_px_fmt_m1(
+    uint64_t src_va, uint64_t atlas_end, uint32_t src_stride,
+    uint32_t src_fmt, uint32_t dst_fmt, uint32_t sx, uint32_t sy, uint32_t *out_px) {
+  const uint32_t bpp = fmt_bpp(src_fmt);
+  const uint64_t pva = src_va + (uint64_t)sy * src_stride + (uint64_t)sx * bpp;
   uint64_t off = 0u;
-  const int32_t rc = src_row_slice(pva, 4u, atlas_end, &off);
+  const int32_t rc = src_row_slice(pva, bpp, atlas_end, &off);
   if (rc == 0) {
-    *out_px = m1_load_u32(off);
+    if (src_fmt == KBT1_FMT_RGB565) *out_px = load_rgb565_px_m1(off, 0u, dst_fmt);
+    else if (src_fmt == KBT1_FMT_BGR24) *out_px = load_bgr24_px_m1(off, 0u, dst_fmt);
+    else {
+      const uint32_t spx = m1_load_u32(off);
+      *out_px = (dst_fmt == src_fmt) ? spx : swap_rb_u32(spx);
+    }
     return KWFEX_CF_ST_OK;
   }
   if (rc == KBT1_MEM1_SPLIT_SLICE) {
-    return g_read_all(pva, out_px, 4u);
+    uint8_t tmp[4] = { 0u, 0u, 0u, 0u };
+    const int32_t rrc = g_read_all(pva, tmp, bpp);
+    if (rrc != 0) return rrc;
+    if (src_fmt == KBT1_FMT_RGB565) {
+      *out_px = promote_rgb565_to_px((uint16_t)(tmp[0] | ((uint16_t)tmp[1] << 8u)), dst_fmt);
+    } else if (src_fmt == KBT1_FMT_BGR24) {
+      *out_px = promote_bgr24_to_px(tmp[0], tmp[1], tmp[2], dst_fmt);
+    } else {
+      const uint32_t spx = (uint32_t)tmp[0] | ((uint32_t)tmp[1] << 8u) | ((uint32_t)tmp[2] << 16u) | ((uint32_t)tmp[3] << 24u);
+      *out_px = (dst_fmt == src_fmt) ? spx : swap_rb_u32(spx);
+    }
+    return KWFEX_CF_ST_OK;
   }
   return rc;
 }
@@ -681,7 +871,8 @@ static int32_t exec_stretch_rect_m1(
   const uint32_t src_h = KBT1_STRETCH_SRC_H(c);
   const int bilinear = (c->flags & KBT1_STRETCH_BILINEAR) != 0u;
   const uint64_t atlas_end = c->src_va + (uint64_t)c->src_stride * (uint64_t)c->src_atlas_h;
-  const uint32_t src_row_bytes = src_w * 4u;
+  const uint32_t bpp = fmt_bpp(c->src_fmt);
+  const uint32_t src_row_bytes = src_w * bpp;
 
   int32_t x_lo = c->dst_x < cx0 ? cx0 : c->dst_x;
   int32_t y_lo = c->dst_y < cy0 ? cy0 : c->dst_y;
@@ -703,11 +894,10 @@ static int32_t exec_stretch_rect_m1(
 
     if (!bilinear) {
       const uint32_t sy = c->src_y + (uint32_t)(((uint64_t)rel_y * src_h) / c->height);
-      const uint64_t s_rva = c->src_va + (uint64_t)sy * c->src_stride + (uint64_t)c->src_x * 4u;
+      const uint64_t s_rva = c->src_va + (uint64_t)sy * c->src_stride + (uint64_t)c->src_x * bpp;
       uint64_t s_off = 0u;
       const int32_t src_rc = src_row_slice(s_rva, src_row_bytes, atlas_end, &s_off);
       if (src_rc < 0 && src_rc != KBT1_MEM1_SPLIT_SLICE) return src_rc;
-      const uint32_t *sw = (const uint32_t *)g_src_row;
       if (src_rc != 0) {
         const int32_t rrc = g_read_all(s_rva, g_src_row, src_row_bytes);
         if (rrc != 0) return rrc;
@@ -715,8 +905,23 @@ static int32_t exec_stretch_rect_m1(
       for (uint32_t i = 0u; i < cw; ++i) {
         const uint32_t rel_x = (uint32_t)(x_lo - c->dst_x) + i;
         const uint32_t sx = (uint32_t)(((uint64_t)rel_x * src_w) / c->width);
-        const uint32_t spx = (src_rc == 0) ? m1_load_u32(s_off + (uint64_t)sx * 4u) : sw[sx];
-        const uint32_t opx = same_fmt ? spx : swap_rb_u32(spx);
+        uint32_t opx = 0u;
+        if (src_rc == 0) {
+          if (c->src_fmt == KBT1_FMT_RGB565) opx = load_rgb565_px_m1(s_off, sx, dst_fmt);
+          else if (c->src_fmt == KBT1_FMT_BGR24) opx = load_bgr24_px_m1(s_off, sx, dst_fmt);
+          else {
+            const uint32_t spx = m1_load_u32(s_off + (uint64_t)sx * 4u);
+            opx = same_fmt ? spx : swap_rb_u32(spx);
+          }
+        } else if (c->src_fmt == KBT1_FMT_RGB565) {
+          const uint16_t v = (uint16_t)(g_src_row[sx * 2u] | ((uint16_t)g_src_row[sx * 2u + 1u] << 8u));
+          opx = promote_rgb565_to_px(v, dst_fmt);
+        } else if (c->src_fmt == KBT1_FMT_BGR24) {
+          opx = promote_bgr24_to_px(g_src_row[sx * 3u], g_src_row[sx * 3u + 1u], g_src_row[sx * 3u + 2u], dst_fmt);
+        } else {
+          const uint32_t spx = ((const uint32_t *)g_src_row)[sx];
+          opx = same_fmt ? spx : swap_rb_u32(spx);
+        }
         if (drc == 0) m1_store_u32(d_off + (uint64_t)i * 4u, opx);
         else dw[i] = opx;
       }
@@ -729,8 +934,8 @@ static int32_t exec_stretch_rect_m1(
       const uint32_t sy0 = c->src_y + ry0;
       const uint32_t sy1 = (ry0 + 1u < src_h) ? (sy0 + 1u) : sy0;
       uint64_t s0_off = 0u, s1_off = 0u;
-      const uint64_t s0_rva = c->src_va + (uint64_t)sy0 * c->src_stride + (uint64_t)c->src_x * 4u;
-      const uint64_t s1_rva = c->src_va + (uint64_t)sy1 * c->src_stride + (uint64_t)c->src_x * 4u;
+      const uint64_t s0_rva = c->src_va + (uint64_t)sy0 * c->src_stride + (uint64_t)c->src_x * bpp;
+      const uint64_t s1_rva = c->src_va + (uint64_t)sy1 * c->src_stride + (uint64_t)c->src_x * bpp;
       const int32_t s0_rc = src_row_slice(s0_rva, src_row_bytes, atlas_end, &s0_off);
       if (s0_rc < 0 && s0_rc != KBT1_MEM1_SPLIT_SLICE) return s0_rc;
       const int32_t s1_rc = (sy1 == sy0) ? s0_rc : src_row_slice(s1_rva, src_row_bytes, atlas_end, &s1_off);
@@ -746,20 +951,19 @@ static int32_t exec_stretch_rect_m1(
         const uint32_t fx = (uint32_t)(u_fp & 255u);
         const uint32_t rx1 = (rx0 + 1u < src_w) ? (rx0 + 1u) : rx0;
         uint32_t p00 = 0u, p10 = 0u, p01 = 0u, p11 = 0u;
-        if (s0_rc == 0 && s1_rc == 0) {
-          p00 = m1_load_u32(s0_off + (uint64_t)rx0 * 4u);
-          p10 = m1_load_u32(s0_off + (uint64_t)rx1 * 4u);
-          p01 = m1_load_u32(s1_off + (uint64_t)rx0 * 4u);
-          p11 = m1_load_u32(s1_off + (uint64_t)rx1 * 4u);
+        if (s0_rc == 0 && s1_rc == 0 && c->src_fmt <= KBT1_FMT_RGBA) {
+          p00 = same_fmt ? m1_load_u32(s0_off + (uint64_t)rx0 * 4u) : swap_rb_u32(m1_load_u32(s0_off + (uint64_t)rx0 * 4u));
+          p10 = same_fmt ? m1_load_u32(s0_off + (uint64_t)rx1 * 4u) : swap_rb_u32(m1_load_u32(s0_off + (uint64_t)rx1 * 4u));
+          p01 = same_fmt ? m1_load_u32(s1_off + (uint64_t)rx0 * 4u) : swap_rb_u32(m1_load_u32(s1_off + (uint64_t)rx0 * 4u));
+          p11 = same_fmt ? m1_load_u32(s1_off + (uint64_t)rx1 * 4u) : swap_rb_u32(m1_load_u32(s1_off + (uint64_t)rx1 * 4u));
         } else {
           int32_t rrc;
-          if ((rrc = read_src_px_m1(c->src_va, atlas_end, c->src_stride, c->src_x + rx0, sy0, &p00)) != 0) return rrc;
-          if ((rrc = read_src_px_m1(c->src_va, atlas_end, c->src_stride, c->src_x + rx1, sy0, &p10)) != 0) return rrc;
-          if ((rrc = read_src_px_m1(c->src_va, atlas_end, c->src_stride, c->src_x + rx0, sy1, &p01)) != 0) return rrc;
-          if ((rrc = read_src_px_m1(c->src_va, atlas_end, c->src_stride, c->src_x + rx1, sy1, &p11)) != 0) return rrc;
+          if ((rrc = read_src_px_fmt_m1(c->src_va, atlas_end, c->src_stride, c->src_fmt, dst_fmt, c->src_x + rx0, sy0, &p00)) != 0) return rrc;
+          if ((rrc = read_src_px_fmt_m1(c->src_va, atlas_end, c->src_stride, c->src_fmt, dst_fmt, c->src_x + rx1, sy0, &p10)) != 0) return rrc;
+          if ((rrc = read_src_px_fmt_m1(c->src_va, atlas_end, c->src_stride, c->src_fmt, dst_fmt, c->src_x + rx0, sy1, &p01)) != 0) return rrc;
+          if ((rrc = read_src_px_fmt_m1(c->src_va, atlas_end, c->src_stride, c->src_fmt, dst_fmt, c->src_x + rx1, sy1, &p11)) != 0) return rrc;
         }
-        const uint32_t bp = bilerp_px_u32(p00, p10, p01, p11, fx, fy);
-        const uint32_t opx = same_fmt ? bp : swap_rb_u32(bp);
+        const uint32_t opx = bilerp_px_u32(p00, p10, p01, p11, fx, fy);
         if (drc == 0) m1_store_u32(d_off + (uint64_t)i * 4u, opx);
         else dw[i] = opx;
       }
@@ -783,6 +987,40 @@ static int32_t exec_row_split_fallback(
     const uint32_t px = pack_color(c->color_argb, dst_fmt);
     uint32_t *dw = (uint32_t *)g_dst_row;
     for (uint32_t i = 0u; i < cw; ++i) dw[i] = px;
+    return g_write_all(dst_rva, g_dst_row, row_bytes);
+  }
+  if (c->op == KBT1_CMD_ROP_BLT) {
+    const uint32_t rop = c->flags & 0xffu;
+    if ((rc = g_read_all(dst_rva, g_dst_row, row_bytes)) != 0) return rc;
+    uint32_t *dw = (uint32_t *)g_dst_row;
+    if (rop == KBT1_ROP_DSTINVERT || rop == KBT1_ROP_PATINVERT) {
+      const uint32_t pat_px = pack_color(c->color_argb, dst_fmt);
+      for (uint32_t i = 0u; i < cw; ++i) dw[i] = rop_apply_px(dw[i], pat_px, rop, c->flags);
+    } else {
+      if ((rc = g_read_all(src_rva, g_src_row, row_bytes)) != 0) return rc;
+      const uint32_t *sw = (const uint32_t *)g_src_row;
+      for (uint32_t i = 0u; i < cw; ++i) {
+        const uint32_t spx = (dst_fmt == c->src_fmt) ? sw[i] : swap_rb_u32(sw[i]);
+        dw[i] = rop_apply_px(dw[i], spx, rop, c->flags);
+      }
+    }
+    return g_write_all(dst_rva, g_dst_row, row_bytes);
+  }
+  if (c->op == KBT1_CMD_BLIT_OPAQUE && c->src_fmt > KBT1_FMT_RGBA) {
+    const uint32_t bpp = fmt_bpp(c->src_fmt);
+    const uint32_t sbytes = cw * bpp;
+    if ((rc = g_read_all(src_rva, g_src_row, sbytes)) != 0) return rc;
+    uint32_t *dw = (uint32_t *)g_dst_row;
+    if (c->src_fmt == KBT1_FMT_RGB565) {
+      for (uint32_t i = 0u; i < cw; ++i) {
+        const uint16_t v = (uint16_t)(g_src_row[i * 2u] | ((uint16_t)g_src_row[i * 2u + 1u] << 8u));
+        dw[i] = promote_rgb565_to_px(v, dst_fmt);
+      }
+    } else {
+      for (uint32_t i = 0u; i < cw; ++i) {
+        dw[i] = promote_bgr24_to_px(g_src_row[i * 3u], g_src_row[i * 3u + 1u], g_src_row[i * 3u + 2u], dst_fmt);
+      }
+    }
     return g_write_all(dst_rva, g_dst_row, row_bytes);
   }
   if ((rc = g_read_all(src_rva, g_src_row, row_bytes)) != 0) return rc;
@@ -818,10 +1056,17 @@ static int32_t exec_row_split_fallback(
 }
 
 static int32_t validate_cmd(const struct kbt1_cmd_v1 *c, uint64_t dst_va, uint64_t dst_bytes) {
-  if (c->op < KBT1_CMD_SOLID_RECT || c->op > KBT1_CMD_BLEND_SRC_ALPHA) return -KWFEX_CF_ST_BAD_ARG;
+  if (c->op < KBT1_CMD_SOLID_RECT || c->op > KBT1_CMD_ROP_BLT) return -KWFEX_CF_ST_BAD_ARG;
   if (c->op == KBT1_CMD_SOLID_RECT || c->op == KBT1_CMD_SCROLL_SELF) return KWFEX_CF_ST_OK;
-  if (c->src_fmt > KBT1_FMT_RGBA) return -KWFEX_CF_ST_BAD_ARG;
-  if (c->src_atlas_w == 0u || c->src_atlas_h == 0u || c->src_stride < c->src_atlas_w * 4u) {
+  if (c->op == KBT1_CMD_ROP_BLT) {
+    const uint32_t rop = c->flags & 0xffu;
+    if (rop < KBT1_ROP_DSTINVERT || rop > KBT1_ROP_SRCPAINT) return -KWFEX_CF_ST_BAD_ARG;
+    if (rop == KBT1_ROP_DSTINVERT || rop == KBT1_ROP_PATINVERT) return KWFEX_CF_ST_OK;
+  }
+  const int allow_packed_fmt = (c->op == KBT1_CMD_BLIT_OPAQUE || c->op == KBT1_CMD_STRETCH_RECT);
+  if (c->src_fmt > (allow_packed_fmt ? KBT1_FMT_BGR24 : KBT1_FMT_RGBA)) return -KWFEX_CF_ST_BAD_ARG;
+  const uint32_t bpp = fmt_bpp(c->src_fmt);
+  if (c->src_atlas_w == 0u || c->src_atlas_h == 0u || c->src_stride < c->src_atlas_w * bpp) {
     return -KWFEX_CF_ST_BAD_ARG;
   }
   if (c->op == KBT1_CMD_STRETCH_RECT) {
@@ -979,21 +1224,44 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
       }
       continue;
     }
+    if (c->op == KBT1_CMD_ROP_BLT) {
+      const uint32_t rop = c->flags & 0xffu;
+      if (rop == KBT1_ROP_DSTINVERT || rop == KBT1_ROP_PATINVERT) {
+        const uint32_t pat_px = pack_color(c->color_argb, req.dst_fmt);
+        for (int32_t dy = y_lo; dy < y_hi; ++dy) {
+          const uint64_t d_rva = req.dst_dib_va + (uint64_t)(uint32_t)dy * req.dst_stride + (uint64_t)(uint32_t)x_lo * 4u;
+          uint64_t d_off = 0u;
+          const int32_t drc = dst_row_slice(d_rva, row_bytes, dib_end, &d_off);
+          if (drc == 0) rop_no_src_row_m1(d_off, cw, rop, c->flags, pat_px, use_simd);
+          else if (drc == KBT1_MEM1_SPLIT_SLICE) {
+            if ((rc = exec_row_split_fallback(c, d_rva, 0u, cw, req.dst_fmt)) != 0) return rc;
+          } else return drc;
+          px_drawn += cw;
+        }
+        continue;
+      }
+    }
 
+    const uint32_t s_bpp = fmt_bpp(c->src_fmt);
+    const uint32_t s_row_bytes = cw * s_bpp;
     const uint64_t atlas_end = c->src_va + (uint64_t)c->src_stride * (uint64_t)c->src_atlas_h;
     for (int32_t dy = y_lo; dy < y_hi; ++dy) {
       const uint32_t sy = c->src_y + (uint32_t)(dy - c->dst_y);
       const uint64_t d_rva = req.dst_dib_va + (uint64_t)(uint32_t)dy * req.dst_stride + (uint64_t)(uint32_t)x_lo * 4u;
-      const uint64_t s_rva = c->src_va + (uint64_t)sy * c->src_stride + (uint64_t)(c->src_x + sx_off) * 4u;
+      const uint64_t s_rva = c->src_va + (uint64_t)sy * c->src_stride + (uint64_t)(c->src_x + sx_off) * s_bpp;
       uint64_t d_off = 0u, s_off = 0u;
       const int32_t drc = dst_row_slice(d_rva, row_bytes, dib_end, &d_off);
       if (drc < 0 && drc != KBT1_MEM1_SPLIT_SLICE) return drc;
-      const int32_t src_rc = (drc == 0) ? src_row_slice(s_rva, row_bytes, atlas_end, &s_off) : KBT1_MEM1_SPLIT_SLICE;
+      const int32_t src_rc = (drc == 0) ? src_row_slice(s_rva, s_row_bytes, atlas_end, &s_off) : KBT1_MEM1_SPLIT_SLICE;
       if (src_rc < 0 && src_rc != KBT1_MEM1_SPLIT_SLICE) return src_rc;
 
       if (drc == 0 && src_rc == 0) {
         if (c->op == KBT1_CMD_BLIT_OPAQUE) {
-          copy_opaque_m1(d_off, s_off, cw, req.dst_fmt, c->src_fmt);
+          if (c->src_fmt == KBT1_FMT_RGB565) copy_rgb565_row_m1(d_off, s_off, cw, req.dst_fmt, use_simd);
+          else if (c->src_fmt == KBT1_FMT_BGR24) copy_bgr24_row_m1(d_off, s_off, cw, req.dst_fmt);
+          else copy_opaque_m1(d_off, s_off, cw, req.dst_fmt, c->src_fmt);
+        } else if (c->op == KBT1_CMD_ROP_BLT) {
+          rop_src_row_m1(d_off, s_off, cw, req.dst_fmt, c->src_fmt, c->flags & 0xffu, c->flags, use_simd);
         } else if (c->op == KBT1_CMD_BLIT_ALPHA_OVER) {
           blend_row_m1(d_off, s_off, cw, req.dst_fmt, c->src_fmt, 255u, 0);
         } else if (c->op == KBT1_CMD_BLIT_PREMUL_ALPHA) {

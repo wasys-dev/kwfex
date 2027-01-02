@@ -1841,6 +1841,141 @@ if (kbtMem1WasmPath) {
   const w32SimdMs = median(w32SimdSamples), w32ScalMs = median(w32ScalSamples);
   console.log(`PASS [KBT1_MEM1_WIN32_OPS] ops=stretch_nearest,stretch_bilinear,transparent_blt,blend_src_alpha w32_mix64_scalar_ms=${w32ScalMs.toFixed(3)} w32_mix64_simd_ms=${w32SimdMs.toFixed(3)} simd_vs_scalar=${(w32ScalMs / Math.max(0.001, w32SimdMs)).toFixed(2)}x frag4k=exact cow_ro=-5 liveLinuxIntegration=false`);
 
+  /* Increment 2: Bitwise ROPs (op=10) + RGB565 (fmt=2) & BGR24 (fmt=3) promotion */
+  for (const [rName, ropId, flags, colorArgb, srcFmt] of [
+    ["dstinvert_rgb", 1, 0x100, 0,          0],
+    ["dstinvert_z",   1, 0x200, 0,          0],
+    ["patinvert_rgb", 2, 0x100, 0x00a55a33, 0],
+    ["srcinvert_rgb", 3, 0x100, 0,          0],
+    ["srcand_rgb",    4, 0x100, 0,          0],
+    ["srcpaint_swap", 5, 0x100, 0,          1],
+  ]) {
+    const cmd = makeWin32Cmd(10, ropId | flags, 12, 16, 63, 60, colorArgb, srcFmt);
+    m1Host.writeBytes(KB_ATLAS, win32Src);
+    m1Host.writeBytes(KB_CMDS, cmd);
+    m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+    m1Host.writeBytes(KB_REQ, buildKbtReq(1, KB_CMDS));
+    if (rName === "dstinvert_rgb") {
+      m1Host.roPages.add(kbMidPage);
+      ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === -5 &&
+         Buffer.from(m1Host.readBytes(KB_DIB, KB_DIB_BYTES)).equals(kbtOracleFrame),
+        "KBT1_MEM1 ROP_BLT COW-RO -5 zero mutation");
+      m1Host.roPages.delete(kbMidPage);
+    }
+    ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, `KBT1_MEM1 ROP ${rName} simd ok`);
+    const simdSha = sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES));
+    m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+    ok(kbtM1.kbt1_exec_batch_mem1_scalar(KB_REQ) === 0, `KBT1_MEM1 ROP ${rName} scalar ok`);
+    const scalSha = sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES));
+    const ref = new Uint8Array(kbtOracleFrame);
+    const rdv = new DataView(ref.buffer);
+    const sdv = new DataView(win32Src.buffer);
+    const patPx = ((colorArgb & 0xff) | (colorArgb & 0xff00) | (colorArgb & 0xff0000)) >>> 0;
+    for (let y = 0; y < 60; y++) {
+      for (let x = 0; x < 63; x++) {
+        const di = ((y + 16) * KB_W + (x + 12)) * 4;
+        const d = rdv.getUint32(di, true);
+        let s = sdv.getUint32((y * 64 + x) * 4, true);
+        if (srcFmt !== 0) s = swapRb(s) >>> 0;
+        let r = d;
+        if (ropId === 1) r = (~d) >>> 0;
+        else if (ropId === 2) r = (d ^ patPx) >>> 0;
+        else if (ropId === 3) r = (d ^ s) >>> 0;
+        else if (ropId === 4) r = (d & s) >>> 0;
+        else if (ropId === 5) r = (d | s) >>> 0;
+        if (flags & 0x100) r = ((r & 0x00ffffff) | (d & 0xff000000)) >>> 0;
+        else if (flags & 0x200) r = (r & 0x00ffffff) >>> 0;
+        rdv.setUint32(di, r, true);
+      }
+    }
+    const expSha = sha256(ref);
+    ok(simdSha === expSha && scalSha === expSha, `KBT1_MEM1 ROP ${rName} simd==scalar==ref exact`);
+    if (rName === "srcinvert_rgb") {
+      fragHost.writeBytes(KB_ATLAS, win32Src);
+      fragHost.writeBytes(KB_CMDS, cmd);
+      fragHost.writeBytes(KB_DIB, kbtOracleFrame);
+      fragHost.writeBytes(KB_REQ, buildKbtReq(1, KB_CMDS));
+      ok(fragInst.exports.kbt1_exec_batch_mem1(KB_REQ) === 0 &&
+         sha256(fragHost.readBytes(KB_DIB, KB_DIB_BYTES)) === expSha,
+        "KBT1_MEM1 ROP srcinvert frag4k exact");
+    }
+  }
+
+  /* RGB565 (fmt=2) -> BGRA32 (BLIT_OPAQUE + STRETCH_RECT nearest) */
+  const src565 = new Uint8Array(64 * 64 * 2);
+  const s565dv = new DataView(src565.buffer);
+  for (let y = 0; y < 64; y++) {
+    for (let x = 0; x < 64; x++) {
+      const v = (((x >> 1) & 31) << 11) | ((y & 63) << 5) | (((x + y) >> 2) & 31);
+      s565dv.setUint16((y * 64 + x) * 2, v, true);
+    }
+  }
+  const prom565 = (v) => {
+    const r5 = (v >>> 11) & 31, g6 = (v >>> 5) & 63, b5 = v & 31;
+    const r8 = (r5 << 3) | (r5 >>> 2), g8 = (g6 << 2) | (g6 >>> 4), b8 = (b5 << 3) | (b5 >>> 2);
+    return (b8 | (g8 << 8) | (r8 << 16) | 0xff000000) >>> 0;
+  };
+  m1Host.writeBytes(KB_ATLAS, src565);
+  const cmd565 = Buffer.alloc(64);
+  cmd565.writeUInt32LE(2, 0);
+  cmd565.writeInt32LE(5, 8); cmd565.writeInt32LE(6, 12);
+  cmd565.writeUInt32LE(63, 16); cmd565.writeUInt32LE(62, 20);
+  cmd565.writeUInt32LE(2, 28); /* KBT1_FMT_RGB565 */
+  cmd565.writeBigUInt64LE(KB_ATLAS, 32);
+  cmd565.writeUInt32LE(64 * 2, 40);
+  cmd565.writeUInt32LE(64, 56); cmd565.writeUInt32LE(64, 60);
+  m1Host.writeBytes(KB_CMDS, cmd565);
+  m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+  m1Host.writeBytes(KB_REQ, buildKbtReq(1, KB_CMDS));
+  ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, "KBT1_MEM1 RGB565 simd ok");
+  const s565SimdSha = sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES));
+  m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+  ok(kbtM1.kbt1_exec_batch_mem1_scalar(KB_REQ) === 0, "KBT1_MEM1 RGB565 scalar ok");
+  const s565ScalSha = sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES));
+  const ref565 = new Uint8Array(kbtOracleFrame);
+  const r565dv = new DataView(ref565.buffer);
+  for (let y = 0; y < 62; y++) {
+    for (let x = 0; x < 63; x++) {
+      r565dv.setUint32(((y + 6) * KB_W + (x + 5)) * 4, prom565(s565dv.getUint16((y * 64 + x) * 2, true)), true);
+    }
+  }
+  const exp565Sha = sha256(ref565);
+  ok(s565SimdSha === exp565Sha && s565ScalSha === exp565Sha, "KBT1_MEM1 RGB565 simd==scalar==ref exact");
+
+  /* BGR24 (fmt=3) -> BGRA32 (BLIT_OPAQUE) */
+  const src24 = new Uint8Array(64 * 64 * 3);
+  for (let y = 0; y < 64; y++) {
+    for (let x = 0; x < 64; x++) {
+      const i = (y * 64 + x) * 3;
+      src24[i + 0] = (x * 4 + 3) & 0xff;
+      src24[i + 1] = (y * 3 + 9) & 0xff;
+      src24[i + 2] = ((x + y) * 2 + 1) & 0xff;
+    }
+  }
+  m1Host.writeBytes(KB_ATLAS, src24);
+  const cmd24 = Buffer.alloc(64);
+  cmd24.writeUInt32LE(2, 0);
+  cmd24.writeInt32LE(9, 8); cmd24.writeInt32LE(8, 12);
+  cmd24.writeUInt32LE(63, 16); cmd24.writeUInt32LE(61, 20);
+  cmd24.writeUInt32LE(3, 28); /* KBT1_FMT_BGR24 */
+  cmd24.writeBigUInt64LE(KB_ATLAS, 32);
+  cmd24.writeUInt32LE(64 * 3, 40);
+  cmd24.writeUInt32LE(64, 56); cmd24.writeUInt32LE(64, 60);
+  m1Host.writeBytes(KB_CMDS, cmd24);
+  m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+  m1Host.writeBytes(KB_REQ, buildKbtReq(1, KB_CMDS));
+  ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, "KBT1_MEM1 BGR24 ok");
+  const ref24 = new Uint8Array(kbtOracleFrame);
+  for (let y = 0; y < 61; y++) {
+    for (let x = 0; x < 63; x++) {
+      const si = (y * 64 + x) * 3, di = ((y + 8) * KB_W + (x + 9)) * 4;
+      ref24[di + 0] = src24[si + 0]; ref24[di + 1] = src24[si + 1];
+      ref24[di + 2] = src24[si + 2]; ref24[di + 3] = 0xff;
+    }
+  }
+  ok(sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES)) === sha256(ref24), "KBT1_MEM1 BGR24 SHA-256 exact");
+  console.log(`PASS [KBT1_MEM1_ROP_AND_FMTS] rops=dstinvert,patinvert,srcinvert,srcand,srcpaint fmts=rgb565,bgr24 frag4k=exact cow_ro=-5 liveLinuxIntegration=false`);
+
   kbtMem1Report = {
     imports: m1Imps.length,
     guestMemImport: "kwfex_guest_mem.memory",

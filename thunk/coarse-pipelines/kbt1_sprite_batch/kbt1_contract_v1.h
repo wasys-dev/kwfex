@@ -18,8 +18,10 @@
 #define KBT1_MAX_DIB_BYTES (4u * 1024u * 1024u)
 #define KBT1_MAX_SRC_BYTES (2u * 1024u * 1024u)
 
-#define KBT1_FMT_BGRA 0u
-#define KBT1_FMT_RGBA 1u
+#define KBT1_FMT_BGRA   0u
+#define KBT1_FMT_RGBA   1u
+#define KBT1_FMT_RGB565 2u /* 16bpp LE R5G6B5 source (BLIT_OPAQUE / STRETCH_RECT -> 32bpp dst, a=0xff) */
+#define KBT1_FMT_BGR24  3u /* 24bpp packed [B,G,R] source (BLIT_OPAQUE / STRETCH_RECT -> 32bpp dst, a=0xff) */
 
 enum {
   KBT1_CMD_SOLID_RECT       = 1u,
@@ -31,7 +33,17 @@ enum {
   KBT1_CMD_STRETCH_RECT      = 7u, /* Scaled blit: color_argb = (src_w&0xffff)|((src_h&0xffff)<<16); flags&1 = bilinear */
   KBT1_CMD_TRANSPARENT_BLT   = 8u, /* Win32 TransparentBlt 32bpp chroma-key: skip src_rgb == (color_argb&0x00ffffffu) */
   KBT1_CMD_BLEND_SRC_ALPHA   = 9u, /* Exact Wine 11.0 AC_SRC_ALPHA premul + SourceConstantAlpha (flags&0xff) */
+  KBT1_CMD_ROP_BLT           = 10u, /* Bitwise ROPs: flags&0xff = KBT1_ROP_*, flags&0x300 = alpha mask mode */
 };
+
+/* Sub-ops & optional byte-3 alpha flags for KBT1_CMD_ROP_BLT (op=10): */
+#define KBT1_ROP_DSTINVERT   1u    /* No src: dst = ~dst */
+#define KBT1_ROP_PATINVERT   2u    /* No src: dst ^= pack_color(color_argb, dst_fmt) */
+#define KBT1_ROP_SRCINVERT   3u    /* dst ^= src */
+#define KBT1_ROP_SRCAND      4u    /* dst &= src */
+#define KBT1_ROP_SRCPAINT    5u    /* dst |= src */
+#define KBT1_ROP_MASK_RGB24  0x100u /* Preserve dst byte 3 (alpha) untouched */
+#define KBT1_ROP_ZERO_ALPHA  0x200u /* Clear dst byte 3 (Win32 BI_RGB) */
 
 /* Flags & packed source-dimension helpers for KBT1_CMD_STRETCH_RECT (op=7): */
 #define KBT1_STRETCH_NEAREST      0u
