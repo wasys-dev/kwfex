@@ -18,6 +18,19 @@ const struct gdi_dc_funcs null_driver;
 
 /* Test stub for Wine's NtGdiGetRegionData: returns 0 (fail-closed) for unknown
  * HRGNs like (HRGN)1, and a valid 1-rect scissor RGNDATA for (HRGN)0x2002. */
+/* Test stubs for Wine's GDI object lock API: 0x3001 = DDB (batched),
+ * 0x3002 = DIBSection (auto-sync-flush), anything else = NULL (fail-safe sync-flush). */
+static BITMAPOBJ g_mock_ddb_bmp;
+static BITMAPOBJ g_mock_dib_bmp;
+
+void *GDI_GetObjPtr(HGDIOBJ handle, DWORD type) {
+  if (type != NTGDI_OBJ_BITMAP) return NULL;
+  if (handle == (HGDIOBJ)(uintptr_t)0x3001u) { g_mock_ddb_bmp.dib.dsBmih.biSize = 0u; return &g_mock_ddb_bmp; }
+  if (handle == (HGDIOBJ)(uintptr_t)0x3002u) { g_mock_dib_bmp.dib.dsBmih.biSize = sizeof(BITMAPINFOHEADER); return &g_mock_dib_bmp; }
+  return NULL;
+}
+void GDI_ReleaseObj(HGDIOBJ handle) { (void)handle; }
+
 DWORD WINAPI NtGdiGetRegionData(HRGN hrgn, DWORD count, RGNDATA *data) {
   if (hrgn == (HRGN)(uintptr_t)0x2002u && data && count >= 48u) {
     memset(data, 0, 48u);
@@ -105,6 +118,7 @@ int main(void) {
   memset(&pdev, 0, sizeof(pdev));
 
   dc.attr = &attr;
+  dc.hBitmap = (HBITMAP)(uintptr_t)0x3001u; /* Mock DDB (batched). */
   attr.map_mode = MM_TEXT;
   attr.graphics_mode = GM_COMPATIBLE;
   attr.rop_mode = R2_COPYPEN;
@@ -195,6 +209,18 @@ int main(void) {
   assert(ctx.ops[pre_cmds] == KWFEX_KDF2_OP_SET_CLIP_RGN);
   pdev.clip = 0;
   pdev.brush.style = BS_SOLID;
-  printf("KDF2_W32_REAL_BRIDGE_ROUNDTRIP_OK hooks=6 fallbacks=4 flush=1 del=1 grad_live=1 clip_bsnull=1 exttextout_flush=1\n");
+  /* 5. Stage AE: DIBSection auto-sync-flushes; unknown/NULL hBitmap fails safe to sync-flush. */
+  kwfex_kdf2_consumer_stats_v1 st;
+  kwfex_kdf2_w32_reset_stats();
+  uint32_t pre_dib_calls = ctx.calls;
+  dc.hBitmap = (HBITMAP)(uintptr_t)0x3002u; /* Mock DIBSection */
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 1, 1, 12, 12) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 0u && ctx.calls == pre_dib_calls + 1u);
+  dc.hBitmap = 0; /* Unidentifiable -> fail-safe sync-flush */
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 10, 10) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 0u && ctx.calls == pre_dib_calls + 2u);
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.dib_sync_flushes == 2u);
+  printf("KDF2_W32_REAL_BRIDGE_ROUNDTRIP_OK hooks=6 fallbacks=4 flush=1 del=1 grad_live=1 clip_bsnull=1 exttextout_flush=1 dib_sync=2\n");
   return 0;
 }

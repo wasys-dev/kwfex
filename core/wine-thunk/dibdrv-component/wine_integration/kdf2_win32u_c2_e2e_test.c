@@ -33,6 +33,19 @@ const struct gdi_dc_funcs null_driver;
 
 /* Test stub for Wine's NtGdiGetRegionData: returns 0 (fail-closed) for unknown
  * HRGNs like (HRGN)1, and a valid 1-rect scissor RGNDATA for (HRGN)0x2002. */
+/* Test stubs for Wine's GDI object lock API: 0x3001 = DDB (batched),
+ * 0x3002 = DIBSection (auto-sync-flush), anything else = NULL (fail-safe sync-flush). */
+static BITMAPOBJ g_mock_ddb_bmp;
+static BITMAPOBJ g_mock_dib_bmp;
+
+void *GDI_GetObjPtr(HGDIOBJ handle, DWORD type) {
+  if (type != NTGDI_OBJ_BITMAP) return NULL;
+  if (handle == (HGDIOBJ)(uintptr_t)0x3001u) { g_mock_ddb_bmp.dib.dsBmih.biSize = 0u; return &g_mock_ddb_bmp; }
+  if (handle == (HGDIOBJ)(uintptr_t)0x3002u) { g_mock_dib_bmp.dib.dsBmih.biSize = sizeof(BITMAPINFOHEADER); return &g_mock_dib_bmp; }
+  return NULL;
+}
+void GDI_ReleaseObj(HGDIOBJ handle) { (void)handle; }
+
 DWORD WINAPI NtGdiGetRegionData(HRGN hrgn, DWORD count, RGNDATA *data) {
   if (hrgn == (HRGN)(uintptr_t)0x2002u && data && count >= 48u) {
     memset(data, 0, 48u);
@@ -130,6 +143,7 @@ int main(void) {
   memset(&attr, 0, sizeof(attr));
   memset(&pdev, 0, sizeof(pdev));
   dc.attr = &attr;
+  dc.hBitmap = (HBITMAP)(uintptr_t)0x3001u; /* Mock DDB (batched). */
   dc.nulldrv.funcs = &null_driver;
   pdev.dev.next = &dc.nulldrv;
   attr.map_mode = MM_TEXT;
@@ -300,6 +314,32 @@ int main(void) {
   kwfex_kdf2_w32_get_stats(&st);
   assert(st.clip_cmds == 2u && st.bs_null_calls == 3u && st.bypassed == 2u && st.fallbacks == 0u && st.faults == 0u);
   printf("KDF2_%s_NUKLEAR_BATCH_OK env_calls=1 cmds=7 clip_cmds=2 bs_null=3 clipped_pg_bypass=2 exttextout_flush=1\n",
+         KDF2_E2E_FLAVOR);
+
+  /* 7. Stage AE: DDB stays batched vs DIBSection (and NULL hBitmap) auto-sync-flush. */
+  kwfex_kdf2_w32_reset_stats();
+  uint32_t env_pre_ae = ctx.env_calls;
+  dc.hBitmap = (HBITMAP)(uintptr_t)0x3001u; /* DDB */
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 2, 2, 18, 18) == 0);
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 20, 20) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 2u && ctx.env_calls == env_pre_ae);
+  assert(kwfex_kdf2_w32_hook_exttextout() == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 0u && ctx.env_calls == env_pre_ae + 1u);
+
+  dc.hBitmap = (HBITMAP)(uintptr_t)0x3002u; /* DIBSection */
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 2, 2, 18, 18) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 0u && ctx.env_calls == env_pre_ae + 2u);
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 20, 20) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 0u && ctx.env_calls == env_pre_ae + 3u);
+
+  dc.hBitmap = 0; /* Unidentifiable -> conservative auto-sync-flush */
+  assert(kwfex_kdf2_w32_hook_ellipse(&pdev.dev, 4, 4, 20, 20) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 0u && ctx.env_calls == env_pre_ae + 4u);
+
+  dc.hBitmap = (HBITMAP)(uintptr_t)0x3001u;
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.dib_sync_flushes == 3u && st.fallbacks == 0u && st.faults == 0u);
+  printf("KDF2_%s_DDB_VS_DIBSECTION_OK ddb_batched=1 dib_sync=3 env_calls=4 fallbacks=0\n",
          KDF2_E2E_FLAVOR);
   return 0;
 }

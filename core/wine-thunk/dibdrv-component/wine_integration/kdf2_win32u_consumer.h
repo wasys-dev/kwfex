@@ -46,6 +46,7 @@ typedef struct kwfex_kdf2_consumer_stats_v1 {
   int32_t  last_rc;
   uint64_t clip_cmds;
   uint64_t bs_null_calls;
+  uint64_t dib_sync_flushes;
 } kwfex_kdf2_consumer_stats_v1;
 
 /* Initialize/configure consumer (env `KWFEX_KDF2_WIN32U=1` enables dispatch;
@@ -58,6 +59,7 @@ int  kwfex_kdf2_w32_is_ready(void);
 int  kwfex_kdf2_w32_is_default_submit(void);
 int  kwfex_kdf2_w32_sync_flush_enabled(void);
 void kwfex_kdf2_w32_note_bypass(void);
+void kwfex_kdf2_w32_note_dib_sync_flush(void);
 void kwfex_kdf2_w32_reset_stats(void);
 void kwfex_kdf2_w32_get_stats(kwfex_kdf2_consumer_stats_v1 *out);
 void kwfex_kdf2_w32_dump_stats(void);

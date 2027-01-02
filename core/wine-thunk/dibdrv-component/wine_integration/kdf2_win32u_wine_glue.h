@@ -34,6 +34,7 @@ typedef struct kwfex_kdf2_dib_view_v1 {
   uint32_t clip_rect_count;
   uint32_t clip_rgndata_bytes;
   uint64_t clip_rgndata_va;
+  int32_t  is_dibsection;
 } kwfex_kdf2_dib_view_v1;
 
 /* Return 0 if queued/dispatched to KDF2, 1 to fall back to stock Wine dibdrv, <0 on fault. */

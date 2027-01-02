@@ -77,7 +77,7 @@ void kwfex_kdf2_w32_dump_stats(void) {
   fprintf(stderr,
           "KDF2_W32_STATS pid=%lu calls=%llu submitted=%llu flushed=%llu bypassed=%llu "
           "fallbacks=%llu faults=%llu last_rc=%d pid_discards=%llu del_flushes=%llu "
-          "clips=%llu bs_null=%llu "
+          "clips=%llu bs_null=%llu dib_sync=%llu "
           "lineto=%llu rect=%llu ellipse=%llu roundrect=%llu poly=%llu grad=%llu\n",
           (unsigned long)current_pid(),
           (unsigned long long)g_stats.calls,
@@ -91,6 +91,7 @@ void kwfex_kdf2_w32_dump_stats(void) {
           (unsigned long long)g_stats.surface_delete_flushes,
           (unsigned long long)g_stats.clip_cmds,
           (unsigned long long)g_stats.bs_null_calls,
+          (unsigned long long)g_stats.dib_sync_flushes,
           (unsigned long long)g_stats.lineto_calls,
           (unsigned long long)g_stats.rectangle_calls,
           (unsigned long long)g_stats.ellipse_calls,
@@ -225,6 +226,10 @@ int kwfex_kdf2_w32_sync_flush_enabled(void) {
 
 void kwfex_kdf2_w32_note_bypass(void) {
   g_stats.bypassed++;
+}
+
+void kwfex_kdf2_w32_note_dib_sync_flush(void) {
+  g_stats.dib_sync_flushes++;
 }
 
 void kwfex_kdf2_w32_reset_stats(void) {

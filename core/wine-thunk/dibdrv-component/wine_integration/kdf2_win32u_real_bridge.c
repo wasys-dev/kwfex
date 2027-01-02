@@ -68,6 +68,14 @@ static int extract_view(
     clip_n = rdh->nCount;
     clip_bytes = need;
   }
+  int32_t is_dibsection = 1; /* Fail-safe: sync-flush unless positively identified as DDB. */
+  if (dc->hBitmap) {
+    BITMAPOBJ *bmp = GDI_GetObjPtr(dc->hBitmap, NTGDI_OBJ_BITMAP);
+    if (bmp) {
+      is_dibsection = is_bitmapobj_dib(bmp) ? 1 : 0;
+      GDI_ReleaseObj(dc->hBitmap);
+    }
+  }
   memset(out, 0, sizeof(*out));
   out->dst_va = (uint64_t)(uintptr_t)pdev->dib.bits.ptr;
   out->dst_w = pdev->dib.width;
@@ -85,14 +93,17 @@ static int extract_view(
   out->clip_rect_count = clip_n;
   out->clip_rgndata_bytes = clip_bytes;
   out->clip_rgndata_va = clip_n ? (uint64_t)(uintptr_t)clip_buf : 0u;
+  out->is_dibsection = is_dibsection;
   return 1;
 }
 
-static int maybe_sync_flush(int32_t rc) {
-  /* Stage AD: default OFF (true intra-frame batching, flushed on ExtTextOut /
-   * GdiFlush / surface delete / dst switch / batch-cap 32). Set
-   * KWFEX_KDF2_SYNC_FLUSH=1 to force per-draw flush for diagnostics. */
-  if (rc == 0 && kwfex_kdf2_w32_sync_flush_enabled() && kwfex_kdf2_w32_is_default_submit()) {
+static int maybe_sync_flush(int32_t rc, int32_t is_dibsection) {
+  /* Stage AE: DDB targets stay 100% intra-frame batched (flushed on draw-order
+   * barriers / GdiFlush / GetImage / surface delete / batch-cap 32).
+   * DIBSection (or unidentifiable) targets auto-sync-flush to keep direct-CPU
+   * memory reads/writes coherent without requiring KWFEX_KDF2_SYNC_FLUSH=1. */
+  if (rc == 0 && (is_dibsection || kwfex_kdf2_w32_sync_flush_enabled())) {
+    if (is_dibsection) kwfex_kdf2_w32_note_dib_sync_flush();
     return (int)kwfex_kdf2_w32_flush();
   }
   return (int)rc;
@@ -103,7 +114,7 @@ int kwfex_kdf2_w32_hook_lineto(PHYSDEV dev, INT x, INT y) {
   uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
   kwfex_kdf2_dib_view_v1 v;
   if (!extract_view(dev, &v, clip_buf)) { kwfex_kdf2_w32_note_bypass(); return 1; }
-  return maybe_sync_flush(kwfex_kdf2_glue_lineto(&v, (int32_t)x, (int32_t)y));
+  return maybe_sync_flush(kwfex_kdf2_glue_lineto(&v, (int32_t)x, (int32_t)y), v.is_dibsection);
 }
 
 int kwfex_kdf2_w32_hook_rectangle(PHYSDEV dev, INT left, INT top, INT right, INT bottom) {
@@ -111,7 +122,7 @@ int kwfex_kdf2_w32_hook_rectangle(PHYSDEV dev, INT left, INT top, INT right, INT
   uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
   kwfex_kdf2_dib_view_v1 v;
   if (!extract_view(dev, &v, clip_buf)) { kwfex_kdf2_w32_note_bypass(); return 1; }
-  return maybe_sync_flush(kwfex_kdf2_glue_rectangle(&v, (int32_t)left, (int32_t)top, (int32_t)right, (int32_t)bottom));
+  return maybe_sync_flush(kwfex_kdf2_glue_rectangle(&v, (int32_t)left, (int32_t)top, (int32_t)right, (int32_t)bottom), v.is_dibsection);
 }
 
 int kwfex_kdf2_w32_hook_ellipse(PHYSDEV dev, INT left, INT top, INT right, INT bottom) {
@@ -119,7 +130,7 @@ int kwfex_kdf2_w32_hook_ellipse(PHYSDEV dev, INT left, INT top, INT right, INT b
   uint8_t clip_buf[KWFEX_KDF2_W32_CLIP_BYTES];
   kwfex_kdf2_dib_view_v1 v;
   if (!extract_view(dev, &v, clip_buf)) { kwfex_kdf2_w32_note_bypass(); return 1; }
-  return maybe_sync_flush(kwfex_kdf2_glue_ellipse(&v, (int32_t)left, (int32_t)top, (int32_t)right, (int32_t)bottom));
+  return maybe_sync_flush(kwfex_kdf2_glue_ellipse(&v, (int32_t)left, (int32_t)top, (int32_t)right, (int32_t)bottom), v.is_dibsection);
 }
 
 int kwfex_kdf2_w32_hook_roundrect(
@@ -131,7 +142,7 @@ int kwfex_kdf2_w32_hook_roundrect(
   if (!extract_view(dev, &v, clip_buf)) { kwfex_kdf2_w32_note_bypass(); return 1; }
   return maybe_sync_flush(kwfex_kdf2_glue_roundrect(
       &v, (int32_t)left, (int32_t)top, (int32_t)right, (int32_t)bottom,
-      (int32_t)ellipse_width, (int32_t)ellipse_height));
+      (int32_t)ellipse_width, (int32_t)ellipse_height), v.is_dibsection);
 }
 
 int kwfex_kdf2_w32_hook_polypolygon(
