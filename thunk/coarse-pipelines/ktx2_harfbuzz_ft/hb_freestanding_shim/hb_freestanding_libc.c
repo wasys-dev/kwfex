@@ -185,6 +185,7 @@ double atof(const char *nptr) { return strtod(nptr, NULL); }
 
 /* Minimal stdio stubs (no filesystem, no console output in wasm64). */
 int    fprintf(FILE *stream, const char *fmt, ...) { (void)stream; (void)fmt; return 0; }
+int    vfprintf(FILE *stream, const char *fmt, va_list ap) { (void)stream; (void)fmt; (void)ap; return 0; }
 int    printf(const char *fmt, ...) { (void)fmt; return 0; }
 int    sscanf(const char *str, const char *fmt, ...) { (void)str; (void)fmt; return 0; }
 int    fputs(const char *s, FILE *stream) { (void)s; (void)stream; return 0; }
