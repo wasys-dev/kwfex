@@ -1,0 +1,73 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Pure-MIT live Wine 11.0 `win32u/dibdrv` -> ABI 10 `KWXC op=15` (`KDF2`)
+ * consumer shim header.
+ *
+ * Default OFF (`KWFEX_KDF2_WIN32U != "1"`) with a single predicted-not-taken
+ * branch zero-cost bypass so non-opted-in processes pay ~0 overhead.
+ */
+#ifndef KWFEX_KDF2_WIN32U_CONSUMER_H
+#define KWFEX_KDF2_WIN32U_CONSUMER_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ABI 10 `KWXC` op reserved for KDF2 full-component dibdrv dispatch (matches #124). */
+#define KWFEX_KWXC_OP_KDF2_DISPATCH UINT32_C(15)
+
+/* Optional host transport hook: returns 0 on success, <0 on fault, >0 on fallback. */
+typedef int32_t (*kwfex_kdf2_submit_fn)(
+    uint32_t kwxc_op, const void *batch_hdr, const void *cmds, uint32_t cmd_count, void *user_ctx);
+
+typedef struct kwfex_kdf2_consumer_stats_v1 {
+  uint64_t calls;
+  uint64_t bypassed;
+  uint64_t submitted;
+  uint64_t fallbacks;
+  uint64_t faults;
+} kwfex_kdf2_consumer_stats_v1;
+
+/* Initialize/configure consumer (env `KWFEX_KDF2_WIN32U=1` enables dispatch). */
+void kwfex_kdf2_w32_init(kwfex_kdf2_submit_fn submit_fn, void *user_ctx);
+void kwfex_kdf2_w32_set_enabled(int enabled);
+int  kwfex_kdf2_w32_is_enabled(void);
+void kwfex_kdf2_w32_reset_stats(void);
+void kwfex_kdf2_w32_get_stats(kwfex_kdf2_consumer_stats_v1 *out);
+
+/* Return 0 if handled by KDF2, 1 to fall back to stock Wine dibdrv, <0 on fault. */
+int32_t kwfex_kdf2_w32_try_lineto(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t pen_colorref);
+
+int32_t kwfex_kdf2_w32_try_rectangle(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    int32_t l, int32_t t, int32_t r, int32_t b,
+    uint32_t pen_colorref, uint32_t brush_colorref);
+
+int32_t kwfex_kdf2_w32_try_ellipse(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    int32_t l, int32_t t, int32_t r, int32_t b,
+    uint32_t pen_colorref, uint32_t brush_colorref);
+
+int32_t kwfex_kdf2_w32_try_roundrect(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    int32_t l, int32_t t, int32_t r, int32_t b, int32_t ew, int32_t eh,
+    uint32_t pen_colorref, uint32_t brush_colorref);
+
+int32_t kwfex_kdf2_w32_try_polygon(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    uint64_t pts_va, uint32_t count, uint32_t fill_mode,
+    uint32_t pen_colorref, uint32_t brush_colorref);
+
+int32_t kwfex_kdf2_w32_try_gradient_rect(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    uint64_t aux_va, uint32_t aux_bytes, uint32_t nvert, uint32_t ngrad, uint32_t mode);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* KWFEX_KDF2_WIN32U_CONSUMER_H */

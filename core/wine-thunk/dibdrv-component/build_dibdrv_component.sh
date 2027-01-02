@@ -178,15 +178,29 @@ gcc -O2 -Wl,--gc-sections "${NAT_FLAGS[@]}" \
   -lm -lpthread -o "$OUT/dibdrv_native_oracle"
 echo "NATIVE_ORACLE_BUILT=1"
 
-# 8. Build & smoke-check live ABI 10 Linux KDF2 probe (-Wall -Wextra -Werror)
+# 8. Build & smoke-check live ABI 10 Linux KDF2 probe + win32u consumer (-Wall -Wextra -Werror)
 echo "=== LIVE ABI 10 KDF2 PROBE ==="
 gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" \
   "${SCRIPT_DIR}/dibdrv_kdf2_live_probe.c" -o "$OUT/native/dibdrv_kdf2_live_probe"
 "$OUT/native/dibdrv_kdf2_live_probe" --dump-req "$OUT/native/live_probe.req"
 
-# Check whether dibdrv_ExtFloodFill accesses dib->bits.ptr directly (honest Stage F check)
-echo "=== EXTFLOODFILL ACCESS CHECK ==="
-grep -n -A 20 "dibdrv_ExtFloodFill" "$WINE_DIR/dlls/win32u/dibdrv/graphics.c" | head -n 25 || true
+echo "=== KDF2 WIN32U CONSUMER SELFTEST ==="
+gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" -I"${SCRIPT_DIR}/wine_integration" \
+  "${SCRIPT_DIR}/wine_integration/kdf2_win32u_consumer.c" \
+  "${SCRIPT_DIR}/wine_integration/kdf2_win32u_consumer_selftest.c" \
+  -o "$OUT/native/kdf2_win32u_consumer_selftest"
+"$OUT/native/kdf2_win32u_consumer_selftest"
+
+# Check whether dibdrv_ExtFloodFill is_interior accesses dib->bits.ptr directly (honest Stage M check)
+echo "=== EXTFLOODFILL IS_INTERIOR CHECK ==="
+grep -n -A 18 "static BOOL is_interior(" "$WINE_DIR/dlls/win32u/dibdrv/graphics.c" || true
+
+# Dump exact Wine 11.0 dibdrv entry contexts for win32u-dibdrv-kdf2-hook.patch (zero GPL committed)
+echo "=== WINE11 DIBDRV HOOK CONTEXTS ==="
+for fn in dibdrv_LineTo dibdrv_Rectangle dibdrv_Ellipse dibdrv_RoundRect dibdrv_PolyPolygon dibdrv_GradientFill; do
+  echo "--- $fn ---"
+  grep -rn -A 12 "^[A-Za-z_0-9 *]*\b${fn}(" "$WINE_DIR/dlls/win32u/dibdrv/" --include='*.c' || true
+done
 # 9. Verify 33-scenario bit-exact SHA-256 parity + fault-safety + import audit + DTLB zero-JS!
 node "${SCRIPT_DIR}/test_dibdrv_component_mem1.mjs" \
   "$OUT/wine-dibdrv-component-mem1.wasm" \
