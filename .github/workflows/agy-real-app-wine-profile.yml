@@ -223,8 +223,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53306327091'
-          name: kwfex-dibdrv-component-mem1-be455a5685e1abd15f98a423df3f824b678e4d57
+          run-id: '53299290074'
+          name: kwfex-dibdrv-component-mem1-9c8af335b43d247d8f4314a39208e520f68f7111
           path: inputs/kdf2-mem1
 
       - name: Compute M1 vtable win32u.so cache key
@@ -459,7 +459,7 @@ jobs:
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
       KTX2_REF: d0ca07cb8d9a5b4a120ae4c65197ea57b8e201ee
-      KDF2_REF: be455a5685e1abd15f98a423df3f824b678e4d57
+      KDF2_REF: 9c8af335b43d247d8f4314a39208e520f68f7111
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -513,8 +513,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53306327091'
-          name: kwfex-dibdrv-component-mem1-be455a5685e1abd15f98a423df3f824b678e4d57
+          run-id: '53299290074'
+          name: kwfex-dibdrv-component-mem1-9c8af335b43d247d8f4314a39208e520f68f7111
           path: inputs/kdf2-mem1
 
       - name: Install Wine build deps & fetch #127/#128 consumer overlays + Wine 11.0
@@ -544,32 +544,6 @@ jobs:
           git -C /tmp/wine-k-src apply "$PWD/test/real-app-profile/thunk/win32u-dib-vtable-m1-hook.patch"
           git -C /tmp/wine-k-src apply "/tmp/ktx2-ov/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/win32u-freetype-ktx2-hook.patch"
           git -C /tmp/wine-k-src apply "/tmp/kdf2-ov/core/wine-thunk/dibdrv-component/wine_integration/win32u-dibdrv-kdf2-hook.patch"
-          awk '
-            /kwfex_autobatch_flush_if_dst\(pdev->dib\.bits\.ptr\);/ && !gd {
-              print
-              print "#ifdef KWFEX_KDF2_WIN32U_HOOK"
-              print "    { extern void kwfex_kdf2_w32_hook_gdi_flush(void); kwfex_kdf2_w32_hook_gdi_flush(); }"
-              print "#endif"
-              gd=1
-              next
-            }
-            { print }
-            END { if (!gd) { print "ERROR: dibdrv_GetImage flush anchor missing" > "/dev/stderr"; exit 1 } }
-          ' /tmp/wine-k-src/dlls/win32u/dibdrv/bitblt.c > /tmp/wine-k-src/dlls/win32u/dibdrv/bitblt.c.new
-          mv /tmp/wine-k-src/dlls/win32u/dibdrv/bitblt.c.new /tmp/wine-k-src/dlls/win32u/dibdrv/bitblt.c
-          awk '
-            /^[ \t]*kwfex_autobatch_flush_all\(\);/ && !gf {
-              print
-              print "#ifdef KWFEX_KDF2_WIN32U_HOOK"
-              print "    { extern void kwfex_kdf2_w32_hook_gdi_flush(void); kwfex_kdf2_w32_hook_gdi_flush(); }"
-              print "#endif"
-              gf=1
-              next
-            }
-            { print }
-            END { if (!gf) { print "ERROR: NtGdiFlush anchor missing" > "/dev/stderr"; exit 1 } }
-          ' /tmp/wine-k-src/dlls/win32u/gdiobj.c > /tmp/wine-k-src/dlls/win32u/gdiobj.c.new
-          mv /tmp/wine-k-src/dlls/win32u/gdiobj.c.new /tmp/wine-k-src/dlls/win32u/gdiobj.c
           cp /tmp/ktx2-ov/thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_contract_v1.h /tmp/wine-k-src/dlls/win32u/
           cp /tmp/ktx2-ov/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.{h,c} /tmp/wine-k-src/dlls/win32u/
           cp /tmp/kdf2-ov/core/wine-thunk/dibdrv-component/dibdrv_kdf2_contract.h /tmp/wine-k-src/dlls/win32u/dibdrv/
