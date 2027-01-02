@@ -213,8 +213,12 @@ gcc "${NAT_FLAGS[@]}" -Wall -Wextra -Wno-unused-parameter -Werror -I"${SCRIPT_DI
 
 if [ -n "$PROTON_WINE_DIR" ] && [ -d "$PROTON_WINE_DIR/include" ] && [ -d "$PROTON_WINE_DIR/dlls/win32u" ]; then
   echo "=== KDF2 REAL GE-PROTON11-20 HEADER TYPECHECK ==="
+  # Proton 1d4d61c6 redefines SEND_HWMSG_INJECTED (0x01 vs 1) between server_protocol.h & ntuser.h;
+  # keep all real type/signature/pointer/return errors fatal!
   gcc -std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 \
-    -Wall -Wextra -Wno-unused-parameter -Werror \
+    -Wall -Wextra -Wno-unused-parameter \
+    -Werror=implicit-function-declaration -Werror=incompatible-pointer-types \
+    -Werror=int-conversion -Werror=return-type -Werror=discarded-qualifiers \
     -I"$OUT/native/inc" \
     -I"$PROTON_WINE_DIR/dlls/win32u" -I"$PROTON_WINE_DIR/dlls/win32u/dibdrv" \
     -I"$PROTON_WINE_DIR/include" -I"$PROTON_WINE_DIR/include/wine" \
