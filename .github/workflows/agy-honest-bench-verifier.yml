@@ -101,8 +101,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53320273654'
-          name: kwfex-ktx2-mem1-6116ef54fdbf561e7346e444c87944e6b245cfb6
+          run-id: '53320783651'
+          name: kwfex-ktx2-mem1-ba38076ace341c4157d57b6914390ddf680e20aa
           path: inputs/pr127
 
       - uses: actions/download-artifact@v4
