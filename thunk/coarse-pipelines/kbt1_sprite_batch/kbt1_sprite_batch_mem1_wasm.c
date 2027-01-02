@@ -2440,15 +2440,37 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
 
   /* Whole-batch atomic preflight BEFORE any guest framebuffer mutation (deduped intra-batch)! */
   if ((rc = preflight_read_span_dedup(req.cmds_va, cmds_bytes)) != 0) return rc;
-  const int32_t rw_rc = kwfex_dtlb_preflight_rw_span(&g_dtlb, req.dst_dib_va, dib_bytes);
+  if ((rc = g_read_all(req.cmds_va, g_cmds, (uint32_t)cmds_bytes)) != 0) return rc;
+  /* Honor KBT1_FLAG_SKIP_INIT_READ fail-closed ONLY when every command is a pure overwrite. */
+  int can_skip_dst_read = 0;
+  if ((req.flags & KBT1_FLAG_SKIP_INIT_READ) != 0u) {
+    can_skip_dst_read = 1;
+    for (uint32_t i = 0u; i < req.cmd_count; ++i) {
+      const uint32_t op = g_cmds[i].op;
+      const uint32_t fl = g_cmds[i].flags;
+      const int pure_ow = (op == KBT1_CMD_SOLID_RECT) ||
+                          (op == KBT1_CMD_BLIT_OPAQUE) ||
+                          (op == KBT1_CMD_PAT_BLT &&
+                           (fl & 0xffu) == KBT1_PAT_ROP_COPY &&
+                           !(fl & KBT1_ROP_MASK_RGB24));
+      if (!pure_ow) {
+        can_skip_dst_read = 0;
+        break;
+      }
+    }
+  }
+  const int32_t rw_rc = can_skip_dst_read
+      ? kwfex_dtlb_preflight_span(&g_dtlb, req.dst_dib_va, dib_bytes, 1)
+      : kwfex_dtlb_preflight_rw_span(&g_dtlb, req.dst_dib_va, dib_bytes);
   if (rw_rc < 0) return rw_rc;
   if (rw_rc != 1) {
     /* Write-first preflight (Stage Z): resolves COW + page mapping in 1 fault/page
      * instead of 2 (RO read fault then COW write fault) on cold live-Linux surfaces! */
     if ((rc = preflight_write_span_dedup(req.dst_dib_va, dib_bytes)) != 0) return rc;
-    if ((rc = preflight_read_span_dedup(req.dst_dib_va, dib_bytes)) != 0) return rc;
+    if (!can_skip_dst_read) {
+      if ((rc = preflight_read_span_dedup(req.dst_dib_va, dib_bytes)) != 0) return rc;
+    }
   }
-  if ((rc = g_read_all(req.cmds_va, g_cmds, (uint32_t)cmds_bytes)) != 0) return rc;
   uint32_t sim_aa16_valid = g_aa16_cached_valid;
   uint32_t sim_aa16_color = g_aa16_cached_color;
   for (uint32_t i = 0u; i < req.cmd_count; ++i) {
@@ -2533,16 +2555,53 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
         px_drawn += cw * ch;
         continue;
       }
-      for (int32_t dy = y_lo; dy < y_hi; ++dy) {
-        const uint64_t d_rva = req.dst_dib_va + (uint64_t)(uint32_t)dy * req.dst_stride + (uint64_t)(uint32_t)x_lo * 4u;
-        uint64_t d_off = 0u;
-        const int32_t drc = dst_row_slice(d_rva, row_bytes, dib_end, &d_off);
-        if (drc == 0) fill_row_m1(d_off, cw, px);
-        else if (drc == KBT1_MEM1_SPLIT_SLICE) {
-          if ((rc = exec_row_split_fallback(c, d_rva, 0u, cw, req.dst_fmt)) != 0) return rc;
-        } else return drc;
-        px_drawn += cw;
+      /* Tightened multi-row window-step SOLID_RECT (1px vertical fast path for tp2 lines). */
+      uint64_t d_rva = req.dst_dib_va + (uint64_t)(uint32_t)y_lo * req.dst_stride + (uint64_t)(uint32_t)x_lo * 4u;
+      uint64_t w_va0 = 0u, w_va1 = 0u, w_off = 0u;
+      const uint64_t stride64 = (uint64_t)req.dst_stride;
+      if (cw == 1u) {
+        for (int32_t dy = y_lo; dy < y_hi; ++dy) {
+          if (d_rva >= w_va0 && d_rva < w_va1 && 4ull <= (w_va1 - d_rva)) {
+            m1_store_u32(w_off + (d_rva - w_va0), px);
+          } else {
+            uint64_t d_off = 0u;
+            const int32_t drc = dst_row_slice(d_rva, 4u, dib_end, &d_off);
+            if (drc == 0) {
+              m1_store_u32(d_off, px);
+              if (g_dst_mru[0].epoch == g_batch_epoch) {
+                w_va0 = g_dst_mru[0].va0;
+                w_va1 = g_dst_mru[0].va1;
+                w_off = g_dst_mru[0].off;
+              }
+            } else if (drc == KBT1_MEM1_SPLIT_SLICE) {
+              if ((rc = exec_row_split_fallback(c, d_rva, 0u, 1u, req.dst_fmt)) != 0) return rc;
+            } else return drc;
+          }
+          d_rva += stride64;
+        }
+        px_drawn += ch;
+        continue;
       }
+      for (int32_t dy = y_lo; dy < y_hi; ++dy) {
+        if (d_rva >= w_va0 && d_rva < w_va1 && (uint64_t)row_bytes <= (w_va1 - d_rva)) {
+          fill_row_m1(w_off + (d_rva - w_va0), cw, px);
+        } else {
+          uint64_t d_off = 0u;
+          const int32_t drc = dst_row_slice(d_rva, row_bytes, dib_end, &d_off);
+          if (drc == 0) {
+            fill_row_m1(d_off, cw, px);
+            if (g_dst_mru[0].epoch == g_batch_epoch) {
+              w_va0 = g_dst_mru[0].va0;
+              w_va1 = g_dst_mru[0].va1;
+              w_off = g_dst_mru[0].off;
+            }
+          } else if (drc == KBT1_MEM1_SPLIT_SLICE) {
+            if ((rc = exec_row_split_fallback(c, d_rva, 0u, cw, req.dst_fmt)) != 0) return rc;
+          } else return drc;
+        }
+        d_rva += stride64;
+      }
+      px_drawn += cw * ch;
       continue;
     }
     if (c->op == KBT1_CMD_ROP_BLT) {

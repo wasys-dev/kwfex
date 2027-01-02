@@ -4421,6 +4421,67 @@ if (kbtMem1WasmPath) {
        wfDv.getUint32(16384, true) === 0xff224466,
       `KBT1_MEM1 write-first preflight expected 16/16w/0r, got rc=${wfRc} restarts=${wfRestarts} w=${wfWriteFaults} r=${wfReadFaults}`);
     console.log(`PASS [KBT1_MEM1_COLD_WRITE_FIRST_PF] pages=${wfPages} restarts=${wfRestarts} write_faults=${wfWriteFaults} read_faults=${wfReadFaults} vs_rw_order=2.00x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+    /* Stage AB: KBT1_FLAG_SKIP_INIT_READ (0x1u) fail-closed to pure-overwrite cmds
+     * + 1px vertical & horizontal SOLID_RECT window-step parity (tp2 39,564 rects). */
+    let dstReadPf = 0, dstWritePf = 0;
+    const skInst = new WebAssembly.Instance(m1Mod, {
+      kwfex_guest_mem: { memory: wfMem },
+      kwfex_guestva_raw: {
+        preflight_read_span: (va, len) => {
+          const cur = BigInt.asUintN(64, va);
+          if (cur >= wfBase && cur < wfBase + BigInt(wfPages * 4096)) dstReadPf++;
+          return 0;
+        },
+        preflight_write_span: (va, len) => {
+          const cur = BigInt.asUintN(64, va);
+          if (cur >= wfBase && cur < wfBase + BigInt(wfPages * 4096)) dstWritePf++;
+          return 0;
+        },
+        page_slice_read_span: (va, maxBytes, outOffPtr) => {
+          const o = wfPageOff(BigInt.asUintN(64, va));
+          if (o < 0n) return -1;
+          new DataView(skInst.exports.memory.buffer).setBigUint64(Number(outOffPtr), o, true);
+          return Math.min(Number(maxBytes), 4096);
+        },
+        page_slice_write_span: (va, maxBytes, outOffPtr) => {
+          const o = wfPageOff(BigInt.asUintN(64, va));
+          if (o < 0n) return -1;
+          new DataView(skInst.exports.memory.buffer).setBigUint64(Number(outOffPtr), o, true);
+          return Math.min(Number(maxBytes), 4096);
+        },
+      },
+    });
+    skInst.exports.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    const skReq = Buffer.from(wfReq);
+    skReq.writeUInt32LE(2, 8); /* 2 cmds */
+    skReq.writeUInt32LE(1, 44); /* KBT1_FLAG_SKIP_INIT_READ */
+    const skCmds = Buffer.alloc(2 * 64);
+    /* cmd 0: 1px vertical line (x=7, y=0..64), cmd 1: 1px horizontal line (x=0..200, y=19) */
+    skCmds.writeUInt32LE(1, 0); skCmds.writeInt32LE(7, 8); skCmds.writeInt32LE(0, 12);
+    skCmds.writeUInt32LE(1, 16); skCmds.writeUInt32LE(64, 20); skCmds.writeUInt32LE(0xffaa5511, 24);
+    skCmds.writeUInt32LE(1, 64); skCmds.writeInt32LE(0, 64 + 8); skCmds.writeInt32LE(19, 64 + 12);
+    skCmds.writeUInt32LE(200, 64 + 16); skCmds.writeUInt32LE(1, 64 + 20); skCmds.writeUInt32LE(0xff33cc77, 64 + 24);
+    wfU8.set(skReq, 4096);
+    wfU8.set(skCmds, 8192);
+    wfU8.fill(0, 16384, 16384 + wfPages * 4096);
+    dstReadPf = 0; dstWritePf = 0;
+    ok(skInst.exports.kbt1_exec_batch_mem1(wfReqVa) === 0 &&
+       dstWritePf === 1 && dstReadPf === 0 &&
+       wfDv.getUint32(16384 + 0 * 1024 + 7 * 4, true) === 0xffaa5511 &&
+       wfDv.getUint32(16384 + 63 * 1024 + 7 * 4, true) === 0xffaa5511 &&
+       wfDv.getUint32(16384 + 19 * 1024 + 7 * 4, true) === 0xff33cc77 &&
+       wfDv.getUint32(16384 + 19 * 1024 + 199 * 4, true) === 0xff33cc77 &&
+       wfDv.getUint32(16384 + 19 * 1024 + 200 * 4, true) === 0,
+      `KBT1_MEM1 SKIP_INIT_READ pure-ow expected 1w/0r + exact 1px lines, got w=${dstWritePf} r=${dstReadPf}`);
+    /* Fail-closed: mixed [SOLID_RECT, ROP_DSTINVERT] with SKIP_INIT_READ MUST still read-preflight dst! */
+    skCmds.writeUInt32LE(10, 64); skCmds.writeUInt32LE(1, 64 + 4); /* ROP_BLT DSTINVERT */
+    wfU8.set(skCmds, 8192);
+    dstReadPf = 0; dstWritePf = 0;
+    ok(skInst.exports.kbt1_exec_batch_mem1(wfReqVa) === 0 &&
+       dstWritePf === 1 && dstReadPf === 1,
+      `KBT1_MEM1 SKIP_INIT_READ mixed fail-closed expected 1w/1r, got w=${dstWritePf} r=${dstReadPf}`);
+    console.log("PASS [KBT1_MEM1_SKIP_INIT_READ_AND_1PX_SOLID] pure_ow=1w/0r mixed_failclosed=1w/1r vline_64=exact hline_200=exact mode=v8_mock_tlb_only liveLinuxIntegration=false");
   }
 }
 
