@@ -72,7 +72,7 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +        else if (base_fmt == GGO_GRAY4_BITMAP) kfmt = KTX2_GGO_GRAY4_BITMAP;
 +        else if (base_fmt == GGO_GRAY8_BITMAP) kfmt = KTX2_GGO_GRAY8_BITMAP;
 +        else if (base_fmt == WINE_GGO_GRAY16_BITMAP) kfmt = KTX2_GGO_WINE_AA16;
-+        if (kh && kfmt != 0xffffffffu)
++        if (kh && kfmt != 0xffffffffu && (uint32_t)font->ppem > 0u && (uint32_t)font->ppem <= 128u)
 +        {
 +            ktx2_glyph_outline_req_t kreq;
 +            /* font.c always converts glyph->gid & strips GGO_GLYPH_INDEX; WINE_EXACT matches Wine bbox/metrics/rounding */

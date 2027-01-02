@@ -3623,14 +3623,17 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   assert.equal(h12b, h12a, "op=18 ppem 12->2048->12 mismatch (stale cached size!)");
   assert.notEqual(h2048, h12a, "ppem=2048 must differ from ppem=12");
   assert.notEqual(h24, h12a, "ppem=24 must differ from ppem=12");
-  // Cached same-ppem vs alternating-ppem microbench (>= 3.0 ms, 0 warm DTLB slices)
-  const PP_ITERS = 25000;
+  // Cached same-ppem vs alternating-ppem microbench (>= 3.0 ms, symmetric writeMetricsPx, 0 warm DTLB slices)
+  const PP_ITERS = 45000;
   const ppSame = [], ppAlt = [];
   for (let t = 0; t < 5; t++) {
     writeMetricsPx(12);
     assert.equal(ex.ktx2_get_text_metrics_v1(VA_R28), 0);
     let t0 = performance.now();
-    for (let i = 0; i < PP_ITERS; i++) assert.equal(ex.ktx2_get_text_metrics_v1(VA_R28), 0);
+    for (let i = 0; i < PP_ITERS; i++) {
+      writeMetricsPx(12);
+      assert.equal(ex.ktx2_get_text_metrics_v1(VA_R28), 0);
+    }
     ppSame.push(performance.now() - t0);
     t0 = performance.now();
     for (let i = 0; i < PP_ITERS; i++) {
@@ -3641,12 +3644,15 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   }
   const psS = [...ppSame].sort((a, b) => a - b);
   const paS = [...ppAlt].sort((a, b) => a - b);
+  const ppDisjoint = psS[4] < paS[0] || paS[4] < psS[0];
+  const ppGe3 = psS[0] >= 3.0 && paS[0] >= 3.0;
+  const ppVerdict = ppDisjoint && ppGe3 && psS[4] < paS[0] ? "CACHED_PPEM_FASTER" : "INCONCLUSIVE";
   writeMetricsPx(0);
   assert.equal(ex.ktx2_get_text_metrics_v1(VA_R28), -8, "op=18 ppem=0 must return -8");
   writeMetricsPx(4097);
   assert.equal(ex.ktx2_get_text_metrics_v1(VA_R28), -8, "op=18 ppem=4097 must return -8");
   console.log(`KTX2_OP18_EM_PPEM_OK ppem=2048 asc_px=${emOut.getInt32(0, true)} h_px=${emOut.getInt32(8, true)} reject_0=-8 reject_4097=-8 warm_slices=0r/0w mode=v8_mock_tlb_only`);
-  console.log(`KTX2_PPEM_SWITCH_PARITY_OK seq=12->2048->12->24 parity=EXACT iters=${PP_ITERS} cached_ms=${psS[2].toFixed(3)}[${psS[0].toFixed(3)}..${psS[4].toFixed(3)}] switch_ms=${paS[2].toFixed(3)}[${paS[0].toFixed(3)}..${paS[4].toFixed(3)}] speedup=${(paS[2] / Math.max(0.0001, psS[2])).toFixed(2)}x min_ms_ok=${psS[0] >= 3.0 && paS[0] >= 3.0 ? 1 : 0} mode=v8_mock_tlb_only`);
+  console.log(`KTX2_PPEM_SWITCH_PARITY_OK seq=12->2048->12->24 parity=EXACT iters=${PP_ITERS} cached_ms=${psS[2].toFixed(3)}[${psS[0].toFixed(3)}..${psS[4].toFixed(3)}] switch_ms=${paS[2].toFixed(3)}[${paS[0].toFixed(3)}..${paS[4].toFixed(3)}] speedup=${(paS[2] / Math.max(0.0001, psS[2])).toFixed(2)}x verdict=${ppVerdict} min_ms_ok=${ppGe3 ? 1 : 0} mode=v8_mock_tlb_only`);
 
   assert.equal(ex.ktx2_done_face(fh28), 0);
   const livePostDone = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
