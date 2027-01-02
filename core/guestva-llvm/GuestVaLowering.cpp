@@ -4743,6 +4743,10 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
   // Classify pointer PHIs: 1 unit-stride Dst + 1..2 Select-wrapped Aux streams.
   PHINode *DstPhi = nullptr;
   SmallPtrSet<GetElementPtrInst *, 8> AllowedGEPs;
+  ICmpInst *FirstAuxCmp = nullptr;
+  bool FirstAuxResetOnTrue = true;
+  Value *FirstEndBase = nullptr;
+  bool FirstEndIsInclusive = false;
   for (PHINode *P : PtrPhis) {
     Value *Back = P->getIncomingValue(P->getBasicBlockIndex(Header));
     if (auto *GEP = dyn_cast<GetElementPtrInst>(Back)) {
@@ -4768,6 +4772,15 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
           return false;
         }
         AuxResetOnTrue = Inv ? !ResetOnTrue : ResetOnTrue;
+      } else if (FirstAuxCmp) {
+        bool Inv = false;
+        if (!sameWrapCmp(FirstAuxCmp, SCmp, Inv)) {
+          Reason = "wrap_aux2_cond_mismatch";
+          return false;
+        }
+        AuxResetOnTrue = Inv ? !FirstAuxResetOnTrue : FirstAuxResetOnTrue;
+        EndBase = FirstEndBase;
+        EndIsInclusive = FirstEndIsInclusive;
       } else {
         if (SCmp->getPredicate() == ICmpInst::ICMP_EQ) AuxResetOnTrue = true;
         else if (SCmp->getPredicate() == ICmpInst::ICMP_NE) AuxResetOnTrue = false;
@@ -4785,7 +4798,7 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
         Reason = "wrap_aux_step_or_reset_bad";
         return false;
       }
-      if (!OxCmp) {
+      if (!OxCmp && !FirstAuxCmp) {
         Value *O0 = SCmp->getOperand(0), *O1 = SCmp->getOperand(1);
         if (O0 == StepG && L.isLoopInvariant(O1) && pointerAS(O1) == 1) {
           EndBase = O1; EndIsInclusive = false;
@@ -4796,9 +4809,23 @@ static bool matchWrapSrcPatternLoop(Loop &L, const DataLayout &DL,
         } else if (O1 == P && L.isLoopInvariant(O0) && pointerAS(O0) == 1) {
           EndBase = O0; EndIsInclusive = true;
         } else {
-          Reason = "wrap_end_cmp_unrecognized";
+          auto Describe = [&](Value *V) -> const char * {
+            if (V == StepG) return "step";
+            if (V == P) return "phi";
+            if (isa<ConstantInt>(V)) return "cint";
+            if (L.isLoopInvariant(V)) return V->getType()->isPointerTy() ? "invp" : "invi";
+            if (V->getType()->isPointerTy()) return "ptr";
+            if (isa<BinaryOperator>(V)) return "bin";
+            return "oth";
+          };
+          Reason = std::string("wrap_end_cmp_unrecognized(") + Describe(O0) + "," + Describe(O1) +
+                   ",p=" + std::to_string(static_cast<unsigned>(SCmp->getPredicate())) + ")";
           return false;
         }
+        FirstAuxCmp = SCmp;
+        FirstAuxResetOnTrue = AuxResetOnTrue;
+        FirstEndBase = EndBase;
+        FirstEndIsInclusive = EndIsInclusive;
       }
       WrapAuxStream A;
       A.Phi = P;
@@ -4983,21 +5010,31 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
         CB.CreateICmpSLT(OxStateI32, BrushWI32));
     SeedOk = CB.CreateAnd(SeedOk, CB.CreateAnd(ValidBW, ValidOx));
   } else {
+    Value *SharedLenB = nullptr;
+    Value *SharedInitD = nullptr;
     for (unsigned K = 0; K < Shape.Aux.size(); ++K) {
       const WrapAuxStream &A = Shape.Aux[K];
       unsigned AShift = 0;
       while ((1u << AShift) < A.ElementBytes) ++AShift;
       Value *StartVA = CB.CreatePtrToInt(A.ResetBase, I64, "wrap.end.start.va");
       cast<Instruction>(StartVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
-      Value *RawEndVA = CB.CreatePtrToInt(A.EndBase, I64, "wrap.end.raw.va");
-      cast<Instruction>(RawEndVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
-      Value *EndVA = A.EndIsInclusive
-          ? CB.CreateAdd(RawEndVA, ConstantInt::get(I64, A.ElementBytes))
-          : RawEndVA;
       Value *InitVA = CB.CreatePtrToInt(StatePhis.lookup(A.Phi), I64, "wrap.end.init.va");
       cast<Instruction>(InitVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
-      Value *LenB = CB.CreateSub(EndVA, StartVA);
+      Value *LenB = SharedLenB;
+      Value *EndVA = nullptr;
+      if (!LenB) {
+        Value *RawEndVA = CB.CreatePtrToInt(A.EndBase, I64, "wrap.end.raw.va");
+        cast<Instruction>(RawEndVA)->setMetadata("kwfex.guestva.page_slice", MDNode::get(C, {}));
+        EndVA = A.EndIsInclusive
+            ? CB.CreateAdd(RawEndVA, ConstantInt::get(I64, A.ElementBytes))
+            : RawEndVA;
+        LenB = CB.CreateSub(EndVA, StartVA);
+        SharedLenB = LenB;
+      } else {
+        EndVA = CB.CreateAdd(StartVA, LenB);
+      }
       Value *InitD = CB.CreateSub(InitVA, StartVA);
+      if (!SharedInitD) SharedInitD = InitD;
       Value *AlignMask = ConstantInt::get(I64, A.ElementBytes - 1u);
       Value *AOk = CB.CreateAnd(
           CB.CreateICmpUGT(EndVA, StartVA),
@@ -5006,6 +5043,7 @@ static void buildWrapSrcPatternLoop(Function &F, const WrapSrcPatternLoop &Shape
       AOk = CB.CreateAnd(AOk, CB.CreateAnd(CB.CreateICmpUGE(InitVA, StartVA),
                                            CB.CreateICmpULT(InitVA, EndVA)));
       AOk = CB.CreateAnd(AOk, CB.CreateICmpEQ(CB.CreateAnd(InitD, AlignMask), ConstantInt::get(I64, 0)));
+      if (K > 0) AOk = CB.CreateAnd(AOk, CB.CreateICmpEQ(InitD, SharedInitD));
       SeedOk = CB.CreateAnd(SeedOk, AOk);
       EndAuxStartVAs.push_back(StartVA);
       EndAuxReqBs.push_back(CB.CreateTrunc(LenB, I32, "wrap.end.reqb"));

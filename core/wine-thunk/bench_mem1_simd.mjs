@@ -2369,6 +2369,7 @@ if (patStretchOraclePath) {
   };
 
   const dChecks = {};
+  const dTimings = {};
   const arms = [["il1", hostB, exB]];
   if (hostB2 && exB2) arms.push(["il2", hostB2, exB2]);
 
@@ -2407,7 +2408,7 @@ if (patStretchOraclePath) {
       dChecks[`${armName}_${nm}`] = "EXACT";
       checks += 2;
       const pSt = benchStats(() => ex.kwfex_mem1_pattern_rects_32_v1(BigInt(P_DST), 1, BigInt(P_RC), BigInt(P_PT), BigInt(P_SRC), BigInt(P_MB)) | 0, 5, 7, 3.0);
-      dChecks[`${armName}_${nm}_ms`] = pSt;
+      dTimings[`${armName}_${nm}_ms`] = pSt;
     }
 
     // D1b: vertical-loop stretch/shrink rect direct + batch op=7
@@ -2557,9 +2558,9 @@ if (patStretchOraclePath) {
       checks++;
     }
   }
-  stageDPatStretch = { oracle: oracle.oracle, checks: dChecks };
-  const pC = dChecks.il2_pat_copy_ms || dChecks.il1_pat_copy_ms;
-  const pAX = dChecks.il2_pat_andxor_ms || dChecks.il1_pat_andxor_ms;
+  stageDPatStretch = { oracle: oracle.oracle, checks: dChecks, timings: dTimings };
+  const pC = dTimings.il2_pat_copy_ms || dTimings.il1_pat_copy_ms;
+  const pAX = dTimings.il2_pat_andxor_ms || dTimings.il1_pat_andxor_ms;
   console.log(`MEM1_STAGE_D_PAT_STRETCH=PASS oracle_cases=6 ops=1..7 arms=il1,il2 warm_slices=0r/0w/0pfR/0pfW code_flag=-6 cow_ro=-5 unmapped=-1 pat_copy=${pC.median}[${pC.min}..${pC.max}]ms pat_andxor=${pAX.median}[${pAX.min}..${pAX.max}]ms`);
   console.log(`MEM1_DTLB_V2=PASS coalesce=64p alias=64MiB victim_hits>0 inv_range=ok asid_churn=0 il1=(${dChecks.il1_dtlb_v2})${dChecks.il2_dtlb_v2 ? ` il2=(${dChecks.il2_dtlb_v2})` : ""}`);
 }
