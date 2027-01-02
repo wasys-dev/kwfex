@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: MIT
+// Adversarial self-test suite for audit_truth_gates.mjs.
+// Proves the verifier REJECTS every historical failure mode and PASSES real sanitized CI snapshots.
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { auditReport, classifyTrialComparison } from "./audit_truth_gates.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const loadFixture = (name) => JSON.parse(readFileSync(resolve(here, "fixtures", name), "utf8"));
+const clone = (x) => JSON.parse(JSON.stringify(x));
+const hasCode = (res, code) => res.errors.some((e) => e.code === code);
+const hasWarn = (res, code) => res.warnings.some((w) => w.code === code);
+
+let passed = 0;
+function check(name, fn) {
+  fn();
+  passed++;
+  console.log(`PASS [TRUTH_TEST] ${name}`);
+}
+
+// 1. Real sanitized CI snapshots PASS all hard gates.
+check("real_snapshot_pr123_passes_and_flags_64x64_copy_sub_us_floor", () => {
+  const r = auditReport(loadFixture("pr123_53267138632_sanitized.json"));
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.ok(hasWarn(r, "HAND_SIMD_OVER_2X_SLOWER_SUB_US_TIMER_FLOOR"),
+    "expected #123 64x64 copy (0.0011 vs 0.0001) to be flagged");
+});
+
+check("real_snapshot_pr123_strict_timer_floor_rejects_64x64_copy", () => {
+  const r = auditReport(loadFixture("pr123_53267138632_sanitized.json"), { strictTimerFloor: true });
+  assert.equal(r.ok, false);
+  assert.ok(hasCode(r, "HAND_SIMD_SLOWER_THAN_PURE_DISTORTION"));
+});
+
+check("real_snapshot_pr122_passes", () => {
+  const r = auditReport(loadFixture("pr122_53267211713_sanitized.json"));
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+});
+
+check("real_snapshot_pr124_passes_with_honest_warnings", () => {
+  const r = auditReport(loadFixture("pr124_53266587398_sanitized.json"));
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.ok(hasWarn(r, "TRUNCATED_SHA256_PREFIX_12"));
+  assert.ok(hasWarn(r, "DIBSECTION_SKIPPED_ZERO_OPT_IN"));
+});
+
+// 2. Historical failure mode: JS Map.get mock distortion (hand_simd > 2x slower than hand_pure).
+check("rejects_js_map_get_mock_distortion", () => {
+  const f = loadFixture("pr123_53267138632_sanitized.json");
+  const bad = clone(f);
+  const row = bad.benchmark.rows.find((x) => x.size === "256x256" && x.op === "blend" && x.il === "IL1");
+  row.hand_simd_ms = 0.250; // 3.41x slower than hand_pure_ms=0.0733
+  const r = auditReport(bad);
+  assert.equal(r.ok, false);
+  assert.ok(hasCode(r, "HAND_SIMD_SLOWER_THAN_PURE_DISTORTION"));
+});
+
+// 3. Historical failure mode: hidden hand solid/copy bypass (0 read slices on non-solid op).
+check("rejects_hidden_hand_copy_bypass", () => {
+  const bad = clone(loadFixture("pr123_53267138632_sanitized.json"));
+  const row = bad.benchmark.rows.find((x) => x.size === "256x256" && x.op === "copy");
+  row.hand_slices.read = 0;
+  const r = auditReport(bad);
+  assert.equal(r.ok, false);
+  assert.ok(hasCode(r, "HIDDEN_HAND_SHORTCUT"));
+});
+
+// 4. Missing explicit host slice counts for hand reference.
+check("rejects_missing_hand_slice_counts", () => {
+  const bad = clone(loadFixture("pr123_53267138632_sanitized.json"));
+  delete bad.benchmark.rows[0].hand_slices;
+  const r = auditReport(bad);
+  assert.equal(r.ok, false);
+  assert.ok(hasCode(r, "MISSING_HOST_SLICE_COUNTS"));
+});
+
+// 5. Pixel math / inner vec call / env import / staging copy violations.
+check("rejects_pixel_math_inner_vec_env_imports_and_staging_copies", () => {
+  const bad = clone(loadFixture("pr123_53267138632_sanitized.json"));
+  bad.benchmark.pixel_math_changes = 1;
+  bad.benchmark.inner_vec_calls = 3;
+  bad.benchmark.env_imports = 1;
+  bad.benchmark.copy_b2p = 64;
+  const r = auditReport(bad);
+  assert.equal(r.ok, false);
+  assert.ok(hasCode(r, "PIXEL_MATH_CHANGED"));
+  assert.ok(hasCode(r, "INNER_VEC_CALLS_NONZERO"));
+  assert.ok(hasCode(r, "ENV_IMPORTS_NONZERO"));
+  assert.ok(hasCode(r, "STAGING_COPY_NONZERO"));
+});
+
+// 6. Historical failure mode: unlabeled mock / conflating mock as live Linux.
+check("rejects_unlabeled_mock_and_conflated_live_claim", () => {
+  const bad1 = clone(loadFixture("pr123_53267138632_sanitized.json"));
+  delete bad1.env_kind;
+  assert.ok(hasCode(auditReport(bad1), "ENV_KIND_MISSING_OR_INVALID"));
+
+  const bad2 = clone(loadFixture("pr123_53267138632_sanitized.json"));
+  bad2.liveLinuxIntegration = true;
+  assert.ok(hasCode(auditReport(bad2), "MOCK_CONFLATED_AS_LIVE"));
+
+  const bad3 = clone(loadFixture("pr123_53267138632_sanitized.json"));
+  bad3.env_kind = "live_linux_vm";
+  bad3.liveLinuxIntegration = true;
+  const r3 = auditReport(bad3);
+  assert.ok(hasCode(r3, "MISSING_VM_HALT_TUPLES"));
+  assert.ok(hasCode(r3, "MISSING_OR_FAILED_PARITY"));
+  assert.ok(hasCode(r3, "MISSING_LIVE_WORKLOADS"));
+  assert.ok(hasCode(r3, "MISSING_SAFETY_SECTION"));
+});
+
+// 7. Dirty VM halt tuple and short unlabeled SHA-256 on live_linux_vm.
+check("rejects_dirty_vm_halt_and_short_unlabeled_sha256", () => {
+  const bad = clone(loadFixture("pr124_53266587398_sanitized.json"));
+  bad.vm_halts[0].reason = "timeout";
+  bad.sha_format = "full_sha256"; // prefixes are only 12 chars -> MUST FAIL!
+  const r = auditReport(bad);
+  assert.equal(r.ok, false);
+  assert.ok(hasCode(r, "DIRTY_VM_HALT_TUPLE"));
+  assert.ok(hasCode(r, "INVALID_OR_MISSING_SHA256"));
+});
+
+// 8. Historical failure mode: missing ro_mutated_bytes === 0 / code_flag violation / parent touched.
+check("rejects_missing_ro_mutated_bytes_and_safety_violations", () => {
+  const bad = clone(loadFixture("pr124_53266587398_sanitized.json"));
+  delete bad.safety.ro_mutated_bytes;
+  bad.safety.codeFlagDirectWriteViolations = 1;
+  bad.safety.cow_child_exit = 11;
+  bad.safety.parent_untouched = false;
+  const r = auditReport(bad);
+  assert.equal(r.ok, false);
+  assert.ok(hasCode(r, "RO_MUTATED_BYTES_NONZERO_OR_MISSING"));
+  assert.ok(hasCode(r, "CODE_FLAG_VIOLATION_OR_MISSING"));
+  assert.ok(hasCode(r, "COW_CHILD_EXIT_NONZERO_OR_MISSING"));
+  assert.ok(hasCode(r, "PARENT_NOT_UNTOUCHED"));
+});
+
+// 9. Historical failure mode: dibsection opt-in unlabeled or not deferred in safe ddb mode.
+check("rejects_unlabeled_dibsection_and_ddb_without_defer", () => {
+  const bad1 = clone(loadFixture("pr124_53266587398_sanitized.json"));
+  bad1.transparent_autobatch.explicit_opt_in = false;
+  assert.ok(hasCode(auditReport(bad1), "DIBSECTION_WITHOUT_EXPLICIT_OPT_IN"));
+
+  const bad2 = clone(loadFixture("pr124_53266587398_sanitized.json"));
+  bad2.transparent_autobatch.mode = "ddb";
+  bad2.transparent_autobatch.dibsection_deferred = false;
+  bad2.transparent_autobatch.workloads[0].has_dibsection = true;
+  bad2.transparent_autobatch.workloads[0].guest_ab.dibsection_skipped = 0;
+  bad2.transparent_autobatch.workloads[0].guest_ab.errors = 1;
+  const r2 = auditReport(bad2);
+  assert.ok(hasCode(r2, "DDB_MODE_MISSING_DIBSECTION_DEFER_FLAG"));
+  assert.ok(hasCode(r2, "DDB_MODE_DIBSECTION_NOT_DEFERRED"));
+  assert.ok(hasCode(r2, "AUTOBATCH_WORKLOAD_ERRORS_NONZERO"));
+});
+
+// 10. Valid safe ddb mode with dibsection_skipped > 0 passes cleanly.
+check("passes_safe_ddb_mode_when_dibsection_skipped", () => {
+  const good = clone(loadFixture("pr124_53266587398_sanitized.json"));
+  good.transparent_autobatch.mode = "ddb";
+  good.transparent_autobatch.explicit_opt_in = false;
+  good.transparent_autobatch.dibsection_deferred = true;
+  good.transparent_autobatch.dibsection_expected_skipped = 2;
+  good.transparent_autobatch.dibsection_skipped = 2;
+  good.transparent_autobatch.workloads[0].has_dibsection = true;
+  good.transparent_autobatch.workloads[0].guest_ab.dibsection_skipped = 2;
+  const r = auditReport(good);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+});
+
+// 11. Historical failure mode: single-trial noise & overlapping [min..max] overclaimed as WIN.
+check("rejects_single_trial_noise_and_overlapping_win_claim", () => {
+  const bad = clone(loadFixture("pr124_53266587398_sanitized.json"));
+  bad.workloads[0].arms.coarse_pipeline.trial_count = 1;
+  bad.workloads[0].arms.coarse_pipeline.claimed_verdict = "WIN";
+  const r = auditReport(bad);
+  assert.equal(r.ok, false);
+  assert.ok(hasCode(r, "INSUFFICIENT_TRIALS"));
+  assert.ok(hasCode(r, "OVERCLAIMED_WIN"));
+
+  const cls = classifyTrialComparison({
+    baseline: { trial_count: 3, median_ms: 228.8787, min_ms: 216.9669, max_ms: 890.4284 },
+    candidate: { trial_count: 3, median_ms: 210.9326, min_ms: 196.4852, max_ms: 861.8085 },
+  });
+  assert.equal(cls.verdict, "INCONCLUSIVE");
+
+  const bad2 = clone(loadFixture("pr124_53266587398_sanitized.json"));
+  bad2.workloads[0].arms.coarse_pipeline.claimed_verdict = "WIN";
+  assert.ok(hasCode(auditReport(bad2), "OVERCLAIMED_WIN"));
+});
+
+// 12. Missing / invalid PE provenance.
+check("rejects_missing_or_invalid_pe_provenance", () => {
+  const bad = clone(loadFixture("pr124_53266587398_sanitized.json"));
+  bad.pe_provenance = "real_windows_app";
+  assert.ok(hasCode(auditReport(bad), "PE_PROVENANCE_MISSING_OR_INVALID"));
+});
+
+// 13. Full 64-hex SHA-256 live report passes with zero SHA truncation warnings.
+check("passes_full_sha256_live_report_cleanly", () => {
+  const full = clone(loadFixture("pr124_53266587398_sanitized.json"));
+  full.sha_format = "full_sha256";
+  full.workloads.forEach((w, idx) => {
+    w.final_fb_sha256 = String(idx).repeat(64).slice(0, 64);
+  });
+  const r = auditReport(full);
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  assert.ok(!hasWarn(r, "TRUNCATED_SHA256_PREFIX_12"));
+});
+
+console.log(`TRUTH_GATE_SELF_TESTS=PASS total=${passed}`);

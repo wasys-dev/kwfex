@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT
+// Sanitized real CI snapshot of PR #123 run 53267138632 (2ca30885be300a089023e6f1fa5bb84e3dc23eaa).
+// Source: gh run view 53267138632 --log (verbatim numbers; zero fabricated fields).
+{
+  "id": "pr123-53267138632",
+  "schema": "kwfex.truth_audit.llvm_bench.v1",
+  "source_run": "53267138632",
+  "source_sha": "2ca30885be300a089023e6f1fa5bb84e3dc23eaa",
+  "env_kind": "v8_mock_tlb_only",
+  "liveLinuxIntegration": false,
+  "pe_provenance": "not_applicable_non_pe",
+  "benchmark": {
+    "checks": 31,
+    "imports": 5,
+    "env_imports": 0,
+    "wasi_imports": 0,
+    "copy_b2p": 0,
+    "copy_p2b": 0,
+    "pixel_math_changes": 0,
+    "inner_vec_calls": 0,
+    "outer_vec_calls": 74,
+    "rows": [
+      {
+        "size": "64x64",
+        "op": "solid",
+        "il": "IL1",
+        "mem0_llvm_ms": 0.0077,
+        "mem1_llvm_ms": 0.0034,
+        "hand_simd_ms": 0.0013,
+        "hand_pure_ms": 0.0016,
+        "llvm_slices": { "read": 1, "write": 1 },
+        "hand_slices": { "read": 0, "write": 1 }
+      },
+      {
+        "size": "64x64",
+        "op": "copy",
+        "il": "IL1",
+        "mem0_llvm_ms": 0.0082,
+        "mem1_llvm_ms": 0.006,
+        "hand_simd_ms": 0.0011,
+        "hand_pure_ms": 0.0001,
+        "llvm_slices": { "read": 2, "write": 1 },
+        "hand_slices": { "read": 1, "write": 1 }
+      },
+      {
+        "size": "64x64",
+        "op": "blend",
+        "il": "IL1",
+        "mem0_llvm_ms": 0.0108,
+        "mem1_llvm_ms": 0.0091,
+        "hand_simd_ms": 0.0111,
+        "hand_pure_ms": 0.0096,
+        "llvm_slices": { "read": 3, "write": 1 },
+        "hand_slices": { "read": 1, "write": 1 }
+      },
+      {
+        "size": "64x64",
+        "op": "blend",
+        "il": "IL2",
+        "mem0_llvm_ms": 0.0108,
+        "mem1_llvm_ms": 0.0137,
+        "hand_simd_ms": 0.0094,
+        "hand_pure_ms": 0.0052,
+        "llvm_slices": { "read": 3, "write": 1 },
+        "hand_slices": { "read": 1, "write": 1 }
+      },
+      {
+        "size": "256x256",
+        "op": "solid",
+        "il": "IL1",
+        "mem0_llvm_ms": 0.0128,
+        "mem1_llvm_ms": 0.0067,
+        "hand_simd_ms": 0.0048,
+        "hand_pure_ms": 0.0046,
+        "llvm_slices": { "read": 1, "write": 4 },
+        "hand_slices": { "read": 0, "write": 1 }
+      },
+      {
+        "size": "256x256",
+        "op": "copy",
+        "il": "IL1",
+        "mem0_llvm_ms": 0.0107,
+        "mem1_llvm_ms": 0.0101,
+        "hand_simd_ms": 0.0054,
+        "hand_pure_ms": 0.0049,
+        "llvm_slices": { "read": 5, "write": 4 },
+        "hand_slices": { "read": 1, "write": 1 }
+      },
+      {
+        "size": "256x256",
+        "op": "blend",
+        "il": "IL1",
+        "mem0_llvm_ms": 0.0852,
+        "mem1_llvm_ms": 0.0845,
+        "hand_simd_ms": 0.0739,
+        "hand_pure_ms": 0.0733,
+        "llvm_slices": { "read": 9, "write": 4 },
+        "hand_slices": { "read": 1, "write": 1 }
+      },
+      {
+        "size": "256x256",
+        "op": "blend",
+        "il": "IL2",
+        "mem0_llvm_ms": 0.0852,
+        "mem1_llvm_ms": 0.0805,
+        "hand_simd_ms": 0.0714,
+        "hand_pure_ms": 0.0711,
+        "llvm_slices": { "read": 9, "write": 4 },
+        "hand_slices": { "read": 1, "write": 1 }
+      }
+    ]
+  }
+}

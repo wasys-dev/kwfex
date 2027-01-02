@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MIT
+name: AGY Honest Bench & Truth-Gate Verifier
+
+on:
+  pull_request:
+    paths:
+      - 'tools/truth-audit/**'
+      - '.github/workflows/agy-honest-bench-verifier.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agy-truth-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  truth-audit:
+    name: Truth & Fairness Audit Suite (pure Node, zero npm deps)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Syntax check & run adversarial truth-gate self-tests
+        run: |
+          set -euo pipefail
+          node --check tools/truth-audit/audit_truth_gates.mjs
+          node --check tools/truth-audit/test_truth_gates.mjs
+          node tools/truth-audit/test_truth_gates.mjs
+
+      - name: Audit sanitized CI snapshots (#122, #123, #124) & scan source tree
+        run: |
+          set -euo pipefail
+          node tools/truth-audit/audit_truth_gates.mjs \
+            --scan-src test/real-app-profile \
+            tools/truth-audit/fixtures/pr123_53267138632_sanitized.json \
+            tools/truth-audit/fixtures/pr122_53267211713_sanitized.json \
+            tools/truth-audit/fixtures/pr124_53266587398_sanitized.json
