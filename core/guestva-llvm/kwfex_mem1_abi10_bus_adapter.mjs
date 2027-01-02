@@ -401,6 +401,31 @@ export function createAbi10BusAdapter({
     };
   };
 
+  const getBusTelemetrySchema = ({
+    label = "v8_mock_tlb_only",
+    liveLinuxIntegration = false,
+    scratchPtr = 4200,
+  } = {}) => ({
+    schema: "kwfex.abi10-dtlb-bus.telemetry.v1",
+    label,
+    liveLinuxIntegration: Boolean(liveLinuxIntegration),
+    moduleCount: bus.getBusStats().moduleCount,
+    hostPageSliceCalls: stats.readSlices + stats.writeSlices,
+    hostPreflightCalls: stats.preflightReads + stats.preflightWrites,
+    hostPreflightHits: stats.hostPreflightHits,
+    batchRefillCalls: stats.refillCalls,
+    batchRefillPages: stats.refillPages,
+    dtlbPreRefillHits: stats.dtlbPreRefillHits,
+    dtlbPostRefillHits: stats.dtlbPostRefillHits,
+    codeFlagBlocked: stats.codeFlagRejects,
+    cowRoBlocked: stats.cowRoRejects,
+    unmappedBlocked: stats.unmappedRejects,
+    pfRestarts: stats.pfRestarts,
+    lastPfRestart: stats.lastPfRestart.toString(),
+    invariants: validateRefillInvariants(),
+    modules: getFormattedModuleReport(scratchPtr),
+  });
+
   const resetStats = () => {
     stats.readSlices = 0;
     stats.writeSlices = 0;
@@ -431,6 +456,7 @@ export function createAbi10BusAdapter({
     withAbi10Dispatch,
     preflightSpan,
     validateRefillInvariants,
+    getBusTelemetrySchema,
     switchAsid,
     bumpGen: bus.bumpGen,
     invalidateRange,
@@ -486,6 +512,7 @@ export function createAbi10CoarseAdapter({
     dispatch: (fn, opts) => adapter.withAbi10Dispatch(fn, opts),
     preflightSpan: adapter.preflightSpan,
     validateRefillInvariants: adapter.validateRefillInvariants,
+    getBusTelemetrySchema: adapter.getBusTelemetrySchema,
     switchAsid: adapter.switchAsid,
     invalidateRange: adapter.invalidateRange,
     unbindAll: adapter.unbindAll,
