@@ -301,10 +301,11 @@ typedef struct comp_rgn_slot {
 } comp_rgn_slot;
 
 static comp_rgn_slot g_rgns[COMP_MAX_RGNS];
+static uint32_t g_rgns_high_water = 0u;
 
 static int comp_rgn_idx(HRGN h) {
   uintptr_t v = (uintptr_t)h;
-  if (v < 0x20001u || v >= 0x20001u + COMP_MAX_RGNS) return -1;
+  if (v < 0x20001u || v >= 0x20001u + g_rgns_high_water) return -1;
   int idx = (int)(v - 0x20001u);
   return g_rgns[idx].used ? idx : -1;
 }
@@ -312,8 +313,15 @@ static int comp_rgn_idx(HRGN h) {
 static HRGN comp_rgn_alloc(void) {
   for (uint32_t i = 0; i < COMP_MAX_RGNS; ++i) {
     if (!g_rgns[i].used) {
-      memset(&g_rgns[i], 0, sizeof(g_rgns[i]));
+      /* Stage AN (#8950): skip 4 KiB memset of unused rects[256] tail on every alloc. */
       g_rgns[i].used = 1;
+      memset(&g_rgns[i].wr, 0, sizeof(g_rgns[i].wr));
+      g_rgns[i].wr.size = (INT)COMP_MAX_RGN_RECTS;
+      g_rgns[i].wr.rects = g_rgns[i].rects;
+      g_rgns[i].count = 0u;
+      g_rgns[i].bounds.left = g_rgns[i].bounds.top = 0;
+      g_rgns[i].bounds.right = g_rgns[i].bounds.bottom = 0;
+      if (i + 1u > g_rgns_high_water) g_rgns_high_water = i + 1u;
       return (HRGN)(uintptr_t)(0x20001u + i);
     }
   }
@@ -2240,7 +2248,8 @@ void kwfex_comp_reset_state(void) {
   g_mem0_pixel_ops = 0u;
   g_clip_count = 0u;
   g_pat_w = g_pat_h = 0u;
-  for (uint32_t i = 0u; i < COMP_MAX_RGNS; ++i) g_rgns[i].used = 0;
+  for (uint32_t i = 0u; i < g_rgns_high_water; ++i) g_rgns[i].used = 0;
+  g_rgns_high_water = 0u;
 #if KWFEX_COMP_WASM64
   g_comp_heap_off = 0u;
 #endif
@@ -2250,7 +2259,8 @@ void kwfex_comp_reset_state(void) {
 __attribute__((visibility("default")))
 int32_t kwfex_comp_kdf2_dispatch(void) {
   memset(&g_kdf2_res, 0, sizeof(g_kdf2_res));
-  for (uint32_t i = 0u; i < COMP_MAX_RGNS; ++i) g_rgns[i].used = 0;
+  for (uint32_t i = 0u; i < g_rgns_high_water; ++i) g_rgns[i].used = 0;
+  g_rgns_high_water = 0u;
 #if KWFEX_COMP_WASM64
   g_comp_heap_off = 0u;
 #endif

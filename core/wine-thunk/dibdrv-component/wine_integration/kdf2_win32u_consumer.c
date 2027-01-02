@@ -300,6 +300,7 @@ int kwfex_kdf2_w32_sync_flush_enabled(void) {
 }
 
 void kwfex_kdf2_w32_set_op_mask(uint32_t mask) {
+  ensure_env_init();
   g_kdf2_w32_op_mask = mask & KWFEX_KDF2_OPMASK_ALL;
 }
 

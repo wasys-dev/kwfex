@@ -491,6 +491,7 @@ int main(void) {
   pdev.clip = 0;
   pdev.brush.style = BS_SOLID;
   kwfex_kdf2_w32_set_op_mask(KWFEX_KDF2_OPMASK_ALL & ~KWFEX_KDF2_OPMASK_LINETO);
+  assert(kwfex_kdf2_w32_get_op_mask() == (KWFEX_KDF2_OPMASK_ALL & ~KWFEX_KDF2_OPMASK_LINETO));
   assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 8, 8, 22, 20, 4, 4) == 0);
   /* Masked-off LineTo flushes queued RoundRect first and returns 1 (no dangling clip!). */
   assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 20, 20) == 1);
