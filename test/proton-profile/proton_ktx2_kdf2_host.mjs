@@ -637,10 +637,12 @@ export function createProtonCoarseHost({
               rc = (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
                 (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) ? -5 : -1;
             } else {
-              ex.kwfex_comp_reset_state();
               active = { kernel, cpu, ctx };
               try {
-                rc = runBound(inst, ctx, () => ex.kwfex_comp_kdf2_dispatch() | 0);
+                rc = runBound(inst, ctx, () => {
+                  ex.kwfex_comp_reset_state();
+                  return ex.kwfex_comp_kdf2_dispatch() | 0;
+                });
               } finally {
                 active = null;
               }
