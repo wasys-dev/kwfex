@@ -1959,18 +1959,18 @@ const dispatchBatchResults = {};
       assert.equal(sha256(h.readBytes(dVa, FB_LEN)), singleHash, `${armName} B1 ${layout} batch parity`);
       checks++;
 
-      // B3: 7-rep timing (minTrialMs >= 3.0 ms): 128 x dispatch_v1 vs 1 x dispatch_batch_v1
+      // B3: 7-rep timing (target 6.0 ms, minTrialMs >= 3.0 ms even after calibration spike): 128 x dispatch_v1 vs 1 x dispatch_batch_v1
       h.writeBytes(dVa, backInit); h.writeBytes(sVa, srcInit);
       h.resetStats();
       assert.equal(runSingleAll(b.qList), 0);
       assertZeroB(h.getStats(), `${armName} B3 ${layout} single warm`);
-      const singleSp = benchStats(() => runSingleAll(b.qList), 3, 7, 3.0);
+      const singleSp = benchStats(() => runSingleAll(b.qList), 5, 7, 6.0);
 
       h.writeBytes(dVa, backInit); h.writeBytes(sVa, srcInit);
       h.resetStats();
       assert.equal(ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, N_WIDGETS) | 0, 0);
       assertZeroB(h.getStats(), `${armName} B3 ${layout} batch warm`);
-      const batchSp = benchStats(() => ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, N_WIDGETS), 3, 7, 3.0);
+      const batchSp = benchStats(() => ex.kwfex_mem1_dispatch_batch_v1(B_BATCH_VA, N_WIDGETS), 5, 7, 6.0);
 
       const speedup = Number((singleSp.median / batchSp.median).toFixed(3));
       const verdict = batchSp.max < singleSp.min ? "BATCH_FASTER" : singleSp.max < batchSp.min ? "SINGLE_FASTER" : "INCONCLUSIVE";

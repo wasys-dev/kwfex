@@ -1835,9 +1835,7 @@ bool hasPackedByteChannelDivisionPattern(const NestedPageSliceLoop &Shape) {
   // extraction and exact /255 arithmetic may try VF=8 over i32 elements (two
   // v128 vectors per vector iteration). It does not reinterpret pixels as
   // u16x8 and says nothing about guest mapping, aliasing, or permission.
-  const bool ShiftsOk = (Shape.Dst.ElementBytes == 2)
-      ? ((ConstantByteShifts & 3) == 3)
-      : (ConstantByteShifts == 7);
+  const bool ShiftsOk = ((ConstantByteShifts & 3) == 3);
   return HasDiv255 && ShiftsOk;
 }
 
@@ -5653,8 +5651,17 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
     }
     const unsigned IdxBits = DL.getIndexSizeInBits(1);
     APInt StepOff(IdxBits, 0);
-    if (!Step->accumulateConstantOffset(DL, StepOff) ||
-        StepOff.isNegative() || StepOff.getActiveBits() > 16) {
+    if (!Step->accumulateConstantOffset(DL, StepOff)) {
+      Reason = "fs_ptr_stride_nonconst";
+      return false;
+    }
+    if (StepOff.isNegative()) {
+      Reason = (StepOff.getSignificantBits() <= 16)
+          ? ("fs_ptr_stride_neg(" + std::to_string(StepOff.getSExtValue()) + ")")
+          : "fs_ptr_stride_neg";
+      return false;
+    }
+    if (StepOff.getActiveBits() > 16) {
       Reason = "fs_ptr_stride_nonconst";
       return false;
     }
@@ -6169,14 +6176,11 @@ public:
               MatchedFixedStrideLoops.push_back(std::move(FS));
               continue;
             }
-            if (F.getName() == "kwfex_wine_solid_24" ||
-                F.getName() == "kwfex_wine_copy_rect_24") {
-              errs() << "KWFEX_GUESTVA_AUTO_HOIST_SKIP fn=" << F.getName()
-                     << " loop=" << L->getHeader()->getName()
-                     << " reason=" << InnerReason
-                     << " fs_reason=" << (FSReason.empty() ? "unknown" : FSReason) << "\n";
-              continue;
-            }
+            errs() << "KWFEX_GUESTVA_AUTO_HOIST_SKIP fn=" << F.getName()
+                   << " loop=" << L->getHeader()->getName()
+                   << " reason=" << InnerReason
+                   << " fs_reason=" << (FSReason.empty() ? "unknown" : FSReason) << "\n";
+            continue;
           }
           if (VectorizableBacking && InnerReason == "innermost_loop_not_single_block") {
             ConditionalPageSliceLoop Cond;
