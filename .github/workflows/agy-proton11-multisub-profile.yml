@@ -108,6 +108,8 @@ jobs:
             -o out/proton11-pe/ktx1_live_probe \
             test/real-app-profile/pe/ktx1_live_probe.c
           gcc -std=c11 -O2 -static -Wall -Wextra -Werror \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
             -o out/proton11-pe/kdf2_live_probe \
             test/proton-profile/pe/kdf2_live_probe.c
           "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \

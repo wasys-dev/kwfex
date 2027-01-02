@@ -18,7 +18,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define KWFEX_ABI10_CPUID_COARSE_LEAF 0x4b575843u /* "KWXC" LE */
+#include "c2_coarse_call.h"
+
 #define KWFEX_COARSE_OP_KDF2_BATCH    15u
 
 #define KWFEX_KDF2_MAGIC              0x4b444632u /* "KDF2" LE */
@@ -118,21 +119,11 @@ static uint64_t fnv1a_64(const uint8_t *buf, size_t len) {
 }
 
 static int32_t kwfex_kdf2_call(const void *pkg_va, struct kwfex_kdf2_result_v1 *res_out, uint32_t cmd_count) {
-    struct kwfex_kdf2_env_v1 env;
-    memset(&env, 0, sizeof(env));
-    env.op = KWFEX_COARSE_OP_KDF2_BATCH;
-    env.req_va = (uint64_t)(uintptr_t)pkg_va;
-    env.aux_va = (uint64_t)(uintptr_t)res_out;
-    env.aux_len = cmd_count;
-    env.status_out = -99;
-    uint32_t eax = KWFEX_ABI10_CPUID_COARSE_LEAF;
-    uint32_t ebx = 0u, ecx = 0u, edx = 0u;
-    uint64_t rsi = (uint64_t)(uintptr_t)&env;
-    __asm__ volatile("cpuid"
-                     : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                     : "S"(rsi)
-                     : "memory");
-    return env.status_out;
+    return kwfex_coarse_submit(
+        KWFEX_COARSE_OP_KDF2_BATCH,
+        (uint64_t)(uintptr_t)pkg_va,
+        (uint64_t)(uintptr_t)res_out,
+        cmd_count);
 }
 
 static void init_surfaces(uint32_t *dst, uint32_t *src) {
