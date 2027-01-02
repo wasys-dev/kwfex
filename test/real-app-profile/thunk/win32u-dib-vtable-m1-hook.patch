@@ -13,7 +13,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,24 +8041,399 @@
+@@ -8036,24 +8041,400 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -98,9 +98,10 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    }
 +}
 +
-+void kwfex_autobatch_flush_if_dst(uint64_t surface_bits_va);
-+void kwfex_autobatch_flush_if_dst(uint64_t surface_bits_va)
++void kwfex_autobatch_flush_if_dst(const void *bits_ptr);
++void kwfex_autobatch_flush_if_dst(const void *bits_ptr)
 +{
++    uint64_t surface_bits_va = (uint64_t)(uintptr_t)bits_ptr;
 +    if (__builtin_expect(kwfex_ab_has_pending, 0) && !kwfex_vt_busy &&
 +        surface_bits_va != 0 && surface_bits_va == kwfex_ab_pending_dst)
 +    {
@@ -368,7 +369,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +}
 +static DWORD kwfex_ab_get_pixel_32(const dib_info *dib, int x, int y)
 +{
-+    kwfex_autobatch_flush_if_dst((uint64_t)(uintptr_t)dib->bits.ptr);
++    kwfex_autobatch_flush_if_dst(dib->bits.ptr);
 +    return get_pixel_32(dib, x, y);
 +}
 +static void kwfex_ab_convert_to_8888(dib_info *dst, const dib_info *src, const RECT *src_rect, BOOL dither)
@@ -480,12 +481,12 @@ diff --git a/dlls/win32u/dibdrv/bitblt.c b/dlls/win32u/dibdrv/bitblt.c
  DWORD dibdrv_GetImage( PHYSDEV dev, BITMAPINFO *info, struct gdi_image_bits *bits,
                         struct bitblt_coords *src )
  {
-+    extern void kwfex_autobatch_flush_if_dst(uint64_t surface_bits_va);
++    extern void kwfex_autobatch_flush_if_dst(const void *bits_ptr);
      dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
  
      TRACE( "%p %p\n", dev, info );
  
-+    kwfex_autobatch_flush_if_dst((uint64_t)(uintptr_t)pdev->dib.bits.ptr);
++    kwfex_autobatch_flush_if_dst(pdev->dib.bits.ptr);
      return get_image_dib_info( &pdev->dib, info, bits, src );
  }
  
