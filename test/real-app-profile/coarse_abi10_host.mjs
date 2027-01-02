@@ -331,6 +331,19 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
               const st = kernel.kwfex_gva_check_write_v1(cpu, base + BigInt(off), chunk) >>> 0;
               if (st !== 0) return st === 2 ? -6 : st === 5 ? -5 : -1;
             }
+            if ((n - 1) % PAGE_BYTES !== 0) {
+              const lastAddr = base + BigInt(n - 1);
+              let lastOk = false;
+              if (ctx) {
+                const res = lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbWBase, lastAddr & ~PAGE_MASK_BIG, true);
+                if (res.faultCode === -6) return -6;
+                lastOk = res.hit;
+              }
+              if (!lastOk) {
+                const st = kernel.kwfex_gva_check_write_v1(cpu, lastAddr, 1) >>> 0;
+                if (st !== 0) return st === 2 ? -6 : st === 5 ? -5 : -1;
+              }
+            }
             return 0;
           },
         },
@@ -417,7 +430,13 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
         const envVa = u64(a1);
         const stage = BigInt(kernel.kwfex_gva_external_stage_v1());
         const st = kernel.kwfex_gva_copy_from_v1(cpu, envVa, 32, stage) >>> 0;
-        if (st !== 0) return BigInt(-1);
+        if (st !== 0) {
+          if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+              (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+            return BigInt(3);
+          }
+          return BigInt(-1);
+        }
         const dv = new DataView(memory.buffer, Number(stage), 32);
         const coarseOp = dv.getUint32(0, true);
         const reqVa = dv.getBigUint64(8, true);
@@ -454,7 +473,13 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
         }
         dv.setInt32(28, rc | 0, true);
         const wst = writeGuestBytesFromStage(kernel, memory, cpu, envVa + 28n, Number(stage) + 28, 4);
-        if (wst !== 0) return BigInt(-1);
+        if (wst !== 0) {
+          if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+              (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+            return BigInt(3);
+          }
+          return BigInt(-1);
+        }
         if (dispatcher.getTelemetry().codeFlagDirectWriteViolations !== 0) {
           throw new Error("FATAL: codeFlagDirectWriteViolations !== 0 in coarse ABI 10 host");
         }

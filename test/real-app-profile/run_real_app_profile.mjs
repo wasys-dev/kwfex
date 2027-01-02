@@ -264,7 +264,7 @@ try {
   }
 
   if (kbt1CowProbe) {
-    const cr = await runCmd("cp /mnt/app/kbt1_mem1_cow_probe /tmp/real-app/kbt1_mem1_cow_probe && chmod +x /tmp/real-app/kbt1_mem1_cow_probe && /tmp/real-app/kbt1_mem1_cow_probe", { user: "user", timeout: 60 });
+    const cr = await runCmd("cp -f /mnt/app/kbt1_mem1_cow_probe /tmp/kbt1_mem1_cow_probe && chmod +x /tmp/kbt1_mem1_cow_probe && /tmp/kbt1_mem1_cow_probe", { user: "user", timeout: 60 });
     writeFileSync(join(outDir, `${arm}-cow-probe-stdout.txt`), cr.out);
     writeFileSync(join(outDir, `${arm}-cow-probe-stderr.txt`), cr.err);
     const cline = cr.out.split(/\r?\n/).find((l) => l.startsWith("KBT1_MEM1_COW_PROBE_RESULT "));
