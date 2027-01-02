@@ -53,12 +53,13 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
          free( mapping );
      }
  }
-@@ -3147,5 +3177,37 @@
+@@ -3147,5 +3177,56 @@
            font->matrix.eM21, font->matrix.eM22);
  
      matrices = get_transform_matrices( font, tategaki, lpmat, transform_matrices );
 +#ifdef KWFEX_KTX2_WIN32U_HOOK
-+    if (kwfex_ktx2_w32_enabled() && !lpmat && !tategaki && !matrices)
++    if (kwfex_ktx2_w32_enabled() && !lpmat && !tategaki && !matrices &&
++        !font->fake_bold && !font->fake_italic && !font->base_font && font->scalable)
 +    {
 +        uint64_t kh = kwfex_ktx2_font_handle( font );
 +        uint32_t base_fmt = format & ~GGO_GLYPH_INDEX;
@@ -69,29 +70,47 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +        if (kh && kfmt != 0xffffffffu)
 +        {
 +            ktx2_glyph_outline_req_t kreq;
-+            kfmt |= KTX2_GGO_GLYPH_INDEX; /* font.c always converts to glyph index & strips flag */
++            /* font.c always converts glyph->gid & strips GGO_GLYPH_INDEX; WINE_EXACT matches Wine bbox/metrics/rounding */
++            kfmt |= KTX2_GGO_GLYPH_INDEX | KTX2_GGO_WINE_EXACT;
 +            if (kwfex_ktx2_w32_glyph_outline( kh, (uint32_t)font->ppem, glyph, kfmt,
 +                                              buf, buflen, &kreq ) == 0)
 +            {
-+                if (lpgm)
++                int otm_ok = 1;
++                if (font->otm.otmSize)
 +                {
-+                    lpgm->gmBlackBoxX = kreq.out_black_box_x;
-+                    lpgm->gmBlackBoxY = kreq.out_black_box_y;
-+                    lpgm->gmptGlyphOrigin.x = kreq.out_origin_x;
-+                    lpgm->gmptGlyphOrigin.y = kreq.out_origin_y;
-+                    lpgm->gmCellIncX = (short)kreq.out_cell_inc_x;
-+                    lpgm->gmCellIncY = (short)kreq.out_cell_inc_y;
++                    const TEXTMETRICW *ptm = &font->otm.otmTextMetrics;
++                    if (kreq.out_origin_y > ptm->tmAscent ||
++                        kreq.out_origin_y - (int)kreq.out_black_box_y < -(int)ptm->tmDescent)
++                        otm_ok = 0;
 +                }
-+                if (abc) { abc->abcA = kreq.out_origin_x; abc->abcB = kreq.out_black_box_x;
-+                           abc->abcC = kreq.out_cell_inc_x - kreq.out_origin_x - (int)kreq.out_black_box_x; }
-+                return kreq.out_bitmap_bytes;
++                if (otm_ok && (base_fmt == GGO_METRICS || !buf || !buflen ||
++                               (kreq.out_bitmap_bytes > 0u && kreq.out_bitmap_bytes <= buflen)))
++                {
++                    if (lpgm)
++                    {
++                        lpgm->gmBlackBoxX = kreq.out_black_box_x ? kreq.out_black_box_x : 1u;
++                        lpgm->gmBlackBoxY = kreq.out_black_box_y ? kreq.out_black_box_y : 1u;
++                        lpgm->gmptGlyphOrigin.x = kreq.out_origin_x;
++                        lpgm->gmptGlyphOrigin.y = kreq.out_origin_y;
++                        lpgm->gmCellIncX = (short)kreq.out_cell_inc_x;
++                        lpgm->gmCellIncY = (short)kreq.out_cell_inc_y;
++                    }
++                    if (abc)
++                    {
++                        abc->abcA = kreq.out_origin_x;
++                        abc->abcB = (base_fmt == GGO_METRICS && kreq.out_pitch) ? kreq.out_pitch
++                                  : (kreq.out_black_box_x ? kreq.out_black_box_x : 1u);
++                        abc->abcC = kreq.out_cell_inc_x - abc->abcA - (int)abc->abcB;
++                    }
++                    return base_fmt == GGO_METRICS ? 1u : kreq.out_bitmap_bytes;
++                }
 +            }
 +        }
 +    }
 +#endif
  
      if (aa_flags && !is_curve_format( format )) effective_format = aa_flags | (format & GGO_GLYPH_INDEX);
-@@ -3361,6 +3423,15 @@
+@@ -3361,6 +3442,15 @@
      TRACE("font=%p\n", font);
  
      if (!font->scalable) return FALSE;

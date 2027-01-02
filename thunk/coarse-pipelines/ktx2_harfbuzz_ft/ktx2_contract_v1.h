@@ -28,6 +28,7 @@
 #define KTX2_GGO_WINE_AA16       10u
 #define KTX2_GGO_FMT_MASK        0x001fu
 #define KTX2_GGO_GLYPH_INDEX     0x0080u /* bypass FT_Get_Char_Index */
+#define KTX2_GGO_WINE_EXACT      0x0100u /* Wine freetype.c exact bbox/metrics/rounding (GRAY16=0..255, GRAY8=cov*65/256, GGO_METRICS abcB in out_pitch) */
 #define KTX2_MAX_GGO_BITMAP      16384u  /* 128x128 DWORD-aligned max */
 #define KTX2_GGO_BATCH_MAGIC     0x30324f47u /* "GO20" LE (batched GetGlyphOutlineW) */
 #define KTX2_MAX_GGO_BATCH       64u

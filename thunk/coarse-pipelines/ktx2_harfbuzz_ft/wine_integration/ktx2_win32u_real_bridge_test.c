@@ -110,7 +110,8 @@ uint64_t kwfex_ktx2_w32_mock_c2_dispatch(
     r->out_origin_y = 15;
     r->out_cell_inc_x = 15;
     r->out_cell_inc_y = 0;
-    r->out_bitmap_bytes = (r->format & ~KTX2_GGO_GLYPH_INDEX) == KTX2_GGO_METRICS ? 0u : 208u;
+    r->out_pitch = 12u;
+    r->out_bitmap_bytes = (r->format & KTX2_GGO_FMT_MASK) == KTX2_GGO_METRICS ? 0u : 208u;
     kw->status_out = 0;
     return 0ULL;
   }
@@ -150,6 +151,7 @@ int main(void) {
   font.private = &priv;
   font.face_index = 0;
   font.ppem = 20;
+  font.scalable = 1;
   font.data_ptr = fb_buf;
   font.data_size = sizeof(fb_buf);
 
@@ -175,14 +177,14 @@ int main(void) {
   };
   /* Wine font.c always translates char->glyph index and strips GGO_GLYPH_INDEX
    * before calling freetype_get_glyph_outline, so the hook must always pass
-   * KTX2_GGO_GLYPH_INDEX to avoid double-translating gid as Unicode. */
+   * KTX2_GGO_GLYPH_INDEX | KTX2_GGO_WINE_EXACT to match Wine bbox/metrics/rounding. */
   const uint32_t exp_kfmts[4] = {
-    KTX2_GGO_METRICS | KTX2_GGO_GLYPH_INDEX,
-    KTX2_GGO_GRAY8_BITMAP | KTX2_GGO_GLYPH_INDEX,
-    KTX2_GGO_WINE_AA16 | KTX2_GGO_GLYPH_INDEX,
-    KTX2_GGO_WINE_AA16 | KTX2_GGO_GLYPH_INDEX
+    KTX2_GGO_METRICS | KTX2_GGO_GLYPH_INDEX | KTX2_GGO_WINE_EXACT,
+    KTX2_GGO_GRAY8_BITMAP | KTX2_GGO_GLYPH_INDEX | KTX2_GGO_WINE_EXACT,
+    KTX2_GGO_WINE_AA16 | KTX2_GGO_GLYPH_INDEX | KTX2_GGO_WINE_EXACT,
+    KTX2_GGO_WINE_AA16 | KTX2_GGO_GLYPH_INDEX | KTX2_GGO_WINE_EXACT
   };
-  const UINT exp_bytes[4] = { 0u, 208u, 208u, 208u };
+  const UINT exp_bytes[4] = { 1u, 208u, 208u, 208u };
   for (int i = 0; i < 4; ++i) {
     memset(&gm, 0, sizeof(gm));
     memset(&abc, 0, sizeof(abc));
@@ -191,8 +193,16 @@ int main(void) {
     if (gm.gmBlackBoxX != 13u || gm.gmBlackBoxY != 16u ||
         gm.gmptGlyphOrigin.x != 1 || gm.gmptGlyphOrigin.y != 15 ||
         gm.gmCellIncX != 15 || gm.gmCellIncY != 0) return 20 + i;
-    if (abc.abcA != 1 || abc.abcB != 13u || (abc.abcA + (int)abc.abcB + abc.abcC) != gm.gmCellIncX) return 30 + i;
+    const UINT exp_abc_b = (i == 0) ? 12u : 13u;
+    if (abc.abcA != 1 || abc.abcB != exp_abc_b || (abc.abcA + (int)abc.abcB + abc.abcC) != gm.gmCellIncX) return 30 + i;
   }
+
+  /* fake_bold == 1 MUST fall through with 0 extra calls. */
+  uint32_t calls_fb = g_env_calls;
+  font.fake_bold = 1;
+  if (kwfex_tc_ggo(&font, 'A', WINE_GGO_GRAY16_BITMAP, &gm, &abc, bmp, sizeof(bmp), NULL, 0, 0) != 0u) return 38;
+  if (g_env_calls != calls_fb) return 39;
+  font.fake_bold = 0;
 
   /* Transformed matrix (lpmat != NULL) MUST fall through with 0 extra calls. */
   uint32_t calls_before = g_env_calls;

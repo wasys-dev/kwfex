@@ -1956,11 +1956,21 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
     fs->ft_pixel_size = req.pixel_size;
   }
 
+  const int wine_exact = (req.format & KTX2_GGO_WINE_EXACT) != 0u;
   const uint32_t gid = (req.format & KTX2_GGO_GLYPH_INDEX)
       ? req.char_or_glyph
       : static_cast<uint32_t>(FT_Get_Char_Index(fs->ft_face, static_cast<FT_ULong>(req.char_or_glyph)));
 
-  FT_Error ferr = FT_Load_Glyph(fs->ft_face, gid, FT_LOAD_DEFAULT);
+  FT_Error ferr = 0;
+  if (wine_exact) {
+    /* Exact match to Wine/GE-Proton dlls/win32u/freetype.c:3155-3167 */
+    const FT_Int base_lflags = FT_LOAD_NO_BITMAP;
+    ferr = FT_Load_Glyph(fs->ft_face, gid, base_lflags | FT_LOAD_PEDANTIC);
+    if (ferr != 0) ferr = FT_Load_Glyph(fs->ft_face, gid, base_lflags);
+    if (ferr != 0) ferr = FT_Load_Glyph(fs->ft_face, gid, base_lflags | FT_LOAD_NO_HINTING);
+  } else {
+    ferr = FT_Load_Glyph(fs->ft_face, gid, FT_LOAD_DEFAULT);
+  }
   if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
 
   FT_GlyphSlot slot = fs->ft_face->glyph;
@@ -1969,48 +1979,113 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
     FT_Outline_Get_CBox(&slot->outline, &cbox);
   }
 
-  const int32_t cell_inc_x = ktx2_round_26_6(static_cast<int32_t>(slot->advance.x));
-  const int32_t cell_inc_y = ktx2_round_26_6(static_cast<int32_t>(slot->advance.y));
+  int32_t cell_inc_x = 0;
+  int32_t cell_inc_y = 0;
   uint32_t bw = 0u, bh = 0u, pitch = 0u, bytes = 0u;
   int32_t origin_x = 0, origin_y = 0;
 
-  if (needs_bitmap) {
-    ferr = FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
-    if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
-    const FT_Bitmap &bmp = slot->bitmap;
-    bw = bmp.width;
-    bh = bmp.rows;
-    origin_x = slot->bitmap_left;
-    origin_y = slot->bitmap_top;
-    pitch = (bw + 3u) & ~3u;
-    const uint64_t total64 = static_cast<uint64_t>(pitch) * static_cast<uint64_t>(bh);
-    if (total64 > KTX2_MAX_GGO_BITMAP) return -KWFEX_CF_ST_OVERFLOW;
-    bytes = static_cast<uint32_t>(total64);
+  if (wine_exact) {
+    /* Exact match to Wine freetype.c get_transformed_bbox / compute_metrics / get_antialias_glyph_bitmap */
+    const FT_Glyph_Metrics &m = slot->metrics;
+    const FT_Pos bx_min = m.horiBearingX & -64;
+    const FT_Pos bx_max = (m.horiBearingX + m.width + 63) & -64;
+    const FT_Pos by_max = (m.horiBearingY + 63) & -64;
+    const FT_Pos by_min = (m.horiBearingY - m.height) & -64;
+    const uint32_t wpx = static_cast<uint32_t>((bx_max - bx_min) >> 6);
+    const uint32_t hpx = static_cast<uint32_t>((by_max - by_min) >> 6);
+    const uint32_t gp = (wpx + 3u) & ~3u;
+    const uint64_t total64 = static_cast<uint64_t>(gp) * static_cast<uint64_t>(hpx);
+    if (needs_bitmap && total64 > KTX2_MAX_GGO_BITMAP) return -KWFEX_CF_ST_OVERFLOW;
 
-    if (req.out_bitmap_va != 0u && bytes > 0u) {
-      if (req.out_bitmap_cap < bytes) return -KWFEX_CF_ST_OVERFLOW;
-      if ((rc = dtlb_pf_write(req.out_bitmap_va, bytes)) != 0) return rc;
-      if (bmp.pixel_mode != FT_PIXEL_MODE_GRAY) return -45;
-      const uint32_t levels = (fmt == KTX2_GGO_WINE_AA16) ? 16u : 64u;
-      for (uint32_t y = 0u; y < bh; ++y) {
-        const uint8_t *srow = bmp.buffer +
-            (bmp.pitch < 0 ? static_cast<int>(bh - 1u - y) * (-bmp.pitch)
-                           : static_cast<int>(y) * bmp.pitch);
-        uint8_t *drow = g_ggo_buf + y * pitch;
-        for (uint32_t x = 0u; x < bw; ++x) {
-          drow[x] = static_cast<uint8_t>((static_cast<uint32_t>(srow[x]) * levels + 127u) / 255u);
+    bw = wpx;
+    bh = hpx;
+    origin_x = static_cast<int32_t>(bx_min >> 6);
+    origin_y = static_cast<int32_t>(by_max >> 6);
+    cell_inc_x = static_cast<int32_t>(m.horiAdvance >> 6);
+    cell_inc_y = 0;
+    cbox.xMin = bx_min;
+    cbox.yMin = by_min;
+    cbox.xMax = bx_max;
+    cbox.yMax = by_max;
+
+    if (needs_bitmap) {
+      if (slot->format != FT_GLYPH_FORMAT_OUTLINE) return -45;
+      pitch = gp;
+      bytes = static_cast<uint32_t>(total64);
+      if (req.out_bitmap_va != 0u && req.out_bitmap_cap > 0u) {
+        if (bytes == 0u || req.out_bitmap_cap < bytes) return -KWFEX_CF_ST_OVERFLOW;
+        if ((rc = dtlb_pf_write(req.out_bitmap_va, bytes)) != 0) return rc;
+        zero_bytes(g_ggo_buf, bytes);
+        FT_Outline_Translate(&slot->outline, -bx_min, -by_min);
+        FT_Bitmap ft_bmp;
+        ft_bmp.rows = hpx;
+        ft_bmp.width = wpx;
+        ft_bmp.pitch = static_cast<int>(gp);
+        ft_bmp.buffer = g_ggo_buf;
+        ft_bmp.num_grays = 256;
+        ft_bmp.pixel_mode = FT_PIXEL_MODE_GRAY;
+        ft_bmp.palette_mode = 0;
+        ft_bmp.palette = nullptr;
+        ferr = FT_Outline_Get_Bitmap(g_ft_lib, &slot->outline, &ft_bmp);
+        if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+        /* Wine get_max_level(): WINE_GGO_GRAY16_BITMAP == 255 (raw 0..255), GGO_GRAY8_BITMAP == 64 (cov*65/256) */
+        if (fmt == KTX2_GGO_GRAY8_BITMAP) {
+          for (uint32_t y = 0u; y < hpx; ++y) {
+            uint8_t *drow = g_ggo_buf + y * gp;
+            for (uint32_t x = 0u; x < wpx; ++x) {
+              drow[x] = static_cast<uint8_t>((static_cast<int>(drow[x]) * 65) / 256);
+            }
+          }
         }
-        for (uint32_t x = bw; x < pitch; ++x) drow[x] = 0u;
+        if ((rc = g_write_all(req.out_bitmap_va, g_ggo_buf, bytes)) != 0) return rc;
       }
-      if ((rc = g_write_all(req.out_bitmap_va, g_ggo_buf, bytes)) != 0) return rc;
+    } else {
+      /* For GGO_METRICS, stash exact Wine abcB = max(1, (metrics.width + 63) >> 6) in out_pitch. */
+      const uint32_t abc_b = static_cast<uint32_t>((m.width + 63) >> 6);
+      pitch = abc_b ? abc_b : 1u;
+      bytes = 0u;
     }
   } else {
-    bw = static_cast<uint32_t>(ktx2_round_26_6(static_cast<int32_t>(slot->metrics.width)));
-    bh = static_cast<uint32_t>(ktx2_round_26_6(static_cast<int32_t>(slot->metrics.height)));
-    origin_x = ktx2_round_26_6(static_cast<int32_t>(slot->metrics.horiBearingX));
-    origin_y = ktx2_round_26_6(static_cast<int32_t>(slot->metrics.horiBearingY));
-    pitch = (bw + 3u) & ~3u;
-    bytes = pitch * bh;
+    cell_inc_x = ktx2_round_26_6(static_cast<int32_t>(slot->advance.x));
+    cell_inc_y = ktx2_round_26_6(static_cast<int32_t>(slot->advance.y));
+    if (needs_bitmap) {
+      ferr = FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
+      if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+      const FT_Bitmap &bmp = slot->bitmap;
+      bw = bmp.width;
+      bh = bmp.rows;
+      origin_x = slot->bitmap_left;
+      origin_y = slot->bitmap_top;
+      pitch = (bw + 3u) & ~3u;
+      const uint64_t total64 = static_cast<uint64_t>(pitch) * static_cast<uint64_t>(bh);
+      if (total64 > KTX2_MAX_GGO_BITMAP) return -KWFEX_CF_ST_OVERFLOW;
+      bytes = static_cast<uint32_t>(total64);
+
+      if (req.out_bitmap_va != 0u && bytes > 0u) {
+        if (req.out_bitmap_cap < bytes) return -KWFEX_CF_ST_OVERFLOW;
+        if ((rc = dtlb_pf_write(req.out_bitmap_va, bytes)) != 0) return rc;
+        if (bmp.pixel_mode != FT_PIXEL_MODE_GRAY) return -45;
+        const uint32_t levels = (fmt == KTX2_GGO_WINE_AA16) ? 16u : 64u;
+        for (uint32_t y = 0u; y < bh; ++y) {
+          const uint8_t *srow = bmp.buffer +
+              (bmp.pitch < 0 ? static_cast<int>(bh - 1u - y) * (-bmp.pitch)
+                             : static_cast<int>(y) * bmp.pitch);
+          uint8_t *drow = g_ggo_buf + y * pitch;
+          for (uint32_t x = 0u; x < bw; ++x) {
+            drow[x] = static_cast<uint8_t>((static_cast<uint32_t>(srow[x]) * levels + 127u) / 255u);
+          }
+          for (uint32_t x = bw; x < pitch; ++x) drow[x] = 0u;
+        }
+        if ((rc = g_write_all(req.out_bitmap_va, g_ggo_buf, bytes)) != 0) return rc;
+      }
+    } else {
+      bw = static_cast<uint32_t>(ktx2_round_26_6(static_cast<int32_t>(slot->metrics.width)));
+      bh = static_cast<uint32_t>(ktx2_round_26_6(static_cast<int32_t>(slot->metrics.height)));
+      origin_x = ktx2_round_26_6(static_cast<int32_t>(slot->metrics.horiBearingX));
+      origin_y = ktx2_round_26_6(static_cast<int32_t>(slot->metrics.horiBearingY));
+      pitch = (bw + 3u) & ~3u;
+      bytes = pitch * bh;
+    }
   }
 
   const int32_t out_stats[14] = {

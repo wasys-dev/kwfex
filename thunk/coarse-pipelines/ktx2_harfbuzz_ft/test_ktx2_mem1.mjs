@@ -2936,6 +2936,67 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   console.log(`KTX2_FACE_TABLE_LRU_OK max_faces=${ex.ktx2_max_faces()} seq_procs=5 seq_faces=20 lru_evicts=8 leak_delta=${liveAfterLru - liveBefore}`);
 }
 
+/* 25. Wine-exact op=19 mode (KTX2_GGO_WINE_EXACT = 0x0100):
+ *     - WINE_GGO_GRAY16_BITMAP returns raw 0..255 coverage (max > 16, matching Wine get_max_level()==255)
+ *     - GGO_GRAY8_BITMAP returns (cov * 65) / 256 (max <= 64)
+ *     - GGO_METRICS returns exact Wine abcB in out_pitch & out_bitmap_bytes == 0 */
+{
+  const KTX2_GGO_WINE_EXACT = 0x0100;
+  const VA_WE_REQ = VA_REQ;
+  const VA_WE_BMP = VA_REQ_Y; // 4096 B RW guest page (flags=0), disjoint from VA_REQ
+  const readH = () => new DataView(host.readGuest(VA_WE_REQ, 8).buffer).getBigUint64(0, true);
+  assert.equal(ex.ktx2_load_font_mem(VA_FONT, fontBytes.length, VA_WE_REQ), 0);
+  const weFh = readH();
+
+  const runWeGgo = (fmt, px, ch, withBmp) => {
+    const reqBuf = new ArrayBuffer(112);
+    const dv = new DataView(reqBuf);
+    dv.setUint32(0, 0x39314f47, true); // KTX2_GLYPH_OUTLINE_MAGIC ("GO19")
+    dv.setUint32(4, 1, true);          // KTX2_VERSION
+    dv.setUint32(8, px, true);
+    dv.setUint32(12, ch, true);
+    dv.setBigUint64(16, weFh, true);
+    dv.setBigUint64(24, withBmp ? VA_WE_BMP : 0n, true);
+    dv.setUint32(32, withBmp ? 4096 : 0, true);
+    dv.setUint32(36, fmt | KTX2_GGO_WINE_EXACT, true);
+    host.writeGuest(VA_WE_REQ, new Uint8Array(reqBuf));
+    assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_WE_REQ), 0, `WINE_EXACT fmt=${fmt} failed`);
+    const out = new DataView(host.readGuest(VA_WE_REQ + 56n, 56).buffer);
+    return {
+      gid: out.getUint32(0, true),
+      bw: out.getUint32(4, true),
+      bh: out.getUint32(8, true),
+      ox: out.getInt32(12, true),
+      oy: out.getInt32(16, true),
+      incX: out.getInt32(20, true),
+      pitch: out.getUint32(44, true),
+      bytes: out.getUint32(48, true),
+    };
+  };
+
+  const m = runWeGgo(0, 24, 65, false); // GGO_METRICS, 'A' @ 24px
+  assert.ok(m.bw >= 1 && m.bh >= 1 && m.pitch >= 1 && m.bytes === 0, `bad WINE_EXACT metrics: ${JSON.stringify(m)}`);
+  const g16 = runWeGgo(10, 24, 65, true); // WINE_GGO_GRAY16_BITMAP
+  assert.ok(g16.bytes > 0 && g16.bw === m.bw && g16.bh === m.bh);
+  const b16 = host.readGuest(VA_WE_BMP, g16.bytes);
+  let max16 = 0;
+  for (let i = 0; i < b16.length; i++) if (b16[i] > max16) max16 = b16[i];
+  assert.ok(max16 > 64 && max16 <= 255, `WINE_GGO_GRAY16_BITMAP must return raw 0..255, got max=${max16}`);
+
+  const g8 = runWeGgo(6, 24, 65, true); // GGO_GRAY8_BITMAP
+  assert.equal(g8.bytes, g16.bytes);
+  const b8 = host.readGuest(VA_WE_BMP, g8.bytes);
+  let max8 = 0;
+  for (let i = 0; i < b8.length; i++) {
+    if (b8[i] > max8) max8 = b8[i];
+    const exp = Math.floor((b16[i] * 65) / 256);
+    assert.equal(b8[i], exp, `GRAY8 pixel ${i} mismatch: got ${b8[i]} exp ${exp} (raw=${b16[i]})`);
+  }
+  assert.ok(max8 > 16 && max8 <= 64, `GGO_GRAY8_BITMAP max out of range: ${max8}`);
+  assert.equal(ex.ktx2_done_face(weFh), 0);
+  console.log(`KTX2_GGO_WINE_EXACT_OK max_gray16=${max16} max_gray8=${max8} abc_b=${m.pitch} bytes=${g16.bytes} formula=EXACT`);
+}
+
 const report = {
   pipeline: "KTX2_HARFBUZZ_FREETYPE_MEM1",
   environment: "v8_mock_tlb_only",

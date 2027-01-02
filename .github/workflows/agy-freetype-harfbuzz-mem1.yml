@@ -264,7 +264,7 @@ jobs:
           s_priv = grab_struct(ft, "font_private_data")
           s_gfont = grab_struct(hdr, "gdi_font")
           # Keep exact upstream declarations for every field referenced by our hooks + otm/scalable
-          want_fields = ("private", "face_index", "data_ptr", "data_size", "ppem", "scalable", "otm")
+          want_fields = ("private", "face_index", "data_ptr", "data_size", "ppem", "fake_italic", "fake_bold", "scalable", "base_font", "otm")
           gfont_lines = []
           for line in s_gfont.splitlines():
               for wf in want_fields:
@@ -303,7 +303,8 @@ jobs:
           typedef struct {{ LONG x, y; }} POINT;
           typedef struct {{ UINT gmBlackBoxX, gmBlackBoxY; POINT gmptGlyphOrigin; short gmCellIncX, gmCellIncY; }} GLYPHMETRICS;
           typedef struct {{ int abcA; UINT abcB; int abcC; }} ABC;
-          typedef struct {{ UINT otmSize; }} OUTLINETEXTMETRICW;
+          typedef struct {{ LONG tmAscent, tmDescent; }} TEXTMETRICW;
+          typedef struct {{ UINT otmSize; TEXTMETRICW otmTextMetrics; }} OUTLINETEXTMETRICW;
           typedef struct {{ int dummy; }} MAT2;
           struct list {{ struct list *next, *prev; }};
           struct gdi_font_face;
