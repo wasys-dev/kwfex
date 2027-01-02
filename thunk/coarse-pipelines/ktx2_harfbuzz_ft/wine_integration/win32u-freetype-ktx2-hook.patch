@@ -96,31 +96,3 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +#endif
  
      /* note: we store actual pointers in the names instead of offsets,
-@@ -3578,8 +3646,27 @@
- static BOOL freetype_get_char_width_info( struct gdi_font *font, struct char_width_info *info )
- {
-     FT_Face ft_face = get_ft_face( font );
-     TT_HoriHeader *pHori;
- 
-     TRACE("%p, %p\n", font, info);
-+#ifdef KWFEX_KTX2_WIN32U_HOOK
-+    if (kwfex_ktx2_w32_enabled())
-+    {
-+        uint64_t kh = kwfex_ktx2_font_handle( font );
-+        ktx2_abc_entry_t abc[95];
-+        if (kh && kwfex_ktx2_w32_abc_widths( kh, (uint32_t)font->ppem, 0x20u, 95u, abc, NULL, 0u ) == 0)
-+        {
-+            int min_lsb = abc[0].abc_a, min_rsb = abc[0].abc_c;
-+            for (int i = 1; i < 95; ++i)
-+            {
-+                if (abc[i].abc_a < min_lsb) min_lsb = abc[i].abc_a;
-+                if (abc[i].abc_c < min_rsb) min_rsb = abc[i].abc_c;
-+            }
-+            info->lsb = (SHORT)min_lsb;
-+            info->rsb = (SHORT)min_rsb;
-+            return TRUE;
-+        }
-+    }
-+#endif
- 
-     if ((pHori = pFT_Get_Sfnt_Table(ft_face, ft_sfnt_hhea)))

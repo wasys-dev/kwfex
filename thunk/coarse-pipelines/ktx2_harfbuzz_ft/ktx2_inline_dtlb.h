@@ -29,7 +29,15 @@
 #define KTX2_DTLB_MAX_SLICE   (KTX2_DTLB_MAX_COALESCE_PAGES * 4096u) /* 256 KiB */
 #define KTX2_DTLB_VICTIM_SLOTS 4u
 #define KTX2_DTLB_RANGE_INV_MAX_PAGES 1024ull /* 4 MiB selective limit */
+#define KTX2_DTLB_INVALID_TAG (~0ull)
 #define KTX2_DTLB_ST_CODE     (-6)
+
+struct ktx2_dtlb_shadow_slot {
+  uint64_t vpn;
+  uint64_t host_page;
+  uint32_t epoch;
+  uint32_t asid_id;
+};
 
 struct ktx2_dtlb_victim_slot {
   uint64_t vpn;
@@ -55,8 +63,9 @@ struct ktx2_inline_dtlb_state {
   uint32_t asid_id;
   uint32_t asid_switches;
   uint32_t dirty_epoch;
-  /* Append-only v2 4-slot R/W+ASID+epoch victim cache & targeted range inv: */
+  /* Append-only v2 conflict-triggered 4-slot victim cache & targeted range inv: */
   struct ktx2_dtlb_victim_slot victim[KTX2_DTLB_VICTIM_SLOTS];
+  struct ktx2_dtlb_shadow_slot shadow[2][KTX2_DTLB_ENTRIES];
   uint32_t victim_clock;
   uint32_t victim_last_idx;
   uint32_t victim_hits;
@@ -179,6 +188,15 @@ static inline int32_t ktx2_dtlb_invalidate_range(
       v->epoch = 0u;
       evicted++;
       st->range_evicted_slots++;
+    }
+  }
+  for (uint64_t p = p0; p <= p1; ++p) {
+    const uint64_t slot = p & KTX2_DTLB_MASK;
+    if (st->shadow[0][slot].epoch == ep && st->shadow[0][slot].vpn == p) {
+      st->shadow[0][slot].epoch = 0u;
+    }
+    if (st->shadow[1][slot].epoch == ep && st->shadow[1][slot].vpn == p) {
+      st->shadow[1][slot].epoch = 0u;
     }
   }
   return evicted;
@@ -319,7 +337,8 @@ static inline int32_t ktx2_dtlb_lookup_page(
   const uint64_t tlb_base = is_write ? st->tlb_w_base : st->tlb_r_base;
   if (tlb_base == 0u || st->guest_mem_bytes < 4096ull) return 0;
   const uint64_t vpn = page_base >> 12u;
-  const uint64_t entry_off = tlb_base + ((vpn & KTX2_DTLB_MASK) << 4u);
+  const uint64_t slot = vpn & KTX2_DTLB_MASK;
+  const uint64_t entry_off = tlb_base + (slot << 4u);
   if (entry_off < tlb_base ||
       entry_off > st->guest_mem_bytes ||
       (st->guest_mem_bytes - entry_off) < 16ull) {
@@ -331,7 +350,27 @@ static inline int32_t ktx2_dtlb_lookup_page(
     st->code_aborts++;
     return KTX2_DTLB_ST_CODE;
   }
+  const uint32_t w = is_write ? 1u : 0u;
+  if (st->dirty_epoch == 0u) st->dirty_epoch = 1u;
+  const uint32_t ep = st->dirty_epoch;
+  const uint32_t asid = st->asid_id;
+  struct ktx2_dtlb_shadow_slot *sh = &st->shadow[w][slot];
   if (tag != vpn) {
+    /* On genuine slot conflict (another valid VPN occupies this slot), promote
+     * the displaced shadow entry into the 4-slot victim cache before lookup. */
+    if (tag != KTX2_DTLB_INVALID_TAG && (tag & KTX2_DTLB_CODE_FLAG) == 0u) {
+      const uint64_t c_add = ktx2_dtlb_load_u64_le(entry_off + 8ull, rd32);
+      const uint64_t c_host = (tag << 12u) + c_add;
+      if (sh->epoch == ep && sh->asid_id == asid && sh->vpn != tag) {
+        ktx2_dtlb_victim_insert(st, sh->vpn, sh->host_page, is_write);
+      }
+      if (c_host <= st->guest_mem_bytes && (st->guest_mem_bytes - c_host) >= 4096ull) {
+        sh->vpn = tag;
+        sh->host_page = c_host;
+        sh->epoch = ep;
+        sh->asid_id = asid;
+      }
+    }
     if (ktx2_dtlb_victim_lookup(st, vpn, is_write, out_host_page)) {
       return 1;
     }
@@ -344,7 +383,15 @@ static inline int32_t ktx2_dtlb_lookup_page(
     st->misses++;
     return 0;
   }
-  ktx2_dtlb_victim_insert(st, vpn, host_page, is_write);
+  if (sh->epoch != ep || sh->asid_id != asid || sh->vpn != vpn || sh->host_page != host_page) {
+    if (sh->epoch == ep && sh->asid_id == asid && sh->vpn != vpn) {
+      ktx2_dtlb_victim_insert(st, sh->vpn, sh->host_page, is_write);
+    }
+    sh->vpn = vpn;
+    sh->host_page = host_page;
+    sh->epoch = ep;
+    sh->asid_id = asid;
+  }
   *out_host_page = host_page;
   st->hits++;
   return 1;

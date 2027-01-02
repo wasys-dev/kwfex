@@ -105,6 +105,7 @@ int main(void) {
   g_mock_done_calls = 0u;
   g_mock_last_done_h = 0u;
   uint8_t fonts[9][16];
+  memset(fonts, 0, sizeof(fonts));
   uint64_t fhs[9];
   for (uint32_t i = 0u; i < 8u; ++i) {
     fonts[i][0] = (uint8_t)i;
@@ -133,6 +134,25 @@ int main(void) {
   if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) return 26;
   kwfex_ktx2_w32_release_all_faces();
   printf("KTX2_W32_CONSUMER_FORK_EVICT_OK evicted_slot=1 done_calls_in_child=0 fork_inv=1\n");
+
+  /* VA-reuse + explicit eviction check (same VA, same size, different font bytes!) */
+  kwfex_ktx2_w32_reset_counters();
+  g_mock_done_calls = 0u;
+  g_mock_last_done_h = 0u;
+  uint8_t va_buf[640];
+  memset(va_buf, 0x11, sizeof(va_buf));
+  uint64_t h_va1 = 0u, h_va2 = 0u;
+  if (kwfex_ktx2_w32_acquire_face(va_buf, sizeof(va_buf), &h_va1) != 0 || h_va1 == 0u) return 40;
+  /* Modify tail byte only (inside last 256 B) at identical VA & size -> MUST NOT hit stale! */
+  va_buf[sizeof(va_buf) - 1u] = 0x22;
+  if (kwfex_ktx2_w32_get_cached_face(va_buf, sizeof(va_buf)) != 0u) return 41;
+  if (kwfex_ktx2_w32_acquire_face(va_buf, sizeof(va_buf), &h_va2) != 0 || h_va2 == 0u || h_va2 == h_va1) return 42;
+  if (g_mock_done_calls != 1u || g_mock_last_done_h != h_va1) return 43;
+  /* Explicit free_font_mapping eviction API -> MUST call DONE_FACE and drop entry! */
+  kwfex_ktx2_w32_evict_font_mem(va_buf);
+  if (g_mock_done_calls != 2u || g_mock_last_done_h != h_va2) return 44;
+  if (kwfex_ktx2_w32_get_cached_face(va_buf, sizeof(va_buf)) != 0u) return 45;
+  printf("KTX2_W32_CONSUMER_VA_REUSE_OK fp_miss=1 done_calls=2 evict_api=1\n");
   return 0;
 #else
   (void)fh2;

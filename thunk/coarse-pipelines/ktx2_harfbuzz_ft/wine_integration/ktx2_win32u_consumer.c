@@ -30,9 +30,32 @@ static __thread kwfex_ktx2_w32_counters_t g_tls_cnt;
 typedef struct ktx2_w32_face_cache_t {
   const void *font_mem;
   uint32_t    font_size;
+  uint64_t    fingerprint;
   uint64_t    handle;
   uint64_t    last_use;
 } ktx2_w32_face_cache_t;
+
+/* Fast 64-bit FNV-1a content fingerprint (size + first 256 B + last 256 B) so
+ * munmap()+re-mmap() of a different same-sized font at the same VA never hits stale. */
+static inline uint64_t ktx2_w32_font_fingerprint(const void *font_mem, uint32_t font_size) {
+  const uint8_t *p = (const uint8_t *)font_mem;
+  uint64_t h = 14695981039346656037ull;
+  h ^= (uint64_t)font_size;
+  h *= 1099511628211ull;
+  const uint32_t head = font_size < 256u ? font_size : 256u;
+  for (uint32_t i = 0u; i < head; ++i) {
+    h ^= (uint64_t)p[i];
+    h *= 1099511628211ull;
+  }
+  if (font_size > 256u) {
+    const uint32_t tail_off = font_size > 512u ? (font_size - 256u) : 256u;
+    for (uint32_t i = tail_off; i < font_size; ++i) {
+      h ^= (uint64_t)p[i];
+      h *= 1099511628211ull;
+    }
+  }
+  return h;
+}
 
 static __thread ktx2_w32_face_cache_t g_tls_faces[KTX2_W32_MAX_FACES];
 static __thread uint64_t g_tls_faces_clock = 0u;
@@ -118,10 +141,12 @@ void kwfex_ktx2_w32_reset_counters(void) {
 uint64_t kwfex_ktx2_w32_get_cached_face(const void *font_mem, uint32_t font_size) {
   if (!kwfex_ktx2_w32_enabled() || !font_mem || font_size == 0u) return 0u;
   ktx2_w32_check_fork();
+  const uint64_t fp = ktx2_w32_font_fingerprint(font_mem, font_size);
   for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
     if (g_tls_faces[i].handle != 0u &&
         g_tls_faces[i].font_mem == font_mem &&
-        g_tls_faces[i].font_size == font_size) {
+        g_tls_faces[i].font_size == font_size &&
+        g_tls_faces[i].fingerprint == fp) {
       g_tls_faces[i].last_use = ++g_tls_faces_clock;
       g_tls_cnt.face_hits++;
       return g_tls_faces[i].handle;
@@ -130,20 +155,38 @@ uint64_t kwfex_ktx2_w32_get_cached_face(const void *font_mem, uint32_t font_size
   return 0u;
 }
 
+void kwfex_ktx2_w32_evict_font_mem(const void *font_mem) {
+  if (!kwfex_ktx2_w32_enabled() || !font_mem) return;
+  ktx2_w32_check_fork();
+  for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
+    if (g_tls_faces[i].handle != 0u && g_tls_faces[i].font_mem == font_mem) {
+      ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[i].handle, 0u);
+      g_tls_cnt.face_evictions++;
+      memset(&g_tls_faces[i], 0, sizeof(g_tls_faces[i]));
+    }
+  }
+}
+
 int32_t kwfex_ktx2_w32_acquire_face(
     const void *font_mem, uint32_t font_size, uint64_t *out_handle) {
   if (!kwfex_ktx2_w32_enabled() || !font_mem || font_size == 0u || !out_handle) {
     return -KWFEX_CF_ST_BAD_ARG;
   }
   ktx2_w32_check_fork();
+  const uint64_t fp = ktx2_w32_font_fingerprint(font_mem, font_size);
   for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
-    if (g_tls_faces[i].handle != 0u &&
-        g_tls_faces[i].font_mem == font_mem &&
-        g_tls_faces[i].font_size == font_size) {
-      g_tls_faces[i].last_use = ++g_tls_faces_clock;
-      g_tls_cnt.face_hits++;
-      *out_handle = g_tls_faces[i].handle;
-      return KWFEX_CF_ST_OK;
+    if (g_tls_faces[i].handle != 0u && g_tls_faces[i].font_mem == font_mem) {
+      if (g_tls_faces[i].font_size == font_size &&
+          g_tls_faces[i].fingerprint == fp) {
+        g_tls_faces[i].last_use = ++g_tls_faces_clock;
+        g_tls_cnt.face_hits++;
+        *out_handle = g_tls_faces[i].handle;
+        return KWFEX_CF_ST_OK;
+      }
+      /* Same VA reused with different font size/content -> evict stale handle first! */
+      ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[i].handle, 0u);
+      g_tls_cnt.face_evictions++;
+      memset(&g_tls_faces[i], 0, sizeof(g_tls_faces[i]));
     }
   }
   uint64_t h = 0u;
@@ -170,6 +213,7 @@ int32_t kwfex_ktx2_w32_acquire_face(
   }
   g_tls_faces[slot].font_mem = font_mem;
   g_tls_faces[slot].font_size = font_size;
+  g_tls_faces[slot].fingerprint = fp;
   g_tls_faces[slot].handle = h;
   g_tls_faces[slot].last_use = ++g_tls_faces_clock;
   *out_handle = h;
@@ -182,10 +226,7 @@ void kwfex_ktx2_w32_release_all_faces(void) {
   for (uint32_t i = 0u; i < KTX2_W32_MAX_FACES; ++i) {
     if (g_tls_faces[i].handle != 0u) {
       ktx2_w32_cpuid_call(KTX2_W32_OP_DONE_FACE, 0u, g_tls_faces[i].handle, 0u);
-      g_tls_faces[i].font_mem = NULL;
-      g_tls_faces[i].font_size = 0u;
-      g_tls_faces[i].handle = 0u;
-      g_tls_faces[i].last_use = 0u;
+      memset(&g_tls_faces[i], 0, sizeof(g_tls_faces[i]));
     }
   }
 }
