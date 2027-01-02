@@ -719,7 +719,7 @@ const benchInlineDtlb = benchMode(true, BENCH_ITERS);
 bindDtlb(false);
 const dtlbSpeedup = Number((benchHostSlice.median / Math.max(0.0001, benchInlineDtlb.median)).toFixed(3));
 const intervalsDisjoint = (benchInlineDtlb.max < benchHostSlice.min) || (benchHostSlice.max < benchInlineDtlb.min);
-const dtlbVerdict = intervalsDisjoint && benchInlineDtlb.max < benchHostSlice.min ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
+const dtlbVerdict = intervalsDisjoint && benchHostSlice.minTrialMs >= 2.0 && benchInlineDtlb.minTrialMs >= 2.0 && benchInlineDtlb.max < benchHostSlice.min ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
 
 /* 10. Stage C: UTF-16LE direct shaping (ktx2_shape_and_blit_utf16_v1), clip rect,
  *     0-JS inline DTLB, atomic COW_RO/CODE_FLAG, kwfex_mem1_bind_gen (mode=1/2/0),
@@ -930,7 +930,7 @@ if (oracleU16Gray && oracleU16Lcd && Array.isArray(oracleMeta.utf16Units) && Arr
   bindDtlb(false);
   const u16Speedup = Number((u16Host.median / Math.max(0.0001, u16Dtlb.median)).toFixed(3));
   const u16Disjoint = (u16Dtlb.max < u16Host.min) || (u16Host.max < u16Dtlb.min);
-  const u16Verdict = u16Disjoint && u16Dtlb.max < u16Host.min ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
+  const u16Verdict = u16Disjoint && u16Host.minTrialMs >= 2.0 && u16Dtlb.minTrialMs >= 2.0 && u16Dtlb.max < u16Host.min ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
   benchUtf16 = {
     hostSlice: u16Host,
     inlineDtlb: u16Dtlb,
@@ -1123,7 +1123,7 @@ if (oracleU16Batch && Array.isArray(oracleMeta.utf16Units) && Array.isArray(orac
       single20: { minTrialMs: Math.min(...sRaw), min: sSort[0], median: sSort[2], max: sSort[4], hostCallsPerTrial: sHostCalls, trials: sPer },
       batch1:   { minTrialMs: Math.min(...bRaw), min: bSort[0], median: bSort[2], max: bSort[4], hostCallsPerTrial: bHostCalls, trials: bPer },
       speedupMedian: speedup,
-      verdict: disjoint && bSort[4] < sSort[0] ? "BATCH_FASTER" : "INCONCLUSIVE",
+      verdict: disjoint && Math.min(...sRaw) >= 2.0 && Math.min(...bRaw) >= 2.0 && bSort[4] < sSort[0] ? "BATCH_FASTER" : "INCONCLUSIVE",
     };
   }
   benchU16Batch20 = {
@@ -1333,7 +1333,7 @@ if (oracleU16Gray && oracleU16Lcd && oracleU16Batch && Array.isArray(oracleMeta.
       cold: { itersPerTrial: COLD_ITERS, minTrialMs: Math.min(...coldRaw), min: cSort[0], median: cSort[2], max: cSort[4], shapeMissesLastIter: coldShapeMisses, glyphMissesLastIter: coldGlyphMisses, trials: coldPer },
       warm: { itersPerTrial: WARM_ITERS, minTrialMs: Math.min(...warmRaw), min: wSort[0], median: wSort[2], max: wSort[4], shapeHitsTrial: warmShapeHits, shapeMissesTrial: warmShapeMisses, glyphHitsTrial: warmGlyphHits, glyphMissesTrial: warmGlyphMisses, trials: warmPer },
       speedupMedian: cwSpeedup,
-      verdict: cwDisjoint && wSort[4] < cSort[0] ? "WARM_CACHE_FASTER" : "INCONCLUSIVE",
+      verdict: cwDisjoint && Math.min(...coldRaw) >= 2.0 && Math.min(...warmRaw) >= 2.0 && wSort[4] < cSort[0] ? "WARM_CACHE_FASTER" : "INCONCLUSIVE",
     },
   };
 }
@@ -1470,7 +1470,7 @@ if (oracleU16Adv && oracleMeta.u16Measure && Array.isArray(oracleMeta.utf16Units
       cold: { itersPerTrial: MCOLD_ITERS, minTrialMs: Math.min(...mcRaw), min: mcSort[0], median: mcSort[2], max: mcSort[4], trials: mcPer },
       warm: { itersPerTrial: MWARM_ITERS, minTrialMs: Math.min(...mwRaw), min: mwSort[0], median: mwSort[2], max: mwSort[4], trials: mwPer },
       speedupMedian: mSpd,
-      verdict: mDisjoint && mwSort[4] < mcSort[0] ? "WARM_MEASURE_FASTER" : "INCONCLUSIVE",
+      verdict: mDisjoint && Math.min(...mcRaw) >= 2.0 && Math.min(...mwRaw) >= 2.0 && mwSort[4] < mcSort[0] ? "WARM_MEASURE_FASTER" : "INCONCLUSIVE",
     },
   };
 }
@@ -2087,7 +2087,7 @@ if (oracleMappedGids && oracleMeta.textMetrics20 && Array.isArray(oracleMeta.utf
   bindDtlb(false);
   const jmSpeedup = Number((jmHost.median / Math.max(0.0001, jmDtlb.median)).toFixed(3));
   const jmDisjoint = (jmDtlb.max < jmHost.min) || (jmHost.max < jmDtlb.min);
-  const jmVerdict = jmDisjoint && jmDtlb.max < jmHost.min ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
+  const jmVerdict = jmDisjoint && jmHost.minTrialMs >= 2.0 && jmDtlb.minTrialMs >= 2.0 && jmDtlb.max < jmHost.min ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
 
   stageJReport = {
     mappedGidsSha256: mappedGidsSha,
@@ -2292,7 +2292,7 @@ if (oracleGgoGray8 && oracleGgoAa16 && oracleMeta.glyphOutline24) {
   bindDtlb(false);
   const ggoSpeedup = Number((ggoHost.median / Math.max(0.0001, ggoDtlb.median)).toFixed(3));
   const ggoDisjoint = (ggoDtlb.max < ggoHost.min) || (ggoHost.max < ggoDtlb.min);
-  const ggoVerdict = ggoDisjoint && ggoDtlb.max < ggoHost.min ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
+  const ggoVerdict = ggoDisjoint && ggoHost.minTrialMs >= 2.0 && ggoDtlb.minTrialMs >= 2.0 && ggoDtlb.max < ggoHost.min ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
 
   stageKReport = {
     gray8Sha256: ggoGray8Sha,
@@ -2456,7 +2456,7 @@ if (oracleGgoBatchAa16 && oracleGgoBatchItems && oracleMeta.ggoBatch64) {
       single64: { minTrialMs: Math.min(...sRaw), min: sSort[0], median: sSort[2], max: sSort[4], hostCallsPerTrial: sHc, trials: sPer },
       batch1:   { minTrialMs: Math.min(...bRaw), min: bSort[0], median: bSort[2], max: bSort[4], hostCallsPerTrial: bHc, trials: bPer },
       speedupMedian: speedup,
-      verdict: disjoint && bSort[4] < sSort[0] ? "BATCH_FASTER" : "INCONCLUSIVE",
+      verdict: disjoint && Math.min(...sRaw) >= 2.0 && Math.min(...bRaw) >= 2.0 && bSort[4] < sSort[0] ? "BATCH_FASTER" : "INCONCLUSIVE",
     };
   }
   const benchLHost = benchGgoBatchPair(false, 15);
@@ -2626,7 +2626,7 @@ if (oracleAbcWidths && oracleKernPairs && oracleMeta.abcWidths24) {
   bindDtlb(false);
   const mSpeedup = Number((mHost.median / Math.max(0.0001, mDtlb.median)).toFixed(3));
   const mDisjoint = (mDtlb.max < mHost.min) || (mHost.max < mDtlb.min);
-  const mVerdict = mDisjoint && mDtlb.max < mHost.min ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
+  const mVerdict = mDisjoint && mHost.minTrialMs >= 2.0 && mDtlb.minTrialMs >= 2.0 && mDtlb.max < mHost.min ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
 
   stageMReport = {
     charCount: ab.charCount,
