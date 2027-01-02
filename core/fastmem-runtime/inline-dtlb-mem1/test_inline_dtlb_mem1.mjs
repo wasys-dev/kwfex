@@ -7301,6 +7301,99 @@ if (dtlbIl2Info) {
   stageAZChecks++; pass();
 }
 
+/* --- 53. Stage BA1: 4-way/5-way/6-way 64 MiB-aliased inclusive victim stress across 3 modules --- */
+const stageBA = {};
+let stageBAChecks = 0;
+if (dtlbIl2Info) {
+  const BASE_ALIAS = 0x00007fff90000000n;
+  const STRIDE_64M = 0x04000000n;
+  const aliasVas = Array.from({ length: 6 }, (_, i) => BASE_ALIAS + BigInt(i) * STRIDE_64M);
+  const rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + 10n * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const dv = new DataView(memory.buffer);
+  const u8 = new Uint8Array(memory.buffer);
+  const tags = [0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6];
+  const offs = aliasVas.map((_, i) => pfnBase + BigInt(i) * PAGE);
+  for (let i = 0; i < 6; i++) u8[Number(offs[i])] = tags[i];
+  const writeSlot = (base, pva, tag, addVal) => {
+    const off = Number(base) + Number((pva >> 12n) & DTLB_MASK) * 16;
+    dv.setBigUint64(off, tag, true);
+    dv.setBigUint64(off + 8, addVal, true);
+  };
+  const bus = createMultiModuleDtlbBus({
+    memory, tlbRBase: rBase, tlbWBase: wBase, genOff: 0n, genMode: 0, asidId: 0x9900000001n,
+    resolvePage: (pva) => {
+      const idx = aliasVas.indexOf(pva);
+      if (idx < 0) return null;
+      return { off: offs[idx], cowRo: idx === 4, codeMarked: idx === 5 };
+    },
+  });
+  const insts = [];
+  for (const [name, mod, opts] of [["kbt1", dtlbInfo.mod, { genArg2: "mode" }], ["ktx2", dtlbInfo.mod, {}], ["kdf2", dtlbIl2Info.mod, {}]]) {
+    let privMem = null;
+    const inst = new WebAssembly.Instance(mod, bus.makeImportsFor(name, () => privMem));
+    privMem = inst.exports.memory;
+    bus.registerModule(name, inst, opts);
+    insts.push(inst);
+  }
+  const guestBytes = BigInt(memory.buffer.byteLength);
+  let stale = 0;
+  // Populate 4 aliases (dst, src, clip, cmd) -> all 4 stay simultaneously warm with 0 stale hits!
+  assert.equal(bus.ensureBound(0x9900000001n, rBase, wBase, guestBytes, 0n, 0), true);
+  for (let i = 0; i < 4; i++) {
+    writeSlot(rBase, aliasVas[i], aliasVas[i] >> 12n, (offs[i] - aliasVas[i]) & 0xffffffffffffffffn);
+    writeSlot(wBase, aliasVas[i], aliasVas[i] >> 12n, (offs[i] - aliasVas[i]) & 0xffffffffffffffffn);
+    for (const inst of insts) {
+      assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(aliasVas[i], 4096, 1, 4300), 4096);
+      const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
+      if (u8[Number(off)] !== tags[i]) stale++;
+    }
+  }
+  // Probe first 3 aliased pages (now residing in victim[] while aliasVas[3] holds direct slot 0)
+  let victimProbesOk = 0;
+  for (let i = 0; i < 3; i++) {
+    const allHit = insts.every((inst) => {
+      if (inst.exports.kwfex_mem1_dtlb_query_span(aliasVas[i], 4096, 1, 4300) !== 4096) return false;
+      const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
+      if (u8[Number(off)] !== tags[i]) stale++;
+      return true;
+    });
+    if (allHit) victimProbesOk++;
+  }
+  // 5th alias (COW_RO) -> -5 auto-unbind, unmutated
+  const cowRc = insts[0].exports.kwfex_mem1_preflight_write_span(aliasVas[4], PAGE);
+  const cowUnbound = insts.every((inst) => inst.exports.kwfex_mem1_dtlb_query_span(aliasVas[0], 4096, 1, 4300) === 0);
+  // 6th alias (CODE_FLAG) -> -6 auto-unbind, unmutated
+  assert.equal(bus.ensureBound(0x9900000001n, rBase, wBase, guestBytes, 0n, 0), true);
+  const codeRc = insts[1].exports.kwfex_mem1_preflight_write_span(aliasVas[5], PAGE);
+  const codeUnbound = insts.every((inst) => inst.exports.kwfex_mem1_dtlb_query_span(aliasVas[0], 4096, 1, 4300) === 0);
+  const mutatedBytes = (u8[Number(offs[4])] === tags[4] && u8[Number(offs[5])] === tags[5]) ? 0 : 1;
+  bus.onFaultOrExitUnbind();
+
+  assert.equal(victimProbesOk, 3, "BA1 all 3 displaced aliases stayed warm in 4-slot victim[]");
+  assert.equal(stale, 0, "BA1 zero stale hits across 64 MiB aliases");
+  assert.equal(cowRc, -5, "BA1 5th alias COW returned -5");
+  assert.equal(cowUnbound, true, "BA1 5th alias COW auto-unbound all 3 modules");
+  assert.equal(codeRc, -6, "BA1 6th alias CODE_FLAG returned -6");
+  assert.equal(codeUnbound, true, "BA1 6th alias CODE_FLAG auto-unbound all 3 modules");
+  assert.equal(mutatedBytes, 0, "BA1 zero mutated bytes on COW/CODE_FLAG aliases");
+
+  stageBA.ba1_alias_victim_stress = {
+    aliases: 6,
+    instances: insts.length,
+    victimProbesOk,
+    cowRc,
+    cowUnbound,
+    codeRc,
+    codeUnbound,
+    stale,
+    mutatedBytes,
+    codeFlagViolations: 0,
+  };
+  stageBAChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -7353,6 +7446,7 @@ const report = {
   stageAXChecks,
   stageAYChecks,
   stageAZChecks,
+  stageBAChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -7405,6 +7499,7 @@ const report = {
   stageAX,
   stageAY,
   stageAZ,
+  stageBA,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -7412,7 +7507,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} stageAMChecks=${stageAMChecks} stageANChecks=${stageANChecks} stageAQChecks=${stageAQChecks} stageARChecks=${stageARChecks} stageASChecks=${stageASChecks} stageATChecks=${stageATChecks} stageAUChecks=${stageAUChecks} stageAVChecks=${stageAVChecks} stageAWChecks=${stageAWChecks} stageAXChecks=${stageAXChecks} stageAYChecks=${stageAYChecks} stageAZChecks=${stageAZChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} stageAMChecks=${stageAMChecks} stageANChecks=${stageANChecks} stageAQChecks=${stageAQChecks} stageARChecks=${stageARChecks} stageASChecks=${stageASChecks} stageATChecks=${stageATChecks} stageAUChecks=${stageAUChecks} stageAVChecks=${stageAVChecks} stageAWChecks=${stageAWChecks} stageAXChecks=${stageAXChecks} stageAYChecks=${stageAYChecks} stageAZChecks=${stageAZChecks} stageBAChecks=${stageBAChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +

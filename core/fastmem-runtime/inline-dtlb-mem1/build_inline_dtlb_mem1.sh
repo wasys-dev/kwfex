@@ -579,6 +579,45 @@ int main(void) {
   if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 0) return 87;
   /* Unbind (0,0) -> is_bound == 0 */
   if (kwfex_mem1_dtlb_v2_bind(&st, 0u, 0u, 0u, 8u) != 1 || kwfex_mem1_dtlb_v2_is_bound(&st) != 0) return 88;
+  /* Stage BA1: 4-way/5-way/6-way 64 MiB-aliased inclusive 4-slot victim cache stress */
+  if (kwfex_mem1_dtlb_v2_bind(&st, rb, wb, mb_ap, 9u) != 1) return 89;
+  st.victim_rr_w = 0u; /* deterministic FIFO start */
+  uint64_t a_va[6], a_off[6];
+  for (uint32_t i = 0u; i < 6u; ++i) {
+    a_va[i]  = UINT64_C(0x7fff90000000) + (uint64_t)i * UINT64_C(0x04000000); /* exact 64 MiB slot-0 alias */
+    a_off[i] = 640000u + (uint64_t)i * 4096u;
+  }
+  /* Populate 4 aliases (dst,src,clip,cmd): all 4 stay warm simultaneously in 4-slot victim[] */
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    set_tlb(wb, a_va[i], a_off[i], 0u);
+    if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, a_va[i], 4096, 1, &out) != 4096 || out != a_off[i]) return 90;
+  }
+  uint64_t miss_ba = st.stats.misses, vh_ba = st.stats.victim_hits;
+  for (uint32_t i = 0u; i < 3u; ++i) {
+    if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, a_va[i], 4096, 1, &out) != 4096 || out != a_off[i]) return 91;
+  }
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, a_va[3], 4096, 1, &out) != 4096 || out != a_off[3]) return 92;
+  if (st.stats.misses != miss_ba || st.stats.victim_hits != vh_ba + 3u) return 93;
+  /* Selective invalidate_range on a_va[1] evicts ONLY a_va[1], keeping a_va[0,2,3] warm */
+  if (kwfex_mem1_dtlb_v2_invalidate_range(&st, a_va[1], 4096u) != 1u) return 94;
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, a_va[1], 4096, 1, &out) != 0) return 95;
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, a_va[0], 4096, 1, &out) != 4096 || out != a_off[0]) return 96;
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, a_va[2], 4096, 1, &out) != 4096 || out != a_off[2]) return 97;
+  /* 5th alias (font) rotates FIFO slot 0 (a_va[0]) cleanly; 6th alias rotates a_va[1] cleanly */
+  set_tlb(wb, a_va[1], a_off[1], 0u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, a_va[1], 4096, 1, &out) != 4096) return 98;
+  set_tlb(wb, a_va[4], a_off[4], 0u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, a_va[4], 4096, 1, &out) != 4096 || out != a_off[4]) return 99;
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, a_va[0], 4096, 1, &out) != 0) return 100; /* evicted by FIFO! */
+  set_tlb(wb, a_va[5], a_off[5], 0u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, a_va[5], 4096, 1, &out) != 4096 || out != a_off[5]) return 101;
+  /* CODE_FLAG -6 on a_va[2] bumps epoch fail-closed and rejects write immediately */
+  uint64_t ep_ba = st.dirty_epoch;
+  set_tlb(wb, a_va[2], a_off[2], KWFEX_TLB_CODE_FLAG);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, a_va[2], 4096, 1, &out) != KWFEX_FM_ST_CODE_FLAG) return 102;
+  if (st.dirty_epoch != ep_ba + 1u) return 103;
+  set_tlb(wb, a_va[5], a_off[5], 0u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, a_va[4], 4096, 1, &out) != 0) return 104; /* cleared by epoch bump! */
   return 0;
 }
 CEOF
@@ -604,7 +643,7 @@ clang-22 --target=wasm64-unknown-unknown -ffreestanding -O2 -Wall -Wextra -Werro
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_dtlb_host_v2.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_multi_module_dtlb_bus.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_abi10_bus_adapter.mjs"
-echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok ao1_contract=ok ap1_contract=ok aq1_contract=ok ar1_contract=ok as1_contract=ok at1_contract=ok frontends=c11,cpp17,wasm64"
+echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok ao1_contract=ok ap1_contract=ok aq1_contract=ok ar1_contract=ok as1_contract=ok at1_contract=ok ba1_contract=ok frontends=c11,cpp17,wasm64"
 
 # 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)
 node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
