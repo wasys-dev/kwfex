@@ -1287,7 +1287,7 @@ static int32_t exec_scroll_self_m1(
     int32_t src_ok = KBT1_MEM1_SPLIT_SLICE;
     if (drc == 0) {
       /* Reuse 32-slot dst_win cache for src (same FB!), else query read span. */
-      if (dst_win_lookup(s_rva, row_bytes, &s_off)) {
+      if (win_lookup(g_dst_mru, g_dst_win, KBT1_DST_WIN_SLOTS - 1u, s_rva, row_bytes, &s_off)) {
         src_ok = 0;
       } else {
         src_ok = src_row_slice(s_rva, row_bytes, dib_end, &s_off);
