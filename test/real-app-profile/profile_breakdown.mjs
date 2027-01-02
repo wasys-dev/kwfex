@@ -274,6 +274,12 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
       buckets: lBuckets,
       guest_result: lEntry.guest_result,
       dtlb: lStats ? {
+        inline_dtlb_bound: Number(lStats.inlineDtlbBoundCalls ?? 0) > 0,
+        inlineDtlbBoundCalls: Number(lStats.inlineDtlbBoundCalls ?? 0),
+        hostPageSliceCalls: Number(lStats.hostPageSliceCalls ?? 0),
+        hostPageSliceReadCalls: Number(lStats.hostPageSliceReadCalls ?? 0),
+        hostPageSliceWriteCalls: Number(lStats.hostPageSliceWriteCalls ?? 0),
+        hostPreflightCalls: Number(lStats.hostPreflightCalls ?? 0),
         dtlbFastSliceHits: Number(lStats.dtlbFastSliceHits ?? 0),
         dtlbSlowFallbacks: Number(lStats.dtlbSlowFallbacks ?? 0),
         dtlbHitRatePct: Number(lStats.dtlbHitRatePct ?? 0),
@@ -317,6 +323,12 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
       guest_result: aEntry.guest_result,
       coarse_calls: Number(aCoarseStats?.coarse?.calls ?? 0),
       dtlb: aCoarseStats?.coarse ? {
+        inline_dtlb_bound: Number(aCoarseStats.coarse.inlineDtlbBoundCalls ?? 0) > 0,
+        inlineDtlbBoundCalls: Number(aCoarseStats.coarse.inlineDtlbBoundCalls ?? 0),
+        hostPageSliceCalls: Number(aCoarseStats.coarse.hostPageSliceCalls ?? 0),
+        hostPageSliceReadCalls: Number(aCoarseStats.coarse.hostPageSliceReadCalls ?? 0),
+        hostPageSliceWriteCalls: Number(aCoarseStats.coarse.hostPageSliceWriteCalls ?? 0),
+        hostPreflightCalls: Number(aCoarseStats.coarse.hostPreflightCalls ?? 0),
         dtlbFastSliceHits: Number(aCoarseStats.coarse.dtlbFastSliceHits ?? 0),
         dtlbSlowFallbacks: Number(aCoarseStats.coarse.dtlbSlowFallbacks ?? 0),
         dtlbHitRatePct: Number(aCoarseStats.coarse.dtlbHitRatePct ?? 0),
@@ -377,6 +389,12 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
       guest_result: kEntry.guest_result,
       coarse_calls: Number(kEntry.guest_result.coarse_calls ?? 0),
       dtlb: kCoarseStats?.coarse ? {
+        inline_dtlb_bound: Number(kCoarseStats.coarse.inlineDtlbBoundCalls ?? 0) > 0,
+        inlineDtlbBoundCalls: Number(kCoarseStats.coarse.inlineDtlbBoundCalls ?? 0),
+        hostPageSliceCalls: Number(kCoarseStats.coarse.hostPageSliceCalls ?? 0),
+        hostPageSliceReadCalls: Number(kCoarseStats.coarse.hostPageSliceReadCalls ?? 0),
+        hostPageSliceWriteCalls: Number(kCoarseStats.coarse.hostPageSliceWriteCalls ?? 0),
+        hostPreflightCalls: Number(kCoarseStats.coarse.hostPreflightCalls ?? 0),
         dtlbFastSliceHits: Number(kCoarseStats.coarse.dtlbFastSliceHits ?? 0),
         dtlbSlowFallbacks: Number(kCoarseStats.coarse.dtlbSlowFallbacks ?? 0),
         dtlbHitRatePct: Number(kCoarseStats.coarse.dtlbHitRatePct ?? 0),
@@ -427,7 +445,11 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
   }
   if (llvmSummary) {
     const lb = llvmSummary.buckets;
-    const ld = llvmSummary.dtlb ? ` dtlb_fast=${llvmSummary.dtlb.dtlbFastSliceHits}/${llvmSummary.dtlb.dtlbFastSliceHits + llvmSummary.dtlb.dtlbSlowFallbacks}(${llvmSummary.dtlb.dtlbHitRatePct}%)` : "";
+    const ld = llvmSummary.dtlb
+      ? ` inline_dtlb_bound=${llvmSummary.dtlb.inline_dtlb_bound} bound_calls=${llvmSummary.dtlb.inlineDtlbBoundCalls} ` +
+        `host_slices=${llvmSummary.dtlb.hostPageSliceCalls}(r=${llvmSummary.dtlb.hostPageSliceReadCalls}/w=${llvmSummary.dtlb.hostPageSliceWriteCalls}/pf=${llvmSummary.dtlb.hostPreflightCalls}) ` +
+        `dtlb_fast=${llvmSummary.dtlb.dtlbFastSliceHits}/${llvmSummary.dtlb.dtlbFastSliceHits + llvmSummary.dtlb.dtlbSlowFallbacks}(${llvmSummary.dtlb.dtlbHitRatePct}%)`
+      : "";
     console.log(
       `llvm_mem1: steady_workload_ms=${lb.steady_workload_ms}${fmtTrials(llvmSummary.trial_summary)} ` +
       `calls=${lb.thunk_calls} wasm_ms=${lb.thunk_wasm_compute_ms}${ld} copyB=0 ` +
@@ -438,7 +460,11 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
   if (abSummary) {
     const ab = abSummary.buckets;
     const cs = abSummary.dtlb ?? null;
-    const dtlbStr = cs ? ` dtlb_fast=${cs.dtlbFastSliceHits}/${cs.dtlbFastSliceHits + cs.dtlbSlowFallbacks}(${cs.dtlbHitRatePct}%) copyB=${cs.directCopyBytes}` : "";
+    const dtlbStr = cs
+      ? ` inline_dtlb_bound=${cs.inline_dtlb_bound} bound_calls=${cs.inlineDtlbBoundCalls} ` +
+        `host_slices=${cs.hostPageSliceCalls}(r=${cs.hostPageSliceReadCalls}/w=${cs.hostPageSliceWriteCalls}/pf=${cs.hostPreflightCalls}) ` +
+        `dtlb_fast=${cs.dtlbFastSliceHits}/${cs.dtlbFastSliceHits + cs.dtlbSlowFallbacks}(${cs.dtlbHitRatePct}%) copyB=${cs.directCopyBytes}`
+      : "";
     const gcStr = abSummary.guest_counters ? ` guest_ab=${JSON.stringify(abSummary.guest_counters)}` : "";
     console.log(
       `autobatch: steady_workload_ms=${ab.steady_workload_ms}${fmtTrials(abSummary.trial_summary)} ` +
@@ -452,7 +478,11 @@ for (const wKey of ["desktop_doc_app", "game2d_loop_app", "game2d_sustained", "a
   if (coarseSummary) {
     const kb = coarseSummary.buckets;
     const cs = coarseSummary.dtlb ?? null;
-    const dtlbStr = cs ? ` dtlb_fast=${cs.dtlbFastSliceHits}/${cs.dtlbFastSliceHits + cs.dtlbSlowFallbacks}(${cs.dtlbHitRatePct}%) copyB=${cs.directCopyBytes}` : "";
+    const dtlbStr = cs
+      ? ` inline_dtlb_bound=${cs.inline_dtlb_bound} bound_calls=${cs.inlineDtlbBoundCalls} ` +
+        `host_slices=${cs.hostPageSliceCalls}(r=${cs.hostPageSliceReadCalls}/w=${cs.hostPageSliceWriteCalls}/pf=${cs.hostPreflightCalls}) ` +
+        `dtlb_fast=${cs.dtlbFastSliceHits}/${cs.dtlbFastSliceHits + cs.dtlbSlowFallbacks}(${cs.dtlbHitRatePct}%) copyB=${cs.directCopyBytes}`
+      : "";
     console.log(
       `coarse(${coarseSummary.mode}): steady_workload_ms=${kb.steady_workload_ms}${fmtTrials(coarseSummary.trial_summary)} ` +
       `coarse_calls=${coarseSummary.coarse_calls} boundary_ms=${kb.thunk_host_boundary_ms} (${kb.us_per_call} us/call) ` +

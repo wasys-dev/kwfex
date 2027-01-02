@@ -173,6 +173,9 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
     directCopyBytes: 0,
     inlineDtlbBoundCalls: 0,
     hostPageSliceCalls: 0,
+    hostPageSliceReadCalls: 0,
+    hostPageSliceWriteCalls: 0,
+    hostPreflightCalls: 0,
   };
 
   function getFastCtx() {
@@ -218,6 +221,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
         kwfex_guestva_raw: {
           page_slice_read_span: (va, maxBytes, outOffPtr) => {
             sliceStats.hostPageSliceCalls++;
+            sliceStats.hostPageSliceReadCalls++;
             const { kernel, cpu } = active;
             const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
             if (nMax === 0) return 0;
@@ -260,6 +264,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
           },
           page_slice_write_span: (va, maxBytes, outOffPtr) => {
             sliceStats.hostPageSliceCalls++;
+            sliceStats.hostPageSliceWriteCalls++;
             const { kernel, cpu } = active;
             const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
             if (nMax === 0) return 0;
@@ -318,6 +323,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
             return n;
           },
           preflight_read_span: (va, len) => {
+            sliceStats.hostPreflightCalls++;
             const { kernel } = active;
             const n = Number(len);
             if (n <= 0) return 0;
@@ -341,6 +347,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
             return 0;
           },
           preflight_write_span: (va, len) => {
+            sliceStats.hostPreflightCalls++;
             const { kernel, cpu } = active;
             const n = Number(len);
             if (n <= 0) return 0;
@@ -646,6 +653,9 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
       directCopyBytes: sliceStats.directCopyBytes,
       inlineDtlbBoundCalls: sliceStats.inlineDtlbBoundCalls,
       hostPageSliceCalls: sliceStats.hostPageSliceCalls,
+      hostPageSliceReadCalls: sliceStats.hostPageSliceReadCalls,
+      hostPageSliceWriteCalls: sliceStats.hostPageSliceWriteCalls,
+      hostPreflightCalls: sliceStats.hostPreflightCalls,
       us_per_call: t.calls > 0 ? Number(((t.hostBoundaryMs * 1000.0) / t.calls).toFixed(4)) : 0,
     };
   }
@@ -674,6 +684,9 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
       sliceStats.directCopyBytes = 0;
       sliceStats.inlineDtlbBoundCalls = 0;
       sliceStats.hostPageSliceCalls = 0;
+      sliceStats.hostPageSliceReadCalls = 0;
+      sliceStats.hostPageSliceWriteCalls = 0;
+      sliceStats.hostPreflightCalls = 0;
     },
   };
 }

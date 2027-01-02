@@ -93,6 +93,9 @@ const stats = {
   dtlbSlowFallbacks: 0,
   inlineDtlbBoundCalls: 0,
   hostPageSliceCalls: 0,
+  hostPageSliceReadCalls: 0,
+  hostPageSliceWriteCalls: 0,
+  hostPreflightCalls: 0,
   codeFlagBlocked: 0,
   codeFlagDirectWriteViolations: 0,
   pixelStagingBytes: 0,
@@ -156,6 +159,7 @@ function ensureInst(memory) {
     kwfex_guestva_raw: {
       page_slice_read_span: (va, maxBytes, outOffPtr) => {
         stats.hostPageSliceCalls++;
+        stats.hostPageSliceReadCalls++;
         const { kernel, memory, cpu, ctx } = active;
         const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
         if (nMax === 0) return 0;
@@ -185,6 +189,7 @@ function ensureInst(memory) {
       },
       page_slice_write_span: (va, maxBytes, outOffPtr) => {
         stats.hostPageSliceCalls++;
+        stats.hostPageSliceWriteCalls++;
         const { kernel, memory, cpu, ctx } = active;
         const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
         if (nMax === 0) return 0;
@@ -219,6 +224,7 @@ function ensureInst(memory) {
         return -1;
       },
       preflight_read_span: (va, len) => {
+        stats.hostPreflightCalls++;
         const { kernel, memory, cpu, ctx } = active;
         const n = Number(len);
         if (n <= 0) return 0;
@@ -241,6 +247,7 @@ function ensureInst(memory) {
         return 0;
       },
       preflight_write_span: (va, len) => {
+        stats.hostPreflightCalls++;
         const { kernel, memory, cpu, ctx } = active;
         const n = Number(len);
         if (n <= 0) return 0;
@@ -389,6 +396,9 @@ function buildReport(label) {
     dtlbHitRatePct: totalSlices > 0 ? Number(((stats.dtlbFastSliceHits * 100.0) / totalSlices).toFixed(2)) : 0,
     inlineDtlbBoundCalls: stats.inlineDtlbBoundCalls,
     hostPageSliceCalls: stats.hostPageSliceCalls,
+    hostPageSliceReadCalls: stats.hostPageSliceReadCalls,
+    hostPageSliceWriteCalls: stats.hostPageSliceWriteCalls,
+    hostPreflightCalls: stats.hostPreflightCalls,
     codeFlagBlocked: stats.codeFlagBlocked,
     codeFlagDirectWriteViolations: stats.codeFlagDirectWriteViolations,
     copyAccounting: {
@@ -417,6 +427,9 @@ globalThis.__kwfexFastmemHost = {
     stats.dtlbSlowFallbacks = 0;
     stats.inlineDtlbBoundCalls = 0;
     stats.hostPageSliceCalls = 0;
+    stats.hostPageSliceReadCalls = 0;
+    stats.hostPageSliceWriteCalls = 0;
+    stats.hostPreflightCalls = 0;
     stats.codeFlagBlocked = 0;
     stats.codeFlagDirectWriteViolations = 0;
     stats.metadataCopyBytes = 0;
