@@ -397,6 +397,12 @@ typedef struct { BYTE *bits; int32_t width, height, stride; } dib_info;
 typedef struct { void *and; void *xor; } rop_mask_bits;
 struct stretch_params { int err_start, err_add_1, err_add_2; unsigned int length; int dst_inc, src_inc; };
 struct rop_codes { DWORD a1, a2, x1, x2; };
+enum { R2_BLACK=1, R2_MASKPEN=9, R2_COPYPEN=13, R2_MERGEPEN=15 };
+static inline void get_rop_codes(INT rop, struct rop_codes *c) {
+  static const DWORD a[16][2] = {{0,0},{~0u,~0u},{~0u,~0u},{0,0},{~0u,0},{0,~0u},{0,~0u},{~0u,0},{~0u,0},{0,~0u},{0,~0u},{~0u,0},{0,0},{~0u,~0u},{~0u,~0u},{0,0}};
+  static const DWORD x[16][2] = {{0,0},{~0u,~0u},{0,0},{~0u,~0u},{~0u,0},{0,~0u},{~0u,0},{0,~0u},{0,0},{~0u,~0u},{0,0},{~0u,~0u},{~0u,0},{0,~0u},{~0u,0},{0,~0u}};
+  c->a1 = a[rop-1][0]; c->a2 = a[rop-1][1]; c->x1 = x[rop-1][0]; c->x2 = x[rop-1][1];
+}
 #define STRETCH_ANDSCANS 1
 #define STRETCH_ORSCANS 2
 #define STRETCH_DELETESCANS 3
