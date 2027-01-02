@@ -248,32 +248,49 @@ int main(int argc, char **argv) {
     /* Phase 1: Real PNG/zlib asset decode (x4 passes for realistic pack load) */
     if (coarse_decode) GdiFlush();
     QueryPerformanceCounter(&p0);
-    for (int pass = 0; pass < 4; ++pass) {
-        for (int i = 0; i < NUM_TEXTURES; ++i) {
-            if (coarse_decode) {
-                struct kad1_decode_req_v1 req;
-                memset(&req, 0, sizeof(req));
-                req.magic = KAD1_MAGIC;
-                req.version = KAD1_VERSION;
-                req.flags = KAD1_FLAG_OVERWRITE;
-                req.dst_fmt = KAD1_FMT_BGRA;
-                req.src_va = (uint64_t)(uintptr_t)tex[i].png_bytes;
-                req.src_len = (uint32_t)tex[i].png_len;
-                req.dst_dib_va = (uint64_t)(uintptr_t)tex[i].bgra_dib;
-                req.dst_width = (uint32_t)tex[i].w;
-                req.dst_height = (uint32_t)tex[i].h;
-                req.dst_stride = (uint32_t)tex[i].w * 4u;
-                req.dst_x = 0;
-                req.dst_y = 0;
-                int32_t rc = kwfex_coarse_submit(
-                    KWFEX_COARSE_OP_KAD1_DECODE_DIB, (uint64_t)(uintptr_t)&req, 0u, 0u);
-                if (rc != 0 || req.out_img_width != (uint32_t)tex[i].w || req.out_img_height != (uint32_t)tex[i].h) {
-                    fprintf(stderr, "KAD1_DECODE_DIB failed tex=%d pass=%d rc=%d got=%ux%u\n",
-                            i, pass, (int)rc, (unsigned)req.out_img_width, (unsigned)req.out_img_height);
-                    return 9;
-                }
-                ++coarse_calls;
-            } else {
+    if (coarse_decode) {
+        /* Single KAB1 batch call decoding all 4 passes x 4 textures = 16 PNGs atomically. */
+        struct kad1_decode_req_v1 items[4 * NUM_TEXTURES];
+        memset(items, 0, sizeof(items));
+        uint32_t idx = 0u;
+        for (int pass = 0; pass < 4; ++pass) {
+            for (int i = 0; i < NUM_TEXTURES; ++i) {
+                struct kad1_decode_req_v1 *req = &items[idx++];
+                req->magic = KAD1_MAGIC;
+                req->version = KAD1_VERSION;
+                req->flags = KAD1_FLAG_OVERWRITE;
+                req->dst_fmt = KAD1_FMT_BGRA;
+                req->src_va = (uint64_t)(uintptr_t)tex[i].png_bytes;
+                req->src_len = (uint32_t)tex[i].png_len;
+                req->dst_dib_va = (uint64_t)(uintptr_t)tex[i].bgra_dib;
+                req->dst_width = (uint32_t)tex[i].w;
+                req->dst_height = (uint32_t)tex[i].h;
+                req->dst_stride = (uint32_t)tex[i].w * 4u;
+                req->dst_x = 0;
+                req->dst_y = 0;
+            }
+        }
+        struct kad1_batch_req_v1 breq;
+        memset(&breq, 0, sizeof(breq));
+        breq.magic = KAD1_BATCH_MAGIC;
+        breq.version = KAD1_VERSION;
+        breq.count = idx;
+        breq.items_va = (uint64_t)(uintptr_t)items;
+        int32_t status_out = 0;
+        int32_t rc = kwfex_coarse_submit(
+            KWFEX_COARSE_OP_KAD1_DECODE_BATCH,
+            (uint64_t)(uintptr_t)&breq,
+            (uint64_t)(uintptr_t)&status_out,
+            0u);
+        if (rc != 0 || status_out != 0 || breq.out_decoded != idx) {
+            fprintf(stderr, "KAD1_DECODE_BATCH failed rc=%d status=%d decoded=%u/%u\n",
+                    (int)rc, (int)status_out, (unsigned)breq.out_decoded, (unsigned)idx);
+            return 9;
+        }
+        ++coarse_calls;
+    } else {
+        for (int pass = 0; pass < 4; ++pass) {
+            for (int i = 0; i < NUM_TEXTURES; ++i) {
                 int dw = 0, dh = 0;
                 size_t cap = (size_t)tex[i].w * (size_t)tex[i].h * 4u;
                 if (decode_png_rgba8(tex[i].png_bytes, tex[i].png_len, &dw, &dh, tex[i].rgba_out, cap) != 0) return 4;

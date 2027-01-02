@@ -21,6 +21,7 @@
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { performance } from "node:perf_hooks";
 import { Abi10CoarseDispatcher } from "./coarse/abi10/abi10_coarse_dispatcher.mjs";
 
 export const KWFEX_ABI10_CPUID_COARSE_LEAF = 0x4b575843n; // "KWXC"
@@ -346,12 +347,44 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
     getSliceStats: () => ({ ...sliceStats }),
   };
 
+  const kbt1Bytes = kbt1Path ? readFileSync(kbt1Path) : undefined;
+  let kbt1Mem1Mod = null;
+  let kbt1Mem1Inst = null;
+  let kbt1Mem1BoundMemory = null;
+  let kbt1LegacyBytes = kbt1Bytes;
+  if (kbt1Bytes) {
+    const probeMod = new WebAssembly.Module(kbt1Bytes);
+    const usesGuestMem = WebAssembly.Module.imports(probeMod).some(
+      (imp) => imp.module === "kwfex_guest_mem" && imp.name === "memory",
+    );
+    if (usesGuestMem) {
+      for (const imp of WebAssembly.Module.imports(probeMod)) {
+        if (imp.module !== "kwfex_guestva_raw" && imp.module !== "kwfex_backing_raw" && imp.module !== "kwfex_guest_mem") {
+          throw new Error(`KBT1 mem1: forbidden import ${imp.module}.${imp.name}`);
+        }
+      }
+      kbt1Mem1Mod = probeMod;
+      kbt1LegacyBytes = undefined;
+    }
+  }
+
   const dispatcher = new Abi10CoarseDispatcher({
     ktx1Wasm: ktx1Path ? readFileSync(ktx1Path) : undefined,
     kad1Wasm: kad1Path ? readFileSync(kad1Path) : undefined,
-    kbt1Wasm: kbt1Path ? readFileSync(kbt1Path) : undefined,
+    kbt1Wasm: kbt1LegacyBytes,
     hostHooks,
   });
+
+  function ensureKbt1Mem1(memory) {
+    if (kbt1Mem1Inst && kbt1Mem1BoundMemory === memory) return kbt1Mem1Inst;
+    let instRef = null;
+    const imps = hostHooks.createImports(() => instRef.exports.memory);
+    imps.kwfex_guest_mem = { memory };
+    instRef = new WebAssembly.Instance(kbt1Mem1Mod, imps);
+    kbt1Mem1Inst = instRef;
+    kbt1Mem1BoundMemory = memory;
+    return instRef;
+  }
 
   function dispatch(kernel, memory, cpu, op, a0, a1, a2, a3, a4, a5, resultVa) {
     if (u64(a0) === KWFEX_ABI10_CPUID_COARSE_LEAF) {
@@ -368,7 +401,17 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
         const reqVa = dv.getBigUint64(8, true);
         const auxVa = dv.getBigUint64(16, true);
         const auxLen = dv.getUint32(24, true);
-        const rc = dispatcher.dispatch({ op: coarseOp, reqVa, auxVa, auxLen });
+        let rc;
+        if (coarseOp === 5 && kbt1Mem1Mod) {
+          const t0 = performance.now();
+          const inst = ensureKbt1Mem1(memory);
+          const tw0 = performance.now();
+          rc = inst.exports.kbt1_exec_batch(BigInt(reqVa));
+          const tw1 = performance.now();
+          dispatcher._recordOp("KBT1_EXEC_BATCH_MEM1", rc, tw1 - t0, tw1 - tw0, null);
+        } else {
+          rc = dispatcher.dispatch({ op: coarseOp, reqVa, auxVa, auxLen });
+        }
         dv.setInt32(28, rc | 0, true);
         const wst = writeGuestBytesFromStage(kernel, memory, cpu, envVa + 28n, Number(stage) + 28, 4);
         if (wst !== 0) return BigInt(-1);
