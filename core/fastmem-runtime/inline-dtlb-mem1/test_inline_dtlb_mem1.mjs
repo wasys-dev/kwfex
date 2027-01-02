@@ -5965,6 +5965,109 @@ if (dtlbIl2Info) {
   stageANChecks++; pass();
 }
 
+/* --- 43. Stage AQ1: 3-instance (KBT1+KTX2+KDF2) shared DTLB + gen_word O(1) fanout & 0 victim thrash --- */
+const stageAQ = {};
+let stageAQChecks = 0;
+if (dtlbIl2Info) {
+  const Y_HOT = 0x00007fffd0000000n;
+  const Z_HOT = 0x00007fffd4000000n; // 64 MiB slot-0 alias with Y_HOT!
+  const genOff = 4096n;
+  const rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + 8n * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const dv = new DataView(memory.buffer);
+  const u8 = new Uint8Array(memory.buffer);
+  const yOff0 = pfnBase, zOff0 = pfnBase + PAGE, yOff1 = pfnBase + 2n * PAGE;
+  u8[Number(yOff0)] = 0x51; u8[Number(zOff0)] = 0x62; u8[Number(yOff1)] = 0x73;
+  const snapBefore = sha256(u8.subarray(Number(pfnBase), Number(pfnBase + 4n * PAGE)));
+  const writeSlot = (base, pva, tag, addVal) => {
+    const off = Number(base) + Number((pva >> 12n) & DTLB_MASK) * 16;
+    dv.setBigUint64(off, tag, true);
+    dv.setBigUint64(off + 8, addVal, true);
+  };
+  let curYOff = yOff0, lastStatus = 0, reqPf = 0;
+  const k = {
+    kwfex_c2_dtlb_r_base_v1: () => rBase,
+    kwfex_c2_dtlb_w_base_v1: () => wBase,
+    kwfex_gva_last_status_v1: () => lastStatus,
+    kwfex_gva_required_page_fault_v1: () => reqPf,
+    kwfex_gva_load_u8_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      const po = p === Y_HOT ? curYOff : (p === Z_HOT ? zOff0 : null);
+      if (po !== null) {
+        writeSlot(rBase, p, p >> 12n, (po - p) & 0xffffffffffffffffn);
+        lastStatus = 0; reqPf = 0; return u8[Number(po)];
+      }
+      writeSlot(rBase, p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 0;
+    },
+    kwfex_gva_check_write_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      const po = p === Y_HOT ? curYOff : (p === Z_HOT ? zOff0 : null);
+      if (po !== null) {
+        const a = (po - p) & 0xffffffffffffffffn;
+        writeSlot(rBase, p, p >> 12n, a); writeSlot(wBase, p, p >> 12n, a);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      writeSlot(wBase, p, INVALID_TAG, 0n); lastStatus = 1; reqPf = 1; return 1;
+    },
+  };
+  const coarse = createAbi10CoarseAdapter({
+    memory, kernel: k, cpu: 0, genOff, genMode: 1, asidId: 0xf00000001n,
+    modules: {
+      kbt1: { mod: dtlbInfo.mod, genArg2: "mode" },
+      ktx2: dtlbInfo.mod,
+      kdf2: dtlbIl2Info.mod,
+    },
+  });
+  const insts = Object.values(coarse.instances);
+  coarse.adapter.bus.refiller.clearTable();
+  let stale = 0, warmJsCalls = 0;
+  coarse.dispatch(() => {
+    for (const va of [Y_HOT, Z_HOT]) {
+      for (const inst of insts) {
+        assert.equal(inst.exports.kwfex_mem1_preflight_write_span(va, PAGE), 0);
+        assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(va, 4096, 1, 4300), 4096);
+      }
+    }
+    coarse.adapter.resetStats();
+    for (let round = 0; round < 8; round++) {
+      for (const inst of insts) {
+        assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(Y_HOT, 4096, 1, 4300), 4096);
+        if (u8[Number(new DataView(inst.exports.memory.buffer).getBigUint64(4300, true))] !== 0x51) stale++;
+        assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(Z_HOT, 4096, 1, 4300), 4096);
+        if (u8[Number(new DataView(inst.exports.memory.buffer).getBigUint64(4300, true))] !== 0x62) stale++;
+      }
+    }
+    const stW = coarse.getStats();
+    warmJsCalls = stW.readSlices + stW.writeSlices + stW.preflightReads + stW.preflightWrites;
+    // Remap Y_HOT to yOff1 and bump shared gen_word once -> O(1) fanout across ALL 3 instances!
+    curYOff = yOff1;
+    writeSlot(rBase, Y_HOT, Y_HOT >> 12n, (yOff1 - Y_HOT) & 0xffffffffffffffffn);
+    writeSlot(wBase, Y_HOT, Y_HOT >> 12n, (yOff1 - Y_HOT) & 0xffffffffffffffffn);
+    coarse.adapter.bumpGen();
+    for (const inst of insts) {
+      assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(Y_HOT, 4096, 0, 4300), 4096);
+      if (u8[Number(new DataView(inst.exports.memory.buffer).getBigUint64(4300, true))] !== 0x73) stale++;
+    }
+    return 0;
+  });
+  const rep = coarse.getModuleReport();
+  const genSynced = Object.values(rep).every((m) => m.genInvalidations !== null && m.genInvalidations >= 1);
+  const snapAfter = sha256(u8.subarray(Number(pfnBase), Number(pfnBase + 4n * PAGE)));
+  const mutatedBytes = snapBefore === snapAfter ? 0 : 1;
+  const unbindAllOk = insts.every((inst) => inst.exports.kwfex_mem1_dtlb_query_span(Y_HOT, 4096, 1, 4300) === 0);
+  assert.equal(stale, 0, "AQ1 zero stale cross-instance hits after gen_word fanout");
+  assert.equal(warmJsCalls, 0, "AQ1 zero cross-instance victim thrash");
+  assert.equal(genSynced, true, "AQ1 gen_word bump synced across all 3 instances");
+  assert.equal(mutatedBytes, 0);
+  assert.equal(unbindAllOk, true);
+
+  stageAQ.aq1_3inst_shared_gen_fanout = {
+    instances: insts.length, rounds: 8, warmJsCalls, stale, genSynced, mutatedBytes, unbindAllOk,
+  };
+  stageAQChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -6007,6 +6110,7 @@ const report = {
   stageALChecks,
   stageAMChecks,
   stageANChecks,
+  stageAQChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -6049,6 +6153,7 @@ const report = {
   stageAL,
   stageAM,
   stageAN,
+  stageAQ,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -6056,7 +6161,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} stageAMChecks=${stageAMChecks} stageANChecks=${stageANChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} stageAMChecks=${stageAMChecks} stageANChecks=${stageANChecks} stageAQChecks=${stageAQChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
