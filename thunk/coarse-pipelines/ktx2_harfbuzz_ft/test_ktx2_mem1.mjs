@@ -3024,7 +3024,7 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   };
   host.writeGuest(VA_WE_REQ, writeReq(65));
   host.writeGuest(VA_WE_REQ_B, writeReq(66));
-  const GGO_ITERS = 2500;
+  const GGO_ITERS = 7500;
   const coldTrials = [];
   const hotTrials = [];
   for (let t = 0; t < 5; t++) {
