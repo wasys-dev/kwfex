@@ -641,8 +641,17 @@ jobs:
             --kad1-wasm "$PWD/$KAD1_WASM" \
             --kbt1-wasm "$PWD/$KBT1_WASM" \
             --trials 1
-          grep -H . out/consumer-smoke-report/*.coarse.json || true
           echo "CONSUMER_SMOKE_LIVE_ABI10_OK=1"
+
+      - name: Print consumer smoke KTX2/KDF2 stats & pixel SHA256
+        if: always()
+        run: |
+          set -euo pipefail
+          grep -H . out/consumer-smoke-report/*.coarse.json || true
+          echo "=== KTX2/KDF2 W32 STATS ==="
+          grep -H 'KTX2_W32_STATS\|KDF2_W32_STATS' out/consumer-smoke-report/*stderr*.txt || true
+          echo "=== CONSUMER SMOKE PIXEL SHA256 ==="
+          grep -H 'final_fb_sha256\|fb_fnv' out/consumer-smoke-report/*.json out/consumer-smoke-report/*glyph-probe-stdout.txt || true
 
       - uses: actions/upload-artifact@v4
         if: always()
