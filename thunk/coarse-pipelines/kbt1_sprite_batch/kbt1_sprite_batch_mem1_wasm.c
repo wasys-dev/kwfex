@@ -1827,10 +1827,20 @@ static inline void glyph_alpha8_m1(
     const uint32_t solid_px_a = ((uint32_t)(uint16_t)c0) | (((uint32_t)(uint16_t)fg_g) << 8u) |
                                 (((uint32_t)(uint16_t)c2) << 16u) | (zero_a ? 0u : 0xff000000u);
     const v128_t solid_vec_a = wasm_i32x4_splat((int32_t)solid_px_a);
+    const v128_t v_all_ff = wasm_i32x4_splat(-1);
     while (i + 4u <= count) {
       if (i + 16u <= count) {
         const v128_t c16 = m1_load_v128(s_off + (uint64_t)i);
         if (!wasm_v128_any_true(c16)) {
+          i += 16u;
+          continue;
+        }
+        if (fg_a == 255u && !preserve_a && wasm_i32x4_all_true(wasm_i32x4_eq(c16, v_all_ff))) {
+          const uint64_t doff16 = d_off + (uint64_t)i * 4u;
+          m1_store_v128(doff16, solid_vec_a);
+          m1_store_v128(doff16 + 16u, solid_vec_a);
+          m1_store_v128(doff16 + 32u, solid_vec_a);
+          m1_store_v128(doff16 + 48u, solid_vec_a);
           i += 16u;
           continue;
         }

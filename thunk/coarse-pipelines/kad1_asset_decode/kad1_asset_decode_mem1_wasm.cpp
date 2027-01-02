@@ -590,7 +590,25 @@ static int32_t decode_png_mem(uint32_t src_len, uint32_t *out_w, uint32_t *out_h
     for (int32_t y = static_cast<int32_t>(h) - 1; y >= 0; --y) {
       const uint8_t *src = g_img_buf + static_cast<uint32_t>(y) * rgb_stride;
       uint8_t *dst = g_img_buf + static_cast<uint32_t>(y) * w * 4u;
-      for (int32_t x = static_cast<int32_t>(w) - 1; x >= 0; --x) {
+      int32_t x = static_cast<int32_t>(w) - 1;
+#ifdef __wasm_simd128__
+      const v128_t v_a = wasm_i32x4_splat(static_cast<int32_t>(0xff000000u));
+      /* Peel up to 2 trailing pixels so every 16 B v128 load stays strictly inside [0, rgb_stride). */
+      for (; x >= 0 && static_cast<uint32_t>(x) >= 3u &&
+             static_cast<uint32_t>(x - 3) * 3u + 16u > rgb_stride; --x) {
+        dst[x * 4 + 0] = src[x * 3 + 0];
+        dst[x * 4 + 1] = src[x * 3 + 1];
+        dst[x * 4 + 2] = src[x * 3 + 2];
+        dst[x * 4 + 3] = 255u;
+      }
+      for (; x >= 3; x -= 4) {
+        const uint32_t bx = static_cast<uint32_t>(x - 3);
+        const v128_t sv = wasm_v128_load(src + bx * 3u);
+        wasm_v128_store(dst + bx * 4u,
+            wasm_i8x16_shuffle(sv, v_a, 0, 1, 2, 19, 3, 4, 5, 19, 6, 7, 8, 19, 9, 10, 11, 19));
+      }
+#endif
+      for (; x >= 0; --x) {
         dst[x * 4 + 0] = src[x * 3 + 0];
         dst[x * 4 + 1] = src[x * 3 + 1];
         dst[x * 4 + 2] = src[x * 3 + 2];
