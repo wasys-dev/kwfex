@@ -4296,6 +4296,43 @@ if (kbtMem1WasmPath) {
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     console.log(`PASS [KBT1_MEM1_PAT_BLT] ops=tile8x8+mono_hatch+patinvert+dstinvert warm=0r/0w/0pf code_flag=-6 cow_ro=-5 unmapped=-1 sha=${patSmSha.slice(0, 12)} parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
 
+    /* Stage AH: PAT_BLT scalar vs SIMD same-run A/B (128x64 x 5 ops, minTrialMs >= 3.0 ms). */
+    const patBenchCmds = Buffer.from(patCmds);
+    for (let idx = 0; idx < 5; idx++) {
+      const o = idx * 64;
+      patBenchCmds.writeInt32LE((idx % 3) * 128, o + 8);
+      patBenchCmds.writeInt32LE(Math.floor(idx / 3) * 96, o + 12);
+      patBenchCmds.writeUInt32LE(128, o + 16);
+      patBenchCmds.writeUInt32LE(64, o + 20);
+    }
+    scatHost.writeBytes(SCAT_CMDS, patBenchCmds);
+    scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    ok(scatApi.kbt1_exec_batch_mem1_scalar(SCAT_REQ) === 0, "PAT_BLT bench scalar ok");
+    const pbScSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0 &&
+       sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === pbScSha,
+      "PAT_BLT bench simd exact (0/0/0/0)");
+    const PAT_ITERS = 1000;
+    const pbScS = [], pbSmS = [];
+    for (let r = 0; r < 5; r++) {
+      const t0 = performance.now();
+      for (let k = 0; k < PAT_ITERS; k++) scatApi.kbt1_exec_batch_mem1_scalar(SCAT_REQ);
+      pbScS.push(performance.now() - t0);
+      const t1 = performance.now();
+      for (let k = 0; k < PAT_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      pbSmS.push(performance.now() - t1);
+    }
+    const pbScM = median(pbScS), pbSmM = median(pbSmS);
+    const pbMinTrial = Math.min(...pbScS, ...pbSmS);
+    ok(pbMinTrial >= 3.0, `KBT1_MEM1_PAT_BLT_BENCH minTrialMs=${pbMinTrial.toFixed(3)} < 3.0`);
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    console.log(`PASS [KBT1_MEM1_PAT_BLT_BENCH] ops=5x128x64x${PAT_ITERS} warm=0r/0w/0pf sha=${pbScSha.slice(0, 12)} scalar_ms=${pbScM.toFixed(3)}[${Math.min(...pbScS).toFixed(3)}..${Math.max(...pbScS).toFixed(3)}] simd_ms=${pbSmM.toFixed(3)}[${Math.min(...pbSmS).toFixed(3)}..${Math.max(...pbSmS).toFixed(3)}] minTrialMs=${pbMinTrial.toFixed(3)} simd_vs_scalar=${(pbScM / Math.max(0.001, pbSmM)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
     /* Stage Q: Core inline-DTLB v2 adoption (ASID tracking + zero same-ASID churn + 64-page incremental coalesce) */
     const sw0 = scatApi.kbt1_mem1_asid_switches();
     const ep0 = scatApi.kbt1_mem1_dirty_epoch();

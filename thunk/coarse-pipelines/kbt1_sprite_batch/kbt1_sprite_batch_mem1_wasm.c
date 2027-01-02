@@ -1080,8 +1080,23 @@ static inline void transparent_blt_m1(
         const uint64_t doff = d_off + (uint64_t)i * 4u;
         const v128_t sv0 = m1_load_v128(soff);
         const v128_t sv1 = m1_load_v128(soff + 16u);
-        transparent_blt_4px_m1(doff, sv0, rgb_mask, key_vec, 0);
-        transparent_blt_4px_m1(doff + 16u, sv1, rgb_mask, key_vec, 0);
+        const v128_t eq0 = wasm_i32x4_eq(wasm_v128_and(sv0, rgb_mask), key_vec);
+        const v128_t eq1 = wasm_i32x4_eq(wasm_v128_and(sv1, rgb_mask), key_vec);
+        /* Stage AH: 8-px combined skip / solid fast-paths halve branch count on sprites. */
+        if (wasm_i32x4_all_true(wasm_v128_and(eq0, eq1))) continue;
+        if (!wasm_v128_any_true(wasm_v128_or(eq0, eq1))) {
+          m1_store_v128(doff, sv0);
+          m1_store_v128(doff + 16u, sv1);
+          continue;
+        }
+        if (!wasm_i32x4_all_true(eq0)) {
+          if (!wasm_v128_any_true(eq0)) m1_store_v128(doff, sv0);
+          else m1_store_v128(doff, wasm_v128_bitselect(m1_load_v128(doff), sv0, eq0));
+        }
+        if (!wasm_i32x4_all_true(eq1)) {
+          if (!wasm_v128_any_true(eq1)) m1_store_v128(doff + 16u, sv1);
+          else m1_store_v128(doff + 16u, wasm_v128_bitselect(m1_load_v128(doff + 16u), sv1, eq1));
+        }
       }
       for (; i + 4u <= count; i += 4u) {
         const v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
@@ -1091,10 +1106,28 @@ static inline void transparent_blt_m1(
       for (; i + 8u <= count; i += 8u) {
         const uint64_t soff = s_off + (uint64_t)i * 4u;
         const uint64_t doff = d_off + (uint64_t)i * 4u;
-        const v128_t sv0 = m1_load_v128(soff);
-        const v128_t sv1 = m1_load_v128(soff + 16u);
-        transparent_blt_4px_m1(doff, sv0, rgb_mask, key_vec, 1);
-        transparent_blt_4px_m1(doff + 16u, sv1, rgb_mask, key_vec, 1);
+        v128_t sv0 = m1_load_v128(soff);
+        v128_t sv1 = m1_load_v128(soff + 16u);
+        const v128_t eq0 = wasm_i32x4_eq(wasm_v128_and(sv0, rgb_mask), key_vec);
+        const v128_t eq1 = wasm_i32x4_eq(wasm_v128_and(sv1, rgb_mask), key_vec);
+        if (wasm_i32x4_all_true(wasm_v128_and(eq0, eq1))) continue;
+        if (!wasm_v128_any_true(wasm_v128_or(eq0, eq1))) {
+          sv0 = wasm_i8x16_shuffle(sv0, sv0, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+          sv1 = wasm_i8x16_shuffle(sv1, sv1, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+          m1_store_v128(doff, sv0);
+          m1_store_v128(doff + 16u, sv1);
+          continue;
+        }
+        if (!wasm_i32x4_all_true(eq0)) {
+          sv0 = wasm_i8x16_shuffle(sv0, sv0, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+          if (!wasm_v128_any_true(eq0)) m1_store_v128(doff, sv0);
+          else m1_store_v128(doff, wasm_v128_bitselect(m1_load_v128(doff), sv0, eq0));
+        }
+        if (!wasm_i32x4_all_true(eq1)) {
+          sv1 = wasm_i8x16_shuffle(sv1, sv1, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+          if (!wasm_v128_any_true(eq1)) m1_store_v128(doff + 16u, sv1);
+          else m1_store_v128(doff + 16u, wasm_v128_bitselect(m1_load_v128(doff + 16u), sv1, eq1));
+        }
       }
       for (; i + 4u <= count; i += 4u) {
         const v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
@@ -2286,11 +2319,18 @@ static inline void pat_blt_row_m1(
   uint32_t i = 0u;
 #ifdef __wasm_simd128__
   if (use_simd) {
-    const v128_t pv0 = wasm_i32x4_make((int32_t)p8[0], (int32_t)p8[1], (int32_t)p8[2], (int32_t)p8[3]);
-    const v128_t pv1 = wasm_i32x4_make((int32_t)p8[4], (int32_t)p8[5], (int32_t)p8[6], (int32_t)p8[7]);
+    const v128_t pv0 = wasm_v128_load(p8);
+    const v128_t pv1 = wasm_v128_load(p8 + 4);
     const v128_t v_rgb = wasm_i32x4_splat(0x00ffffff);
     const v128_t v_a   = wasm_i32x4_splat((int32_t)0xff000000u);
     if (rop == KBT1_PAT_ROP_COPY && !keep_a && !zero_a) {
+      for (; i + 16u <= count; i += 16u) {
+        const uint64_t doff = d_off + (uint64_t)i * 4u;
+        m1_store_v128(doff, pv0);
+        m1_store_v128(doff + 16u, pv1);
+        m1_store_v128(doff + 32u, pv0);
+        m1_store_v128(doff + 48u, pv1);
+      }
       for (; i + 8u <= count; i += 8u) {
         const uint64_t doff = d_off + (uint64_t)i * 4u;
         m1_store_v128(doff, pv0);
@@ -2300,14 +2340,12 @@ static inline void pat_blt_row_m1(
         m1_store_v128(d_off + (uint64_t)i * 4u, pv0);
         i += 4u;
       }
-    } else {
+    } else if (rop == KBT1_PAT_ROP_DSTINVERT) {
       for (; i + 8u <= count; i += 8u) {
         const uint64_t doff = d_off + (uint64_t)i * 4u;
         const v128_t dv0 = m1_load_v128(doff);
         const v128_t dv1 = m1_load_v128(doff + 16u);
-        v128_t rv0 = pv0, rv1 = pv1;
-        if (rop == KBT1_PAT_ROP_DSTINVERT) { rv0 = wasm_v128_not(dv0); rv1 = wasm_v128_not(dv1); }
-        else if (rop == KBT1_PAT_ROP_PATINVERT) { rv0 = wasm_v128_xor(dv0, pv0); rv1 = wasm_v128_xor(dv1, pv1); }
+        v128_t rv0 = wasm_v128_not(dv0), rv1 = wasm_v128_not(dv1);
         if (keep_a) { rv0 = wasm_v128_bitselect(dv0, rv0, v_a); rv1 = wasm_v128_bitselect(dv1, rv1, v_a); }
         else if (zero_a) { rv0 = wasm_v128_and(rv0, v_rgb); rv1 = wasm_v128_and(rv1, v_rgb); }
         m1_store_v128(doff, rv0);
@@ -2316,12 +2354,51 @@ static inline void pat_blt_row_m1(
       if (i + 4u <= count) {
         const uint64_t doff = d_off + (uint64_t)i * 4u;
         const v128_t dv0 = m1_load_v128(doff);
-        v128_t rv0 = pv0;
-        if (rop == KBT1_PAT_ROP_DSTINVERT) rv0 = wasm_v128_not(dv0);
-        else if (rop == KBT1_PAT_ROP_PATINVERT) rv0 = wasm_v128_xor(dv0, pv0);
+        v128_t rv0 = wasm_v128_not(dv0);
         if (keep_a) rv0 = wasm_v128_bitselect(dv0, rv0, v_a);
         else if (zero_a) rv0 = wasm_v128_and(rv0, v_rgb);
         m1_store_v128(doff, rv0);
+        i += 4u;
+      }
+    } else if (rop == KBT1_PAT_ROP_PATINVERT) {
+      for (; i + 8u <= count; i += 8u) {
+        const uint64_t doff = d_off + (uint64_t)i * 4u;
+        const v128_t dv0 = m1_load_v128(doff);
+        const v128_t dv1 = m1_load_v128(doff + 16u);
+        v128_t rv0 = wasm_v128_xor(dv0, pv0), rv1 = wasm_v128_xor(dv1, pv1);
+        if (keep_a) { rv0 = wasm_v128_bitselect(dv0, rv0, v_a); rv1 = wasm_v128_bitselect(dv1, rv1, v_a); }
+        else if (zero_a) { rv0 = wasm_v128_and(rv0, v_rgb); rv1 = wasm_v128_and(rv1, v_rgb); }
+        m1_store_v128(doff, rv0);
+        m1_store_v128(doff + 16u, rv1);
+      }
+      if (i + 4u <= count) {
+        const uint64_t doff = d_off + (uint64_t)i * 4u;
+        const v128_t dv0 = m1_load_v128(doff);
+        v128_t rv0 = wasm_v128_xor(dv0, pv0);
+        if (keep_a) rv0 = wasm_v128_bitselect(dv0, rv0, v_a);
+        else if (zero_a) rv0 = wasm_v128_and(rv0, v_rgb);
+        m1_store_v128(doff, rv0);
+        i += 4u;
+      }
+    } else {
+      const v128_t pv0_z = zero_a ? wasm_v128_and(pv0, v_rgb) : pv0;
+      const v128_t pv1_z = zero_a ? wasm_v128_and(pv1, v_rgb) : pv1;
+      for (; i + 8u <= count; i += 8u) {
+        const uint64_t doff = d_off + (uint64_t)i * 4u;
+        if (keep_a) {
+          const v128_t dv0 = m1_load_v128(doff);
+          const v128_t dv1 = m1_load_v128(doff + 16u);
+          m1_store_v128(doff, wasm_v128_bitselect(dv0, pv0, v_a));
+          m1_store_v128(doff + 16u, wasm_v128_bitselect(dv1, pv1, v_a));
+        } else {
+          m1_store_v128(doff, pv0_z);
+          m1_store_v128(doff + 16u, pv1_z);
+        }
+      }
+      if (i + 4u <= count) {
+        const uint64_t doff = d_off + (uint64_t)i * 4u;
+        if (keep_a) m1_store_v128(doff, wasm_v128_bitselect(m1_load_v128(doff), pv0, v_a));
+        else m1_store_v128(doff, pv0_z);
         i += 4u;
       }
     }
@@ -2354,14 +2431,35 @@ static int32_t exec_pat_blt_m1(
   const uint32_t cw = (uint32_t)(x_hi - x_lo);
   const uint32_t row_bytes = cw * 4u;
   const uint32_t phase_x = (uint32_t)(x_lo + (int32_t)c->src_x) & 7u;
+  /* Stage AH: pre-rotate all 8 tile rows once per command + inline dst MRU window stepping. */
+  uint32_t rot_tile[8][8] __attribute__((aligned(16)));
+  if (phase_x == 0u) {
+    for (uint32_t ty = 0u; ty < 8u; ++ty) {
+      for (uint32_t k = 0u; k < 8u; ++k) rot_tile[ty][k] = g_pat_tile[ty][k];
+    }
+  } else {
+    for (uint32_t ty = 0u; ty < 8u; ++ty) {
+      for (uint32_t k = 0u; k < 8u; ++k) rot_tile[ty][k] = g_pat_tile[ty][(phase_x + k) & 7u];
+    }
+  }
 
+  const uint64_t d_stride64 = (uint64_t)dst_stride;
+  uint64_t d_rva = dst_va + (uint64_t)(uint32_t)y_lo * d_stride64 + (uint64_t)(uint32_t)x_lo * 4u;
+  uint64_t dw_va0 = 0u, dw_va1 = 0u, dw_off = 0u;
   for (int32_t dy = y_lo; dy < y_hi; ++dy) {
-    const uint32_t *src8 = g_pat_tile[(uint32_t)(dy + (int32_t)c->src_y) & 7u];
-    uint32_t p8[8];
-    for (uint32_t k = 0u; k < 8u; ++k) p8[k] = src8[(phase_x + k) & 7u];
-    const uint64_t d_rva = dst_va + (uint64_t)(uint32_t)dy * dst_stride + (uint64_t)(uint32_t)x_lo * 4u;
+    const uint32_t *p8 = rot_tile[(uint32_t)(dy + (int32_t)c->src_y) & 7u];
     uint64_t d_off = 0u;
-    const int32_t drc = dst_row_slice(d_rva, row_bytes, dib_end, &d_off);
+    int32_t drc = 0;
+    if (d_rva >= dw_va0 && d_rva < dw_va1 && (uint64_t)row_bytes <= (dw_va1 - d_rva)) {
+      d_off = dw_off + (d_rva - dw_va0);
+    } else {
+      drc = dst_row_slice(d_rva, row_bytes, dib_end, &d_off);
+      if (drc == 0 && g_dst_mru[0].epoch == g_batch_epoch) {
+        dw_va0 = g_dst_mru[0].va0;
+        dw_va1 = g_dst_mru[0].va1;
+        dw_off = g_dst_mru[0].off;
+      }
+    }
     if (drc == 0) {
       pat_blt_row_m1(d_off, cw, p8, rop, c->flags, use_simd);
     } else if (drc == KBT1_MEM1_SPLIT_SLICE) {
@@ -2374,6 +2472,7 @@ static int32_t exec_pat_blt_m1(
       return drc;
     }
     *out_px += cw;
+    d_rva += d_stride64;
   }
   return KWFEX_CF_ST_OK;
 }
