@@ -216,15 +216,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53294394201'
-          name: kwfex-ktx2-mem1-e0e88cfa305578c8859271ee464ae42147fc0409
+          run-id: '53296636238'
+          name: kwfex-ktx2-mem1-0223c5584c1ddda4a294f925ddf65fadc149a296
           path: inputs/ktx2-mem1
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53294358181'
-          name: kwfex-dibdrv-component-mem1-132cd2fcbccc22ebb7531600225a7b27f5e3ae00
+          run-id: '53296493561'
+          name: kwfex-dibdrv-component-mem1-38de18e1d6aaaa4976223be0ec488c0f9483386b
           path: inputs/kdf2-mem1
 
       - name: Compute M1 vtable win32u.so cache key
@@ -458,8 +458,8 @@ jobs:
     timeout-minutes: 35
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      KTX2_REF: 3d49e6e67b835b6a7d0d8d7aef34f60596e6e545
-      KDF2_REF: 132cd2fcbccc22ebb7531600225a7b27f5e3ae00
+      KTX2_REF: 1b77393a4c51116eccc9d9d287839047a2e161ff
+      KDF2_REF: 38de18e1d6aaaa4976223be0ec488c0f9483386b
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -506,15 +506,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53294394201'
-          name: kwfex-ktx2-mem1-e0e88cfa305578c8859271ee464ae42147fc0409
+          run-id: '53296636238'
+          name: kwfex-ktx2-mem1-0223c5584c1ddda4a294f925ddf65fadc149a296
           path: inputs/ktx2-mem1
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53294358181'
-          name: kwfex-dibdrv-component-mem1-132cd2fcbccc22ebb7531600225a7b27f5e3ae00
+          run-id: '53296493561'
+          name: kwfex-dibdrv-component-mem1-38de18e1d6aaaa4976223be0ec488c0f9483386b
           path: inputs/kdf2-mem1
 
       - name: Install Wine build deps & fetch #127/#128 consumer overlays + Wine 11.0
@@ -649,7 +649,7 @@ jobs:
           set -euo pipefail
           grep -H . out/consumer-smoke-report/*.coarse.json || true
           echo "=== KTX2/KDF2 W32 STATS ==="
-          grep -H 'KTX2_W32_STATS\|KDF2_W32_STATS' out/consumer-smoke-report/*stderr*.txt || true
+          grep -H 'KTX2_W32_FIRST_HIT\|KDF2_W32_FIRST_HIT\|KTX2_W32_STATS\|KDF2_W32_STATS' out/consumer-smoke-report/*stderr*.txt || true
           echo "=== CONSUMER SMOKE PIXEL SHA256 ==="
           grep -H 'final_fb_sha256\|fb_fnv' out/consumer-smoke-report/*.json out/consumer-smoke-report/*glyph-probe-stdout.txt || true
 
