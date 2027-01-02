@@ -92,6 +92,7 @@ int main(void) {
          (unsigned long long)cnt.calls, (unsigned long long)cnt.face_hits, (unsigned long long)cnt.fallbacks, g_mock_calls);
   return 0;
 #else
+  (void)fh2;
   unsetenv("KWFEX_KTX2_WIN32U");
   if (kwfex_ktx2_w32_enabled() != 0) {
     fprintf(stderr, "expected disabled by default\n");
