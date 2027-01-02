@@ -6765,11 +6765,11 @@ if (dtlbIl2Info) {
         lastStatus = 0; reqPf = 0; return 0;
       }
       if (p === VA_COW) {
-        writeSlot(wBase, p, INVALID_TAG, 0n); lastStatus = 2; reqPf = 1; return 1;
+        writeSlot(wBase, p, INVALID_TAG, 0n); lastStatus = 5; reqPf = 1; return 1;
       }
       if (p === VA_CODE) {
         const a = (pfnBase + 3n * PAGE - p) & 0xffffffffffffffffn;
-        writeSlot(wBase, p, (p >> 12n) | CODE_FLAG, a); lastStatus = 3; reqPf = 1; return 1;
+        writeSlot(wBase, p, (p >> 12n) | CODE_FLAG, a); lastStatus = 2; reqPf = 1; return 1;
       }
       lastStatus = 1; reqPf = 1; return 1;
     },
