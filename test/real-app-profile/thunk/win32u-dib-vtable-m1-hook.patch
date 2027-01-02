@@ -119,7 +119,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    uint8_t  is_dib;
 +    uint8_t  valid;
 +} kwfex_ab_dib_entry;
-+static kwfex_ab_dib_entry kwfex_ab_dib_tab[256];
++static kwfex_ab_dib_entry kwfex_ab_dib_tab[1024];
 +
 +void kwfex_ab_mark_dib_kind(const void *bits_ptr, int is_dibsection);
 +void kwfex_ab_mark_dib_kind(const void *bits_ptr, int is_dibsection)
@@ -127,7 +127,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    uint64_t va = (uint64_t)(uintptr_t)bits_ptr;
 +    uint32_t slot;
 +    if (!va) return;
-+    slot = (uint32_t)((va >> 4) ^ (va >> 16) ^ (va >> 28)) & 255u;
++    slot = (uint32_t)((va >> 4) ^ (va >> 16) ^ (va >> 28)) & 1023u;
 +    __atomic_store_n(&kwfex_ab_dib_tab[slot].valid, 0, __ATOMIC_RELEASE);
 +    __atomic_store_n(&kwfex_ab_dib_tab[slot].va, va, __ATOMIC_RELAXED);
 +    __atomic_store_n(&kwfex_ab_dib_tab[slot].is_dib, is_dibsection ? 1u : 0u, __ATOMIC_RELAXED);
@@ -139,7 +139,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    uint64_t va = (uint64_t)(uintptr_t)bits_ptr;
 +    uint32_t slot;
 +    if (!va) return 1;
-+    slot = (uint32_t)((va >> 4) ^ (va >> 16) ^ (va >> 28)) & 255u;
++    slot = (uint32_t)((va >> 4) ^ (va >> 16) ^ (va >> 28)) & 1023u;
 +    if (__atomic_load_n(&kwfex_ab_dib_tab[slot].valid, __ATOMIC_ACQUIRE) &&
 +        __atomic_load_n(&kwfex_ab_dib_tab[slot].va, __ATOMIC_RELAXED) == va)
 +    {
