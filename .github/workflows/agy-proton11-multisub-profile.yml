@@ -310,10 +310,10 @@ jobs:
       KTX2_ARTIFACT_ID: '18471446534'
       KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-f82d0d8ef8d897aa9e11a8e5eae5185454a99ead
       KTX2_DIGEST: sha256:dde90bd9474d19da28c3b75aaa95ffff6a9077a8c418e5104519351ec55f12cd
-      KDF2_RUN_ID: '53310865298'
-      KDF2_ARTIFACT_ID: '18470817031'
-      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-055e21a081eee101ddf99dd6b263fe27e16148f7
-      KDF2_DIGEST: sha256:e05b516c858c04381b657a2d5eea7adf73bae52f893e25006646e2b7ec0dfa90
+      KDF2_RUN_ID: '53311511459'
+      KDF2_ARTIFACT_ID: '18470942076'
+      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-3759a3b03a90f154527d9b64a9a55db165dd33d9
+      KDF2_DIGEST: sha256:59e9b21145334b760a196219c1823a16a0fdc07f9f5ea373ff5964c3da715e45
       # Explicit opt-in live consumer hooks (default OFF so baseline & 6 core arms stay untouched).
       # #127 Stage P ge-proton-freetype-ktx2-hook.patch (-DKWFEX_KTX2_WIN32U_HOOK)
       # #128 Stage T win32u-dibdrv-kdf2-hook.patch (-DKWFEX_KDF2_WIN32U_HOOK)
@@ -616,7 +616,7 @@ jobs:
             --autobatch-mode ddb \
             --trials 3
 
-          # Arm 5: proton_coarse_pipeline (pinned #122 18471057264 + #127 KTX2 18471446534 + #128 KDF2 18470817031 + all 5 live probes)
+          # Arm 5: proton_coarse_pipeline (pinned #122 18471057264 + #127 KTX2 18471446534 + #128 KDF2 18470942076 + all 5 live probes)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_coarse_pipeline \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -699,12 +699,12 @@ jobs:
       KTX2_ARTIFACT_ID: '18471446534'
       KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-f82d0d8ef8d897aa9e11a8e5eae5185454a99ead
       KTX2_DIGEST: sha256:dde90bd9474d19da28c3b75aaa95ffff6a9077a8c418e5104519351ec55f12cd
-      KDF2_RUN_ID: '53310865298'
-      KDF2_ARTIFACT_ID: '18470817031'
-      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-055e21a081eee101ddf99dd6b263fe27e16148f7
-      KDF2_DIGEST: sha256:e05b516c858c04381b657a2d5eea7adf73bae52f893e25006646e2b7ec0dfa90
+      KDF2_RUN_ID: '53311511459'
+      KDF2_ARTIFACT_ID: '18470942076'
+      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-3759a3b03a90f154527d9b64a9a55db165dd33d9
+      KDF2_DIGEST: sha256:59e9b21145334b760a196219c1823a16a0fdc07f9f5ea373ff5964c3da715e45
       KTX2_REF: 7531638d741acbd4870b5491a66bd81e5ce6c23c
-      KDF2_REF: 055e21a081eee101ddf99dd6b263fe27e16148f7
+      KDF2_REF: 3759a3b03a90f154527d9b64a9a55db165dd33d9
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
