@@ -5770,6 +5770,33 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
   return true;
 }
 
+static bool isPureCopyFixedStride(const FixedStrideLoop &Shape) {
+  if (!Shape.SrcPhi || Shape.ReadsDst || Shape.StrideBytes > 16) return false;
+  unsigned Loads = 0, Stores = 0;
+  uint64_t CovMask = 0;
+  SmallPtrSet<LoadInst *, 8> UsedLoads;
+  for (const FixedStrideAccess &A : Shape.Accesses) {
+    if (!A.IsStore) { ++Loads; continue; }
+    ++Stores;
+    auto *St = cast<StoreInst>(A.Inst);
+    auto *Ld = dyn_cast<LoadInst>(St->getValueOperand());
+    if (!Ld || !UsedLoads.insert(Ld).second) return false;
+    auto It = Shape.AccessIndex.find(Ld);
+    if (It == Shape.AccessIndex.end()) return false;
+    const FixedStrideAccess &LA = Shape.Accesses[It->second];
+    if (LA.IsDst || LA.IsStore || LA.ByteOff != A.ByteOff ||
+        LA.AccessBytes != A.AccessBytes)
+      return false;
+    for (unsigned B = 0; B < A.AccessBytes; ++B) {
+      uint64_t Bit = 1ull << (A.ByteOff + B);
+      if (CovMask & Bit) return false;
+      CovMask |= Bit;
+    }
+  }
+  uint64_t FullMask = (1ull << Shape.StrideBytes) - 1ull;
+  return Stores > 0 && Stores == Loads && CovMask == FullMask;
+}
+
 static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
                                  bool VectorizableBacking) {
   Module &M = *F.getParent();
@@ -5777,6 +5804,7 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
   Type *I8 = Type::getInt8Ty(C);
   Type *I32 = Type::getInt32Ty(C);
   Type *I64 = Type::getInt64Ty(C);
+  const bool PureCopy = isPureCopyFixedStride(Shape);
   PointerType *BackingPtrTy = PointerType::get(C, 2);
   FunctionType *SpanTy = FunctionType::get(I32, {I64, I32, I32}, false);
   FunctionCallee ReadSlice = addWasmImport(
@@ -5795,8 +5823,8 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
   BasicBlock *SliceReq = BasicBlock::Create(C, "fs.slice.req", &F, Header);
   BasicBlock *FastInit = BasicBlock::Create(C, "fs.slice.fast.init", &F, Header);
   BasicBlock *FastPre = BasicBlock::Create(C, "fs.slice.fast.pre", &F, Header);
-  BasicBlock *FastHdr = BasicBlock::Create(C, "fs.slice.fast.hdr", &F, Header);
-  BasicBlock *FastBody = BasicBlock::Create(C, "fs.slice.fast.body", &F, Header);
+  BasicBlock *FastHdr = PureCopy ? nullptr : BasicBlock::Create(C, "fs.slice.fast.hdr", &F, Header);
+  BasicBlock *FastBody = PureCopy ? nullptr : BasicBlock::Create(C, "fs.slice.fast.body", &F, Header);
   BasicBlock *FastDone = BasicBlock::Create(C, "fs.slice.fast.done", &F, Header);
 
   IRBuilder<> EntryB(&*F.getEntryBlock().getFirstInsertionPt());
@@ -5921,82 +5949,89 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
     SrcRoot->setMetadata("kwfex.backing.slice.root", MDNode::get(C, {}));
   }
   FIB.CreateCondBr(NonOvl, FastPre, Header);
-  IRBuilder<>(FastPre).CreateBr(FastHdr);
+  if (PureCopy) {
+    IRBuilder<> FPB(FastPre);
+    FPB.CreateMemCpy(DstRoot, Align(1), SrcRoot, Align(1),
+                     FPB.CreateZExt(ChunkBytes, I64, "fs.copy.bytes64"));
+    FPB.CreateBr(FastDone);
+  } else {
+    IRBuilder<>(FastPre).CreateBr(FastHdr);
 
-  IRBuilder<> FH(FastHdr);
-  PHINode *FIdx = FH.CreatePHI(I32, 2, "fs.fidx");
-  FIdx->addIncoming(ConstantInt::get(I32, 0), FastPre);
-  FH.CreateCondBr(FH.CreateICmpULT(FIdx, ChunkElems), FastBody, FastDone);
+    IRBuilder<> FH(FastHdr);
+    PHINode *FIdx = FH.CreatePHI(I32, 2, "fs.fidx");
+    FIdx->addIncoming(ConstantInt::get(I32, 0), FastPre);
+    FH.CreateCondBr(FH.CreateICmpULT(FIdx, ChunkElems), FastBody, FastDone);
 
-  MDBuilder MDB(C);
-  MDNode *Dom = MDB.createAnonymousAliasScopeDomain("kwfex fixed stride page slice");
-  MDNode *DS = MDB.createAnonymousAliasScope(Dom, "dst");
-  MDNode *SS = MDB.createAnonymousAliasScope(Dom, "src");
-  MDNode *DList = MDNode::get(C, {DS});
-  MDNode *SList = MDNode::get(C, {SS});
+    MDBuilder MDB(C);
+    MDNode *Dom = MDB.createAnonymousAliasScopeDomain("kwfex fixed stride page slice");
+    MDNode *DS = MDB.createAnonymousAliasScope(Dom, "dst");
+    MDNode *SS = MDB.createAnonymousAliasScope(Dom, "src");
+    MDNode *DList = MDNode::get(C, {DS});
+    MDNode *SList = MDNode::get(C, {SS});
 
-  IRBuilder<> FB(FastBody);
-  Value *ElemByteOff = FB.CreateMul(FB.CreateZExt(FIdx, I64), ConstantInt::get(I64, Stride));
-  SmallPtrSet<Instruction *, 4> SkipInsts;
-  if (auto *CBInst = dyn_cast_or_null<Instruction>(Shape.CounterBack))
-    SkipInsts.insert(CBInst);
-  if (auto *BrI = dyn_cast<BranchInst>(Header->getTerminator());
-      BrI && BrI->isConditional())
-    if (auto *LatchCmp = dyn_cast<Instruction>(BrI->getCondition()))
-      SkipInsts.insert(LatchCmp);
+    IRBuilder<> FB(FastBody);
+    Value *ElemByteOff = FB.CreateMul(FB.CreateZExt(FIdx, I64), ConstantInt::get(I64, Stride));
+    SmallPtrSet<Instruction *, 4> SkipInsts;
+    if (auto *CBInst = dyn_cast_or_null<Instruction>(Shape.CounterBack))
+      SkipInsts.insert(CBInst);
+    if (auto *BrI = dyn_cast<BranchInst>(Header->getTerminator());
+        BrI && BrI->isConditional())
+      if (auto *LatchCmp = dyn_cast<Instruction>(BrI->getCondition()))
+        SkipInsts.insert(LatchCmp);
 
-  DenseMap<Value *, Value *> ValMap;
-  Value *FIdxCnt = CntTy->getBitWidth() == 32 ? static_cast<Value *>(FIdx)
-                                              : FB.CreateZExt(FIdx, CntTy);
-  Value *FIdxStep = Shape.CounterStep == 1
-      ? FIdxCnt
-      : FB.CreateMul(FIdxCnt, ConstantInt::get(CntTy, Shape.CounterStep));
-  ValMap[Shape.Counter] = Shape.CountsDown
-      ? FB.CreateSub(CntState, FIdxStep)
-      : FB.CreateAdd(CntState, FIdxStep);
+    DenseMap<Value *, Value *> ValMap;
+    Value *FIdxCnt = CntTy->getBitWidth() == 32 ? static_cast<Value *>(FIdx)
+                                                : FB.CreateZExt(FIdx, CntTy);
+    Value *FIdxStep = Shape.CounterStep == 1
+        ? FIdxCnt
+        : FB.CreateMul(FIdxCnt, ConstantInt::get(CntTy, Shape.CounterStep));
+    ValMap[Shape.Counter] = Shape.CountsDown
+        ? FB.CreateSub(CntState, FIdxStep)
+        : FB.CreateAdd(CntState, FIdxStep);
 
-  SmallVector<Instruction *, 32> ToRemap;
-  for (Instruction &I : *Header) {
-    if (isa<PHINode>(&I) || isa<DbgInfoIntrinsic>(&I) || &I == Header->getTerminator()) continue;
-    if (SkipInsts.contains(&I)) continue;
-    if (auto *G = dyn_cast<GetElementPtrInst>(&I); G && G->getPointerAddressSpace() == 1) continue;
-    if (auto It = Shape.AccessIndex.find(&I); It != Shape.AccessIndex.end()) {
-      const FixedStrideAccess &A = Shape.Accesses[It->second];
-      Value *Root = A.IsDst ? static_cast<Value *>(DstRoot) : static_cast<Value *>(SrcRoot);
-      Value *Off = A.ByteOff == 0 ? ElemByteOff
-                                  : FB.CreateAdd(ElemByteOff, ConstantInt::get(I64, A.ByteOff));
-      Value *Ptr = FB.CreateGEP(I8, Root, Off);
-      if (auto *Ld = dyn_cast<LoadInst>(&I)) {
-        auto *BL = FB.CreateLoad(Ld->getType(), Ptr, Ld->getName() + ".backing");
-        BL->setAlignment(Ld->getAlign());
-        if (Shape.SrcPhi) {
-          BL->setMetadata(LLVMContext::MD_alias_scope, A.IsDst ? DList : SList);
-          BL->setMetadata(LLVMContext::MD_noalias, A.IsDst ? SList : DList);
+    SmallVector<Instruction *, 32> ToRemap;
+    for (Instruction &I : *Header) {
+      if (isa<PHINode>(&I) || isa<DbgInfoIntrinsic>(&I) || &I == Header->getTerminator()) continue;
+      if (SkipInsts.contains(&I)) continue;
+      if (auto *G = dyn_cast<GetElementPtrInst>(&I); G && G->getPointerAddressSpace() == 1) continue;
+      if (auto It = Shape.AccessIndex.find(&I); It != Shape.AccessIndex.end()) {
+        const FixedStrideAccess &A = Shape.Accesses[It->second];
+        Value *Root = A.IsDst ? static_cast<Value *>(DstRoot) : static_cast<Value *>(SrcRoot);
+        Value *Off = A.ByteOff == 0 ? ElemByteOff
+                                    : FB.CreateAdd(ElemByteOff, ConstantInt::get(I64, A.ByteOff));
+        Value *Ptr = FB.CreateGEP(I8, Root, Off);
+        if (auto *Ld = dyn_cast<LoadInst>(&I)) {
+          auto *BL = FB.CreateLoad(Ld->getType(), Ptr, Ld->getName() + ".backing");
+          BL->setAlignment(Ld->getAlign());
+          if (Shape.SrcPhi) {
+            BL->setMetadata(LLVMContext::MD_alias_scope, A.IsDst ? DList : SList);
+            BL->setMetadata(LLVMContext::MD_noalias, A.IsDst ? SList : DList);
+          }
+          ValMap[Ld] = BL;
+        } else if (auto *St = dyn_cast<StoreInst>(&I)) {
+          auto *BS = FB.CreateStore(St->getValueOperand(), Ptr);
+          BS->setAlignment(St->getAlign());
+          if (Shape.SrcPhi) {
+            BS->setMetadata(LLVMContext::MD_alias_scope, DList);
+            BS->setMetadata(LLVMContext::MD_noalias, SList);
+          }
+          ToRemap.push_back(BS);
         }
-        ValMap[Ld] = BL;
-      } else if (auto *St = dyn_cast<StoreInst>(&I)) {
-        auto *BS = FB.CreateStore(St->getValueOperand(), Ptr);
-        BS->setAlignment(St->getAlign());
-        if (Shape.SrcPhi) {
-          BS->setMetadata(LLVMContext::MD_alias_scope, DList);
-          BS->setMetadata(LLVMContext::MD_noalias, SList);
-        }
-        ToRemap.push_back(BS);
+        continue;
       }
-      continue;
+      Instruction *Cl = I.clone();
+      FB.Insert(Cl);
+      ValMap[&I] = Cl;
+      ToRemap.push_back(Cl);
     }
-    Instruction *Cl = I.clone();
-    FB.Insert(Cl);
-    ValMap[&I] = Cl;
-    ToRemap.push_back(Cl);
+    for (Instruction *Cl : ToRemap)
+      for (unsigned Op = 0; Op != Cl->getNumOperands(); ++Op)
+        Cl->setOperand(Op, loopMappedValue(Cl->getOperand(Op), ValMap));
+    FIdx->addIncoming(FB.CreateAdd(FIdx, ConstantInt::get(I32, 1)), FastBody);
+    BranchInst *FastBack = FB.CreateBr(FastHdr);
+    // Keep stride-3/12 loops scalar in this pass (single span check per row directly on mem0).
+    setLoopVectorization(FastBack, false, VectorizableBacking);
   }
-  for (Instruction *Cl : ToRemap)
-    for (unsigned Op = 0; Op != Cl->getNumOperands(); ++Op)
-      Cl->setOperand(Op, loopMappedValue(Cl->getOperand(Op), ValMap));
-  FIdx->addIncoming(FB.CreateAdd(FIdx, ConstantInt::get(I32, 1)), FastBody);
-  BranchInst *FastBack = FB.CreateBr(FastHdr);
-  // Keep stride-3 loops scalar in this pass (single span check per row directly on mem0).
-  setLoopVectorization(FastBack, false, VectorizableBacking);
 
   IRBuilder<> FD(FastDone);
   Value *ChunkBytes64 = FD.CreateZExt(ChunkBytes, I64);
@@ -6180,6 +6215,7 @@ public:
                << " has_src=" << (FS.SrcPhi ? 1 : 0)
                << " reads_dst=" << (FS.ReadsDst ? 1 : 0)
                << " accesses=" << FS.Accesses.size()
+               << " bulk_copy=" << (isPureCopyFixedStride(FS) ? 1 : 0)
                << " checked_fallback=1\n";
       }
       for (const WrapSrcPatternLoop &Wrap : MatchedWrapLoops) {
