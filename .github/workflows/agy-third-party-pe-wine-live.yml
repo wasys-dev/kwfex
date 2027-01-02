@@ -1,0 +1,955 @@
+# SPDX-License-Identifier: MIT
+name: AGY Third-Party Open-Source Windows PEs Live ABI 10 Wine 11.0
+
+on:
+  pull_request:
+    paths:
+      - 'test/third-party-pe/**'
+      - '.github/workflows/agy-third-party-pe-wine-live.yml'
+  workflow_dispatch:
+    inputs:
+      enable_tp_consumer_smoke:
+        description: "Run the opt-in combined KBT1+KTX2+KDF2 Wine 11.0 consumer smoke on the 6 third-party PEs"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: agy-third-party-pe-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-third-party-pe:
+    name: Cross-compile pinned SDL2, Nuklear, miniz+stb, NanoSVG & microui PEs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SDL2_VERSION: '2.30.11'
+      SDL2_SHA256: '8b8d4aef2038533da814965220f88f77d60dfa0f32685f80ead65e501337da7f'
+      NUKLEAR_REPO: 'https://github.com/Immediate-Mode-UI/Nuklear.git'
+      NUKLEAR_COMMIT: '242f35efa067a46c595645eeda7b1771ea1f83b1'
+      MINIZ_REPO: 'https://github.com/richgel999/miniz.git'
+      MINIZ_COMMIT: '77d0dce8627735138c51770d1799a1ef48f2117d'
+      STB_REPO: 'https://github.com/nothings/stb.git'
+      STB_COMMIT: '21866938dc8288aec83f31bb02e655a0d3847cd7'
+      NANOSVG_REPO: 'https://github.com/memononen/nanosvg.git'
+      NANOSVG_COMMIT: '239e102ec2c691f2902e20ace2ed36ee4a35cfe6'
+      MICROUI_REPO: 'https://github.com/rxi/microui.git'
+      MICROUI_COMMIT: '0850aba860959c3e75fb3e97120ca92957f9d057'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Install MinGW-w64 cross-compiler & build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update -qq
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y -q --no-install-recommends \
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix cmake ninja-build curl tar git
+          node --check test/third-party-pe/run_third_party_pe.mjs
+          node --check test/third-party-pe/compare_third_party_pe.mjs
+          node --check test/third-party-pe/tp_coarse_host.mjs
+          node --check test/third-party-pe/tp_llvm_inline_dtlb_preload.mjs
+          node --check test/third-party-pe/tp_llvm_batch_bridge.mjs
+          node --check test/third-party-pe/verify_consumer_smoke.mjs
+
+      - name: Fetch & cross-compile pinned SDL2 2.30.11 (zlib license) static libSDL2.a
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sdl2-src" "$RUNNER_TEMP/sdl2-build" "$RUNNER_TEMP/sdl2-install"
+          curl -fsSL --retry 3 "https://github.com/libsdl-org/SDL/releases/download/release-${SDL2_VERSION}/SDL2-${SDL2_VERSION}.tar.gz" \
+            -o "$RUNNER_TEMP/sdl2.tar.gz"
+          echo "${SDL2_SHA256}  $RUNNER_TEMP/sdl2.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/sdl2.tar.gz" -C "$RUNNER_TEMP/sdl2-src" --strip-components=1
+          cat > "$RUNNER_TEMP/mingw64-toolchain.cmake" <<'EOF'
+          set(CMAKE_SYSTEM_NAME Windows)
+          set(CMAKE_C_COMPILER x86_64-w64-mingw32-gcc-posix)
+          set(CMAKE_CXX_COMPILER x86_64-w64-mingw32-g++-posix)
+          set(CMAKE_RC_COMPILER x86_64-w64-mingw32-windres)
+          set(CMAKE_FIND_ROOT_PATH /usr/x86_64-w64-mingw32)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          EOF
+          cmake -S "$RUNNER_TEMP/sdl2-src" -B "$RUNNER_TEMP/sdl2-build" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/mingw64-toolchain.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl2-install" \
+            -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST=OFF \
+            -DSDL_AUDIO=OFF -DSDL_JOYSTICK=OFF -DSDL_HAPTIC=OFF \
+            -DSDL_SENSOR=OFF -DSDL_HIDAPI=OFF -DSDL_POWER=OFF \
+            -DSDL_RENDER_D3D=OFF -DSDL_OPENGL=OFF -DSDL_OPENGLES=OFF \
+            -DSDL_VULKAN=OFF -DSDL_METAL=OFF
+          cmake --build "$RUNNER_TEMP/sdl2-build" --target install -j"$(nproc)"
+          ls -lh "$RUNNER_TEMP/sdl2-install/lib/libSDL2.a"
+
+      - name: Fetch pinned Nuklear 4.12.8, miniz 3.1.2, stb & NanoSVG (Public Domain / MIT / zlib)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nuklear-src" "$RUNNER_TEMP/miniz-src" "$RUNNER_TEMP/miniz-inc" "$RUNNER_TEMP/stb-src" "$RUNNER_TEMP/nanosvg-src"
+          git -C "$RUNNER_TEMP/nuklear-src" init -q
+          git -C "$RUNNER_TEMP/nuklear-src" fetch -q --depth=1 "$NUKLEAR_REPO" "$NUKLEAR_COMMIT"
+          git -C "$RUNNER_TEMP/nuklear-src" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/nuklear-src" rev-parse HEAD)" = "$NUKLEAR_COMMIT"
+
+          git -C "$RUNNER_TEMP/miniz-src" init -q
+          git -C "$RUNNER_TEMP/miniz-src" fetch -q --depth=1 "$MINIZ_REPO" "$MINIZ_COMMIT"
+          git -C "$RUNNER_TEMP/miniz-src" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/miniz-src" rev-parse HEAD)" = "$MINIZ_COMMIT"
+          cat > "$RUNNER_TEMP/miniz-inc/miniz_export.h" <<'EOF'
+          #pragma once
+          #ifndef MINIZ_EXPORT
+          #define MINIZ_EXPORT
+          #endif
+          #ifndef MINIZ_NO_EXPORT
+          #define MINIZ_NO_EXPORT
+          #endif
+          EOF
+
+          git -C "$RUNNER_TEMP/stb-src" init -q
+          git -C "$RUNNER_TEMP/stb-src" fetch -q --depth=1 "$STB_REPO" "$STB_COMMIT"
+          git -C "$RUNNER_TEMP/stb-src" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/stb-src" rev-parse HEAD)" = "$STB_COMMIT"
+
+          git -C "$RUNNER_TEMP/nanosvg-src" init -q
+          git -C "$RUNNER_TEMP/nanosvg-src" fetch -q --depth=1 "$NANOSVG_REPO" "$NANOSVG_COMMIT"
+          git -C "$RUNNER_TEMP/nanosvg-src" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/nanosvg-src" rev-parse HEAD)" = "$NANOSVG_COMMIT"
+
+          mkdir -p "$RUNNER_TEMP/microui-src"
+          git -C "$RUNNER_TEMP/microui-src" init -q
+          git -C "$RUNNER_TEMP/microui-src" fetch -q --depth=1 "$MICROUI_REPO" "$MICROUI_COMMIT"
+          git -C "$RUNNER_TEMP/microui-src" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/microui-src" rev-parse HEAD)" = "$MICROUI_COMMIT"
+
+          sha256sum \
+            "$RUNNER_TEMP/nuklear-src/nuklear.h" \
+            "$RUNNER_TEMP/nuklear-src/demo/gdi/nuklear_gdi.h" \
+            "$RUNNER_TEMP/miniz-src/miniz.c" \
+            "$RUNNER_TEMP/miniz-src/miniz.h" \
+            "$RUNNER_TEMP/stb-src/stb_image.h" \
+            "$RUNNER_TEMP/stb-src/stb_image_write.h" \
+            "$RUNNER_TEMP/stb-src/stb_truetype.h" \
+            "$RUNNER_TEMP/nanosvg-src/src/nanosvg.h" \
+            "$RUNNER_TEMP/nanosvg-src/src/nanosvgrast.h" \
+            "$RUNNER_TEMP/microui-src/src/microui.h" \
+            "$RUNNER_TEMP/microui-src/src/microui.c"
+
+      - name: Compile tp1..tp4 third-party PEs & vtable provider .so
+        run: |
+          set -euo pipefail
+          CC=x86_64-w64-mingw32-gcc-posix
+          command -v "$CC" >/dev/null || CC=x86_64-w64-mingw32-gcc
+          mkdir -p out/third-party-pe
+
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static -mconsole \
+            -I "$RUNNER_TEMP/sdl2-install/include/SDL2" -I test/third-party-pe/pe \
+            -o out/third-party-pe/tp1_sdl2_sprite.exe \
+            test/third-party-pe/pe/tp1_sdl2_sprite.c \
+            "$RUNNER_TEMP/sdl2-install/lib/libSDL2.a" \
+            -lm -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 -lversion -luuid \
+            -ladvapi32 -lsetupapi -lshell32 -lcfgmgr32 -lmsimg32
+
+          "$CC" -std=c11 -O2 -w -c \
+            -I "$RUNNER_TEMP/nuklear-src" -I "$RUNNER_TEMP/nuklear-src/demo/gdi" \
+            -o "$RUNNER_TEMP/tp2_nuklear_impl.o" \
+            test/third-party-pe/pe/tp2_nuklear_impl.c
+
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static -mconsole \
+            -I "$RUNNER_TEMP/nuklear-src" -I "$RUNNER_TEMP/nuklear-src/demo/gdi" -I test/third-party-pe/pe \
+            -o out/third-party-pe/tp2_nuklear_gdi.exe \
+            test/third-party-pe/pe/tp2_nuklear_gdi.c \
+            "$RUNNER_TEMP/tp2_nuklear_impl.o" \
+            -lm -lgdi32 -luser32 -lmsimg32
+
+          "$CC" -std=c11 -O2 -w -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_APIS -c \
+            -I "$RUNNER_TEMP/miniz-src" -I "$RUNNER_TEMP/miniz-inc" \
+            -o "$RUNNER_TEMP/miniz.o" "$RUNNER_TEMP/miniz-src/miniz.c"
+          "$CC" -std=c11 -O2 -w -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_APIS -c \
+            -I "$RUNNER_TEMP/miniz-src" -I "$RUNNER_TEMP/miniz-inc" \
+            -o "$RUNNER_TEMP/miniz_tdef.o" "$RUNNER_TEMP/miniz-src/miniz_tdef.c"
+          "$CC" -std=c11 -O2 -w -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_APIS -c \
+            -I "$RUNNER_TEMP/miniz-src" -I "$RUNNER_TEMP/miniz-inc" \
+            -o "$RUNNER_TEMP/miniz_tinfl.o" "$RUNNER_TEMP/miniz-src/miniz_tinfl.c"
+          "$CC" -std=c11 -O2 -w -c \
+            -I "$RUNNER_TEMP/stb-src" \
+            -o "$RUNNER_TEMP/tp3_miniz_stb_impl.o" \
+            test/third-party-pe/pe/tp3_miniz_stb_impl.c
+
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-function -s -static -mconsole \
+            -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_APIS \
+            -I "$RUNNER_TEMP/miniz-src" -I "$RUNNER_TEMP/miniz-inc" -I "$RUNNER_TEMP/stb-src" -I test/third-party-pe/pe \
+            -o out/third-party-pe/tp3_miniz_stb_gdi.exe \
+            test/third-party-pe/pe/tp3_miniz_stb_gdi.c \
+            "$RUNNER_TEMP/miniz.o" "$RUNNER_TEMP/miniz_tdef.o" "$RUNNER_TEMP/miniz_tinfl.o" \
+            "$RUNNER_TEMP/tp3_miniz_stb_impl.o" \
+            -lm -lgdi32 -luser32 -lmsimg32
+
+          "$CC" -std=c11 -O2 -w -c \
+            -I "$RUNNER_TEMP/nanosvg-src/src" \
+            -o "$RUNNER_TEMP/tp4_nanosvg_impl.o" \
+            test/third-party-pe/pe/tp4_nanosvg_impl.c
+
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static -mconsole \
+            -I "$RUNNER_TEMP/nanosvg-src/src" -I test/third-party-pe/pe \
+            -o out/third-party-pe/tp4_nanosvg_gdi.exe \
+            test/third-party-pe/pe/tp4_nanosvg_gdi.c \
+            "$RUNNER_TEMP/tp4_nanosvg_impl.o" \
+            -lm -lgdi32 -luser32 -lmsimg32
+
+          "$CC" -std=c11 -O2 -w -c \
+            -I "$RUNNER_TEMP/microui-src/src" \
+            -o "$RUNNER_TEMP/microui.o" \
+            "$RUNNER_TEMP/microui-src/src/microui.c"
+
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static -mconsole \
+            -I "$RUNNER_TEMP/microui-src/src" -I test/third-party-pe/pe \
+            -o out/third-party-pe/tp5_microui_gdi.exe \
+            test/third-party-pe/pe/tp5_microui_gdi.c \
+            "$RUNNER_TEMP/microui.o" \
+            -lm -lgdi32 -luser32 -lmsimg32
+
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static -mconsole \
+            -I "$RUNNER_TEMP/stb-src" -I test/third-party-pe/pe \
+            -o out/third-party-pe/tp6_stb_truetype_gdi.exe \
+            test/third-party-pe/pe/tp6_stb_truetype_gdi.c \
+            "$RUNNER_TEMP/tp3_miniz_stb_impl.o" \
+            -lm -lgdi32 -luser32 -lmsimg32
+
+          gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -I test/third-party-pe/thunk -I test/real-app-profile/coarse/abi10 \
+            -o out/third-party-pe/libkwfex_wine_vtable_c2_provider.so \
+            test/third-party-pe/thunk/wine_c2_vtable_provider.c
+
+          NK_H_SHA="$(sha256sum "$RUNNER_TEMP/nuklear-src/nuklear.h" | awk '{print $1}')"
+          NK_GDI_SHA="$(sha256sum "$RUNNER_TEMP/nuklear-src/demo/gdi/nuklear_gdi.h" | awk '{print $1}')"
+          MZ_C_SHA="$(sha256sum "$RUNNER_TEMP/miniz-src/miniz.c" | awk '{print $1}')"
+          STBI_SHA="$(sha256sum "$RUNNER_TEMP/stb-src/stb_image.h" | awk '{print $1}')"
+          STBTT_SHA="$(sha256sum "$RUNNER_TEMP/stb-src/stb_truetype.h" | awk '{print $1}')"
+          NSVG_H_SHA="$(sha256sum "$RUNNER_TEMP/nanosvg-src/src/nanosvg.h" | awk '{print $1}')"
+          NSVG_R_SHA="$(sha256sum "$RUNNER_TEMP/nanosvg-src/src/nanosvgrast.h" | awk '{print $1}')"
+          MU_H_SHA="$(sha256sum "$RUNNER_TEMP/microui-src/src/microui.h" | awk '{print $1}')"
+          MU_C_SHA="$(sha256sum "$RUNNER_TEMP/microui-src/src/microui.c" | awk '{print $1}')"
+          cat > out/third-party-pe/upstream-manifest.json <<EOF
+          {
+            "workload_class": "third_party_upstream_pe",
+            "tp1_sdl2": {
+              "project": "libsdl-org/SDL",
+              "version": "${SDL2_VERSION}",
+              "license": "zlib",
+              "target": "dibsection_via_proto_dc",
+              "tarball_sha256": "${SDL2_SHA256}"
+            },
+            "tp2_nuklear": {
+              "project": "Immediate-Mode-UI/Nuklear",
+              "version": "4.12.8",
+              "license": "Public Domain / MIT",
+              "target": "ddb",
+              "commit": "${NUKLEAR_COMMIT}",
+              "nuklear_h_sha256": "${NK_H_SHA}",
+              "nuklear_gdi_h_sha256": "${NK_GDI_SHA}"
+            },
+            "tp3_miniz_stb": {
+              "miniz_project": "richgel999/miniz",
+              "miniz_version": "3.1.2",
+              "miniz_license": "MIT",
+              "miniz_commit": "${MINIZ_COMMIT}",
+              "miniz_c_sha256": "${MZ_C_SHA}",
+              "stb_project": "nothings/stb",
+              "stb_license": "Public Domain / MIT",
+              "stb_commit": "${STB_COMMIT}",
+              "stb_image_h_sha256": "${STBI_SHA}",
+              "stb_truetype_h_sha256": "${STBTT_SHA}",
+              "target": "ddb"
+            },
+            "tp4_nanosvg": {
+              "project": "memononen/nanosvg",
+              "license": "zlib",
+              "target": "ddb",
+              "commit": "${NANOSVG_COMMIT}",
+              "nanosvg_h_sha256": "${NSVG_H_SHA}",
+              "nanosvgrast_h_sha256": "${NSVG_R_SHA}"
+            },
+            "tp5_microui": {
+              "project": "rxi/microui",
+              "version": "2.02",
+              "license": "MIT",
+              "target": "ddb",
+              "commit": "${MICROUI_COMMIT}",
+              "microui_h_sha256": "${MU_H_SHA}",
+              "microui_c_sha256": "${MU_C_SHA}"
+            },
+            "tp6_stb_truetype": {
+              "project": "nothings/stb",
+              "license": "Public Domain / MIT",
+              "target": "ddb",
+              "commit": "${STB_COMMIT}",
+              "stb_truetype_h_sha256": "${STBTT_SHA}"
+            }
+          }
+          EOF
+          ls -lh out/third-party-pe/
+          sha256sum out/third-party-pe/*.exe out/third-party-pe/*.so > out/third-party-pe/SHA256SUMS
+          cat out/third-party-pe/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: third-party-pe-${{ github.sha }}
+          path: out/third-party-pe
+          retention-days: 14
+
+  live-abi10-third-party-pe:
+    name: Live ABI 10 Linux Wine 11.0 4-Arm (stock_x86 vs vtable_m1 vs llvm_mem1_inline_dtlb vs autobatch_ddb)
+    needs: [build-third-party-pe]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
+      COARSE_RUN_ID: '53300623066'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-5fd0de6fb168c1ee2b85338e8aab8d92e9b85b73
+      LLVM_MEM1_RUN_ID: '53298842354'
+      LLVM_MEM1_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-2ce7c73d6f45c70e8b04ca42c5dc23975fdae2d7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: third-party-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52933427651'
+          name: kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163
+          path: inputs/c2-kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53063478751'
+          name: wine-win32u-inline-cd-9a3154679e28e3bc96b4b2e9936348f4df4ccda6
+          path: inputs/h3-inline-cd
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.COARSE_RUN_ID }}
+          name: ${{ env.COARSE_ARTIFACT_NAME }}
+          path: inputs/coarse-pipelines
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.LLVM_MEM1_RUN_ID }}
+          name: ${{ env.LLVM_MEM1_ARTIFACT_NAME }}
+          path: inputs/llvm-mem1
+
+      - name: Compute M1 vtable win32u.so cache key
+        id: vt-build
+        run: |
+          set -euo pipefail
+          PATCH_SHA="$(sha256sum test/third-party-pe/thunk/win32u-dib-vtable-m1-hook.patch | awk '{print $1}')"
+          echo "patch_sha=$PATCH_SHA" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        id: vt-cache
+        with:
+          path: out/win32u-vtable-m1
+          key: agy-tp-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-aa16g-strip-u2404
+
+      - name: Compile M1 vtable win32u.so overlay if cache miss
+        if: steps.vt-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            flex bison gcc make pkg-config git libfreetype-dev libfontconfig-dev
+          mkdir -p /tmp/wine-vt-src /tmp/wine-vt-build out/win32u-vtable-m1
+          git -C /tmp/wine-vt-src init -q
+          git -C /tmp/wine-vt-src fetch -q --depth=1 https://github.com/wine-mirror/wine.git "$WINE_PIN"
+          git -C /tmp/wine-vt-src checkout -q FETCH_HEAD
+          git -C /tmp/wine-vt-src apply --check "$PWD/test/third-party-pe/thunk/win32u-dib-vtable-m1-hook.patch"
+          git -C /tmp/wine-vt-src apply "$PWD/test/third-party-pe/thunk/win32u-dib-vtable-m1-hook.patch"
+          cd /tmp/wine-vt-build
+          /tmp/wine-vt-src/configure \
+            --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
+            --without-alsa --without-pulse --without-dbus --without-gnutls --without-cups \
+            --without-sane --without-gphoto --without-usb --without-opencl --without-v4l2 \
+            --without-netapi --without-pcap --without-krb5 --without-ldap --without-ffmpeg \
+            --without-gstreamer --without-oss --without-udev --without-sdl --without-wayland \
+            --without-pcsclite \
+            >/tmp/wine-vt-cfg.log 2>&1 || { tail -n 80 /tmp/wine-vt-cfg.log; exit 1; }
+          make -j"$(nproc)" dlls/win32u/x86_64-unix/win32u.so >/tmp/wine-vt-make.log 2>&1 || \
+            make -j"$(nproc)" dlls/win32u/win32u.so >/tmp/wine-vt-make.log 2>&1 || \
+            { tail -n 100 /tmp/wine-vt-make.log; exit 1; }
+          BUILT_SO="$(find /tmp/wine-vt-build/dlls/win32u -name win32u.so | head -n 1)"
+          test -n "$BUILT_SO"
+          cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
+          ls -lh "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
+          strip --strip-unneeded "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
+          ls -lh "$GITHUB_WORKSPACE/out/win32u-vtable-m1/win32u.so"
+
+      - name: Boot ABI 10 Linux Wine 11.0 (5 arms x 3 trials) and verify pixel parity
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          UNKERNEL="$RUNNER_TEMP/unkernel-tp-pe"
+          cp -a vendor/unkernel "$UNKERNEL"
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const src = fs.readFileSync(p, "utf8");
+            const anchor = "\t\tconst imports: Record<string, Record<string, unknown>> = {\n\t\t\tenv: { memory: this.memory },\n\t\t\tunkernel,\n\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n";
+            if (src.split(anchor).length !== 2) throw new Error("anchor mismatch");
+            const repl = anchor + "\t\timports.kwfex_fex = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexFastmemHost; if (!h) throw new Error(\"kwfex_fex.dispatch missing\"); return h.dispatch(this.exports, this.memory, ...args); } };\n";
+            fs.writeFileSync(p, src.replace(anchor, repl));
+          ' "$UNKERNEL/js/core/kernel.ts"
+
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_mem1_w64.wasm' | head -n 1)"
+          LLVM_INLINE_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-simd-il2.wasm' | head -n 1)"
+          if [ -z "$LLVM_INLINE_WASM" ]; then
+            LLVM_INLINE_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-inline-dtlb-il2.wasm' | head -n 1)"
+          fi
+          if [ -z "$LLVM_INLINE_WASM" ]; then
+            LLVM_INLINE_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-simd.wasm' | head -n 1)"
+          fi
+          if [ -z "$LLVM_INLINE_WASM" ]; then
+            LLVM_INLINE_WASM="$(find inputs/llvm-mem1 -name 'wine-kpf1-mem1-inline-dtlb.wasm' | head -n 1)"
+          fi
+          test -n "$C2_KERNEL64" -a -n "$KBT1_WASM" -a -n "$LLVM_INLINE_WASM"
+          echo "Using KBT1_WASM=$KBT1_WASM"
+          echo "Using LLVM_INLINE_WASM=$LLVM_INLINE_WASM"
+
+          wdir="$RUNNER_TEMP/tp-pe-vm-work"
+          mkdir -p "$wdir" out/third-party-pe-report
+          cp -f inputs/pe/upstream-manifest.json out/third-party-pe-report/upstream-manifest.json
+
+          PROBE_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          if [ ! -f "$PROBE_FONT" ]; then
+            sudo apt-get -o Acquire::Retries=3 update -qq
+            sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends fonts-dejavu-core
+          fi
+          test -f "$PROBE_FONT"
+
+          # Arm 1: stock_x86 baseline
+          node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+            --arm stock_x86 \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/third-party-pe-report" \
+            --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+            --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+            --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
+            --tp3-font "$PROBE_FONT" \
+            --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
+            --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
+            --tp6-pe "$PWD/inputs/pe/tp6_stb_truetype_gdi.exe" \
+            --trials 3
+
+          # Arm 1b: stock_on_c2_win32u (diagnostic control: C2 kernel + stripped patched win32u.so, hooks OFF)
+          node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+            --arm stock_on_c2_win32u \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/third-party-pe-report" \
+            --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+            --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+            --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
+            --tp3-font "$PROBE_FONT" \
+            --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
+            --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
+            --tp6-pe "$PWD/inputs/pe/tp6_stb_truetype_gdi.exe" \
+            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+            --trials 3
+
+          # Arm 2: vtable_m1 (fine-grained zero-copy mem1 Wasm)
+          NODE_OPTIONS="--import=$PWD/test/real-app-profile/thunk/abi10_vtable_m1_preload.mjs" \
+          KWFEX_WINE_VTABLE_ARM="manual_v128" \
+          KWFEX_WINE_PROFILE="up64" \
+          KWFEX_WINE_H3_DIR="$PWD/inputs/h3-inline-cd" \
+          node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+            --arm vtable_m1 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/third-party-pe-report" \
+            --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+            --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+            --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
+            --tp3-font "$PROBE_FONT" \
+            --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
+            --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
+            --tp6-pe "$PWD/inputs/pe/tp6_stb_truetype_gdi.exe" \
+            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --trials 3
+
+          # Arm 3: llvm_mem1_inline_dtlb (PR #126 inline-DTLB LLVM mem1 Wasm)
+          NODE_OPTIONS="--import=$PWD/test/third-party-pe/tp_llvm_inline_dtlb_preload.mjs" \
+          KWFEX_LLVM_MEM1_WASM="$PWD/$LLVM_INLINE_WASM" \
+          node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+            --arm llvm_mem1_inline_dtlb \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/third-party-pe-report" \
+            --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+            --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+            --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
+            --tp3-font "$PROBE_FONT" \
+            --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
+            --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
+            --tp6-pe "$PWD/inputs/pe/tp6_stb_truetype_gdi.exe" \
+            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --trials 3
+
+          # Arm 4: transparent_autobatch_ddb (DDB-safe default KWFEX_WINE_AUTOBATCH=ddb)
+          node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+            --arm transparent_autobatch_ddb \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/third-party-pe-report" \
+            --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+            --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+            --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
+            --tp3-font "$PROBE_FONT" \
+            --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
+            --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
+            --tp6-pe "$PWD/inputs/pe/tp6_stb_truetype_gdi.exe" \
+            --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --kbt1-wasm "$PWD/$KBT1_WASM" \
+            --autobatch-ddb \
+            --trials 3
+
+          node test/third-party-pe/compare_third_party_pe.mjs \
+            --dir "$PWD/out/third-party-pe-report" \
+            --out "$PWD/out/third-party-pe-report/third_party_pe_report.json" \
+            --md "$PWD/out/third-party-pe-report/third_party_pe_summary.md" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload third-party PE report & raw logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: third-party-pe-report-${{ github.sha }}
+          path: out/third-party-pe-report
+          retention-days: 14
+          if-no-files-found: warn
+
+  opt-in-tp-ktx2-kdf2-consumer-smoke:
+    name: Opt-In Combined KBT1 + #127 KTX2 + #128 KDF2 win32u.so Consumer Smoke (6 third-party PEs)
+    needs: [build-third-party-pe]
+    if: github.event_name == 'workflow_dispatch' && inputs.enable_tp_consumer_smoke == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
+      KTX2_REF: 95bd0bee0e50635a4964de456bc61f6edd0da5a8
+      KDF2_REF: 588453af098b24a7817050d3908e175c016b4ac5
+      HOST124_REF: 17fe213528a2e92e73981cd2ed63f732a3399698
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pithings/unkernel
+          ref: 242405bba3ba617b63044c03e6d7d8ce53bf82f1
+          path: vendor/unkernel
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: third-party-pe-${{ github.sha }}
+          path: inputs/pe
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52771126678'
+          name: upstream-up-abi10-88dec7f9462a11f0c409580692f0da9c74d1cb9a
+          path: inputs/stock
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52933427651'
+          name: kwemu-inline-c-d-89c82ff24aba989c79cc000a5c0b7e01ffe2d163
+          path: inputs/c2-kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '52817083327'
+          name: abi10-vk-bundle-947a11e4ca37c9818a50e21393c05f1c5c50c186
+          path: ${{ runner.temp }}/abi10-bundle
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53319112347'
+          name: kwfex-coarse-pipelines-fa693dc16284dc5ef6ae45ed39d7d5fbde0aa539
+          path: inputs/coarse-pipelines
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53319326706'
+          name: kwfex-ktx2-mem1-74192c085136c35e3a6688eb394af70dfcf7ad20
+          path: inputs/ktx2-mem1
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53319193834'
+          name: kwfex-dibdrv-component-mem1-588453af098b24a7817050d3908e175c016b4ac5
+          path: inputs/kdf2-mem1
+
+      - name: Install Wine build deps & fetch #127/#128 consumer overlays + Wine 11.0
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            flex bison gcc make pkg-config git libfreetype-dev libfontconfig-dev
+          mkdir -p /tmp/ktx2-ov /tmp/kdf2-ov /tmp/wine-k-src /tmp/wine-k-build out/tp-win32u-consumer-smoke
+          git -C /tmp/ktx2-ov init -q
+          git -C /tmp/ktx2-ov fetch -q --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "$KTX2_REF"
+          git -C /tmp/ktx2-ov checkout -q FETCH_HEAD -- \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_contract_v1.h \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration
+          git -C /tmp/kdf2-ov init -q
+          git -C /tmp/kdf2-ov fetch -q --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "$KDF2_REF"
+          git -C /tmp/kdf2-ov checkout -q FETCH_HEAD -- \
+            core/wine-thunk/dibdrv-component/dibdrv_kdf2_contract.h \
+            core/wine-thunk/dibdrv-component/wine_integration
+          git -C /tmp/wine-k-src init -q
+          git -C /tmp/wine-k-src fetch -q --depth=1 https://github.com/wine-mirror/wine.git "$WINE_PIN"
+          git -C /tmp/wine-k-src checkout -q FETCH_HEAD
+          echo "Checking strict zero-fuzz apply of #129 + #127 + #128 patches..."
+          git -C /tmp/wine-k-src apply --check "$PWD/test/third-party-pe/thunk/win32u-dib-vtable-m1-hook.patch"
+          git -C /tmp/wine-k-src apply --check "/tmp/ktx2-ov/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/win32u-freetype-ktx2-hook.patch"
+          git -C /tmp/wine-k-src apply --check "/tmp/kdf2-ov/core/wine-thunk/dibdrv-component/wine_integration/win32u-dibdrv-kdf2-hook.patch"
+          git -C /tmp/wine-k-src apply "$PWD/test/third-party-pe/thunk/win32u-dib-vtable-m1-hook.patch"
+          git -C /tmp/wine-k-src apply "/tmp/ktx2-ov/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/win32u-freetype-ktx2-hook.patch"
+          git -C /tmp/wine-k-src apply "/tmp/kdf2-ov/core/wine-thunk/dibdrv-component/wine_integration/win32u-dibdrv-kdf2-hook.patch"
+          cp /tmp/ktx2-ov/thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_contract_v1.h /tmp/wine-k-src/dlls/win32u/
+          cp /tmp/ktx2-ov/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.{h,c} /tmp/wine-k-src/dlls/win32u/
+          cp /tmp/kdf2-ov/core/wine-thunk/dibdrv-component/dibdrv_kdf2_contract.h /tmp/wine-k-src/dlls/win32u/dibdrv/
+          cp /tmp/kdf2-ov/core/wine-thunk/dibdrv-component/wine_integration/kdf2_c2_envelope.h /tmp/wine-k-src/dlls/win32u/dibdrv/
+          cp /tmp/kdf2-ov/core/wine-thunk/dibdrv-component/wine_integration/kdf2_win32u_consumer.{h,c} /tmp/wine-k-src/dlls/win32u/dibdrv/
+          cp /tmp/kdf2-ov/core/wine-thunk/dibdrv-component/wine_integration/kdf2_win32u_wine_glue.{h,c} /tmp/wine-k-src/dlls/win32u/dibdrv/
+          cp /tmp/kdf2-ov/core/wine-thunk/dibdrv-component/wine_integration/kdf2_win32u_real_bridge.c /tmp/wine-k-src/dlls/win32u/dibdrv/
+          awk '
+            /^[ \t]*freetype\.c[ \t]*\\?$/ && !done {
+              print
+              print "\tktx2_win32u_consumer.c \\"
+              print "\tdibdrv/kdf2_win32u_consumer.c \\"
+              print "\tdibdrv/kdf2_win32u_wine_glue.c \\"
+              print "\tdibdrv/kdf2_win32u_real_bridge.c \\"
+              done=1
+              next
+            }
+            { print }
+            END { if (!done) { print "ERROR: freetype.c not found in Makefile.in" > "/dev/stderr"; exit 1 } }
+          ' /tmp/wine-k-src/dlls/win32u/Makefile.in > /tmp/wine-k-src/dlls/win32u/Makefile.in.new
+          mv /tmp/wine-k-src/dlls/win32u/Makefile.in.new /tmp/wine-k-src/dlls/win32u/Makefile.in
+          cd /tmp/wine-k-build
+          /tmp/wine-k-src/configure \
+            --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
+            --without-alsa --without-pulse --without-dbus --without-gnutls --without-cups \
+            --without-sane --without-gphoto --without-usb --without-opencl --without-v4l2 \
+            --without-netapi --without-pcap --without-krb5 --without-ldap --without-ffmpeg \
+            --without-gstreamer --without-oss --without-udev --without-sdl --without-wayland \
+            --without-pcsclite \
+            CFLAGS="-O2 -I/tmp/wine-k-src/dlls/win32u -I/tmp/wine-k-src/dlls/win32u/dibdrv -DKWFEX_KTX2_WIN32U_HOOK -DKWFEX_KDF2_WIN32U_HOOK -DKWFEX_COARSE_USE_C2_ENVELOPE" \
+            >/tmp/wine-k-cfg.log 2>&1 || { tail -n 80 /tmp/wine-k-cfg.log; exit 1; }
+          grep -q "ktx2_win32u_consumer.o" /tmp/wine-k-build/Makefile || { echo "ERROR: ktx2_win32u_consumer.o missing from Unix Makefile"; exit 1; }
+          grep -q "kdf2_win32u_real_bridge.o" /tmp/wine-k-build/Makefile || { echo "ERROR: kdf2_win32u_real_bridge.o missing from Unix Makefile"; exit 1; }
+          grep -q "kdf2_win32u_consumer.o" /tmp/wine-k-build/Makefile || { echo "ERROR: kdf2_win32u_consumer.o missing from Unix Makefile"; exit 1; }
+          grep -q "kdf2_win32u_wine_glue.o" /tmp/wine-k-build/Makefile || { echo "ERROR: kdf2_win32u_wine_glue.o missing from Unix Makefile"; exit 1; }
+          make -j"$(nproc)" dlls/win32u/x86_64-unix/win32u.so >/tmp/wine-k-make.log 2>&1 || \
+            make -j"$(nproc)" dlls/win32u/win32u.so >/tmp/wine-k-make.log 2>&1 || \
+            { tail -n 100 /tmp/wine-k-make.log; exit 1; }
+          BUILT_SO="$(find /tmp/wine-k-build/dlls/win32u -name win32u.so | head -n 1)"
+          test -n "$BUILT_SO"
+          grep -qE "HAVE_FREETYPE|SONAME_LIBFREETYPE" /tmp/wine-k-build/include/config.h || { echo "ERROR: FreeType missing in combined win32u build"; tail -n 40 /tmp/wine-k-cfg.log; exit 1; }
+          strip --strip-unneeded "$BUILT_SO"
+          cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/tp-win32u-consumer-smoke/win32u.so"
+          ls -lh "$GITHUB_WORKSPACE/out/tp-win32u-consumer-smoke/win32u.so"
+          echo "COMBINED_KTX2_KDF2_WIN32U_SMOKE_BUILD_OK=1"
+
+      - name: Fetch pinned #124 ABI 10 coarse host (KTX2 + KDF2 + KBT1 dispatcher; git-fetched, not committed here)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/host124
+          git -C /tmp/host124 init -q
+          git -C /tmp/host124 fetch -q --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "$HOST124_REF"
+          git -C /tmp/host124 checkout -q FETCH_HEAD -- \
+            test/real-app-profile/coarse_abi10_host.mjs \
+            test/real-app-profile/coarse/abi10
+          test -f /tmp/host124/test/real-app-profile/coarse_abi10_host.mjs
+          node --check /tmp/host124/test/real-app-profile/coarse_abi10_host.mjs
+          node --check test/third-party-pe/verify_consumer_smoke.mjs
+
+      - name: Boot ABI 10 Linux Wine 11.0 combined consumer smoke (stock_x86 vs KBT1+KTX2+KDF2) on 6 third-party PEs
+        timeout-minutes: 48
+        run: |
+          set -euo pipefail
+          UNKERNEL="$RUNNER_TEMP/unkernel-tp-consumer-smoke"
+          cp -a vendor/unkernel "$UNKERNEL"
+          node -e '
+            const fs = require("fs");
+            const p = process.argv[1];
+            const src = fs.readFileSync(p, "utf8");
+            const anchor = "\t\tconst imports: Record<string, Record<string, unknown>> = {\n\t\t\tenv: { memory: this.memory },\n\t\t\tunkernel,\n\t\t\twasi_snapshot_preview1: this.wasi.imports(),\n\t\t};\n";
+            if (src.split(anchor).length !== 2) throw new Error("anchor mismatch");
+            const repl = anchor + "\t\timports.kwfex_fex = { dispatch: (...args: unknown[]) => { const h = (globalThis as any).__kwfexFastmemHost; if (!h) throw new Error(\"kwfex_fex.dispatch missing\"); return h.dispatch(this.exports, this.memory, ...args); } };\n";
+            fs.writeFileSync(p, src.replace(anchor, repl));
+          ' "$UNKERNEL/js/core/kernel.ts"
+          C2_KERNEL64="$(find inputs/c2-kernel -name candidate-kernel64.wasm | head -n 1)"
+          KBT1_WASM="$(find inputs/coarse-pipelines -name 'kbt1_sprite_batch_mem1_w64.wasm' | head -n 1)"
+          KTX2_WASM="$(find inputs/ktx2-mem1 -name 'ktx2_harfbuzz_ft_mem1_w64.wasm' | head -n 1)"
+          KDF2_WASM="$(find inputs/kdf2-mem1 -name 'wine-dibdrv-component-mem1.wasm' | head -n 1)"
+          test -n "$C2_KERNEL64" -a -n "$KBT1_WASM" -a -n "$KTX2_WASM" -a -n "$KDF2_WASM"
+          echo "Using KBT1_WASM=$KBT1_WASM KTX2_WASM=$KTX2_WASM KDF2_WASM=$KDF2_WASM"
+          PROBE_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          if [ ! -f "$PROBE_FONT" ]; then
+            sudo apt-get -o Acquire::Retries=3 update -qq
+            sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends fonts-dejavu-core
+          fi
+          test -f "$PROBE_FONT"
+          wdir="$RUNNER_TEMP/tp-consumer-smoke-work"
+          mkdir -p "$wdir" out/tp-consumer-smoke-report
+          cp -f inputs/pe/upstream-manifest.json out/tp-consumer-smoke-report/upstream-manifest.json
+
+          # Baseline: stock_x86 (1 trial) for exact pixel parity.
+          node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+            --arm stock_x86 \
+            --kernel "$PWD/inputs/stock/kernel64.wasm" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/tp-consumer-smoke-report" \
+            --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+            --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+            --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
+            --tp3-font "$PROBE_FONT" \
+            --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
+            --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
+            --tp6-pe "$PWD/inputs/pe/tp6_stb_truetype_gdi.exe" \
+            --fb-tiles \
+            --trials 1
+
+          # Smoke arm: KBT1 autobatch (DDB) + KTX2 + KDF2 consumers in one stripped win32u.so.
+          node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+            --arm consumer_smoke_ktx2_kdf2 \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/tp-consumer-smoke-report" \
+            --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+            --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+            --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
+            --tp3-font "$PROBE_FONT" \
+            --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
+            --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
+            --tp6-pe "$PWD/inputs/pe/tp6_stb_truetype_gdi.exe" \
+            --overlay-win32u "$PWD/out/tp-win32u-consumer-smoke/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --kbt1-wasm "$PWD/$KBT1_WASM" \
+            --ktx2-wasm "$PWD/$KTX2_WASM" \
+            --kdf2-wasm "$PWD/$KDF2_WASM" \
+            --coarse-host-module /tmp/host124/test/real-app-profile/coarse_abi10_host.mjs \
+            --enable-ktx2-kdf2-env \
+            --autobatch-ddb \
+            --fb-tiles \
+            --trials 1
+
+          # Isolation arms (same win32u.so + host, ONE consumer enabled each) to attribute any pixel mismatch.
+          for spec in "consumer_smoke_ktx2_only:--enable-ktx2-env" "consumer_smoke_kdf2_only:--enable-kdf2-env"; do
+            iso_arm="${spec%%:*}"
+            iso_flag="${spec##*:}"
+            node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+              --arm "$iso_arm" \
+              --kernel "$PWD/$C2_KERNEL64" \
+              --bundle "$RUNNER_TEMP/abi10-bundle" \
+              --upstream "$UNKERNEL" \
+              --work "$wdir" \
+              --out "$PWD/out/tp-consumer-smoke-report" \
+              --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+              --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+              --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
+              --tp3-font "$PROBE_FONT" \
+              --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
+              --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
+              --tp6-pe "$PWD/inputs/pe/tp6_stb_truetype_gdi.exe" \
+              --overlay-win32u "$PWD/out/tp-win32u-consumer-smoke/win32u.so" \
+              --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+              --kbt1-wasm "$PWD/$KBT1_WASM" \
+              --ktx2-wasm "$PWD/$KTX2_WASM" \
+              --kdf2-wasm "$PWD/$KDF2_WASM" \
+              --coarse-host-module /tmp/host124/test/real-app-profile/coarse_abi10_host.mjs \
+              "$iso_flag" \
+              --autobatch-ddb \
+              --fb-tiles \
+              --trials 1
+          done
+
+          # Op-mask bisect (tp2 only; #128 KWFEX_KDF2_OP_MASK bits: 0x01 LineTo, 0x02 Rect, 0x04 Ellipse, 0x08 RoundRect).
+          for mask in 0x01 0x02 0x04 0x08; do
+            node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+              --arm "consumer_smoke_kdf2_mask_${mask}" \
+              --kernel "$PWD/$C2_KERNEL64" \
+              --bundle "$RUNNER_TEMP/abi10-bundle" \
+              --upstream "$UNKERNEL" \
+              --work "$wdir" \
+              --out "$PWD/out/tp-consumer-smoke-report" \
+              --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+              --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+              --tp3-font "$PROBE_FONT" \
+              --overlay-win32u "$PWD/out/tp-win32u-consumer-smoke/win32u.so" \
+              --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+              --kbt1-wasm "$PWD/$KBT1_WASM" \
+              --ktx2-wasm "$PWD/$KTX2_WASM" \
+              --kdf2-wasm "$PWD/$KDF2_WASM" \
+              --coarse-host-module /tmp/host124/test/real-app-profile/coarse_abi10_host.mjs \
+              --enable-kdf2-env \
+              --kdf2-op-mask "$mask" \
+              --only tp2 \
+              --autobatch-ddb \
+              --fb-tiles \
+              --trials 1
+          done
+          # KDF2 without KBT1 autobatch: (a) overlay only, no provider => pure KDF2 on stock paths; (b) provider (vtable) but no autobatch.
+          node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+            --arm consumer_smoke_kdf2_pure \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/tp-consumer-smoke-report" \
+            --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+            --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+            --overlay-win32u "$PWD/out/tp-win32u-consumer-smoke/win32u.so" \
+            --ktx2-wasm "$PWD/$KTX2_WASM" \
+            --kdf2-wasm "$PWD/$KDF2_WASM" \
+            --coarse-host-module /tmp/host124/test/real-app-profile/coarse_abi10_host.mjs \
+            --enable-kdf2-env \
+            --only tp2 \
+            --fb-tiles \
+            --trials 1
+          node --experimental-strip-types test/third-party-pe/run_third_party_pe.mjs \
+            --arm consumer_smoke_kdf2_noab \
+            --kernel "$PWD/$C2_KERNEL64" \
+            --bundle "$RUNNER_TEMP/abi10-bundle" \
+            --upstream "$UNKERNEL" \
+            --work "$wdir" \
+            --out "$PWD/out/tp-consumer-smoke-report" \
+            --tp1-pe "$PWD/inputs/pe/tp1_sdl2_sprite.exe" \
+            --tp2-pe "$PWD/inputs/pe/tp2_nuklear_gdi.exe" \
+            --overlay-win32u "$PWD/out/tp-win32u-consumer-smoke/win32u.so" \
+            --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
+            --ktx2-wasm "$PWD/$KTX2_WASM" \
+            --kdf2-wasm "$PWD/$KDF2_WASM" \
+            --coarse-host-module /tmp/host124/test/real-app-profile/coarse_abi10_host.mjs \
+            --enable-kdf2-env \
+            --only tp2 \
+            --fb-tiles \
+            --trials 1
+          for noab_arm in consumer_smoke_kdf2_pure consumer_smoke_kdf2_noab; do
+            node test/third-party-pe/verify_consumer_smoke.mjs \
+              --base-dir "$PWD/out/tp-consumer-smoke-report" \
+              --smoke-dir "$PWD/out/tp-consumer-smoke-report" \
+              --smoke-arm "$noab_arm" \
+              --only-present \
+              | tee -a "$GITHUB_STEP_SUMMARY" || true
+          done
+          for mask in 0x01 0x02 0x04 0x08; do
+            node test/third-party-pe/verify_consumer_smoke.mjs \
+              --base-dir "$PWD/out/tp-consumer-smoke-report" \
+              --smoke-dir "$PWD/out/tp-consumer-smoke-report" \
+              --smoke-arm "consumer_smoke_kdf2_mask_${mask}" \
+              --only-present \
+              | tee -a "$GITHUB_STEP_SUMMARY" || true
+          done
+
+          rc=0
+          for smoke_arm in consumer_smoke_ktx2_kdf2 consumer_smoke_ktx2_only consumer_smoke_kdf2_only; do
+            node test/third-party-pe/verify_consumer_smoke.mjs \
+              --base-dir "$PWD/out/tp-consumer-smoke-report" \
+              --smoke-dir "$PWD/out/tp-consumer-smoke-report" \
+              --smoke-arm "$smoke_arm" \
+              | tee -a "$GITHUB_STEP_SUMMARY" || rc=1
+          done
+          test "$rc" = 0
+          echo "TP_CONSUMER_SMOKE_LIVE_ABI10_OK=1"
+
+      - name: Print KTX2/KDF2 consumer markers per PE
+        if: always()
+        run: |
+          set -euo pipefail
+          grep -H 'KTX2_W32_FIRST_HIT\|KDF2_W32_FIRST_HIT\|KTX2_W32_STATS\|KDF2_W32_STATS' out/tp-consumer-smoke-report/*consumer_smoke*stderr*.txt || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: third-party-pe-consumer-smoke-${{ github.sha }}
+          path: out/tp-consumer-smoke-report
+          retention-days: 14
+          if-no-files-found: warn
