@@ -1767,8 +1767,45 @@ const subrectBench = {};
     assert.equal(sha256(h.readBytes(SR_DST, FB_LEN)), sha256(fbInit), `${armName} multirect copy last-rect 0 bytes mutated`);
     h.setMode(lastRectPage, 4096, {});
     checks += 4;
+
+    // 8. Nuklear-profile tiny-widget micro-benchmarks (16x16, 120x20, 64x18 on 512x256 stride=2048)
+    //    BOTH scattered-4K AND contiguous (proves 1-lookup zero-preflight fast path on contig!)
+    const nkBench = { scattered_4k: {}, contig: {} };
+    const nkDstC = 0x00007fff6d000000n, nkSrcC = 0x000055556d400000n;
+    h.mapContig(nkDstC, FB_LEN);
+    h.mapContig(nkSrcC, FB_LEN);
+    h.writeBytes(nkDstC, fbInit);
+    h.writeBytes(nkSrcC, fbSrc);
+    for (const [layout, dVa, sVa] of [["scattered_4k", SR_DST, SR_SRC], ["contig", nkDstC, nkSrcC]]) {
+      for (const [w, hgt] of [[16, 16], [120, 20], [64, 18]]) {
+        const key = `${w}x${hgt}`;
+        const rcs = encodeRects([[24, 16, 24 + w, 16 + hgt]]);
+        const qS = encodeKpf1({ op: 1, numRects: 1, dstVa: dVa, rectsVa: SR_RC, w: FB_W, h: FB_H, stride: FB_ST, xorM: 0x00224466 });
+        const qC = encodeKpf1({ op: 2, numRects: 1, dstVa: dVa, srcVa: sVa, rectsVa: SR_RC, w: FB_W, h: FB_H, stride: FB_ST, rop2: 13 });
+        const qB = encodeKpf1({ op: 3, numRects: 1, dstVa: dVa, srcVa: sVa, rectsVa: SR_RC, w: FB_W, h: FB_H, stride: FB_ST, ca: 191, af: 1 });
+        const bNk = (lbl, q) => {
+          h.resetStats();
+          assert.equal(runSub(q, rcs), 0, `${armName} nk ${layout} ${key} ${lbl} rc`);
+          assertZeroS(h.getStats(), `${armName} nk ${layout} ${key} ${lbl}`);
+          return benchStats(() => runSub(q, rcs));
+        };
+        nkBench[layout][key] = {
+          solid_ms: bNk("solid", qS),
+          copy_ms:  bNk("copy", qC),
+          blend_ms: bNk("blend", qB),
+        };
+      }
+    }
+    subrectBench[armName].nuklear_tiny_widgets = nkBench;
   }
   const s2 = subrectBench.il2 || subrectBench.il1;
+  const nk2 = s2.nuklear_tiny_widgets;
+  console.log(
+    `MEM1_NUKLEAR_TINY_WIDGETS=PASS warm_slices=0r/0w/0pfR/0pfW ` +
+    `scat_16x16(s=${nk2.scattered_4k["16x16"].solid_ms.median},c=${nk2.scattered_4k["16x16"].copy_ms.median},b=${nk2.scattered_4k["16x16"].blend_ms.median}) ` +
+    `contig_16x16(s=${nk2.contig["16x16"].solid_ms.median},c=${nk2.contig["16x16"].copy_ms.median},b=${nk2.contig["16x16"].blend_ms.median}) ` +
+    `contig_120x20(s=${nk2.contig["120x20"].solid_ms.median},c=${nk2.contig["120x20"].copy_ms.median},b=${nk2.contig["120x20"].blend_ms.median})`
+  );
   console.log(
     `MEM1_SUBRECT_BULK2D=PASS overlap_dirs=8 bind_gen=mem0,mem1,off code_flag=-6 warm_slices=0r/0w/0pfR/0pfW ` +
     `32x32(s=${s2["32x32_on_512x256"].solid_ms.median},c=${s2["32x32_on_512x256"].copy_ms.median},b=${s2["32x32_on_512x256"].blend_ms.median}) ` +

@@ -706,6 +706,97 @@ static inline int32_t bulk_rect_fill32_unchecked(
   return 0;
 }
 
+static inline int32_t bulk_rect_fill32_internal(
+    uint64_t dst_va, int32_t dst_stride, uint64_t d_st, uint64_t row_bytes,
+    uint32_t height, uint32_t bgra, uint64_t total_span) {
+  int is_uniform = (((bgra & 0xffu) * 0x01010101u) == bgra);
+  /* 1-lookup tiny-widget fast path: when one direct C2 DTLB lookup covers the
+   * entire widget [dst_va, dst_va + total_span), skip kwfex_c1_preflight_rect_write
+   * AND all per-row cached_lookup_span calls (strict CODE_FLAG -> -6 fail-closed!). */
+  if (total_span <= (uint64_t)WIN_SIZE) {
+    uint64_t dst_off = 0u;
+    int32_t dgot = dtlb_lookup_span_direct(dst_va, (int32_t)total_span, 1, &dst_off);
+    if (dgot == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+    if (dgot >= (int32_t)total_span) {
+      if (row_bytes == d_st && is_uniform) {
+        m1_fill_b(dst_off, bgra & 0xffu, (uint32_t)total_span);
+        return 0;
+      }
+      uint32_t bv = bgra & 0xffu;
+      uint32_t cnt = (uint32_t)(row_bytes >> 2u);
+      for (uint32_t y = 0u; y < height; ++y) {
+        uint64_t roff = dst_off + (uint64_t)y * d_st;
+        if (is_uniform) m1_fill_b(roff, bv, (uint32_t)row_bytes);
+        else kwfex_mem1_fill_u32(roff, bgra, cnt);
+      }
+      return 0;
+    }
+  }
+  int32_t prc = kwfex_c1_preflight_rect_write(dst_va, dst_stride, (int32_t)row_bytes, (int32_t)height);
+  if (prc != 0) return prc;
+  return bulk_rect_fill32_unchecked(dst_va, d_st, row_bytes, height, bgra);
+}
+
+static inline int32_t bulk_rect_copy32_internal(
+    uint64_t dst_va, int32_t dst_stride, uint64_t d_st,
+    uint64_t src_va, int32_t src_stride, uint64_t s_st,
+    uint64_t row_bytes, uint32_t height, uint64_t d_total, uint64_t s_total) {
+  /* Crossing-stride overlap guard: defer cleanly to verbatim Wine copy_rect_32. */
+  if (d_st != s_st) {
+    int disjoint = (dst_va + d_total <= src_va) || (src_va + s_total <= dst_va);
+    if (!disjoint) return 1;
+  }
+  /* 1-lookup tiny-widget fast path (contiguous 1..16 pages covering full dst & src). */
+  if (d_total <= (uint64_t)WIN_SIZE && s_total <= (uint64_t)WIN_SIZE) {
+    uint64_t dst_off = 0u, src_off = 0u;
+    int32_t wdgot = dtlb_lookup_span_direct(dst_va, (int32_t)d_total, 1, &dst_off);
+    if (wdgot == KWFEX_FM_ST_CODE_FLAG) return KWFEX_FM_ST_CODE_FLAG;
+    if (wdgot >= (int32_t)d_total) {
+      int32_t rdgot = dtlb_lookup_span_direct(src_va, (int32_t)s_total, 0, &src_off);
+      if (rdgot >= (int32_t)s_total) {
+        if (dst_va == src_va && d_st == s_st) return 0;
+        if (row_bytes == d_st && row_bytes == s_st) {
+          m1_copy_g2g(dst_off, src_off, (uint32_t)d_total);
+          return 0;
+        }
+        uint32_t rb = (uint32_t)row_bytes;
+        if (dst_va >= src_va) {
+          for (uint32_t i = height; i > 0u; --i) {
+            uint32_t y = i - 1u;
+            m1_copy_g2g(dst_off + (uint64_t)y * d_st, src_off + (uint64_t)y * s_st, rb);
+          }
+        } else {
+          for (uint32_t y = 0u; y < height; ++y) {
+            m1_copy_g2g(dst_off + (uint64_t)y * d_st, src_off + (uint64_t)y * s_st, rb);
+          }
+        }
+        return 0;
+      }
+    }
+  }
+  int32_t prc = kwfex_c1_preflight_rect_rw(dst_va, dst_stride, src_va, src_stride, (int32_t)row_bytes, (int32_t)height);
+  if (prc != 0) return prc;
+  if (dst_va == src_va && d_st == s_st) return 0;
+  if (row_bytes == d_st && row_bytes == s_st) {
+    return bulk_copy_span_unchecked(dst_va, src_va, d_total);
+  }
+  if (dst_va >= src_va) {
+    for (uint32_t i = height; i > 0u; --i) {
+      uint32_t y = i - 1u;
+      int32_t rc = bulk_copy_span_unchecked(
+          dst_va + (uint64_t)y * d_st, src_va + (uint64_t)y * s_st, row_bytes);
+      if (rc != 0) return rc;
+    }
+  } else {
+    for (uint32_t y = 0u; y < height; ++y) {
+      int32_t rc = bulk_copy_span_unchecked(
+          dst_va + (uint64_t)y * d_st, src_va + (uint64_t)y * s_st, row_bytes);
+      if (rc != 0) return rc;
+    }
+  }
+  return 0;
+}
+
 __attribute__((visibility("default")))
 int32_t kwfex_mem1_bulk_rect_fill32_v1(
     uint64_t dst_va, int32_t dst_stride, uint32_t width_px, uint32_t height, uint32_t bgra) {
@@ -722,9 +813,7 @@ int32_t kwfex_mem1_bulk_rect_fill32_v1(
   maybe_sync_gen();
   /* Always bump epoch on direct public entry so stale MRU can never bypass CODE_FLAG (#8438). */
   epoch_bump();
-  int32_t prc = kwfex_c1_preflight_rect_write(dst_va, dst_stride, (int32_t)row_bytes, (int32_t)height);
-  if (prc != 0) return prc;
-  return bulk_rect_fill32_unchecked(dst_va, d_st, row_bytes, height, bgra);
+  return bulk_rect_fill32_internal(dst_va, dst_stride, d_st, row_bytes, height, bgra, total_span);
 }
 
 __attribute__((visibility("default")))
@@ -748,35 +837,7 @@ int32_t kwfex_mem1_bulk_rect_copy_v1(
   maybe_sync_gen();
   /* Always bump epoch on direct public entry so stale MRU can never bypass CODE_FLAG (#8438). */
   epoch_bump();
-  int32_t prc = kwfex_c1_preflight_rect_rw(dst_va, dst_stride, src_va, src_stride, (int32_t)row_bytes, (int32_t)height);
-  if (prc != 0) return prc;
-  if (dst_va == src_va && d_st == s_st) return 0;
-
-  if (row_bytes == d_st && row_bytes == s_st) {
-    return bulk_copy_span_unchecked(dst_va, src_va, d_total);
-  }
-  /* When strides differ and the 2D bounding intervals overlap, rows can cross
-   * each other so a single top-down/bottom-up order is unsafe; return 1 so the
-   * caller falls back cleanly (e.g. verbatim Wine copy_rect_32). */
-  if (d_st != s_st) {
-    int disjoint = (dst_va + d_total <= src_va) || (src_va + s_total <= dst_va);
-    if (!disjoint) return 1;
-  }
-  if (dst_va >= src_va) {
-    for (uint32_t i = height; i > 0u; --i) {
-      uint32_t y = i - 1u;
-      int32_t rc = bulk_copy_span_unchecked(
-          dst_va + (uint64_t)y * d_st, src_va + (uint64_t)y * s_st, row_bytes);
-      if (rc != 0) return rc;
-    }
-  } else {
-    for (uint32_t y = 0u; y < height; ++y) {
-      int32_t rc = bulk_copy_span_unchecked(
-          dst_va + (uint64_t)y * d_st, src_va + (uint64_t)y * s_st, row_bytes);
-      if (rc != 0) return rc;
-    }
-  }
-  return 0;
+  return bulk_rect_copy32_internal(dst_va, dst_stride, d_st, src_va, src_stride, s_st, row_bytes, height, d_total, s_total);
 }
 
 /* Atomic multi-rect clipped 32bpp Bulk2D copy (private RECT list: l,t,r,b int32[4]).
@@ -957,16 +1018,19 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
             uint64_t dy   = (uint64_t)rt * (uint64_t)(uint32_t)dst;
             uint64_t dx   = (uint64_t)rl * 4u;
             uint64_t dlen = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)dst + (uint64_t)rw * 4u;
-            /* Fast path 1: pure solid (and_mask == 0) via atomic Bulk2D fill */
-            if (op == 1u && rd_u32_p(p, 40) == 0u &&
+            /* Fast path 1: pure solid (and_mask == 0) via internal Bulk2D fill
+             * (zero duplicate epoch_bump/maybe_sync_gen, 1-lookup 1..16 page path!) */
+            uint64_t row_bytes = (uint64_t)(uint32_t)rw * 4u;
+            uint64_t d_st = (uint64_t)(uint32_t)dst;
+            if (op == 1u && rd_u32_p(p, 40) == 0u && row_bytes <= d_st &&
                 dbits <= UINT64_MAX - dy && dbits + dy <= UINT64_MAX - dx &&
                 (dbits + dy + dx) <= UINT64_MAX - (dlen - 1u)) {
-              int32_t st = kwfex_mem1_bulk_rect_fill32_v1(
-                  dbits + dy + dx, dst, (uint32_t)rw, (uint32_t)rh, rd_u32_p(p, 44));
+              int32_t st = bulk_rect_fill32_internal(
+                  dbits + dy + dx, dst, d_st, row_bytes, (uint32_t)rh, rd_u32_p(p, 44), dlen);
               *status_out = st;
               return st == 0 ? 0 : -1;
             }
-            /* Fast path 2: R2_COPYPEN (rop2 == 13) copy via atomic Bulk2D memory.copy 0 0 */
+            /* Fast path 2: R2_COPYPEN (rop2 == 13) copy via internal Bulk2D memory.copy 0 0 */
             if (op == 2u && rd_i32_p(p, 28) == 13 &&
                 rd_u32_p(p, 128 + 28) == 32u &&
                 (rd_u32_p(p, 128 + 56) >> 16) == 0u && rd_u32_p(p, 128 + 60) == 0u) {
@@ -974,17 +1038,19 @@ int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out) {
               int32_t ox = rd_i32_p(p, 20), oy = rd_i32_p(p, 24);
               uint64_t sbits = rd_u64_p(p, 128 + 0);
               int64_t sx = (int64_t)rl + ox, sy = (int64_t)rt + oy;
-              if (sw > 0 && sh > 0 && sst > 0 && sx >= 0 && sy >= 0 && sx + rw <= sw && sy + rh <= sh) {
-                uint64_t sy_off = (uint64_t)sy * (uint64_t)(uint32_t)sst;
+              uint64_t s_st = (uint64_t)(uint32_t)sst;
+              if (sw > 0 && sh > 0 && sst > 0 && row_bytes <= d_st && row_bytes <= s_st &&
+                  sx >= 0 && sy >= 0 && sx + rw <= sw && sy + rh <= sh) {
+                uint64_t sy_off = (uint64_t)sy * s_st;
                 uint64_t sx_off = (uint64_t)sx * 4u;
-                uint64_t slen   = (uint64_t)(rh - 1) * (uint64_t)(uint32_t)sst + (uint64_t)rw * 4u;
+                uint64_t slen   = (uint64_t)(rh - 1) * s_st + row_bytes;
                 if (dbits <= UINT64_MAX - dy && dbits + dy <= UINT64_MAX - dx &&
                     (dbits + dy + dx) <= UINT64_MAX - (dlen - 1u) &&
                     sbits <= UINT64_MAX - sy_off && sbits + sy_off <= UINT64_MAX - sx_off &&
                     (sbits + sy_off + sx_off) <= UINT64_MAX - (slen - 1u)) {
-                  int32_t st = kwfex_mem1_bulk_rect_copy_v1(
-                      dbits + dy + dx, dst, sbits + sy_off + sx_off, sst,
-                      (uint32_t)rw, (uint32_t)rh);
+                  int32_t st = bulk_rect_copy32_internal(
+                      dbits + dy + dx, dst, d_st, sbits + sy_off + sx_off, sst, s_st,
+                      row_bytes, (uint32_t)rh, dlen, slen);
                   if (st != 1) {
                     *status_out = st;
                     return st == 0 ? 0 : -1;

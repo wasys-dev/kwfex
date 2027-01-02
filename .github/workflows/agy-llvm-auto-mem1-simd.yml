@@ -137,9 +137,20 @@ jobs:
             if (r.subrectBulk2dBench && r.subrectBulk2dBench.il2) {
               lines.push("", "### Padded-Stride Sub-Rect onto `512×256` (`dst_stride=2048`, scattered-4K, `0r/0w/0pfR/0pfW`, per-op from raw trial `>=2.0 ms`)", "", "| Sub-rect | Op | IL1 median [min..max] (minTrial) | IL2 median [min..max] (minTrial) |", "|---|---|---:|---:|");
               for (const sz of Object.keys(r.subrectBulk2dBench.il2)) {
+                if (sz === "nuklear_tiny_widgets") continue;
                 const s1 = r.subrectBulk2dBench.il1[sz], s2 = r.subrectBulk2dBench.il2[sz];
                 for (const op of ["solid_ms", "copy_ms", "blend_ms"]) {
                   lines.push(`| \`${sz}\` | \`${op.replace("_ms", "")}\` | ${s1[op].median} [${s1[op].min}..${s1[op].max}] (t≥${s1[op].min_trial_ms}ms) | ${s2[op].median} [${s2[op].min}..${s2[op].max}] (t≥${s2[op].min_trial_ms}ms) |`);
+                }
+              }
+              const nk = r.subrectBulk2dBench.il2.nuklear_tiny_widgets;
+              if (nk) {
+                lines.push("", "### Nuklear Tiny-Widget Profile (`IL2`, `512×256` `stride=2048`, `0r/0w/0pfR/0pfW`)", "", "| Layout | Widget | Solid (ms) | Copy (ms) | Blend (ms) |", "|---|---|---:|---:|---:|");
+                for (const lay of ["scattered_4k", "contig"]) {
+                  for (const wk of ["16x16", "120x20", "64x18"]) {
+                    const w = nk[lay][wk];
+                    lines.push(`| \`${lay}\` | \`${wk}\` | ${w.solid_ms.median} | ${w.copy_ms.median} | ${w.blend_ms.median} |`);
+                  }
                 }
               }
             }
