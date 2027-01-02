@@ -35,17 +35,19 @@
 struct ktx2_dtlb_shadow_slot {
   uint64_t vpn;
   uint64_t host_page;
+  uint64_t asid_id;
   uint32_t epoch;
-  uint32_t asid_id;
+  uint32_t pad;
 };
 
 struct ktx2_dtlb_victim_slot {
   uint64_t vpn;
   uint64_t host_page;
+  uint64_t asid_id;
   uint32_t epoch;
-  uint32_t asid_id;
   uint32_t is_write;
   uint32_t last_use;
+  uint32_t pad;
 };
 
 struct ktx2_inline_dtlb_state {
@@ -60,7 +62,7 @@ struct ktx2_inline_dtlb_state {
   uint32_t misses;
   uint32_t code_aborts;
   /* Append-only v2 multi-ASID & dirty-epoch fields (backwards-compatible): */
-  uint32_t asid_id;
+  uint64_t asid_id;
   uint32_t asid_switches;
   uint32_t dirty_epoch;
   /* Append-only v2 conflict-triggered 4-slot victim cache & targeted range inv: */
@@ -94,7 +96,7 @@ static inline void ktx2_dtlb_victim_insert(
   if (st->dirty_epoch == 0u) st->dirty_epoch = 1u;
   const uint32_t w = is_write ? 1u : 0u;
   const uint32_t ep = st->dirty_epoch;
-  const uint32_t asid = st->asid_id;
+  const uint64_t asid = st->asid_id;
   const uint32_t li = st->victim_last_idx;
   if (li < KTX2_DTLB_VICTIM_SLOTS) {
     const struct ktx2_dtlb_victim_slot *lv = &st->victim[li];
@@ -140,7 +142,7 @@ static inline int ktx2_dtlb_victim_lookup(
   const uint32_t ep = st->dirty_epoch;
   if (ep == 0u) return 0;
   const uint32_t w = is_write ? 1u : 0u;
-  const uint32_t asid = st->asid_id;
+  const uint64_t asid = st->asid_id;
   for (uint32_t i = 0u; i < KTX2_DTLB_VICTIM_SLOTS; ++i) {
     struct ktx2_dtlb_victim_slot *v = &st->victim[i];
     if (v->epoch == ep && v->asid_id == asid && v->vpn == vpn && v->is_write == w) {
@@ -270,7 +272,7 @@ static inline int ktx2_dtlb_bind_v2(
     uint64_t tlb_r_base,
     uint64_t tlb_w_base,
     uint64_t guest_mem_bytes,
-    uint32_t asid_id) {
+    uint64_t asid_id) {
   const int r_ok = ktx2_dtlb_valid_table(tlb_r_base, guest_mem_bytes);
   const int w_ok = ktx2_dtlb_valid_table(tlb_w_base, guest_mem_bytes);
   const int asid_changed = (asid_id != st->asid_id);
@@ -294,7 +296,7 @@ static inline int ktx2_dtlb_bind_gen_v2(
     struct ktx2_inline_dtlb_state *st,
     uint64_t gen_off,
     uint32_t mode,
-    uint32_t asid_id,
+    uint64_t asid_id,
     uint32_t (*rd32)(uint64_t)) {
   const int asid_changed = (asid_id != st->asid_id);
   if (asid_changed) {
@@ -353,7 +355,7 @@ static inline int32_t ktx2_dtlb_lookup_page(
   const uint32_t w = is_write ? 1u : 0u;
   if (st->dirty_epoch == 0u) st->dirty_epoch = 1u;
   const uint32_t ep = st->dirty_epoch;
-  const uint32_t asid = st->asid_id;
+  const uint64_t asid = st->asid_id;
   struct ktx2_dtlb_shadow_slot *sh = &st->shadow[w][slot];
   if (tag != vpn) {
     /* On genuine slot conflict (another valid VPN occupies this slot), promote

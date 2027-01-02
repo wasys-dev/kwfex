@@ -878,15 +878,19 @@ extern "C" uint64_t kwfex_mem1_dtlb_get_gen_invalidations(void) {
   return g_dtlb.gen_invalidations;
 }
 extern "C" void kwfex_mem1_bind_dtlb_v2(
-    uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes, uint32_t asid_id) {
+    uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes, uint64_t asid_id) {
   if (ktx2_dtlb_bind_v2(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes, asid_id)) {
     reset_dst_win(0u);
   }
 }
-extern "C" void kwfex_mem1_bind_gen_v2(uint64_t gen_off, uint32_t mode, uint32_t asid_id) {
+extern "C" void kwfex_mem1_bind_gen_v2(uint64_t gen_off, uint32_t mode, uint64_t asid_id) {
   if (ktx2_dtlb_bind_gen_v2(&g_dtlb, gen_off, mode, asid_id, m1_load_u32)) {
     reset_dst_win(0u);
   }
+}
+extern "C" void kwfex_mem1_cache_reset(void) {
+  ktx2_dtlb_bump_epoch(&g_dtlb);
+  reset_dst_win(0u);
 }
 extern "C" uint64_t kwfex_mem1_dtlb_get_asid_info(void) {
   return (static_cast<uint64_t>(g_dtlb.dirty_epoch) << 32u) | static_cast<uint64_t>(g_dtlb.asid_switches);

@@ -2648,7 +2648,7 @@ const VA_COAL = 0x12000000n;
 const COAL_BYTES = 64 * 4096; /* 262,144 B */
 host.allocContig(VA_COAL, COAL_BYTES, 0);
 dtlbPopulateFromPageTable();
-ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 1);
+ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 1n);
 const asid0 = ex.kwfex_mem1_dtlb_get_asid_info();
 const sw0 = Number(asid0 & 0xffffffffn), ep0 = Number(asid0 >> 32n);
 assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_COAL, COAL_BYTES, 1), COAL_BYTES,
@@ -2664,16 +2664,16 @@ host.setPageFlags(VA_COAL + BigInt(17 * 4096), PAGE_SIZE, 0);
 dtlbPopulateFromPageTable();
 // Steady-state same-ASID bind_gen_v2 must NOT churn dirty_epoch or asid_switches!
 const genOffN = TLB_R_BASE - 4096n;
-ex.kwfex_mem1_bind_gen_v2(genOffN, 1, 1);
+ex.kwfex_mem1_bind_gen_v2(genOffN, 1, 1n);
 const asidSame = ex.kwfex_mem1_dtlb_get_asid_info();
 assert.equal(Number(asidSame & 0xffffffffn), sw0, "same-ASID must not increment asid_switches");
 assert.equal(Number(asidSame >> 32n), ep0, "same-ASID must not churn dirty_epoch");
-// Switch ASID 1 -> 2 MUST bump both asid_switches and dirty_epoch!
-ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 2);
+// Switch ASID 1n -> 2n MUST bump both asid_switches and dirty_epoch!
+ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 2n);
 const asidSw = ex.kwfex_mem1_dtlb_get_asid_info();
 assert.equal(Number(asidSw & 0xffffffffn), sw0 + 1, "ASID switch must increment asid_switches");
 assert.equal(Number(asidSw >> 32n), ep0 + 1, "ASID switch must bump dirty_epoch");
-ex.kwfex_mem1_bind_gen_v2(0n, 0, 0);
+ex.kwfex_mem1_bind_gen_v2(0n, 0, 0n);
 
 /* 22. DTLB v2 4-slot R/W+ASID+epoch victim cache + kwfex_mem1_dtlb_invalidate_range(va, len)
  *     Proves 0r/0w/0pf warm JS calls on two 64 MiB-aliased canvas buffers (X, Y) while Z occupies
@@ -2723,9 +2723,9 @@ const vcReqX = buildVcReq(VA_VC_X);
 const vcReqY = buildVcReq(VA_VC_Y);
 host.writeGuest(VA_VC_Z, vcSentinelZ);
 
-// Bind v2 with ASID=7 (clean fresh victim cache)
+// Bind v2 with ASID=7n (clean fresh victim cache)
 dtlbPopulateFromPageTable();
-ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 7);
+ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 7n);
 const vh0 = ex.kwfex_mem1_dtlb_get_victim_hits();
 
 // 22a. Warm X(R,W) and Y(R,W) into the 4-slot victim cache, then install Z in the shared direct-mapped slot.
@@ -2795,7 +2795,7 @@ assert.equal(ex.kwfex_mem1_dtlb_invalidate_range(VA_VC_Y, BigInt(1025 * 4096)), 
 setDtlbRW(VA_VC_Y, vcEntryY.off, 0);
 assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Y, 4096, 1), 4096);
 setDtlbRW(VA_VC_Z, vcEntryZ.off, 0);
-ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 8);
+ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 8n);
 assert.equal(ex.kwfex_mem1_dtlb_query_span(VA_VC_Y, 4096, 1), 0, "ASID switch 7->8 must drop victim slot Y!");
 
 // 22d. Honest 5-trial [min..max] alternating 64 MiB-aliased X/Y victim-cache benchmark (v8_mock_tlb_only)
@@ -2858,6 +2858,35 @@ const victimCacheReport = {
   },
 };
 bindDtlb(false);
+
+/* 23. #126 createMultiModuleDtlbBus v2 contract compatibility (64-bit ASID, cache_reset, tier=v2) */
+assert.equal(typeof ex.kwfex_mem1_bind_dtlb_v2, "function");
+assert.equal(typeof ex.kwfex_mem1_bind_gen_v2, "function");
+assert.equal(typeof ex.kwfex_mem1_dtlb_invalidate_range, "function");
+assert.equal(typeof ex.kwfex_mem1_dtlb_get_victim_hits, "function");
+assert.equal(typeof ex.kwfex_mem1_cache_reset, "function");
+dtlbPopulateFromPageTable();
+ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 0x100000007n);
+const hi0 = ex.kwfex_mem1_dtlb_get_asid_info();
+const hiSw0 = Number(hi0 & 0xffffffffn), hiEp0 = Number(hi0 >> 32n);
+// Same 64-bit ASID MUST NOT churn switches or epoch
+ex.kwfex_mem1_bind_gen_v2(genOffN, 1, 0x100000007n);
+const hiSame = ex.kwfex_mem1_dtlb_get_asid_info();
+assert.equal(Number(hiSame & 0xffffffffn), hiSw0, "64-bit same ASID must not switch");
+assert.equal(Number(hiSame >> 32n), hiEp0, "64-bit same ASID must not bump epoch");
+// High-word-only change (0x100000007n -> 0x200000007n) MUST switch cleanly (no 32-bit truncation!)
+ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 0x200000007n);
+const hiChg = ex.kwfex_mem1_dtlb_get_asid_info();
+assert.equal(Number(hiChg & 0xffffffffn), hiSw0 + 1, "64-bit high-word ASID change must increment switches");
+assert.equal(Number(hiChg >> 32n), hiEp0 + 1, "64-bit high-word ASID change must bump epoch");
+// cache_reset() bumps epoch cleanly for v1-style bumpGen() fallback
+ex.kwfex_mem1_cache_reset();
+const postCr = ex.kwfex_mem1_dtlb_get_asid_info();
+assert.equal(Number(postCr >> 32n), hiEp0 + 2, "cache_reset() must bump dirty_epoch");
+// Unbind matching #126 unbindOne() signature: (0n, 0n, 0n, curAsid)
+ex.kwfex_mem1_bind_gen_v2(0n, 0, 0x200000007n);
+ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0x200000007n);
+console.log("KTX2_DTLB_V2_BUS_CONTRACT_OK tier=v2 asid64=1 cache_reset=1");
 
 assert.equal(ex.ktx2_done_face(faceHandle), 0);
 

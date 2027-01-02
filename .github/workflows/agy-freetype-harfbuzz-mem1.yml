@@ -146,6 +146,7 @@ jobs:
             --export=kwfex_mem1_dtlb_get_gen_invalidations \
             --export=kwfex_mem1_bind_dtlb_v2 \
             --export=kwfex_mem1_bind_gen_v2 \
+            --export=kwfex_mem1_cache_reset \
             --export=kwfex_mem1_dtlb_get_asid_info \
             --export=kwfex_mem1_dtlb_get_victim_hits \
             --export=kwfex_mem1_dtlb_get_range_stats \
