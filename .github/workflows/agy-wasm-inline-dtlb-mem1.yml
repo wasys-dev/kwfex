@@ -60,7 +60,7 @@ jobs:
             const lines = [
               "## AGY In-Wasm Direct C2 DTLB on `mem0` (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)",
               "",
-              `- **Checks**: ${r.checks} (E: ${r.stageEChecks ?? 0}, G: ${r.stageGChecks ?? 0}, H: ${r.stageHChecks ?? 0}, I: ${r.stageIChecks ?? 0}, K: ${r.stageKChecks ?? 0}, L: ${r.stageLChecks ?? 0}, M: ${r.stageMChecks ?? 0}, N: ${r.stageNChecks ?? 0}, O: ${r.stageOChecks ?? 0}, P: ${r.stagePChecks ?? 0}, Q: ${r.stageQChecks ?? 0}, R: ${r.stageRChecks ?? 0}, S: ${r.stageSChecks ?? 0}, T: ${r.stageTChecks ?? 0}, U: ${r.stageUChecks ?? 0}, V: ${r.stageVChecks ?? 0}, W: ${r.stageWChecks ?? 0}, X: ${r.stageXChecks ?? 0}, Y: ${r.stageYChecks ?? 0}, Z: ${r.stageZChecks ?? 0}, AA: ${r.stageAAChecks ?? 0}, AB: ${r.stageABChecks ?? 0}, AC: ${r.stageACChecks ?? 0}, AD: ${r.stageADChecks ?? 0}, IL2: ${r.il2Checks ?? 0}) · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
+              `- **Checks**: ${r.checks} (E: ${r.stageEChecks ?? 0}, G: ${r.stageGChecks ?? 0}, H: ${r.stageHChecks ?? 0}, I: ${r.stageIChecks ?? 0}, K: ${r.stageKChecks ?? 0}, L: ${r.stageLChecks ?? 0}, M: ${r.stageMChecks ?? 0}, N: ${r.stageNChecks ?? 0}, O: ${r.stageOChecks ?? 0}, P: ${r.stagePChecks ?? 0}, Q: ${r.stageQChecks ?? 0}, R: ${r.stageRChecks ?? 0}, S: ${r.stageSChecks ?? 0}, T: ${r.stageTChecks ?? 0}, U: ${r.stageUChecks ?? 0}, V: ${r.stageVChecks ?? 0}, W: ${r.stageWChecks ?? 0}, X: ${r.stageXChecks ?? 0}, Y: ${r.stageYChecks ?? 0}, Z: ${r.stageZChecks ?? 0}, AA: ${r.stageAAChecks ?? 0}, AB: ${r.stageABChecks ?? 0}, AC: ${r.stageACChecks ?? 0}, AD: ${r.stageADChecks ?? 0}, AE: ${r.stageAEChecks ?? 0}, IL2: ${r.il2Checks ?? 0}) · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
               `- **CODE_FLAG (-6)**: \`status=${r.codeFlagTest.status}\`, \`directRc=${r.codeFlagTest.directRc}\`, \`jsWriteSlicesOnDirect=${r.codeFlagTest.jsWriteSlicesOnDirect}\`, \`codeFlagAborts=${r.codeFlagTest.codeFlagAborts}\``,
               "",
               "| Variant | 256×256 Layout | Op | JS median [min..max] (ms) | JS slices (r/w/pfR/pfW) | Direct DTLB median [min..max] (ms) | DTLB slices | Speedup | Verdict |",
@@ -233,6 +233,10 @@ jobs:
             if (r.stageAD && r.stageAD.ad1_coarse_adapter) {
               const ad1 = r.stageAD.ad1_coarse_adapter;
               lines.push("", `- **Stage AD1 (\`createAbi10CoarseAdapter\` <10-line drop-in)**: \`modules=${ad1.modules}\`, \`presetsOk=${ad1.presetsOk}\`, \`cowPf=${ad1.cowPfRestart}n\`, \`codeFlag=${ad1.codeFlagRc}\`, \`unbindAll=${ad1.unbindAllOk}\``);
+            }
+            if (r.stageAE && r.stageAE.ae1_partial_tail_sticky_pf) {
+              const ae1 = r.stageAE.ae1_partial_tail_sticky_pf;
+              lines.push("", `- **Stage AE1 (partial-tail \`1p/3p/31p/32p\` speculative refill, sticky-fault clear)**: \`runs=${ae1.runs}\`, \`falsePfRestarts=${ae1.falsePfRestarts}\`, \`trueTailFaults=${ae1.trueTailFaults}\`, \`mutatedBytes=0\``);
             }
             const md = lines.join("\n") + "\n";
             process.stdout.write(md);

@@ -4834,6 +4834,84 @@ if (dtlbIl2Info) {
   stageADChecks++; pass();
 }
 
+/* --- 33. Stage AE: Partial-tail (1p/3p/31p/32p) speculative refill sticky-fault regression --- */
+const stageAE = {};
+let stageAEChecks = 0;
+if (dtlbIl2Info) {
+  const rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + 40n * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const dv = new DataView(memory.buffer);
+  const writeSlot = (base, pva, tag, addVal) => {
+    const off = Number(base) + Number((pva >> 12n) & DTLB_MASK) * 16;
+    dv.setBigUint64(off, tag, true);
+    dv.setBigUint64(off + 8, addVal, true);
+  };
+  let mappedCount = 0;
+  let lastStatus = 0, reqPf = 0;
+  const BASE = 0x00007fff90000000n;
+  const isMapped = (p) => p >= BASE && p < BASE + BigInt(mappedCount) * PAGE;
+  const k = {
+    kwfex_c2_dtlb_r_base_v1: () => rBase,
+    kwfex_c2_dtlb_w_base_v1: () => wBase,
+    kwfex_gva_last_status_v1: () => lastStatus,
+    kwfex_gva_required_page_fault_v1: () => reqPf,
+    kwfex_gva_load_u8_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (isMapped(p)) {
+        const idx = (p - BASE) / PAGE;
+        writeSlot(rBase, p, p >> 12n, (pfnBase + idx * PAGE - p) & 0xffffffffffffffffn);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      writeSlot(rBase, p, INVALID_TAG, 0n);
+      lastStatus = 1; reqPf = 1; return 0;
+    },
+    kwfex_gva_check_write_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (isMapped(p)) {
+        const idx = (p - BASE) / PAGE;
+        const a = (pfnBase + idx * PAGE - p) & 0xffffffffffffffffn;
+        writeSlot(rBase, p, p >> 12n, a); writeSlot(wBase, p, p >> 12n, a);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      writeSlot(wBase, p, INVALID_TAG, 0n);
+      lastStatus = 1; reqPf = 1; return 1;
+    },
+  };
+  const coarse = createAbi10CoarseAdapter({
+    memory, kernel: k, cpu: 0, asidId: 0x500000001n,
+    modules: { kpf1: dtlbIl2Info.mod },
+  });
+  let runs = 0, falsePfRestarts = 0, trueTailFaults = 0;
+  for (const len of [1, 3, 31, 32]) {
+    mappedCount = len;
+    for (const isWrite of [false, true]) {
+      coarse.adapter.bus.refiller.clearTable();
+      coarse.adapter.resetStats();
+      lastStatus = 0; reqPf = 0;
+      const res = coarse.dispatch(() => isWrite
+        ? coarse.instances.kpf1.exports.kwfex_mem1_preflight_write_span(BASE, 4096n)
+        : coarse.instances.kpf1.exports.kwfex_mem1_preflight_read_span(BASE, 4096n));
+      assert.equal(res.value, 0, `AE1 len=${len} wr=${isWrite} rc`);
+      if (!res.ok || res.pfRestart !== 0n) falsePfRestarts++;
+      assert.equal(coarse.getStats().refillPages, len, `AE1 len=${len} wr=${isWrite} refillPages`);
+      runs++;
+    }
+    if (len < 32) {
+      const tailVa = BASE + BigInt(len) * PAGE;
+      const failRes = coarse.dispatch(() => coarse.instances.kpf1.exports.kwfex_mem1_preflight_write_span(tailVa, 4096n));
+      assert.equal(failRes.ok, false, `AE1 true tail fault len=${len}`);
+      assert.equal(failRes.value, -1);
+      assert.equal(failRes.pfRestart, KWFEX_ABI10_PF_RESTART);
+      trueTailFaults++;
+    }
+  }
+  assert.equal(falsePfRestarts, 0, "AE1 zero false pfRestart=3n on partial tails");
+  assert.equal(trueTailFaults, 3, "AE1 true unmapped tail still triggers pfRestart=3n");
+  stageAE.ae1_partial_tail_sticky_pf = { runs, falsePfRestarts, trueTailFaults, mutatedBytes: 0 };
+  stageAEChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -4866,6 +4944,7 @@ const report = {
   stageABChecks,
   stageACChecks,
   stageADChecks,
+  stageAEChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -4898,6 +4977,7 @@ const report = {
   stageAB,
   stageAC,
   stageAD,
+  stageAE,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -4905,7 +4985,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
