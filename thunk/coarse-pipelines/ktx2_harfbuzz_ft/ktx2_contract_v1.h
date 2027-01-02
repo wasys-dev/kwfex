@@ -23,7 +23,10 @@
 #define KTX2_TEXT_METRICS_MAGIC  0x3631544du /* "MT16" LE (GetTextMetricsW + GetGlyphIndicesW) */
 #define KTX2_GLYPH_OUTLINE_MAGIC 0x39314f47u /* "GO19" LE (GetGlyphOutlineW metrics/bitmap/aa16) */
 #define KTX2_GGO_METRICS         0u
+#define KTX2_GGO_BITMAP          1u
 #define KTX2_GGO_NATIVE          2u
+#define KTX2_GGO_GRAY2_BITMAP    4u
+#define KTX2_GGO_GRAY4_BITMAP    5u
 #define KTX2_GGO_GRAY8_BITMAP    6u
 #define KTX2_GGO_WINE_AA16       10u
 #define KTX2_GGO_FMT_MASK        0x001fu

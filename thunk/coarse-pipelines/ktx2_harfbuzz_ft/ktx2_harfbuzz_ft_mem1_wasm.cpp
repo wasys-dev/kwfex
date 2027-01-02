@@ -1946,11 +1946,15 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
   if (req.reserved_zero != 0u || req.aux_zero != 0u) return -KWFEX_CF_ST_BAD_ARG;
 
   const uint32_t fmt = req.format & KTX2_GGO_FMT_MASK;
-  if (fmt != KTX2_GGO_METRICS && fmt != KTX2_GGO_NATIVE &&
+  if (fmt != KTX2_GGO_METRICS && fmt != KTX2_GGO_BITMAP && fmt != KTX2_GGO_NATIVE &&
+      fmt != KTX2_GGO_GRAY2_BITMAP && fmt != KTX2_GGO_GRAY4_BITMAP &&
       fmt != KTX2_GGO_GRAY8_BITMAP && fmt != KTX2_GGO_WINE_AA16) {
     return -KWFEX_CF_ST_BAD_ARG;
   }
-  const int needs_bitmap = (fmt == KTX2_GGO_GRAY8_BITMAP || fmt == KTX2_GGO_WINE_AA16);
+  const int is_mono = (fmt == KTX2_GGO_BITMAP);
+  const int needs_bitmap = (is_mono || fmt == KTX2_GGO_GRAY2_BITMAP ||
+                            fmt == KTX2_GGO_GRAY4_BITMAP || fmt == KTX2_GGO_GRAY8_BITMAP ||
+                            fmt == KTX2_GGO_WINE_AA16);
 
   ktx2_face_slot_t *fs = nullptr;
   if (req.face_id != 0u) {
@@ -1977,7 +1981,7 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
   }
 
   const int wine_exact = (req.format & KTX2_GGO_WINE_EXACT) != 0u;
-  const uint32_t load_mode = wine_exact ? 1u : 2u;
+  const uint32_t load_mode = wine_exact ? (is_mono ? 3u : 1u) : (is_mono ? 4u : 2u);
   const uint32_t gid = (req.format & KTX2_GGO_GLYPH_INDEX)
       ? req.char_or_glyph
       : static_cast<uint32_t>(FT_Get_Char_Index(fs->ft_face, static_cast<FT_ULong>(req.char_or_glyph)));
@@ -1987,13 +1991,13 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
         fs->last_glyph_gid == gid && fs->last_glyph_mode == load_mode)) {
     fs->last_glyph_valid = 0u;
     if (wine_exact) {
-      /* Exact match to Wine/GE-Proton dlls/win32u/freetype.c:3155-3167 */
-      const FT_Int base_lflags = FT_LOAD_NO_BITMAP;
+      /* Exact match to Wine/GE-Proton dlls/win32u/freetype.c:3073-3081,3155-3167 */
+      const FT_Int base_lflags = FT_LOAD_NO_BITMAP | (is_mono ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL);
       ferr = FT_Load_Glyph(fs->ft_face, gid, base_lflags | FT_LOAD_PEDANTIC);
       if (ferr != 0) ferr = FT_Load_Glyph(fs->ft_face, gid, base_lflags);
       if (ferr != 0) ferr = FT_Load_Glyph(fs->ft_face, gid, base_lflags | FT_LOAD_NO_HINTING);
     } else {
-      ferr = FT_Load_Glyph(fs->ft_face, gid, FT_LOAD_DEFAULT);
+      ferr = FT_Load_Glyph(fs->ft_face, gid, is_mono ? FT_LOAD_TARGET_MONO : FT_LOAD_DEFAULT);
     }
     if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
     fs->last_glyph_valid = 1u;
@@ -2022,7 +2026,7 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
     const FT_Pos by_min = (m.horiBearingY - m.height) & -64;
     const uint32_t wpx = static_cast<uint32_t>((bx_max - bx_min) >> 6);
     const uint32_t hpx = static_cast<uint32_t>((by_max - by_min) >> 6);
-    const uint32_t gp = (wpx + 3u) & ~3u;
+    const uint32_t gp = is_mono ? (((wpx + 31u) >> 5u) << 2u) : ((wpx + 3u) & ~3u);
     const uint64_t total64 = static_cast<uint64_t>(gp) * static_cast<uint64_t>(hpx);
     if (needs_bitmap && total64 > KTX2_MAX_GGO_BITMAP) return -KWFEX_CF_ST_OVERFLOW;
 
@@ -2053,28 +2057,32 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
         ft_bmp.width = wpx;
         ft_bmp.pitch = static_cast<int>(gp);
         ft_bmp.buffer = g_ggo_buf;
-        ft_bmp.num_grays = 256;
-        ft_bmp.pixel_mode = FT_PIXEL_MODE_GRAY;
+        ft_bmp.num_grays = is_mono ? 1 : 256;
+        ft_bmp.pixel_mode = is_mono ? FT_PIXEL_MODE_MONO : FT_PIXEL_MODE_GRAY;
         ft_bmp.palette_mode = 0;
         ft_bmp.palette = nullptr;
         ferr = FT_Outline_Get_Bitmap(g_ft_lib, &slot->outline, &ft_bmp);
         if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
-        /* Wine get_max_level(): WINE_GGO_GRAY16_BITMAP == 255 (raw 0..255), GGO_GRAY8_BITMAP == 64 (cov*65/256) */
-        if (fmt == KTX2_GGO_GRAY8_BITMAP) {
-          /* Full gp*hpx buffer was zeroed above and (0*65)>>8 == 0, so we can
+        /* Wine get_max_level(): GRAY2=4 (5/256), GRAY4=16 (17/256), GRAY8=64 (65/256), GRAY16=255 (raw). */
+        uint32_t gmul = 0u;
+        if (fmt == KTX2_GGO_GRAY2_BITMAP) gmul = 5u;
+        else if (fmt == KTX2_GGO_GRAY4_BITMAP) gmul = 17u;
+        else if (fmt == KTX2_GGO_GRAY8_BITMAP) gmul = 65u;
+        if (gmul != 0u) {
+          /* Full gp*hpx buffer was zeroed above and (0*gmul)>>8 == 0, so we can
            * vectorize linearly with exact i16x8 (max 255*65 = 16575 < 32767). */
           uint32_t i = 0u;
 #ifdef __wasm_simd128__
-          const v128_t v65 = wasm_i16x8_splat(65);
+          const v128_t vm = wasm_i16x8_splat(static_cast<int16_t>(gmul));
           for (; i + 16u <= bytes; i += 16u) {
             const v128_t v = wasm_v128_load(g_ggo_buf + i);
-            const v128_t lo = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(v), v65), 8);
-            const v128_t hi = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(v), v65), 8);
+            const v128_t lo = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(v), vm), 8);
+            const v128_t hi = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(v), vm), 8);
             wasm_v128_store(g_ggo_buf + i, wasm_u8x16_narrow_i16x8(lo, hi));
           }
 #endif
           for (; i < bytes; ++i) {
-            g_ggo_buf[i] = static_cast<uint8_t>((static_cast<uint32_t>(g_ggo_buf[i]) * 65u) >> 8u);
+            g_ggo_buf[i] = static_cast<uint8_t>((static_cast<uint32_t>(g_ggo_buf[i]) * gmul) >> 8u);
           }
         }
         if ((rc = g_write_all(req.out_bitmap_va, g_ggo_buf, bytes)) != 0) return rc;
@@ -2090,14 +2098,14 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
     cell_inc_y = ktx2_round_26_6(static_cast<int32_t>(slot->advance.y));
     if (needs_bitmap) {
       fs->last_glyph_valid = 0u;
-      ferr = FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL);
+      ferr = FT_Render_Glyph(slot, is_mono ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL);
       if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
       const FT_Bitmap &bmp = slot->bitmap;
       bw = bmp.width;
       bh = bmp.rows;
       origin_x = slot->bitmap_left;
       origin_y = slot->bitmap_top;
-      pitch = (bw + 3u) & ~3u;
+      pitch = is_mono ? (((bw + 31u) >> 5u) << 2u) : ((bw + 3u) & ~3u);
       const uint64_t total64 = static_cast<uint64_t>(pitch) * static_cast<uint64_t>(bh);
       if (total64 > KTX2_MAX_GGO_BITMAP) return -KWFEX_CF_ST_OVERFLOW;
       bytes = static_cast<uint32_t>(total64);
@@ -2105,17 +2113,32 @@ extern "C" int32_t ktx2_get_glyph_outline_metrics_v1(uint64_t req_va) {
       if (req.out_bitmap_va != 0u && bytes > 0u) {
         if (req.out_bitmap_cap < bytes) return -KWFEX_CF_ST_OVERFLOW;
         if ((rc = dtlb_pf_write(req.out_bitmap_va, bytes)) != 0) return rc;
-        if (bmp.pixel_mode != FT_PIXEL_MODE_GRAY) return -45;
-        const uint32_t levels = (fmt == KTX2_GGO_WINE_AA16) ? 16u : 64u;
-        for (uint32_t y = 0u; y < bh; ++y) {
-          const uint8_t *srow = bmp.buffer +
-              (bmp.pitch < 0 ? static_cast<int>(bh - 1u - y) * (-bmp.pitch)
-                             : static_cast<int>(y) * bmp.pitch);
-          uint8_t *drow = g_ggo_buf + y * pitch;
-          for (uint32_t x = 0u; x < bw; ++x) {
-            drow[x] = static_cast<uint8_t>((static_cast<uint32_t>(srow[x]) * levels + 127u) / 255u);
+        if (is_mono) {
+          if (bmp.pixel_mode != FT_PIXEL_MODE_MONO) return -45;
+          const uint32_t row_bytes = (bw + 7u) >> 3u;
+          for (uint32_t y = 0u; y < bh; ++y) {
+            const uint8_t *srow = bmp.buffer +
+                (bmp.pitch < 0 ? static_cast<int>(bh - 1u - y) * (-bmp.pitch)
+                               : static_cast<int>(y) * bmp.pitch);
+            uint8_t *drow = g_ggo_buf + y * pitch;
+            for (uint32_t x = 0u; x < row_bytes; ++x) drow[x] = srow[x];
+            for (uint32_t x = row_bytes; x < pitch; ++x) drow[x] = 0u;
           }
-          for (uint32_t x = bw; x < pitch; ++x) drow[x] = 0u;
+        } else {
+          if (bmp.pixel_mode != FT_PIXEL_MODE_GRAY) return -45;
+          uint32_t levels = 64u;
+          if (fmt == KTX2_GGO_GRAY2_BITMAP) levels = 4u;
+          else if (fmt == KTX2_GGO_GRAY4_BITMAP || fmt == KTX2_GGO_WINE_AA16) levels = 16u;
+          for (uint32_t y = 0u; y < bh; ++y) {
+            const uint8_t *srow = bmp.buffer +
+                (bmp.pitch < 0 ? static_cast<int>(bh - 1u - y) * (-bmp.pitch)
+                               : static_cast<int>(y) * bmp.pitch);
+            uint8_t *drow = g_ggo_buf + y * pitch;
+            for (uint32_t x = 0u; x < bw; ++x) {
+              drow[x] = static_cast<uint8_t>((static_cast<uint32_t>(srow[x]) * levels + 127u) / 255u);
+            }
+            for (uint32_t x = bw; x < pitch; ++x) drow[x] = 0u;
+          }
         }
         if ((rc = g_write_all(req.out_bitmap_va, g_ggo_buf, bytes)) != 0) return rc;
       }

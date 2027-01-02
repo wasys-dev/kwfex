@@ -2952,18 +2952,24 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
 }
 
 /* 25. Wine-exact op=19 mode (KTX2_GGO_WINE_EXACT = 0x0100):
- *     - WINE_GGO_GRAY16_BITMAP returns raw 0..255 coverage (max > 16, matching Wine get_max_level()==255)
- *     - GGO_GRAY8_BITMAP returns (cov * 65) / 256 (max <= 64)
- *     - GGO_METRICS returns exact Wine abcB in out_pitch & out_bitmap_bytes == 0 */
+ *     - WINE_GGO_GRAY16_BITMAP (10) returns raw 0..255 coverage (max > 64)
+ *     - GGO_GRAY8_BITMAP (6) returns (cov * 65) >> 8 (max <= 64)
+ *     - GGO_GRAY4_BITMAP (5) returns (cov * 17) >> 8 (max <= 16)
+ *     - GGO_GRAY2_BITMAP (4) returns (cov * 5)  >> 8 (max <= 4)
+ *     - GGO_BITMAP (1)       returns 1-bpp MSB-first mono (DWORD pitch, 0 pad bits)
+ *     - GGO_METRICS (0)      returns exact Wine abcB in out_pitch & out_bitmap_bytes == 0
+ *     - Verified warm_slices=0r/0w & warm_pf=0r/0w under dtlb_v2 across all formats! */
 {
   const KTX2_GGO_WINE_EXACT = 0x0100;
   const VA_WE_REQ = VA_REQ;
   const VA_WE_BMP = VA_REQ_Y; // 4096 B RW guest page (flags=0), disjoint from VA_REQ
+  dtlbPopulateFromPageTable();
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, BigInt(host.guestMem.buffer.byteLength), 3n);
   const readH = () => new DataView(host.readGuest(VA_WE_REQ, 8).buffer).getBigUint64(0, true);
   assert.equal(ex.ktx2_load_font_mem(VA_FONT, fontBytes.length, VA_WE_REQ), 0);
   const weFh = readH();
 
-  const runWeGgo = (fmt, px, ch, withBmp) => {
+  const runWeGgo = (fmt, px, ch, withBmp, flags = KTX2_GGO_WINE_EXACT) => {
     const reqBuf = new ArrayBuffer(112);
     const dv = new DataView(reqBuf);
     dv.setUint32(0, 0x39314f47, true); // KTX2_GLYPH_OUTLINE_MAGIC ("GO19")
@@ -2973,7 +2979,7 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
     dv.setBigUint64(16, weFh, true);
     dv.setBigUint64(24, withBmp ? VA_WE_BMP : 0n, true);
     dv.setUint32(32, withBmp ? 4096 : 0, true);
-    dv.setUint32(36, fmt | KTX2_GGO_WINE_EXACT, true);
+    dv.setUint32(36, fmt | flags, true);
     host.writeGuest(VA_WE_REQ, new Uint8Array(reqBuf));
     assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_WE_REQ), 0, `WINE_EXACT fmt=${fmt} failed`);
     const out = new DataView(host.readGuest(VA_WE_REQ + 56n, 56).buffer);
@@ -2998,16 +3004,52 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   for (let i = 0; i < b16.length; i++) if (b16[i] > max16) max16 = b16[i];
   assert.ok(max16 > 64 && max16 <= 255, `WINE_GGO_GRAY16_BITMAP must return raw 0..255, got max=${max16}`);
 
-  const g8 = runWeGgo(6, 24, 65, true); // GGO_GRAY8_BITMAP
-  assert.equal(g8.bytes, g16.bytes);
-  const b8 = host.readGuest(VA_WE_BMP, g8.bytes);
-  let max8 = 0;
-  for (let i = 0; i < b8.length; i++) {
-    if (b8[i] > max8) max8 = b8[i];
-    const exp = Math.floor((b16[i] * 65) / 256);
-    assert.equal(b8[i], exp, `GRAY8 pixel ${i} mismatch: got ${b8[i]} exp ${exp} (raw=${b16[i]})`);
+  const checkGrayFmt = (fmt, mul, loMax, hiMax, name) => {
+    const gr = runWeGgo(fmt, 24, 65, true);
+    assert.equal(gr.bytes, g16.bytes);
+    const br = host.readGuest(VA_WE_BMP, gr.bytes);
+    let mx = 0;
+    for (let i = 0; i < br.length; i++) {
+      if (br[i] > mx) mx = br[i];
+      const exp = (b16[i] * mul) >> 8;
+      assert.equal(br[i], exp, `${name} pixel ${i} mismatch: got ${br[i]} exp ${exp} (raw=${b16[i]})`);
+    }
+    assert.ok(mx >= loMax && mx <= hiMax, `${name} max out of range: ${mx}`);
+    return { gr, br, mx };
+  };
+  const { mx: max2 } = checkGrayFmt(4, 5, 1, 4, "GGO_GRAY2_BITMAP");
+  const { mx: max4 } = checkGrayFmt(5, 17, 5, 16, "GGO_GRAY4_BITMAP");
+  const { gr: g8, br: b8, mx: max8 } = checkGrayFmt(6, 65, 17, 64, "GGO_GRAY8_BITMAP");
+
+  // GGO_BITMAP (1-bpp MSB-first monochrome, DWORD-aligned row pitch, zero trailing pad bits)
+  const g1 = runWeGgo(1, 24, 65, true);
+  const expPitch1 = ((g1.bw + 31) >> 5) * 4;
+  assert.equal(g1.pitch, expPitch1, `GGO_BITMAP pitch mismatch: ${g1.pitch} vs ${expPitch1}`);
+  assert.equal(g1.bytes, expPitch1 * g1.bh);
+  const b1 = host.readGuest(VA_WE_BMP, g1.bytes);
+  let inkBits = 0;
+  for (let y = 0; y < g1.bh; y++) {
+    for (let x = 0; x < g1.pitch * 8; x++) {
+      const bit = (b1[y * g1.pitch + (x >> 3)] >> (7 - (x & 7))) & 1;
+      if (x < g1.bw) inkBits += bit;
+      else assert.equal(bit, 0, `GGO_BITMAP non-zero pad bit at (${x},${y})`);
+    }
   }
-  assert.ok(max8 > 16 && max8 <= 64, `GGO_GRAY8_BITMAP max out of range: ${max8}`);
+  assert.ok(inkBits > 10, `GGO_BITMAP expected ink bits, got ${inkBits}`);
+
+  // Warm zero-host-slice check across ALL formats (METRICS, BITMAP, NATIVE, GRAY2, GRAY4, GRAY8, GRAY16)
+  runWeGgo(2, 24, 65, false, 0);
+  host.resetStats();
+  for (const [f, wb, fl] of [[0, false, KTX2_GGO_WINE_EXACT], [1, true, KTX2_GGO_WINE_EXACT],
+                             [2, false, 0], [4, true, KTX2_GGO_WINE_EXACT],
+                             [5, true, KTX2_GGO_WINE_EXACT], [6, true, KTX2_GGO_WINE_EXACT],
+                             [10, true, KTX2_GGO_WINE_EXACT]]) {
+    runWeGgo(f, 24, 65, wb, fl);
+  }
+  const weSlices = host.stats.sliceRead + host.stats.sliceWrite;
+  const wePf = host.stats.preflightRead + host.stats.preflightWrite;
+  assert.equal(weSlices, 0, `expected 0 warm host slices across all GGO formats, got ${weSlices}`);
+  assert.equal(wePf, 0, `expected 0 warm host preflights across all GGO formats, got ${wePf}`);
 
   // Verify size-probe -> bitmap fetch hits last_glyph cleanly (byte-exact parity)
   // and repeated GRAY16 renders never double-translate slot->outline.
@@ -3062,8 +3104,8 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   const ggoVerdict = ggoDisjoint && ggoGe3 && hS[4] < cS[0] ? "LAST_GLYPH_FASTER" : "INCONCLUSIVE";
   const ggoSpd = (cS[2] / Math.max(0.0001, hS[2])).toFixed(2);
 
-  // Measure full WINE_EXACT GGO_GRAY8_BITMAP render (SIMD128 zero_bytes + (cov*65)>>8), minTrialMs >= 3.0 ms.
-  const writeG8Req = () => {
+  // Measure full WINE_EXACT GGO_GRAY4 + GGO_GRAY8 + GGO_BITMAP renders (minTrialMs >= 3.0 ms, warm_slices=0r/0w).
+  const benchFmt = (fmt, iters) => {
     const reqBuf = new ArrayBuffer(112);
     const dv = new DataView(reqBuf);
     dv.setUint32(0, 0x39314f47, true);
@@ -3073,27 +3115,30 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
     dv.setBigUint64(16, weFh, true);
     dv.setBigUint64(24, VA_WE_BMP, true);
     dv.setUint32(32, 4096, true);
-    dv.setUint32(36, 6 | KTX2_GGO_WINE_EXACT, true);
-    return new Uint8Array(reqBuf);
-  };
-  host.writeGuest(VA_WE_REQ, writeG8Req());
-  const G8_ITERS = 600;
-  const g8Trials = [];
-  for (let t = 0; t < 5; t++) {
-    const t0 = performance.now();
-    for (let i = 0; i < G8_ITERS; i++) {
-      assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_WE_REQ), 0);
+    dv.setUint32(36, fmt | KTX2_GGO_WINE_EXACT, true);
+    host.writeGuest(VA_WE_REQ, new Uint8Array(reqBuf));
+    host.resetStats();
+    const trials = [];
+    for (let t = 0; t < 5; t++) {
+      const t0 = performance.now();
+      for (let i = 0; i < iters; i++) assert.equal(ex.ktx2_get_glyph_outline_metrics_v1(VA_WE_REQ), 0);
+      trials.push(performance.now() - t0);
     }
-    g8Trials.push(performance.now() - t0);
-  }
-  const g8S = [...g8Trials].sort((a, b) => a - b);
+    assert.equal(host.stats.sliceRead + host.stats.sliceWrite + host.stats.preflightRead + host.stats.preflightWrite, 0);
+    return [...trials].sort((a, b) => a - b);
+  };
+  const G8_ITERS = 700;
+  const g1S = benchFmt(1, G8_ITERS);
+  const g4S = benchFmt(5, G8_ITERS);
+  const g8S = benchFmt(6, G8_ITERS);
   const b8Last = host.readGuest(VA_WE_BMP, g8.bytes);
   assert.equal(sha256(b8Last), sha256(b8), "GGO_GRAY8 SIMD128 render mismatch");
 
+  ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 3n);
   assert.equal(ex.ktx2_done_face(weFh), 0);
-  console.log(`KTX2_GGO_WINE_EXACT_OK max_gray16=${max16} max_gray8=${max8} abc_b=${m.pitch} bytes=${g16.bytes} formula=EXACT`);
+  console.log(`KTX2_GGO_WINE_EXACT_OK max_gray16=${max16} max_gray8=${max8} max_gray4=${max4} max_gray2=${max2} mono_ink=${inkBits} abc_b=${m.pitch} bytes=${g16.bytes} warm_slices=${weSlices}r/0w formula=EXACT`);
   console.log(`KTX2_GGO_LAST_GLYPH_BENCH_OK iters=${GGO_ITERS} cold_ms=${cS[2].toFixed(3)}[${cS[0].toFixed(3)}..${cS[4].toFixed(3)}] hot_ms=${hS[2].toFixed(3)}[${hS[0].toFixed(3)}..${hS[4].toFixed(3)}] speedup=${ggoSpd}x verdict=${ggoVerdict} mode=v8_mock_tlb_only`);
-  console.log(`KTX2_GGO_GRAY8_SIMD_OK iters=${G8_ITERS} med_ms=${g8S[2].toFixed(3)}[${g8S[0].toFixed(3)}..${g8S[4].toFixed(3)}] per_glyph_us=${((g8S[2] * 1000) / G8_ITERS).toFixed(2)} bytes=${g8.bytes} min_ms_ok=${g8S[0] >= 3.0 ? 1 : 0} mode=v8_mock_tlb_only`);
+  console.log(`KTX2_GGO_ALL_FMTS_SIMD_OK iters=${G8_ITERS} warm_slices=0r/0w mono_ms=${g1S[2].toFixed(3)}[${g1S[0].toFixed(3)}..${g1S[4].toFixed(3)}] g4_ms=${g4S[2].toFixed(3)}[${g4S[0].toFixed(3)}..${g4S[4].toFixed(3)}] g8_ms=${g8S[2].toFixed(3)}[${g8S[0].toFixed(3)}..${g8S[4].toFixed(3)}] min_ms_ok=${Math.min(g1S[0], g4S[0], g8S[0]) >= 3.0 ? 1 : 0} mode=v8_mock_tlb_only`);
 }
 
 /* 26. 50-process heap stability regression (FNV-1a font blob dedup + LRU):
