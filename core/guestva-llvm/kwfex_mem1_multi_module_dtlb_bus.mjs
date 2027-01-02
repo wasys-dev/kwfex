@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: MIT
+/*
+ * Multi-Module Shared Inline C2 ABI 10 DTLB Invalidation Bus
+ * (`core/guestva-llvm/kwfex_mem1_multi_module_dtlb_bus.mjs`).
+ *
+ * On live ABI 10 Linux (`#124`/`#129`/`#130`), a single Wine process hosts
+ * multiple resident Wasm modules (`KBT1`, `KPF1`, `KTX2`, `KDF2`) sharing ONE
+ * guest `mem0` + C2 DTLB. This bus coordinates:
+ *   - Shared `tlbRBase`/`tlbWBase` + `asid_id` + `gen_v2` generation word
+ *   - Single shared 32-page batch refiller with `pre/post` hit split
+ *   - Broadcast `invalidateRange(va, len)` updating C2 DTLB once and evicting
+ *     ONLY `[va, va+len)` across all v2 modules (graceful `cache_reset` on v1!)
+ *   - Atomic `withAllBound()` guaranteeing `unbindAll()` in `try/finally`
+ */
+import {
+  KWFEX_DTLB_BATCH_REFILL_PAGES,
+  KWFEX_DTLB_PAGE_MASK,
+  KWFEX_DTLB_PAGE_SIZE,
+  createDtlbBatchRefiller,
+} from "./kwfex_dtlb_batch_refill_32p.mjs";
+import { detectDtlbCapabilities } from "./kwfex_mem1_dtlb_host_v2.mjs";
+
+export function createMultiModuleDtlbBus({
+  memory,
+  tlbRBase,
+  tlbWBase,
+  resolvePage,
+  genOff = 0n,
+  genMode = 0,
+  asidId = 1n,
+  refillBatchPages = KWFEX_DTLB_BATCH_REFILL_PAGES,
+}) {
+  if (!memory || !memory.buffer) {
+    throw new Error("createMultiModuleDtlbBus: memory required");
+  }
+  const modules = new Map();
+  let curRBase = BigInt(tlbRBase);
+  let curWBase = BigInt(tlbWBase);
+  let curAsid = BigInt(asidId);
+  const curGenOff = BigInt(genOff);
+  const curGenMode = Number(genMode);
+  const refiller = createDtlbBatchRefiller({
+    memory,
+    tlbRBase: curRBase,
+    tlbWBase: curWBase,
+    resolvePage,
+    refillBatchPages,
+  });
+
+  const busStats = {
+    readSlices: 0,
+    writeSlices: 0,
+    preflightReads: 0,
+    preflightWrites: 0,
+    dtlbPreRefillHits: 0,
+    dtlbPostRefillHits: 0,
+    broadcastRangeInvalidations: 0,
+    genBumps: 0,
+    asidSwitches: 0,
+    codeFlagRejects: 0,
+    cowRoRejects: 0,
+    unmappedRejects: 0,
+  };
+
+  const isValidTlbEntry = (pageVa, isWrite) => {
+    const ent = refiller.readEntry(pageVa, isWrite);
+    const vpn = pageVa >> 12n;
+    if (ent.tag !== vpn) return false;
+    const hostPage = BigInt.asUintN(64, pageVa + ent.add);
+    return hostPage >= 0n && hostPage + KWFEX_DTLB_PAGE_SIZE <= BigInt(memory.buffer.byteLength);
+  };
+
+  const bindOne = (entry, opts = {}) => {
+    const ex = entry.inst.exports;
+    const rb = opts.tlbRBase !== undefined ? BigInt(opts.tlbRBase) : curRBase;
+    const wb = opts.tlbWBase !== undefined ? BigInt(opts.tlbWBase) : curWBase;
+    const aid = opts.asidId !== undefined ? BigInt(opts.asidId) : curAsid;
+    const gOff = opts.genOff !== undefined ? BigInt(opts.genOff) : curGenOff;
+    const gMode = opts.genMode !== undefined ? Number(opts.genMode) : curGenMode;
+    if (entry.caps.hasBindDtlbV2) {
+      ex.kwfex_mem1_bind_dtlb_v2(rb, wb, BigInt(memory.buffer.byteLength), aid);
+    } else if (entry.caps.hasBindDtlbV1) {
+      ex.kwfex_mem1_bind_dtlb(rb, wb, BigInt(memory.buffer.byteLength));
+    }
+    if (gMode > 0 && gOff !== 0n) {
+      if (entry.caps.hasBindGenV2) {
+        ex.kwfex_mem1_bind_gen_v2(gOff, gMode, aid);
+      } else if (entry.caps.hasBindGenV1) {
+        ex.kwfex_mem1_bind_gen(gOff, gMode);
+      }
+    }
+  };
+
+  const unbindOne = (entry) => {
+    const ex = entry.inst.exports;
+    if (entry.caps.hasBindDtlbV2) {
+      ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, curAsid);
+    } else if (entry.caps.hasBindDtlbV1) {
+      ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    }
+  };
+
+  const registerModule = (name, inst) => {
+    const caps = detectDtlbCapabilities(inst);
+    const entry = { name, inst, caps };
+    modules.set(name, entry);
+    return caps;
+  };
+
+  const unregisterModule = (name) => {
+    const entry = modules.get(name);
+    if (!entry) return false;
+    unbindOne(entry);
+    modules.delete(name);
+    return true;
+  };
+
+  const bindAll = (opts = {}) => {
+    if (opts.tlbRBase !== undefined) curRBase = BigInt(opts.tlbRBase);
+    if (opts.tlbWBase !== undefined) curWBase = BigInt(opts.tlbWBase);
+    if (opts.asidId !== undefined) curAsid = BigInt(opts.asidId);
+    for (const entry of modules.values()) bindOne(entry, opts);
+  };
+
+  const unbindAll = () => {
+    for (const entry of modules.values()) unbindOne(entry);
+  };
+
+  const withAllBound = (fn, opts = {}) => {
+    bindAll(opts);
+    try {
+      return fn();
+    } finally {
+      unbindAll();
+    }
+  };
+
+  const switchAsid = (nextAsidId, nextRBase = curRBase, nextWBase = curWBase) => {
+    curAsid = BigInt(nextAsidId);
+    curRBase = BigInt(nextRBase);
+    curWBase = BigInt(nextWBase);
+    busStats.asidSwitches++;
+    bindAll({ asidId: curAsid, tlbRBase: curRBase, tlbWBase: curWBase });
+  };
+
+  const bumpGen = () => {
+    if (curGenMode !== 1 || curGenOff === 0n) {
+      for (const entry of modules.values()) {
+        if (entry.caps.hasCacheReset) entry.inst.exports.kwfex_mem1_cache_reset();
+      }
+      busStats.genBumps++;
+      return 0n;
+    }
+    const dv = new DataView(memory.buffer);
+    const next = dv.getBigUint64(Number(curGenOff), true) + 1n;
+    dv.setBigUint64(Number(curGenOff), next, true);
+    busStats.genBumps++;
+    return next;
+  };
+
+  const invalidateRange = (va, len) => {
+    busStats.broadcastRangeInvalidations++;
+    const nLen = BigInt(len);
+    if (nLen <= 0n) return { totalEvicted: 0, byModule: {} };
+    const base = BigInt(va);
+    const s = base & ~KWFEX_DTLB_PAGE_MASK;
+    const e = (base + nLen - 1n) & ~KWFEX_DTLB_PAGE_MASK;
+    // Update shared C2 DTLB exactly ONCE
+    for (let p = s; p <= e; p += KWFEX_DTLB_PAGE_SIZE) {
+      const info = resolvePage(p);
+      refiller.setEntry(p, info, false);
+      refiller.setEntry(p, info, true);
+    }
+    // Broadcast targeted range invalidation to every resident module
+    let totalEvicted = 0;
+    const byModule = {};
+    for (const [name, entry] of modules.entries()) {
+      let ev = 0;
+      if (entry.caps.hasInvalidateRange) {
+        ev = Number(entry.inst.exports.kwfex_mem1_dtlb_invalidate_range(base, nLen));
+      } else if (entry.caps.hasCacheReset) {
+        entry.inst.exports.kwfex_mem1_cache_reset();
+        ev = 0;
+      }
+      byModule[name] = ev;
+      if (ev !== 0xffffffff) totalEvicted += ev;
+    }
+    return { totalEvicted, byModule };
+  };
+
+  const makeImportsFor = (_name, getPrivMem) => {
+    const pageSlice = (privMem, va, maxBytes, outPtr, isWrite) => {
+      if (isWrite) busStats.writeSlices++; else busStats.readSlices++;
+      const pbase = BigInt(va) & ~KWFEX_DTLB_PAGE_MASK;
+      const info = resolvePage(pbase);
+      if (!info) { busStats.unmappedRejects++; return -1; }
+      if (isWrite && info.cowRo) { busStats.cowRoRejects++; return -5; }
+      if (isWrite && info.codeMarked) { busStats.codeFlagRejects++; return -6; }
+      if (isValidTlbEntry(pbase, isWrite)) {
+        busStats.dtlbPreRefillHits++;
+      } else {
+        refiller.refillAt(pbase, isWrite, refillBatchPages);
+        if (isValidTlbEntry(pbase, isWrite)) busStats.dtlbPostRefillHits++;
+      }
+      const poff = BigInt(va) & KWFEX_DTLB_PAGE_MASK;
+      new DataView(privMem.buffer).setBigUint64(Number(outPtr), BigInt(info.off) + poff, true);
+      return Math.min(Number(maxBytes), Number(KWFEX_DTLB_PAGE_SIZE - poff));
+    };
+    const preflight = (va, len, isWrite) => {
+      if (isWrite) busStats.preflightWrites++; else busStats.preflightReads++;
+      if (Number(len) <= 0) return 0;
+      const base = BigInt(va);
+      const s = base & ~KWFEX_DTLB_PAGE_MASK;
+      const e = (base + BigInt(len) - 1n) & ~KWFEX_DTLB_PAGE_MASK;
+      for (let p = s; p <= e; p += KWFEX_DTLB_PAGE_SIZE) {
+        const info = resolvePage(p);
+        if (!info) { busStats.unmappedRejects++; return -1; }
+        if (isWrite && info.cowRo) { busStats.cowRoRejects++; return -5; }
+        if (isWrite && info.codeMarked) { busStats.codeFlagRejects++; return -6; }
+        if (!isValidTlbEntry(p, isWrite)) refiller.refillAt(p, isWrite, refillBatchPages);
+      }
+      return 0;
+    };
+    return {
+      kwfex_guest_mem: { memory },
+      kwfex_guestva_raw: {
+        page_slice_read_span:  (va, n, outPtr) => pageSlice(getPrivMem(), va, n, outPtr, false),
+        page_slice_write_span: (va, n, outPtr) => pageSlice(getPrivMem(), va, n, outPtr, true),
+        preflight_read_span:   (va, n) => preflight(va, n, false),
+        preflight_write_span:  (va, n) => preflight(va, n, true),
+      },
+    };
+  };
+
+  const getModuleReport = (scratchPtr = 4200) => {
+    const out = {};
+    for (const [name, entry] of modules.entries()) {
+      const ex = entry.inst.exports;
+      let genInvalidations = null;
+      if (entry.caps.hasAsidInfo && ex.memory && ex.memory.buffer) {
+        ex.kwfex_mem1_dtlb_get_asid_info(scratchPtr);
+        genInvalidations = Number(new DataView(ex.memory.buffer).getBigUint64(scratchPtr + 16, true));
+      }
+      out[name] = {
+        tier: entry.caps.tier,
+        victimHits: entry.caps.hasVictimHits ? Number(ex.kwfex_mem1_dtlb_get_victim_hits()) : null,
+        genInvalidations,
+      };
+    }
+    return out;
+  };
+
+  const resetStats = () => {
+    busStats.readSlices = 0;
+    busStats.writeSlices = 0;
+    busStats.preflightReads = 0;
+    busStats.preflightWrites = 0;
+    busStats.dtlbPreRefillHits = 0;
+    busStats.dtlbPostRefillHits = 0;
+    busStats.broadcastRangeInvalidations = 0;
+    busStats.genBumps = 0;
+    busStats.asidSwitches = 0;
+    busStats.codeFlagRejects = 0;
+    busStats.cowRoRejects = 0;
+    busStats.unmappedRejects = 0;
+    refiller.resetStats();
+  };
+
+  return {
+    refiller,
+    registerModule,
+    unregisterModule,
+    bindAll,
+    unbindAll,
+    withAllBound,
+    switchAsid,
+    bumpGen,
+    invalidateRange,
+    makeImportsFor,
+    getModuleReport,
+    getBusStats: () => ({ ...busStats, moduleCount: modules.size, refill: refiller.getStats() }),
+    resetStats,
+  };
+}

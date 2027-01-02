@@ -60,7 +60,7 @@ jobs:
             const lines = [
               "## AGY In-Wasm Direct C2 DTLB on `mem0` (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)",
               "",
-              `- **Checks**: ${r.checks} (E: ${r.stageEChecks ?? 0}, G: ${r.stageGChecks ?? 0}, H: ${r.stageHChecks ?? 0}, I: ${r.stageIChecks ?? 0}, K: ${r.stageKChecks ?? 0}, L: ${r.stageLChecks ?? 0}, M: ${r.stageMChecks ?? 0}, N: ${r.stageNChecks ?? 0}, O: ${r.stageOChecks ?? 0}, P: ${r.stagePChecks ?? 0}, Q: ${r.stageQChecks ?? 0}, R: ${r.stageRChecks ?? 0}, S: ${r.stageSChecks ?? 0}, T: ${r.stageTChecks ?? 0}, U: ${r.stageUChecks ?? 0}, V: ${r.stageVChecks ?? 0}, IL2: ${r.il2Checks ?? 0}) · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
+              `- **Checks**: ${r.checks} (E: ${r.stageEChecks ?? 0}, G: ${r.stageGChecks ?? 0}, H: ${r.stageHChecks ?? 0}, I: ${r.stageIChecks ?? 0}, K: ${r.stageKChecks ?? 0}, L: ${r.stageLChecks ?? 0}, M: ${r.stageMChecks ?? 0}, N: ${r.stageNChecks ?? 0}, O: ${r.stageOChecks ?? 0}, P: ${r.stagePChecks ?? 0}, Q: ${r.stageQChecks ?? 0}, R: ${r.stageRChecks ?? 0}, S: ${r.stageSChecks ?? 0}, T: ${r.stageTChecks ?? 0}, U: ${r.stageUChecks ?? 0}, V: ${r.stageVChecks ?? 0}, W: ${r.stageWChecks ?? 0}, IL2: ${r.il2Checks ?? 0}) · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
               `- **CODE_FLAG (-6)**: \`status=${r.codeFlagTest.status}\`, \`directRc=${r.codeFlagTest.directRc}\`, \`jsWriteSlicesOnDirect=${r.codeFlagTest.jsWriteSlicesOnDirect}\`, \`codeFlagAborts=${r.codeFlagTest.codeFlagAborts}\``,
               "",
               "| Variant | 256×256 Layout | Op | JS median [min..max] (ms) | JS slices (r/w/pfR/pfW) | Direct DTLB median [min..max] (ms) | DTLB slices | Speedup | Verdict |",
@@ -181,6 +181,14 @@ jobs:
             if (r.stageV && r.stageV.v2_scattered_4mib_stress) {
               const v2 = r.stageV.v2_scattered_4mib_stress;
               lines.push("", `- **Stage V2 (\`4 MiB\` scattered-4K \`invalidate_range\` stress, \`${v2.rounds}\` rounds)**: \`stale=${v2.stale}\`, \`cow=${v2.cowFaults}\`, \`exec=${v2.execFaults}\`, \`unmap=${v2.unmapFaults}\`, \`mutatedBytes=0\`, warm **${v2.medianMs} ms [${v2.minMs}..${v2.maxMs}]** (\`0/0/0/0\` JS calls)`);
+            }
+            if (r.stageW && r.stageW.w1_multi_module_bus) {
+              const w1 = r.stageW.w1_multi_module_bus;
+              lines.push("", `- **Stage W1 (multi-module DTLB bus \`IL1+IL2\`, \`invalidateRange(X)\`)**: \`cow=${w1.cowIl1}/${w1.cowIl2}\`, \`codeFlag=${w1.codeFlagIl1}/${w1.codeFlagIl2}\`, \`yz_js=${w1.yzWarmJsCalls}\`, \`evicted=${w1.evictedIl1}/${w1.evictedIl2}\`, \`genBumpSynced=${w1.genBumpSynced}\``);
+            }
+            if (r.stageW && r.stageW.w2_multi_module_warm) {
+              const w2 = r.stageW.w2_multi_module_warm;
+              lines.push("", `- **Stage W2 (multi-module warm \`Y/Z\`, \`iters=${w2.iters}\`, \`0/0/0/0\` JS calls)**: **${w2.medianMs} ms [${w2.minMs}..${w2.maxMs}]** (\`unbindAll=${w2.unbindAllOnThrowOk}\`)`);
             }
             const md = lines.join("\n") + "\n";
             process.stdout.write(md);

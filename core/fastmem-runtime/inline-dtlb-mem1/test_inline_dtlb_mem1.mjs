@@ -32,6 +32,7 @@ import {
   createDtlbBatchRefiller,
 } from "../../guestva-llvm/kwfex_dtlb_batch_refill_32p.mjs";
 import { createUnifiedDtlbHostV2 } from "../../guestva-llvm/kwfex_mem1_dtlb_host_v2.mjs";
+import { createMultiModuleDtlbBus } from "../../guestva-llvm/kwfex_mem1_multi_module_dtlb_bus.mjs";
 
 const [jsBasePath, inlineDtlbPath, provPath, outJson, jsBaseIl2Path, inlineDtlbIl2Path, handRefPath, wineAa16OraclePath, wineAa16ExhPath] = process.argv.slice(2);
 if (!outJson) {
@@ -3576,6 +3577,136 @@ let stageVChecks = 0;
   }
 }
 
+/* --- 25. Stage W: Multi-module shared DTLB invalidation bus (IL1 + IL2 resident sharing mem0) --- */
+const stageW = {};
+let stageWChecks = 0;
+if (dtlbIl2Info) {
+  const querySpan = (inst, va, req, isWrite) => {
+    const ptr = 4300;
+    const got = inst.exports.kwfex_mem1_dtlb_query_span(va, req, isWrite ? 1 : 0, ptr);
+    const off = got > 0 ? new DataView(inst.exports.memory.buffer).getBigUint64(ptr, true) : 0n;
+    return { got, off };
+  };
+  const X = 0x00007fffd0000000n, Y = 0x00007fffd4000000n, Z = 0x00007fffd8000000n; // ALL slot 0 (64 MiB stride)!
+  const genOff = 4096n, rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + 8n * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const u8 = new Uint8Array(memory.buffer);
+  const pages = new Map([
+    [X, { off: pfnBase + 0n * PAGE, cowRo: false, codeMarked: false }],
+    [Y, { off: pfnBase + 1n * PAGE, cowRo: false, codeMarked: false }],
+    [Z, { off: pfnBase + 2n * PAGE, cowRo: false, codeMarked: false }],
+  ]);
+  u8.fill(0x81, Number(pages.get(X).off), Number(pages.get(X).off + PAGE));
+  u8.fill(0x82, Number(pages.get(Y).off), Number(pages.get(Y).off + PAGE));
+  u8.fill(0x83, Number(pages.get(Z).off), Number(pages.get(Z).off + PAGE));
+
+  const bus = createMultiModuleDtlbBus({
+    memory, tlbRBase: rBase, tlbWBase: wBase,
+    resolvePage: (pva) => pages.get(pva) || null,
+    genOff, genMode: 1, asidId: 1n,
+  });
+  let pm1 = null, pm2 = null;
+  const i1 = new WebAssembly.Instance(dtlbInfo.mod, bus.makeImportsFor("il1", () => pm1));
+  const i2 = new WebAssembly.Instance(dtlbIl2Info.mod, bus.makeImportsFor("il2", () => pm2));
+  pm1 = i1.exports.memory;
+  pm2 = i2.exports.memory;
+  assert.equal(bus.registerModule("il1", i1).tier, "v2");
+  assert.equal(bus.registerModule("il2", i2).tier, "v2");
+
+  // W1: Broadcast invalidateRange(X) rejects X (-5/-6) on BOTH IL1 & IL2 while keeping Y/Z warm (0/0/0/0 JS calls)!
+  bus.refiller.clearTable();
+  bus.withAllBound(() => {
+    for (const va of [X, Y, Z]) {
+      for (const inst of [i1, i2]) {
+        assert.equal(inst.exports.kwfex_mem1_preflight_write_span(va, 4096n), 0);
+        assert.equal(querySpan(inst, va, 4096, true).got, 4096);
+        assert.equal(querySpan(inst, va, 4096, false).got, 4096);
+      }
+    }
+    const snapX = new Uint8Array(memory.buffer.slice(Number(pages.get(X).off), Number(pages.get(X).off + PAGE)));
+    pages.get(X).cowRo = true;
+    const invCow = bus.invalidateRange(X, 4096n);
+    assert.ok(invCow.byModule.il1 > 0 && invCow.byModule.il2 > 0, `W1 both modules evicted X: ${JSON.stringify(invCow)}`);
+    bus.resetStats();
+    assert.equal(i1.exports.kwfex_mem1_preflight_write_span(X, 4096n), -5, "W1 il1 COW -5");
+    assert.equal(i2.exports.kwfex_mem1_preflight_write_span(X, 4096n), -5, "W1 il2 COW -5");
+    assert.equal(sha256(new Uint8Array(memory.buffer.slice(Number(pages.get(X).off), Number(pages.get(X).off + PAGE)))), sha256(snapX));
+
+    // Y & Z MUST stay warm with 0/0/0/0 JS calls on BOTH il1 & il2!
+    bus.resetStats();
+    for (const inst of [i1, i2]) {
+      assert.equal(querySpan(inst, Y, 4096, true).got, 4096);
+      assert.equal(querySpan(inst, Z, 4096, true).got, 4096);
+      assert.equal(u8[Number(querySpan(inst, Y, 4096, false).off)], 0x82);
+      assert.equal(u8[Number(querySpan(inst, Z, 4096, false).off)], 0x83);
+    }
+    let st = bus.getBusStats();
+    assert.equal(st.readSlices + st.writeSlices + st.preflightReads + st.preflightWrites, 0, "W1 Y/Z 0 JS calls across BOTH modules after COW");
+
+    // CODE_FLAG on X -> immediate -6 (0 JS write fallbacks) on BOTH il1 & il2, Y/Z still warm!
+    pages.get(X).cowRo = false; pages.get(X).codeMarked = true;
+    bus.invalidateRange(X, 4096n);
+    bus.resetStats();
+    assert.equal(i1.exports.kwfex_mem1_preflight_write_span(X, 4096n), -6, "W1 il1 CODE_FLAG -6");
+    assert.equal(i2.exports.kwfex_mem1_preflight_write_span(X, 4096n), -6, "W1 il2 CODE_FLAG -6");
+    assert.equal(bus.getBusStats().writeSlices + bus.getBusStats().preflightWrites, 0, "W1 0 JS write fallback on CODE_FLAG");
+    assert.equal(querySpan(i1, Y, 4096, true).got, 4096);
+    assert.equal(querySpan(i2, Z, 4096, true).got, 4096);
+    st = bus.getBusStats();
+    assert.equal(st.readSlices + st.writeSlices + st.preflightReads + st.preflightWrites, 0, "W1 Y/Z 0 JS calls after CODE_FLAG");
+
+    // Shared bumpGen() triggers genInvalidations on BOTH resident modules
+    const repBefore = bus.getModuleReport();
+    bus.bumpGen();
+    querySpan(i1, Y, 4096, false);
+    querySpan(i2, Y, 4096, false);
+    const repAfter = bus.getModuleReport();
+    assert.ok(repAfter.il1.genInvalidations > repBefore.il1.genInvalidations, "W1 il1 genInvalidations bumped");
+    assert.ok(repAfter.il2.genInvalidations > repBefore.il2.genInvalidations, "W1 il2 genInvalidations bumped");
+
+    stageW.w1_multi_module_bus = {
+      modules: 2, cowIl1: -5, cowIl2: -5, codeFlagIl1: -6, codeFlagIl2: -6,
+      yzWarmJsCalls: 0, evictedIl1: invCow.byModule.il1, evictedIl2: invCow.byModule.il2,
+      genBumpSynced: true, mutatedBytes: 0,
+    };
+    stageWChecks++; pass();
+  });
+
+  // Verify withAllBound unbinds BOTH modules on throw
+  let threw = false;
+  try { bus.withAllBound(() => { throw new Error("bus_boom"); }); } catch { threw = true; }
+  assert.ok(threw);
+  assert.equal(querySpan(i1, Y, 4096, true).got, 0, "W1 il1 unbound on throw");
+  assert.equal(querySpan(i2, Y, 4096, true).got, 0, "W1 il2 unbound on throw");
+
+  // W2: 5-trial interleaved warm multi-module bench on Y/Z (0/0/0/0 JS calls, minTrialMs >= 2.0 ms)
+  pages.get(X).codeMarked = false;
+  bus.withAllBound(() => {
+    for (const va of [Y, Z]) {
+      i1.exports.kwfex_mem1_preflight_write_span(va, 4096n);
+      i2.exports.kwfex_mem1_preflight_write_span(va, 4096n);
+      querySpan(i1, va, 4096, true);
+      querySpan(i2, va, 4096, true);
+    }
+    bus.resetStats();
+    const w2Iters = 15000;
+    const w2Stats = measure5Trials(() => {
+      querySpan(i1, Y, 4096, true);
+      querySpan(i2, Z, 4096, true);
+      querySpan(i1, Z, 4096, true);
+      querySpan(i2, Y, 4096, true);
+    }, 2, 5, w2Iters);
+    const stW = bus.getBusStats();
+    assert.equal(stW.readSlices + stW.writeSlices + stW.preflightReads + stW.preflightWrites, 0);
+    stageW.w2_multi_module_warm = {
+      modules: 2, iters: w2Iters, medianMs: w2Stats.medianMs, minMs: w2Stats.minMs, maxMs: w2Stats.maxMs,
+      totalJsCalls: 0, unbindAllOnThrowOk: true,
+    };
+    stageWChecks++; pass();
+  });
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -3600,6 +3731,7 @@ const report = {
   stageTChecks,
   stageUChecks,
   stageVChecks,
+  stageWChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -3624,6 +3756,7 @@ const report = {
   stageT,
   stageU,
   stageV,
+  stageW,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -3631,7 +3764,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
