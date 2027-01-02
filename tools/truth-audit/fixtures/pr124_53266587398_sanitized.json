@@ -1,0 +1,96 @@
+{
+  "_license": "MIT",
+  "_note": "Sanitized real CI snapshot of PR #124 run 53266587398 (c48149b5e4c2a9369949796fe756699d38b20afa). Source: gh run view 53266587398 --log (verbatim numbers; 12-hex SHA prefixes verbatim from stdout summary).",
+  "id": "pr124-53266587398",
+  "schema": "kwfex.truth_audit.live_profile.v1",
+  "source_run": "53266587398",
+  "source_sha": "c48149b5e4c2a9369949796fe756699d38b20afa",
+  "env_kind": "live_linux_vm",
+  "liveLinuxIntegration": true,
+  "parity_ok": true,
+  "sha_format": "log_prefix12",
+  "pe_provenance": "self_authored_synthetic_pe",
+  "vm_halts": [
+    { "arm": "stock_x86", "code": 0, "kind": "halt", "reason": "halt" },
+    { "arm": "thunked_vtable_m1", "code": 0, "kind": "halt", "reason": "halt" },
+    { "arm": "vtable_m1_llvm_auto_mem1_simd", "code": 0, "kind": "halt", "reason": "halt" },
+    { "arm": "transparent_autobatch", "code": 0, "kind": "halt", "reason": "halt" },
+    { "arm": "coarse_pipeline", "code": 0, "kind": "halt", "reason": "halt" }
+  ],
+  "safety": {
+    "codeFlagDirectWriteViolations": 0,
+    "ro_mutated_bytes": 0,
+    "cow_child_exit": 0,
+    "parent_untouched": true,
+    "probes": [
+      { "name": "KBT1_MEM1_COW_PROBE", "ok": true, "cow_child_exit": 0, "parent_untouched": true, "ro_mutated_bytes": 0, "minflt_delta": 3, "ro_mode": "caught_sigsegv" },
+      { "name": "KAD1_MEM1_COW_PROBE", "ok": true, "cow_child_exit": 0, "parent_untouched": true, "ro_mutated_bytes": 0, "minflt_delta": 5, "kad1_ro": "caught_sigsegv", "kaz1_ro": "caught_sigsegv" },
+      { "name": "KTX1_LIVE_PROBE", "ok": true, "cow_child_exit": 0, "parent_untouched": true, "ro_mutated_bytes": 0, "minflt_delta": 2, "ro_mode": "caught_sigsegv" }
+    ]
+  },
+  "transparent_autobatch": {
+    "mode": "dibsection",
+    "explicit_opt_in": true,
+    "dibsection_skipped": 0,
+    "errors": 0,
+    "workloads": [
+      { "name": "desktop_doc_app", "guest_ab": { "queued": 83, "batches": 31, "flushed": 83, "dst_sw": 0, "hazard": 0, "overflow": 0, "barrier": 31, "scroll": 12, "ineligible": 4, "dibsection_skipped": 0, "errors": 0 } },
+      { "name": "game2d_loop_app", "guest_ab": { "queued": 4304, "batches": 183, "flushed": 4304, "dst_sw": 59, "hazard": 0, "overflow": 63, "barrier": 61, "scroll": 59, "ineligible": 4, "dibsection_skipped": 0, "errors": 0 } },
+      { "name": "game2d_sustained", "guest_ab": { "queued": 20624, "batches": 903, "flushed": 20624, "dst_sw": 299, "hazard": 0, "overflow": 303, "barrier": 301, "scroll": 299, "ineligible": 4, "dibsection_skipped": 0, "errors": 0 } },
+      { "name": "asset_pack_app", "guest_ab": { "queued": 616, "batches": 16, "flushed": 616, "dst_sw": 0, "hazard": 0, "overflow": 8, "barrier": 8, "scroll": 0, "ineligible": 4, "dibsection_skipped": 0, "errors": 0 } }
+    ]
+  },
+  "workloads": [
+    {
+      "name": "desktop_doc_app",
+      "baseline_arm": "stock_x86",
+      "pe_provenance": "self_authored_synthetic_pe",
+      "final_fb_sha256": "15439483dffd",
+      "arms": {
+        "stock_x86": { "trial_count": 3, "median_ms": 228.8787, "min_ms": 216.9669, "max_ms": 890.4284 },
+        "thunked_vtable_m1": { "trial_count": 3, "median_ms": 222.7794, "min_ms": 222.3232, "max_ms": 873.7329, "claimed_verdict": "INCONCLUSIVE" },
+        "vtable_m1_llvm_auto_mem1_simd": { "trial_count": 3, "median_ms": 225.0931, "min_ms": 215.2259, "max_ms": 878.8565, "claimed_verdict": "INCONCLUSIVE" },
+        "transparent_autobatch": { "trial_count": 3, "median_ms": 233.7923, "min_ms": 224.7466, "max_ms": 879.5987, "claimed_verdict": "INCONCLUSIVE" },
+        "coarse_pipeline": { "trial_count": 3, "median_ms": 210.9326, "min_ms": 196.4852, "max_ms": 861.8085, "claimed_verdict": "INCONCLUSIVE" }
+      }
+    },
+    {
+      "name": "game2d_loop_app",
+      "baseline_arm": "stock_x86",
+      "pe_provenance": "self_authored_synthetic_pe",
+      "final_fb_sha256": "5138dca64ac2",
+      "arms": {
+        "stock_x86": { "trial_count": 3, "median_ms": 246.3562, "min_ms": 226.2002, "max_ms": 318.0907 },
+        "thunked_vtable_m1": { "trial_count": 3, "median_ms": 291.0898, "min_ms": 283.0976, "max_ms": 343.5513, "claimed_verdict": "INCONCLUSIVE" },
+        "vtable_m1_llvm_auto_mem1_simd": { "trial_count": 3, "median_ms": 291.8331, "min_ms": 286.2584, "max_ms": 359.0012, "claimed_verdict": "INCONCLUSIVE" },
+        "transparent_autobatch": { "trial_count": 3, "median_ms": 265.8422, "min_ms": 244.9266, "max_ms": 334.7196, "claimed_verdict": "INCONCLUSIVE" },
+        "coarse_pipeline": { "trial_count": 3, "median_ms": 187.289, "min_ms": 166.4089, "max_ms": 217.3525, "claimed_verdict": "WIN" }
+      }
+    },
+    {
+      "name": "game2d_sustained",
+      "baseline_arm": "stock_x86",
+      "pe_provenance": "self_authored_synthetic_pe",
+      "final_fb_sha256": "c4a769b2a1dc",
+      "arms": {
+        "stock_x86": { "trial_count": 3, "median_ms": 580.8416, "min_ms": 551.7086, "max_ms": 594.9149 },
+        "thunked_vtable_m1": { "trial_count": 3, "median_ms": 578.3863, "min_ms": 574.9375, "max_ms": 680.6699, "claimed_verdict": "INCONCLUSIVE" },
+        "vtable_m1_llvm_auto_mem1_simd": { "trial_count": 3, "median_ms": 799.7144, "min_ms": 787.2724, "max_ms": 803.2987, "claimed_verdict": "REGRESSION" },
+        "transparent_autobatch": { "trial_count": 3, "median_ms": 608.0814, "min_ms": 600.6897, "max_ms": 646.6921, "claimed_verdict": "REGRESSION" },
+        "coarse_pipeline": { "trial_count": 3, "median_ms": 332.743, "min_ms": 323.7739, "max_ms": 344.437, "claimed_verdict": "WIN" }
+      }
+    },
+    {
+      "name": "asset_pack_app",
+      "baseline_arm": "stock_x86",
+      "pe_provenance": "self_authored_synthetic_pe",
+      "final_fb_sha256": "cc92ddce0bf3",
+      "arms": {
+        "stock_x86": { "trial_count": 3, "median_ms": 216.3217, "min_ms": 205.9045, "max_ms": 219.3417 },
+        "transparent_autobatch": { "trial_count": 3, "median_ms": 224.2926, "min_ms": 205.1001, "max_ms": 249.0103, "claimed_verdict": "INCONCLUSIVE" },
+        "vtable_m1_llvm_auto_mem1_simd": { "trial_count": 3, "median_ms": 213.1936, "min_ms": 211.2818, "max_ms": 240.8148, "claimed_verdict": "INCONCLUSIVE" },
+        "coarse_pipeline": { "trial_count": 3, "median_ms": 193.0018, "min_ms": 174.5961, "max_ms": 216.5272, "claimed_verdict": "INCONCLUSIVE" }
+      }
+    }
+  ]
+}

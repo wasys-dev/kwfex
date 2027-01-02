@@ -1,0 +1,56 @@
+{
+  "_license": "MIT",
+  "_note": "Sanitized real CI snapshot of PR #122 run 53267211713 (8acb96be74d75a139d0fb6d4c13ff596a48f53a9). Source: gh run view 53267211713 --log (verbatim numbers; zero fabricated fields).",
+  "id": "pr122-53267211713",
+  "schema": "kwfex.truth_audit.coarse_pipelines.v1",
+  "source_run": "53267211713",
+  "source_sha": "8acb96be74d75a139d0fb6d4c13ff596a48f53a9",
+  "env_kind": "v8_mock_tlb_only",
+  "liveLinuxIntegration": false,
+  "pe_provenance": "not_applicable_non_pe",
+  "coarse_modules": {
+    "modules": 6,
+    "imports_per_mem1_module": 5,
+    "env_imports": 0,
+    "wasi_imports": 0,
+    "copy_b2p": 0,
+    "copy_p2b": 0,
+    "code_violations": 0,
+    "cow_ro": -5,
+    "code_flag": -6,
+    "unmapped": -1,
+    "overlap": -7,
+    "dispatcher_calls": 7,
+    "dispatcher_commits": 6,
+    "dispatcher_pre_accept_fb": 1,
+    "dispatcher_faults": 0
+  },
+  "pipelines": {
+    "ktx1_mem1": {
+      "gray_mem0_ms": 0.107,
+      "gray_mem1_ms": 0.079,
+      "lcd_mem1_ms": 0.116,
+      "slices": "2r/3w"
+    },
+    "kad1_mem1": {
+      "png_mem0_ms": 1.085,
+      "png_mem1_ms": 0.843,
+      "batch16_mem0_ms": 7.242,
+      "batch16_mem1_ms": 5.970,
+      "shared_allocs": 645,
+      "shared_frees": 645,
+      "slices": "2r/2w"
+    },
+    "kbt1_mem1": {
+      "cmds": 64,
+      "v8_scalar_ms": 0.279,
+      "v8_simd_ms": 0.196,
+      "v8_fine_ms": 2.736,
+      "bgra64_mem0_ms": 0.497,
+      "bgra64_mem1_ms": 0.218,
+      "w32_mix64_scalar_ms": 1.319,
+      "w32_mix64_simd_ms": 0.380,
+      "slices": "3r/9w"
+    }
+  }
+}

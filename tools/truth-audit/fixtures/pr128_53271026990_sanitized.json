@@ -1,0 +1,51 @@
+{
+  "_license": "MIT",
+  "_note": "Sanitized real CI snapshot of PR #128 run 53271026990 (aa8fa81acea7ffe258e2f5bf4b326df8bf959f79). Source: gh run view 53271026990 --log.",
+  "id": "pr128-53271026990",
+  "schema": "kwfex.truth_audit.dibdrv_component_mem1.v1",
+  "source_run": "53271026990",
+  "source_sha": "aa8fa81acea7ffe258e2f5bf4b326df8bf959f79",
+  "env_kind": "v8_mock_tlb_only",
+  "liveLinuxIntegration": false,
+  "pe_provenance": "not_applicable_non_pe",
+  "dibdrv_component": {
+    "bytes": 332502,
+    "total_imports": 11,
+    "win32u_traps": 6,
+    "env_imports": 0,
+    "wasi_imports": 0,
+    "kwfex_lmm": 0,
+    "copy_b2p": 0,
+    "copy_p2b": 0,
+    "symbol_collisions": 0,
+    "in_module_kpf1_calls": 39,
+    "traps_hit": 0,
+    "scenarios_passed": 18,
+    "scenarios_total": 18,
+    "faults_passed": 6,
+    "faults_total": 6,
+    "oracle_parity_sha256_exact": true,
+    "verbatim_wine_scenarios": [
+      "patblt_solid_patcopy",
+      "patblt_patinvert_rop",
+      "bitblt_srccopy_disjoint",
+      "bitblt_srccopy_self_overlap",
+      "alphablend_const_alpha",
+      "alphablend_ac_src_alpha",
+      "lineto_diagonal_and_hv",
+      "polyline_closed_polygon",
+      "rectangle_pen_and_brush",
+      "multirect_rgndata_clip",
+      "kdf2_resident_batch"
+    ],
+    "pure_mit_helper_scenarios": [
+      "stretchblt_scale_up_16_to_48",
+      "stretchblt_scale_down_48_to_24",
+      "ellipse_pen_and_brush",
+      "roundrect_pen_and_brush",
+      "extfloodfill_surface",
+      "hatch_brush_bs_hatched",
+      "pattern_brush_bs_pattern"
+    ]
+  }
+}

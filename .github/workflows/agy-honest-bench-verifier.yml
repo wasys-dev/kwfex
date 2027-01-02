@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: MIT
+name: AGY Honest Bench & Truth-Gate Verifier
+
+on:
+  pull_request:
+    paths:
+      - 'tools/truth-audit/**'
+      - '.github/workflows/agy-honest-bench-verifier.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: agy-truth-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  truth-audit:
+    name: Truth & Fairness Audit Suite (pure Node, zero npm deps)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Syntax check & run adversarial truth-gate self-tests
+        run: |
+          set -euo pipefail
+          node --check tools/truth-audit/audit_truth_gates.mjs
+          node --check tools/truth-audit/render_honest_dashboard.mjs
+          node --check tools/truth-audit/ingest_ci_artifacts.mjs
+          node --check tools/truth-audit/audit_consumer_smoke.mjs
+          node --check tools/truth-audit/test_truth_gates.mjs
+          node tools/truth-audit/test_truth_gates.mjs
+
+      - name: Download verified artifacts from #124, #129, #130, #122, #123, #126, #127, #128 (CI-only)
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53318292533'
+          name: real-app-profile-report-c7f47b72f68ce34d243d2640787a8a304d721e4a
+          path: inputs/pr124
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53318292533'
+          name: consumer-smoke-report-c7f47b72f68ce34d243d2640787a8a304d721e4a
+          path: inputs/pr124_smoke
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53317655500'
+          name: third-party-pe-report-53cc4c1417656a6c3369905fe9e1aeb0095f328e
+          path: inputs/pr129
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53318114235'
+          name: proton11-multisub-profile-report-5380f3fa1749a3fa081931622b20d71d8aa76950
+          path: inputs/pr130
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53321349031'
+          name: proton11-consumer-smoke-a52cd2825a7d363d5f9a27ceb1a4b3fae4c984f8
+          path: inputs/pr130_smoke
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53323067174'
+          name: kwfex-coarse-pipelines-292ceab22bf3aa21cf8e351de39c215e251c437a
+          path: inputs/pr122
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53323200606'
+          name: kwfex-llvm-auto-mem1-simd-b794063c05641a563119f1d797890b8aebe79bb5
+          path: inputs/pr123
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53323138623'
+          name: kwfex-inline-dtlb-mem1-c3a4cdee0323659e6e5e5f25534a3e54e7af73c8
+          path: inputs/pr126
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53322767459'
+          name: kwfex-ktx2-mem1-f7190de3c2ceb3a18ed34e15400d024d6563e284
+          path: inputs/pr127
+
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53323296701'
+          name: kwfex-dibdrv-component-mem1-958a2693b6e4bc25d2be6cd86bf3754570c09f13
+          path: inputs/pr128
+
+      - name: Audit sanitized CI snapshots (#122, #123, #124, #126, #128) & render unified live+component dashboard
+        run: |
+          set -euo pipefail
+          node tools/truth-audit/audit_truth_gates.mjs \
+            --scan-src test/real-app-profile --scan-src-warn \
+            tools/truth-audit/fixtures/pr123_53267138632_sanitized.json \
+            tools/truth-audit/fixtures/pr122_53267211713_sanitized.json \
+            tools/truth-audit/fixtures/pr124_53266587398_sanitized.json \
+            tools/truth-audit/fixtures/pr126_53271209236_sanitized.json \
+            tools/truth-audit/fixtures/pr128_53271026990_sanitized.json
+          node tools/truth-audit/render_honest_dashboard.mjs \
+            tools/truth-audit/fixtures/pr123_53267138632_sanitized.json \
+            tools/truth-audit/fixtures/pr122_53267211713_sanitized.json \
+            tools/truth-audit/fixtures/pr124_53266587398_sanitized.json \
+            tools/truth-audit/fixtures/pr126_53271209236_sanitized.json \
+            tools/truth-audit/fixtures/pr128_53271026990_sanitized.json \
+            >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          node tools/truth-audit/ingest_ci_artifacts.mjs \
+            --pr124 inputs/pr124 \
+            --pr129 inputs/pr129 \
+            --pr130 inputs/pr130 \
+            --pr122 inputs/pr122 \
+            --pr123 inputs/pr123 \
+            --pr126 inputs/pr126 \
+            --pr127 inputs/pr127 \
+            --pr128 inputs/pr128 \
+            --md-out unified_truth_dashboard.md \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          node tools/truth-audit/audit_consumer_smoke.mjs \
+            --smoke-dir inputs/pr130_smoke \
+            --baseline-dir inputs/pr130 \
+            --alt-baseline-dir inputs/pr129 \
+            --label "#130 53321349031 artifact 18474773810 (GE-Proton11-20 KTX2+KDF2 smoke U.7 5/5 EXACT)" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          node tools/truth-audit/audit_consumer_smoke.mjs \
+            --smoke-dir inputs/pr124_smoke \
+            --baseline-dir inputs/pr124 \
+            --label "#124 53318292533 artifact 18474781101 (Wine 11.0 KTX2+KDF2 smoke v9 W)" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
