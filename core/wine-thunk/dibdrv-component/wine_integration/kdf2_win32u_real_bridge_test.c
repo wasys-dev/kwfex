@@ -16,12 +16,29 @@
 
 const struct gdi_dc_funcs null_driver;
 
+/* Test stub for Wine's NtGdiGetRegionData: returns 0 (fail-closed) for unknown
+ * HRGNs like (HRGN)1, and a valid 1-rect scissor RGNDATA for (HRGN)0x2002. */
+DWORD WINAPI NtGdiGetRegionData(HRGN hrgn, DWORD count, RGNDATA *data) {
+  if (hrgn == (HRGN)(uintptr_t)0x2002u && data && count >= 48u) {
+    memset(data, 0, 48u);
+    data->rdh.dwSize = 32u;
+    data->rdh.iType = RDH_RECTANGLES;
+    data->rdh.nCount = 1u;
+    data->rdh.nRgnSize = 16u;
+    RECT *rc = (RECT *)data->Buffer;
+    rc->left = 4; rc->top = 4; rc->right = 40; rc->bottom = 32;
+    return 48u;
+  }
+  return 0u;
+}
+
 extern int kwfex_kdf2_w32_hook_lineto(PHYSDEV dev, INT x, INT y);
 extern int kwfex_kdf2_w32_hook_rectangle(PHYSDEV dev, INT left, INT top, INT right, INT bottom);
 extern int kwfex_kdf2_w32_hook_ellipse(PHYSDEV dev, INT left, INT top, INT right, INT bottom);
 extern int kwfex_kdf2_w32_hook_roundrect(PHYSDEV dev, INT l, INT t, INT r, INT b, INT ew, INT eh);
 extern int kwfex_kdf2_w32_hook_polypolygon(PHYSDEV dev, const POINT *pt, const INT *counts, UINT polygons);
 extern int kwfex_kdf2_w32_hook_gradientfill(PHYSDEV dev, TRIVERTEX *v, ULONG nv, void *g, ULONG ng, ULONG mode);
+extern int kwfex_kdf2_w32_hook_exttextout(void);
 extern int kwfex_kdf2_w32_hook_gdi_flush(void);
 extern int kwfex_kdf2_w32_hook_surface_delete(PHYSDEV dev);
 
@@ -164,6 +181,20 @@ int main(void) {
          ctx.last_rop == GRADIENT_FILL_RECT_H && ctx.grad_color_ok == 1u);
 
   assert(kwfex_kdf2_w32_hook_gdi_flush() == 0);
-  printf("KDF2_W32_REAL_BRIDGE_ROUNDTRIP_OK hooks=6 fallbacks=4 flush=1 del=1 grad_live=1\n");
+  /* 4. Stage AD: BS_NULL + 1-rect scissor clip batches and flushes via hook_exttextout(). */
+  pdev.clip = (HRGN)(uintptr_t)0x2002u;
+  pdev.brush.style = BS_NULL;
+  uint32_t pre_calls = ctx.calls;
+  uint32_t pre_cmds = ctx.total_cmds;
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 2, 2, 24, 24) == 0);
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 4, 4, 28, 28, 6, 6) == 0);
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 30, 30) == 0);
+  assert(ctx.calls == pre_calls);
+  assert(kwfex_kdf2_w32_hook_exttextout() == 0);
+  assert(ctx.calls == pre_calls + 1u && ctx.total_cmds == pre_cmds + 4u);
+  assert(ctx.ops[pre_cmds] == KWFEX_KDF2_OP_SET_CLIP_RGN);
+  pdev.clip = 0;
+  pdev.brush.style = BS_SOLID;
+  printf("KDF2_W32_REAL_BRIDGE_ROUNDTRIP_OK hooks=6 fallbacks=4 flush=1 del=1 grad_live=1 clip_bsnull=1 exttextout_flush=1\n");
   return 0;
 }

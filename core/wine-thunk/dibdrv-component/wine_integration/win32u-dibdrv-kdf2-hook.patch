@@ -1,6 +1,19 @@
 --- a/dlls/win32u/dibdrv/graphics.c
 +++ b/dlls/win32u/dibdrv/graphics.c
-@@ -995,4 +995,8 @@
+@@ -897,8 +897,12 @@
+ BOOL dibdrv_ExtTextOut( PHYSDEV dev, INT x, INT y, UINT flags,
+                         const RECT *rect, LPCWSTR str, UINT count, const INT *dx )
+ {
+     dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
+     DC *dc = get_physdev_dc( dev );
+     struct clipped_rects clipped_rects;
+     RECT bounds;
+ 
++#ifdef KWFEX_KDF2_WIN32U_HOOK
++    extern int kwfex_kdf2_w32_hook_exttextout( void );
++    (void)kwfex_kdf2_w32_hook_exttextout();
++#endif
+@@ -995,4 +999,8 @@
  BOOL dibdrv_Ellipse( PHYSDEV dev, INT left, INT top, INT right, INT bottom )
  {
 +#ifdef KWFEX_KDF2_WIN32U_HOOK
@@ -9,7 +22,7 @@
 +#endif
      return dibdrv_RoundRect( dev, left, top, right, bottom, right - left, bottom - top );
  }
-@@ -1135,11 +1139,15 @@
+@@ -1135,11 +1143,15 @@
  BOOL dibdrv_LineTo( PHYSDEV dev, INT x, INT y )
  {
      dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
@@ -25,7 +38,7 @@
      pts[0] = dc->attr->cur_pos;
      pts[1].x = x;
      pts[1].y = y;
-@@ -1247,12 +1255,16 @@
+@@ -1247,12 +1259,16 @@
  BOOL dibdrv_PolyPolygon( PHYSDEV dev, const POINT *pt, const INT *counts, UINT polygons )
  {
      dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
@@ -42,7 +55,7 @@
 +    { int _krc = kwfex_kdf2_w32_hook_polypolygon( dev, pt, counts, polygons ); if (_krc == 0) return TRUE; if (_krc < 0) return FALSE; }
 +#endif
      for (i = total = 0; i < polygons; i++)
-@@ -1371,11 +1383,15 @@
+@@ -1371,11 +1387,15 @@
  BOOL dibdrv_Rectangle( PHYSDEV dev, INT left, INT top, INT right, INT bottom )
  {
      dibdrv_physdev *pdev = get_dibdrv_pdev(dev);
@@ -58,7 +71,7 @@
 +#endif
      TRACE("(%p, %d, %d, %d, %d)\n", dev, left, top, right, bottom);
  
-@@ -1447,12 +1463,16 @@
+@@ -1447,12 +1467,16 @@
  BOOL dibdrv_RoundRect( PHYSDEV dev, INT left, INT top, INT right, INT bottom,
                         INT ellipse_width, INT ellipse_height )
  {

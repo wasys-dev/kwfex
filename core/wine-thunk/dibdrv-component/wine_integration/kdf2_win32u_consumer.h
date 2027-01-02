@@ -18,7 +18,10 @@ extern "C" {
 /* ABI 10 `KWXC` op reserved for KDF2 full-component dibdrv dispatch (matches #124). */
 #define KWFEX_KWXC_OP_KDF2_DISPATCH UINT32_C(15)
 /* Per-thread TLS command ring capacity (<= KWFEX_KDF2_MAX_BATCH_CMDS). */
-#define KWFEX_KDF2_W32_BATCH_CAP    UINT32_C(32)
+#define KWFEX_KDF2_W32_BATCH_CAP       UINT32_C(32)
+/* Inline TLS RGNDATA clip snapshot limit (covers 1-rect scissor + simple 4-rect clips). */
+#define KWFEX_KDF2_W32_CLIP_MAX_RECTS  UINT32_C(4)
+#define KWFEX_KDF2_W32_CLIP_BYTES      (UINT32_C(32) + KWFEX_KDF2_W32_CLIP_MAX_RECTS * UINT32_C(16))
 
 /* Optional host transport hook: returns 0 on success, <0 on fault, >0 on fallback. */
 typedef int32_t (*kwfex_kdf2_submit_fn)(
@@ -41,15 +44,19 @@ typedef struct kwfex_kdf2_consumer_stats_v1 {
   uint64_t polygon_calls;
   uint64_t gradient_calls;
   int32_t  last_rc;
+  uint64_t clip_cmds;
+  uint64_t bs_null_calls;
 } kwfex_kdf2_consumer_stats_v1;
 
 /* Initialize/configure consumer (env `KWFEX_KDF2_WIN32U=1` enables dispatch;
+ * `KWFEX_KDF2_SYNC_FLUSH=1` forces per-draw flush; default 0 = intra-frame batching;
  * `KWFEX_KDF2_LOG_STATS=1` dumps `KDF2_W32_STATS` to stderr via atexit()). */
 void kwfex_kdf2_w32_init(kwfex_kdf2_submit_fn submit_fn, void *user_ctx);
 void kwfex_kdf2_w32_set_enabled(int enabled);
 int  kwfex_kdf2_w32_is_enabled(void);
 int  kwfex_kdf2_w32_is_ready(void);
 int  kwfex_kdf2_w32_is_default_submit(void);
+int  kwfex_kdf2_w32_sync_flush_enabled(void);
 void kwfex_kdf2_w32_note_bypass(void);
 void kwfex_kdf2_w32_reset_stats(void);
 void kwfex_kdf2_w32_get_stats(kwfex_kdf2_consumer_stats_v1 *out);
@@ -121,6 +128,36 @@ int32_t kwfex_kdf2_w32_queue_polygon(
 int32_t kwfex_kdf2_w32_queue_gradient_rect(
     uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
     uint64_t aux_va, uint32_t aux_bytes, uint32_t nvert, uint32_t ngrad, uint32_t mode);
+
+/* Stage AD: clip-region sync (1..4 rects copied into TLS slab, 0 clears) + brush_style (_ex). */
+int32_t kwfex_kdf2_w32_queue_set_clip_rgn(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    uint64_t rgndata_va, uint32_t rgndata_bytes, uint32_t rect_count);
+
+int32_t kwfex_kdf2_w32_queue_rectangle_ex(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    int32_t l, int32_t t, int32_t r, int32_t b,
+    uint32_t pen_colorref, uint32_t brush_colorref, uint32_t brush_style);
+
+int32_t kwfex_kdf2_w32_queue_ellipse_ex(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    int32_t l, int32_t t, int32_t r, int32_t b,
+    uint32_t pen_colorref, uint32_t brush_colorref, uint32_t brush_style);
+
+int32_t kwfex_kdf2_w32_queue_roundrect_ex(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    int32_t l, int32_t t, int32_t r, int32_t b, int32_t ew, int32_t eh,
+    uint32_t pen_colorref, uint32_t brush_colorref, uint32_t brush_style);
+
+int32_t kwfex_kdf2_w32_try_polygon_ex(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    uint64_t pts_va, uint32_t count, uint32_t fill_mode,
+    uint32_t pen_colorref, uint32_t brush_colorref, uint32_t brush_style);
+
+int32_t kwfex_kdf2_w32_queue_polygon_ex(
+    uint64_t dst_va, int32_t dst_w, int32_t dst_h, int32_t dst_stride,
+    uint64_t pts_va, uint32_t count, uint32_t fill_mode,
+    uint32_t pen_colorref, uint32_t brush_colorref, uint32_t brush_style);
 
 #ifdef __cplusplus
 }

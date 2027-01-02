@@ -19,6 +19,7 @@
 
 static int g_kdf2_w32_init_done = 0;
 static int g_kdf2_w32_enabled = 0;
+static int g_kdf2_w32_sync_flush = 0;
 static int g_kdf2_w32_log_stats_reg = 0;
 static int g_kdf2_w32_stats_dumped = 0;
 static int g_kdf2_w32_first_hit_logged = 0;
@@ -31,6 +32,13 @@ static _Thread_local kwfex_kdf2_batch_hdr_v1 g_tls_hdr;
 static _Thread_local kwfex_kdf2_cmd_v1 g_tls_cmds[KWFEX_KDF2_W32_BATCH_CAP];
 static _Thread_local uint32_t g_tls_count = 0u;
 static _Thread_local uint32_t g_tls_pid = 0u;
+static _Thread_local uint8_t g_tls_clip_rgndata[KWFEX_KDF2_W32_BATCH_CAP][KWFEX_KDF2_W32_CLIP_BYTES];
+static _Thread_local uint8_t g_tls_active_clip_rgndata[KWFEX_KDF2_W32_CLIP_BYTES];
+static _Thread_local uint32_t g_tls_active_clip_n = 0u;
+static _Thread_local uint32_t g_tls_active_clip_bytes = 0u;
+static _Thread_local uint64_t g_tls_active_clip_dst_va = 0u;
+static _Thread_local int g_tls_active_clip_valid = 0;
+static _Thread_local int g_tls_host_clip_dirty = 0;
 #if defined(KWFEX_COARSE_USE_C2_ENVELOPE) && defined(__x86_64__)
 static _Alignas(16) _Thread_local struct {
   kwfex_kdf2_batch_hdr_v1 hdr;
@@ -55,6 +63,8 @@ static void check_fork_pid(void) {
       g_stats.pid_discards += g_tls_count;
       g_tls_count = 0u;
     }
+    g_tls_active_clip_valid = 0;
+    g_tls_host_clip_dirty = 0;
   }
   g_tls_pid = pid;
 }
@@ -67,6 +77,7 @@ void kwfex_kdf2_w32_dump_stats(void) {
   fprintf(stderr,
           "KDF2_W32_STATS pid=%lu calls=%llu submitted=%llu flushed=%llu bypassed=%llu "
           "fallbacks=%llu faults=%llu last_rc=%d pid_discards=%llu del_flushes=%llu "
+          "clips=%llu bs_null=%llu "
           "lineto=%llu rect=%llu ellipse=%llu roundrect=%llu poly=%llu grad=%llu\n",
           (unsigned long)current_pid(),
           (unsigned long long)g_stats.calls,
@@ -78,6 +89,8 @@ void kwfex_kdf2_w32_dump_stats(void) {
           (int)g_stats.last_rc,
           (unsigned long long)g_stats.pid_discards,
           (unsigned long long)g_stats.surface_delete_flushes,
+          (unsigned long long)g_stats.clip_cmds,
+          (unsigned long long)g_stats.bs_null_calls,
           (unsigned long long)g_stats.lineto_calls,
           (unsigned long long)g_stats.rectangle_calls,
           (unsigned long long)g_stats.ellipse_calls,
@@ -120,6 +133,8 @@ static void ensure_env_init(void) {
   g_kdf2_w32_init_done = 1;
   const char *env = getenv("KWFEX_KDF2_WIN32U");
   g_kdf2_w32_enabled = (env && env[0] == '1' && env[1] == '\0') ? 1 : 0;
+  const char *sync_env = getenv("KWFEX_KDF2_SYNC_FLUSH");
+  g_kdf2_w32_sync_flush = (sync_env && sync_env[0] == '1' && sync_env[1] == '\0') ? 1 : 0;
   /* Auto-bind C2 #118 envelope dispatcher when live Wine win32u.so loads
    * with KWFEX_KDF2_WIN32U=1 and no explicit kwfex_kdf2_w32_init() call. */
   if (g_kdf2_w32_enabled && !g_submit_fn) {
@@ -171,6 +186,8 @@ void kwfex_kdf2_w32_init(kwfex_kdf2_submit_fn submit_fn, void *user_ctx) {
   g_submit_fn = submit_fn ? submit_fn : default_c2_envelope_submit;
   g_submit_ctx = user_ctx;
   g_tls_count = 0u;
+  g_tls_active_clip_valid = 0;
+  g_tls_host_clip_dirty = 0;
   g_tls_pid = current_pid();
   g_kdf2_w32_init_done = 0;
   ensure_env_init();
@@ -179,7 +196,11 @@ void kwfex_kdf2_w32_init(kwfex_kdf2_submit_fn submit_fn, void *user_ctx) {
 void kwfex_kdf2_w32_set_enabled(int enabled) {
   g_kdf2_w32_init_done = 1;
   g_kdf2_w32_enabled = enabled ? 1 : 0;
-  if (!g_kdf2_w32_enabled) g_tls_count = 0u;
+  if (!g_kdf2_w32_enabled) {
+    g_tls_count = 0u;
+    g_tls_active_clip_valid = 0;
+    g_tls_host_clip_dirty = 0;
+  }
 }
 
 int kwfex_kdf2_w32_is_enabled(void) {
@@ -195,6 +216,11 @@ int kwfex_kdf2_w32_is_ready(void) {
 int kwfex_kdf2_w32_is_default_submit(void) {
   ensure_env_init();
   return (g_submit_fn == default_c2_envelope_submit) ? 1 : 0;
+}
+
+int kwfex_kdf2_w32_sync_flush_enabled(void) {
+  ensure_env_init();
+  return g_kdf2_w32_sync_flush;
 }
 
 void kwfex_kdf2_w32_note_bypass(void) {
@@ -258,6 +284,7 @@ int32_t kwfex_kdf2_w32_flush(void) {
   ensure_env_init();
   uint32_t n = g_tls_count;
   g_tls_count = 0u;
+  g_tls_active_clip_valid = 0;
   if (__builtin_expect(!g_kdf2_w32_enabled || !g_submit_fn, 0)) {
     g_stats.bypassed += n;
     return 1;
@@ -334,26 +361,30 @@ static void fill_lineto(kwfex_kdf2_cmd_v1 *c, int32_t x0, int32_t y0, int32_t x1
   c->pen_colorref = pen;
 }
 
-static void fill_rect(kwfex_kdf2_cmd_v1 *c, uint32_t op, int32_t l, int32_t t, int32_t r, int32_t b, uint32_t pen, uint32_t brush) {
+static void fill_rect(kwfex_kdf2_cmd_v1 *c, uint32_t op, int32_t l, int32_t t, int32_t r, int32_t b, uint32_t pen, uint32_t brush, uint32_t brush_style) {
   memset(c, 0, sizeof(*c));
   c->op = op;
   c->l = l; c->t = t; c->r = r; c->b = b;
   c->pen_colorref = pen;
   c->brush_colorref = brush;
+  c->brush_style = brush_style;
+  if (brush_style == KWFEX_KDF2_BS_NULL) g_stats.bs_null_calls++;
 }
 
-static void fill_roundrect(kwfex_kdf2_cmd_v1 *c, int32_t l, int32_t t, int32_t r, int32_t b, int32_t ew, int32_t eh, uint32_t pen, uint32_t brush) {
-  fill_rect(c, KWFEX_KDF2_OP_ROUNDRECT, l, t, r, b, pen, brush);
+static void fill_roundrect(kwfex_kdf2_cmd_v1 *c, int32_t l, int32_t t, int32_t r, int32_t b, int32_t ew, int32_t eh, uint32_t pen, uint32_t brush, uint32_t brush_style) {
+  fill_rect(c, KWFEX_KDF2_OP_ROUNDRECT, l, t, r, b, pen, brush, brush_style);
   c->aux0 = (uint32_t)ew; c->aux1 = (uint32_t)eh;
 }
 
-static int fill_polygon(kwfex_kdf2_cmd_v1 *c, uint64_t pts_va, uint32_t count, uint32_t fill_mode, uint32_t pen, uint32_t brush) {
+static int fill_polygon(kwfex_kdf2_cmd_v1 *c, uint64_t pts_va, uint32_t count, uint32_t fill_mode, uint32_t pen, uint32_t brush, uint32_t brush_style) {
   if (pts_va == 0u || count < 3u || count > KWFEX_KDF2_MAX_POLY_PTS) return 0;
   memset(c, 0, sizeof(*c));
   c->op = KWFEX_KDF2_OP_POLYGON;
   c->aux0 = count; c->aux1 = fill_mode;
   c->aux_va = pts_va; c->aux_bytes = count * 8u;
   c->pen_colorref = pen; c->brush_colorref = brush;
+  c->brush_style = brush_style;
+  if (brush_style == KWFEX_KDF2_BS_NULL) g_stats.bs_null_calls++;
   return 1;
 }
 
@@ -377,30 +408,34 @@ int32_t kwfex_kdf2_w32_try_lineto(uint64_t d, int32_t w, int32_t h, int32_t s, i
 int32_t kwfex_kdf2_w32_try_rectangle(uint64_t d, int32_t w, int32_t h, int32_t s, int32_t l, int32_t t, int32_t r, int32_t b, uint32_t pen, uint32_t brush) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
   g_stats.rectangle_calls++;
-  kwfex_kdf2_cmd_v1 c; fill_rect(&c, KWFEX_KDF2_OP_RECTANGLE, l, t, r, b, pen, brush);
+  kwfex_kdf2_cmd_v1 c; fill_rect(&c, KWFEX_KDF2_OP_RECTANGLE, l, t, r, b, pen, brush, KWFEX_KDF2_BS_SOLID);
   return submit_single(d, w, h, s, &c);
 }
 
 int32_t kwfex_kdf2_w32_try_ellipse(uint64_t d, int32_t w, int32_t h, int32_t s, int32_t l, int32_t t, int32_t r, int32_t b, uint32_t pen, uint32_t brush) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
   g_stats.ellipse_calls++;
-  kwfex_kdf2_cmd_v1 c; fill_rect(&c, KWFEX_KDF2_OP_ELLIPSE, l, t, r, b, pen, brush);
+  kwfex_kdf2_cmd_v1 c; fill_rect(&c, KWFEX_KDF2_OP_ELLIPSE, l, t, r, b, pen, brush, KWFEX_KDF2_BS_SOLID);
   return submit_single(d, w, h, s, &c);
 }
 
 int32_t kwfex_kdf2_w32_try_roundrect(uint64_t d, int32_t w, int32_t h, int32_t s, int32_t l, int32_t t, int32_t r, int32_t b, int32_t ew, int32_t eh, uint32_t pen, uint32_t brush) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
   g_stats.roundrect_calls++;
-  kwfex_kdf2_cmd_v1 c; fill_roundrect(&c, l, t, r, b, ew, eh, pen, brush);
+  kwfex_kdf2_cmd_v1 c; fill_roundrect(&c, l, t, r, b, ew, eh, pen, brush, KWFEX_KDF2_BS_SOLID);
+  return submit_single(d, w, h, s, &c);
+}
+
+int32_t kwfex_kdf2_w32_try_polygon_ex(uint64_t d, int32_t w, int32_t h, int32_t s, uint64_t pts_va, uint32_t count, uint32_t fill_mode, uint32_t pen, uint32_t brush, uint32_t brush_style) {
+  if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
+  g_stats.polygon_calls++;
+  kwfex_kdf2_cmd_v1 c;
+  if (!fill_polygon(&c, pts_va, count, fill_mode, pen, brush, brush_style)) { g_stats.fallbacks++; return 1; }
   return submit_single(d, w, h, s, &c);
 }
 
 int32_t kwfex_kdf2_w32_try_polygon(uint64_t d, int32_t w, int32_t h, int32_t s, uint64_t pts_va, uint32_t count, uint32_t fill_mode, uint32_t pen, uint32_t brush) {
-  if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
-  g_stats.polygon_calls++;
-  kwfex_kdf2_cmd_v1 c;
-  if (!fill_polygon(&c, pts_va, count, fill_mode, pen, brush)) { g_stats.fallbacks++; return 1; }
-  return submit_single(d, w, h, s, &c);
+  return kwfex_kdf2_w32_try_polygon_ex(d, w, h, s, pts_va, count, fill_mode, pen, brush, KWFEX_KDF2_BS_SOLID);
 }
 
 int32_t kwfex_kdf2_w32_try_gradient_rect(uint64_t d, int32_t w, int32_t h, int32_t s, uint64_t aux_va, uint32_t aux_bytes, uint32_t nvert, uint32_t ngrad, uint32_t mode) {
@@ -411,6 +446,78 @@ int32_t kwfex_kdf2_w32_try_gradient_rect(uint64_t d, int32_t w, int32_t h, int32
   return submit_single(d, w, h, s, &c);
 }
 
+int32_t kwfex_kdf2_w32_queue_set_clip_rgn(
+    uint64_t d, int32_t w, int32_t h, int32_t s,
+    uint64_t rgndata_va, uint32_t rgndata_bytes, uint32_t rect_count) {
+  if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
+  check_fork_pid();
+  if (!valid_dst(d, w, h, s)) { g_stats.fallbacks++; return 1; }
+  if (rect_count == 0u) {
+    if (!g_tls_host_clip_dirty && (!g_tls_active_clip_valid || g_tls_active_clip_n == 0u)) {
+      return 0;
+    }
+    if (g_tls_count + 1u >= KWFEX_KDF2_W32_BATCH_CAP) {
+      int32_t frc = kwfex_kdf2_w32_flush();
+      if (frc < 0) return frc;
+    }
+    kwfex_kdf2_cmd_v1 c;
+    memset(&c, 0, sizeof(c));
+    c.op = KWFEX_KDF2_OP_SET_CLIP_RGN;
+    int32_t rc = queue_cmd(d, w, h, s, &c);
+    if (rc == 0) {
+      g_stats.clip_cmds++;
+      g_tls_active_clip_valid = 1;
+      g_tls_active_clip_dst_va = d;
+      g_tls_active_clip_n = 0u;
+      g_tls_active_clip_bytes = 0u;
+      g_tls_host_clip_dirty = 0;
+    }
+    return rc;
+  }
+  if (rect_count > KWFEX_KDF2_W32_CLIP_MAX_RECTS || rgndata_va == 0u) {
+    return 1;
+  }
+  uint32_t nbytes = 32u + rect_count * 16u;
+  if (rgndata_bytes < nbytes || rgndata_bytes > KWFEX_KDF2_W32_CLIP_BYTES) {
+    return 1;
+  }
+  if (g_tls_active_clip_valid &&
+      g_tls_active_clip_dst_va == d &&
+      g_tls_active_clip_n == rect_count &&
+      g_tls_active_clip_bytes == nbytes &&
+      memcmp(g_tls_active_clip_rgndata, (const void *)(uintptr_t)rgndata_va, nbytes) == 0) {
+    return 0;
+  }
+  if (g_tls_count > 0u) {
+    int same_dst = (g_tls_hdr.dst_va == d && g_tls_hdr.dst_w == w &&
+                    g_tls_hdr.dst_h == h && g_tls_hdr.dst_stride == s);
+    /* Keep SET_CLIP_RGN and the following draw command inside the same batch. */
+    if (!same_dst || g_tls_count + 1u >= KWFEX_KDF2_W32_BATCH_CAP) {
+      int32_t frc = kwfex_kdf2_w32_flush();
+      if (frc < 0) return frc;
+    }
+  }
+  uint32_t slot = g_tls_count;
+  memcpy(g_tls_clip_rgndata[slot], (const void *)(uintptr_t)rgndata_va, nbytes);
+  kwfex_kdf2_cmd_v1 c;
+  memset(&c, 0, sizeof(c));
+  c.op = KWFEX_KDF2_OP_SET_CLIP_RGN;
+  c.aux0 = rect_count;
+  c.aux_va = (uint64_t)(uintptr_t)g_tls_clip_rgndata[slot];
+  c.aux_bytes = nbytes;
+  int32_t rc = queue_cmd(d, w, h, s, &c);
+  if (rc == 0) {
+    g_stats.clip_cmds++;
+    memcpy(g_tls_active_clip_rgndata, g_tls_clip_rgndata[slot], nbytes);
+    g_tls_active_clip_valid = 1;
+    g_tls_active_clip_dst_va = d;
+    g_tls_active_clip_n = rect_count;
+    g_tls_active_clip_bytes = nbytes;
+    g_tls_host_clip_dirty = 1;
+  }
+  return rc;
+}
+
 int32_t kwfex_kdf2_w32_queue_lineto(uint64_t d, int32_t w, int32_t h, int32_t s, int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t pen) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
   g_stats.lineto_calls++;
@@ -418,33 +525,49 @@ int32_t kwfex_kdf2_w32_queue_lineto(uint64_t d, int32_t w, int32_t h, int32_t s,
   return queue_cmd(d, w, h, s, &c);
 }
 
-int32_t kwfex_kdf2_w32_queue_rectangle(uint64_t d, int32_t w, int32_t h, int32_t s, int32_t l, int32_t t, int32_t r, int32_t b, uint32_t pen, uint32_t brush) {
+int32_t kwfex_kdf2_w32_queue_rectangle_ex(uint64_t d, int32_t w, int32_t h, int32_t s, int32_t l, int32_t t, int32_t r, int32_t b, uint32_t pen, uint32_t brush, uint32_t brush_style) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
   g_stats.rectangle_calls++;
-  kwfex_kdf2_cmd_v1 c; fill_rect(&c, KWFEX_KDF2_OP_RECTANGLE, l, t, r, b, pen, brush);
+  kwfex_kdf2_cmd_v1 c; fill_rect(&c, KWFEX_KDF2_OP_RECTANGLE, l, t, r, b, pen, brush, brush_style);
+  return queue_cmd(d, w, h, s, &c);
+}
+
+int32_t kwfex_kdf2_w32_queue_rectangle(uint64_t d, int32_t w, int32_t h, int32_t s, int32_t l, int32_t t, int32_t r, int32_t b, uint32_t pen, uint32_t brush) {
+  return kwfex_kdf2_w32_queue_rectangle_ex(d, w, h, s, l, t, r, b, pen, brush, KWFEX_KDF2_BS_SOLID);
+}
+
+int32_t kwfex_kdf2_w32_queue_ellipse_ex(uint64_t d, int32_t w, int32_t h, int32_t s, int32_t l, int32_t t, int32_t r, int32_t b, uint32_t pen, uint32_t brush, uint32_t brush_style) {
+  if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
+  g_stats.ellipse_calls++;
+  kwfex_kdf2_cmd_v1 c; fill_rect(&c, KWFEX_KDF2_OP_ELLIPSE, l, t, r, b, pen, brush, brush_style);
   return queue_cmd(d, w, h, s, &c);
 }
 
 int32_t kwfex_kdf2_w32_queue_ellipse(uint64_t d, int32_t w, int32_t h, int32_t s, int32_t l, int32_t t, int32_t r, int32_t b, uint32_t pen, uint32_t brush) {
+  return kwfex_kdf2_w32_queue_ellipse_ex(d, w, h, s, l, t, r, b, pen, brush, KWFEX_KDF2_BS_SOLID);
+}
+
+int32_t kwfex_kdf2_w32_queue_roundrect_ex(uint64_t d, int32_t w, int32_t h, int32_t s, int32_t l, int32_t t, int32_t r, int32_t b, int32_t ew, int32_t eh, uint32_t pen, uint32_t brush, uint32_t brush_style) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
-  g_stats.ellipse_calls++;
-  kwfex_kdf2_cmd_v1 c; fill_rect(&c, KWFEX_KDF2_OP_ELLIPSE, l, t, r, b, pen, brush);
+  g_stats.roundrect_calls++;
+  kwfex_kdf2_cmd_v1 c; fill_roundrect(&c, l, t, r, b, ew, eh, pen, brush, brush_style);
   return queue_cmd(d, w, h, s, &c);
 }
 
 int32_t kwfex_kdf2_w32_queue_roundrect(uint64_t d, int32_t w, int32_t h, int32_t s, int32_t l, int32_t t, int32_t r, int32_t b, int32_t ew, int32_t eh, uint32_t pen, uint32_t brush) {
+  return kwfex_kdf2_w32_queue_roundrect_ex(d, w, h, s, l, t, r, b, ew, eh, pen, brush, KWFEX_KDF2_BS_SOLID);
+}
+
+int32_t kwfex_kdf2_w32_queue_polygon_ex(uint64_t d, int32_t w, int32_t h, int32_t s, uint64_t pts_va, uint32_t count, uint32_t fill_mode, uint32_t pen, uint32_t brush, uint32_t brush_style) {
   if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
-  g_stats.roundrect_calls++;
-  kwfex_kdf2_cmd_v1 c; fill_roundrect(&c, l, t, r, b, ew, eh, pen, brush);
+  g_stats.polygon_calls++;
+  kwfex_kdf2_cmd_v1 c;
+  if (!fill_polygon(&c, pts_va, count, fill_mode, pen, brush, brush_style)) { g_stats.fallbacks++; return 1; }
   return queue_cmd(d, w, h, s, &c);
 }
 
 int32_t kwfex_kdf2_w32_queue_polygon(uint64_t d, int32_t w, int32_t h, int32_t s, uint64_t pts_va, uint32_t count, uint32_t fill_mode, uint32_t pen, uint32_t brush) {
-  if (__builtin_expect(!kwfex_kdf2_w32_is_enabled(), 1)) return 1;
-  g_stats.polygon_calls++;
-  kwfex_kdf2_cmd_v1 c;
-  if (!fill_polygon(&c, pts_va, count, fill_mode, pen, brush)) { g_stats.fallbacks++; return 1; }
-  return queue_cmd(d, w, h, s, &c);
+  return kwfex_kdf2_w32_queue_polygon_ex(d, w, h, s, pts_va, count, fill_mode, pen, brush, KWFEX_KDF2_BS_SOLID);
 }
 
 int32_t kwfex_kdf2_w32_queue_gradient_rect(uint64_t d, int32_t w, int32_t h, int32_t s, uint64_t aux_va, uint32_t aux_bytes, uint32_t nvert, uint32_t ngrad, uint32_t mode) {

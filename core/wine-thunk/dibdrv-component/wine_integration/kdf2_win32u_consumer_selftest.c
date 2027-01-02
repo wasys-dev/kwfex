@@ -210,6 +210,38 @@ int main(void) {
   assert(kwfex_kdf2_c2_decode_result(0ULL, 0ULL, 0) == -8);
   printf("KDF2_W32_C2_ENVELOPE_WIRE_OK env=32 args=40 cenv=32 magic=0x4b575843 op=15 rdx_ok=1 rdx_fail=-8\n");
 
+  /* 6b. Stage AD: BS_NULL + SET_CLIP_RGN TLS snapshot + dedup + clear + sync_flush default=0. */
+  memset(&m, 0, sizeof(m));
+  kwfex_kdf2_w32_init(mock_submit, &m);
+  kwfex_kdf2_w32_set_enabled(1);
+  kwfex_kdf2_w32_reset_stats();
+  assert(kwfex_kdf2_w32_sync_flush_enabled() == 0);
+  uint8_t rgn[32u + 16u];
+  memset(rgn, 0, sizeof(rgn));
+  uint32_t *hdr32 = (uint32_t *)rgn;
+  int32_t *rc32 = (int32_t *)(rgn + 32u);
+  hdr32[0] = 32u; hdr32[1] = 1u; hdr32[2] = 1u; hdr32[3] = 16u;
+  rc32[0] = 10; rc32[1] = 12; rc32[2] = 50; rc32[3] = 40;
+  assert(kwfex_kdf2_w32_queue_set_clip_rgn(0x10000u, 64, 64, 256, (uint64_t)(uintptr_t)rgn, sizeof(rgn), 1u) == 0);
+  /* Duplicate clip MUST dedup (0 extra SET_CLIP_RGN cmd). */
+  assert(kwfex_kdf2_w32_queue_set_clip_rgn(0x10000u, 64, 64, 256, (uint64_t)(uintptr_t)rgn, sizeof(rgn), 1u) == 0);
+  /* Clobber caller stack buffer to prove TLS snapshot safety. */
+  memset(rgn, 0xaa, sizeof(rgn));
+  assert(kwfex_kdf2_w32_queue_rectangle_ex(0x10000u, 64, 64, 256, 1, 1, 20, 20, 0xffu, 0u, KWFEX_KDF2_BS_NULL) == 0);
+  assert(kwfex_kdf2_w32_queue_roundrect_ex(0x10000u, 64, 64, 256, 2, 2, 22, 22, 4, 4, 0xffu, 0u, KWFEX_KDF2_BS_NULL) == 0);
+  assert(kwfex_kdf2_w32_queue_set_clip_rgn(0x10000u, 64, 64, 256, 0u, 0u, 0u) == 0);
+  assert(kwfex_kdf2_w32_queue_lineto(0x10000u, 64, 64, 256, 0, 0, 10, 10, 0xffu) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 5u && m.count == 0u);
+  assert(kwfex_kdf2_w32_flush() == 0 && m.count == 1u && m.last_batch_count == 5u);
+  assert(m.op_seq[0] == KWFEX_KDF2_OP_SET_CLIP_RGN &&
+         m.op_seq[1] == KWFEX_KDF2_OP_RECTANGLE &&
+         m.op_seq[2] == KWFEX_KDF2_OP_ROUNDRECT &&
+         m.op_seq[3] == KWFEX_KDF2_OP_SET_CLIP_RGN &&
+         m.op_seq[4] == KWFEX_KDF2_OP_LINETO);
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.clip_cmds == 2u && st.bs_null_calls == 2u && st.submitted == 5u && st.calls == 1u);
+  printf("KDF2_W32_CLIP_BSNULL_BATCH_OK clip_cmds=2 dedup=1 bs_null=2 flushes=1 sync_flush_default=0\n");
+
   /* 7. Real env-var toggle (KWFEX_KDF2_WIN32U=0 vs 1 vs unset) via kwfex_kdf2_w32_init() reset. */
   memset(&m, 0, sizeof(m));
   assert(setenv("KWFEX_KDF2_WIN32U", "0", 1) == 0);

@@ -31,12 +31,29 @@
 
 const struct gdi_dc_funcs null_driver;
 
+/* Test stub for Wine's NtGdiGetRegionData: returns 0 (fail-closed) for unknown
+ * HRGNs like (HRGN)1, and a valid 1-rect scissor RGNDATA for (HRGN)0x2002. */
+DWORD WINAPI NtGdiGetRegionData(HRGN hrgn, DWORD count, RGNDATA *data) {
+  if (hrgn == (HRGN)(uintptr_t)0x2002u && data && count >= 48u) {
+    memset(data, 0, 48u);
+    data->rdh.dwSize = 32u;
+    data->rdh.iType = RDH_RECTANGLES;
+    data->rdh.nCount = 1u;
+    data->rdh.nRgnSize = 16u;
+    RECT *rc = (RECT *)data->Buffer;
+    rc->left = 8; rc->top = 8; rc->right = 56; rc->bottom = 40;
+    return 48u;
+  }
+  return 0u;
+}
+
 extern int kwfex_kdf2_w32_hook_lineto(PHYSDEV dev, INT x, INT y);
 extern int kwfex_kdf2_w32_hook_rectangle(PHYSDEV dev, INT left, INT top, INT right, INT bottom);
 extern int kwfex_kdf2_w32_hook_ellipse(PHYSDEV dev, INT left, INT top, INT right, INT bottom);
 extern int kwfex_kdf2_w32_hook_roundrect(PHYSDEV dev, INT l, INT t, INT r, INT b, INT ew, INT eh);
 extern int kwfex_kdf2_w32_hook_polypolygon(PHYSDEV dev, const POINT *pt, const INT *counts, UINT polygons);
 extern int kwfex_kdf2_w32_hook_gradientfill(PHYSDEV dev, TRIVERTEX *v, ULONG nv, void *g, ULONG ng, ULONG mode);
+extern int kwfex_kdf2_w32_hook_exttextout(void);
 extern int kwfex_kdf2_w32_hook_gdi_flush(void);
 extern int kwfex_kdf2_w32_hook_surface_delete(PHYSDEV dev);
 
@@ -219,7 +236,7 @@ int main(void) {
     else if (mode == 5) pdev.pen_style = PS_DASH;
     else if (mode == 6) pdev.dib.stride = -256; /* bottom-up negative stride */
     else if (mode == 7) pdev.pen_style = PS_NULL;
-    else if (mode == 8) pdev.brush.style = BS_NULL;
+    else if (mode == 8) pdev.brush.style = BS_PATTERN;
     else if (mode == 9) pdev.pen_width = 2;
     else if (mode == 10) {
       pdev.dib.compression = BI_BITFIELDS;
@@ -249,6 +266,40 @@ int main(void) {
   assert(ctx.env_calls == env_calls_before && st.bypassed == 78u && st.fallbacks == 0u && st.faults == 0u);
   assert(memcmp(fb, fb_snap, sizeof(fb)) == 0);
   printf("KDF2_%s_OPTIN_SAFETY_OK getimage_flush=1 bypass_cases=13 hooks=6 bypassed=78 env_calls_delta=0 bytes_mutated=0\n",
+         KDF2_E2E_FLAVOR);
+
+  /* 6. Stage AD: Nuklear-pattern intra-frame batching with BS_NULL + scissor HRGN clip
+   *    (4 shapes under identical clip -> 1 SET_CLIP_RGN + 4 draws in 1 envelope call;
+   *    followed by unclipped draw -> SET_CLIP_RGN clear + draw; flushed via hook_exttextout). */
+  kwfex_kdf2_w32_reset_stats();
+  ctx.total_cmds = 0u;
+  uint32_t env_pre_ad = ctx.env_calls;
+  pdev.clip = (HRGN)(uintptr_t)0x2002u;
+  pdev.brush.style = BS_NULL;
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 10, 10, 50, 36) == 0);
+  assert(kwfex_kdf2_w32_hook_roundrect(&pdev.dev, 12, 12, 48, 34, 6, 6) == 0);
+  assert(kwfex_kdf2_w32_hook_ellipse(&pdev.dev, 14, 14, 30, 30) == 0);
+  assert(kwfex_kdf2_w32_hook_lineto(&pdev.dev, 44, 28) == 0);
+  /* Clipped PolyPolygon & GradientFill must fail closed cleanly (bypass). */
+  assert(kwfex_kdf2_w32_hook_polypolygon(&pdev.dev, pts, &cnt, 1u) == 1);
+  assert(kwfex_kdf2_w32_hook_gradientfill(&pdev.dev, vt, 2u, &gr, 1u, GRADIENT_FILL_RECT_V) == 1);
+  assert(ctx.env_calls == env_pre_ad && kwfex_kdf2_w32_pending_count() == 5u);
+  pdev.clip = 0;
+  pdev.brush.style = BS_SOLID;
+  assert(kwfex_kdf2_w32_hook_rectangle(&pdev.dev, 0, 0, 16, 16) == 0);
+  assert(kwfex_kdf2_w32_pending_count() == 7u);
+  assert(kwfex_kdf2_w32_hook_exttextout() == 0);
+  assert(ctx.env_calls == env_pre_ad + 1u && ctx.total_cmds == 7u);
+  assert(ctx.ops[0] == KWFEX_KDF2_OP_SET_CLIP_RGN &&
+         ctx.ops[1] == KWFEX_KDF2_OP_RECTANGLE &&
+         ctx.ops[2] == KWFEX_KDF2_OP_ROUNDRECT &&
+         ctx.ops[3] == KWFEX_KDF2_OP_ELLIPSE &&
+         ctx.ops[4] == KWFEX_KDF2_OP_LINETO &&
+         ctx.ops[5] == KWFEX_KDF2_OP_SET_CLIP_RGN &&
+         ctx.ops[6] == KWFEX_KDF2_OP_RECTANGLE);
+  kwfex_kdf2_w32_get_stats(&st);
+  assert(st.clip_cmds == 2u && st.bs_null_calls == 3u && st.bypassed == 2u && st.fallbacks == 0u && st.faults == 0u);
+  printf("KDF2_%s_NUKLEAR_BATCH_OK env_calls=1 cmds=7 clip_cmds=2 bs_null=3 clipped_pg_bypass=2 exttextout_flush=1\n",
          KDF2_E2E_FLAVOR);
   return 0;
 }
