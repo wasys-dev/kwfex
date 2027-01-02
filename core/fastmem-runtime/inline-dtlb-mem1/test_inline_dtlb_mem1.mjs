@@ -991,7 +991,7 @@ if (dtlbIl2Info) {
     hDt.mapContig(SRC_VA, 4096);
     const pA = makePattern(4096, 0x9101), pB = makePattern(4096, 0x9102), pC = makePattern(4096, 0x9103);
     hDt.writeBytes(SRC_VA, pA);
-    const genOffMem0 = 0n; // inside mem0 header [0..64), 8B-aligned, strictly before tlbRBase=64
+    const genOffMem0 = 8n; // non-zero, 8B-aligned inside mem0 header [8..64), strictly before tlbRBase=64
     new DataView(hDt.memory.buffer).setBigUint64(Number(genOffMem0), 1n, true);
     const iDt = instantiateWith(dtlbIl2Info, hDt);
     iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
