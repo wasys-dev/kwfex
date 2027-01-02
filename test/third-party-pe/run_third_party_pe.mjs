@@ -1,0 +1,275 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: MIT
+/*
+ * Live ABI 10 Linux + Wine 11.0 runner for genuine unmodified third-party
+ * open-source Windows PEs (TP-1: SDL2 2.30.11, TP-2: Nuklear 4.12.8).
+ *
+ * Arms:
+ *   - stock_x86: unmodified Wine 11.0 baseline
+ *   - vtable_m1: fine-grained zero-copy mem1 Wasm (win32u vtable hook)
+ *   - transparent_autobatch_ddb: KWFEX_WINE_AUTOBATCH=ddb (DDB-safe default)
+ */
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const args = process.argv.slice(2);
+const opt = (n, d = null) => {
+  const i = args.indexOf(n);
+  return i >= 0 ? args[i + 1] : d;
+};
+
+const arm = opt("--arm", "stock_x86");
+const kernelPath = resolve(opt("--kernel"));
+const bundleDir = resolve(opt("--bundle"));
+const upstreamDir = resolve(opt("--upstream"));
+const workDir = resolve(opt("--work"));
+const outDir = resolve(opt("--out"));
+const tp1Pe = resolve(opt("--tp1-pe"));
+const tp2Pe = resolve(opt("--tp2-pe"));
+const tp3Pe = opt("--tp3-pe") ? resolve(opt("--tp3-pe")) : null;
+const trials = Math.max(1, Number(opt("--trials", "3")) | 0);
+const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u")) : null;
+const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
+const kbt1Wasm = opt("--kbt1-wasm") ? resolve(opt("--kbt1-wasm")) : null;
+const autobatchDdb = args.includes("--autobatch-ddb");
+const timeoutSecs = Number(opt("--timeout", "360"));
+
+if (autobatchDdb && !kbt1Wasm) {
+  throw new Error("--autobatch-ddb requires --kbt1-wasm");
+}
+if (kbt1Wasm) {
+  const { createCoarseAbi10Host } = await import(pathToFileURL(resolve("test/real-app-profile/coarse_abi10_host.mjs")).href);
+  globalThis.__kwfexFastmemHost = createCoarseAbi10Host({
+    kbt1Path: kbt1Wasm,
+    fallbackHost: globalThis.__kwfexFastmemHost ?? null,
+  });
+}
+
+mkdirSync(outDir, { recursive: true });
+mkdirSync(workDir, { recursive: true });
+
+const bundleMod = new WebAssembly.Module(readFileSync(join(bundleDir, "components/unkernel.wasm")));
+const initrd = new Uint8Array(WebAssembly.Module.customSections(bundleMod, "unkernel.initrd")[0]);
+const cmdlineSections = WebAssembly.Module.customSections(bundleMod, "unkernel.cmdline");
+const cmdline = cmdlineSections.length
+  ? new TextDecoder().decode(new Uint8Array(cmdlineSections[0])).trim()
+  : "console=hvc0 rdinit=/init";
+
+const baseData = join(bundleDir, "components/wine-data.img");
+const modeData = join(workDir, `wine-data-tp-${arm}.img`);
+rmSync(modeData, { force: true });
+if (spawnSync("cp", ["--reflink=auto", "--sparse=always", baseData, modeData], { stdio: "inherit" }).status !== 0) {
+  throw new Error(`failed to sparse-copy ${baseData}`);
+}
+
+const mountDir = join(workDir, `guest-assets-tp-${arm}`);
+rmSync(mountDir, { recursive: true, force: true });
+mkdirSync(mountDir, { recursive: true });
+const cpAsset = (src, dst) => {
+  if (spawnSync("cp", ["-f", src, join(mountDir, dst)], { stdio: "inherit" }).status !== 0) {
+    throw new Error(`failed to stage ${src}`);
+  }
+};
+cpAsset(tp1Pe, "tp1_sdl2_sprite.exe");
+cpAsset(tp2Pe, "tp2_nuklear_gdi.exe");
+if (tp3Pe) cpAsset(tp3Pe, "tp3_miniz_stb_gdi.exe");
+if (overlayWin32u) cpAsset(overlayWin32u, "win32u_overlay.so");
+if (providerSo) cpAsset(providerSo, "win32u_provider.so");
+
+const { createKernel, nodeFs } = await import(pathToFileURL(join(upstreamDir, "js/node.ts")).href);
+const vm = await createKernel({
+  kernel: kernelPath,
+  initrd,
+  cmdline,
+  distro: join(bundleDir, "components/debian.erofs"),
+  disks: [
+    { kind: "file", path: modeData },
+    { kind: "file", path: join(bundleDir, "components/wine-opt.ext4"), readOnly: true },
+  ],
+  memoryMiB: 2048,
+  cpus: 1,
+  mounts: {
+    "/mnt/app": { fs: nodeFs(mountDir), readOnly: true },
+    "/mnt/out": { fs: nodeFs(outDir) },
+  },
+  log: (m) => console.error(`[vm:third-party-pe:${arm}] ${m}`),
+});
+
+let consoleOut = "";
+vm.onOutput((b) => { consoleOut += Buffer.from(b).toString("latin1"); });
+
+async function runCmd(cmd, { user = "user", timeout = timeoutSecs } = {}) {
+  const t0 = performance.now();
+  const p = await vm.spawn("bash", ["-c", cmd], { user, pty: false });
+  let out = "", err = "", timedOut = false;
+  const drain = async (stream, cb) => {
+    const dec = new TextDecoder();
+    for await (const chunk of stream) cb(dec.decode(chunk, { stream: true }));
+  };
+  const timer = setTimeout(() => { timedOut = true; p.kill("SIGKILL"); p.close(); }, timeout * 1000);
+  await Promise.all([drain(p.stdout, (s) => { out += s; }), drain(p.stderr, (s) => { err += s; })]).catch(() => {});
+  const end = await p.ended.catch((e) => ({ type: String(e?.code ?? e) }));
+  clearTimeout(timer);
+  const code = timedOut ? "timeout" : end.type === "exit" ? end.code : end.type === "signal" ? `signal ${end.signal}` : end.type;
+  return { code, out, err, ms: Math.round(performance.now() - t0) };
+}
+
+const rawTiming = {
+  schema: "kwfex.third_party_pe.arm_raw.v1",
+  workload_class: "third_party_upstream_pe",
+  arm,
+  liveLinuxIntegration: true,
+  autobatch_mode: autobatchDdb ? "ddb" : null,
+  workloads: {},
+};
+
+try {
+  const prep = await runCmd([
+    "set -euo pipefail",
+    "if [ ! -e /opt/wine/wow64/bin/wine ]; then",
+    "  d=$(blkid -L kwwine 2>/dev/null || true)",
+    "  [ -n \"$d\" ] && mount -o ro \"$d\" /opt/wine || true",
+    "fi",
+    "mkdir -p /tmp/tp-pe",
+    "if [ -f /mnt/app/win32u_provider.so ]; then cp /mnt/app/win32u_provider.so /tmp/tp-pe/provider.so && chmod +x /tmp/tp-pe/provider.so; fi",
+    "if [ -f /mnt/app/win32u_overlay.so ]; then",
+    "  cp /mnt/app/win32u_overlay.so /tmp/tp-pe/win32u.so && chmod +x /tmp/tp-pe/win32u.so",
+    "  mount --bind /tmp/tp-pe/win32u.so /opt/wine/wow64/lib/wine/x86_64-unix/win32u.so",
+    "fi",
+  ].join("\n"), { user: "root", timeout: 90 });
+  if (prep.code !== 0) throw new Error(`prep failed for ${arm}: code=${prep.code}\n${prep.out}\n${prep.err}`);
+
+  const envHeader = [
+    "set -euo pipefail",
+    "export PATH=/opt/wine/wow64/bin:$PATH",
+    "export WINEARCH=win64",
+    "export WINEPREFIX=/tmp/z2-wineprefix",
+    "export WINEDEBUG=-all",
+    "export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d",
+  ];
+  if (overlayWin32u && providerSo) {
+    envHeader.push(
+      "export KWFEX_WINE_DIB_VTABLE_THUNK=1",
+      "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/tp-pe/provider.so",
+    );
+    if (autobatchDdb) {
+      envHeader.push("export KWFEX_WINE_AUTOBATCH=ddb");
+    }
+  }
+  if (kbt1Wasm) {
+    envHeader.push("export KWFEX_COARSE_PIPELINE_KIND=kbt1");
+  }
+
+  const jobs = [
+    { key: "tp1_sdl2_sprite", exe: "tp1_sdl2_sprite.exe", initMarker: "TP1_SDL2_INIT_ONLY=PASS" },
+    { key: "tp2_nuklear_gdi", exe: "tp2_nuklear_gdi.exe", initMarker: "TP2_NUKLEAR_INIT_ONLY=PASS" },
+  ];
+  if (tp3Pe) {
+    jobs.push({ key: "tp3_miniz_stb_gdi", exe: "tp3_miniz_stb_gdi.exe", initMarker: "TP3_MINIZ_STB_INIT_ONLY=PASS" });
+  }
+
+  const prefixPrep = await runCmd([
+    ...envHeader,
+    "if [ -d \"$HOME/.kw-wine/wow64\" ] && [ ! -e \"$WINEPREFIX\" ]; then cp -a \"$HOME/.kw-wine/wow64\" \"$WINEPREFIX\"; fi",
+    "wineserver -p60 >/dev/null 2>&1 || true",
+  ].join("\n"), { user: "user", timeout: 120 });
+  if (prefixPrep.code !== 0) throw new Error(`prefix prep failed: ${prefixPrep.err}`);
+
+  for (const job of jobs) {
+    const ir = await runCmd([...envHeader, `wine /mnt/app/${job.exe} --init-only`].join("\n"), { user: "user", timeout: timeoutSecs });
+    writeFileSync(join(outDir, `${arm}-${job.key}-init-stdout.txt`), ir.out);
+    writeFileSync(join(outDir, `${arm}-${job.key}-init-stderr.txt`), ir.err);
+    if (ir.code !== 0 || !ir.out.includes(job.initMarker)) {
+      throw new Error(`${job.exe} --init-only failed (${arm}): code=${ir.code}\n${ir.out}\n${ir.err}`);
+    }
+    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_${job.key}_init`, join(outDir, `${arm}-${job.key}-init-stats.json`));
+    console.log(`TP_PE_INIT_PASS arm=${arm} workload=${job.key} ms=${ir.ms}`);
+
+    const trialRecords = [];
+    for (let t = 0; t < trials; t++) {
+      const wr = await runCmd([...envHeader, `wine /mnt/app/${job.exe}`].join("\n"), { user: "user", timeout: timeoutSecs });
+      writeFileSync(join(outDir, `${arm}-${job.key}-t${t}-stdout.txt`), wr.out);
+      writeFileSync(join(outDir, `${arm}-${job.key}-t${t}-stderr.txt`), wr.err);
+      const line = wr.out.split(/\r?\n/).find((l) => l.startsWith("TP_PE_RESULT "));
+      if (wr.code !== 0 || !line) {
+        throw new Error(`${job.exe} trial ${t} failed (${arm}): code=${wr.code}\n${wr.out}\n${wr.err}`);
+      }
+      const payload = JSON.parse(line.slice("TP_PE_RESULT ".length));
+      const tStatsPath = join(outDir, `${arm}-${job.key}-t${t}-stats.json`);
+      const tCoarsePath = join(outDir, `${arm}-${job.key}-t${t}-stats.coarse.json`);
+      globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_${job.key}_t${t}`, tStatsPath);
+      if (t > 0 && payload.final_fb_sha256 !== trialRecords[0].payload.final_fb_sha256) {
+        throw new Error(`${job.exe} non-deterministic final_fb_sha256 across trials (${arm}): t0=${trialRecords[0].payload.final_fb_sha256} t${t}=${payload.final_fb_sha256}`);
+      }
+      const abMatch = wr.err.match(/Z2_AUTOBATCH_GUEST_COUNTERS ([^\r\n]+)/);
+      let autobatchCounters = null;
+      if (abMatch) {
+        autobatchCounters = {};
+        for (const tok of abMatch[1].trim().split(/\s+/)) {
+          const eq = tok.indexOf("=");
+          if (eq > 0) {
+            const k = tok.slice(0, eq);
+            const v = Number(tok.slice(eq + 1));
+            autobatchCounters[k] = Number.isFinite(v) ? v : tok.slice(eq + 1);
+          }
+        }
+      }
+      trialRecords.push({ t, wall_ms: wr.ms, payload, autobatchCounters, statsPath: tStatsPath, coarsePath: tCoarsePath });
+      console.log(`TP_PE_RUN_PASS arm=${arm} workload=${job.key} trial=${t + 1}/${trials} wall_ms=${wr.ms} qpc_ms=${payload.total_workload_ms} fps=${payload.fps} sha=${payload.final_fb_sha256.slice(0, 12)}`);
+    }
+
+    const sorted = [...trialRecords].sort((a, b) => Number(a.payload.total_workload_ms) - Number(b.payload.total_workload_ms));
+    const med = sorted[Math.floor(sorted.length / 2)];
+    const statsPath = join(outDir, `${arm}-${job.key}-stats.json`);
+    const coarsePath = join(outDir, `${arm}-${job.key}-stats.coarse.json`);
+    if (existsSync(med.statsPath)) copyFileSync(med.statsPath, statsPath);
+    if (existsSync(med.coarsePath)) copyFileSync(med.coarsePath, coarsePath);
+    const msList = sorted.map((r) => Number(r.payload.total_workload_ms));
+    const fpsList = sorted.map((r) => Number(r.payload.fps)).sort((a, b) => a - b);
+    rawTiming.workloads[job.key] = {
+      startup_init_ms: ir.ms,
+      process_wall_ms: med.wall_ms,
+      guest_result: med.payload,
+      has_thunk_stats: Boolean(globalThis.__kwfexFastmemHost),
+      ...(med.autobatchCounters ? { autobatch_counters: med.autobatchCounters } : {}),
+      trial_summary: {
+        count: trialRecords.length,
+        median_ms: msList[Math.floor(msList.length / 2)],
+        min_ms: msList[0],
+        max_ms: msList[msList.length - 1],
+        median_fps: fpsList[Math.floor(fpsList.length / 2)],
+      },
+      trials: trialRecords.map((r) => ({
+        trial: r.t,
+        process_wall_ms: r.wall_ms,
+        total_workload_ms: Number(r.payload.total_workload_ms),
+        fps: Number(r.payload.fps),
+        p50_frame_ms: Number(r.payload.p50_frame_ms),
+        p95_frame_ms: Number(r.payload.p95_frame_ms),
+        final_fb_sha256: r.payload.final_fb_sha256,
+      })),
+    };
+  }
+
+  await runCmd([...envHeader, "wineserver -k || true"].join("\n"), { user: "user", timeout: 30 }).catch(() => {});
+  writeFileSync(join(outDir, `${arm}-raw.json`), `${JSON.stringify(rawTiming, null, 2)}\n`);
+} finally {
+  if (overlayWin32u) {
+    await runCmd("umount /opt/wine/wow64/lib/wine/x86_64-unix/win32u.so || true", { user: "root", timeout: 30 }).catch(() => {});
+  }
+  vm.write("\nsudo poweroff\n");
+  const exitTuple = await Promise.race([
+    vm.exited.then((res) => res),
+    new Promise((res) => setTimeout(() => res({ code: "timeout", kind: "timeout", reason: "poweroff-timeout" }), 120_000)),
+  ]);
+  writeFileSync(join(outDir, `${arm}-exit.json`), `${JSON.stringify(exitTuple, null, 2)}\n`);
+  writeFileSync(join(outDir, `${arm}-console.log`), consoleOut);
+  rmSync(modeData, { force: true });
+  if (exitTuple?.code !== 0 || exitTuple?.kind !== "halt" || exitTuple?.reason !== "halt") {
+    await vm.stop?.().catch(() => {});
+    throw new Error(`third-party-pe VM did not halt cleanly (${arm}): ${JSON.stringify(exitTuple)}`);
+  }
+  console.log(`TP_PE_VM_CLOSE=PASS arm=${arm} code=0 kind=halt reason=halt`);
+}
