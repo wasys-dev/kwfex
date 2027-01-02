@@ -68,7 +68,7 @@ lines.push("> Strictly partitioned by runtime & workload class. Overlapping `[mi
 lines.push("");
 
 // --- 1. PR #124 LIVE Wine 11.0 Synthetic ---
-lines.push("## 1. LIVE ABI 10 LINUX — `Wine 11.0` Self-Authored Synthetic PEs (`#124` `53313167529`)");
+lines.push("## 1. LIVE ABI 10 LINUX — `Wine 11.0` Self-Authored Synthetic PEs (`#124` `53315700899`)");
 lines.push("");
 const p124 = findFile(dir124, "real_app_profile_report.json");
 if (p124) {
