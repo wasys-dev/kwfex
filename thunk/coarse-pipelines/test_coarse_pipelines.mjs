@@ -3224,7 +3224,7 @@ if (kbtMem1WasmPath) {
        scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
       "KBT1_MEM1 burst256 64x64 inline DTLB 0/0/0/0 ok");
     const b256Js = [], b256Dt = [];
-    const B256_ITERS = 16;
+    const B256_ITERS = 32;
     for (let r = 0; r < 5; r++) {
       scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
       const t0 = performance.now();
@@ -3237,8 +3237,73 @@ if (kbtMem1WasmPath) {
     }
     const bJm = median(b256Js), bDm = median(b256Dt);
     const bMinTrial = Math.min(...b256Js, ...b256Dt);
-    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    ok(bMinTrial >= 3.0, `KBT1_MEM1_BURST256_64X64 minTrialMs=${bMinTrial.toFixed(3)} < 3.0`);
     console.log(`PASS [KBT1_MEM1_BURST256_64X64] rects=256x${B256_ITERS} stretch_clip=2(0r/0w/0pf) js_hosted_ms=${bJm.toFixed(3)}[${Math.min(...b256Js).toFixed(3)}..${Math.max(...b256Js).toFixed(3)}] inline_dtlb_ms=${bDm.toFixed(3)}[${Math.min(...b256Dt).toFixed(3)}..${Math.max(...b256Dt).toFixed(3)}] minTrialMs=${bMinTrial.toFixed(3)} dtlb_vs_js=${(bJm / Math.max(0.001, bDm)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+    /* Stage AF: STRETCH_RECT (nearest + bilinear LUT/MRU-step) & BLIT_PREMUL_ALPHA (2x unrolled + ca=255 copy) */
+    const spCmds = Buffer.alloc(34 * 64);
+    /* cmd 0: nearest stretch 64x48 -> 160x120 */
+    spCmds.writeUInt32LE(7, 0); spCmds.writeUInt32LE(0, 4);
+    spCmds.writeInt32LE(8, 8); spCmds.writeInt32LE(8, 12);
+    spCmds.writeUInt32LE(160, 16); spCmds.writeUInt32LE(120, 20);
+    spCmds.writeUInt32LE((64) | (48 << 16), 24); spCmds.writeUInt32LE(0, 28);
+    spCmds.writeBigUInt64LE(ST_SRC_VA, 32); spCmds.writeUInt32LE(113 * 4, 40);
+    spCmds.writeUInt32LE(113, 56); spCmds.writeUInt32LE(113, 60);
+    /* cmd 1: bilinear stretch 64x48 -> 160x120 */
+    spCmds.writeUInt32LE(7, 64); spCmds.writeUInt32LE(1, 68);
+    spCmds.writeInt32LE(200, 72); spCmds.writeInt32LE(8, 76);
+    spCmds.writeUInt32LE(160, 80); spCmds.writeUInt32LE(120, 84);
+    spCmds.writeUInt32LE((64) | (48 << 16), 88); spCmds.writeUInt32LE(0, 92);
+    spCmds.writeBigUInt64LE(ST_SRC_VA, 96); spCmds.writeUInt32LE(113 * 4, 104);
+    spCmds.writeUInt32LE(113, 120); spCmds.writeUInt32LE(113, 124);
+    /* cmds 2..33: BLIT_PREMUL_ALPHA (op=6) mixing ca=255, ca=192, CONST_ONLY ca=255, CONST_ONLY ca=160 */
+    for (let i = 0; i < 32; i++) {
+      const o = (2 + i) * 64;
+      const dx = (i * 15) % (KB_W - SCAT_SPR_W);
+      const dy = 136 + ((i * 7) % (KB_H - 136 - SCAT_SPR_H));
+      const mode = i & 3;
+      const fl = mode === 0 ? 255 : (mode === 1 ? 192 : (mode === 2 ? (0x100 | 255) : (0x100 | 160)));
+      spCmds.writeUInt32LE(6, o + 0); spCmds.writeUInt32LE(fl, o + 4);
+      spCmds.writeInt32LE(dx, o + 8); spCmds.writeInt32LE(dy, o + 12);
+      spCmds.writeUInt32LE(SCAT_SPR_W, o + 16); spCmds.writeUInt32LE(SCAT_SPR_H, o + 20);
+      spCmds.writeUInt32LE(0, o + 28);
+      spCmds.writeBigUInt64LE(SCAT_SPR + BigInt((i % N_SCAT_SPR) * SCAT_SPR_BYTES), o + 32);
+      spCmds.writeUInt32LE(SCAT_SPR_STRIDE, o + 40);
+      spCmds.writeUInt32LE(SCAT_SPR_W, o + 56); spCmds.writeUInt32LE(SCAT_SPR_H, o + 60);
+    }
+    const spReq = Buffer.from(buildKbtReq(34, SCAT_CMDS));
+    spReq.writeBigUInt64LE(SCAT_DST, 24);
+    scatHost.writeBytes(SCAT_CMDS, spCmds);
+    scatHost.writeBytes(SCAT_REQ, spReq);
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0, "STRETCH+PREMUL JS-hosted ok");
+    const spJsSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+    scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0 &&
+       sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === spJsSha,
+      "STRETCH+PREMUL inline DTLB exact (0/0/0/0)");
+    const SP_ITERS = 30;
+    const spJsS = [], spDtS = [];
+    for (let r = 0; r < 5; r++) {
+      scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+      const t0 = performance.now();
+      for (let k = 0; k < SP_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      spJsS.push(performance.now() - t0);
+      scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+      const t1 = performance.now();
+      for (let k = 0; k < SP_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      spDtS.push(performance.now() - t1);
+    }
+    const spJm = median(spJsS), spDm = median(spDtS);
+    const spMinTrial = Math.min(...spJsS, ...spDtS);
+    ok(spMinTrial >= 3.0, `KBT1_MEM1_STRETCH_AND_PREMUL_BENCH minTrialMs=${spMinTrial.toFixed(3)} < 3.0`);
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    console.log(`PASS [KBT1_MEM1_STRETCH_AND_PREMUL_BENCH] cmds=2stretch+32premulx${SP_ITERS} warm=0r/0w/0pf sha=${spJsSha.slice(0, 12)} js_hosted_ms=${spJm.toFixed(3)}[${Math.min(...spJsS).toFixed(3)}..${Math.max(...spJsS).toFixed(3)}] inline_dtlb_ms=${spDm.toFixed(3)}[${Math.min(...spDtS).toFixed(3)}..${Math.max(...spDtS).toFixed(3)}] minTrialMs=${spMinTrial.toFixed(3)} dtlb_vs_js=${(spJm / Math.max(0.001, spDm)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
 
     /* 64-sprite game2d burst: 2x unrolled v128 TRANSPARENT_BLT (op=8) + BLEND_SRC_ALPHA (op=9)
      * mixing BGRA->BGRA, RGBA->BGRA, ca=255, and ca=192 on scattered 4K PFNs (0r/0w/0pfR/0pfW). */
