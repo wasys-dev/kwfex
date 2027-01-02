@@ -3026,16 +3026,16 @@ let stageSChecks = 0;
   activeAsid = 0;
   inst.exports.kwfex_mem1_bind_dtlb_v2(asidR[0], asidW[0], BigInt(memory.buffer.byteLength), 1n);
 
-  refillers[0].clearTable(); refillers[0].resetStats(); activeLimit = 1; coldSweep(256);
+  refillers[0].clearTable(); inst.exports.kwfex_mem1_cache_reset(); refillers[0].resetStats(); activeLimit = 1; coldSweep(256);
   const single256 = refillers[0].getStats().refillCalls;
-  refillers[0].clearTable(); refillers[0].resetStats(); activeLimit = 32; coldSweep(256);
+  refillers[0].clearTable(); inst.exports.kwfex_mem1_cache_reset(); refillers[0].resetStats(); activeLimit = 32; coldSweep(256);
   const batch256 = refillers[0].getStats().refillCalls;
   assert.ok(batch256 <= 8, `S1 256p batch refills <=8, got ${batch256}`);
   assert.ok(single256 / batch256 >= 32, `S1 256p >=32x reduction, got ${single256}/${batch256}`);
 
-  refillers[0].clearTable(); refillers[0].resetStats(); activeLimit = 1; coldSweep(1024);
+  refillers[0].clearTable(); inst.exports.kwfex_mem1_cache_reset(); refillers[0].resetStats(); activeLimit = 1; coldSweep(1024);
   const single1024 = refillers[0].getStats().refillCalls;
-  refillers[0].clearTable(); refillers[0].resetStats(); activeLimit = 32; coldSweep(1024);
+  refillers[0].clearTable(); inst.exports.kwfex_mem1_cache_reset(); refillers[0].resetStats(); activeLimit = 32; coldSweep(1024);
   const batch1024 = refillers[0].getStats().refillCalls;
   assert.ok(batch1024 <= 32, `S1 1024p batch refills <=32, got ${batch1024}`);
   assert.ok(single1024 / batch1024 >= 32, `S1 1024p >=32x reduction, got ${single1024}/${batch1024}`);
