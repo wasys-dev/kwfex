@@ -47,11 +47,28 @@ extern int32_t kwfex_raw_preflight_write_span(uint64_t va, uint64_t len);
 C_M1_IMP("load_u32")  extern uint32_t c_m1_load_u32(uint64_t off);
 C_M1_IMP("store_u32") extern void     c_m1_store_u32(uint64_t off, uint32_t v);
 
+static inline int32_t comp_preflight_span(uint64_t va, uint64_t len, int is_write) {
+  if (len == 0u) return 0;
+  if (len > UINT64_MAX - va) return KWFEX_DIB_ST_UNMAPPED;
+  uint64_t pos = 0u;
+  while (pos < len) {
+    uint64_t rem = len - pos;
+    int32_t chunk = rem > 262144u ? 262144 : (int32_t)rem;
+    uint64_t tmp_off = 0u;
+    int32_t got = is_write
+        ? kwfex_mem1_page_slice_write_span(va + pos, chunk, (uint32_t)(uintptr_t)&tmp_off)
+        : kwfex_mem1_page_slice_read_span(va + pos, chunk, (uint32_t)(uintptr_t)&tmp_off);
+    if (got < 0) return got;
+    if (got == 0) return KWFEX_DIB_ST_UNMAPPED;
+    pos += (uint64_t)(uint32_t)got;
+  }
+  return 0;
+}
 static inline int32_t comp_preflight_read(uint64_t va, uint64_t len) {
-  return len == 0u ? 0 : kwfex_raw_preflight_read_span(va, len);
+  return comp_preflight_span(va, len, 0);
 }
 static inline int32_t comp_preflight_write(uint64_t va, uint64_t len) {
-  return len == 0u ? 0 : kwfex_raw_preflight_write_span(va, len);
+  return comp_preflight_span(va, len, 1);
 }
 static inline int32_t comp_guest_read_u32(uint64_t va, uint32_t *out) {
   uint64_t off = 0u;

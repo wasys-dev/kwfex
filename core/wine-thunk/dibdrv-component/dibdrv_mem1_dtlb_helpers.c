@@ -7,7 +7,8 @@
  * (owned by #123). Implements:
  *   - 2-way 4 KiB VPN cache (128 sets x 2 ways) + 2-slot MRU fast-hit
  *   - Bounded active-rect coalescing (zero speculation past active rect)
- *   - C2 ABI 10 16-byte inline DTLB (`tag@0`, `host_page@8`, 16,384 entries = 256 KiB)
+ *   - C2 ABI 10 16-byte inline DTLB (`tag@0`, `add@8` delta where
+ *     `host_page = (vpn << 12) + add` mod 2^64, 16,384 entries = 256 KiB)
  *     via `kwfex_mem1_bind_dtlb(tlb_r_base, tlb_w_base, guest_mem_bytes)`
  *   - Strict fail-closed `CODE_FLAG` (`1ULL << 63`) -> `-6` with zero JS call &
  *     zero bytes mutated; `INVALID_TAG` / mismatch -> host fallback for `-5` / `-1`.
@@ -471,7 +472,9 @@ static inline int32_t dtlb_lookup_span(
     g_dtlb_misses++;
     return 0;
   }
-  uint64_t host_page = m1_load_u64(ent_off + 8u);
+  uint64_t page_base = vpn << 12u;
+  uint64_t add = m1_load_u64(ent_off + 8u);
+  uint64_t host_page = page_base + add;
   if (host_page > mem_bytes || (mem_bytes - host_page) < KWFEX_TLB_PAGE_SIZE) {
     g_dtlb_misses++;
     return 0;
@@ -490,7 +493,8 @@ static inline int32_t dtlb_lookup_span(
     uint64_t ne_off = base + ((next_vpn & KWFEX_TLB_MASK) * KWFEX_TLB_ENTRY_BYTES);
     uint64_t ntag = m1_load_u64(ne_off);
     if (ntag != next_vpn || ntag == KWFEX_TLB_INVALID_TAG) break;
-    uint64_t nhost = m1_load_u64(ne_off + 8u);
+    uint64_t nadd = m1_load_u64(ne_off + 8u);
+    uint64_t nhost = (next_vpn << 12u) + nadd;
     if (nhost != expect_host) break;
     if (nhost > mem_bytes || (mem_bytes - nhost) < KWFEX_TLB_PAGE_SIZE) break;
     avail += KWFEX_TLB_PAGE_SIZE;

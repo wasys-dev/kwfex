@@ -157,8 +157,10 @@ function createSharedMem1Host(maxPages = 4096) {
     for (const [pageVa, ent] of pages.entries()) {
       const vpn = pageVa >> 12n;
       const idx = vpn & 16383n;
+      // C2 #118 ABI 10 slot+8 stores delta `add = host_page_off - page_base` (mod 2^64)!
+      const addDelta = BigInt.asUintN(64, ent.off - pageVa);
       dv.setBigUint64(Number(tlbRBase + idx * 16n), vpn, true);
-      dv.setBigUint64(Number(tlbRBase + idx * 16n + 8n), ent.off, true);
+      dv.setBigUint64(Number(tlbRBase + idx * 16n + 8n), addDelta, true);
       const ov = overrides.writeTag ? overrides.writeTag(pageVa, vpn, ent) : undefined;
       if (ov === "INVALID") {
         dv.setBigUint64(Number(tlbWBase + idx * 16n), INVALID, true);
@@ -168,7 +170,7 @@ function createSharedMem1Host(maxPages = 4096) {
         dv.setBigUint64(Number(tlbWBase + idx * 16n + 8n), 0n, true);
       } else if (!ent.cowRo) {
         dv.setBigUint64(Number(tlbWBase + idx * 16n), vpn, true);
-        dv.setBigUint64(Number(tlbWBase + idx * 16n + 8n), ent.off, true);
+        dv.setBigUint64(Number(tlbWBase + idx * 16n + 8n), addDelta, true);
       }
     }
   };
@@ -1007,8 +1009,10 @@ try {
     const vpn = va >> 12n;
     const idx = vpn & 16383n;
     assert.equal(idx, 0n, "64 MiB aliases must collide on slot 0");
+    // Exact C2 #118 ABI 10 wrapping delta `add = host_page_off - page_base` (mod 2^64).
+    const addDelta = BigInt.asUintN(64, hostOff - va);
     dvTlb.setBigUint64(Number(TLB_R_BASE + idx * 16n), vpn, true);
-    dvTlb.setBigUint64(Number(TLB_R_BASE + idx * 16n + 8n), hostOff, true);
+    dvTlb.setBigUint64(Number(TLB_R_BASE + idx * 16n + 8n), addDelta, true);
     if (writeTagMode === "CODE_FLAG") {
       dvTlb.setBigUint64(Number(TLB_W_BASE + idx * 16n), vpn | (1n << 63n), true);
       dvTlb.setBigUint64(Number(TLB_W_BASE + idx * 16n + 8n), 0n, true);
@@ -1017,7 +1021,7 @@ try {
       dvTlb.setBigUint64(Number(TLB_W_BASE + idx * 16n + 8n), 0n, true);
     } else {
       dvTlb.setBigUint64(Number(TLB_W_BASE + idx * 16n), vpn, true);
-      dvTlb.setBigUint64(Number(TLB_W_BASE + idx * 16n + 8n), hostOff, true);
+      dvTlb.setBigUint64(Number(TLB_W_BASE + idx * 16n + 8n), addDelta, true);
     }
   };
   assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, 1n) | 0, 0);
