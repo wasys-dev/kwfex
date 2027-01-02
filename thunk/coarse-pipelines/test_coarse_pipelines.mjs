@@ -4379,7 +4379,7 @@ const report = {
 };
 /* Stage W: Unified 3-module (KTX1/KAD1/KBT1) DTLB v2 bus parity check (zero v1 fallback, u64 ASID). */
 if (ktxMem1WasmPath && kadMem1WasmPath && kbtMem1WasmPath) {
-  const v2Mem = new WebAssembly.Memory({ initial: 16, maximum: 64, address: "i64" });
+  const v2Mem = new WebAssembly.Memory({ initial: 16n, maximum: 64n, address: "i64" });
   const v2Bytes = BigInt(v2Mem.buffer.byteLength);
   const v2RBase = 4096n;
   const v2WBase = v2RBase + 16384n * 16n;
