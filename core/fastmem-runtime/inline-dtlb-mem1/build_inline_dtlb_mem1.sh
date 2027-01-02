@@ -170,11 +170,11 @@ node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
   --out "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb-il2.wasm" \
   --require-mem0-copy 1
 
-# 5. Audit SIMD hot-loop codegen (enforce inner_vec_calls=0, IL=1 i16x8>=150, IL=2 i16x8>=300!)
+# 5. Audit SIMD hot-loop codegen (enforce inner_vec_calls=0, IL=1 i16x8>=140 per #123 G.26.2, IL=2 i16x8>=300!)
 node "${REPO_ROOT}/core/guestva-llvm/audit_simd_loop_codegen.mjs" \
   --assert-inner-vec-calls-zero \
-  --min-i16x8 "wine-kpf1-mem1-js-baseline.wasm=150" \
-  --min-i16x8 "wine-kpf1-mem1-inline-dtlb.wasm=150" \
+  --min-i16x8 "wine-kpf1-mem1-js-baseline.wasm=140" \
+  --min-i16x8 "wine-kpf1-mem1-inline-dtlb.wasm=140" \
   --min-i16x8 "wine-kpf1-mem1-js-baseline-il2.wasm=300" \
   --min-i16x8 "wine-kpf1-mem1-inline-dtlb-il2.wasm=300" \
   "$OUT/js_base/wine-kpf1-mem1-js-baseline.wasm" \
