@@ -177,9 +177,9 @@ jobs:
 
           # CI-only zero-fuzz patch checks + real header typecheck against pinned Wine 11.0 db11d0fe & GE-Proton11-20 1d4d61c6 (never committed!)
           for spec in \
-            "wine:wine-mirror/wine:db11d0fe6a169c457e23d007e20404643d067aa8:win32u-freetype-ktx2-hook.patch:KTX2_WINE_FREETYPE_PATCH_STRICT_OK:db11d0fe:KTX2_WINE11_REAL_HEADER_TYPECHECK_OK" \
-            "ge:ValveSoftware/wine:1d4d61c60193012ae453001e4fe90708e13cbd49:ge-proton-freetype-ktx2-hook.patch:KTX2_GE_PROTON_FREETYPE_PATCH_STRICT_OK:1d4d61c6:KTX2_PROTON11_REAL_HEADER_TYPECHECK_OK"; do
-            IFS=':' read -r tag repo sha patch_file patch_marker short_sha tc_marker <<< "$spec"
+            "wine:wine-mirror/wine:db11d0fe6a169c457e23d007e20404643d067aa8:win32u-freetype-ktx2-hook.patch:KTX2_WINE_FREETYPE_PATCH_STRICT_OK:db11d0fe:KTX2_WINE11_REAL_HEADER_TYPECHECK_OK:KTX2_WINE11_REAL_HOOK_ROUNDTRIP_OK" \
+            "ge:ValveSoftware/wine:1d4d61c60193012ae453001e4fe90708e13cbd49:ge-proton-freetype-ktx2-hook.patch:KTX2_GE_PROTON_FREETYPE_PATCH_STRICT_OK:1d4d61c6:KTX2_PROTON11_REAL_HEADER_TYPECHECK_OK:KTX2_PROTON11_REAL_HOOK_ROUNDTRIP_OK"; do
+            IFS=':' read -r tag repo sha patch_file patch_marker short_sha tc_marker rt_marker <<< "$spec"
             dir="out/${tag}_ft_check"
             mkdir -p "$dir/dlls/win32u"
             curl -fsSL --retry 3 \
@@ -302,6 +302,18 @@ jobs:
               -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
               "$dir/ktx2_real_tc.c"
             echo "${tc_marker} commit=${short_sha}"
+            clang -std=c11 -O2 -Wall -Wextra -Werror \
+              -DKWFEX_KTX2_WIN32U_HOOK \
+              -DKWFEX_COARSE_USE_C2_ENVELOPE \
+              -DKWFEX_KTX2_W32_C2_MOCK_DISPATCH \
+              -DKWFEX_REAL_HOOKS_INC="\"$GITHUB_WORKSPACE/$dir/ktx2_real_tc.c\"" \
+              -DKWFEX_HOOK_TAG="\"${rt_marker}\"" \
+              -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+              -I thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration \
+              thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.c \
+              thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_real_bridge_test.c \
+              -o "$dir/ktx2_real_hook_roundtrip"
+            "./$dir/ktx2_real_hook_roundtrip"
           done
 
           node --check thunk/coarse-pipelines/common/patch_mem1.mjs

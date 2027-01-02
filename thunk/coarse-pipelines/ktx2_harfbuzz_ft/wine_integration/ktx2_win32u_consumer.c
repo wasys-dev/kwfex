@@ -85,6 +85,11 @@ static inline void ktx2_w32_check_fork(void) {
 #ifdef KWFEX_KTX2_W32_CALL_OVERRIDE
 extern int32_t kwfex_ktx2_w32_mock_call(uint32_t op, uint64_t req_va, uint64_t aux_va, uint32_t aux_len);
 #endif
+#ifdef KWFEX_KTX2_W32_C2_MOCK_DISPATCH
+extern uint64_t kwfex_ktx2_w32_mock_c2_dispatch(
+    uint64_t rax, uint64_t rbx, uint64_t rcx, uint64_t rdx,
+    uint64_t rsi, uint64_t rdi, uint64_t *out_rdx);
+#endif
 
 static inline int32_t ktx2_w32_cpuid_call(
     uint32_t op, uint64_t req_va, uint64_t aux_va, uint32_t aux_len) {
@@ -136,6 +141,17 @@ static inline int32_t ktx2_w32_cpuid_call(
   c2env.args_va = (uint64_t)(uintptr_t)&args;
   c2env.result_va = (uint64_t)(uintptr_t)&status_out;
 
+#ifdef KWFEX_KTX2_W32_C2_MOCK_DISPATCH
+  uint64_t rax = 0x40004b57ULL;
+  uint64_t rbx = 1ULL;
+  uint64_t rcx = 0x4b564b32ULL;
+  uint64_t rdx = (uint64_t)(uintptr_t)&c2env;
+  uint64_t rsi = (uint64_t)(uintptr_t)&status_out;
+  uint64_t rdi = 2ULL;
+  uint64_t out_rdx = 0ULL;
+  rax = kwfex_ktx2_w32_mock_c2_dispatch(rax, rbx, rcx, rdx, rsi, rdi, &out_rdx);
+  rdx = out_rdx;
+#else
   register uint64_t rax __asm__("rax") = 0x40004b57ULL;
   register uint64_t rbx __asm__("rbx") = 1ULL;
   register uint64_t rcx __asm__("rcx") = 0x4b564b32ULL;
@@ -151,6 +167,7 @@ static inline int32_t ktx2_w32_cpuid_call(
         "+r"(rsi), "+r"(rdi), "+r"(r8), "+r"(r9), "+r"(r10)
       :
       : "r11", "memory", "cc");
+#endif
   if (rdx != 1ULL) return -8;
   return env.status_out != 0 ? env.status_out : (int32_t)(uint32_t)(rax & 0xffffffffULL);
 #elif defined(__x86_64__) && defined(__GNUC__)
