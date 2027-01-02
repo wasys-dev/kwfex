@@ -181,6 +181,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
     hostPreflightCalls: 0,
     dtlbRefillBatchPages: 32,
     dtlbV2BoundCalls: 0,
+    stickyBindSkipped: 0,
+    faultOrExitUnbinds: 0,
     kdf2TrapHits: 0,
   };
 
@@ -510,6 +512,25 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
   let kbt1Mem1Inst = null;
   let kbt1Mem1BoundMemory = null;
   const dtlbV2ModeCache = new WeakMap(); // inst -> "i64" | "i32" | "none"
+  const dtlbStickyState = new WeakMap(); // inst -> { key, v2Mode, hasV1 }
+  const dtlbStickyInsts = new Set();
+
+  function unbindInstSticky(inst) {
+    const st = dtlbStickyState.get(inst);
+    if (!st) return;
+    dtlbStickyState.delete(inst);
+    dtlbStickyInsts.delete(inst);
+    sliceStats.faultOrExitUnbinds++;
+    if (st.v2Mode === "i64") inst.exports.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n);
+    else if (st.v2Mode === "i32") inst.exports.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0);
+    else if (st.hasV1) inst.exports.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+  }
+
+  function unbindAllSticky() {
+    for (const inst of Array.from(dtlbStickyInsts)) {
+      unbindInstSticky(inst);
+    }
+  }
 
   const dispatcher = new Abi10CoarseDispatcher({
     ktx1Wasm: ktx1Probed.legacyBytes,
@@ -601,6 +622,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
         if (st !== 0) {
           if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
               (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+            unbindAllSticky();
             return BigInt(3);
           }
           return BigInt(-1);
@@ -640,26 +662,49 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
             if (active.fastCtx) {
               const rawAsid = active.fastCtx.tlbRBase !== 0 ? active.fastCtx.tlbRBase : 1;
               const asidArg = v2Mode === "i64" ? BigInt(rawAsid) : ((rawAsid >>> 0) || 1);
-              bindDtlbV2(BigInt(active.fastCtx.tlbRBase), BigInt(active.fastCtx.tlbWBase), BigInt(active.fastCtx.bufLen), asidArg);
-              sliceStats.inlineDtlbBoundCalls++;
-              sliceStats.dtlbV2BoundCalls++;
+              const stickyKey = `${v2Mode}:${active.fastCtx.tlbRBase}:${active.fastCtx.tlbWBase}:${active.fastCtx.bufLen}:${asidArg}`;
+              const prev = dtlbStickyState.get(inst);
+              if (prev && prev.key === stickyKey) {
+                sliceStats.inlineDtlbBoundCalls++;
+                sliceStats.stickyBindSkipped++;
+              } else {
+                bindDtlbV2(BigInt(active.fastCtx.tlbRBase), BigInt(active.fastCtx.tlbWBase), BigInt(active.fastCtx.bufLen), asidArg);
+                dtlbStickyState.set(inst, { key: stickyKey, v2Mode, hasV1: Boolean(bindDtlb) });
+                dtlbStickyInsts.add(inst);
+                sliceStats.inlineDtlbBoundCalls++;
+                sliceStats.dtlbV2BoundCalls++;
+              }
             } else {
+              unbindInstSticky(inst);
               bindDtlbV2(0n, 0n, 0n, v2Mode === "i64" ? 0n : 0);
             }
           } else if (bindDtlb) {
             if (active.fastCtx) {
-              bindDtlb(BigInt(active.fastCtx.tlbRBase), BigInt(active.fastCtx.tlbWBase), BigInt(active.fastCtx.bufLen));
-              sliceStats.inlineDtlbBoundCalls++;
+              const stickyKey = `v1:${active.fastCtx.tlbRBase}:${active.fastCtx.tlbWBase}:${active.fastCtx.bufLen}`;
+              const prev = dtlbStickyState.get(inst);
+              if (prev && prev.key === stickyKey) {
+                sliceStats.inlineDtlbBoundCalls++;
+                sliceStats.stickyBindSkipped++;
+              } else {
+                bindDtlb(BigInt(active.fastCtx.tlbRBase), BigInt(active.fastCtx.tlbWBase), BigInt(active.fastCtx.bufLen));
+                dtlbStickyState.set(inst, { key: stickyKey, v2Mode: "none", hasV1: true });
+                dtlbStickyInsts.add(inst);
+                sliceStats.inlineDtlbBoundCalls++;
+              }
             } else {
+              unbindInstSticky(inst);
               bindDtlb(0n, 0n, 0n);
             }
           }
           try {
-            return fn();
-          } finally {
-            if (v2Mode === "i64") bindDtlbV2(0n, 0n, 0n, 0n);
-            else if (v2Mode === "i32") bindDtlbV2(0n, 0n, 0n, 0);
-            else if (bindDtlb) bindDtlb(0n, 0n, 0n);
+            const res = fn();
+            const reqPf = typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+              (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1;
+            if ((res | 0) < 0 || reqPf) unbindInstSticky(inst);
+            return res;
+          } catch (err) {
+            unbindInstSticky(inst);
+            throw err;
           }
         };
         if (coarseOp === 5 && kbt1Mem1Mod) {
@@ -861,6 +906,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
         }
         if (rc < 0 && typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
             (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+          unbindAllSticky();
           // Real Linux COW / demand-page fault: unwind cleanly so C2 #118 triggers
           // wp_page_copy and restarts the exact same CPUID RIP transparently.
           return BigInt(3);
@@ -870,6 +916,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
         if (wst !== 0) {
           if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
               (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+            unbindAllSticky();
             return BigInt(3);
           }
           return BigInt(-1);
@@ -907,6 +954,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
       hostPreflightCalls: sliceStats.hostPreflightCalls,
       dtlbRefillBatchPages: sliceStats.dtlbRefillBatchPages,
       dtlbV2BoundCalls: sliceStats.dtlbV2BoundCalls,
+      stickyBindSkipped: sliceStats.stickyBindSkipped,
+      faultOrExitUnbinds: sliceStats.faultOrExitUnbinds,
       kdf2TrapHits: sliceStats.kdf2TrapHits,
       us_per_call: t.calls > 0 ? Number(((t.hostBoundaryMs * 1000.0) / t.calls).toFixed(4)) : 0,
     };
@@ -917,6 +966,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
     getCoarseTelemetry,
     setAutoSplitOnFirstBlend: (v) => fallbackHost?.setAutoSplitOnFirstBlend?.(v),
     snapshotAndReset: (label, path) => {
+      unbindAllSticky();
       if (fallbackHost?.snapshotAndReset) fallbackHost.snapshotAndReset(label, path);
       if (path) {
         const coarsePath = path.replace(/\.json$/, ".coarse.json");
@@ -942,6 +992,8 @@ export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Pa
       sliceStats.hostPageSliceWriteCalls = 0;
       sliceStats.hostPreflightCalls = 0;
       sliceStats.dtlbV2BoundCalls = 0;
+      sliceStats.stickyBindSkipped = 0;
+      sliceStats.faultOrExitUnbinds = 0;
       sliceStats.kdf2TrapHits = 0;
     },
   };
