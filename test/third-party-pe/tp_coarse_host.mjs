@@ -19,7 +19,7 @@ const DTLB_MASK_BIG = 16383n;
 const INVALID_TAG = 0xffffffffffffffffn;
 const CODE_FLAG = 1n << 63n;
 const MAX_STAGE_BYTES = 4096;
-const MAX_DIRECT_SLICE_BYTES = 65536;
+const MAX_DIRECT_SLICE_BYTES = 262144;
 
 const u64 = (v) => BigInt.asUintN(64, typeof v === "bigint" ? v : BigInt(v));
 
