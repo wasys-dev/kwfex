@@ -187,10 +187,11 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" \
 # Check whether dibdrv_ExtFloodFill accesses dib->bits.ptr directly (honest Stage F check)
 echo "=== EXTFLOODFILL ACCESS CHECK ==="
 grep -n -A 20 "dibdrv_ExtFloodFill" "$WINE_DIR/dlls/win32u/dibdrv/graphics.c" | head -n 25 || true
-echo "=== ARC/CHORD/POLYPOLYLINE DECLS ==="
-grep -nE "dibdrv_(Arc|Chord|PolyPolyline|Pie|GradientFill)\b" "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" || true
-echo "=== GRADIENT_FILL IMPL CHECK ==="
-grep -n -A 25 "dibdrv_GradientFill" "$WINE_DIR/dlls/win32u/dibdrv/graphics.c" | head -n 30 || true
+echo "=== STAGE J FUNCS_16/24 & GAMMA_RAMP ==="
+grep -nE "funcs_(16|24|555|32|8888)" "$WINE_DIR/dlls/win32u/dibdrv/dibdrv.h" || true
+grep -nE "^const primitive_funcs funcs_" "$WINE_DIR/dlls/win32u/dibdrv/primitives.c" || true
+grep -rn -A 10 "struct font_gamma_ramp" "$WINE_DIR/dlls/win32u/" | head -n 25 || true
+grep -n -A 18 "static inline DWORD blend_subpixel(" "$WINE_DIR/dlls/win32u/dibdrv/primitives.c" || true
 # 9. Verify 26-scenario bit-exact SHA-256 parity + fault-safety + import audit + DTLB zero-JS!
 node "${SCRIPT_DIR}/test_dibdrv_component_mem1.mjs" \
   "$OUT/wine-dibdrv-component-mem1.wasm" \
