@@ -440,6 +440,21 @@ export function auditSafetyInvariants(report, errors, warnings) {
       });
     }
   }
+
+  // Inline DTLB pre-refill vs post-refill bypass audit (#124/#129/#130).
+  const refill = report.dtlb_refill_audit ?? report.inline_dtlb;
+  if (refill && typeof refill === "object" && refill.dtlbPreRefillHits !== undefined) {
+    if (refill.dtlbPreRefillHits !== 0) {
+      addIssue(errors, "DTLB_PRE_REFILL_BYPASS",
+        `dtlbPreRefillHits MUST be 0 (proves zero Wasm inline-DTLB bypass), got ${JSON.stringify(refill.dtlbPreRefillHits)}`,
+        "dtlb_refill_audit.dtlbPreRefillHits");
+    }
+    if (refill.dtlbPostRefillHits !== undefined && (!Number.isInteger(refill.dtlbPostRefillHits) || refill.dtlbPostRefillHits < 0)) {
+      addIssue(errors, "DTLB_POST_REFILL_INVALID",
+        `dtlbPostRefillHits MUST be a non-negative integer, got ${JSON.stringify(refill.dtlbPostRefillHits)}`,
+        "dtlb_refill_audit.dtlbPostRefillHits");
+    }
+  }
 }
 
 /**
@@ -739,6 +754,19 @@ export function auditPEAndCounterText(filePath, text) {
         code: "COUNTER_SILENT_NULL_TO_ZERO",
         file: filePath,
         message: "autobatch counter silently coerced from undefined/null to 0 (`?.queued ?? 0` or `?.dibsection_skipped ?? 0`) — report n/a or fail explicitly",
+      });
+    }
+  }
+  if (/\.(c|h|mjs)$/.test(filePath)) {
+    // Catch Wine 11.0 draw_glyph_8888 (0..16 intensity_range / aa_color) forwarded to linear 0..255 alpha8.
+    const refsWineGlyph = /\b(kwfex_ab_draw_glyph_8888|draw_glyph_8888)\b/.test(text);
+    const refsLinearAlpha8 = /\b(KBT1_CMD_GLYPH_ALPHA8|KPF1_GLYPH_ALPHA8)\b/.test(text);
+    const refsAa16Guard = /\b(KBT1_GLYPH_WINE_AA16|KPF1_GLYPH_WINE_AA16|WINE_AA16|WINE_AA17|intensity_range|aa_color|aa_rgb)\b/.test(text);
+    if (refsWineGlyph && refsLinearAlpha8 && !refsAa16Guard) {
+      findings.push({
+        code: "WINE_GLYPH_AA16_SEMANTIC_MISMATCH",
+        file: filePath,
+        message: "Wine 11.0 draw_glyph_8888 uses 0..16 intensity_range/aa_color, NOT linear 0..255 alpha8 — require explicit AA16/AA17 mode guard",
       });
     }
   }

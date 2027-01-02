@@ -389,4 +389,34 @@ check("pe_ddb_and_counter_null_coercion_linters", () => {
   assert.deepEqual(auditPEAndCounterText("compare_third_party_pe.mjs", goodMjs), []);
 });
 
+// 22. Catch Wine 11.0 draw_glyph_8888 (0..16 intensity_range) routed to linear 0..255 alpha8 without AA16 guard.
+check("wine_glyph_aa16_semantic_mismatch_linter", () => {
+  const badC = `
+    int kwfex_ab_draw_glyph_8888(const dib_info *dst, const dib_info *glyph) {
+      return enqueue_cmd(KBT1_CMD_GLYPH_ALPHA8, 0u);
+    }
+  `;
+  assert.ok(auditPEAndCounterText("wine_c2_vtable_provider.c", badC).some((f) => f.code === "WINE_GLYPH_AA16_SEMANTIC_MISMATCH"));
+
+  const goodC = `
+    int kwfex_ab_draw_glyph_8888(const dib_info *dst, const dib_info *glyph) {
+      return enqueue_cmd(KBT1_CMD_GLYPH_ALPHA8, KBT1_GLYPH_WINE_AA16);
+    }
+  `;
+  assert.deepEqual(auditPEAndCounterText("wine_c2_vtable_provider.c", goodC), []);
+});
+
+// 23. Reject non-zero dtlbPreRefillHits (Wasm inline-DTLB bypass) while allowing genuine post-refill hits.
+check("dtlb_pre_refill_hits_zero_gate", () => {
+  const clean = clone(loadFixture("pr124_53266587398_sanitized.json"));
+  clean.dtlb_refill_audit = { dtlbPreRefillHits: 0, dtlbPostRefillHits: 11768 };
+  assert.equal(auditReport(clean).ok, true, JSON.stringify(auditReport(clean).errors));
+
+  const bad = clone(clean);
+  bad.dtlb_refill_audit = { dtlbPreRefillHits: 42, dtlbPostRefillHits: 11726 };
+  const r = auditReport(bad);
+  assert.equal(r.ok, false);
+  assert.ok(hasCode(r, "DTLB_PRE_REFILL_BYPASS"));
+});
+
 console.log(`TRUTH_GATE_SELF_TESTS=PASS total=${passed}`);
