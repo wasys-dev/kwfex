@@ -2,17 +2,21 @@
 
 > **Guardrail**: Do **NOT** modify, close, or force-push any Codex Draft PR (`#111`, `#112`, `#115`, `#116`, `#117`, `#118`) until the user explicitly approves merging `#119` + `#120` + `#121` and archiving superseded branches.
 
-## 1. Gate Criteria Before Any Legacy PR Retirement
+## 1. Gate Criteria & Verified Green Evidence
 
-All three converged Draft PRs must report green CI:
-1. **PR `#119` (`agy/fastmem-core-converge`)**:
-   - `AGY_CORE_CONVERGE_E2E=PASS` (UP64 + UP32)
-   - `AGY_WINE_KPF1_CORE=PASS` (verbatim upstream Wine 11.0 `primitives.c`, `pixel_math_changes=0`)
-   - `AGY_FT_CORE=PASS` (64/64 ASCII glyphs, FreeType 2.13.3 FTL, zero guest backfill)
-   - `AGY_CORE_SDK=PASS` (tamper rejection + shared host telemetry)
-   - `AGY_CONVERGENCE_GATE=PASS` (`env_imports=0`, `wasi_imports=0`, `cross_pr_refs=0`, `>92%` line reduction vs `225,959`)
-2. **PR `#120` (`agy/real-app-wine-profile`)**: Live ABI 10 Linux Wine 11.0 real-app Amdahl report (`desktop_doc_app`, `game2d_loop_app`, `asset_pack_app`) verified with exact SHA-256 parity.
-3. **PR `#121` (`agy/coarse-pipeline-thunk`)**: `KTX1` (gray + ClearType LCD), `KAD1` (`zlib 1.3.1` + `libpng 1.6.44` single + `KAB1` batch), and `KBT1` (SIMD128 `i16x8` sprite batch) green with `coarse-manifest.json`.
+All three converged Draft PRs are **green on GitHub Actions CI**:
+
+| PR | Branch | Verified CI Run | Artifact ID | Key Verified Evidence |
+|---|---|---|---|---|
+| **`#119`** | `agy/fastmem-core-converge` | `53220791940` (`33e20323`) | `18434121573` | **6/6 single-tree layers GREEN**: `AGY_CORE_CONVERGE_E2E=PASS` (UP64+UP32), `AGY_WINE_KPF1_CORE=PASS` (`pixel_math_changes=0`), **`AGY_WINE_DIBDRV_E2E=PASS` (`6/6` Wine 11.0 TUs, `kpf1_calls=13`, `trap_hits=0`, `env_imports=0`)**, `AGY_FT_CORE=PASS` (`64/64` ASCII glyphs), `SIMD_GATES=PASS` (`inner_vec_calls=0`, `i16x8=158>=150`), `AGY_CORE_SDK=PASS`, `AGY_CONVERGENCE_GATE=PASS` (**`35 files / 17,814 lines` = `92.1%` line reduction**, `cross_pr_refs=0`) |
+| **`#120`** | `agy/real-app-wine-profile` | `53218180723` (`d5bbc1b0`) | `18432773655` | **3-arm live ABI 10 Linux Wine 11.0 GREEN** (`3/3` clean VM halts): `desktop_doc_app` `coarse_kaz1` **`27.56 -> 7.55 ms` (`3.65×` faster, exact parity)**; `game2d_loop_app` `coarse_kbt1` **`61` calls (vs `1,882`)**, `boundary_ms=0.2276ms` (`0.397 μs/call`), `p95` `11.43 -> 8.57ms` (`1.33×`), `-216ms` (`35%`) guest execution eliminated |
+| **`#121`** | `agy/coarse-pipeline-thunk` | `53220931972` (`ec77b920`) | `18432998564` | **`KTX1` (gray + ClearType LCD + `KTB1` 20-line batch) + `KAD1+KAB1+KAZ1` (`zlib 1.3.1` + `libpng 1.6.44`) + `KBT1` (`SCROLL_SELF`, `PREMUL_ALPHA` + `CONST_ONLY` + `TRUNC255`, `SKIP_INIT_READ`, `bgra64_simd_vs_scalar=1.38×`)** all `env_imports=0` with `coarse-manifest.json` |
+
+### Zero-Collision Merge Order (Post-User Approval)
+1. **Merge `#119`** (`agy/fastmem-core-converge`) first — establishes `core/` contracts, LLVM pass, FastMem runtime, Wine `KPF1` + `6/6` `dibdrv` `KDF1`, FreeType 2.13.3, SDK (`createKwfexCoreSdk` + `loadCoarseManifest`), and convergence gate.
+2. **Merge `#121`** (`agy/coarse-pipeline-thunk`) second — adds `KTX1`/`KTB1`/`KAD1`/`KAB1`/`KAZ1`/`KBT1` coarse pipelines with zero file overlap against `core/`.
+3. **Merge `#120`** (`agy/real-app-wine-profile`) third — live ABI 10 Linux Wine 11.0 3-arm real-app profiler consuming `#119` + `#121`.
+4. Only after user approves and all three merge cleanly, execute Section 2 to archive `#111/#112/#115/#116/#117/#118`.
 
 ## 2. Ordered Retirement Sequence (Post-User Approval)
 

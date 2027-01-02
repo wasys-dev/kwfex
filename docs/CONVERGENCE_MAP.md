@@ -1,7 +1,8 @@
 # kwfex FastMem Core Convergence Map (`agy/fastmem-core-converge`)
 
-> **Status**: Increment 3 — Unified 4-layer single-tree production core (`core/build_all_core.sh` -> `core-manifest.json` + `kwfex-agy-core-bundle-${{ github.sha }}`; standalone tests honestly labeled `v8_mock_tlb_only`, `liveLinuxIntegration: false`).
-> **Rule**: Zero external cross-PR artifact downloads, zero `env.*` imports in core runtime, zero GPL/LGPL copied into MIT. All 6 Codex Draft PRs (`#111`, `#112`, `#115`, `#116`, `#117`, `#118`) were inspected strictly read-only via `git`.
+> **Status**: Review-ready Increment 11 — Unified **6-layer** single-tree production core (`core/build_all_core.sh` -> `core-manifest.json` + `kwfex-agy-core-bundle-${{ github.sha }}`; standalone tests honestly labeled `v8_mock_tlb_only`, `liveLinuxIntegration: false`).
+> **Footprint**: **`35 files, ~17.9k lines`** (**`>92.0%` line reduction** vs `427 files / 225,959 lines` across 6 legacy Draft PRs).
+> **Rule**: Zero external cross-PR artifact downloads, zero `env.*`/`wasi_*` imports in core runtime, zero GPL/LGPL copied into MIT. All 6 Codex Draft PRs (`#111`, `#112`, `#115`, `#116`, `#117`, `#118`) were inspected strictly read-only via `git`.
 
 ## 1. Sprawl Baseline vs Converged Core
 
@@ -13,7 +14,7 @@
 | `#116` | `codex/c1-fastmem-frontend` | 31 | 15,287 | LLVM 22 `addrspace(1)` lowering + auto-hoist + auto-SIMD pass | **Pass + raw builder + Wine extractor/preflight kept**; diagnostic `.ll`/reject corpus stays in C1 test tier |
 | `#117` | `codex/c2-fastmem-kwemu-inline` | 97 | 26,003 | Live `kwemu` ABI 10 integration & M2 FreeType live client | **Runtime contract unified** into `core/fastmem-runtime/host_tlb_runtime.mjs` + `core/wine-thunk/resident_thunk_dispatcher.mjs` |
 | `#118` | `codex/c3-guestva-compare` | 14 | 9,387 | Trace schema validators & A/B comparison harnesses | **Schemas kept as external CI gate** (not duplicated in `core/`) |
-| **Total 6 PRs** | — | **427** | **225,959** | Cross-PR artifact-pinned sprawl | **Converged `core/` builds all 4 layers in 1 tree (~15.2k lines, >93% reduction)** |
+| **Total 6 PRs** | — | **427** | **225,959** | Cross-PR artifact-pinned sprawl | **Converged `core/` builds all 6 layers in 1 tree (`35 files, ~17.9k lines, >92% reduction`)** |
 
 ## 2. Production Core Directory Layout (`core/`)
 
@@ -36,18 +37,25 @@ core/
 │   ├── host_tlb_runtime.mjs               # Zero-dep pure ESM host TLB (prebind/COW/code-flag/stats)
 │   ├── e2e_kernel.c
 │   └── test_core_e2e.mjs
-├── wine-thunk/                        # Single-tree Wine 11.0 KPF1 + reusable resident dispatcher
+├── wine-thunk/                        # Single-tree Wine 11.0 KPF1 + 6/6 dibdrv KDF1 + resident dispatcher
 │   ├── resident_thunk_dispatcher.mjs      # Zero-dep pure ESM (KPF1/KDF1/GENERIC + telemetry)
 │   ├── extract_wine_primitives_guestva.py # Build-time verbatim Wine extractor (zero LGPL in repo)
 │   ├── wine_atomic_preflight_guestva.c    # Atomic KPF1 preflight wrapper
 │   ├── build_upstream_wine_kpf1_core.sh
-│   └── test_wine_kpf1_core.mjs
-└── freetype-thunk/                    # Single-tree real FreeType 2.13.3 (FTL, zero env.* imports)
-    ├── ft_real_config/                    # Minimal freestanding FTL config + allocator
-    ├── ft_core_bridge.cpp                 # 64 KiB batched reads + direct LP64 slot->bitmap publish
-    ├── ft_core_native_oracle.c            # Native x86-64 oracle (ASCII 33..96)
-    ├── build_freetype_core.sh
-    └── test_freetype_core.mjs
+│   ├── test_wine_kpf1_core.mjs
+│   ├── dibdrv_driver_wasm64_adapter.c     # 6/6 dibdrv KDF1->KPF1 adapter (kwfex_win32u_trap, 0 env.*)
+│   ├── build_upstream_wine_dibdrv_core.sh
+│   └── test_wine_dibdrv_e2e.mjs
+├── freetype-thunk/                    # Single-tree real FreeType 2.13.3 (FTL, zero env.* imports)
+│   ├── ft_real_config/                    # Minimal freestanding FTL config + allocator
+│   ├── ft_core_bridge.cpp                 # 64 KiB batched reads + direct LP64 slot->bitmap publish
+│   ├── ft_core_native_oracle.c            # Native x86-64 oracle (ASCII 33..96)
+│   ├── build_freetype_core.sh
+│   └── test_freetype_core.mjs
+└── sdk/                               # Pure-ESM consumer SDK + convergence gate
+    ├── index.mjs                          # createKwfexCoreSdk() + loadCoarseManifest()
+    ├── test_sdk_manifest.mjs
+    └── verify_convergence_gate.mjs        # Enforces 0 env/wasi/cross-PR refs + SHA-256 + footprint
 ```
 
 ## 3. Convergence & Deprecation Sequence

@@ -16,6 +16,60 @@ import { createPagedTlbHost } from "../fastmem-runtime/host_tlb_runtime.mjs";
 import { createResidentThunkDispatcher } from "../wine-thunk/resident_thunk_dispatcher.mjs";
 
 export const CORE_SDK_SCHEMA = "kwfex.agy-core-sdk.v1";
+export const COARSE_MANIFEST_SCHEMA = "kwfex-coarse-pipelines-manifest/v1";
+
+/**
+ * Pure-ESM verifier/loader for PR #121 `coarse-manifest.json` bundles
+ * (`KTX1` / `KAD1+KAB1` / `KBT1`). Zero `node:*` imports; fails closed on
+ * schema mismatch, non-zero `env.*`/`wasi_*` imports, byte-size mismatch,
+ * or SHA-256 mismatch.
+ */
+export function loadCoarseManifest({ manifest, loadBytes, sha256Hex = null }) {
+  if (!manifest || manifest.schema !== COARSE_MANIFEST_SCHEMA) {
+    throw new TypeError("COARSE_SDK_INVALID_MANIFEST");
+  }
+  if (typeof loadBytes !== "function") {
+    throw new TypeError("COARSE_SDK_LOAD_BYTES_REQUIRED");
+  }
+  if (manifest.envImportsTotal !== 0) {
+    throw new Error(`COARSE_SDK_ENV_IMPORTS_FORBIDDEN:${manifest.envImportsTotal}`);
+  }
+  if (!Array.isArray(manifest.modules) || manifest.modules.length === 0) {
+    throw new TypeError("COARSE_SDK_EMPTY_MODULES");
+  }
+  const modulesByContract = Object.create(null);
+  const verified = [];
+  for (const mod of manifest.modules) {
+    if (!mod || !mod.filename || !mod.contract) {
+      throw new TypeError("COARSE_SDK_INVALID_MODULE_ENTRY");
+    }
+    if (mod.envImports !== 0) {
+      throw new Error(`COARSE_SDK_ENV_IMPORTS_FORBIDDEN:${mod.filename}:${mod.envImports}`);
+    }
+    const bytes = loadBytes(mod.filename);
+    if (!bytes || bytes.byteLength !== mod.bytes) {
+      throw new Error(`COARSE_SDK_SIZE_MISMATCH:${mod.filename}:got=${bytes?.byteLength}:expected=${mod.bytes}`);
+    }
+    if (sha256Hex) {
+      const got = sha256Hex(bytes);
+      if (got !== mod.sha256) {
+        throw new Error(`COARSE_SDK_SHA256_MISMATCH:${mod.filename}:got=${got}:expected=${mod.sha256}`);
+      }
+    }
+    const entry = { ...mod, bytesView: bytes };
+    modulesByContract[mod.contract] = entry;
+    verified.push(entry);
+  }
+  return {
+    schema: COARSE_MANIFEST_SCHEMA,
+    evidenceLabel: manifest.evidenceLabel || "v8_mock_tlb_only",
+    liveLinuxIntegration: Boolean(manifest.liveLinuxIntegration),
+    abi10CpuidLeaf: manifest.abi10CpuidLeaf || null,
+    envImportsTotal: 0,
+    modules: verified,
+    modulesByContract,
+  };
+}
 
 function verifyLayer(layer, bytes, label, sha256Hex) {
   if (!layer || !bytes) throw new TypeError(`CORE_SDK_MISSING_LAYER:${label}`);

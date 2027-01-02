@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { createKwfexCoreSdk } from "./index.mjs";
+import { createKwfexCoreSdk, COARSE_MANIFEST_SCHEMA, loadCoarseManifest } from "./index.mjs";
 
 const [outDir, fontPath] = process.argv.slice(2);
 if (!outDir || !fontPath) {
@@ -100,6 +100,53 @@ assert.equal(tel.bySubsystem.wine_kpf1.calls, 1);
 assert.equal(tel.bySubsystem.wine_kpf1.commits, 1);
 sdk.destroy();
 
+// 3. Synthetic in-memory coarse-manifest.json loader check (zero cross-PR refs!)
+const fakeWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+const fakeManifest = {
+  schema: COARSE_MANIFEST_SCHEMA,
+  evidenceLabel: "v8_mock_tlb_only",
+  liveLinuxIntegration: false,
+  abi10CpuidLeaf: "0x4b575843",
+  envImportsTotal: 0,
+  modules: [
+    {
+      filename: "synthetic_kbt1.wasm",
+      contract: "KBT1",
+      bytes: fakeWasm.byteLength,
+      sha256: sha256Hex(fakeWasm),
+      importCount: 0,
+      envImports: 0,
+      exports: [],
+    },
+  ],
+};
+const loadedCoarse = loadCoarseManifest({
+  manifest: fakeManifest,
+  sha256Hex,
+  loadBytes: () => fakeWasm,
+});
+assert.equal(loadedCoarse.modulesByContract.KBT1.bytes, fakeWasm.byteLength);
+assert.throws(
+  () =>
+    loadCoarseManifest({
+      manifest: fakeManifest,
+      sha256Hex,
+      loadBytes: () => new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x02, 0x00, 0x00, 0x00]),
+    }),
+  /COARSE_SDK_SHA256_MISMATCH/,
+  "tampered coarse module must fail closed"
+);
+assert.throws(
+  () =>
+    loadCoarseManifest({
+      manifest: { ...fakeManifest, envImportsTotal: 1 },
+      sha256Hex,
+      loadBytes: () => fakeWasm,
+    }),
+  /COARSE_SDK_ENV_IMPORTS_FORBIDDEN/,
+  "coarse manifest with env imports must fail closed"
+);
+
 console.log(
-  `AGY_CORE_SDK=PASS tamper_rejected=true shared_host=true wine_commits=${tel.bySubsystem.wine_kpf1.commits} us_per_call=${tel.usPerCall} staging=0 env_imports=0 cross_pr_artifacts=0`
+  `AGY_CORE_SDK=PASS tamper_rejected=true coarse_manifest=true shared_host=true wine_commits=${tel.bySubsystem.wine_kpf1.commits} us_per_call=${tel.usPerCall} staging=0 env_imports=0 cross_pr_artifacts=0`
 );
