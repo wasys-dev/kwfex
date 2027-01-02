@@ -309,11 +309,30 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
           if (n <= 0) return 0;
           const base = u64(va);
           const { kernel, fastCtx } = active;
+          let warmedAny = false;
           for (let off = 0; off < n; off += PAGE_BYTES) {
             const pAddr = (base + BigInt(off)) & ~PAGE_MASK_BIG;
             if (fastCtx && lookupDtlbPage(fastCtx.dv, fastCtx.bufLen, fastCtx.tlbRBase, pAddr, false).hit) continue;
             readU8(base + BigInt(off));
             if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) return -1;
+            if (fastCtx && !warmedAny) {
+              // Speculatively warm up to 31 trailing OS-mapped pages in DTLB;
+              // clear sticky fault flags on early stop so valid spans never restart.
+              warmedAny = true;
+              stats.batchRefillCalls++;
+              let tailStopped = false;
+              for (let p = 1; p < MAX_BATCH_REFILL_PAGES; p++) {
+                const tPage = pAddr + BigInt(p) * PAGE_BYTES_BIG;
+                if (lookupDtlbPage(fastCtx.dv, fastCtx.bufLen, fastCtx.tlbRBase, tPage, false).hit) break;
+                readU8(tPage);
+                stats.batchRefillPages++;
+                const st = kernel.kwfex_gva_last_status_v1() >>> 0;
+                const rpf = typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+                            (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1;
+                if (st !== 0 || rpf) { tailStopped = true; break; }
+              }
+              if (tailStopped) readU8(base + BigInt(off));
+            }
           }
           if ((n - 1) % PAGE_BYTES !== 0) {
             const lastAddr = base + BigInt(n - 1);
@@ -330,6 +349,7 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
           if (n <= 0) return 0;
           const base = u64(va);
           const { kernel, cpu, fastCtx } = active;
+          let warmedAny = false;
           for (let off = 0; off < n; off += PAGE_BYTES) {
             const pAddr = (base + BigInt(off)) & ~PAGE_MASK_BIG;
             if (fastCtx) {
@@ -340,6 +360,24 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
             const chunk = Math.min(PAGE_BYTES, n - off);
             const st = kernel.kwfex_gva_check_write_v1(cpu, base + BigInt(off), chunk) >>> 0;
             if (st !== 0) return st === 2 ? -6 : st === 5 ? -5 : -1;
+            if (fastCtx && !warmedAny) {
+              // Speculatively warm up to 31 trailing OS-mapped writable pages in DTLB;
+              // clear sticky fault flags on early stop so valid spans never restart.
+              warmedAny = true;
+              stats.batchRefillCalls++;
+              let tailStopped = false;
+              for (let p = 1; p < MAX_BATCH_REFILL_PAGES; p++) {
+                const tPage = pAddr + BigInt(p) * PAGE_BYTES_BIG;
+                const probe = lookupDtlbPage(fastCtx.dv, fastCtx.bufLen, fastCtx.tlbWBase, tPage, true);
+                if (probe.faultCode === -6 || probe.hit) break;
+                const tst = kernel.kwfex_gva_check_write_v1(cpu, tPage, 1) >>> 0;
+                stats.batchRefillPages++;
+                const rpf = typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+                            (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1;
+                if (tst !== 0 || rpf) { tailStopped = true; break; }
+              }
+              if (tailStopped) kernel.kwfex_gva_check_write_v1(cpu, base + BigInt(off), 1);
+            }
           }
           if ((n - 1) % PAGE_BYTES !== 0) {
             const lastAddr = base + BigInt(n - 1);
