@@ -6911,11 +6911,11 @@ public:
                    << " cond_reason=" << (CondReason.empty() ? "unknown" : CondReason) << "\n";
             continue;
           }
+          std::string SBReason;
           if (VectorizableBacking &&
               InnerReason == "non-unit-or-unrooted-guest-gep_in_inner_loop" &&
               L->getBlocks().size() == 1) {
             SubByteReadLoop SB;
-            std::string SBReason;
             if (matchSubByteReadLoop(*L, M.getDataLayout(), SB, SBReason)) {
               MatchedSubByteLoops.push_back(std::move(SB));
               continue;
@@ -6924,7 +6924,8 @@ public:
           errs() << "KWFEX_GUESTVA_AUTO_HOIST_SKIP fn=" << F.getName()
                  << " loop=" << L->getHeader()->getName()
                  << " reason=" << (InnerReason.empty()
-                     ? "unsupported_innermost_loop_shape" : InnerReason) << "\n";
+                     ? "unsupported_innermost_loop_shape" : InnerReason)
+                 << (SBReason.empty() ? "" : " sb_reason=" + SBReason) << "\n";
           continue;
         }
         MatchedLoops.push_back(std::move(Inner));
