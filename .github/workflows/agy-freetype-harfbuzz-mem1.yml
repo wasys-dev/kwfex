@@ -217,8 +217,8 @@ jobs:
 
           def grab_hook_blocks(src):
               blocks = re.findall(r'#ifdef KWFEX_KTX2_WIN32U_HOOK\n(.*?)#endif', src, flags=re.S)
-              if len(blocks) < 4:
-                  raise SystemExit(f"expected >=4 KWFEX_KTX2_WIN32U_HOOK blocks, got {len(blocks)}")
+              if len(blocks) < 5:
+                  raise SystemExit(f"expected >=5 KWFEX_KTX2_WIN32U_HOOK blocks, got {len(blocks)}")
               return blocks
 
           s_map = grab_struct(ft, "font_mapping")
@@ -281,14 +281,17 @@ jobs:
           {s_map}
           {s_priv}
           {blocks[1]}
+          void kwfex_tc_unmap(struct font_mapping *mapping) {{
+            {blocks[2]}
+          }}
           UINT kwfex_tc_ggo(struct gdi_font *font, UINT glyph, UINT format,
                             GLYPHMETRICS *lpgm, ABC *abc, void *buf, UINT buflen,
                             const MAT2 *lpmat, BOOL tategaki, BOOL matrices) {{
-            {blocks[2]}
+            {blocks[3]}
             return 0;
           }}
           BOOL kwfex_tc_otm(struct gdi_font *font) {{
-            {blocks[3]}
+            {blocks[4]}
             return 1;
           }}
           """

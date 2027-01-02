@@ -40,7 +40,20 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +#endif
  
  static UINT default_aa_flags;
-@@ -3115,7 +3142,39 @@
+@@ -1659,9 +1686,12 @@
+ static void unmap_font_file( struct font_mapping *mapping )
+ {
+     if (!--mapping->refcount)
+     {
++#ifdef KWFEX_KTX2_WIN32U_HOOK
++        if (mapping->data) kwfex_ktx2_w32_evict_font_mem( mapping->data );
++#endif
+         list_remove( &mapping->entry );
+         munmap( mapping->data, mapping->size );
+         free( mapping );
+     }
+ }
+@@ -3115,7 +3145,39 @@
            font->matrix.eM21, font->matrix.eM22);
  
      format &= ~GGO_UNHINTED;
@@ -80,7 +93,7 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +#endif
  
      vertical_metrics = (tategaki && FT_HAS_VERTICAL(ft_face));
-@@ -3324,6 +3383,15 @@
+@@ -3324,6 +3386,15 @@
      TRACE("font=%p\n", font);
  
      if (!font->scalable) return FALSE;

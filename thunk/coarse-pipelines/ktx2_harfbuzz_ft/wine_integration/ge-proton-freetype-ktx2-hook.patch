@@ -40,7 +40,20 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +#endif
  
  static UINT default_aa_flags;
-@@ -3147,5 +3174,37 @@
+@@ -1681,9 +1708,12 @@
+ static void unmap_font_file( struct font_mapping *mapping )
+ {
+     if (!--mapping->refcount)
+     {
++#ifdef KWFEX_KTX2_WIN32U_HOOK
++        if (mapping->data) kwfex_ktx2_w32_evict_font_mem( mapping->data );
++#endif
+         list_remove( &mapping->entry );
+         munmap( mapping->data, mapping->size );
+         free( mapping );
+     }
+ }
+@@ -3147,5 +3177,37 @@
            font->matrix.eM21, font->matrix.eM22);
  
      matrices = get_transform_matrices( font, tategaki, lpmat, transform_matrices );
@@ -78,7 +91,7 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +#endif
  
      if (aa_flags && !is_curve_format( format )) effective_format = aa_flags | (format & GGO_GLYPH_INDEX);
-@@ -3361,6 +3420,15 @@
+@@ -3361,6 +3423,15 @@
      TRACE("font=%p\n", font);
  
      if (!font->scalable) return FALSE;
