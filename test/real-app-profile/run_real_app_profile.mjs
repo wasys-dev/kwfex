@@ -27,11 +27,23 @@ const docPe = resolve(opt("--doc-pe"));
 const gamePe = resolve(opt("--game-pe"));
 const assetPe = opt("--asset-pe") ? resolve(opt("--asset-pe")) : null;
 const kbt1CowProbe = opt("--kbt1-cow-probe") ? resolve(opt("--kbt1-cow-probe")) : null;
+const kad1CowProbe = opt("--kad1-cow-probe") ? resolve(opt("--kad1-cow-probe")) : null;
+const ddbProbe = opt("--ddb-probe") ? resolve(opt("--ddb-probe")) : null;
+const glyphProbe = opt("--glyph-probe") ? resolve(opt("--glyph-probe")) : null;
 const ktx1LiveProbe = opt("--ktx1-live-probe") ? resolve(opt("--ktx1-live-probe")) : null;
+const ktx2LiveProbe = opt("--ktx2-live-probe") ? resolve(opt("--ktx2-live-probe")) : null;
+const kdf2LiveProbe = opt("--kdf2-live-probe") ? resolve(opt("--kdf2-live-probe")) : null;
 const probeFont = opt("--probe-font") ? resolve(opt("--probe-font")) : null;
 const trials = Math.max(1, Number(opt("--trials", "1")) | 0);
 const overlayWin32u = opt("--overlay-win32u") ? resolve(opt("--overlay-win32u")) : null;
 const providerSo = opt("--provider-so") ? resolve(opt("--provider-so")) : null;
+const autobatchModeOpt = opt("--autobatch-mode", null);
+const autobatch = args.includes("--autobatch") || autobatchModeOpt !== null;
+const enableKtx2Kdf2Env = args.includes("--enable-ktx2-kdf2-env");
+const autobatchMode = autobatch ? (autobatchModeOpt ?? "ddb") : null;
+if (autobatchMode !== null && autobatchMode !== "ddb" && autobatchMode !== "dibsection") {
+  throw new Error(`invalid --autobatch-mode: ${autobatchMode} (expected ddb | dibsection)`);
+}
 const coarsePipelineWasm = opt("--coarse-pipeline-wasm") ? resolve(opt("--coarse-pipeline-wasm")) : null;
 const coarsePipelineKind = opt("--coarse-pipeline-kind", null); // "ktx1" | "kad1" | "kbt1" | combos (PR #121 slot)
 const coarseBatch = args.includes("--coarse-batch");
@@ -40,6 +52,8 @@ const coarseText = args.includes("--coarse-text");
 const coarseZlib = args.includes("--coarse-zlib");
 const fontPath = opt("--font-path", null);
 let ktx1Wasm = opt("--ktx1-wasm") ? resolve(opt("--ktx1-wasm")) : null;
+let ktx2Wasm = opt("--ktx2-wasm") ? resolve(opt("--ktx2-wasm")) : null;
+let kdf2Wasm = opt("--kdf2-wasm") ? resolve(opt("--kdf2-wasm")) : null;
 let kad1Wasm = opt("--kad1-wasm") ? resolve(opt("--kad1-wasm")) : null;
 let kbt1Wasm = opt("--kbt1-wasm") ? resolve(opt("--kbt1-wasm")) : null;
 const timeoutSecs = Number(opt("--timeout", "360"));
@@ -72,11 +86,13 @@ if (coarseText && !ktx1Wasm) {
 if (coarseZlib && !kad1Wasm) {
   throw new Error("--coarse-zlib requires --kad1-wasm (or --coarse-pipeline-wasm with --coarse-pipeline-kind kad1)");
 }
-const hasCoarseHost = Boolean(ktx1Wasm || kad1Wasm || kbt1Wasm);
+const hasCoarseHost = Boolean(ktx1Wasm || ktx2Wasm || kdf2Wasm || kad1Wasm || kbt1Wasm);
 if (hasCoarseHost) {
   const { createCoarseAbi10Host } = await import("./coarse_abi10_host.mjs");
   globalThis.__kwfexFastmemHost = createCoarseAbi10Host({
     ktx1Path: ktx1Wasm,
+    ktx2Path: ktx2Wasm,
+    kdf2Path: kdf2Wasm,
     kad1Path: kad1Wasm,
     kbt1Path: kbt1Wasm,
     fallbackHost: globalThis.__kwfexFastmemHost ?? null,
@@ -112,7 +128,12 @@ cpAsset(docPe, "desktop_doc_app.exe");
 cpAsset(gamePe, "game2d_loop_app.exe");
 if (assetPe) cpAsset(assetPe, "asset_pack_app.exe");
 if (kbt1CowProbe) cpAsset(kbt1CowProbe, "kbt1_mem1_cow_probe");
+if (kad1CowProbe) cpAsset(kad1CowProbe, "kad1_mem1_cow_probe");
+if (ddbProbe) cpAsset(ddbProbe, "ddb_dibsection_probe.exe");
+if (glyphProbe) cpAsset(glyphProbe, "glyph_rect_probe.exe");
 if (ktx1LiveProbe) cpAsset(ktx1LiveProbe, "ktx1_live_probe");
+if (ktx2LiveProbe) cpAsset(ktx2LiveProbe, "ktx2_live_probe");
+if (kdf2LiveProbe) cpAsset(kdf2LiveProbe, "kdf2_live_probe");
 if (probeFont) cpAsset(probeFont, "probe_font.ttf");
 if (overlayWin32u) cpAsset(overlayWin32u, "win32u_overlay.so");
 if (providerSo) cpAsset(providerSo, "win32u_provider.so");
@@ -159,11 +180,15 @@ const rawTiming = {
   schema: "kwfex.real_app_profile.arm_raw.v2",
   arm,
   liveLinuxIntegration: true,
+  autobatch,
+  autobatch_mode: autobatchMode,
   coarse_pipeline: hasCoarseHost
     ? {
         status: "attached",
-        kind: coarsePipelineKind ?? [ktx1Wasm && "ktx1", kad1Wasm && "kad1", kbt1Wasm && "kbt1"].filter(Boolean).join("+"),
+        kind: coarsePipelineKind ?? [ktx1Wasm && "ktx1", ktx2Wasm && "ktx2", kdf2Wasm && "kdf2", kad1Wasm && "kad1", kbt1Wasm && "kbt1"].filter(Boolean).join("+"),
         ktx1Wasm: ktx1Wasm ?? null,
+        ktx2Wasm: ktx2Wasm ?? null,
+        kdf2Wasm: kdf2Wasm ?? null,
         kad1Wasm: kad1Wasm ?? null,
         kbt1Wasm: kbt1Wasm ?? null,
         coarseBatch,
@@ -204,6 +229,17 @@ try {
     envHeader.push(
       "export KWFEX_WINE_DIB_VTABLE_THUNK=1",
       "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/real-app/provider.so",
+    );
+    if (autobatch) {
+      envHeader.push(`export KWFEX_WINE_AUTOBATCH=${autobatchMode}`);
+    }
+  }
+  if (enableKtx2Kdf2Env) {
+    envHeader.push(
+      "export KWFEX_KTX2_WIN32U=1",
+      "export KWFEX_KDF2_WIN32U=1",
+      "export KWFEX_KTX2_LOG_STATS=1",
+      "export KWFEX_KDF2_LOG_STATS=1",
     );
   }
   if (hasCoarseHost) {
@@ -265,7 +301,20 @@ try {
       if (t > 0 && payload.final_fb_sha256 !== trialRecords[0].payload.final_fb_sha256) {
         throw new Error(`${job.exe} non-deterministic final_fb_sha256 across trials (${arm}): t0=${trialRecords[0].payload.final_fb_sha256} t${t}=${payload.final_fb_sha256}`);
       }
-      trialRecords.push({ t, wall_ms: wr.ms, payload, stderr_tail: wr.err.slice(-1000), statsPath: tStatsPath, coarsePath: tCoarsePath });
+      const abMatch = wr.err.match(/Z2_AUTOBATCH_GUEST_COUNTERS ([^\r\n]+)/);
+      let autobatchCounters = null;
+      if (abMatch) {
+        autobatchCounters = {};
+        for (const tok of abMatch[1].trim().split(/\s+/)) {
+          const eq = tok.indexOf("=");
+          if (eq > 0) {
+            const k = tok.slice(0, eq);
+            const v = Number(tok.slice(eq + 1));
+            autobatchCounters[k] = Number.isFinite(v) ? v : tok.slice(eq + 1);
+          }
+        }
+      }
+      trialRecords.push({ t, wall_ms: wr.ms, payload, stderr_tail: wr.err.slice(-1000), autobatchCounters, statsPath: tStatsPath, coarsePath: tCoarsePath });
       console.log(`REAL_APP_RUN_PASS arm=${arm} workload=${job.key} trial=${t + 1}/${trials} init_ms=${ir.ms} proc_wall_ms=${wr.ms} workload_qpc_ms=${payload.total_workload_ms}`);
     }
     const sorted = [...trialRecords].sort((a, b) => Number(a.payload.total_workload_ms) - Number(b.payload.total_workload_ms));
@@ -287,6 +336,7 @@ try {
       guest_result: med.payload,
       has_thunk_stats: Boolean(globalThis.__kwfexFastmemHost),
       guest_stderr_tail: med.stderr_tail,
+      ...(med.autobatchCounters ? { autobatch_counters: med.autobatchCounters } : {}),
       trial_summary: {
         count: trialRecords.length,
         median_ms: medMs,
@@ -328,6 +378,131 @@ try {
     console.log(`KBT1_MEM1_COW_PROBE_PASS arm=${arm} minflt_delta=${cpayload.minflt_delta} ro_mode=${cpayload.ro_mode}`);
   }
 
+  if (kad1CowProbe) {
+    const dr = await runCmd("cp -f /mnt/app/kad1_mem1_cow_probe /tmp/kad1_mem1_cow_probe && chmod +x /tmp/kad1_mem1_cow_probe && /tmp/kad1_mem1_cow_probe", { user: "user", timeout: 60 });
+    writeFileSync(join(outDir, `${arm}-kad1-cow-probe-stdout.txt`), dr.out);
+    writeFileSync(join(outDir, `${arm}-kad1-cow-probe-stderr.txt`), dr.err);
+    const dline = dr.out.split(/\r?\n/).find((l) => l.startsWith("KAD1_MEM1_COW_PROBE_RESULT "));
+    if (!dline) {
+      throw new Error(`kad1_mem1_cow_probe missing result marker (${arm}): code=${dr.code}\n${dr.out}\n${dr.err}`);
+    }
+    const dpayload = JSON.parse(dline.slice("KAD1_MEM1_COW_PROBE_RESULT ".length));
+    writeFileSync(join(outDir, `${arm}-kad1-cow-probe.json`), `${JSON.stringify(dpayload, null, 2)}\n`);
+    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_kad1_cow_probe`, join(outDir, `${arm}-kad1-cow-probe-stats.json`));
+    if (dr.code !== 0 || !dpayload.ok) {
+      throw new Error(`kad1_mem1_cow_probe failed (${arm}): code=${dr.code} ${JSON.stringify(dpayload)}`);
+    }
+    console.log(`KAD1_MEM1_COW_PROBE_PASS arm=${arm} kad1_rc=${dpayload.kad1_rc} kaz1_rc=${dpayload.kaz1_rc} minflt_delta=${dpayload.minflt_delta} ro=${dpayload.kad1_ro_mode}/${dpayload.kaz1_ro_mode}`);
+  }
+
+  if (ddbProbe) {
+    const parseAbCounters = (errStr) => {
+      const m = errStr.match(/Z2_AUTOBATCH_GUEST_COUNTERS ([^\r\n]+)/);
+      if (!m) return null;
+      const obj = {};
+      for (const tok of m[1].trim().split(/\s+/)) {
+        const eq = tok.indexOf("=");
+        if (eq > 0) {
+          const v = Number(tok.slice(eq + 1));
+          obj[tok.slice(0, eq)] = Number.isFinite(v) ? v : tok.slice(eq + 1);
+        }
+      }
+      return obj;
+    };
+    const runMode = async (mode) => {
+      const r = await runCmd([
+        "set -euo pipefail",
+        "export PATH=/opt/wine/wow64/bin:$PATH",
+        "export WINEARCH=win64",
+        "export WINEPREFIX=/tmp/z2-wineprefix",
+        "export WINEDEBUG=-all",
+        "export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d",
+        "export KWFEX_WINE_DIB_VTABLE_THUNK=1",
+        "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/real-app/provider.so",
+        `export KWFEX_WINE_AUTOBATCH=${mode}`,
+        "wine /mnt/app/ddb_dibsection_probe.exe",
+      ].join("\n"), { user: "user", timeout: 90 });
+      writeFileSync(join(outDir, `${arm}-ddb-probe-${mode}-stdout.txt`), r.out);
+      writeFileSync(join(outDir, `${arm}-ddb-probe-${mode}-stderr.txt`), r.err);
+      const line = r.out.split(/\r?\n/).find((l) => l.startsWith("DDB_DIBSECTION_PROBE_RESULT "));
+      if (r.code !== 0 || !line) {
+        throw new Error(`ddb_dibsection_probe (${mode}) failed: code=${r.code}\n${r.out}\n${r.err}`);
+      }
+      const res = JSON.parse(line.slice("DDB_DIBSECTION_PROBE_RESULT ".length));
+      const counters = parseAbCounters(r.err);
+      globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_ddb_probe_${mode}`, join(outDir, `${arm}-ddb-probe-${mode}-stats.json`));
+      return { res, counters };
+    };
+    const ddbRun = await runMode("ddb");
+    const dibRun = await runMode("dibsection");
+    const ok = Boolean(
+      ddbRun.res.ok &&
+      dibRun.res.ok &&
+      ddbRun.counters != null &&
+      dibRun.counters != null &&
+      ddbRun.counters.dibsection_skipped >= 1 &&
+      ddbRun.counters.tb_queued === 0 &&
+      ddbRun.counters.sb_queued === 0 &&
+      ddbRun.counters.errors === 0 &&
+      dibRun.counters.dibsection_skipped === 0 &&
+      dibRun.counters.queued >= 2 &&
+      dibRun.counters.tb_queued >= 1 &&
+      dibRun.counters.sb_queued >= 2 &&
+      dibRun.counters.errors === 0 &&
+      typeof ddbRun.res.sb_fnv === "string" &&
+      ddbRun.res.sb_fnv === dibRun.res.sb_fnv,
+    );
+    const report = { ok, ddb: ddbRun, dibsection: dibRun };
+    writeFileSync(join(outDir, `${arm}-ddb-probe.json`), `${JSON.stringify(report, null, 2)}\n`);
+    if (!ok) {
+      throw new Error(`ddb_dibsection_probe gating failed (${arm}): ${JSON.stringify(report)}`);
+    }
+    console.log(`DDB_DIBSECTION_PROBE_PASS arm=${arm} ddb_skipped=${ddbRun.counters.dibsection_skipped} ddb_queued=${ddbRun.counters.queued} ddb_tb_queued=${ddbRun.counters.tb_queued} ddb_sb_queued=${ddbRun.counters.sb_queued} dib_skipped=${dibRun.counters.dibsection_skipped} dib_queued=${dibRun.counters.queued} dib_tb_queued=${dibRun.counters.tb_queued} dib_sb_queued=${dibRun.counters.sb_queued} sb_fnv=${dibRun.res.sb_fnv}`);
+  }
+
+  if (glyphProbe) {
+    const parseAbCounters = (errStr) => {
+      const m = errStr.match(/Z2_AUTOBATCH_GUEST_COUNTERS ([^\r\n]+)/);
+      if (!m) return null;
+      const obj = {};
+      for (const tok of m[1].trim().split(/\s+/)) {
+        const eq = tok.indexOf("=");
+        if (eq > 0) {
+          const v = Number(tok.slice(eq + 1));
+          obj[tok.slice(0, eq)] = Number.isFinite(v) ? v : tok.slice(eq + 1);
+        }
+      }
+      return obj;
+    };
+    const gr = await runCmd([
+      "set -euo pipefail",
+      "export PATH=/opt/wine/wow64/bin:$PATH",
+      "export WINEARCH=win64",
+      "export WINEPREFIX=/tmp/z2-wineprefix",
+      "export WINEDEBUG=-all",
+      "export WINEDLLOVERRIDES=mscoree,mshtml,winemenubuilder.exe=d",
+      ...(overlayWin32u ? ["export KWFEX_WINE_DIB_VTABLE_THUNK=1", "export KWFEX_WINE_DIB_BLEND_PROVIDER=/tmp/real-app/provider.so"] : []),
+      ...(autobatch ? ["export KWFEX_WINE_AUTOBATCH=ddb"] : []),
+      ...(enableKtx2Kdf2Env ? ["export KWFEX_KTX2_WIN32U=1", "export KWFEX_KDF2_WIN32U=1", "export KWFEX_KTX2_LOG_STATS=1", "export KWFEX_KDF2_LOG_STATS=1"] : []),
+      "wine /mnt/app/glyph_rect_probe.exe",
+    ].join("\n"), { user: "user", timeout: 90 });
+    writeFileSync(join(outDir, `${arm}-glyph-probe-stdout.txt`), gr.out);
+    writeFileSync(join(outDir, `${arm}-glyph-probe-stderr.txt`), gr.err);
+    const gline = gr.out.split(/\r?\n/).find((l) => l.startsWith("GLYPH_RECT_PROBE_RESULT "));
+    if (gr.code !== 0 || !gline) {
+      throw new Error(`glyph_rect_probe failed (${arm}): code=${gr.code}\n${gr.out}\n${gr.err}`);
+    }
+    const gres = JSON.parse(gline.slice("GLYPH_RECT_PROBE_RESULT ".length));
+    const gcounters = parseAbCounters(gr.err);
+    const greport = { ok: Boolean(gres.ok), res: gres, counters: gcounters };
+    writeFileSync(join(outDir, `${arm}-glyph-probe.json`), `${JSON.stringify(greport, null, 2)}\n`);
+    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_glyph_probe`, join(outDir, `${arm}-glyph-probe-stats.json`));
+    if (autobatch && (gcounters == null || gcounters.errors !== 0)) {
+      throw new Error(`glyph_rect_probe autobatch counter failure (${arm}): ${JSON.stringify(greport)}`);
+    }
+    console.log(`GLYPH_RECT_PROBE_PASS arm=${arm} fb_fnv=${gres.fb_fnv} gl_queued=${gcounters?.gl_queued ?? "n/a"} gl_fallback=${gcounters?.gl_fallback ?? "n/a"} barrier=${gcounters?.barrier ?? "n/a"}`);
+  }
+
   if (ktx1LiveProbe) {
     const karg = probeFont ? " /mnt/app/probe_font.ttf" : "";
     const kr = await runCmd(`cp -f /mnt/app/ktx1_live_probe /tmp/ktx1_live_probe && chmod +x /tmp/ktx1_live_probe && /tmp/ktx1_live_probe${karg}`, { user: "user", timeout: 60 });
@@ -344,6 +519,41 @@ try {
       throw new Error(`ktx1_live_probe failed (${arm}): code=${kr.code} ${JSON.stringify(kpayload)}`);
     }
     console.log(`KTX1_LIVE_PROBE_PASS arm=${arm} gray=${kpayload.gray_glyphs} lcd=${kpayload.lcd_glyphs} ktb1_runs=${kpayload.ktb1_runs} minflt_delta=${kpayload.minflt_delta} ro_mode=${kpayload.ro_mode}`);
+  }
+
+  if (ktx2LiveProbe) {
+    const k2arg = probeFont ? " /mnt/app/probe_font.ttf" : "";
+    const k2r = await runCmd(`cp -f /mnt/app/ktx2_live_probe /tmp/ktx2_live_probe && chmod +x /tmp/ktx2_live_probe && /tmp/ktx2_live_probe${k2arg}`, { user: "user", timeout: 90 });
+    writeFileSync(join(outDir, `${arm}-ktx2-probe-stdout.txt`), k2r.out);
+    writeFileSync(join(outDir, `${arm}-ktx2-probe-stderr.txt`), k2r.err);
+    const k2line = k2r.out.split(/\r?\n/).find((l) => l.startsWith("KTX2_LIVE_PROBE_RESULT "));
+    if (!k2line) {
+      throw new Error(`ktx2_live_probe missing result marker (${arm}): code=${k2r.code}\n${k2r.out}\n${k2r.err}`);
+    }
+    const k2payload = JSON.parse(k2line.slice("KTX2_LIVE_PROBE_RESULT ".length));
+    writeFileSync(join(outDir, `${arm}-ktx2-probe.json`), `${JSON.stringify(k2payload, null, 2)}\n`);
+    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_ktx2_probe`, join(outDir, `${arm}-ktx2-probe-stats.json`));
+    if (k2r.code !== 0 || !k2payload.ok || k2payload.ro_mutated_bytes !== 0 || !k2payload.parent_untouched || k2payload.ptr_leaks !== 0) {
+      throw new Error(`ktx2_live_probe failed (${arm}): code=${k2r.code} ${JSON.stringify(k2payload)}`);
+    }
+    console.log(`KTX2_LIVE_PROBE_PASS arm=${arm} glyphs=${k2payload.glyph_count} drawn=${k2payload.glyphs_drawn} pixels=${k2payload.pixels_hit} ptr_leaks=${k2payload.ptr_leaks} dib_fnv1a=${k2payload.dib_fnv1a} minflt_delta=${k2payload.minflt_delta} ro_mode=${k2payload.ro_mode}`);
+  }
+
+  if (kdf2LiveProbe) {
+    const kdr = await runCmd("cp -f /mnt/app/kdf2_live_probe /tmp/kdf2_live_probe && chmod +x /tmp/kdf2_live_probe && /tmp/kdf2_live_probe", { user: "user", timeout: 90 });
+    writeFileSync(join(outDir, `${arm}-kdf2-probe-stdout.txt`), kdr.out);
+    writeFileSync(join(outDir, `${arm}-kdf2-probe-stderr.txt`), kdr.err);
+    const kdline = kdr.out.split(/\r?\n/).find((l) => l.startsWith("KDF2_LIVE_PROBE_RESULT "));
+    if (!kdline) {
+      throw new Error(`kdf2_live_probe missing result marker (${arm}): code=${kdr.code}\n${kdr.out}\n${kdr.err}`);
+    }
+    const kdpayload = JSON.parse(kdline.slice("KDF2_LIVE_PROBE_RESULT ".length));
+    writeFileSync(join(outDir, `${arm}-kdf2-probe.json`), `${JSON.stringify(kdpayload, null, 2)}\n`);
+    globalThis.__kwfexFastmemHost?.snapshotAndReset?.(`${arm}_kdf2_probe`, join(outDir, `${arm}-kdf2-probe-stats.json`));
+    if (kdr.code !== 0 || !kdpayload.ok || kdpayload.ro_mutated_bytes !== 0 || !kdpayload.parent_untouched || kdpayload.trap_hits !== 0) {
+      throw new Error(`kdf2_live_probe failed (${arm}): code=${kdr.code} ${JSON.stringify(kdpayload)}`);
+    }
+    console.log(`KDF2_LIVE_PROBE_PASS arm=${arm} cmds=${kdpayload.cmds_completed} kpf1=${kdpayload.in_module_kpf1_calls} mem0_ops=${kdpayload.mem0_pixel_ops} traps=${kdpayload.trap_hits} dst_fnv=${kdpayload.dst_fnv} minflt_delta=${kdpayload.minflt_delta} ro_mode=${kdpayload.ro_mode}`);
   }
 
   await runCmd([...envHeader, "wineserver -k || true"].join("\n"), { user: "user", timeout: 30 }).catch(() => {});

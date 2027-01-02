@@ -32,7 +32,8 @@ const DTLB_MASK_BIG = 16383n;
 const INVALID_TAG = 0xffffffffffffffffn;
 const CODE_FLAG = 1n << 63n;
 const MAX_STAGE_BYTES = 4096;
-const MAX_DIRECT_SLICE_BYTES = 65536;
+const MAX_DIRECT_SLICE_BYTES = 131072;
+const MAX_BATCH_REFILL_BYTES = 32 * PAGE_BYTES;
 
 function u64(v) {
   return BigInt.asUintN(64, typeof v === "bigint" ? v : BigInt(v));
@@ -149,18 +150,40 @@ function writeGuestBytesFromStage(kernel, memory, cpu, dstVa, stageOff, len) {
   return 0;
 }
 
-export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Path = null, fallbackHost = null }) {
+export function createCoarseAbi10Host({ ktx1Path = null, ktx2Path = null, kdf2Path = null, kad1Path = null, kbt1Path = null, fallbackHost = null }) {
   let active = null;
   let pendingWrite = null;
   let layoutVerifiedKernel = null;
   let layoutOk = false;
+  let cachedGuestBuf = null;
+  let cachedGuestDv = null;
+  let cachedGuestU8 = null;
+  const ensureGuestViews = (buf) => {
+    if (buf !== cachedGuestBuf) {
+      cachedGuestBuf = buf;
+      cachedGuestDv = new DataView(buf);
+      cachedGuestU8 = new Uint8Array(buf);
+    }
+  };
   const sliceStats = {
     hits: 0,
     misses: 0,
     codeViolations: 0,
     dtlbFastSliceHits: 0,
+    dtlbPreRefillHits: 0,
+    dtlbPostRefillHits: 0,
     dtlbSlowFallbacks: 0,
     directCopyBytes: 0,
+    inlineDtlbBoundCalls: 0,
+    hostPageSliceCalls: 0,
+    hostPageSliceReadCalls: 0,
+    hostPageSliceWriteCalls: 0,
+    hostPreflightCalls: 0,
+    dtlbRefillBatchPages: 32,
+    dtlbV2BoundCalls: 0,
+    stickyBindSkipped: 0,
+    faultOrExitUnbinds: 0,
+    kdf2TrapHits: 0,
   };
 
   function getFastCtx() {
@@ -172,12 +195,13 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
     if (!layoutOk) return null;
     if ((kernel.kwfex_inline_binding_allowed_v1(cpu) >>> 0) !== 1) return null;
     const buf = memory.buffer;
+    ensureGuestViews(buf);
     const bufLen = buf.byteLength;
     const rBase = Number(u64(kernel.kwfex_inline_tlb_read_base_v1(cpu)));
     const wBase = Number(u64(kernel.kwfex_inline_tlb_write_base_v1(cpu)));
     if (!Number.isSafeInteger(rBase) || rBase < 0 || !Number.isSafeInteger(wBase) || wBase < 0) return null;
     return {
-      dv: new DataView(buf),
+      dv: cachedGuestDv,
       bufLen,
       tlbRBase: rBase,
       tlbWBase: wBase,
@@ -186,6 +210,17 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
 
   const hostHooks = {
     createImports(getPrivMem) {
+      let cachedPrivBuf = null;
+      let cachedPrivDv = null;
+      let cachedPrivU8 = null;
+      const ensurePrivViews = () => {
+        const buf = getPrivMem().buffer;
+        if (buf !== cachedPrivBuf) {
+          cachedPrivBuf = buf;
+          cachedPrivDv = new DataView(buf);
+          cachedPrivU8 = new Uint8Array(buf);
+        }
+      };
       const readU8 = (va) => {
         const { kernel, cpu } = active;
         return kernel.kwfex_gva_load_u8_v1(cpu, u64(va)) >>> 0;
@@ -193,24 +228,44 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
       return {
         kwfex_guestva_raw: {
           page_slice_read_span: (va, maxBytes, outOffPtr) => {
+            sliceStats.hostPageSliceCalls++;
+            sliceStats.hostPageSliceReadCalls++;
             const { kernel, cpu } = active;
             const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
             if (nMax === 0) return 0;
             const ctx = active.fastCtx;
             if (ctx) {
+              let refilled = false;
               let res = resolveDirectSlice(ctx, va, nMax, false);
               if (!res.hit) {
-                // Cold miss: probe 1 byte to populate DTLB, then retry direct lookup once.
-                readU8(va);
+                refilled = true;
+                // Cold miss: populate up to 32 contiguous pages, then retry direct lookup once.
+                const srcVa = u64(va);
+                readU8(srcVa);
                 if ((kernel.kwfex_gva_last_status_v1() >>> 0) === 0) {
+                  if (active.isMem1) {
+                    const refillEnd = srcVa + BigInt(Math.min(nMax, MAX_BATCH_REFILL_BYTES));
+                    let tailStopped = false;
+                    for (let nextVa = (srcVa & ~PAGE_MASK_BIG) + PAGE_BYTES_BIG; nextVa < refillEnd; nextVa += PAGE_BYTES_BIG) {
+                      readU8(nextVa);
+                      if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) {
+                        tailStopped = true;
+                        break;
+                      }
+                    }
+                    // Clear sticky kernel fault flags left by speculative tail probe (#8704).
+                    if (tailStopped) readU8(srcVa);
+                  }
                   res = resolveDirectSlice(ctx, va, nMax, false);
                 }
               }
               if (res.hit) {
-                const priv = new DataView(getPrivMem().buffer);
-                priv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
+                ensurePrivViews();
+                cachedPrivDv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
                 sliceStats.hits++;
                 sliceStats.dtlbFastSliceHits++;
+                if (refilled) sliceStats.dtlbPostRefillHits++;
+                else sliceStats.dtlbPreRefillHits++;
                 return res.len;
               }
             }
@@ -227,30 +282,47 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
               sliceStats.misses++;
               return -1;
             }
-            const priv = new DataView(getPrivMem().buffer);
-            priv.setBigUint64(Number(outOffPtr), stage, true);
+            ensurePrivViews();
+            cachedPrivDv.setBigUint64(Number(outOffPtr), stage, true);
             sliceStats.hits++;
             sliceStats.dtlbSlowFallbacks++;
             return n;
           },
           page_slice_write_span: (va, maxBytes, outOffPtr) => {
+            sliceStats.hostPageSliceCalls++;
+            sliceStats.hostPageSliceWriteCalls++;
             const { kernel, cpu } = active;
             const nMax = Math.max(0, Math.min(Number(maxBytes) | 0, MAX_DIRECT_SLICE_BYTES));
             if (nMax === 0) return 0;
             const dstVa = u64(va);
             const ctx = active.fastCtx;
             if (ctx) {
+              let refilled = false;
               let res = resolveDirectSlice(ctx, dstVa, nMax, true);
               if (res.faultCode === -6) {
                 sliceStats.misses++;
                 return -6;
               }
               if (!res.hit && active.isMem1) {
-                const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, Math.min(nMax, PAGE_BYTES)) >>> 0;
+                refilled = true;
+                const firstChunk = Math.min(nMax, PAGE_BYTES - Number(dstVa & PAGE_MASK_BIG));
+                const cst = kernel.kwfex_gva_check_write_v1(cpu, dstVa, firstChunk) >>> 0;
                 if (cst !== 0) {
                   sliceStats.misses++;
                   return cst === 2 ? -6 : cst === 5 ? -5 : -1;
                 }
+                const refillEnd = dstVa + BigInt(Math.min(nMax, MAX_BATCH_REFILL_BYTES));
+                let tailStopped = false;
+                for (let nextVa = (dstVa & ~PAGE_MASK_BIG) + PAGE_BYTES_BIG; nextVa < refillEnd; nextVa += PAGE_BYTES_BIG) {
+                  const rem = Number(refillEnd - nextVa);
+                  const nst = kernel.kwfex_gva_check_write_v1(cpu, nextVa, Math.min(rem, PAGE_BYTES)) >>> 0;
+                  if (nst !== 0) {
+                    tailStopped = true;
+                    break;
+                  }
+                }
+                // Clear sticky kernel fault flags left by speculative tail probe (#8704, #8795).
+                if (tailStopped) kernel.kwfex_gva_check_write_v1(cpu, dstVa, 1);
                 res = resolveDirectSlice(ctx, dstVa, nMax, true);
               }
               if (res.faultCode === -6) {
@@ -264,10 +336,12 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
                   backOff: BigInt(res.hostOff),
                   isDirect: true,
                 };
-                const priv = new DataView(getPrivMem().buffer);
-                priv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
+                ensurePrivViews();
+                cachedPrivDv.setBigUint64(Number(outOffPtr), BigInt(res.hostOff), true);
                 sliceStats.hits++;
                 sliceStats.dtlbFastSliceHits++;
+                if (refilled) sliceStats.dtlbPostRefillHits++;
+                else sliceStats.dtlbPreRefillHits++;
                 return res.len;
               }
             }
@@ -285,13 +359,14 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
             }
             const stage = BigInt(kernel.kwfex_gva_external_stage_v1());
             pendingWrite = { va: dstVa, len: n, backOff: stage, isDirect: false };
-            const priv = new DataView(getPrivMem().buffer);
-            priv.setBigUint64(Number(outOffPtr), stage, true);
+            ensurePrivViews();
+            cachedPrivDv.setBigUint64(Number(outOffPtr), stage, true);
             sliceStats.hits++;
             sliceStats.dtlbSlowFallbacks++;
             return n;
           },
           preflight_read_span: (va, len) => {
+            sliceStats.hostPreflightCalls++;
             const { kernel } = active;
             const n = Number(len);
             if (n <= 0) return 0;
@@ -315,6 +390,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
             return 0;
           },
           preflight_write_span: (va, len) => {
+            sliceStats.hostPreflightCalls++;
             const { kernel, cpu } = active;
             const n = Number(len);
             if (n <= 0) return 0;
@@ -397,18 +473,45 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
     return { mem1Mod: probeMod, legacyBytes: undefined };
   };
 
+  const probeKdf2Module = (bytes) => {
+    if (!bytes) return null;
+    const probeMod = new WebAssembly.Module(bytes);
+    const imps = WebAssembly.Module.imports(probeMod);
+    const usesGuestMem = imps.some((imp) => imp.module === "kwfex_guest_mem" && imp.name === "memory");
+    if (!usesGuestMem) {
+      throw new Error("KDF2 mem1: missing kwfex_guest_mem.memory import");
+    }
+    for (const imp of imps) {
+      if (imp.module === "env" || imp.module.startsWith("wasi_") || imp.module === "kwfex_lmm") {
+        throw new Error(`KDF2 mem1: forbidden import ${imp.module}.${imp.name}`);
+      }
+      if (imp.module !== "kwfex_guest_mem" && imp.module !== "kwfex_guestva_raw" && imp.module !== "kwfex_win32u_trap") {
+        throw new Error(`KDF2 mem1: unexpected import ${imp.module}.${imp.name}`);
+      }
+    }
+    return probeMod;
+  };
+
   const ktx1Probed = probeMem1Module(ktx1Path ? readFileSync(ktx1Path) : undefined, "KTX1");
+  const ktx2Probed = probeMem1Module(ktx2Path ? readFileSync(ktx2Path) : undefined, "KTX2");
+  const kdf2Mem1Mod = probeKdf2Module(kdf2Path ? readFileSync(kdf2Path) : undefined);
   const kad1Probed = probeMem1Module(kad1Path ? readFileSync(kad1Path) : undefined, "KAD1");
   const kbt1Probed = probeMem1Module(kbt1Path ? readFileSync(kbt1Path) : undefined, "KBT1");
   const ktx1Mem1Mod = ktx1Probed.mem1Mod;
+  const ktx2Mem1Mod = ktx2Probed.mem1Mod;
   const kad1Mem1Mod = kad1Probed.mem1Mod;
   const kbt1Mem1Mod = kbt1Probed.mem1Mod;
   let ktx1Mem1Inst = null;
   let ktx1Mem1BoundMemory = null;
+  let ktx2Mem1Inst = null;
+  let ktx2Mem1BoundMemory = null;
+  let kdf2Mem1Inst = null;
+  let kdf2Mem1BoundMemory = null;
   let kad1Mem1Inst = null;
   let kad1Mem1BoundMemory = null;
   let kbt1Mem1Inst = null;
   let kbt1Mem1BoundMemory = null;
+  const dtlbV2ModeCache = new WeakMap(); // inst -> "i64" | "i32" | "none"
 
   const dispatcher = new Abi10CoarseDispatcher({
     ktx1Wasm: ktx1Probed.legacyBytes,
@@ -426,6 +529,40 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
     instRef.exports.ktx1_init();
     ktx1Mem1Inst = instRef;
     ktx1Mem1BoundMemory = memory;
+    return instRef;
+  }
+
+  function ensureKtx2Mem1(memory) {
+    if (ktx2Mem1Inst && ktx2Mem1BoundMemory === memory) return ktx2Mem1Inst;
+    let instRef = null;
+    const imps = hostHooks.createImports(() => instRef.exports.memory);
+    imps.kwfex_guest_mem = { memory };
+    instRef = new WebAssembly.Instance(ktx2Mem1Mod, imps);
+    const irc = instRef.exports.ktx2_init();
+    if (irc !== 0) throw new Error(`KTX2-MEM1: ktx2_init failed with rc=${irc}`);
+    ktx2Mem1Inst = instRef;
+    ktx2Mem1BoundMemory = memory;
+    return instRef;
+  }
+
+  function ensureKdf2Mem1(memory) {
+    if (kdf2Mem1Inst && kdf2Mem1BoundMemory === memory) return kdf2Mem1Inst;
+    let instRef = null;
+    const imps = hostHooks.createImports(() => instRef.exports.memory);
+    imps.kwfex_guest_mem = { memory };
+    const trapImports = {};
+    for (const imp of WebAssembly.Module.imports(kdf2Mem1Mod)) {
+      if (imp.module === "kwfex_win32u_trap") {
+        trapImports[imp.name] = () => {
+          sliceStats.kdf2TrapHits++;
+          throw new Error(`UNEXPECTED_WIN32U_TRAP:${imp.name}`);
+        };
+      }
+    }
+    imps.kwfex_win32u_trap = trapImports;
+    instRef = new WebAssembly.Instance(kdf2Mem1Mod, imps);
+    kdf2Mem1Inst = instRef;
+    kdf2Mem1BoundMemory = memory;
     return instRef;
   }
 
@@ -476,6 +613,66 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
         const auxVa = dv.getBigUint64(16, true);
         const auxLen = dv.getUint32(24, true);
         let rc;
+        const runWithOptionalInlineDtlb = (inst, fn) => {
+          const bindDtlbV2 = typeof inst.exports.kwfex_mem1_bind_dtlb_v2 === "function"
+            ? inst.exports.kwfex_mem1_bind_dtlb_v2
+            : null;
+          const bindDtlb = typeof inst.exports.kwfex_mem1_bind_dtlb === "function"
+            ? inst.exports.kwfex_mem1_bind_dtlb
+            : null;
+          let v2Mode = "none";
+          if (bindDtlbV2) {
+            v2Mode = dtlbV2ModeCache.get(inst);
+            if (!v2Mode) {
+              try {
+                bindDtlbV2(0n, 0n, 0n, 0n);
+                v2Mode = "i64";
+              } catch {
+                try {
+                  bindDtlbV2(0n, 0n, 0n, 0);
+                  v2Mode = "i32";
+                } catch {
+                  v2Mode = "none";
+                }
+              }
+              dtlbV2ModeCache.set(inst, v2Mode);
+            }
+          }
+          if (v2Mode === "i64" || v2Mode === "i32") {
+            if (active.fastCtx) {
+              // Per-call bind/unbind: C2 kernel 89c82ff2 uses per-vCPU tlbRBase/tlbWBase
+              // without a per-process cr3/asid or tlbGen, so sticky caching across fork()
+              // siblings would alias KTX2's private 4-slot victim cache (#9025).
+              const rawAsid = active.fastCtx.tlbRBase !== 0 ? active.fastCtx.tlbRBase : 1;
+              const asidArg = v2Mode === "i64" ? BigInt(rawAsid) : ((rawAsid >>> 0) || 1);
+              bindDtlbV2(BigInt(active.fastCtx.tlbRBase), BigInt(active.fastCtx.tlbWBase), BigInt(active.fastCtx.bufLen), asidArg);
+              sliceStats.inlineDtlbBoundCalls++;
+              sliceStats.dtlbV2BoundCalls++;
+            } else {
+              bindDtlbV2(0n, 0n, 0n, v2Mode === "i64" ? 0n : 0);
+            }
+            try {
+              return fn();
+            } finally {
+              if (active.fastCtx) {
+                bindDtlbV2(0n, 0n, 0n, v2Mode === "i64" ? 0n : 0);
+              }
+            }
+          }
+          if (bindDtlb && active.fastCtx) {
+            bindDtlb(BigInt(active.fastCtx.tlbRBase), BigInt(active.fastCtx.tlbWBase), BigInt(active.fastCtx.bufLen));
+            sliceStats.inlineDtlbBoundCalls++;
+            try {
+              return fn();
+            } finally {
+              bindDtlb(0n, 0n, 0n);
+            }
+          }
+          if (bindDtlb) {
+            bindDtlb(0n, 0n, 0n);
+          }
+          return fn();
+        };
         if (coarseOp === 5 && kbt1Mem1Mod) {
           active.isMem1 = true;
           const snap0 = hostHooks.getSliceStats();
@@ -486,7 +683,7 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
           if (typeof execBatch !== "function") {
             throw new Error(`KBT1 mem1 missing exec_batch export; got [${Object.keys(inst.exports).join(",")}]`);
           }
-          rc = execBatch(BigInt(reqVa));
+          rc = runWithOptionalInlineDtlb(inst, () => execBatch(BigInt(reqVa)));
           const tw1 = performance.now();
           const snap1 = hostHooks.getSliceStats();
           dispatcher._recordOp("KBT1_EXEC_BATCH_MEM1", rc, tw1 - t0, tw1 - tw0, {
@@ -504,19 +701,21 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
           const h0 = ex.ktx1_cache_hits();
           const m0 = ex.ktx1_cache_misses();
           const tw0 = performance.now();
-          if (coarseOp === 1) {
-            opName = "KTX1_LOAD_FONT_MEM1";
-            rc = ex.ktx1_load_font_mem(BigInt(reqVa), auxLen >>> 0, BigInt(auxVa));
-          } else if (coarseOp === 2) {
-            opName = "KTX1_RENDER_RUN_MEM1";
-            rc = ex.ktx1_render_text_run(BigInt(reqVa));
-          } else if (coarseOp === 3) {
-            opName = "KTX1_DONE_FACE_MEM1";
-            rc = ex.ktx1_done_face(BigInt(auxVa));
-          } else {
-            opName = "KTX1_RENDER_BATCH_MEM1";
-            rc = ex.ktx1_render_runs_batch_v1(BigInt(reqVa));
-          }
+          rc = runWithOptionalInlineDtlb(inst, () => {
+            if (coarseOp === 1) {
+              opName = "KTX1_LOAD_FONT_MEM1";
+              return ex.ktx1_load_font_mem(BigInt(reqVa), auxLen >>> 0, BigInt(auxVa));
+            } else if (coarseOp === 2) {
+              opName = "KTX1_RENDER_RUN_MEM1";
+              return ex.ktx1_render_text_run(BigInt(reqVa));
+            } else if (coarseOp === 3) {
+              opName = "KTX1_DONE_FACE_MEM1";
+              return ex.ktx1_done_face(BigInt(auxVa));
+            } else {
+              opName = "KTX1_RENDER_BATCH_MEM1";
+              return ex.ktx1_render_runs_batch_v1(BigInt(reqVa));
+            }
+          });
           const tw1 = performance.now();
           if (coarseOp === 2 || coarseOp === 8) {
             dispatcher.stats.lruHits += (ex.ktx1_cache_hits() - h0) >>> 0;
@@ -528,6 +727,118 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
             misses: snap1.misses - snap0.misses,
             codeViolations: (snap1.codeViolations || 0) - (snap0.codeViolations || 0),
           });
+        } else if (((coarseOp >= 9 && coarseOp <= 14) || (coarseOp >= 16 && coarseOp <= 21)) && ktx2Mem1Mod) {
+          active.isMem1 = true;
+          const snap0 = hostHooks.getSliceStats();
+          const t0 = performance.now();
+          const inst = ensureKtx2Mem1(memory);
+          const ex = inst.exports;
+          let opName = "KTX2_MEM1";
+          const h0 = ex.ktx2_cache_hits();
+          const m0 = ex.ktx2_cache_misses();
+          const tw0 = performance.now();
+          rc = runWithOptionalInlineDtlb(inst, () => {
+            if (coarseOp === 9) {
+              opName = "KTX2_LOAD_FONT_MEM1";
+              return ex.ktx2_load_font_mem(BigInt(reqVa), auxLen >>> 0, BigInt(auxVa));
+            } else if (coarseOp === 10) {
+              opName = "KTX2_SHAPE_PARAGRAPH_MEM1";
+              return ex.ktx2_shape_and_blit_paragraph(BigInt(reqVa));
+            } else if (coarseOp === 11) {
+              opName = "KTX2_DONE_FACE_MEM1";
+              return ex.ktx2_done_face(BigInt(auxVa));
+            } else if (coarseOp === 12) {
+              opName = "KTX2_EXPORT_LAYOUT_MEM1";
+              return ex.ktx2_export_layout_report(BigInt(auxVa));
+            } else if (coarseOp === 13) {
+              opName = "KTX2_SHAPE_UTF16_MEM1";
+              return ex.ktx2_shape_and_blit_utf16_v1(BigInt(reqVa));
+            } else if (coarseOp === 14) {
+              opName = "KTX2_SHAPE_UTF16_BATCH_MEM1";
+              return ex.ktx2_shape_and_blit_utf16_batch_v1(BigInt(reqVa));
+            } else if (coarseOp === 16) {
+              opName = "KTX2_MEASURE_UTF16_MEM1";
+              return ex.ktx2_measure_utf16_v1(BigInt(reqVa));
+            } else if (coarseOp === 17) {
+              opName = "KTX2_MEASURE_UTF16_BATCH_MEM1";
+              return ex.ktx2_measure_utf16_batch_v1(BigInt(reqVa));
+            } else if (coarseOp === 18) {
+              opName = "KTX2_GET_TEXT_METRICS_MEM1";
+              return ex.ktx2_get_text_metrics_v1(BigInt(reqVa));
+            } else if (coarseOp === 19) {
+              opName = "KTX2_GET_GLYPH_OUTLINE_MEM1";
+              return ex.ktx2_get_glyph_outline_metrics_v1(BigInt(reqVa));
+            } else if (coarseOp === 20) {
+              opName = "KTX2_GET_GLYPH_OUTLINE_BATCH_MEM1";
+              return ex.ktx2_get_glyph_outline_batch_v1(BigInt(reqVa));
+            } else {
+              opName = "KTX2_GET_CHAR_ABC_WIDTHS_MEM1";
+              return ex.ktx2_get_char_abc_widths_v1(BigInt(reqVa));
+            }
+          });
+          const tw1 = performance.now();
+          if (coarseOp === 10 || coarseOp === 13 || coarseOp === 14 || coarseOp === 16 || coarseOp === 17) {
+            dispatcher.stats.lruHits += (ex.ktx2_cache_hits() - h0) >>> 0;
+            dispatcher.stats.lruMisses += (ex.ktx2_cache_misses() - m0) >>> 0;
+          }
+          const snap1 = hostHooks.getSliceStats();
+          dispatcher._recordOp(opName, rc, tw1 - t0, tw1 - tw0, {
+            hits: snap1.hits - snap0.hits,
+            misses: snap1.misses - snap0.misses,
+            codeViolations: (snap1.codeViolations || 0) - (snap0.codeViolations || 0),
+          });
+        } else if (coarseOp === 15 && kdf2Mem1Mod) {
+          active.isMem1 = true;
+          const snap0 = hostHooks.getSliceStats();
+          const t0 = performance.now();
+          const inst = ensureKdf2Mem1(memory);
+          const ex = inst.exports;
+          const cmdCount = auxLen >>> 0;
+          if (cmdCount < 1 || cmdCount > 256) {
+            rc = 22;
+          } else {
+            const totalIn = 64 + cmdCount * 128;
+            const hdrPtr = Number(ex.kwfex_comp_kdf2_hdr_ptr());
+            const cmdsPtr = Number(ex.kwfex_comp_kdf2_cmds_ptr());
+            const resPtr = Number(ex.kwfex_comp_kdf2_result_ptr());
+            let readErr = 0;
+            for (let off = 0; off < totalIn; off += MAX_STAGE_BYTES) {
+              const chunk = Math.min(MAX_STAGE_BYTES, totalIn - off);
+              const cst = kernel.kwfex_gva_copy_from_v1(cpu, reqVa + BigInt(off), chunk, stage) >>> 0;
+              if (cst !== 0) { readErr = cst; break; }
+              const m1 = new Uint8Array(ex.memory.buffer);
+              const srcChunk = new Uint8Array(memory.buffer, Number(stage), chunk);
+              if (off === 0) {
+                const hdrLen = Math.min(64, chunk);
+                m1.set(srcChunk.subarray(0, hdrLen), hdrPtr);
+                if (chunk > 64) m1.set(srcChunk.subarray(64), cmdsPtr);
+              } else {
+                m1.set(srcChunk, cmdsPtr + (off - 64));
+              }
+            }
+            if (readErr !== 0) {
+              rc = (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+                (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) ? -5 : -1;
+            } else {
+              const tw0 = performance.now();
+              rc = runWithOptionalInlineDtlb(inst, () => {
+                ex.kwfex_comp_reset_state();
+                return ex.kwfex_comp_kdf2_dispatch() | 0;
+              });
+              const tw1 = performance.now();
+              if (auxVa !== 0n) {
+                const resBytes = new Uint8Array(ex.memory.buffer, resPtr, 32);
+                new Uint8Array(memory.buffer, Number(stage), 32).set(resBytes);
+                writeGuestBytesFromStage(kernel, memory, cpu, auxVa, Number(stage), 32);
+              }
+              const snap1 = hostHooks.getSliceStats();
+              dispatcher._recordOp("KDF2_EXEC_BATCH_MEM1", rc, tw1 - t0, tw1 - tw0, {
+                hits: snap1.hits - snap0.hits,
+                misses: snap1.misses - snap0.misses,
+                codeViolations: (snap1.codeViolations || 0) - (snap0.codeViolations || 0),
+              });
+            }
+          }
         } else if ((coarseOp === 4 || coarseOp === 6 || coarseOp === 7) && kad1Mem1Mod) {
           active.isMem1 = true;
           const snap0 = hostHooks.getSliceStats();
@@ -536,16 +847,18 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
           const ex = inst.exports;
           let opName = "KAD1_MEM1";
           const tw0 = performance.now();
-          if (coarseOp === 4) {
-            opName = "KAD1_DECODE_DIB_MEM1";
-            rc = ex.kad1_decode_asset_to_dib(BigInt(reqVa));
-          } else if (coarseOp === 6) {
-            opName = "KAD1_DECODE_BATCH_MEM1";
-            rc = ex.kad1_decode_batch_v1(BigInt(reqVa), BigInt(auxVa));
-          } else {
-            opName = "KAD1_ZLIB_UNCOMPRESS_MEM1";
-            rc = ex.kad1_zlib_uncompress_v1(BigInt(reqVa));
-          }
+          rc = runWithOptionalInlineDtlb(inst, () => {
+            if (coarseOp === 4) {
+              opName = "KAD1_DECODE_DIB_MEM1";
+              return ex.kad1_decode_asset_to_dib(BigInt(reqVa));
+            } else if (coarseOp === 6) {
+              opName = "KAD1_DECODE_BATCH_MEM1";
+              return ex.kad1_decode_batch_v1(BigInt(reqVa), BigInt(auxVa));
+            } else {
+              opName = "KAD1_ZLIB_UNCOMPRESS_MEM1";
+              return ex.kad1_zlib_uncompress_v1(BigInt(reqVa));
+            }
+          });
           const tw1 = performance.now();
           const snap1 = hostHooks.getSliceStats();
           dispatcher._recordOp(opName, rc, tw1 - t0, tw1 - tw0, {
@@ -593,9 +906,21 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
     return {
       ...t,
       dtlbFastSliceHits: sliceStats.dtlbFastSliceHits,
+      dtlbPreRefillHits: sliceStats.dtlbPreRefillHits,
+      dtlbPostRefillHits: sliceStats.dtlbPostRefillHits,
       dtlbSlowFallbacks: sliceStats.dtlbSlowFallbacks,
       dtlbHitRatePct: totalSlices > 0 ? Number(((sliceStats.dtlbFastSliceHits * 100.0) / totalSlices).toFixed(2)) : 0,
       directCopyBytes: sliceStats.directCopyBytes,
+      inlineDtlbBoundCalls: sliceStats.inlineDtlbBoundCalls,
+      hostPageSliceCalls: sliceStats.hostPageSliceCalls,
+      hostPageSliceReadCalls: sliceStats.hostPageSliceReadCalls,
+      hostPageSliceWriteCalls: sliceStats.hostPageSliceWriteCalls,
+      hostPreflightCalls: sliceStats.hostPreflightCalls,
+      dtlbRefillBatchPages: sliceStats.dtlbRefillBatchPages,
+      dtlbV2BoundCalls: sliceStats.dtlbV2BoundCalls,
+      stickyBindSkipped: sliceStats.stickyBindSkipped,
+      faultOrExitUnbinds: sliceStats.faultOrExitUnbinds,
+      kdf2TrapHits: sliceStats.kdf2TrapHits,
       us_per_call: t.calls > 0 ? Number(((t.hostBoundaryMs * 1000.0) / t.calls).toFixed(4)) : 0,
     };
   }
@@ -620,8 +945,19 @@ export function createCoarseAbi10Host({ ktx1Path = null, kad1Path = null, kbt1Pa
       sliceStats.misses = 0;
       sliceStats.codeViolations = 0;
       sliceStats.dtlbFastSliceHits = 0;
+      sliceStats.dtlbPreRefillHits = 0;
+      sliceStats.dtlbPostRefillHits = 0;
       sliceStats.dtlbSlowFallbacks = 0;
       sliceStats.directCopyBytes = 0;
+      sliceStats.inlineDtlbBoundCalls = 0;
+      sliceStats.hostPageSliceCalls = 0;
+      sliceStats.hostPageSliceReadCalls = 0;
+      sliceStats.hostPageSliceWriteCalls = 0;
+      sliceStats.hostPreflightCalls = 0;
+      sliceStats.dtlbV2BoundCalls = 0;
+      sliceStats.stickyBindSkipped = 0;
+      sliceStats.faultOrExitUnbinds = 0;
+      sliceStats.kdf2TrapHits = 0;
     },
   };
 }

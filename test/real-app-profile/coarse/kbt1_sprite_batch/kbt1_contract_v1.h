@@ -12,7 +12,7 @@
 
 #define KBT1_MAGIC         0x3154424bu /* "KBT1" LE */
 #define KBT1_VERSION       1u
-#define KBT1_MAX_CMDS      256u
+#define KBT1_MAX_CMDS      1024u
 #define KBT1_MAX_DIB_W     2048u
 #define KBT1_MAX_DIB_H     2048u
 #define KBT1_MAX_DIB_BYTES (4u * 1024u * 1024u)
@@ -28,7 +28,31 @@ enum {
   KBT1_CMD_BLIT_CONST_ALPHA = 4u,
   KBT1_CMD_SCROLL_SELF      = 5u, /* Directional memmove-safe self-overlapping pan/scroll */
   KBT1_CMD_BLIT_PREMUL_ALPHA = 6u, /* Exact Win32 GdiAlphaBlend AC_SRC_OVER|AC_SRC_ALPHA; flags&0xff = const_alpha */
+  KBT1_CMD_STRETCH_RECT      = 7u, /* Scaled blit: color_argb = (src_w&0xffff)|((src_h&0xffff)<<16); flags&1 = bilinear */
+  KBT1_CMD_TRANSPARENT_BLT   = 8u, /* Win32 TransparentBlt 32bpp chroma-key: skip src_rgb == (color_argb&0x00ffffffu) */
+  KBT1_CMD_BLEND_SRC_ALPHA   = 9u, /* Exact Wine 11.0 AC_SRC_ALPHA premul + SourceConstantAlpha (flags&0xff) */
+  KBT1_CMD_ROP_BLT           = 10u, /* Bitwise ROPs: flags&0xff = KBT1_ROP_*, flags&0x300 = alpha mask mode */
+  KBT1_CMD_GLYPH_ALPHA8      = 11u, /* 8-bit coverage mask (bpp=1) + color_argb fg -> 32bpp dst (flags: KBT1_GLYPH_*) */
+  KBT1_CMD_GLYPH_SUBPIXEL_LCD = 12u, /* 32bpp RGB-alpha mask (bpp=4) + color_argb fg -> 32bpp dst (flags: KBT1_GLYPH_*) */
 };
+
+/* Optional bit flags for KBT1_CMD_GLYPH_ALPHA8 (op=11) / KBT1_CMD_GLYPH_SUBPIXEL_LCD (op=12): */
+#define KBT1_GLYPH_PRESERVE_DST_ALPHA 0x1u /* Keep destination byte 3 unchanged */
+#define KBT1_GLYPH_WINE_AA16          0x2u /* Exact Wine 11.0 0..16 aa_color + 128 B ranges[17] header at src_va */
+#define KBT1_GLYPH_ZERO_DST_ALPHA     0x4u /* Force destination byte 3 to 0 (Wine 11.0 0x00RRGGBB) */
+#define KBT1_WINE_AA16_HDR_BYTES      128u /* 17 * 6 B intensity_range (102 B) + 26 B zero pad */
+
+struct __attribute__((packed)) kbt1_wine_aa16_range_v1 {
+  uint8_t r_min, r_max;
+  uint8_t g_min, g_max;
+  uint8_t b_min, b_max;
+};
+
+/* Flags & packed source-dimension helpers for KBT1_CMD_STRETCH_RECT (op=7): */
+#define KBT1_STRETCH_NEAREST      0u
+#define KBT1_STRETCH_BILINEAR     1u
+#define KBT1_STRETCH_WINE_EXACT   2u /* Midpoint Bresenham nearest matching Wine 11.0 COLORONCOLOR */
+#define KBT1_STRETCH_SRC_WH(w, h) (((uint32_t)(w) & 0xffffu) | (((uint32_t)(h) & 0xffffu) << 16u))
 
 /* Optional bit flags for kbt1_cmd_v1.flags when op == KBT1_CMD_BLIT_PREMUL_ALPHA: */
 #define KBT1_PREMUL_FLAG_CONST_ONLY 0x100u /* AlphaFormat=0: ignore src.a, apply const_alpha uniformly */
