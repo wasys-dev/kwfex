@@ -14,6 +14,7 @@ const args = process.argv.slice(2);
 const opt = (k) => { const i = args.indexOf(k); return i < 0 ? undefined : args[i + 1]; };
 const outPath = opt("--out");
 const ktxPath = opt("--ktx-w64");
+const ktxMem1Path = opt("--ktx-mem1-w64");
 const kadPath = opt("--kad-w64");
 const kbtPath = opt("--kbt-w64");
 const kbtMem1Path = opt("--kbt-mem1-w64");
@@ -53,6 +54,14 @@ if (kbtMem1Path) {
     kbtMem1Path,
     "KBT1_MEM1",
     "Zero-copy multi-memory kwfex_guest_mem.memory SIMD128 sprite/tilemap batch (pure MIT)",
+    { multiMemory: true, guestMemImport: "kwfex_guest_mem.memory" },
+  ));
+}
+if (ktxMem1Path) {
+  modules.push(inspectModule(
+    ktxMem1Path,
+    "KTX1_MEM1",
+    "Zero-copy multi-memory kwfex_guest_mem.memory FreeType 2.13.3 text-run + KTB1 batch (FTL)",
     { multiMemory: true, guestMemImport: "kwfex_guest_mem.memory" },
   ));
 }
