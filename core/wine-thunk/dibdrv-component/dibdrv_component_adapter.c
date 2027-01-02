@@ -342,17 +342,6 @@ static BOOL comp_rgn_add_rect(comp_rgn_slot *s, int l, int t, int r, int b) {
   return TRUE;
 }
 
-static int64_t comp_isqrt_u64(uint64_t v) {
-  uint64_t lo = 0u, hi = (v < 0x100000000ULL) ? v : 0xffffffffULL;
-  uint64_t ans = 0u;
-  while (lo <= hi) {
-    uint64_t mid = lo + ((hi - lo) >> 1);
-    if (mid <= 0xffffffffULL && mid * mid <= v) { ans = mid; lo = mid + 1u; }
-    else { if (mid == 0u) break; hi = mid - 1u; }
-  }
-  return (int64_t)ans;
-}
-
 HRGN NtGdiCreateRectRgn(INT l, INT t, INT r, INT b) {
   if (l > r) { INT tmp = l; l = r; r = tmp; }
   if (t > b) { INT tmp = t; t = b; b = tmp; }
@@ -364,74 +353,84 @@ HRGN NtGdiCreateRectRgn(INT l, INT t, INT r, INT b) {
   return h;
 }
 
-HRGN NtGdiCreateEllipticRgn(INT l, INT t, INT r, INT b) {
+HRGN NtGdiCreateRoundRectRgn(INT l, INT t, INT r, INT b, INT ew, INT eh) {
   if (l > r) { INT tmp = l; l = r; r = tmp; }
   if (t > b) { INT tmp = t; t = b; b = tmp; }
+  /* Win32/Wine GDI interior convention: exclusive right/bottom minus 1 (matches
+   * dibdrv_RoundRect passing rect.right + 1, rect.bottom + 1). */
+  r--;
+  b--;
+  if (l >= r || t >= b) {
+    HRGN h = comp_rgn_alloc();
+    if (h) comp_rgn_recalc_bounds(&g_rgns[comp_rgn_idx(h)]);
+    return h;
+  }
+  if (ew < 0) ew = -ew;
+  if (eh < 0) eh = -eh;
+  if (ew > r - l) ew = r - l;
+  if (eh > b - t) eh = b - t;
+  if (ew < 2 || eh < 2) return NtGdiCreateRectRgn(l, t, r, b);
+  if ((uint32_t)eh > COMP_MAX_RGN_RECTS) return NULL;
+
   HRGN h = comp_rgn_alloc();
   if (!h) return NULL;
   comp_rgn_slot *s = &g_rgns[comp_rgn_idx(h)];
-  int64_t w = (int64_t)r - l, hh = (int64_t)b - t;
-  if (w > 0 && hh > 0) {
-    int64_t a2 = w * w, b2 = hh * hh;
-    for (int64_t y = t; y < b; ++y) {
-      int64_t dy2 = 2 * (y - t) + 1 - hh;
-      int64_t rhs = b2 - dy2 * dy2;
-      if (rhs < 0) continue;
-      /* x span where (2*(x-l)+1-w)^2 / w^2 + dy2^2 / h^2 <= 1 */
-      int64_t rx = comp_isqrt_u64((uint64_t)((a2 * rhs) / b2));
-      int64_t xl = l + (w - rx) / 2;
-      int64_t xr = r - (w - rx) / 2;
-      if (xl < xr) {
-        if (s->count > 0u && s->rects[s->count - 1u].bottom == (INT)y &&
-            s->rects[s->count - 1u].left == (INT)xl && s->rects[s->count - 1u].right == (INT)xr) {
-          s->rects[s->count - 1u].bottom = (INT)(y + 1);
-        } else {
-          comp_rgn_add_rect(s, (INT)xl, (INT)y, (INT)xr, (INT)(y + 1));
-        }
+
+  /* Integer midpoint ellipse (Alois Zingl) matching Wine region.c pixel-for-pixel. */
+  INT a = ew - 1;
+  INT eb = eh - 1;
+  int64_t asq = (int64_t)8 * a * a;
+  int64_t bsq = (int64_t)8 * eb * eb;
+  int64_t dx  = (int64_t)4 * eb * eb * (1 - a);
+  int64_t dy  = (int64_t)4 * a * a * (1 + (eb % 2));
+  int64_t err = dx + dy + (int64_t)a * a * (eb % 2);
+
+  RECT tmp[COMP_MAX_RGN_RECTS];
+  memset(tmp, 0, (size_t)eh * sizeof(RECT));
+  INT x = 0;
+  INT y = eh / 2;
+  tmp[y].left = l;
+  tmp[y].right = r;
+
+  while (x <= ew / 2) {
+    int64_t e2 = 2 * err;
+    if (e2 >= dx) {
+      x++;
+      dx += bsq;
+      err += dx;
+    }
+    if (e2 <= dy) {
+      y++;
+      dy += asq;
+      err += dy;
+      if (y >= 0 && y < eh) {
+        tmp[y].left = l + x;
+        tmp[y].right = r - x;
       }
     }
+  }
+  INT half = eh / 2;
+  for (INT i = 0; i < half; ++i) {
+    tmp[i].left = tmp[eb - i].left;
+    tmp[i].right = tmp[eb - i].right;
+    tmp[i].top = t + i;
+    tmp[i].bottom = t + i + 1;
+  }
+  for (INT i = half; i < eh; ++i) {
+    tmp[i].top = b - eh + i;
+    tmp[i].bottom = tmp[i].top + 1;
+  }
+  tmp[half].top = t + half;
+
+  for (INT i = 0; i < eh; ++i) {
+    comp_rgn_add_rect(s, tmp[i].left, tmp[i].top, tmp[i].right, tmp[i].bottom);
   }
   comp_rgn_recalc_bounds(s);
   return h;
 }
 
-HRGN NtGdiCreateRoundRectRgn(INT l, INT t, INT r, INT b, INT ew, INT eh) {
-  if (l > r) { INT tmp = l; l = r; r = tmp; }
-  if (t > b) { INT tmp = t; t = b; b = tmp; }
-  if (ew < 0) ew = -ew;
-  if (eh < 0) eh = -eh;
-  int64_t w = (int64_t)r - l, hh = (int64_t)b - t;
-  if (ew > w) ew = (INT)w;
-  if (eh > hh) eh = (INT)hh;
-  if (ew <= 0 || eh <= 0) return NtGdiCreateRectRgn(l, t, r, b);
-  HRGN h = comp_rgn_alloc();
-  if (!h) return NULL;
-  comp_rgn_slot *s = &g_rgns[comp_rgn_idx(h)];
-  int64_t a2 = (int64_t)ew * ew, b2 = (int64_t)eh * eh;
-  int64_t half_eh = eh / 2;
-  for (int64_t y = t; y < b; ++y) {
-    int64_t xl = l, xr = r;
-    int64_t dy = 0;
-    if (y < t + half_eh) dy = 2 * (y - t) + 1 - eh;
-    else if (y >= b - half_eh) dy = 2 * (y - (b - eh)) + 1 - eh;
-    if (dy != 0) {
-      int64_t rhs = b2 - dy * dy;
-      if (rhs < 0) continue;
-      int64_t rx = comp_isqrt_u64((uint64_t)((a2 * rhs) / b2));
-      int64_t inset = (ew - rx) / 2;
-      if (inset > 0) { xl += inset; xr -= inset; }
-    }
-    if (xl < xr) {
-      if (s->count > 0u && s->rects[s->count - 1u].bottom == (INT)y &&
-          s->rects[s->count - 1u].left == (INT)xl && s->rects[s->count - 1u].right == (INT)xr) {
-        s->rects[s->count - 1u].bottom = (INT)(y + 1);
-      } else {
-        comp_rgn_add_rect(s, (INT)xl, (INT)y, (INT)xr, (INT)(y + 1));
-      }
-    }
-  }
-  comp_rgn_recalc_bounds(s);
-  return h;
+HRGN NtGdiCreateEllipticRgn(INT l, INT t, INT r, INT b) {
+  return NtGdiCreateRoundRectRgn(l, t, r, b, r - l, b - t);
 }
 
 BOOL add_rect_to_region(HRGN h, const RECT *rc) {
