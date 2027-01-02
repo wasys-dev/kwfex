@@ -3725,7 +3725,7 @@ if (kbtMem1WasmPath) {
       "KBT1_MEM1 nuklear tiny-batch CODE_FLAG -6 zero mutation");
     writeDtlbEntry(tlbWBase, midScatPage, midVpn, midOff);
 
-    const NK_CALLS = 4000;
+    const NK_CALLS = 6000;
     const nkJsS = [], nkDtS = [];
     for (let r = 0; r < 5; r++) {
       scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
@@ -3875,7 +3875,7 @@ if (kbtMem1WasmPath) {
     scatHost.roPages.delete(midScatPage);
 
     scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
-    const GL_ITERS = 900;
+    const GL_ITERS = 1500;
     const glScS = [], glSmS = [];
     for (let r = 0; r < 5; r++) {
       const t0 = performance.now();

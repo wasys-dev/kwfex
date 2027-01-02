@@ -530,6 +530,11 @@ static inline int32_t dst_span_slice(uint64_t va, uint32_t bytes, uint64_t dib_e
   return KAD1_MEM1_SPLIT_SLICE;
 }
 
+static inline uint32_t kad1_div255_round_u32(uint32_t x) {
+  const uint32_t t = x + 128u;
+  return (t + (t >> 8u)) >> 8u;
+}
+
 static inline uint32_t blend_rgba_px_u32(uint32_t dpx, const uint8_t *sp, uint32_t dst_fmt) {
   const uint32_t eff_a = sp[3];
   if (eff_a == 0u) return dpx;
@@ -538,10 +543,10 @@ static inline uint32_t blend_rgba_px_u32(uint32_t dpx, const uint8_t *sp, uint32
   const uint32_t dg = (dpx >> 8u) & 0xffu;
   const uint32_t db = (dst_fmt == KAD1_FMT_BGRA) ? (dpx & 0xffu) : ((dpx >> 16u) & 0xffu);
   const uint32_t da = (dpx >> 24u) & 0xffu;
-  const uint32_t or_ = (static_cast<uint32_t>(sp[0]) * eff_a + dr * inv_a + 127u) / 255u;
-  const uint32_t og_ = (static_cast<uint32_t>(sp[1]) * eff_a + dg * inv_a + 127u) / 255u;
-  const uint32_t ob_ = (static_cast<uint32_t>(sp[2]) * eff_a + db * inv_a + 127u) / 255u;
-  const uint32_t oa_ = eff_a + (da * inv_a + 127u) / 255u;
+  const uint32_t or_ = kad1_div255_round_u32(static_cast<uint32_t>(sp[0]) * eff_a + dr * inv_a);
+  const uint32_t og_ = kad1_div255_round_u32(static_cast<uint32_t>(sp[1]) * eff_a + dg * inv_a);
+  const uint32_t ob_ = kad1_div255_round_u32(static_cast<uint32_t>(sp[2]) * eff_a + db * inv_a);
+  const uint32_t oa_ = eff_a + kad1_div255_round_u32(da * inv_a);
   if (dst_fmt == KAD1_FMT_BGRA) return ob_ | (og_ << 8u) | (or_ << 16u) | (oa_ << 24u);
   return or_ | (og_ << 8u) | (ob_ << 16u) | (oa_ << 24u);
 }
