@@ -873,19 +873,27 @@ try {
   assert.equal(ui20Counts.writeSlices, 0, `ui20 expected 0 writeSlices, got ${ui20Counts.writeSlices}`);
   const ui20Iters = 240;
   // Explicit full-trial V8 JIT warmup on both paths before interleaved timing (zero outlier dropping)
-  for (let i = 0; i < ui20Iters; i++) ex.kwfex_comp_kdf2_dispatch();
+  let warmErr = 0;
+  for (let i = 0; i < ui20Iters; i++) warmErr |= ex.kwfex_comp_kdf2_dispatch() | 0;
+  assert.equal(warmErr, 0, `ui20 dtlb warmup failed: ${warmErr}`);
   assert.equal(ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n) | 0, 0);
-  for (let i = 0; i < ui20Iters; i++) ex.kwfex_comp_kdf2_dispatch();
+  warmErr = 0;
+  for (let i = 0; i < ui20Iters; i++) warmErr |= ex.kwfex_comp_kdf2_dispatch() | 0;
+  assert.equal(warmErr, 0, `ui20 host warmup failed: ${warmErr}`);
   const hostTrials = [], dtlbTrials = [];
   for (let t = 0; t < 5; t++) {
+    let err = 0;
     assert.equal(ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n) | 0, 0);
     const th0 = performance.now();
-    for (let i = 0; i < ui20Iters; i++) ex.kwfex_comp_kdf2_dispatch();
+    for (let i = 0; i < ui20Iters; i++) err |= ex.kwfex_comp_kdf2_dispatch() | 0;
     hostTrials.push(performance.now() - th0);
+    assert.equal(err, 0, `ui20 host trial ${t} failed: ${err}`);
+    err = 0;
     assert.equal(ex.kwfex_mem1_bind_dtlb(TLB_R_BASE, TLB_W_BASE, memBytes) | 0, 0);
     const td0 = performance.now();
-    for (let i = 0; i < ui20Iters; i++) ex.kwfex_comp_kdf2_dispatch();
+    for (let i = 0; i < ui20Iters; i++) err |= ex.kwfex_comp_kdf2_dispatch() | 0;
     dtlbTrials.push(performance.now() - td0);
+    assert.equal(err, 0, `ui20 dtlb trial ${t} failed: ${err}`);
   }
   const summarizeTrials = (arr) => {
     const s = [...arr].sort((a, b) => a - b);

@@ -2246,12 +2246,14 @@ void kwfex_comp_reset_state(void) {
   g_mem0_pixel_ops = 0u;
   g_clip_count = 0u;
   g_pat_w = g_pat_h = 0u;
+  for (uint32_t i = 0u; i < COMP_MAX_RGNS; ++i) g_rgns[i].used = 0;
   memset(&g_kdf2_res, 0, sizeof(g_kdf2_res));
 }
 
 __attribute__((visibility("default")))
 int32_t kwfex_comp_kdf2_dispatch(void) {
   memset(&g_kdf2_res, 0, sizeof(g_kdf2_res));
+  for (uint32_t i = 0u; i < COMP_MAX_RGNS; ++i) g_rgns[i].used = 0;
   if (g_kdf2_hdr.magic != KWFEX_KDF2_MAGIC || g_kdf2_hdr.version != KWFEX_KDF2_VERSION ||
       g_kdf2_hdr.cmd_count == 0u || g_kdf2_hdr.cmd_count > KWFEX_KDF2_MAX_BATCH_CMDS) {
     g_kdf2_res.status = KWFEX_DIB_ST_EINVAL;
