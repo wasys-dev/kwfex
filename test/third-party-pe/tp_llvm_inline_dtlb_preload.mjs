@@ -186,15 +186,21 @@ function ensureInst(memory) {
             const endPage = (baseVa + BigInt(nMax - 1)) & ~PAGE_MASK_BIG;
             const maxPages = Math.min(MAX_BATCH_REFILL_PAGES, Number((endPage - firstPage) >> 12n) + 1);
             stats.batchRefillCalls++;
+            let tailStopped = false;
             for (let p = 0; p < maxPages; p++) {
               const pAddr = firstPage + BigInt(p) * PAGE_BYTES_BIG;
               if (lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbRBase, pAddr, false).hit) break;
               kernel.kwfex_gva_load_u8_v1(cpu, p === 0 ? baseVa : pAddr);
               stats.batchRefillPages++;
-              if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) break;
-              if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
-                  (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) break;
+              const st = kernel.kwfex_gva_last_status_v1() >>> 0;
+              const rpf = typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
+                          (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1;
+              if (st !== 0 || rpf) {
+                if (p > 0) tailStopped = true;
+                break;
+              }
             }
+            if (tailStopped) kernel.kwfex_gva_load_u8_v1(cpu, baseVa);
             res = resolveDirectSlice(ctx, baseVa, nMax, false);
           }
           if (res.hit) {
@@ -225,6 +231,7 @@ function ensureInst(memory) {
             const endPage = (dstVa + BigInt(nMax - 1)) & ~PAGE_MASK_BIG;
             const maxPages = Math.min(MAX_BATCH_REFILL_PAGES, Number((endPage - firstPage) >> 12n) + 1);
             stats.batchRefillCalls++;
+            let tailStopped = false;
             for (let p = 0; p < maxPages; p++) {
               const pAddr = firstPage + BigInt(p) * PAGE_BYTES_BIG;
               const probe = lookupDtlbPage(ctx.dv, ctx.bufLen, ctx.tlbWBase, pAddr, true);
@@ -243,11 +250,16 @@ function ensureInst(memory) {
                   stats.dtlbSlowFallbacks++;
                   return cst === 2 ? -6 : cst === 5 ? -5 : -1;
                 }
+                tailStopped = true;
                 break;
               }
               if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
-                  (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) break;
+                  (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+                if (p > 0) tailStopped = true;
+                break;
+              }
             }
+            if (tailStopped) kernel.kwfex_gva_check_write_v1(cpu, dstVa, 1);
             res = resolveDirectSlice(ctx, dstVa, nMax, true);
           }
           if (res.faultCode === -6) { stats.dtlbSlowFallbacks++; return -6; }

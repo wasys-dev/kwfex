@@ -112,6 +112,7 @@ export function createTpLlvmBatchBridge({ wasmPath }) {
       const endPage = (baseVa + BigInt(maxBytes - 1)) & ~PAGE_MASK_BIG;
       const maxPages = Math.min(MAX_BATCH_REFILL_PAGES, Number((endPage - firstPage) >> 12n) + 1);
       stats.batchRefillCalls++;
+      let tailStopped = false;
       for (let p = 0; p < maxPages; p++) {
         const pAddr = firstPage + BigInt(p) * PAGE_BYTES_BIG;
         const probe = lookupDtlbPage(ctx.dv, ctx.bufLen, isWrite ? ctx.tlbWBase : ctx.tlbRBase, pAddr, isWrite);
@@ -123,13 +124,27 @@ export function createTpLlvmBatchBridge({ wasmPath }) {
           const qOff = Number(qVa & PAGE_MASK_BIG);
           const qLen = Math.min(maxBytes - (p === 0 ? 0 : Number(pAddr - baseVa)), PAGE_BYTES - qOff);
           const cst = kernel.kwfex_gva_check_write_v1(cpu, qVa, Math.max(1, qLen)) >>> 0;
-          if (cst !== 0) return p === 0 ? (cst === 2 ? -6 : cst === 5 ? -5 : -1) : 0;
+          if (cst !== 0) {
+            if (p === 0) return cst === 2 ? -6 : cst === 5 ? -5 : -1;
+            tailStopped = true;
+            break;
+          }
         } else {
           kernel.kwfex_gva_load_u8_v1(cpu, qVa);
-          if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) break;
+          if ((kernel.kwfex_gva_last_status_v1() >>> 0) !== 0) {
+            if (p > 0) tailStopped = true;
+            break;
+          }
         }
         if (typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
-            (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) break;
+            (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
+          if (p > 0) tailStopped = true;
+          break;
+        }
+      }
+      if (tailStopped) {
+        if (isWrite) kernel.kwfex_gva_check_write_v1(cpu, baseVa, 1);
+        else kernel.kwfex_gva_load_u8_v1(cpu, baseVa);
       }
       return 0;
     };
