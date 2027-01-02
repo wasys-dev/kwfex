@@ -210,7 +210,6 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
                 const pAddr = firstPage + BigInt(p) * PAGE_BYTES_BIG;
                 if (lookupDtlbPage(fastCtx.dv, fastCtx.bufLen, fastCtx.tlbRBase, pAddr, false).hit) break;
                 readU8(p === 0 ? baseVa : pAddr);
-                stats.batchRefillPages++;
                 const st = kernel.kwfex_gva_last_status_v1() >>> 0;
                 const rpf = typeof kernel.kwfex_gva_required_page_fault_v1 === "function" &&
                             (kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1;
@@ -218,6 +217,7 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
                   if (p > 0) tailStopped = true;
                   break;
                 }
+                stats.batchRefillPages++;
               }
               if (tailStopped) readU8(baseVa);
               direct = resolveDirectSlice(fastCtx, baseVa, nMax, false);
@@ -267,7 +267,6 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
                 const qOff = Number(qVa & PAGE_MASK_BIG);
                 const qLen = Math.min(nMax - (p === 0 ? 0 : Number(pAddr - addr)), PAGE_BYTES - qOff);
                 const cst = kernel.kwfex_gva_check_write_v1(cpu, qVa, Math.max(1, qLen)) >>> 0;
-                stats.batchRefillPages++;
                 if (cst !== 0) {
                   if (p === 0) {
                     stats.dtlbSlowFallbacks++;
@@ -281,6 +280,7 @@ export function createTpCoarseHost({ kbt1Path, fallbackHost = null }) {
                   if (p > 0) tailStopped = true;
                   break;
                 }
+                stats.batchRefillPages++;
               }
               if (tailStopped) kernel.kwfex_gva_check_write_v1(cpu, addr, 1);
               direct = resolveDirectSlice(fastCtx, addr, nMax, true);
