@@ -1162,6 +1162,8 @@ try {
   host.setMode(ALIAS_A, 4096, {});
   assert.equal(sha256(host.readBytes(ALIAS_A, 4096)), sha256(aInit));
   // Shared gen_v2 bump invalidates BOTH instances cleanly!
+  // Also confirm arg2 expects genMode (0/1/2), NOT memBytes (fails closed with -1 on invalid mode).
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 99, ASID_B) | 0, -1, "bind_gen_v2 must reject non-genMode arg2");
   new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 20n, true);
   assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, ASID_B) | 0, 0);
   assert.equal(ex2.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, ASID_B) | 0, 0);
@@ -1178,7 +1180,7 @@ try {
   assert.equal(ex2.kwfex_mem1_bind_gen_v2(0n, 0, ASID_B) | 0, 0);
   assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
   assert.equal(ex2.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
-  console.log(`KDF2_DUAL_BUS_COEXIST_PASS insts=2 asid64=1 hot_preserved=B,C warm_slices=${busWarm.readSlices}r/${busWarm.writeSlices}w code_flag=-6,-6 cow_ro=-5,-5 gen_v2_synced=1 unbind_all=1 bytes_mutated=0 mode=v8_mock_tlb_only`);
+  console.log(`KDF2_DUAL_BUS_COEXIST_PASS insts=2 asid64=1 gen_arg2_mode_check=1 hot_preserved=B,C warm_slices=${busWarm.readSlices}r/${busWarm.writeSlices}w code_flag=-6,-6 cow_ro=-5,-5 gen_v2_synced=1 unbind_all=1 bytes_mutated=0 mode=v8_mock_tlb_only`);
 
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",
