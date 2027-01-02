@@ -5423,7 +5423,8 @@ static bool matchFixedStrideLoop(Loop &L, const DataLayout &DL,
   BasicBlock *Header = L.getHeader();
   BasicBlock *Preheader = L.getLoopPreheader();
   BasicBlock *Exit = L.getExitBlock();
-  if (!Header || !Preheader || !Exit || L.getLoopLatch() != Header) {
+  if (!Header || !Preheader || !Exit || L.getLoopLatch() != Header ||
+      Exit->getSinglePredecessor() != Header) {
     Reason = "fs_bad_cfg";
     return false;
   }
@@ -5918,6 +5919,37 @@ static void buildFixedStrideLoop(Function &F, const FixedStrideLoop &Shape,
     Phi->addIncoming(LatchV, Header);
     Phi->addIncoming(StatePhis.lookup(Phi), SliceReq);
     Phi->addIncoming(StatePhis.lookup(Phi), FastInit);
+
+    // Rewrite any post-loop uses of Phi or LatchV (e.g. solid_24 exit ptr LCSSA)
+    // through an Exit PHI fed by LatchV (Header) and StatePhi (Check -> Exit).
+    auto rewriteExternalUses = [&](Value *OrigV) {
+      if (!OrigV || isa<Constant>(OrigV)) return;
+      SmallVector<Use *, 4> ExtUses;
+      for (Use &U : OrigV->uses()) {
+        auto *UI = dyn_cast<Instruction>(U.getUser());
+        if (!UI || UI->getParent() == Header) continue;
+        if (auto *EP = dyn_cast<PHINode>(UI); EP && EP->getParent() == Exit) {
+          if (EP->getBasicBlockIndex(Check) < 0)
+            EP->addIncoming(StatePhis.lookup(Phi), Check);
+          continue;
+        }
+        ExtUses.push_back(&U);
+      }
+      if (ExtUses.empty()) return;
+      PHINode *ExitVal = PHINode::Create(Phi->getType(), 2,
+                                         Phi->getName() + ".fs.exit", Exit->begin());
+      ExitVal->addIncoming(OrigV, Header);
+      ExitVal->addIncoming(StatePhis.lookup(Phi), Check);
+      for (Use *U : ExtUses) U->set(ExitVal);
+    };
+    rewriteExternalUses(LatchV);
+  }
+  // Ensure any remaining Exit PHIs (e.g. invariant/constant) carry an edge from Check.
+  for (PHINode &ExitPhi : Exit->phis()) {
+    if (ExitPhi.getBasicBlockIndex(Check) >= 0) continue;
+    int HIdx = ExitPhi.getBasicBlockIndex(Header);
+    if (HIdx >= 0)
+      ExitPhi.addIncoming(ExitPhi.getIncomingValue(HIdx), Check);
   }
 }
 
