@@ -537,6 +537,11 @@ static inline v128_t ktx1_blend_pair_u16x8(
 }
 #endif
 
+static inline uint32_t ktx1_div255_round_u32(uint32_t x) {
+  const uint32_t t = x + 128u;
+  return (t + (t >> 8u)) >> 8u;
+}
+
 static inline uint32_t blend_px_lcd_u32(
     uint32_t dpx, uint32_t dst_fmt, uint32_t fg_r, uint32_t fg_g, uint32_t fg_b,
     uint32_t ar, uint32_t ag, uint32_t ab, uint32_t amax) {
@@ -544,10 +549,10 @@ static inline uint32_t blend_px_lcd_u32(
   const uint32_t dg = (dpx >> 8u) & 0xffu;
   const uint32_t db = (dst_fmt == KTX1_FMT_BGRA) ? (dpx & 0xffu) : ((dpx >> 16u) & 0xffu);
   const uint32_t da = (dpx >> 24u) & 0xffu;
-  const uint32_t or_ = (fg_r * ar + dr * (255u - ar) + 127u) / 255u;
-  const uint32_t og_ = (fg_g * ag + dg * (255u - ag) + 127u) / 255u;
-  const uint32_t ob_ = (fg_b * ab + db * (255u - ab) + 127u) / 255u;
-  const uint32_t oa_ = amax + (da * (255u - amax) + 127u) / 255u;
+  const uint32_t or_ = ktx1_div255_round_u32(fg_r * ar + dr * (255u - ar));
+  const uint32_t og_ = ktx1_div255_round_u32(fg_g * ag + dg * (255u - ag));
+  const uint32_t ob_ = ktx1_div255_round_u32(fg_b * ab + db * (255u - ab));
+  const uint32_t oa_ = amax + ktx1_div255_round_u32(da * (255u - amax));
   if (dst_fmt == KTX1_FMT_BGRA) return ob_ | (og_ << 8u) | (or_ << 16u) | (oa_ << 24u);
   return or_ | (og_ << 8u) | (ob_ << 16u) | (oa_ << 24u);
 }
@@ -559,10 +564,10 @@ static inline uint32_t blend_px_gray_u32(
   const uint32_t dg = (dpx >> 8u) & 0xffu;
   const uint32_t db = (dst_fmt == KTX1_FMT_BGRA) ? (dpx & 0xffu) : ((dpx >> 16u) & 0xffu);
   const uint32_t da = (dpx >> 24u) & 0xffu;
-  const uint32_t or_ = (fg_r * eff_a + dr * inv_a + 127u) / 255u;
-  const uint32_t og_ = (fg_g * eff_a + dg * inv_a + 127u) / 255u;
-  const uint32_t ob_ = (fg_b * eff_a + db * inv_a + 127u) / 255u;
-  const uint32_t oa_ = eff_a + (da * inv_a + 127u) / 255u;
+  const uint32_t or_ = ktx1_div255_round_u32(fg_r * eff_a + dr * inv_a);
+  const uint32_t og_ = ktx1_div255_round_u32(fg_g * eff_a + dg * inv_a);
+  const uint32_t ob_ = ktx1_div255_round_u32(fg_b * eff_a + db * inv_a);
+  const uint32_t oa_ = eff_a + ktx1_div255_round_u32(da * inv_a);
   if (dst_fmt == KTX1_FMT_BGRA) return ob_ | (og_ << 8u) | (or_ << 16u) | (oa_ << 24u);
   return or_ | (og_ << 8u) | (ob_ << 16u) | (oa_ << 24u);
 }
@@ -654,18 +659,18 @@ static int32_t blend_glyph_into_mem1(
       if (is_lcd) {
         for (; dx + 4 <= x_hi; dx += 4) {
           const uint8_t *sp = srow + static_cast<uint32_t>(dx - gx0) * 3u;
-          const uint32_t ar0 = full_fga ? sp[0]  : ((static_cast<uint32_t>(sp[0])  * fg_a + 127u) / 255u);
-          const uint32_t ag0 = full_fga ? sp[1]  : ((static_cast<uint32_t>(sp[1])  * fg_a + 127u) / 255u);
-          const uint32_t ab0 = full_fga ? sp[2]  : ((static_cast<uint32_t>(sp[2])  * fg_a + 127u) / 255u);
-          const uint32_t ar1 = full_fga ? sp[3]  : ((static_cast<uint32_t>(sp[3])  * fg_a + 127u) / 255u);
-          const uint32_t ag1 = full_fga ? sp[4]  : ((static_cast<uint32_t>(sp[4])  * fg_a + 127u) / 255u);
-          const uint32_t ab1 = full_fga ? sp[5]  : ((static_cast<uint32_t>(sp[5])  * fg_a + 127u) / 255u);
-          const uint32_t ar2 = full_fga ? sp[6]  : ((static_cast<uint32_t>(sp[6])  * fg_a + 127u) / 255u);
-          const uint32_t ag2 = full_fga ? sp[7]  : ((static_cast<uint32_t>(sp[7])  * fg_a + 127u) / 255u);
-          const uint32_t ab2 = full_fga ? sp[8]  : ((static_cast<uint32_t>(sp[8])  * fg_a + 127u) / 255u);
-          const uint32_t ar3 = full_fga ? sp[9]  : ((static_cast<uint32_t>(sp[9])  * fg_a + 127u) / 255u);
-          const uint32_t ag3 = full_fga ? sp[10] : ((static_cast<uint32_t>(sp[10]) * fg_a + 127u) / 255u);
-          const uint32_t ab3 = full_fga ? sp[11] : ((static_cast<uint32_t>(sp[11]) * fg_a + 127u) / 255u);
+          const uint32_t ar0 = full_fga ? sp[0]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[0])  * fg_a);
+          const uint32_t ag0 = full_fga ? sp[1]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[1])  * fg_a);
+          const uint32_t ab0 = full_fga ? sp[2]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[2])  * fg_a);
+          const uint32_t ar1 = full_fga ? sp[3]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[3])  * fg_a);
+          const uint32_t ag1 = full_fga ? sp[4]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[4])  * fg_a);
+          const uint32_t ab1 = full_fga ? sp[5]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[5])  * fg_a);
+          const uint32_t ar2 = full_fga ? sp[6]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[6])  * fg_a);
+          const uint32_t ag2 = full_fga ? sp[7]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[7])  * fg_a);
+          const uint32_t ab2 = full_fga ? sp[8]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[8])  * fg_a);
+          const uint32_t ar3 = full_fga ? sp[9]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[9])  * fg_a);
+          const uint32_t ag3 = full_fga ? sp[10] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[10]) * fg_a);
+          const uint32_t ab3 = full_fga ? sp[11] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[11]) * fg_a);
           const uint32_t am0 = ar0 > ag0 ? (ar0 > ab0 ? ar0 : ab0) : (ag0 > ab0 ? ag0 : ab0);
           const uint32_t am1 = ar1 > ag1 ? (ar1 > ab1 ? ar1 : ab1) : (ag1 > ab1 ? ag1 : ab1);
           const uint32_t am2 = ar2 > ag2 ? (ar2 > ab2 ? ar2 : ab2) : (ag2 > ab2 ? ag2 : ab2);
@@ -690,10 +695,10 @@ static int32_t blend_glyph_into_mem1(
         for (; dx + 4 <= x_hi; dx += 4) {
           const uint8_t *sp = srow + static_cast<uint32_t>(dx - gx0);
           if ((static_cast<uint32_t>(sp[0]) | sp[1] | sp[2] | sp[3]) == 0u) continue;
-          const uint32_t ea0 = full_fga ? sp[0] : ((static_cast<uint32_t>(sp[0]) * fg_a + 127u) / 255u);
-          const uint32_t ea1 = full_fga ? sp[1] : ((static_cast<uint32_t>(sp[1]) * fg_a + 127u) / 255u);
-          const uint32_t ea2 = full_fga ? sp[2] : ((static_cast<uint32_t>(sp[2]) * fg_a + 127u) / 255u);
-          const uint32_t ea3 = full_fga ? sp[3] : ((static_cast<uint32_t>(sp[3]) * fg_a + 127u) / 255u);
+          const uint32_t ea0 = full_fga ? sp[0] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[0]) * fg_a);
+          const uint32_t ea1 = full_fga ? sp[1] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[1]) * fg_a);
+          const uint32_t ea2 = full_fga ? sp[2] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[2]) * fg_a);
+          const uint32_t ea3 = full_fga ? sp[3] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[3]) * fg_a);
           if ((ea0 | ea1 | ea2 | ea3) == 0u) continue;
           pixels_hit += (ea0 != 0u) + (ea1 != 0u) + (ea2 != 0u) + (ea3 != 0u);
           const uint64_t poff = doff + static_cast<uint64_t>(static_cast<uint32_t>(dx - x_lo)) * 4u;
@@ -711,9 +716,9 @@ static int32_t blend_glyph_into_mem1(
         const uint32_t sc = static_cast<uint32_t>(dx - gx0);
         const uint64_t poff = doff + static_cast<uint64_t>(static_cast<uint32_t>(dx - x_lo)) * 4u;
         if (is_lcd) {
-          const uint32_t ar = full_fga ? srow[sc * 3u + 0u] : ((static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a + 127u) / 255u);
-          const uint32_t ag = full_fga ? srow[sc * 3u + 1u] : ((static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a + 127u) / 255u);
-          const uint32_t ab = full_fga ? srow[sc * 3u + 2u] : ((static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a + 127u) / 255u);
+          const uint32_t ar = full_fga ? srow[sc * 3u + 0u] : ktx1_div255_round_u32(static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a);
+          const uint32_t ag = full_fga ? srow[sc * 3u + 1u] : ktx1_div255_round_u32(static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a);
+          const uint32_t ab = full_fga ? srow[sc * 3u + 2u] : ktx1_div255_round_u32(static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a);
           const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
           if (amax == 0u) continue;
           m1_store_u32(poff, blend_px_lcd_u32(m1_load_u32(poff), dst_fmt, fg_r, fg_g, fg_b, ar, ag, ab, amax));
@@ -721,7 +726,7 @@ static int32_t blend_glyph_into_mem1(
         } else {
           const uint8_t cov = srow[sc];
           if (cov == 0u) continue;
-          const uint32_t eff_a = full_fga ? cov : ((static_cast<uint32_t>(cov) * fg_a + 127u) / 255u);
+          const uint32_t eff_a = full_fga ? cov : ktx1_div255_round_u32(static_cast<uint32_t>(cov) * fg_a);
           if (eff_a == 0u) continue;
           m1_store_u32(poff, blend_px_gray_u32(m1_load_u32(poff), dst_fmt, fg_r, fg_g, fg_b, eff_a));
           pixels_hit++;
@@ -738,18 +743,18 @@ static int32_t blend_glyph_into_mem1(
       if (is_lcd) {
         for (; dx + 4 <= x_hi; dx += 4) {
           const uint8_t *sp = srow + static_cast<uint32_t>(dx - gx0) * 3u;
-          const uint32_t ar0 = full_fga ? sp[0]  : ((static_cast<uint32_t>(sp[0])  * fg_a + 127u) / 255u);
-          const uint32_t ag0 = full_fga ? sp[1]  : ((static_cast<uint32_t>(sp[1])  * fg_a + 127u) / 255u);
-          const uint32_t ab0 = full_fga ? sp[2]  : ((static_cast<uint32_t>(sp[2])  * fg_a + 127u) / 255u);
-          const uint32_t ar1 = full_fga ? sp[3]  : ((static_cast<uint32_t>(sp[3])  * fg_a + 127u) / 255u);
-          const uint32_t ag1 = full_fga ? sp[4]  : ((static_cast<uint32_t>(sp[4])  * fg_a + 127u) / 255u);
-          const uint32_t ab1 = full_fga ? sp[5]  : ((static_cast<uint32_t>(sp[5])  * fg_a + 127u) / 255u);
-          const uint32_t ar2 = full_fga ? sp[6]  : ((static_cast<uint32_t>(sp[6])  * fg_a + 127u) / 255u);
-          const uint32_t ag2 = full_fga ? sp[7]  : ((static_cast<uint32_t>(sp[7])  * fg_a + 127u) / 255u);
-          const uint32_t ab2 = full_fga ? sp[8]  : ((static_cast<uint32_t>(sp[8])  * fg_a + 127u) / 255u);
-          const uint32_t ar3 = full_fga ? sp[9]  : ((static_cast<uint32_t>(sp[9])  * fg_a + 127u) / 255u);
-          const uint32_t ag3 = full_fga ? sp[10] : ((static_cast<uint32_t>(sp[10]) * fg_a + 127u) / 255u);
-          const uint32_t ab3 = full_fga ? sp[11] : ((static_cast<uint32_t>(sp[11]) * fg_a + 127u) / 255u);
+          const uint32_t ar0 = full_fga ? sp[0]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[0])  * fg_a);
+          const uint32_t ag0 = full_fga ? sp[1]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[1])  * fg_a);
+          const uint32_t ab0 = full_fga ? sp[2]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[2])  * fg_a);
+          const uint32_t ar1 = full_fga ? sp[3]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[3])  * fg_a);
+          const uint32_t ag1 = full_fga ? sp[4]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[4])  * fg_a);
+          const uint32_t ab1 = full_fga ? sp[5]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[5])  * fg_a);
+          const uint32_t ar2 = full_fga ? sp[6]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[6])  * fg_a);
+          const uint32_t ag2 = full_fga ? sp[7]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[7])  * fg_a);
+          const uint32_t ab2 = full_fga ? sp[8]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[8])  * fg_a);
+          const uint32_t ar3 = full_fga ? sp[9]  : ktx1_div255_round_u32(static_cast<uint32_t>(sp[9])  * fg_a);
+          const uint32_t ag3 = full_fga ? sp[10] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[10]) * fg_a);
+          const uint32_t ab3 = full_fga ? sp[11] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[11]) * fg_a);
           const uint32_t am0 = ar0 > ag0 ? (ar0 > ab0 ? ar0 : ab0) : (ag0 > ab0 ? ag0 : ab0);
           const uint32_t am1 = ar1 > ag1 ? (ar1 > ab1 ? ar1 : ab1) : (ag1 > ab1 ? ag1 : ab1);
           const uint32_t am2 = ar2 > ag2 ? (ar2 > ab2 ? ar2 : ab2) : (ag2 > ab2 ? ag2 : ab2);
@@ -774,10 +779,10 @@ static int32_t blend_glyph_into_mem1(
         for (; dx + 4 <= x_hi; dx += 4) {
           const uint8_t *sp = srow + static_cast<uint32_t>(dx - gx0);
           if ((static_cast<uint32_t>(sp[0]) | sp[1] | sp[2] | sp[3]) == 0u) continue;
-          const uint32_t ea0 = full_fga ? sp[0] : ((static_cast<uint32_t>(sp[0]) * fg_a + 127u) / 255u);
-          const uint32_t ea1 = full_fga ? sp[1] : ((static_cast<uint32_t>(sp[1]) * fg_a + 127u) / 255u);
-          const uint32_t ea2 = full_fga ? sp[2] : ((static_cast<uint32_t>(sp[2]) * fg_a + 127u) / 255u);
-          const uint32_t ea3 = full_fga ? sp[3] : ((static_cast<uint32_t>(sp[3]) * fg_a + 127u) / 255u);
+          const uint32_t ea0 = full_fga ? sp[0] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[0]) * fg_a);
+          const uint32_t ea1 = full_fga ? sp[1] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[1]) * fg_a);
+          const uint32_t ea2 = full_fga ? sp[2] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[2]) * fg_a);
+          const uint32_t ea3 = full_fga ? sp[3] : ktx1_div255_round_u32(static_cast<uint32_t>(sp[3]) * fg_a);
           if ((ea0 | ea1 | ea2 | ea3) == 0u) continue;
           row_hit += (ea0 != 0u) + (ea1 != 0u) + (ea2 != 0u) + (ea3 != 0u);
           const uint32_t di = static_cast<uint32_t>(dx - x_lo);
@@ -795,9 +800,9 @@ static int32_t blend_glyph_into_mem1(
         const uint32_t sc = static_cast<uint32_t>(dx - gx0);
         const uint32_t di = static_cast<uint32_t>(dx - x_lo);
         if (is_lcd) {
-          const uint32_t ar = full_fga ? srow[sc * 3u + 0u] : ((static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a + 127u) / 255u);
-          const uint32_t ag = full_fga ? srow[sc * 3u + 1u] : ((static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a + 127u) / 255u);
-          const uint32_t ab = full_fga ? srow[sc * 3u + 2u] : ((static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a + 127u) / 255u);
+          const uint32_t ar = full_fga ? srow[sc * 3u + 0u] : ktx1_div255_round_u32(static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a);
+          const uint32_t ag = full_fga ? srow[sc * 3u + 1u] : ktx1_div255_round_u32(static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a);
+          const uint32_t ab = full_fga ? srow[sc * 3u + 2u] : ktx1_div255_round_u32(static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a);
           const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
           if (amax == 0u) continue;
           dw[di] = blend_px_lcd_u32(dw[di], dst_fmt, fg_r, fg_g, fg_b, ar, ag, ab, amax);
@@ -805,7 +810,7 @@ static int32_t blend_glyph_into_mem1(
         } else {
           const uint8_t cov = srow[sc];
           if (cov == 0u) continue;
-          const uint32_t eff_a = full_fga ? cov : ((static_cast<uint32_t>(cov) * fg_a + 127u) / 255u);
+          const uint32_t eff_a = full_fga ? cov : ktx1_div255_round_u32(static_cast<uint32_t>(cov) * fg_a);
           if (eff_a == 0u) continue;
           dw[di] = blend_px_gray_u32(dw[di], dst_fmt, fg_r, fg_g, fg_b, eff_a);
           row_hit++;
