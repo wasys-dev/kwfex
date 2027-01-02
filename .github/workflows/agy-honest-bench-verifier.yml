@@ -45,8 +45,8 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53297794758'
-          name: real-app-profile-report-76ef182ca06a1d602f37c48ae405fc022bee816f
+          run-id: '53300511493'
+          name: real-app-profile-report-1bf2cf7c9230a27fe6efc217a58f3c384bc53fd0
           path: inputs/pr124
 
       - uses: actions/download-artifact@v4
@@ -59,15 +59,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53298387875'
-          name: third-party-pe-report-404f9f66ba36fe07ae7f07a16ad67bab1268c8ca
+          run-id: '53301090885'
+          name: third-party-pe-report-87a322f16c4e19db1b55a7d5727cf4d54467eb14
           path: inputs/pr129
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53298008375'
-          name: proton11-multisub-profile-report-3e5dfeb3308033f6969199f6226b39454e300753
+          run-id: '53301742157'
+          name: proton11-multisub-profile-report-944063962057e3124e3cd0e6de01b72a3411641f
           path: inputs/pr130
 
       - uses: actions/download-artifact@v4
@@ -145,6 +145,7 @@ jobs:
           node tools/truth-audit/audit_consumer_smoke.mjs \
             --smoke-dir inputs/pr130_smoke \
             --baseline-dir inputs/pr130 \
+            --alt-baseline-dir inputs/pr129 \
             --label "#130 53301738197 artifact 18466099962 (GE-Proton11-20 KTX2+KDF2 smoke v3)" \
             | tee -a "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"

@@ -68,7 +68,7 @@ lines.push("> Strictly partitioned by runtime & workload class. Overlapping `[mi
 lines.push("");
 
 // --- 1. PR #124 LIVE Wine 11.0 Synthetic ---
-lines.push("## 1. LIVE ABI 10 LINUX — `Wine 11.0` Self-Authored Synthetic PEs (`#124` `53297794758`)");
+lines.push("## 1. LIVE ABI 10 LINUX — `Wine 11.0` Self-Authored Synthetic PEs (`#124` `53300511493`)");
 lines.push("");
 const p124 = findFile(dir124, "real_app_profile_report.json");
 if (p124) {
@@ -115,7 +115,7 @@ if (p124) {
 lines.push("");
 
 // --- 2. PR #129 LIVE Wine 11.0 Third-Party PEs ---
-lines.push("## 2. LIVE ABI 10 LINUX — `Wine 11.0` Third-Party Upstream PEs (`#129` `53298387875`, 6 PEs `tp1..tp6`)");
+lines.push("## 2. LIVE ABI 10 LINUX — `Wine 11.0` Third-Party Upstream PEs (`#129` `53301090885`, 6 PEs `tp1..tp6`)");
 lines.push("");
 const p129 = findFile(dir129, "third_party_pe_report.json");
 if (p129) {
@@ -167,7 +167,7 @@ if (p129) {
 lines.push("");
 
 // --- 3. PR #130 LIVE GE-Proton11-20 Multi-Subsystem ---
-lines.push("## 3. LIVE ABI 10 LINUX — `GE-Proton11-20` Multi-Subsystem (`#130` `53298008375`)");
+lines.push("## 3. LIVE ABI 10 LINUX — `GE-Proton11-20` Multi-Subsystem (`#130` `53301742157`)");
 lines.push("");
 const p130 = dir130 ? (findFile(dir130, "proton11_multisub_profile_report.json") ?? findFile(dir130, "proton11_multisub_report.json") ?? findMatching(dir130, /proton.*\.json$/i)[0]) : null;
 if (p130) {

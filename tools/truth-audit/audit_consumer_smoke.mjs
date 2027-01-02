@@ -4,10 +4,11 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 
 function parseArgs(argv) {
-  const out = { smokeDir: null, baselineDir: null, label: "pr130_smoke" };
+  const out = { smokeDir: null, baselineDir: null, altBaselineDir: null, label: "pr130_smoke" };
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--smoke-dir") out.smokeDir = argv[++i];
     else if (argv[i] === "--baseline-dir") out.baselineDir = argv[++i];
+    else if (argv[i] === "--alt-baseline-dir") out.altBaselineDir = argv[++i];
     else if (argv[i] === "--label") out.label = argv[++i];
   }
   return out;
@@ -136,6 +137,24 @@ if (args.baselineDir) {
   outLines.push("");
 }
 
+// --- Parse optional Wine 11.0 alt baseline hashes (e.g. #129 third_party_pe_report.json) ---
+const altBaselineByWk = {};
+if (args.altBaselineDir) {
+  const altFiles = walkFiles(args.altBaselineDir).filter((f) => /\.json$/i.test(f));
+  const altRep = altFiles.find((f) => /third_party_pe_report\.json$/i.test(f)) ?? altFiles[0];
+  if (altRep) {
+    const data = JSON.parse(readFileSync(altRep, "utf8"));
+    const wks = data.workloads ?? {};
+    for (const [wk, w] of Object.entries(wks)) {
+      const stockObj = w.arms?.stock_x86 ?? w.baseline ?? {};
+      const hashes = collectHashes(stockObj);
+      if (hashes.length > 0) altBaselineByWk[wk] = hashes;
+    }
+    outLines.push(`- **Alt Wine 11.0 FT2.13.3 Baseline**: \`${relative(args.altBaselineDir, altRep)}\` (${Object.keys(altBaselineByWk).length} workloads)`);
+    outLines.push("");
+  }
+}
+
 // --- Audit stderr/text logs ---
 const textFiles = smokeFiles.filter((f) => /\.(txt|log|out|err)$/i.test(f));
 const ktx2StatsLines = [];
@@ -236,6 +255,15 @@ if (smokeHashes.length === 0) {
       if (hit) {
         match = `EXACT_BASE(${wk}:${hit[0]})`;
         break;
+      }
+    }
+    if (match === "NO_MATCH" && Object.keys(altBaselineByWk).length > 0) {
+      for (const [wk, altHashes] of Object.entries(altBaselineByWk)) {
+        const hit = altHashes.find(([, bv]) => bv === sh.value || bv.startsWith(sh.value) || sh.value.startsWith(bv));
+        if (hit) {
+          match = `EXACT_WINE11_FT2133(${wk}:${hit[0]})`;
+          break;
+        }
       }
     }
     if (match === "NO_MATCH" && sh.file.toLowerCase().includes("tp")) {
