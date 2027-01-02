@@ -459,14 +459,13 @@ def main():
     for name in FUNCTIONS:
         if name == "triangle_coords":
             src_all = "".join(lines)
-            me = re.search(r'(?m)^[^\n;=]*\b(?:int|INT|LONG|unsigned\s+int|double|float)\s+edge_coord\s*\([^;{}]*\)\s*\{', src_all)
+            me = re.search(r'(?m)^(?:static\s+|inline\s+|__inline\s+)+[A-Za-z_][A-Za-z0-9_]*\s+\bedge_coord\s*\([^;{}]*\)\s*\{', src_all)
             if not me:
-                # Try matching a #define edge_coord macro directly
-                try:
-                    output.append("\n" + find_define(lines, "edge_coord") + "\n")
-                except RuntimeError:
-                    # Fallback: match definition right after declaration line containing edge_coord
-                    raise RuntimeError("expected one upstream definition of edge_coord")
+                # Fallback: any non-assignment line matching edge_coord(...) { (e.g. split return type)
+                me = re.search(r'(?m)^[^\n;=]*\bedge_coord\s*\([^;{}]*\)\s*\{', src_all)
+            if not me:
+                hits = [f"{i+1}:{lines[i].strip()[:60]}" for i in range(len(lines)) if "edge_coord" in lines[i]][:6]
+                raise RuntimeError("expected one upstream definition of edge_coord; hits=" + " | ".join(hits))
             else:
                 es = me.start()
                 depth, opened, ee = 0, False, me.end() - 1
