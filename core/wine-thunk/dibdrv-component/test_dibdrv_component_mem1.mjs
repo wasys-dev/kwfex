@@ -351,7 +351,7 @@ const scenarios = [
       { op: OP.SET_CLIP_RGN, aux0: 0 },
     ] },
   { name: "hatch_brush_bs_hatched", engine: "verbatim_wine_dibdrv", cmds: [{ op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, brushStyle: BS.HATCHED, brushHatch: 5, brush: 0x00ee8822 }] },
-  { name: "pattern_brush_bs_pattern", engine: "pure_mit_mem0_helper", aux: patBytes, cmds: [
+  { name: "pattern_brush_bs_pattern", engine: "verbatim_wine_dibdrv", aux: patBytes, cmds: [
       { op: OP.SELECT_BRUSH, brushStyle: BS.PATTERN, aux0: 8, aux1: 8, auxVa: AUX_VA, auxBytes: patBytes.length },
       { op: OP.PATBLT, l: 4, t: 4, r: 60, b: 60, brushStyle: BS.PATTERN },
     ] },
@@ -575,6 +575,124 @@ try {
   ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
 
   console.log(`KDF2_INLINE_DTLB_ZERO_JS_PASS warm_slices=${dtlbCounts.readSlices}r/${dtlbCounts.writeSlices}w warm_pf=${dtlbCounts.preflightReads}r/${dtlbCounts.preflightWrites}w dtlb_hits=${dtlbHits} dtlb_misses=${dtlbMisses} code_flag=-6 blocked=${cfBlocked} invalid_cow_ro=-5 unbind_ok=1 midspan_code_flag=-6 split_u32_ok=1`);
+
+  // 8. Stage E: O(1) kwfex_mem1_bind_gen (mode=1 mem0, mode=2 mem1, mode=0 off)
+  const GEN_MEM0_OFF = BigInt(25 * 1024 * 1024);
+  const genMem1Ptr = ex.kwfex_mem1_test_gen_word_addr();
+  new DataView(host.memory.buffer).setBigUint64(Number(GEN_MEM0_OFF), 10n, true);
+  assert.equal(ex.kwfex_mem1_bind_dtlb(TLB_R_BASE, TLB_W_BASE, memBytes) | 0, 0);
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+  assert.equal(ex.kwfex_mem1_bind_gen(GEN_MEM0_OFF, 1) | 0, 0, "bind_gen mode=1 failed");
+  const g0 = ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0;
+  ex.kwfex_comp_reset_state();
+  { const m1 = new Uint8Array(ex.memory.buffer); m1.set(dHdr, hdrPtr); dCmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128)); }
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0);
+  assert.equal(ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0, g0, "unchanged gen0 bumped");
+  new DataView(host.memory.buffer).setBigUint64(Number(GEN_MEM0_OFF), 11n, true);
+  ex.kwfex_comp_reset_state();
+  { const m1 = new Uint8Array(ex.memory.buffer); m1.set(dHdr, hdrPtr); dCmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128)); }
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0);
+  const g1 = ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0;
+  assert.equal(g1, g0 + 1, "gen0 bump must invalidate once");
+  // mode=2 (mem1)
+  new DataView(ex.memory.buffer).setBigUint64(Number(genMem1Ptr), 20n, true);
+  assert.equal(ex.kwfex_mem1_bind_gen(genMem1Ptr, 2) | 0, 0, "bind_gen mode=2 failed");
+  new DataView(ex.memory.buffer).setBigUint64(Number(genMem1Ptr), 21n, true);
+  ex.kwfex_comp_reset_state();
+  { const m1 = new Uint8Array(ex.memory.buffer); m1.set(dHdr, hdrPtr); dCmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128)); }
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0);
+  const g2 = ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0;
+  assert.equal(g2, g1 + 1, "gen1 bump must invalidate once");
+  // mode=0 (off)
+  assert.equal(ex.kwfex_mem1_bind_gen(0n, 0) | 0, 0);
+  new DataView(host.memory.buffer).setBigUint64(Number(GEN_MEM0_OFF), 999n, true);
+  ex.kwfex_comp_reset_state();
+  { const m1 = new Uint8Array(ex.memory.buffer); m1.set(dHdr, hdrPtr); dCmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128)); }
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0);
+  assert.equal(ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0, g2, "disabled gen must not bump");
+
+  // 9. Stage E: Padded-stride 64x64 bulk_rect_copy_v1 on 512x256 (stride=2048 scattered 4K)
+  const PW = 512, PH = 256, PSTRIDE = PW * 4, PLEN = PSTRIDE * PH;
+  const PDST_VA = 0x00007fffc0000000n;
+  const PSRC_VA = 0x0000555510000000n;
+  host.mapFragmented(PDST_VA, PLEN);
+  host.mapFragmented(PSRC_VA, PLEN);
+  const pDstInit = new Uint8Array(PLEN);
+  const pSrcInit = new Uint8Array(PLEN);
+  for (let i = 0; i < PLEN; i++) { pDstInit[i] = (i * 13 + 7) & 0xff; pSrcInit[i] = (i * 29 + 11) & 0xff; }
+  host.writeBytes(PDST_VA, pDstInit);
+  host.writeBytes(PSRC_VA, pSrcInit);
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+  assert.equal(ex.kwfex_mem1_bind_dtlb(TLB_R_BASE, TLB_W_BASE, memBytes) | 0, 0);
+  host.resetCounts();
+  assert.equal(ex.kwfex_mem1_bulk_rect_copy_v1(PDST_VA + BigInt(16 * PSTRIDE + 12 * 4), PSTRIDE, PSRC_VA + BigInt(8 * PSTRIDE + 20 * 4), PSTRIDE, 64, 64) | 0, 0);
+  const bulkCounts = host.getCounts();
+  assert.equal(bulkCounts.readSlices, 0, "bulk_rect_copy_v1 expected 0 readSlices");
+  assert.equal(bulkCounts.writeSlices, 0, "bulk_rect_copy_v1 expected 0 writeSlices");
+  const pRef = new Uint8Array(pDstInit);
+  for (let y = 0; y < 64; y++) {
+    const dOff = (16 + y) * PSTRIDE + 12 * 4;
+    const sOff = (8 + y) * PSTRIDE + 20 * 4;
+    pRef.set(pSrcInit.subarray(sOff, sOff + 64 * 4), dOff);
+  }
+  assert.equal(sha256(host.readBytes(PDST_VA, PLEN)), sha256(pRef), "bulk_rect_copy_v1 padded-stride SHA mismatch");
+  // Self-overlap right+down shift on scattered 4K
+  host.writeBytes(PDST_VA, pDstInit);
+  assert.equal(ex.kwfex_mem1_bulk_rect_copy_v1(PDST_VA + BigInt(20 * PSTRIDE + 16 * 4), PSTRIDE, PDST_VA + BigInt(16 * PSTRIDE + 12 * 4), PSTRIDE, 64, 64) | 0, 0);
+  const pOvlRef = new Uint8Array(pDstInit);
+  for (let y = 63; y >= 0; y--) {
+    const dOff = (20 + y) * PSTRIDE + 16 * 4;
+    const sOff = (16 + y) * PSTRIDE + 12 * 4;
+    pOvlRef.set(pOvlRef.subarray(sOff, sOff + 64 * 4), dOff);
+  }
+  assert.equal(sha256(host.readBytes(PDST_VA, PLEN)), sha256(pOvlRef), "bulk_rect_copy_v1 self-overlap SHA mismatch");
+  // CODE_FLAG on mid-rect row -> -6, 0 bytes mutated!
+  host.writeBytes(PDST_VA, pDstInit);
+  const midPage = PDST_VA + BigInt(32 * PSTRIDE);
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE, { writeTag: (p) => (p === midPage ? "CODE_FLAG" : undefined) });
+  assert.equal(ex.kwfex_mem1_bulk_rect_copy_v1(PDST_VA + BigInt(16 * PSTRIDE), PSTRIDE, PSRC_VA, PSTRIDE, 64, 64) | 0, -6);
+  assert.equal(sha256(host.readBytes(PDST_VA, PLEN)), sha256(pDstInit), "bulk_rect_copy_v1 CODE_FLAG mutated dst!");
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+
+  // 10. Stage E: Honest 5-trial [min..max] benchmark (v8_mock_tlb_only, liveLinuxIntegration=false)
+  const benchMedian = (arr) => { const s = [...arr].sort((a, b) => a - b); return { med: s[s.length >> 1], min: s[0], max: s[s.length - 1] }; };
+  const runBench = (fn, iters, reps = 5) => {
+    fn(); // warmup
+    const samples = [];
+    for (let r = 0; r < reps; r++) {
+      const t0 = performance.now();
+      for (let i = 0; i < iters; i++) fn();
+      samples.push(performance.now() - t0);
+    }
+    return benchMedian(samples);
+  };
+  const bIters = 120;
+  // KDF2 batch: inline DTLB vs host slice
+  assert.equal(ex.kwfex_mem1_bind_dtlb(TLB_R_BASE, TLB_W_BASE, memBytes) | 0, 0);
+  const kdf2DtlbStats = runBench(() => {
+    ex.kwfex_comp_reset_state();
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(dHdr, hdrPtr);
+    dCmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128));
+    ex.kwfex_comp_kdf2_dispatch();
+  }, bIters);
+  assert.equal(ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n) | 0, 0);
+  const kdf2HostStats = runBench(() => {
+    ex.kwfex_comp_reset_state();
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(dHdr, hdrPtr);
+    dCmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128));
+    ex.kwfex_comp_kdf2_dispatch();
+  }, bIters);
+  // Bulk2D padded-stride 64x64 copy on 512x256 scattered 4K
+  assert.equal(ex.kwfex_mem1_bind_dtlb(TLB_R_BASE, TLB_W_BASE, memBytes) | 0, 0);
+  const bulkCopyStats = runBench(() => {
+    ex.kwfex_mem1_bulk_rect_copy_v1(PDST_VA + BigInt(16 * PSTRIDE + 12 * 4), PSTRIDE, PSRC_VA + BigInt(8 * PSTRIDE + 20 * 4), PSTRIDE, 64, 64);
+  }, 400);
+  ex.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+  const kdf2Speedup = +(kdf2HostStats.med / kdf2DtlbStats.med).toFixed(3);
+  const kdf2Disjoint = kdf2DtlbStats.max < kdf2HostStats.min;
+  console.log(`KDF2_STAGE_E_GEN_AND_BULK2D_PASS gen_mode1=1 gen_mode2=1 gen_off=1 bulk2d_0js=1 bulk2d_ovl=1 bulk2d_code_flag=-6 kdf2_host_ms=${kdf2HostStats.med.toFixed(3)}[${kdf2HostStats.min.toFixed(3)}..${kdf2HostStats.max.toFixed(3)}] kdf2_dtlb_ms=${kdf2DtlbStats.med.toFixed(3)}[${kdf2DtlbStats.min.toFixed(3)}..${kdf2DtlbStats.max.toFixed(3)}] speedup=${kdf2Speedup}x verdict=${kdf2Disjoint ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE"} bulk2d_copy_ms=${bulkCopyStats.med.toFixed(3)}[${bulkCopyStats.min.toFixed(3)}..${bulkCopyStats.max.toFixed(3)}]`);
 
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",

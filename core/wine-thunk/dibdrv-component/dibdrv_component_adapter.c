@@ -34,6 +34,7 @@
 #if KWFEX_COMP_WASM64
 extern int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out);
 extern void    kwfex_mem1_cache_reset(void);
+extern int32_t kwfex_mem1_bulk_rect_copy_v1(uint64_t dst_va, int32_t dst_stride, uint64_t src_va, int32_t src_stride, int32_t width_px, int32_t height_px);
 extern int32_t kwfex_mem1_page_slice_read_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
 extern int32_t kwfex_mem1_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
@@ -690,6 +691,7 @@ static uint32_t g_clip_count = 0u;
 static RECT     g_clip_rects[KWFEX_KDF2_MAX_CLIP_RECTS];
 static uint32_t g_pat_pixels[64];
 static uint32_t g_pat_w = 0u, g_pat_h = 0u;
+static _Alignas(16) uint8_t g_pat_dib_packed[sizeof(BITMAPINFOHEADER) + 64u * 4u];
 
 /* Mirror Wine 11.0 nulldrv_AlphaBlend / nulldrv_StretchBlt into dibdrv. */
 static BOOL shim_nulldrv_AlphaBlend(
@@ -1038,6 +1040,17 @@ static void comp_copy_rect(const dib_info *dst, const RECT *rc, const dib_info *
   return;
 #else
   (void)overlap;
+  if (rop2 == R2_COPYPEN && g_clip_count == 0u && rc->left < rc->right && rc->top < rc->bottom) {
+    int rw = rc->right - rc->left, rh = rc->bottom - rc->top;
+    if (dst->stride != rw * 4 || src->stride != rw * 4) {
+      uint64_t dva = (uint64_t)(uintptr_t)dst->bits.ptr + (uint64_t)(uint32_t)rc->top * (uint64_t)(uint32_t)dst->stride + (uint64_t)(uint32_t)rc->left * 4u;
+      uint64_t sva = (uint64_t)(uintptr_t)src->bits.ptr + (uint64_t)(uint32_t)origin->y * (uint64_t)(uint32_t)src->stride + (uint64_t)(uint32_t)origin->x * 4u;
+      int32_t brc = kwfex_mem1_bulk_rect_copy_v1(dva, dst->stride, sva, src->stride, rw, rh);
+      if (brc != 0) g_fault = brc;
+      else g_mem0_pixel_ops++;
+      return;
+    }
+  }
   kwfex_dibdrv_prim_req_v1 q;
   comp_fill_base_req(&q, KWFEX_DIB_OP_COPY_RECT, dst, src);
   q.offset_x = origin->x - rc->left;
@@ -1482,8 +1495,20 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
     case KWFEX_KDF2_OP_PATBLT: {
       if (cmd->l >= cmd->r || cmd->t >= cmd->b) return KWFEX_DIB_ST_EINVAL;
       if (cmd->brush_style == KWFEX_KDF2_BS_PATTERN) {
-        RECT r = { cmd->l, cmd->t, cmd->r, cmd->b };
-        return comp_exec_brush_rect_mem0(&g_dst_pdev.dib, &r, cmd->brush_style, cmd->brush_hatch, cmd->brush_colorref);
+        if (g_pat_w == 0u || g_pat_h == 0u) return KWFEX_DIB_ST_EINVAL;
+        memset(g_pat_dib_packed, 0, sizeof(g_pat_dib_packed));
+        BITMAPINFOHEADER *bih = (BITMAPINFOHEADER *)g_pat_dib_packed;
+        bih->biSize = sizeof(BITMAPINFOHEADER);
+        bih->biWidth = (LONG)g_pat_w;
+        bih->biHeight = -(LONG)g_pat_h;
+        bih->biPlanes = 1;
+        bih->biBitCount = 32;
+        bih->biCompression = BI_RGB;
+        bih->biSizeImage = g_pat_w * g_pat_h * 4u;
+        memcpy(g_pat_dib_packed + sizeof(BITMAPINFOHEADER), g_pat_pixels, g_pat_w * g_pat_h * 4u);
+        g_logbrush.lbStyle = BS_DIBPATTERNPT;
+        g_logbrush.lbColor = DIB_RGB_COLORS;
+        g_logbrush.lbHatch = (ULONG_PTR)g_pat_dib_packed;
       }
       dibdrv_SelectBrush(&g_dst_pdev.dev, COMP_BRUSH_HANDLE, NULL);
       fill_coords(&dc, cmd->l, cmd->t, cmd->r - cmd->l, cmd->b - cmd->t);

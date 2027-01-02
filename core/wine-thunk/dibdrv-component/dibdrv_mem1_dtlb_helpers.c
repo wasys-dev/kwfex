@@ -33,6 +33,7 @@ M1_IMP("store_u32")  extern void m1_store_u32(uint64_t off, uint32_t v);
 M1_IMP("store_u64")  extern void m1_store_u64(uint64_t off, uint64_t v);
 M1_IMP("store_v128") extern void m1_store_v128(uint64_t off, v128_t v);
 M1_IMP("fill_b")     extern void m1_fill_b(uint64_t off, uint32_t byte_val, uint32_t len);
+M1_IMP("copy_g2g")   extern void m1_copy_g2g(uint64_t dst_off, uint64_t src_off, uint32_t len);
 
 /* Entry from wine_atomic_preflight_guestva.c */
 extern int32_t kwfex_wine_dib_prim_dispatch_v1(const void *req_ptr, int32_t *status_out);
@@ -53,6 +54,11 @@ static uint64_t g_dtlb_mem_bytes = 0u;
 static uint32_t g_dtlb_hits = 0u;
 static uint32_t g_dtlb_misses = 0u;
 static uint32_t g_dtlb_code_flag_blocked = 0u;
+static uint64_t g_gen_off = 0u;
+static uint64_t g_gen_last = 0u;
+static uint32_t g_gen_mode = 0u;
+static uint32_t g_gen_invalidations = 0u;
+static uint64_t g_test_gen_word = 0u;
 
 /* 2-way set-associative 4 KiB VPN cache (128 sets x 2 ways) + 2-slot MRU */
 #define VPN_SHIFT   12u
@@ -154,6 +160,146 @@ void kwfex_mem1_cache_reset(void) {
   epoch_bump();
 }
 
+static inline uint64_t read_gen_word(void) {
+  if (g_gen_mode == 1u) return m1_load_u64(g_gen_off);
+  if (g_gen_mode == 2u) return *(const volatile uint64_t *)(uintptr_t)g_gen_off;
+  return g_gen_last;
+}
+
+static inline void dtlb_check_gen(void) {
+  if (g_gen_mode == 0u) return;
+  uint64_t cur = read_gen_word();
+  if (cur != g_gen_last) {
+    g_gen_last = cur;
+    g_gen_invalidations++;
+    epoch_bump();
+  }
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_bind_gen(uint64_t gen_off, uint32_t mode) {
+  epoch_bump();
+  if (mode == 0u || gen_off == 0u) {
+    g_gen_mode = 0u;
+    g_gen_off = 0u;
+    return 0;
+  }
+  if ((gen_off & 7u) != 0u) return -1;
+  if (mode == 1u) {
+    if (g_dtlb_mem_bytes < 8u || gen_off > g_dtlb_mem_bytes - 8u) return -1;
+  } else if (mode != 2u) {
+    return -1;
+  }
+  g_gen_off = gen_off;
+  g_gen_mode = mode;
+  g_gen_last = read_gen_word();
+  return 0;
+}
+
+__attribute__((visibility("default"))) uint32_t kwfex_mem1_dtlb_get_gen_invalidations(void) {
+  return g_gen_invalidations;
+}
+
+__attribute__((visibility("default"))) uint64_t kwfex_mem1_test_gen_word_addr(void) {
+  return (uint64_t)(uintptr_t)&g_test_gen_word;
+}
+
+/* Bulk 2D padded-stride memory.copy 0 0 fast path with atomic multi-page
+ * CODE_FLAG/COW_RO preflight and 8-direction self-overlap safety. */
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_bulk_rect_copy_v1(
+    uint64_t dst_va, int32_t dst_stride,
+    uint64_t src_va, int32_t src_stride,
+    int32_t width_px, int32_t height_px) {
+  dtlb_check_gen();
+  if (width_px <= 0 || height_px <= 0 || dst_stride <= 0 || src_stride <= 0) return -1;
+  uint64_t row_bytes = (uint64_t)(uint32_t)width_px * 4u;
+  if ((uint64_t)(uint32_t)dst_stride < row_bytes || (uint64_t)(uint32_t)src_stride < row_bytes) return -1;
+  if (dst_va == src_va && dst_stride == src_stride) return 0;
+
+  /* 1. Atomic preflight across ALL rows before touching byte 0! */
+  for (int32_t y = 0; y < height_px; ++y) {
+    uint64_t drow = dst_va + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dst_stride;
+    uint64_t srow = src_va + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)src_stride;
+    uint64_t rem = row_bytes, pos = 0u;
+    while (rem > 0u) {
+      int32_t chunk = rem > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)rem;
+      uint64_t tmp_off = 0u;
+      int32_t wgot = dtlb_lookup_span(drow + pos, chunk, 1, &tmp_off);
+      if (wgot == -6) return -6;
+      if (wgot == 0) {
+        wgot = __kwfex_auto_page_slice_write_span(drow + pos, chunk, (uint32_t)(uintptr_t)&tmp_off);
+        if (wgot <= 0) return wgot < 0 ? wgot : -1;
+      }
+      int32_t rgot = dtlb_lookup_span(srow + pos, wgot, 0, &tmp_off);
+      if (rgot == -6) return -6;
+      if (rgot == 0) {
+        rgot = __kwfex_auto_page_slice_read_span(srow + pos, wgot, (uint32_t)(uintptr_t)&tmp_off);
+        if (rgot <= 0) return rgot < 0 ? rgot : -1;
+      }
+      uint64_t step = (uint64_t)(uint32_t)(rgot < wgot ? rgot : wgot);
+      pos += step;
+      rem -= step;
+    }
+  }
+
+  /* 2. Overlap-safe row order + memmove-safe cross-page column order. */
+  int rev_y = (dst_va > src_va);
+  for (int32_t yi = 0; yi < height_px; ++yi) {
+    int32_t y = rev_y ? (height_px - 1 - yi) : yi;
+    uint64_t drow = dst_va + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dst_stride;
+    uint64_t srow = src_va + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)src_stride;
+    int rev_x = (drow > srow) && ((drow - srow) < row_bytes);
+    uint64_t rem = row_bytes;
+    uint64_t pos = rev_x ? row_bytes : 0u;
+    while (rem > 0u) {
+      int32_t chunk = rem > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)rem;
+      uint64_t d_va_c = rev_x ? (drow + pos - (uint64_t)(uint32_t)chunk) : (drow + pos);
+      uint64_t s_va_c = rev_x ? (srow + pos - (uint64_t)(uint32_t)chunk) : (srow + pos);
+      /* On reverse cross-page copy, step one page-tail at a time so chunks never collide. */
+      if (rev_x) {
+        uint64_t d_end = drow + pos;
+        uint64_t s_end = srow + pos;
+        uint64_t d_left = (d_end & KWFEX_TLB_PAGE_MASK) ? (d_end & KWFEX_TLB_PAGE_MASK) : KWFEX_TLB_PAGE_SIZE;
+        uint64_t s_left = (s_end & KWFEX_TLB_PAGE_MASK) ? (s_end & KWFEX_TLB_PAGE_MASK) : KWFEX_TLB_PAGE_SIZE;
+        uint64_t min_left = d_left < s_left ? d_left : s_left;
+        if (min_left < (uint64_t)(uint32_t)chunk) chunk = (int32_t)min_left;
+        d_va_c = d_end - (uint64_t)(uint32_t)chunk;
+        s_va_c = s_end - (uint64_t)(uint32_t)chunk;
+      }
+      uint64_t doff = 0u, soff = 0u;
+      int32_t wgot = dtlb_lookup_span(d_va_c, chunk, 1, &doff);
+      if (wgot == -6) return -6;
+      if (wgot == 0) {
+        wgot = __kwfex_auto_page_slice_write_span(d_va_c, chunk, (uint32_t)(uintptr_t)&doff);
+        if (wgot <= 0) return wgot < 0 ? wgot : -1;
+      }
+      int32_t rgot = dtlb_lookup_span(s_va_c, wgot, 0, &soff);
+      if (rgot == -6) return -6;
+      if (rgot == 0) {
+        rgot = __kwfex_auto_page_slice_read_span(s_va_c, wgot, (uint32_t)(uintptr_t)&soff);
+        if (rgot <= 0) return rgot < 0 ? rgot : -1;
+      }
+      int32_t step = rgot < wgot ? rgot : wgot;
+      if (rev_x && step < chunk) {
+        /* Re-anchor to exact right edge of the smaller span (tail-only inside this page). */
+        uint64_t d_end = drow + pos, s_end = srow + pos;
+        d_va_c = d_end - (uint64_t)(uint32_t)step;
+        s_va_c = s_end - (uint64_t)(uint32_t)step;
+        int32_t wd = dtlb_lookup_span(d_va_c, step, 1, &doff);
+        if (wd == 0) wd = __kwfex_auto_page_slice_write_span(d_va_c, step, (uint32_t)(uintptr_t)&doff);
+        int32_t rd = dtlb_lookup_span(s_va_c, step, 0, &soff);
+        if (rd == 0) rd = __kwfex_auto_page_slice_read_span(s_va_c, step, (uint32_t)(uintptr_t)&soff);
+        if (wd < step || rd < step) return (wd < 0 ? wd : (rd < 0 ? rd : -1));
+      }
+      m1_copy_g2g(doff, soff, (uint32_t)step);
+      pos = rev_x ? (pos - (uint64_t)(uint32_t)step) : (pos + (uint64_t)(uint32_t)step);
+      rem -= (uint64_t)(uint32_t)step;
+    }
+  }
+  return 0;
+}
+
 /* Inline DTLB lookup: returns >0 contiguous span bytes, -6 on CODE_FLAG, 0 on miss. */
 static inline int32_t dtlb_lookup_span(
     uint64_t va, int32_t req_bytes, int is_write, uint64_t *out_off) {
@@ -205,6 +351,7 @@ __attribute__((always_inline))
 static inline int32_t cached_lookup_span(
     uint64_t va, int32_t max_bytes, uint32_t out_off_ptr,
     win_slot_t *mru, win_set_t *table, int is_write) {
+  dtlb_check_gen();
   if (max_bytes <= 0) return 0;
   uint64_t *out_off = (uint64_t *)(uintptr_t)out_off_ptr;
   const uint32_t ep = g_mem1_epoch;

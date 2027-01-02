@@ -84,6 +84,10 @@ wasm-ld-22 -mwasm64 --no-entry --gc-sections --allow-undefined --export-memory \
   --export=kwfex_mem1_dtlb_hits \
   --export=kwfex_mem1_dtlb_misses \
   --export=kwfex_mem1_dtlb_code_flag_blocked \
+  --export=kwfex_mem1_bind_gen \
+  --export=kwfex_mem1_dtlb_get_gen_invalidations \
+  --export=kwfex_mem1_test_gen_word_addr \
+  --export=kwfex_mem1_bulk_rect_copy_v1 \
   --export=__kwfex_gva_raw_load_u32 \
   --export=__kwfex_gva_raw_store_u32 \
   --export=kwfex_mem1_page_slice_read_span \
