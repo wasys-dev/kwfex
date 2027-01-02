@@ -168,7 +168,7 @@ jobs:
             -o "$RUNNER_TEMP/tp3_miniz_stb_impl.o" \
             test/third-party-pe/pe/tp3_miniz_stb_impl.c
 
-          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static -mconsole \
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-function -s -static -mconsole \
             -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ARCHIVE_APIS \
             -I "$RUNNER_TEMP/miniz-src" -I "$RUNNER_TEMP/miniz-inc" -I "$RUNNER_TEMP/stb-src" -I test/third-party-pe/pe \
             -o out/third-party-pe/tp3_miniz_stb_gdi.exe \
@@ -260,8 +260,8 @@ jobs:
     timeout-minutes: 55
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53271651394'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-ab0a6a79a77c9a7ea74c1caa27858b5e6caea977
+      COARSE_RUN_ID: '53273874033'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-a4899666f100c1b09e8d5a75ed59308a7a5f8e1e
       LLVM_MEM1_RUN_ID: '53272368441'
       LLVM_MEM1_ARTIFACT_NAME: kwfex-inline-dtlb-mem1-bf98e677009dd24c4c3519e38483186f3b87cb59
     steps:
