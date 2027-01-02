@@ -147,8 +147,8 @@ jobs:
     timeout-minutes: 58
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53298295150'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-0f8afd5c8b3541d51b05a21c8a851a50795fa6b7
+      COARSE_RUN_ID: '53300623066'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-5fd0de6fb168c1ee2b85338e8aab8d92e9b85b73
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -216,8 +216,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53299681050'
-          name: kwfex-ktx2-mem1-49f228e768cecb50823b040d3d3dc1664f0702fb
+          run-id: '53300500022'
+          name: kwfex-ktx2-mem1-27c1410259739f56c4d47f35fcb2a7e6369433e4
           path: inputs/ktx2-mem1
 
       - uses: actions/download-artifact@v4
@@ -458,7 +458,7 @@ jobs:
     timeout-minutes: 35
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      KTX2_REF: 33d8dbdf8a374a1fde91d462773e43183ab94df4
+      KTX2_REF: e9e5133610018a964112e5cf2050d0c9543d0795
       KDF2_REF: 9c8af335b43d247d8f4314a39208e520f68f7111
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -499,15 +499,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53298295150'
-          name: kwfex-coarse-pipelines-0f8afd5c8b3541d51b05a21c8a851a50795fa6b7
+          run-id: '53300623066'
+          name: kwfex-coarse-pipelines-5fd0de6fb168c1ee2b85338e8aab8d92e9b85b73
           path: inputs/coarse-pipelines
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53299681050'
-          name: kwfex-ktx2-mem1-49f228e768cecb50823b040d3d3dc1664f0702fb
+          run-id: '53300500022'
+          name: kwfex-ktx2-mem1-27c1410259739f56c4d47f35fcb2a7e6369433e4
           path: inputs/ktx2-mem1
 
       - uses: actions/download-artifact@v4
