@@ -110,7 +110,7 @@ uint64_t kwfex_ktx2_w32_mock_c2_dispatch(
     r->out_origin_y = 15;
     r->out_cell_inc_x = 15;
     r->out_cell_inc_y = 0;
-    r->out_pitch = 12u;
+    r->out_bitmap_pitch = 12u;
     r->out_bitmap_bytes = (r->format & KTX2_GGO_FMT_MASK) == KTX2_GGO_METRICS ? 0u : 208u;
     kw->status_out = 0;
     return 0ULL;

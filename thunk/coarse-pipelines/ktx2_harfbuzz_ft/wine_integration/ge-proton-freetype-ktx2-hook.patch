@@ -98,7 +98,7 @@ diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
 +                    if (abc)
 +                    {
 +                        abc->abcA = kreq.out_origin_x;
-+                        abc->abcB = (base_fmt == GGO_METRICS && kreq.out_pitch) ? kreq.out_pitch
++                        abc->abcB = (base_fmt == GGO_METRICS && kreq.out_bitmap_pitch) ? kreq.out_bitmap_pitch
 +                                  : (kreq.out_black_box_x ? kreq.out_black_box_x : 1u);
 +                        abc->abcC = kreq.out_cell_inc_x - abc->abcA - (int)abc->abcB;
 +                    }
