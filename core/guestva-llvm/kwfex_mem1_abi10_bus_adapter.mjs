@@ -410,21 +410,27 @@ export function createAbi10BusAdapter({
     }, { tlbRBase: curRBase, tlbWBase: curWBase, asidId: curAsid, ...opts });
   };
 
+  let stickyDepth = 0;
   const withAbi10StickyDispatch = (fn, opts = {}) => {
-    stats.lastPfRestart = 0n;
-    stats.lastFaultStatus = 0;
-    stats.lastFaultRc = 0;
+    if (stickyDepth === 0) {
+      stats.lastPfRestart = 0n;
+      stats.lastFaultStatus = 0;
+      stats.lastFaultRc = 0;
+    }
     syncBasesFromKernel();
     if (opts.asidId !== undefined) curAsid = BigInt(opts.asidId);
     const nextGenOff = opts.genOff !== undefined ? BigInt(opts.genOff) : BigInt(genOff);
     const nextGenMode = opts.genMode !== undefined ? Number(opts.genMode) : Number(genMode);
     bus.ensureBound(curAsid, curRBase, curWBase, BigInt(memory.buffer.byteLength), nextGenOff, nextGenMode);
+    stickyDepth++;
     let value;
     try {
       value = fn();
     } catch (err) {
       bus.onFaultOrExitUnbind();
       throw err;
+    } finally {
+      stickyDepth--;
     }
     if ((kernel.kwfex_gva_required_page_fault_v1() >>> 0) === 1) {
       const st = kernel.kwfex_gva_last_status_v1() >>> 0;

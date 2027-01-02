@@ -6873,6 +6873,205 @@ if (dtlbIl2Info) {
   stageAWChecks++; pass();
 }
 
+/* --- 50. Stage AX1: nested re-entrant withAbi10StickyDispatch + guestBytes resize & table relocation --- */
+const stageAX = {};
+let stageAXChecks = 0;
+if (dtlbIl2Info) {
+  const VA_RW = 0x00007fff0d000000n;
+  const VA_COW = 0x00007fff0d010000n;
+  const VA_CODE = 0x00007fff0d020000n;
+  const rBase1 = 8192n, wBase1 = rBase1 + DTLB_BYTES;
+  const rBase2 = wBase1 + DTLB_BYTES, wBase2 = rBase2 + DTLB_BYTES;
+  const pfnBase = wBase2 + DTLB_BYTES;
+  const initPages = Math.ceil(Number(pfnBase + 8n * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(initPages), maximum: BigInt(initPages + 2), address: "i64" });
+  const initBytes = BigInt(memory.buffer.byteLength);
+  let u8 = new Uint8Array(memory.buffer);
+  let dv = new DataView(memory.buffer);
+  u8[Number(pfnBase)] = 0xd1;
+  u8[Number(pfnBase + PAGE)] = 0xd2;
+  u8[Number(pfnBase + 2n * PAGE)] = 0xd3;
+  u8[Number(pfnBase + 3n * PAGE)] = 0xd4;
+  u8[Number(pfnBase + 4n * PAGE)] = 0xcc;
+  const writeSlot = (base, pva, tag, addVal) => {
+    const off = Number(base) + Number((pva >> 12n) & DTLB_MASK) * 16;
+    dv.setBigUint64(off, tag, true);
+    dv.setBigUint64(off + 8, addVal, true);
+  };
+  let curR = rBase1, curW = wBase1, curOff = pfnBase, lastStatus = 0, reqPf = 0;
+  const k = {
+    kwfex_c2_dtlb_r_base_v1: () => curR,
+    kwfex_c2_dtlb_w_base_v1: () => curW,
+    kwfex_gva_last_status_v1: () => lastStatus,
+    kwfex_gva_required_page_fault_v1: () => reqPf,
+    kwfex_gva_load_u8_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p === VA_RW) {
+        writeSlot(curR, p, p >> 12n, (curOff - p) & 0xffffffffffffffffn);
+        lastStatus = 0; reqPf = 0; return u8[Number(curOff)];
+      }
+      lastStatus = 1; reqPf = 1; return 0;
+    },
+    kwfex_gva_check_write_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p === VA_RW) {
+        const a = (curOff - p) & 0xffffffffffffffffn;
+        writeSlot(curR, p, p >> 12n, a); writeSlot(curW, p, p >> 12n, a);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      if (p === VA_COW) {
+        writeSlot(curW, p, INVALID_TAG, 0n); lastStatus = 5; reqPf = 1; return 1;
+      }
+      if (p === VA_CODE) {
+        const a = (pfnBase + 4n * PAGE - p) & 0xffffffffffffffffn;
+        writeSlot(curW, p, (p >> 12n) | CODE_FLAG, a); lastStatus = 2; reqPf = 1; return 1;
+      }
+      lastStatus = 1; reqPf = 1; return 1;
+    },
+  };
+  const coarse = createAbi10CoarseAdapter({
+    memory, kernel: k, cpu: 0, genOff: 0n, genMode: 0, asidId: 0x7700000001n,
+    modules: {
+      kbt1: { mod: dtlbInfo.mod, genArg2: "mode" },
+      kdf2: dtlbIl2Info.mod,
+      ktx2: dtlbInfo.mod,
+    },
+  });
+  const { kbt1, kdf2, ktx2 } = coarse.instances;
+  const insts = [kbt1, kdf2, ktx2];
+  let stale = 0;
+  // Cold warm-up
+  assert.equal(coarse.stickyDispatch(() => {
+    for (const inst of insts) assert.equal(inst.exports.kwfex_mem1_preflight_write_span(VA_RW, PAGE), 0);
+    return 0;
+  }).ok, true);
+  // (1) Nested re-entrant KDF2 -> pre_flush_fn -> KBT1: inner return keeps outer bound, 0 extra binds
+  const bindsBeforeNested = coarse.adapter.bus.getBusStats().steadyBindCalls;
+  let innerStayedBound = false;
+  const nestedRes = coarse.stickyDispatch(() => {
+    // Inner dispatch simulating pre_flush_fn -> KBT1
+    const inner = coarse.stickyDispatch(() => {
+      if (kbt1.exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 1, 4300) !== 4096) return -1;
+      const off = new DataView(kbt1.exports.memory.buffer).getBigUint64(4300, true);
+      if (u8[Number(off)] !== 0xd1) stale++;
+      return 0;
+    });
+    assert.equal(inner.ok, true);
+    // Outer MUST still be bound right after inner returned!
+    innerStayedBound = insts.every((inst) => inst.exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 1, 4300) === 4096);
+    return 0;
+  });
+  const nestedBindCalls = coarse.adapter.bus.getBusStats().steadyBindCalls - bindsBeforeNested;
+  // (2) Inner COW (-5) fault MUST unbind all modules AND propagate failure to outer!
+  const outerAfterInnerCow = coarse.stickyDispatch(() => {
+    const inner = coarse.stickyDispatch(() => kbt1.exports.kwfex_mem1_preflight_write_span(VA_COW, PAGE));
+    assert.equal(inner.ok, false);
+    assert.equal(inner.rc, -5);
+    return 0; // outer ignores inner rc — adapter MUST still fail-closed!
+  });
+  const innerCowUnbound = insts.every((inst) => inst.exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 1, 4300) === 0);
+  lastStatus = 0; reqPf = 0;
+  // (3) Inner throw MUST unbind all modules!
+  assert.equal(coarse.stickyDispatch(() => 0).ok, true);
+  let threw = false;
+  try {
+    coarse.stickyDispatch(() => {
+      coarse.stickyDispatch(() => { throw new Error("ax1_boom"); });
+    });
+  } catch { threw = true; }
+  const innerThrowUnbound = insts.every((inst) => inst.exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 1, 4300) === 0);
+  // (4) Outer CODE_FLAG (-6) fault MUST unbind all modules!
+  assert.equal(coarse.stickyDispatch(() => 0).ok, true);
+  const outerCode = coarse.stickyDispatch(() => kdf2.exports.kwfex_mem1_preflight_write_span(VA_CODE, PAGE));
+  const outerCodeUnbound = insts.every((inst) => inst.exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 1, 4300) === 0);
+  lastStatus = 0; reqPf = 0;
+  // (5) guestBytes resize while sticky-bound -> exactly 1 rebind, stale=0, then 0 steady binds!
+  assert.equal(coarse.stickyDispatch(() => 0).ok, true);
+  const bindsBeforeResize = coarse.adapter.bus.getBusStats().steadyBindCalls;
+  const repBeforeResize = coarse.getModuleReport();
+  memory.grow(1n);
+  u8 = new Uint8Array(memory.buffer);
+  dv = new DataView(memory.buffer);
+  assert.equal(BigInt(memory.buffer.byteLength) > initBytes, true);
+  curOff = pfnBase + PAGE;
+  writeSlot(curR, VA_RW, VA_RW >> 12n, (curOff - VA_RW) & 0xffffffffffffffffn);
+  writeSlot(curW, VA_RW, VA_RW >> 12n, (curOff - VA_RW) & 0xffffffffffffffffn);
+  assert.equal(coarse.stickyDispatch(() => {
+    for (const inst of insts) {
+      if (inst.exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 0, 4300) !== 4096) return -1;
+      const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
+      if (u8[Number(off)] !== 0xd2) stale++;
+    }
+    return 0;
+  }).ok, true);
+  const resizeBindCalls = coarse.adapter.bus.getBusStats().steadyBindCalls - bindsBeforeResize;
+  const repAfterResize = coarse.getModuleReport();
+  const resizeEpochBumped = Object.keys(repBeforeResize).every(
+    (n) => repBeforeResize[n].dirtyEpoch === null || repAfterResize[n].dirtyEpoch > repBeforeResize[n].dirtyEpoch
+  );
+  // Steady-state after resize -> 0 binds
+  const bindsPostResize0 = coarse.adapter.bus.getBusStats().steadyBindCalls;
+  for (let i = 0; i < 4; i++) assert.equal(coarse.stickyDispatch(() => 0).ok, true);
+  const postResizeSteadyBinds = coarse.adapter.bus.getBusStats().steadyBindCalls - bindsPostResize0;
+  // (6) rBase/wBase relocation while sticky-bound -> exactly 1 rebind, stale=0, then 0 steady binds!
+  const bindsBeforeReloc = coarse.adapter.bus.getBusStats().steadyBindCalls;
+  const repBeforeReloc = coarse.getModuleReport();
+  curR = rBase2; curW = wBase2; curOff = pfnBase + 2n * PAGE;
+  writeSlot(curR, VA_RW, VA_RW >> 12n, (curOff - VA_RW) & 0xffffffffffffffffn);
+  writeSlot(curW, VA_RW, VA_RW >> 12n, (curOff - VA_RW) & 0xffffffffffffffffn);
+  assert.equal(coarse.stickyDispatch(() => {
+    for (const inst of insts) {
+      if (inst.exports.kwfex_mem1_dtlb_query_span(VA_RW, 4096, 0, 4300) !== 4096) return -1;
+      const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
+      if (u8[Number(off)] !== 0xd3) stale++;
+    }
+    return 0;
+  }).ok, true);
+  const relocBindCalls = coarse.adapter.bus.getBusStats().steadyBindCalls - bindsBeforeReloc;
+  const repAfterReloc = coarse.getModuleReport();
+  const relocEpochBumped = Object.keys(repBeforeReloc).every(
+    (n) => repBeforeReloc[n].dirtyEpoch === null || repAfterReloc[n].dirtyEpoch > repBeforeReloc[n].dirtyEpoch
+  );
+  const bindsPostReloc0 = coarse.adapter.bus.getBusStats().steadyBindCalls;
+  for (let i = 0; i < 4; i++) assert.equal(coarse.stickyDispatch(() => 0).ok, true);
+  const postRelocSteadyBinds = coarse.adapter.bus.getBusStats().steadyBindCalls - bindsPostReloc0;
+  coarse.unbindAll();
+
+  assert.equal(nestedRes.ok, true, "AX1 nested dispatch succeeded");
+  assert.equal(innerStayedBound, true, "AX1 inner return preserved outer binding");
+  assert.equal(nestedBindCalls, 0, "AX1 zero extra bind calls on nested re-entrancy");
+  assert.equal(outerAfterInnerCow.ok, false, "AX1 inner COW propagated to outer");
+  assert.equal(innerCowUnbound, true, "AX1 inner COW unbound all 3 modules");
+  assert.equal(threw, true, "AX1 inner throw propagated");
+  assert.equal(innerThrowUnbound, true, "AX1 inner throw unbound all 3 modules");
+  assert.equal(outerCode.ok, false, "AX1 outer CODE_FLAG rejected");
+  assert.equal(outerCode.rc, -6, "AX1 outer CODE_FLAG returned -6");
+  assert.equal(outerCodeUnbound, true, "AX1 outer CODE_FLAG unbound all 3 modules");
+  assert.equal(resizeBindCalls, 1, "AX1 guestBytes resize triggered exactly 1 rebind");
+  assert.equal(resizeEpochBumped, true, "AX1 guestBytes resize bumped dirtyEpoch");
+  assert.equal(postResizeSteadyBinds, 0, "AX1 zero steady binds after resize");
+  assert.equal(relocBindCalls, 1, "AX1 table relocation triggered exactly 1 rebind");
+  assert.equal(relocEpochBumped, true, "AX1 table relocation bumped dirtyEpoch");
+  assert.equal(postRelocSteadyBinds, 0, "AX1 zero steady binds after relocation");
+  assert.equal(stale, 0, "AX1 zero stale hits");
+
+  stageAX.ax1_sticky_reentrancy_and_resize = {
+    innerStayedBound,
+    nestedBindCalls,
+    innerCowUnbound,
+    innerThrowUnbound,
+    outerCodeUnbound,
+    resizeBindCalls,
+    resizeEpochBumped,
+    postResizeSteadyBinds,
+    relocBindCalls,
+    relocEpochBumped,
+    postRelocSteadyBinds,
+    stale,
+  };
+  stageAXChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -6922,6 +7121,7 @@ const report = {
   stageAUChecks,
   stageAVChecks,
   stageAWChecks,
+  stageAXChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -6971,6 +7171,7 @@ const report = {
   stageAU,
   stageAV,
   stageAW,
+  stageAX,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -6978,7 +7179,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} stageAMChecks=${stageAMChecks} stageANChecks=${stageANChecks} stageAQChecks=${stageAQChecks} stageARChecks=${stageARChecks} stageASChecks=${stageASChecks} stageATChecks=${stageATChecks} stageAUChecks=${stageAUChecks} stageAVChecks=${stageAVChecks} stageAWChecks=${stageAWChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} stageAMChecks=${stageAMChecks} stageANChecks=${stageANChecks} stageAQChecks=${stageAQChecks} stageARChecks=${stageARChecks} stageASChecks=${stageASChecks} stageATChecks=${stageATChecks} stageAUChecks=${stageAUChecks} stageAVChecks=${stageAVChecks} stageAWChecks=${stageAWChecks} stageAXChecks=${stageAXChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
