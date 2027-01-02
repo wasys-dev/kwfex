@@ -25,7 +25,7 @@ const MAX_STAGE_BYTES = 4096;
 const MAX_DIRECT_SLICE_BYTES = 131072;
 const BATCH_REFILL_PAGES = 32;
 
-const KTX2_OPS = new Set([9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20]);
+const KTX2_OPS = new Set([9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21]);
 const KDF2_OP = 15;
 
 const u64 = (v) => BigInt.asUintN(64, typeof v === "bigint" ? v : BigInt(v));
@@ -374,6 +374,7 @@ export function createProtonCoarseHost({
               if (coarseOp === 18) return ex.ktx2_get_text_metrics_v1(reqVa);
               if (coarseOp === 19) return ex.ktx2_get_glyph_outline_metrics_v1(reqVa);
               if (coarseOp === 20) return ex.ktx2_get_glyph_outline_batch_v1(reqVa);
+              if (coarseOp === 21) return ex.ktx2_get_char_abc_widths_v1(reqVa);
               return -38;
             }) | 0;
           } finally {
