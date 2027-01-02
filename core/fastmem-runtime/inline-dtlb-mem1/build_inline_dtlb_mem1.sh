@@ -384,7 +384,8 @@ static void set_tlb(uint64_t base, uint64_t va, uint64_t host_off, uint64_t flag
   memcpy(dummy_mem + off + 8, &add, 8);
 }
 int main(void) {
-  kwfex_mem1_dtlb_core_v2_t st = { 0 };
+  kwfex_mem1_dtlb_core_v2_t st;
+  __builtin_memset(&st, 0, sizeof(st));
   uint64_t rb = 4096u, wb = rb + 262144u;
   (void)kwfex_mem1_dtlb_v2_bind(&st, rb, wb, sizeof(dummy_mem), 1u);
   uint64_t vaA = 0x7fffd0000000u, vaB = 0x7fffd4000000u; /* 64 MiB slot-0 alias! */
@@ -525,7 +526,8 @@ static uint64_t wasm64_dummy_rd(uint64_t off) { return off; }
 #define KWFEX_MEM1_DTLB_V2_LOAD_U64(off) wasm64_dummy_rd(off)
 #include "kwfex_mem1_dtlb_core_v2.h"
 int kwfex_core_v2_wasm64_probe(uint64_t rb, uint64_t wb, uint64_t mb, uint64_t va) {
-  kwfex_mem1_dtlb_core_v2_t st = { 0 };
+  kwfex_mem1_dtlb_core_v2_t st;
+  __builtin_memset(&st, 0, sizeof(st));
   uint64_t out = 0u;
   (void)kwfex_mem1_dtlb_v2_bind(&st, rb, wb, mb, 1u);
   if (kwfex_mem1_dtlb_v2_has_active_gen(&st)) return -1;
