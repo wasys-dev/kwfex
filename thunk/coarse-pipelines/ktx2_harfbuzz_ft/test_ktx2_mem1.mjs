@@ -4275,6 +4275,146 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   console.log(`KTX2_ASCII_CMAP_LUT_OK ascii=96 non_ascii=2 parity=EXACT fresh_face_reset=1 op21_ascii95_iters=${A95_ITERS} host_ms=${h95S[2].toFixed(3)}[${h95S[0].toFixed(3)}..${h95S[4].toFixed(3)}] dtlb_ms=${d95S[2].toFixed(3)}[${d95S[0].toFixed(3)}..${d95S[4].toFixed(3)}] speedup=${(h95S[2] / Math.max(0.0001, d95S[2])).toFixed(2)}x verdict=${v95} min_ms_ok=${ge3_95 ? 1 : 0} mode=v8_mock_tlb_only`);
 }
 
+/* 33. Live-Wine-shaped t0 replay benchmark (4 LOAD_FONT + 5 op=18 incl. ppem=2048 + 250 op=19 GRAY8/BITMAP + DONE_FACE) */
+{
+  const VA_F33 = 0x12800000n;
+  const VA_R33 = VA_REQ;
+  const VA_B33 = VA_REQ_Y;
+  const KTX2_GGO_WINE_EXACT = 0x0100;
+  const readH33 = () => new DataView(host.readGuest(VA_R33, 8).buffer).getBigUint64(0, true);
+  const memLen33 = BigInt(host.guestMem.buffer.byteLength);
+
+  // Pre-build 250 distinct (ppem, fmt, ch) tuples matching live tp2/desktop_doc t0 mix
+  const ggoMix = [];
+  const ppems = [16, 20, 24];
+  for (let i = 0; i < 250; i++) {
+    const ch = 0x20 + (i % 95);
+    const px = ppems[Math.floor(i / 95) % 3];
+    const fmt = (i & 3) === 0 ? 1 : 6; /* 25% BITMAP, 75% GRAY8 */
+    ggoMix.push([ch, px, fmt]);
+  }
+  const metricsPx = [2048, 12, 16, 20, 24];
+  const reqM18 = metricsPx.map((px) => {
+    const buf = new ArrayBuffer(96);
+    const dv = new DataView(buf);
+    dv.setUint32(0, KTX2_TEXT_METRICS_MAGIC, true);
+    dv.setUint32(4, KTX2_VERSION, true);
+    dv.setUint32(8, px, true);
+    dv.setUint32(12, 0, true);
+    return new Uint8Array(buf);
+  });
+  const reqG19 = ggoMix.map(([ch, px, fmt]) => {
+    const buf = new ArrayBuffer(112);
+    const dv = new DataView(buf);
+    dv.setUint32(0, 0x39314f47, true);
+    dv.setUint32(4, 1, true);
+    dv.setUint32(8, px, true);
+    dv.setUint32(12, ch, true);
+    dv.setBigUint64(24, VA_B33, true);
+    dv.setUint32(32, 4096, true);
+    dv.setUint32(36, fmt | KTX2_GGO_WINE_EXACT, true);
+    return new Uint8Array(buf);
+  });
+
+  const runT0Replay = (useDtlb) => {
+    if (useDtlb) ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen33, 14n);
+    else ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 14n);
+    let fallbacks = 0;
+    const h = createHash("sha256");
+
+    const tL0 = performance.now();
+    const faces = [];
+    for (let f = 0; f < 4; f++) {
+      const rc = ex.ktx2_load_font_mem(VA_F33, fontBytes.length, VA_R33);
+      if (rc !== 0) fallbacks++;
+      faces.push(readH33());
+    }
+    const loadMs = performance.now() - tL0;
+
+    const tM0 = performance.now();
+    for (let m = 0; m < reqM18.length; m++) {
+      const buf = reqM18[m];
+      new DataView(buf.buffer).setBigUint64(16, faces[m & 3], true);
+      host.writeGuest(VA_R33, buf);
+      const rc = ex.ktx2_get_text_metrics_v1(VA_R33);
+      if (rc !== 0) fallbacks++;
+      h.update(host.readGuest(VA_R33 + 48n, 48));
+    }
+    const metricsMs = performance.now() - tM0;
+
+    const tG0 = performance.now();
+    for (let i = 0; i < reqG19.length; i++) {
+      const buf = reqG19[i];
+      new DataView(buf.buffer).setBigUint64(16, faces[i & 1], true);
+      host.writeGuest(VA_R33, buf);
+      const rc = ex.ktx2_get_glyph_outline_metrics_v1(VA_R33);
+      if (rc !== 0) fallbacks++;
+      const bytes = new DataView(host.readGuest(VA_R33 + 104n, 4).buffer).getUint32(0, true);
+      if (bytes > 0) h.update(host.readGuest(VA_B33, bytes));
+    }
+    const ggoMs = performance.now() - tG0;
+
+    const tD0 = performance.now();
+    for (let f = 0; f < 4; f++) {
+      if (ex.ktx2_done_face(faces[f]) !== 0) fallbacks++;
+    }
+    const doneMs = performance.now() - tD0;
+
+    return {
+      totalMs: loadMs + metricsMs + ggoMs + doneMs,
+      loadMs, metricsMs, ggoMs, doneMs, fallbacks,
+      digest: h.digest("hex").slice(0, 16),
+    };
+  };
+
+  dtlbPopulateFromPageTable();
+  ex.kwfex_mem1_bind_gen_v2(0n, 0, 14n);
+  // Warm once (also establishes memory high-water mark for steady_growth_b=0 check)
+  const warmRef = runT0Replay(true);
+  assert.equal(warmRef.fallbacks, 0, "t0 replay warm had fallbacks");
+  const liveBase33 = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
+  const memBase33 = ex.memory.buffer.byteLength;
+
+  const hTot = [], dTot = [], dLoad = [], dMet = [], dGgo = [], dDone = [];
+  let hostDigest = "", dtlbDigest = "", dSlices = 0, dPf = 0, totalFb = 0;
+  for (let t = 0; t < 5; t++) {
+    const rh = runT0Replay(false);
+    hostDigest = rh.digest;
+    totalFb += rh.fallbacks;
+    hTot.push(rh.totalMs);
+
+    host.resetStats();
+    const rd = runT0Replay(true);
+    if (t === 0) {
+      dSlices = host.stats.sliceRead + host.stats.sliceWrite;
+      dPf = host.stats.preflightRead + host.stats.preflightWrite;
+    }
+    dtlbDigest = rd.digest;
+    totalFb += rd.fallbacks;
+    dTot.push(rd.totalMs);
+    dLoad.push(rd.loadMs);
+    dMet.push(rd.metricsMs);
+    dGgo.push(rd.ggoMs);
+    dDone.push(rd.doneMs);
+  }
+  const liveEnd33 = ex.ktx2_priv_allocs() - ex.ktx2_priv_frees();
+  const memGrowth33 = ex.memory.buffer.byteLength - memBase33;
+  assert.equal(totalFb, 0, `t0 replay had ${totalFb} fallbacks`);
+  assert.equal(dtlbDigest, hostDigest, "t0 replay host vs dtlb digest mismatch");
+  assert.equal(dSlices, 0, `t0 replay warm DTLB expected 0 slices, got ${dSlices}`);
+  assert.equal(dPf, 0, `t0 replay warm DTLB expected 0 preflights, got ${dPf}`);
+  assert.equal(liveEnd33, liveBase33, `t0 replay leaked priv allocs: ${liveEnd33} vs ${liveBase33}`);
+  assert.equal(memGrowth33, 0, `t0 replay grew linear memory by ${memGrowth33} B`);
+
+  const med = (a) => [...a].sort((x, y) => x - y)[2];
+  const hS = [...hTot].sort((a, b) => a - b);
+  const dS = [...dTot].sort((a, b) => a - b);
+  const ge3 = hS[0] >= 3.0 && dS[0] >= 3.0;
+  const verdict = ge3 && dS[4] < hS[0] ? "INLINE_DTLB_FASTER" : "INCONCLUSIVE";
+  ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 14n);
+  console.log(`KTX2_WINE_T0_REPLAY_BENCH_OK loads=4 metrics=5 ggo=250 done=4 fallbacks=${totalFb} parity=EXACT warm_slices=${dSlices}r/0w warm_pf=${dPf}r/0w steady_growth_b=${memGrowth33} leak_delta=${liveEnd33 - liveBase33} host_ms=${hS[2].toFixed(3)}[${hS[0].toFixed(3)}..${hS[4].toFixed(3)}] dtlb_ms=${dS[2].toFixed(3)}[${dS[0].toFixed(3)}..${dS[4].toFixed(3)}] load_ms=${med(dLoad).toFixed(3)} met_ms=${med(dMet).toFixed(3)} ggo_ms=${med(dGgo).toFixed(3)} done_ms=${med(dDone).toFixed(3)} spd=${(hS[2] / Math.max(0.0001, dS[2])).toFixed(2)}x verdict=${verdict} min_ms_ok=${ge3 ? 1 : 0} mode=v8_mock_tlb_only`);
+}
+
 const report = {
   pipeline: "KTX2_HARFBUZZ_FREETYPE_MEM1",
   environment: "v8_mock_tlb_only",
