@@ -109,7 +109,8 @@ static void build_tile_and_sprites(uint32_t *tiles, uint32_t *sprites, uint32_t 
     }
 }
 
-static int32_t kbt1_submit_batch(struct kbt1_cmd_v1 *cmds, uint32_t count, uint32_t *back_bits, int frame) {
+static int32_t kbt1_submit_batch(struct kbt1_cmd_v1 *cmds, uint32_t count, uint32_t *back_bits,
+                                 uint32_t req_flags, int frame) {
     struct kbt1_batch_req_v1 req;
     memset(&req, 0, sizeof(req));
     req.magic = KBT1_MAGIC;
@@ -121,6 +122,7 @@ static int32_t kbt1_submit_batch(struct kbt1_cmd_v1 *cmds, uint32_t count, uint3
     req.dst_width = FB_W;
     req.dst_height = FB_H;
     req.dst_stride = (uint32_t)FB_W * 4u;
+    req.flags = req_flags;
     req.clip_x0 = 0;
     req.clip_y0 = 0;
     req.clip_x1 = FB_W;
@@ -291,7 +293,7 @@ int main(int argc, char **argv) {
                     }
                 }
                 GdiFlush();
-                if (kbt1_submit_batch(kbt_cmds, tc, back_bits, f) != 0) return 9;
+                if (kbt1_submit_batch(kbt_cmds, tc, back_bits, KBT1_FLAG_SKIP_INIT_READ, f) != 0) return 9;
                 ++coarse_calls;
                 bitblt_calls += tc;
             }
@@ -337,7 +339,7 @@ int main(int argc, char **argv) {
                 memset(c, 0, sizeof(*c));
                 int is_hit = (((i + f) & 15) == 0);
                 c->op = KBT1_CMD_BLIT_PREMUL_ALPHA;
-                c->flags = is_hit ? 180u : 255u;
+                c->flags = is_hit ? (KBT1_PREMUL_FLAG_CONST_ONLY | 180u) : 255u;
                 c->dst_x = ents[i].x >> 16;
                 c->dst_y = ents[i].y >> 16;
                 c->width = SPRITE_SZ;
@@ -355,13 +357,13 @@ int main(int argc, char **argv) {
                 struct kbt1_cmd_v1 *c = &kbt_cmds[nc++];
                 memset(c, 0, sizeof(*c));
                 c->op = KBT1_CMD_BLIT_PREMUL_ALPHA;
-                c->flags = 180u;
+                c->flags = KBT1_PREMUL_FLAG_CONST_ONLY | 180u;
                 c->dst_x = 0;
                 c->dst_y = 32;
                 c->width = 128u;
                 c->height = 128u;
                 c->src_fmt = KBT1_FMT_BGRA;
-                c->src_va = (uint64_t)(uintptr_t)vig_straight;
+                c->src_va = (uint64_t)(uintptr_t)vig_bits;
                 c->src_stride = 128u * 4u;
                 c->src_x = 0u;
                 c->src_y = 0u;
@@ -391,7 +393,7 @@ int main(int argc, char **argv) {
                 c->color_argb = 0xff000000u | (60u << 16) | (200u << 8) | 110u;
                 ++patblt_calls;
             }
-            if (kbt1_submit_batch(kbt_cmds, nc, back_bits, f) != 0) return 9;
+            if (kbt1_submit_batch(kbt_cmds, nc, back_bits, 0u, f) != 0) return 9;
             ++coarse_calls;
             QueryPerformanceCounter(&p1);
             sprite_blend_ms += qpc_ms(p0, p1, freq);
