@@ -42,7 +42,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
           sparse-checkout: |
-            dlls/win32u/dibdrv
+            include
+            dlls/win32u
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:

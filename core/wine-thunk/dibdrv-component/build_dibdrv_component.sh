@@ -198,11 +198,31 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror -I"${SCRIPT_DIR}" -I"${SCRIPT_DIR}/wine_i
   -o "$OUT/native/kdf2_win32u_consumer_selftest"
 "$OUT/native/kdf2_win32u_consumer_selftest"
 
-echo "=== KDF2 REAL WINE 11.0 HEADER TYPECHECK ==="
+echo "=== KDF2 REAL WINE 11.0 HEADER TYPECHECK + ROUNDTRIP ==="
 gcc "${NAT_FLAGS[@]}" -Wall -Wextra -Wno-unused-parameter -Werror -I"${SCRIPT_DIR}/wine_integration" \
   -c "${SCRIPT_DIR}/wine_integration/kdf2_win32u_real_bridge.c" \
   -o "$OUT/native/obj/kdf2_win32u_real_bridge.o"
 echo "KDF2_WINE11_REAL_HEADER_TYPECHECK_OK"
+gcc "${NAT_FLAGS[@]}" -Wall -Wextra -Wno-unused-parameter -Werror -I"${SCRIPT_DIR}/wine_integration" \
+  "${SCRIPT_DIR}/wine_integration/kdf2_win32u_consumer.c" \
+  "${SCRIPT_DIR}/wine_integration/kdf2_win32u_wine_glue.c" \
+  "${SCRIPT_DIR}/wine_integration/kdf2_win32u_real_bridge.c" \
+  "${SCRIPT_DIR}/wine_integration/kdf2_win32u_real_bridge_test.c" \
+  -o "$OUT/native/kdf2_win32u_real_bridge_test"
+"$OUT/native/kdf2_win32u_real_bridge_test"
+
+if [ -n "$PROTON_WINE_DIR" ] && [ -d "$PROTON_WINE_DIR/include" ] && [ -d "$PROTON_WINE_DIR/dlls/win32u" ]; then
+  echo "=== KDF2 REAL GE-PROTON11-20 HEADER TYPECHECK ==="
+  gcc -std=gnu11 -O2 -D_REENTRANT -D__WINESRC__ -DWINE_UNIX_LIB -D_WIN64 \
+    -Wall -Wextra -Wno-unused-parameter -Werror \
+    -I"$OUT/native/inc" \
+    -I"$PROTON_WINE_DIR/dlls/win32u" -I"$PROTON_WINE_DIR/dlls/win32u/dibdrv" \
+    -I"$PROTON_WINE_DIR/include" -I"$PROTON_WINE_DIR/include/wine" \
+    -I"${REPO_ROOT}/core/contracts" -I"${SCRIPT_DIR}" -I"${SCRIPT_DIR}/wine_integration" \
+    -c "${SCRIPT_DIR}/wine_integration/kdf2_win32u_real_bridge.c" \
+    -o "$OUT/native/obj/kdf2_win32u_real_bridge_proton.o"
+  echo "KDF2_PROTON11_REAL_HEADER_TYPECHECK_OK"
+fi
 
 # Verify zero-fuzz patch apply against pinned Wine 11.0 (db11d0fe) and GE-Proton11-20 (1d4d61c6)
 echo "=== WINE11 KDF2 HOOK PATCH CHECK ==="
