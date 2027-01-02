@@ -39,7 +39,8 @@
 #define KBT1_MEM1_SPLIT_SLICE (-99)
 #define KBT1_MAX_SLICE_BYTES  65536u
 #define KBT1_DST_WIN_SLOTS    32u
-#define KBT1_ATLAS_WIN_SLOTS  16u
+#define KBT1_ATLAS_WIN_SLOTS  64u
+#define KBT1_PF_TAB_SLOTS     512u
 
 /* 4 authorized GuestVA resolver imports (exact ABI match with coarse_fastmem_v1.h). */
 __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
@@ -97,23 +98,149 @@ static struct kbt1_cmd_v1 g_cmds[KBT1_MAX_CMDS];
 static uint8_t g_src_row[KBT1_MAX_DIB_W * 4u] __attribute__((aligned(16)));
 static uint8_t g_dst_row[KBT1_MAX_DIB_W * 4u] __attribute__((aligned(16)));
 
-/* Per-batch contiguous backing-offset slice caches (cleared on every batch entry). */
+/* Per-batch SplitMix-hashed slice caches + O(1) epoch-stamped preflight dedup tables
+ * (strictly invalidated via epoch bump on EVERY kbt1_exec_batch_mem1 entry!). */
 struct slice_win {
   uint64_t va0;
   uint64_t va1;
   uint64_t off;
+  uint32_t epoch;
 };
 
-static struct slice_win g_dst_last;
+struct pf_tag {
+  uint64_t vpn;
+  uint32_t epoch;
+};
+
+static uint32_t g_batch_epoch;
+static struct slice_win g_dst_mru[2];
 static struct slice_win g_dst_win[KBT1_DST_WIN_SLOTS];
-static uint32_t g_dst_win_cnt;
-static uint32_t g_dst_win_next;
 static uint64_t g_dst_base_va;
 
-static struct slice_win g_src_last;
+static struct slice_win g_src_mru[2];
 static struct slice_win g_src_win[KBT1_ATLAS_WIN_SLOTS];
-static uint32_t g_src_win_cnt;
-static uint32_t g_src_win_next;
+static uint64_t g_src_base_va;
+
+static struct pf_tag g_pf_r_tab[KBT1_PF_TAB_SLOTS];
+static struct pf_tag g_pf_w_tab[KBT1_PF_TAB_SLOTS];
+
+static inline uint32_t splitmix_slot(uint64_t key, uint32_t mask) {
+  uint32_t h = (uint32_t)(key ^ (key >> 32u));
+  h ^= h >> 16u;
+  h *= 0x7feb352du;
+  h ^= h >> 15u;
+  h *= 0x846ca68bu;
+  h ^= h >> 16u;
+  return h & mask;
+}
+
+static inline void reset_batch_caches(uint64_t dst_base_va) {
+  g_batch_epoch++;
+  if (g_batch_epoch == 0u) {
+    g_batch_epoch = 1u;
+    for (uint32_t i = 0u; i < KBT1_DST_WIN_SLOTS; ++i) g_dst_win[i].epoch = 0u;
+    for (uint32_t i = 0u; i < KBT1_ATLAS_WIN_SLOTS; ++i) g_src_win[i].epoch = 0u;
+    for (uint32_t i = 0u; i < KBT1_PF_TAB_SLOTS; ++i) {
+      g_pf_r_tab[i].epoch = 0u;
+      g_pf_w_tab[i].epoch = 0u;
+    }
+  }
+  g_dst_mru[0].epoch = 0u; g_dst_mru[1].epoch = 0u;
+  g_src_mru[0].epoch = 0u; g_src_mru[1].epoch = 0u;
+  g_dst_base_va = dst_base_va;
+  g_src_base_va = 0u;
+}
+
+static int32_t preflight_read_span_dedup(uint64_t va, uint64_t len) {
+  if (len == 0u) return KWFEX_CF_ST_OK;
+  const uint64_t end = va + len;
+  if (end < va) return -KWFEX_CF_ST_OVERFLOW;
+  const uint64_t p0 = va & ~4095ull;
+  const uint64_t p_last = (end - 1ull) & ~4095ull;
+  uint64_t run_start = 0u;
+  int in_run = 0;
+  for (uint64_t p = p0; ; p += 4096ull) {
+    const uint64_t vpn = p >> 12u;
+    const uint32_t slot = splitmix_slot(vpn, KBT1_PF_TAB_SLOTS - 1u);
+    const int hit = (g_pf_r_tab[slot].epoch == g_batch_epoch && g_pf_r_tab[slot].vpn == vpn);
+    if (!hit && !in_run) {
+      run_start = p;
+      in_run = 1;
+    } else if (hit && in_run) {
+      const uint64_t run_len = p - run_start;
+      const int32_t rc = kwfex_cf_preflight_read_span(run_start, run_len);
+      if (rc != 0) return rc;
+      for (uint64_t q = run_start; q < p; q += 4096ull) {
+        const uint64_t qvpn = q >> 12u;
+        const uint32_t qs = splitmix_slot(qvpn, KBT1_PF_TAB_SLOTS - 1u);
+        g_pf_r_tab[qs].vpn = qvpn;
+        g_pf_r_tab[qs].epoch = g_batch_epoch;
+      }
+      in_run = 0;
+    }
+    if (p == p_last) break;
+  }
+  if (in_run) {
+    const uint64_t run_end = p_last + 4096ull;
+    const uint64_t q_va = (run_start < va) ? va : run_start;
+    const uint64_t q_end = (run_end > end) ? end : run_end;
+    const int32_t rc = kwfex_cf_preflight_read_span(q_va, q_end - q_va);
+    if (rc != 0) return rc;
+    for (uint64_t q = run_start; ; q += 4096ull) {
+      const uint64_t qvpn = q >> 12u;
+      const uint32_t qs = splitmix_slot(qvpn, KBT1_PF_TAB_SLOTS - 1u);
+      g_pf_r_tab[qs].vpn = qvpn;
+      g_pf_r_tab[qs].epoch = g_batch_epoch;
+      if (q == p_last) break;
+    }
+  }
+  return KWFEX_CF_ST_OK;
+}
+
+static int32_t preflight_write_span_dedup(uint64_t va, uint64_t len) {
+  if (len == 0u) return KWFEX_CF_ST_OK;
+  const uint64_t end = va + len;
+  if (end < va) return -KWFEX_CF_ST_OVERFLOW;
+  const uint64_t p0 = va & ~4095ull;
+  const uint64_t p_last = (end - 1ull) & ~4095ull;
+  uint64_t run_start = 0u;
+  int in_run = 0;
+  for (uint64_t p = p0; ; p += 4096ull) {
+    const uint64_t vpn = p >> 12u;
+    const uint32_t slot = splitmix_slot(vpn, KBT1_PF_TAB_SLOTS - 1u);
+    const int hit = (g_pf_w_tab[slot].epoch == g_batch_epoch && g_pf_w_tab[slot].vpn == vpn);
+    if (!hit && !in_run) {
+      run_start = p;
+      in_run = 1;
+    } else if (hit && in_run) {
+      const int32_t rc = kwfex_cf_preflight_write_span(run_start, p - run_start);
+      if (rc != 0) return rc;
+      for (uint64_t q = run_start; q < p; q += 4096ull) {
+        const uint64_t qvpn = q >> 12u;
+        const uint32_t qs = splitmix_slot(qvpn, KBT1_PF_TAB_SLOTS - 1u);
+        g_pf_w_tab[qs].vpn = qvpn;
+        g_pf_w_tab[qs].epoch = g_batch_epoch;
+      }
+      in_run = 0;
+    }
+    if (p == p_last) break;
+  }
+  if (in_run) {
+    const uint64_t run_end = p_last + 4096ull;
+    const uint64_t q_va = (run_start < va) ? va : run_start;
+    const uint64_t q_end = (run_end > end) ? end : run_end;
+    const int32_t rc = kwfex_cf_preflight_write_span(q_va, q_end - q_va);
+    if (rc != 0) return rc;
+    for (uint64_t q = run_start; ; q += 4096ull) {
+      const uint64_t qvpn = q >> 12u;
+      const uint32_t qs = splitmix_slot(qvpn, KBT1_PF_TAB_SLOTS - 1u);
+      g_pf_w_tab[qs].vpn = qvpn;
+      g_pf_w_tab[qs].epoch = g_batch_epoch;
+      if (q == p_last) break;
+    }
+  }
+  return KWFEX_CF_ST_OK;
+}
 
 static inline int ranges_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen) {
   if (alen == 0u || blen == 0u) return 0;
@@ -154,20 +281,38 @@ static int32_t g_write_all(uint64_t va, const void *src, uint32_t len) {
 }
 
 static inline int win_hit(const struct slice_win *w, uint64_t va, uint32_t bytes, uint64_t *out_off) {
-  if (va >= w->va0 && va < w->va1 && (uint64_t)bytes <= (w->va1 - va)) {
+  if (w->epoch == g_batch_epoch && va >= w->va0 && va < w->va1 && (uint64_t)bytes <= (w->va1 - va)) {
     *out_off = w->off + (va - w->va0);
     return 1;
   }
   return 0;
 }
 
+static inline void mru_promote(struct slice_win mru[2], const struct slice_win *w) {
+  if (mru[0].epoch != g_batch_epoch || mru[0].va0 != w->va0) {
+    mru[1] = mru[0];
+    mru[0] = *w;
+  }
+}
+
 static inline int dst_win_lookup(uint64_t va, uint32_t bytes, uint64_t *out_off) {
-  if (win_hit(&g_dst_last, va, bytes, out_off)) return 1;
-  for (uint32_t s = 0u; s < g_dst_win_cnt; ++s) {
-    if (win_hit(&g_dst_win[s], va, bytes, out_off)) {
-      g_dst_last = g_dst_win[s];
-      return 1;
-    }
+  if (win_hit(&g_dst_mru[0], va, bytes, out_off)) return 1;
+  if (win_hit(&g_dst_mru[1], va, bytes, out_off)) {
+    const struct slice_win tmp = g_dst_mru[1];
+    g_dst_mru[1] = g_dst_mru[0];
+    g_dst_mru[0] = tmp;
+    return 1;
+  }
+  const uint32_t slot = splitmix_slot(va >> 16u, KBT1_DST_WIN_SLOTS - 1u);
+  if (win_hit(&g_dst_win[slot], va, bytes, out_off)) {
+    mru_promote(g_dst_mru, &g_dst_win[slot]);
+    return 1;
+  }
+  /* Check adjacent bucket when a 64 KiB slice straddles a 64 KiB VA boundary. */
+  const uint32_t slot_p = splitmix_slot((va >> 16u) - 1ull, KBT1_DST_WIN_SLOTS - 1u);
+  if (win_hit(&g_dst_win[slot_p], va, bytes, out_off)) {
+    mru_promote(g_dst_mru, &g_dst_win[slot_p]);
+    return 1;
   }
   return 0;
 }
@@ -184,13 +329,9 @@ static inline int32_t dst_row_slice(uint64_t va, uint32_t bytes, uint64_t dib_en
   if (qn > 0) {
     const uint64_t q_end = q_va + (uint64_t)(uint32_t)qn;
     if (va >= q_va && va < q_end && (uint64_t)bytes <= (q_end - va)) {
-      const uint32_t slot = g_dst_win_next & (KBT1_DST_WIN_SLOTS - 1u);
-      g_dst_win_next = slot + 1u;
-      if (g_dst_win_cnt < KBT1_DST_WIN_SLOTS) g_dst_win_cnt++;
-      g_dst_win[slot].va0 = q_va;
-      g_dst_win[slot].va1 = q_end;
-      g_dst_win[slot].off = q_off;
-      g_dst_last = g_dst_win[slot];
+      const struct slice_win w = { q_va, q_end, q_off, g_batch_epoch };
+      g_dst_win[splitmix_slot(q_va >> 16u, KBT1_DST_WIN_SLOTS - 1u)] = w;
+      mru_promote(g_dst_mru, &w);
       *out_off = q_off + (va - q_va);
       return KWFEX_CF_ST_OK;
     }
@@ -202,13 +343,9 @@ static inline int32_t dst_row_slice(uint64_t va, uint32_t bytes, uint64_t dib_en
   const int32_t n = kwfex_cf_page_slice_write_span(va, req, &off);
   if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
   if ((uint32_t)n >= bytes) {
-    const uint32_t slot = g_dst_win_next & (KBT1_DST_WIN_SLOTS - 1u);
-    g_dst_win_next = slot + 1u;
-    if (g_dst_win_cnt < KBT1_DST_WIN_SLOTS) g_dst_win_cnt++;
-    g_dst_win[slot].va0 = va;
-    g_dst_win[slot].va1 = va + (uint64_t)(uint32_t)n;
-    g_dst_win[slot].off = off;
-    g_dst_last = g_dst_win[slot];
+    const struct slice_win w = { va, va + (uint64_t)(uint32_t)n, off, g_batch_epoch };
+    g_dst_win[splitmix_slot(va >> 16u, KBT1_DST_WIN_SLOTS - 1u)] = w;
+    mru_promote(g_dst_mru, &w);
     *out_off = off;
     return KWFEX_CF_ST_OK;
   }
@@ -216,11 +353,40 @@ static inline int32_t dst_row_slice(uint64_t va, uint32_t bytes, uint64_t dib_en
 }
 
 static inline int32_t src_row_slice(uint64_t va, uint32_t bytes, uint64_t atlas_end, uint64_t *out_off) {
-  if (win_hit(&g_src_last, va, bytes, out_off)) return KWFEX_CF_ST_OK;
-  for (uint32_t s = 0u; s < g_src_win_cnt; ++s) {
-    if (win_hit(&g_src_win[s], va, bytes, out_off)) {
-      g_src_last = g_src_win[s];
-      return KWFEX_CF_ST_OK;
+  if (win_hit(&g_src_mru[0], va, bytes, out_off)) return KWFEX_CF_ST_OK;
+  if (win_hit(&g_src_mru[1], va, bytes, out_off)) {
+    const struct slice_win tmp = g_src_mru[1];
+    g_src_mru[1] = g_src_mru[0];
+    g_src_mru[0] = tmp;
+    return KWFEX_CF_ST_OK;
+  }
+  const uint32_t slot = splitmix_slot(va >> 16u, KBT1_ATLAS_WIN_SLOTS - 1u);
+  if (win_hit(&g_src_win[slot], va, bytes, out_off)) {
+    mru_promote(g_src_mru, &g_src_win[slot]);
+    return KWFEX_CF_ST_OK;
+  }
+  const uint32_t slot_p = splitmix_slot((va >> 16u) - 1ull, KBT1_ATLAS_WIN_SLOTS - 1u);
+  if (win_hit(&g_src_win[slot_p], va, bytes, out_off)) {
+    mru_promote(g_src_mru, &g_src_win[slot_p]);
+    return KWFEX_CF_ST_OK;
+  }
+  /* Align query down to 64 KiB atlas bucket when src_base_va is set (prevents intra-atlas thrash). */
+  if (g_src_base_va != 0u && va >= g_src_base_va) {
+    const uint64_t q_va = g_src_base_va + ((va - g_src_base_va) & ~0xffffull);
+    const uint64_t q_rem = atlas_end - q_va;
+    const int32_t q_req = (int32_t)(q_rem > KBT1_MAX_SLICE_BYTES ? KBT1_MAX_SLICE_BYTES : q_rem);
+    uint64_t q_off = 0u;
+    const int32_t qn = kwfex_cf_page_slice_read_span(q_va, q_req, &q_off);
+    if (qn < 0) return qn;
+    if (qn > 0) {
+      const uint64_t q_end = q_va + (uint64_t)(uint32_t)qn;
+      if (va >= q_va && va < q_end && (uint64_t)bytes <= (q_end - va)) {
+        const struct slice_win w = { q_va, q_end, q_off, g_batch_epoch };
+        g_src_win[splitmix_slot(q_va >> 16u, KBT1_ATLAS_WIN_SLOTS - 1u)] = w;
+        mru_promote(g_src_mru, &w);
+        *out_off = q_off + (va - q_va);
+        return KWFEX_CF_ST_OK;
+      }
     }
   }
   const uint64_t rem = atlas_end - va;
@@ -229,13 +395,9 @@ static inline int32_t src_row_slice(uint64_t va, uint32_t bytes, uint64_t atlas_
   const int32_t n = kwfex_cf_page_slice_read_span(va, req, &off);
   if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
   if ((uint32_t)n >= bytes) {
-    const uint32_t slot = g_src_win_next & (KBT1_ATLAS_WIN_SLOTS - 1u);
-    g_src_win_next = slot + 1u;
-    if (g_src_win_cnt < KBT1_ATLAS_WIN_SLOTS) g_src_win_cnt++;
-    g_src_win[slot].va0 = va;
-    g_src_win[slot].va1 = va + (uint64_t)(uint32_t)n;
-    g_src_win[slot].off = off;
-    g_src_last = g_src_win[slot];
+    const struct slice_win w = { va, va + (uint64_t)(uint32_t)n, off, g_batch_epoch };
+    g_src_win[splitmix_slot(va >> 16u, KBT1_ATLAS_WIN_SLOTS - 1u)] = w;
+    mru_promote(g_src_mru, &w);
     *out_off = off;
     return KWFEX_CF_ST_OK;
   }
@@ -1086,7 +1248,7 @@ static int32_t validate_cmd(const struct kbt1_cmd_v1 *c, uint64_t dst_va, uint64
   const uint64_t atlas_bytes = (uint64_t)c->src_stride * (uint64_t)c->src_atlas_h;
   if (atlas_bytes > KBT1_MAX_SRC_BYTES) return -KWFEX_CF_ST_OVERFLOW;
   if (ranges_overlap(c->src_va, atlas_bytes, dst_va, dst_bytes)) return -KWFEX_CF_ST_OVERLAP;
-  return kwfex_cf_preflight_read_span(c->src_va, atlas_bytes);
+  return preflight_read_span_dedup(c->src_va, atlas_bytes);
 }
 
 static int32_t exec_scroll_self_m1(
@@ -1147,8 +1309,10 @@ uint32_t kbt1_mem1_long_size(void) { return (uint32_t)sizeof(long); }
 
 static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
   int32_t rc = 0;
-  if ((rc = kwfex_cf_preflight_read_span(req_va, sizeof(struct kbt1_batch_req_v1))) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_write_span(req_va + offsetof(struct kbt1_batch_req_v1, out_cmds_done), 8u)) != 0) return rc;
+  /* Bump O(1) batch epoch BEFORE any preflight so ZERO tags survive across calls! */
+  reset_batch_caches(0u);
+  if ((rc = preflight_read_span_dedup(req_va, sizeof(struct kbt1_batch_req_v1))) != 0) return rc;
+  if ((rc = preflight_write_span_dedup(req_va + offsetof(struct kbt1_batch_req_v1, out_cmds_done), 8u)) != 0) return rc;
 
   struct kbt1_batch_req_v1 req;
   if ((rc = g_read_all(req_va, &req, (uint32_t)sizeof(req))) != 0) return rc;
@@ -1163,20 +1327,15 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
   const uint64_t cmds_bytes = (uint64_t)req.cmd_count * sizeof(struct kbt1_cmd_v1);
   if (ranges_overlap(req.cmds_va, cmds_bytes, req.dst_dib_va, dib_bytes)) return -KWFEX_CF_ST_OVERLAP;
 
-  /* Whole-batch atomic preflight BEFORE any guest framebuffer mutation! */
-  if ((rc = kwfex_cf_preflight_read_span(req.cmds_va, cmds_bytes)) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_read_span(req.dst_dib_va, dib_bytes)) != 0) return rc;
-  if ((rc = kwfex_cf_preflight_write_span(req.dst_dib_va, dib_bytes)) != 0) return rc;
+  /* Whole-batch atomic preflight BEFORE any guest framebuffer mutation (deduped intra-batch)! */
+  if ((rc = preflight_read_span_dedup(req.cmds_va, cmds_bytes)) != 0) return rc;
+  if ((rc = preflight_read_span_dedup(req.dst_dib_va, dib_bytes)) != 0) return rc;
+  if ((rc = preflight_write_span_dedup(req.dst_dib_va, dib_bytes)) != 0) return rc;
   if ((rc = g_read_all(req.cmds_va, g_cmds, (uint32_t)cmds_bytes)) != 0) return rc;
   for (uint32_t i = 0u; i < req.cmd_count; ++i) {
     if ((rc = validate_cmd(&g_cmds[i], req.dst_dib_va, dib_bytes)) != 0) return rc;
   }
-
-  /* Clear per-batch backing-offset window caches so every new call observes live DTLB mappings. */
-  g_dst_last.va0 = 1u; g_dst_last.va1 = 0u; g_dst_last.off = 0u;
-  g_dst_win_cnt = 0u; g_dst_win_next = 0u; g_dst_base_va = req.dst_dib_va;
-  g_src_last.va0 = 1u; g_src_last.va1 = 0u; g_src_last.off = 0u;
-  g_src_win_cnt = 0u; g_src_win_next = 0u;
+  g_dst_base_va = req.dst_dib_va;
 
   const uint64_t dib_end = req.dst_dib_va + dib_bytes;
   const int32_t cx0 = req.clip_x0 < 0 ? 0 : req.clip_x0;
@@ -1188,12 +1347,14 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
   for (uint32_t ci = 0u; ci < req.cmd_count; ++ci) {
     const struct kbt1_cmd_v1 *c = &g_cmds[ci];
     if (c->op == KBT1_CMD_SCROLL_SELF) {
+      g_src_base_va = req.dst_dib_va;
       rc = exec_scroll_self_m1(c, req.dst_dib_va, dib_end, req.dst_width, req.dst_height,
                                req.dst_stride, cx0, cy0, cx1, cy1, &px_drawn);
       if (rc != 0) return rc;
       continue;
     }
     if (c->op == KBT1_CMD_STRETCH_RECT) {
+      g_src_base_va = c->src_va;
       rc = exec_stretch_rect_m1(c, req.dst_dib_va, dib_end, req.dst_stride, req.dst_fmt,
                                 cx0, cy0, cx1, cy1, &px_drawn);
       if (rc != 0) return rc;
@@ -1245,6 +1406,7 @@ static int32_t exec_batch_mem1_impl(uint64_t req_va, int use_simd) {
     const uint32_t s_bpp = fmt_bpp(c->src_fmt);
     const uint32_t s_row_bytes = cw * s_bpp;
     const uint64_t atlas_end = c->src_va + (uint64_t)c->src_stride * (uint64_t)c->src_atlas_h;
+    g_src_base_va = c->src_va;
     for (int32_t dy = y_lo; dy < y_hi; ++dy) {
       const uint32_t sy = c->src_y + (uint32_t)(dy - c->dst_y);
       const uint64_t d_rva = req.dst_dib_va + (uint64_t)(uint32_t)dy * req.dst_stride + (uint64_t)(uint32_t)x_lo * 4u;

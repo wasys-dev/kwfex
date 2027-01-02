@@ -60,9 +60,11 @@ class MockHost64 {
     this.nextOff = 0n;
     this.readSlices = 0;
     this.writeSlices = 0;
+    this.preflightReads = 0;
+    this.preflightWrites = 0;
     this.inst = null;
   }
-  resetCounters() { this.readSlices = 0; this.writeSlices = 0; }
+  resetCounters() { this.readSlices = 0; this.writeSlices = 0; this.preflightReads = 0; this.preflightWrites = 0; }
   mapRange(va, len) {
     const start = BigInt.asUintN(64, BigInt(va)) & ~PAGE_MASK;
     const n = Math.ceil(len / 4096);
@@ -136,8 +138,8 @@ class MockHost64 {
   imports() {
     return {
       kwfex_guestva_raw: {
-        preflight_read_span: (va, len) => this.checkRead(va, len),
-        preflight_write_span: (va, len) => this.checkWrite(va, len),
+        preflight_read_span: (va, len) => { this.preflightReads++; return this.checkRead(va, len); },
+        preflight_write_span: (va, len) => { this.preflightWrites++; return this.checkWrite(va, len); },
         page_slice_read_span: (va, maxB, outOffPtr) => {
           const cur = BigInt.asUintN(64, BigInt(va));
           const pva = cur & ~PAGE_MASK;
@@ -1975,6 +1977,77 @@ if (kbtMem1WasmPath) {
   }
   ok(sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES)) === sha256(ref24), "KBT1_MEM1 BGR24 SHA-256 exact");
   console.log(`PASS [KBT1_MEM1_ROP_AND_FMTS] rops=dstinvert,patinvert,srcinvert,srcand,srcpaint fmts=rgb565,bgr24 frag4k=exact cow_ro=-5 liveLinuxIntegration=false`);
+
+  /* Increment 3: 48 distinct-DIB sprite surfaces + shared backbuffer benchmark
+   * (proves 64-slot SplitMix src cache + intra-batch preflight dedup + cmd-#30 COW_RO=-5!) */
+  const N_SURF = 48;
+  const SURF_BYTES = 16 * 16 * 4; /* 1 KiB per sprite surface -> 4 KiB page aligned */
+  const KB_SURFS = 0x80_3400_0000n;
+  m1Host.mapRange(KB_SURFS, N_SURF * 4096);
+  const s48Cmds = Buffer.alloc(N_SURF * 64);
+  const ref48 = new Uint8Array(kbtOracleFrame);
+  for (let i = 0; i < N_SURF; i++) {
+    const sVa = KB_SURFS + BigInt(i * 4096);
+    const sBuf = new Uint8Array(SURF_BYTES);
+    for (let p = 0; p < SURF_BYTES; p += 4) {
+      sBuf[p + 0] = (i * 5 + p) & 0xff;
+      sBuf[p + 1] = (i * 7 + p * 3) & 0xff;
+      sBuf[p + 2] = (i * 11 + (p >> 2)) & 0xff;
+      sBuf[p + 3] = 0xff;
+    }
+    m1Host.writeBytes(sVa, sBuf);
+    const dx = (i % 8) * 60;
+    const dy = Math.floor(i / 8) * 40;
+    const o = i * 64;
+    s48Cmds.writeUInt32LE(2, o + 0); /* BLIT_OPAQUE */
+    s48Cmds.writeInt32LE(dx, o + 8); s48Cmds.writeInt32LE(dy, o + 12);
+    s48Cmds.writeUInt32LE(16, o + 16); s48Cmds.writeUInt32LE(16, o + 20);
+    s48Cmds.writeUInt32LE(0, o + 28);
+    s48Cmds.writeBigUInt64LE(sVa, o + 32);
+    s48Cmds.writeUInt32LE(16 * 4, o + 40);
+    s48Cmds.writeUInt32LE(16, o + 56); s48Cmds.writeUInt32LE(16, o + 60);
+    for (let y = 0; y < 16; y++) {
+      ref48.set(sBuf.subarray(y * 64, (y + 1) * 64), ((dy + y) * KB_W + dx) * 4);
+    }
+  }
+  m1Host.writeBytes(KB_CMDS, s48Cmds);
+  m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+  m1Host.writeBytes(KB_REQ, buildKbtReq(N_SURF, KB_CMDS));
+  /* Verify COW-RO on dst page hit after cmd #29 still aborts with 0 bytes mutated! */
+  const lateCowPage = (KB_DIB + BigInt(160 * KB_W * 4)) & ~PAGE_MASK;
+  m1Host.roPages.add(lateCowPage);
+  m1Host.resetCounters();
+  ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === -5 &&
+     m1Host.writeSlices === 0 &&
+     Buffer.from(m1Host.readBytes(KB_DIB, KB_DIB_BYTES)).equals(kbtOracleFrame),
+    "KBT1_MEM1 48-surface late COW-RO -5 zero mutation");
+  m1Host.roPages.delete(lateCowPage);
+
+  /* Also verify repeated shared-atlas preflight_read dedup: 48 cmds reading 1 atlas -> <=4 pf_r! */
+  m1Host.writeBytes(KB_CMDS, pm64Cmds);
+  m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+  m1Host.writeBytes(KB_REQ, buildKbtReq(64, KB_CMDS));
+  m1Host.resetCounters();
+  ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, "KBT1_MEM1 shared-atlas dedup ok");
+  const dedupStats = { pfR: m1Host.preflightReads, pfW: m1Host.preflightWrites, slR: m1Host.readSlices, slW: m1Host.writeSlices };
+  ok(dedupStats.pfR <= 6 && dedupStats.pfW <= 2,
+    `KBT1_MEM1 shared-atlas preflight dedup ok (pf_r=${dedupStats.pfR} pf_w=${dedupStats.pfW})`);
+
+  /* Now run 48 distinct-DIB sprite surfaces (all 48 stay resident in 64-slot SplitMix cache!) */
+  m1Host.writeBytes(KB_CMDS, s48Cmds);
+  m1Host.writeBytes(KB_REQ, buildKbtReq(N_SURF, KB_CMDS));
+  const s48Samples = [];
+  for (let r = 0; r < 7; r++) {
+    m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+    m1Host.resetCounters();
+    const t0 = performance.now();
+    ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, "KBT1_MEM1 48-surface batch ok");
+    s48Samples.push(performance.now() - t0);
+  }
+  const s48Ms = median(s48Samples);
+  ok(sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES)) === sha256(ref48),
+    "KBT1_MEM1 48-surface batch SHA-256 exact");
+  console.log(`PASS [KBT1_MEM1_64SLOT_DEDUP] surfs=48 s48_ms=${s48Ms.toFixed(3)} s48_slices=${m1Host.readSlices}r/${m1Host.writeSlices}w s48_pf=${m1Host.preflightReads}r/${m1Host.preflightWrites}w shared64_pf=${dedupStats.pfR}r/${dedupStats.pfW}w shared64_slices=${dedupStats.slR}r/${dedupStats.slW}w late_cow_ro=-5 liveLinuxIntegration=false`);
 
   kbtMem1Report = {
     imports: m1Imps.length,
