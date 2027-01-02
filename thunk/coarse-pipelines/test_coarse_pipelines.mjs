@@ -1358,7 +1358,7 @@ if (kadMem1WasmPath) {
         chunk("IEND", Buffer.alloc(0)),
       ]);
     };
-    const widths = [1, 3, 4, 5, 6, 7, 8, 19];
+    const widths = [1, 2, 3, 4, 5, 6, 7, 8, 19];
     const h = 5;
     for (const w of widths) {
       const rgb = Buffer.alloc(w * h * 3);

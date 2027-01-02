@@ -596,10 +596,11 @@ static int32_t decode_png_mem(uint32_t src_len, uint32_t *out_w, uint32_t *out_h
       /* Peel up to 2 trailing pixels so every 16 B v128 load stays strictly inside [0, rgb_stride). */
       for (; x >= 0 && static_cast<uint32_t>(x) >= 3u &&
              static_cast<uint32_t>(x - 3) * 3u + 16u > rgb_stride; --x) {
-        dst[x * 4 + 0] = src[x * 3 + 0];
-        dst[x * 4 + 1] = src[x * 3 + 1];
-        dst[x * 4 + 2] = src[x * 3 + 2];
-        dst[x * 4 + 3] = 255u;
+        const uint32_t px = static_cast<uint32_t>(src[x * 3 + 0])
+                          | (static_cast<uint32_t>(src[x * 3 + 1]) << 8u)
+                          | (static_cast<uint32_t>(src[x * 3 + 2]) << 16u)
+                          | 0xff000000u;
+        *reinterpret_cast<kwfex_u32_ua *>(dst + x * 4) = px;
       }
       for (; x >= 3; x -= 4) {
         const uint32_t bx = static_cast<uint32_t>(x - 3);
@@ -609,10 +610,11 @@ static int32_t decode_png_mem(uint32_t src_len, uint32_t *out_w, uint32_t *out_h
       }
 #endif
       for (; x >= 0; --x) {
-        dst[x * 4 + 0] = src[x * 3 + 0];
-        dst[x * 4 + 1] = src[x * 3 + 1];
-        dst[x * 4 + 2] = src[x * 3 + 2];
-        dst[x * 4 + 3] = 255u;
+        const uint32_t px = static_cast<uint32_t>(src[x * 3 + 0])
+                          | (static_cast<uint32_t>(src[x * 3 + 1]) << 8u)
+                          | (static_cast<uint32_t>(src[x * 3 + 2]) << 16u)
+                          | 0xff000000u;
+        *reinterpret_cast<kwfex_u32_ua *>(dst + x * 4) = px;
       }
     }
   } else {
