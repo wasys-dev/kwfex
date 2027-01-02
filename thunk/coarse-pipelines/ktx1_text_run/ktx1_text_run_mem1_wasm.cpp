@@ -543,7 +543,14 @@ static int32_t blend_glyph_into_mem1(
   const uint32_t span_w = static_cast<uint32_t>(x_hi - x_lo);
   const uint32_t span_bytes = span_w * 4u;
   uint32_t pixels_hit = 0u;
+  uint64_t dw_va0 = 0u, dw_va1 = 0u, dw_off = 0u;
+  const int full_fga = (fg_a == 255u);
+#ifdef __wasm_simd128__
+  const v128_t sw_lo = wasm_i8x16_make(0, -1, 0, -1, 0, -1, 0, -1, 1, -1, 1, -1, 1, -1, 1, -1);
+  const v128_t sw_hi = wasm_i8x16_make(2, -1, 2, -1, 2, -1, 2, -1, 3, -1, 3, -1, 3, -1, 3, -1);
+#endif
 
+  /* Stage AI: inline dst MRU window stepping + skip /255 on fg_a==255 + i8x16.swizzle gray broadcast. */
   for (int32_t dy = y_lo; dy < y_hi; ++dy) {
     const uint32_t src_r = static_cast<uint32_t>(dy - gy0);
     const uint8_t *srow = g->pitch >= 0
@@ -552,8 +559,18 @@ static int32_t blend_glyph_into_mem1(
     const uint64_t rva = dib_va + static_cast<uint64_t>(static_cast<uint32_t>(dy)) * dst_stride
                        + static_cast<uint64_t>(static_cast<uint32_t>(x_lo)) * 4u;
     uint64_t doff = 0u;
-    const int32_t drc = dst_span_slice(rva, span_bytes, dib_end, &doff);
-    if (drc < 0 && drc != KTX1_MEM1_SPLIT_SLICE) return drc;
+    int32_t drc = 0;
+    if (rva >= dw_va0 && rva < dw_va1 && static_cast<uint64_t>(span_bytes) <= (dw_va1 - rva)) {
+      doff = dw_off + (rva - dw_va0);
+    } else {
+      drc = dst_span_slice(rva, span_bytes, dib_end, &doff);
+      if (drc < 0 && drc != KTX1_MEM1_SPLIT_SLICE) return drc;
+      if (drc == 0 && g_dst_mru[0].epoch == g_dst_epoch) {
+        dw_va0 = g_dst_mru[0].va0;
+        dw_va1 = g_dst_mru[0].va1;
+        dw_off = g_dst_mru[0].off;
+      }
+    }
 
     if (drc == 0) {
       int32_t dx = x_lo;
@@ -561,18 +578,18 @@ static int32_t blend_glyph_into_mem1(
       if (is_lcd) {
         for (; dx + 4 <= x_hi; dx += 4) {
           const uint8_t *sp = srow + static_cast<uint32_t>(dx - gx0) * 3u;
-          const uint32_t ar0 = (static_cast<uint32_t>(sp[0])  * fg_a + 127u) / 255u;
-          const uint32_t ag0 = (static_cast<uint32_t>(sp[1])  * fg_a + 127u) / 255u;
-          const uint32_t ab0 = (static_cast<uint32_t>(sp[2])  * fg_a + 127u) / 255u;
-          const uint32_t ar1 = (static_cast<uint32_t>(sp[3])  * fg_a + 127u) / 255u;
-          const uint32_t ag1 = (static_cast<uint32_t>(sp[4])  * fg_a + 127u) / 255u;
-          const uint32_t ab1 = (static_cast<uint32_t>(sp[5])  * fg_a + 127u) / 255u;
-          const uint32_t ar2 = (static_cast<uint32_t>(sp[6])  * fg_a + 127u) / 255u;
-          const uint32_t ag2 = (static_cast<uint32_t>(sp[7])  * fg_a + 127u) / 255u;
-          const uint32_t ab2 = (static_cast<uint32_t>(sp[8])  * fg_a + 127u) / 255u;
-          const uint32_t ar3 = (static_cast<uint32_t>(sp[9])  * fg_a + 127u) / 255u;
-          const uint32_t ag3 = (static_cast<uint32_t>(sp[10]) * fg_a + 127u) / 255u;
-          const uint32_t ab3 = (static_cast<uint32_t>(sp[11]) * fg_a + 127u) / 255u;
+          const uint32_t ar0 = full_fga ? sp[0]  : ((static_cast<uint32_t>(sp[0])  * fg_a + 127u) / 255u);
+          const uint32_t ag0 = full_fga ? sp[1]  : ((static_cast<uint32_t>(sp[1])  * fg_a + 127u) / 255u);
+          const uint32_t ab0 = full_fga ? sp[2]  : ((static_cast<uint32_t>(sp[2])  * fg_a + 127u) / 255u);
+          const uint32_t ar1 = full_fga ? sp[3]  : ((static_cast<uint32_t>(sp[3])  * fg_a + 127u) / 255u);
+          const uint32_t ag1 = full_fga ? sp[4]  : ((static_cast<uint32_t>(sp[4])  * fg_a + 127u) / 255u);
+          const uint32_t ab1 = full_fga ? sp[5]  : ((static_cast<uint32_t>(sp[5])  * fg_a + 127u) / 255u);
+          const uint32_t ar2 = full_fga ? sp[6]  : ((static_cast<uint32_t>(sp[6])  * fg_a + 127u) / 255u);
+          const uint32_t ag2 = full_fga ? sp[7]  : ((static_cast<uint32_t>(sp[7])  * fg_a + 127u) / 255u);
+          const uint32_t ab2 = full_fga ? sp[8]  : ((static_cast<uint32_t>(sp[8])  * fg_a + 127u) / 255u);
+          const uint32_t ar3 = full_fga ? sp[9]  : ((static_cast<uint32_t>(sp[9])  * fg_a + 127u) / 255u);
+          const uint32_t ag3 = full_fga ? sp[10] : ((static_cast<uint32_t>(sp[10]) * fg_a + 127u) / 255u);
+          const uint32_t ab3 = full_fga ? sp[11] : ((static_cast<uint32_t>(sp[11]) * fg_a + 127u) / 255u);
           const uint32_t am0 = ar0 > ag0 ? (ar0 > ab0 ? ar0 : ab0) : (ag0 > ab0 ? ag0 : ab0);
           const uint32_t am1 = ar1 > ag1 ? (ar1 > ab1 ? ar1 : ab1) : (ag1 > ab1 ? ag1 : ab1);
           const uint32_t am2 = ar2 > ag2 ? (ar2 > ab2 ? ar2 : ab2) : (ag2 > ab2 ? ag2 : ab2);
@@ -597,16 +614,17 @@ static int32_t blend_glyph_into_mem1(
         for (; dx + 4 <= x_hi; dx += 4) {
           const uint8_t *sp = srow + static_cast<uint32_t>(dx - gx0);
           if ((static_cast<uint32_t>(sp[0]) | sp[1] | sp[2] | sp[3]) == 0u) continue;
-          const uint32_t ea0 = (static_cast<uint32_t>(sp[0]) * fg_a + 127u) / 255u;
-          const uint32_t ea1 = (static_cast<uint32_t>(sp[1]) * fg_a + 127u) / 255u;
-          const uint32_t ea2 = (static_cast<uint32_t>(sp[2]) * fg_a + 127u) / 255u;
-          const uint32_t ea3 = (static_cast<uint32_t>(sp[3]) * fg_a + 127u) / 255u;
+          const uint32_t ea0 = full_fga ? sp[0] : ((static_cast<uint32_t>(sp[0]) * fg_a + 127u) / 255u);
+          const uint32_t ea1 = full_fga ? sp[1] : ((static_cast<uint32_t>(sp[1]) * fg_a + 127u) / 255u);
+          const uint32_t ea2 = full_fga ? sp[2] : ((static_cast<uint32_t>(sp[2]) * fg_a + 127u) / 255u);
+          const uint32_t ea3 = full_fga ? sp[3] : ((static_cast<uint32_t>(sp[3]) * fg_a + 127u) / 255u);
           if ((ea0 | ea1 | ea2 | ea3) == 0u) continue;
           pixels_hit += (ea0 != 0u) + (ea1 != 0u) + (ea2 != 0u) + (ea3 != 0u);
           const uint64_t poff = doff + static_cast<uint64_t>(static_cast<uint32_t>(dx - x_lo)) * 4u;
           const v128_t dv = m1_load_v128(poff);
-          const v128_t a_lo = wasm_i16x8_make(ea0, ea0, ea0, ea0, ea1, ea1, ea1, ea1);
-          const v128_t a_hi = wasm_i16x8_make(ea2, ea2, ea2, ea2, ea3, ea3, ea3, ea3);
+          const v128_t ev = wasm_i32x4_splat(static_cast<int32_t>(ea0 | (ea1 << 8u) | (ea2 << 16u) | (ea3 << 24u)));
+          const v128_t a_lo = wasm_i8x16_swizzle(ev, sw_lo);
+          const v128_t a_hi = wasm_i8x16_swizzle(ev, sw_hi);
           const v128_t lo = ktx1_blend_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), fg16, a_lo, a_lo, v255, a_mask);
           const v128_t hi = ktx1_blend_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), fg16, a_hi, a_hi, v255, a_mask);
           m1_store_v128(poff, wasm_u8x16_narrow_i16x8(lo, hi));
