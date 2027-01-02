@@ -971,6 +971,47 @@ jobs:
             --trials 1
           echo "PROTON_COMBINED_KTX2_KDF2_SMOKE_OK=1"
 
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: '53291249246'
+          name: proton11-multisub-profile-report-49c932e2681db08b6ee6d3d54a7aa3e8c68e9fc0
+          path: inputs/baseline-report
+
+      - name: Verify live KTX2/KDF2 consumer telemetry & pixel SHA-256 parity vs proton_stock_x86
+        run: |
+          set -euo pipefail
+          echo "=== Guest stderr KTX2_W32_STATS / KDF2_W32_STATS ==="
+          grep -H -E 'KTX2_W32_STATS|KDF2_W32_STATS' out/proton11-consumer-smoke/*stderr*.txt || echo "CONSUMER_W32_STATS=NONE_EMITTED"
+          echo "=== Host *.ktx2_kdf2.json dispatch & slice telemetry + SHA-256 parity ==="
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const dir = "out/proton11-consumer-smoke";
+            const smoke = JSON.parse(fs.readFileSync(path.join(dir, "proton_consumer_hooks_smoke-raw.json"), "utf8"));
+            const base = JSON.parse(fs.readFileSync("inputs/baseline-report/proton_stock_x86-raw.json", "utf8"));
+            let failures = 0;
+            let totalKtx2 = 0;
+            let totalKdf2 = 0;
+            for (const [wk, entry] of Object.entries(smoke.workloads || {})) {
+              const sSha = entry.guest_result && entry.guest_result.final_fb_sha256;
+              const bSha = base.workloads && base.workloads[wk] && base.workloads[wk].guest_result && base.workloads[wk].guest_result.final_fb_sha256;
+              const ok = Boolean(sSha && bSha && sSha === bSha);
+              if (!ok) failures++;
+              const extraFile = path.join(dir, "proton_consumer_hooks_smoke-" + wk + "-stats.ktx2_kdf2.json");
+              let ex = null;
+              if (fs.existsSync(extraFile)) ex = JSON.parse(fs.readFileSync(extraFile, "utf8"));
+              const byOp = (ex && ex.byOp) || {};
+              const ktx2Calls = Object.entries(byOp).filter(([k]) => k.startsWith("ktx2_")).reduce((a, [, v]) => a + Number(v || 0), 0);
+              const kdf2Calls = Object.entries(byOp).filter(([k]) => k.startsWith("kdf2_")).reduce((a, [, v]) => a + Number(v || 0), 0);
+              totalKtx2 += ktx2Calls;
+              totalKdf2 += kdf2Calls;
+              console.log("SMOKE_PARITY wk=" + wk + " ok=" + ok + " sha=" + sSha + " ktx2=" + ktx2Calls + " kdf2=" + kdf2Calls + " host_slices=" + ((ex && ex.hostPageSliceCalls) || 0) + " v2=" + ((ex && ex.dtlbV2BoundCalls) || 0) + " traps=" + ((ex && ex.kdf2TrapHits) || 0) + " byOp=" + JSON.stringify(byOp));
+            }
+            console.log("SMOKE_HOOK_TOTALS ktx2_calls=" + totalKtx2 + " kdf2_calls=" + totalKdf2 + " sha_failures=" + failures);
+            if (failures > 0) process.exit(1);
+          '
+
       - name: Upload opt-in GE-Proton11-20 consumer smoke artifacts
         if: always()
         uses: actions/upload-artifact@v4
