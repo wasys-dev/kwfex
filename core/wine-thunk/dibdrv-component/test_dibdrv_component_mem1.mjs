@@ -1020,11 +1020,11 @@ try {
       dvTlb.setBigUint64(Number(TLB_W_BASE + idx * 16n + 8n), hostOff, true);
     }
   };
-  assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, 1) | 0, 0);
-  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 1) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, 1n) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 1n) | 0, 0);
   const asidSw0 = ex.kwfex_mem1_dtlb_get_asid_switches() >>> 0;
   // Same-ASID re-bind must be zero-churn.
-  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 1) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 1n) | 0, 0);
   assert.equal(ex.kwfex_mem1_dtlb_get_asid_switches() >>> 0, asidSw0, "same-ASID rebind churned");
   ex.kwfex_mem1_dtlb_stats_reset();
   host.resetCounts();
@@ -1049,7 +1049,7 @@ try {
   assert.equal(aliasCounts.writeSlices, 0, `expected 0 alias writeSlices, got ${aliasCounts.writeSlices}`);
   assert.ok(victimHits >= 2, `expected victimHits >= 2, got ${victimHits}`);
   // ASID 2: CODE_FLAG write -> -6 with 0 JS writeSlices & 0 bytes mutated (victim cleared!).
-  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 2) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 2n) | 0, 0);
   assert.equal(ex.kwfex_mem1_dtlb_get_asid_switches() >>> 0, asidSw0 + 1);
   host.setMode(ALIAS_A, 4096, { codeMarked: true });
   setSlot0(ALIAS_A, offA, "CODE_FLAG");
@@ -1059,7 +1059,7 @@ try {
   host.setMode(ALIAS_A, 4096, {});
   assert.equal(sha256(host.readBytes(ALIAS_A, 4096)), sha256(aInit), "ASID2 CODE_FLAG mutated bytes");
   // ASID 3: fork() COW_RO -> -5 with 0 bytes mutated!
-  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 3) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 3n) | 0, 0);
   host.setMode(ALIAS_A, 4096, { cowRo: true });
   setSlot0(ALIAS_A, offA, "INVALID");
   assert.equal(ex.kwfex_mem1_page_slice_write_span(ALIAS_A, 4096, outOffPtr) | 0, -5, "ASID3 COW_RO must return -5");
@@ -1068,19 +1068,19 @@ try {
   // ASID 4 + gen_v2 invalidation clears victim cache cleanly!
   const GEN_V2_OFF = BigInt(28 * 1024 * 1024);
   new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 10n, true);
-  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 4) | 0, 0);
-  assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, 4) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 4n) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, 4n) | 0, 0);
   const gv0 = ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0;
   new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 11n, true);
   setSlot0(ALIAS_C, offC, "OK");
   assert.equal(readAlias(ALIAS_C), offC);
   assert.equal(ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0, gv0 + 1, "gen_v2 bump did not invalidate");
-  assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, 4) | 0, 0);
-  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, 4n) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
   console.log(`KDF2_DTLB_V2_ALIAS_VICTIM_PASS aliases=3 coalesce_max=64p warm_slices=${aliasCounts.readSlices}r/${aliasCounts.writeSlices}w victim_hits=${victimHits} asid_switches=${(ex.kwfex_mem1_dtlb_get_asid_switches() >>> 0) - asidSw0} code_flag=-6 cow_ro=-5 gen_v2=1 bytes_mutated=0 mode=v8_mock_tlb_only`);
 
   // 15. Stage P1: Targeted invalidate_range(ALIAS_A, 4096) keeps ALIAS_B/ALIAS_C warm (0r/0w)!
-  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 5) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 5n) | 0, 0);
   setSlot0(ALIAS_A, offA, "OK"); assert.equal(readAlias(ALIAS_A), offA);
   setSlot0(ALIAS_B, offB, "OK"); assert.equal(readAlias(ALIAS_B), offB);
   setSlot0(ALIAS_C, offC, "OK"); assert.equal(readAlias(ALIAS_C), offC);
@@ -1099,10 +1099,10 @@ try {
   assert.equal(ex.kwfex_mem1_page_slice_write_span(ALIAS_A, 4096, outOffPtr) | 0, -6, "invalidated ALIAS_A CODE_FLAG must return -6");
   host.setMode(ALIAS_A, 4096, {});
   assert.equal(sha256(host.readBytes(ALIAS_A, 4096)), sha256(aInit), "invalidated ALIAS_A CODE_FLAG mutated bytes");
-  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
   console.log(`KDF2_DTLB_INVALIDATE_RANGE_PASS hot_preserved=B,C warm_slices=${irWarm.readSlices}r/${irWarm.writeSlices}w target_code_flag=-6 bytes_mutated=0 mode=v8_mock_tlb_only`);
 
-  // 16. Stage U1: Dual resident Wasm instances sharing one mem0 + DTLB v2 bus protocol
+  // 16. Stage U1: Dual resident Wasm instances sharing one mem0 + DTLB v2 bus protocol (64-bit ASID!)
   let ex2 = null;
   ex2 = new WebAssembly.Instance(compMod, {
     kwfex_guest_mem: { memory: host.memory },
@@ -1115,8 +1115,12 @@ try {
     assert.equal(got, 4096, `dual-bus read_span failed for 0x${va.toString(16)}: ${got}`);
     return new DataView(inst.memory.buffer).getBigUint64(ptr, true);
   };
-  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 10) | 0, 0);
-  assert.equal(ex2.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 10) | 0, 0);
+  const ASID_A = 0x10000000an;
+  const ASID_B = 0x20000000an; // differs ONLY in high 32 bits!
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_A) | 0, 0);
+  assert.equal(ex2.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_A) | 0, 0);
+  const swA0 = ex.kwfex_mem1_dtlb_get_asid_switches() >>> 0;
+  const swB0 = ex2.kwfex_mem1_dtlb_get_asid_switches() >>> 0;
   setSlot0(ALIAS_A, offA, "OK");
   assert.equal(readAliasOn(ex, outOffPtr, ALIAS_A), offA);
   assert.equal(readAliasOn(ex2, outOffPtr2, ALIAS_A), offA);
@@ -1146,9 +1150,11 @@ try {
   assert.equal(host.getCounts().writeSlices, 0);
   host.setMode(ALIAS_A, 4096, {});
   assert.equal(sha256(host.readBytes(ALIAS_A, 4096)), sha256(aInit));
-  // ASID switch 10 -> 11 + COW_RO -> BOTH return -5 with 0 bytes mutated!
-  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 11) | 0, 0);
-  assert.equal(ex2.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, 11) | 0, 0);
+  // High-word-only 64-bit ASID switch ASID_A -> ASID_B + COW_RO -> BOTH bump switches & return -5!
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_B) | 0, 0);
+  assert.equal(ex2.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_B) | 0, 0);
+  assert.equal(ex.kwfex_mem1_dtlb_get_asid_switches() >>> 0, swA0 + 1, "64-bit ASID high-word switch missed on ex");
+  assert.equal(ex2.kwfex_mem1_dtlb_get_asid_switches() >>> 0, swB0 + 1, "64-bit ASID high-word switch missed on ex2");
   host.setMode(ALIAS_A, 4096, { cowRo: true });
   setSlot0(ALIAS_A, offA, "INVALID");
   assert.equal(ex.kwfex_mem1_page_slice_write_span(ALIAS_A, 4096, outOffPtr) | 0, -5);
@@ -1157,8 +1163,8 @@ try {
   assert.equal(sha256(host.readBytes(ALIAS_A, 4096)), sha256(aInit));
   // Shared gen_v2 bump invalidates BOTH instances cleanly!
   new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 20n, true);
-  assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, 11) | 0, 0);
-  assert.equal(ex2.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, 11) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, ASID_B) | 0, 0);
+  assert.equal(ex2.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, ASID_B) | 0, 0);
   const gA0 = ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0;
   const gB0 = ex2.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0;
   new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 21n, true);
@@ -1168,11 +1174,11 @@ try {
   assert.equal(ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0, gA0 + 1);
   assert.equal(ex2.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0, gB0 + 1);
   // unbindAll
-  assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, 11) | 0, 0);
-  assert.equal(ex2.kwfex_mem1_bind_gen_v2(0n, 0, 11) | 0, 0);
-  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0) | 0, 0);
-  assert.equal(ex2.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0) | 0, 0);
-  console.log(`KDF2_DUAL_BUS_COEXIST_PASS insts=2 hot_preserved=B,C warm_slices=${busWarm.readSlices}r/${busWarm.writeSlices}w code_flag=-6,-6 cow_ro=-5,-5 gen_v2_synced=1 unbind_all=1 bytes_mutated=0 mode=v8_mock_tlb_only`);
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, ASID_B) | 0, 0);
+  assert.equal(ex2.kwfex_mem1_bind_gen_v2(0n, 0, ASID_B) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
+  assert.equal(ex2.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
+  console.log(`KDF2_DUAL_BUS_COEXIST_PASS insts=2 asid64=1 hot_preserved=B,C warm_slices=${busWarm.readSlices}r/${busWarm.writeSlices}w code_flag=-6,-6 cow_ro=-5,-5 gen_v2_synced=1 unbind_all=1 bytes_mutated=0 mode=v8_mock_tlb_only`);
 
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",

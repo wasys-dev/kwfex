@@ -51,7 +51,7 @@ extern int32_t kwfex_wine_dib_prim_dispatch_v1(const void *req_ptr, int32_t *sta
 static uint64_t g_dtlb_r_base = 0u;
 static uint64_t g_dtlb_w_base = 0u;
 static uint64_t g_dtlb_mem_bytes = 0u;
-static uint32_t g_dtlb_asid = 0u;
+static uint64_t g_dtlb_asid = 0u;
 static uint32_t g_asid_switches = 0u;
 static uint32_t g_dtlb_hits = 0u;
 static uint32_t g_dtlb_misses = 0u;
@@ -89,8 +89,9 @@ typedef struct {
   uint64_t mem_base;
   uint32_t span_len;
   uint32_t epoch;
-  uint32_t asid;
+  uint64_t asid;
   uint32_t is_write;
+  uint32_t pad;
 } victim_slot_t;
 
 static win_set_t     g_rcache[CACHE_SETS];
@@ -173,7 +174,7 @@ static inline int dtlb_table_valid(uint64_t base, uint64_t mem_bytes) {
 
 __attribute__((visibility("default")))
 int32_t kwfex_mem1_bind_dtlb_v2(
-    uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes, uint32_t asid_id) {
+    uint64_t tlb_r_base, uint64_t tlb_w_base, uint64_t guest_mem_bytes, uint64_t asid_id) {
   if (tlb_r_base == 0u && tlb_w_base == 0u) {
     epoch_bump();
     g_dtlb_r_base = 0u;
@@ -330,7 +331,7 @@ int32_t kwfex_mem1_bind_gen(uint64_t gen_off, uint32_t mode) {
 }
 
 __attribute__((visibility("default")))
-int32_t kwfex_mem1_bind_gen_v2(uint64_t gen_off, uint32_t mode, uint32_t asid_id) {
+int32_t kwfex_mem1_bind_gen_v2(uint64_t gen_off, uint32_t mode, uint64_t asid_id) {
   if (g_gen_off == gen_off && g_gen_mode == mode && g_dtlb_asid == asid_id) return 0;
   if (g_dtlb_asid != asid_id) {
     g_asid_switches++;
