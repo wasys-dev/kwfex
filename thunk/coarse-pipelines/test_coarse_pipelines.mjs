@@ -3806,6 +3806,44 @@ if (kbtMem1WasmPath) {
     scatApi.kwfex_mem1_bind_gen_v2(0n, 0n, 0n);
     scatApi.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n);
     console.log("PASS [KBT1_MEM1_DTLB_VICTIM_64MB_ALIAS] alias=0x7fffd0000000/0x7fffd4000000 warm=0r/0w/0pf gen_clear_code_flag=-6 asid_clear=ok stale=0 mode=v8_mock_tlb_only liveLinuxIntegration=false");
+
+    /* Stage S: Targeted kwfex_mem1_dtlb_invalidate_range(va, len) — evicts ONLY page X
+     * while keeping unrelated 64 MiB-aliased surfaces Y/Z warm at 0r/0w/0pf! */
+    const ALIAS_C = 0x7fff_d800_0000n; /* +128 MiB -> ALSO hashes to slot 0! */
+    const aliasOffC = scatHost.pages.get(SCAT_DST + 4096n);
+    new Uint8Array(scatMem.buffer, Number(aliasOffC), 64).fill(0x77);
+    new Uint8Array(scatMem.buffer, Number(aliasOffB), 64).set(aliasSrc);
+    scatApi.kwfex_mem1_bind_dtlb_v2(tlbRBase, tlbWBase, memBytes, 9n);
+    genDv.setBigUint64(Number(GEN_OFF), 200n, true);
+    scatApi.kwfex_mem1_bind_gen_v2(GEN_OFF, memBytes, 9n);
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_A, aliasOffA, 0);
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_A, aliasOffA, 1);
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_C, aliasOffC, 0);
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_C, aliasOffC, 1);
+    /* Slot 0 holds ALIAS_B. Selectively invalidate ONLY ALIAS_A! */
+    writeDtlbEntry(tlbRBase, ALIAS_B, ALIAS_B >> 12n, aliasOffB);
+    writeDtlbEntry(tlbWBase, ALIAS_B, ALIAS_B >> 12n, aliasOffB);
+    ok(scatApi.kbt1_mem1_dtlb_invalidate_range(ALIAS_A, 4096n) === 2,
+      "KBT1_MEM1 invalidate_range(ALIAS_A) evicted exact 2 R+W victim slots");
+    /* ALIAS_C (victim) + ALIAS_B (slot 0) MUST remain warm with 0r/0w/0pf! */
+    const alReqC = Buffer.from(alReq);
+    alReqC.writeBigUInt64LE(ALIAS_C, 24);
+    scatHost.writeBytes(SCAT_REQ, alReqC);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0 &&
+       Buffer.from(scatMem.buffer, Number(aliasOffC), 64).equals(aliasSrc),
+      "KBT1_MEM1 unrelated 64 MiB-aliased ALIAS_C stayed warm 0/0/0/0");
+    /* Invalidated ALIAS_A MUST miss victim cache & return -1 UNMAPPED (no stale reuse)! */
+    scatHost.writeBytes(SCAT_REQ, alReq);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -1 &&
+       scatHost.preflightWrites > 0,
+      "KBT1_MEM1 invalidated ALIAS_A missed victim cache -> -1 UNMAPPED");
+    scatApi.kwfex_mem1_bind_gen_v2(0n, 0n, 0n);
+    scatApi.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n);
+    console.log("PASS [KBT1_MEM1_DTLB_INVALIDATE_RANGE] evicted_x=2 yz_warm=0r/0w/0pf x_stale_blocked=-1 mode=v8_mock_tlb_only liveLinuxIntegration=false");
   }
 
   /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:

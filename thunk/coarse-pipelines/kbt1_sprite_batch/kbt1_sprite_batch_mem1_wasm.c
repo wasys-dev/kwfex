@@ -149,6 +149,10 @@ void kbt1_mem1_dtlb_victim_warm(uint64_t page_va, uint64_t host_off, uint32_t is
   kwfex_dtlb_victim_insert(&g_dtlb, page_va & ~4095ull, host_off & ~4095ull, is_write ? 1 : 0);
 }
 
+uint32_t kbt1_mem1_dtlb_invalidate_range(uint64_t va, uint64_t len) {
+  return kwfex_dtlb_invalidate_range(&g_dtlb, va, len);
+}
+
 void kwfex_mem1_bind_gen(uint64_t gen_off, uint64_t guest_mem_bytes) {
   kwfex_dtlb_bind_gen(&g_dtlb, gen_off, guest_mem_bytes);
 }

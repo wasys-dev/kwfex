@@ -180,6 +180,49 @@ extern "C" {
   }
 #endif
 
+#ifdef KWFEX_ZLIB_FAST_CRC32
+  /* Pure-MIT Slicing-by-8 IEEE 802.3 CRC-32 (poly 0xedb88320; zero zlib source). */
+  typedef uint32_t __attribute__((__aligned__(1))) kwfex_u32_ua;
+  static uint32_t g_crc32_t[8][256];
+  static int g_crc32_ready = 0;
+
+  static void kwfex_crc32_s8_init(void) {
+    for (uint32_t i = 0u; i < 256u; ++i) {
+      uint32_t c = i;
+      for (uint32_t b = 0u; b < 8u; ++b) {
+        c = (c & 1u) ? ((c >> 1u) ^ 0xedb88320u) : (c >> 1u);
+      }
+      g_crc32_t[0][i] = c;
+    }
+    for (uint32_t k = 1u; k < 8u; ++k) {
+      for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint32_t prev = g_crc32_t[k - 1u][i];
+        g_crc32_t[k][i] = (prev >> 8u) ^ g_crc32_t[0][prev & 0xffu];
+      }
+    }
+    g_crc32_ready = 1;
+  }
+
+  unsigned long kwfex_crc32_s8(unsigned long crc, const unsigned char *buf, size_t len) {
+    if (!g_crc32_ready) kwfex_crc32_s8_init();
+    uint32_t c = ~static_cast<uint32_t>(crc);
+    while (len >= 8u) {
+      c ^= *reinterpret_cast<const kwfex_u32_ua *>(buf);
+      const uint32_t d = *reinterpret_cast<const kwfex_u32_ua *>(buf + 4u);
+      c = g_crc32_t[7][c & 0xffu] ^ g_crc32_t[6][(c >> 8u) & 0xffu] ^
+          g_crc32_t[5][(c >> 16u) & 0xffu] ^ g_crc32_t[4][c >> 24u] ^
+          g_crc32_t[3][d & 0xffu] ^ g_crc32_t[2][(d >> 8u) & 0xffu] ^
+          g_crc32_t[1][(d >> 16u) & 0xffu] ^ g_crc32_t[0][d >> 24u];
+      buf += 8u;
+      len -= 8u;
+    }
+    while (len-- > 0u) {
+      c = (c >> 8u) ^ g_crc32_t[0][(c ^ *buf++) & 0xffu];
+    }
+    return static_cast<unsigned long>(~c);
+  }
+#endif
+
   __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
   int32_t kwfex_cf_preflight_read_span(uint64_t va, uint64_t len);
 

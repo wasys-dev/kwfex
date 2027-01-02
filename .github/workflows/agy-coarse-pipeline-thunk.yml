@@ -209,6 +209,16 @@ jobs:
           zsrc = zsrc[:zm.start()] + zhook + zsrc[zm.end():]
           open(zp, "w", encoding="utf-8").write(zsrc)
           print("ZLIB_SIMD_ADLER32_HOOK_OK")
+
+          cp = "out/zlib_mem1_src/crc32.c"
+          csrc = open(cp, "r", encoding="utf-8").read()
+          cm = re.search(r"(crc32_z\s*\([^)]*\)\s*\{)", csrc)
+          if not cm:
+              raise SystemExit("FATAL: failed to locate crc32_z in zlib crc32.c")
+          chook = cm.group(1) + "\n    { extern unsigned long kwfex_crc32_s8(unsigned long, const unsigned char *, z_size_t); if (buf != 0 && len >= 16) return kwfex_crc32_s8(crc, buf, len); }\n"
+          csrc = csrc[:cm.start()] + chook + csrc[cm.end():]
+          open(cp, "w", encoding="utf-8").write(csrc)
+          print("ZLIB_S8_CRC32_HOOK_OK")
           PYEOF
           Z_MEM1_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O3 -msimd128 -funroll-loops -flto -mno-atomics -DZ_SOLO -DSTDC -I "$Z_SHIM" -I out/zlib_mem1_src)
           clang "${Z_MEM1_FLAGS[@]}" -Wall -Wextra -Werror -c "$Z_SHIM/zlib_real_libc.c" -o out/zlib_mem1_w64/z_libc.o
@@ -222,7 +232,7 @@ jobs:
           done
           clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
             -fno-exceptions -fno-rtti -fno-threadsafe-statics -O3 -msimd128 -funroll-loops -flto -mno-atomics -Wall -Wextra -Werror \
-            -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -DKWFEX_PNG_SIMD_FILTER=1 -DKWFEX_ZLIB_SIMD_ADLER32=1 \
+            -DZ_SOLO -DSTDC -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0 -DKWFEX_PNG_SIMD_FILTER=1 -DKWFEX_ZLIB_SIMD_ADLER32=1 -DKWFEX_ZLIB_FAST_CRC32=1 \
             -I out/png_shim -I "$P_SHIM" -I "$Z_SHIM" \
             -isystem out/zlib_mem1_src -isystem out/png_mem1_src \
             -I thunk/coarse-pipelines/common -I thunk/coarse-pipelines/kad1_asset_decode \
@@ -283,6 +293,7 @@ jobs:
             --export=kwfex_mem1_bind_dtlb_v2 --export=kwfex_mem1_bind_gen_v2 \
             --export=kbt1_mem1_asid_switches --export=kbt1_mem1_dirty_epoch \
             --export=kbt1_mem1_dtlb_victim_warm \
+            --export=kbt1_mem1_dtlb_invalidate_range \
             --export=kbt1_mem1_gen_reloads \
             out/kbt_w64/kbt1_sprite_batch_mem1_wasm.o -o out/kbt1_sprite_batch_mem1_raw.wasm
           node --check thunk/coarse-pipelines/kbt1_sprite_batch/patch_kbt1_mem1.mjs

@@ -83,6 +83,34 @@ static inline void kwfex_dtlb_clear_victim(struct kwfex_inline_dtlb_state *st) {
   st->victim_next = 0u;
 }
 
+/* Selectively evicts ONLY victim-cache entries overlapping [va, va+len),
+ * leaving unrelated hot 64 MiB-aliased surfaces warm. Returns evicted count. */
+static inline uint32_t kwfex_dtlb_invalidate_range(
+    struct kwfex_inline_dtlb_state *st,
+    uint64_t va,
+    uint64_t len) {
+  if (len == 0u) return 0u;
+  const uint64_t end = va + len;
+  if (end < va) {
+    kwfex_dtlb_clear_victim(st);
+    return KWFEX_C2_DTLB_VICTIM_SLOTS;
+  }
+  const uint64_t vpn_lo = va >> 12u;
+  const uint64_t vpn_hi = (end - 1ull) >> 12u;
+  uint32_t evicted = 0u;
+  for (uint32_t i = 0u; i < KWFEX_C2_DTLB_VICTIM_SLOTS; ++i) {
+    if (st->victim[i].epoch != 0u &&
+        st->victim[i].vpn >= vpn_lo &&
+        st->victim[i].vpn <= vpn_hi) {
+      st->victim[i].epoch = 0u;
+      st->victim[i].vpn = 0u;
+      st->victim[i].host_page = 0u;
+      evicted++;
+    }
+  }
+  return evicted;
+}
+
 static inline void kwfex_dtlb_victim_insert(
     struct kwfex_inline_dtlb_state *st,
     uint64_t page_base,
