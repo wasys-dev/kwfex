@@ -7,6 +7,12 @@ on:
       - 'test/real-app-profile/**'
       - '.github/workflows/agy-real-app-wine-profile.yml'
   workflow_dispatch:
+    inputs:
+      enable_consumer_smoke:
+        description: 'Opt-in smoke build of combined #124 + #127 (KTX2) + #128 (KDF2) win32u.so (default OFF)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -203,22 +209,22 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53285466809'
-          name: kwfex-llvm-auto-mem1-simd-9c59b8c01a1cbdf863a3d41b2678b7f4873c3a66
+          run-id: '53285833233'
+          name: kwfex-llvm-auto-mem1-simd-9331cb5cc818cc2e1a565e22ae375c8b28559df5
           path: inputs/llvm-mem1
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53284976013'
-          name: kwfex-ktx2-mem1-3b5921401e865296e794c8757c8d5f95c2b3c2e7
+          run-id: '53285672289'
+          name: kwfex-ktx2-mem1-3b83ddf3d23f077b97021ffcb2eecdef7827eba8
           path: inputs/ktx2-mem1
 
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53285525245'
-          name: kwfex-dibdrv-component-mem1-fbb20460d2db9a40140f68159d7db7f0c199a0ea
+          run-id: '53285842366'
+          name: kwfex-dibdrv-component-mem1-28f56d5dbf03fbbf736414d2cc38dae7583ad428
           path: inputs/kdf2-mem1
 
       - name: Compute M1 vtable win32u.so cache key
@@ -443,3 +449,85 @@ jobs:
           path: out/real-app-profile
           retention-days: 14
           if-no-files-found: warn
+
+  opt-in-ktx2-kdf2-consumer-smoke:
+    name: Opt-In Combined #124 + #127 (KTX2) + #128 (KDF2) win32u.so Consumer Smoke
+    if: github.event_name == 'workflow_dispatch' && inputs.enable_consumer_smoke == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
+      KTX2_REF: 5b45cdaf93614ac9f2efc206a6bf9b1d46f0f2af
+      KDF2_REF: 28f56d5dbf03fbbf736414d2cc38dae7583ad428
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Wine build deps & fetch #127/#128 consumer overlays + Wine 11.0
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -q --no-install-recommends \
+            flex bison gcc make pkg-config git libfreetype-dev libfontconfig-dev
+          mkdir -p /tmp/ktx2-ov /tmp/kdf2-ov /tmp/wine-k-src /tmp/wine-k-build out/win32u-consumer-smoke
+          git -C /tmp/ktx2-ov init -q
+          git -C /tmp/ktx2-ov fetch -q --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "$KTX2_REF"
+          git -C /tmp/ktx2-ov checkout -q FETCH_HEAD -- \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_contract_v1.h \
+            thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration
+          git -C /tmp/kdf2-ov init -q
+          git -C /tmp/kdf2-ov fetch -q --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "$KDF2_REF"
+          git -C /tmp/kdf2-ov checkout -q FETCH_HEAD -- \
+            core/wine-thunk/dibdrv-component/dibdrv_kdf2_contract.h \
+            core/wine-thunk/dibdrv-component/wine_integration
+          git -C /tmp/wine-k-src init -q
+          git -C /tmp/wine-k-src fetch -q --depth=1 https://github.com/wine-mirror/wine.git "$WINE_PIN"
+          git -C /tmp/wine-k-src checkout -q FETCH_HEAD
+          echo "Checking strict zero-fuzz apply of #124 + #127 + #128 patches..."
+          git -C /tmp/wine-k-src apply --check "$PWD/test/real-app-profile/thunk/win32u-dib-vtable-m1-hook.patch"
+          git -C /tmp/wine-k-src apply --check "/tmp/ktx2-ov/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/win32u-freetype-ktx2-hook.patch"
+          git -C /tmp/wine-k-src apply --check "/tmp/kdf2-ov/core/wine-thunk/dibdrv-component/wine_integration/win32u-dibdrv-kdf2-hook.patch"
+          git -C /tmp/wine-k-src apply "$PWD/test/real-app-profile/thunk/win32u-dib-vtable-m1-hook.patch"
+          git -C /tmp/wine-k-src apply "/tmp/ktx2-ov/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/win32u-freetype-ktx2-hook.patch"
+          git -C /tmp/wine-k-src apply "/tmp/kdf2-ov/core/wine-thunk/dibdrv-component/wine_integration/win32u-dibdrv-kdf2-hook.patch"
+          cp /tmp/ktx2-ov/thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_contract_v1.h /tmp/wine-k-src/dlls/win32u/
+          cp /tmp/ktx2-ov/thunk/coarse-pipelines/ktx2_harfbuzz_ft/wine_integration/ktx2_win32u_consumer.{h,c} /tmp/wine-k-src/dlls/win32u/
+          cp /tmp/kdf2-ov/core/wine-thunk/dibdrv-component/dibdrv_kdf2_contract.h /tmp/wine-k-src/dlls/win32u/dibdrv/
+          cp /tmp/kdf2-ov/core/wine-thunk/dibdrv-component/wine_integration/kdf2_c2_envelope.h /tmp/wine-k-src/dlls/win32u/dibdrv/
+          cp /tmp/kdf2-ov/core/wine-thunk/dibdrv-component/wine_integration/kdf2_win32u_consumer.{h,c} /tmp/wine-k-src/dlls/win32u/dibdrv/
+          cp /tmp/kdf2-ov/core/wine-thunk/dibdrv-component/wine_integration/kdf2_win32u_wine_glue.{h,c} /tmp/wine-k-src/dlls/win32u/dibdrv/
+          cp /tmp/kdf2-ov/core/wine-thunk/dibdrv-component/wine_integration/kdf2_win32u_real_bridge.c /tmp/wine-k-src/dlls/win32u/dibdrv/
+          awk '
+            /^[ \t]*freetype\.c[ \t]*\\?$/ && !done {
+              print
+              print "\tktx2_win32u_consumer.c \\"
+              print "\tdibdrv/kdf2_win32u_consumer.c \\"
+              print "\tdibdrv/kdf2_win32u_wine_glue.c \\"
+              print "\tdibdrv/kdf2_win32u_real_bridge.c \\"
+              done=1
+              next
+            }
+            { print }
+            END { if (!done) { print "ERROR: freetype.c not found in Makefile.in" > "/dev/stderr"; exit 1 } }
+          ' /tmp/wine-k-src/dlls/win32u/Makefile.in > /tmp/wine-k-src/dlls/win32u/Makefile.in.new
+          mv /tmp/wine-k-src/dlls/win32u/Makefile.in.new /tmp/wine-k-src/dlls/win32u/Makefile.in
+          cd /tmp/wine-k-build
+          /tmp/wine-k-src/configure \
+            --enable-win64 --without-mingw --without-x --without-vulkan --without-opengl \
+            --without-alsa --without-pulse --without-dbus --without-gnutls --without-cups \
+            --without-sane --without-gphoto --without-usb --without-opencl --without-v4l2 \
+            --without-netapi --without-pcap --without-krb5 --without-ldap --without-ffmpeg \
+            --without-gstreamer --without-oss --without-udev --without-sdl --without-wayland \
+            --without-pcsclite \
+            CFLAGS="-O2 -I/tmp/wine-k-src/dlls/win32u -I/tmp/wine-k-src/dlls/win32u/dibdrv -DKWFEX_KTX2_WIN32U_HOOK -DKWFEX_KDF2_WIN32U_HOOK -DKWFEX_COARSE_USE_C2_ENVELOPE" \
+            >/tmp/wine-k-cfg.log 2>&1 || { tail -n 80 /tmp/wine-k-cfg.log; exit 1; }
+          make -j"$(nproc)" dlls/win32u/x86_64-unix/win32u.so >/tmp/wine-k-make.log 2>&1 || \
+            make -j"$(nproc)" dlls/win32u/win32u.so >/tmp/wine-k-make.log 2>&1 || \
+            { tail -n 100 /tmp/wine-k-make.log; exit 1; }
+          BUILT_SO="$(find /tmp/wine-k-build/dlls/win32u -name win32u.so | head -n 1)"
+          test -n "$BUILT_SO"
+          strip --strip-unneeded "$BUILT_SO"
+          cp "$BUILT_SO" "$GITHUB_WORKSPACE/out/win32u-consumer-smoke/win32u.so"
+          ls -lh "$GITHUB_WORKSPACE/out/win32u-consumer-smoke/win32u.so"
+          echo "COMBINED_KTX2_KDF2_WIN32U_SMOKE_BUILD_OK=1"
