@@ -612,9 +612,10 @@ try {
   assert.equal(ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0, g2, "disabled gen must not bump");
 
   // 9. Stage E: Padded-stride 64x64 bulk_rect_copy_v1 on 512x256 (stride=2048 scattered 4K)
+  // Pick VA bases separated from DST_VA/SRC_VA mod 64 MiB (16384 * 4096) to avoid DTLB slot aliasing!
   const PW = 512, PH = 256, PSTRIDE = PW * 4, PLEN = PSTRIDE * PH;
-  const PDST_VA = 0x00007fffc0000000n;
-  const PSRC_VA = 0x0000555510000000n;
+  const PDST_VA = 0x00007fffc1000000n;
+  const PSRC_VA = 0x0000555512000000n;
   host.mapFragmented(PDST_VA, PLEN);
   host.mapFragmented(PSRC_VA, PLEN);
   const pDstInit = new Uint8Array(PLEN);
