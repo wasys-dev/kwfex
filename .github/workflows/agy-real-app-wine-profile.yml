@@ -120,6 +120,8 @@ jobs:
             -o out/real-app-pe/ktx1_live_probe \
             test/real-app-profile/pe/ktx1_live_probe.c
           gcc -std=c11 -O2 -static -Wall -Wextra -Werror \
+            -DKWFEX_COARSE_USE_C2_ENVELOPE \
+            -I test/real-app-profile/pe -I test/real-app-profile/coarse/abi10 \
             -o out/real-app-pe/kdf2_live_probe \
             test/real-app-profile/pe/kdf2_live_probe.c
           ls -lh out/real-app-pe/
