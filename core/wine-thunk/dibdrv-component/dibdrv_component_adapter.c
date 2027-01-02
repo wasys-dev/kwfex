@@ -1364,6 +1364,69 @@ static DWORD comp_get_pixel(const dib_info *dib, int x, int y) {
 #endif
 }
 
+static BOOL comp_gradient_rect(const dib_info *dib, const RECT *rc, const TRIVERTEX *v, int mode) {
+  if (g_fault != 0 || !dib || !rc || !v) return FALSE;
+#if !KWFEX_COMP_WASM64
+  BOOL ok = funcs_8888.gradient_rect(dib, rc, v, mode);
+  if (ok) g_mem0_pixel_ops++;
+  return ok;
+#else
+  if (mode != GRADIENT_FILL_RECT_H && mode != GRADIENT_FILL_RECT_V) return FALSE;
+  if (rc->left >= rc->right || rc->top >= rc->bottom) return TRUE;
+  if (g_clip_count > 0u) {
+    RECT clipped[KWFEX_KDF2_MAX_CLIP_RECTS];
+    int cn = comp_clip_rect(rc, clipped, KWFEX_KDF2_MAX_CLIP_RECTS);
+    BOOL all_ok = TRUE;
+    uint32_t old_clip = g_clip_count;
+    g_clip_count = 0u;
+    for (int i = 0; i < cn; ++i) {
+      all_ok = all_ok && comp_gradient_rect(dib, &clipped[i], v, mode);
+      if (g_fault != 0) break;
+    }
+    g_clip_count = old_clip;
+    return all_ok;
+  }
+  int w = rc->right - rc->left;
+  if (w > 2048 || rc->left < 0 || rc->top < 0 || rc->right > dib->width || rc->bottom > dib->height)
+    return FALSE;
+  uint64_t dst_base = (uint64_t)(uintptr_t)dib->bits.ptr;
+  uint32_t row_bytes = (uint32_t)w * 4u;
+  /* Atomic full-row preflight across every page touched before mutating byte 0. */
+  for (int y = rc->top; y < rc->bottom; ++y) {
+    uint64_t row_va = dst_base + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dib->stride +
+                      (uint64_t)(uint32_t)rc->left * 4u;
+    uint32_t pos = 0u;
+    while (pos < row_bytes) {
+      uint64_t tmp_off = 0u;
+      int32_t got = kwfex_mem1_page_slice_write_span(row_va + pos, (int32_t)(row_bytes - pos), (uint32_t)(uintptr_t)&tmp_off);
+      if (got < 0) { g_fault = got; return FALSE; }
+      if (got == 0) { g_fault = KWFEX_DIB_ST_UNMAPPED; return FALSE; }
+      pos += (uint32_t)got;
+    }
+  }
+  uint32_t row_buf[2048];
+  dib_info tmp = *dib;
+  tmp.bits.ptr = row_buf;
+  tmp.stride = (int)row_bytes;
+  tmp.width = w;
+  tmp.height = 1;
+  tmp.rect.left = 0; tmp.rect.top = 0; tmp.rect.right = w; tmp.rect.bottom = 1;
+  for (int y = rc->top; y < rc->bottom; ++y) {
+    TRIVERTEX tv[2] = { v[0], v[1] };
+    tv[0].x -= rc->left; tv[0].y -= y;
+    tv[1].x -= rc->left; tv[1].y -= y;
+    RECT row_rc = { 0, 0, w, 1 };
+    if (!funcs_8888.gradient_rect(&tmp, &row_rc, tv, mode)) return FALSE;
+    uint64_t row_va = dst_base + (uint64_t)(uint32_t)y * (uint64_t)(uint32_t)dib->stride +
+                      (uint64_t)(uint32_t)rc->left * 4u;
+    int32_t wr = comp_guest_write_bytes(row_va, row_buf, row_bytes);
+    if (wr != 0) { g_fault = wr; return FALSE; }
+  }
+  g_mem0_pixel_ops++;
+  return TRUE;
+#endif
+}
+
 static void init_comp_funcs_8888(void) {
   static int initialized;
   if (initialized) return;
@@ -1376,6 +1439,7 @@ static void init_comp_funcs_8888(void) {
   g_comp_funcs_8888.stretch_row   = comp_stretch_row;
   g_comp_funcs_8888.shrink_row    = comp_shrink_row;
   g_comp_funcs_8888.get_pixel     = comp_get_pixel;
+  g_comp_funcs_8888.gradient_rect = comp_gradient_rect;
   initialized = 1;
 }
 
