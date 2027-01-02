@@ -4415,6 +4415,46 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   console.log(`KTX2_WINE_T0_REPLAY_BENCH_OK loads=4 metrics=5 ggo=250 done=4 fallbacks=${totalFb} parity=EXACT warm_slices=${dSlices}r/0w warm_pf=${dPf}r/0w steady_growth_b=${memGrowth33} leak_delta=${liveEnd33 - liveBase33} host_ms=${hS[2].toFixed(3)}[${hS[0].toFixed(3)}..${hS[4].toFixed(3)}] dtlb_ms=${dS[2].toFixed(3)}[${dS[0].toFixed(3)}..${dS[4].toFixed(3)}] load_ms=${med(dLoad).toFixed(3)} met_ms=${med(dMet).toFixed(3)} ggo_ms=${med(dGgo).toFixed(3)} done_ms=${med(dDone).toFixed(3)} spd=${(hS[2] / Math.max(0.0001, dS[2])).toFixed(2)}x verdict=${verdict} min_ms_ok=${ge3 ? 1 : 0} mode=v8_mock_tlb_only`);
 }
 
+/* 34. Zero-copy in-place mem0 blob-dedup hit + 1-byte mid-font tamper miss exactness */
+{
+  const VA_F34 = 0x12800000n;
+  const VA_R34 = VA_REQ;
+  const readH34 = () => new DataView(host.readGuest(VA_R34, 8).buffer).getBigUint64(0, true);
+  const memLen34 = BigInt(host.guestMem.buffer.byteLength);
+  dtlbPopulateFromPageTable();
+  ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memLen34, 15n);
+
+  const hits0 = ex.ktx2_blob_dedup_hits();
+  const miss0 = ex.ktx2_blob_dedup_misses();
+  // fontBytes is already resident from initial load, so BOTH loads MUST hit zero-copy dedup (+2 hits, +0 miss)
+  assert.equal(ex.ktx2_load_font_mem(VA_F34, fontBytes.length, VA_R34), 0);
+  const h34a = readH34();
+  assert.equal(ex.ktx2_load_font_mem(VA_F34, fontBytes.length, VA_R34), 0);
+  const h34b = readH34();
+  assert.equal(ex.ktx2_blob_dedup_hits() - hits0, 2, "identical loads must hit zero-copy dedup");
+  assert.equal(ex.ktx2_blob_dedup_misses() - miss0, 0, "identical loads must not miss dedup");
+
+  // Flip 1 single byte in the exact middle of guest font -> MUST miss dedup (exact byte-for-byte check!)
+  const midOff = Math.floor(fontBytes.length / 2);
+  const origByte = fontBytes[midOff];
+  const tampered = new Uint8Array(fontBytes);
+  tampered[midOff] = origByte ^ 0x01;
+  host.writeGuest(VA_F34, tampered);
+  const hitsPreT = ex.ktx2_blob_dedup_hits();
+  const missPreT = ex.ktx2_blob_dedup_misses();
+  const rcT = ex.ktx2_load_font_mem(VA_F34, tampered.length, VA_R34);
+  const h34t = rcT === 0 ? readH34() : 0n;
+  assert.equal(ex.ktx2_blob_dedup_hits(), hitsPreT, "1-byte tampered font must NOT hit dedup!");
+  assert.equal(ex.ktx2_blob_dedup_misses(), missPreT + 1, "1-byte tampered font must trigger dedup miss!");
+  // Restore original font bytes immediately so subsequent sections stay clean
+  host.writeGuest(VA_F34, fontBytes);
+  if (h34t !== 0n) assert.equal(ex.ktx2_done_face(h34t), 0);
+  assert.equal(ex.ktx2_done_face(h34b), 0);
+  assert.equal(ex.ktx2_done_face(h34a), 0);
+  ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 15n);
+  console.log(`KTX2_BLOB_DEDUP_TAMPER_EXACT_OK dup_hits=1 tamper_mid_off=${midOff} tamper_hits=0 tamper_misses=1 tamper_rc=${rcT} mode=v8_mock_tlb_only`);
+}
+
 const report = {
   pipeline: "KTX2_HARFBUZZ_FREETYPE_MEM1",
   environment: "v8_mock_tlb_only",

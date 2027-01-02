@@ -1031,14 +1031,132 @@ struct ktx2_font_blob_t {
 };
 
 static ktx2_font_blob_t g_font_blobs[KTX2_MAX_FACES];
+static uint32_t g_blob_dedup_hits = 0u;
+static uint32_t g_blob_dedup_misses = 0u;
+
+extern "C" uint32_t ktx2_blob_dedup_hits(void) { return g_blob_dedup_hits; }
+extern "C" uint32_t ktx2_blob_dedup_misses(void) { return g_blob_dedup_misses; }
+
+/* 64-bit word-at-a-time FNV-1a (8x fewer serial multiply rounds than byte-wise). */
+static inline uint64_t ktx2_fnv1a_u64_step(uint64_t h, uint64_t w) {
+  h ^= w;
+  return h * 1099511628211ull;
+}
+
+static inline uint64_t ktx2_read_u64_le_priv(const uint8_t *p) {
+  return static_cast<uint64_t>(p[0]) |
+         (static_cast<uint64_t>(p[1]) << 8u) |
+         (static_cast<uint64_t>(p[2]) << 16u) |
+         (static_cast<uint64_t>(p[3]) << 24u) |
+         (static_cast<uint64_t>(p[4]) << 32u) |
+         (static_cast<uint64_t>(p[5]) << 40u) |
+         (static_cast<uint64_t>(p[6]) << 48u) |
+         (static_cast<uint64_t>(p[7]) << 56u);
+}
 
 static uint64_t ktx2_fnv1a_bytes(const uint8_t *p, uint32_t n) {
   uint64_t h = 14695981039346656037ull;
-  for (uint32_t i = 0u; i < n; ++i) {
-    h ^= static_cast<uint64_t>(p[i]);
-    h *= 1099511628211ull;
+  uint32_t i = 0u;
+  for (; i + 8u <= n; i += 8u) {
+    h = ktx2_fnv1a_u64_step(h, ktx2_read_u64_le_priv(p + i));
+  }
+  if (i < n) {
+    uint8_t tail[8] = { 0 };
+    for (uint32_t k = 0u; k < n - i; ++k) tail[k] = p[i + k];
+    h = ktx2_fnv1a_u64_step(h, ktx2_read_u64_le_priv(tail));
   }
   return h;
+}
+
+/* Zero-copy 64-bit word FNV-1a directly over guest mem0 (0 malloc, 0 copy). */
+static int32_t ktx2_fnv1a_guest(uint64_t va, uint32_t len, uint64_t *out_hash) {
+  uint64_t h = 14695981039346656037ull;
+  uint32_t pos = 0u;
+  while (pos < len) {
+    uint64_t off = 0u;
+    const uint32_t rem = len - pos;
+    const int32_t req = static_cast<int32_t>(rem > KTX2_MAX_SLICE_BYTES ? KTX2_MAX_SLICE_BYTES : rem);
+    const int32_t n = dtlb_sl_read(va + static_cast<uint64_t>(pos), req, &off);
+    if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
+    const uint32_t un = static_cast<uint32_t>(n);
+    if (pos + un < len && (un & 7u) != 0u) return -2; /* unaligned mid-slice -> safe copy fallback */
+    uint32_t i = 0u;
+    for (; i + 8u <= un; i += 8u) {
+      const uint64_t lo = static_cast<uint64_t>(m1_load_u32(off + i));
+      const uint64_t hi = static_cast<uint64_t>(m1_load_u32(off + i + 4u));
+      h = ktx2_fnv1a_u64_step(h, lo | (hi << 32u));
+    }
+    if (i < un) {
+      uint8_t tail[8] = { 0 };
+      m1_copy_g2p(tail, off + i, static_cast<uint64_t>(un - i));
+      h = ktx2_fnv1a_u64_step(h, ktx2_read_u64_le_priv(tail));
+    }
+    pos += un;
+  }
+  *out_hash = h;
+  return KWFEX_CF_ST_OK;
+}
+
+/* Exact byte-for-byte comparison directly between guest mem0 and resident mem1 blob. */
+static int32_t ktx2_guest_mem_eq_priv(uint64_t va, const uint8_t *priv, uint32_t len) {
+  uint32_t pos = 0u;
+  while (pos < len) {
+    uint64_t off = 0u;
+    const uint32_t rem = len - pos;
+    const int32_t req = static_cast<int32_t>(rem > KTX2_MAX_SLICE_BYTES ? KTX2_MAX_SLICE_BYTES : rem);
+    const int32_t n = dtlb_sl_read(va + static_cast<uint64_t>(pos), req, &off);
+    if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
+    const uint32_t un = static_cast<uint32_t>(n);
+    const uint8_t *p = priv + pos;
+    uint32_t i = 0u;
+#ifdef __wasm_simd128__
+    for (; i + 16u <= un; i += 16u) {
+      const v128_t gv = m1_load_v128(off + i);
+      const v128_t pv = wasm_v128_load(p + i);
+      if (wasm_i8x16_bitmask(wasm_i8x16_eq(gv, pv)) != 0xffff) return 0;
+    }
+#endif
+    for (; i + 4u <= un; i += 4u) {
+      const uint32_t pw = static_cast<uint32_t>(p[i]) |
+                          (static_cast<uint32_t>(p[i + 1u]) << 8u) |
+                          (static_cast<uint32_t>(p[i + 2u]) << 16u) |
+                          (static_cast<uint32_t>(p[i + 3u]) << 24u);
+      if (m1_load_u32(off + i) != pw) return 0;
+    }
+    if (i < un) {
+      uint8_t tail[4] = { 0 };
+      m1_copy_g2p(tail, off + i, static_cast<uint64_t>(un - i));
+      for (uint32_t k = 0u; k < un - i; ++k) {
+        if (tail[k] != p[i + k]) return 0;
+      }
+    }
+    pos += un;
+  }
+  return 1;
+}
+
+static uint8_t *find_resident_blob_guest_zero_copy(uint64_t font_va, uint32_t font_size) {
+  int any_same_size = 0;
+  for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
+    if (g_font_blobs[i].buf && g_font_blobs[i].refcount > 0u && g_font_blobs[i].size == font_size) {
+      any_same_size = 1;
+      break;
+    }
+  }
+  if (!any_same_size) return nullptr;
+  uint64_t h = 0u;
+  if (ktx2_fnv1a_guest(font_va, font_size, &h) != KWFEX_CF_ST_OK) return nullptr;
+  for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
+    if (g_font_blobs[i].buf && g_font_blobs[i].refcount > 0u &&
+        g_font_blobs[i].size == font_size && g_font_blobs[i].hash == h) {
+      if (ktx2_guest_mem_eq_priv(font_va, g_font_blobs[i].buf, font_size) == 1) {
+        g_font_blobs[i].refcount++;
+        g_blob_dedup_hits++;
+        return g_font_blobs[i].buf;
+      }
+    }
+  }
+  return nullptr;
 }
 
 static void release_font_blob(uint8_t *buf) {
@@ -1119,18 +1237,23 @@ static int32_t load_font_into_slot(uint32_t slot, uint64_t font_va, uint32_t fon
 
   if (g_faces[slot].used) free_face_slot_internal(slot);
 
-  uint8_t *tmp_buf = static_cast<uint8_t *>(kwfex_ft_priv_alloc(font_size));
-  while (!tmp_buf) {
-    const int32_t vic = find_lru_face_except(slot);
-    if (vic < 0) return -KWFEX_CF_ST_OVERFLOW;
-    free_face_slot_internal(static_cast<uint32_t>(vic));
-    tmp_buf = static_cast<uint8_t *>(kwfex_ft_priv_alloc(font_size));
+  /* Zero-copy in-place mem0 blob dedup pre-check (skips malloc + 759 KiB copy on hit). */
+  uint8_t *buf = find_resident_blob_guest_zero_copy(font_va, font_size);
+  if (!buf) {
+    g_blob_dedup_misses++;
+    uint8_t *tmp_buf = static_cast<uint8_t *>(kwfex_ft_priv_alloc(font_size));
+    while (!tmp_buf) {
+      const int32_t vic = find_lru_face_except(slot);
+      if (vic < 0) return -KWFEX_CF_ST_OVERFLOW;
+      free_face_slot_internal(static_cast<uint32_t>(vic));
+      tmp_buf = static_cast<uint8_t *>(kwfex_ft_priv_alloc(font_size));
+    }
+    if ((rc = g_read_all(font_va, tmp_buf, font_size)) != 0) {
+      kwfex_ft_priv_free(tmp_buf);
+      return rc;
+    }
+    buf = dedup_or_register_font_blob(tmp_buf, font_size);
   }
-  if ((rc = g_read_all(font_va, tmp_buf, font_size)) != 0) {
-    kwfex_ft_priv_free(tmp_buf);
-    return rc;
-  }
-  uint8_t *buf = dedup_or_register_font_blob(tmp_buf, font_size);
 
   FT_Face ft_face = nullptr;
   const FT_Error ferr = FT_New_Memory_Face(g_ft_lib, buf, static_cast<FT_Long>(font_size), 0, &ft_face);
