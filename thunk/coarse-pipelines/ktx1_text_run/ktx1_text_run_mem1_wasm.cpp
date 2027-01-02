@@ -507,12 +507,19 @@ static inline uint32_t blend_px_gray_u32(
   return or_ | (og_ << 8u) | (ob_ << 16u) | (oa_ << 24u);
 }
 
+struct ktx1_dst_pin_t {
+  uint64_t dib_va;
+  uint64_t va0;
+  uint64_t va1;
+  uint64_t off;
+};
+
 /* Composite one cached glyph DIRECTLY into guest RAM mem0 (`kwfex_guest_mem.memory`)! */
 static int32_t blend_glyph_into_mem1(
     uint64_t dib_va, uint64_t dib_end, uint32_t dst_stride, uint32_t dst_fmt,
     int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1,
     uint32_t fg_argb, int32_t pen_x, int32_t pen_y, const ktx1_resolved_glyph_t *g,
-    uint32_t *out_pixels_hit) {
+    uint32_t *out_pixels_hit, ktx1_dst_pin_t *pin) {
   if (g->width == 0u || g->rows == 0u || !g->pixels) return KWFEX_CF_ST_OK;
   const uint32_t fg_a = (fg_argb >> 24u) & 0xffu;
   const uint32_t fg_r = (fg_argb >> 16u) & 0xffu;
@@ -543,14 +550,20 @@ static int32_t blend_glyph_into_mem1(
   const uint32_t span_w = static_cast<uint32_t>(x_hi - x_lo);
   const uint32_t span_bytes = span_w * 4u;
   uint32_t pixels_hit = 0u;
-  uint64_t dw_va0 = 0u, dw_va1 = 0u, dw_off = 0u;
+  if (pin->dib_va != dib_va) {
+    pin->dib_va = dib_va;
+    pin->va0 = 0u;
+    pin->va1 = 0u;
+    pin->off = 0u;
+  }
+  uint64_t dw_va0 = pin->va0, dw_va1 = pin->va1, dw_off = pin->off;
   const int full_fga = (fg_a == 255u);
 #ifdef __wasm_simd128__
   const v128_t sw_lo = wasm_i8x16_make(0, -1, 0, -1, 0, -1, 0, -1, 1, -1, 1, -1, 1, -1, 1, -1);
   const v128_t sw_hi = wasm_i8x16_make(2, -1, 2, -1, 2, -1, 2, -1, 3, -1, 3, -1, 3, -1, 3, -1);
 #endif
 
-  /* Stage AI: inline dst MRU window stepping + skip /255 on fg_a==255 + i8x16.swizzle gray broadcast. */
+  /* Stage AK: pinned dst MRU window persists across all glyphs & runs sharing a DIB. */
   for (int32_t dy = y_lo; dy < y_hi; ++dy) {
     const uint32_t src_r = static_cast<uint32_t>(dy - gy0);
     const uint8_t *srow = g->pitch >= 0
@@ -569,6 +582,9 @@ static int32_t blend_glyph_into_mem1(
         dw_va0 = g_dst_mru[0].va0;
         dw_va1 = g_dst_mru[0].va1;
         dw_off = g_dst_mru[0].off;
+        pin->va0 = dw_va0;
+        pin->va1 = dw_va1;
+        pin->off = dw_off;
       }
     }
 
@@ -752,7 +768,8 @@ extern "C" int32_t ktx1_done_face(uint64_t face_handle) {
 }
 
 static int32_t validate_and_preflight_run(
-    const ktx1_text_run_req_v1 *req, uint64_t req_va, ktx1_face_slot_t **out_fs) {
+    const ktx1_text_run_req_v1 *req, uint64_t req_va, ktx1_face_slot_t **out_fs,
+    uint64_t *pf_dib_va, uint64_t *pf_dib_bytes) {
   if (req->magic != KTX1_MAGIC || req->version != KTX1_VERSION) return -KWFEX_CF_ST_BAD_ARG;
   if (req->item_count == 0u || req->item_count > KTX1_MAX_ITEMS) return -KWFEX_CF_ST_BAD_ARG;
   if (req->pixel_size == 0u || req->pixel_size > 128u) return -KWFEX_CF_ST_BAD_ARG;
@@ -771,12 +788,18 @@ static int32_t validate_and_preflight_run(
   int32_t rc = 0;
   if ((rc = dtlb_preflight_w(req_va + offsetof(ktx1_text_run_req_v1, out_glyphs_drawn), 16u)) != 0) return rc;
   if ((rc = dtlb_preflight_r(req->items_va, items_bytes)) != 0) return rc;
-  const int32_t rw_rc = kwfex_dtlb_preflight_rw_span(&g_dtlb, req->dst_dib_va, dib_bytes);
-  if (rw_rc < 0) return rw_rc;
-  if (rw_rc != 1) {
-    /* Write-first preflight (Stage AA): resolves COW + mapping in 1 fault/page. */
-    if ((rc = dtlb_preflight_w(req->dst_dib_va, dib_bytes)) != 0) return rc;
-    if ((rc = dtlb_preflight_r(req->dst_dib_va, dib_bytes)) != 0) return rc;
+  if (!pf_dib_va || *pf_dib_va != req->dst_dib_va || *pf_dib_bytes != dib_bytes) {
+    const int32_t rw_rc = kwfex_dtlb_preflight_rw_span(&g_dtlb, req->dst_dib_va, dib_bytes);
+    if (rw_rc < 0) return rw_rc;
+    if (rw_rc != 1) {
+      /* Write-first preflight (Stage AA): resolves COW + mapping in 1 fault/page. */
+      if ((rc = dtlb_preflight_w(req->dst_dib_va, dib_bytes)) != 0) return rc;
+      if ((rc = dtlb_preflight_r(req->dst_dib_va, dib_bytes)) != 0) return rc;
+    }
+    if (pf_dib_va) {
+      *pf_dib_va = req->dst_dib_va;
+      *pf_dib_bytes = dib_bytes;
+    }
   }
   *out_fs = fs;
   return KWFEX_CF_ST_OK;
@@ -784,7 +807,7 @@ static int32_t validate_and_preflight_run(
 
 static int32_t execute_validated_run_mem1(
     const ktx1_text_run_req_v1 *req, uint64_t req_va, ktx1_face_slot_t *fs,
-    uint32_t *sum_glyphs, uint32_t *sum_hits, uint32_t *sum_misses) {
+    uint32_t *sum_glyphs, uint32_t *sum_hits, uint32_t *sum_misses, ktx1_dst_pin_t *pin) {
   const uint64_t items_bytes = static_cast<uint64_t>(req->item_count) * sizeof(ktx1_glyph_item_v1);
   int32_t rc = 0;
   if ((rc = g_read_all(req->items_va, g_items, static_cast<uint32_t>(items_bytes))) != 0) return rc;
@@ -817,7 +840,7 @@ static int32_t execute_validated_run_mem1(
       if ((rc = blend_glyph_into_mem1(
                req->dst_dib_va, dib_end, req->dst_stride, req->dst_fmt,
                cx0, cy0, cx1, cy1, req->fg_argb,
-               g_items[i].pen_x, g_items[i].pen_y, &g_resolved[i], &pixels_hit)) != 0) {
+               g_items[i].pen_x, g_items[i].pen_y, &g_resolved[i], &pixels_hit, pin)) != 0) {
         return rc;
       }
     }
@@ -841,9 +864,10 @@ extern "C" int32_t ktx1_render_text_run(uint64_t req_va) {
   ktx1_text_run_req_v1 req;
   if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
   ktx1_face_slot_t *fs = nullptr;
-  if ((rc = validate_and_preflight_run(&req, req_va, &fs)) != 0) return rc;
+  if ((rc = validate_and_preflight_run(&req, req_va, &fs, nullptr, nullptr)) != 0) return rc;
   reset_dst_win(req.dst_dib_va);
-  return execute_validated_run_mem1(&req, req_va, fs, nullptr, nullptr, nullptr);
+  ktx1_dst_pin_t pin = { ~0ull, 0u, 0u, 0u };
+  return execute_validated_run_mem1(&req, req_va, fs, nullptr, nullptr, nullptr, &pin);
 }
 
 extern "C" int32_t ktx1_render_runs_batch_v1(uint64_t batch_req_va) {
@@ -870,10 +894,12 @@ extern "C" int32_t ktx1_render_runs_batch_v1(uint64_t batch_req_va) {
   }
 
   ktx1_face_slot_t *faces[KTX1_MAX_BATCH];
-  /* Phase 1: Validate & preflight ALL runs BEFORE mutating run #0! */
+  /* Phase 1: Validate & preflight ALL runs BEFORE mutating run #0!
+   * Stage AK: dedup shared (dst_dib_va, dib_bytes) preflight scans across batch runs. */
+  uint64_t pf_dib_va = ~0ull, pf_dib_bytes = 0u;
   for (uint32_t i = 0u; i < breq.count; ++i) {
     const uint64_t rva = breq.runs_va + static_cast<uint64_t>(i) * sizeof(ktx1_text_run_req_v1);
-    if ((rc = validate_and_preflight_run(&g_batch_runs[i], rva, &faces[i])) != 0) {
+    if ((rc = validate_and_preflight_run(&g_batch_runs[i], rva, &faces[i], &pf_dib_va, &pf_dib_bytes)) != 0) {
       g_write_all(batch_req_va + offsetof(ktx1_runs_batch_req_v1, status_out), &rc, 4u);
       return rc;
     }
@@ -883,10 +909,11 @@ extern "C" int32_t ktx1_render_runs_batch_v1(uint64_t batch_req_va) {
    * Bump g_dst_epoch ONCE per batch hypercall so multi-line runs sharing a DIB
    * reuse the 1024-slot 4 KiB VPN cache across all lines (zero cross-call stale tags). */
   reset_dst_win(g_batch_runs[0].dst_dib_va);
+  ktx1_dst_pin_t pin = { ~0ull, 0u, 0u, 0u };
   uint32_t sum_glyphs = 0u, sum_hits = 0u, sum_misses = 0u;
   for (uint32_t i = 0u; i < breq.count; ++i) {
     const uint64_t rva = breq.runs_va + static_cast<uint64_t>(i) * sizeof(ktx1_text_run_req_v1);
-    if ((rc = execute_validated_run_mem1(&g_batch_runs[i], rva, faces[i], &sum_glyphs, &sum_hits, &sum_misses)) != 0) {
+    if ((rc = execute_validated_run_mem1(&g_batch_runs[i], rva, faces[i], &sum_glyphs, &sum_hits, &sum_misses, &pin)) != 0) {
       g_write_all(batch_req_va + offsetof(ktx1_runs_batch_req_v1, status_out), &rc, 4u);
       return rc;
     }

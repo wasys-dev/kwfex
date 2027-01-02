@@ -670,7 +670,15 @@ static int32_t validate_and_preflight_one(const kad1_decode_req_v1 *req, uint64_
   return KWFEX_CF_ST_OK;
 }
 
-static int32_t execute_one_validated_mem1(const kad1_decode_req_v1 *req, uint64_t entry_va, uint32_t *out_bytes) {
+struct kad1_dst_pin_t {
+  uint64_t dib_va;
+  uint64_t va0;
+  uint64_t va1;
+  uint64_t off;
+};
+
+static int32_t execute_one_validated_mem1(
+    const kad1_decode_req_v1 *req, uint64_t entry_va, uint32_t *out_bytes, kad1_dst_pin_t *pin) {
   int32_t rc = 0;
   const int do_blend = (req->flags & KAD1_FLAG_ALPHA_BLEND) != 0u;
   const int is_zlib_raw = (req->flags & KAD1_FLAG_ZLIB_RAW_RGBA) != 0u;
@@ -706,13 +714,19 @@ static int32_t execute_one_validated_mem1(const kad1_decode_req_v1 *req, uint64_
     const uint32_t sx0 = static_cast<uint32_t>(x_lo - req->dst_x);
     const uint8_t *srow = g_img_buf + (static_cast<uint32_t>(y_lo - req->dst_y) * img_w + sx0) * 4u;
     uint64_t dst_row_va = req->dst_dib_va + static_cast<uint64_t>(y_lo) * d_stride64 + static_cast<uint64_t>(x_lo) * 4u;
-    uint64_t dw_va0 = 0u, dw_va1 = 0u, dw_off = 0u;
+    if (pin->dib_va != req->dst_dib_va) {
+      pin->dib_va = req->dst_dib_va;
+      pin->va0 = 0u;
+      pin->va1 = 0u;
+      pin->off = 0u;
+    }
+    uint64_t dw_va0 = pin->va0, dw_va1 = pin->va1, dw_off = pin->off;
 #ifdef __wasm_simd128__
     const v128_t v255 = wasm_i16x8_splat(255);
     const v128_t a_mask = wasm_i16x8_make(0, 0, 0, -1, 0, 0, 0, -1);
     const v128_t a_byte_mask = wasm_i32x4_splat(static_cast<int32_t>(0xff000000u));
 #endif
-    /* Stage AI: inline dst MRU window stepping + 2x-unrolled RGBA->BGRA swizzle & alpha blend. */
+    /* Stage AK: pinned dst MRU window persists across all batch items sharing a DIB. */
     for (int32_t dy = y_lo; dy < y_hi; ++dy) {
       uint64_t doff = 0u;
       int32_t drc = 0;
@@ -725,6 +739,9 @@ static int32_t execute_one_validated_mem1(const kad1_decode_req_v1 *req, uint64_
           dw_va0 = g_dst_mru[0].va0;
           dw_va1 = g_dst_mru[0].va1;
           dw_off = g_dst_mru[0].off;
+          pin->va0 = dw_va0;
+          pin->va1 = dw_va1;
+          pin->off = dw_off;
         }
       }
 
@@ -896,8 +913,9 @@ extern "C" int32_t kad1_decode_asset_to_dib(uint64_t req_va) {
   if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
   if ((rc = validate_and_preflight_one(&req, req_va)) != 0) return rc;
   reset_dst_win(req.dst_dib_va);
+  kad1_dst_pin_t pin = { ~0ull, 0u, 0u, 0u };
   kwfex_z_arena_begin();
-  rc = execute_one_validated_mem1(&req, req_va, nullptr);
+  rc = execute_one_validated_mem1(&req, req_va, nullptr, &pin);
   kwfex_z_arena_end();
   return rc;
 }
@@ -1004,12 +1022,13 @@ extern "C" int32_t kad1_decode_batch_v1(uint64_t batch_req_va, uint64_t status_o
    * sharing a DIB reuse the 1024-slot 4 KiB VPN cache (zero cross-call stale tags).
    * Scoped O(1) bump-arena eliminates freelist scans & z_coalesce across items! */
   reset_dst_win(g_batch_items[0].dst_dib_va);
+  kad1_dst_pin_t pin = { ~0ull, 0u, 0u, 0u };
   kwfex_z_arena_begin();
   uint32_t total_bytes = 0u;
   for (uint32_t i = 0u; i < breq.count; ++i) {
     kwfex_z_arena_reset();
     const uint64_t eva = breq.items_va + static_cast<uint64_t>(i) * sizeof(kad1_decode_req_v1);
-    if ((rc = execute_one_validated_mem1(&g_batch_items[i], eva, &total_bytes)) != 0) {
+    if ((rc = execute_one_validated_mem1(&g_batch_items[i], eva, &total_bytes, &pin)) != 0) {
       kwfex_z_arena_end();
       if (status_ok) g_write_all(status_out_va, &rc, 4u);
       return rc;
