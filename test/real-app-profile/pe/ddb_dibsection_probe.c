@@ -15,6 +15,16 @@
 
 #define SZ 64
 
+static uint64_t fnv1a_64_u32(const uint32_t *buf, size_t count) {
+    const uint8_t *b = (const uint8_t *)buf;
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < count * 4u; ++i) {
+        h ^= (uint64_t)b[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
 int main(void) {
     HDC screen_dc = GetDC(NULL);
     HDC ddb_dc = CreateCompatibleDC(screen_dc);
@@ -71,6 +81,19 @@ int main(void) {
     FillRect(dib_dc, &trc, br_grn); /* RGB(0x22, 0xaa, 0x55) background */
     TransparentBlt(dib_dc, 0, 0, 32, 32, src_dc, 0, 0, 32, 32, RGB(255, 0, 255));
 
+    /* 4. StretchBlt (COLORONCOLOR) wine-exact parity check (scale up + scale down) */
+    for (int y = 0; y < SZ; ++y) {
+        for (int x = 0; x < SZ; ++x) {
+            uint32_t r = (uint32_t)((x * 5 + y * 3) & 0xff);
+            uint32_t g = (uint32_t)((y * 7 + x) & 0xff);
+            uint32_t b = (uint32_t)(((x ^ y) * 9) & 0xff);
+            src_bits[y * SZ + x] = 0xff000000u | (r << 16) | (g << 8) | b;
+        }
+    }
+    SetStretchBltMode(dib_dc, COLORONCOLOR);
+    StretchBlt(dib_dc, 0, 32, 48, 32, src_dc, 0, 0, 16, 16, SRCCOPY);
+    StretchBlt(dib_dc, 48, 0, 16, 24, src_dc, 0, 0, 48, 48, SRCCOPY);
+
     GdiFlush();
 
     uint32_t ddb_px = 0;
@@ -85,7 +108,17 @@ int main(void) {
     uint32_t dib_px = dib_bits[40 * SZ + 40] & 0x00ffffffu;
     uint32_t tb_keep = dib_bits[1 * SZ + 0] & 0x00ffffffu; /* (0,1): odd -> key skipped -> bg 0x22aa55 */
     uint32_t tb_copy = dib_bits[0 * SZ + 0] & 0x00ffffffu; /* (0,0): even -> copied -> 0x33cc77 */
-    int dib_ok = (dib_px == 0x00cc2244u);
+    uint32_t sb_buf[48 * 32 + 16 * 24];
+    for (int y = 0; y < 32; ++y) {
+        for (int x = 0; x < 48; ++x) sb_buf[y * 48 + x] = dib_bits[(32 + y) * SZ + x] & 0x00ffffffu;
+    }
+    for (int y = 0; y < 24; ++y) {
+        for (int x = 0; x < 16; ++x) sb_buf[48 * 32 + y * 16 + x] = dib_bits[y * SZ + (48 + x)] & 0x00ffffffu;
+    }
+    uint64_t sb_fnv = fnv1a_64_u32(sb_buf, 48 * 32 + 16 * 24);
+    int dib_ok = ((dib_bits[40 * SZ + 56] & 0x00ffffffu) == 0x00cc2244u);
+    (void)dib_px;
+    dib_px = dib_bits[40 * SZ + 56] & 0x00ffffffu;
     int tb_ok = (tb_keep == 0x0022aa55u) && (tb_copy == 0x0033cc77u);
     int ddb_ok = (got_lines == SZ) && (ddb_px == 0x00cc2244u);
 
@@ -103,7 +136,7 @@ int main(void) {
     ReleaseDC(NULL, screen_dc);
 
     int ok = dib_ok && ddb_ok && tb_ok;
-    printf("DDB_DIBSECTION_PROBE_RESULT {\"ok\":%s,\"ddb_bpp\":%d,\"ddb_ok\":%s,\"dib_ok\":%s,\"tb_ok\":%s,\"ddb_px\":\"0x%06x\",\"dib_px\":\"0x%06x\",\"tb_keep\":\"0x%06x\",\"tb_copy\":\"0x%06x\"}\n",
+    printf("DDB_DIBSECTION_PROBE_RESULT {\"ok\":%s,\"ddb_bpp\":%d,\"ddb_ok\":%s,\"dib_ok\":%s,\"tb_ok\":%s,\"ddb_px\":\"0x%06x\",\"dib_px\":\"0x%06x\",\"tb_keep\":\"0x%06x\",\"tb_copy\":\"0x%06x\",\"sb_fnv\":\"%016llx\"}\n",
            ok ? "true" : "false",
            (int)bm.bmBitsPixel,
            ddb_ok ? "true" : "false",
@@ -112,7 +145,8 @@ int main(void) {
            (unsigned)ddb_px,
            (unsigned)dib_px,
            (unsigned)tb_keep,
-           (unsigned)tb_copy);
+           (unsigned)tb_copy,
+           (unsigned long long)sb_fnv);
     fflush(stdout);
     return ok ? 0 : 1;
 }

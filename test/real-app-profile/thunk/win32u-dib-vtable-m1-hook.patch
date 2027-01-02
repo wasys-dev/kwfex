@@ -13,7 +13,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,24 +8041,493 @@
+@@ -8036,24 +8041,537 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -72,10 +72,16 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    const void *dst_bits, int dst_w, int dst_h, int dst_stride, int dst_is_dib,
 +    const void *src_bits, int src_w, int src_h, int src_stride,
 +    int dst_x, int dst_y, int src_x, int src_y, int w, int h, unsigned int key_argb);
++typedef int (*kwfex_ab_sblt_fn_t)(
++    const void *dst_bits, int dst_w, int dst_h, int dst_stride, int dst_is_dib,
++    const void *src_bits, int src_w, int src_h, int src_stride,
++    int dst_x, int dst_y, int dst_rw, int dst_rh,
++    int src_x, int src_y, int src_rw, int src_rh);
 +static kwfex_vt_dispatch_fn kwfex_vt_fn = NULL;
 +static kwfex_vt_dispatch_fn kwfex_ab_enq_fn = NULL;
 +static kwfex_ab_flush_fn_t kwfex_ab_flush_fn = NULL;
 +static kwfex_ab_tblt_fn_t kwfex_ab_tblt_fn = NULL;
++static kwfex_ab_sblt_fn_t kwfex_ab_sblt_fn = NULL;
 +static int kwfex_vt_state = 0; /* 0=uninit, 1=ready, -1=disabled */
 +static int kwfex_ab_mode = 0;  /* 1 iff KWFEX_WINE_AUTOBATCH=1 and symbols found */
 +static uint64_t kwfex_vt_accepted_calls = 0;
@@ -201,6 +207,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +                kwfex_ab_enq_fn = enq_fn;
 +                kwfex_ab_flush_fn = flush_fn;
 +                kwfex_ab_tblt_fn = (kwfex_ab_tblt_fn_t)dlsym(h, "kwfex_wine_autobatch_transparent_blt_v1");
++                kwfex_ab_sblt_fn = (kwfex_ab_sblt_fn_t)dlsym(h, "kwfex_wine_autobatch_stretch_blt_v1");
 +                __atomic_store_n(&kwfex_ab_mode, mode, __ATOMIC_RELEASE);
 +            }
 +        }
@@ -277,6 +284,43 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    rc = kwfex_ab_tblt_fn(dst_bits, dst_w, dst_h, dst_stride, dst_is_dib,
 +                          src_bits, src_w, src_h, src_stride,
 +                          dst_x, dst_y, src_x, src_y, w, h, key_argb);
++    kwfex_vt_busy = 0;
++    if (rc == 0)
++    {
++        kwfex_ab_has_pending = 1;
++        kwfex_ab_pending_dst = (uint64_t)(uintptr_t)dst_bits;
++        __atomic_add_fetch(&kwfex_vt_accepted_calls, 1, __ATOMIC_RELAXED);
++        return 0;
++    }
++    kwfex_ab_has_pending = 0;
++    kwfex_ab_pending_dst = 0;
++    __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
++    return 1;
++}
++
++int kwfex_ab_try_stretch_blt(
++    const void *dst_bits, int dst_w, int dst_h, int dst_stride,
++    const void *src_bits, int src_w, int src_h, int src_stride,
++    int dst_x, int dst_y, int dst_rw, int dst_rh,
++    int src_x, int src_y, int src_rw, int src_rh);
++int kwfex_ab_try_stretch_blt(
++    const void *dst_bits, int dst_w, int dst_h, int dst_stride,
++    const void *src_bits, int src_w, int src_h, int src_stride,
++    int dst_x, int dst_y, int dst_rw, int dst_rh,
++    int src_x, int src_y, int src_rw, int src_rh)
++{
++    int abm;
++    int dst_is_dib;
++    int rc;
++    if (kwfex_vt_busy || !kwfex_vt_get_fn()) return 1;
++    abm = __atomic_load_n(&kwfex_ab_mode, __ATOMIC_ACQUIRE);
++    if (abm < 1 || !kwfex_ab_sblt_fn) return 1;
++    dst_is_dib = (abm == 1) ? kwfex_ab_is_dibsection(dst_bits) : 0;
++    kwfex_vt_busy = 1;
++    rc = kwfex_ab_sblt_fn(dst_bits, dst_w, dst_h, dst_stride, dst_is_dib,
++                          src_bits, src_w, src_h, src_stride,
++                          dst_x, dst_y, dst_rw, dst_rh,
++                          src_x, src_y, src_rw, src_rh);
 +    kwfex_vt_busy = 0;
 +    if (rc == 0)
 +    {
@@ -603,7 +647,63 @@ diff --git a/dlls/win32u/dibdrv/dc.c b/dlls/win32u/dibdrv/dc.c
 diff --git a/dlls/win32u/bitblt.c b/dlls/win32u/bitblt.c
 --- a/dlls/win32u/bitblt.c
 +++ b/dlls/win32u/bitblt.c
-@@ -862,6 +862,56 @@
+@@ -593,6 +593,55 @@
+ 
+     if (!rop_uses_src( rop )) return NtGdiPatBlt( hdcDst, xDst, yDst, widthDst, heightDst, rop );
+ 
++    if (rop == SRCCOPY && hdcDst != hdcSrc &&
++        widthDst > 0 && heightDst > 0 && widthSrc > 0 && heightSrc > 0 &&
++        get_gdi_object_type( hdcDst ) == NTGDI_OBJ_MEMDC &&
++        get_gdi_object_type( hdcSrc ) == NTGDI_OBJ_MEMDC)
++    {
++        extern int kwfex_ab_try_stretch_blt(
++            const void *dst_bits, int dst_w, int dst_h, int dst_stride,
++            const void *src_bits, int src_w, int src_h, int src_stride,
++            int dst_x, int dst_y, int dst_rw, int dst_rh,
++            int src_x, int src_y, int src_rw, int src_rh);
++        DC *d_dst = get_dc_ptr( hdcDst );
++        if (d_dst)
++        {
++            DC *d_src = get_dc_ptr( hdcSrc );
++            if (d_src)
++            {
++                DIBSECTION dd, sd;
++                if (d_dst->attr->stretch_blt_mode == COLORONCOLOR &&
++                    !d_dst->hClipRgn && !d_dst->hMetaRgn && !d_dst->region &&
++                    !d_src->hClipRgn && !d_src->hMetaRgn && !d_src->region &&
++                    d_dst->attr->map_mode == MM_TEXT && d_src->attr->map_mode == MM_TEXT &&
++                    d_dst->attr->layout == 0 && d_src->attr->layout == 0 &&
++                    d_dst->attr->wnd_org.x == 0 && d_dst->attr->wnd_org.y == 0 &&
++                    d_dst->attr->vport_org.x == 0 && d_dst->attr->vport_org.y == 0 &&
++                    d_src->attr->wnd_org.x == 0 && d_src->attr->wnd_org.y == 0 &&
++                    d_src->attr->vport_org.x == 0 && d_src->attr->vport_org.y == 0 &&
++                    NtGdiExtGetObjectW( NtGdiGetDCObject( hdcDst, NTGDI_OBJ_SURF ), sizeof(dd), &dd ) == sizeof(DIBSECTION) &&
++                    NtGdiExtGetObjectW( NtGdiGetDCObject( hdcSrc, NTGDI_OBJ_SURF ), sizeof(sd), &sd ) == sizeof(DIBSECTION) &&
++                    dd.dsBm.bmBits && sd.dsBm.bmBits &&
++                    dd.dsBm.bmBitsPixel == 32 && sd.dsBm.bmBitsPixel == 32 &&
++                    dd.dsBmih.biCompression == BI_RGB && sd.dsBmih.biCompression == BI_RGB &&
++                    dd.dsBmih.biHeight < 0 && sd.dsBmih.biHeight < 0)
++                {
++                    if (kwfex_ab_try_stretch_blt(
++                            dd.dsBm.bmBits, dd.dsBm.bmWidth, dd.dsBm.bmHeight, dd.dsBm.bmWidthBytes,
++                            sd.dsBm.bmBits, sd.dsBm.bmWidth, sd.dsBm.bmHeight, sd.dsBm.bmWidthBytes,
++                            xDst, yDst, widthDst, heightDst, xSrc, ySrc, widthSrc, heightSrc) == 0)
++                    {
++                        release_dc_ptr( d_src );
++                        release_dc_ptr( d_dst );
++                        return TRUE;
++                    }
++                }
++                release_dc_ptr( d_src );
++            }
++            release_dc_ptr( d_dst );
++        }
++    }
++
+     if (!(dcDst = get_dc_ptr( hdcDst ))) return FALSE;
+ 
+     if ((dcSrc = get_dc_ptr( hdcSrc )))
+@@ -862,6 +911,56 @@
      if(widthDest < 0 || heightDest < 0 || widthSrc < 0 || heightSrc < 0) {
          TRACE("Cannot mirror\n");
          return FALSE;

@@ -431,18 +431,22 @@ try {
       dibRun.counters != null &&
       ddbRun.counters.dibsection_skipped >= 1 &&
       ddbRun.counters.tb_queued === 0 &&
+      ddbRun.counters.sb_queued === 0 &&
       ddbRun.counters.errors === 0 &&
       dibRun.counters.dibsection_skipped === 0 &&
       dibRun.counters.queued >= 2 &&
       dibRun.counters.tb_queued >= 1 &&
-      dibRun.counters.errors === 0,
+      dibRun.counters.sb_queued >= 2 &&
+      dibRun.counters.errors === 0 &&
+      typeof ddbRun.res.sb_fnv === "string" &&
+      ddbRun.res.sb_fnv === dibRun.res.sb_fnv,
     );
     const report = { ok, ddb: ddbRun, dibsection: dibRun };
     writeFileSync(join(outDir, `${arm}-ddb-probe.json`), `${JSON.stringify(report, null, 2)}\n`);
     if (!ok) {
       throw new Error(`ddb_dibsection_probe gating failed (${arm}): ${JSON.stringify(report)}`);
     }
-    console.log(`DDB_DIBSECTION_PROBE_PASS arm=${arm} ddb_skipped=${ddbRun.counters?.dibsection_skipped} ddb_queued=${ddbRun.counters?.queued} ddb_tb_queued=${ddbRun.counters?.tb_queued} dib_skipped=${dibRun.counters?.dibsection_skipped} dib_queued=${dibRun.counters?.queued} dib_tb_queued=${dibRun.counters?.tb_queued}`);
+    console.log(`DDB_DIBSECTION_PROBE_PASS arm=${arm} ddb_skipped=${ddbRun.counters.dibsection_skipped} ddb_queued=${ddbRun.counters.queued} ddb_tb_queued=${ddbRun.counters.tb_queued} ddb_sb_queued=${ddbRun.counters.sb_queued} dib_skipped=${dibRun.counters.dibsection_skipped} dib_queued=${dibRun.counters.queued} dib_tb_queued=${dibRun.counters.tb_queued} dib_sb_queued=${dibRun.counters.sb_queued} sb_fnv=${dibRun.res.sb_fnv}`);
   }
 
   if (ktx1LiveProbe) {

@@ -538,9 +538,10 @@ if (ddbProbeRes) {
   report.ddb_dibsection_probe = ddbProbeRes;
   console.log(
     `\nDDB_DIBSECTION_PROBE ok=${ddbProbeRes.ok} ddb_mode_skipped=${ddbProbeRes.ddb?.counters?.dibsection_skipped ?? "?"} ` +
-    `ddb_mode_queued=${ddbProbeRes.ddb?.counters?.queued ?? "?"} ddb_tb_queued=${ddbProbeRes.ddb?.counters?.tb_queued ?? "?"} ` +
+    `ddb_mode_queued=${ddbProbeRes.ddb?.counters?.queued ?? "?"} ddb_tb_queued=${ddbProbeRes.ddb?.counters?.tb_queued ?? "?"} ddb_sb_queued=${ddbProbeRes.ddb?.counters?.sb_queued ?? "?"} ` +
     `dib_mode_skipped=${ddbProbeRes.dibsection?.counters?.dibsection_skipped ?? "?"} ` +
-    `dib_mode_queued=${ddbProbeRes.dibsection?.counters?.queued ?? "?"} dib_tb_queued=${ddbProbeRes.dibsection?.counters?.tb_queued ?? "?"}`,
+    `dib_mode_queued=${ddbProbeRes.dibsection?.counters?.queued ?? "?"} dib_tb_queued=${ddbProbeRes.dibsection?.counters?.tb_queued ?? "?"} dib_sb_queued=${ddbProbeRes.dibsection?.counters?.sb_queued ?? "?"} ` +
+    `sb_fnv_match=${ddbProbeRes.ddb?.res?.sb_fnv === ddbProbeRes.dibsection?.res?.sb_fnv}`,
   );
   if (!ddbProbeRes.ok) {
     parityFailures.push(`ddb_dibsection_probe failed: ${JSON.stringify(ddbProbeRes)}`);

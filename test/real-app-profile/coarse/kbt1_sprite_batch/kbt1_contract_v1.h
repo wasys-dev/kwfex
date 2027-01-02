@@ -34,6 +34,12 @@ enum {
   KBT1_CMD_ROP_BLT           = 10u, /* Bitwise ROPs: flags&0xff = KBT1_ROP_*, flags&0x300 = alpha mask mode */
 };
 
+/* Flags & packed source-dimension helpers for KBT1_CMD_STRETCH_RECT (op=7): */
+#define KBT1_STRETCH_NEAREST      0u
+#define KBT1_STRETCH_BILINEAR     1u
+#define KBT1_STRETCH_WINE_EXACT   2u /* Midpoint Bresenham nearest matching Wine 11.0 COLORONCOLOR */
+#define KBT1_STRETCH_SRC_WH(w, h) (((uint32_t)(w) & 0xffffu) | (((uint32_t)(h) & 0xffffu) << 16u))
+
 /* Optional bit flags for kbt1_cmd_v1.flags when op == KBT1_CMD_BLIT_PREMUL_ALPHA: */
 #define KBT1_PREMUL_FLAG_CONST_ONLY 0x100u /* AlphaFormat=0: ignore src.a, apply const_alpha uniformly */
 #define KBT1_PREMUL_FLAG_TRUNC255   0x200u /* Truncating x/255 rounding (vs default (x+127)/255) */
