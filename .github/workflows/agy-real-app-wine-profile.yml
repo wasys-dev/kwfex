@@ -139,8 +139,8 @@ jobs:
     timeout-minutes: 58
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53279334802'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-4c6702f43ffc031e56b7442bf09fa81458d64083
+      COARSE_RUN_ID: '53281576514'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-bd155fef29d2d20c13a7a7b98e9e9539d40339ce
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -215,8 +215,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: '53279437175'
-          name: kwfex-dibdrv-component-mem1-610b3cd1b73afa04d7c7e14fd944e3ee9f1504b1
+          run-id: '53281422392'
+          name: kwfex-dibdrv-component-mem1-ddff9d7a3baa3034aa59949c46a6035ebea042f4
           path: inputs/kdf2-mem1
 
       - name: Compute M1 vtable win32u.so cache key
