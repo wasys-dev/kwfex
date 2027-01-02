@@ -13,7 +13,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,24 +8041,607 @@
+@@ -8036,24 +8041,638 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -102,6 +102,21 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +static __thread int kwfex_vt_busy = 0;
 +static __thread int kwfex_ab_has_pending = 0;
 +static __thread uint64_t kwfex_ab_pending_dst = 0;
++static __thread uint64_t kwfex_ab_pending_src_bloom = 0;
++
++static inline uint64_t kwfex_ab_src_bloom_mask(uint64_t va)
++{
++    return (1ULL << (((va >> 4) ^ (va >> 16)) & 63u)) |
++           (1ULL << (((va >> 10) ^ (va >> 22)) & 63u));
++}
++
++static inline void kwfex_ab_record_pending(uint64_t dst_va, uint64_t src_va)
++{
++    if (kwfex_ab_pending_dst != dst_va) kwfex_ab_pending_src_bloom = 0;
++    kwfex_ab_has_pending = 1;
++    kwfex_ab_pending_dst = dst_va;
++    if (src_va != 0) kwfex_ab_pending_src_bloom |= kwfex_ab_src_bloom_mask(src_va);
++}
 +
 +void kwfex_autobatch_flush_all(void);
 +void kwfex_autobatch_flush_all(void)
@@ -111,6 +126,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +        kwfex_ab_flush_fn_t fn = kwfex_ab_flush_fn;
 +        kwfex_ab_has_pending = 0;
 +        kwfex_ab_pending_dst = 0;
++        kwfex_ab_pending_src_bloom = 0;
 +        if (fn)
 +        {
 +            kwfex_vt_busy = 1;
@@ -128,6 +144,21 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +        surface_bits_va != 0 && surface_bits_va == kwfex_ab_pending_dst)
 +    {
 +        kwfex_autobatch_flush_all();
++    }
++}
++
++static inline void kwfex_autobatch_flush_if_dst2(const void *dst_write, const void *src_read)
++{
++    if (__builtin_expect(kwfex_ab_has_pending, 0) && !kwfex_vt_busy)
++    {
++        uint64_t va = (uint64_t)(uintptr_t)dst_write;
++        uint64_t vb = (uint64_t)(uintptr_t)src_read;
++        if ((va != 0 && (va == kwfex_ab_pending_dst ||
++             (kwfex_ab_pending_src_bloom & kwfex_ab_src_bloom_mask(va)) == kwfex_ab_src_bloom_mask(va))) ||
++            (vb != 0 && vb == kwfex_ab_pending_dst))
++        {
++            kwfex_autobatch_flush_all();
++        }
 +    }
 +}
 +
@@ -300,13 +331,13 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    kwfex_vt_busy = 0;
 +    if (rc == 0)
 +    {
-+        kwfex_ab_has_pending = 1;
-+        kwfex_ab_pending_dst = (uint64_t)(uintptr_t)dst_bits;
++        kwfex_ab_record_pending((uint64_t)(uintptr_t)dst_bits, (uint64_t)(uintptr_t)src_bits);
 +        __atomic_add_fetch(&kwfex_vt_accepted_calls, 1, __ATOMIC_RELAXED);
 +        return 0;
 +    }
 +    kwfex_ab_has_pending = 0;
 +    kwfex_ab_pending_dst = 0;
++    kwfex_ab_pending_src_bloom = 0;
 +    __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
 +    return 1;
 +}
@@ -337,13 +368,13 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    kwfex_vt_busy = 0;
 +    if (rc == 0)
 +    {
-+        kwfex_ab_has_pending = 1;
-+        kwfex_ab_pending_dst = (uint64_t)(uintptr_t)dst_bits;
++        kwfex_ab_record_pending((uint64_t)(uintptr_t)dst_bits, (uint64_t)(uintptr_t)src_bits);
 +        __atomic_add_fetch(&kwfex_vt_accepted_calls, 1, __ATOMIC_RELAXED);
 +        return 0;
 +    }
 +    kwfex_ab_has_pending = 0;
 +    kwfex_ab_pending_dst = 0;
++    kwfex_ab_pending_src_bloom = 0;
 +    __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
 +    return 1;
 +}
@@ -361,13 +392,13 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    kwfex_vt_busy = 0;
 +    if (rc == 0)
 +    {
-+        kwfex_ab_has_pending = 1;
-+        kwfex_ab_pending_dst = req->dst.bits_va;
++        kwfex_ab_record_pending(req->dst.bits_va, (req->op != 1u) ? req->src.bits_va : 0);
 +        __atomic_add_fetch(&kwfex_vt_accepted_calls, 1, __ATOMIC_RELAXED);
 +        return 1;
 +    }
 +    kwfex_ab_has_pending = 0;
 +    kwfex_ab_pending_dst = 0;
++    kwfex_ab_pending_src_bloom = 0;
 +    __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
 +    return 0;
 +}
@@ -399,7 +430,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    }
 +    else
 +    {
-+        kwfex_autobatch_flush_all();
++        kwfex_autobatch_flush_if_dst2(dib ? dib->bits.ptr : NULL, NULL);
 +    }
 +    __atomic_add_fetch(&kwfex_vt_stock_x86_calls, 1, __ATOMIC_RELAXED);
 +    solid_rects_32(dib, num, rc, and, xor);
@@ -438,7 +469,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    }
 +    else
 +    {
-+        kwfex_autobatch_flush_all();
++        kwfex_autobatch_flush_if_dst2(dst ? dst->bits.ptr : NULL, src ? src->bits.ptr : NULL);
 +    }
 +    __atomic_add_fetch(&kwfex_vt_stock_x86_calls, 1, __ATOMIC_RELAXED);
 +    copy_rect_32(dst, rc, src, origin, rop2, overlap);
@@ -480,7 +511,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +    }
 +    else
 +    {
-+        kwfex_autobatch_flush_all();
++        kwfex_autobatch_flush_if_dst2(dst ? dst->bits.ptr : NULL, src ? src->bits.ptr : NULL);
 +    }
 +    __atomic_add_fetch(&kwfex_vt_stock_x86_calls, 1, __ATOMIC_RELAXED);
 +    blend_rects_8888(dst, num, rc, src, offset, blend);
@@ -489,22 +520,22 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +/* Coherency flush barriers for all unbatched funcs_8888 pixel accessors. */
 +static void kwfex_ab_solid_line_32(const dib_info *dib, const POINT *start, const struct line_params *params, DWORD and, DWORD xor)
 +{
-+    kwfex_autobatch_flush_all();
++    if (dib) kwfex_autobatch_flush_if_dst2(dib->bits.ptr, NULL);
 +    solid_line_32(dib, start, params, and, xor);
 +}
 +static void kwfex_ab_pattern_rects_32(const dib_info *dib, int num, const RECT *rc, const POINT *origin, const dib_info *brush, const rop_mask_bits *bits)
 +{
-+    kwfex_autobatch_flush_all();
++    if (dib) kwfex_autobatch_flush_if_dst2(dib->bits.ptr, brush ? brush->bits.ptr : NULL);
 +    pattern_rects_32(dib, num, rc, origin, brush, bits);
 +}
 +static BOOL kwfex_ab_gradient_rect_8888(const dib_info *dib, const RECT *rc, const TRIVERTEX *v, int mode)
 +{
-+    kwfex_autobatch_flush_all();
++    if (dib) kwfex_autobatch_flush_if_dst2(dib->bits.ptr, NULL);
 +    return gradient_rect_8888(dib, rc, v, mode);
 +}
 +static void kwfex_ab_mask_rect_32(const dib_info *dst, const RECT *rc, const dib_info *src, const POINT *origin, int rop2)
 +{
-+    kwfex_autobatch_flush_all();
++    kwfex_autobatch_flush_if_dst2(dst ? dst->bits.ptr : NULL, src ? src->bits.ptr : NULL);
 +    mask_rect_32(dst, rc, src, origin, rop2);
 +}
 +static void kwfex_ab_draw_glyph_8888(const dib_info *dst, const RECT *rc, const dib_info *glyph, const POINT *origin, DWORD text_pixel, const struct intensity_range *ranges)
@@ -527,17 +558,17 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +            kwfex_vt_busy = 0;
 +            if (rc_q == 0)
 +            {
-+                kwfex_ab_has_pending = 1;
-+                kwfex_ab_pending_dst = (uint64_t)(uintptr_t)dst->bits.ptr;
++                kwfex_ab_record_pending((uint64_t)(uintptr_t)dst->bits.ptr, 0);
 +                __atomic_add_fetch(&kwfex_vt_accepted_calls, 1, __ATOMIC_RELAXED);
 +                return;
 +            }
 +            kwfex_ab_has_pending = 0;
 +            kwfex_ab_pending_dst = 0;
++            kwfex_ab_pending_src_bloom = 0;
 +            __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
 +        }
 +    }
-+    kwfex_autobatch_flush_all();
++    kwfex_autobatch_flush_if_dst2(dst ? dst->bits.ptr : NULL, glyph ? glyph->bits.ptr : NULL);
 +    draw_glyph_8888(dst, rc, glyph, origin, text_pixel, ranges);
 +}
 +static void kwfex_ab_draw_subpixel_glyph_8888(const dib_info *dst, const RECT *rc, const dib_info *glyph, const POINT *origin, DWORD text_pixel, const struct font_gamma_ramp *gamma_ramp)
@@ -561,17 +592,17 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +            kwfex_vt_busy = 0;
 +            if (rc_q == 0)
 +            {
-+                kwfex_ab_has_pending = 1;
-+                kwfex_ab_pending_dst = (uint64_t)(uintptr_t)dst->bits.ptr;
++                kwfex_ab_record_pending((uint64_t)(uintptr_t)dst->bits.ptr, 0);
 +                __atomic_add_fetch(&kwfex_vt_accepted_calls, 1, __ATOMIC_RELAXED);
 +                return;
 +            }
 +            kwfex_ab_has_pending = 0;
 +            kwfex_ab_pending_dst = 0;
++            kwfex_ab_pending_src_bloom = 0;
 +            __atomic_add_fetch(&kwfex_vt_pre_accept_fb, 1, __ATOMIC_RELAXED);
 +        }
 +    }
-+    kwfex_autobatch_flush_all();
++    kwfex_autobatch_flush_if_dst2(dst ? dst->bits.ptr : NULL, glyph ? glyph->bits.ptr : NULL);
 +    draw_subpixel_glyph_8888(dst, rc, glyph, origin, text_pixel, gamma_ramp);
 +}
 +static DWORD kwfex_ab_get_pixel_32(const dib_info *dib, int x, int y)
@@ -581,22 +612,22 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +}
 +static void kwfex_ab_convert_to_8888(dib_info *dst, const dib_info *src, const RECT *src_rect, BOOL dither)
 +{
-+    kwfex_autobatch_flush_all();
++    kwfex_autobatch_flush_if_dst2(dst ? dst->bits.ptr : NULL, src ? src->bits.ptr : NULL);
 +    convert_to_8888(dst, src, src_rect, dither);
 +}
 +static void kwfex_ab_stretch_row_32(const dib_info *dst_dib, const POINT *dst_start, const dib_info *src_dib, const POINT *src_start, const struct stretch_params *params, int mode, BOOL keep_dst)
 +{
-+    kwfex_autobatch_flush_all();
++    kwfex_autobatch_flush_if_dst2(dst_dib ? dst_dib->bits.ptr : NULL, src_dib ? src_dib->bits.ptr : NULL);
 +    stretch_row_32(dst_dib, dst_start, src_dib, src_start, params, mode, keep_dst);
 +}
 +static void kwfex_ab_shrink_row_32(const dib_info *dst_dib, const POINT *dst_start, const dib_info *src_dib, const POINT *src_start, const struct stretch_params *params, int mode, BOOL keep_dst)
 +{
-+    kwfex_autobatch_flush_all();
++    kwfex_autobatch_flush_if_dst2(dst_dib ? dst_dib->bits.ptr : NULL, src_dib ? src_dib->bits.ptr : NULL);
 +    shrink_row_32(dst_dib, dst_start, src_dib, src_start, params, mode, keep_dst);
 +}
 +static void kwfex_ab_halftone_888(const dib_info *dst_dib, const struct bitblt_coords *dst, const dib_info *src_dib, const struct bitblt_coords *src)
 +{
-+    kwfex_autobatch_flush_all();
++    kwfex_autobatch_flush_if_dst2(dst_dib ? dst_dib->bits.ptr : NULL, src_dib ? src_dib->bits.ptr : NULL);
 +    halftone_888(dst_dib, dst, src_dib, src);
 +}
 +

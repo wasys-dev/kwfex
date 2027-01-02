@@ -284,26 +284,26 @@ jobs:
       PROTON_DATA_ARTIFACT_ID: '18294957493'
       PROTON_DATA_ARTIFACT_NAME: abi10-proton-x64-data-overlay-52880264292-1
       PROTON_DATA_DIGEST: sha256:75d3b1d33d7a4a9ed20fb2a599cf82a9ca0a757efde8839ddc5daf60602b1e1e
-      LLVM_RUN_ID: '53278333588'
-      LLVM_ARTIFACT_ID: '18457712041'
-      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-bb2239d5c5267c68ad091dcbef295118cf23ce80
-      LLVM_DIGEST: sha256:0e033070d9c26587b31c8ed2f412cf8a049d8dde6babff918a04e1784d2d6c56
-      COARSE_RUN_ID: '53279021683'
-      COARSE_ARTIFACT_ID: '18456834847'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-e34469c413577b80babf7a9663e526d8b12e1e36
-      COARSE_DIGEST: sha256:a8df2b8dfc28c1aa727778980ffe7a7e7e1a60922a5b5f71028c226dec15da58
+      LLVM_RUN_ID: '53279118839'
+      LLVM_ARTIFACT_ID: '18457987268'
+      LLVM_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-05eb16219845bfb8ea2a434d76a6c90c80bc7cc7
+      LLVM_DIGEST: sha256:c3c37ceccd7c78c6e56291a4085f57365c1fd2b7a9d5377136219428e497befa
+      COARSE_RUN_ID: '53279334802'
+      COARSE_ARTIFACT_ID: '18457759542'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-4c6702f43ffc031e56b7442bf09fa81458d64083
+      COARSE_DIGEST: sha256:c1df832fe0becc82a8fa5647a8ff98ae574fe0c2278e51103eedac49c1a4648c
       TP_PE_RUN_ID: '53274284498'
       TP_PE_ARTIFACT_ID: '18455673249'
       TP_PE_ARTIFACT_NAME: third-party-pe-78d8ba094786a1e4cf29acd731cf615c44c32501
       TP_PE_DIGEST: sha256:371970357c5653798f36fac5bb363383a3528af33ec395b29523b33559dd5dd3
-      KTX2_RUN_ID: '53278182137'
-      KTX2_ARTIFACT_ID: '18458016967'
-      KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-a467bb2b35e4d9cdaf2472a4b6bdb2659541e6e5
-      KTX2_DIGEST: sha256:c66f9fcd73eae1fe67ea5484cd92bed7163ca840fe0ba26df2565f3e802a14ef
-      KDF2_RUN_ID: '53278240685'
-      KDF2_ARTIFACT_ID: '18457952085'
-      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-f1775d576c6eaaaf6b94b1e0ef0078c551057135
-      KDF2_DIGEST: sha256:b2bbccffa3e2abee195d5c0f4bb0cf61f7e6ff8d029327c14c74c5c0370edaa6
+      KTX2_RUN_ID: '53279614921'
+      KTX2_ARTIFACT_ID: '18457874274'
+      KTX2_ARTIFACT_NAME: kwfex-ktx2-mem1-91a85ce44e990a8c85cf646ea99536c816d93c7e
+      KTX2_DIGEST: sha256:cb36624fb9f72798902cd0610fd9b01d32029c82ae70296b7041e0a400e7d764
+      KDF2_RUN_ID: '53279437175'
+      KDF2_ARTIFACT_ID: '18457573296'
+      KDF2_ARTIFACT_NAME: kwfex-dibdrv-component-mem1-610b3cd1b73afa04d7c7e14fd944e3ee9f1504b1
+      KDF2_DIGEST: sha256:850d49ee5c9bee504c9007e95a6453a0aff7c46f8ab294fdcd4c7f04d0e9b514
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -529,7 +529,7 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 Bulk2D + Stage J MRU IL=2 artifact 18457326141)
+          # Arm 3: proton_llvm_auto_mem1_simd (pinned #123 run 53279118839 / artifact 18457987268, verbatim Wine glyph ops 1..5)
           NODE_OPTIONS="--import=$PWD/test/proton-profile/proton_llvm_mem1_preload.mjs" \
           KWFEX_LLVM_MEM1_WASM="$PWD/$LLVM_MEM1_WASM" \
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
@@ -554,7 +554,7 @@ jobs:
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
 
-          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 18455439725, DDB-safe!)
+          # Arm 4: proton_transparent_autobatch_ddb (pinned #122 run 53279334802 / artifact 18457759542, DDB-safe!)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_transparent_autobatch_ddb \
             --kernel "$PWD/$C2_KERNEL64" \
@@ -580,7 +580,7 @@ jobs:
             --autobatch-mode ddb \
             --trials 3
 
-          # Arm 5: proton_coarse_pipeline (pinned #122 18457785153 + #127 KTX2 + #128 KDF2 + all 5 live COW/RO probes)
+          # Arm 5: proton_coarse_pipeline (pinned #122 18457759542 + #127 KTX2 18457874274 + #128 KDF2 18457573296 + all 5 live COW/RO probes)
           node --experimental-strip-types test/proton-profile/run_proton_multisub_profile.mjs \
             --arm proton_coarse_pipeline \
             --kernel "$PWD/$C2_KERNEL64" \
