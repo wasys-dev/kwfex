@@ -123,6 +123,12 @@ extern "C" void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, u
   kwfex_dtlb_bind(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes);
 }
 
+extern "C" void kwfex_mem1_bind_gen(uint64_t gen_off, uint64_t guest_mem_bytes) {
+  kwfex_dtlb_bind_gen(&g_dtlb, gen_off, guest_mem_bytes);
+}
+
+extern "C" uint32_t kad1_mem1_gen_reloads(void) { return g_dtlb.gen_reloads; }
+
 static inline int32_t dtlb_preflight_r(uint64_t va, uint64_t len) {
   const int32_t rc = kwfex_dtlb_preflight_span(&g_dtlb, va, len, 0);
   if (rc == 1) return KWFEX_CF_ST_OK;
@@ -518,6 +524,7 @@ static int32_t execute_one_validated_mem1(const kad1_decode_req_v1 *req, uint64_
 }
 
 extern "C" int32_t kad1_decode_asset_to_dib(uint64_t req_va) {
+  (void)kwfex_dtlb_check_gen(&g_dtlb);
   int32_t rc = 0;
   if ((rc = dtlb_preflight_r(req_va, sizeof(kad1_decode_req_v1))) != 0) return rc;
   kad1_decode_req_v1 req;
@@ -528,6 +535,7 @@ extern "C" int32_t kad1_decode_asset_to_dib(uint64_t req_va) {
 }
 
 extern "C" int32_t kad1_decode_batch_v1(uint64_t batch_req_va, uint64_t status_out_va) {
+  (void)kwfex_dtlb_check_gen(&g_dtlb);
   int32_t rc = 0;
   int status_ok = 0;
   if (status_out_va != 0u) {
@@ -586,6 +594,7 @@ extern "C" int32_t kad1_decode_batch_v1(uint64_t batch_req_va, uint64_t status_o
 }
 
 extern "C" int32_t kad1_zlib_uncompress_v1(uint64_t req_va) {
+  (void)kwfex_dtlb_check_gen(&g_dtlb);
   int32_t rc = 0;
   if ((rc = dtlb_preflight_r(req_va, sizeof(kad1_zlib_req_v1))) != 0) return rc;
   if ((rc = dtlb_preflight_w(req_va + offsetof(kad1_zlib_req_v1, out_len), 12u)) != 0) return rc;

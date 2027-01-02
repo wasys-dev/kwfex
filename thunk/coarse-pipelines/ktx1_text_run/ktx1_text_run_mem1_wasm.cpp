@@ -177,6 +177,12 @@ extern "C" void kwfex_mem1_bind_dtlb(uint64_t tlb_r_base, uint64_t tlb_w_base, u
   kwfex_dtlb_bind(&g_dtlb, tlb_r_base, tlb_w_base, guest_mem_bytes);
 }
 
+extern "C" void kwfex_mem1_bind_gen(uint64_t gen_off, uint64_t guest_mem_bytes) {
+  kwfex_dtlb_bind_gen(&g_dtlb, gen_off, guest_mem_bytes);
+}
+
+extern "C" uint32_t ktx1_mem1_gen_reloads(void) { return g_dtlb.gen_reloads; }
+
 static inline int32_t dtlb_preflight_r(uint64_t va, uint64_t len) {
   const int32_t rc = kwfex_dtlb_preflight_span(&g_dtlb, va, len, 0);
   if (rc == 1) return KWFEX_CF_ST_OK;
@@ -785,6 +791,7 @@ static int32_t execute_validated_run_mem1(
 
 extern "C" int32_t ktx1_render_text_run(uint64_t req_va) {
   ensure_init();
+  (void)kwfex_dtlb_check_gen(&g_dtlb);
   int32_t rc = 0;
   if ((rc = dtlb_preflight_r(req_va, sizeof(ktx1_text_run_req_v1))) != 0) return rc;
   ktx1_text_run_req_v1 req;
@@ -797,6 +804,7 @@ extern "C" int32_t ktx1_render_text_run(uint64_t req_va) {
 
 extern "C" int32_t ktx1_render_runs_batch_v1(uint64_t batch_req_va) {
   ensure_init();
+  (void)kwfex_dtlb_check_gen(&g_dtlb);
   int32_t rc = 0;
   if ((rc = dtlb_preflight_r(batch_req_va, sizeof(ktx1_runs_batch_req_v1))) != 0) return rc;
   if ((rc = dtlb_preflight_w(batch_req_va + offsetof(ktx1_runs_batch_req_v1, out_runs_drawn), 20u)) != 0) return rc;

@@ -565,6 +565,11 @@ static inline void fill_row_m1(uint64_t d_off, uint32_t count, uint32_t px) {
   uint32_t i = 0u;
 #ifdef __wasm_simd128__
   const v128_t v = wasm_i32x4_splat((int32_t)px);
+  for (; i + 8u <= count; i += 8u) {
+    const uint64_t o = d_off + (uint64_t)i * 4u;
+    m1_store_v128(o, v);
+    m1_store_v128(o + 16u, v);
+  }
   for (; i + 4u <= count; i += 4u) {
     m1_store_v128(d_off + (uint64_t)i * 4u, v);
   }

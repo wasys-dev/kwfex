@@ -100,7 +100,8 @@ jobs:
             --export=ktx1_priv_allocs --export=ktx1_priv_frees \
             --export=ktx1_reset_cache --export=ktx1_init --export=ktx1_load_font_mem \
             --export=ktx1_done_face --export=ktx1_render_text_run --export=ktx1_render_runs_batch_v1 \
-            --export=kwfex_mem1_bind_dtlb \
+            --export=kwfex_mem1_bind_dtlb --export=kwfex_mem1_bind_gen \
+            --export=ktx1_mem1_gen_reloads \
             out/ft_w64/ft_libc.o out/ft_w64/ftinit.o out/ft_w64/ftbase.o out/ft_w64/sfnt.o \
             out/ft_w64/truetype.o out/ft_w64/smooth.o out/ft_w64/raster.o \
             out/ft_mem1_w64/ktx1_text_run_mem1_wasm.o -o out/ktx1_text_run_mem1_raw.wasm
@@ -196,6 +197,7 @@ jobs:
             --export=kad1_shared_allocs --export=kad1_shared_frees \
             --export=kad1_decode_asset_to_dib --export=kad1_decode_batch_v1 \
             --export=kad1_zlib_uncompress_v1 --export=kwfex_mem1_bind_dtlb \
+            --export=kwfex_mem1_bind_gen --export=kad1_mem1_gen_reloads \
             out/png_w64/p_libc.o out/png_w64/png*.o \
             out/png_mem1_w64/kad1_asset_decode_mem1_wasm.o out/zlib_w64/*.o \
             -o out/kad1_asset_decode_mem1_raw.wasm

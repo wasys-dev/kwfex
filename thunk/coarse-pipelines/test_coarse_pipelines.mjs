@@ -751,9 +751,24 @@ if (ktxMem1WasmPath) {
       setE(xfTlbWBase, pva, pva >> 12n, off);
     }
     xf.kwfex_mem1_bind_dtlb(xfTlbRBase, xfTlbWBase, BigInt(xfMem.buffer.byteLength));
+    ok(typeof xf.kwfex_mem1_bind_gen === "function" && typeof xf.ktx1_mem1_gen_reloads === "function",
+      "KTX1_MEM1 exports kwfex_mem1_bind_gen & ktx1_mem1_gen_reloads");
+    const xfGenDv = new DataView(xfMem.buffer);
+    xfGenDv.setBigUint64(32, 10n, true);
+    xf.kwfex_mem1_bind_gen(32n, BigInt(xfMem.buffer.byteLength));
     xfHost.writeBytes(VA_DIB, bgBuf);
     xfHost.resetCounters();
     ok(xf.ktx1_render_runs_batch_v1(VA_KTB_REQ) === 0, "KTX1_MEM1 inline DTLB ktb20_shared ok");
+    ok(xf.ktx1_mem1_gen_reloads() === 0, "KTX1_MEM1 gen_reloads=0 unchanged");
+    xfGenDv.setBigUint64(32, 11n, true);
+    ok(xf.ktx1_render_runs_batch_v1(VA_KTB_REQ) === 0 && xf.ktx1_mem1_gen_reloads() === 1,
+      "KTX1_MEM1 gen_reloads=1 after bump");
+    ok(xf.ktx1_render_runs_batch_v1(VA_KTB_REQ) === 0 && xf.ktx1_mem1_gen_reloads() === 1,
+      "KTX1_MEM1 gen_reloads stays 1");
+    xf.kwfex_mem1_bind_gen(0n, 0n);
+    xfHost.writeBytes(VA_DIB, bgBuf);
+    xfHost.resetCounters();
+    ok(xf.ktx1_render_runs_batch_v1(VA_KTB_REQ) === 0, "KTX1_MEM1 inline DTLB ktb20_shared re-run ok");
     ok(xfHost.readSlices === 0 && xfHost.writeSlices === 0 &&
        xfHost.preflightReads === 0 && xfHost.preflightWrites === 0,
       `KTX1_MEM1 inline DTLB expected 0/0/0/0, got ${xfHost.readSlices}r/${xfHost.writeSlices}w pf=${xfHost.preflightReads}r/${xfHost.preflightWrites}w`);
@@ -1304,11 +1319,26 @@ if (kadMem1WasmPath) {
       setE(afTlbWBase, pva, pva >> 12n, off);
     }
     af.kwfex_mem1_bind_dtlb(afTlbRBase, afTlbWBase, BigInt(afMem.buffer.byteLength));
+    ok(typeof af.kwfex_mem1_bind_gen === "function" && typeof af.kad1_mem1_gen_reloads === "function",
+      "KAD1_MEM1 exports kwfex_mem1_bind_gen & kad1_mem1_gen_reloads");
+    const afGenDv = new DataView(afMem.buffer);
+    afGenDv.setBigUint64(32, 20n, true);
+    af.kwfex_mem1_bind_gen(32n, BigInt(afMem.buffer.byteLength));
 
     /* Warm KAB1 16-image shared-dst batch -> EXACT 0/0/0/0 JS host calls + exact SHA-256! */
     afHost.writeBytes(KA_DIB, kadBg);
     afHost.resetCounters();
     ok(af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa) === 0, "KAD1_MEM1 inline DTLB kab16 ok");
+    ok(af.kad1_mem1_gen_reloads() === 0, "KAD1_MEM1 gen_reloads=0 unchanged");
+    afGenDv.setBigUint64(32, 21n, true);
+    ok(af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa) === 0 && af.kad1_mem1_gen_reloads() === 1,
+      "KAD1_MEM1 gen_reloads=1 after bump");
+    ok(af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa) === 0 && af.kad1_mem1_gen_reloads() === 1,
+      "KAD1_MEM1 gen_reloads stays 1");
+    af.kwfex_mem1_bind_gen(0n, 0n);
+    afHost.writeBytes(KA_DIB, kadBg);
+    afHost.resetCounters();
+    ok(af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa) === 0, "KAD1_MEM1 inline DTLB kab16 re-run ok");
     ok(afHost.readSlices === 0 && afHost.writeSlices === 0 &&
        afHost.preflightReads === 0 && afHost.preflightWrites === 0 &&
        sha256(afHost.readBytes(KA_DIB, K_DIB_BYTES)) === kadOvSha,
@@ -2912,6 +2942,114 @@ if (kbtMem1WasmPath) {
     const vm = median(v128S), bm = median(bulkS);
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     console.log(`PASS [KBT1_MEM1_BULK_FILL_GEN] clear512x256x20_v128_ms=${vm.toFixed(3)}[${Math.min(...v128S).toFixed(3)}..${Math.max(...v128S).toFixed(3)}] bulk_fill_ms=${bm.toFixed(3)}[${Math.min(...bulkS).toFixed(3)}..${Math.max(...bulkS).toFixed(3)}] bulk_vs_v128=${(vm / Math.max(0.001, bm)).toFixed(2)}x gen_reload=ok mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+    /* Negative-offset / clipped sub-rect KBT1_STRETCH_WINE_EXACT + 256-rect 64x64 padded-stride burst */
+    const stClipCases = [
+      ["neg_subrect", 37, 29, 5, 7, -13, -9, 97, 71],
+      ["edge_clip",   37, 29, 3, 4, 490, 230, 80, 60],
+    ];
+    for (const [pva, off] of scatHost.pages.entries()) {
+      if (pva >= ST_SRC_VA && pva < ST_SRC_VA + BigInt(Math.ceil(stSrc.length / 4096) * 4096)) {
+        writeDtlbEntry(tlbRBase, pva, pva >> 12n, off);
+      }
+    }
+    scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+    for (const [lbl, sw, sh, sx0, sy0, dx, dy, dw, dh] of stClipCases) {
+      const cmd = Buffer.alloc(64);
+      cmd.writeUInt32LE(7, 0); cmd.writeUInt32LE(2, 4); /* STRETCH_RECT + WINE_EXACT */
+      cmd.writeInt32LE(dx, 8); cmd.writeInt32LE(dy, 12);
+      cmd.writeUInt32LE(dw, 16); cmd.writeUInt32LE(dh, 20);
+      cmd.writeUInt32LE((sw | (sh << 16)) >>> 0, 24); cmd.writeUInt32LE(0, 28);
+      cmd.writeBigUInt64LE(ST_SRC_VA, 32); cmd.writeUInt32LE(113 * 4, 40);
+      cmd.writeUInt32LE(sx0, 44); cmd.writeUInt32LE(sy0, 48);
+      cmd.writeUInt32LE(113, 56); cmd.writeUInt32LE(113, 60);
+      const stReq = Buffer.from(buildKbtReq(1, SCAT_CMDS));
+      stReq.writeBigUInt64LE(SCAT_DST, 24);
+      scatHost.writeBytes(SCAT_CMDS, cmd);
+      scatHost.writeBytes(SCAT_REQ, stReq);
+      scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+      scatHost.resetCounters();
+      ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+         scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+         scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+        `KBT1_MEM1 STRETCH_WINE_EXACT ${lbl} 0/0/0/0 ok`);
+      const stRef = new Uint8Array(kbtOracleFrame);
+      const sRefDv = new DataView(stRef.buffer);
+      const sSrcDv = new DataView(stSrc.buffer);
+      const xLo = Math.max(0, dx), yLo = Math.max(0, dy);
+      const xHi = Math.min(KB_W, dx + dw), yHi = Math.min(KB_H, dy + dh);
+      for (let y = yLo; y < yHi; y++) {
+        const sy = sy0 + wineExactCoord(y - dy, sh, dh);
+        for (let x = xLo; x < xHi; x++) {
+          const sx = sx0 + wineExactCoord(x - dx, sw, dw);
+          sRefDv.setUint32((y * KB_W + x) * 4, sSrcDv.getUint32((sy * 113 + sx) * 4, true), true);
+        }
+      }
+      ok(sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === sha256(stRef),
+        `KBT1_MEM1 STRETCH_WINE_EXACT ${lbl} SHA-256 exact`);
+    }
+
+    /* 256-rect 64x64 small-rect burst on 512x256 (dst_stride=2048 padded-stride) scattered 4K PFNs */
+    scatHost.mapRange(SCAT_CMDS, 256 * 64);
+    for (let p = 0; p < 4; p++) {
+      const pva = SCAT_CMDS + BigInt(p * 4096);
+      const off = scatHost.pages.get(pva);
+      writeDtlbEntry(tlbRBase, pva, pva >> 12n, off);
+      writeDtlbEntry(tlbWBase, pva, pva >> 12n, off);
+    }
+    for (const [pva, off] of scatHost.pages.entries()) {
+      if (pva >= SCAT_SPR && pva < SCAT_SPR + BigInt(N_SCAT_SPR * 2 * 4096)) {
+        writeDtlbEntry(tlbRBase, pva, pva >> 12n, off);
+      }
+    }
+    const burst256 = Buffer.alloc(256 * 64);
+    for (let i = 0; i < 256; i++) {
+      const o = i * 64;
+      const dx = (i * 19) % (KB_W - 64);
+      const dy = (i * 13) % (KB_H - 64);
+      if (i % 3 === 0) {
+        burst256.writeUInt32LE(1, o + 0); /* uniform-byte SOLID_RECT -> memory.fill 0 */
+        burst256.writeInt32LE(dx, o + 8); burst256.writeInt32LE(dy, o + 12);
+        burst256.writeUInt32LE(64, o + 16); burst256.writeUInt32LE(64, o + 20);
+        burst256.writeUInt32LE((i & 1) ? 0xffffffff : 0x00000000, o + 24);
+      } else if (i % 3 === 1) {
+        burst256.writeUInt32LE(1, o + 0); /* general BGRA SOLID_RECT -> 2x unrolled v128 */
+        burst256.writeInt32LE(dx, o + 8); burst256.writeInt32LE(dy, o + 12);
+        burst256.writeUInt32LE(64, o + 16); burst256.writeUInt32LE(64, o + 20);
+        burst256.writeUInt32LE(0xff224466 + ((i * 3) & 0xff), o + 24);
+      } else {
+        burst256.writeUInt32LE(2, o + 0); /* BLIT_OPAQUE -> memory.copy 0 0 */
+        burst256.writeInt32LE(dx, o + 8); burst256.writeInt32LE(dy, o + 12);
+        burst256.writeUInt32LE(64, o + 16); burst256.writeUInt32LE(32, o + 20);
+        burst256.writeBigUInt64LE(SCAT_SPR + BigInt((i % N_SCAT_SPR) * SCAT_SPR_BYTES), o + 32);
+        burst256.writeUInt32LE(SCAT_SPR_STRIDE, o + 40);
+        burst256.writeUInt32LE(SCAT_SPR_W, o + 56); burst256.writeUInt32LE(SCAT_SPR_H, o + 60);
+      }
+    }
+    const b256Req = Buffer.from(buildKbtReq(256, SCAT_CMDS));
+    b256Req.writeBigUInt64LE(SCAT_DST, 24);
+    scatHost.writeBytes(SCAT_CMDS, burst256);
+    scatHost.writeBytes(SCAT_REQ, b256Req);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0,
+      "KBT1_MEM1 burst256 64x64 inline DTLB 0/0/0/0 ok");
+    const b256Js = [], b256Dt = [];
+    for (let r = 0; r < 5; r++) {
+      scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+      const t0 = performance.now();
+      for (let k = 0; k < 4; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      b256Js.push(performance.now() - t0);
+      scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+      const t1 = performance.now();
+      for (let k = 0; k < 4; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      b256Dt.push(performance.now() - t1);
+    }
+    const bJm = median(b256Js), bDm = median(b256Dt);
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    console.log(`PASS [KBT1_MEM1_BURST256_64X64] rects=256x4 stretch_clip=2(0r/0w/0pf) js_hosted_ms=${bJm.toFixed(3)}[${Math.min(...b256Js).toFixed(3)}..${Math.max(...b256Js).toFixed(3)}] inline_dtlb_ms=${bDm.toFixed(3)}[${Math.min(...b256Dt).toFixed(3)}..${Math.max(...b256Dt).toFixed(3)}] dtlb_vs_js=${(bJm / Math.max(0.001, bDm)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
   /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:
