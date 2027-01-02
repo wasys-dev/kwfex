@@ -95,7 +95,7 @@ jobs:
           "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static \
             -o out/real-app-pe/ddb_dibsection_probe.exe \
             test/real-app-profile/pe/ddb_dibsection_probe.c \
-            -lgdi32 -luser32
+            -lmsimg32 -lgdi32 -luser32
           gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
             -I test/real-app-profile/thunk -I test/real-app-profile/coarse/abi10 -I test/real-app-profile/coarse/kbt1_sprite_batch \
             -o out/real-app-pe/libkwfex_wine_vtable_c2_provider.so \
@@ -209,7 +209,7 @@ jobs:
         id: vt-cache
         with:
           path: out/win32u-vtable-m1
-          key: agy-real-app-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-ab3-u2404
+          key: agy-real-app-win32u-vtable-m1-${{ env.WINE_PIN }}-${{ steps.vt-build.outputs.patch_sha }}-ftfc-ab4-u2404
 
       - name: Compile M1 vtable win32u.so overlay (with FreeType+Fontconfig parity) if cache miss
         if: steps.vt-cache.outputs.cache-hit != 'true'

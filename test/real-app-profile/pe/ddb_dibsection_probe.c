@@ -15,16 +15,6 @@
 
 #define SZ 64
 
-static int verify_solid_dib(uint32_t *bits, uint32_t expected_rgb, const char *label) {
-    uint32_t px = bits[10 * SZ + 10] & 0x00ffffffu;
-    if (px != expected_rgb) {
-        fprintf(stderr, "DDB_PROBE mismatch (%s): got=0x%06x exp=0x%06x\n",
-                label, (unsigned)px, (unsigned)expected_rgb);
-        return 0;
-    }
-    return 1;
-}
-
 int main(void) {
     HDC screen_dc = GetDC(NULL);
     HDC ddb_dc = CreateCompatibleDC(screen_dc);
@@ -71,6 +61,16 @@ int main(void) {
     BitBlt(dib_dc, 0, 0, SZ, SZ, src_dc, 0, 0, SRCCOPY);
     FillRect(dib_dc, &rc, br_red);
 
+    /* 3. TransparentBlt chroma-key parity check (magenta RGB(255,0,255) skipped) */
+    for (int y = 0; y < SZ; ++y) {
+        for (int x = 0; x < SZ; ++x) {
+            src_bits[y * SZ + x] = ((x + y) & 1) ? 0x00ff00ffu : 0x0033cc77u;
+        }
+    }
+    RECT trc = { 0, 0, 32, 32 };
+    FillRect(dib_dc, &trc, br_grn); /* RGB(0x22, 0xaa, 0x55) background */
+    TransparentBlt(dib_dc, 0, 0, 32, 32, src_dc, 0, 0, 32, 32, RGB(255, 0, 255));
+
     GdiFlush();
 
     uint32_t ddb_px = 0;
@@ -82,8 +82,11 @@ int main(void) {
     int got_lines = GetDIBits(ddb_dc, ddb_bmp, 0, SZ, ddb_buf, &rb, DIB_RGB_COLORS);
     ddb_px = ddb_buf[10 * SZ + 10] & 0x00ffffffu;
 
-    uint32_t dib_px = dib_bits[10 * SZ + 10] & 0x00ffffffu;
-    int dib_ok = verify_solid_dib(dib_bits, 0x00cc2244u, "dib_red");
+    uint32_t dib_px = dib_bits[40 * SZ + 40] & 0x00ffffffu;
+    uint32_t tb_keep = dib_bits[1 * SZ + 0] & 0x00ffffffu; /* (0,1): odd -> key skipped -> bg 0x22aa55 */
+    uint32_t tb_copy = dib_bits[0 * SZ + 0] & 0x00ffffffu; /* (0,0): even -> copied -> 0x33cc77 */
+    int dib_ok = (dib_px == 0x00cc2244u);
+    int tb_ok = (tb_keep == 0x0022aa55u) && (tb_copy == 0x0033cc77u);
     int ddb_ok = (got_lines == SZ) && (ddb_px == 0x00cc2244u);
 
     DeleteObject(br_red);
@@ -99,14 +102,17 @@ int main(void) {
     DeleteDC(src_dc);
     ReleaseDC(NULL, screen_dc);
 
-    int ok = dib_ok && ddb_ok;
-    printf("DDB_DIBSECTION_PROBE_RESULT {\"ok\":%s,\"ddb_bpp\":%d,\"ddb_ok\":%s,\"dib_ok\":%s,\"ddb_px\":\"0x%06x\",\"dib_px\":\"0x%06x\"}\n",
+    int ok = dib_ok && ddb_ok && tb_ok;
+    printf("DDB_DIBSECTION_PROBE_RESULT {\"ok\":%s,\"ddb_bpp\":%d,\"ddb_ok\":%s,\"dib_ok\":%s,\"tb_ok\":%s,\"ddb_px\":\"0x%06x\",\"dib_px\":\"0x%06x\",\"tb_keep\":\"0x%06x\",\"tb_copy\":\"0x%06x\"}\n",
            ok ? "true" : "false",
            (int)bm.bmBitsPixel,
            ddb_ok ? "true" : "false",
            dib_ok ? "true" : "false",
+           tb_ok ? "true" : "false",
            (unsigned)ddb_px,
-           (unsigned)dib_px);
+           (unsigned)dib_px,
+           (unsigned)tb_keep,
+           (unsigned)tb_copy);
     fflush(stdout);
     return ok ? 0 : 1;
 }
