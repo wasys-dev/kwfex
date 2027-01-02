@@ -1,0 +1,898 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * KTX2-MEM1 — Whole-Library Zero-Copy mem1 FreeType 2.13.3 + HarfBuzz 10.1.0
+ * Transparent Shared-Object Paragraph Shaping & Rasterization (wasm64 LP64).
+ *
+ * Exact 5 imports after patch_mem1.mjs:
+ *   1. kwfex_guest_mem.memory  (memory64, min=0, non-shared -> memidx 0)
+ *   2. kwfex_guestva_raw.{preflight_read_span,preflight_write_span,
+ *                         page_slice_read_span,page_slice_write_span}
+ *
+ * Key engineering invariants:
+ *   - 1024-slot 4 KiB VPN-indexed direct-mapped write cache + 2-slot MRU
+ *     (ZERO va >> 16 thrashing on scattered demand-paged Linux 4 KiB PFNs!).
+ *   - Real upstream HarfBuzz 10.1.0 hb_shape() (hb_ot_font GPOS/GSUB kerning
+ *     + ligatures + mark attachment) + real upstream FreeType 2.13.3 glyph
+ *     rasterizer + SIMD128 alpha-blend directly into guest mem0.
+ *   - ZERO copy_b2p / copy_p2b calls. ZERO env.* / wasi_* imports.
+ *   - Strict atomic whole-request preflight (COW_RO=-5, CODE_PAGE=-6,
+ *     UNMAPPED=-1, OVERLAP=-7 -> 0 bytes mutated!).
+ *   - Published ktx2_shaped_glyph_t & ktx2_glyph_desc_t use fixed LP64 layout
+ *     with reserved_zero=0 and CRC-32 (0 private-memory pointer leaks!).
+ */
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __wasm_simd128__
+#include <wasm_simd128.h>
+#endif
+
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_SYSTEM_H
+#include FT_MODULE_H
+
+#include <hb.h>
+#include <hb-ot.h>
+
+#include "ktx2_contract_v1.h"
+#include "ktx2_core_math.h"
+
+#define KTX2_MEM1_SPLIT_SLICE  (-99)
+#define KTX2_MAX_SLICE_BYTES   65536u
+#define KTX2_DST_WIN_SLOTS     1024u /* 4 MiB zero-conflict 4 KiB VPN cache */
+
+extern "C" {
+  void *kwfex_ft_priv_alloc(size_t size);
+  void *kwfex_ft_priv_realloc(void *ptr, size_t new_size);
+  void  kwfex_ft_priv_free(void *ptr);
+  uint32_t kwfex_ft_priv_alloc_count(void);
+  uint32_t kwfex_ft_priv_free_count(void);
+
+  __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
+  int32_t kwfex_cf_preflight_read_span(uint64_t va, uint64_t len);
+
+  __attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_write_span")))
+  int32_t kwfex_cf_preflight_write_span(uint64_t va, uint64_t len);
+
+  __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read_span")))
+  int32_t kwfex_cf_page_slice_read_span(uint64_t va, int32_t max_bytes, uint64_t *out_off);
+
+  __attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write_span")))
+  int32_t kwfex_cf_page_slice_write_span(uint64_t va, int32_t max_bytes, uint64_t *out_off);
+
+  /* Stripped & inlined by patch_mem1.mjs directly as raw memidx=0 instructions. */
+  __attribute__((import_module("kwfex_mem1_raw"), import_name("load_u32")))
+  uint32_t m1_load_u32(uint64_t guest_off);
+
+  __attribute__((import_module("kwfex_mem1_raw"), import_name("store_u32")))
+  void m1_store_u32(uint64_t guest_off, uint32_t val);
+
+#ifdef __wasm_simd128__
+  __attribute__((import_module("kwfex_mem1_raw"), import_name("load_v128")))
+  v128_t m1_load_v128(uint64_t guest_off);
+
+  __attribute__((import_module("kwfex_mem1_raw"), import_name("store_v128")))
+  void m1_store_v128(uint64_t guest_off, v128_t val);
+#endif
+
+  __attribute__((import_module("kwfex_mem1_raw"), import_name("copy_g2p")))
+  void m1_copy_g2p(void *dst_priv, uint64_t src_guest_off, uint64_t len);
+
+  __attribute__((import_module("kwfex_mem1_raw"), import_name("copy_p2g")))
+  void m1_copy_p2g(uint64_t dst_guest_off, const void *src_priv, uint64_t len);
+}
+
+static void *bridge_ft_alloc(FT_Memory mem, long size) {
+  (void)mem;
+  return size > 0 ? kwfex_ft_priv_alloc(static_cast<size_t>(size)) : nullptr;
+}
+static void bridge_ft_free(FT_Memory mem, void *block) {
+  (void)mem;
+  kwfex_ft_priv_free(block);
+}
+static void *bridge_ft_realloc(FT_Memory mem, long cur_size, long new_size, void *block) {
+  (void)mem; (void)cur_size;
+  return kwfex_ft_priv_realloc(block, new_size > 0 ? static_cast<size_t>(new_size) : 0u);
+}
+
+static constexpr uint32_t KTX2_MAX_FACES = 4u;
+struct ktx2_face_slot_t {
+  uint32_t   used;
+  uint32_t   gen;
+  FT_Face    ft_face;
+  hb_blob_t *hb_blob;
+  hb_face_t *hb_face;
+  hb_font_t *hb_font;
+  uint32_t   hb_pixel_size;
+  uint32_t   font_size;
+  uint8_t   *font_buf;
+};
+
+static FT_MemoryRec_    g_ft_mem;
+static FT_Library       g_ft_lib = nullptr;
+static hb_buffer_t     *g_hb_buf = nullptr;
+static ktx2_face_slot_t g_faces[KTX2_MAX_FACES];
+static uint32_t         g_next_gen = 1u;
+static uint32_t         g_init_done = 0u;
+
+/* Resident private glyph-bitmap LRU cache keyed by (face_handle, pixel_size, glyph_id, mode) */
+static constexpr uint32_t KTX2_CACHE_SLOTS = 128u;
+static constexpr uint32_t KTX2_CACHE_POOL_BYTES = 512u * 1024u;
+struct ktx2_cache_entry_t {
+  uint32_t valid;
+  uint64_t face_handle;
+  uint32_t pixel_size;
+  uint32_t glyph_id;
+  uint32_t mode;
+  uint32_t pixel_mode;
+  uint32_t width;
+  uint32_t rows;
+  int32_t  pitch;
+  int32_t  bitmap_left;
+  int32_t  bitmap_top;
+  uint32_t byte_len;
+  uint32_t bitmap_crc32;
+  uint32_t pool_off;
+  uint32_t last_use;
+};
+
+static ktx2_cache_entry_t g_cache[KTX2_CACHE_SLOTS];
+static uint8_t  g_cache_pool[KTX2_CACHE_POOL_BYTES] __attribute__((aligned(16)));
+static uint32_t g_cache_pool_top = 0u;
+static uint32_t g_cache_clock = 0u;
+static uint32_t g_cache_hits_total = 0u;
+static uint32_t g_cache_misses_total = 0u;
+
+/* Scratch buffers in private mem1 */
+static uint8_t             g_text_buf[KTX2_MAX_TEXT_BYTES];
+static ktx2_shaped_glyph_t g_shaped[KTX2_MAX_GLYPHS];
+static ktx2_glyph_desc_t   g_descs[KTX2_MAX_GLYPHS];
+static uint8_t             g_row_buf[KTX2_MAX_DIB_W * 4u] __attribute__((aligned(16)));
+static uint8_t             g_fallback_bmp[64u * 1024u];
+
+struct ktx2_resolved_glyph_t {
+  uint32_t glyph_id;
+  uint32_t pixel_mode;
+  uint32_t width;
+  uint32_t rows;
+  int32_t  pitch;
+  int32_t  bitmap_left;
+  int32_t  bitmap_top;
+  uint32_t byte_len;
+  uint32_t bitmap_crc32;
+  const uint8_t *pixels;
+};
+static ktx2_resolved_glyph_t g_resolved[KTX2_MAX_GLYPHS];
+
+/* Per-call direct-mapped 1024-slot 4 KiB VPN write-window cache + 2-slot MRU */
+struct slice_win_t {
+  uint64_t va0;
+  uint64_t va1;
+  uint64_t off;
+  uint32_t epoch;
+};
+static uint32_t    g_dst_epoch = 0u;
+static slice_win_t g_dst_mru[2];
+static slice_win_t g_dst_win[KTX2_DST_WIN_SLOTS];
+static uint64_t    g_dst_base_va = 0u;
+
+static inline int ranges_overlap(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen) {
+  if (alen == 0u || blen == 0u) return 0;
+  const uint64_t a_end = a + alen;
+  const uint64_t b_end = b + blen;
+  if (a_end < a || b_end < b) return 1;
+  return (a < b_end) && (b < a_end);
+}
+
+static void zero_bytes(void *p, size_t n) {
+  volatile uint8_t *vp = static_cast<volatile uint8_t *>(p);
+  for (size_t i = 0u; i < n; ++i) vp[i] = 0u;
+}
+static void copy_bytes(void *dst, const void *src, size_t n) {
+  volatile uint8_t *d = static_cast<volatile uint8_t *>(dst);
+  const uint8_t *s = static_cast<const uint8_t *>(src);
+  for (size_t i = 0u; i < n; ++i) d[i] = s[i];
+}
+
+static int32_t g_read_all(uint64_t va, void *dst, uint32_t len) {
+  uint8_t *out = static_cast<uint8_t *>(dst);
+  uint32_t pos = 0u;
+  uint64_t off = 0u;
+  while (pos < len) {
+    const uint32_t rem = len - pos;
+    const int32_t req = static_cast<int32_t>(rem > KTX2_MAX_SLICE_BYTES ? KTX2_MAX_SLICE_BYTES : rem);
+    const int32_t n = kwfex_cf_page_slice_read_span(va + static_cast<uint64_t>(pos), req, &off);
+    if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
+    m1_copy_g2p(out + pos, off, static_cast<uint64_t>(static_cast<uint32_t>(n)));
+    pos += static_cast<uint32_t>(n);
+  }
+  return KWFEX_CF_ST_OK;
+}
+
+static int32_t g_write_all(uint64_t va, const void *src, uint32_t len) {
+  const uint8_t *in = static_cast<const uint8_t *>(src);
+  uint32_t pos = 0u;
+  uint64_t off = 0u;
+  while (pos < len) {
+    const uint32_t rem = len - pos;
+    const int32_t req = static_cast<int32_t>(rem > KTX2_MAX_SLICE_BYTES ? KTX2_MAX_SLICE_BYTES : rem);
+    const int32_t n = kwfex_cf_page_slice_write_span(va + static_cast<uint64_t>(pos), req, &off);
+    if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
+    m1_copy_p2g(off, in + pos, static_cast<uint64_t>(static_cast<uint32_t>(n)));
+    pos += static_cast<uint32_t>(n);
+  }
+  return KWFEX_CF_ST_OK;
+}
+
+static inline void reset_dst_win(uint64_t dib_va) {
+  g_dst_epoch++;
+  if (g_dst_epoch == 0u) {
+    g_dst_epoch = 1u;
+    for (uint32_t i = 0u; i < KTX2_DST_WIN_SLOTS; ++i) g_dst_win[i].epoch = 0u;
+  }
+  g_dst_mru[0].epoch = 0u;
+  g_dst_mru[1].epoch = 0u;
+  g_dst_base_va = dib_va;
+}
+
+static inline int win_hit(const slice_win_t *w, uint64_t va, uint32_t bytes, uint64_t *out_off) {
+  if (w->epoch == g_dst_epoch && va >= w->va0 && va < w->va1 &&
+      static_cast<uint64_t>(bytes) <= (w->va1 - va)) {
+    *out_off = w->off + (va - w->va0);
+    return 1;
+  }
+  return 0;
+}
+
+static inline void dst_mru_promote(const slice_win_t *w) {
+  if (g_dst_mru[0].epoch != g_dst_epoch || g_dst_mru[0].va0 != w->va0) {
+    g_dst_mru[1] = g_dst_mru[0];
+    g_dst_mru[0] = *w;
+  }
+}
+
+static inline void dst_win_insert_span(uint64_t va0, uint64_t va1, uint64_t off) {
+  const slice_win_t w = { va0, va1, off, g_dst_epoch };
+  const uint64_t p_first = va0 & ~4095ull;
+  const uint64_t p_last = (va1 - 1ull) & ~4095ull;
+  for (uint64_t p = p_first; ; p += 4096ull) {
+    g_dst_win[static_cast<uint32_t>(p >> 12u) & (KTX2_DST_WIN_SLOTS - 1u)] = w;
+    if (p == p_last) break;
+  }
+  dst_mru_promote(&w);
+}
+
+static inline int32_t dst_span_slice(uint64_t va, uint32_t bytes, uint64_t dib_end, uint64_t *out_off) {
+  if (win_hit(&g_dst_mru[0], va, bytes, out_off)) return KWFEX_CF_ST_OK;
+  if (win_hit(&g_dst_mru[1], va, bytes, out_off)) {
+    const slice_win_t tmp = g_dst_mru[1];
+    g_dst_mru[1] = g_dst_mru[0];
+    g_dst_mru[0] = tmp;
+    return KWFEX_CF_ST_OK;
+  }
+  const uint32_t slot = static_cast<uint32_t>(va >> 12u) & (KTX2_DST_WIN_SLOTS - 1u);
+  if (win_hit(&g_dst_win[slot], va, bytes, out_off)) {
+    dst_mru_promote(&g_dst_win[slot]);
+    return KWFEX_CF_ST_OK;
+  }
+  /* Align miss down ONLY to current 4 KiB page (clamped >= g_dst_base_va):
+   * 1 host call per scattered 4 KiB PFN, zero 64 KiB thrashing! */
+  uint64_t page_va = va & ~4095ull;
+  if (page_va < g_dst_base_va) page_va = g_dst_base_va;
+  const uint64_t rem = dib_end - page_va;
+  const int32_t req = static_cast<int32_t>(rem > KTX2_MAX_SLICE_BYTES ? KTX2_MAX_SLICE_BYTES : rem);
+  uint64_t off = 0u;
+  const int32_t n = kwfex_cf_page_slice_write_span(page_va, req, &off);
+  if (n <= 0) return n < 0 ? n : -KWFEX_CF_ST_UNMAPPED;
+  const uint64_t q_end = page_va + static_cast<uint64_t>(static_cast<uint32_t>(n));
+  if (va >= page_va && va < q_end) {
+    dst_win_insert_span(page_va, q_end, off);
+    if (static_cast<uint64_t>(bytes) <= (q_end - va)) {
+      *out_off = off + (va - page_va);
+      return KWFEX_CF_ST_OK;
+    }
+    return KTX2_MEM1_SPLIT_SLICE;
+  }
+  if (page_va == va) return KTX2_MEM1_SPLIT_SLICE;
+  const uint64_t rrem = dib_end - va;
+  const int32_t rreq = static_cast<int32_t>(rrem > KTX2_MAX_SLICE_BYTES ? KTX2_MAX_SLICE_BYTES : rrem);
+  const int32_t rn = kwfex_cf_page_slice_write_span(va, rreq, &off);
+  if (rn <= 0) return rn < 0 ? rn : -KWFEX_CF_ST_UNMAPPED;
+  if (static_cast<uint32_t>(rn) >= bytes) {
+    dst_win_insert_span(va, va + static_cast<uint64_t>(static_cast<uint32_t>(rn)), off);
+    *out_off = off;
+    return KWFEX_CF_ST_OK;
+  }
+  return KTX2_MEM1_SPLIT_SLICE;
+}
+
+static void cache_reset_internal(void) {
+  for (uint32_t i = 0u; i < KTX2_CACHE_SLOTS; ++i) g_cache[i].valid = 0u;
+  g_cache_pool_top = 0u;
+}
+
+static void ensure_init(void) {
+  if (g_init_done) return;
+  g_ft_mem.user = nullptr;
+  g_ft_mem.alloc = bridge_ft_alloc;
+  g_ft_mem.free = bridge_ft_free;
+  g_ft_mem.realloc = bridge_ft_realloc;
+  zero_bytes(g_faces, sizeof(g_faces));
+  cache_reset_internal();
+  g_init_done = 1u;
+}
+
+static ktx2_face_slot_t *resolve_face(uint64_t handle) {
+  if (handle == 0u) return nullptr;
+  const uint32_t idx = static_cast<uint32_t>(handle & 0xffffffffu);
+  const uint32_t gen = static_cast<uint32_t>(handle >> 32u);
+  if (idx == 0u || idx > KTX2_MAX_FACES) return nullptr;
+  ktx2_face_slot_t *fs = &g_faces[idx - 1u];
+  if (!fs->used || !fs->ft_face || !fs->hb_font || fs->gen != gen) return nullptr;
+  return fs;
+}
+
+static int32_t cache_lookup_or_raster_gid(
+    uint64_t face_handle, ktx2_face_slot_t *fs,
+    uint32_t pixel_size, uint32_t glyph_id, uint32_t mode,
+    ktx2_resolved_glyph_t *out, uint32_t *run_hits, uint32_t *run_misses) {
+  g_cache_clock++;
+  for (uint32_t i = 0u; i < KTX2_CACHE_SLOTS; ++i) {
+    ktx2_cache_entry_t *e = &g_cache[i];
+    if (e->valid && e->face_handle == face_handle &&
+        e->pixel_size == pixel_size && e->glyph_id == glyph_id && e->mode == mode) {
+      e->last_use = g_cache_clock;
+      out->glyph_id = e->glyph_id;
+      out->pixel_mode = e->pixel_mode;
+      out->width = e->width; out->rows = e->rows; out->pitch = e->pitch;
+      out->bitmap_left = e->bitmap_left; out->bitmap_top = e->bitmap_top;
+      out->byte_len = e->byte_len;
+      out->bitmap_crc32 = e->bitmap_crc32;
+      out->pixels = e->byte_len > 0u ? (g_cache_pool + e->pool_off) : nullptr;
+      (*run_hits)++; g_cache_hits_total++;
+      return KWFEX_CF_ST_OK;
+    }
+  }
+
+  (*run_misses)++; g_cache_misses_total++;
+  const int is_lcd = (mode == KTX2_FLAG_LCD_RGB);
+  FT_Error ferr = FT_Set_Pixel_Sizes(fs->ft_face, 0u, pixel_size);
+  if (ferr != 0) return -40 - static_cast<int32_t>(ferr);
+  ferr = FT_Load_Glyph(fs->ft_face, glyph_id,
+                       is_lcd ? (FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_LCD) : FT_LOAD_NO_BITMAP);
+  if (ferr != 0) return -50 - static_cast<int32_t>(ferr);
+  const FT_GlyphSlot s = fs->ft_face->glyph;
+  ferr = FT_Render_Glyph(s, is_lcd ? FT_RENDER_MODE_LCD : FT_RENDER_MODE_NORMAL);
+  if (ferr != 0) return -60 - static_cast<int32_t>(ferr);
+
+  const uint32_t abs_pitch = s->bitmap.pitch < 0
+      ? static_cast<uint32_t>(-s->bitmap.pitch) : static_cast<uint32_t>(s->bitmap.pitch);
+  const uint32_t byte_len = s->bitmap.rows * abs_pitch;
+  const uint32_t crc = (byte_len > 0u && s->bitmap.buffer)
+      ? ktx2_crc32_bytes(s->bitmap.buffer, byte_len) : 0u;
+
+  if (byte_len > KTX2_CACHE_POOL_BYTES) {
+    if (byte_len > sizeof(g_fallback_bmp)) return -KWFEX_CF_ST_OVERFLOW;
+    if (byte_len > 0u && s->bitmap.buffer) copy_bytes(g_fallback_bmp, s->bitmap.buffer, byte_len);
+    out->glyph_id = glyph_id; out->pixel_mode = s->bitmap.pixel_mode;
+    out->width = s->bitmap.width; out->rows = s->bitmap.rows; out->pitch = s->bitmap.pitch;
+    out->bitmap_left = s->bitmap_left; out->bitmap_top = s->bitmap_top;
+    out->byte_len = byte_len; out->bitmap_crc32 = crc;
+    out->pixels = byte_len > 0u ? g_fallback_bmp : nullptr;
+    return KWFEX_CF_ST_OK;
+  }
+
+  uint32_t slot_idx = 0u, oldest = 0xffffffffu;
+  for (uint32_t i = 0u; i < KTX2_CACHE_SLOTS; ++i) {
+    if (!g_cache[i].valid) { slot_idx = i; break; }
+    if (g_cache[i].last_use < oldest) { oldest = g_cache[i].last_use; slot_idx = i; }
+  }
+
+  const uint32_t aligned = (byte_len + 15u) & ~15u;
+  if (aligned > KTX2_CACHE_POOL_BYTES - g_cache_pool_top) {
+    if (byte_len <= sizeof(g_fallback_bmp)) {
+      if (byte_len > 0u && s->bitmap.buffer) copy_bytes(g_fallback_bmp, s->bitmap.buffer, byte_len);
+      out->glyph_id = glyph_id; out->pixel_mode = s->bitmap.pixel_mode;
+      out->width = s->bitmap.width; out->rows = s->bitmap.rows; out->pitch = s->bitmap.pitch;
+      out->bitmap_left = s->bitmap_left; out->bitmap_top = s->bitmap_top;
+      out->byte_len = byte_len; out->bitmap_crc32 = crc;
+      out->pixels = byte_len > 0u ? g_fallback_bmp : nullptr;
+      return KWFEX_CF_ST_OK;
+    }
+    return -KWFEX_CF_ST_OVERFLOW;
+  }
+
+  const uint32_t pool_off = g_cache_pool_top;
+  if (byte_len > 0u && s->bitmap.buffer) {
+    copy_bytes(g_cache_pool + pool_off, s->bitmap.buffer, byte_len);
+    g_cache_pool_top += aligned;
+  }
+  ktx2_cache_entry_t *e = &g_cache[slot_idx];
+  e->valid = 1u; e->face_handle = face_handle; e->pixel_size = pixel_size;
+  e->glyph_id = glyph_id; e->mode = mode; e->pixel_mode = s->bitmap.pixel_mode;
+  e->width = s->bitmap.width; e->rows = s->bitmap.rows; e->pitch = s->bitmap.pitch;
+  e->bitmap_left = s->bitmap_left; e->bitmap_top = s->bitmap_top;
+  e->byte_len = byte_len; e->bitmap_crc32 = crc;
+  e->pool_off = pool_off; e->last_use = g_cache_clock;
+
+  out->glyph_id = e->glyph_id; out->pixel_mode = e->pixel_mode;
+  out->width = e->width; out->rows = e->rows; out->pitch = e->pitch;
+  out->bitmap_left = e->bitmap_left; out->bitmap_top = e->bitmap_top;
+  out->byte_len = e->byte_len; out->bitmap_crc32 = e->bitmap_crc32;
+  out->pixels = byte_len > 0u ? (g_cache_pool + pool_off) : nullptr;
+  return KWFEX_CF_ST_OK;
+}
+
+#ifdef __wasm_simd128__
+static inline v128_t ktx2_div255_round_u16x8(v128_t x) {
+  const v128_t t = wasm_i16x8_add(x, wasm_i16x8_splat(128));
+  return wasm_u16x8_shr(wasm_i16x8_add(t, wasm_u16x8_shr(t, 8)), 8);
+}
+static inline v128_t ktx2_blend_pair_u16x8(
+    v128_t d16, v128_t fg16, v128_t a_ch, v128_t a_dst, v128_t v255, v128_t alpha_mask) {
+  const v128_t inv_ch = wasm_i16x8_sub(v255, a_ch);
+  const v128_t inv_dst = wasm_i16x8_sub(v255, a_dst);
+  const v128_t rgb = ktx2_div255_round_u16x8(
+      wasm_i16x8_add(wasm_i16x8_mul(fg16, a_ch), wasm_i16x8_mul(d16, inv_ch)));
+  const v128_t a_out = wasm_i16x8_add(
+      a_dst, ktx2_div255_round_u16x8(wasm_i16x8_mul(d16, inv_dst)));
+  return wasm_v128_bitselect(a_out, rgb, alpha_mask);
+}
+#endif
+
+static int32_t blend_glyph_into_mem1(
+    uint64_t dib_va, uint64_t dib_end, uint32_t dst_stride, uint32_t dst_fmt,
+    int32_t clip_x0, int32_t clip_y0, int32_t clip_x1, int32_t clip_y1,
+    uint32_t fg_argb, int32_t pen_x, int32_t pen_y, const ktx2_resolved_glyph_t *g,
+    uint32_t *out_pixels_hit) {
+  if (g->width == 0u || g->rows == 0u || !g->pixels) return KWFEX_CF_ST_OK;
+  const uint32_t fg_a = (fg_argb >> 24u) & 0xffu;
+  const uint32_t fg_r = (fg_argb >> 16u) & 0xffu;
+  const uint32_t fg_g = (fg_argb >> 8u) & 0xffu;
+  const uint32_t fg_b = fg_argb & 0xffu;
+  if (fg_a == 0u) return KWFEX_CF_ST_OK;
+
+  const int is_lcd = (g->pixel_mode == FT_PIXEL_MODE_LCD);
+  const uint32_t px_w = is_lcd ? (g->width / 3u) : g->width;
+  const int32_t gx0 = pen_x + g->bitmap_left;
+  const int32_t gy0 = pen_y - g->bitmap_top;
+  const uint32_t abs_pitch = g->pitch < 0 ? static_cast<uint32_t>(-g->pitch) : static_cast<uint32_t>(g->pitch);
+
+  const int32_t y_lo = gy0 < clip_y0 ? clip_y0 : gy0;
+  const int32_t y_hi = (gy0 + static_cast<int32_t>(g->rows)) > clip_y1 ? clip_y1 : (gy0 + static_cast<int32_t>(g->rows));
+  const int32_t x_lo = gx0 < clip_x0 ? clip_x0 : gx0;
+  const int32_t x_hi = (gx0 + static_cast<int32_t>(px_w)) > clip_x1 ? clip_x1 : (gx0 + static_cast<int32_t>(px_w));
+  if (x_lo >= x_hi || y_lo >= y_hi) return KWFEX_CF_ST_OK;
+
+#ifdef __wasm_simd128__
+  const v128_t v255 = wasm_i16x8_splat(255);
+  const v128_t a_mask = wasm_i16x8_make(0, 0, 0, -1, 0, 0, 0, -1);
+  const int16_t c0 = static_cast<int16_t>((dst_fmt == KTX2_FMT_BGRA) ? fg_b : fg_r);
+  const int16_t c2 = static_cast<int16_t>((dst_fmt == KTX2_FMT_BGRA) ? fg_r : fg_b);
+  const v128_t fg16 = wasm_i16x8_make(c0, static_cast<int16_t>(fg_g), c2, 0, c0, static_cast<int16_t>(fg_g), c2, 0);
+#endif
+
+  const uint32_t span_w = static_cast<uint32_t>(x_hi - x_lo);
+  const uint32_t span_bytes = span_w * 4u;
+  uint32_t pixels_hit = 0u;
+
+  for (int32_t dy = y_lo; dy < y_hi; ++dy) {
+    const uint32_t src_r = static_cast<uint32_t>(dy - gy0);
+    const uint8_t *srow = g->pitch >= 0
+        ? (g->pixels + src_r * abs_pitch)
+        : (g->pixels + (g->rows - 1u - src_r) * abs_pitch);
+    const uint64_t rva = dib_va + static_cast<uint64_t>(static_cast<uint32_t>(dy)) * dst_stride
+                       + static_cast<uint64_t>(static_cast<uint32_t>(x_lo)) * 4u;
+    uint64_t doff = 0u;
+    const int32_t drc = dst_span_slice(rva, span_bytes, dib_end, &doff);
+    if (drc < 0 && drc != KTX2_MEM1_SPLIT_SLICE) return drc;
+
+    if (drc == 0) {
+      int32_t dx = x_lo;
+#ifdef __wasm_simd128__
+      if (is_lcd) {
+        for (; dx + 4 <= x_hi; dx += 4) {
+          const uint8_t *sp = srow + static_cast<uint32_t>(dx - gx0) * 3u;
+          const uint32_t ar0 = ktx2_div255_round(static_cast<uint32_t>(sp[0])  * fg_a);
+          const uint32_t ag0 = ktx2_div255_round(static_cast<uint32_t>(sp[1])  * fg_a);
+          const uint32_t ab0 = ktx2_div255_round(static_cast<uint32_t>(sp[2])  * fg_a);
+          const uint32_t ar1 = ktx2_div255_round(static_cast<uint32_t>(sp[3])  * fg_a);
+          const uint32_t ag1 = ktx2_div255_round(static_cast<uint32_t>(sp[4])  * fg_a);
+          const uint32_t ab1 = ktx2_div255_round(static_cast<uint32_t>(sp[5])  * fg_a);
+          const uint32_t ar2 = ktx2_div255_round(static_cast<uint32_t>(sp[6])  * fg_a);
+          const uint32_t ag2 = ktx2_div255_round(static_cast<uint32_t>(sp[7])  * fg_a);
+          const uint32_t ab2 = ktx2_div255_round(static_cast<uint32_t>(sp[8])  * fg_a);
+          const uint32_t ar3 = ktx2_div255_round(static_cast<uint32_t>(sp[9])  * fg_a);
+          const uint32_t ag3 = ktx2_div255_round(static_cast<uint32_t>(sp[10]) * fg_a);
+          const uint32_t ab3 = ktx2_div255_round(static_cast<uint32_t>(sp[11]) * fg_a);
+          const uint32_t am0 = ar0 > ag0 ? (ar0 > ab0 ? ar0 : ab0) : (ag0 > ab0 ? ag0 : ab0);
+          const uint32_t am1 = ar1 > ag1 ? (ar1 > ab1 ? ar1 : ab1) : (ag1 > ab1 ? ag1 : ab1);
+          const uint32_t am2 = ar2 > ag2 ? (ar2 > ab2 ? ar2 : ab2) : (ag2 > ab2 ? ag2 : ab2);
+          const uint32_t am3 = ar3 > ag3 ? (ar3 > ab3 ? ar3 : ab3) : (ag3 > ab3 ? ag3 : ab3);
+          if ((am0 | am1 | am2 | am3) == 0u) continue;
+          pixels_hit += (am0 != 0u) + (am1 != 0u) + (am2 != 0u) + (am3 != 0u);
+          const uint64_t poff = doff + static_cast<uint64_t>(static_cast<uint32_t>(dx - x_lo)) * 4u;
+          const v128_t dv = m1_load_v128(poff);
+          const v128_t ch_lo = (dst_fmt == KTX2_FMT_BGRA)
+              ? wasm_i16x8_make(ab0, ag0, ar0, 0, ab1, ag1, ar1, 0)
+              : wasm_i16x8_make(ar0, ag0, ab0, 0, ar1, ag1, ab1, 0);
+          const v128_t ch_hi = (dst_fmt == KTX2_FMT_BGRA)
+              ? wasm_i16x8_make(ab2, ag2, ar2, 0, ab3, ag3, ar3, 0)
+              : wasm_i16x8_make(ar2, ag2, ab2, 0, ar3, ag3, ab3, 0);
+          const v128_t da_lo = wasm_i16x8_make(0, 0, 0, am0, 0, 0, 0, am1);
+          const v128_t da_hi = wasm_i16x8_make(0, 0, 0, am2, 0, 0, 0, am3);
+          const v128_t lo = ktx2_blend_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), fg16, ch_lo, da_lo, v255, a_mask);
+          const v128_t hi = ktx2_blend_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), fg16, ch_hi, da_hi, v255, a_mask);
+          m1_store_v128(poff, wasm_u8x16_narrow_i16x8(lo, hi));
+        }
+      } else {
+        for (; dx + 4 <= x_hi; dx += 4) {
+          const uint8_t *sp = srow + static_cast<uint32_t>(dx - gx0);
+          if ((static_cast<uint32_t>(sp[0]) | sp[1] | sp[2] | sp[3]) == 0u) continue;
+          const uint32_t ea0 = ktx2_div255_round(static_cast<uint32_t>(sp[0]) * fg_a);
+          const uint32_t ea1 = ktx2_div255_round(static_cast<uint32_t>(sp[1]) * fg_a);
+          const uint32_t ea2 = ktx2_div255_round(static_cast<uint32_t>(sp[2]) * fg_a);
+          const uint32_t ea3 = ktx2_div255_round(static_cast<uint32_t>(sp[3]) * fg_a);
+          if ((ea0 | ea1 | ea2 | ea3) == 0u) continue;
+          pixels_hit += (ea0 != 0u) + (ea1 != 0u) + (ea2 != 0u) + (ea3 != 0u);
+          const uint64_t poff = doff + static_cast<uint64_t>(static_cast<uint32_t>(dx - x_lo)) * 4u;
+          const v128_t dv = m1_load_v128(poff);
+          const v128_t a_lo = wasm_i16x8_make(ea0, ea0, ea0, ea0, ea1, ea1, ea1, ea1);
+          const v128_t a_hi = wasm_i16x8_make(ea2, ea2, ea2, ea2, ea3, ea3, ea3, ea3);
+          const v128_t lo = ktx2_blend_pair_u16x8(wasm_u16x8_extend_low_u8x16(dv), fg16, a_lo, a_lo, v255, a_mask);
+          const v128_t hi = ktx2_blend_pair_u16x8(wasm_u16x8_extend_high_u8x16(dv), fg16, a_hi, a_hi, v255, a_mask);
+          m1_store_v128(poff, wasm_u8x16_narrow_i16x8(lo, hi));
+        }
+      }
+#endif
+      for (; dx < x_hi; ++dx) {
+        const uint32_t sc = static_cast<uint32_t>(dx - gx0);
+        const uint64_t poff = doff + static_cast<uint64_t>(static_cast<uint32_t>(dx - x_lo)) * 4u;
+        if (is_lcd) {
+          const uint32_t ar = ktx2_div255_round(static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a);
+          const uint32_t ag = ktx2_div255_round(static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a);
+          const uint32_t ab = ktx2_div255_round(static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a);
+          const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
+          if (amax == 0u) continue;
+          m1_store_u32(poff, ktx2_blend_px_lcd_u32(m1_load_u32(poff), dst_fmt, fg_r, fg_g, fg_b, ar, ag, ab, amax));
+          pixels_hit++;
+        } else {
+          const uint8_t cov = srow[sc];
+          if (cov == 0u) continue;
+          const uint32_t eff_a = ktx2_div255_round(static_cast<uint32_t>(cov) * fg_a);
+          if (eff_a == 0u) continue;
+          m1_store_u32(poff, ktx2_blend_px_gray_u32(m1_load_u32(poff), dst_fmt, fg_r, fg_g, fg_b, eff_a));
+          pixels_hit++;
+        }
+      }
+    } else {
+      /* Fragmented 4 KiB PFN split-row fallback via private g_row_buf. */
+      int32_t rc = g_read_all(rva, g_row_buf, span_bytes);
+      if (rc != 0) return rc;
+      uint32_t *dw = reinterpret_cast<uint32_t *>(g_row_buf);
+      for (int32_t dx = x_lo; dx < x_hi; ++dx) {
+        const uint32_t sc = static_cast<uint32_t>(dx - gx0);
+        const uint32_t di = static_cast<uint32_t>(dx - x_lo);
+        if (is_lcd) {
+          const uint32_t ar = ktx2_div255_round(static_cast<uint32_t>(srow[sc * 3u + 0u]) * fg_a);
+          const uint32_t ag = ktx2_div255_round(static_cast<uint32_t>(srow[sc * 3u + 1u]) * fg_a);
+          const uint32_t ab = ktx2_div255_round(static_cast<uint32_t>(srow[sc * 3u + 2u]) * fg_a);
+          const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
+          if (amax == 0u) continue;
+          dw[di] = ktx2_blend_px_lcd_u32(dw[di], dst_fmt, fg_r, fg_g, fg_b, ar, ag, ab, amax);
+          pixels_hit++;
+        } else {
+          const uint8_t cov = srow[sc];
+          if (cov == 0u) continue;
+          const uint32_t eff_a = ktx2_div255_round(static_cast<uint32_t>(cov) * fg_a);
+          if (eff_a == 0u) continue;
+          dw[di] = ktx2_blend_px_gray_u32(dw[di], dst_fmt, fg_r, fg_g, fg_b, eff_a);
+          pixels_hit++;
+        }
+      }
+      rc = g_write_all(rva, g_row_buf, span_bytes);
+      if (rc != 0) return rc;
+    }
+  }
+  *out_pixels_hit += pixels_hit;
+  return KWFEX_CF_ST_OK;
+}
+
+extern "C" uint32_t ktx2_ptr_size(void) { return static_cast<uint32_t>(sizeof(void *)); }
+extern "C" uint32_t ktx2_long_size(void) { return static_cast<uint32_t>(sizeof(long)); }
+extern "C" uint32_t ktx2_cache_hits(void) { return g_cache_hits_total; }
+extern "C" uint32_t ktx2_cache_misses(void) { return g_cache_misses_total; }
+extern "C" uint32_t ktx2_priv_allocs(void) { return kwfex_ft_priv_alloc_count(); }
+extern "C" uint32_t ktx2_priv_frees(void) { return kwfex_ft_priv_free_count(); }
+extern "C" void ktx2_reset_cache(void) {
+  ensure_init();
+  cache_reset_internal();
+  g_cache_hits_total = 0u;
+  g_cache_misses_total = 0u;
+}
+
+extern "C" int32_t ktx2_export_layout_report(uint64_t out_va) {
+  ensure_init();
+  int32_t rc = kwfex_cf_preflight_write_span(out_va, sizeof(ktx2_layout_report_t));
+  if (rc != 0) return rc;
+  ktx2_layout_report_t rep;
+  ktx2_fill_layout_report(&rep);
+  return g_write_all(out_va, &rep, sizeof(rep));
+}
+
+extern "C" int32_t ktx2_init(void) {
+  ensure_init();
+  if (!g_ft_lib) {
+    if (FT_New_Library(&g_ft_mem, &g_ft_lib) != 0) return -20;
+    FT_Add_Default_Modules(g_ft_lib);
+  }
+  if (!g_hb_buf) {
+    g_hb_buf = hb_buffer_create();
+    if (!g_hb_buf || !hb_buffer_allocation_successful(g_hb_buf)) return -21;
+  }
+  return KWFEX_CF_ST_OK;
+}
+
+extern "C" int32_t ktx2_load_font_mem(uint64_t font_va, uint32_t font_size, uint64_t out_handle_va) {
+  ensure_init();
+  if (!g_ft_lib || !g_hb_buf) {
+    const int32_t irc = ktx2_init();
+    if (irc != 0) return irc;
+  }
+  if (font_size == 0u || font_size > KTX2_MAX_FONT_SIZE) return -KWFEX_CF_ST_OVERFLOW;
+  int32_t rc = 0;
+  if ((rc = kwfex_cf_preflight_read_span(font_va, font_size)) != 0) return rc;
+  if ((rc = kwfex_cf_preflight_write_span(out_handle_va, 8u)) != 0) return rc;
+
+  uint32_t slot = KTX2_MAX_FACES;
+  for (uint32_t i = 0u; i < KTX2_MAX_FACES; ++i) {
+    if (!g_faces[i].used) { slot = i; break; }
+  }
+  if (slot == KTX2_MAX_FACES) return -KWFEX_CF_ST_OVERFLOW;
+
+  uint8_t *buf = static_cast<uint8_t *>(kwfex_ft_priv_alloc(font_size));
+  if (!buf) return -KWFEX_CF_ST_OVERFLOW;
+  if ((rc = g_read_all(font_va, buf, font_size)) != 0) {
+    kwfex_ft_priv_free(buf);
+    return rc;
+  }
+
+  FT_Face ft_face = nullptr;
+  const FT_Error ferr = FT_New_Memory_Face(g_ft_lib, buf, static_cast<FT_Long>(font_size), 0, &ft_face);
+  if (ferr != 0 || !ft_face) {
+    kwfex_ft_priv_free(buf);
+    return -30 - static_cast<int32_t>(ferr);
+  }
+
+  hb_blob_t *blob = hb_blob_create(reinterpret_cast<const char *>(buf), font_size,
+                                   HB_MEMORY_MODE_READONLY, nullptr, nullptr);
+  hb_face_t *hface = hb_face_create(blob, 0u);
+  hb_font_t *hfont = hb_font_create(hface);
+  hb_ot_font_set_funcs(hfont);
+  if (!blob || !hface || !hfont) {
+    if (hfont) hb_font_destroy(hfont);
+    if (hface) hb_face_destroy(hface);
+    if (blob) hb_blob_destroy(blob);
+    FT_Done_Face(ft_face);
+    kwfex_ft_priv_free(buf);
+    return -35;
+  }
+
+  const uint32_t gen = g_next_gen++;
+  if (g_next_gen == 0u) g_next_gen = 1u;
+  g_faces[slot].used = 1u;
+  g_faces[slot].gen = gen;
+  g_faces[slot].ft_face = ft_face;
+  g_faces[slot].hb_blob = blob;
+  g_faces[slot].hb_face = hface;
+  g_faces[slot].hb_font = hfont;
+  g_faces[slot].hb_pixel_size = 0u;
+  g_faces[slot].font_size = font_size;
+  g_faces[slot].font_buf = buf;
+
+  const uint64_t handle = (static_cast<uint64_t>(gen) << 32u) | static_cast<uint64_t>(slot + 1u);
+  return g_write_all(out_handle_va, &handle, 8u);
+}
+
+extern "C" int32_t ktx2_done_face(uint64_t face_handle) {
+  ensure_init();
+  ktx2_face_slot_t *fs = resolve_face(face_handle);
+  if (!fs) return -KWFEX_CF_ST_PROT;
+  hb_font_destroy(fs->hb_font);
+  hb_face_destroy(fs->hb_face);
+  hb_blob_destroy(fs->hb_blob);
+  FT_Done_Face(fs->ft_face);
+  kwfex_ft_priv_free(fs->font_buf);
+  zero_bytes(fs, sizeof(*fs));
+  return KWFEX_CF_ST_OK;
+}
+
+extern "C" int32_t ktx2_shape_and_blit_paragraph(uint64_t req_va) {
+  ensure_init();
+  if (!g_ft_lib || !g_hb_buf) {
+    const int32_t irc = ktx2_init();
+    if (irc != 0) return irc;
+  }
+
+  int32_t rc = 0;
+  if ((rc = kwfex_cf_preflight_read_span(req_va, sizeof(ktx2_paragraph_req_t))) != 0) return rc;
+  ktx2_paragraph_req_t req;
+  if ((rc = g_read_all(req_va, &req, sizeof(req))) != 0) return rc;
+
+  /* Validate contract & bounds BEFORE mutating any guest memory. */
+  if (req.magic != KTX2_MAGIC || req.version != KTX2_VERSION) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.text_len == 0u || req.text_len > KTX2_MAX_TEXT_BYTES) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.pixel_size == 0u || req.pixel_size > 128u) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.dst_fmt > KTX2_FMT_RGBA) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.direction > KTX2_DIR_RTL) return -KWFEX_CF_ST_BAD_ARG;
+  if (req.dst_width == 0u || req.dst_width > KTX2_MAX_DIB_W ||
+      req.dst_height == 0u || req.dst_height > KTX2_MAX_DIB_H ||
+      req.dst_stride < req.dst_width * 4u) return -KWFEX_CF_ST_BAD_ARG;
+
+  const uint64_t dib_bytes = static_cast<uint64_t>(req.dst_stride) * static_cast<uint64_t>(req.dst_height);
+  if (dib_bytes > KTX2_MAX_DIB_BYTES) return -KWFEX_CF_ST_OVERFLOW;
+
+  const uint64_t glyphs_bytes = req.out_glyphs_va
+      ? (static_cast<uint64_t>(req.out_glyphs_cap) * sizeof(ktx2_shaped_glyph_t)) : 0u;
+  const uint64_t descs_bytes = req.out_metrics_va
+      ? (static_cast<uint64_t>(req.out_metrics_cap) * sizeof(ktx2_glyph_desc_t)) : 0u;
+
+  /* Overlap checks (zero aliasing between inputs & outputs). */
+  if (ranges_overlap(req.text_va, req.text_len, req.dst_dib_va, dib_bytes) ||
+      ranges_overlap(req_va, sizeof(req), req.dst_dib_va, dib_bytes) ||
+      (glyphs_bytes && ranges_overlap(req.out_glyphs_va, glyphs_bytes, req.dst_dib_va, dib_bytes)) ||
+      (descs_bytes && ranges_overlap(req.out_metrics_va, descs_bytes, req.dst_dib_va, dib_bytes)) ||
+      (glyphs_bytes && ranges_overlap(req.out_glyphs_va, glyphs_bytes, req.text_va, req.text_len)) ||
+      (descs_bytes && ranges_overlap(req.out_metrics_va, descs_bytes, req.text_va, req.text_len))) {
+    return -KWFEX_CF_ST_OVERLAP;
+  }
+
+  ktx2_face_slot_t *fs = resolve_face(req.face_handle);
+  if (!fs) return -KWFEX_CF_ST_PROT;
+
+  /* Atomic whole-request preflight (COW_RO=-5, CODE_PAGE=-6, UNMAPPED=-1 -> 0 mutations!). */
+  if ((rc = kwfex_cf_preflight_write_span(req_va + KTX2_REQ_OUT_OFFSET, KTX2_REQ_OUT_BYTES)) != 0) return rc;
+  if ((rc = kwfex_cf_preflight_read_span(req.text_va, req.text_len)) != 0) return rc;
+  if ((rc = kwfex_cf_preflight_read_span(req.dst_dib_va, dib_bytes)) != 0) return rc;
+  if ((rc = kwfex_cf_preflight_write_span(req.dst_dib_va, dib_bytes)) != 0) return rc;
+  if (glyphs_bytes && (rc = kwfex_cf_preflight_write_span(req.out_glyphs_va, glyphs_bytes)) != 0) return rc;
+  if (descs_bytes && (rc = kwfex_cf_preflight_write_span(req.out_metrics_va, descs_bytes)) != 0) return rc;
+
+  /* Read UTF-8 input text from mem0 into private buffer. */
+  if ((rc = g_read_all(req.text_va, g_text_buf, req.text_len)) != 0) return rc;
+
+  /* Configure HarfBuzz font scale (deterministic 26.6 fixed-point). */
+  if (fs->hb_pixel_size != req.pixel_size) {
+    hb_font_set_scale(fs->hb_font,
+                      static_cast<int>(req.pixel_size * 64u),
+                      static_cast<int>(req.pixel_size * 64u));
+    hb_font_set_ppem(fs->hb_font, req.pixel_size, req.pixel_size);
+    fs->hb_pixel_size = req.pixel_size;
+  }
+
+  /* Run real upstream HarfBuzz 10.1.0 hb_shape() (OpenType GPOS/GSUB kerning + ligatures). */
+  hb_buffer_reset(g_hb_buf);
+  hb_buffer_add_utf8(g_hb_buf, reinterpret_cast<const char *>(g_text_buf),
+                     static_cast<int>(req.text_len), 0u, static_cast<int>(req.text_len));
+  if (req.direction == KTX2_DIR_LTR) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_LTR);
+  else if (req.direction == KTX2_DIR_RTL) hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_RTL);
+  hb_buffer_guess_segment_properties(g_hb_buf);
+
+  hb_feature_t features[3];
+  unsigned int num_features = 0u;
+  if (req.flags & KTX2_FLAG_NO_LIGATURES) {
+    features[num_features++] = { HB_TAG('l','i','g','a'), 0u, 0u, static_cast<unsigned int>(-1) };
+    features[num_features++] = { HB_TAG('c','l','i','g'), 0u, 0u, static_cast<unsigned int>(-1) };
+  }
+  if (req.flags & KTX2_FLAG_NO_KERNING) {
+    features[num_features++] = { HB_TAG('k','e','r','n'), 0u, 0u, static_cast<unsigned int>(-1) };
+  }
+  hb_shape(fs->hb_font, g_hb_buf, num_features ? features : nullptr, num_features);
+
+  unsigned int glyph_count = 0u;
+  const hb_glyph_info_t *ginfo = hb_buffer_get_glyph_infos(g_hb_buf, &glyph_count);
+  const hb_glyph_position_t *gpos = hb_buffer_get_glyph_positions(g_hb_buf, &glyph_count);
+  if (glyph_count > KTX2_MAX_GLYPHS) return -KWFEX_CF_ST_OVERFLOW;
+
+  /* Resolve & rasterize glyphs via real upstream FreeType 2.13.3 + LRU cache. */
+  const uint32_t mode = (req.flags & KTX2_FLAG_LCD_RGB) ? KTX2_FLAG_LCD_RGB : KTX2_FLAG_GRAY;
+  const int32_t line_height_px = static_cast<int32_t>(req.pixel_size + (req.pixel_size / 4u) + 2u);
+  const int32_t max_w_26_6 = static_cast<int32_t>(req.max_line_width) * 64;
+
+  int32_t cursor_x_26_6 = 0;
+  int32_t line_idx = 0;
+  uint32_t run_hits = 0u, run_misses = 0u, glyphs_drawn = 0u, pixels_hit = 0u;
+
+  for (uint32_t i = 0u; i < glyph_count; ++i) {
+    const uint32_t gid = ginfo[i].codepoint;
+    const uint32_t cl  = ginfo[i].cluster;
+    const int32_t x_adv = gpos[i].x_advance;
+    const int32_t y_adv = gpos[i].y_advance;
+    const int32_t x_off = gpos[i].x_offset;
+    const int32_t y_off = gpos[i].y_offset;
+
+    if (max_w_26_6 > 0 && cursor_x_26_6 > 0 && (cursor_x_26_6 + x_adv) > max_w_26_6) {
+      cursor_x_26_6 = 0;
+      line_idx++;
+    }
+
+    const int32_t pen_x_px = req.pen_x0 + ktx2_round_26_6(cursor_x_26_6 + x_off);
+    const int32_t pen_y_px = req.pen_y0 + line_idx * line_height_px - ktx2_round_26_6(y_off);
+
+    g_shaped[i].glyph_id  = gid;
+    g_shaped[i].cluster   = cl;
+    g_shaped[i].x_advance = x_adv;
+    g_shaped[i].y_advance = y_adv;
+    g_shaped[i].x_offset  = x_off;
+    g_shaped[i].y_offset  = y_off;
+    g_shaped[i].pen_x_px  = pen_x_px;
+    g_shaped[i].pen_y_px  = pen_y_px;
+
+    cursor_x_26_6 += x_adv;
+
+    if ((rc = cache_lookup_or_raster_gid(
+             req.face_handle, fs, req.pixel_size, gid, mode,
+             &g_resolved[i], &run_hits, &run_misses)) != 0) {
+      return rc;
+    }
+    if (g_resolved[i].width > 0u && g_resolved[i].rows > 0u) glyphs_drawn++;
+
+    g_descs[i].glyph_id      = g_resolved[i].glyph_id;
+    g_descs[i].pixel_mode    = g_resolved[i].pixel_mode;
+    g_descs[i].width         = g_resolved[i].width;
+    g_descs[i].rows          = g_resolved[i].rows;
+    g_descs[i].pitch         = g_resolved[i].pitch;
+    g_descs[i].bitmap_left   = g_resolved[i].bitmap_left;
+    g_descs[i].bitmap_top    = g_resolved[i].bitmap_top;
+    g_descs[i].byte_len      = g_resolved[i].byte_len;
+    g_descs[i].reserved_zero = 0u; /* ZERO private-memory pointer leaks! */
+    g_descs[i].bitmap_crc32  = g_resolved[i].bitmap_crc32;
+  }
+
+  /* Alpha-blend directly into guest mem0 via 1024-slot 4 KiB VPN cache + SIMD128. */
+  const uint64_t dib_end = req.dst_dib_va + dib_bytes;
+  reset_dst_win(req.dst_dib_va);
+
+  const int32_t cx0 = req.clip_x0 < 0 ? 0 : req.clip_x0;
+  const int32_t cy0 = req.clip_y0 < 0 ? 0 : req.clip_y0;
+  const int32_t cx1 = req.clip_x1 > static_cast<int32_t>(req.dst_width) ? static_cast<int32_t>(req.dst_width) : req.clip_x1;
+  const int32_t cy1 = req.clip_y1 > static_cast<int32_t>(req.dst_height) ? static_cast<int32_t>(req.dst_height) : req.clip_y1;
+
+  if (cx0 < cx1 && cy0 < cy1) {
+    for (uint32_t i = 0u; i < glyph_count; ++i) {
+      if ((rc = blend_glyph_into_mem1(
+               req.dst_dib_va, dib_end, req.dst_stride, req.dst_fmt,
+               cx0, cy0, cx1, cy1, req.fg_argb,
+               g_shaped[i].pen_x_px, g_shaped[i].pen_y_px,
+               &g_resolved[i], &pixels_hit)) != 0) {
+        return rc;
+      }
+    }
+  }
+
+  /* Publish shaped glyphs & FreeType descriptors (zero pointer leaks, LP64 transparent). */
+  if (req.out_glyphs_va && req.out_glyphs_cap > 0u) {
+    const uint32_t n_write = glyph_count < req.out_glyphs_cap ? glyph_count : req.out_glyphs_cap;
+    if ((rc = g_write_all(req.out_glyphs_va, g_shaped, n_write * static_cast<uint32_t>(sizeof(ktx2_shaped_glyph_t)))) != 0) {
+      return rc;
+    }
+  }
+  if (req.out_metrics_va && req.out_metrics_cap > 0u) {
+    const uint32_t n_write = glyph_count < req.out_metrics_cap ? glyph_count : req.out_metrics_cap;
+    if ((rc = g_write_all(req.out_metrics_va, g_descs, n_write * static_cast<uint32_t>(sizeof(ktx2_glyph_desc_t)))) != 0) {
+      return rc;
+    }
+  }
+
+  const uint32_t out_stats[8] = {
+    glyph_count,
+    glyphs_drawn,
+    run_hits,
+    run_misses,
+    pixels_hit,
+    static_cast<uint32_t>(cursor_x_26_6),
+    static_cast<uint32_t>(line_idx + 1),
+    0u /* status_out = KWFEX_CF_ST_OK */
+  };
+  return g_write_all(req_va + KTX2_REQ_OUT_OFFSET, out_stats, KTX2_REQ_OUT_BYTES);
+}

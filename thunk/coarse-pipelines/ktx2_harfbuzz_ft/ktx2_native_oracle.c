@@ -1,0 +1,276 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Native x86-64 HarfBuzz 10.1.0 + FreeType 2.13.3 Reference Oracle for KTX2.
+ * Runs the EXACT same upstream HarfBuzz hb_shape() + FreeType 2.13.3 rasterizer
+ * + ktx2_core_math.h integer blending and exports:
+ *   1. Grayscale & ClearType LCD BGRA DIB binaries
+ *   2. Shaped glyph array (ktx2_shaped_glyph_t[])
+ *   3. FreeType descriptor array (ktx2_glyph_desc_t[])
+ *   4. LP64 layout report binary (ktx2_layout_report_t)
+ *   5. No-ligatures / no-kerning comparison metrics (proving real OpenType GPOS/GSUB!)
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#include <ft2build.h>
+#include FT_FREETYPE_H
+
+#include <hb.h>
+#include <hb-ot.h>
+
+#include "ktx2_contract_v1.h"
+#include "ktx2_core_math.h"
+
+static uint8_t *read_file_all(const char *path, size_t *out_len) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  fseek(f, 0, SEEK_END);
+  long sz = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (sz <= 0) { fclose(f); return NULL; }
+  uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+  if (!buf) { fclose(f); return NULL; }
+  if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+    free(buf); fclose(f); return NULL;
+  }
+  fclose(f);
+  *out_len = (size_t)sz;
+  return buf;
+}
+
+static void write_file_all(const char *path, const void *data, size_t len) {
+  FILE *f = fopen(path, "wb");
+  if (!f) { perror(path); exit(1); }
+  if (len > 0 && fwrite(data, 1, len, f) != len) { perror("fwrite"); exit(1); }
+  fclose(f);
+}
+
+static void run_case(
+    FT_Face ft_face, hb_font_t *hb_font, hb_buffer_t *hb_buf,
+    const char *text, uint32_t pixel_size, uint32_t flags,
+    int32_t pen_x0, int32_t pen_y0, uint32_t fg_argb,
+    uint32_t dib_w, uint32_t dib_h, uint32_t max_line_width,
+    uint8_t *dib, ktx2_shaped_glyph_t *out_sg, ktx2_glyph_desc_t *out_gd,
+    uint32_t *out_count, uint32_t *out_drawn, uint32_t *out_px, int32_t *out_adv_x, uint32_t *out_lines) {
+  const size_t text_len = strlen(text);
+  memset(dib, 0x18, (size_t)dib_w * (size_t)dib_h * 4u); /* deterministic non-zero bg */
+  for (uint32_t i = 0; i < dib_w * dib_h; ++i) {
+    dib[i * 4u + 0u] = 0x20u;
+    dib[i * 4u + 1u] = 0x1cu;
+    dib[i * 4u + 2u] = 0x18u;
+    dib[i * 4u + 3u] = 0xffu;
+  }
+
+  hb_font_set_scale(hb_font, (int)(pixel_size * 64u), (int)(pixel_size * 64u));
+  hb_font_set_ppem(hb_font, pixel_size, pixel_size);
+
+  hb_buffer_reset(hb_buf);
+  hb_buffer_add_utf8(hb_buf, text, (int)text_len, 0u, (int)text_len);
+  hb_buffer_guess_segment_properties(hb_buf);
+  hb_feature_t feats[3];
+  unsigned int nfeats = 0u;
+  if (flags & KTX2_FLAG_NO_LIGATURES) {
+    feats[nfeats++] = (hb_feature_t){ HB_TAG('l','i','g','a'), 0u, 0u, (unsigned int)-1 };
+    feats[nfeats++] = (hb_feature_t){ HB_TAG('c','l','i','g'), 0u, 0u, (unsigned int)-1 };
+  }
+  if (flags & KTX2_FLAG_NO_KERNING) {
+    feats[nfeats++] = (hb_feature_t){ HB_TAG('k','e','r','n'), 0u, 0u, (unsigned int)-1 };
+  }
+  hb_shape(hb_font, hb_buf, nfeats ? feats : NULL, nfeats);
+
+  unsigned int gcount = 0u;
+  const hb_glyph_info_t *ginfo = hb_buffer_get_glyph_infos(hb_buf, &gcount);
+  const hb_glyph_position_t *gpos = hb_buffer_get_glyph_positions(hb_buf, &gcount);
+
+  const int is_lcd = (flags & KTX2_FLAG_LCD_RGB) != 0u;
+  const uint32_t fg_a = (fg_argb >> 24u) & 0xffu;
+  const uint32_t fg_r = (fg_argb >> 16u) & 0xffu;
+  const uint32_t fg_g = (fg_argb >> 8u) & 0xffu;
+  const uint32_t fg_b = fg_argb & 0xffu;
+  const int32_t line_h = (int32_t)(pixel_size + (pixel_size / 4u) + 2u);
+  const int32_t max_w_26_6 = (int32_t)max_line_width * 64;
+
+  FT_Set_Pixel_Sizes(ft_face, 0u, pixel_size);
+
+  int32_t cursor_x = 0;
+  int32_t line_idx = 0;
+  uint32_t drawn = 0u, px_hit = 0u;
+
+  for (uint32_t i = 0u; i < gcount; ++i) {
+    const uint32_t gid = ginfo[i].codepoint;
+    const int32_t x_adv = gpos[i].x_advance;
+    const int32_t y_adv = gpos[i].y_advance;
+    const int32_t x_off = gpos[i].x_offset;
+    const int32_t y_off = gpos[i].y_offset;
+
+    if (max_w_26_6 > 0 && cursor_x > 0 && (cursor_x + x_adv) > max_w_26_6) {
+      cursor_x = 0;
+      line_idx++;
+    }
+    const int32_t pen_x = pen_x0 + ktx2_round_26_6(cursor_x + x_off);
+    const int32_t pen_y = pen_y0 + line_idx * line_h - ktx2_round_26_6(y_off);
+
+    out_sg[i].glyph_id = gid;
+    out_sg[i].cluster = ginfo[i].cluster;
+    out_sg[i].x_advance = x_adv;
+    out_sg[i].y_advance = y_adv;
+    out_sg[i].x_offset = x_off;
+    out_sg[i].y_offset = y_off;
+    out_sg[i].pen_x_px = pen_x;
+    out_sg[i].pen_y_px = pen_y;
+    cursor_x += x_adv;
+
+    FT_Load_Glyph(ft_face, gid, is_lcd ? (FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_LCD) : FT_LOAD_NO_BITMAP);
+    FT_GlyphSlot s = ft_face->glyph;
+    FT_Render_Glyph(s, is_lcd ? FT_RENDER_MODE_LCD : FT_RENDER_MODE_NORMAL);
+
+    const uint32_t abs_pitch = s->bitmap.pitch < 0 ? (uint32_t)(-s->bitmap.pitch) : (uint32_t)s->bitmap.pitch;
+    const uint32_t byte_len = s->bitmap.rows * abs_pitch;
+    const uint32_t crc = (byte_len > 0u && s->bitmap.buffer)
+        ? ktx2_crc32_bytes(s->bitmap.buffer, byte_len) : 0u;
+
+    out_gd[i].glyph_id = gid;
+    out_gd[i].pixel_mode = s->bitmap.pixel_mode;
+    out_gd[i].width = s->bitmap.width;
+    out_gd[i].rows = s->bitmap.rows;
+    out_gd[i].pitch = s->bitmap.pitch;
+    out_gd[i].bitmap_left = s->bitmap_left;
+    out_gd[i].bitmap_top = s->bitmap_top;
+    out_gd[i].byte_len = byte_len;
+    out_gd[i].reserved_zero = 0u;
+    out_gd[i].bitmap_crc32 = crc;
+
+    if (s->bitmap.width == 0u || s->bitmap.rows == 0u || !s->bitmap.buffer) continue;
+    drawn++;
+
+    const uint32_t px_w = is_lcd ? (s->bitmap.width / 3u) : s->bitmap.width;
+    const int32_t gx0 = pen_x + s->bitmap_left;
+    const int32_t gy0 = pen_y - s->bitmap_top;
+    const int32_t y_lo = gy0 < 0 ? 0 : gy0;
+    const int32_t y_hi = (gy0 + (int32_t)s->bitmap.rows) > (int32_t)dib_h ? (int32_t)dib_h : (gy0 + (int32_t)s->bitmap.rows);
+    const int32_t x_lo = gx0 < 0 ? 0 : gx0;
+    const int32_t x_hi = (gx0 + (int32_t)px_w) > (int32_t)dib_w ? (int32_t)dib_w : (gx0 + (int32_t)px_w);
+    uint32_t *dw = (uint32_t *)dib;
+    for (int32_t dy = y_lo; dy < y_hi; ++dy) {
+      const uint32_t src_r = (uint32_t)(dy - gy0);
+      const uint8_t *srow = s->bitmap.pitch >= 0
+          ? (s->bitmap.buffer + src_r * abs_pitch)
+          : (s->bitmap.buffer + (s->bitmap.rows - 1u - src_r) * abs_pitch);
+      for (int32_t dx = x_lo; dx < x_hi; ++dx) {
+        const uint32_t sc = (uint32_t)(dx - gx0);
+        const uint32_t idx = (uint32_t)dy * dib_w + (uint32_t)dx;
+        if (is_lcd) {
+          const uint32_t ar = ktx2_div255_round((uint32_t)srow[sc * 3u + 0u] * fg_a);
+          const uint32_t ag = ktx2_div255_round((uint32_t)srow[sc * 3u + 1u] * fg_a);
+          const uint32_t ab = ktx2_div255_round((uint32_t)srow[sc * 3u + 2u] * fg_a);
+          const uint32_t amax = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
+          if (amax == 0u) continue;
+          dw[idx] = ktx2_blend_px_lcd_u32(dw[idx], KTX2_FMT_BGRA, fg_r, fg_g, fg_b, ar, ag, ab, amax);
+          px_hit++;
+        } else {
+          const uint8_t cov = srow[sc];
+          if (cov == 0u) continue;
+          const uint32_t eff_a = ktx2_div255_round((uint32_t)cov * fg_a);
+          if (eff_a == 0u) continue;
+          dw[idx] = ktx2_blend_px_gray_u32(dw[idx], KTX2_FMT_BGRA, fg_r, fg_g, fg_b, eff_a);
+          px_hit++;
+        }
+      }
+    }
+  }
+
+  *out_count = gcount;
+  *out_drawn = drawn;
+  *out_px = px_hit;
+  *out_adv_x = cursor_x;
+  *out_lines = (uint32_t)(line_idx + 1);
+}
+
+int main(int argc, char **argv) {
+  if (argc < 7) {
+    fprintf(stderr, "Usage: %s <font.ttf> <out_gray.bgra> <out_lcd.bgra> <out_shaped.bin> <out_descs.bin> <out_layout.bin> <out_meta.json>\n", argv[0]);
+    return 1;
+  }
+  size_t font_len = 0;
+  uint8_t *font_buf = read_file_all(argv[1], &font_len);
+  if (!font_buf) { fprintf(stderr, "failed to read font\n"); return 1; }
+
+  FT_Library ft_lib = NULL;
+  if (FT_Init_FreeType(&ft_lib) != 0) return 2;
+  FT_Face ft_face = NULL;
+  if (FT_New_Memory_Face(ft_lib, font_buf, (FT_Long)font_len, 0, &ft_face) != 0) return 3;
+
+  hb_blob_t *blob = hb_blob_create((const char *)font_buf, (unsigned int)font_len, HB_MEMORY_MODE_READONLY, NULL, NULL);
+  hb_face_t *hface = hb_face_create(blob, 0u);
+  hb_font_t *hfont = hb_font_create(hface);
+  hb_ot_font_set_funcs(hfont);
+  hb_buffer_t *hbuf = hb_buffer_create();
+
+  const char *sample = "WAVE To AV fi fl ffi office waffle KTX2 HarfBuzz+FreeType 2027!";
+  const uint32_t dib_w = 640u, dib_h = 96u, px_sz = 20u;
+  const uint32_t fg_argb = 0xfff0e6d2u;
+  uint8_t *dib_gray = (uint8_t *)malloc((size_t)dib_w * dib_h * 4u);
+  uint8_t *dib_lcd  = (uint8_t *)malloc((size_t)dib_w * dib_h * 4u);
+  uint8_t *dib_tmp  = (uint8_t *)malloc((size_t)dib_w * dib_h * 4u);
+  ktx2_shaped_glyph_t sg[KTX2_MAX_GLYPHS], sg_nolig[KTX2_MAX_GLYPHS], sg_nokern[KTX2_MAX_GLYPHS];
+  ktx2_glyph_desc_t gd[KTX2_MAX_GLYPHS], gd_tmp[KTX2_MAX_GLYPHS];
+
+  uint32_t c_gray = 0, d_gray = 0, p_gray = 0, l_gray = 0;
+  int32_t ax_gray = 0;
+  run_case(ft_face, hfont, hbuf, sample, px_sz, KTX2_FLAG_GRAY, 12, 32, fg_argb, dib_w, dib_h, 480,
+           dib_gray, sg, gd, &c_gray, &d_gray, &p_gray, &ax_gray, &l_gray);
+
+  uint32_t c_lcd = 0, d_lcd = 0, p_lcd = 0, l_lcd = 0;
+  int32_t ax_lcd = 0;
+  run_case(ft_face, hfont, hbuf, sample, px_sz, KTX2_FLAG_LCD_RGB, 12, 32, fg_argb, dib_w, dib_h, 480,
+           dib_lcd, sg_nokern, gd_tmp, &c_lcd, &d_lcd, &p_lcd, &ax_lcd, &l_lcd);
+
+  uint32_t c_nolig = 0, d_tmp = 0, p_tmp = 0, l_tmp = 0;
+  int32_t ax_nolig = 0;
+  run_case(ft_face, hfont, hbuf, sample, px_sz, KTX2_FLAG_NO_LIGATURES, 12, 32, fg_argb, dib_w, dib_h, 480,
+           dib_tmp, sg_nolig, gd_tmp, &c_nolig, &d_tmp, &p_tmp, &ax_nolig, &l_tmp);
+
+  uint32_t c_nokern = 0;
+  int32_t ax_nokern = 0;
+  run_case(ft_face, hfont, hbuf, sample, px_sz, KTX2_FLAG_NO_KERNING, 12, 32, fg_argb, dib_w, dib_h, 480,
+           dib_tmp, sg_nokern, gd_tmp, &c_nokern, &d_tmp, &p_tmp, &ax_nokern, &l_tmp);
+
+  ktx2_layout_report_t layout;
+  ktx2_fill_layout_report(&layout);
+
+  write_file_all(argv[2], dib_gray, (size_t)dib_w * dib_h * 4u);
+  write_file_all(argv[3], dib_lcd,  (size_t)dib_w * dib_h * 4u);
+  write_file_all(argv[4], sg,       (size_t)c_gray * sizeof(ktx2_shaped_glyph_t));
+  write_file_all(argv[5], gd,       (size_t)c_gray * sizeof(ktx2_glyph_desc_t));
+  write_file_all(argv[6], &layout,  sizeof(layout));
+
+  if (argc >= 8) {
+    FILE *mf = fopen(argv[7], "w");
+    if (!mf) return 4;
+    fprintf(mf, "{\n");
+    fprintf(mf, "  \"sample\": \"%s\",\n", sample);
+    fprintf(mf, "  \"width\": %u, \"height\": %u, \"pixelSize\": %u, \"maxLineWidth\": 480,\n", dib_w, dib_h, px_sz);
+    fprintf(mf, "  \"penX0\": 12, \"penY0\": 32, \"fgArgb\": %u,\n", fg_argb);
+    fprintf(mf, "  \"gray\": { \"glyphCount\": %u, \"glyphsDrawn\": %u, \"pixelsHit\": %u, \"advanceX26_6\": %d, \"lines\": %u },\n",
+            c_gray, d_gray, p_gray, ax_gray, l_gray);
+    fprintf(mf, "  \"lcd\": { \"glyphCount\": %u, \"glyphsDrawn\": %u, \"pixelsHit\": %u, \"advanceX26_6\": %d, \"lines\": %u },\n",
+            c_lcd, d_lcd, p_lcd, ax_lcd, l_lcd);
+    fprintf(mf, "  \"noLigaturesGlyphCount\": %u,\n", c_nolig);
+    fprintf(mf, "  \"noKerningAdvanceX26_6\": %d,\n", ax_nokern);
+    fprintf(mf, "  \"ligatureDelta\": %d,\n", (int)c_nolig - (int)c_gray);
+    fprintf(mf, "  \"kerningDelta26_6\": %d\n", ax_nokern - ax_gray);
+    fprintf(mf, "}\n");
+    fclose(mf);
+  }
+
+  hb_buffer_destroy(hbuf);
+  hb_font_destroy(hfont);
+  hb_face_destroy(hface);
+  hb_blob_destroy(blob);
+  FT_Done_Face(ft_face);
+  FT_Done_FreeType(ft_lib);
+  free(dib_gray); free(dib_lcd); free(dib_tmp); free(font_buf);
+  return 0;
+}

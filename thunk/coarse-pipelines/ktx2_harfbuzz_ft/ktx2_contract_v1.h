@@ -1,0 +1,204 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * KTX2 — Whole-Library Zero-Copy mem1 FreeType 2.13.3 + HarfBuzz 10.1.0
+ * Transparent Shared-Object Paragraph Shaping & Rasterization Contract v1.
+ *
+ * Fixed-layout LP64 wire structs verified on BOTH native x86-64 AND wasm64
+ * LP64 via compile-time _Static_assert/static_assert and runtime layout oracle.
+ *
+ * Zero consumer-side struct patching. Zero private-memory pointer leaks.
+ * Opaque handles (gen<<32 | slot) replace all internal FT_Face / hb_font_t*.
+ */
+#ifndef KWFEX_KTX2_CONTRACT_V1_H
+#define KWFEX_KTX2_CONTRACT_V1_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define KTX2_MAGIC           0x3258544bu /* "KTX2" LE */
+#define KTX2_VERSION         1u
+#define KTX2_MAX_TEXT_BYTES  2048u
+#define KTX2_MAX_GLYPHS      1024u
+#define KTX2_MAX_FONT_SIZE   (2u * 1024u * 1024u)
+#define KTX2_MAX_DIB_W       2048u
+#define KTX2_MAX_DIB_H       2048u
+#define KTX2_MAX_DIB_BYTES   (4u * 1024u * 1024u)
+
+#define KTX2_FMT_BGRA        0u
+#define KTX2_FMT_RGBA        1u
+
+#define KTX2_FLAG_GRAY         0u /* 8-bit grayscale AA (FT_RENDER_MODE_NORMAL) */
+#define KTX2_FLAG_LCD_RGB      1u /* 24-bit ClearType LCD RGB (FT_RENDER_MODE_LCD) */
+#define KTX2_FLAG_NO_LIGATURES 2u /* Disable OpenType liga/clig features */
+#define KTX2_FLAG_NO_KERNING   4u /* Disable OpenType kern feature */
+
+#define KTX2_DIR_AUTO          0u /* hb_buffer_guess_segment_properties() */
+#define KTX2_DIR_LTR           1u /* HB_DIRECTION_LTR */
+#define KTX2_DIR_RTL           2u /* HB_DIRECTION_RTL */
+
+/* Status codes (negative values returned by KTX2 exports & status_out). */
+#define KWFEX_CF_ST_OK         0
+#define KWFEX_CF_ST_UNMAPPED   1
+#define KWFEX_CF_ST_PROT       2
+#define KWFEX_CF_ST_OVERFLOW   3
+#define KWFEX_CF_ST_COW_RO     5
+#define KWFEX_CF_ST_CODE_PAGE  6
+#define KWFEX_CF_ST_OVERLAP    7
+#define KWFEX_CF_ST_BAD_ARG    8
+
+/* Exported shaped glyph record (32 bytes, natural 4-byte alignment, LP64 identical). */
+typedef struct ktx2_shaped_glyph_t {
+  uint32_t glyph_id;   /* @0  HarfBuzz OpenType glyph index */
+  uint32_t cluster;    /* @4  UTF-8 byte cluster offset */
+  int32_t  x_advance;  /* @8  26.6 fixed-point horizontal advance (GPOS/kern/hmtx) */
+  int32_t  y_advance;  /* @12 26.6 fixed-point vertical advance */
+  int32_t  x_offset;   /* @16 26.6 fixed-point X offset (GPOS/mark/kern) */
+  int32_t  y_offset;   /* @20 26.6 fixed-point Y offset (GPOS/mark) */
+  int32_t  pen_x_px;   /* @24 Final rasterized baseline X in pixels */
+  int32_t  pen_y_px;   /* @28 Final rasterized baseline Y in pixels */
+} ktx2_shaped_glyph_t;
+
+/* Published FreeType glyph metrics & bitmap descriptor (40 bytes, LP64 identical).
+ * Strictly zero raw wasm/private-memory pointers exposed (reserved_zero == 0). */
+typedef struct ktx2_glyph_desc_t {
+  uint32_t glyph_id;      /* @0  OpenType glyph index */
+  uint32_t pixel_mode;    /* @4  FT_Pixel_Mode (2 = GRAY, 5 = LCD) */
+  uint32_t width;         /* @8  FT_Bitmap.width (LCD = 3 * pixel width) */
+  uint32_t rows;          /* @12 FT_Bitmap.rows */
+  int32_t  pitch;         /* @16 FT_Bitmap.pitch */
+  int32_t  bitmap_left;   /* @20 FT_GlyphSlot.bitmap_left */
+  int32_t  bitmap_top;    /* @24 FT_GlyphSlot.bitmap_top */
+  uint32_t byte_len;      /* @28 rows * abs(pitch) */
+  uint32_t reserved_zero; /* @32 MUST be 0 (no internal heap pointer leaked) */
+  uint32_t bitmap_crc32;  /* @36 IEEE CRC-32 of rendered glyph bitmap bytes */
+} ktx2_glyph_desc_t;
+
+/* Coarse paragraph shaping + rasterization request packet (144 bytes, LP64 identical). */
+typedef struct ktx2_paragraph_req_t {
+  uint32_t magic;              /* @0   KTX2_MAGIC ("KTX2" LE) */
+  uint32_t version;            /* @4   KTX2_VERSION (1) */
+  uint32_t text_len;           /* @8   UTF-8 byte length (1..KTX2_MAX_TEXT_BYTES) */
+  uint32_t pixel_size;         /* @12  Font pixel size (1..128) */
+  uint64_t face_handle;        /* @16  Opaque handle from ktx2_load_font_mem */
+  uint64_t text_va;            /* @24  GuestVA -> UTF-8 input text */
+  uint64_t out_glyphs_va;      /* @32  Optional GuestVA -> ktx2_shaped_glyph_t[] (0 = skip) */
+  uint32_t out_glyphs_cap;     /* @40  Max entries writable to out_glyphs_va */
+  uint32_t out_metrics_cap;    /* @44  Max entries writable to out_metrics_va */
+  uint64_t out_metrics_va;     /* @48  Optional GuestVA -> ktx2_glyph_desc_t[] (0 = skip) */
+  int32_t  pen_x0;             /* @56  Initial baseline X in pixels */
+  int32_t  pen_y0;             /* @60  Initial baseline Y in pixels */
+  uint32_t fg_argb;            /* @64  0xAARRGGBB foreground color */
+  uint32_t dst_fmt;            /* @68  KTX2_FMT_BGRA or KTX2_FMT_RGBA */
+  int32_t  clip_x0;            /* @72  Inclusive clip left */
+  int32_t  clip_y0;            /* @76  Inclusive clip top */
+  int32_t  clip_x1;            /* @80  Exclusive clip right */
+  int32_t  clip_y1;            /* @84  Exclusive clip bottom */
+  uint64_t dst_dib_va;         /* @88  GuestVA -> destination 32bpp DIB in mem0 */
+  uint32_t dst_width;          /* @96  DIB width in pixels */
+  uint32_t dst_height;         /* @100 DIB height in pixels */
+  uint32_t dst_stride;         /* @104 DIB row stride in bytes (>= dst_width * 4) */
+  uint32_t flags;              /* @108 KTX2_FLAG_* */
+  uint32_t direction;          /* @112 KTX2_DIR_* */
+  uint32_t max_line_width;     /* @116 0 = single line, >0 = simple space wrap px */
+  /* Outputs written back at offset 120 (32 bytes): */
+  uint32_t out_glyph_count;    /* @120 Total glyphs shaped by HarfBuzz hb_shape() */
+  uint32_t out_glyphs_drawn;   /* @124 Non-empty glyphs rasterized & blitted */
+  uint32_t out_cache_hits;     /* @128 Resident glyph cache hits */
+  uint32_t out_cache_misses;   /* @132 Resident glyph cache misses */
+  uint32_t out_pixels_hit;     /* @136 Non-zero alpha pixels blended into mem0 */
+  int32_t  out_advance_x_26_6; /* @140 Last line final pen X advance (26.6 fixed) */
+  uint32_t out_lines;          /* @144 Number of lines laid out (>= 1) */
+  int32_t  status_out;         /* @148 Signed KWFEX_CF_ST_* status */
+} ktx2_paragraph_req_t;
+
+/* LP64 layout proof descriptor (96 bytes), emitted identically on x86-64 & wasm64. */
+typedef struct ktx2_layout_report_t {
+  uint32_t ptr_size;
+  uint32_t long_size;
+  uint32_t size_shaped_glyph;
+  uint32_t align_shaped_glyph;
+  uint32_t off_sg_glyph_id;
+  uint32_t off_sg_cluster;
+  uint32_t off_sg_x_advance;
+  uint32_t off_sg_y_advance;
+  uint32_t off_sg_x_offset;
+  uint32_t off_sg_y_offset;
+  uint32_t off_sg_pen_x_px;
+  uint32_t off_sg_pen_y_px;
+  uint32_t size_glyph_desc;
+  uint32_t align_glyph_desc;
+  uint32_t off_gd_pitch;
+  uint32_t off_gd_bitmap_left;
+  uint32_t off_gd_bitmap_top;
+  uint32_t off_gd_byte_len;
+  uint32_t off_gd_reserved_zero;
+  uint32_t off_gd_crc32;
+  uint32_t size_req;
+  uint32_t off_req_dst_dib_va;
+  uint32_t off_req_out_glyph_count;
+  uint32_t off_req_status_out;
+} ktx2_layout_report_t;
+
+#define KTX2_REQ_OUT_OFFSET 120u
+#define KTX2_REQ_OUT_BYTES  32u
+
+#ifdef __cplusplus
+static_assert(sizeof(void *) == 8u, "KTX2 requires LP64 64-bit pointers");
+static_assert(sizeof(long) == 8u, "KTX2 requires LP64 64-bit long");
+static_assert(sizeof(ktx2_shaped_glyph_t) == 32u, "ktx2_shaped_glyph_t == 32");
+static_assert(sizeof(ktx2_glyph_desc_t) == 40u, "ktx2_glyph_desc_t == 40");
+static_assert(sizeof(ktx2_paragraph_req_t) == 152u, "ktx2_paragraph_req_t == 152");
+static_assert(sizeof(ktx2_layout_report_t) == 96u, "ktx2_layout_report_t == 96");
+static_assert(offsetof(ktx2_paragraph_req_t, dst_dib_va) == 88u, "dst_dib_va @ 88");
+static_assert(offsetof(ktx2_paragraph_req_t, out_glyph_count) == KTX2_REQ_OUT_OFFSET, "out @ 120");
+static_assert(offsetof(ktx2_paragraph_req_t, status_out) == 148u, "status_out @ 148");
+static_assert(offsetof(ktx2_glyph_desc_t, reserved_zero) == 32u, "reserved_zero @ 32");
+#else
+_Static_assert(sizeof(void *) == 8u, "KTX2 requires LP64 64-bit pointers");
+_Static_assert(sizeof(long) == 8u, "KTX2 requires LP64 64-bit long");
+_Static_assert(sizeof(ktx2_shaped_glyph_t) == 32u, "ktx2_shaped_glyph_t == 32");
+_Static_assert(sizeof(ktx2_glyph_desc_t) == 40u, "ktx2_glyph_desc_t == 40");
+_Static_assert(sizeof(ktx2_paragraph_req_t) == 152u, "ktx2_paragraph_req_t == 152");
+_Static_assert(sizeof(ktx2_layout_report_t) == 96u, "ktx2_layout_report_t == 96");
+_Static_assert(offsetof(ktx2_paragraph_req_t, dst_dib_va) == 88u, "dst_dib_va @ 88");
+_Static_assert(offsetof(ktx2_paragraph_req_t, out_glyph_count) == KTX2_REQ_OUT_OFFSET, "out @ 120");
+_Static_assert(offsetof(ktx2_paragraph_req_t, status_out) == 148u, "status_out @ 148");
+_Static_assert(offsetof(ktx2_glyph_desc_t, reserved_zero) == 32u, "reserved_zero @ 32");
+#endif
+
+static inline void ktx2_fill_layout_report(ktx2_layout_report_t *r) {
+  r->ptr_size             = (uint32_t)sizeof(void *);
+  r->long_size            = (uint32_t)sizeof(long);
+  r->size_shaped_glyph    = (uint32_t)sizeof(ktx2_shaped_glyph_t);
+#ifdef __cplusplus
+  r->align_shaped_glyph   = (uint32_t)alignof(ktx2_shaped_glyph_t);
+#else
+  r->align_shaped_glyph   = (uint32_t)_Alignof(ktx2_shaped_glyph_t);
+#endif
+  r->off_sg_glyph_id      = (uint32_t)offsetof(ktx2_shaped_glyph_t, glyph_id);
+  r->off_sg_cluster       = (uint32_t)offsetof(ktx2_shaped_glyph_t, cluster);
+  r->off_sg_x_advance     = (uint32_t)offsetof(ktx2_shaped_glyph_t, x_advance);
+  r->off_sg_y_advance     = (uint32_t)offsetof(ktx2_shaped_glyph_t, y_advance);
+  r->off_sg_x_offset      = (uint32_t)offsetof(ktx2_shaped_glyph_t, x_offset);
+  r->off_sg_y_offset      = (uint32_t)offsetof(ktx2_shaped_glyph_t, y_offset);
+  r->off_sg_pen_x_px      = (uint32_t)offsetof(ktx2_shaped_glyph_t, pen_x_px);
+  r->off_sg_pen_y_px      = (uint32_t)offsetof(ktx2_shaped_glyph_t, pen_y_px);
+  r->size_glyph_desc      = (uint32_t)sizeof(ktx2_glyph_desc_t);
+#ifdef __cplusplus
+  r->align_glyph_desc     = (uint32_t)alignof(ktx2_glyph_desc_t);
+#else
+  r->align_glyph_desc     = (uint32_t)_Alignof(ktx2_glyph_desc_t);
+#endif
+  r->off_gd_pitch         = (uint32_t)offsetof(ktx2_glyph_desc_t, pitch);
+  r->off_gd_bitmap_left   = (uint32_t)offsetof(ktx2_glyph_desc_t, bitmap_left);
+  r->off_gd_bitmap_top    = (uint32_t)offsetof(ktx2_glyph_desc_t, bitmap_top);
+  r->off_gd_byte_len      = (uint32_t)offsetof(ktx2_glyph_desc_t, byte_len);
+  r->off_gd_reserved_zero = (uint32_t)offsetof(ktx2_glyph_desc_t, reserved_zero);
+  r->off_gd_crc32         = (uint32_t)offsetof(ktx2_glyph_desc_t, bitmap_crc32);
+  r->size_req             = (uint32_t)sizeof(ktx2_paragraph_req_t);
+  r->off_req_dst_dib_va   = (uint32_t)offsetof(ktx2_paragraph_req_t, dst_dib_va);
+  r->off_req_out_glyph_count = (uint32_t)offsetof(ktx2_paragraph_req_t, out_glyph_count);
+  r->off_req_status_out   = (uint32_t)offsetof(ktx2_paragraph_req_t, status_out);
+}
+
+#endif /* KWFEX_KTX2_CONTRACT_V1_H */

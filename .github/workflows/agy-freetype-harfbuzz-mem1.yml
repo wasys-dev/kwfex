@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: MIT
+# KTX2-MEM1: Whole-Library Zero-Copy mem1 FreeType 2.13.3 + HarfBuzz 10.1.0 (wasm64 LP64)
+# Downloads pinned upstream tarballs (SHA-256 verified) ONLY inside GitHub Actions CI.
+# ZERO GPL source committed or linked (FreeType: FTL, HarfBuzz: Old MIT).
+name: KTX2 FreeType 2.13.3 + HarfBuzz 10.1.0 mem1
+
+on:
+  pull_request:
+    paths:
+      - 'thunk/coarse-pipelines/ktx2_harfbuzz_ft/**'
+      - 'thunk/coarse-pipelines/common/**'
+      - '.github/workflows/agy-freetype-harfbuzz-mem1.yml'
+  push:
+    branches:
+      - 'agy/freetype-harfbuzz-mem1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  ktx2-mem1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      - name: Install toolchain & DejaVuSans.ttf
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -q --no-install-recommends clang lld llvm wabt xz-utils fonts-dejavu-core
+
+      - name: Fetch pinned FreeType 2.13.3 + HarfBuzz 10.1.0 & build KTX2-MEM1 + native oracle
+        run: |
+          set -euo pipefail
+          mkdir -p out/ft-src out/ft_native_cfg/freetype/config out/hb-src out/ktx2_w64
+          FONT_TTF="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+          test -f "$FONT_TTF"
+
+          # --- FreeType 2.13.3 (FTL) ---
+          FT_TAR="out/ft-src/freetype-2.13.3.tar.gz"
+          curl -fsSL --retry 3 "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.gz" -o "$FT_TAR" \
+            || curl -fsSL --retry 3 "https://downloads.sourceforge.net/freetype/freetype-2.13.3.tar.gz" -o "$FT_TAR"
+          echo "5c3a8e78f7b24c20b25b54ee575d6daa40007a5f4eea2845861c3409b3021747  $FT_TAR" | sha256sum -c -
+          tar -xzf "$FT_TAR" -C out/ft-src
+          FT_ROOT="out/ft-src/freetype-2.13.3"
+          FT_CFG="thunk/coarse-pipelines/common/ft_real_config"
+          cp "$FT_CFG/freetype/config/ftmodule.h" out/ft_native_cfg/freetype/config/ftmodule.h
+          cp "$FT_CFG/freetype/config/ftoption.h" out/ft_native_cfg/freetype/config/ftoption.h
+
+          # --- HarfBuzz 10.1.0 (Old MIT) ---
+          HB_TAR="out/hb-src/harfbuzz-10.1.0.tar.xz"
+          curl -fsSL --retry 3 "https://github.com/harfbuzz/harfbuzz/releases/download/10.1.0/harfbuzz-10.1.0.tar.xz" -o "$HB_TAR"
+          echo "6ce3520f2d089a33cef0fc48321334b8e0b72141f6a763719aaaecd2779ecb82  $HB_TAR" | sha256sum -c -
+          tar -xJf "$HB_TAR" -C out/hb-src
+          HB_ROOT="out/hb-src/harfbuzz-10.1.0"
+          HB_SHIM="thunk/coarse-pipelines/ktx2_harfbuzz_ft/hb_freestanding_shim"
+
+          HB_COMMON_DEFS=(
+            -DHB_NO_MT -DHB_TINY -DHB_DISABLE_DEPRECATED
+            -DHB_NO_OPEN -DHB_NO_MMAP -DHB_NO_ERRNO -DHB_NO_ATEXIT
+            -DHB_NO_PRAGMA_GCC_DIAGNOSTIC_ERROR
+          )
+
+          # --- 1. Native x86-64 HarfBuzz 10.1.0 + FreeType 2.13.3 reference oracle ---
+          clang++ -std=c++17 -O2 -fno-exceptions -fno-rtti "${HB_COMMON_DEFS[@]}" \
+            -I "$HB_ROOT/src" -c "$HB_ROOT/src/harfbuzz.cc" -o out/ktx2_w64/hb_native.o
+          clang -std=c11 -O2 -DFT2_BUILD_LIBRARY \
+            -I out/ft_native_cfg -I "$FT_ROOT/include" -I "$HB_ROOT/src" \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            -c thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_native_oracle.c -o out/ktx2_w64/oracle.o
+          for src in src/base/ftsystem.c src/base/ftinit.c src/base/ftbase.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c src/raster/raster.c; do
+            clang -std=c99 -O2 -DFT2_BUILD_LIBRARY -I out/ft_native_cfg -I "$FT_ROOT/include" \
+              -c "$FT_ROOT/$src" -o "out/ktx2_w64/native_$(basename "$src" .c).o"
+          done
+          clang++ -O2 -fno-exceptions -fno-rtti \
+            out/ktx2_w64/oracle.o out/ktx2_w64/hb_native.o out/ktx2_w64/native_*.o \
+            -o out/ktx2_native_oracle
+          ./out/ktx2_native_oracle "$FONT_TTF" \
+            out/ktx2_oracle_gray.bgra out/ktx2_oracle_lcd.bgra \
+            out/ktx2_oracle_shaped.bin out/ktx2_oracle_descs.bin \
+            out/ktx2_oracle_layout.bin out/ktx2_oracle_meta.json
+          cat out/ktx2_oracle_meta.json
+
+          # --- 2. Freestanding wasm64 LP64 FreeType 2.13.3 + HarfBuzz 10.1.0 + mem1 ---
+          FT_W64_FLAGS=(--target=wasm64-unknown-unknown -std=c99 -ffreestanding -fno-builtin -O2 -mno-atomics -DFT2_BUILD_LIBRARY -I "$FT_CFG" -I "$FT_ROOT/include")
+          clang "${FT_W64_FLAGS[@]}" -Wall -Wextra -Werror -c "$FT_CFG/ft_freestanding_libc.c" -o out/ktx2_w64/ft_libc.o
+          for src in src/base/ftinit.c src/base/ftbase.c src/sfnt/sfnt.c src/truetype/truetype.c src/smooth/smooth.c src/raster/raster.c; do
+            clang "${FT_W64_FLAGS[@]}" -Wno-unused-function -Wno-unused-parameter -c "$FT_ROOT/$src" -o "out/ktx2_w64/ft_$(basename "$src" .c).o"
+          done
+
+          clang --target=wasm64-unknown-unknown -std=c11 -ffreestanding -fno-builtin -O2 -mno-atomics \
+            -I "$HB_SHIM" -c "$HB_SHIM/hb_freestanding_libc.c" -o out/ktx2_w64/hb_libc.o
+
+          clang++ --target=wasm64-unknown-unknown -std=c++17 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -mno-atomics \
+            -DHB_CUSTOM_MALLOC "${HB_COMMON_DEFS[@]}" \
+            -Wno-unused-parameter -Wno-unused-function \
+            -I "$HB_SHIM" -I "$HB_ROOT/src" \
+            -c "$HB_ROOT/src/harfbuzz.cc" -o out/ktx2_w64/hb_w64.o
+
+          clang++ --target=wasm64-unknown-unknown -std=c++20 -ffreestanding -fno-builtin \
+            -fno-exceptions -fno-rtti -fno-threadsafe-statics -O2 -msimd128 -mno-atomics \
+            -Wall -Wextra -Werror \
+            -I "$FT_CFG" -I "$HB_SHIM" -isystem "$FT_ROOT/include" -isystem "$HB_ROOT/src" \
+            -I thunk/coarse-pipelines/ktx2_harfbuzz_ft \
+            -c thunk/coarse-pipelines/ktx2_harfbuzz_ft/ktx2_harfbuzz_ft_mem1_wasm.cpp \
+            -o out/ktx2_w64/ktx2_mem1.o
+
+          wasm-ld -mwasm64 --no-entry --import-undefined --export-memory -z stack-size=131072 \
+            --export=ktx2_ptr_size --export=ktx2_long_size \
+            --export=ktx2_cache_hits --export=ktx2_cache_misses \
+            --export=ktx2_priv_allocs --export=ktx2_priv_frees \
+            --export=ktx2_reset_cache --export=ktx2_export_layout_report \
+            --export=ktx2_init --export=ktx2_load_font_mem --export=ktx2_done_face \
+            --export=ktx2_shape_and_blit_paragraph \
+            out/ktx2_w64/ft_*.o \
+            out/ktx2_w64/hb_libc.o out/ktx2_w64/hb_w64.o \
+            out/ktx2_w64/ktx2_mem1.o \
+            -o out/ktx2_harfbuzz_ft_mem1_raw.wasm
+
+          node --check thunk/coarse-pipelines/common/patch_mem1.mjs
+          node thunk/coarse-pipelines/common/patch_mem1.mjs \
+            --in out/ktx2_harfbuzz_ft_mem1_raw.wasm \
+            --out out/ktx2_harfbuzz_ft_mem1_w64.wasm
+          ls -lh out/ktx2_harfbuzz_ft_mem1_w64.wasm
+
+          if wasm2wat --enable-memory64 --enable-multi-memory out/ktx2_harfbuzz_ft_mem1_w64.wasm > out/ktx2_mem1.wat 2>/dev/null; then
+            for tok in 'kwfex_guest_mem' 'v128\.load' 'v128\.store' 'memory\.copy' 'i16x8\.mul'; do
+              grep -qE "$tok" out/ktx2_mem1.wat || { echo "FAIL: missing $tok in ktx2_mem1.wat"; exit 1; }
+            done
+            echo "KTX2_MEM1_WAT_GATE_OK=kwfex_guest_mem,v128.load,v128.store,memory.copy,i16x8.mul"
+          fi
+
+      - name: Run KTX2-MEM1 parity, LP64 layout, scattered 4K PFN & fault-safety tests
+        run: |
+          set -euo pipefail
+          FONT_TTF="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+          node --check thunk/coarse-pipelines/ktx2_harfbuzz_ft/test_ktx2_mem1.mjs
+          node thunk/coarse-pipelines/ktx2_harfbuzz_ft/test_ktx2_mem1.mjs \
+            --wasm out/ktx2_harfbuzz_ft_mem1_w64.wasm \
+            --font "$FONT_TTF" \
+            --oracle-gray out/ktx2_oracle_gray.bgra \
+            --oracle-lcd out/ktx2_oracle_lcd.bgra \
+            --oracle-shaped out/ktx2_oracle_shaped.bin \
+            --oracle-descs out/ktx2_oracle_descs.bin \
+            --oracle-layout out/ktx2_oracle_layout.bin \
+            --oracle-meta out/ktx2_oracle_meta.json \
+            --report out/ktx2_mem1_report.json | tee out/ktx2_mem1_summary.txt
