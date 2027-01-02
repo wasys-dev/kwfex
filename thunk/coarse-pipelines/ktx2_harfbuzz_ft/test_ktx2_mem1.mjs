@@ -3150,6 +3150,11 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   const KTX2_GGO_WINE_EXACT = 0x0100;
   const VA_AU_REQ = VA_REQ;
   const VA_AU_BMP = VA_REQ_Y;
+  /* Distinct mod 64 MiB (0x02800000) from VA_FONT (0x10000000) / VA_DIB (0x20000000)
+   * so all contiguous 4 KiB font pages stay warm in the direct-mapped DTLB. */
+  const VA_FONT_64P = 0x12800000n;
+  host.allocContig(VA_FONT_64P, fontBytes.length, 4 /* RO src */);
+  host.writeGuest(VA_FONT_64P, fontBytes);
   const readH = () => new DataView(host.readGuest(VA_AU_REQ, 8).buffer).getBigUint64(0, true);
   dtlbPopulateFromPageTable();
 
@@ -3167,7 +3172,7 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
     host.resetStats();
     let t0 = performance.now();
     for (let i = 0; i < LF_ITERS; i++) {
-      assert.equal(ex.ktx2_load_font_mem(VA_FONT, fontBytes.length, VA_AU_REQ), 0);
+      assert.equal(ex.ktx2_load_font_mem(VA_FONT_64P, fontBytes.length, VA_AU_REQ), 0);
       assert.equal(ex.ktx2_done_face(readH()), 0);
     }
     lfHostMs.push(performance.now() - t0);
@@ -3177,7 +3182,7 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
     host.resetStats();
     t0 = performance.now();
     for (let i = 0; i < LF_ITERS; i++) {
-      assert.equal(ex.ktx2_load_font_mem(VA_FONT, fontBytes.length, VA_AU_REQ), 0);
+      assert.equal(ex.ktx2_load_font_mem(VA_FONT_64P, fontBytes.length, VA_AU_REQ), 0);
       assert.equal(ex.ktx2_done_face(readH()), 0);
     }
     lfDtlbMs.push(performance.now() - t0);
@@ -3197,7 +3202,7 @@ assert.equal(ex.ktx2_done_face(faceHandle), 0);
   console.log(`KTX2_LOAD_FONT_64P_BENCH_OK font_b=${fontBytes.length} iters=${LF_ITERS} host_slices=${hostLoadSlices} dtlb_slices=${dtlbLoadSlices} dtlb_pf=${dtlbLoadPf} host_ms=${lfhS[2].toFixed(3)}[${lfhS[0].toFixed(3)}..${lfhS[4].toFixed(3)}] dtlb_ms=${lfdS[2].toFixed(3)}[${lfdS[0].toFixed(3)}..${lfdS[4].toFixed(3)}] speedup=${(lfhS[2] / Math.max(0.0001, lfdS[2])).toFixed(2)}x verdict=${lfVerdict} mode=v8_mock_tlb_only`);
 
   // 2. Verify GGO_METRICS (wine_exact & default) and GGO_NATIVE never write VA_AU_BMP and incur 0 slices
-  assert.equal(ex.ktx2_load_font_mem(VA_FONT, fontBytes.length, VA_AU_REQ), 0);
+  assert.equal(ex.ktx2_load_font_mem(VA_FONT_64P, fontBytes.length, VA_AU_REQ), 0);
   const auFh = readH();
   const sentinel = new Uint8Array(4096).fill(0xaa);
   host.writeGuest(VA_AU_BMP, sentinel);
