@@ -84,17 +84,37 @@ extern void m1_copy_g2g(uint64_t dst_guest_off, uint64_t src_guest_off, uint64_t
 __attribute__((import_module("kwfex_mem1_raw"), import_name("fill_g")))
 extern void m1_fill_g(uint64_t dst_guest_off, uint32_t byte_val, uint64_t len);
 
-/* Freestanding memcpy/memset so Clang never emits env.memcpy / env.memset. */
+/* Freestanding SIMD128 memcpy/memset so Clang never emits env.memcpy / env.memset. */
 void *memcpy(void *dst, const void *src, size_t n) {
-  volatile uint8_t *d = (volatile uint8_t *)dst;
+  uint8_t *d = (uint8_t *)dst;
   const uint8_t *s = (const uint8_t *)src;
-  for (size_t i = 0u; i < n; ++i) d[i] = s[i];
+  size_t i = 0u;
+#ifdef __wasm_simd128__
+  for (; i + 16u <= n; i += 16u) {
+    wasm_v128_store(d + i, wasm_v128_load(s + i));
+  }
+#endif
+  for (; i + 8u <= n; i += 8u) {
+    typedef uint64_t __attribute__((__aligned__(1))) kbt1_u64_ua;
+    *(kbt1_u64_ua *)(d + i) = *(const kbt1_u64_ua *)(s + i);
+  }
+  for (; i < n; ++i) d[i] = s[i];
   return dst;
 }
 void *memset(void *dst, int c, size_t n) {
-  volatile uint8_t *d = (volatile uint8_t *)dst;
+  uint8_t *d = (uint8_t *)dst;
   const uint8_t v = (uint8_t)c;
-  for (size_t i = 0u; i < n; ++i) d[i] = v;
+  size_t i = 0u;
+#ifdef __wasm_simd128__
+  const v128_t vv = wasm_i8x16_splat((int8_t)v);
+  for (; i + 16u <= n; i += 16u) wasm_v128_store(d + i, vv);
+#endif
+  const uint64_t v64 = (uint64_t)v * 0x0101010101010101ull;
+  for (; i + 8u <= n; i += 8u) {
+    typedef uint64_t __attribute__((__aligned__(1))) kbt1_u64_ua;
+    *(kbt1_u64_ua *)(d + i) = v64;
+  }
+  for (; i < n; ++i) d[i] = v;
   return dst;
 }
 

@@ -4765,6 +4765,20 @@ if (kbtMem1WasmPath) {
     scatHost.resetCounters();
     ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -1,
       "KBT1_MEM1 wraparound invalidate cleared ALIAS_C -> -1");
+    /* Case 4b: 5-way/6-way 64 MiB-alias FIFO victim rotation (capacity=4, oldest evicted). */
+    const ALIAS_BASE = 0x7fff_d000_0000n;
+    for (let k = 0; k < 5; k++) {
+      scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_BASE + BigInt(k) * 0x0400_0000n, aliasOffA, 1);
+    }
+    ok(scatApi.kbt1_mem1_dtlb_invalidate_range(ALIAS_BASE, 4096n) === 0,
+      "KBT1_MEM1 5-way FIFO already rotated out oldest slot 0");
+    ok(scatApi.kbt1_mem1_dtlb_invalidate_range(ALIAS_BASE + 4n * 0x0400_0000n, 4096n) === 1,
+      "KBT1_MEM1 5-way FIFO retained newest slot 4");
+    scatApi.kbt1_mem1_dtlb_victim_warm(ALIAS_BASE + 5n * 0x0400_0000n, aliasOffC, 1);
+    ok((scatApi.kbt1_mem1_dtlb_invalidate_range(0x1000n, 1025n * 4096n) >>> 0) === 0xffffffff,
+      "KBT1_MEM1 6-way alias 1025p shootdown returns 0xffffffff");
+    ok(scatApi.kbt1_mem1_dtlb_invalidate_range(ALIAS_BASE + 5n * 0x0400_0000n, 4096n) === 0,
+      "KBT1_MEM1 6-way alias shootdown cleared slot 5");
     /* Case 5: partial mid-span munmap (page 17 of 64-page contiguous SCAT_DST) -> atomic -1, 0 mutation */
     const scatDstP0Off = scatHost.pages.get(SCAT_DST);
     writeDtlbEntry(tlbRBase, SCAT_DST, SCAT_DST >> 12n, scatDstP0Off);
@@ -5228,6 +5242,10 @@ if (ktxMem1WasmPath && kadMem1WasmPath && kbtMem1WasmPath) {
     const [aWrap1, swWrap1] = readInfo();
     ok(aWrap1 === 1n && swWrap1 === swWrap0 + 3n, `${label} asid64 wraparound ok (${swWrap0}->${swWrap1})`);
     /* Exact CORE_V2 boundary: 1024p stays selective, 1025p triggers O(1) shootdown (0xffffffff). */
+    ok(ex.kwfex_mem1_dtlb_invalidate_range(0x1000n, 0n) === 0,
+      `${label} invalidate_range len=0 evicts 0`);
+    ok(ex.kwfex_mem1_dtlb_invalidate_range(0xffff_ffff_ffff_ff00n, 0x200n) === 4,
+      `${label} invalidate_range u64 wraparound returns 4`);
     ok(ex.kwfex_mem1_dtlb_invalidate_range(0x1000n, 1024n * 4096n) === 0,
       `${label} invalidate_range 1024p stays selective`);
     ok((ex.kwfex_mem1_dtlb_invalidate_range(0x1000n, 1025n * 4096n) >>> 0) === 0xffffffff,
