@@ -396,9 +396,13 @@ int main(void) {
   if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaB, 4096, 1, &out) != 4096 || out != offB) return 3;
   if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096 || out != offA) return 4;
   if (st.stats.victim_hits != 1u) return 5;
-  /* CODE_FLAG on vaA must invalidate victim entry & return -6 immediately! */
+  /* (e) CODE_FLAG on vaA must invalidate victim entry, bump dirty_epoch & return -6 immediately! */
+  uint64_t ep_cf = st.dirty_epoch;
   set_tlb(wb, vaA, offA, KWFEX_TLB_CODE_FLAG);
   if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != KWFEX_FM_ST_CODE_FLAG) return 6;
+  if (st.dirty_epoch != ep_cf + 1u) return 12;
+  set_tlb(wb, vaB, offB, 0u);
+  if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 0) return 13;
   /* Targeted invalidate_range(vaB) must evict vaB while keeping vaA hot! */
   set_tlb(wb, vaA, offA, 0u);
   if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096) return 7;
@@ -409,6 +413,31 @@ int main(void) {
   uint64_t vh_before = st.stats.victim_hits;
   if (kwfex_mem1_dtlb_v2_lookup_span_direct(&st, vaA, 4096, 1, &out) != 4096 || out != offA) return 10;
   if (st.stats.victim_hits != vh_before + 1u) return 11;
+  /* Stage AO1: Lock #8871 CORE_V2_HDR contract invariants (a)-(d): */
+  /* (a) bind_gen_v2 same-(gen_off,mode,asid) live gen-word sync + monotonic gen_invalidations */
+  uint64_t gval = 1u;
+  memcpy(dummy_mem + 2048u, &gval, 8);
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2048u, 1u, 1u) != 1) return 14;
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2048u, 1u, 1u) != 0) return 15;
+  gval = 2u;
+  memcpy(dummy_mem + 2048u, &gval, 8);
+  uint64_t gi0 = st.gen_invalidations, ep0 = st.dirty_epoch;
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2048u, 1u, 1u) != 1) return 16;
+  if (st.gen_invalidations != gi0 + 1u || st.dirty_epoch != ep0 + 1u) return 17;
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2056u, 1u, 1u) != 1) return 18;
+  if (st.gen_invalidations != gi0 + 1u) return 19; /* must stay monotonic across rebind */
+  /* (b) bind_gen error fail-closed clear */
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2056u, 9u, 1u) != 0 || st.gen_mode != 0u || st.gen_off != 0u) return 20;
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, 2056u, 1u, 1u) != 1) return 21;
+  if (kwfex_mem1_dtlb_v2_bind_gen(&st, (uint64_t)sizeof(dummy_mem), 1u, 1u) != 0 || st.gen_mode != 0u || st.gen_off != 0u) return 22;
+  /* (c) invalidate_range >= 1024p O(1) shootdown (0xffffffffu + dirty_epoch++) */
+  uint64_t ep_sh = st.dirty_epoch;
+  if (kwfex_mem1_dtlb_v2_invalidate_range(&st, vaA, 1024u * 4096u) != 0xffffffffu) return 23;
+  if (st.dirty_epoch != ep_sh + 1u) return 24;
+  /* (d) guest_mem_bytes resize epoch bump with identical (r,w,asid) */
+  uint64_t ep_rs = st.dirty_epoch;
+  if (kwfex_mem1_dtlb_v2_bind(&st, rb, wb, (uint64_t)sizeof(dummy_mem) - 4096u, 1u) != 1) return 25;
+  if (st.dirty_epoch != ep_rs + 1u) return 26;
   return 0;
 }
 CEOF
@@ -417,7 +446,7 @@ clang -std=c11 -O2 -Wall -Wextra -Werror -I"${REPO_ROOT}/core/guestva-llvm" "$OU
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_dtlb_host_v2.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_multi_module_dtlb_bus.mjs"
 node --check "${REPO_ROOT}/core/guestva-llvm/kwfex_mem1_abi10_bus_adapter.mjs"
-echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok"
+echo "CORE_V2_HDR_OK max_coalesce=64 refill_batch=32 victim_slots=4 range_inv=1 host_v2=ok multi_bus=ok abi10_bus=ok ao1_contract=ok"
 
 # 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)
 node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
