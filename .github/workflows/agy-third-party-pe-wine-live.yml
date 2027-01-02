@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   build-third-party-pe:
-    name: Cross-compile pinned SDL2, Nuklear, miniz+stb & NanoSVG Windows x86-64 PEs
+    name: Cross-compile pinned SDL2, Nuklear, miniz+stb, NanoSVG & microui PEs
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -32,6 +32,8 @@ jobs:
       STB_COMMIT: '21866938dc8288aec83f31bb02e655a0d3847cd7'
       NANOSVG_REPO: 'https://github.com/memononen/nanosvg.git'
       NANOSVG_COMMIT: '239e102ec2c691f2902e20ace2ed36ee4a35cfe6'
+      MICROUI_REPO: 'https://github.com/rxi/microui.git'
+      MICROUI_COMMIT: '0850aba860959c3e75fb3e97120ca92957f9d057'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -116,6 +118,12 @@ jobs:
           git -C "$RUNNER_TEMP/nanosvg-src" checkout -q FETCH_HEAD
           test "$(git -C "$RUNNER_TEMP/nanosvg-src" rev-parse HEAD)" = "$NANOSVG_COMMIT"
 
+          mkdir -p "$RUNNER_TEMP/microui-src"
+          git -C "$RUNNER_TEMP/microui-src" init -q
+          git -C "$RUNNER_TEMP/microui-src" fetch -q --depth=1 "$MICROUI_REPO" "$MICROUI_COMMIT"
+          git -C "$RUNNER_TEMP/microui-src" checkout -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/microui-src" rev-parse HEAD)" = "$MICROUI_COMMIT"
+
           sha256sum \
             "$RUNNER_TEMP/nuklear-src/nuklear.h" \
             "$RUNNER_TEMP/nuklear-src/demo/gdi/nuklear_gdi.h" \
@@ -125,7 +133,9 @@ jobs:
             "$RUNNER_TEMP/stb-src/stb_image_write.h" \
             "$RUNNER_TEMP/stb-src/stb_truetype.h" \
             "$RUNNER_TEMP/nanosvg-src/src/nanosvg.h" \
-            "$RUNNER_TEMP/nanosvg-src/src/nanosvgrast.h"
+            "$RUNNER_TEMP/nanosvg-src/src/nanosvgrast.h" \
+            "$RUNNER_TEMP/microui-src/src/microui.h" \
+            "$RUNNER_TEMP/microui-src/src/microui.c"
 
       - name: Compile tp1..tp4 third-party PEs & vtable provider .so
         run: |
@@ -189,6 +199,18 @@ jobs:
             "$RUNNER_TEMP/tp4_nanosvg_impl.o" \
             -lm -lgdi32 -luser32 -lmsimg32
 
+          "$CC" -std=c11 -O2 -w -c \
+            -I "$RUNNER_TEMP/microui-src/src" \
+            -o "$RUNNER_TEMP/microui.o" \
+            "$RUNNER_TEMP/microui-src/src/microui.c"
+
+          "$CC" -std=c11 -O2 -Wall -Wextra -Werror -s -static -mconsole \
+            -I "$RUNNER_TEMP/microui-src/src" -I test/third-party-pe/pe \
+            -o out/third-party-pe/tp5_microui_gdi.exe \
+            test/third-party-pe/pe/tp5_microui_gdi.c \
+            "$RUNNER_TEMP/microui.o" \
+            -lm -lgdi32 -luser32 -lmsimg32
+
           gcc -std=c11 -shared -fPIC -O2 -Wall -Wextra -Werror \
             -I test/real-app-profile/thunk -I test/real-app-profile/coarse/abi10 -I test/real-app-profile/coarse/kbt1_sprite_batch \
             -o out/third-party-pe/libkwfex_wine_vtable_c2_provider.so \
@@ -201,6 +223,8 @@ jobs:
           STBTT_SHA="$(sha256sum "$RUNNER_TEMP/stb-src/stb_truetype.h" | awk '{print $1}')"
           NSVG_H_SHA="$(sha256sum "$RUNNER_TEMP/nanosvg-src/src/nanosvg.h" | awk '{print $1}')"
           NSVG_R_SHA="$(sha256sum "$RUNNER_TEMP/nanosvg-src/src/nanosvgrast.h" | awk '{print $1}')"
+          MU_H_SHA="$(sha256sum "$RUNNER_TEMP/microui-src/src/microui.h" | awk '{print $1}')"
+          MU_C_SHA="$(sha256sum "$RUNNER_TEMP/microui-src/src/microui.c" | awk '{print $1}')"
           cat > out/third-party-pe/upstream-manifest.json <<EOF
           {
             "workload_class": "third_party_upstream_pe",
@@ -240,6 +264,15 @@ jobs:
               "commit": "${NANOSVG_COMMIT}",
               "nanosvg_h_sha256": "${NSVG_H_SHA}",
               "nanosvgrast_h_sha256": "${NSVG_R_SHA}"
+            },
+            "tp5_microui": {
+              "project": "rxi/microui",
+              "version": "2.02",
+              "license": "MIT",
+              "target": "ddb",
+              "commit": "${MICROUI_COMMIT}",
+              "microui_h_sha256": "${MU_H_SHA}",
+              "microui_c_sha256": "${MU_C_SHA}"
             }
           }
           EOF
@@ -260,8 +293,8 @@ jobs:
     timeout-minutes: 55
     env:
       WINE_PIN: db11d0fe6a169c457e23d007e20404643d067aa8
-      COARSE_RUN_ID: '53275665217'
-      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-d32a722df8c42ed5a4985103dfed981f65c79350
+      COARSE_RUN_ID: '53276921331'
+      COARSE_ARTIFACT_NAME: kwfex-coarse-pipelines-76ac92b32928a25e22ba1095648a048ed34d97a7
       LLVM_MEM1_RUN_ID: '53276093568'
       LLVM_MEM1_ARTIFACT_NAME: kwfex-llvm-auto-mem1-simd-c91bd62b6082d22f93ec8acd3981b833db69780b
     steps:
@@ -426,6 +459,7 @@ jobs:
             --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
             --tp3-font "$PROBE_FONT" \
             --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
+            --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
             --trials 3
 
           # Arm 2: vtable_m1 (fine-grained zero-copy mem1 Wasm)
@@ -445,6 +479,7 @@ jobs:
             --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
             --tp3-font "$PROBE_FONT" \
             --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
+            --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
             --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
@@ -464,6 +499,7 @@ jobs:
             --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
             --tp3-font "$PROBE_FONT" \
             --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
+            --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
             --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --trials 3
@@ -481,6 +517,7 @@ jobs:
             --tp3-pe "$PWD/inputs/pe/tp3_miniz_stb_gdi.exe" \
             --tp3-font "$PROBE_FONT" \
             --tp4-pe "$PWD/inputs/pe/tp4_nanosvg_gdi.exe" \
+            --tp5-pe "$PWD/inputs/pe/tp5_microui_gdi.exe" \
             --overlay-win32u "$PWD/out/win32u-vtable-m1/win32u.so" \
             --provider-so "$PWD/inputs/pe/libkwfex_wine_vtable_c2_provider.so" \
             --kbt1-wasm "$PWD/$KBT1_WASM" \
