@@ -201,6 +201,10 @@ int kwfex_ktx2_w32_enabled(void) {
   return st;
 }
 
+void kwfex_ktx2_w32_reset_env_cache(void) {
+  g_ktx2_w32_env_state = -1;
+}
+
 void kwfex_ktx2_w32_get_counters(kwfex_ktx2_w32_counters_t *out) {
   if (out) *out = g_tls_cnt;
 }

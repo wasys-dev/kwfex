@@ -60,6 +60,7 @@ typedef struct kwfex_ktx2_w32_counters_t {
 } kwfex_ktx2_w32_counters_t;
 
 int kwfex_ktx2_w32_enabled(void);
+void kwfex_ktx2_w32_reset_env_cache(void);
 void kwfex_ktx2_w32_get_counters(kwfex_ktx2_w32_counters_t *out);
 void kwfex_ktx2_w32_reset_counters(void);
 

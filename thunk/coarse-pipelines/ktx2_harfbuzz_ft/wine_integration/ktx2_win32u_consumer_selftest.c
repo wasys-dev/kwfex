@@ -77,10 +77,25 @@ int main(void) {
   bi.char_or_glyph = 'A';
 
 #ifdef KWFEX_KTX2_W32_CALL_OVERRIDE
+  /* Real KWFEX_KTX2_WIN32U unset / "0" / "1" env-var toggle test */
+  unsetenv("KWFEX_KTX2_WIN32U");
+  kwfex_ktx2_w32_reset_env_cache();
+  if (kwfex_ktx2_w32_enabled() != 0) return 90;
+  if (kwfex_ktx2_w32_acquire_face(dummy, sizeof(dummy), &fh) != -KWFEX_CF_ST_BAD_ARG) return 91;
+  setenv("KWFEX_KTX2_WIN32U", "0", 1);
+  kwfex_ktx2_w32_reset_env_cache();
+  if (kwfex_ktx2_w32_enabled() != 0) return 92;
+  if (kwfex_ktx2_w32_acquire_face(dummy, sizeof(dummy), &fh) != -KWFEX_CF_ST_BAD_ARG) return 93;
+  kwfex_ktx2_w32_counters_t off_cnt;
+  kwfex_ktx2_w32_get_counters(&off_cnt);
+  if (off_cnt.calls != 0u || off_cnt.fallbacks != 0u || g_mock_calls != 0u) return 94;
+
   setenv("KWFEX_KTX2_WIN32U", "1", 1);
+  kwfex_ktx2_w32_reset_env_cache();
   if (kwfex_ktx2_w32_enabled() != 1) return 10;
   if (kwfex_ktx2_w32_acquire_face(dummy, sizeof(dummy), &fh) != 0 || fh == 0u) return 11;
   if (kwfex_ktx2_w32_acquire_face(dummy, sizeof(dummy), &fh2) != 0 || fh2 != fh) return 12;
+  printf("KTX2_W32_ENV_TOGGLE_OK env=KWFEX_KTX2_WIN32U unset_enabled=0 off_calls=0 on_calls=1\n");
 
   int32_t adv = 0, wpx = 0, asc = 0, desc = 0;
   if (kwfex_ktx2_w32_measure_utf16(fh, u16, 2u, 16u, 0u, 0u, &adv, &wpx, &asc, &desc, NULL, 0u) != 0 || wpx != 20) return 13;
