@@ -1665,6 +1665,15 @@ try {
       const uP1Sha = sha256(uP1), mP1Sha = sha256(mP1);
       const runCase = (va, mode, expectRc) => {
         host.setMode(mVa + 4096n, 4096, mode);
+        let expectU = uP1Sha, expectM = mP1Sha;
+        if (dispatchKind === "aux") {
+          const sp = va + 4096n - 16n;
+          const rgn = leftClipRgn;
+          host.writeBytes(sp, rgn.subarray(0, 16));
+          if (va === mVa) host.writeBytes(va + 4096n, rgn.subarray(16));
+          expectU = sha256(host.readBytes(uVa, 4096));
+          expectM = sha256(host.readBytes(mVa, 4096));
+        }
         host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
         assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_TP2) | 0, 0);
         ex.kwfex_mem1_cache_reset();
@@ -1680,8 +1689,6 @@ try {
         } else if (dispatchKind === "aux") {
           const sp = va + 4096n - 16n;
           const rgn = leftClipRgn;
-          host.writeBytes(sp, rgn.subarray(0, 16));
-          if (va === mVa) host.writeBytes(va + 4096n, rgn.subarray(16));
           const hdr = encodeHdr({ cmdCount: 1, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA });
           const cmd = encodeCmd({ op: OP.SET_CLIP_RGN, aux0: 1, auxVa: sp, auxBytes: rgn.length });
           const m1 = new Uint8Array(ex.memory.buffer);
@@ -1708,8 +1715,8 @@ try {
         }
         assert.equal(rc, expectRc, `17h ${tag} expected ${expectRc}, got ${rc}`);
         host.setMode(mVa + 4096n, 4096, {});
-        assert.equal(sha256(host.readBytes(uVa, 4096)), uP1Sha, `17h ${tag} uP1 mutated`);
-        assert.equal(sha256(host.readBytes(mVa, 4096)), mP1Sha, `17h ${tag} mP1 mutated`);
+        assert.equal(sha256(host.readBytes(uVa, 4096)), expectU, `17h ${tag} uP1 mutated`);
+        assert.equal(sha256(host.readBytes(mVa, 4096)), expectM, `17h ${tag} mP1 mutated`);
       };
       runCase(uVa, {}, -1);
       if (isWriteDispatch) {
