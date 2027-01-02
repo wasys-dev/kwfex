@@ -1117,10 +1117,54 @@ static inline void rop_src_row_m1(
     const v128_t v_a   = wasm_i32x4_splat((int32_t)0xff000000u);
     const int keep_a = (flags & KBT1_ROP_MASK_RGB24) != 0u;
     const int zero_a = (flags & KBT1_ROP_ZERO_ALPHA) != 0u;
+    const int swap = (dst_fmt != src_fmt);
+    if (rop == KBT1_ROP_SRCINVERT) {
+      for (; i + 8u <= count; i += 8u) {
+        const uint64_t soff = s_off + (uint64_t)i * 4u, doff = d_off + (uint64_t)i * 4u;
+        v128_t s0 = m1_load_v128(soff), s1 = m1_load_v128(soff + 16u);
+        if (swap) {
+          s0 = wasm_i8x16_shuffle(s0, s0, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+          s1 = wasm_i8x16_shuffle(s1, s1, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+        }
+        const v128_t d0 = m1_load_v128(doff), d1 = m1_load_v128(doff + 16u);
+        v128_t r0 = wasm_v128_xor(d0, s0), r1 = wasm_v128_xor(d1, s1);
+        if (keep_a) { r0 = wasm_v128_bitselect(d0, r0, v_a); r1 = wasm_v128_bitselect(d1, r1, v_a); }
+        else if (zero_a) { r0 = wasm_v128_and(r0, v_rgb); r1 = wasm_v128_and(r1, v_rgb); }
+        m1_store_v128(doff, r0); m1_store_v128(doff + 16u, r1);
+      }
+    } else if (rop == KBT1_ROP_SRCAND) {
+      for (; i + 8u <= count; i += 8u) {
+        const uint64_t soff = s_off + (uint64_t)i * 4u, doff = d_off + (uint64_t)i * 4u;
+        v128_t s0 = m1_load_v128(soff), s1 = m1_load_v128(soff + 16u);
+        if (swap) {
+          s0 = wasm_i8x16_shuffle(s0, s0, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+          s1 = wasm_i8x16_shuffle(s1, s1, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+        }
+        const v128_t d0 = m1_load_v128(doff), d1 = m1_load_v128(doff + 16u);
+        v128_t r0 = wasm_v128_and(d0, s0), r1 = wasm_v128_and(d1, s1);
+        if (keep_a) { r0 = wasm_v128_bitselect(d0, r0, v_a); r1 = wasm_v128_bitselect(d1, r1, v_a); }
+        else if (zero_a) { r0 = wasm_v128_and(r0, v_rgb); r1 = wasm_v128_and(r1, v_rgb); }
+        m1_store_v128(doff, r0); m1_store_v128(doff + 16u, r1);
+      }
+    } else if (rop == KBT1_ROP_SRCPAINT) {
+      for (; i + 8u <= count; i += 8u) {
+        const uint64_t soff = s_off + (uint64_t)i * 4u, doff = d_off + (uint64_t)i * 4u;
+        v128_t s0 = m1_load_v128(soff), s1 = m1_load_v128(soff + 16u);
+        if (swap) {
+          s0 = wasm_i8x16_shuffle(s0, s0, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+          s1 = wasm_i8x16_shuffle(s1, s1, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+        }
+        const v128_t d0 = m1_load_v128(doff), d1 = m1_load_v128(doff + 16u);
+        v128_t r0 = wasm_v128_or(d0, s0), r1 = wasm_v128_or(d1, s1);
+        if (keep_a) { r0 = wasm_v128_bitselect(d0, r0, v_a); r1 = wasm_v128_bitselect(d1, r1, v_a); }
+        else if (zero_a) { r0 = wasm_v128_and(r0, v_rgb); r1 = wasm_v128_and(r1, v_rgb); }
+        m1_store_v128(doff, r0); m1_store_v128(doff + 16u, r1);
+      }
+    }
     for (; i + 4u <= count; i += 4u) {
       const uint64_t doff = d_off + (uint64_t)i * 4u;
       v128_t sv = m1_load_v128(s_off + (uint64_t)i * 4u);
-      if (dst_fmt != src_fmt) {
+      if (swap) {
         sv = wasm_i8x16_shuffle(sv, sv, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
       }
       const v128_t dv = m1_load_v128(doff);

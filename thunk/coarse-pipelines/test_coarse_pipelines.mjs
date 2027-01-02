@@ -4371,6 +4371,59 @@ if (kbtMem1WasmPath) {
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     console.log(`PASS [KBT1_MEM1_PAT_BLT_BENCH] ops=5x128x64x${PAT_ITERS} warm=0r/0w/0pf sha=${pbScSha.slice(0, 12)} scalar_ms=${pbScM.toFixed(3)}[${Math.min(...pbScS).toFixed(3)}..${Math.max(...pbScS).toFixed(3)}] simd_ms=${pbSmM.toFixed(3)}[${Math.min(...pbSmS).toFixed(3)}..${Math.max(...pbSmS).toFixed(3)}] minTrialMs=${pbMinTrial.toFixed(3)} simd_vs_scalar=${(pbScM / Math.max(0.001, pbSmM)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
 
+    /* Stage AP: BGR24 + RGB565 + ROP (SRCINVERT/SRCAND/DSTINVERT) 5-cmd bench (minTrialMs >= 3.0 ms). */
+    const prCmds = Buffer.alloc(5 * 64);
+    const prSet = (idx, op, flags, dx, dy, w, h, color, fmt, srcOff, stride) => {
+      const o = idx * 64;
+      prCmds.writeUInt32LE(op, o + 0);
+      prCmds.writeUInt32LE(flags, o + 4);
+      prCmds.writeInt32LE(dx, o + 8);
+      prCmds.writeInt32LE(dy, o + 12);
+      prCmds.writeUInt32LE(w, o + 16);
+      prCmds.writeUInt32LE(h, o + 20);
+      prCmds.writeUInt32LE(color >>> 0, o + 24);
+      prCmds.writeUInt32LE(fmt, o + 28);
+      prCmds.writeBigUInt64LE(srcOff, o + 32);
+      prCmds.writeUInt32LE(stride, o + 40);
+      prCmds.writeUInt32LE(0, o + 44);
+      prCmds.writeUInt32LE(0, o + 48);
+      prCmds.writeUInt32LE(0, o + 52);
+      prCmds.writeUInt32LE(w, o + 56);
+      prCmds.writeUInt32LE(h, o + 60);
+    };
+    prSet(0, 2,  0,        0,   0, 64, 32, 0,          3, SCAT_SPR,         192); /* BGR24 -> BGRA */
+    prSet(1, 2,  0,       80,   0, 64, 32, 0,          2, SCAT_SPR + 8192n, 128); /* RGB565 -> BGRA */
+    prSet(2, 10, 3,      160,   0, 64, 32, 0,          1, SCAT_SPR + 16384n, 256); /* ROP SRCINVERT + swap */
+    prSet(3, 10, 4,      240,   0, 64, 32, 0,          0, SCAT_SPR + 24576n, 256); /* ROP SRCAND */
+    prSet(4, 10, 1 | 0x100, 320, 0, 64, 32, 0,         0, 0n,                0);   /* ROP DSTINVERT keep_a */
+    scatHost.writeBytes(SCAT_CMDS, prCmds);
+    scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    ok(scatApi.kbt1_exec_batch_mem1_scalar(SCAT_REQ) === 0, "PROMOTE_ROP bench scalar ok");
+    const prScSha = sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES));
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0 &&
+       sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === prScSha,
+      "PROMOTE_ROP bench simd exact (0/0/0/0)");
+    const PR_ITERS = 1500;
+    const prScS = [], prSmS = [];
+    for (let r = 0; r < 5; r++) {
+      const t0 = performance.now();
+      for (let k = 0; k < PR_ITERS; k++) scatApi.kbt1_exec_batch_mem1_scalar(SCAT_REQ);
+      prScS.push(performance.now() - t0);
+      const t1 = performance.now();
+      for (let k = 0; k < PR_ITERS; k++) scatApi.kbt1_exec_batch_mem1(SCAT_REQ);
+      prSmS.push(performance.now() - t1);
+    }
+    const prScM = median(prScS), prSmM = median(prSmS);
+    const prMinTrial = Math.min(...prScS, ...prSmS);
+    ok(prMinTrial >= 3.0, `KBT1_MEM1_PROMOTE_ROP_BENCH minTrialMs=${prMinTrial.toFixed(3)} < 3.0`);
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    console.log(`PASS [KBT1_MEM1_PROMOTE_ROP_BENCH] ops=bgr24+rgb565+rop3x${PR_ITERS} warm=0r/0w/0pf sha=${prScSha.slice(0, 12)} scalar_ms=${prScM.toFixed(3)}[${Math.min(...prScS).toFixed(3)}..${Math.max(...prScS).toFixed(3)}] simd_ms=${prSmM.toFixed(3)}[${Math.min(...prSmS).toFixed(3)}..${Math.max(...prSmS).toFixed(3)}] minTrialMs=${prMinTrial.toFixed(3)} simd_vs_scalar=${(prScM / Math.max(0.001, prSmM)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
     /* Stage Q: Core inline-DTLB v2 adoption (ASID tracking + zero same-ASID churn + 64-page incremental coalesce) */
     const sw0 = scatApi.kbt1_mem1_asid_switches();
     const ep0 = scatApi.kbt1_mem1_dirty_epoch();
