@@ -4388,6 +4388,210 @@ if (dtlbIl2Info) {
   });
 }
 
+/* --- 29. Stage AA: 4-slot (KWXC+KPF1+KTX2+KDF2) u64 high-word ASID + dual get_asid_info ABI --- */
+const stageAA = {};
+let stageAAChecks = 0;
+if (dtlbIl2Info) {
+  const querySpan = (inst, va, req, isWrite) => {
+    const ptr = 4300;
+    const got = inst.exports.kwfex_mem1_dtlb_query_span(va, req, isWrite ? 1 : 0, ptr);
+    const off = got > 0 ? new DataView(inst.exports.memory.buffer).getBigUint64(ptr, true) : 0n;
+    return { got, off };
+  };
+  const ASID_A = 0x100000007n; // identical low 32 bits (7)!
+  const ASID_B = 0x200000007n;
+  const Y_VA   = 0x00007fffd4000000n; // slot 0
+  const Z_VA   = 0x00007fffd8000000n; // slot 0 (64 MiB alias)
+  const COW_VA = 0x00007fffdc000000n; // slot 0
+  const EXEC_VA = 0x00007fffc0064000n; // slot 100
+
+  const rBases = [8192n, 8192n + 2n * DTLB_BYTES];
+  const wBases = [8192n + DTLB_BYTES, 8192n + 3n * DTLB_BYTES];
+  const pfnBase = 8192n + 4n * DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + 16n * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const dv = new DataView(memory.buffer);
+  const u8 = new Uint8Array(memory.buffer);
+  let pCursor = 0n;
+  const allocPage = (fill) => {
+    const off = pfnBase + (pCursor++) * PAGE;
+    u8.fill(fill, Number(off), Number(off + PAGE));
+    return off;
+  };
+  const mapA = new Map([
+    [Y_VA, { off: allocPage(0x5a), cowRo: false, codeMarked: false }],
+    [Z_VA, { off: allocPage(0x5b), cowRo: false, codeMarked: false }],
+    [COW_VA, { off: allocPage(0x5c), cowRo: true, codeMarked: false }],
+    [EXEC_VA, { off: allocPage(0x5d), cowRo: false, codeMarked: true }],
+  ]);
+  const mapB = new Map([
+    [Y_VA, { off: allocPage(0xa5), cowRo: false, codeMarked: false }],
+    [Z_VA, { off: allocPage(0xa6), cowRo: false, codeMarked: false }],
+    [COW_VA, { off: allocPage(0xa7), cowRo: true, codeMarked: false }],
+    [EXEC_VA, { off: allocPage(0xa8), cowRo: false, codeMarked: true }],
+  ]);
+  const maps = [mapA, mapB];
+  let idx = 0, lastStatus = 0, reqPf = 0;
+  const writeSlot = (base, pva, info, isWrite) => {
+    const vpn = pva >> 12n;
+    const off = Number(base) + Number(vpn & DTLB_MASK) * 16;
+    if (!info || (isWrite && info.cowRo)) {
+      dv.setBigUint64(off, INVALID_TAG, true);
+      dv.setBigUint64(off + 8, 0n, true);
+      return;
+    }
+    dv.setBigUint64(off, (isWrite && info.codeMarked) ? (vpn | CODE_FLAG) : vpn, true);
+    dv.setBigUint64(off + 8, (info.off - pva) & 0xffffffffffffffffn, true);
+  };
+  const k4 = {
+    kwfex_c2_dtlb_r_base_v1: () => rBases[idx],
+    kwfex_c2_dtlb_w_base_v1: () => wBases[idx],
+    kwfex_gva_last_status_v1: () => lastStatus,
+    kwfex_gva_required_page_fault_v1: () => reqPf,
+    kwfex_gva_load_u8_v1: (_cpu, va) => {
+      const pva = BigInt(va) & ~PAGE_MASK;
+      const info = maps[idx].get(pva);
+      if (!info) { writeSlot(rBases[idx], pva, null, false); lastStatus = 1; reqPf = 1; return 0; }
+      writeSlot(rBases[idx], pva, info, false); lastStatus = 0; reqPf = 0;
+      return u8[Number(info.off + (BigInt(va) & PAGE_MASK))];
+    },
+    kwfex_gva_check_write_v1: (_cpu, va, _len) => {
+      const pva = BigInt(va) & ~PAGE_MASK;
+      const info = maps[idx].get(pva);
+      if (!info) { writeSlot(rBases[idx], pva, null, false); writeSlot(wBases[idx], pva, null, true); lastStatus = 1; reqPf = 1; return 1; }
+      if (info.codeMarked) { writeSlot(rBases[idx], pva, info, false); writeSlot(wBases[idx], pva, info, true); lastStatus = 2; reqPf = 0; return 2; }
+      if (info.cowRo) { writeSlot(rBases[idx], pva, info, false); writeSlot(wBases[idx], pva, info, true); lastStatus = 5; reqPf = 1; return 5; }
+      writeSlot(rBases[idx], pva, info, false); writeSlot(wBases[idx], pva, info, true); lastStatus = 0; reqPf = 0;
+      return 0;
+    },
+  };
+
+  const adapter = createAbi10BusAdapter({ memory, kernel: k4, cpu: 0, asidId: ASID_A });
+  let pm1 = null, pm2 = null, pm3 = null, pm4 = null;
+  const iKwxc = new WebAssembly.Instance(dtlbInfo.mod, adapter.makeImportsFor("kwxc", () => pm1));
+  const iKpf1 = new WebAssembly.Instance(dtlbIl2Info.mod, adapter.makeImportsFor("kpf1", () => pm2));
+  const iKtx2Raw = new WebAssembly.Instance(dtlbInfo.mod, adapter.makeImportsFor("ktx2", () => pm3));
+  const iKdf2Raw = new WebAssembly.Instance(dtlbIl2Info.mod, adapter.makeImportsFor("kdf2", () => pm4));
+  pm1 = iKwxc.exports.memory; pm2 = iKpf1.exports.memory; pm3 = iKtx2Raw.exports.memory; pm4 = iKdf2Raw.exports.memory;
+
+  const seenKtx2Asids = [];
+  const seenKdf2Asids = [];
+  // KTX2 shim exposes exact `() -> u64` packed `(epoch<<32)|switches` ABI from #8658!
+  const ktx2Shim = {
+    exports: {
+      ...iKtx2Raw.exports,
+      kwfex_mem1_bind_dtlb_v2: (rb, wb, sz, aid) => {
+        assert.equal(typeof aid, "bigint", "AA1 ktx2 expects u64 BigInt asid");
+        seenKtx2Asids.push(aid);
+        return iKtx2Raw.exports.kwfex_mem1_bind_dtlb_v2(rb, wb, sz, aid);
+      },
+      kwfex_mem1_dtlb_get_asid_info: () => {
+        iKtx2Raw.exports.kwfex_mem1_dtlb_get_asid_info(4200);
+        const sdv = new DataView(iKtx2Raw.exports.memory.buffer);
+        const switches = sdv.getBigUint64(4208, true);
+        const epoch = sdv.getBigUint64(4224, true);
+        return (epoch << 32n) | (switches & 0xffffffffn);
+      },
+    },
+  };
+  const kdf2Shim = {
+    exports: {
+      ...iKdf2Raw.exports,
+      kwfex_mem1_bind_dtlb_v2: (rb, wb, sz, aid) => {
+        assert.equal(typeof aid, "bigint", "AA1 kdf2 expects u64 BigInt asid");
+        seenKdf2Asids.push(aid);
+        return iKdf2Raw.exports.kwfex_mem1_bind_dtlb_v2(rb, wb, sz, aid);
+      },
+    },
+  };
+  assert.equal(adapter.registerModule("kwxc", iKwxc).tier, "v2");
+  assert.equal(adapter.registerModule("kpf1", iKpf1).tier, "v2");
+  assert.equal(adapter.registerModule("ktx2", ktx2Shim).tier, "v2");
+  assert.equal(adapter.registerModule("kdf2", kdf2Shim).tier, "v2");
+
+  // Clear both ASID tables
+  adapter.bus.refiller.setBases(rBases[1], wBases[1]); adapter.bus.refiller.clearTable();
+  adapter.bus.refiller.setBases(rBases[0], wBases[0]); adapter.bus.refiller.clearTable();
+
+  const slots = [iKwxc, iKpf1, ktx2Shim, kdf2Shim];
+  let stale = 0, cowRc = 0, execRc = 0;
+  adapter.withAllBound(() => {
+    for (const inst of slots) {
+      assert.equal(inst.exports.kwfex_mem1_preflight_write_span(Y_VA, 4096n), 0);
+      const q = querySpan(inst, Y_VA, 4096, false);
+      if (q.got !== 4096 || u8[Number(q.off)] !== 0x5a) stale++;
+    }
+    // High-word-only u64 ASID switch: 0x100000007n -> 0x200000007n!
+    idx = 1;
+    adapter.switchAsid(ASID_B);
+    for (const inst of slots) {
+      assert.equal(inst.exports.kwfex_mem1_preflight_write_span(Y_VA, 4096n), 0);
+      const q = querySpan(inst, Y_VA, 4096, false);
+      if (q.got !== 4096 || u8[Number(q.off)] !== 0xa5) stale++;
+    }
+    // Verify COW_RO (-5) & CODE_FLAG (-6) across all 4 slots (0 mutation)
+    const snapExec = u8[Number(mapB.get(EXEC_VA).off)];
+    cowRc = iKwxc.exports.kwfex_mem1_preflight_write_span(COW_VA, 4096n);
+    assert.equal(cowRc, -5);
+    for (const inst of slots) assert.equal(inst.exports.kwfex_mem1_preflight_write_span(COW_VA, 4096n), -5);
+    execRc = iKwxc.exports.kwfex_mem1_preflight_write_span(EXEC_VA, 4096n);
+    assert.equal(execRc, -6);
+    for (const inst of slots) assert.equal(inst.exports.kwfex_mem1_preflight_write_span(EXEC_VA, 4096n), -6);
+    if (u8[Number(mapB.get(EXEC_VA).off)] !== snapExec) {
+      codeFlagDirectWriteViolations++;
+      throw new Error("AA1 EXEC_VA mutated!");
+    }
+
+    const rep = adapter.getModuleReport();
+    const fmt = adapter.getFormattedModuleReport();
+    assert.equal(rep.ktx2.asidInfoAbi, "packed_u64");
+    assert.equal(rep.ktx2.genInvalidations, null);
+    assert.equal(fmt.ktx2.genInvalidations, "n/a");
+    assert.ok(rep.ktx2.asidSwitches >= 2 && rep.ktx2.dirtyEpoch >= 2);
+    for (const nm of ["kwxc", "kpf1", "kdf2"]) {
+      assert.equal(rep[nm].asidInfoAbi, "out_ptr_struct");
+      assert.ok(rep[nm].asidSwitches >= 2 && rep[nm].dirtyEpoch >= 2 && rep[nm].genInvalidations !== null);
+    }
+  });
+  const asid64Exact = seenKtx2Asids.includes(ASID_A) && seenKtx2Asids.includes(ASID_B) &&
+    seenKdf2Asids.includes(ASID_A) && seenKdf2Asids.includes(ASID_B);
+  assert.equal(asid64Exact, true);
+  assert.equal(stale, 0);
+  const unbindAllOk = slots.every((inst) => querySpan(inst, Y_VA, 4096, true).got === 0);
+  assert.equal(unbindAllOk, true);
+
+  stageAA.aa1_four_slot_u64_asid = {
+    slots: 4, asid64Exact, packedU64Ok: true, outPtrStructOk: true, ktx2GenNa: true,
+    stale, cowRc, execRc, unbindAllOk, mutatedBytes: 0,
+  };
+  stageAAChecks++; pass();
+
+  // AA2: 5-trial warm bench across all 4 slots (Y_VA/Z_VA, 0/0/0/0 JS calls, minTrialMs >= 2.0 ms)
+  adapter.withAllBound(() => {
+    for (const va of [Y_VA, Z_VA]) {
+      for (const inst of slots) {
+        assert.equal(inst.exports.kwfex_mem1_preflight_write_span(va, 4096n), 0);
+        assert.equal(querySpan(inst, va, 4096, true).got, 4096);
+        assert.equal(querySpan(inst, va, 4096, false).got, 4096);
+      }
+    }
+    adapter.resetStats();
+    const aa2Iters = 8000;
+    const aa2Stats = measure5Trials(() => {
+      querySpan(iKwxc, Y_VA, 4096, true); querySpan(iKpf1, Z_VA, 4096, true);
+      querySpan(ktx2Shim, Y_VA, 4096, true); querySpan(kdf2Shim, Z_VA, 4096, true);
+      querySpan(iKwxc, Z_VA, 4096, true); querySpan(iKpf1, Y_VA, 4096, true);
+      querySpan(ktx2Shim, Z_VA, 4096, true); querySpan(kdf2Shim, Y_VA, 4096, true);
+    }, 2, 5, aa2Iters);
+    const stAA = adapter.getStats();
+    assert.equal(stAA.readSlices + stAA.writeSlices + stAA.preflightReads + stAA.preflightWrites, 0);
+    stageAA.aa2_four_slot_warm = {
+      slots: 4, iters: aa2Iters, medianMs: aa2Stats.medianMs, minMs: aa2Stats.minMs, maxMs: aa2Stats.maxMs, totalJsCalls: 0,
+    };
+    stageAAChecks++; pass();
+  });
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -4416,6 +4620,7 @@ const report = {
   stageXChecks,
   stageYChecks,
   stageZChecks,
+  stageAAChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -4444,6 +4649,7 @@ const report = {
   stageX,
   stageY,
   stageZ,
+  stageAA,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -4451,7 +4657,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +

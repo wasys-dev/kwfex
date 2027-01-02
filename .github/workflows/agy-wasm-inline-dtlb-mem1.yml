@@ -60,7 +60,7 @@ jobs:
             const lines = [
               "## AGY In-Wasm Direct C2 DTLB on `mem0` (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)",
               "",
-              `- **Checks**: ${r.checks} (E: ${r.stageEChecks ?? 0}, G: ${r.stageGChecks ?? 0}, H: ${r.stageHChecks ?? 0}, I: ${r.stageIChecks ?? 0}, K: ${r.stageKChecks ?? 0}, L: ${r.stageLChecks ?? 0}, M: ${r.stageMChecks ?? 0}, N: ${r.stageNChecks ?? 0}, O: ${r.stageOChecks ?? 0}, P: ${r.stagePChecks ?? 0}, Q: ${r.stageQChecks ?? 0}, R: ${r.stageRChecks ?? 0}, S: ${r.stageSChecks ?? 0}, T: ${r.stageTChecks ?? 0}, U: ${r.stageUChecks ?? 0}, V: ${r.stageVChecks ?? 0}, W: ${r.stageWChecks ?? 0}, X: ${r.stageXChecks ?? 0}, Y: ${r.stageYChecks ?? 0}, Z: ${r.stageZChecks ?? 0}, IL2: ${r.il2Checks ?? 0}) · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
+              `- **Checks**: ${r.checks} (E: ${r.stageEChecks ?? 0}, G: ${r.stageGChecks ?? 0}, H: ${r.stageHChecks ?? 0}, I: ${r.stageIChecks ?? 0}, K: ${r.stageKChecks ?? 0}, L: ${r.stageLChecks ?? 0}, M: ${r.stageMChecks ?? 0}, N: ${r.stageNChecks ?? 0}, O: ${r.stageOChecks ?? 0}, P: ${r.stagePChecks ?? 0}, Q: ${r.stageQChecks ?? 0}, R: ${r.stageRChecks ?? 0}, S: ${r.stageSChecks ?? 0}, T: ${r.stageTChecks ?? 0}, U: ${r.stageUChecks ?? 0}, V: ${r.stageVChecks ?? 0}, W: ${r.stageWChecks ?? 0}, X: ${r.stageXChecks ?? 0}, Y: ${r.stageYChecks ?? 0}, Z: ${r.stageZChecks ?? 0}, AA: ${r.stageAAChecks ?? 0}, IL2: ${r.il2Checks ?? 0}) · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
               `- **CODE_FLAG (-6)**: \`status=${r.codeFlagTest.status}\`, \`directRc=${r.codeFlagTest.directRc}\`, \`jsWriteSlicesOnDirect=${r.codeFlagTest.jsWriteSlicesOnDirect}\`, \`codeFlagAborts=${r.codeFlagTest.codeFlagAborts}\``,
               "",
               "| Variant | 256×256 Layout | Op | JS median [min..max] (ms) | JS slices (r/w/pfR/pfW) | Direct DTLB median [min..max] (ms) | DTLB slices | Speedup | Verdict |",
@@ -213,6 +213,14 @@ jobs:
             if (r.stageZ && r.stageZ.z2_lifecycle_warm) {
               const z2 = r.stageZ.z2_lifecycle_warm;
               lines.push("", `- **Stage Z2 (post-lifecycle warm \`Y/Z\`, \`iters=${z2.iters}\`, \`0/0/0/0\` JS calls)**: **${z2.medianMs} ms [${z2.minMs}..${z2.maxMs}]**`);
+            }
+            if (r.stageAA && r.stageAA.aa1_four_slot_u64_asid) {
+              const aa1 = r.stageAA.aa1_four_slot_u64_asid;
+              lines.push("", `- **Stage AA1 (4-slot \`KWXC+KPF1+KTX2+KDF2\` bus, high-word \`u64\` ASID + dual \`get_asid_info\` ABI)**: \`slots=${aa1.slots}\`, \`asid64=${aa1.asid64Exact}\`, \`packedU64=${aa1.packedU64Ok}\`, \`outPtrStruct=${aa1.outPtrStructOk}\`, \`ktx2GenNa=${aa1.ktx2GenNa}\`, \`stale=${aa1.stale}\`, \`cow=${aa1.cowRc}\`, \`exec=${aa1.execRc}\`, \`unbindAll=${aa1.unbindAllOk}\`, \`mutatedBytes=0\``);
+            }
+            if (r.stageAA && r.stageAA.aa2_four_slot_warm) {
+              const aa2 = r.stageAA.aa2_four_slot_warm;
+              lines.push("", `- **Stage AA2 (4-slot warm \`Y/Z\`, \`iters=${aa2.iters}\`, \`0/0/0/0\` JS calls)**: **${aa2.medianMs} ms [${aa2.minMs}..${aa2.maxMs}]**`);
             }
             const md = lines.join("\n") + "\n";
             process.stdout.write(md);

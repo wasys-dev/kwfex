@@ -329,6 +329,9 @@ export function createAbi10BusAdapter({
     for (const [name, info] of Object.entries(raw)) {
       out[name] = {
         tier: info.tier,
+        asidInfoAbi: info.asidInfoAbi === null ? "n/a" : info.asidInfoAbi,
+        asidSwitches: info.asidSwitches === null ? "n/a" : String(info.asidSwitches),
+        dirtyEpoch: info.dirtyEpoch === null ? "n/a" : String(info.dirtyEpoch),
         victimHits: info.victimHits === null ? "n/a" : String(info.victimHits),
         genInvalidations: info.genInvalidations === null ? "n/a" : String(info.genInvalidations),
       };

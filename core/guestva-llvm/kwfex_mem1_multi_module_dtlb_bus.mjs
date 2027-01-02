@@ -239,14 +239,34 @@ export function createMultiModuleDtlbBus({
     const out = {};
     for (const [name, entry] of modules.entries()) {
       const ex = entry.inst.exports;
+      let asidInfoAbi = null;
+      let asidSwitches = null;
+      let dirtyEpoch = null;
       let genInvalidations = null;
-      if (entry.caps.hasAsidInfo && ex.memory && ex.memory.buffer) {
-        ex.kwfex_mem1_dtlb_get_asid_info(scratchPtr);
-        genInvalidations = Number(new DataView(ex.memory.buffer).getBigUint64(scratchPtr + 16, true));
+      if (entry.caps.hasAsidInfo) {
+        const fn = ex.kwfex_mem1_dtlb_get_asid_info;
+        if (fn.length === 0) {
+          // Packed `() -> u64` ABI (`(epoch << 32) | switches`, e.g. KTX2).
+          const packed = BigInt.asUintN(64, BigInt(fn()));
+          asidInfoAbi = "packed_u64";
+          asidSwitches = Number(packed & 0xffffffffn);
+          dirtyEpoch = Number(packed >> 32n);
+        } else if (ex.memory && ex.memory.buffer) {
+          // Struct `(u32/u64 out_ptr) -> void` ABI (KPF1 / KBT1 / KDF2).
+          fn(scratchPtr);
+          const dv = new DataView(ex.memory.buffer);
+          asidInfoAbi = "out_ptr_struct";
+          asidSwitches = Number(dv.getBigUint64(scratchPtr + 8, true));
+          genInvalidations = Number(dv.getBigUint64(scratchPtr + 16, true));
+          dirtyEpoch = Number(dv.getBigUint64(scratchPtr + 24, true));
+        }
       }
       out[name] = {
         tier: entry.caps.tier,
         victimHits: entry.caps.hasVictimHits ? Number(ex.kwfex_mem1_dtlb_get_victim_hits()) : null,
+        asidInfoAbi,
+        asidSwitches,
+        dirtyEpoch,
         genInvalidations,
       };
     }
