@@ -230,10 +230,10 @@ if (p123) {
   const r = JSON.parse(readFileSync(p123, "utf8"));
   const sp = r.stretchParity?.checks ? Object.entries(r.stretchParity.checks).map(([k, v]) => `${k}=${v}`).join(",") : "—";
   const info = `liveLinux=${r.liveLinuxIntegration ?? false} stretch=[${sp}] pixelMathChanges=${r.pixelMathChanges ?? 0}`;
-  lines.push(`| \`#123\` | \`53319037478\` | \`${p123.split("/").pop()}\` | \`${info}\` |`);
+  lines.push(`| \`#123\` | \`53320147654\` | \`${p123.split("/").pop()}\` | \`${info}\` |`);
   console.log(`INGEST_PR123_OK file=${p123.split("/").pop()} ${info}`);
 } else if (dir123) {
-  lines.push("| `#123` | `53319037478` | _(not found)_ | — |");
+  lines.push("| `#123` | `53320147654` | _(not found)_ | — |");
 }
 
 const p126 = findMatching(dir126, /report.*\.json$/i)[0] ?? findMatching(dir126, /\.json$/i)[0];
