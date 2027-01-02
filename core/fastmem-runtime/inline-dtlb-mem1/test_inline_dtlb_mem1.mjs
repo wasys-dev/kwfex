@@ -4912,6 +4912,115 @@ if (dtlbIl2Info) {
   stageAEChecks++; pass();
 }
 
+/* --- 34. Stage AF: 640x480 (300-page) cold surface write-before-read + 32p refill trace --- */
+const stageAF = {};
+let stageAFChecks = 0;
+if (dtlbIl2Info) {
+  const FB_PAGES = 300; // 640 * 480 * 4 = 1,228,800 B
+  const FB_BASE = 0x00007fff80000000n;
+  const rBase = 8192n, wBase = rBase + DTLB_BYTES, pfnBase = wBase + DTLB_BYTES;
+  const memPages = Math.ceil(Number(pfnBase + BigInt(FB_PAGES + 4) * PAGE) / 65536);
+  const memory = new WebAssembly.Memory({ initial: BigInt(memPages), maximum: BigInt(memPages), address: "i64" });
+  const dv = new DataView(memory.buffer);
+  const u8 = new Uint8Array(memory.buffer);
+  for (let i = 0; i < FB_PAGES; i++) {
+    u8[Number(pfnBase + BigInt(i) * PAGE)] = (i * 3 + 7) & 0xff;
+  }
+  const writeSlot = (base, pva, tag, addVal) => {
+    const off = Number(base) + Number((pva >> 12n) & DTLB_MASK) * 16;
+    dv.setBigUint64(off, tag, true);
+    dv.setBigUint64(off + 8, addVal, true);
+  };
+  let lastStatus = 0, reqPf = 0, readFaults = 0, writeFaults = 0;
+  const k = {
+    kwfex_c2_dtlb_r_base_v1: () => rBase,
+    kwfex_c2_dtlb_w_base_v1: () => wBase,
+    kwfex_gva_last_status_v1: () => lastStatus,
+    kwfex_gva_required_page_fault_v1: () => reqPf,
+    kwfex_gva_load_u8_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p >= FB_BASE && p < FB_BASE + BigInt(FB_PAGES) * PAGE) {
+        const idx = (p - FB_BASE) / PAGE;
+        writeSlot(rBase, p, p >> 12n, (pfnBase + idx * PAGE - p) & 0xffffffffffffffffn);
+        lastStatus = 0; reqPf = 0; return u8[Number(pfnBase + idx * PAGE)];
+      }
+      readFaults++;
+      writeSlot(rBase, p, INVALID_TAG, 0n);
+      lastStatus = 1; reqPf = 1; return 0;
+    },
+    kwfex_gva_check_write_v1: (_c, va) => {
+      const p = BigInt(va) & ~PAGE_MASK;
+      if (p >= FB_BASE && p < FB_BASE + BigInt(FB_PAGES) * PAGE) {
+        const idx = (p - FB_BASE) / PAGE;
+        const a = (pfnBase + idx * PAGE - p) & 0xffffffffffffffffn;
+        writeSlot(rBase, p, p >> 12n, a); writeSlot(wBase, p, p >> 12n, a);
+        lastStatus = 0; reqPf = 0; return 0;
+      }
+      writeFaults++;
+      writeSlot(wBase, p, INVALID_TAG, 0n);
+      lastStatus = 1; reqPf = 1; return 1;
+    },
+  };
+  const coarse = createAbi10CoarseAdapter({
+    memory, kernel: k, cpu: 0, asidId: 0x600000001n,
+    modules: { kbt1: dtlbInfo.mod, kpf1: dtlbIl2Info.mod },
+  });
+  coarse.adapter.bus.refiller.clearTable();
+  coarse.adapter.resetStats();
+
+  let stale = 0, warmJsCalls = 0;
+  const coldRes = coarse.dispatch(() => {
+    // Write-before-read cold sweep over all 300 pages of 640x480 framebuffer
+    for (let i = 0; i < FB_PAGES; i++) {
+      const pva = FB_BASE + BigInt(i) * PAGE;
+      assert.equal(coarse.instances.kbt1.exports.kwfex_mem1_preflight_write_span(pva, 4096n), 0);
+      assert.equal(coarse.instances.kbt1.exports.kwfex_mem1_preflight_read_span(pva, 4096n), 0);
+    }
+    const stCold = coarse.getStats();
+    assert.ok(stCold.refillCalls <= Math.ceil(FB_PAGES / 32), `AF1 refillCalls=${stCold.refillCalls}`);
+    assert.equal(stCold.refillPages, FB_PAGES, "AF1 exact 300 pages installed");
+    assert.equal(readFaults, 0, "AF1 zero wasted read faults on write-before-read");
+
+    // Warm sweep over all 300 pages on BOTH kbt1 and kpf1 -> 0 JS calls!
+    coarse.adapter.resetStats();
+    for (let i = 0; i < FB_PAGES; i++) {
+      const pva = FB_BASE + BigInt(i) * PAGE;
+      assert.equal(coarse.instances.kbt1.exports.kwfex_mem1_preflight_write_span(pva, 4096n), 0);
+      assert.equal(coarse.instances.kpf1.exports.kwfex_mem1_preflight_read_span(pva, 4096n), 0);
+    }
+    const stWarm = coarse.getStats();
+    warmJsCalls = stWarm.readSlices + stWarm.writeSlices + stWarm.preflightReads + stWarm.preflightWrites;
+    for (const i of [0, 150, 299]) {
+      const pva = FB_BASE + BigInt(i) * PAGE;
+      for (const inst of [coarse.instances.kbt1, coarse.instances.kpf1]) {
+        assert.equal(inst.exports.kwfex_mem1_dtlb_query_span(pva, 4096, 0, 4300), 4096);
+        const off = new DataView(inst.exports.memory.buffer).getBigUint64(4300, true);
+        if (u8[Number(off)] !== ((i * 3 + 7) & 0xff)) stale++;
+      }
+    }
+    return stCold.refillCalls;
+  });
+  const falsePfRestarts = (!coldRes.ok || coldRes.pfRestart !== 0n) ? 1 : 0;
+  assert.equal(falsePfRestarts, 0, "AF1 zero false pfRestart=3n after 12p tail hit guard page 300");
+  assert.equal(warmJsCalls, 0, "AF1 zero JS calls on warm 300p sweep across both modules");
+  assert.equal(stale, 0, "AF1 zero stale hits");
+
+  // True fault check on guard page 300
+  const guardRes = coarse.dispatch(() => coarse.instances.kbt1.exports.kwfex_mem1_preflight_write_span(FB_BASE + BigInt(FB_PAGES) * PAGE, 4096n));
+  assert.equal(guardRes.ok, false);
+  assert.equal(guardRes.value, -1);
+  assert.equal(guardRes.pfRestart, KWFEX_ABI10_PF_RESTART);
+
+  const unbindAllOk = [coarse.instances.kbt1, coarse.instances.kpf1].every((inst) => inst.exports.kwfex_mem1_dtlb_query_span(FB_BASE, 4096, 1, 4300) === 0);
+  assert.equal(unbindAllOk, true);
+
+  stageAF.af1_fb640x480_cold_trace = {
+    refillCalls: coldRes.value, refillPages: FB_PAGES, readFaults, writeFaults,
+    falsePfRestarts, warmJsCalls, stale, guardPfRestart: Number(guardRes.pfRestart), unbindAllOk,
+  };
+  stageAFChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -4945,6 +5054,7 @@ const report = {
   stageACChecks,
   stageADChecks,
   stageAEChecks,
+  stageAFChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -4978,6 +5088,7 @@ const report = {
   stageAC,
   stageAD,
   stageAE,
+  stageAF,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -4985,7 +5096,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +
