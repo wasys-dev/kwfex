@@ -784,7 +784,21 @@ if (ktxMem1WasmPath) {
        xfHost.writeSlices > 0 &&
        sha256(xfHost.readBytes(VA_DIB, dibBytes)) === xfDtlbSha,
       "KTX1_MEM1 inline DTLB unbind fallback exact");
-    console.log("PASS [KTX1_MEM1_INLINE_DTLB_ZERO_JS] entries=16384 warm_slices=0r/0w warm_pf=0r/0w code_flag=-6 ro_fallback=-5 unbind_fallback=ok parity=exact liveLinuxIntegration=false");
+    /* 5-trial js_hosted_ms vs inline_dtlb_ms spread on KTX1_MEM1 ktb20_shared (v8_mock_tlb_only). */
+    const xfJsS = [], xfDtS = [];
+    for (let r = 0; r < 5; r++) {
+      xf.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+      const t0 = performance.now();
+      xf.ktx1_render_runs_batch_v1(VA_KTB_REQ);
+      xfJsS.push(performance.now() - t0);
+      xf.kwfex_mem1_bind_dtlb(xfTlbRBase, xfTlbWBase, BigInt(xfMem.buffer.byteLength));
+      const t1 = performance.now();
+      xf.ktx1_render_runs_batch_v1(VA_KTB_REQ);
+      xfDtS.push(performance.now() - t1);
+    }
+    xf.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    const xfJm = median(xfJsS), xfDm = median(xfDtS);
+    console.log(`PASS [KTX1_MEM1_INLINE_DTLB_ZERO_JS] entries=16384 warm_slices=0r/0w warm_pf=0r/0w js_hosted_ms=${xfJm.toFixed(3)}[${Math.min(...xfJsS).toFixed(3)}..${Math.max(...xfJsS).toFixed(3)}] inline_dtlb_ms=${xfDm.toFixed(3)}[${Math.min(...xfDtS).toFixed(3)}..${Math.max(...xfDtS).toFixed(3)}] dtlb_vs_js=${(xfJm / Math.max(0.001, xfDm)).toFixed(2)}x code_flag=-6 ro_fallback=-5 unbind_fallback=ok parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
   ok(xm.ktx1_done_face(xmFaceH) === 0, "KTX1_MEM1 done_face ok");
@@ -1338,7 +1352,21 @@ if (kadMem1WasmPath) {
        afHost.writeSlices > 0 &&
        sha256(afHost.readBytes(KA_DIB, K_DIB_BYTES)) === kadOvSha,
       "KAD1_MEM1 inline DTLB unbind fallback exact");
-    console.log("PASS [KAD1_MEM1_INLINE_DTLB_ZERO_JS] entries=16384 kab16_slices=0r/0w kab16_pf=0r/0w kaz1_slices=0r/0w kaz1_pf=0r/0w code_flag=-6 ro_fallback=-5 unbind_fallback=ok parity=exact liveLinuxIntegration=false");
+    /* 5-trial js_hosted_ms vs inline_dtlb_ms spread on KAD1_MEM1 kab16_shared (v8_mock_tlb_only). */
+    const afJsS = [], afDtS = [];
+    for (let r = 0; r < 5; r++) {
+      af.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+      const t0 = performance.now();
+      af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa);
+      afJsS.push(performance.now() - t0);
+      af.kwfex_mem1_bind_dtlb(afTlbRBase, afTlbWBase, BigInt(afMem.buffer.byteLength));
+      const t1 = performance.now();
+      af.kad1_decode_batch_v1(afBatchReqVa, afBatchStVa);
+      afDtS.push(performance.now() - t1);
+    }
+    af.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    const afJm = median(afJsS), afDm = median(afDtS);
+    console.log(`PASS [KAD1_MEM1_INLINE_DTLB_ZERO_JS] entries=16384 kab16_slices=0r/0w kab16_pf=0r/0w kaz1_slices=0r/0w kaz1_pf=0r/0w js_hosted_ms=${afJm.toFixed(3)}[${Math.min(...afJsS).toFixed(3)}..${Math.max(...afJsS).toFixed(3)}] inline_dtlb_ms=${afDm.toFixed(3)}[${Math.min(...afDtS).toFixed(3)}..${Math.max(...afDtS).toFixed(3)}] dtlb_vs_js=${(afJm / Math.max(0.001, afDm)).toFixed(2)}x code_flag=-6 ro_fallback=-5 unbind_fallback=ok parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
   }
 
   const amBatchSpeedupX = kadBatchMs / Math.max(0.001, amBatchMs);
@@ -2545,6 +2573,104 @@ if (kbtMem1WasmPath) {
     const dtlbSpeedupX = jsMedMs / Math.max(0.001, dtlbMedMs);
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     console.log(`PASS [KBT1_MEM1_INLINE_DTLB_ZERO_JS] entries=16384 warm_slices=0r/0w warm_pf=0r/0w js_hosted_ms=${jsMedMs.toFixed(3)}[${jsMin.toFixed(3)}..${jsMax.toFixed(3)}] inline_dtlb_ms=${dtlbMedMs.toFixed(3)}[${dtlbMin.toFixed(3)}..${dtlbMax.toFixed(3)}] dtlb_vs_js=${dtlbSpeedupX.toFixed(2)}x code_flag=-6 ro_fallback=-5 unbind_fallback=ok parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false`);
+
+    /* Win32 op mix under 16384-entry C2 ABI 10 DTLB on scattered 4 KiB PFNs:
+     * TRANSPARENT_BLT (op=8) + BLEND_SRC_ALPHA (op=9) + SCROLL_SELF (op=5) -> 0/0/0/0 JS calls! */
+    const w32Spr0 = new Uint8Array(SCAT_SPR_BYTES);
+    const w32Spr1 = new Uint8Array(SCAT_SPR_BYTES);
+    for (let y = 0; y < SCAT_SPR_H; y++) {
+      for (let x = 0; x < SCAT_SPR_W; x++) {
+        const i = (y * SCAT_SPR_W + x) * 4;
+        if (((x >> 2) + (y >> 2)) % 3 === 0) {
+          w32Spr0[i + 0] = 0xff; w32Spr0[i + 1] = 0x00; w32Spr0[i + 2] = 0xff; w32Spr0[i + 3] = 0xff;
+        } else {
+          w32Spr0[i + 0] = (x * 3 + 17) & 0xff; w32Spr0[i + 1] = (y * 5 + 29) & 0xff;
+          w32Spr0[i + 2] = ((x + y) * 2 + 11) & 0xff; w32Spr0[i + 3] = 0xff;
+        }
+        const sa = (x * 7 + y * 5) & 0xff;
+        w32Spr1[i + 0] = Math.floor((((x * 3 + 13) & 0xff) * sa + 127) / 255);
+        w32Spr1[i + 1] = Math.floor((((y * 4 + 21) & 0xff) * sa + 127) / 255);
+        w32Spr1[i + 2] = Math.floor(((((x + y) * 2 + 7) & 0xff) * sa + 127) / 255);
+        w32Spr1[i + 3] = sa;
+      }
+    }
+    scatHost.writeBytes(SCAT_SPR, w32Spr0);
+    scatHost.writeBytes(SCAT_SPR + BigInt(SCAT_SPR_BYTES), w32Spr1);
+    const w32Cmds = Buffer.alloc(3 * 64);
+    /* cmd 0: TRANSPARENT_BLT (op=8, key=0x00ff00ff) */
+    w32Cmds.writeUInt32LE(8, 0); w32Cmds.writeUInt32LE(0, 4);
+    w32Cmds.writeInt32LE(16, 8); w32Cmds.writeInt32LE(16, 12);
+    w32Cmds.writeUInt32LE(SCAT_SPR_W, 16); w32Cmds.writeUInt32LE(SCAT_SPR_H, 20);
+    w32Cmds.writeUInt32LE(0x00ff00ff, 24); w32Cmds.writeUInt32LE(0, 28);
+    w32Cmds.writeBigUInt64LE(SCAT_SPR, 32); w32Cmds.writeUInt32LE(SCAT_SPR_STRIDE, 40);
+    w32Cmds.writeUInt32LE(SCAT_SPR_W, 56); w32Cmds.writeUInt32LE(SCAT_SPR_H, 60);
+    /* cmd 1: BLEND_SRC_ALPHA (op=9, flags=ca=192, exact Wine 11.0 AC_SRC_ALPHA) */
+    w32Cmds.writeUInt32LE(9, 64 + 0); w32Cmds.writeUInt32LE(192, 64 + 4);
+    w32Cmds.writeInt32LE(32, 64 + 8); w32Cmds.writeInt32LE(24, 64 + 12);
+    w32Cmds.writeUInt32LE(SCAT_SPR_W, 64 + 16); w32Cmds.writeUInt32LE(SCAT_SPR_H, 64 + 20);
+    w32Cmds.writeUInt32LE(0, 64 + 24); w32Cmds.writeUInt32LE(0, 64 + 28);
+    w32Cmds.writeBigUInt64LE(SCAT_SPR + BigInt(SCAT_SPR_BYTES), 64 + 32);
+    w32Cmds.writeUInt32LE(SCAT_SPR_STRIDE, 64 + 40);
+    w32Cmds.writeUInt32LE(SCAT_SPR_W, 64 + 56); w32Cmds.writeUInt32LE(SCAT_SPR_H, 64 + 60);
+    /* cmd 2: SCROLL_SELF (op=5, self-overlapping pan (+4, +4)) */
+    w32Cmds.writeUInt32LE(5, 128 + 0); w32Cmds.writeUInt32LE(0, 128 + 4);
+    w32Cmds.writeInt32LE(20, 128 + 8); w32Cmds.writeInt32LE(20, 128 + 12);
+    w32Cmds.writeUInt32LE(80, 128 + 16); w32Cmds.writeUInt32LE(40, 128 + 20);
+    w32Cmds.writeUInt32LE(16, 128 + 44); w32Cmds.writeUInt32LE(16, 128 + 48);
+
+    const w32Ref = new Uint8Array(kbtOracleFrame);
+    const w32RefDv = new DataView(w32Ref.buffer);
+    const w32S0Dv = new DataView(w32Spr0.buffer);
+    for (let y = 0; y < SCAT_SPR_H; y++) {
+      for (let x = 0; x < SCAT_SPR_W; x++) {
+        const spx = w32S0Dv.getUint32((y * SCAT_SPR_W + x) * 4, true);
+        if ((spx & 0x00ffffff) === 0x00ff00ff) continue;
+        w32RefDv.setUint32(((y + 16) * KB_W + (x + 16)) * 4, spx >>> 0, true);
+      }
+    }
+    for (let y = 0; y < SCAT_SPR_H; y++) {
+      for (let x = 0; x < SCAT_SPR_W; x++) {
+        const si = (y * SCAT_SPR_W + x) * 4, di = ((y + 24) * KB_W + (x + 32)) * 4;
+        const scB = Math.floor((w32Spr1[si + 0] * 192 + 127) / 255);
+        const scG = Math.floor((w32Spr1[si + 1] * 192 + 127) / 255);
+        const scR = Math.floor((w32Spr1[si + 2] * 192 + 127) / 255);
+        const scA = Math.floor((w32Spr1[si + 3] * 192 + 127) / 255);
+        const ia = 255 - scA;
+        w32Ref[di + 0] = Math.min(255, scB + Math.floor((w32Ref[di + 0] * ia + 127) / 255));
+        w32Ref[di + 1] = Math.min(255, scG + Math.floor((w32Ref[di + 1] * ia + 127) / 255));
+        w32Ref[di + 2] = Math.min(255, scR + Math.floor((w32Ref[di + 2] * ia + 127) / 255));
+        w32Ref[di + 3] = Math.min(255, scA + Math.floor((w32Ref[di + 3] * ia + 127) / 255));
+      }
+    }
+    const w32Tmp = new Uint8Array(w32Ref);
+    for (let y = 0; y < 40; y++) {
+      w32Ref.set(w32Tmp.subarray(((16 + y) * KB_W + 16) * 4, ((16 + y) * KB_W + 96) * 4),
+        ((20 + y) * KB_W + 20) * 4);
+    }
+
+    const w32Req = Buffer.from(buildKbtReq(3, SCAT_CMDS));
+    w32Req.writeBigUInt64LE(SCAT_DST, 24);
+    scatHost.writeBytes(SCAT_CMDS, w32Cmds);
+    scatHost.writeBytes(SCAT_REQ, w32Req);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === 0 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 &&
+       scatHost.preflightReads === 0 && scatHost.preflightWrites === 0 &&
+       sha256(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)) === sha256(w32Ref),
+      `KBT1_MEM1 inline DTLB win32 ops got ${scatHost.readSlices}r/${scatHost.writeSlices}w pf=${scatHost.preflightReads}r/${scatHost.preflightWrites}w`);
+
+    /* CODE_FLAG on midScatPage -> -6, 0 JS calls, 0 mutated bytes */
+    writeDtlbEntry(tlbWBase, midScatPage, midVpn | DTLB_CODE_FLAG, midOff);
+    scatHost.writeBytes(SCAT_DST, kbtOracleFrame);
+    scatHost.resetCounters();
+    ok(scatApi.kbt1_exec_batch_mem1(SCAT_REQ) === -6 &&
+       scatHost.readSlices === 0 && scatHost.writeSlices === 0 && scatHost.preflightWrites === 0 &&
+       Buffer.from(scatHost.readBytes(SCAT_DST, KB_DIB_BYTES)).equals(kbtOracleFrame),
+      "KBT1_MEM1 inline DTLB win32 ops CODE_FLAG -6 zero mutation");
+    scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
+    console.log("PASS [KBT1_MEM1_INLINE_DTLB_WIN32_OPS_ZERO_JS] ops=transparent_blt,blend_src_alpha,scroll_self warm_slices=0r/0w warm_pf=0r/0w code_flag=-6 parity=exact mode=v8_mock_tlb_only liveLinuxIntegration=false");
   }
 
   /* End-to-end kwfex_autobatch_queue.h -> KBT1_MEM1 wire compatibility test:
