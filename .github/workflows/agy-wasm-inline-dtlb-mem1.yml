@@ -78,6 +78,10 @@ jobs:
                 }
               }
             }
+            if (r.handPureFloor256x256) {
+              const hf = r.handPureFloor256x256;
+              lines.push("", `- **Hand SIMD128 Pure Floor (256×256 contig, 0 lookup)**: \`solid\` ${hf.solid.medianMs} [${hf.solid.minMs}..${hf.solid.maxMs}] · \`copy\` ${hf.copy.medianMs} [${hf.copy.minMs}..${hf.copy.maxMs}] · \`blendIl2\` ${hf.blendIl2.medianMs} [${hf.blendIl2.minMs}..${hf.blendIl2.maxMs}]`);
+            }
             const md = lines.join("\n") + "\n";
             process.stdout.write(md);
             if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);

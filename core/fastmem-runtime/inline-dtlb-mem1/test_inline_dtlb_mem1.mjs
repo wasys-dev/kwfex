@@ -28,9 +28,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 
-const [jsBasePath, inlineDtlbPath, provPath, outJson, jsBaseIl2Path, inlineDtlbIl2Path] = process.argv.slice(2);
+const [jsBasePath, inlineDtlbPath, provPath, outJson, jsBaseIl2Path, inlineDtlbIl2Path, handRefPath] = process.argv.slice(2);
 if (!outJson) {
-  throw new Error("usage: test_inline_dtlb_mem1.mjs <js-base.wasm> <inline-dtlb.wasm> <prov.json> <report.json> [js-base-il2.wasm] [inline-dtlb-il2.wasm]");
+  throw new Error("usage: test_inline_dtlb_mem1.mjs <js-base.wasm> <inline-dtlb.wasm> <prov.json> <report.json> [js-base-il2.wasm] [inline-dtlb-il2.wasm] [hand-simd128-ref.wasm]");
 }
 
 const PAGE = 4096n;
@@ -649,7 +649,9 @@ const runBenchSuite = (jInfo, dInfo, suiteTag) => {
       const jsSlices = { read: hJs.stats.readSlices, write: hJs.stats.writeSlices, pfRead: hJs.stats.preflightReads, pfWrite: hJs.stats.preflightWrites };
 
       hDt.resetStats();
+      iDt.exports.kwfex_mem1_dtlb_reset_stats();
       const dtStat = measure5Trials(() => runReq(iDt, req), 5, trials, iters);
+      const dtDtlb = readDtlbStats(iDt);
       const dtSlices = { read: hDt.stats.readSlices, write: hDt.stats.writeSlices, pfRead: hDt.stats.preflightReads, pfWrite: hDt.stats.preflightWrites };
       assert.equal(dtSlices.read + dtSlices.write + dtSlices.pfRead + dtSlices.pfWrite, 0, `${suiteTag} ${layout} ${op} expected 0 total JS calls`);
       const intervalsOverlap = jsStat.minMs <= dtStat.maxMs && dtStat.minMs <= jsStat.maxMs;
@@ -669,6 +671,7 @@ const runBenchSuite = (jInfo, dInfo, suiteTag) => {
         verdict: intervalsOverlap ? "INCONCLUSIVE" : (dtStat.medianMs < jsStat.medianMs ? "INLINE_DTLB_FASTER" : "JS_BASE_FASTER"),
         jsBaseSlices: jsSlices,
         inlineDtlbSlices: dtSlices,
+        inlineDtlbStats: dtDtlb,
       };
     }
   }
@@ -952,6 +955,32 @@ if (jsIl2Info && dtlbIl2Info) {
   benchIl2 = runBenchSuite(jsIl2Info, dtlbIl2Info, "il2");
 }
 
+/* --- 9. Optional Hand-SIMD128 Pure Kernel Floor (contig 256x256, 5x trials) --- */
+let handPureFloor = null;
+if (handRefPath) {
+  const handInfo = loadModule(handRefPath, "hand_simd128_ref");
+  const hHand = createDtlbMem1Host();
+  const dim = 256, stride = dim * 4, total = dim * stride;
+  hHand.mapContig(DST_VA, total);
+  hHand.mapContig(SRC_VA, total);
+  hHand.writeBytes(DST_VA, makePattern(total, 0x9999));
+  hHand.writeBytes(SRC_VA, makePattern(total, 0xaaaa));
+  const iHand = instantiateWith(handInfo, hHand);
+  // Look up raw mem0 offsets once (pure kernel floor bar ONLY — zero host calls!)
+  const dOff = 64n + DTLB_BYTES * 2n;
+  const sOff = dOff + BigInt(total);
+  handPureFloor = {
+    solid: measure5Trials(() => iHand.exports.hand_solid_8888_direct(dOff, dim, dim, stride, 0xff112233), 5, 5, 250),
+    copy: measure5Trials(() => iHand.exports.hand_copy_8888_direct(dOff, sOff, dim, dim, stride), 5, 5, 250),
+    blendIl2: measure5Trials(() => iHand.exports.hand_blend_8888_il2_direct(dOff, sOff, dim, dim, stride, 191), 5, 5, 100),
+  };
+  console.log(
+    `HAND_PURE_FLOOR_256x256 solid=${handPureFloor.solid.medianMs}ms[${handPureFloor.solid.minMs}..${handPureFloor.solid.maxMs}] ` +
+    `copy=${handPureFloor.copy.medianMs}ms[${handPureFloor.copy.minMs}..${handPureFloor.copy.maxMs}] ` +
+    `blendIl2=${handPureFloor.blendIl2.medianMs}ms[${handPureFloor.blendIl2.minMs}..${handPureFloor.blendIl2.maxMs}]`
+  );
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -973,6 +1002,7 @@ const report = {
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
+  ...(handPureFloor ? { handPureFloor256x256: handPureFloor } : {}),
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(

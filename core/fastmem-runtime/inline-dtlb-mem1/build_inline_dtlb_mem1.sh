@@ -143,6 +143,40 @@ node "${REPO_ROOT}/core/guestva-llvm/audit_simd_loop_codegen.mjs" \
   "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb-il2.wasm" \
   --out "$OUT/simd-audit-inline-dtlb.json"
 
+# 5b. Build hand-written SIMD128 floor bar (benchmark comparison ONLY)
+mkdir -p "$OUT/hand"
+clang-22 --target=wasm64-unknown-unknown -std=c11 -O3 -msimd128 -ffreestanding -fno-builtin \
+  -Wall -Wextra -Werror -c "${REPO_ROOT}/core/wine-thunk/hand_simd128_ref.c" \
+  -o "$OUT/hand/hand_simd128_ref.o"
+wasm-ld-22 -mwasm64 --no-entry --allow-undefined --export-memory -z stack-size=65536 \
+  --export=hand_solid_8888 \
+  --export=hand_copy_8888 \
+  --export=hand_blend_8888 \
+  --export=hand_blend_8888_il2 \
+  --export=hand_solid_8888_direct \
+  --export=hand_copy_8888_direct \
+  --export=hand_blend_8888_il1_direct \
+  --export=hand_blend_8888_il2_direct \
+  "$OUT/hand/hand_simd128_ref.o" \
+  -o "$OUT/hand/hand-simd128-pre.wasm"
+node "${REPO_ROOT}/core/fastmem-runtime/patch_llvm_mem1.mjs" \
+  --in "$OUT/hand/hand-simd128-pre.wasm" \
+  --out "$OUT/hand/hand-simd128-ref.wasm" \
+  --require-i16x8-mul 1
+
+# 5c. Stage F WAT/opcode audit (verify 0 call_indirect, opcode histogram, DTLB i64.load placement!)
+wasm-objdump -d "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb-il2.wasm" > "$OUT/inline_dtlb_il2.wat"
+CALL_IND=$(grep -c "call_indirect" "$OUT/inline_dtlb_il2.wat" || true)
+I16X8_OPS=$(grep -c "i16x8\." "$OUT/inline_dtlb_il2.wat" || true)
+I32X4_OPS=$(grep -c "i32x4\." "$OUT/inline_dtlb_il2.wat" || true)
+I8X16_OPS=$(grep -c "i8x16\." "$OUT/inline_dtlb_il2.wat" || true)
+V128_LD=$(grep -c "v128\.load" "$OUT/inline_dtlb_il2.wat" || true)
+V128_ST=$(grep -c "v128\.store" "$OUT/inline_dtlb_il2.wat" || true)
+I64_LD=$(grep -c "i64\.load" "$OUT/inline_dtlb_il2.wat" || true)
+echo "WAT_AUDIT_IL2 call_indirect=${CALL_IND} i16x8=${I16X8_OPS} i32x4=${I32X4_OPS} i8x16=${I8X16_OPS} v128_ld=${V128_LD} v128_st=${V128_ST} i64_ld=${I64_LD}"
+test "$CALL_IND" -eq 0
+rm -f "$OUT/inline_dtlb_il2.wat"
+
 # 6. Adversarial V8 parity, safety & 5-trial [min..max] timing benchmark (`v8_mock_tlb_only`)
 node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
   "$OUT/js_base/wine-kpf1-mem1-js-baseline.wasm" \
@@ -150,6 +184,7 @@ node "${SCRIPT_DIR}/test_inline_dtlb_mem1.mjs" \
   "$OUT/wine_kpf1/wine-kpf1-core-provenance.json" \
   "$OUT/inline-dtlb-mem1-report.json" \
   "$OUT/js_base/wine-kpf1-mem1-js-baseline-il2.wasm" \
-  "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb-il2.wasm"
+  "$OUT/inline_dtlb/wine-kpf1-mem1-inline-dtlb-il2.wasm" \
+  "$OUT/hand/hand-simd128-ref.wasm"
 
 (cd "$OUT" && find . -maxdepth 2 -type f ! -name SHA256SUMS | sort | xargs sha256sum > SHA256SUMS)

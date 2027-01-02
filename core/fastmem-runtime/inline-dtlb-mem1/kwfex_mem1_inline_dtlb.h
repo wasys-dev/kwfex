@@ -236,6 +236,133 @@ static inline int32_t kwfex_mem1_dtlb_preflight_span(
   return KWFEX_FM_ST_OK;
 }
 
+#ifdef KWFEX_MEM1_DTLB_LOAD_U64_DIRECT
+/*
+ * Zero-indirect-call direct-load variants (guaranteed 0 `call_indirect` ops!).
+ * Caller defines `#define KWFEX_MEM1_DTLB_LOAD_U64_DIRECT(off) m1_load_u64(off)`
+ * before including this header.
+ */
+static inline int32_t kwfex_mem1_dtlb_lookup_span_direct(
+    kwfex_mem1_dtlb_state_v1 *st,
+    uint64_t va,
+    int32_t req_bytes,
+    int is_write,
+    uint64_t *out_off) {
+  if (!st || !out_off || req_bytes <= 0) return 0;
+  uint64_t tlb_base = is_write ? st->tlb_w_base : st->tlb_r_base;
+  uint64_t mem_bytes = st->guest_mem_bytes;
+  if (tlb_base == 0u || mem_bytes < (uint64_t)KWFEX_TLB_PAGE_SIZE) {
+    st->stats.unbound_calls++;
+    return 0;
+  }
+  if (tlb_base > mem_bytes || (mem_bytes - tlb_base) < (uint64_t)KWFEX_TLB_TABLE_BYTES) {
+    st->stats.misses++;
+    return 0;
+  }
+
+  uint64_t page_base = va & ~KWFEX_TLB_PAGE_MASK;
+  uint64_t page_off  = va &  KWFEX_TLB_PAGE_MASK;
+  uint64_t vpn       = page_base >> KWFEX_TLB_PAGE_SHIFT;
+  uint64_t entry_off = tlb_base + ((vpn & (uint64_t)KWFEX_TLB_INDEX_MASK) << 4u);
+  uint64_t tag       = KWFEX_MEM1_DTLB_LOAD_U64_DIRECT(entry_off);
+
+  if (is_write && tag == (vpn | KWFEX_TLB_CODE_FLAG)) {
+    st->stats.code_flag_aborts++;
+    return KWFEX_FM_ST_CODE_FLAG;
+  }
+  if (tag != vpn) {
+    st->stats.misses++;
+    return 0;
+  }
+
+  uint64_t add       = KWFEX_MEM1_DTLB_LOAD_U64_DIRECT(entry_off + 8u);
+  uint64_t host_page = page_base + add;
+  if (host_page > mem_bytes || (mem_bytes - host_page) < (uint64_t)KWFEX_TLB_PAGE_SIZE) {
+    st->stats.misses++;
+    return 0;
+  }
+
+  st->stats.hits++;
+  *out_off = host_page + page_off;
+
+  uint32_t max_len = (uint32_t)req_bytes;
+  uint32_t got = (uint32_t)KWFEX_TLB_PAGE_SIZE - (uint32_t)page_off;
+  if (got >= max_len) return (int32_t)max_len;
+
+  uint64_t cur_page_base = page_base;
+  uint64_t exp_host_page = host_page;
+  while (got < max_len) {
+    if (cur_page_base > UINT64_MAX - (uint64_t)KWFEX_TLB_PAGE_SIZE) break;
+    if (exp_host_page > UINT64_MAX - (uint64_t)KWFEX_TLB_PAGE_SIZE) break;
+    uint64_t next_page_base = cur_page_base + (uint64_t)KWFEX_TLB_PAGE_SIZE;
+    uint64_t next_exp_host  = exp_host_page + (uint64_t)KWFEX_TLB_PAGE_SIZE;
+    if (next_exp_host > mem_bytes || (mem_bytes - next_exp_host) < (uint64_t)KWFEX_TLB_PAGE_SIZE) break;
+    uint64_t next_vpn   = next_page_base >> KWFEX_TLB_PAGE_SHIFT;
+    uint64_t next_entry = tlb_base + ((next_vpn & (uint64_t)KWFEX_TLB_INDEX_MASK) << 4u);
+    uint64_t next_tag   = KWFEX_MEM1_DTLB_LOAD_U64_DIRECT(next_entry);
+    if (next_tag != next_vpn) break;
+    uint64_t next_add   = KWFEX_MEM1_DTLB_LOAD_U64_DIRECT(next_entry + 8u);
+    if ((next_page_base + next_add) != next_exp_host) break;
+    st->stats.coalesced_pages++;
+    got += (uint32_t)KWFEX_TLB_PAGE_SIZE;
+    cur_page_base = next_page_base;
+    exp_host_page = next_exp_host;
+  }
+  return (int32_t)(got < max_len ? got : max_len);
+}
+
+static inline int32_t kwfex_mem1_dtlb_preflight_span_direct(
+    kwfex_mem1_dtlb_state_v1 *st,
+    uint64_t va,
+    uint64_t len,
+    int is_write) {
+  if (len == 0u) return KWFEX_FM_ST_OK;
+  if (!st) return KWFEX_FM_ST_FALLBACK;
+  uint64_t tlb_base = is_write ? st->tlb_w_base : st->tlb_r_base;
+  uint64_t mem_bytes = st->guest_mem_bytes;
+  if (tlb_base == 0u || mem_bytes < (uint64_t)KWFEX_TLB_TABLE_BYTES ||
+      tlb_base > mem_bytes || (mem_bytes - tlb_base) < (uint64_t)KWFEX_TLB_TABLE_BYTES) {
+    st->stats.unbound_calls++;
+    return KWFEX_FM_ST_FALLBACK;
+  }
+  uint64_t span_last = len - 1u;
+  if (va > UINT64_MAX - span_last) {
+    st->stats.misses++;
+    return KWFEX_FM_ST_FALLBACK;
+  }
+  uint64_t start_page = va & ~KWFEX_TLB_PAGE_MASK;
+  uint64_t end_page   = (va + span_last) & ~KWFEX_TLB_PAGE_MASK;
+  uint64_t p = start_page;
+  for (;;) {
+    uint64_t vpn       = p >> KWFEX_TLB_PAGE_SHIFT;
+    uint64_t entry_off = tlb_base + ((vpn & (uint64_t)KWFEX_TLB_INDEX_MASK) << 4u);
+    uint64_t tag       = KWFEX_MEM1_DTLB_LOAD_U64_DIRECT(entry_off);
+    if (is_write && tag == (vpn | KWFEX_TLB_CODE_FLAG)) {
+      st->stats.code_flag_aborts++;
+      return KWFEX_FM_ST_CODE_FLAG;
+    }
+    if (tag != vpn) {
+      st->stats.misses++;
+      return KWFEX_FM_ST_FALLBACK;
+    }
+    uint64_t add       = KWFEX_MEM1_DTLB_LOAD_U64_DIRECT(entry_off + 8u);
+    uint64_t host_page = p + add;
+    if (host_page > mem_bytes || (mem_bytes - host_page) < (uint64_t)KWFEX_TLB_PAGE_SIZE) {
+      st->stats.misses++;
+      return KWFEX_FM_ST_FALLBACK;
+    }
+    st->stats.hits++;
+    if (p == end_page) break;
+    if (p > UINT64_MAX - (uint64_t)KWFEX_TLB_PAGE_SIZE) {
+      st->stats.misses++;
+      return KWFEX_FM_ST_FALLBACK;
+    }
+    p += (uint64_t)KWFEX_TLB_PAGE_SIZE;
+  }
+  return KWFEX_FM_ST_OK;
+}
+#endif
+
 #ifdef __cplusplus
 }
 #endif

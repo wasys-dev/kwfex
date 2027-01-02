@@ -17,17 +17,6 @@
  */
 #include <stdint.h>
 #include <wasm_simd128.h>
-#include "kwfex_mem1_inline_dtlb.h"
-
-/* 4 kept host imports (plus kwfex_guest_mem.memory inserted at memidx=0) */
-__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read_span")))
-extern int32_t __kwfex_auto_page_slice_read_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
-__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write_span")))
-extern int32_t __kwfex_auto_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
-__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
-extern int32_t kwfex_raw_preflight_read_span(uint64_t va, uint64_t len);
-__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_write_span")))
-extern int32_t kwfex_raw_preflight_write_span(uint64_t va, uint64_t len);
 
 /* Direct mem0 ops inlined by patch_llvm_mem1.mjs (zero call overhead!) */
 #define M1_IMP(nm) __attribute__((import_module("kwfex_mem1_raw"), import_name(nm)))
@@ -41,6 +30,20 @@ M1_IMP("store_u32")  extern void m1_store_u32(uint64_t off, uint32_t v);
 M1_IMP("store_u64")  extern void m1_store_u64(uint64_t off, uint64_t v);
 M1_IMP("store_v128") extern void m1_store_v128(uint64_t off, v128_t v);
 M1_IMP("fill_b")     extern void m1_fill_b(uint64_t off, uint32_t byte_val, uint32_t len);
+
+/* Guarantee zero call_indirect in inline DTLB hot path! */
+#define KWFEX_MEM1_DTLB_LOAD_U64_DIRECT(off) m1_load_u64(off)
+#include "kwfex_mem1_inline_dtlb.h"
+
+/* 4 kept host imports (plus kwfex_guest_mem.memory inserted at memidx=0) */
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_read_span")))
+extern int32_t __kwfex_auto_page_slice_read_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("page_slice_write_span")))
+extern int32_t __kwfex_auto_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_read_span")))
+extern int32_t kwfex_raw_preflight_read_span(uint64_t va, uint64_t len);
+__attribute__((import_module("kwfex_guestva_raw"), import_name("preflight_write_span")))
+extern int32_t kwfex_raw_preflight_write_span(uint64_t va, uint64_t len);
 
 /* Entry from wine_atomic_preflight_guestva.c (verbatim Wine 11.0 primitives.c) */
 extern int32_t kwfex_wine_dib_prim_dispatch_v1(const void *req_ptr, int32_t *status_out);
@@ -160,12 +163,8 @@ void kwfex_mem1_cache_reset(void) {
   epoch_bump();
 }
 
-/* Thin non-inline wrapper required so kwfex_mem1_dtlb_lookup_span can take its
- * address cleanly? NO: use a static inline helper invoking m1_load_u64 directly
- * so patch_llvm_mem1.mjs NEVER sees a non-call ref to an inlined import! */
-static inline uint64_t mem0_rd64_trampoline(uint64_t off) {
-  return m1_load_u64(off);
-}
+/* Direct mem0 loads use KWFEX_MEM1_DTLB_LOAD_U64_DIRECT(off) -> m1_load_u64(off),
+ * guaranteeing zero call_indirect in the inline DTLB hot path. */
 
 __attribute__((always_inline))
 static inline int32_t cached_lookup_span(
@@ -196,25 +195,7 @@ static inline int32_t cached_lookup_span(
     }
   }
 
-  /* 2. 2-way 4 KiB VPN set lookup */
-  win_set_t *set = &table[vpn_set_idx(va)];
-  for (uint32_t w = 0u; w < 2u; ++w) {
-    win_slot_t *sl = &set->way[w];
-    if (sl->epoch == ep && va >= sl->va_base) {
-      uint64_t delta = va - sl->va_base;
-      if (delta < (uint64_t)sl->span_len) {
-        win_slot_t hit = *sl;
-        set->victim = w ^ 1u;
-        mru[1] = mru[0];
-        mru[0] = hit;
-        uint32_t avail = hit.span_len - (uint32_t)delta;
-        *out_off = hit.mem_base + delta;
-        return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
-      }
-    }
-  }
-
-  /* Compute zero-speculation bounded request width */
+  /* 2. Compute zero-speculation bounded request width */
   int32_t req = max_bytes > (int32_t)WIN_SIZE ? (int32_t)WIN_SIZE : max_bytes;
   uint64_t b_start = is_write ? g_dst_bound_start : g_src_bound_start;
   uint64_t b_end   = is_write ? g_dst_bound_end   : g_src_bound_end;
@@ -232,24 +213,47 @@ static inline int32_t cached_lookup_span(
     if (page_left > req) req = page_left;
   }
 
-  /* 3. In-Wasm Direct C2 DTLB lookup on mem0 (ZERO JS calls on warm hits!).
+  /* 3. Fast path: Direct inlined C2 DTLB lookup on mem0 BEFORE touching the
+   *    2-way software cache (ZERO call_indirect, ZERO set_insert loop!).
    *    - Returns KWFEX_FM_ST_CODE_FLAG (-6) immediately on write to CODE_FLAG page.
    *    - Returns >0 on validated hit (coalesced contiguous PFNs up to req).
-   *    - Returns 0 on miss / unbound / bounds -> clean fallback to host import. */
+   *    - Returns 0 on miss / unbound / bounds -> check cold cache, then host. */
   uint64_t raw_off = 0u;
-  int32_t dgot = kwfex_mem1_dtlb_lookup_span(&g_dtlb, mem0_rd64_trampoline, va, req, is_write, &raw_off);
+  int32_t dgot = kwfex_mem1_dtlb_lookup_span_direct(&g_dtlb, va, req, is_write, &raw_off);
   if (dgot == KWFEX_FM_ST_CODE_FLAG) {
     return KWFEX_FM_ST_CODE_FLAG; /* -6: fail closed, ZERO write, ZERO JS bypass! */
   }
   if (dgot > 0) {
     *out_off = raw_off;
-    if (dgot <= (int32_t)WIN_SIZE) {
-      populate_span(mru, table, va, raw_off, (uint32_t)dgot, ep);
-    }
+    win_slot_t entry;
+    entry.va_base = va;
+    entry.mem_base = raw_off;
+    entry.span_len = (uint32_t)dgot;
+    entry.epoch = ep;
+    mru[1] = mru[0];
+    mru[0] = entry;
     return (int32_t)((uint32_t)max_bytes < (uint32_t)dgot ? (uint32_t)max_bytes : (uint32_t)dgot);
   }
 
-  /* 4. Cold miss / RO / COW / unmapped / unbound -> host raw import */
+  /* 4. Cold miss fallback: check 2-way 4 KiB VPN software cache (populated by host misses) */
+  win_set_t *set = &table[vpn_set_idx(va)];
+  for (uint32_t w = 0u; w < 2u; ++w) {
+    win_slot_t *sl = &set->way[w];
+    if (sl->epoch == ep && va >= sl->va_base) {
+      uint64_t delta = va - sl->va_base;
+      if (delta < (uint64_t)sl->span_len) {
+        win_slot_t hit = *sl;
+        set->victim = w ^ 1u;
+        mru[1] = mru[0];
+        mru[0] = hit;
+        uint32_t avail = hit.span_len - (uint32_t)delta;
+        *out_off = hit.mem_base + delta;
+        return (int32_t)((uint32_t)max_bytes < avail ? (uint32_t)max_bytes : avail);
+      }
+    }
+  }
+
+  /* 5. Cold miss / RO / COW / unmapped / unbound -> host raw import */
   int32_t got = is_write
       ? __kwfex_auto_page_slice_write_span(va, req, (uint32_t)(uintptr_t)&raw_off)
       : __kwfex_auto_page_slice_read_span(va, req, (uint32_t)(uintptr_t)&raw_off);
@@ -273,7 +277,7 @@ int32_t kwfex_mem1_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_
 
 __attribute__((visibility("default"), noinline))
 int32_t kwfex_mem1_preflight_read_span(uint64_t va, uint64_t len) {
-  int32_t rc = kwfex_mem1_dtlb_preflight_span(&g_dtlb, mem0_rd64_trampoline, va, len, 0);
+  int32_t rc = kwfex_mem1_dtlb_preflight_span_direct(&g_dtlb, va, len, 0);
   if (rc == KWFEX_FM_ST_FALLBACK) {
     return kwfex_raw_preflight_read_span(va, len);
   }
@@ -282,7 +286,7 @@ int32_t kwfex_mem1_preflight_read_span(uint64_t va, uint64_t len) {
 
 __attribute__((visibility("default"), noinline))
 int32_t kwfex_mem1_preflight_write_span(uint64_t va, uint64_t len) {
-  int32_t rc = kwfex_mem1_dtlb_preflight_span(&g_dtlb, mem0_rd64_trampoline, va, len, 1);
+  int32_t rc = kwfex_mem1_dtlb_preflight_span_direct(&g_dtlb, va, len, 1);
   if (rc == KWFEX_FM_ST_FALLBACK) {
     return kwfex_raw_preflight_write_span(va, len);
   }
