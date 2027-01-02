@@ -39,6 +39,7 @@ import {
   createAbi10BusAdapter,
   createAbi10CoarseAdapter,
   translateAbi10Status,
+  validateBusTelemetrySchema,
 } from "../../guestva-llvm/kwfex_mem1_abi10_bus_adapter.mjs";
 
 const [jsBasePath, inlineDtlbPath, provPath, outJson, jsBaseIl2Path, inlineDtlbIl2Path, handRefPath, wineAa16OraclePath, wineAa16ExhPath] = process.argv.slice(2);
@@ -5815,6 +5816,71 @@ if (dtlbIl2Info) {
   stageALChecks++; pass();
 }
 
+/* --- 41. Stage AM: validateBusTelemetrySchema() self-check (positive + 4 negative traps) --- */
+const stageAM = {};
+let stageAMChecks = 0;
+{
+  const validSample = {
+    schema: "kwfex.abi10-dtlb-bus.telemetry.v1",
+    label: "v8_mock_tlb_only",
+    liveLinuxIntegration: false,
+    moduleCount: 2,
+    hostPageSliceCalls: 0,
+    hostPreflightCalls: 2,
+    hostPreflightHits: 1,
+    batchRefillCalls: 1,
+    batchRefillPages: 1,
+    dtlbPreRefillHits: 0,
+    dtlbPostRefillHits: 1,
+    codeFlagBlocked: 0,
+    cowRoBlocked: 0,
+    unmappedBlocked: 0,
+    pfRestarts: 0,
+    lastPfRestart: "0",
+    invariants: { ok: true, violations: [] },
+    modules: {
+      kbt1: { tier: "v2", asidInfoAbi: "out_ptr_24b", asidSwitches: "1", dirtyEpoch: "n/a", victimHits: "0", genInvalidations: "0" },
+      kpf1: { tier: "v2", asidInfoAbi: "split_getters", asidSwitches: "1", dirtyEpoch: "n/a", victimHits: "0", genInvalidations: "0" },
+    },
+  };
+  const okRes = validateBusTelemetrySchema(validSample);
+  assert.equal(okRes.ok, true, `AM1 valid schema failed: ${okRes.errors.join(",")}`);
+  assert.equal(okRes.errors.length, 0);
+
+  const missingKey = JSON.parse(JSON.stringify(validSample));
+  delete missingKey.batchRefillPages;
+  const rMissing = validateBusTelemetrySchema(missingKey);
+  assert.equal(rMissing.ok, false);
+  assert.ok(rMissing.errors.includes("bad_num:batchRefillPages"));
+
+  const badPf = JSON.parse(JSON.stringify(validSample));
+  badPf.lastPfRestart = 3;
+  const rBadPf = validateBusTelemetrySchema(badPf);
+  assert.equal(rBadPf.ok, false);
+  assert.ok(rBadPf.errors.includes("bad_lastPfRestart"));
+
+  const invFail = JSON.parse(JSON.stringify(validSample));
+  invFail.invariants = { ok: false, violations: ["unhandled_sticky_rpf"] };
+  const rInvFail = validateBusTelemetrySchema(invFail);
+  assert.equal(rInvFail.ok, false);
+  assert.ok(rInvFail.errors.some((e) => e.startsWith("invariants_failed:")));
+
+  const badModKey = JSON.parse(JSON.stringify(validSample));
+  badModKey.modules.kbt1.dirtyEpoch = 0; // catch fake 0 coercion!
+  const rBadMod = validateBusTelemetrySchema(badModKey);
+  assert.equal(rBadMod.ok, false);
+  assert.ok(rBadMod.errors.includes("bad_module_key:kbt1.dirtyEpoch"));
+
+  stageAM.am1_validate_telemetry_schema = {
+    validOk: okRes.ok,
+    missingKeyTrap: !rMissing.ok,
+    badPfTypeTrap: !rBadPf.ok,
+    invFailTrap: !rInvFail.ok,
+    badModKeyTrap: !rBadMod.ok,
+  };
+  stageAMChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -5855,6 +5921,7 @@ const report = {
   stageAJChecks,
   stageAKChecks,
   stageALChecks,
+  stageAMChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -5895,6 +5962,7 @@ const report = {
   stageAJ,
   stageAK,
   stageAL,
+  stageAM,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -5902,7 +5970,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} stageIChecks=${stageIChecks} stageKChecks=${stageKChecks} stageLChecks=${stageLChecks} stageMChecks=${stageMChecks} stageNChecks=${stageNChecks} stageOChecks=${stageOChecks} stagePChecks=${stagePChecks} stageQChecks=${stageQChecks} stageRChecks=${stageRChecks} stageSChecks=${stageSChecks} stageTChecks=${stageTChecks} stageUChecks=${stageUChecks} stageVChecks=${stageVChecks} stageWChecks=${stageWChecks} stageXChecks=${stageXChecks} stageYChecks=${stageYChecks} stageZChecks=${stageZChecks} stageAAChecks=${stageAAChecks} stageABChecks=${stageABChecks} stageACChecks=${stageACChecks} stageADChecks=${stageADChecks} stageAEChecks=${stageAEChecks} stageAFChecks=${stageAFChecks} stageAGChecks=${stageAGChecks} stageAHChecks=${stageAHChecks} stageAIChecks=${stageAIChecks} stageAJChecks=${stageAJChecks} stageAKChecks=${stageAKChecks} stageALChecks=${stageALChecks} stageAMChecks=${stageAMChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +

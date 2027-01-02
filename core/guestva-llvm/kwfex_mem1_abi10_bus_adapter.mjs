@@ -49,6 +49,75 @@ export function translateAbi10Status(status) {
   return -1;
 }
 
+export const KWFEX_BUS_TELEMETRY_SCHEMA_ID = "kwfex.abi10-dtlb-bus.telemetry.v1";
+
+const REQUIRED_NUMERIC_TELEMETRY_KEYS = [
+  "moduleCount",
+  "hostPageSliceCalls",
+  "hostPreflightCalls",
+  "hostPreflightHits",
+  "batchRefillCalls",
+  "batchRefillPages",
+  "dtlbPreRefillHits",
+  "dtlbPostRefillHits",
+  "codeFlagBlocked",
+  "cowRoBlocked",
+  "unmappedBlocked",
+  "pfRestarts",
+];
+
+const REQUIRED_MODULE_REPORT_KEYS = [
+  "tier",
+  "asidInfoAbi",
+  "asidSwitches",
+  "dirtyEpoch",
+  "victimHits",
+  "genInvalidations",
+];
+
+export function validateBusTelemetrySchema(obj) {
+  const errors = [];
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return { ok: false, errors: ["telemetry_not_object"] };
+  }
+  if (obj.schema !== KWFEX_BUS_TELEMETRY_SCHEMA_ID) {
+    errors.push(`bad_schema:${String(obj.schema)}`);
+  }
+  if (typeof obj.label !== "string" || obj.label.length === 0) {
+    errors.push("bad_label");
+  }
+  if (typeof obj.liveLinuxIntegration !== "boolean") {
+    errors.push("bad_liveLinuxIntegration");
+  }
+  for (const k of REQUIRED_NUMERIC_TELEMETRY_KEYS) {
+    if (typeof obj[k] !== "number" || !Number.isFinite(obj[k]) || obj[k] < 0) {
+      errors.push(`bad_num:${k}`);
+    }
+  }
+  if (typeof obj.lastPfRestart !== "string" || !/^\d+$/.test(obj.lastPfRestart)) {
+    errors.push("bad_lastPfRestart");
+  }
+  if (!obj.invariants || typeof obj.invariants !== "object" || !Array.isArray(obj.invariants.violations)) {
+    errors.push("bad_invariants");
+  } else if (obj.invariants.ok !== true) {
+    errors.push(`invariants_failed:${obj.invariants.violations.join(",") || "unknown"}`);
+  }
+  if (!obj.modules || typeof obj.modules !== "object" || Array.isArray(obj.modules)) {
+    errors.push("bad_modules");
+  } else {
+    for (const [name, info] of Object.entries(obj.modules)) {
+      if (!info || typeof info !== "object") {
+        errors.push(`bad_module:${name}`);
+        continue;
+      }
+      for (const mk of REQUIRED_MODULE_REPORT_KEYS) {
+        if (typeof info[mk] !== "string") errors.push(`bad_module_key:${name}.${mk}`);
+      }
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}
+
 function readKernelBase(kernel, cpu, primaryName, fallbackName) {
   if (typeof kernel[primaryName] === "function") return BigInt.asUintN(64, BigInt(kernel[primaryName](cpu)));
   if (typeof kernel[fallbackName] === "function") return BigInt.asUintN(64, BigInt(kernel[fallbackName](cpu)));
