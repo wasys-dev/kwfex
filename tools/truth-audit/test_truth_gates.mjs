@@ -340,4 +340,28 @@ check("pr130_proton11_schema_enforces_runtime_isolation", () => {
   assert.ok(hasCode(r, "PROTON_CONFLATED_WITH_WINE11"));
 });
 
+// 20. PR #123 v2 schema: min_trial_ms >= 2.0 passes cleanly; min_trial_ms < 0.5 fails under --strict-timer-floor.
+check("pr123_v2_schema_enforces_min_trial_ms_and_spreads", () => {
+  const v2 = clone(loadFixture("pr123_53267138632_sanitized.json"));
+  v2.schema = "kwfex.truth_audit.llvm_bench.v2";
+  v2.benchmark.rows.forEach((row) => {
+    row.min_trial_ms = 2.4;
+    row.spreads = {
+      mem1_llvm: { min: 0.004, median: 0.005, max: 0.006, reps: 7, iters: 512 },
+    };
+  });
+  const copyRow = v2.benchmark.rows.find((x) => x.size === "64x64" && x.op === "copy");
+  copyRow.hand_pure_ms = 0.0008;
+  assert.equal(auditReport(v2, { strictTimerFloor: true }).ok, true,
+    JSON.stringify(auditReport(v2, { strictTimerFloor: true }).errors));
+
+  const bad = clone(v2);
+  bad.benchmark.rows[0].min_trial_ms = 0.12;
+  bad.benchmark.rows[0].spreads.mem1_llvm.reps = 2;
+  const r = auditReport(bad, { strictTimerFloor: true });
+  assert.equal(r.ok, false);
+  assert.ok(hasCode(r, "BENCH_MIN_TRIAL_MS_TOO_SHORT"));
+  assert.ok(hasCode(r, "BENCH_INSUFFICIENT_REPS"));
+});
+
 console.log(`TRUTH_GATE_SELF_TESTS=PASS total=${passed}`);

@@ -124,15 +124,17 @@ export function buildHonestDashboard(reports, options = {}) {
   if (accepted.v8_mock.length === 0) {
     lines.push("_No verified V8 mock reports provided._");
   } else {
-    lines.push("| Report | Schema | Imports (`env`/`wasi`) | `copy_b2p`/`p2b` | `pixel_math_changes` | Warnings |");
-    lines.push("| --- | --- | :---: | :---: | :---: | ---: |");
+    lines.push("| Report | Schema | Imports (`env`/`wasi`) | `copy_b2p`/`p2b` | `pixel_math_changes` | Min Trial (ms) | Warnings |");
+    lines.push("| --- | --- | :---: | :---: | :---: | ---: | ---: |");
     for (const { report, audit } of accepted.v8_mock) {
-      const envImp = report.benchmark?.env_imports ?? report.coarse_modules?.env_imports ?? "—";
-      const wasiImp = report.benchmark?.wasi_imports ?? report.coarse_modules?.wasi_imports ?? "—";
-      const b2p = report.benchmark?.copy_b2p ?? report.coarse_modules?.copy_b2p ?? "—";
-      const p2b = report.benchmark?.copy_p2b ?? report.coarse_modules?.copy_p2b ?? "—";
+      const envImp = report.benchmark?.env_imports ?? report.coarse_modules?.env_imports ?? report.dibdrv_component?.env_imports ?? report.inline_dtlb?.env_imports ?? "—";
+      const wasiImp = report.benchmark?.wasi_imports ?? report.coarse_modules?.wasi_imports ?? report.dibdrv_component?.wasi_imports ?? report.inline_dtlb?.wasi_imports ?? "—";
+      const b2p = report.benchmark?.copy_b2p ?? report.coarse_modules?.copy_b2p ?? report.dibdrv_component?.copy_b2p ?? report.inline_dtlb?.copy_b2p ?? "—";
+      const p2b = report.benchmark?.copy_p2b ?? report.coarse_modules?.copy_p2b ?? report.dibdrv_component?.copy_p2b ?? report.inline_dtlb?.copy_p2b ?? "—";
       const pmc = report.benchmark?.pixel_math_changes ?? "n/a";
-      lines.push(`| \`${audit.id}\` | \`${report.schema ?? "unknown"}\` | \`${envImp}/${wasiImp}\` | \`${b2p}/${p2b}\` | \`${pmc}\` | ${audit.warnings.length} |`);
+      const trialVals = (report.benchmark?.rows ?? []).map((rw) => rw?.min_trial_ms).filter((x) => typeof x === "number" && Number.isFinite(x));
+      const minTrial = trialVals.length > 0 ? `${Math.min(...trialVals).toFixed(2)}` : "—";
+      lines.push(`| \`${audit.id}\` | \`${report.schema ?? "unknown"}\` | \`${envImp}/${wasiImp}\` | \`${b2p}/${p2b}\` | \`${pmc}\` | ${minTrial} | ${audit.warnings.length} |`);
     }
   }
 

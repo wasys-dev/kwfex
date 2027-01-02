@@ -277,10 +277,13 @@ export function auditBenchmarkFairness(report, errors, warnings, options = {}) {
     }
 
     // Catch JS Map.get / mock distortion: hand_simd slower than hand_pure by > 2.0x.
+    // Prefer `min_trial_ms` (raw batch trial duration, v2 schema) when present so batched
+    // 64x64 trials (>= 2.0ms) are never misclassified as sub-us timer-floor noise.
     if (isFiniteNum(row?.hand_simd_ms) && isFiniteNum(row?.hand_pure_ms) && row.hand_pure_ms > 0) {
       const ratio = row.hand_simd_ms / row.hand_pure_ms;
       if (ratio > 2.0) {
-        const subMicro = row.hand_pure_ms < 0.0005;
+        const rawTrialMs = isFiniteNum(row?.min_trial_ms) ? row.min_trial_ms : row.hand_pure_ms;
+        const subMicro = rawTrialMs < 0.0005;
         if (subMicro && !strictTimerFloor) {
           addIssue(warnings, "HAND_SIMD_OVER_2X_SLOWER_SUB_US_TIMER_FLOOR",
             `${label} hand_simd_ms=${row.hand_simd_ms} vs hand_pure_ms=${row.hand_pure_ms} (${ratio.toFixed(2)}x > 2.0x; hand_pure < 0.0005ms sub-us timer floor — mark ratio INCONCLUSIVE)`,
@@ -289,6 +292,36 @@ export function auditBenchmarkFairness(report, errors, warnings, options = {}) {
           addIssue(errors, "HAND_SIMD_SLOWER_THAN_PURE_DISTORTION",
             `${label} hand_simd_ms=${row.hand_simd_ms} is ${ratio.toFixed(2)}x slower than hand_pure_ms=${row.hand_pure_ms} (> 2.0x distortion threshold)`,
             p);
+        }
+      }
+    }
+
+    // PR #123 v2 schema: validate auto-calibrated multi-trial timer floor & [min..max] spreads.
+    if (report.schema === "kwfex.truth_audit.llvm_bench.v2" || row?.min_trial_ms !== undefined) {
+      if (isFiniteNum(row?.min_trial_ms) && row.min_trial_ms < 0.5) {
+        if (strictTimerFloor) {
+          addIssue(errors, "BENCH_MIN_TRIAL_MS_TOO_SHORT",
+            `${label} min_trial_ms=${row.min_trial_ms} < 0.5ms (strict timer floor violated)`,
+            `${p}.min_trial_ms`);
+        } else {
+          addIssue(warnings, "BENCH_MIN_TRIAL_MS_BELOW_TARGET",
+            `${label} min_trial_ms=${row.min_trial_ms} < 0.5ms (recommend >= 2.0ms auto-calibrated batch)`,
+            `${p}.min_trial_ms`);
+        }
+      }
+      if (row?.spreads && typeof row.spreads === "object") {
+        for (const [k, sp] of Object.entries(row.spreads)) {
+          if (!isFiniteNum(sp?.min) || !isFiniteNum(sp?.median) || !isFiniteNum(sp?.max) ||
+              sp.min > sp.median || sp.median > sp.max) {
+            addIssue(errors, "BENCH_INVALID_SPREAD",
+              `${label}.spreads.${k} invalid [min..max] order: ${JSON.stringify(sp)}`,
+              `${p}.spreads.${k}`);
+          }
+          if ((sp?.reps ?? 0) < 3) {
+            addIssue(errors, "BENCH_INSUFFICIENT_REPS",
+              `${label}.spreads.${k} has reps=${sp?.reps} (< 3 required)`,
+              `${p}.spreads.${k}.reps`);
+          }
         }
       }
     }
