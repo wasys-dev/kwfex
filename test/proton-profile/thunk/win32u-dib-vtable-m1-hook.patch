@@ -13,7 +13,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
  
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -8036,24 +8041,764 @@
+@@ -8036,24 +8041,771 @@
                             const dib_info *src_dib, const struct bitblt_coords *src )
  {}
  
@@ -121,6 +121,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +void kwfex_autobatch_flush_all(void);
 +void kwfex_autobatch_flush_all(void)
 +{
++    if (__builtin_expect(__atomic_load_n(&kwfex_ab_mode, __ATOMIC_RELAXED) == 0, 1)) return;
 +    if (__builtin_expect(kwfex_ab_has_pending, 0) && !kwfex_vt_busy)
 +    {
 +        kwfex_ab_flush_fn_t fn = kwfex_ab_flush_fn;
@@ -140,6 +141,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +void kwfex_autobatch_flush_if_dst(const void *bits_ptr)
 +{
 +    uint64_t surface_bits_va = (uint64_t)(uintptr_t)bits_ptr;
++    if (__builtin_expect(__atomic_load_n(&kwfex_ab_mode, __ATOMIC_RELAXED) == 0, 1)) return;
 +    if (__builtin_expect(kwfex_ab_has_pending, 0) && !kwfex_vt_busy &&
 +        surface_bits_va != 0 && surface_bits_va == kwfex_ab_pending_dst)
 +    {
@@ -149,6 +151,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +
 +static inline void kwfex_autobatch_flush_if_dst2(const void *dst_write, const void *src_read)
 +{
++    if (__builtin_expect(__atomic_load_n(&kwfex_ab_mode, __ATOMIC_RELAXED) == 0, 1)) return;
 +    if (__builtin_expect(kwfex_ab_has_pending, 0) && !kwfex_vt_busy)
 +    {
 +        uint64_t va = (uint64_t)(uintptr_t)dst_write;
@@ -417,7 +420,8 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +static void kwfex_vtable_solid_rects_32(const dib_info *dib, int num, const RECT *rc, DWORD and, DWORD xor)
 +{
 +    kwfex_vt_dispatch_fn fn;
-+    if (!kwfex_vt_busy && dib && dib->bits.ptr && dib->bit_count == 32 && num > 0 && num <= 256 && (fn = kwfex_vt_get_fn()))
++    if (__builtin_expect(__atomic_load_n(&kwfex_vt_state, __ATOMIC_RELAXED) >= 0, 0) &&
++        !kwfex_vt_busy && dib && dib->bits.ptr && dib->bit_count == 32 && num > 0 && num <= 256 && (fn = kwfex_vt_get_fn()))
 +    {
 +        kwfex_vt_prim_req_v1 req;
 +        memset(&req, 0, sizeof(req));
@@ -451,7 +455,8 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +                                      const dib_info *src, const POINT *origin, int rop2, int overlap)
 +{
 +    kwfex_vt_dispatch_fn fn;
-+    if (!kwfex_vt_busy && rop2 == R2_COPYPEN && dst && src && rc && origin &&
++    if (__builtin_expect(__atomic_load_n(&kwfex_vt_state, __ATOMIC_RELAXED) >= 0, 0) &&
++        !kwfex_vt_busy && rop2 == R2_COPYPEN && dst && src && rc && origin &&
 +        dst->bits.ptr && src->bits.ptr && dst->bit_count == 32 && src->bit_count == 32 &&
 +        dst->stride != 0 && src->stride != 0 && !IsRectEmpty(rc) && (fn = kwfex_vt_get_fn()))
 +    {
@@ -490,7 +495,8 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +                                          const dib_info *src, const POINT *offset, BLENDFUNCTION blend)
 +{
 +    kwfex_vt_dispatch_fn fn;
-+    if (!kwfex_vt_busy && dst && src && rc && offset &&
++    if (__builtin_expect(__atomic_load_n(&kwfex_vt_state, __ATOMIC_RELAXED) >= 0, 0) &&
++        !kwfex_vt_busy && dst && src && rc && offset &&
 +        dst->bits.ptr && src->bits.ptr && dst->bit_count == 32 && src->bit_count == 32 &&
 +        blend.BlendOp == AC_SRC_OVER && blend.BlendFlags == 0 &&
 +        num > 0 && num <= 256 && (fn = kwfex_vt_get_fn()))
@@ -531,7 +537,8 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +/* Coherency flush barriers for all unbatched funcs_8888 pixel accessors. */
 +static void kwfex_ab_solid_line_32(const dib_info *dib, const POINT *start, const struct line_params *params, DWORD and, DWORD xor)
 +{
-+    if (!kwfex_vt_busy && and == 0 && dib && start && params &&
++    if (__builtin_expect(__atomic_load_n(&kwfex_vt_state, __ATOMIC_RELAXED) >= 0, 0) &&
++        !kwfex_vt_busy && and == 0 && dib && start && params &&
 +        dib->bits.ptr && dib->bit_count == 32 && dib->stride > 0 && (int)params->length > 0 &&
 +        kwfex_vt_get_fn())
 +    {
