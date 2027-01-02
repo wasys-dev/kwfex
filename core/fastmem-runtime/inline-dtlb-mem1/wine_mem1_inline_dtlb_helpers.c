@@ -490,38 +490,9 @@ static inline uint64_t rd_u64_p(const uint8_t *p, uint32_t off) {
  *   - Direction-safe overlap handling (memmove semantics) across scattered 4K
  *     PFNs and arbitrary unaligned byte offsets.
  */
-__attribute__((visibility("default")))
-int32_t kwfex_mem1_bulk_fill_v1(uint64_t dst_va, uint32_t byte_val, uint64_t len) {
-  if (len == 0u) return 0;
-  if (dst_va > UINT64_MAX - (len - 1u)) return -1;
-  maybe_sync_gen();
-  int32_t prc = kwfex_mem1_preflight_write_span(dst_va, len);
-  if (prc != 0) return prc;
-  uint32_t bv = byte_val & 0xffu;
-  uint64_t pos = 0u;
-  while (pos < len) {
-    uint64_t rem = len - pos;
-    int32_t ask = rem > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)rem;
-    uint64_t dst_off = 0u;
-    int32_t got = cached_lookup_span(dst_va + pos, ask, (uint32_t)(uintptr_t)&dst_off, g_wmru, g_wcache, 1);
-    if (got <= 0) return got;
-    m1_fill_b(dst_off, bv, (uint32_t)got);
-    pos += (uint64_t)(uint32_t)got;
-  }
-  return 0;
-}
-
-__attribute__((visibility("default")))
-int32_t kwfex_mem1_bulk_copy_v1(uint64_t dst_va, uint64_t src_va, uint64_t len) {
+/* Internal unchecked span copy (caller MUST preflight all dst & src pages first!) */
+static inline int32_t bulk_copy_span_unchecked(uint64_t dst_va, uint64_t src_va, uint64_t len) {
   if (len == 0u || dst_va == src_va) return 0;
-  if (dst_va > UINT64_MAX - (len - 1u)) return -1;
-  if (src_va > UINT64_MAX - (len - 1u)) return -1;
-  maybe_sync_gen();
-  int32_t wrc = kwfex_mem1_preflight_write_span(dst_va, len);
-  if (wrc != 0) return wrc;
-  int32_t rrc = kwfex_mem1_preflight_read_span(src_va, len);
-  if (rrc != 0) return rrc;
-
   int overlap_backward = (dst_va > src_va) && (dst_va - src_va < len);
   if (!overlap_backward) {
     uint64_t pos = 0u;
@@ -555,7 +526,6 @@ int32_t kwfex_mem1_bulk_copy_v1(uint64_t dst_va, uint64_t src_va, uint64_t len) 
       int32_t rg = cached_lookup_span(s_start, wg, (uint32_t)(uintptr_t)&src_off, g_rmru, g_rcache, 0);
       if (rg <= 0) return rg;
       uint32_t n = (uint32_t)(rg < wg ? rg : wg);
-      /* Copy the trailing slice strictly within [d_start, d_start + chunk) */
       if ((uint64_t)n < chunk) {
         uint64_t step = chunk - (uint64_t)n;
         d_start += step;
@@ -570,6 +540,209 @@ int32_t kwfex_mem1_bulk_copy_v1(uint64_t dst_va, uint64_t src_va, uint64_t len) 
       rem -= (uint64_t)n;
     }
   }
+  return 0;
+}
+
+static inline int32_t bulk_fill_span_unchecked(uint64_t dst_va, uint32_t bv, uint64_t len) {
+  uint64_t pos = 0u;
+  while (pos < len) {
+    uint64_t rem = len - pos;
+    int32_t ask = rem > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)rem;
+    uint64_t dst_off = 0u;
+    int32_t got = cached_lookup_span(dst_va + pos, ask, (uint32_t)(uintptr_t)&dst_off, g_wmru, g_wcache, 1);
+    if (got <= 0) return got;
+    m1_fill_b(dst_off, bv, (uint32_t)got);
+    pos += (uint64_t)(uint32_t)got;
+  }
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_bulk_fill_v1(uint64_t dst_va, uint32_t byte_val, uint64_t len) {
+  if (len == 0u) return 0;
+  if (dst_va > UINT64_MAX - (len - 1u)) return -1;
+  maybe_sync_gen();
+  int32_t prc = kwfex_mem1_preflight_write_span(dst_va, len);
+  if (prc != 0) return prc;
+  return bulk_fill_span_unchecked(dst_va, byte_val & 0xffu, len);
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_bulk_copy_v1(uint64_t dst_va, uint64_t src_va, uint64_t len) {
+  if (len == 0u || dst_va == src_va) return 0;
+  if (dst_va > UINT64_MAX - (len - 1u)) return -1;
+  if (src_va > UINT64_MAX - (len - 1u)) return -1;
+  maybe_sync_gen();
+  int32_t wrc = kwfex_mem1_preflight_write_span(dst_va, len);
+  if (wrc != 0) return wrc;
+  int32_t rrc = kwfex_mem1_preflight_read_span(src_va, len);
+  if (rrc != 0) return rrc;
+  return bulk_copy_span_unchecked(dst_va, src_va, len);
+}
+
+/*
+ * Stage H 2D strided rectangle bulk helpers:
+ *   - `kwfex_mem1_bulk_rect_fill32_v1`: memory.fill 0 for uniform-byte BGRA,
+ *     v128-unrolled kwfex_mem1_fill_u32 for general BGRA, exact byte-split at
+ *     unaligned cross-4K boundaries.
+ *   - `kwfex_mem1_bulk_rect_copy_v1`: 4-direction self-overlap safe (up, down,
+ *     left, right) + arbitrary src_stride/dst_stride.
+ *   - Both perform atomic multi-page preflight across ALL touched rows BEFORE
+ *     mutating a single byte (-6 CODE_FLAG, -5 COW_RO, -1 UNMAPPED).
+ */
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_bulk_rect_fill32_v1(
+    uint64_t dst_va, int32_t dst_stride, uint32_t width_px, uint32_t height, uint32_t bgra) {
+  if (width_px == 0u || height == 0u) return 0;
+  if (dst_stride <= 0) return -1;
+  uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
+  uint64_t row_bytes = (uint64_t)width_px * 4u;
+  if (row_bytes > d_st) return -1;
+  uint64_t last_off = (uint64_t)(height - 1u) * d_st;
+  if (last_off > UINT64_MAX - row_bytes) return -1;
+  uint64_t total_span = last_off + row_bytes;
+  if (dst_va > UINT64_MAX - (total_span - 1u)) return -1;
+
+  maybe_sync_gen();
+  int packed = (row_bytes == d_st);
+  if (packed) {
+    int32_t prc = kwfex_mem1_preflight_write_span(dst_va, total_span);
+    if (prc != 0) return prc;
+  } else {
+    for (uint32_t y = 0u; y < height; ++y) {
+      int32_t prc = kwfex_mem1_preflight_write_span(dst_va + (uint64_t)y * d_st, row_bytes);
+      if (prc != 0) return prc;
+    }
+  }
+
+  int is_uniform = (((bgra & 0xffu) * 0x01010101u) == bgra);
+  if (packed && is_uniform) {
+    return bulk_fill_span_unchecked(dst_va, bgra & 0xffu, total_span);
+  }
+  uint32_t bv = bgra & 0xffu;
+  for (uint32_t y = 0u; y < height; ++y) {
+    uint64_t row_va = dst_va + (uint64_t)y * d_st;
+    uint64_t pos = 0u;
+    while (pos < row_bytes) {
+      uint64_t rem = row_bytes - pos;
+      int32_t ask = rem > (uint64_t)WIN_SIZE ? (int32_t)WIN_SIZE : (int32_t)rem;
+      uint64_t dst_off = 0u;
+      int32_t got = cached_lookup_span(row_va + pos, ask, (uint32_t)(uintptr_t)&dst_off, g_wmru, g_wcache, 1);
+      if (got <= 0) return got;
+      uint32_t n = (uint32_t)got;
+      if (is_uniform) {
+        m1_fill_b(dst_off, bv, n);
+      } else if ((pos & 3u) == 0u && n >= 4u) {
+        uint32_t cnt = n >> 2u;
+        kwfex_mem1_fill_u32(dst_off, bgra, cnt);
+        uint32_t done_b = cnt << 2u;
+        for (uint32_t i = done_b; i < n; ++i) {
+          m1_store_u8(dst_off + i, (bgra >> (((uint32_t)pos + i) & 3u) * 8u) & 0xffu);
+        }
+      } else {
+        for (uint32_t i = 0u; i < n; ++i) {
+          m1_store_u8(dst_off + i, (bgra >> (((uint32_t)pos + i) & 3u) * 8u) & 0xffu);
+        }
+      }
+      pos += (uint64_t)n;
+    }
+  }
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_bulk_rect_copy_v1(
+    uint64_t dst_va, int32_t dst_stride,
+    uint64_t src_va, int32_t src_stride,
+    uint32_t width_px, uint32_t height) {
+  if (width_px == 0u || height == 0u) return 0;
+  if (dst_stride <= 0 || src_stride <= 0) return -1;
+  uint64_t d_st = (uint64_t)(uint32_t)dst_stride;
+  uint64_t s_st = (uint64_t)(uint32_t)src_stride;
+  uint64_t row_bytes = (uint64_t)width_px * 4u;
+  if (row_bytes > d_st || row_bytes > s_st) return -1;
+  uint64_t d_last = (uint64_t)(height - 1u) * d_st;
+  uint64_t s_last = (uint64_t)(height - 1u) * s_st;
+  if (d_last > UINT64_MAX - row_bytes || s_last > UINT64_MAX - row_bytes) return -1;
+  uint64_t d_total = d_last + row_bytes;
+  uint64_t s_total = s_last + row_bytes;
+  if (dst_va > UINT64_MAX - (d_total - 1u) || src_va > UINT64_MAX - (s_total - 1u)) return -1;
+  if (dst_va == src_va && d_st == s_st) return 0;
+
+  maybe_sync_gen();
+  int packed = (row_bytes == d_st && row_bytes == s_st);
+  if (packed) {
+    int32_t wrc = kwfex_mem1_preflight_write_span(dst_va, d_total);
+    if (wrc != 0) return wrc;
+    int32_t rrc = kwfex_mem1_preflight_read_span(src_va, s_total);
+    if (rrc != 0) return rrc;
+    return bulk_copy_span_unchecked(dst_va, src_va, d_total);
+  }
+  for (uint32_t y = 0u; y < height; ++y) {
+    int32_t wrc = kwfex_mem1_preflight_write_span(dst_va + (uint64_t)y * d_st, row_bytes);
+    if (wrc != 0) return wrc;
+    int32_t rrc = kwfex_mem1_preflight_read_span(src_va + (uint64_t)y * s_st, row_bytes);
+    if (rrc != 0) return rrc;
+  }
+  /* Vertical order: bottom-to-top when dst starts below/after src. */
+  if (dst_va >= src_va) {
+    for (uint32_t i = height; i > 0u; --i) {
+      uint32_t y = i - 1u;
+      int32_t rc = bulk_copy_span_unchecked(
+          dst_va + (uint64_t)y * d_st, src_va + (uint64_t)y * s_st, row_bytes);
+      if (rc != 0) return rc;
+    }
+  } else {
+    for (uint32_t y = 0u; y < height; ++y) {
+      int32_t rc = bulk_copy_span_unchecked(
+          dst_va + (uint64_t)y * d_st, src_va + (uint64_t)y * s_st, row_bytes);
+      if (rc != 0) return rc;
+    }
+  }
+  return 0;
+}
+
+/*
+ * Stage H GuestVA single-threaded atomic-preflighted RMW helpers (ABI 10
+ * non-shared memory contract: NOT cross-thread hardware atomics).
+ * Fails closed with -6 (CODE_FLAG), -5 (COW_RO), or -1 (UNMAPPED) and 0 write.
+ */
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_guest_atomic_fetch_add_u32_v1(uint64_t va, uint32_t addend, uint64_t out_old_ptr) {
+  if (va > UINT64_MAX - 3u) return -1;
+  maybe_sync_gen();
+  int32_t prc = kwfex_mem1_preflight_write_span(va, 4u);
+  if (prc != 0) return prc;
+  uint64_t off = 0u;
+  uint32_t old_val = 0u;
+  if (cached_lookup_span(va, 4, (uint32_t)(uintptr_t)&off, g_wmru, g_wcache, 1) >= 4) {
+    old_val = m1_load_u32(off);
+    m1_store_u32(off, old_val + addend);
+  } else {
+    old_val = (uint32_t)split_load_le(va, 4u);
+    split_store_le(va, 4u, (uint64_t)(old_val + addend));
+  }
+  if (out_old_ptr != 0u) *(uint32_t *)(uintptr_t)out_old_ptr = old_val;
+  return 0;
+}
+
+__attribute__((visibility("default")))
+int32_t kwfex_mem1_guest_atomic_cmpxchg_u32_v1(
+    uint64_t va, uint32_t expected, uint32_t desired, uint64_t out_old_ptr) {
+  if (va > UINT64_MAX - 3u) return -1;
+  maybe_sync_gen();
+  int32_t prc = kwfex_mem1_preflight_write_span(va, 4u);
+  if (prc != 0) return prc;
+  uint64_t off = 0u;
+  uint32_t old_val = 0u;
+  if (cached_lookup_span(va, 4, (uint32_t)(uintptr_t)&off, g_wmru, g_wcache, 1) >= 4) {
+    old_val = m1_load_u32(off);
+    if (old_val == expected) m1_store_u32(off, desired);
+  } else {
+    old_val = (uint32_t)split_load_le(va, 4u);
+    if (old_val == expected) split_store_le(va, 4u, (uint64_t)desired);
+  }
+  if (out_old_ptr != 0u) *(uint32_t *)(uintptr_t)out_old_ptr = old_val;
   return 0;
 }
 

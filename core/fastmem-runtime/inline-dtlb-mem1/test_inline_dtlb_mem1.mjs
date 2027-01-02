@@ -1161,6 +1161,172 @@ if (dtlbIl2Info) {
   stageGChecks++; pass();
 }
 
+/* --- 11. Stage H: 2D Strided Rect Bulk + GuestVA Atomic Safety + 5-Trial Benchmark (H1..H3) --- */
+const stageH = {};
+let stageHChecks = 0;
+if (dtlbIl2Info) {
+  // H1. GuestVA atomic fetch_add / cmpxchg inline-DTLB safety (aligned + cross-4K + faults + gen bump)
+  {
+    const hDt = createDtlbMem1Host();
+    hDt.mapFragmented(DST_VA, 8192);
+    const iDt = instantiateWith(dtlbIl2Info, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+    const outPtr = 8968n;
+    const writeU32 = (va, val) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, val >>> 0, true); hDt.writeBytes(va, b); };
+    const readU32 = (va) => new DataView(hDt.readBytes(va, 4).buffer).getUint32(0, true);
+    const getOut = () => new DataView(iDt.exports.memory.buffer).getUint32(Number(outPtr), true);
+
+    for (const [label, va] of [["aligned", DST_VA + 64n], ["cross_4k", DST_VA + 4094n]]) {
+      writeU32(va, 100);
+      hDt.resetStats();
+      assert.equal(iDt.exports.kwfex_mem1_guest_atomic_fetch_add_u32_v1(va, 23, outPtr), 0, `H1 ${label} fadd`);
+      assert.equal(getOut(), 100);
+      assert.equal(readU32(va), 123);
+      assert.equal(iDt.exports.kwfex_mem1_guest_atomic_cmpxchg_u32_v1(va, 999, 777, outPtr), 0, `H1 ${label} cx miss`);
+      assert.equal(getOut(), 123);
+      assert.equal(readU32(va), 123);
+      assert.equal(iDt.exports.kwfex_mem1_guest_atomic_cmpxchg_u32_v1(va, 123, 777, outPtr), 0, `H1 ${label} cx hit`);
+      assert.equal(getOut(), 123);
+      assert.equal(readU32(va), 777);
+      assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0, `H1 ${label} 0 JS calls`);
+    }
+    // Fault isolation on CODE_FLAG (-6), COW_RO (-5), UNMAPPED (-1)
+    hDt.setMode(DST_VA + 4096n, 4096, { codeMarked: true });
+    const snap = hDt.readBytes(DST_VA, 8192);
+    hDt.resetStats();
+    const rcCf1 = iDt.exports.kwfex_mem1_guest_atomic_fetch_add_u32_v1(DST_VA + 4094n, 1, outPtr);
+    const rcCf2 = iDt.exports.kwfex_mem1_guest_atomic_cmpxchg_u32_v1(DST_VA + 4100n, 0, 99, outPtr);
+    if (sha256(hDt.readBytes(DST_VA, 8192)) !== sha256(snap)) codeFlagDirectWriteViolations++;
+    assert.equal(codeFlagDirectWriteViolations, 0, "H1 CODE_FLAG mutated memory!");
+    assert.equal(rcCf1, -6); assert.equal(rcCf2, -6);
+    assert.equal(hDt.stats.writeSlices + hDt.stats.preflightWrites, 0);
+    hDt.setMode(DST_VA + 4096n, 4096, { cowRo: true });
+    assert.equal(iDt.exports.kwfex_mem1_guest_atomic_fetch_add_u32_v1(DST_VA + 4100n, 5, outPtr), -5);
+    assert.equal(iDt.exports.kwfex_mem1_guest_atomic_cmpxchg_u32_v1(DST_VA + 4100n, 0, 99, outPtr), -5);
+    assert.equal(iDt.exports.kwfex_mem1_guest_atomic_fetch_add_u32_v1(DST_VA + 65536n, 5, outPtr), -1);
+    assert.equal(sha256(hDt.readBytes(DST_VA, 8192)), sha256(snap));
+
+    // Generation bump before fetch_add reloads remapped PFN
+    const genOff = 16n;
+    new DataView(hDt.memory.buffer).setBigUint64(Number(genOff), 1n, true);
+    iDt.exports.kwfex_mem1_bind_gen(genOff, 1);
+    const pNew = makePattern(4096, 0xa101);
+    new DataView(pNew.buffer).setUint32(64, 500, true);
+    hDt.remapEvictedPageToFreshPfn(DST_VA, pNew);
+    new DataView(hDt.memory.buffer).setBigUint64(Number(genOff), 2n, true);
+    assert.equal(iDt.exports.kwfex_mem1_guest_atomic_fetch_add_u32_v1(DST_VA + 64n, 42, outPtr), 0);
+    assert.equal(getOut(), 500);
+    assert.equal(readU32(DST_VA + 64n), 542);
+    iDt.exports.kwfex_mem1_bind_gen(0n, 0);
+    stageH.h1_guestAtomicInlineDtlb = { alignedAndCross4kZeroJs: true, codeFlagRc: -6, cowRoRc: -5, unmappedRc: -1, genBumpReloadOk: true, violations: codeFlagDirectWriteViolations };
+    stageHChecks++; pass();
+  }
+
+  // H2. 2D strided rect bulk fill32 (uniform + general BGRA) & 4-dir self-overlap copy + fault atomicity
+  {
+    const W = 96, H = 64, PAD = 64, ST = W * 4 + PAD, BUF = Math.ceil((H * ST) / 4096) * 4096;
+    const hDt = createDtlbMem1Host();
+    hDt.mapFragmented(DST_VA, BUF);
+    const init = makePattern(BUF, 0xa201);
+    const iDt = instantiateWith(dtlbIl2Info, hDt);
+    iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+
+    // Uniform-byte & general BGRA strided rect fill (padding gaps MUST stay 100% untouched!)
+    for (const color of [0x55555555, 0xaabbccdd]) {
+      hDt.writeBytes(DST_VA, init);
+      const ref = new Uint8Array(init);
+      const rv = new DataView(ref.buffer);
+      for (let y = 0; y < 24; y++) for (let x = 0; x < 48; x++) rv.setUint32((4 + y) * ST + (8 + x) * 4, color >>> 0, true);
+      hDt.resetStats();
+      assert.equal(iDt.exports.kwfex_mem1_bulk_rect_fill32_v1(DST_VA + BigInt(4 * ST + 8 * 4), ST, 48, 24, color >>> 0), 0);
+      assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0);
+      assert.equal(sha256(hDt.readBytes(DST_VA, BUF)), sha256(ref), `H2 strided fill32 0x${color.toString(16)}`);
+    }
+
+    // All 8 self-overlap directions (up, down, left, right + diagonals) on strided scattered 4K!
+    const dirs = [
+      ["up", 0, -3], ["down", 0, 3], ["left", -5, 0], ["right", 5, 0],
+      ["down_right", 5, 3], ["up_left", -5, -3], ["up_right", 5, -3], ["down_left", -5, 3],
+    ];
+    for (const [nm, dx, dy] of dirs) {
+      hDt.writeBytes(DST_VA, init);
+      const sx = 12, sy = 8, bw = 40, bh = 28;
+      const rx = sx + dx, ry = sy + dy;
+      const ref = new Uint8Array(init);
+      const rv = new DataView(ref.buffer), iv = new DataView(init.buffer);
+      for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) rv.setUint32((ry + y) * ST + (rx + x) * 4, iv.getUint32((sy + y) * ST + (sx + x) * 4, true), true);
+      hDt.resetStats();
+      assert.equal(iDt.exports.kwfex_mem1_bulk_rect_copy_v1(DST_VA + BigInt(ry * ST + rx * 4), ST, DST_VA + BigInt(sy * ST + sx * 4), ST, bw, bh), 0, `H2 ${nm}`);
+      assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0, `H2 ${nm} 0 JS calls`);
+      assert.equal(sha256(hDt.readBytes(DST_VA, BUF)), sha256(ref), `H2 ${nm} SHA-256 mismatch`);
+    }
+
+    // Mid-rect CODE_FLAG (-6) & COW_RO (-5) on row 3 -> 0 bytes mutated across ALL rows!
+    hDt.setMode(DST_VA + 3n * 4096n, 4096, { codeMarked: true });
+    hDt.writeBytes(DST_VA, init);
+    hDt.resetStats();
+    assert.equal(iDt.exports.kwfex_mem1_bulk_rect_fill32_v1(DST_VA, ST, W, H, 0x33333333), -6);
+    assert.equal(iDt.exports.kwfex_mem1_bulk_rect_copy_v1(DST_VA, ST, DST_VA + 64n, ST, 64, H), -6);
+    if (sha256(hDt.readBytes(DST_VA, BUF)) !== sha256(init)) codeFlagDirectWriteViolations++;
+    assert.equal(codeFlagDirectWriteViolations, 0, "H2 CODE_FLAG mutated rect!");
+    assert.equal(hDt.stats.writeSlices + hDt.stats.preflightWrites, 0);
+    hDt.setMode(DST_VA + 3n * 4096n, 4096, { cowRo: true });
+    assert.equal(iDt.exports.kwfex_mem1_bulk_rect_fill32_v1(DST_VA, ST, W, H, 0x44444444), -5);
+    assert.equal(sha256(hDt.readBytes(DST_VA, BUF)), sha256(init));
+    stageH.h2_strided2dRect = { fillColors: 2, overlapDirsPassed: dirs.length, totalJsCalls: 0, faultMutatedBytes: 0, violations: codeFlagDirectWriteViolations };
+    stageHChecks++; pass();
+  }
+
+  // H3. 5-trial [min..max] benchmark: 2D strided copy/scroll/fill (64x64 & 256x256, contig & scattered_4k)
+  const h3Bench = {};
+  for (const dim of [64, 256]) {
+    const pad = 64, stride = dim * 4 + pad, total = Math.ceil((dim * stride) / 4096) * 4096;
+    const iters = dim === 64 ? 1000 : 250;
+    const dInit = makePattern(total, 0xa301 ^ dim), sInit = makePattern(total, 0xa302 ^ dim);
+    const rectBuf = encodeRects([[0, 0, dim, dim]]);
+    h3Bench[`${dim}x${dim}`] = {};
+    for (const layout of ["contig", "scattered_4k"]) {
+      const hJs = createDtlbMem1Host(), hDt = createDtlbMem1Host();
+      const mapFn = (h, va, sz) => (layout === "contig" ? h.mapContig(va, sz) : h.mapFragmented(va, sz));
+      for (const h of [hJs, hDt]) {
+        mapFn(h, DST_VA, total); mapFn(h, SRC_VA, total); h.mapContig(RECT_VA, 4096);
+        h.writeBytes(RECT_VA, rectBuf); h.writeBytes(DST_VA, dInit); h.writeBytes(SRC_VA, sInit);
+      }
+      const iJs = instantiateWith(jsIl2Info, hJs), iDt = instantiateWith(dtlbIl2Info, hDt);
+      iDt.exports.kwfex_mem1_bind_dtlb(hDt.tlbRBase, hDt.tlbWBase, BigInt(hDt.memory.buffer.byteLength));
+      const reqSol = encodeKpf1({ op: 1, numRects: 1, dstVa: DST_VA, rectsVa: RECT_VA, w: dim, h: dim, stride, xorM: 0x33333333 });
+      const reqCp = encodeKpf1({ op: 2, numRects: 1, dstVa: DST_VA, srcVa: SRC_VA, rectsVa: RECT_VA, w: dim, h: dim, stride, rop2: 13 });
+      const cmp = (jsS, vS, bS) => {
+        const ov = vS.minMs <= bS.maxMs && bS.minMs <= vS.maxMs;
+        return {
+          iters,
+          jsMs: jsS.medianMs, jsMin: jsS.minMs, jsMax: jsS.maxMs,
+          il2V128Ms: vS.medianMs, il2V128Min: vS.minMs, il2V128Max: vS.maxMs,
+          bulk2dMs: bS.medianMs, bulk2dMin: bS.minMs, bulk2dMax: bS.maxMs,
+          bulkVsV128: Number((vS.medianMs / Math.max(bS.medianMs, 0.001)).toFixed(3)),
+          bulkVsJs: Number((jsS.medianMs / Math.max(bS.medianMs, 0.001)).toFixed(3)),
+          verdict: ov ? "INCONCLUSIVE" : (bS.medianMs < vS.medianMs ? "BULK2D_FASTER" : "V128_FASTER"),
+        };
+      };
+      const jsSol = measure5Trials(() => runReq(iJs, reqSol), 10, 5, iters);
+      const vSol = measure5Trials(() => runReq(iDt, reqSol), 10, 5, iters);
+      hDt.resetStats();
+      const bSol = measure5Trials(() => iDt.exports.kwfex_mem1_bulk_rect_fill32_v1(DST_VA, stride, dim, dim, 0x33333333), 10, 5, iters);
+      assert.equal(hDt.stats.writeSlices + hDt.stats.preflightWrites, 0);
+
+      const jsCp = measure5Trials(() => runReq(iJs, reqCp), 10, 5, iters);
+      const vCp = measure5Trials(() => runReq(iDt, reqCp), 10, 5, iters);
+      hDt.resetStats();
+      const bCp = measure5Trials(() => iDt.exports.kwfex_mem1_bulk_rect_copy_v1(DST_VA, stride, SRC_VA, stride, dim, dim), 10, 5, iters);
+      assert.equal(hDt.stats.readSlices + hDt.stats.writeSlices + hDt.stats.preflightReads + hDt.stats.preflightWrites, 0);
+
+      h3Bench[`${dim}x${dim}`][layout] = { stridedFill: cmp(jsSol, vSol, bSol), stridedCopy: cmp(jsCp, vCp, bCp) };
+    }
+  }
+  stageH.h3_strided2dBench = h3Bench;
+  stageHChecks++; pass();
+}
+
 const report = {
   schema: "kwfex.inline-dtlb-mem1.v2",
   label: "v8_mock_tlb_only",
@@ -1171,6 +1337,7 @@ const report = {
   il2Checks,
   stageEChecks,
   stageGChecks,
+  stageHChecks,
   codeFlagDirectWriteViolations,
   jsBaseline: { bytes: jsInfo.bytes, imports: jsInfo.imps.length },
   inlineDtlb: { bytes: dtlbInfo.bytes, imports: dtlbInfo.imps.length },
@@ -1181,6 +1348,7 @@ const report = {
   codeFlagTest,
   stageESummary,
   stageG,
+  stageH,
   warmHostCalls,
   benchmarks256x256: bench,
   ...(benchIl2 ? { benchmarks256x256Il2: benchIl2 } : {}),
@@ -1188,7 +1356,7 @@ const report = {
 };
 writeFileSync(outJson, JSON.stringify(report, null, 2) + "\n");
 console.log(
-  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
+  `INLINE_DTLB_MEM1_PASS checks=${checks} il2Checks=${il2Checks} stageEChecks=${stageEChecks} stageGChecks=${stageGChecks} stageHChecks=${stageHChecks} imports=${dtlbInfo.imps.length} codeFlagViolations=${codeFlagDirectWriteViolations} ` +
   `il1_scat256_blend=${bench.scattered_4k.blend.jsBaseMs}ms[${bench.scattered_4k.blend.jsBaseMinMs}..${bench.scattered_4k.blend.jsBaseMaxMs}](${bench.scattered_4k.blend.jsBaseSlices.read}r/${bench.scattered_4k.blend.jsBaseSlices.write}w/${bench.scattered_4k.blend.jsBaseSlices.pfRead}pfR/${bench.scattered_4k.blend.jsBaseSlices.pfWrite}pfW)` +
   `->${bench.scattered_4k.blend.inlineDtlbMs}ms[${bench.scattered_4k.blend.inlineDtlbMinMs}..${bench.scattered_4k.blend.inlineDtlbMaxMs}](0r/0w/0pfR/0pfW) ` +
   `speedup=${bench.scattered_4k.blend.speedup}x` +

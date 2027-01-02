@@ -60,7 +60,7 @@ jobs:
             const lines = [
               "## AGY In-Wasm Direct C2 DTLB on `mem0` (`v8_mock_tlb_only`, `liveLinuxIntegration: false`)",
               "",
-              `- **Checks**: ${r.checks} (Stage E: ${r.stageEChecks ?? 0}, Stage G: ${r.stageGChecks ?? 0}, IL2: ${r.il2Checks ?? 0}) · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
+              `- **Checks**: ${r.checks} (Stage E: ${r.stageEChecks ?? 0}, Stage G: ${r.stageGChecks ?? 0}, Stage H: ${r.stageHChecks ?? 0}, IL2: ${r.il2Checks ?? 0}) · **Imports**: \`${r.inlineDtlb.imports}\` (exact 5, \`env=0\`, \`wasi=0\`) · **\`codeFlagDirectWriteViolations\`**: \`${r.codeFlagDirectWriteViolations}\` · **\`pixelMathChanges\`**: \`${r.pixelMathChanges}\``,
               `- **CODE_FLAG (-6)**: \`status=${r.codeFlagTest.status}\`, \`directRc=${r.codeFlagTest.directRc}\`, \`jsWriteSlicesOnDirect=${r.codeFlagTest.jsWriteSlicesOnDirect}\`, \`codeFlagAborts=${r.codeFlagTest.codeFlagAborts}\``,
               "",
               "| Variant | 256×256 Layout | Op | JS median [min..max] (ms) | JS slices (r/w/pfR/pfW) | Direct DTLB median [min..max] (ms) | DTLB slices | Speedup | Verdict |",
@@ -90,6 +90,18 @@ jobs:
                 for (const [lo, ops] of Object.entries(layouts)) {
                   for (const [op, b] of Object.entries(ops)) {
                     lines.push(`| ${sz} | \`${lo}\` | \`${op}\` | ${b.jsMs} [${b.jsMin}..${b.jsMax}] | ${b.il2V128Ms} [${b.il2V128Min}..${b.il2V128Max}] | ${b.bulkMs} [${b.bulkMin}..${b.bulkMax}] | **${b.bulkVsV128}×** | **${b.bulkVsJs}×** | \`${b.bulkVsV128Verdict}\` |`);
+                  }
+                }
+              }
+            }
+            if (r.stageH && r.stageH.h3_strided2dBench) {
+              lines.push("", "### Stage H3: 2D Strided Rect Bulk vs `IL2 v128` vs JS (`5` trials, `0/0/0/0` JS calls, `pad=64B`)", "",
+                "| Size | Layout | Op | JS [min..max] | IL2 `v128` [min..max] | Bulk2D [min..max] | Bulk2D/v128 | Bulk2D/JS | Verdict |",
+                "|---|---|---|---:|---:|---:|---:|---:|---|");
+              for (const [sz, layouts] of Object.entries(r.stageH.h3_strided2dBench)) {
+                for (const [lo, ops] of Object.entries(layouts)) {
+                  for (const [op, b] of Object.entries(ops)) {
+                    lines.push(`| ${sz} | \`${lo}\` | \`${op}\` | ${b.jsMs} [${b.jsMin}..${b.jsMax}] | ${b.il2V128Ms} [${b.il2V128Min}..${b.il2V128Max}] | ${b.bulk2dMs} [${b.bulk2dMin}..${b.bulk2dMax}] | **${b.bulkVsV128}×** | **${b.bulkVsJs}×** | \`${b.verdict}\` |`);
                   }
                 }
               }
