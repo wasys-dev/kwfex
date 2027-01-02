@@ -3493,7 +3493,7 @@ if (kbtMem1WasmPath) {
     scatHost.roPages.delete(midScatPage);
 
     scatApi.kwfex_mem1_bind_dtlb(tlbRBase, tlbWBase, memBytes);
-    const GL_ITERS = 600;
+    const GL_ITERS = 900;
     const glScS = [], glSmS = [];
     for (let r = 0; r < 5; r++) {
       const t0 = performance.now();
@@ -3505,6 +3505,7 @@ if (kbtMem1WasmPath) {
     }
     const glScM = median(glScS), glSmM = median(glSmS);
     const glMinTrial = Math.min(...glScS, ...glSmS);
+    ok(glMinTrial >= 4.0, `KBT1_MEM1_GLYPH_ALPHA8_LCD minTrialMs=${glMinTrial.toFixed(3)} < 4.0`);
     scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
     console.log(`PASS [KBT1_MEM1_GLYPH_ALPHA8_LCD] cmds=4(solid+a8+solid+lcd)x${GL_ITERS} warm=0r/0w/0pf code_flag=-6 cow_ro=-5 sha=${glSmSha.slice(0, 12)} scalar_ms=${glScM.toFixed(3)}[${Math.min(...glScS).toFixed(3)}..${Math.max(...glScS).toFixed(3)}] simd_ms=${glSmM.toFixed(3)}[${Math.min(...glSmS).toFixed(3)}..${Math.max(...glSmS).toFixed(3)}] minTrialMs=${glMinTrial.toFixed(3)} simd_vs_scalar=${(glScM / Math.max(0.001, glSmM)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
 
@@ -3641,7 +3642,7 @@ if (kbtMem1WasmPath) {
       ok(uiSmSha === uiScSha, `KBT1_MEM1 ui256 aa16 SHA mismatch ${uiSmSha.slice(0, 12)} != ${uiScSha.slice(0, 12)}`);
       const uiH0 = scatApi.kbt1_mem1_aa16_cache_hits();
       const uiM0 = scatApi.kbt1_mem1_aa16_cache_misses();
-      const UI_ITERS = 16;
+      const UI_ITERS = 24;
       const uiScS = [], uiSmS = [];
       for (let r = 0; r < 5; r++) {
         const t0 = performance.now();
@@ -3655,6 +3656,7 @@ if (kbtMem1WasmPath) {
       const uiMisses = scatApi.kbt1_mem1_aa16_cache_misses() - uiM0;
       const uiScM = median(uiScS), uiSmM = median(uiSmS);
       const uiMinTrial = Math.min(...uiScS, ...uiSmS);
+      ok(uiMinTrial >= 4.0, `KBT1_MEM1_NUKLEAR_UI256_AA16 minTrialMs=${uiMinTrial.toFixed(3)} < 4.0`);
       scatApi.kwfex_mem1_bind_dtlb(0n, 0n, 0n);
       console.log(`PASS [KBT1_MEM1_NUKLEAR_UI256_AA16] cmds=256x${UI_ITERS} warm=0r/0w/0pf sha=${uiSmSha.slice(0, 12)} cache=${uiHits}h/${uiMisses}m scalar_ms=${uiScM.toFixed(3)}[${Math.min(...uiScS).toFixed(3)}..${Math.max(...uiScS).toFixed(3)}] simd_ms=${uiSmM.toFixed(3)}[${Math.min(...uiSmS).toFixed(3)}..${Math.max(...uiSmS).toFixed(3)}] minTrialMs=${uiMinTrial.toFixed(3)} simd_vs_scalar=${(uiScM / Math.max(0.001, uiSmM)).toFixed(2)}x mode=v8_mock_tlb_only liveLinuxIntegration=false`);
 
