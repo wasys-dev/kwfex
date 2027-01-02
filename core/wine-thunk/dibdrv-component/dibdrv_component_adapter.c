@@ -34,6 +34,7 @@
 #if KWFEX_COMP_WASM64
 extern int32_t kwfex_mem1_dispatch_v1(const void *req_ptr, int32_t *status_out);
 extern void    kwfex_mem1_cache_reset(void);
+extern int32_t kwfex_mem1_has_active_gen(void);
 extern int32_t kwfex_mem1_bulk_rect_copy_v1(uint64_t dst_va, int32_t dst_stride, uint64_t src_va, int32_t src_stride, int32_t width_px, int32_t height_px);
 extern int32_t kwfex_mem1_page_slice_read_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
 extern int32_t kwfex_mem1_page_slice_write_span(uint64_t va, int32_t max_bytes, uint32_t out_off_ptr);
@@ -161,6 +162,7 @@ static inline int32_t comp_guest_read_bytes(uint64_t va, void *dst, uint32_t len
   return 0;
 }
 static inline void kwfex_mem1_cache_reset(void) {}
+static inline int32_t kwfex_mem1_has_active_gen(void) { return 0; }
 #endif
 
 /* ============================================================================
@@ -799,6 +801,7 @@ static uint32_t g_mem0_pixel_ops = 0u;
 static uint64_t g_rect_scratch_va = 0u;
 static uint32_t g_rect_scratch_cap = 0u;
 static uint32_t g_clip_count = 0u;
+static uint32_t g_clip_dedup_hits = 0u;
 static RECT     g_clip_rects[KWFEX_KDF2_MAX_CLIP_RECTS];
 static uint32_t g_pat_pixels[64];
 static uint32_t g_pat_w = 0u, g_pat_h = 0u;
@@ -1676,16 +1679,29 @@ static int32_t comp_exec_one_cmd(const kwfex_kdf2_batch_hdr_v1 *hdr, const kwfex
   int32_t src_st = cmd->src_stride ? cmd->src_stride : (hdr->src_stride ? hdr->src_stride : dst_st);
 
   if (cmd->op == KWFEX_KDF2_OP_SET_CLIP_RGN) {
-    if (cmd->aux0 == 0u || cmd->aux_va == 0u) { g_clip_count = 0u; return 0; }
-    if (cmd->aux0 > KWFEX_KDF2_MAX_CLIP_RECTS || cmd->aux_bytes < 32u + cmd->aux0 * 16u)
-      return KWFEX_DIB_ST_EINVAL;
-    uint32_t rdh[8];
-    int32_t rc = comp_guest_read_bytes(cmd->aux_va, rdh, 32u);
+    if (cmd->aux0 == 0u || cmd->aux_va == 0u) {
+      if (g_clip_count == 0u) g_clip_dedup_hits++;
+      g_clip_count = 0u;
+      return 0;
+    }
+    if (cmd->aux0 > KWFEX_KDF2_MAX_CLIP_RECTS) return KWFEX_DIB_ST_EINVAL;
+    uint32_t nbytes = 32u + cmd->aux0 * 16u;
+    if (cmd->aux_bytes < nbytes) return KWFEX_DIB_ST_EINVAL;
+    /* Stage AI: single contiguous guest read (halves DTLB lookups vs header+rects)
+     * plus same-clip dedup skipping redundant clip-state rewrites. */
+    uint8_t rgnbuf[32u + KWFEX_KDF2_MAX_CLIP_RECTS * 16u];
+    int32_t rc = comp_guest_read_bytes(cmd->aux_va, rgnbuf, nbytes);
     if (rc != 0) return rc;
+    uint32_t rdh[8];
+    memcpy(rdh, rgnbuf, 32u);
     /* RGNDATAHEADER: dwSize=32, iType=RDH_RECTANGLES(1), nCount==aux0 */
     if (rdh[0] != 32u || rdh[1] != 1u || rdh[2] != cmd->aux0) return KWFEX_DIB_ST_EINVAL;
-    rc = comp_guest_read_bytes(cmd->aux_va + 32u, g_clip_rects, cmd->aux0 * 16u);
-    if (rc != 0) return rc;
+    uint32_t rbytes = cmd->aux0 * 16u;
+    if (g_clip_count == cmd->aux0 && memcmp(g_clip_rects, rgnbuf + 32u, rbytes) == 0) {
+      g_clip_dedup_hits++;
+      return 0;
+    }
+    memcpy(g_clip_rects, rgnbuf + 32u, rbytes);
     g_clip_count = cmd->aux0;
     return 0;
   }
@@ -2204,6 +2220,8 @@ __attribute__((visibility("default"))) kwfex_kdf2_result_v1    *kwfex_comp_kdf2_
 __attribute__((visibility("default"))) const struct gdi_dc_funcs *kwfex_comp_driver_ptr(void) { return &dib_driver; }
 __attribute__((visibility("default"))) uint32_t kwfex_comp_in_module_kpf1_calls(void) { return g_in_module_kpf1_calls; }
 __attribute__((visibility("default"))) uint32_t kwfex_comp_mem0_pixel_ops(void) { return g_mem0_pixel_ops; }
+__attribute__((visibility("default"))) uint32_t kwfex_comp_clip_dedup_hits(void) { return g_clip_dedup_hits; }
+__attribute__((visibility("default"))) void     kwfex_comp_clip_dedup_reset(void) { g_clip_dedup_hits = 0u; }
 
 __attribute__((visibility("default")))
 void kwfex_comp_reset_state(void) {
@@ -2232,7 +2250,9 @@ int32_t kwfex_comp_kdf2_dispatch(void) {
     g_kdf2_res.status = KWFEX_DIB_ST_EINVAL;
     return KWFEX_DIB_ST_EINVAL;
   }
-  kwfex_mem1_cache_reset();
+  /* Stage AI: skip redundant software-cache epoch bump when gen_v2 + dtlb_v2
+   * are active (generation word handles invalidation coherently across calls). */
+  if (!kwfex_mem1_has_active_gen()) kwfex_mem1_cache_reset();
   g_rect_scratch_va = g_kdf2_hdr.rect_scratch_va;
   g_rect_scratch_cap = g_rect_scratch_va ? 4096u : 0u;
   g_in_module_kpf1_calls = 0u;

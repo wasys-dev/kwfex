@@ -1194,6 +1194,113 @@ try {
   assert.equal(ex2.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
   console.log(`KDF2_DUAL_BUS_COEXIST_PASS insts=2 asid64=1 gen_arg2_mode_check=1 hot_preserved=B,C warm_slices=${busWarm.readSlices}r/${busWarm.writeSlices}w code_flag=-6,-6 cow_ro=-5,-5 gen_v2_synced=1 unbind_all=1 bytes_mutated=0 mode=v8_mock_tlb_only`);
 
+  // 17. Stage AI: tp2-shaped SET_CLIP_RGN + RoundRect(BS_SOLID/BS_NULL) + Ellipse + LineTo
+  // 20 back-to-back op=15 batches under bind_dtlb_v2 + bind_gen_v2 (NO reset_state between batches):
+  // proves warm_slices=0r/0w, preflight=0r/0w, dtlb_misses=0, same-clip memcmp dedup hits,
+  // changed-clip non-dedup, gen_v2 invalidation coherence, and bit-exact SHA-256 vs native oracle.
+  const tp2Cmds = [
+    { op: OP.SET_CLIP_RGN, aux0: 3, auxVa: AUX_VA, auxBytes: rgnBytes.length },
+    { op: OP.ROUNDRECT, l: 6, t: 6, r: 34, b: 30, aux0: 8, aux1: 8, pen: 0x00ffffff, brush: 0x00224466, brushStyle: BS.SOLID },
+    { op: OP.ROUNDRECT, l: 20, t: 18, r: 58, b: 56, aux0: 10, aux1: 10, pen: 0x0000ffcc, brush: 0x00ff00ff, brushStyle: BS.NULL },
+    { op: OP.ELLIPSE, l: 10, t: 34, r: 36, b: 58, pen: 0x00ffaa22, brush: 0x00442266, brushStyle: BS.SOLID },
+    { op: OP.LINETO, l: 4, t: 12, r: 60, b: 52, pen: 0x0066ddff },
+  ];
+  const tp2AltCmds = [
+    { op: OP.SET_CLIP_RGN, aux0: 1, auxVa: AUX_VA, auxBytes: leftClipRgn.length },
+    { op: OP.ROUNDRECT, l: 18, t: 12, r: 50, b: 48, aux0: 6, aux1: 6, pen: 0x00ff4488, brush: 0x00113355, brushStyle: BS.SOLID },
+    { op: OP.ROUNDRECT, l: 22, t: 16, r: 48, b: 44, aux0: 4, aux1: 4, pen: 0x00ffff00, brush: 0x00123456, brushStyle: BS.NULL },
+    { op: OP.ELLIPSE, l: 24, t: 20, r: 46, b: 42, pen: 0x0000ff00, brush: 0x00331144, brushStyle: BS.SOLID },
+    { op: OP.LINETO, l: 20, t: 14, r: 49, b: 49, pen: 0x00ffffff },
+  ];
+  const runTp2Oracle = (tag, cmds, auxBytes, dstInBytes) => {
+    const hdrB = encodeHdr({ cmdCount: cmds.length, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA });
+    const cBytes = cmds.map(encodeCmd);
+    const reqB = new Uint8Array(64 + cmds.length * 128 + 4 + auxBytes.length);
+    reqB.set(hdrB, 0);
+    cBytes.forEach((cb, i) => reqB.set(cb, 64 + i * 128));
+    const auxOff = 64 + cmds.length * 128;
+    new DataView(reqB.buffer).setUint32(auxOff, auxBytes.length, true);
+    reqB.set(auxBytes, auxOff + 4);
+    const pReq = join(tmp, `${tag}.req`), pDst = join(tmp, `${tag}.dst`), pSrc = join(tmp, `${tag}.src`), pOut = join(tmp, `${tag}.out`);
+    writeFileSync(pReq, reqB); writeFileSync(pDst, dstInBytes); writeFileSync(pSrc, srcBase);
+    execFileSync(oraclePath, [pReq, pDst, pSrc, pOut]);
+    return readFileSync(pOut);
+  };
+  const tp2OracleOut = runTp2Oracle("tp2_clip", tp2Cmds, rgnBytes, dstBase);
+  const tp2OracleSha = sha256(tp2OracleOut);
+  const tp2AltOracleSha = sha256(runTp2Oracle("tp2_clip_alt", tp2AltCmds, leftClipRgn, tp2OracleOut));
+
+  const tp2Hdr = encodeHdr({ cmdCount: tp2Cmds.length, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA });
+  const tp2CmdBytes = tp2Cmds.map(encodeCmd);
+  const tp2AltHdr = encodeHdr({ cmdCount: tp2AltCmds.length, dstVa: DST_VA, srcVa: SRC_VA, rectScratchVa: RECTS_VA });
+  const tp2AltCmdBytes = tp2AltCmds.map(encodeCmd);
+  const ASID_TP2 = 7n;
+  host.setMode(DST_VA, LEN, { cowRo: false, codeMarked: false });
+  host.writeBytes(DST_VA, dstBase);
+  host.writeBytes(SRC_VA, srcBase);
+  host.writeBytes(AUX_VA, rgnBytes);
+  host.writeDtlbTables(TLB_R_BASE, TLB_W_BASE);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(TLB_R_BASE, TLB_W_BASE, memBytes, ASID_TP2) | 0, 0, "tp2 bind_dtlb_v2 failed");
+  new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 100n, true);
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(GEN_V2_OFF, 1, ASID_TP2) | 0, 0, "tp2 bind_gen_v2 failed");
+  ex.kwfex_comp_reset_state();
+  ex.kwfex_comp_clip_dedup_reset();
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(tp2Hdr, hdrPtr);
+    tp2CmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128));
+  }
+  // Cold batch 0 populates DTLB v2 and active clip state
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, "tp2 cold batch 0 failed");
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), tp2OracleSha, "tp2 cold batch 0 SHA mismatch");
+  // Reset counters ONLY (keep DTLB v2 + gen_v2 + active clip warm across 19 back-to-back batches!)
+  host.resetCounts();
+  ex.kwfex_mem1_dtlb_stats_reset();
+  ex.kwfex_comp_clip_dedup_reset();
+  const tp2GenBefore = ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0;
+  for (let i = 1; i < 20; i++) {
+    assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, `tp2 warm batch ${i} failed`);
+  }
+  const tp2Warm = host.getCounts();
+  const tp2Hits = ex.kwfex_mem1_dtlb_hits() >>> 0;
+  const tp2Misses = ex.kwfex_mem1_dtlb_misses() >>> 0;
+  const tp2DedupHits = ex.kwfex_comp_clip_dedup_hits() >>> 0;
+  const tp2GenAfterWarm = ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0;
+  assert.equal(tp2Warm.readSlices, 0, `tp2 expected 0 warm readSlices, got ${tp2Warm.readSlices}`);
+  assert.equal(tp2Warm.writeSlices, 0, `tp2 expected 0 warm writeSlices, got ${tp2Warm.writeSlices}`);
+  assert.equal(tp2Warm.preflightReads, 0, `tp2 expected 0 warm preflightReads, got ${tp2Warm.preflightReads}`);
+  assert.equal(tp2Warm.preflightWrites, 0, `tp2 expected 0 warm preflightWrites, got ${tp2Warm.preflightWrites}`);
+  assert.equal(tp2Misses, 0, `tp2 expected 0 warm dtlbMisses, got ${tp2Misses}`);
+  assert.ok(tp2Hits > 0, "tp2 expected warm dtlbHits > 0");
+  assert.equal(tp2DedupHits, 19, `tp2 expected 19 clip dedup hits, got ${tp2DedupHits}`);
+  assert.equal(tp2GenAfterWarm, tp2GenBefore, "tp2 unchanged gen_v2 must not invalidate");
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), tp2OracleSha, "tp2 warm batch 19 SHA mismatch");
+  // Batch 20: changed clip region MUST NOT dedup, and output must match native oracle!
+  host.writeBytes(AUX_VA, leftClipRgn);
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(tp2AltHdr, hdrPtr);
+    tp2AltCmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128));
+  }
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, "tp2 changed-clip batch failed");
+  assert.equal(ex.kwfex_comp_clip_dedup_hits() >>> 0, 19, "tp2 changed clip must not increment dedup hits");
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), tp2AltOracleSha, "tp2 changed-clip SHA mismatch");
+  // Batch 21: gen_v2 bump triggers exactly 1 invalidation and stays bit-exact!
+  host.writeBytes(DST_VA, dstBase);
+  host.writeBytes(AUX_VA, rgnBytes);
+  {
+    const m1 = new Uint8Array(ex.memory.buffer);
+    m1.set(tp2Hdr, hdrPtr);
+    tp2CmdBytes.forEach((cb, i) => m1.set(cb, cmdsPtr + i * 128));
+  }
+  new DataView(host.memory.buffer).setBigUint64(Number(GEN_V2_OFF), 101n, true);
+  assert.equal(ex.kwfex_comp_kdf2_dispatch() | 0, 0, "tp2 post-gen-bump batch failed");
+  assert.equal(ex.kwfex_mem1_dtlb_get_gen_invalidations() >>> 0, tp2GenBefore + 1, "tp2 gen_v2 bump must invalidate once");
+  assert.equal(sha256(host.readBytes(DST_VA, LEN)), tp2OracleSha, "tp2 post-gen-bump SHA mismatch");
+  assert.equal(ex.kwfex_mem1_bind_gen_v2(0n, 0, ASID_TP2) | 0, 0);
+  assert.equal(ex.kwfex_mem1_bind_dtlb_v2(0n, 0n, 0n, 0n) | 0, 0);
+  console.log(`KDF2_TP2_CLIP_ZERO_SLICE_PASS batches=20 warm_batches=19 warm_slices=${tp2Warm.readSlices}r/${tp2Warm.writeSlices}w warm_pf=${tp2Warm.preflightReads}r/${tp2Warm.preflightWrites}w dtlb_hits=${tp2Hits} dtlb_misses=${tp2Misses} clip_dedup_hits=${tp2DedupHits} changed_clip_ok=1 gen_v2_inv=1 oracle_exact=1 mode=v8_mock_tlb_only`);
+
   const report = {
     schema: "kwfex.dibdrv-component-mem1-report.v1",
     mode: "v8_mock_tlb_only",

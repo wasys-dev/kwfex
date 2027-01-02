@@ -76,6 +76,8 @@ wasm-ld-22 -mwasm64 --no-entry --gc-sections --allow-undefined --export-memory \
   --export=kwfex_comp_driver_ptr \
   --export=kwfex_comp_in_module_kpf1_calls \
   --export=kwfex_comp_mem0_pixel_ops \
+  --export=kwfex_comp_clip_dedup_hits \
+  --export=kwfex_comp_clip_dedup_reset \
   --export=kwfex_comp_reset_state \
   --export=kwfex_comp_kdf2_dispatch \
   --export=kwfex_mem1_dispatch_v1 \
