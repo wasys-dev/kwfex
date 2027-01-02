@@ -1629,6 +1629,218 @@ if (kbtMem1WasmPath) {
   ok(sha256(fragHost.readBytes(KB_DIB, KB_DIB_BYTES)) === pm64SimdSha,
     "KBT1_MEM1 fragmented 4K PFN SHA-256 exact match");
 
+  /* Phase 2 Win32 GDI ops: STRETCH_RECT (op=7), TRANSPARENT_BLT (op=8), BLEND_SRC_ALPHA (op=9) */
+  const win32Src = new Uint8Array(64 * 64 * 4);
+  for (let y = 0; y < 64; y++) {
+    for (let x = 0; x < 64; x++) {
+      const i = (y * 64 + x) * 4;
+      if (((x >> 2) + (y >> 2)) % 3 === 0) {
+        /* Magenta chroma key (0x00ff00ff) in BGRA: B=255, G=0, R=255, A=varying */
+        win32Src[i + 0] = 0xff; win32Src[i + 1] = 0x00; win32Src[i + 2] = 0xff;
+        win32Src[i + 3] = (x & 1) ? 0 : 0xff;
+      } else {
+        const a = (x * 7 + y * 5) & 0xff;
+        /* Deliberately include non-zero RGB when a==0 to test Wine 11.0 BLEND_SRC_ALPHA exactness! */
+        win32Src[i + 0] = (x * 3 + 17) & 0xff;
+        win32Src[i + 1] = (y * 4 + 29) & 0xff;
+        win32Src[i + 2] = ((x + y) * 2 + 11) & 0xff;
+        win32Src[i + 3] = (x === 0 && y < 4) ? 0 : a;
+      }
+    }
+  }
+  const win32SrcPremul = new Uint8Array(win32Src);
+  for (let i = 0; i < win32SrcPremul.length; i += 4) {
+    const a = win32Src[i + 3];
+    if (a === 0 && i < 64 * 4 * 4) continue; /* keep test non-zero RGB @ a==0! */
+    win32SrcPremul[i + 0] = Math.floor((win32Src[i + 0] * a + 127) / 255);
+    win32SrcPremul[i + 1] = Math.floor((win32Src[i + 1] * a + 127) / 255);
+    win32SrcPremul[i + 2] = Math.floor((win32Src[i + 2] * a + 127) / 255);
+  }
+  const makeWin32Cmd = (op, flags, dx, dy, dw, dh, colorOrWh, srcFmt = 0) => {
+    const c = Buffer.alloc(64);
+    c.writeUInt32LE(op, 0);
+    c.writeUInt32LE(flags, 4);
+    c.writeInt32LE(dx, 8); c.writeInt32LE(dy, 12);
+    c.writeUInt32LE(dw, 16); c.writeUInt32LE(dh, 20);
+    c.writeUInt32LE(colorOrWh >>> 0, 24);
+    c.writeUInt32LE(srcFmt, 28);
+    c.writeBigUInt64LE(KB_ATLAS, 32);
+    c.writeUInt32LE(64 * 4, 40);
+    c.writeUInt32LE(0, 44); c.writeUInt32LE(0, 48);
+    c.writeUInt32LE(64, 56); c.writeUInt32LE(64, 60);
+    return c;
+  };
+  const swapRb = (px) => ((px & 0xff) << 16) | ((px >>> 16) & 0xff) | (px & 0xff00ff00);
+
+  /* op=7: STRETCH_RECT (nearest & bilinear, clipped + cross-format RGBA->BGRA + COW_RO) */
+  m1Host.writeBytes(KB_ATLAS, win32Src);
+  for (const [modeName, bil, dx, dy, dw, dh, srcFmt] of [
+    ["nearest_same", 0, 10, 12, 130, 95, 0],
+    ["nearest_swap", 0, -5, 20, 100, 80, 1],
+    ["bilinear_same", 1, 16, 16, 129, 97, 0],
+    ["bilinear_swap", 1, 480, 200, 80, 80, 1],
+  ]) {
+    const cmd = makeWin32Cmd(7, bil, dx, dy, dw, dh, (64) | (64 << 16), srcFmt);
+    m1Host.writeBytes(KB_CMDS, cmd);
+    m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+    m1Host.writeBytes(KB_REQ, buildKbtReq(1, KB_CMDS));
+    if (modeName === "nearest_same") {
+      m1Host.roPages.add(kbMidPage);
+      ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === -5 &&
+         Buffer.from(m1Host.readBytes(KB_DIB, KB_DIB_BYTES)).equals(kbtOracleFrame),
+        "KBT1_MEM1 STRETCH_RECT COW-RO -5 zero mutation");
+      m1Host.roPages.delete(kbMidPage);
+    }
+    ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, `KBT1_MEM1 STRETCH_RECT ${modeName} ok`);
+    const ref = new Uint8Array(kbtOracleFrame);
+    const rdv = new DataView(ref.buffer);
+    const sdv = new DataView(win32Src.buffer);
+    const xLo = Math.max(0, dx), yLo = Math.max(0, dy);
+    const xHi = Math.min(KB_W, dx + dw), yHi = Math.min(KB_H, dy + dh);
+    for (let y = yLo; y < yHi; y++) {
+      for (let x = xLo; x < xHi; x++) {
+        let px = 0;
+        if (!bil) {
+          const sx = Math.floor(((x - dx) * 64) / dw);
+          const sy = Math.floor(((y - dy) * 64) / dh);
+          px = sdv.getUint32((sy * 64 + sx) * 4, true);
+        } else {
+          const uFp = dw > 1 ? Math.floor(((x - dx) * 63 * 256) / (dw - 1)) : 0;
+          const vFp = dh > 1 ? Math.floor(((y - dy) * 63 * 256) / (dh - 1)) : 0;
+          const x0 = uFp >> 8, fx = uFp & 255, x1 = Math.min(63, x0 + 1);
+          const y0 = vFp >> 8, fy = vFp & 255, y1 = Math.min(63, y0 + 1);
+          const p00 = sdv.getUint32((y0 * 64 + x0) * 4, true);
+          const p10 = sdv.getUint32((y0 * 64 + x1) * 4, true);
+          const p01 = sdv.getUint32((y1 * 64 + x0) * 4, true);
+          const p11 = sdv.getUint32((y1 * 64 + x1) * 4, true);
+          let out = 0;
+          for (let sh = 0; sh < 32; sh += 8) {
+            const top = ((p00 >>> sh) & 255) * (256 - fx) + ((p10 >>> sh) & 255) * fx;
+            const bot = ((p01 >>> sh) & 255) * (256 - fx) + ((p11 >>> sh) & 255) * fx;
+            out |= Math.min(255, (top * (256 - fy) + bot * fy + 32768) >>> 16) << sh;
+          }
+          px = out >>> 0;
+        }
+        rdv.setUint32((y * KB_W + x) * 4, (srcFmt === 0 ? px : swapRb(px)) >>> 0, true);
+      }
+    }
+    const expSha = sha256(ref);
+    ok(sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES)) === expSha,
+      `KBT1_MEM1 STRETCH_RECT ${modeName} SHA-256 exact`);
+    /* Also verify fragmented 4K PFN parity on bilinear */
+    if (modeName === "bilinear_same") {
+      fragHost.writeBytes(KB_ATLAS, win32Src);
+      fragHost.writeBytes(KB_CMDS, cmd);
+      fragHost.writeBytes(KB_DIB, kbtOracleFrame);
+      fragHost.writeBytes(KB_REQ, buildKbtReq(1, KB_CMDS));
+      ok(fragInst.exports.kbt1_exec_batch_mem1(KB_REQ) === 0 &&
+         sha256(fragHost.readBytes(KB_DIB, KB_DIB_BYTES)) === expSha,
+        "KBT1_MEM1 STRETCH_RECT bilinear frag4k SHA-256 exact");
+    }
+  }
+
+  /* op=8: TRANSPARENT_BLT (SIMD128 i32x4.eq + v128.bitselect vs scalar vs ref) */
+  for (const [label, srcFmt, dx] of [["same_fmt", 0, 11], ["swap_fmt", 1, 13]]) {
+    const keyArgb = 0x00ff00ff;
+    const cmd = makeWin32Cmd(8, 0, dx, 14, 63, 62, keyArgb, srcFmt);
+    m1Host.writeBytes(KB_CMDS, cmd);
+    m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+    m1Host.writeBytes(KB_REQ, buildKbtReq(1, KB_CMDS));
+    ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, `KBT1_MEM1 TRANSPARENT_BLT ${label} simd ok`);
+    const simdSha = sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES));
+    m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+    ok(kbtM1.kbt1_exec_batch_mem1_scalar(KB_REQ) === 0, `KBT1_MEM1 TRANSPARENT_BLT ${label} scalar ok`);
+    const scalSha = sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES));
+    const ref = new Uint8Array(kbtOracleFrame);
+    const rdv = new DataView(ref.buffer);
+    const sdv = new DataView(win32Src.buffer);
+    for (let y = 0; y < 62; y++) {
+      for (let x = 0; x < 63; x++) {
+        const spx = sdv.getUint32((y * 64 + x) * 4, true);
+        if ((spx & 0x00ffffff) === 0x00ff00ff) continue;
+        rdv.setUint32(((y + 14) * KB_W + (x + dx)) * 4, (srcFmt === 0 ? spx : swapRb(spx)) >>> 0, true);
+      }
+    }
+    const expSha = sha256(ref);
+    ok(simdSha === expSha && scalSha === expSha,
+      `KBT1_MEM1 TRANSPARENT_BLT ${label} simd==scalar==ref exact`);
+    if (label === "same_fmt") {
+      fragHost.writeBytes(KB_ATLAS, win32Src);
+      fragHost.writeBytes(KB_CMDS, cmd);
+      fragHost.writeBytes(KB_DIB, kbtOracleFrame);
+      fragHost.writeBytes(KB_REQ, buildKbtReq(1, KB_CMDS));
+      ok(fragInst.exports.kbt1_exec_batch_mem1(KB_REQ) === 0 &&
+         sha256(fragHost.readBytes(KB_DIB, KB_DIB_BYTES)) === expSha,
+        "KBT1_MEM1 TRANSPARENT_BLT frag4k SHA-256 exact");
+    }
+  }
+
+  /* op=9: BLEND_SRC_ALPHA (exact Wine 11.0 AC_SRC_ALPHA + ca, incl. non-zero RGB @ sa==0!) */
+  m1Host.writeBytes(KB_ATLAS, win32SrcPremul);
+  for (const [label, ca, srcFmt] of [["ca255_same", 255, 0], ["ca180_same", 180, 0], ["ca180_swap", 180, 1]]) {
+    const cmd = makeWin32Cmd(9, ca, 7, 9, 63, 61, 0, srcFmt);
+    m1Host.writeBytes(KB_CMDS, cmd);
+    m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+    m1Host.writeBytes(KB_REQ, buildKbtReq(1, KB_CMDS));
+    ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, `KBT1_MEM1 BLEND_SRC_ALPHA ${label} simd ok`);
+    const simdSha = sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES));
+    m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+    ok(kbtM1.kbt1_exec_batch_mem1_scalar(KB_REQ) === 0, `KBT1_MEM1 BLEND_SRC_ALPHA ${label} scalar ok`);
+    const scalSha = sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES));
+    const ref = new Uint8Array(kbtOracleFrame);
+    for (let y = 0; y < 61; y++) {
+      for (let x = 0; x < 63; x++) {
+        const si = (y * 64 + x) * 4, di = ((y + 9) * KB_W + (x + 7)) * 4;
+        const srI = srcFmt === 0 ? 2 : 0, sbI = srcFmt === 0 ? 0 : 2;
+        const scB = ca === 255 ? win32SrcPremul[si + sbI] : Math.floor((win32SrcPremul[si + sbI] * ca + 127) / 255);
+        const scG = ca === 255 ? win32SrcPremul[si + 1]   : Math.floor((win32SrcPremul[si + 1]   * ca + 127) / 255);
+        const scR = ca === 255 ? win32SrcPremul[si + srI] : Math.floor((win32SrcPremul[si + srI] * ca + 127) / 255);
+        const scA = ca === 255 ? win32SrcPremul[si + 3]   : Math.floor((win32SrcPremul[si + 3]   * ca + 127) / 255);
+        const ia = 255 - scA;
+        ref[di + 0] = Math.min(255, scB + Math.floor((kbtOracleFrame[di + 0] * ia + 127) / 255));
+        ref[di + 1] = Math.min(255, scG + Math.floor((kbtOracleFrame[di + 1] * ia + 127) / 255));
+        ref[di + 2] = Math.min(255, scR + Math.floor((kbtOracleFrame[di + 2] * ia + 127) / 255));
+        ref[di + 3] = Math.min(255, scA + Math.floor((kbtOracleFrame[di + 3] * ia + 127) / 255));
+      }
+    }
+    const expSha = sha256(ref);
+    ok(simdSha === expSha && scalSha === expSha,
+      `KBT1_MEM1 BLEND_SRC_ALPHA ${label} simd==scalar==ref exact`);
+  }
+
+  /* 64-cmd Win32 GDI mix (32 TRANSPARENT_BLT + 32 BLEND_SRC_ALPHA) SIMD vs scalar benchmark */
+  const w32Mix = Buffer.alloc(64 * 64);
+  for (let i = 0; i < 64; i++) {
+    const dx = (i * 23) % (KB_W - 64);
+    const dy = (i * 19) % (KB_H - 64);
+    const cmd = (i & 1) === 0
+      ? makeWin32Cmd(8, 0, dx, dy, 64, 64, 0x00ff00ff, 0)
+      : makeWin32Cmd(9, i % 4 === 1 ? 255 : 180, dx, dy, 64, 64, 0, 0);
+    cmd.copy(w32Mix, i * 64);
+  }
+  m1Host.writeBytes(KB_CMDS, w32Mix);
+  m1Host.writeBytes(KB_REQ, buildKbtReq(64, KB_CMDS));
+  for (let w = 0; w < 3; w++) ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, "w32 mix simd warm");
+  const w32SimdSamples = [];
+  for (let r = 0; r < 11; r++) {
+    m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+    const t0 = performance.now();
+    ok(kbtM1.kbt1_exec_batch_mem1(KB_REQ) === 0, "w32 mix simd ok");
+    w32SimdSamples.push(performance.now() - t0);
+  }
+  const w32SimdSha = sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES));
+  for (let w = 0; w < 3; w++) ok(kbtM1.kbt1_exec_batch_mem1_scalar(KB_REQ) === 0, "w32 mix scalar warm");
+  const w32ScalSamples = [];
+  for (let r = 0; r < 11; r++) {
+    m1Host.writeBytes(KB_DIB, kbtOracleFrame);
+    const t0 = performance.now();
+    ok(kbtM1.kbt1_exec_batch_mem1_scalar(KB_REQ) === 0, "w32 mix scalar ok");
+    w32ScalSamples.push(performance.now() - t0);
+  }
+  ok(sha256(m1Host.readBytes(KB_DIB, KB_DIB_BYTES)) === w32SimdSha, "w32 mix simd==scalar exact");
+  const w32SimdMs = median(w32SimdSamples), w32ScalMs = median(w32ScalSamples);
+  console.log(`PASS [KBT1_MEM1_WIN32_OPS] ops=stretch_nearest,stretch_bilinear,transparent_blt,blend_src_alpha w32_mix64_scalar_ms=${w32ScalMs.toFixed(3)} w32_mix64_simd_ms=${w32SimdMs.toFixed(3)} simd_vs_scalar=${(w32ScalMs / Math.max(0.001, w32SimdMs)).toFixed(2)}x frag4k=exact cow_ro=-5 liveLinuxIntegration=false`);
+
   kbtMem1Report = {
     imports: m1Imps.length,
     guestMemImport: "kwfex_guest_mem.memory",
@@ -1639,6 +1851,11 @@ if (kbtMem1WasmPath) {
     mem0Bgra64Ms: Number(pm64SimdMs.toFixed(3)),
     speedupVsMem0X: Number(mem1VsMem0X.toFixed(2)),
     fragmented4kPfnParity: "exact",
+    win32OpsMix64: {
+      scalarMs: Number(w32ScalMs.toFixed(3)),
+      simdMs: Number(w32SimdMs.toFixed(3)),
+      simdVsScalarX: Number((w32ScalMs / Math.max(0.001, w32SimdMs)).toFixed(2)),
+    },
   };
   console.log(`PASS [KBT1_MEM1_ZERO_COPY] imports=5 copy_b2p=0 copy_p2b=0 bgra64_mem0_ms=${pm64SimdMs.toFixed(3)} bgra64_mem1_ms=${m1Bgra64Ms.toFixed(3)} mem1_vs_mem0=${mem1VsMem0X.toFixed(2)}x slices=${m1Bgra64Slices.read}r/${m1Bgra64Slices.write}w frag4k=exact cow_ro=-5 code_flag=-6 unmapped=-1 overlap=-7 liveLinuxIntegration=false`);
 }

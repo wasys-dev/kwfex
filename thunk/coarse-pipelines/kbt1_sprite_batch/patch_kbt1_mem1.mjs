@@ -451,6 +451,7 @@ assert.ok(hasSeq([0xfc, 0x0a, 0x00, 0x00]), "missing inlined memory.copy (g2g)")
 assert.ok(hasSeq([0xfc, 0x0a, 0x01, 0x00]), "missing inlined memory.copy (g2p)");
 assert.ok(hasSeq([0xfc, 0x0a, 0x00, 0x01]), "missing inlined memory.copy (p2g)");
 assert.ok(hasSeq([0xfd, 0x95, 0x01]),       "missing SIMD128 i16x8.mul (0xfd 0x95 0x01)");
+assert.ok(hasSeq([0xfd, 0x52]),             "missing SIMD128 v128.bitselect (0xfd 0x52)");
 
 writeFileSync(outPath, outBytes);
 console.log(`PATCH_KBT1_MEM1_OK bytes=${outBytes.length} imports=${imps.length} inlined_mem1_ops=${totalInlined} shifted_priv_mem_ops=${totalShifted} opcodes=v128.load,v128.store,memory.copy,i16x8.mul`);

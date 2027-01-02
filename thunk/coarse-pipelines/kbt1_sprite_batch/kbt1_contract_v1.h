@@ -28,7 +28,17 @@ enum {
   KBT1_CMD_BLIT_CONST_ALPHA = 4u,
   KBT1_CMD_SCROLL_SELF      = 5u, /* Directional memmove-safe self-overlapping pan/scroll */
   KBT1_CMD_BLIT_PREMUL_ALPHA = 6u, /* Exact Win32 GdiAlphaBlend AC_SRC_OVER|AC_SRC_ALPHA; flags&0xff = const_alpha */
+  KBT1_CMD_STRETCH_RECT      = 7u, /* Scaled blit: color_argb = (src_w&0xffff)|((src_h&0xffff)<<16); flags&1 = bilinear */
+  KBT1_CMD_TRANSPARENT_BLT   = 8u, /* Win32 TransparentBlt 32bpp chroma-key: skip src_rgb == (color_argb&0x00ffffffu) */
+  KBT1_CMD_BLEND_SRC_ALPHA   = 9u, /* Exact Wine 11.0 AC_SRC_ALPHA premul + SourceConstantAlpha (flags&0xff) */
 };
+
+/* Flags & packed source-dimension helpers for KBT1_CMD_STRETCH_RECT (op=7): */
+#define KBT1_STRETCH_NEAREST      0u
+#define KBT1_STRETCH_BILINEAR     1u
+#define KBT1_STRETCH_SRC_WH(w, h) (((uint32_t)(w) & 0xffffu) | (((uint32_t)(h) & 0xffffu) << 16u))
+#define KBT1_STRETCH_SRC_W(c)     ((c)->color_argb & 0xffffu)
+#define KBT1_STRETCH_SRC_H(c)     (((c)->color_argb >> 16u) & 0xffffu)
 
 /* Optional bit flags for kbt1_cmd_v1.flags when op == KBT1_CMD_BLIT_PREMUL_ALPHA: */
 #define KBT1_PREMUL_FLAG_CONST_ONLY 0x100u /* Exact Wine 11.0 AlphaFormat=0: single-round (s*ca + d*(255-ca))/255 across BGRA */
