@@ -1656,6 +1656,7 @@ struct NestedPageSliceLoop {
   PHINode *Reduction = nullptr;
   PHINode *ReductionExit = nullptr;
   SmallVector<std::pair<PHINode *, PHINode *>, 4> LiveOutBackPhis;
+  SmallVector<std::pair<PHINode *, PHINode *>, 4> MergeLiveOutBackPhis;
   bool ReadsDst = false;
   bool BulkCopy = false;
   SmallVector<LoadInst *, 2> Loads;
@@ -2230,15 +2231,43 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
       Out.LiveOutBackPhis.push_back({&ExitPhi, OwnerPhi});
     }
   }
+  BasicBlock *ExitMerge = nullptr;
+  if (!Out.ReadOnly && Exit->getSinglePredecessor() == Header) {
+    if (auto *ExitBr = dyn_cast<BranchInst>(Exit->getTerminator());
+        ExitBr && ExitBr->isUnconditional())
+      ExitMerge = ExitBr->getSuccessor(0);
+  }
+  auto FindOwnerPhiForBack = [&](Value *V) -> PHINode * {
+    for (PHINode *Phi : Out.Phis)
+      if (Phi->getIncomingValue(Phi->getBasicBlockIndex(Header)) == V)
+        return Phi;
+    return nullptr;
+  };
   auto IsAllowedLiveOutUse = [&](Instruction *UserInst, Value *Def) -> bool {
     if (Out.ReadOnly && UserInst == Out.ReductionExit) return true;
     auto *EP = dyn_cast<PHINode>(UserInst);
-    if (!EP || EP->getParent() != Exit) return false;
-    for (auto &Pair : Out.LiveOutBackPhis)
-      if (Pair.first == EP &&
-          Pair.second->getIncomingValue(
-              Pair.second->getBasicBlockIndex(Header)) == Def)
-        return true;
+    if (!EP) return false;
+    if (EP->getParent() == Exit) {
+      for (auto &Pair : Out.LiveOutBackPhis)
+        if (Pair.first == EP &&
+            Pair.second->getIncomingValue(
+                Pair.second->getBasicBlockIndex(Header)) == Def)
+          return true;
+      return false;
+    }
+    if (ExitMerge && EP->getParent() == ExitMerge) {
+      int Idx = EP->getBasicBlockIndex(Exit);
+      if (Idx < 0 || EP->getIncomingValue(Idx) != Def) return false;
+      PHINode *OwnerPhi = FindOwnerPhiForBack(Def);
+      if (!OwnerPhi) return false;
+      // Ensure every incoming edge from Exit matches this OwnerPhi.
+      for (unsigned k = 0; k != EP->getNumIncomingValues(); ++k)
+        if (EP->getIncomingBlock(k) == Exit &&
+            EP->getIncomingValue(k) != Def)
+          return false;
+      Out.MergeLiveOutBackPhis.push_back({EP, OwnerPhi});
+      return true;
+    }
     return false;
   };
   for (PHINode *Phi : Out.Phis) {
@@ -2258,12 +2287,7 @@ bool matchNestedPageSliceLoop(Loop &L, const DataLayout &DL,
       auto *UserInst = dyn_cast<Instruction>(U);
       if (!UserInst || (UserInst->getParent() != Header &&
                         !IsAllowedLiveOutUse(UserInst, &I))) {
-        Reason = std::string("loop_computation_escapes_inner_loop(") +
-                 I.getOpcodeName() + ":" + I.getName().str() + "->" +
-                 (UserInst ? (std::string(UserInst->getOpcodeName()) + "@" +
-                              UserInst->getParent()->getName().str())
-                           : std::string("noninst")) +
-                 ",exit=" + Exit->getName().str() + ")";
+        Reason = "loop_computation_escapes_inner_loop";
         return false;
       }
     }
@@ -2708,6 +2732,24 @@ void buildNestedPageSliceLoop(Function &F, const NestedPageSliceLoop &Shape,
   ReadyBuilder.CreateCondBr(HasRemaining, CacheCheck, Exit);
   for (auto &Pair : Shape.LiveOutBackPhis)
     Pair.first->addIncoming(StatePhis.lookup(Pair.second), Ready);
+  DenseMap<PHINode *, PHINode *> ExitBridges;
+  for (auto &Pair : Shape.MergeLiveOutBackPhis) {
+    PHINode *MergePhi = Pair.first;
+    PHINode *OwnerPhi = Pair.second;
+    PHINode *&Bridge = ExitBridges[OwnerPhi];
+    if (!Bridge) {
+      Value *BackVal = OwnerPhi->getIncomingValue(
+          OwnerPhi->getBasicBlockIndex(Header));
+      Bridge = PHINode::Create(OwnerPhi->getType(), 2,
+                               OwnerPhi->getName() + ".page.exit.lcssa",
+                               Exit->begin());
+      Bridge->addIncoming(BackVal, Header);
+      Bridge->addIncoming(StatePhis.lookup(OwnerPhi), Ready);
+    }
+    for (unsigned k = 0; k != MergePhi->getNumIncomingValues(); ++k)
+      if (MergePhi->getIncomingBlock(k) == Exit)
+        MergePhi->setIncomingValue(k, Bridge);
+  }
 
   IRBuilder<> CacheCheckBuilder(CacheCheck);
   Value *CachedValid = CacheCheckBuilder.CreateLoad(
