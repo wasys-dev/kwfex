@@ -1,7 +1,6 @@
-// SPDX-License-Identifier: MIT
-// Sanitized real CI snapshot of PR #122 run 53267211713 (8acb96be74d75a139d0fb6d4c13ff596a48f53a9).
-// Source: gh run view 53267211713 --log (verbatim numbers; zero fabricated fields).
 {
+  "_license": "MIT",
+  "_note": "Sanitized real CI snapshot of PR #122 run 53267211713 (8acb96be74d75a139d0fb6d4c13ff596a48f53a9). Source: gh run view 53267211713 --log (verbatim numbers; zero fabricated fields).",
   "id": "pr122-53267211713",
   "schema": "kwfex.truth_audit.coarse_pipelines.v1",
   "source_run": "53267211713",
